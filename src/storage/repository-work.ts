@@ -13,9 +13,15 @@ import { controllerWorktreeMarker, controllerWorktreeName } from "../runtime/gjc
 import { gjcReviewPolicyDigest } from "../runtime/gjc-review-session.js";
 import { isVerifiedRemoteCheckoutPolicyBlock } from "../runtime/remote-review-compute.js";
 import { agentWorktreeMarker } from "../runtime/review-agent-protocol.js";
-import { ComputeEnvironmentStore } from "./compute-environments.js";
+import { ComputeEnvironmentStore, undispatchedRemoteReservationSql } from "./compute-environments.js";
 import { publicCheckoutPolicyBlockedJobSql, publicCheckoutPolicyBlockedRunSql } from "./control-reviews.js";
-import { DEFAULT_LEASE_MS, leaseExpiry, now } from "./lease.js";
+import {
+  DEFAULT_LEASE_MS,
+  leaseExpiry,
+  now,
+  REMOTE_PREPARATION_LEASE_MS,
+  REMOTE_PREPARATION_RETRY_DELAYS_MS,
+} from "./lease.js";
 import { RepositoryLifecycle } from "./repository-lifecycle.js";
 import type {
   CheckoutPolicyBlock,
@@ -454,6 +460,8 @@ type DashboardCurrentCiRow = {
   id: string;
   rowid: number;
 };
+type RemotePreparationFailureCode = "controller_preparation_timeout" | "controller_preparation_failed";
+const unresolvedPreparationDrainCode = "controller_preparation_drain_unresolved";
 type ClaimJobRow = JobRow & {
   authorization_id: string;
   authorization_fingerprint: string | null;
@@ -758,6 +766,16 @@ const DASHBOARD_EXECUTION_DIAGNOSES = new Map<string, string>([
   ["operator_stopped", "Stopped by the operator."],
   ["claim_cancelled", "Review execution was cancelled."],
   ["controller_context_lost", "The controller no longer owned validation for this review attempt."],
+  ["controller_preparation_timeout", "The controller exceeded its deadline preparing this review."],
+  ["controller_preparation_failed", "The controller could not prepare this review."],
+  [
+    unresolvedPreparationDrainCode,
+    "The controller could not confirm native writers stopped. Verify they have stopped before restarting the review worker.",
+  ],
+  [
+    "controller_repository_cache_held",
+    "Another attempt left the repository cache held by an unresolved native writer. This review waits for the review worker to restart.",
+  ],
   ["remote_not_started", "The remote attempt ended without starting a supervised process or producing a result."],
   ["remote_drained_without_result", "The remote supervisor drained without a review result."],
   ["lease_expired", "Worker lease expired before review execution completed."],
@@ -7356,7 +7374,10 @@ export class RepositoryWork extends RepositoryLifecycle {
     });
   }
 
-  claimNextReviewJob(leaseMs = DEFAULT_LEASE_MS): ReviewJob | null {
+  /** Remote claims start with the preparation deadline, not the local/publication lease. */
+  claimNextReviewJob(leaseMs = DEFAULT_LEASE_MS, preparationMs = REMOTE_PREPARATION_LEASE_MS): ReviewJob | null {
+    if (!Number.isSafeInteger(preparationMs) || preparationMs <= 0 || preparationMs > REMOTE_PREPARATION_LEASE_MS)
+      throw new TypeError("Invalid remote preparation duration");
     // Empty polls must not reserve the WAL writer or rebuild operator-stop
     // history. Admission may race this read; the next poll will observe it.
     // A positive result grants no authority: all claim checks remain inside
@@ -7414,17 +7435,24 @@ export class RepositoryWork extends RepositoryLifecycle {
       this.releaseUndispatchedComputeReservations(timestamp);
       if (this.computeEnvironments.admissionHold().held) return null;
       const eligible = this.computeEnvironments.listEligible(timestamp);
+      const preparingRepositories = new Set(
+        eligible.some((environment) => environment.id !== "local")
+          ? this.computeEnvironments.preparingRepositoryIds()
+          : [],
+      );
+      const blockedRepositories = eligible.some((environment) => environment.id === "local")
+        ? []
+        : [...preparingRepositories];
       // Resolve latest CI once per queued job. Correlating MAX(rowid) to each
       // historical snapshot instead makes candidate claims quadratic in that
       // PR's history while the immediate transaction excludes other writers.
       // Without compute, consider only sealed publication owners. CROSS JOIN
       // keeps that plan rooted in the indexed seals, not a priority-ordered
       // scan of every ordinary queued job on each empty poll.
-      const candidates = this.database.sqlite
-        .query<
-          ClaimJobRow,
-          [string, number]
-        >(`SELECT review_jobs.id, review_jobs.repository_id, review_jobs.pull_request_number,
+      const candidateQuery = this.database.sqlite.query<
+        ClaimJobRow,
+        [string, string, number, number]
+      >(`SELECT review_jobs.id, review_jobs.repository_id, review_jobs.pull_request_number,
         review_jobs.head_sha, review_jobs.base_sha, review_jobs.review_config_id,
         review_jobs.state, review_jobs.priority, review_jobs.requested_at,
         review_jobs.evidence_epoch, review_jobs.request_epoch,
@@ -7460,6 +7488,14 @@ export class RepositoryWork extends RepositoryLifecycle {
           AND intents.identity_version = 2 AND intents.channel = 'review' AND intents.source_tree_id IS NULL
           AND intents.state IN ('PENDING','DEFERRED','RELEASED','ACTIVE')`
         }
+        -- A busy repository cannot consume another remote lane for controller
+        -- preparation. Potential sealed owners still get their exact seal check.
+        AND (review_jobs.repository_id NOT IN (SELECT value FROM json_each(?)) OR EXISTS (
+          SELECT 1 FROM action_reservations candidate
+          WHERE candidate.owner_job_id=review_jobs.id AND candidate.owner_job_epoch IS review_jobs.evidence_epoch
+            AND candidate.state IN ('PENDING','DEFERRED','RELEASED','RESERVED')
+            AND candidate.publication_protocol IS NULL AND candidate.post_fenced_at IS NULL
+        ))
         AND (review_jobs.request_authority = 'manual' OR NOT ${checkoutPolicyBlockedHeadSql})
         AND (review_jobs.retry_not_before IS NULL OR review_jobs.retry_not_before <= ?)
         AND (repositories.review_config_id IS NULL OR review_jobs.review_config_id = repositories.review_config_id)
@@ -7536,10 +7572,22 @@ export class RepositoryWork extends RepositoryLifecycle {
           )
         ))
       ORDER BY review_jobs.priority DESC, review_jobs.requested_at,
-        review_jobs.rowid, review_jobs.id LIMIT ?`)
-        .all(timestamp, eligible.length > 0 ? 1 : -1);
-      let selected: { job: ClaimJobRow; epoch: ReviewEvidenceEpoch; publicationOnly: boolean } | undefined;
-      for (const job of candidates) {
+        review_jobs.rowid, review_jobs.id LIMIT ? OFFSET ?`);
+      // Materialize a bounded page before checking seals. An open SQLite
+      // cursor here can retain a stale snapshot across later claim writers.
+      const excluded = JSON.stringify(blockedRepositories);
+      const pageSize = eligible.length > 0 && blockedRepositories.length === 0 ? 1 : 16;
+      function* candidates() {
+        for (let offset = 0; ; offset += pageSize) {
+          const page = candidateQuery.all(excluded, timestamp, pageSize, offset);
+          yield* page;
+          if (page.length < pageSize) return;
+        }
+      }
+      let selected:
+        | { job: ClaimJobRow; epoch: ReviewEvidenceEpoch; publicationOnly: boolean; environments: typeof eligible }
+        | undefined;
+      for (const job of candidates()) {
         const epoch = this.getReviewEvidenceEpoch(
           job.repository_id,
           job.pull_request_number,
@@ -7564,12 +7612,15 @@ export class RepositoryWork extends RepositoryLifecycle {
           job.authorization_id,
         );
         const publicationOnly = job.evidence_epoch === epoch.digest && this.hasRecoverableSealedReview(job.id);
-        if (eligible.length === 0 && !publicationOnly) continue;
-        selected = { job, epoch, publicationOnly };
+        const environments = preparingRepositories.has(job.repository_id)
+          ? eligible.filter((environment) => environment.id === "local")
+          : eligible;
+        if (environments.length === 0 && !publicationOnly) continue;
+        selected = { job, epoch, publicationOnly, environments };
         break;
       }
       if (!selected) return null;
-      const { job, epoch, publicationOnly } = selected;
+      const { job, epoch, publicationOnly, environments } = selected;
       const claimJob: JobRow = {
         ...job,
         evidence_epoch: epoch.digest,
@@ -7580,11 +7631,11 @@ export class RepositoryWork extends RepositoryLifecycle {
       };
       // Keep the original job ordering among runnable jobs. Sealed recovery
       // never reserves a lane, even when compute capacity is available.
-      let environment = publicationOnly ? null : (eligible[0] ?? null);
+      let environment = publicationOnly ? null : (environments[0] ?? null);
       if (environment) {
         const preferred = environment;
         const occupied = (row: typeof preferred) => row.running + row.reserved + row.unresolved;
-        const ties = eligible.filter(
+        const ties = environments.filter(
           (row) =>
             row.priority === preferred.priority &&
             occupied(row) * preferred.laneLimit === occupied(preferred) * row.laneLimit,
@@ -7605,12 +7656,14 @@ export class RepositoryWork extends RepositoryLifecycle {
         )
         .run(job.authorization_id, epoch.digest, epoch.requestEpoch ?? null, job.authorization_fingerprint, job.id);
       const startedAt = now();
+      const remotePreparation = environment !== null && environment.id !== "local";
+      const expiresAt = leaseExpiry(remotePreparation ? preparationMs : leaseMs, Date.parse(startedAt));
       const claimToken = randomUUID();
       const result = this.database.sqlite
         .query(
           "UPDATE review_jobs SET state = 'RUNNING', started_at = ?, heartbeat_at = ?, lease_expires_at = ?, claim_token = ?, error = NULL, completion_code = NULL, retry_not_before = NULL WHERE id = ? AND state = 'QUEUED' RETURNING id",
         )
-        .all(startedAt, startedAt, leaseExpiry(leaseMs), claimToken, job.id);
+        .all(startedAt, remotePreparation ? null : startedAt, expiresAt, claimToken, job.id);
       if (result.length !== 1) return null;
       this.database.sqlite
         .query(
@@ -7646,6 +7699,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         environmentId: environment?.id ?? "local",
         ...(reservation?.agentIncarnation == null ? {} : { environmentIncarnation: reservation.agentIncarnation }),
         ...(publicationOnly ? { publicationOnly: true } : {}),
+        ...(remotePreparation ? { preparationDeadline: expiresAt } : {}),
       };
     });
   }
@@ -8683,11 +8737,16 @@ export class RepositoryWork extends RepositoryLifecycle {
           AND intents.updated_at >= (SELECT runs.started_at FROM review_runs AS runs WHERE runs.id = ?)
         ORDER BY intents.updated_at DESC LIMIT 1`)
         .get(jobId, claimToken);
+      // A cache held by another attempt's unresolved native writer is not this
+      // attempt's failure: it waits, uncounted, until the worker releases the
+      // quarantine. The exemption is narrow and pre-publication only.
+      const cacheHeld = intent === null && completion.code === "controller_repository_cache_held";
       const bounded =
-        completion.code === "review_session_stale" ||
-        (intent === null &&
-          completion.code !== "github_rate_limited" &&
-          completion.code !== "github_identity_unavailable");
+        !cacheHeld &&
+        (completion.code === "review_session_stale" ||
+          (intent === null &&
+            completion.code !== "github_rate_limited" &&
+            completion.code !== "github_identity_unavailable"));
       if (bounded && this.hasLiveReviewClaim(jobId, claimToken)) {
         const budget = REVIEW_ANALYSIS_RETRY_CODES.includes(completion.code)
           ? REVIEW_ANALYSIS_RETRY_CODES
@@ -8815,14 +8874,139 @@ export class RepositoryWork extends RepositoryLifecycle {
     return true;
   }
 
-  /** Physical occupancy outlives logical claims except before dispatch. */
+  /** Physical occupancy outlives logical claims except before dispatch. An
+   * expired current remote preparation is retired with its budget update. */
   protected releaseUndispatchedComputeReservations(at = now()): void {
     this.database.sqlite
       .query(`UPDATE compute_environment_reservations SET state='RELEASED',updated_at=?
-      WHERE state='RESERVED' AND NOT EXISTS (SELECT 1 FROM review_jobs j
+      WHERE state='RESERVED' AND descriptor_digest IS NULL AND NOT EXISTS (SELECT 1 FROM review_jobs j
         WHERE j.id=compute_environment_reservations.job_id
-          AND j.claim_token=compute_environment_reservations.claim_token AND j.state='RUNNING' AND j.lease_expires_at>?)`)
+          AND j.claim_token=compute_environment_reservations.claim_token AND j.state='RUNNING'
+          AND (compute_environment_reservations.environment_id<>'local' OR j.lease_expires_at>?))`)
       .run(at, at);
+  }
+
+  retryReviewPreparationFailure(
+    jobId: string,
+    claimToken: string,
+    code: RemotePreparationFailureCode = "controller_preparation_failed",
+  ): boolean {
+    if (code !== "controller_preparation_failed" && code !== "controller_preparation_timeout")
+      throw new TypeError("Invalid controller preparation failure code");
+    return this.database.transaction(() => this.finishRemotePreparationFailure(jobId, claimToken, now(), code));
+  }
+
+  /** Ends an owned preparation without spending retry or remote execution budget.
+   * If expiry already settled the attempt, preserve that outcome and append only the late diagnosis. */
+  failReviewPreparationDrainUnresolved(jobId: string, claimToken: string): boolean {
+    return this.database.transaction(() => {
+      const at = now();
+      if (this.finishRemotePreparationFailure(jobId, claimToken, at, unresolvedPreparationDrainCode)) return true;
+
+      // Only the exact historical preparation timeout is eligible, regardless of the current job state or epoch.
+      const eventType = `review.${unresolvedPreparationDrainCode}`;
+      this.database.sqlite
+        .query(`INSERT INTO audit_log (id, repository_id, event_type, subject, detail_json, created_at, reconciliation_key)
+          SELECT ?, job.repository_id, ?, run.id, ?, ?, ?
+          FROM review_runs run JOIN review_jobs job ON job.id=run.job_id
+          JOIN compute_environment_reservations r ON r.claim_token=run.id AND r.job_id=run.job_id
+          WHERE run.id=? AND run.job_id=? AND run.state IN ('CANCELLED','FAILED') AND run.finished_at IS NOT NULL
+            AND run.phase='controller' AND run.outcome_kind='runtime_failure'
+            AND run.outcome_code='controller_preparation_timeout'
+            AND r.state='RELEASED' AND ${undispatchedRemoteReservationSql("r")}
+            AND r.result_digest IS NULL AND r.seal_identity_digest IS NULL
+            AND NOT EXISTS (SELECT 1 FROM compute_reservation_drains drain WHERE drain.claim_token=r.claim_token)
+          ON CONFLICT (reconciliation_key) WHERE reconciliation_key IS NOT NULL DO NOTHING`)
+        .run(
+          randomUUID(),
+          eventType,
+          canonicalizeJson({ code: unresolvedPreparationDrainCode, jobId }),
+          at,
+          `${eventType}:${claimToken}`,
+          claimToken,
+          jobId,
+        );
+      return false;
+    });
+  }
+
+  /** Called under the same writer that excludes a concurrent dispatch fence.
+   * Without an explicit failure, only an expired preparation can be retired. */
+  protected finishRemotePreparationFailure(
+    jobId: string,
+    claimToken: string,
+    at: string,
+    explicitCode?: RemotePreparationFailureCode | typeof unresolvedPreparationDrainCode,
+  ): boolean {
+    if (explicitCode !== undefined && (this.hasFencedReviewPost(jobId) || this.hasRecoverableSealedReview(jobId)))
+      return false;
+    const current = this.database.sqlite
+      .query<
+        { lease_expires_at: string | null; prior_failures: number },
+        [string, string]
+      >(`SELECT job.lease_expires_at,
+        (SELECT count(*) FROM review_runs prior WHERE prior.job_id=job.id AND prior.evidence_epoch IS run.evidence_epoch
+          AND prior.outcome_code IN ('controller_preparation_timeout','controller_preparation_failed')) AS prior_failures
+        FROM review_jobs job JOIN review_runs run ON run.id=job.claim_token AND run.job_id=job.id
+        JOIN compute_environment_reservations r ON r.claim_token=job.claim_token AND r.job_id=job.id
+        WHERE job.id=? AND job.claim_token=? AND job.state='RUNNING' AND run.state='RUNNING'
+          AND ${undispatchedRemoteReservationSql("r")}`)
+      .get(jobId, claimToken);
+    if (current === null) return false;
+    const expired = current.lease_expires_at === null || current.lease_expires_at <= at;
+    // Lease expiry alone is not a stronger outcome than a known unresolved
+    // drain. A reaper that already cleared the claim will not match above.
+    const code =
+      expired && explicitCode !== unresolvedPreparationDrainCode ? "controller_preparation_timeout" : explicitCode;
+    if (code === undefined) return false;
+    const delay =
+      code === unresolvedPreparationDrainCode ? undefined : REMOTE_PREPARATION_RETRY_DELAYS_MS[current.prior_failures];
+    const terminal = delay === undefined;
+    // RETURNING counts the exact owner, not mergeability updates made by triggers.
+    const updatedJob = this.database.sqlite
+      .query<
+        { id: string },
+        (string | number | null)[]
+      >(`UPDATE review_jobs SET state=?,started_at=CASE WHEN ? THEN started_at ELSE NULL END,
+        finished_at=?, error=?,completion_code=?,retry_not_before=?,heartbeat_at=NULL,lease_expires_at=NULL,claim_token=NULL
+        WHERE id=? AND claim_token=? AND state='RUNNING' RETURNING id`)
+      .get(
+        terminal ? "FAILED" : "QUEUED",
+        terminal ? 1 : 0,
+        terminal ? at : null,
+        code,
+        code,
+        terminal ? null : leaseExpiry(delay, Date.parse(at)),
+        jobId,
+        claimToken,
+      );
+    if (updatedJob === null) return false;
+    const updatedRun = this.database.sqlite
+      .query<
+        { id: string },
+        string[]
+      >(`UPDATE review_runs SET state=?,finished_at=?,error=?,outcome_kind='runtime_failure',outcome_code=?,phase='controller'
+        WHERE id=? AND job_id=? AND state='RUNNING' RETURNING id`)
+      .get(terminal ? "FAILED" : "CANCELLED", at, code, code, claimToken, jobId);
+    if (updatedRun === null) throw new Error("Controller preparation lost its exact run");
+    this.computeEnvironments.releaseReservation(claimToken, "not_dispatched");
+    if (terminal) this.notifyReviewFailed(jobId, code, at);
+    return true;
+  }
+
+  protected reviewEnvironmentFailureAttempts(jobId: string, claimToken: string, remote: boolean): number {
+    // Historical descriptor-less failures were misattributed to compute. A
+    // remote failure can spend the execution budget only after dispatch was fenced.
+    return this.database.sqlite
+      .query<{ count: number }, [string, string, number]>(`SELECT count(*) AS count
+        FROM review_runs run JOIN review_jobs job ON job.id=run.job_id
+        WHERE job.id=? AND run.evidence_epoch IS job.evidence_epoch AND (
+          run.id=? OR (run.outcome_code='compute_environment_fault' AND (?=0 OR EXISTS (
+            SELECT 1 FROM compute_environment_reservations r WHERE r.claim_token=run.id AND r.job_id=job.id
+              AND r.environment_id<>'local' AND r.descriptor_digest IS NOT NULL
+          )))
+        )`)
+      .get(jobId, claimToken, remote ? 1 : 0)!.count;
   }
 
   /** Bounded same-epoch failover; ambiguous physical reservations stay occupied. */
@@ -8832,7 +9016,8 @@ export class RepositoryWork extends RepositoryLifecycle {
       const reservation = this.computeEnvironments
         .listReservations()
         .find((row) => row.claimToken === claimToken && row.jobId === jobId);
-      if (!reservation) return false;
+      if (!reservation || (reservation.environmentId !== "local" && reservation.descriptorDigest === null))
+        return false;
       const environment = this.computeEnvironments.get(reservation.environmentId);
       const timestamp = now();
       if (environment && environment.revision === reservation.configurationRevision && reservation.agentIncarnation) {
@@ -8848,11 +9033,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           diagnostic: "Execution environment failed; test and reconcile before retrying",
         });
       }
-      const attempts = this.database.sqlite
-        .query<{ count: number }, [string, string]>(`SELECT count(*) AS count
-        FROM review_runs r JOIN review_jobs j ON j.id=r.job_id
-        WHERE j.id=? AND r.evidence_epoch IS j.evidence_epoch AND (r.outcome_code='compute_environment_fault' OR r.id=?)`)
-        .get(jobId, claimToken)!.count;
+      const attempts = this.reviewEnvironmentFailureAttempts(jobId, claimToken, reservation.environmentId !== "local");
       const detail = {
         phase: "controller",
         code: "compute_environment_fault",

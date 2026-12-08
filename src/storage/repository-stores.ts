@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { canonicalizeJson, type JsonValue } from "../contracts/canonical.js";
 import { isGitHubPublicationLogin } from "../github-user/types.js";
+import { undispatchedRemoteReservationSql } from "./compute-environments.js";
 import { ControllerWorktreeCustody } from "./controller-worktree-custody.js";
 import { DEFAULT_LEASE_MS, leaseExpiry, now } from "./lease.js";
 import {
@@ -2837,24 +2838,24 @@ export class Repositories extends RepositoryWork {
             claim_token: string;
             environment_id: string | null;
             reservation_state: string | null;
+            descriptor_digest: string | null;
+            undispatched: number | null;
             configuration_revision: number | null;
             agent_incarnation: string | null;
           },
           [string]
-        >(`SELECT j.id,j.claim_token,r.environment_id,r.state AS reservation_state,r.configuration_revision,r.agent_incarnation
-        FROM review_jobs j LEFT JOIN compute_environment_reservations r ON r.claim_token=j.claim_token
+        >(`SELECT j.id,j.claim_token,r.environment_id,r.state AS reservation_state,r.configuration_revision,r.agent_incarnation,
+          r.descriptor_digest, (${undispatchedRemoteReservationSql("r")}) AS undispatched
+        FROM review_jobs j LEFT JOIN compute_environment_reservations r ON r.claim_token=j.claim_token AND r.job_id=j.id
         WHERE j.state='RUNNING' AND (j.lease_expires_at IS NULL OR j.lease_expires_at<=?)`)
         .all(at);
       let resumedReviewJobs = 0;
       for (const job of recoverable) {
         const sealed = this.hasRecoverableSealedReview(job.id);
-        const attempts =
-          this.database.sqlite
-            .query<{ count: number }, [string, string]>(`SELECT count(*) AS count
-          FROM review_runs r JOIN review_jobs j ON j.id=r.job_id
-          WHERE j.id=? AND r.evidence_epoch IS j.evidence_epoch
-            AND (r.outcome_code='compute_environment_fault' OR r.id=?)`)
-            .get(job.id, job.claim_token)?.count ?? 0;
+        if (!sealed && job.undispatched === 1 && this.finishRemotePreparationFailure(job.id, job.claim_token, at)) {
+          resumedReviewJobs += 1;
+          continue;
+        }
         if (job.reservation_state === "RESERVED")
           this.computeEnvironments.releaseReservation(job.claim_token, "not_dispatched");
         else if (
@@ -2868,8 +2869,10 @@ export class Repositories extends RepositoryWork {
             )
             .run(at, job.claim_token);
         }
-        const remote = job.environment_id !== null && job.environment_id !== "local";
-        if (remote && !sealed) {
+        const dispatchedRemote =
+          job.environment_id !== null && job.environment_id !== "local" && job.descriptor_digest !== null;
+        if (dispatchedRemote && !sealed) {
+          const attempts = this.reviewEnvironmentFailureAttempts(job.id, job.claim_token, true);
           const environment = this.computeEnvironments.get(job.environment_id!);
           if (environment && environment.revision === job.configuration_revision && job.agent_incarnation) {
             this.computeEnvironments.recordObservation(environment.id, {
@@ -2900,7 +2903,7 @@ export class Repositories extends RepositoryWork {
             continue;
           }
         }
-        if (!sealed && !remote) continue;
+        if (!sealed && !dispatchedRemote) continue;
         const code = sealed ? "sealed_result_recovery" : "compute_environment_fault";
         if (sealed) {
           // An unfenced action lease cannot keep a dead review claim alive.

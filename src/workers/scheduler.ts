@@ -1,3 +1,4 @@
+import { RemoteReviewPreparationError } from "../runtime/remote-review-compute.js";
 import type { Repositories, ReviewJob } from "../storage/repositories.js";
 import {
   assertReviewCompletion,
@@ -57,6 +58,28 @@ export async function runOneReview(
       }
     }
   } catch (error) {
+    if (
+      job.preparationDeadline !== undefined &&
+      error instanceof RemoteReviewPreparationError &&
+      error.reason === "native_drain_unresolved"
+    ) {
+      // Only the exact undispatched owner can record this controller outcome.
+      // After expiry, record late evidence without changing the settled run or its successor.
+      repositories.failReviewPreparationDrainUnresolved(job.id, job.claimToken);
+      return true;
+    }
+    if (
+      job.preparationDeadline !== undefined &&
+      !isCancellation(error) &&
+      repositories.retryReviewPreparationFailure(
+        job.id,
+        job.claimToken,
+        Date.now() >= Date.parse(job.preparationDeadline)
+          ? "controller_preparation_timeout"
+          : "controller_preparation_failed",
+      )
+    )
+      return true;
     if (!repositories.hasLiveReviewClaim(job.id, job.claimToken)) return true;
     const message = error instanceof Error ? error.message : String(error);
     if (isCancellation(error)) {

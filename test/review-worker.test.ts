@@ -2514,7 +2514,7 @@ test("remote lease renewal requires fresh exact supervisor evidence and never re
   try {
     const remote = readyRemote(f.control);
     enqueue(f.control);
-    const job = f.worker.claimNextReviewJob(60_000)!;
+    const job = f.worker.claimNextReviewJob()!;
     expect(job.environmentId).toBe(remote.id);
     const token = job.claimToken!;
     f.worker.computeEnvironments.transitionReservation(token, "RESERVED", "DISPATCHING", {
@@ -2555,20 +2555,20 @@ test("remote lease renewal requires fresh exact supervisor evidence and never re
     for (const supervisorSequence of [-1, 0.5, Number.MAX_SAFE_INTEGER + 1])
       expect(f.worker.heartbeatRemoteReviewJob(job.id, token, { ...evidence, supervisorSequence })).toBe("revoked");
     expect(lease()).toBe(initial);
-    expect(f.worker.heartbeatRemoteReviewJob(job.id, token, evidence, 120_000)).toBe("renewed");
+    expect(f.worker.heartbeatRemoteReviewJob(job.id, token, evidence, 360_000)).toBe("renewed");
     const renewed = lease();
     expect(renewed > initial).toBeTrue();
-    expect(f.worker.heartbeatRemoteReviewJob(job.id, token, evidence, 180_000)).toBe("stale");
+    expect(f.worker.heartbeatRemoteReviewJob(job.id, token, evidence, 420_000)).toBe("stale");
     expect(lease()).toBe(renewed);
     restartedDb = new ParangDatabase(f.path);
     const restarted = new Repositories(restartedDb);
     const freshReplay = { ...evidence, observedAt: new Date().toISOString() };
-    expect(restarted.heartbeatRemoteReviewJob(job.id, token, freshReplay, 180_000)).toBe("stale");
-    expect(restarted.heartbeatRemoteReviewJob(job.id, token, { ...freshReplay, supervisorSequence: 0 }, 180_000)).toBe(
+    expect(restarted.heartbeatRemoteReviewJob(job.id, token, freshReplay, 420_000)).toBe("stale");
+    expect(restarted.heartbeatRemoteReviewJob(job.id, token, { ...freshReplay, supervisorSequence: 0 }, 420_000)).toBe(
       "stale",
     );
     expect(lease()).toBe(renewed);
-    expect(restarted.heartbeatRemoteReviewJob(job.id, token, { ...freshReplay, supervisorSequence: 2 }, 180_000)).toBe(
+    expect(restarted.heartbeatRemoteReviewJob(job.id, token, { ...freshReplay, supervisorSequence: 2 }, 420_000)).toBe(
       "renewed",
     );
     expect(lease() > renewed).toBeTrue();
@@ -3405,8 +3405,8 @@ test("lane-free sealed recovery does not scan ordinary queued jobs or mutate the
     const candidateSql = queries.mock.calls.map(([sql]) => sql).find((sql) => sql.startsWith("SELECT review_jobs.id"));
     expect(candidateSql).toBeDefined();
     const plan = f.workerDb.sqlite
-      .query<{ detail: string }, [string, number]>(`EXPLAIN QUERY PLAN ${candidateSql}`)
-      .all(new Date().toISOString(), -1)
+      .query<{ detail: string }, [string, string, number, number]>(`EXPLAIN QUERY PLAN ${candidateSql}`)
+      .all("[]", new Date().toISOString(), 16, 0)
       .map((row) => row.detail);
     expect(plan).toContain("SEARCH sealed USING INDEX action_reservations_reconciliation (state=?)");
     expect(plan).toContain("SEARCH review_jobs USING INDEX sqlite_autoindex_review_jobs_1 (id=?)");
@@ -3576,26 +3576,22 @@ test.each(["zero", "saturated"] as const)("lane-free sealed recovery bypasses co
   }
 });
 
-test.each([
-  "RESERVED",
-  "DISPATCHING",
-] as const)("expired remote %s retries with a new claim while preserving ambiguous physical occupancy", (state) => {
+test("expired dispatched remote retries with a new claim while preserving ambiguous physical occupancy", () => {
   const f = fixture();
   try {
     const remote = readyRemote(f.control);
     enqueue(f.control);
     const old = f.worker.claimNextReviewJob()!;
-    if (state === "DISPATCHING")
+    expect(
       f.worker.computeEnvironments.transitionReservation(old.claimToken!, "RESERVED", "DISPATCHING", {
         descriptorDigest: "a".repeat(64),
-      });
+      }),
+    ).toBeTrue();
     f.controlDb.sqlite
       .query("UPDATE review_jobs SET lease_expires_at=? WHERE id=?")
       .run("2000-01-01T00:00:00.000Z", old.id);
     expect(f.worker.reconcileExpiredLeases().recoveredReviewJobs).toBe(1);
-    expect(f.worker.computeEnvironments.listReservations(remote.id)[0]!.state).toBe(
-      state === "RESERVED" ? "RELEASED" : "UNRESOLVED",
-    );
+    expect(f.worker.computeEnvironments.listReservations(remote.id)[0]!.state).toBe("UNRESOLVED");
     expect(f.worker.computeEnvironments.get(remote.id)!.status).toBe("offline");
     const successor = f.worker.claimNextReviewJob()!;
     expect(successor).toMatchObject({ id: old.id, evidenceEpoch: old.evidenceEpoch, environmentId: "local" });
@@ -3609,9 +3605,7 @@ test.each([
         supervisorSequence: 1,
       }),
     ).not.toBe("renewed");
-    expect(f.worker.computeEnvironments.listReservations(remote.id)[0]!.state).toBe(
-      state === "RESERVED" ? "RELEASED" : "UNRESOLVED",
-    );
+    expect(f.worker.computeEnvironments.listReservations(remote.id)[0]!.state).toBe("UNRESOLVED");
   } finally {
     f.workerDb.close();
     f.controlDb.close();
@@ -3718,9 +3712,15 @@ test("environment faults fail over at most three times in one evidence epoch", (
       expect(job).toMatchObject({ id: queued.id, environmentId: remote.id });
       epoch ??= job.evidenceEpoch;
       expect(job.evidenceEpoch).toBe(epoch);
+      expect(
+        f.worker.computeEnvironments.transitionReservation(job.claimToken!, "RESERVED", "DISPATCHING", {
+          descriptorDigest: "a".repeat(64),
+        }),
+      ).toBeTrue();
       expect(f.worker.retryReviewEnvironmentFailure(job.id, job.claimToken!)).toBeTrue();
       expect(f.worker.computeEnvironments.get(remote.id)!.status).toBe("blocked");
-      expect(f.worker.computeEnvironments.listReservations(remote.id)[0]!.state).toBe("RELEASED");
+      // The logical fault is not proof the descriptor never reached the worker.
+      expect(f.worker.computeEnvironments.listReservations(remote.id)[0]!.state).toBe("DISPATCHING");
       expect(f.controlDb.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(queued.id)).toEqual({
         state: index === 2 ? "FAILED" : "QUEUED",
       });

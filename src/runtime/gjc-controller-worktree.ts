@@ -6,8 +6,13 @@ import { join, resolve, sep } from "node:path";
 import { canonicalizeJson, sha256Hex } from "../contracts/canonical.js";
 import type { CommandRunner, GitHubUserCredential } from "../github-user/types.js";
 import { StructuredLogger } from "../observability/logger.js";
-import { discardRepositoryCache, populateFromRepositoryCache } from "./repository-object-cache.js";
+import {
+  discardRepositoryCache,
+  isRepositoryCacheHeld,
+  populateFromRepositoryCache,
+} from "./repository-object-cache.js";
 import { finalizeReviewDiagnosticsForCleanup } from "./review-diagnostic-store.js";
+import { isReviewObjectDrainUnresolved } from "./review-object-transfer.js";
 
 export interface ControllerWorktreeLease {
   readonly path: string;
@@ -574,6 +579,9 @@ export async function createControllerWorktree(input: {
       });
       cached = true;
     } catch (error) {
+      // A held cache is not a broken cache. Preserve both the writer's own
+      // failure and the distinct hold seen by its waiters.
+      if (isReviewObjectDrainUnresolved(error) || isRepositoryCacheHeld(error)) throw error;
       input.signal?.throwIfAborted();
       new StructuredLogger().warn("repository object cache failed; fetching the review checkout directly", {
         repository: `${input.repository.owner}/${input.repository.name}`,
@@ -584,13 +592,15 @@ export async function createControllerWorktree(input: {
     const fetchDirectly = async (): Promise<void> => {
       try {
         await git("fetch", "--no-tags", "origin", input.headSha);
-      } catch {
+      } catch (error) {
+        if (isReviewObjectDrainUnresolved(error)) throw error;
         input.signal?.throwIfAborted();
         await git("fetch", "--no-tags", "origin", `refs/pull/${input.pullRequestNumber}/head`);
       }
       try {
         await git("fetch", "--no-tags", "origin", input.baseSha);
-      } catch {
+      } catch (error) {
+        if (isReviewObjectDrainUnresolved(error)) throw error;
         input.signal?.throwIfAborted();
         await git("fetch", "--no-tags", "origin", "HEAD");
       }
@@ -629,7 +639,7 @@ export async function createControllerWorktree(input: {
     try {
       await verifyAndCheckOut(cached);
     } catch (error) {
-      if (!cached) throw error;
+      if (!cached || isReviewObjectDrainUnresolved(error)) throw error;
       input.signal?.throwIfAborted();
       // The cache had the exact commits but not every object they reach. Its
       // objects are dropped from the checkout, which is fetched directly, and
@@ -644,7 +654,9 @@ export async function createControllerWorktree(input: {
         host,
         repository: input.repository,
         ...(input.signal === undefined ? {} : { signal: input.signal }),
-      }).catch(() => undefined);
+      }).catch((discardError: unknown) => {
+        if (isRepositoryCacheHeld(discardError) || isReviewObjectDrainUnresolved(discardError)) throw discardError;
+      });
       input.signal?.throwIfAborted();
       await rm(join(metadataPath, "objects"), { recursive: true, force: true });
       await mkdir(join(metadataPath, "objects", "pack"), { recursive: true });
