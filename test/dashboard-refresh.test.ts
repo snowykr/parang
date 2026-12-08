@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { createDashboardHandler, type DashboardControl, type DashboardStatus } from "../src/http/dashboard.js";
+import type { DashboardComputeEnvironment } from "../src/http/dashboard-environments.js";
 
 type Deferred<T> = {
   promise: Promise<T>;
@@ -114,152 +115,728 @@ async function makeHarness(): Promise<DashboardScriptHarness> {
   };
 }
 
-test("environment saves preserve edits typed during requests and conflict responses", async () => {
+class WorkerElement {
+  constructor(
+    readonly tagName: string,
+    private readonly document: { activeElement: WorkerElement | null },
+  ) {}
+  children: WorkerElement[] = [];
+  textContent = "";
+  placeholder = "";
+  defaultValue = "";
+  defaultChecked = false;
+  selected = false;
+  checked = false;
+  disabled = false;
+  hidden = false;
+  className = "";
+  name = "";
+  type = "";
+  readonly attributes = new Map<string, string>();
+  readonly dataset: Record<string, string> = {};
+  onclick?: () => Promise<void> | undefined;
+  oninput?: (event: { target: WorkerElement }) => void;
+  onsubmit?: (event: { currentTarget: WorkerElement; preventDefault: () => void }) => Promise<void>;
+  private parent: WorkerElement | undefined;
+  private valueOverride: string | undefined;
+  get value(): string {
+    return this.valueOverride ?? this.children.find((child) => child.selected)?.value ?? String(this.defaultValue);
+  }
+  set value(value: string | number) {
+    this.valueOverride = String(value);
+  }
+  get valueAsNumber(): number {
+    return this.value.trim() === "" ? NaN : Number(this.value);
+  }
+  readonly classList = {
+    contains: (name: string) => this.className.split(/\s+/).includes(name),
+    toggle: (name: string, enabled: boolean) => {
+      const names = new Set(this.className.split(/\s+/).filter(Boolean));
+      if (enabled) names.add(name);
+      else names.delete(name);
+      this.className = [...names].join(" ");
+    },
+  };
+  append(...nodes: WorkerElement[]) {
+    for (const node of nodes) this.insertBefore(node, null);
+  }
+  insertBefore(node: WorkerElement, before: WorkerElement | null) {
+    const index = before === null ? this.children.length : this.children.indexOf(before);
+    this.children.splice(index, 0, node);
+    node.parent = this;
+  }
+  contains(node: WorkerElement | null) {
+    return node !== null && workerNodes(this).includes(node);
+  }
+  focus() {
+    if (!this.disabled && !this.hidden) this.document.activeElement = this;
+  }
+  blur() {
+    if (this.document.activeElement === this) this.document.activeElement = null;
+  }
+  remove() {
+    if (!this.parent) return;
+    if (this.contains(this.document.activeElement)) this.document.activeElement = null;
+    this.parent.children.splice(this.parent.children.indexOf(this), 1);
+    this.parent = undefined;
+  }
+  replaceWith(node: WorkerElement) {
+    this.parent?.insertBefore(node, this);
+    this.remove();
+  }
+  querySelector(selector: string) {
+    if (!selector.startsWith(".")) throw new Error(`Unsupported worker selector: ${selector}`);
+    return workerNodes(this).find((element) => element.classList.contains(selector.slice(1)));
+  }
+  querySelectorAll(selector: string) {
+    const tags = selector.split(",");
+    return workerNodes(this).filter((element) => tags.includes(element.tagName));
+  }
+  setAttribute(name: string, value: string) {
+    this.attributes.set(name, value);
+  }
+  reset() {
+    for (const field of workerNodes(this)) {
+      if (field.tagName === "input") {
+        field.valueOverride = undefined;
+        field.checked = field.defaultChecked;
+      }
+    }
+  }
+}
+
+function workerNodes(root: WorkerElement): WorkerElement[] {
+  return [root, ...root.children.flatMap(workerNodes)];
+}
+
+function workerField(root: WorkerElement, name: string): WorkerElement {
+  const field = workerNodes(root).find((node) => node.name === name);
+  if (!field) throw new Error(`Missing worker form field: ${name}`);
+  return field;
+}
+
+function editWorkerField(form: WorkerElement, name: string, value: string) {
+  const target = workerField(form, name);
+  target.value = value;
+  form.oninput?.({ target });
+}
+
+function submitWorkerForm(form: WorkerElement) {
+  if (!form.onsubmit) throw new Error("Missing worker form submit handler");
+  return form.onsubmit({ currentTarget: form, preventDefault: () => {} });
+}
+
+async function makeWorkerHarness() {
   const script = await dashboardScript();
-  const start = script.indexOf("async function environmentMutation("),
-    end = script.indexOf("function renderEnvironment(", start);
-  const pending: Deferred<unknown>[] = [],
-    messages: string[] = [];
-  const harness = new Function(
+  const start = script.indexOf("let environmentSequence=");
+  const end = script.indexOf("void refreshEnvironments();setInterval", start);
+  const say = script.indexOf("function say(");
+  const call = script.indexOf("async function call(", say);
+  const json = script.indexOf("function jsonOptions(", call);
+  const busy = script.indexOf("function busyElement(", json);
+  if ([start, end, say, call, json, busy].some((position) => position < 0))
+    throw new Error("Dashboard worker script is missing");
+  const requests: (Deferred<unknown> & { method: string; body?: unknown })[] = [];
+  const document = {
+    activeElement: null as WorkerElement | null,
+    createElement: (name: string) => new WorkerElement(name, document),
+  };
+  const confirmations: string[] = [];
+  const nodes = new Map<string, WorkerElement>();
+  const node = (id: string) => {
+    let element = nodes.get(id);
+    if (!element) {
+      element = document.createElement(id === "environment-add" ? "form" : "div");
+      nodes.set(id, element);
+    }
+    return element;
+  };
+  const refresh = new Function(
+    "document",
+    "window",
     "call",
-    "jsonOptions",
-    "say",
     "$",
-    "refreshEnvironments",
-    `let environmentSequence=0,environmentEditSequence=1,environmentEditing=true;const environmentDirty=new Set(['local']);${script.slice(start, end)};return {mutate:environmentMutation,type:()=>environmentEditSequence++,dirty:()=>environmentDirty.has('local')};`,
+    `${script.slice(say, call)}${script.slice(json, busy)}${script.slice(start, end)};return refreshEnvironments;`,
   )(
-    () => {
+    document,
+    {
+      confirm: (message: string) => {
+        confirmations.push(message);
+        return true;
+      },
+    },
+    (path: string, options: { method: string; body?: string }) => {
+      expect(path).toBe("/dashboard/api/environments");
       const request = deferred<unknown>();
-      pending.push(request);
+      requests.push({ ...request, method: options.method, body: options.body && JSON.parse(options.body) });
       return request.promise;
     },
-    (value: unknown) => value,
-    (_: unknown, text: string) => messages.push(text),
-    () => ({}),
-    async () => {},
-  );
-  const save = harness.mutate({ action: "update", id: "local", expectedRevision: 2, patch: { laneLimit: 4 } }, "local");
-  harness.type();
-  pending[0]!.resolve({ status: "updated" });
-  expect(await save).toBeTrue();
-  expect(harness.dirty()).toBeTrue();
-  const stale = harness.mutate(
-    { action: "update", id: "local", expectedRevision: 2, patch: { laneLimit: 5 } },
-    "local",
-  );
-  pending[1]!.reject(new Error("Worker settings changed. Reload saved settings."));
-  expect(await stale).toBeFalse();
-  expect(harness.dirty()).toBeTrue();
-  expect(messages.at(-1)).toContain("Reload saved settings");
+    node,
+  ) as Refresh;
+  return { refresh, requests, node, document, confirmations };
+}
+
+const localWorker: DashboardComputeEnvironment = {
+  id: "local",
+  label: "Local",
+  kind: "local",
+  enabled: false,
+  laneLimit: 3,
+  priority: 0,
+  revision: 2,
+  configuredLanes: 3,
+  onlineLanes: 0,
+  availableLanes: 0,
+  running: 2,
+  reserved: 1,
+  unresolved: 0,
+  status: "offline",
+  connection: null,
+  lastContact: null,
+  diagnostic: "Start parang-review-worker",
+  pinnedHostKey: null,
+  hostKeyCandidate: null,
+  effectiveExecutionMode: null,
+  effectiveWslDistribution: null,
+};
+
+const sshWorker: DashboardComputeEnvironment = {
+  ...localWorker,
+  id: "remote",
+  label: "<img onerror=alert(1)>",
+  kind: "ssh",
+  enabled: true,
+  priority: 7,
+  configuredLanes: 5,
+  laneLimit: 5,
+  running: 1,
+  reserved: 0,
+  unresolved: 2,
+  connection: { host: "worker", executionMode: "auto", user: "custom", port: 2222 },
+  hostKeyCandidate: { fingerprint: "SHA256:pending" },
+};
+
+function workerSnapshot(environments: DashboardComputeEnvironment[], reasons: string[] = []) {
+  return { environments, admissionHold: { held: reasons.length > 0, reasons } };
+}
+
+function workerForm(card: WorkerElement): WorkerElement {
+  const form = workerNodes(card).find((node) => node.tagName === "form");
+  if (!form) throw new Error("Missing worker form");
+  return form;
+}
+
+function workerStatus(root: WorkerElement, className: string): WorkerElement {
+  const message = workerNodes(root).find((element) => element.classList.contains(className));
+  if (!message) throw new Error(`Missing worker status: ${className}`);
+  expect(message.attributes.get("role")).toBe("status");
+  return message;
+}
+
+function workerAction(root: WorkerElement, action: string): WorkerElement {
+  const button = workerNodes(root).find((element) => element.dataset.workerAction === action);
+  if (!button?.onclick) throw new Error(`Missing worker action: ${action}`);
+  return button;
+}
+
+test("a lane-only worker edit sends a sparse revision-fenced patch and shows saved feedback after refresh", async () => {
+  const { refresh, requests, node } = await makeWorkerHarness();
+  const initial = refresh();
+  requests[0]!.resolve(workerSnapshot([localWorker, sshWorker]));
+  await initial;
+  const root = node("environments");
+  const card = root.children[1]!;
+  const form = workerForm(card);
+  expect(workerNodes(form).find((element) => element.dataset.workerAction === "save")?.type).toBe("submit");
+  expect(workerStatus(form, "worker-feedback").hidden).toBeTrue();
+  expect(workerStatus(form, "worker-draft").hidden).toBeTrue();
+  expect(workerField(form, "laneLimit").value).toBe("5");
+  editWorkerField(form, "laneLimit", "10");
+  expect(workerStatus(form, "worker-draft").hidden).toBeFalse();
+  const save = submitWorkerForm(form);
+  expect(requests[1]!.method).toBe("POST");
+  expect(requests[1]!.body).toEqual({ action: "update", id: "remote", expectedRevision: 2, patch: { laneLimit: 10 } });
+  const saved = { ...sshWorker, laneLimit: 10, configuredLanes: 10, revision: 3 };
+  requests[1]!.resolve({ status: "updated", environment: saved });
+  await Promise.resolve();
+  expect(requests[2]?.method).toBe("GET");
+  requests[2]!.resolve(workerSnapshot([localWorker, saved]));
+  await save;
+  const refreshed = root.children[1]!;
+  expect(workerField(refreshed, "laneLimit").value).toBe("10");
+  expect(node("environment-summary").textContent).toContain("0 online / 13 configured");
+  const feedback = workerStatus(refreshed, "worker-feedback");
+  expect(feedback.hidden).toBeFalse();
+  expect(feedback.textContent).toContain("Worker settings saved");
+  expect(feedback.classList.contains("error")).toBeFalse();
+  expect(workerStatus(refreshed, "worker-draft").hidden).toBeTrue();
+  expect(workerStatus(root.children[0]!, "worker-feedback").hidden).toBeTrue();
+});
+
+test("environment saves preserve edits typed during requests and conflict responses", async () => {
+  const { refresh, requests, node } = await makeWorkerHarness();
+  const initial = refresh();
+  requests[0]!.resolve(workerSnapshot([localWorker, sshWorker]));
+  await initial;
+  const root = node("environments");
+  const card = root.children[1]!;
+  const form = workerForm(card);
+  editWorkerField(form, "laneLimit", "10");
+  const save = submitWorkerForm(form);
+  editWorkerField(form, "laneLimit", "11");
+  const saved = { ...sshWorker, laneLimit: 10, configuredLanes: 10, revision: 3 };
+  requests[1]!.resolve({ status: "updated", environment: saved });
+  await Promise.resolve();
+  requests[2]!.resolve(workerSnapshot([localWorker, saved]));
+  await save;
+  expect(root.children[1]).toBe(card);
+  expect(workerField(form, "laneLimit").value).toBe("11");
+
+  const stale = submitWorkerForm(form);
+  expect(requests[3]!.body).toEqual({ action: "update", id: "remote", expectedRevision: 3, patch: { laneLimit: 11 } });
+  const conflict = "Worker settings changed. Reload saved settings.";
+  requests[3]!.reject(new Error(conflict));
+  await stale;
+  const feedback = workerStatus(card, "worker-feedback");
+  expect(feedback.textContent).toBe(conflict);
+  expect(feedback.classList.contains("error")).toBeTrue();
+  expect(feedback.hidden).toBeFalse();
+  expect(workerStatus(root.children[0]!, "worker-feedback").hidden).toBeTrue();
+  expect(node("environment-message").textContent).toBe("");
+  const poll = refresh();
+  requests[4]!.resolve(workerSnapshot([localWorker, { ...saved, priority: 8, revision: 4 }]));
+  await poll;
+  expect(root.children[1]).toBe(card);
+  expect(workerField(form, "laneLimit").value).toBe("11");
+  expect(workerStatus(form, "worker-draft").hidden).toBeFalse();
 });
 
 test("environment polling rejects stale replies and preserves dirty form nodes while updating truthful totals", async () => {
-  const script = await dashboardScript();
-  const start = script.indexOf("async function refreshEnvironments("),
-    end = script.indexOf("function manageWorkers()", start);
-  const pending: Deferred<unknown>[] = [],
-    rendered: unknown[] = [],
-    errors: string[] = [];
-  const nodes = new Map(
-    ["environment-summary", "environment-hold", "environment-message", "environment-draft", "environments"].map(
-      (id) => [id, { textContent: "", replaceChildren: (...rows: unknown[]) => rendered.push(rows) }],
-    ),
-  );
-  const harness = new Function(
-    "call",
-    "$",
-    "say",
-    "renderEnvironment",
-    "environmentSummary",
-    "state",
-    `let environmentSequence=0,environmentInFlight=0,environmentEditing=false,environmentSnapshot=null;${script.slice(start, end)};return {refreshEnvironments,dirty:()=>{environmentEditing=true}};`,
-  )(
-    () => {
-      const request = deferred<unknown>();
-      pending.push(request);
-      return request.promise;
-    },
-    (id: string) => nodes.get(id),
-    (_: unknown, text: string) => errors.push(text),
-    (row: unknown) => row,
-    (value: { total: string }) => value.total,
-    { busy: 0 },
-  );
-  const old = harness.refreshEnvironments();
-  await harness.refreshEnvironments();
-  expect(pending).toHaveLength(1);
-  const newer = harness.refreshEnvironments(true);
-  pending[1]!.resolve({
-    environments: [{ id: "new" }],
-    total: "0 online / 8 configured",
-    admissionHold: { held: true, reasons: ["update"] },
-  });
+  const { refresh, requests, node } = await makeWorkerHarness();
+  const old = refresh();
+  const skipped = refresh();
+  expect(requests).toHaveLength(1);
+  await skipped;
+  const newer = refresh(true);
+  requests[1]!.resolve(workerSnapshot([localWorker, sshWorker], ["update"]));
   await newer;
-  pending[0]!.resolve({
-    environments: [{ id: "old" }],
-    total: "8 online",
-    admissionHold: { held: false, reasons: [] },
-  });
+  const cards = [...node("environments").children];
+  requests[0]!.resolve(workerSnapshot([{ ...localWorker, onlineLanes: 3 }]));
   await old;
-  expect(rendered).toEqual([[{ id: "new" }]]);
-  expect(nodes.get("environment-summary")!.textContent).toBe("0 online / 8 configured");
-  expect(nodes.get("environment-hold")!.textContent).toContain("update");
-  harness.dirty();
-  const edited = harness.refreshEnvironments(true);
-  pending[2]!.resolve({
-    environments: [{ id: "would-replace-draft" }],
-    total: "3 online / 8 configured",
-    admissionHold: { held: false, reasons: [] },
-  });
+  expect(node("environments").children).toHaveLength(2);
+  expect(node("environments").children[0]).toBe(cards[0]);
+  expect(node("environments").children[1]).toBe(cards[1]);
+  expect(node("environment-summary").textContent).toContain("0 online / 8 configured");
+  expect(node("environment-hold").textContent).toContain("update");
+  expect(node("environment-hold").hidden).toBeFalse();
+  const form = workerForm(cards[1]!);
+  editWorkerField(form, "laneLimit", "10");
+  const edited = refresh(true);
+  requests[2]!.resolve(workerSnapshot([localWorker, { ...sshWorker, onlineLanes: 3 }]));
   await edited;
-  expect(rendered).toHaveLength(1);
-  expect(nodes.get("environment-summary")!.textContent).toBe("3 online / 8 configured");
-  expect(errors).toEqual([]);
+  expect(node("environments").children[1]).toBe(cards[1]);
+  expect(workerField(form, "laneLimit").value).toBe("10");
+  expect(node("environment-summary").textContent).toContain("3 online / 8 configured");
+  expect(node("environment-hold").textContent).toBe("");
+  expect(node("environment-hold").hidden).toBeTrue();
+  expect(node("environment-message").textContent).toBe("");
+});
+
+test.each(["failed", "superseded"])("Disable acknowledgement survives a %s worker list refresh", async (outcome) => {
+  const { refresh, requests, node } = await makeWorkerHarness();
+  const initial = refresh();
+  requests[0]!.resolve(workerSnapshot([sshWorker]));
+  await initial;
+  const root = node("environments");
+  const state = workerAction(root.children[0]!, "state");
+  expect(state.textContent).toBe("Disable / drain");
+  const disable = state.onclick!();
+  expect(requests[1]!.body).toEqual({ action: "update", id: "remote", expectedRevision: 2, patch: { enabled: false } });
+  const disabled = { ...sshWorker, enabled: false, revision: 3 };
+  requests[1]!.resolve({ status: "updated", environment: disabled });
+  await Promise.resolve();
+  expect(requests[2]!.method).toBe("GET");
+  expect(workerAction(root.children[0]!, "state").textContent).toBe("Enable");
+  if (outcome === "superseded") {
+    const latest = refresh(true);
+    requests[3]!.reject(new Error("latest list failed"));
+    await latest;
+    requests[2]!.resolve(workerSnapshot([sshWorker]));
+  } else {
+    requests[2]!.reject(new Error("list failed"));
+  }
+  await disable;
+  const card = root.children[0]!;
+  expect(workerStatus(card, "worker-feedback").textContent).toContain("Worker settings saved");
+  expect(workerField(card, "enabled").checked).toBeFalse();
+  expect(workerAction(card, "state").textContent).toBe("Enable");
+  const enable = workerAction(card, "state").onclick!();
+  expect(requests.at(-1)!.body).toEqual({
+    action: "update",
+    id: "remote",
+    expectedRevision: 3,
+    patch: { enabled: true },
+  });
+  requests.at(-1)!.reject(new Error("test complete"));
+  await enable;
+});
+
+test.each([false, true])("overlapping per-card reloads honor each intent (new edits: %s)", async (editDuringReload) => {
+  const { refresh, requests, node, document } = await makeWorkerHarness();
+  const initial = refresh();
+  requests[0]!.resolve(workerSnapshot([localWorker, sshWorker]));
+  await initial;
+  const [local, remote] = node("environments").children;
+  const localForm = workerForm(local!);
+  const remoteForm = workerForm(remote!);
+  editWorkerField(localForm, "laneLimit", "4");
+  editWorkerField(remoteForm, "laneLimit", "6");
+  const localReload = workerAction(local!, "reload").onclick!();
+  const remoteReload = workerAction(remote!, "reload").onclick!();
+  if (editDuringReload) editWorkerField(remoteForm, "laneLimit", "7");
+  const latest = workerSnapshot([
+    { ...localWorker, revision: 3 },
+    { ...sshWorker, revision: 3 },
+  ]);
+  requests[2]!.resolve(latest);
+  await remoteReload;
+  const [latestLocal, latestRemote] = node("environments").children;
+  expect(workerStatus(latestLocal!, "worker-feedback").textContent).toBe("Saved settings reloaded.");
+  expect(workerField(latestLocal!, "laneLimit").value).toBe("3");
+  requests[1]!.resolve(workerSnapshot([localWorker, sshWorker]));
+  await localReload;
+  if (!editDuringReload) {
+    expect(workerStatus(latestRemote!, "worker-feedback").textContent).toBe("Saved settings reloaded.");
+    expect(workerField(latestRemote!, "laneLimit").value).toBe("5");
+    return;
+  }
+  expect(latestRemote).toBe(remote);
+  expect(workerField(remoteForm, "laneLimit").value).toBe("7");
+  expect(workerStatus(remote!, "worker-feedback").textContent).toMatch(/new edits.*draft retained/i);
+
+  const successfulReload = workerAction(remote!, "reload");
+  successfulReload.focus();
+  const reloading = successfulReload.onclick!();
+  requests[3]!.resolve(latest);
+  await reloading;
+  const reloaded = node("environments").children[1]!;
+  expect(workerStatus(reloaded, "worker-feedback").textContent).toBe("Saved settings reloaded.");
+  expect(document.activeElement).toBe(workerAction(reloaded, "reload"));
+  expect(workerField(reloaded, "laneLimit").value).toBe("5");
+  expect(workerField(latestLocal!, "laneLimit").value).toBe("3");
+});
+
+test("a failed forced list and another worker's mutation preserve a confirmed reload", async () => {
+  const { refresh, requests, node } = await makeWorkerHarness();
+  const initial = refresh();
+  requests[0]!.resolve(workerSnapshot([localWorker, sshWorker]));
+  await initial;
+  const root = node("environments");
+  const [local, remote] = root.children;
+  editWorkerField(workerForm(local!), "laneLimit", "4");
+  const reload = workerAction(local!, "reload").onclick!();
+  const force = refresh(true);
+  requests[2]!.reject(new Error("list failed"));
+  await force;
+  expect(workerField(local!, "laneLimit").value).toBe("4");
+  const test = workerAction(remote!, "test").onclick!();
+  requests[3]!.resolve({ status: "requested" });
+  await Promise.resolve();
+  requests[4]!.resolve(workerSnapshot([{ ...localWorker, laneLimit: 6, revision: 3 }, sshWorker]));
+  await test;
+  expect(workerField(root.children[0]!, "laneLimit").value).toBe("6");
+  expect(workerStatus(root.children[0]!, "worker-feedback").textContent).toBe("Saved settings reloaded.");
+  requests[1]!.resolve(workerSnapshot([localWorker, sshWorker]));
+  await reload;
+  expect(workerField(root.children[0]!, "laneLimit").value).toBe("6");
+});
+
+test("a conflicting save supersedes only its own pending reload", async () => {
+  const { refresh, requests, node } = await makeWorkerHarness();
+  const initial = refresh();
+  requests[0]!.resolve(workerSnapshot([localWorker, sshWorker]));
+  await initial;
+  const root = node("environments");
+  const [local, remote] = root.children;
+  editWorkerField(workerForm(local!), "laneLimit", "4");
+  editWorkerField(workerForm(remote!), "laneLimit", "7");
+  const localReload = workerAction(local!, "reload").onclick!();
+  const remoteReload = workerAction(remote!, "reload").onclick!();
+  const save = submitWorkerForm(workerForm(local!));
+  expect(requests[3]!.body).toEqual({ action: "update", id: "local", expectedRevision: 2, patch: { laneLimit: 4 } });
+  const conflict = "Worker settings changed. Reload saved settings.";
+  requests[3]!.reject(Object.assign(new Error(conflict), { status: 409 }));
+  await save;
+  const current = workerSnapshot([
+    { ...localWorker, laneLimit: 8, revision: 3 },
+    { ...sshWorker, laneLimit: 6, revision: 3 },
+  ]);
+  requests[1]!.resolve(current);
+  requests[2]!.resolve(current);
+  await Promise.all([localReload, remoteReload]);
+  const poll = refresh();
+  expect(requests[4]!.method).toBe("GET");
+  requests[4]!.resolve(current);
+  await poll;
+  expect(root.children[0]).toBe(local);
+  expect(workerField(local!, "laneLimit").value).toBe("4");
+  expect(workerStatus(local!, "worker-draft").hidden).toBeFalse();
+  const feedback = workerStatus(local!, "worker-feedback");
+  expect(feedback.textContent).toBe(conflict);
+  expect(feedback.classList.contains("error")).toBeTrue();
+  expect(workerField(root.children[1]!, "laneLimit").value).toBe("6");
+  expect(workerStatus(root.children[1]!, "worker-feedback").textContent).toBe("Saved settings reloaded.");
+});
+
+test.each([
+  "in flight",
+  "awaiting retry",
+])("removal replaces %s reload feedback with a terminal status", async (mode) => {
+  const { refresh, requests, node } = await makeWorkerHarness();
+  const initial = refresh();
+  requests[0]!.resolve(workerSnapshot([sshWorker]));
+  await initial;
+  const card = node("environments").children[0]!;
+  editWorkerField(workerForm(card), "laneLimit", "7");
+  const reload = workerAction(card, "reload").onclick!();
+  const feedback = workerStatus(card, "worker-feedback");
+  if (mode === "awaiting retry") {
+    requests[1]!.reject(new Error("list failed"));
+    await reload;
+    expect(feedback.textContent).toContain("reload still pending");
+  } else expect(feedback.textContent).toBe("Reloading saved settings…");
+  const poll = refresh(true);
+  requests[2]!.resolve(workerSnapshot([]));
+  await poll;
+  if (mode === "in flight") {
+    requests[1]!.resolve(workerSnapshot([sshWorker]));
+    await reload;
+  }
+  expect(feedback.textContent).toBe("Worker removed. Settings are shown for reference only.");
+  expect(feedback.classList.contains("error")).toBeFalse();
+  expect(workerField(card, "laneLimit").value).toBe("7");
+});
+
+test.each([
+  "Remove",
+  "card",
+])("acknowledged removal discards a worker with focused %s despite a failed list", async (focus) => {
+  const { refresh, requests, node, document } = await makeWorkerHarness();
+  const worker = { ...sshWorker, running: 0, unresolved: 0 };
+  const initial = refresh();
+  requests[0]!.resolve(workerSnapshot([worker]));
+  await initial;
+  const root = node("environments");
+  const card = root.children[0]!;
+  const remove = workerAction(card, "remove");
+  (focus === "Remove" ? remove : card).focus();
+  const removal = remove.onclick!();
+  expect(requests[1]!.body).toEqual({ action: "remove", id: "remote", expectedRevision: 2 });
+  const stale = refresh(true);
+  requests[1]!.resolve({ status: "removed" });
+  await Promise.resolve();
+  expect(root.children).toHaveLength(0);
+  expect(document.activeElement).toBe(node("refresh-environments"));
+  expect(node("environment-message").textContent).toBe("Worker removed.");
+  expect(requests[3]!.method).toBe("GET");
+  if (focus === "card") {
+    const latest = refresh(true);
+    requests[4]!.reject(new Error("latest list failed"));
+    await latest;
+    requests[3]!.resolve(workerSnapshot([worker]));
+  } else requests[3]!.reject(new Error("list failed"));
+  await removal;
+  requests[2]!.resolve(workerSnapshot([worker]));
+  await stale;
+  expect(root.children).toHaveLength(0);
+  expect(document.activeElement).toBe(node("refresh-environments"));
+});
+
+test("a late save conflict cannot overwrite terminal removal feedback", async () => {
+  const { refresh, requests, node } = await makeWorkerHarness();
+  const initial = refresh();
+  requests[0]!.resolve(workerSnapshot([sshWorker]));
+  await initial;
+  const card = node("environments").children[0]!;
+  const form = workerForm(card);
+  editWorkerField(form, "laneLimit", "7");
+  const save = submitWorkerForm(form);
+  const poll = refresh(true);
+  requests[2]!.resolve(workerSnapshot([]));
+  await poll;
+  requests[1]!.reject(Object.assign(new Error("Worker settings changed."), { status: 409 }));
+  await save;
+  expect(workerStatus(card, "worker-feedback").textContent).toBe(
+    "Worker removed. Settings are shown for reference only.",
+  );
+  expect(workerField(form, "laneLimit").value).toBe("7");
+});
+
+test.each(["focused", "dirty"])("a removed %s worker is read-only until explicitly discarded", async (mode) => {
+  const { refresh, requests, node, document, confirmations } = await makeWorkerHarness();
+  const dirty = mode === "dirty";
+  const initial = refresh();
+  requests[0]!.resolve(workerSnapshot([{ ...sshWorker, status: "ready", onlineLanes: 5, availableLanes: 2 }]));
+  await initial;
+  const root = node("environments");
+  const card = root.children[0]!;
+  const form = workerForm(card);
+  if (dirty) editWorkerField(form, "laneLimit", "9");
+  else workerField(form, "laneLimit").focus();
+  const replacement = { ...sshWorker, id: "another", revision: 1 };
+  const poll = refresh();
+  requests[1]!.resolve(workerSnapshot([replacement]));
+  await poll;
+  expect(root.children).toContain(card);
+  expect(workerField(card, "laneLimit").value).toBe(dirty ? "9" : "5");
+  expect(workerField(card, "laneLimit").disabled).toBeTrue();
+  const draft = workerStatus(card, "worker-draft");
+  expect(draft.hidden).toBe(!dirty);
+  if (dirty) expect(draft.textContent).toContain("Unsaved draft retained");
+  expect(
+    workerNodes(card).some((element) => !element.hidden && /worker removed/i.test(element.textContent)),
+  ).toBeTrue();
+  expect(workerNodes(card).some((element) => !element.hidden && element.textContent.includes("5 ready"))).toBeFalse();
+  const actions = ["state", "test", "retry", "approve", "remove"].map((action) => workerAction(card, action));
+  expect(actions.every((action) => action.disabled)).toBeTrue();
+  expect(workerNodes(form).find((element) => element.dataset.workerAction === "save")?.disabled).toBeTrue();
+  await submitWorkerForm(form);
+  for (const action of actions) await action.onclick!();
+  expect(requests).toHaveLength(2);
+  const replacementCard = root.children.find((child) => child !== card)!;
+  const test = workerAction(replacementCard, "test").onclick!();
+  expect(requests[2]!.body).toEqual({ action: "test", id: "another", expectedRevision: 1 });
+  requests[2]!.resolve({ status: "requested" });
+  await Promise.resolve();
+  requests[3]!.resolve(workerSnapshot([replacement]));
+  await test;
+  expect(root.children).toContain(card);
+  const discard = workerAction(card, "reload");
+  expect(discard.textContent).toMatch(/discard/i);
+  discard.focus();
+  await discard.onclick!();
+  expect(root.children).not.toContain(card);
+  expect(root.children).toContain(replacementCard);
+  expect(confirmations).toHaveLength(dirty ? 1 : 0);
+  expect(document.activeElement).toBe(node("refresh-environments"));
+  expect(requests).toHaveLength(4);
+});
+
+test.each(["dirty input", "Test connection button"])("polling updates a worker with a focused %s", async (focus) => {
+  const { refresh, requests, node, document, confirmations } = await makeWorkerHarness();
+  const initial = refresh();
+  requests[0]!.resolve(workerSnapshot([sshWorker]));
+  await initial;
+  const root = node("environments");
+  const card = root.children[0]!;
+  const form = workerForm(card);
+  const input = workerField(form, "laneLimit");
+  const dirty = focus === "dirty input";
+  const control = dirty ? input : workerAction(card, "test");
+  control.focus();
+  if (dirty) editWorkerField(form, "laneLimit", "10");
+  const poll = refresh();
+  const current: DashboardComputeEnvironment = {
+    ...sshWorker,
+    running: 0,
+    reserved: 0,
+    unresolved: 0,
+    status: "blocked",
+    diagnostic: "Latest handshake",
+    hostKeyCandidate: { fingerprint: "SHA256:latest" },
+    effectiveExecutionMode: "wsl",
+    effectiveWslDistribution: "Debian",
+  };
+  requests[1]!.resolve(workerSnapshot([current]));
+  await poll;
+  expect(root.children[0]).toBe(card);
+  expect(document.activeElement).toBe(control);
+  expect(workerField(form, "laneLimit")).toBe(input);
+  expect(input.value).toBe(dirty ? "10" : "5");
+  expect(workerNodes(card).some((element) => element.textContent.includes("Detected wsl (Debian)"))).toBeTrue();
+  expect(workerNodes(card).some((element) => element.textContent === "Latest handshake")).toBeTrue();
+  expect(workerNodes(card).some((element) => element.textContent === "Unverified host key: SHA256:latest")).toBeTrue();
+  expect(workerNodes(card).some((element) => element.textContent.includes("2 unresolved"))).toBeFalse();
+  expect(workerAction(card, "remove").disabled).toBeFalse();
+  const approve = workerAction(card, "approve");
+  const approval = approve.onclick!();
+  expect(confirmations.at(-1)).toContain("SHA256:latest");
+  expect(requests[2]!.body).toEqual({
+    action: "approve-host-key",
+    id: "remote",
+    expectedRevision: 2,
+    fingerprint: "SHA256:latest",
+  });
+  requests[2]!.reject(new Error("candidate changed"));
+  await approval;
+  const reconfigured = refresh();
+  const revised = { ...current, revision: 3, running: 2, hostKeyCandidate: { fingerprint: "SHA256:reconfigured" } };
+  requests[3]!.resolve(workerSnapshot([revised]));
+  await reconfigured;
+  expect(workerNodes(card).some((node) => node.textContent === "Unverified host key: SHA256:reconfigured")).toBeTrue();
+  expect(workerAction(card, "remove").disabled).toBeTrue();
+  expect(approve.disabled).toBeTrue();
+  expect(approve.onclick!()).toBeUndefined();
+  expect(requests).toHaveLength(4);
+
+  const cleared = refresh();
+  requests[4]!.resolve(workerSnapshot([{ ...revised, hostKeyCandidate: null }]));
+  await cleared;
+  expect(
+    workerNodes(card).some((node) => !node.hidden && node.textContent.includes("Unverified host key")),
+  ).toBeFalse();
+  expect(approve.hidden).toBeTrue();
+  expect(document.activeElement).toBe(control);
+  if (dirty) {
+    const save = submitWorkerForm(form);
+    expect(requests[5]!.body).toEqual({
+      action: "update",
+      id: "remote",
+      expectedRevision: 2,
+      patch: { laneLimit: 10 },
+    });
+    requests[5]!.reject(new Error("revision changed"));
+    await save;
+  }
+});
+
+test("adding an SSH worker does not submit optional connection placeholders", async () => {
+  const { requests, node } = await makeWorkerHarness();
+  const form = node("environment-add");
+  for (const name of ["user", "port", "wslDistribution", "entrypoint", "runtimePath", "workspaceRoot", "cacheRoot"]) {
+    const input = workerField(form, name);
+    expect(input.placeholder).not.toBe("");
+    expect(input.value).toBe("");
+  }
+  const feedback = workerStatus(form, "worker-feedback");
+  expect(feedback.hidden).toBeTrue();
+  editWorkerField(form, "label", "New worker");
+  editWorkerField(form, "host", "new-worker");
+  const add = submitWorkerForm(form);
+  expect(requests[0]!.method).toBe("POST");
+  expect(requests[0]!.body).toEqual({
+    action: "add",
+    input: { label: "New worker", laneLimit: 3, priority: 0, enabled: true, connection: { host: "new-worker" } },
+  });
+  const added = { ...sshWorker, label: "New worker", connection: { host: "new-worker" } };
+  requests[0]!.resolve({ status: "added", environment: added });
+  await Promise.resolve();
+  expect(requests[1]?.method).toBe("GET");
+  requests[1]!.resolve(workerSnapshot([added]));
+  await add;
+  expect(workerField(form, "host").value).toBe("");
+  expect(workerField(form, "laneLimit").value).toBe("3");
+  expect(workerField(form, "enabled").checked).toBeTrue();
+  expect(feedback.textContent).toContain("SSH environment added");
 });
 
 test("environment cards distinguish disabled/offline capacity and restrict Local actions", async () => {
-  const script = await dashboardScript();
-  const start = script.indexOf("function environmentSummary("),
-    end = script.indexOf("async function refreshEnvironments(", start);
-  class Element {
-    children: Element[] = [];
-    textContent = "";
-    value = "";
-    checked = false;
-    disabled = false;
-    className = "";
-    name = "";
-    type = "";
-    append(...nodes: Element[]) {
-      this.children.push(...nodes);
-    }
-  }
-  const make = new Function("document", `${script.slice(start, end)};return {renderEnvironment,environmentSummary};`)({
-    createElement: () => new Element(),
-  });
-  const local = {
-    id: "local",
-    label: "Local",
-    kind: "local",
-    enabled: false,
-    laneLimit: 3,
-    priority: 0,
-    revision: 2,
-    configuredLanes: 3,
-    onlineLanes: 0,
-    availableLanes: 0,
-    running: 2,
-    reserved: 1,
-    unresolved: 0,
-    status: "offline",
-    connection: null,
-    lastContact: null,
-    diagnostic: "Start parang-review-worker",
-    pinnedHostKey: null,
-    hostKeyCandidate: null,
-  };
-  const all = (node: Element): Element[] => [node, ...node.children.flatMap(all)];
-  const localNodes = all(make.renderEnvironment(local, { held: true, reasons: ["local_confirmation"] }));
+  const { refresh, requests, node } = await makeWorkerHarness();
+  const poll = refresh();
+  requests[0]!.resolve(workerSnapshot([localWorker, sshWorker], ["local_confirmation"]));
+  await poll;
+  const [local, remote] = node("environments").children;
+  const localNodes = workerNodes(local!);
   const localButtons = localNodes.filter((node) => node.type === "button").map((node) => node.textContent);
   expect(localButtons).toContain("Confirm local capacity");
   for (const forbidden of ["Test connection", "Retry", "Remove", "Approve host key"])
@@ -270,27 +847,25 @@ test("environment cards distinguish disabled/offline capacity and restrict Local
   expect(localNodes.find((node) => node.textContent.startsWith("Disabled"))!.textContent).toContain(
     "offline · draining",
   );
-  const remote = {
-    ...local,
-    id: "remote",
-    label: "<img onerror=alert(1)>",
-    kind: "ssh",
-    enabled: true,
-    configuredLanes: 5,
-    laneLimit: 5,
-    running: 1,
-    reserved: 0,
-    unresolved: 2,
-    connection: { host: "worker", executionMode: "auto" },
-    hostKeyCandidate: { fingerprint: "SHA256:pending" },
-  };
-  const remoteNodes = all(make.renderEnvironment(remote, { held: false, reasons: [] }));
+  const remoteNodes = workerNodes(remote!);
   expect(remoteNodes.find((node) => node.textContent === "Remove")!.disabled).toBeTrue();
   expect(remoteNodes.some((node) => node.textContent === "Approve host key")).toBeTrue();
   expect(remoteNodes.some((node) => node.textContent === "<img onerror=alert(1)> · SSH")).toBeTrue();
-  expect(make.environmentSummary({ environments: [local, remote] })).toBe(
+  expect(node("environment-summary").textContent).toContain(
     "Review lanes: 0 online / 8 configured · 3 running · 0 available · 1 reserved · 2 unresolved",
   );
+  for (const [card, enabled] of [
+    [local!, false],
+    [remote!, true],
+  ] as const) {
+    const input = workerField(card, "enabled");
+    const label = workerNodes(card).find((element) => element.children.includes(input));
+    expect(label?.tagName).toBe("label");
+    expect(label?.className.split(" ")).toEqual(expect.arrayContaining(["check", "toggle-switch"]));
+    expect(input.type).toBe("checkbox");
+    expect(input.checked).toBe(enabled);
+    expect(input.className.split(" ")).not.toContain("field");
+  }
 });
 
 test("dashboard refresh keeps the newest status when requests resolve in reverse order", async () => {

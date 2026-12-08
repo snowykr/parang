@@ -78,6 +78,17 @@ function project(row: Row): HeldRemoteWorktree {
   };
 }
 
+/**
+ * Release authority belongs to the immutable stable owner captured on the reservation of the custody claim.
+ * A reconnecting owner may present a new incarnation, so the recorded original incarnation binds the two rows
+ * instead of the live session. A reservation without a captured owner matches nothing.
+ */
+const RELEASE_OWNER_JOIN = `JOIN compute_environment_reservations owner
+  ON owner.claim_token=custody.claim_token
+  AND owner.environment_id=custody.environment_id
+  AND owner.descriptor_digest=custody.descriptor_digest
+  AND (owner.agent_incarnation IS NULL OR owner.agent_incarnation=custody.agent_incarnation)`;
+
 /** Controller-side index and durable outbox. It never opens a host workspace path. */
 export class RemoteWorktreeCustody {
   constructor(private readonly database: ParangDatabase) {}
@@ -265,14 +276,23 @@ export class RemoteWorktreeCustody {
     });
   }
 
-  /** Replay the same request after disconnect; bind each transmission to the reconciled incarnation. */
-  pendingReleases(environmentId: string, agentIncarnation: string): ReviewWorktreeReleaseMessage[] {
+  /**
+   * Replay the same request after disconnect; bind each transmission to the reconciled incarnation.
+   * Only the reservation's stable owner receives it, and ownership is decided before dispatch is recorded.
+   */
+  pendingReleases(environmentId: string, agentIncarnation: string, agentId: string): ReviewWorktreeReleaseMessage[] {
+    if (!agentId) return [];
     return this.database.transaction(() => {
       const rows = this.database.sqlite
-        .query<Row, [string]>(
-          "SELECT * FROM remote_worktree_custody WHERE environment_id=? AND state='RELEASE_REQUESTED' AND (release_origin='operator' OR disposition_ambiguous=0) ORDER BY created_at,custody_id",
+        .query<Row, [string, string]>(
+          `SELECT custody.* FROM remote_worktree_custody custody
+          ${RELEASE_OWNER_JOIN}
+          WHERE custody.environment_id=? AND custody.state='RELEASE_REQUESTED'
+            AND (custody.release_origin='operator' OR custody.disposition_ambiguous=0)
+            AND owner.agent_id=?
+          ORDER BY custody.created_at,custody.custody_id`,
         )
-        .all(environmentId);
+        .all(environmentId, agentId);
       for (const row of rows)
         this.database.sqlite
           .query("UPDATE remote_worktree_custody SET release_dispatched=1 WHERE custody_id=?")
@@ -290,13 +310,16 @@ export class RemoteWorktreeCustody {
     });
   }
 
-  acknowledgeRelease(message: ReviewWorktreeReleaseAck, expectedIncarnation: string): boolean {
+  acknowledgeRelease(message: ReviewWorktreeReleaseAck, expectedIncarnation: string, agentId: string): boolean {
     parseReviewAgentMessage(message);
-    if (message.agentIncarnation !== expectedIncarnation) return false;
+    if (message.agentIncarnation !== expectedIncarnation || !agentId) return false;
     return this.database.transaction(() => {
       const row = this.database.sqlite
-        .query<Row, [string, string, string, string, string]>(
-          "SELECT * FROM remote_worktree_custody WHERE environment_id=? AND attempt_id=? AND descriptor_digest=? AND marker_digest=? AND release_request_id=?",
+        .query<Row, [string, string, string, string, string, string]>(
+          `SELECT custody.* FROM remote_worktree_custody custody
+          ${RELEASE_OWNER_JOIN}
+          WHERE custody.environment_id=? AND custody.attempt_id=? AND custody.descriptor_digest=?
+            AND custody.marker_digest=? AND custody.release_request_id=? AND owner.agent_id=?`,
         )
         .get(
           message.environmentId,
@@ -304,6 +327,7 @@ export class RemoteWorktreeCustody {
           message.descriptorDigest,
           message.markerDigest,
           message.requestId,
+          agentId,
         );
       if (!row) return false;
       if (row.state === "RECLAIMED") {

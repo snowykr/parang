@@ -106,8 +106,11 @@ class Peer {
   send(message: ReviewAgentMessage) {
     this.socket.write(encodeReviewAgentFrame(message));
   }
-  async next<T extends ReviewAgentMessage["type"]>(type: T): Promise<Extract<ReviewAgentMessage, { type: T }>> {
-    const deadline = performance.now() + 3000;
+  async next<T extends ReviewAgentMessage["type"]>(
+    type: T,
+    timeoutMs = 3000,
+  ): Promise<Extract<ReviewAgentMessage, { type: T }>> {
+    const deadline = performance.now() + timeoutMs;
     for (;;) {
       const index = this.messages.findIndex((message) => message.type === type);
       if (index >= 0) return this.messages.splice(index, 1)[0] as Extract<ReviewAgentMessage, { type: T }>;
@@ -121,9 +124,17 @@ class Peer {
 }
 async function fixture(
   execute: AgentReviewExecutor,
-  extra: Pick<
-    ResidentReviewAgentOptions,
-    "now" | "supervisorAlive" | "sourceInventory" | "prepareSource" | "recoverDrainProof"
+  extra: Partial<
+    Pick<
+      ResidentReviewAgentOptions,
+      | "laneLimit"
+      | "now"
+      | "supervisorAlive"
+      | "sourceInventory"
+      | "prepareSource"
+      | "recoverDrainProof"
+      | "cancelUnknown"
+    >
   > = {},
 ) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "parang-resident-")));
@@ -156,18 +167,28 @@ async function fixture(
   await peer.next("hello");
   return { root, runtimeRoot, resident, peer, close };
 }
-async function transfer(peer: Peer, d: ReviewAttemptDescriptor) {
+function sendInventory(peer: Peer, descriptor: ReviewAttemptDescriptor) {
+  const identity = { attemptId: descriptor.attemptId, descriptorDigest: reviewAttemptDescriptorDigest(descriptor) };
+  peer.send({ version: 1, type: "source_inventory", descriptor, descriptorDigest: identity.descriptorDigest });
+  return identity;
+}
+function sendBundle(peer: Peer, d: ReviewAttemptDescriptor, bytes = Buffer.from("abc")) {
   const identity = { attemptId: d.attemptId, descriptorDigest: reviewAttemptDescriptorDigest(d) };
-  peer.send({ version: 1, type: "source_begin", ...identity, bytes: 3, sha256: sha256Hex("abc") });
+  const sha256 = createHash("sha256").update(bytes).digest("hex");
+  peer.send({ version: 1, type: "source_begin", ...identity, bytes: bytes.length, sha256 });
   peer.send({
     version: 1,
     type: "source_chunk",
     ...identity,
     offset: 0,
-    dataBase64: Buffer.from("abc").toString("base64"),
+    dataBase64: bytes.toString("base64"),
   });
   peer.send({ version: 1, type: "source_end", ...identity });
-  expect((await peer.next("source_ack")).sha256).toBe(sha256Hex("abc"));
+  return { identity, sha256 };
+}
+async function transfer(peer: Peer, d: ReviewAttemptDescriptor) {
+  const { identity, sha256 } = sendBundle(peer, d);
+  expect((await peer.next("source_ack")).sha256).toBe(sha256);
   return identity;
 }
 
@@ -221,15 +242,69 @@ for (const notStarted of [false, true]) {
   });
 }
 
+for (const rejectDiagnosticWrite of [false, true]) {
+  test(`a local inventory failure remains private and drains independently of diagnostic persistence (${rejectDiagnosticWrite})`, async () => {
+    const rawError = "quarantined test message: private path and Git stderr";
+    let inventoryCalls = 0;
+    const f = await fixture(
+      async () => {
+        throw new Error("Failed preparation must not launch review");
+      },
+      {
+        sourceInventory: async () => {
+          inventoryCalls++;
+          throw new Error(rawError);
+        },
+        prepareSource: async () => {},
+        recoverDrainProof: (attempt) => drainReceipt(attempt, "not_started"),
+      },
+    );
+    const db = new Database(join(f.runtimeRoot, "attempts.sqlite"), { readwrite: true });
+    try {
+      if (rejectDiagnosticWrite)
+        db.exec(`CREATE TRIGGER reject_diagnostic BEFORE INSERT ON agent_preparation_failures
+        BEGIN SELECT RAISE(ABORT, 'diagnostic unavailable'); END`);
+      const d = descriptor();
+      const identity = sendInventory(f.peer, d);
+      expect(await f.peer.next("cancel_ack")).toMatchObject({ ...identity, state: "cancelling" });
+      expect(await f.peer.next("cancel_ack")).toMatchObject({
+        ...identity,
+        state: "drained",
+        drainReceipt: { evidence: "not_started" },
+      });
+      sendInventory(f.peer, d);
+      expect(await f.peer.next("cancel_ack")).toMatchObject({ ...identity, state: "drained" });
+      expect(inventoryCalls).toBe(1);
+      const rows = db.query("SELECT * FROM agent_preparation_failures").all();
+      expect(rows).toEqual(
+        rejectDiagnosticWrite
+          ? []
+          : [
+              {
+                attempt_id: identity.attemptId,
+                descriptor_digest: identity.descriptorDigest,
+                stage: "source_inventory",
+                category: "operation_failed",
+                observed_at_ms: expect.any(Number),
+              },
+            ],
+      );
+      expect(JSON.stringify(f.peer.received)).not.toContain(rawError);
+    } finally {
+      db.close();
+    }
+  });
+}
+
 test("preparing reserves once and only its first exact start launches", async () => {
   const { runtimeRoot } = await fixture(async () => ({ result: failedResult, drainProof: { notStarted: true } }));
   const journal = new ReviewAgentJournal(join(runtimeRoot, "attempts.sqlite"));
   try {
     const d = descriptor();
-    expect(journal.prepare(d, 1).attempt.state).toBe("preparing");
-    expect(journal.prepare(d, 1).replayed).toBe(true);
+    expect(journal.prepare(d, 1, "agent-1").attempt.state).toBe("preparing");
+    expect(journal.prepare(d, 1, "agent-1").replayed).toBe(true);
     expect(journal.occupied(d.environmentId)).toBe(1);
-    expect(() => journal.prepare({ ...d, attemptId: "second" }, 1)).toThrow("free lane");
+    expect(() => journal.prepare({ ...d, attemptId: "second" }, 1, "agent-1")).toThrow("free lane");
     expect(journal.start(d, 1).replayed).toBe(false);
     expect(journal.start(d, 1).replayed).toBe(true);
     expect(journal.get(d.attemptId)?.state).toBe("running");
@@ -240,7 +315,7 @@ test("preparing reserves once and only its first exact start launches", async ()
 
 test("cancellation bypasses blocked source inventory and never authorizes compute", async () => {
   let calls = 0;
-  const { runtimeRoot, resident, peer } = await fixture(
+  const { runtimeRoot, peer } = await fixture(
     async () => {
       calls++;
       return { result: failedResult, drainProof: { notStarted: true } };
@@ -266,8 +341,9 @@ test("cancellation bypasses blocked source inventory and never authorizes comput
   expect(preparing).toBe(true);
   peer.send({ version: 1, type: "cancel", ...identity, reason: "stop" });
   expect((await peer.next("cancel_ack")).state).toBe("cancelling");
-  await new Promise<void>((resolve) => peer.socket.once("close", () => resolve()));
-  resident.tick();
+  expect((await peer.next("cancel_ack")).state).toBe("cancelling");
+  expect((await peer.next("cancel_ack")).state).toBe("drained");
+  expect(peer.socket.destroyed).toBe(false);
   const journal = new ReviewAgentJournal(join(runtimeRoot, "attempts.sqlite"));
   expect(journal.get(d.attemptId)?.state).toBe("drained");
   journal.close();
@@ -360,7 +436,7 @@ test.skipIf(process.platform !== "linux")(
         await closed(late);
         expect(journal.get(d.attemptId)).toBeNull();
       }
-      expect(() => journal.prepare(d, 1)).toThrow("permanently closed");
+      expect(() => journal.prepare(d, 1, "agent-1")).toThrow("permanently closed");
       expect(() =>
         journal.start({ ...d, admittedContext: "different", contextDigest: sha256Hex("different") }, 1),
       ).toThrow("permanently closed");
@@ -579,7 +655,7 @@ test.skipIf(process.platform !== "linux")(
     try {
       const d = descriptor();
       const digest = reviewAttemptDescriptorDigest(d);
-      journal.prepare(d, 1);
+      journal.prepare(d, 1, "agent-1");
       const cancelled = journal.cancel(d.attemptId, digest);
       const pending = backend.sourceInventory(d, new AbortController().signal);
       expect(backend.fenceNoStart(cancelled)).toBeNull();
@@ -704,7 +780,7 @@ for (const warm of [false, true]) {
             dataBase64: bytes.toString("base64"),
           });
           f.peer.send({ version: 1, type: "source_end", ...identity });
-          await f.peer.next("source_ack");
+          await f.peer.next("source_ack", 8000);
         }
         const original = journal.get(d.attemptId)!;
         const rows = ledger
@@ -994,28 +1070,395 @@ test("verified source ACK waits for graph acceptance and prepared receipts recon
     dataBase64: Buffer.from("abc").toString("base64"),
   });
   peer.send({ version: 1, type: "source_end", ...identity });
-  await preparationStarted;
-  peer.send({ version: 1, type: "reconcile", attempts: [identity] });
-  expect((await peer.next("reconcile_ack")).attempts[0]?.state).toBe("preparing");
-  expect(peer.messages.some((message) => message.type === "source_ack")).toBe(false);
-  accept();
-  expect((await peer.next("source_ack")).sha256).toBe(sha256Hex("abc"));
-  peer.socket.destroy();
-  const reconnected = new Peer(resident.socketPath);
-  await reconnected.next("hello");
-  reconnected.send({
-    version: 1,
-    type: "source_inventory",
-    descriptor: d,
-    descriptorDigest: identity.descriptorDigest,
-  });
-  expect((await reconnected.next("source_inventory_ack")).preparedSha256).toBe(sha256Hex("abc"));
-  expect(preparations).toBe(1);
-  reconnected.send({ version: 1, type: "start", descriptor: d, descriptorDigest: identity.descriptorDigest });
-  await reconnected.next("start_ack");
-  await reconnected.next("result");
-  expect(executions).toBe(1);
+  try {
+    await preparationStarted;
+    peer.send({ version: 1, type: "reconcile", attempts: [identity] });
+    expect((await peer.next("reconcile_ack")).attempts[0]?.state).toBe("preparing");
+    expect(peer.messages.some((message) => message.type === "source_ack")).toBe(false);
+    peer.socket.destroy();
+    const reconnected = new Peer(resident.socketPath);
+    await reconnected.next("hello");
+    sendInventory(reconnected, d);
+    sendInventory(reconnected, d);
+    reconnected.send({ version: 1, type: "source_end", ...identity });
+    reconnected.send({ version: 1, type: "reconcile", attempts: [identity] });
+    expect((await reconnected.next("reconcile_ack")).attempts[0]?.state).toBe("preparing");
+    expect(reconnected.messages.some((message) => message.type === "source_inventory_ack")).toBe(false);
+    accept();
+    expect((await reconnected.next("source_inventory_ack")).preparedSha256).toBe(sha256Hex("abc"));
+    expect((await reconnected.next("source_inventory_ack")).preparedSha256).toBe(sha256Hex("abc"));
+    expect((await reconnected.next("source_ack")).sha256).toBe(sha256Hex("abc"));
+    expect(preparations).toBe(1);
+    reconnected.send({ version: 1, type: "start", descriptor: d, descriptorDigest: identity.descriptorDigest });
+    await reconnected.next("start_ack");
+    await reconnected.next("result");
+    expect(executions).toBe(1);
+  } finally {
+    accept();
+  }
 });
+
+test("Git preparation is bounded across three resident lanes without delaying control frames", async () => {
+  let finish!: () => void;
+  const finished = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  let twoEntered!: () => void;
+  const twoActive = new Promise<void>((resolve) => {
+    twoEntered = resolve;
+  });
+  const entered = new Set<string>();
+  const f = await fixture(
+    async () => {
+      throw new Error("Inventory must not launch review execution");
+    },
+    {
+      laneLimit: 3,
+      sourceInventory: async (descriptor) => {
+        entered.add(descriptor.attemptId);
+        if (entered.size === 2) twoEntered();
+        await finished;
+        return [];
+      },
+      prepareSource: async () => {},
+      cancelUnknown: (identity) => ({ ...identity, evidence: "not_started" }),
+    },
+  );
+  const identities = ["left", "middle", "queued"].map((attemptId) =>
+    sendInventory(f.peer, { ...descriptor(), attemptId }),
+  );
+  try {
+    await twoActive;
+    // Send after the inventory dispatch microtasks have been entered.
+    f.peer.send({ version: 1, type: "reconcile", attempts: identities });
+    expect((await f.peer.next("reconcile_ack")).attempts.map((attempt) => attempt.state)).toEqual([
+      "preparing",
+      "preparing",
+      "preparing",
+    ]);
+    expect([...entered]).toEqual(["left", "middle"]);
+    f.peer.send({ version: 1, type: "cancel", ...identities[2]!, reason: "stop" });
+    expect((await f.peer.next("cancel_ack")).state).toBe("cancelling");
+    expect((await f.peer.next("cancel_ack")).state).toBe("cancelling");
+    expect(await f.peer.next("cancel_ack")).toMatchObject({
+      ...identities[2],
+      state: "drained",
+      drainReceipt: { evidence: "not_started" },
+    });
+    expect([...entered]).toEqual(["left", "middle"]);
+    expect(f.peer.socket.destroyed).toBe(false);
+    finish();
+    await f.peer.next("source_inventory_ack");
+    await f.peer.next("source_inventory_ack");
+  } finally {
+    finish();
+  }
+});
+
+test("preparation cannot enter the backend if recording permit entry fails", async () => {
+  const entered: string[] = [];
+  let exactFence = false;
+  const f = await fixture(
+    async () => {
+      throw new Error("Inventory must not launch review execution");
+    },
+    {
+      sourceInventory: async (d) => {
+        entered.push(d.attemptId);
+        return [];
+      },
+      prepareSource: async () => {},
+      cancelUnknown: (identity) => ({
+        ...identity,
+        agentIncarnation: exactFence ? identity.agentIncarnation : "wrong-boot",
+        evidence: "not_started",
+      }),
+    },
+  );
+  const db = new Database(join(f.runtimeRoot, "attempts.sqlite"), { readwrite: true });
+  try {
+    db.exec(`CREATE TRIGGER reject_preparation_entry BEFORE DELETE ON agent_queued_preparations
+      WHEN (SELECT state FROM agent_attempts WHERE attempt_id = OLD.attempt_id) = 'preparing'
+      BEGIN SELECT RAISE(ABORT, 'durable preparation entry rejected'); END`);
+    const identity = sendInventory(f.peer, descriptor());
+    expect(await f.peer.next("cancel_ack")).toEqual({
+      version: 1,
+      type: "cancel_ack",
+      ...identity,
+      state: "cancelling",
+    });
+    f.resident.tick();
+    expect(entered).toEqual([]);
+    expect(db.query("SELECT state FROM agent_attempts WHERE attempt_id=?").get(identity.attemptId)).toEqual({
+      state: "cancelling",
+    });
+    exactFence = true;
+    f.resident.tick();
+    expect(await f.peer.next("cancel_ack")).toMatchObject({
+      ...identity,
+      state: "drained",
+      drainReceipt: { agentIncarnation: "boot-1", evidence: "not_started" },
+    });
+    db.exec("DROP TRIGGER reject_preparation_entry");
+    const next = sendInventory(f.peer, { ...descriptor(), attemptId: "next" });
+    expect(await f.peer.next("source_inventory_ack")).toMatchObject(next);
+    expect(entered).toEqual(["next"]);
+  } finally {
+    db.close();
+  }
+});
+
+test.skipIf(process.platform !== "linux")(
+  "restart fences a crashed queued preparation and recovers only its lane",
+  async () => {
+    const { acquireNativeFileLock } = await import("../src/runtime/native-child-process.js");
+    const { createAgentReviewExecutor } = await import("../src/runtime/agent-review-execution.js");
+    const f = await fixture(
+      async () => {
+        throw new Error("Inventory must not launch review execution");
+      },
+      { laneLimit: 3 },
+    );
+    await f.close();
+    const script = `
+      import { join } from "node:path";
+      import { acquireNativeFileLock } from ${JSON.stringify(fileURLToPath(new URL("../src/runtime/native-child-process.ts", import.meta.url)))};
+      import { createAgentReviewExecutor } from ${JSON.stringify(fileURLToPath(new URL("../src/runtime/agent-review-execution.ts", import.meta.url)))};
+      import { ResidentReviewAgent } from ${JSON.stringify(fileURLToPath(new URL("../src/runtime/resident-review-agent.ts", import.meta.url)))};
+      const options = JSON.parse(process.env.RESIDENT_OPTIONS);
+      const lock = await acquireNativeFileLock(join(options.runtimeRoot, "native.lock"), 0);
+      const backend = createAgentReviewExecutor({
+        runtimeRoot: options.runtimeRoot, agentId: options.agentId,
+        agentDir: join(options.runtimeRoot, "provider"), lockFd: lock.fd,
+      });
+      const resident = new ResidentReviewAgent({ ...options, ...backend,
+        sourceInventory: async (descriptor, signal) => {
+          await backend.sourceInventory(descriptor, signal);
+          // Hold both preparation permits after their real native owners exist.
+          await new Promise(() => {});
+        },
+      });
+      await resident.listen();
+      console.log("ready");
+    `;
+    const child = Bun.spawn([process.execPath, "--eval", script], {
+      env: { ...process.env, RESIDENT_OPTIONS: JSON.stringify(f.resident.options) },
+      stdout: "pipe",
+      stderr: "inherit",
+    });
+    cleanups.push(async () => {
+      child.kill("SIGKILL");
+      await child.exited;
+    });
+    const reader = child.stdout.getReader();
+    expect(new TextDecoder().decode((await reader.read()).value)).toContain("ready");
+    reader.releaseLock();
+    const peer = new Peer(f.resident.socketPath);
+    await peer.next("hello");
+    const descriptors = ["left", "middle", "queued"].map((attemptId) => ({ ...descriptor(), attemptId }));
+    const identities = descriptors.map((d) => sendInventory(peer, d));
+    const attempts = new Database(join(f.runtimeRoot, "attempts.sqlite"), { readonly: true });
+    try {
+      const count = attempts.query<{ n: number }, []>("SELECT count(*) AS n FROM agent_attempts");
+      const deadline = performance.now() + 3000;
+      while (count.get()!.n !== identities.length) {
+        if (performance.now() >= deadline) throw new Error("Three preparation admissions were not committed");
+        await Bun.sleep(10);
+      }
+    } finally {
+      attempts.close();
+    }
+    peer.send({ version: 1, type: "reconcile", attempts: identities });
+    expect((await peer.next("reconcile_ack")).attempts.map((attempt) => attempt.state)).toEqual([
+      "preparing",
+      "preparing",
+      "preparing",
+    ]);
+    const ledger = new Database(join(f.runtimeRoot, "supervisors.sqlite"), { readonly: true });
+    try {
+      expect(ledger.query("SELECT attempt_id FROM agent_execution_owners ORDER BY attempt_id").all()).toEqual([
+        { attempt_id: "left" },
+        { attempt_id: "middle" },
+      ]);
+    } finally {
+      ledger.close();
+    }
+    child.kill("SIGKILL");
+    await child.exited;
+    expect(child.signalCode).toBe("SIGKILL");
+
+    const lock = await acquireNativeFileLock(join(f.runtimeRoot, "native.lock"), 0);
+    const backend = createAgentReviewExecutor({
+      runtimeRoot: f.runtimeRoot,
+      agentId: "agent-1",
+      agentDir: join(f.runtimeRoot, "provider"),
+      lockFd: lock.fd,
+    });
+    const journal = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
+    try {
+      const queued = journal.get("queued")!;
+      expect(backend.recoverDrainProof(queued)).toBeNull();
+      expect(journal.occupied(queued.descriptor.environmentId)).toBe(3);
+      const recovered = await restart(f, { ...backend });
+      try {
+        recovered.peer.send({ version: 1, type: "reconcile", attempts: identities });
+        expect((await recovered.peer.next("reconcile_ack")).attempts).toEqual([
+          { ...identities[0]!, state: "unresolved", resultDigest: null },
+          { ...identities[1]!, state: "unresolved", resultDigest: null },
+          {
+            ...identities[2]!,
+            state: "drained",
+            resultDigest: null,
+            drainReceipt: drainReceipt(queued, "not_started"),
+          },
+        ]);
+        expect(backend.recoverDrainProof(queued)).toEqual(drainReceipt(queued, "not_started"));
+        expect(journal.occupied(queued.descriptor.environmentId)).toBe(2);
+        const next = { ...descriptor(), attemptId: "next", agentIncarnation: "boot-2" };
+        const identity = sendInventory(recovered.peer, next);
+        expect(await recovered.peer.next("source_inventory_ack")).toMatchObject(identity);
+        expect(journal.occupied(next.environmentId)).toBe(3);
+      } finally {
+        await recovered.close();
+      }
+    } finally {
+      journal.close();
+      backend.close();
+      lock();
+    }
+  },
+  15_000,
+);
+
+test.skipIf(process.platform !== "linux")(
+  "a live cache writer cannot block a cold lane or turn a Git heartbeat into start evidence",
+  async () => {
+    const { acquireNativeFileLock } = await import("../src/runtime/native-child-process.js");
+    const { createAgentReviewExecutor } = await import("../src/runtime/agent-review-execution.js");
+    const { createComputeSourceBundle } = await import("../src/runtime/compute-source-cache.js");
+    let clock = 0;
+    const executed: string[] = [];
+    const f = await fixture(
+      async ({ descriptor }) => {
+        const refs = join(f.runtimeRoot, "evidence", descriptor.attemptId, "repository.git", "refs", "parang");
+        expect((await readFile(join(refs, "head"), "utf8")).trim()).toBe(descriptor.headSha);
+        executed.push(descriptor.attemptId);
+        return { result: failedResult, drainProof: { waitpidEchild: true, outputEof: true } };
+      },
+      { laneLimit: 2, now: () => clock },
+    );
+    const source = join(f.root, "source");
+    await mkdir(source);
+    const git = async (...args: string[]) => {
+      const child = Bun.spawn(["git", ...args], { cwd: source, stdout: "pipe", stderr: "pipe" });
+      const [stdout, stderr, code] = await Promise.all([
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+        child.exited,
+      ]);
+      if (code !== 0) throw new Error(stderr);
+      return stdout.trim();
+    };
+    await git("init", "--quiet");
+    await writeFile(join(source, "file"), "base\n");
+    await git("add", "file");
+    await git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--quiet", "-m", "base");
+    const baseSha = await git("rev-parse", "HEAD");
+    await writeFile(join(source, "file"), "head\n");
+    await git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--quiet", "-am", "head");
+    const headSha = await git("rev-parse", "HEAD");
+    const gitDir = join(f.root, "source.git");
+    await git("clone", "--bare", "--quiet", source, gitDir);
+    const bundle = await createComputeSourceBundle({
+      gitDir,
+      headSha,
+      baseSha,
+      transferRoot: join(f.root, "outgoing"),
+      transferId: "full",
+    });
+    const bytes = await readFile(bundle.bundlePath);
+    const entered = join(f.root, "git-entered");
+    const release = join(f.root, "git-release");
+    const bin = join(f.root, "bin");
+    await mkdir(bin);
+    const realGit = Bun.which("git");
+    if (!realGit) throw new Error("Git missing from test PATH");
+    const shell = (path: string) => `'${path.replaceAll("'", "'\\''")}'`;
+    // A's first supervised Git child holds the real cache guard while B
+    // verifies the complete bundle without observing or mutating cache files.
+    await writeFile(
+      join(bin, "git"),
+      `#!/bin/sh
+if [ ! -e ${shell(entered)} ]; then
+  : > ${shell(entered)}
+  while [ ! -e ${shell(release)} ]; do /bin/sleep 0.02; done
+fi
+exec ${shell(realGit)} "$@"
+`,
+      { mode: 0o700 },
+    );
+    const lock = await acquireNativeFileLock(join(f.root, "native.lock"), 0);
+    const previousPath = process.env.PATH;
+    // posix_spawnp searches the supervisor's inherited native PATH. Bun's
+    // supervisor-side process.env changes do not update libc's search path.
+    process.env.PATH = `${bin}:${previousPath ?? "/usr/bin:/bin"}`;
+    const backend = createAgentReviewExecutor({
+      runtimeRoot: f.runtimeRoot,
+      agentId: "agent-1",
+      agentDir: join(f.root, "provider"),
+      lockFd: lock.fd,
+    });
+    Object.assign(f.resident.options, backend, { execute: f.resident.options.execute });
+    try {
+      const a = { ...descriptor(), headSha, baseSha };
+      a.limits = { ...a.limits, authorizationMs: 60_000 };
+      const b = { ...a, attemptId: "cold-lane" };
+      const aid = sendInventory(f.peer, a);
+      await f.peer.next("source_inventory_ack");
+      sendBundle(f.peer, a, bytes);
+      await waitForFile(entered, true);
+      const guard = join(f.runtimeRoot, "source-cache", "parang-source-cache-active");
+      expect(await Bun.file(guard).exists()).toBe(true);
+      clock += 15_001;
+      f.resident.tick();
+      expect(await f.peer.next("heartbeat")).toMatchObject(aid);
+      const bid = sendInventory(f.peer, b);
+      expect(await f.peer.next("source_inventory_ack")).toMatchObject({ ...bid, prerequisiteShas: [] });
+      const { sha256 } = sendBundle(f.peer, b, bytes);
+      expect(await f.peer.next("source_ack", 8000)).toMatchObject({ ...bid, sha256 });
+      f.peer.send({ version: 1, type: "start", descriptor: b, descriptorDigest: bid.descriptorDigest });
+      expect(await f.peer.next("start_ack")).toMatchObject({ ...bid, state: "running" });
+      expect(await f.peer.next("result")).toMatchObject(bid);
+      expect((await f.peer.next("cancel_ack")).attemptId).toBe(bid.attemptId);
+      expect(executed).toEqual([bid.attemptId]);
+      expect(await Bun.file(guard).exists()).toBe(true);
+      expect(f.peer.received.some((msg) => msg.type === "source_ack" && msg.attemptId === aid.attemptId)).toBe(false);
+      f.peer.send({ version: 1, type: "cancel", ...aid, reason: "reconcile" });
+      expect((await f.peer.next("cancel_ack")).state).toBe("cancelling");
+      expect((await f.peer.next("cancel_ack")).state).toBe("cancelling");
+      expect(await f.peer.next("cancel_ack")).toMatchObject({
+        ...aid,
+        state: "drained",
+        drainReceipt: { evidence: "supervisor_drained" },
+      });
+      f.peer.send({ version: 1, type: "reconcile", attempts: [aid, bid] });
+      expect((await f.peer.next("reconcile_ack")).attempts[0]).toMatchObject({
+        ...aid,
+        state: "drained",
+        resultDigest: null,
+      });
+      expect(f.peer.received.some((msg) => msg.type === "start_ack" && msg.attemptId === aid.attemptId)).toBe(false);
+    } finally {
+      if (previousPath === undefined) delete process.env.PATH;
+      else process.env.PATH = previousPath;
+      await writeFile(release, "");
+      await f.close();
+      backend.close();
+      lock();
+    }
+  },
+  15_000,
+);
 
 test("SSH detach retains execution, exact start replays once, reconnect replays retained result", async () => {
   let calls = 0;
@@ -1852,6 +2295,67 @@ test("monotonic authorization expires despite attachment, and no timer manufactu
   journal.close();
   finish();
   await peer.next("result");
+});
+
+test("late exact authorization after drain preserves the shared socket and a running sibling", async () => {
+  const d = descriptor();
+  const sibling = { ...d, attemptId: "claim-2", jobId: "job-2" };
+  const executions: string[] = [];
+  const { resident, peer } = await fixture(
+    async ({ descriptor, signal }) => {
+      executions.push(descriptor.attemptId);
+      if (descriptor.attemptId === sibling.attemptId && !signal.aborted)
+        await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+      return { result: failedResult, drainProof: { waitpidEchild: true, outputEof: true } };
+    },
+    { now: () => 100 },
+  );
+  const identity = await transfer(peer, d);
+  peer.send({ version: 1, type: "start", descriptor: d, descriptorDigest: identity.descriptorDigest });
+  await peer.next("start_ack");
+  expect(await peer.next("cancel_ack")).toMatchObject({ ...identity, state: "drained" });
+  await peer.next("result");
+
+  const siblingIdentity = await transfer(peer, sibling);
+  peer.send({ version: 1, type: "start", descriptor: sibling, descriptorDigest: siblingIdentity.descriptorDigest });
+  expect(await peer.next("start_ack")).toMatchObject({ ...siblingIdentity, state: "running" });
+
+  const authorize = {
+    version: 1,
+    type: "authorize",
+    ...identity,
+    agentIncarnation: d.agentIncarnation,
+    authorizationMs: 5_000,
+  } as const;
+  peer.send(authorize);
+  peer.send({ version: 1, type: "reconcile", attempts: [identity, siblingIdentity] });
+  expect((await peer.next("reconcile_ack")).attempts).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ ...identity, state: "drained" }),
+      expect.objectContaining({ ...siblingIdentity, state: "running" }),
+    ]),
+  );
+  await peer.next("result"); // Reconciliation replays the unacknowledged result for the drained attempt.
+
+  for (const change of [{ descriptorDigest: "f".repeat(64) }, { agentIncarnation: "boot-2" }]) {
+    const incompatible = new Peer(resident.socketPath);
+    await incompatible.next("hello");
+    const closed = new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("Incompatible authorization did not close the socket")), 1000);
+      incompatible.socket.once("close", () => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+    incompatible.send({ ...authorize, ...change });
+    await closed;
+  }
+
+  peer.send({ version: 1, type: "cancel", ...siblingIdentity, reason: "stop" });
+  expect(await peer.next("cancel_ack")).toMatchObject({ ...siblingIdentity, state: "cancelling" });
+  expect(await peer.next("result")).toMatchObject(siblingIdentity);
+  expect(await peer.next("cancel_ack")).toMatchObject({ ...siblingIdentity, state: "drained" });
+  expect(executions).toEqual([d.attemptId, sibling.attemptId]);
 });
 
 test("only exact current supervisor evidence emits heartbeats; stale identity cancels no unrelated attempt", async () => {

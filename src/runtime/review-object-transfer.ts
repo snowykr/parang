@@ -41,10 +41,10 @@ export async function ensureReviewObjectRoot(root: string): Promise<string> {
 }
 
 /** Git used here is deliberately incapable of fetching missing objects. */
-export async function runReviewObjectGit(gitDir: string, ...args: string[]): Promise<string> {
-  const child = Bun.spawn(
-    [
-      "git",
+export function reviewObjectGitCommand(gitDir: string, args: readonly string[]) {
+  return {
+    command: "git",
+    args: [
       "--no-replace-objects",
       "-c",
       "protocol.allow=never",
@@ -54,24 +54,30 @@ export async function runReviewObjectGit(gitDir: string, ...args: string[]): Pro
       "core.fsmonitor=false",
       ...args,
     ],
-    {
-      cwd: "/",
-      env: {
-        PATH: process.env.PATH ?? "/usr/bin:/bin",
-        HOME: "/dev/null",
-        LC_ALL: "C",
-        GIT_DIR: gitDir,
-        GIT_CONFIG_NOSYSTEM: "1",
-        GIT_CONFIG_GLOBAL: "/dev/null",
-        GIT_NO_LAZY_FETCH: "1",
-        GIT_TERMINAL_PROMPT: "0",
-        GIT_OPTIONAL_LOCKS: "0",
-      },
-      stdin: "ignore",
-      stdout: "pipe",
-      stderr: "pipe",
+    cwd: "/",
+    env: {
+      PATH: process.env.PATH ?? "/usr/bin:/bin",
+      HOME: "/dev/null",
+      LC_ALL: "C",
+      GIT_DIR: gitDir,
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_NO_LAZY_FETCH: "1",
+      GIT_TERMINAL_PROMPT: "0",
+      GIT_OPTIONAL_LOCKS: "0",
     },
-  );
+  };
+}
+
+export async function runReviewObjectGit(gitDir: string, ...args: string[]): Promise<string> {
+  const request = reviewObjectGitCommand(gitDir, args);
+  const child = Bun.spawn([request.command, ...request.args], {
+    cwd: request.cwd,
+    env: request.env,
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
   const [stdout, stderr, code] = await Promise.all([
     new Response(child.stdout).text(),
     new Response(child.stderr).text(),
@@ -95,7 +101,9 @@ async function exists(path: string): Promise<boolean> {
 export async function assertIsolatedReviewObjectRepository(
   gitDir: string,
   git: ReviewObjectGit = runReviewObjectGit,
+  signal?: AbortSignal,
 ): Promise<void> {
+  signal?.throwIfAborted();
   if (!isAbsolute(gitDir) || resolve(gitDir) !== gitDir)
     throw new TypeError("Evidence repository path must be absolute and normalized");
   const root = await lstat(gitDir);
@@ -108,6 +116,7 @@ export async function assertIsolatedReviewObjectRepository(
     throw new Error("Evidence repository must be a controller-owned real directory");
   const scan = async (directory: string): Promise<void> => {
     for (const entry of await readdir(directory, { withFileTypes: true })) {
+      signal?.throwIfAborted();
       if (entry.isSymbolicLink()) throw new Error("Evidence repository contains a symlink");
       if (entry.isDirectory()) await scan(join(directory, entry.name));
       else if (!entry.isFile()) throw new Error("Evidence repository contains a special file");
@@ -137,12 +146,13 @@ export async function verifyReviewObjectGraph(input: {
   readonly headSha: string;
   readonly baseSha: string;
   readonly git?: ReviewObjectGit;
+  readonly signal?: AbortSignal;
 }): Promise<ReviewObjectGraph> {
   const git = input.git ?? runReviewObjectGit;
   validateReviewObjectId(input.headSha);
   validateReviewObjectId(input.baseSha);
   if (input.headSha.length !== input.baseSha.length) throw new TypeError("Mixed Git object formats are forbidden");
-  await assertIsolatedReviewObjectRepository(input.gitDir, git);
+  await assertIsolatedReviewObjectRepository(input.gitDir, git, input.signal);
   await git(input.gitDir, "cat-file", "-e", `${input.headSha}^{commit}`);
   await git(input.gitDir, "cat-file", "-e", `${input.baseSha}^{commit}`);
   // fsck checks object hashes as well as recursive connectivity. No shallow,
@@ -158,14 +168,17 @@ export async function linkReviewObjectFiles(
   sourceGitDir: string,
   targetGitDir: string,
   git: ReviewObjectGit = runReviewObjectGit,
+  signal?: AbortSignal,
 ): Promise<void> {
-  await assertIsolatedReviewObjectRepository(sourceGitDir, git);
+  await assertIsolatedReviewObjectRepository(sourceGitDir, git, signal);
   for (const entry of await readdir(join(sourceGitDir, "objects"), { withFileTypes: true })) {
+    signal?.throwIfAborted();
     if (!entry.isDirectory() || !(entry.name === "pack" || /^[a-f0-9]{2}$/.test(entry.name))) continue;
     const source = join(sourceGitDir, "objects", entry.name);
     const target = join(targetGitDir, "objects", entry.name);
     await mkdir(target, { recursive: true, mode: 0o700 });
     for (const file of await readdir(source, { withFileTypes: true })) {
+      signal?.throwIfAborted();
       if (
         !file.isFile() ||
         !(entry.name === "pack"

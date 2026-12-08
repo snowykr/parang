@@ -17,11 +17,16 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { CommandRequest, CommandRunner } from "../src/github-user/types.js";
 import { ControllerWorktreeGitError, createControllerWorktree } from "../src/runtime/gjc-controller-worktree.js";
-import { acquireNativeFileLock } from "../src/runtime/native-child-process.js";
+import {
+  acquireNativeFileLock,
+  NativeFileLockUnavailableError,
+  UndrainedCommandError,
+} from "../src/runtime/native-child-process.js";
 import {
   discardRepositoryCache,
   evictInactiveRepositoryCaches,
   populateFromRepositoryCache,
+  RepositoryCacheHeldError,
   releaseRepositoryEvidence,
   repositoryCacheDirectoryName,
   repositoryCacheMarkerName,
@@ -190,6 +195,169 @@ test("bare-only dispatch fetches and retains verified evidence without a control
     expect(await runReviewObjectGit(evidence.gitDir, "merge-base", f.heads[0], f.base)).toBe(f.base);
     await releaseRepositoryEvidence({ ...location, generationId: evidence.generationId });
   } finally {
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test("cancelling retention holds the cache lock until its writer drains and rolls back the pin", async () => {
+  const f = await fixture();
+  const aborter = new AbortController();
+  const writing = Promise.withResolvers<void>();
+  const drain = Promise.withResolvers<void>();
+  let pending: ReturnType<typeof retainRepositoryEvidence> | undefined;
+  try {
+    await checkout(f, localRunner(f), 1, "warm-retain");
+    const location = {
+      workspaceRoot: f.workspace,
+      host: "github.com",
+      repository: { owner: "acme", name: "widget" },
+      attemptId: "cancelled-retain",
+      headSha: f.heads[0],
+      baseSha: f.base,
+    };
+    const ref = `refs/parang/attempts/${location.attemptId}/head`;
+    const lock = join(f.cache, "..", "widget.lock");
+    const stages: string[] = [];
+    pending = retainRepositoryEvidence({
+      ...location,
+      signal: aborter.signal,
+      onPreparationStage: (stage) => stages.push(stage),
+      git: async (gitDir, args, signal) => {
+        if (args[0] === "update-ref" && args[1] === ref) {
+          expect(signal).toBe(aborter.signal);
+          writing.resolve();
+          await drain.promise;
+          // A supervised command may finish a write while its abort drains.
+          // Let Git actually create the ref, then require retention to remove it.
+        }
+        return runReviewObjectGit(gitDir, ...args);
+      },
+    });
+    await Promise.race([
+      writing.promise,
+      pending.then(() => {
+        throw new Error("Retention must reach the controlled writer");
+      }),
+    ]);
+    expect(stages).toEqual(["retain_lock_wait", "retain_lock_acquired", "verify_pin"]);
+    aborter.abort(new Error("preparation cancelled"));
+    const lockOwner = await acquireNativeFileLock(lock, 0).then(
+      (release) => {
+        release();
+        return "acquired";
+      },
+      (error: unknown) => error,
+    );
+    expect(lockOwner).toBeInstanceOf(NativeFileLockUnavailableError);
+    drain.resolve();
+    await expect(pending).rejects.toThrow("preparation cancelled");
+    expect(await runReviewObjectGit(f.cache, "for-each-ref", "--format=%(refname)", ref)).toBe("");
+    const evidence = await retainRepositoryEvidence(location);
+    expect(evidence.graph).toMatchObject({ headSha: f.heads[0], baseSha: f.base });
+    await releaseRepositoryEvidence({ ...location, generationId: evidence.generationId });
+  } finally {
+    aborter.abort();
+    drain.resolve();
+    await pending?.catch(() => {});
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test("unresolved warm-cache retention keeps its flock and rejects same-worker cache waiters", async () => {
+  const f = await fixture();
+  const writing = Promise.withResolvers<void>();
+  const waiterStarted = Promise.withResolvers<void>();
+  const reportUnresolved = Promise.withResolvers<void>();
+  const original = new UndrainedCommandError("native writer details with a sensitive token");
+  let retention: ReturnType<typeof retainRepositoryEvidence> | undefined;
+  let waiting: ReturnType<typeof populateFromRepositoryCache> | undefined;
+  try {
+    await checkout(f, localRunner(f), 1, "warm-for-held-retain");
+    const location = {
+      workspaceRoot: f.workspace,
+      host: "github.com",
+      repository: { owner: "acme", name: "widget" },
+      headSha: f.heads[0],
+      baseSha: f.base,
+    };
+    const attemptId = "held-retain";
+    retention = retainRepositoryEvidence({
+      ...location,
+      attemptId,
+      git: async (gitDir, args) => {
+        const output = await runReviewObjectGit(gitDir, ...args);
+        if (args[0] === "update-ref" && args[1] === `refs/parang/attempts/${attemptId}/head`) {
+          writing.resolve();
+          await reportUnresolved.promise;
+          throw original;
+        }
+        return output;
+      },
+    });
+    await Promise.race([
+      writing.promise,
+      retention.then(() => {
+        throw new Error("Retention must reach the controlled writer");
+      }),
+    ]);
+    let gitCalls = 0;
+    const populate = {
+      ...location,
+      url: f.remote,
+      pullRequestNumber: 1,
+      git: (gitDir: string, ...args: string[]) => {
+        gitCalls += 1;
+        return command(args, undefined, { GIT_DIR: gitDir });
+      },
+    };
+    // Only the originating attempt owns the unresolved drain. Waiters and later
+    // same-cache attempts inherit a distinct, nonterminal hold.
+    const expected = {
+      name: "RepositoryCacheHeldError",
+      code: "controller_repository_cache_held",
+    };
+    waiting = populateFromRepositoryCache({
+      ...populate,
+      signal: AbortSignal.timeout(1_500),
+      onPreparationStage: (stage) => {
+        if (stage === "populate_lock_wait") waiterStarted.resolve();
+      },
+    });
+    await Promise.race([
+      waiterStarted.promise,
+      waiting.then(() => {
+        throw new Error("The contender must reach the cache lock");
+      }),
+    ]);
+    reportUnresolved.resolve();
+    await expect(retention).rejects.toBe(original);
+    await expect(waiting).rejects.toMatchObject(expected);
+    await expect(
+      populateFromRepositoryCache({ ...populate, signal: AbortSignal.timeout(1_500) }),
+    ).rejects.toMatchObject(expected);
+    await expect(
+      retainRepositoryEvidence({ ...location, attemptId: "after-hold", signal: AbortSignal.timeout(1_500) }),
+    ).rejects.toBeInstanceOf(RepositoryCacheHeldError);
+    expect(gitCalls).toBe(0);
+    expect((await lstat(join(f.cache, "parang-evidence-pins", attemptId))).isFile()).toBeTrue();
+    await expect(
+      acquireNativeFileLock(join(f.cache, "..", "widget.lock"), 0, { create: false }).then((release) => release()),
+    ).rejects.toBeInstanceOf(NativeFileLockUnavailableError);
+    // The local checkout must defer the hold instead of bypassing it directly.
+    const localCalls: CommandRequest[] = [];
+    await expect(checkout(f, localRunner(f, localCalls), 1, "local-after-hold")).rejects.toBeInstanceOf(
+      RepositoryCacheHeldError,
+    );
+    expect(directFetches(localCalls)).toEqual([]);
+    await populateFromRepositoryCache({
+      ...populate,
+      repository: { owner: "acme", name: "different-cache" },
+      signal: AbortSignal.timeout(1_500),
+    });
+    expect(gitCalls).toBeGreaterThan(0);
+  } finally {
+    reportUnresolved.resolve();
+    await Promise.allSettled([retention, waiting]);
     await rm(f.root, { recursive: true, force: true });
   }
 });
@@ -467,6 +635,68 @@ test("a GitHub outage still fails as a fetch after the cache falls back and keep
     await rm(f.root, { recursive: true, force: true });
   }
 });
+
+test("a cache held during cached checkout verification stops direct refetch", async () => {
+  const f = await fixture();
+  const calls: CommandRequest[] = [];
+  const original = new UndrainedCommandError("fixture writer still active");
+  const runner = localRunner(f, calls, async (request) => {
+    if (request.args[0] !== "rev-list" || request.env.GIT_DIR !== undefined) return undefined;
+    // The local checkout has released the cache lock. A separate retention
+    // now acquires it and cannot certify native drain before local fallback.
+    await expect(
+      retainRepositoryEvidence({
+        workspaceRoot: f.workspace,
+        host: "github.com",
+        repository: { owner: "acme", name: "widget" },
+        attemptId: "holding-retention",
+        headSha: f.heads[0],
+        baseSha: f.base,
+        git: async () => {
+          throw original;
+        },
+      }),
+    ).rejects.toBe(original);
+    return { exitCode: 128, stdout: "", stderr: "missing cached object" };
+  });
+  try {
+    await expect(checkout(f, runner, 1, "local-cached-fallback")).rejects.toBeInstanceOf(RepositoryCacheHeldError);
+    expect(cacheFetches(calls)).toHaveLength(2);
+    expect(directFetches(calls)).toHaveLength(0);
+  } finally {
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+for (const stage of ["populate", "direct-head", "direct-base", "verify"] as const) {
+  test(`local checkout preserves its own unresolved drain during ${stage}`, async () => {
+    const f = await fixture();
+    const calls: CommandRequest[] = [];
+    const original = new UndrainedCommandError("fixture writer still active");
+    const runner = localRunner(f, calls, async (request) => {
+      if (request.args[0] === "fetch") {
+        if (request.env.GIT_DIR !== undefined) {
+          if (stage === "populate") throw original;
+          if (stage !== "verify") return { exitCode: 128, stdout: "", stderr: "cache fetch unavailable" };
+        } else if (
+          (stage === "direct-head" && request.args.at(-1) === f.heads[0]) ||
+          (stage === "direct-base" && request.args.at(-1) === f.base)
+        )
+          throw original;
+      }
+      if (stage === "verify" && request.args[0] === "rev-list") throw original;
+      return undefined;
+    });
+    try {
+      await expect(checkout(f, runner, 1, "local-undrained")).rejects.toBe(original);
+      expect(directFetches(calls).map(({ args }) => args.at(-1))).toEqual(
+        stage === "direct-base" ? [f.heads[0], f.base] : stage === "direct-head" ? [f.heads[0]] : [],
+      );
+    } finally {
+      await rm(f.root, { recursive: true, force: true });
+    }
+  });
+}
 
 test("an abort while a cache fetch runs stops the checkout without a direct fetch", async () => {
   const f = await fixture();

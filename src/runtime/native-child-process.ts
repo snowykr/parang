@@ -72,6 +72,13 @@ const delay = (milliseconds: number): Promise<void> => new Promise((resolve) => 
 
 export type NativeFileLockRelease = (() => void) & { readonly fd: number };
 
+export class NativeFileLockUnavailableError extends Error {
+  constructor() {
+    super("native file lock is unavailable");
+    this.name = "NativeFileLockUnavailableError";
+  }
+}
+
 /**
  * Waits up to `timeoutMs` for an exclusive flock; an aborted `signal` stops the
  * wait. With `closeOnExec`, a child spawned while the lock is held does not
@@ -108,7 +115,7 @@ export async function acquireNativeFileLock(
         Object.defineProperty(release, "fd", { value: fd, enumerable: true });
         return release;
       }
-      if (Date.now() >= deadline) throw new Error("native file lock is unavailable");
+      if (Date.now() >= deadline) throw new NativeFileLockUnavailableError();
       await delay(25);
       signal?.throwIfAborted();
     }

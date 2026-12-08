@@ -4,6 +4,10 @@
 
 Details behind step 5 of the [README](../README.md#5-add-a-repository-and-manage-reviews-in-the-browser).
 
+## Worker capacity
+
+Open **Manage workers** from Overview, edit the lane limit on the intended worker, then choose **Save settings**. Typing a number does not change production capacity. A saved limit of 10 does not mean 10 lanes are immediately available: the worker must be online, and occupied lanes are not available for new reviews.
+
 ## Checkout-policy blocks
 
 Known forbidden direct entries in the checkout's `.gjc` directory produce public **BLOCKED**, not a runtime failure or cancellation. The direct-entry policy permits only `agents`; it is not an allowlist-bypass option. The reviewer is blocked before analysis, without launching the review SDK or producing analysis or a verdict. Overview keeps one primary card in **Inactive**, tagged **BLOCKED**, with the summary **Review blocked by checkout policy; no analysis or verdict was produced.** This is distinct from a CI-blocked card.

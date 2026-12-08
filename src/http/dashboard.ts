@@ -1,6 +1,7 @@
 import { randomUUID, timingSafeEqual } from "node:crypto";
 import { githubRepositoryId, isValidRepositoryId } from "../config/load.js";
 import type { RepositoryConfig } from "../config/types.js";
+import { EnvironmentBusyControlError } from "../control/environments.js";
 import { ControlError, type RepositoryPolicyPatch } from "../control/protocol.js";
 import { isGhPullRequestNotFound } from "../github-user/gh-gateway-repository.js";
 import { classifyGhError } from "../github-user/rate-limit.js";
@@ -523,7 +524,7 @@ function renderDashboard(): string {
 @media (forced-colors: active){.card-actions select.select{appearance:auto;background-image:none}}
 .toggle-switch{display:inline-flex;align-items:center;gap:10px;cursor:pointer;user-select:none}.toggle-switch input{appearance:none;width:38px;height:22px;margin:0;padding:2px;border:1px solid #3b3e46;border-radius:999px;background:#24262c;display:inline-flex;align-items:center;transition:background-color .16s ease,border-color .16s ease,box-shadow .16s ease}.toggle-switch input::after{content:"";width:16px;height:16px;border-radius:50%;background:#a0a0a8;box-shadow:0 1px 3px #0009;transform:translateX(0);transition:transform .16s ease,background-color .16s ease}.toggle-switch input:checked{border-color:#828fff;background:#5e6ad2;box-shadow:0 0 0 1px #828fff33}.toggle-switch input:checked::after{background:#fff;transform:translateX(16px)}.toggle-switch input:disabled{cursor:not-allowed;opacity:.55}.toggle-switch:has(input:disabled){cursor:not-allowed;color:var(--muted)}
 .table-wrap table{font-size:13px}.table-wrap th,.table-wrap td,.table-wrap td *{font-size:inherit}.execution-table{min-width:850px}.execution-table th{white-space:nowrap}.execution-table td{vertical-align:top}.execution-table td:first-child{min-width:180px}.execution-table .execution-status{min-width:260px;max-width:440px}.execution-table a{color:var(--ink);text-decoration:none}.execution-table a:hover{text-decoration:underline}.execution-meta{color:var(--muted);margin-top:6px;overflow-wrap:anywhere}.execution-summary{margin-top:8px;white-space:pre-wrap;overflow-wrap:anywhere}.execution-time{white-space:nowrap;font-variant-numeric:tabular-nums}.execution-time time{display:block}.chip.execution-failed{background:#4a1f2a;border-color:#9f3149;color:#ffd6df}
-#review-compute-environments{scroll-margin-top:24px}#review-compute-environments:focus-visible{outline:2px solid var(--purple);outline-offset:6px}#review-compute-environments .panel{margin-bottom:16px;overflow-wrap:anywhere}#review-compute-environments .form-label{min-width:0}#review-compute-environments .field{max-width:100%;min-width:0}#environment-summary{overflow-wrap:anywhere}#manage-workers{white-space:nowrap;text-decoration:none}.section-head:has(#environment-summary){flex-wrap:wrap}.toolbar:has(#environment-summary){flex-wrap:wrap}@media(max-width:640px){#review-compute-environments .form-grid{grid-template-columns:minmax(0,1fr)}.toolbar:has(#environment-summary){align-items:flex-start;flex-direction:column}}
+#review-compute-environments{scroll-margin-top:24px}#review-compute-environments:focus-visible{outline:2px solid var(--purple);outline-offset:6px}#review-compute-environments .panel{margin-bottom:16px;overflow-wrap:anywhere}#review-compute-environments .form-label{min-width:0}#review-compute-environments :is(.field,.select){width:100%;min-width:0}#review-compute-environments .inline-message:empty{display:none}#review-compute-environments .toggle-switch{align-self:end;justify-self:start;min-height:40px}#review-compute-environments .worker-meta{color:var(--muted);font-size:13px}#review-compute-environments .worker-actions{flex-wrap:wrap;align-items:center}#environment-summary{overflow-wrap:anywhere}#manage-workers{white-space:nowrap;text-decoration:none}.section-head:has(#environment-summary){flex-wrap:wrap}.toolbar:has(#environment-summary){flex-wrap:wrap}@media(max-width:640px){#review-compute-environments .form-grid{grid-template-columns:minmax(0,1fr)}.toolbar:has(#environment-summary){align-items:flex-start;flex-direction:column}}
 @media (prefers-reduced-motion: reduce){*,*::before,*::after{animation-duration:0.01ms!important;animation-iteration-count:1!important;scroll-behavior:auto!important;transition-duration:0.01ms!important}}
 </style></head><body><main>
 <nav class="tabs" aria-label="Dashboard sections"><button class="tab" type="button" data-tab="overview" aria-selected="true">Overview</button><button class="tab" type="button" data-tab="reviews" aria-selected="false">Reviews</button><button class="tab" type="button" data-tab="repositories" aria-selected="false">Settings</button></nav>
@@ -1000,22 +1001,7 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
           ...(result?.environment === undefined ? {} : { environment: projectComputeEnvironment(result.environment) }),
         });
       } catch (error) {
-        const name = error instanceof Error ? error.name : "";
-        if (
-          name === "ComputeEnvironmentRevisionConflictError" ||
-          (error instanceof ControlError && error.code === "CONFLICT")
-        )
-          return json(
-            {
-              error:
-                "Worker settings changed or still has protected work. Reload saved settings and reconcile active or held work before editing.",
-              code: "environment_conflict",
-            },
-            409,
-          );
-        if (error instanceof ControlError && error.code === "NOT_FOUND")
-          return json({ error: "Compute environment not found", code: "not_found" }, 404);
-        if (name === "ComputeEnvironmentBusyError")
+        if (error instanceof EnvironmentBusyControlError)
           return json(
             {
               error:
@@ -1024,7 +1010,17 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
             },
             409,
           );
-        if (name === "ComputeEnvironmentValidationError" || (error instanceof ControlError && error.code === "USAGE"))
+        if (error instanceof ControlError && error.code === "CONFLICT")
+          return json(
+            {
+              error: "Worker settings changed. Reload saved settings before editing.",
+              code: "environment_conflict",
+            },
+            409,
+          );
+        if (error instanceof ControlError && error.code === "NOT_FOUND")
+          return json({ error: "Compute environment not found", code: "not_found" }, 404);
+        if (error instanceof ControlError && error.code === "USAGE")
           return json({ error: "Invalid compute environment settings" }, 400);
         return json({ error: "Unable to change compute environment" }, 503);
       }
