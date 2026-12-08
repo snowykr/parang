@@ -1681,6 +1681,20 @@ async function createProductionRoleRuntime(
       // abort itself, and a CommandNotStartedError would end the job as a
       // runtime failure instead of a requeueable claim cancellation.
       const gateway: GhGateway = boundGateway(reviewAborter.signal);
+      // These failures precede the session manager's descriptor and attachment events.
+      // Raw Git/GitHub exceptions can contain URLs, credentials or repository data.
+      const remote = job.environmentId !== undefined && job.environmentId !== "local";
+      const logRemotePreparationFailure = (stage: string, reason: string) => {
+        if (remote)
+          new StructuredLogger().warn("remote review preparation failed", {
+            component: "remote-review",
+            jobId: job.id,
+            attemptId: job.claimToken,
+            environmentId: job.environmentId,
+            stage,
+            reason,
+          });
+      };
       const reviewRef = {
         owner: repository.owner,
         repo: repository.name,
@@ -1841,6 +1855,7 @@ async function createProductionRoleRuntime(
         };
         pr = await gateway.getPullRequest(reviewRef);
       } catch (error) {
+        logRemotePreparationFailure("github_identity_or_pr", reviewAborter.signal.aborted ? "aborted" : "read_failed");
         reviewAborter.signal.throwIfAborted();
         const deferred = deferredGitHubRead(error);
         if (deferred !== undefined) return deferred;
@@ -1890,6 +1905,7 @@ async function createProductionRoleRuntime(
           throw error;
         });
       } catch (error) {
+        logRemotePreparationFailure("github_snapshot", reviewAborter.signal.aborted ? "aborted" : "read_failed");
         if (!(error instanceof CoherentPullRequestObservationError)) {
           const deferred = deferredGitHubRead(error);
           if (deferred !== undefined) return deferred;
@@ -1969,7 +1985,6 @@ async function createProductionRoleRuntime(
       if (job.publicationOnly === true && sealed === null)
         throw new Error("Publication-only recovery is missing its durable sealed payload");
       const attemptId = job.claimToken;
-      const remote = job.environmentId !== undefined && job.environmentId !== "local";
       let remoteEvidence: RetainedRepositoryEvidence | undefined;
       let remotePolicyEvidenceDrained = true;
       let remoteDelivery: RemoteReviewDelivery | undefined;
@@ -2065,6 +2080,18 @@ async function createProductionRoleRuntime(
             });
             reviewAborter.signal.throwIfAborted();
           } catch (error) {
+            logRemotePreparationFailure(
+              "controller_source",
+              isReviewObjectDrainUnresolved(error)
+                ? "drain_unresolved"
+                : jobSignal?.aborted
+                  ? "claim_aborted"
+                  : reviewAborter.signal.aborted
+                    ? "deadline"
+                    : error instanceof RemoteReviewSourceFetchError
+                      ? "fetch_failed"
+                      : "preparation_failed",
+            );
             if (isReviewObjectDrainUnresolved(error)) throw error;
             if (jobSignal?.aborted) throw jobSignal.reason;
             if (!reviewAborter.signal.aborted) {

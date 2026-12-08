@@ -230,6 +230,7 @@ test.each([
   "undrained deadline",
 ] as const)("remote controller fetch: %s", async (scenario) => {
   const database = new ParangDatabase(":memory:");
+  const log = spyOn(console, "error").mockImplementation(() => undefined);
   try {
     const repositories = new Repositories(database);
     setLocalLaneLimit(repositories, 0);
@@ -422,6 +423,22 @@ test.each([
           expect((await lstat(join(cache, "parang-repository-cache"))).isFile()).toBeTrue();
       }
     }
+    const events = log.mock.calls
+      .map(([line]) => String(line))
+      .filter((line) => line.includes('"message":"remote review preparation failed"'));
+    expect(events).toHaveLength(1);
+    expect(JSON.parse(events[0]!).fields).toEqual({
+      component: "remote-review",
+      stage: "controller_source",
+      reason: scenario.startsWith("undrained")
+        ? "drain_unresolved"
+        : scenario.endsWith("fetch failure")
+          ? "fetch_failed"
+          : "preparation_failed",
+      jobId: queued!.id,
+      attemptId: expect.any(String),
+      environmentId: remote.id,
+    });
     expect(repositories.computeEnvironments.get(remote.id)).toMatchObject({ status: "ready", enabled: true });
     expect(database.sqlite.query("SELECT * FROM review_publication_intents").all()).toEqual([]);
     expect({ starts, localStarts, localCheckouts, posts }).toEqual({
@@ -431,6 +448,7 @@ test.each([
       posts: 0,
     });
   } finally {
+    log.mockRestore();
     database.close();
   }
 }, 30_000);

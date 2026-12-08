@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { lstat, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { acquireNativeFileLock } from "./native-child-process.js";
+import { acquireNativeFileLock, NativeFileLockUnavailableError } from "./native-child-process.js";
 import {
   acceptReviewObjectBundle,
   createReviewObjectBundle,
@@ -29,6 +29,7 @@ interface CacheLocation {
   readonly git?: ReviewObjectGit;
   readonly signal?: AbortSignal;
   readonly limits?: ComputeSourceCacheLimits;
+  readonly hasDrainProof?: () => boolean;
 }
 interface CacheMetadata extends ReviewObjectGraph {
   readonly repositoryId: string;
@@ -80,7 +81,7 @@ async function directoryBytes(directory: string): Promise<number> {
   }
   return bytes;
 }
-async function lockSourceCache(root: string, signal?: AbortSignal) {
+async function lockSourceCache(root: string, timeoutMs: number, signal?: AbortSignal) {
   const lockPath = join(root, "cache.lock");
   const lock = await lstat(lockPath).catch(async (error: unknown) => {
     if (missing(error)) return undefined;
@@ -94,10 +95,23 @@ async function lockSourceCache(root: string, signal?: AbortSignal) {
       (process.getuid !== undefined && lock.uid !== process.getuid()))
   )
     throw new Error("Unsafe source cache lock");
-  return acquireNativeFileLock(lockPath, 60_000, {
+  return acquireNativeFileLock(lockPath, timeoutMs, {
     closeOnExec: true,
     ...(signal === undefined ? {} : { signal }),
   });
+}
+
+async function clearCacheCustody(root: string, hasDrainProof: () => boolean): Promise<boolean> {
+  const custody = join(root, "parang-source-cache-active");
+  const guard = await lstat(custody).catch((error: unknown) => {
+    if (missing(error)) return undefined;
+    throw error;
+  });
+  if (guard === undefined) return true;
+  if (!guard.isFile() || guard.isSymbolicLink()) throw new Error("Unsafe source cache custody guard");
+  if (!hasDrainProof()) return false;
+  await rm(custody);
+  return true;
 }
 
 /** Only the host's durable native supervisor ledger can release unresolved cache custody. */
@@ -107,34 +121,37 @@ export async function recoverComputeSourceCache(input: {
   readonly signal?: AbortSignal;
 }): Promise<boolean> {
   const root = await ensureReviewObjectRoot(input.cacheRoot);
-  const release = await lockSourceCache(root, input.signal);
+  const release = await lockSourceCache(root, 60_000, input.signal);
   try {
     input.signal?.throwIfAborted();
-    const custody = join(root, "parang-source-cache-active");
-    const guard = await lstat(custody).catch((error: unknown) => {
-      if (missing(error)) return undefined;
-      throw error;
-    });
-    if (guard === undefined) return true;
-    if (!guard.isFile() || guard.isSymbolicLink()) throw new Error("Unsafe source cache custody guard");
-    if (!input.hasDrainProof()) return false;
-    await rm(custody);
-    return true;
+    return await clearCacheCustody(root, input.hasDrainProof);
   } finally {
     release();
   }
 }
 
-async function withCache<T>(input: CacheLocation, action: (root: string, directory: string) => Promise<T>): Promise<T> {
+async function withCache<T>(
+  input: CacheLocation,
+  cold: () => Promise<T>,
+  action: (root: string, directory: string) => Promise<T>,
+): Promise<T> {
   const key = cacheKey(input.repositoryId);
   limits(input);
   const root = await ensureReviewObjectRoot(input.cacheRoot);
-  const release = await lockSourceCache(root, input.signal);
+  const release = await lockSourceCache(root, 0, input.signal).catch((error: unknown) => {
+    if (!(error instanceof NativeFileLockUnavailableError)) throw error;
+    return undefined;
+  });
+  // Mutable cache state is optional. A busy cache must not hold another lane
+  // behind its writer; cold verification uses only attempt-owned evidence.
+  if (!release) return cold();
   const custody = join(root, "parang-source-cache-active");
   let ownsCustody = false;
   let unresolvedDrain = false;
   try {
     input.signal?.throwIfAborted();
+    if (input.hasDrainProof && !(await clearCacheCustody(root, input.hasDrainProof)))
+      throw new Error("Source cache retains unresolved supervisor custody");
     // Persist before any Git child can acquire cache objects. A crash or an
     // undrained native command leaves this guard until explicit host recovery
     // proves all corresponding supervisor-ledger executions drained.
@@ -190,30 +207,36 @@ async function prune(root: string, input: CacheLocation): Promise<void> {
 
 /** Advertise tips only after freshly proving their entire reachable graph. */
 export async function readComputeSourceInventory(input: CacheLocation): Promise<readonly string[]> {
-  return withCache(input, async (_root, directory) => {
-    try {
-      const value = await metadata(directory);
-      if (value.repositoryId !== input.repositoryId) throw new Error("Source cache identity mismatch");
-      const graph = await verifyReviewObjectGraph({
-        gitDir: directory,
-        headSha: value.headSha,
-        baseSha: value.baseSha,
-        ...(input.git === undefined ? {} : { git: input.git }),
-      });
-      await writeFile(join(directory, metadataName), JSON.stringify({ ...value, usedAt: Date.now() }), { mode: 0o600 });
-      return [...new Set([graph.headSha, graph.baseSha])];
-    } catch (error) {
-      if (isReviewObjectDrainUnresolved(error)) throw error;
-      input.signal?.throwIfAborted();
-      if (!missing(error)) await rm(directory, { recursive: true, force: true });
-      return [];
-    }
-  });
+  return withCache<readonly string[]>(
+    input,
+    async () => [],
+    async (_root, directory) => {
+      try {
+        const value = await metadata(directory);
+        if (value.repositoryId !== input.repositoryId) throw new Error("Source cache identity mismatch");
+        const graph = await verifyReviewObjectGraph({
+          gitDir: directory,
+          headSha: value.headSha,
+          baseSha: value.baseSha,
+          ...(input.git === undefined ? {} : { git: input.git }),
+        });
+        await writeFile(join(directory, metadataName), JSON.stringify({ ...value, usedAt: Date.now() }), {
+          mode: 0o600,
+        });
+        return [...new Set([graph.headSha, graph.baseSha])];
+      } catch (error) {
+        if (isReviewObjectDrainUnresolved(error)) throw error;
+        input.signal?.throwIfAborted();
+        if (!missing(error)) await rm(directory, { recursive: true, force: true });
+        return [];
+      }
+    },
+  );
 }
 
 /**
- * Accept under the cache lock so advertised prerequisites cannot be pruned
- * halfway through import. Attempt evidence is independent before cache rotation.
+ * Keep prerequisites pinned under the cache lock during import. When the
+ * cache is busy, verify only standalone bundles into independent evidence.
  */
 export async function acceptComputeSourceBundle(
   input: CacheLocation & {
@@ -224,22 +247,11 @@ export async function acceptComputeSourceBundle(
     readonly baseSha: string;
   },
 ): Promise<{ readonly gitDir: string; readonly graph: ReviewObjectGraph }> {
-  return withCache(input, async (root, directory) => {
-    const git = input.git ?? runReviewObjectGit;
-    let prerequisiteGitDir: string | undefined;
+  const git = input.git ?? runReviewObjectGit;
+  const accept = async (prerequisiteGitDir?: string) => {
+    input.signal?.throwIfAborted();
     try {
-      const value = await metadata(directory);
-      if (value.repositoryId !== input.repositoryId) throw new Error("Source cache identity mismatch");
-      await verifyReviewObjectGraph({ gitDir: directory, headSha: value.headSha, baseSha: value.baseSha, git });
-      prerequisiteGitDir = directory;
-    } catch (error) {
-      if (isReviewObjectDrainUnresolved(error)) throw error;
-      input.signal?.throwIfAborted();
-      if (!missing(error)) await rm(directory, { recursive: true, force: true });
-    }
-    let accepted: Awaited<ReturnType<typeof acceptReviewObjectBundle>>;
-    try {
-      accepted = await acceptReviewObjectBundle({
+      return await acceptReviewObjectBundle({
         bundlePath: input.bundlePath,
         evidenceRoot: input.evidenceRoot,
         attemptId: input.attemptId,
@@ -251,10 +263,24 @@ export async function acceptComputeSourceBundle(
     } catch (error) {
       if (isReviewObjectDrainUnresolved(error)) throw error;
       input.signal?.throwIfAborted();
-      // The transport retries once with no exclusions. It must not start or
-      // acknowledge an incremental payload whose prerequisites have disappeared.
+      // The transport retries once with no exclusions. Never acknowledge an
+      // incremental payload whose prerequisites are temporarily unavailable.
       throw new ComputeSourceColdRequiredError();
     }
+  };
+  return withCache(input, accept, async (root, directory) => {
+    let prerequisiteGitDir: string | undefined;
+    try {
+      const value = await metadata(directory);
+      if (value.repositoryId !== input.repositoryId) throw new Error("Source cache identity mismatch");
+      await verifyReviewObjectGraph({ gitDir: directory, headSha: value.headSha, baseSha: value.baseSha, git });
+      prerequisiteGitDir = directory;
+    } catch (error) {
+      if (isReviewObjectDrainUnresolved(error)) throw error;
+      input.signal?.throwIfAborted();
+      if (!missing(error)) await rm(directory, { recursive: true, force: true });
+    }
+    const accepted = await accept(prerequisiteGitDir);
     const staging = join(root, `.incoming-${randomUUID()}`);
     let unresolvedDrain = false;
     try {

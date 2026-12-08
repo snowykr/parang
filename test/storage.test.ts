@@ -10,6 +10,7 @@ import { canonicalizeJson, sha256Hex } from "../src/contracts/canonical.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { gjcReviewPolicyBinding, gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { ParangDatabase } from "../src/storage/database.js";
+import { RemoteWorktreeCustody } from "../src/storage/remote-worktree-custody.js";
 import { DeliverySecurityError, Repositories } from "../src/storage/repositories.js";
 import { RepositoryIdentityConflictError } from "../src/storage/repository-lifecycle.js";
 import {
@@ -8436,6 +8437,237 @@ test("logical cancellation cannot free a dispatched local lane before verified p
     expect(repositories.claimNextReviewJob()).toBeNull();
     expect(repositories.computeEnvironments.releaseReservation(running.claimToken, "drained")).toBeTrue();
     expect(repositories.claimNextReviewJob()).toMatchObject({ id: queued.id, environmentId: "local" });
+  } finally {
+    database.close();
+  }
+});
+
+function claimRemoteDrainFixture(database: ParangDatabase) {
+  const repositories = new Repositories(database, { notifyReviewFailures: true });
+  repositories.upsertRepository(repository);
+  const store = repositories.computeEnvironments;
+  const remote = store.add({ label: "Remote drain fixture", connection: { host: "review-worker" } });
+  const encoded = Buffer.concat([Buffer.from("0000000b7373682d6564323535313900000020", "hex"), Buffer.alloc(32, 1)]);
+  const key = {
+    publicKey: `ssh-ed25519 ${encoded.toString("base64")}`,
+    fingerprint: `SHA256:${createHash("sha256").update(encoded).digest("base64").replace(/=+$/, "")}`,
+  };
+  expect(store.recordHostKeyCandidate(remote.id, remote.revision, key)).toBeTrue();
+  const ready = store.approveHostKey(remote.id, remote.revision, key.fingerprint);
+  const agentId = "fixture-agent";
+  const agentIncarnation = "fixture-boot";
+  expect(
+    store.recordObservation(ready.id, {
+      configurationRevision: ready.revision,
+      agentId,
+      agentIncarnation,
+      status: "ready",
+      ready: true,
+      compatible: true,
+      reconciled: true,
+      heartbeatAt: new Date().toISOString(),
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    }),
+  ).toBeTrue();
+  const job = claimDashboardExecution(repositories);
+  expect(job.environmentId).toBe(ready.id);
+  const descriptorDigest = "d".repeat(64);
+  expect(store.transitionReservation(job.claimToken, "RESERVED", "DISPATCHING", { descriptorDigest })).toBeTrue();
+  const proof = {
+    claimToken: job.claimToken,
+    attemptId: job.claimToken,
+    jobId: job.id,
+    environmentId: ready.id,
+    agentId,
+    agentIncarnation,
+    descriptorDigest,
+    evidence: "supervisor_drained" as const,
+    noResult: true,
+  };
+  return { repositories, store, job, proof };
+}
+
+test("an unresolved prestart heartbeat renews only its exact live lease and does not confer start authority", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const { repositories, store, job, proof } = claimRemoteDrainFixture(database);
+    const { claimToken } = job;
+    expect(store.transitionReservation(claimToken, "DISPATCHING", "UNRESOLVED")).toBeTrue();
+    const before = new Date(Date.now() + 30_000).toISOString();
+    database.sqlite.query("UPDATE review_jobs SET lease_expires_at=? WHERE id=?").run(before, job.id);
+    const heartbeat = { ...proof, observedAt: new Date().toISOString(), supervisorSequence: 14 };
+    const readLease = () =>
+      database.sqlite
+        .query<{ lease_expires_at: string }, [string]>("SELECT lease_expires_at FROM review_jobs WHERE id=?")
+        .get(job.id)?.lease_expires_at;
+    expect(repositories.heartbeatRemoteReviewJob(job.id, claimToken, { ...heartbeat, agentIncarnation: "other" })).toBe(
+      "revoked",
+    );
+    expect(readLease()).toBe(before);
+    expect(repositories.heartbeatRemoteReviewJob(job.id, claimToken, heartbeat)).toBe("renewed");
+    const renewed = readLease();
+    expect(renewed! > before).toBeTrue();
+    expect(repositories.heartbeatRemoteReviewJob(job.id, claimToken, heartbeat)).toBe("stale");
+    expect(readLease()).toBe(renewed);
+    expect(store.listReservations()).toMatchObject([{ state: "UNRESOLVED", startedAt: null, acceptedAt: null }]);
+    const sequence = () =>
+      database.sqlite.query("SELECT attempt_supervisor_sequence FROM compute_environment_reservations").get();
+    expect(sequence()).toEqual({ attempt_supervisor_sequence: 14 });
+    const noStart = { ...proof, evidence: "not_started" as const };
+    expect(repositories.convergeRemoteReviewDrain(noStart)).toBeFalse();
+    expect(store.recordReservationDrain(claimToken, noStart)).toBeFalse();
+    database.sqlite.query("UPDATE review_jobs SET lease_expires_at='2000-01-01T00:00:00.000Z'").run();
+    expect(repositories.heartbeatRemoteReviewJob(job.id, claimToken, { ...heartbeat, supervisorSequence: 15 })).toBe(
+      "expired",
+    );
+    expect(sequence()).toEqual({ attempt_supervisor_sequence: 14 });
+  } finally {
+    database.close();
+  }
+});
+
+test.each([
+  ["supervisor_drained", "remote_drained_without_result"],
+  ["not_started", "remote_not_started"],
+] as const)("a matching %s receipt terminalizes the exact attempt without retry or custody authority", (evidence, code) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const { repositories, store, job, proof } = claimRemoteDrainFixture(database);
+    const drained = { ...proof, evidence };
+    expect(repositories.convergeRemoteReviewDrain({ ...drained, noResult: false })).toBeFalse();
+    const custody = new RemoteWorktreeCustody(database);
+    if (evidence === "supervisor_drained") {
+      expect(
+        repositories.heartbeatRemoteReviewJob(job.id, job.claimToken, {
+          ...proof,
+          observedAt: new Date().toISOString(),
+          supervisorSequence: 14,
+        }),
+      ).toBe("renewed");
+      expect(
+        custody.recordHeld(
+          {
+            version: 1,
+            type: "worktree_custody",
+            environmentId: proof.environmentId,
+            attemptId: job.claimToken,
+            agentIncarnation: proof.agentIncarnation,
+            descriptorDigest: proof.descriptorDigest,
+            markerDigest: "e".repeat(64),
+            workspaceRoot: "/fixture/reviews",
+            checkoutName: "held-checkout",
+            drained: true,
+          },
+          job.claimToken,
+          proof.agentIncarnation,
+        ),
+      ).toBeTrue();
+      // A typed live drain ACK can arrive before positive result absence in the next inventory.
+      expect(store.recordReservationDrain(job.claimToken, drained)).toBeTrue();
+    } else {
+      // Still the current claim, despite expiry. Do not renew or requeue it.
+      database.sqlite.query("UPDATE review_jobs SET lease_expires_at='2000-01-01T00:00:00.000Z'").run();
+    }
+    const held = custody.listHeld();
+    for (const wrong of [
+      { attemptId: "different-attempt" },
+      { claimToken: "different-claim" },
+      { jobId: "different-job" },
+      { environmentId: "other-environment" },
+      { agentId: "replacement-agent" },
+      { agentIncarnation: "replacement-incarnation" },
+      { descriptorDigest: "f".repeat(64) },
+    ])
+      expect(repositories.convergeRemoteReviewDrain({ ...drained, ...wrong })).toBeFalse();
+    expect(database.sqlite.query("SELECT state FROM review_jobs").get()).toEqual({ state: "RUNNING" });
+    expect(repositories.convergeRemoteReviewDrain(drained)).toBeTrue();
+    expect(repositories.convergeRemoteReviewDrain(drained)).toBeTrue();
+    expect(store.listReservations()).toMatchObject([
+      { state: "RELEASED", startedAt: null, acceptedAt: null, resultDigest: null, sealIdentityDigest: null },
+    ]);
+    expect(database.sqlite.query("SELECT evidence FROM compute_reservation_drains").all()).toEqual([{ evidence }]);
+    expect(database.sqlite.query("SELECT * FROM review_jobs").get()).toMatchObject({
+      state: "FAILED",
+      completion_code: code,
+      claim_token: null,
+      lease_expires_at: null,
+      heartbeat_at: null,
+      retry_not_before: null,
+    });
+    expect(repositories.dashboardReviewExecutions()).toMatchObject([{ state: "FAILED", outcomeCode: code }]);
+    expect(database.sqlite.query("SELECT state,outcome_kind,outcome_code,phase FROM review_runs").all()).toEqual([
+      { state: "FAILED", outcome_kind: "runtime_failure", outcome_code: code, phase: "reconciliation" },
+    ]);
+    expect(database.sqlite.query("SELECT COUNT(*) AS count FROM outbox WHERE topic='review.failed'").get()).toEqual({
+      count: 1,
+    });
+    expect(repositories.readAcceptedComputeResult(job.claimToken)).toBeNull();
+    expect(repositories.claimNextReviewJob()).toBeNull();
+    expect(custody.listHeld()).toEqual(held);
+    expect(custody.queueAcceptedRelease(job.claimToken)).toBeNull();
+  } finally {
+    database.close();
+  }
+});
+
+test.each([
+  "operator stop",
+  "accepted result",
+  "negative result",
+  "successor",
+] as const)("drain convergence preserves %s and allows independent physical release of the old reservation", (guard) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const { repositories, store, job, proof } = claimRemoteDrainFixture(database);
+    if (guard === "operator stop") {
+      expect(repositories.cancelDashboardJob(job.id, "cancelled_by_dashboard").outcome).toBe("cancelled");
+    } else if (guard === "accepted result") {
+      expect(store.transitionReservation(job.claimToken, "DISPATCHING", "RUNNING")).toBeTrue();
+      database.sqlite
+        .query(`UPDATE compute_environment_reservations SET state='RESULT_ACCEPTED',
+          accepted_at=?,result_digest=?,seal_identity_digest=? WHERE claim_token=?`)
+        .run(new Date().toISOString(), "a".repeat(64), "b".repeat(64), job.claimToken);
+      expect(repositories.readAcceptedComputeResult(job.claimToken)?.resultDigest).toBe("a".repeat(64));
+    } else if (guard === "negative result") {
+      expect(store.transitionReservation(job.claimToken, "DISPATCHING", "RUNNING")).toBeTrue();
+      expect(
+        repositories.recordNegativeComputeResult({
+          ...proof,
+          resultDigest: "a".repeat(64),
+          outcome: { kind: "environment_fault", reason: "Remote executor reported an environment fault" },
+        }),
+      ).toBeTrue();
+    } else {
+      expect(repositories.retryReviewEnvironmentFailure(job.id, job.claimToken)).toBeTrue();
+      markLocalReady(repositories);
+      const successor = repositories.claimNextReviewJob();
+      expect(successor).toMatchObject({ id: job.id, state: "RUNNING", environmentId: "local" });
+      expect(successor!.claimToken).not.toBe(job.claimToken);
+    }
+    const jobs = database.sqlite.query("SELECT * FROM review_jobs").all();
+    const runs = database.sqlite.query("SELECT * FROM review_runs").all();
+    // A native no-child receipt can accompany an admitted attempt's retained failure.
+    const drain = guard === "negative result" ? { ...proof, evidence: "not_started" as const } : proof;
+    expect(repositories.convergeRemoteReviewDrain(drain)).toBeFalse();
+    expect(database.sqlite.query("SELECT * FROM compute_reservation_drains").all()).toEqual([]);
+    expect(store.recordReservationDrain(job.claimToken, drain)).toBeTrue();
+    expect(database.sqlite.query("SELECT * FROM review_jobs").all()).toEqual(jobs);
+    expect(database.sqlite.query("SELECT * FROM review_runs").all()).toEqual(runs);
+  } finally {
+    database.close();
+  }
+});
+
+test("a failed terminal update rolls back physical drain evidence and reservation release", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const { repositories, store, job, proof } = claimRemoteDrainFixture(database);
+    database.sqlite.exec(`CREATE TRIGGER reject_drain_terminal_test BEFORE UPDATE OF state ON review_runs
+      WHEN NEW.state='FAILED' BEGIN SELECT RAISE(ABORT, 'test terminal update failed'); END;`);
+    expect(() => repositories.convergeRemoteReviewDrain(proof)).toThrow("test terminal update failed");
+    expect(database.sqlite.query("SELECT * FROM compute_reservation_drains").all()).toEqual([]);
+    expect(store.listReservations()).toMatchObject([{ state: "DISPATCHING" }]);
+    expect(repositories.hasLiveReviewClaim(job.id, job.claimToken)).toBeTrue();
   } finally {
     database.close();
   }

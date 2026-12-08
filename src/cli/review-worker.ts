@@ -243,17 +243,30 @@ export async function runReviewWorker(configPath: string, runtime?: ReviewWorker
     }
     const supervisedRunner = createSupervisedCommandRunner(releaseLock.fd);
     if (runtime === undefined) {
+      const attemptLogger = new StructuredLogger().child({ component: "remote-review" });
+      const claimLease = database.sqlite.query<{ lease_expires_at: string | null }, [string]>(
+        "SELECT lease_expires_at FROM review_jobs WHERE claim_token=? AND state='RUNNING'",
+      );
       computeSessions = new ComputeSessionManager({
+        logAttemptEvent: (event, fields) => {
+          const lease =
+            event.startsWith("compute_attempt_first_") && typeof fields.attemptId === "string"
+              ? { leaseExpiresAt: claimLease.get(fields.attemptId)?.lease_expires_at ?? null }
+              : {};
+          attemptLogger.info(event, { ...fields, ...lease });
+        },
         store: repositories.computeEnvironments,
         custody: new RemoteWorktreeCustody(database),
         policyDigest: gjcReviewPolicyDigest(),
         readPreset: async () => resolveGjcPreset((await loadConfigFile(configPath)).gjc?.preset),
         hasLiveClaim: (jobId, claimToken) => repositories.hasLiveReviewClaim(jobId, claimToken),
+        hasCurrentClaim: (jobId, claimToken) => repositories.hasCurrentReviewClaim(jobId, claimToken),
         heartbeat: (jobId, claimToken, evidence) => repositories.heartbeatRemoteReviewJob(jobId, claimToken, evidence),
         readAcceptedResult: (claimToken) => repositories.readAcceptedComputeResult(claimToken),
         readNegativeResult: (claimToken) => repositories.readNegativeComputeResult(claimToken),
         recordNegativeResult: (receipt) => repositories.recordNegativeComputeResult(receipt),
         cancelUnrestoredAttempt: (jobId, claimToken) => repositories.cancelUnrestoredComputeAttempt(jobId, claimToken),
+        convergeRemoteReviewDrain: (proof) => repositories.convergeRemoteReviewDrain(proof),
         readOrphanResult: (claimToken) => repositories.readOrphanComputeResult(claimToken),
         recordOrphanResult: (receipt) => repositories.recordOrphanComputeResult(receipt),
         sourceGit: async (gitDir, args, signal) => {

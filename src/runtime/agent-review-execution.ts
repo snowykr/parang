@@ -6,11 +6,7 @@ import { join } from "node:path";
 import { canonicalizeJson, sha256Hex } from "../contracts/canonical.js";
 import type { CommandRunner } from "../github-user/types.js";
 import { nativeAnalysisDigest, parseNativeReviewAnalysis, ReviewResultError } from "../review/analysis.js";
-import {
-  acceptComputeSourceBundle,
-  readComputeSourceInventory,
-  recoverComputeSourceCache,
-} from "./compute-source-cache.js";
+import { acceptComputeSourceBundle, readComputeSourceInventory } from "./compute-source-cache.js";
 import { CheckoutPolicyBlockedError, GjcReviewSessionExitError, runGjcReviewSession } from "./gjc-review-session.js";
 import { CommandExecutionError, CommandNotStartedError, createSupervisedCommandRunner } from "./production-command.js";
 import type { ReviewAgentAttempt, ReviewAgentDrainProof } from "./review-agent-journal.js";
@@ -120,18 +116,14 @@ export function createAgentReviewExecutor(options: {
     GIT_CONFIG_KEY_1: "protocol.file.allow",
     GIT_CONFIG_VALUE_1: "never",
   };
-  const recoverSourceCache = async (signal: AbortSignal): Promise<void> => {
-    const recovered = await recoverComputeSourceCache({
-      cacheRoot: options.cacheRoot ?? join(options.runtimeRoot, "source-cache"),
-      signal,
-      hasDrainProof: () =>
-        ledger
-          .query<{ count: number }, []>(
-            "SELECT count(*) AS count FROM controller_worktree_executions_v1 WHERE state NOT IN ('DRAINED','NOT_STARTED')",
-          )
-          .get()!.count === 0,
-    });
-    if (!recovered) throw new Error("Source cache retains unresolved supervisor custody");
+  const sourceCache = {
+    cacheRoot: options.cacheRoot ?? join(options.runtimeRoot, "source-cache"),
+    hasDrainProof: () =>
+      ledger
+        .query<{ count: number }, []>(
+          "SELECT count(*) AS count FROM controller_worktree_executions_v1 WHERE state NOT IN ('DRAINED','NOT_STARTED')",
+        )
+        .get()!.count === 0,
   };
   const prepared = new Map<
     string,
@@ -266,9 +258,8 @@ export function createAgentReviewExecutor(options: {
     sourceInventory: async (descriptor, signal) => {
       const { git } = context(descriptor, signal);
       try {
-        await recoverSourceCache(signal);
         return await readComputeSourceInventory({
-          cacheRoot: options.cacheRoot ?? join(options.runtimeRoot, "source-cache"),
+          ...sourceCache,
           repositoryId: descriptor.repositoryId,
           git,
           signal,
@@ -284,9 +275,8 @@ export function createAgentReviewExecutor(options: {
       const { git } = context(descriptor, signal);
       const evidenceAttemptId = existing ? randomUUID() : descriptor.attemptId;
       try {
-        await recoverSourceCache(signal);
         const evidence = await acceptComputeSourceBundle({
-          cacheRoot: options.cacheRoot ?? join(options.runtimeRoot, "source-cache"),
+          ...sourceCache,
           repositoryId: descriptor.repositoryId,
           bundlePath,
           evidenceRoot: join(options.runtimeRoot, "evidence"),

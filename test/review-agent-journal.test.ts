@@ -81,6 +81,108 @@ function expectCode(operation: () => unknown, code: ReviewAgentJournalError["cod
 }
 const drain = { waitpidEchild: true, outputEof: true } as const;
 
+test("queued preparation evidence is exact and ends before native admission", () => {
+  const f = fixture();
+  const agentId = "agent-1";
+  const d = descriptor();
+  const digest = reviewAttemptDescriptorDigest(d);
+  const wrongDigest = reviewAttemptDescriptorDigest({ ...d, agentIncarnation: "boot-2" });
+  try {
+    f.journal.prepare(d, 2, agentId);
+    const reopened = new ReviewAgentJournal(f.path);
+    try {
+      expect(reopened.isPreparationQueued(d.attemptId, digest, agentId)).toBe(true);
+      expect(reopened.isPreparationQueued(d.attemptId, digest, "other-agent")).toBe(false);
+      expectCode(() => reopened.enterPreparation(d.attemptId, wrongDigest, agentId), "identity_conflict");
+      expectCode(() => reopened.enterPreparation(d.attemptId, digest, "other-agent"), "state");
+      expect(reopened.isPreparationQueued(d.attemptId, digest, agentId)).toBe(true);
+      reopened.enterPreparation(d.attemptId, digest, agentId);
+      expect(reopened.isPreparationQueued(d.attemptId, digest, agentId)).toBe(false);
+      expect(reopened.prepare(d, 2, agentId).replayed).toBe(true);
+      expect(reopened.isPreparationQueued(d.attemptId, digest, agentId)).toBe(false);
+
+      const next = descriptor("next");
+      const nextDigest = reopened.prepare(next, 2, agentId).attempt.descriptorDigest;
+      expect(reopened.start(next, 2).replayed).toBe(false);
+      expect(reopened.isPreparationQueued(next.attemptId, nextDigest, agentId)).toBe(false);
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("legacy preparing rows do not acquire queued preparation evidence on open or replay", () => {
+  const f = fixture();
+  const d = descriptor();
+  try {
+    const digest = f.journal.prepare(d, 1, "agent-1").attempt.descriptorDigest;
+    const db = new Database(f.path, { readwrite: true });
+    try {
+      db.exec("DROP TABLE agent_queued_preparations");
+    } finally {
+      db.close();
+    }
+    const reopened = new ReviewAgentJournal(f.path);
+    try {
+      expect(reopened.prepare(d, 1, "agent-1").replayed).toBe(true);
+      expect(reopened.get(d.attemptId)?.state).toBe("preparing");
+      expect(reopened.isPreparationQueued(d.attemptId, digest, "agent-1")).toBe(false);
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("preparation diagnostics retain only the first observation for an exact admitted identity", () => {
+  const f = fixture();
+  const d = descriptor();
+  const digest = reviewAttemptDescriptorDigest(d);
+  const failure = { stage: "source_transfer", category: "io_failed" } as const;
+  try {
+    expectCode(() => f.journal.recordPreparationFailure(d.attemptId, digest, failure, 100), "not_found");
+    f.journal.prepare(d, 1, "agent-1");
+    expectCode(
+      () => f.journal.recordPreparationFailure(d.attemptId, "0".repeat(64), failure, 100),
+      "identity_conflict",
+    );
+    f.journal.recordPreparationFailure(d.attemptId, digest, failure, 101);
+    f.journal.recordPreparationFailure(
+      d.attemptId,
+      digest,
+      { stage: "source_import", category: "operation_failed" },
+      102,
+    );
+    const db = new Database(f.path, { readonly: true });
+    try {
+      expect(db.query("SELECT * FROM agent_preparation_failures").all()).toEqual([
+        {
+          attempt_id: d.attemptId,
+          descriptor_digest: digest,
+          stage: failure.stage,
+          category: failure.category,
+          observed_at_ms: 101,
+        },
+      ]);
+      expect(f.journal.reconcile([{ attemptId: d.attemptId, descriptorDigest: digest }]).attempts).toEqual([
+        {
+          attemptId: d.attemptId,
+          descriptorDigest: digest,
+          state: "preparing",
+          resultDigest: null,
+        },
+      ]);
+    } finally {
+      db.close();
+    }
+  } finally {
+    f.cleanup();
+  }
+});
+
 test("identical start is durable and never launches a second execution, including after terminal drain", () => {
   const f = fixture();
   try {
@@ -139,7 +241,7 @@ test("cancel-unknown never replaces known journal work or admits a fenced identi
       }),
     ).toEqual(receipt);
     expect(calls).toBe(2);
-    expect(() => f.journal.prepare(d, 1)).toThrow("permanently closed");
+    expect(() => f.journal.prepare(d, 1, "agent-1")).toThrow("permanently closed");
     expect(() => f.journal.start(d, 1)).toThrow("permanently closed");
     const reopened = new ReviewAgentJournal(f.path);
     try {
@@ -153,7 +255,7 @@ test("cancel-unknown never replaces known journal work or admits a fenced identi
     }
     for (const state of ["preparing", "running", "drained"] as const) {
       const known = descriptor(`known-${state}`);
-      const admitted = state === "preparing" ? f.journal.prepare(known, 3) : f.journal.start(known, 3);
+      const admitted = state === "preparing" ? f.journal.prepare(known, 3, "agent-1") : f.journal.start(known, 3);
       if (state === "drained") f.journal.markDrained(known.attemptId, admitted.attempt.descriptorDigest, drain);
       const before = f.journal.get(known.attemptId);
       expect(

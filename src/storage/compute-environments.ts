@@ -845,10 +845,19 @@ export class ComputeEnvironmentStore {
       throw new ComputeEnvironmentValidationError("Invalid physical drain proof");
     return this.database.transaction(() => {
       const row = this.database.sqlite
-        .query<{ state: string }, [string, string, string, string, string]>(
-          "SELECT state FROM compute_environment_reservations WHERE claim_token=? AND environment_id=? AND agent_id=? AND agent_incarnation=? AND descriptor_digest=?",
-        )
-        .get(claimToken, proof.environmentId, proof.agentId, proof.agentIncarnation, proof.descriptorDigest);
+        .query<{ state: string }, [string, string, string, string, string, string]>(`SELECT state
+        FROM compute_environment_reservations
+        WHERE claim_token=? AND environment_id=? AND agent_id=? AND agent_incarnation=? AND descriptor_digest=?
+          -- A start ACK is admission, not proof of a native child. A supervisor heartbeat is.
+          AND (? <> 'not_started' OR (attempt_heartbeat_at IS NULL AND attempt_supervisor_sequence IS NULL))`)
+        .get(
+          claimToken,
+          proof.environmentId,
+          proof.agentId,
+          proof.agentIncarnation,
+          proof.descriptorDigest,
+          proof.evidence,
+        );
       if (!row) return false;
       const existing = this.database.sqlite
         .query<
