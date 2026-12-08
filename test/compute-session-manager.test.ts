@@ -816,7 +816,9 @@ test.each([
   if (!startAcknowledged) expect(startProof).toEqual({ started_at: null });
   const later = now + REVIEW_AGENT_RESULT_RETENTION_MS + 1;
   const next = { ...start.descriptor, attemptId: "next", deadlineMs: later + 30_000 };
-  expect(() => journal.prepare(next, 3, later)).toThrow("Retained results require controller reconciliation");
+  expect(() => journal.prepare(next, 3, hello.agentId, later)).toThrow(
+    "Retained results require controller reconciliation",
+  );
   const controllers: ComputeSessionManager[] = [];
   const create = (loseAck: boolean, defect = "") => {
     const controller = fixture({
@@ -881,7 +883,7 @@ test.each([
     const replay = create(false);
     await replay.manager.poll();
     await until(() => journal.pendingResults().length === 0);
-    expect(() => journal.prepare(next, 3, later)).not.toThrow();
+    expect(() => journal.prepare(next, 3, hello.agentId, later)).not.toThrow();
     replay.transports[0]!.emit({ ...message, agentIncarnation: "restarted" });
     await Bun.sleep(10);
     expect(replay.transports[0]!.messages.filter((frame) => frame.type === "result_ack")).toHaveLength(1);
@@ -3222,7 +3224,9 @@ test("controller-rejected completion retires expired spool only after durable re
     const next = { ...start.descriptor, attemptId: "next", deadlineMs: later + 30_000 };
     // Reproduces the original poison: a settled completed task is not a receipt,
     // and a later attempt cannot be admitted once this result expires.
-    expect(() => journal.prepare(next, 3, later)).toThrow("Retained results require controller reconciliation");
+    expect(() => journal.prepare(next, 3, hello.agentId, later)).toThrow(
+      "Retained results require controller reconciliation",
+    );
     const originalWrite = f.transports[0]!.write.bind(f.transports[0]);
     f.transports[0]!.write = async (bytes) => {
       const messages = new ReviewAgentFrameDecoder().push(bytes);
@@ -3278,7 +3282,7 @@ test("controller-rejected completion retires expired spool only after durable re
     await until(() => journal.pendingResults().length === 0);
     expect(journal.get("attempt")?.resultAcknowledged).toBeTrue();
     expect(journal.occupied("remote")).toBe(1); // ACK is not physical drain.
-    expect(() => journal.prepare(next, 3, later)).not.toThrow();
+    expect(() => journal.prepare(next, 3, hello.agentId, later)).not.toThrow();
     expect(f.registry.accepted.size).toBe(0);
     expect(f.registry.reservations[0]!.state).not.toBe("RELEASED");
     expect(replay.heartbeats).toEqual([]);
@@ -3997,7 +4001,7 @@ test("released follow-ups leave room for a resident to report every occupied orp
     // Seed exact drained attempts; only their real journal snapshots can settle no-result.
     for (let index = 0; index < REVIEW_AGENT_MAX_RECONCILE_ATTEMPTS; index++) {
       const attemptId = `drained-${index}`;
-      const { attempt } = journal.prepare({ ...descriptor, attemptId }, orphanCount);
+      const { attempt } = journal.prepare({ ...descriptor, attemptId }, orphanCount, hello.agentId);
       const { descriptorDigest } = attempt;
       const drainReceipt = {
         attemptId,
@@ -4015,7 +4019,7 @@ test("released follow-ups leave room for a resident to report every occupied orp
     const orphans = new Set<string>();
     for (let index = 0; index < orphanCount; index++) {
       const attemptId = `orphan-${index}`;
-      journal.prepare({ ...descriptor, attemptId }, orphanCount);
+      journal.prepare({ ...descriptor, attemptId }, orphanCount, hello.agentId);
       orphans.add(attemptId);
     }
     await f.manager.poll();

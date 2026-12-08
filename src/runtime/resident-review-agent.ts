@@ -177,7 +177,7 @@ export class ResidentReviewAgent {
     });
     for (const attempt of this.journal.list())
       if (attempt.state !== "drained") {
-        const proof = this.options.recoverDrainProof?.(attempt);
+        const proof = this.options.recoverDrainProof?.(attempt) ?? this.fenceQueuedPreparation(attempt);
         if (proof && proof.agentId === this.options.agentId) {
           // Only the journal contains a classified result. The raw terminal
           // checkpoint predates native exit/schema validation and cannot be
@@ -308,6 +308,34 @@ export class ResidentReviewAgent {
       this.sockets.delete(socket);
     });
   }
+  private fenceQueuedPreparation(attempt: ReviewAgentAttempt): ReviewAgentDrainReceipt | null {
+    const { descriptor, descriptorDigest } = attempt;
+    const { attemptId, environmentId, agentIncarnation } = descriptor;
+    const { agentId, cancelUnknown } = this.options;
+    if (
+      !cancelUnknown ||
+      environmentId !== this.options.environmentId ||
+      !this.journal.isPreparationQueued(attemptId, descriptorDigest, agentId)
+    )
+      return null;
+    // The journal proves that the attempt never entered preparation. The native
+    // fence must still durably close launch admission before releasing the lane.
+    try {
+      const receipt = cancelUnknown({ attemptId, descriptorDigest, environmentId, agentId, agentIncarnation });
+      if (
+        receipt?.evidence === "not_started" &&
+        receipt.attemptId === attemptId &&
+        receipt.descriptorDigest === descriptorDigest &&
+        receipt.environmentId === environmentId &&
+        receipt.agentId === agentId &&
+        receipt.agentIncarnation === agentIncarnation
+      )
+        return receipt;
+    } catch {
+      // Keep the queued evidence and reservation for a later recovery attempt.
+    }
+    return null;
+  }
   private recordRecoveredDrain(attempt: ReviewAgentAttempt, receipt: ReviewAgentDrainReceipt): void {
     this.journal.markDrained(
       attempt.descriptor.attemptId,
@@ -364,6 +392,7 @@ export class ResidentReviewAgent {
   }
   private async runPreparation<T>(
     run: Running,
+    attempt: ReviewAgentAttempt,
     action: (signal: AbortSignal) => Promise<T>,
     onFailure: () => void,
   ): Promise<T> {
@@ -382,8 +411,11 @@ export class ResidentReviewAgent {
       });
     }
     this.checkAuthorization(run);
+    if (!run.enteredPreparation) {
+      this.journal.enterPreparation(attempt.descriptor.attemptId, attempt.descriptorDigest, this.options.agentId);
+      run.enteredPreparation = true;
+    }
     this.activePreparations++;
-    run.enteredPreparation = true;
     try {
       let result: T;
       try {
@@ -450,7 +482,7 @@ export class ResidentReviewAgent {
         const { attemptId } = descriptor;
         const { descriptorDigest } = message;
         const inventory = this.options.sourceInventory;
-        const admitted = this.journal.prepare(descriptor, this.options.laneLimit);
+        const admitted = this.journal.prepare(descriptor, this.options.laneLimit, this.options.agentId);
         let run = this.running.get(attemptId);
         if (!admitted.replayed) {
           run = this.newRun(descriptor);
@@ -465,6 +497,7 @@ export class ResidentReviewAgent {
           if (!run.inventory && !source)
             run.inventory = await this.runPreparation(
               run,
+              admitted.attempt,
               (signal) => inventory(descriptor, signal),
               () => {
                 this.recordPreparationFailure(attemptId, descriptorDigest, {
@@ -628,6 +661,7 @@ export class ResidentReviewAgent {
             if (run.executionAdmitted) throw new Error("Missing source preparation authority");
             await this.runPreparation(
               run,
+              attempt,
               (signal) => prepare(attempt.descriptor, path, signal),
               () => {
                 importFailed = true;
@@ -966,25 +1000,15 @@ export class ResidentReviewAgent {
     const attempt = this.journal.get(attemptId)!;
     let proof: ReviewAgentDrainReceipt | null | undefined;
     try {
-      const { descriptorDigest, descriptor } = attempt;
-      // Cancellation while queued for a Git permit can precede native owner
-      // creation. Fence that never-entered identity at the native boundary too.
-      if (!run.enteredPreparation && this.options.cancelUnknown) {
-        proof = this.options.cancelUnknown({
-          attemptId,
-          descriptorDigest,
-          environmentId: descriptor.environmentId,
-          agentId: this.options.agentId,
-          agentIncarnation: descriptor.agentIncarnation,
-        });
-      } else if (this.options.fenceNoStart) proof = this.options.fenceNoStart(attempt);
+      if (!run.enteredPreparation && this.options.cancelUnknown) proof = this.fenceQueuedPreparation(attempt);
+      else if (this.options.fenceNoStart) proof = this.options.fenceNoStart(attempt);
       else proof = this.options.recoverDrainProof?.(attempt);
+      if (!proof || proof.agentId !== this.options.agentId) return;
+      this.recordRecoveredDrain(attempt, proof);
     } catch {
-      // Failure to persist the fence leaves the reservation in custody.
+      // Failure to persist the fence or drain receipt leaves the reservation in custody.
       return;
     }
-    if (!proof || proof.agentId !== this.options.agentId) return;
-    this.recordRecoveredDrain(attempt, proof);
     this.running.delete(attemptId);
     const cleanup = this.discardPreparation(attempt)
       .catch(() => {})

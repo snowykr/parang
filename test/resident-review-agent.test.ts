@@ -301,10 +301,10 @@ test("preparing reserves once and only its first exact start launches", async ()
   const journal = new ReviewAgentJournal(join(runtimeRoot, "attempts.sqlite"));
   try {
     const d = descriptor();
-    expect(journal.prepare(d, 1).attempt.state).toBe("preparing");
-    expect(journal.prepare(d, 1).replayed).toBe(true);
+    expect(journal.prepare(d, 1, "agent-1").attempt.state).toBe("preparing");
+    expect(journal.prepare(d, 1, "agent-1").replayed).toBe(true);
     expect(journal.occupied(d.environmentId)).toBe(1);
-    expect(() => journal.prepare({ ...d, attemptId: "second" }, 1)).toThrow("free lane");
+    expect(() => journal.prepare({ ...d, attemptId: "second" }, 1, "agent-1")).toThrow("free lane");
     expect(journal.start(d, 1).replayed).toBe(false);
     expect(journal.start(d, 1).replayed).toBe(true);
     expect(journal.get(d.attemptId)?.state).toBe("running");
@@ -436,7 +436,7 @@ test.skipIf(process.platform !== "linux")(
         await closed(late);
         expect(journal.get(d.attemptId)).toBeNull();
       }
-      expect(() => journal.prepare(d, 1)).toThrow("permanently closed");
+      expect(() => journal.prepare(d, 1, "agent-1")).toThrow("permanently closed");
       expect(() =>
         journal.start({ ...d, admittedContext: "different", contextDigest: sha256Hex("different") }, 1),
       ).toThrow("permanently closed");
@@ -655,7 +655,7 @@ test.skipIf(process.platform !== "linux")(
     try {
       const d = descriptor();
       const digest = reviewAttemptDescriptorDigest(d);
-      journal.prepare(d, 1);
+      journal.prepare(d, 1, "agent-1");
       const cancelled = journal.cancel(d.attemptId, digest);
       const pending = backend.sourceInventory(d, new AbortController().signal);
       expect(backend.fenceNoStart(cancelled)).toBeNull();
@@ -1154,6 +1154,181 @@ test("Git preparation is bounded across three resident lanes without delaying co
     finish();
   }
 });
+
+test("preparation cannot enter the backend if recording permit entry fails", async () => {
+  const entered: string[] = [];
+  let exactFence = false;
+  const f = await fixture(
+    async () => {
+      throw new Error("Inventory must not launch review execution");
+    },
+    {
+      sourceInventory: async (d) => {
+        entered.push(d.attemptId);
+        return [];
+      },
+      prepareSource: async () => {},
+      cancelUnknown: (identity) => ({
+        ...identity,
+        agentIncarnation: exactFence ? identity.agentIncarnation : "wrong-boot",
+        evidence: "not_started",
+      }),
+    },
+  );
+  const db = new Database(join(f.runtimeRoot, "attempts.sqlite"), { readwrite: true });
+  try {
+    db.exec(`CREATE TRIGGER reject_preparation_entry BEFORE DELETE ON agent_queued_preparations
+      WHEN (SELECT state FROM agent_attempts WHERE attempt_id = OLD.attempt_id) = 'preparing'
+      BEGIN SELECT RAISE(ABORT, 'durable preparation entry rejected'); END`);
+    const identity = sendInventory(f.peer, descriptor());
+    expect(await f.peer.next("cancel_ack")).toEqual({
+      version: 1,
+      type: "cancel_ack",
+      ...identity,
+      state: "cancelling",
+    });
+    f.resident.tick();
+    expect(entered).toEqual([]);
+    expect(db.query("SELECT state FROM agent_attempts WHERE attempt_id=?").get(identity.attemptId)).toEqual({
+      state: "cancelling",
+    });
+    exactFence = true;
+    f.resident.tick();
+    expect(await f.peer.next("cancel_ack")).toMatchObject({
+      ...identity,
+      state: "drained",
+      drainReceipt: { agentIncarnation: "boot-1", evidence: "not_started" },
+    });
+    db.exec("DROP TRIGGER reject_preparation_entry");
+    const next = sendInventory(f.peer, { ...descriptor(), attemptId: "next" });
+    expect(await f.peer.next("source_inventory_ack")).toMatchObject(next);
+    expect(entered).toEqual(["next"]);
+  } finally {
+    db.close();
+  }
+});
+
+test.skipIf(process.platform !== "linux")(
+  "restart fences a crashed queued preparation and recovers only its lane",
+  async () => {
+    const { acquireNativeFileLock } = await import("../src/runtime/native-child-process.js");
+    const { createAgentReviewExecutor } = await import("../src/runtime/agent-review-execution.js");
+    const f = await fixture(
+      async () => {
+        throw new Error("Inventory must not launch review execution");
+      },
+      { laneLimit: 3 },
+    );
+    await f.close();
+    const script = `
+      import { join } from "node:path";
+      import { acquireNativeFileLock } from ${JSON.stringify(fileURLToPath(new URL("../src/runtime/native-child-process.ts", import.meta.url)))};
+      import { createAgentReviewExecutor } from ${JSON.stringify(fileURLToPath(new URL("../src/runtime/agent-review-execution.ts", import.meta.url)))};
+      import { ResidentReviewAgent } from ${JSON.stringify(fileURLToPath(new URL("../src/runtime/resident-review-agent.ts", import.meta.url)))};
+      const options = JSON.parse(process.env.RESIDENT_OPTIONS);
+      const lock = await acquireNativeFileLock(join(options.runtimeRoot, "native.lock"), 0);
+      const backend = createAgentReviewExecutor({
+        runtimeRoot: options.runtimeRoot, agentId: options.agentId,
+        agentDir: join(options.runtimeRoot, "provider"), lockFd: lock.fd,
+      });
+      const resident = new ResidentReviewAgent({ ...options, ...backend,
+        sourceInventory: async (descriptor, signal) => {
+          await backend.sourceInventory(descriptor, signal);
+          // Hold both preparation permits after their real native owners exist.
+          await new Promise(() => {});
+        },
+      });
+      await resident.listen();
+      console.log("ready");
+    `;
+    const child = Bun.spawn([process.execPath, "--eval", script], {
+      env: { ...process.env, RESIDENT_OPTIONS: JSON.stringify(f.resident.options) },
+      stdout: "pipe",
+      stderr: "inherit",
+    });
+    cleanups.push(async () => {
+      child.kill("SIGKILL");
+      await child.exited;
+    });
+    const reader = child.stdout.getReader();
+    expect(new TextDecoder().decode((await reader.read()).value)).toContain("ready");
+    reader.releaseLock();
+    const peer = new Peer(f.resident.socketPath);
+    await peer.next("hello");
+    const descriptors = ["left", "middle", "queued"].map((attemptId) => ({ ...descriptor(), attemptId }));
+    const identities = descriptors.map((d) => sendInventory(peer, d));
+    const attempts = new Database(join(f.runtimeRoot, "attempts.sqlite"), { readonly: true });
+    try {
+      const count = attempts.query<{ n: number }, []>("SELECT count(*) AS n FROM agent_attempts");
+      const deadline = performance.now() + 3000;
+      while (count.get()!.n !== identities.length) {
+        if (performance.now() >= deadline) throw new Error("Three preparation admissions were not committed");
+        await Bun.sleep(10);
+      }
+    } finally {
+      attempts.close();
+    }
+    peer.send({ version: 1, type: "reconcile", attempts: identities });
+    expect((await peer.next("reconcile_ack")).attempts.map((attempt) => attempt.state)).toEqual([
+      "preparing",
+      "preparing",
+      "preparing",
+    ]);
+    const ledger = new Database(join(f.runtimeRoot, "supervisors.sqlite"), { readonly: true });
+    try {
+      expect(ledger.query("SELECT attempt_id FROM agent_execution_owners ORDER BY attempt_id").all()).toEqual([
+        { attempt_id: "left" },
+        { attempt_id: "middle" },
+      ]);
+    } finally {
+      ledger.close();
+    }
+    child.kill("SIGKILL");
+    await child.exited;
+    expect(child.signalCode).toBe("SIGKILL");
+
+    const lock = await acquireNativeFileLock(join(f.runtimeRoot, "native.lock"), 0);
+    const backend = createAgentReviewExecutor({
+      runtimeRoot: f.runtimeRoot,
+      agentId: "agent-1",
+      agentDir: join(f.runtimeRoot, "provider"),
+      lockFd: lock.fd,
+    });
+    const journal = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
+    try {
+      const queued = journal.get("queued")!;
+      expect(backend.recoverDrainProof(queued)).toBeNull();
+      expect(journal.occupied(queued.descriptor.environmentId)).toBe(3);
+      const recovered = await restart(f, { ...backend });
+      try {
+        recovered.peer.send({ version: 1, type: "reconcile", attempts: identities });
+        expect((await recovered.peer.next("reconcile_ack")).attempts).toEqual([
+          { ...identities[0]!, state: "unresolved", resultDigest: null },
+          { ...identities[1]!, state: "unresolved", resultDigest: null },
+          {
+            ...identities[2]!,
+            state: "drained",
+            resultDigest: null,
+            drainReceipt: drainReceipt(queued, "not_started"),
+          },
+        ]);
+        expect(backend.recoverDrainProof(queued)).toEqual(drainReceipt(queued, "not_started"));
+        expect(journal.occupied(queued.descriptor.environmentId)).toBe(2);
+        const next = { ...descriptor(), attemptId: "next", agentIncarnation: "boot-2" };
+        const identity = sendInventory(recovered.peer, next);
+        expect(await recovered.peer.next("source_inventory_ack")).toMatchObject(identity);
+        expect(journal.occupied(next.environmentId)).toBe(3);
+      } finally {
+        await recovered.close();
+      }
+    } finally {
+      journal.close();
+      backend.close();
+      lock();
+    }
+  },
+  15_000,
+);
 
 test.skipIf(process.platform !== "linux")(
   "a live cache writer cannot block a cold lane or turn a Git heartbeat into start evidence",
