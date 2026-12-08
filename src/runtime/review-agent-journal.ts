@@ -54,6 +54,10 @@ export type ReviewAgentDrainProof =
   | { readonly notStarted: true };
 type ResultMessage = Extract<ReviewAgentMessage, { type: "result" }>;
 type HeartbeatMessage = Extract<ReviewAgentMessage, { type: "heartbeat" }>;
+export type ReviewAgentPreparationFailure =
+  | { stage: "source_inventory"; category: "operation_failed" }
+  | { stage: "source_transfer"; category: "io_failed" }
+  | { stage: "source_import"; category: "operation_failed" | "cold_retry_exhausted" };
 interface AttemptRow {
   attempt_id: string;
   environment_id: string;
@@ -173,6 +177,18 @@ export class ReviewAgentJournal {
         attempt_id TEXT PRIMARY KEY,
         receipt_json TEXT NOT NULL
       ) STRICT;`);
+      this.sqlite.exec(`CREATE TABLE IF NOT EXISTS agent_preparation_failures (
+        attempt_id TEXT PRIMARY KEY REFERENCES agent_attempts(attempt_id),
+        descriptor_digest TEXT NOT NULL,
+        stage TEXT NOT NULL,
+        category TEXT NOT NULL,
+        observed_at_ms INTEGER NOT NULL CHECK(observed_at_ms >= 0),
+        CHECK (
+          (stage = 'source_inventory' AND category = 'operation_failed') OR
+          (stage = 'source_transfer' AND category = 'io_failed') OR
+          (stage = 'source_import' AND category IN ('operation_failed','cold_retry_exhausted'))
+        )
+      ) STRICT;`);
       this.sqlite.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;");
     } catch (error) {
       this.sqlite.close();
@@ -212,6 +228,23 @@ export class ReviewAgentJournal {
       supervisorSequence: row.supervisor_sequence,
       authorizationRemainingMs: row.authorization_remaining_ms,
     };
+  }
+
+  /** Host-local diagnostic only; no authority or result state is changed. */
+  recordPreparationFailure(
+    attemptId: string,
+    descriptorDigest: string,
+    failure: ReviewAgentPreparationFailure,
+    now = Date.now(),
+  ): void {
+    timestamp(now);
+    this.transaction(() => {
+      const attempt = this.require(attemptId, descriptorDigest);
+      if (attempt.state !== "preparing") return;
+      this.sqlite
+        .query(`INSERT INTO agent_preparation_failures VALUES (?,?,?,?,?) ON CONFLICT(attempt_id) DO NOTHING`)
+        .run(attemptId, descriptorDigest, failure.stage, failure.category, now);
+    });
   }
 
   /** Reserve physical capacity before any source-verification subprocess can launch. */

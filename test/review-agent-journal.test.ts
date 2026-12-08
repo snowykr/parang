@@ -81,6 +81,52 @@ function expectCode(operation: () => unknown, code: ReviewAgentJournalError["cod
 }
 const drain = { waitpidEchild: true, outputEof: true } as const;
 
+test("preparation diagnostics retain only the first observation for an exact admitted identity", () => {
+  const f = fixture();
+  const d = descriptor();
+  const digest = reviewAttemptDescriptorDigest(d);
+  const failure = { stage: "source_transfer", category: "io_failed" } as const;
+  try {
+    expectCode(() => f.journal.recordPreparationFailure(d.attemptId, digest, failure, 100), "not_found");
+    f.journal.prepare(d, 1);
+    expectCode(
+      () => f.journal.recordPreparationFailure(d.attemptId, "0".repeat(64), failure, 100),
+      "identity_conflict",
+    );
+    f.journal.recordPreparationFailure(d.attemptId, digest, failure, 101);
+    f.journal.recordPreparationFailure(
+      d.attemptId,
+      digest,
+      { stage: "source_import", category: "operation_failed" },
+      102,
+    );
+    const db = new Database(f.path, { readonly: true });
+    try {
+      expect(db.query("SELECT * FROM agent_preparation_failures").all()).toEqual([
+        {
+          attempt_id: d.attemptId,
+          descriptor_digest: digest,
+          stage: failure.stage,
+          category: failure.category,
+          observed_at_ms: 101,
+        },
+      ]);
+      expect(f.journal.reconcile([{ attemptId: d.attemptId, descriptorDigest: digest }]).attempts).toEqual([
+        {
+          attemptId: d.attemptId,
+          descriptorDigest: digest,
+          state: "preparing",
+          resultDigest: null,
+        },
+      ]);
+    } finally {
+      db.close();
+    }
+  } finally {
+    f.cleanup();
+  }
+});
+
 test("identical start is durable and never launches a second execution, including after terminal drain", () => {
   const f = fixture();
   try {

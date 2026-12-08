@@ -296,6 +296,7 @@ function controllerCallbacks(repositories: Repositories): Partial<ComputeSession
     store: repositories.computeEnvironments,
     hasLiveClaim: (job, token) => repositories.hasLiveReviewClaim(job, token),
     cancelUnrestoredAttempt: (job, token) => repositories.cancelUnrestoredComputeAttempt(job, token),
+    convergeRemoteReviewDrain: (proof) => repositories.convergeRemoteReviewDrain(proof),
     heartbeat: (job, token, evidence) => repositories.heartbeatRemoteReviewJob(job, token, evidence),
     readAcceptedResult: (token) => repositories.readAcceptedComputeResult(token),
     readNegativeResult: (token) => repositories.readNegativeComputeResult(token),
@@ -1278,6 +1279,7 @@ function fixture(
     readNegativeResult: (token) => registry.negatives.get(token) ?? null,
     recordNegativeResult: (receipt) => registry.recordNegative(receipt),
     cancelUnrestoredAttempt: () => true,
+    convergeRemoteReviewDrain: () => false,
     readOrphanResult: () => null,
     recordOrphanResult: () => false,
     heartbeat: (_job, token) => {
@@ -1795,7 +1797,7 @@ for (const scenario of ["exact", "missing_identity", "changed_digest", "unaccept
       },
     });
     await f.manager.poll();
-    await until(() => registry.observations.length >= 2);
+    await until(() => registry.observations.length >= 3);
     const messages = f.transports[0]!.messages.map((message) => message.type);
     if (scenario === "exact") {
       // A journal summary and its retained payload may race. Both may replay
@@ -1890,7 +1892,7 @@ for (const scenario of [
       },
     });
     await f.manager.poll();
-    await until(() => registry.observations.length >= 2);
+    await until(() => registry.observations.length >= 3);
     const messages = f.transports[0]!.messages;
     const shouldAck = scenario === "same_incarnation" || scenario === "resident_restart" || scenario === "fault_replay";
     expect(messages.some((message) => message.type === "result_ack")).toBe(shouldAck);
@@ -2505,7 +2507,9 @@ test("durable acceptance racing a running task preserves successful result deliv
 
 test("unaccepted completion remains for a live claim and retires only memory after claim expiry", async () => {
   let live = true;
-  const f = await runningAttempt({ hasLiveClaim: () => live });
+  // Exercise memory retirement, not the independent periodic reconciliation
+  // that must cancel a still-running supervisor when its claim is gone.
+  const f = await runningAttempt({ hasLiveClaim: () => live, livenessTimeoutMs: 45_000 });
   f.emit(result);
   expect((await f.completion).kind).toBe("analysis_completed");
   const reservation = { ...f.registry.reservations[0]! };
@@ -2875,9 +2879,9 @@ for (const category of [
     ]);
     expect(f.registry.accepted.size).toBe(0);
     if (category === "environment_fault") {
-      await until(() => f.registry.environment.status === "blocked");
+      expect(f.registry.environment.status).toBe("blocked");
       expect(f.registry.environment.onlineLanes).toBe(0);
-      expect(f.registry.reservations[0]!.state).toBe("UNRESOLVED");
+      expect(f.registry.reservations[0]!.state).toBe("RUNNING");
       await f.manager.poll();
       expect(f.transports).toHaveLength(1);
     } else {
@@ -2897,6 +2901,130 @@ for (const category of [
     ).rejects.toThrow("durable accepted receipt");
   });
 }
+
+test("environment fault blocks new placement without interrupting a running sibling", async () => {
+  const siblingId = "sibling";
+  const f = await runningAttempt({ livenessTimeoutMs: 30_000 }, true, (message, transport) => {
+    if (message.type !== "start" || message.descriptor.attemptId !== siblingId) return false;
+    transport.emit({
+      version: 1,
+      type: "start_ack",
+      attemptId: siblingId,
+      descriptorDigest: message.descriptorDigest,
+      state: "running",
+    });
+    return true;
+  });
+  const transport = f.transports[0]!;
+  const input = computeInput(await evidence());
+  f.registry.reserve(siblingId);
+  const sibling = f.manager.execute({
+    ...input,
+    attemptId: siblingId,
+    source: { ...input.source, attemptId: siblingId },
+  });
+  void sibling.catch(() => {});
+  await until(() => f.registry.reservations[1]!.state === "RUNNING");
+
+  f.emit({ category: "environment_fault", analysis: null, diagnostic: "", sourceDigest: null, synthesisDigest: null });
+  expect((await f.completion).kind).toBe("environment_fault");
+  await until(() => f.registry.environment.status === "blocked");
+  expect(transport.ended).toBe(false);
+  expect(f.registry.reservations[1]!.state).toBe("RUNNING");
+
+  await f.manager.poll();
+  expect(f.registry.environment.onlineLanes).toBe(0);
+  f.registry.reserve("new-attempt");
+  const newAttempt = { ...input, attemptId: "new-attempt", source: { ...input.source, attemptId: "new-attempt" } };
+  await expect(f.manager.execute(newAttempt)).rejects.toThrow(
+    "No reconciled compatible session for this remote assignment",
+  );
+  expect(transport.messages.filter((message) => message.type === "start")).toHaveLength(2);
+
+  f.registry.probes.push({
+    environmentId: "remote",
+    configurationRevision: 2,
+    generation: 1,
+    kind: "test",
+    requestedAt: new Date().toISOString(),
+  });
+  await f.manager.poll();
+  await until(() => f.registry.probes.length === 0);
+  expect(f.registry.environment.status).toBe("blocked");
+  expect(transport.ended).toBe(false);
+  const heartbeat = {
+    version: 1 as const,
+    type: "heartbeat" as const,
+    attemptId: siblingId,
+    descriptorDigest: f.registry.reservations[1]!.descriptorDigest!,
+    agentIncarnation: "incarnation",
+    supervisorSequence: 1,
+    authorizationRemainingMs: 1000,
+  };
+  transport.emit({ ...heartbeat, agentIncarnation: "replacement-incarnation" });
+  transport.emit(heartbeat);
+  await until(() => transport.messages.some((message) => message.type === "authorize"));
+  expect(f.heartbeats).toEqual([siblingId]);
+  expect(transport.messages.filter((message) => message.type === "authorize")).toEqual([
+    expect.objectContaining({ attemptId: siblingId, agentIncarnation: "incarnation" }),
+  ]);
+  await transport.close();
+  await until(() => f.registry.reservations[1]!.state === "UNRESOLVED");
+  await Bun.sleep(3);
+  await f.manager.poll();
+  await until(() => f.registry.reservations[1]!.state === "RUNNING");
+  await until(() => f.registry.environment.status === "blocked");
+  expect(f.registry.environment.onlineLanes).toBe(0);
+  await expect(f.manager.execute(newAttempt)).rejects.toThrow(
+    "No reconciled compatible session for this remote assignment",
+  );
+  expect(f.transports).toHaveLength(2);
+  f.transports[1]!.emit({
+    version: 1,
+    type: "result",
+    attemptId: siblingId,
+    descriptorDigest: heartbeat.descriptorDigest,
+    agentIncarnation: heartbeat.agentIncarnation,
+    result,
+    resultDigest: reviewAgentResultDigest(result),
+  });
+  expect((await sibling).kind).toBe("analysis_completed");
+});
+
+test("only a compatible fresh operator probe recovers fault-quarantined admission", async () => {
+  const f = await runningAttempt({ livenessTimeoutMs: 30_000 });
+  f.emit({ category: "environment_fault", analysis: null, diagnostic: "", sourceDigest: null, synthesisDigest: null });
+  expect((await f.completion).kind).toBe("environment_fault");
+  await until(() => f.transports[0]!.messages.some((message) => message.type === "result_ack"));
+  expect(f.transports[0]!.ended).toBe(false);
+
+  const probe = (generation: number) =>
+    f.registry.probes.push({
+      environmentId: "remote",
+      configurationRevision: 2,
+      generation,
+      kind: "test",
+      requestedAt: new Date().toISOString(),
+    });
+  f.agentHello.agentId = "replacement-agent";
+  probe(1);
+  await f.manager.poll();
+  await until(() => f.registry.probes.length === 0);
+  expect(f.transports[0]!.ended).toBe(true);
+  expect(f.transports).toHaveLength(2);
+  expect(f.registry.environment.status).toBe("blocked");
+  expect(f.registry.environment.onlineLanes).toBe(0);
+  expect(f.transports[1]!.messages.map((message) => message.type)).toEqual(["reconcile"]);
+
+  f.agentHello.agentId = "agent";
+  probe(2);
+  await f.manager.poll();
+  await until(() => f.registry.probes.length === 0);
+  expect(f.transports[1]!.ended).toBe(true);
+  expect(f.transports).toHaveLength(3);
+  expect(f.registry.environment.status).toBe("ready");
+  expect(f.registry.environment.onlineLanes).toBe(3);
+});
 
 for (const diagnostic of [
   "not JSON",
@@ -3328,6 +3456,340 @@ test("lost start ACK reconciles existing execution without duplicate start or so
   expect((await completion).kind).toBe("analysis_completed");
   expect(f.transports[1]!.messages.some((message) => message.type === "result_ack")).toBe(false);
 });
+
+test("one lane's source ACK timeout does not detach another lane and replay starts only once", async () => {
+  const registry = new RegistryFixture();
+  const events: { event: string; fields: Readonly<Record<string, unknown>> }[] = [];
+  let slowInventories = 0;
+  let slowSourceHash: string | null = null;
+  const starts: string[] = [];
+  const f = fixture({
+    registry,
+    options: {
+      responseTimeoutMs: 100,
+      livenessTimeoutMs: 5_000,
+      logAttemptEvent: (event, fields) => {
+        if (fields.attemptId === "attempt") events.push({ event, fields });
+      },
+    },
+    onMessage: (message, transport) => {
+      if (message.type === "reconcile")
+        transport.emit({
+          version: 1,
+          type: "reconcile_ack",
+          attempts: message.attempts.map((attempt) => ({
+            ...attempt,
+            state: attempt.attemptId === "attempt" ? "preparing" : "running",
+            resultDigest: null,
+          })),
+        });
+      if (message.type === "source_inventory") {
+        const slow = message.descriptor.attemptId === "attempt";
+        if (slow) slowInventories++;
+        transport.emit({
+          version: 1,
+          type: "source_inventory_ack",
+          attemptId: message.descriptor.attemptId,
+          descriptorDigest: message.descriptorDigest,
+          prerequisiteShas: [],
+          preparedSha256: slow ? slowSourceHash : "f".repeat(64),
+        });
+      }
+      if (message.type === "source_begin" && message.attemptId === "attempt") slowSourceHash = message.sha256;
+      if (message.type === "start") {
+        starts.push(message.descriptor.attemptId);
+        transport.emit({
+          version: 1,
+          type: "start_ack",
+          attemptId: message.descriptor.attemptId,
+          descriptorDigest: message.descriptorDigest,
+          state: "running",
+        });
+      }
+    },
+  });
+  await f.manager.poll();
+  await until(() => registry.environment.status === "ready");
+  const abort = new AbortController();
+  const slow = computeInput(await evidence(), abort.signal);
+  registry.reserve();
+  registry.reserve("fast");
+  const completion = f.manager.execute(slow);
+  void completion.catch(() => {});
+  await until(() => f.transports[0]!.messages.some((message) => message.type === "source_end"));
+  void f.manager.execute({ ...slow, attemptId: "fast", source: { ...slow.source, attemptId: "fast" } }).catch(() => {});
+  const fieldsFor = (name: string) => events.filter(({ event }) => event === name).map(({ fields }) => fields);
+  await until(() => starts.includes("fast") && fieldsFor("compute_attempt_first_failure").length > 0);
+  expect(fieldsFor("compute_attempt_first_failure")).toEqual([
+    expect.objectContaining({
+      attemptId: "attempt",
+      attachment: 1,
+      phase: "source_ack",
+      reason: "source_response_timeout",
+    }),
+  ]);
+  expect(f.transports[0]!.ended).toBeFalse();
+  await f.manager.poll();
+  await until(() => starts.includes("attempt"));
+  expect(starts).toEqual(["fast", "attempt"]);
+  expect(slowInventories).toBe(2);
+  expect(f.transports).toHaveLength(1);
+  expect(f.transports[0]!.messages.filter((message) => message.type === "source_begin")).toHaveLength(1);
+  expect(fieldsFor("compute_attempt_first_detach")).toEqual([]);
+  await f.transports[0]!.close();
+  await until(() => fieldsFor("compute_attempt_first_detach").length > 0);
+  abort.abort(new Error("private abort text"));
+  await expect(completion).rejects.toThrow("claim cancelled");
+  expect(fieldsFor("compute_attempt_first_failure")).toHaveLength(1);
+  expect(fieldsFor("compute_attempt_first_detach")).toEqual([
+    expect.objectContaining({ attachment: 1, reason: expect.stringMatching(/^attachment_/) }),
+  ]);
+  expect(fieldsFor("compute_attempt_retired")).toEqual([
+    expect.objectContaining({ attachment: 1, reason: "attempt_signal_aborted" }),
+  ]);
+  expect(JSON.stringify(events)).not.toContain("private abort text");
+});
+
+for (const scenario of ["unknown", "preparing", "unknown_after_heartbeat"] as const) {
+  test(`same-owner reconnect distinguishes safe replay: ${scenario}`, async () => {
+    const state = scenario === "preparing" ? "preparing" : "unknown";
+    const heartbeatBeforeReconcile = scenario !== "unknown";
+    const replayAuthorized = scenario !== "unknown_after_heartbeat";
+    const database = new ParangDatabase(":memory:");
+    const repositories = seedControllerAttempt(database, descriptorDigest, false);
+    database.sqlite.exec(`UPDATE compute_environment_reservations SET state='RESERVED',descriptor_digest=NULL,
+      configuration_json=json_set(configuration_json,'$.effectiveExecutionMode','native')`);
+    const store = repositories.computeEnvironments;
+    const replayStates: ComputeReservation["state"][] = [];
+    const heartbeatStates: ComputeReservation["state"][] = [];
+    const inventoryAttachments: unknown[] = [];
+    let first: TransportFixture | undefined;
+    let inventories = 0;
+    const f = fixture({
+      options: {
+        ...controllerCallbacks(repositories),
+        logAttemptEvent: (event, fields) => {
+          if (event === "compute_attempt_phase" && fields.phase === "inventory")
+            inventoryAttachments.push(fields.attachment);
+        },
+        heartbeat: (job, claim, evidence) => {
+          heartbeatStates.push(store.listReservations()[0]!.state);
+          return repositories.heartbeatRemoteReviewJob(job, claim, evidence);
+        },
+      },
+      onMessage: (message, transport) => {
+        if (message.type === "reconcile") {
+          first ??= transport;
+          const attempt = message.attempts[0];
+          if (attempt && heartbeatBeforeReconcile)
+            transport.emit({
+              ...attempt,
+              version: 1,
+              type: "heartbeat",
+              agentIncarnation: "incarnation",
+              supervisorSequence: 1,
+              authorizationRemainingMs: 1_000,
+            });
+          transport.emit({
+            version: 1,
+            type: "reconcile_ack",
+            attempts: message.attempts.map((item) => ({ ...item, state, resultDigest: null })),
+          });
+        }
+        if (message.type === "source_inventory") {
+          inventories++;
+          if (transport === first) void transport.close();
+          else replayStates.push(store.listReservations()[0]!.state);
+        }
+      },
+    });
+    try {
+      await f.manager.poll();
+      await until(() => store.get("remote")?.status === "ready");
+      const completion = f.manager.execute(computeInput(await evidence()));
+      void completion.catch(() => {});
+      await until(() => inventories === 1 && store.listReservations()[0]?.state === "UNRESOLVED");
+      await Bun.sleep(3);
+      await f.manager.poll();
+      await until(() =>
+        replayAuthorized
+          ? inventories === 2
+          : database.sqlite
+              .query<{ diagnostic: string }, []>(
+                "SELECT diagnostic FROM compute_environment_observations WHERE environment_id='remote'",
+              )
+              .get()?.diagnostic === "Waiting for unresolved executions to drain",
+      );
+      expect(replayStates).toEqual(replayAuthorized ? ["DISPATCHING"] : []);
+      expect(inventoryAttachments).toEqual(replayAuthorized ? [1, 2] : [1]);
+      expect(heartbeatStates).toEqual(heartbeatBeforeReconcile ? ["UNRESOLVED"] : []);
+      expect(store.listReservations()[0]?.attemptHeartbeatAt !== null).toBe(heartbeatBeforeReconcile);
+      expect(store.listReservations()[0]?.startedAt).toBeNull();
+      const replay = f.transports[1]!.messages.map((message) => message.type);
+      expect(replay).not.toContain("cancel");
+      expect(replay).not.toContain("start");
+      expect(replay.includes("authorize")).toBe(heartbeatBeforeReconcile);
+      expect(replay.includes("source_inventory")).toBe(replayAuthorized);
+    } finally {
+      await f.manager.stop();
+      database.close();
+    }
+  });
+}
+
+for (const scenario of [
+  "supervisor",
+  "expired_pre_start",
+  "operator_stop",
+  "retained_result",
+  "unknown_inventory",
+] as const) {
+  test(`reconciliation distinguishes physical drain from terminal no-result: ${scenario}`, async () => {
+    const database = new ParangDatabase(":memory:");
+    const repositories = seedControllerAttempt(database, descriptorDigest, false);
+    database.sqlite.exec(`UPDATE compute_environment_reservations SET state='RESERVED',descriptor_digest=NULL,
+      configuration_json=json_set(configuration_json,'$.effectiveExecutionMode','native')`);
+    const store = repositories.computeEnvironments;
+    const log: { event: string; fields: Readonly<Record<string, unknown>> }[] = [];
+    const drainReceipt = {
+      attemptId: "attempt",
+      environmentId: "remote",
+      agentId: "agent",
+      agentIncarnation: "incarnation",
+      evidence:
+        scenario === "expired_pre_start" || scenario === "retained_result" ? "not_started" : "supervisor_drained",
+    } as const;
+    let digest = "";
+    let snapshots = 0;
+    let positiveProofs = 0;
+    const expected = {
+      supervisor: { state: "FAILED", code: "remote_drained_without_result" },
+      expired_pre_start: { state: "FAILED", code: "remote_not_started" },
+      operator_stop: { state: "CANCELLED", code: "cancelled_by_dashboard" },
+      retained_result: { state: "RUNNING", code: null },
+      unknown_inventory: { state: "RUNNING", code: null },
+    }[scenario];
+    const f = fixture({
+      options: {
+        ...controllerCallbacks(repositories),
+        logAttemptEvent: (event, fields) => log.push({ event, fields }),
+        convergeRemoteReviewDrain: (proof) => {
+          expect(proof.noResult).toBeTrue();
+          positiveProofs++;
+          return repositories.convergeRemoteReviewDrain(proof);
+        },
+      },
+      onMessage: (message, transport) => {
+        if (message.type === "reconcile") {
+          snapshots++;
+          transport.emit({
+            version: 1,
+            type: "reconcile_ack",
+            attempts: message.attempts.map((item) =>
+              scenario === "unknown_inventory"
+                ? { ...item, state: "unknown", resultDigest: null }
+                : {
+                    ...item,
+                    state: "drained",
+                    resultDigest: scenario === "retained_result" ? reviewAgentResultDigest(result) : null,
+                    drainReceipt: { ...drainReceipt, descriptorDigest: item.descriptorDigest },
+                  },
+            ),
+          });
+          if (message.attempts.length && scenario === "retained_result")
+            transport.emit({
+              version: 1,
+              type: "result",
+              attemptId: "attempt",
+              descriptorDigest: digest,
+              agentIncarnation: "incarnation",
+              result,
+              resultDigest: reviewAgentResultDigest(result),
+            });
+        }
+        if (message.type === "source_inventory") {
+          digest = message.descriptorDigest;
+          if (scenario === "supervisor")
+            transport.emit({
+              version: 1,
+              type: "heartbeat",
+              attemptId: "attempt",
+              descriptorDigest: digest,
+              agentIncarnation: "incarnation",
+              supervisorSequence: 1,
+              authorizationRemainingMs: 1_000,
+            });
+        }
+      },
+    });
+    const job = () => database.sqlite.query("SELECT state,completion_code,retry_not_before FROM review_jobs").get();
+    try {
+      await f.manager.poll();
+      await until(() => store.get("remote")?.status === "ready");
+      const abort = new AbortController();
+      const completion = f.manager.execute(computeInput(await evidence(), abort.signal));
+      void completion.catch(() => {});
+      await until(() => digest !== "");
+      if (scenario === "supervisor") await until(() => store.listReservations()[0]?.attemptHeartbeatAt !== null);
+      if (scenario === "expired_pre_start") {
+        database.sqlite.exec("UPDATE review_jobs SET lease_expires_at='2000-01-01T00:00:00.000Z'");
+        abort.abort(new Error("private abort text"));
+        await expect(completion).rejects.toThrow("claim cancelled");
+      }
+      if (scenario === "operator_stop") {
+        expect(repositories.cancelReviewJobById("job", "cancelled_by_dashboard")).toBe("cancelled");
+        abort.abort();
+      }
+      f.transports[0]!.emit({
+        version: 1,
+        type: "cancel_ack",
+        attemptId: "attempt",
+        descriptorDigest: digest,
+        state: "drained",
+        drainReceipt: { ...drainReceipt, descriptorDigest: digest },
+      });
+      await until(() => store.listReservations()[0]?.state === "RELEASED");
+      expect(positiveProofs).toBe(0);
+      if (scenario === "supervisor") {
+        // Delayed preparation ACK does not restore dispatch after physical drain.
+        f.transports[0]!.emit({
+          version: 1,
+          type: "source_inventory_ack",
+          attemptId: "attempt",
+          descriptorDigest: digest,
+          prerequisiteShas: [],
+          preparedSha256: "f".repeat(64),
+        });
+        await f.manager.waitForAttemptPreparation("attempt");
+        expect(f.transports[0]!.messages.some((message) => message.type === "start")).toBeFalse();
+      }
+      expect(job()).toEqual({
+        state: scenario === "operator_stop" ? "CANCELLED" : "RUNNING",
+        completion_code: scenario === "operator_stop" ? "cancelled_by_dashboard" : null,
+        retry_not_before: null,
+      });
+      await f.manager.poll();
+      await until(() => snapshots === 2 && store.get("remote")?.status === "ready");
+      if (expected.code !== null) await until(() => positiveProofs === 1);
+      if (scenario === "supervisor") await expect(completion).rejects.toThrow("drained without a result");
+      if (scenario === "retained_result") expect((await completion).kind).toBe("analysis_completed");
+      expect(positiveProofs).toBe(expected.code === null ? 0 : 1);
+      expect(job()).toEqual({ state: expected.state, completion_code: expected.code, retry_not_before: null });
+      expect(store.listReservations()[0]?.startedAt).toBeNull();
+      expect(store.listReservations()[0]?.acceptedAt).toBeNull();
+      expect(
+        f.transports[0]!.messages.some((message) => message.type === "start" || message.type === "result_ack"),
+      ).toBeFalse();
+      expect(JSON.stringify(log)).not.toContain("private abort text");
+      expect(log.filter(({ event }) => event === "compute_attempt_first_failure")).toHaveLength(
+        scenario === "retained_result" || scenario === "unknown_inventory" ? 0 : 1,
+      );
+    } finally {
+      await f.manager.stop();
+      database.close();
+    }
+  });
+}
 
 test("lost source ACK reuses verified prepared receipt and starts exactly once", async () => {
   const registry = new RegistryFixture();

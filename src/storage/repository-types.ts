@@ -387,6 +387,20 @@ export type ReviewCompletionKind =
 
 export type ReviewCompletionRetry = "none" | "controller" | "publication" | "defer";
 
+/** Evidence verified by the coordinator against the original authenticated journal owner. */
+export interface RemoteReviewDrainConvergence {
+  readonly claimToken: string;
+  readonly jobId: string;
+  readonly attemptId: string;
+  readonly environmentId: string;
+  readonly agentId: string;
+  readonly agentIncarnation: string;
+  readonly descriptorDigest: string;
+  readonly evidence: "supervisor_drained" | "not_started";
+  /** Explicit retained-result absence from drained inventory or a durable unknown-attempt fence. */
+  readonly noResult: boolean;
+}
+
 /** Closed, durable execution disposition.  `detail` is bounded by storage. */
 export interface ReviewCompletion {
   readonly kind: ReviewCompletionKind;

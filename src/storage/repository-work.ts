@@ -46,6 +46,7 @@ import type {
   PullRequestNoticeKind,
   PullRequestNoticeState,
   PullRequestNoticeSubject,
+  RemoteReviewDrainConvergence,
   RetryReviewOutcome,
   ReviewCompletion,
   ReviewDescriptionProjection,
@@ -756,6 +757,9 @@ const DASHBOARD_EXECUTION_DIAGNOSES = new Map<string, string>([
   ["cancelled_by_chat", "Stopped from chat."],
   ["operator_stopped", "Stopped by the operator."],
   ["claim_cancelled", "Review execution was cancelled."],
+  ["controller_context_lost", "The controller no longer owned validation for this review attempt."],
+  ["remote_not_started", "The remote attempt ended without starting a supervised process or producing a result."],
+  ["remote_drained_without_result", "The remote supervisor drained without a review result."],
   ["lease_expired", "Worker lease expired before review execution completed."],
   ["superseded_evidence_epoch", "Review evidence changed; this attempt was superseded."],
   ["head_changed", "Pull request head changed after admission."],
@@ -7687,7 +7691,7 @@ export class RepositoryWork extends RepositoryLifecycle {
     );
   }
 
-  /** A restarted controller has no validator/result consumer for this exact attempt. Never release its lane here. */
+  /** Retire a claim without a validator/result consumer. This says nothing about remote execution or result absence. */
   cancelUnrestoredComputeAttempt(jobId: string, claimToken: string): boolean {
     return this.database.transaction(() => {
       if (this.hasFencedReviewPost(jobId)) return false;
@@ -7705,9 +7709,63 @@ export class RepositoryWork extends RepositoryLifecycle {
       if (changed === null) return false;
       this.database.sqlite
         .query(`UPDATE review_runs SET state='CANCELLED',finished_at=?,error='controller_context_lost',
-        outcome_kind='operator_stopped',outcome_code='controller_context_lost',phase='operator'
+        outcome_kind='claim_cancelled',outcome_code='controller_context_lost',phase='reconciliation'
         WHERE id=? AND job_id=? AND state='RUNNING'`)
         .run(timestamp, claimToken, jobId);
+      return true;
+    });
+  }
+
+  /** Terminalize the exact current claim only on positive physical termination and no-result evidence. */
+  convergeRemoteReviewDrain(input: RemoteReviewDrainConvergence): boolean {
+    if (
+      input.attemptId !== input.claimToken ||
+      input.environmentId === "local" ||
+      input.noResult !== true ||
+      (input.evidence !== "not_started" && input.evidence !== "supervisor_drained")
+    )
+      return false;
+    const { jobId, claimToken, evidence } = input;
+    const code = evidence === "not_started" ? "remote_not_started" : "remote_drained_without_result";
+    return this.database.transaction(() => {
+      const exact = this.database.sqlite
+        .query<
+          { job_state: JobState; run_state: JobState; job_claim: string | null; run_code: string | null },
+          [string, string, string, string, string, string]
+        >(`SELECT j.state AS job_state,j.claim_token AS job_claim,run.state AS run_state,run.outcome_code AS run_code
+        FROM compute_environment_reservations r
+        JOIN review_runs run ON run.id=r.claim_token AND run.job_id=r.job_id
+        JOIN review_jobs j ON j.id=r.job_id AND j.evidence_epoch IS run.evidence_epoch
+          AND j.request_epoch IS run.request_epoch AND j.ci_fingerprint IS run.ci_fingerprint
+        WHERE r.claim_token=? AND r.job_id=? AND r.environment_id=? AND r.agent_id=?
+          AND r.agent_incarnation=? AND r.descriptor_digest=? AND r.state NOT IN ('RESERVED','RESULT_ACCEPTED')
+          AND r.accepted_at IS NULL AND r.result_digest IS NULL AND r.seal_identity_digest IS NULL
+          AND NOT EXISTS (SELECT 1 FROM compute_negative_result_receipts n WHERE n.claim_token=r.claim_token)
+          AND NOT EXISTS (SELECT 1 FROM compute_orphan_result_receipts o WHERE o.claim_token=r.claim_token)
+          AND NOT EXISTS (SELECT 1 FROM remote_worktree_custody c WHERE c.claim_token=r.claim_token
+            AND c.result_digest IS NOT NULL)`)
+        .get(claimToken, jobId, input.environmentId, input.agentId, input.agentIncarnation, input.descriptorDigest);
+      if (!exact || this.hasFencedReviewPost(jobId)) return false;
+      if (exact.job_state === "FAILED" && exact.run_state === "FAILED" && exact.run_code === code)
+        return this.computeEnvironments.recordReservationDrain(claimToken, input);
+      if (exact.job_state !== "RUNNING" || exact.job_claim !== claimToken || exact.run_state !== "RUNNING")
+        return false;
+      // Expiry does not prevent revoking an otherwise-current claim: this transition
+      // cannot renew it, reuse its seal, queue a retry, or give authority to a successor.
+      if (!this.computeEnvironments.recordReservationDrain(claimToken, input)) return false;
+      const timestamp = now();
+      const job = this.database.sqlite
+        .query(`UPDATE review_jobs SET state='FAILED',finished_at=?,error=?,completion_code=?,retry_not_before=NULL,
+        heartbeat_at=NULL,lease_expires_at=NULL,claim_token=NULL
+        WHERE id=? AND state='RUNNING' AND claim_token=? RETURNING id`)
+        .get(timestamp, code, code, jobId, claimToken);
+      if (job === null) throw new Error("Remote drain lost its exact job transition");
+      const run = this.database.sqlite
+        .query(`UPDATE review_runs SET state='FAILED',finished_at=?,error=?,outcome_kind='runtime_failure',
+        outcome_code=?,phase='reconciliation' WHERE id=? AND job_id=? AND state='RUNNING' RETURNING id`)
+        .get(timestamp, code, code, claimToken, jobId);
+      if (run === null) throw new Error("Remote drain lost its exact run transition");
+      this.notifyReviewFailed(jobId, code, timestamp);
       return true;
     });
   }
@@ -8072,14 +8130,13 @@ export class RepositoryWork extends RepositoryLifecycle {
       )
         return "revoked";
       const reservation = this.database.sqlite
-        .query<
-          { state: string; attempt_supervisor_sequence: number | null },
-          string[]
-        >(`SELECT r.state,r.attempt_supervisor_sequence
+        .query<{ attempt_supervisor_sequence: number | null }, string[]>(`SELECT r.attempt_supervisor_sequence
         FROM compute_environment_reservations r
         JOIN compute_environment_observations o ON o.environment_id=r.environment_id AND o.agent_incarnation=r.agent_incarnation
         WHERE r.claim_token=? AND r.job_id=? AND r.environment_id=? AND r.agent_incarnation=? AND r.descriptor_digest=?
-          AND r.state IN ('DISPATCHING','RUNNING','RESULT_ACCEPTED')`)
+          -- An authenticated supervisor may report before the reconnect inventory arrives.
+          -- Renew the exact live claim without interpreting heartbeat as a start ACK.
+          AND r.state IN ('DISPATCHING','RUNNING','RESULT_ACCEPTED','UNRESOLVED')`)
         .get(claimToken, jobId, evidence.environmentId, evidence.agentIncarnation, evidence.descriptorDigest);
       if (!reservation) return "revoked";
       if (!this.hasLiveReviewClaim(jobId, claimToken)) return this.reviewHeartbeatFailure(jobId, claimToken, timestamp);

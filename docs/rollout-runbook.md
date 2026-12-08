@@ -1196,6 +1196,19 @@ parang update --rollback [--backup <id>] [--now]
 Without `--yes` it asks for confirmation, which needs a terminal (otherwise:
 `No terminal to confirm on; pass --yes`). `--json` prints the result as JSON.
 
+### Diagnosing a remote attempt without a result
+
+Correlate the run ID with the reservation's claim token and the resident journal's attempt ID. Compare descriptor, environment and agent identity before interpreting timestamps; a later attempt on the same PR is not the same execution. Read the first attempt-scoped failure in the worker journal, not just the last environment observation. Check these facts separately:
+
+- A descriptor records what was offered. A supervisor heartbeat can come from Git source preparation. Neither records a review start.
+- `not_started` proves no supervised child launched; `supervisor_drained` proves physical termination. Neither receipt by itself says whether the resident recorded a result or whether logical start admission occurred. Reconciliation checks the resident's terminal record and result digest separately. An absent row (`unknown`) is not a no-result receipt.
+- An `environment_fault` blocks new placement on that worker session. It does not cancel healthy siblings. An ordinary reconnect can resume supervision without restoring placement. Once outstanding supervision and delivery are finished, request a fresh operator probe; admission requires a compatible agent and successful journal reconciliation.
+- A matching accepted or negative result has its own receipt. Drain alone is not permission to acknowledge a result, publish, retry, or delete a checkout. Inspect custody separately.
+
+In the worker journal, filter `component=remote-review` by `attemptId`. `compute_attempt_phase` identifies the attachment and dispatch stage; compare `compute_attempt_first_failure`, `compute_attempt_first_detach` and `compute_attempt_retired` rather than assuming the last disconnect caused the failure. Lease expiry on a first event describes the then-current claim; null means there was no matching running claim. GitHub read and controller source failures can occur before a descriptor exists (`remote review preparation failed`). On the resident, `agent_preparation_failures` in its private `attempts.sqlite` records only the first local inventory, transfer I/O or import failure for the exact descriptor, with a fixed category and local observation time in epoch milliseconds. These records contain no exception text or source bytes. A missing diagnostic is not proof the stage succeeded, and none of these logs grants execution or publication authority.
+
+In [#246](https://github.com/snowykr/parang/issues/246#issuecomment-7507507091), six final v0.5.0 attempts were cancelled without a recorded start. Three had supervisor heartbeats and `supervisor_drained` (#7970, #7934, #7835); the other three had `not_started` and no heartbeat (#7969, #8026, #8196). The worker did not restart. Those records establish neither six model failures nor which transport frame, timeout or lease event came first. Historical rows are not reclassified by this fix.
+
 ### Compute-environment cutover
 
 **Current procedure (schema 106 and newer):** do not use an old updater or the

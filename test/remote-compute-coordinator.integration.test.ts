@@ -101,6 +101,7 @@ if (process.env[remoteComputeIntegrationFlag] === "1") {
       readNegativeResult: (token) => repositories.readNegativeComputeResult(token),
       recordNegativeResult: (receipt) => repositories.recordNegativeComputeResult(receipt),
       cancelUnrestoredAttempt: (jobId, token) => repositories.cancelUnrestoredComputeAttempt(jobId, token),
+      convergeRemoteReviewDrain: (proof) => repositories.convergeRemoteReviewDrain(proof),
       readOrphanResult: (token) => repositories.readOrphanComputeResult(token),
       recordOrphanResult: (receipt) => repositories.recordOrphanComputeResult(receipt),
       pollIntervalMs: 25,
