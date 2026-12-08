@@ -9,6 +9,8 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-08
+
 ### Added
 
 - A single review queue can now run local and SSH workers concurrently. Configure per-worker priority and capacity with `parang env` or **Settings → Manage workers**. Offline workers retain their configuration and can rejoin without creating a second review. SSH workers can run on native Linux or Ubuntu under Windows OpenSSH/WSL2; only the controller publishes to GitHub (#233).
