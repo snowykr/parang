@@ -56,6 +56,7 @@ import {
 import { isReviewObjectDrainUnresolved } from "./review-object-transfer.js";
 
 const ENVIRONMENT_FAULT_DIAGNOSTIC = "Executor reported an environment fault";
+const SOURCE_DRAIN_DIAGNOSTIC = "Controller source process drain is unresolved; staging retained:";
 // ReviewAgentJournal allows at most 32 occupied lanes per environment.
 const MAX_RESIDENT_ORPHANS = 32;
 
@@ -142,7 +143,6 @@ interface Session {
   lastReconcile: number;
   lastDrainInventoryClaim?: string;
   seenSequences: Map<string, number>;
-  heldSourceRoot?: string;
   journalReconciled?: boolean;
   readonly retainedAcks: Map<string, RemoteReviewDelivery>;
   readonly retainedNegativeAcks: Map<string, RemoteReviewDelivery>;
@@ -178,6 +178,8 @@ export class ComputeSessionManager implements RemoteReviewCompute {
   private readonly sessions = new Map<string, Session>();
   private readonly attempts = new Map<string, Attempt>();
   private readonly sourceWork = new Set<Promise<void>>();
+  // An unresolved local writer outlives its attachment, including session removal and recreation.
+  private readonly heldSourceRoots = new Map<string, string>();
   // Durable CANCELLING survives restart; only this process knows it retired the validator locally.
   private locallyCancelling = new Set<string>();
   // A live drained ACK proves physical drain, but only the journal can
@@ -370,6 +372,20 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           session.environment = environment;
         }
         const probe = this.pendingProbe(session);
+        if (this.heldSourceRoots.has(key)) {
+          // A fresh probe can report the local fault, but no remote response can clear it.
+          const generation = probe?.generation ?? null;
+          if (session.channel)
+            await this.detach(
+              session,
+              SOURCE_DRAIN_DIAGNOSTIC,
+              "blocked",
+              "source_native_drain_unresolved",
+              generation,
+            );
+          else this.observe(session, "blocked", undefined, generation);
+          continue;
+        }
         // A fresh read can confirm the same supported preset after a stale admitted assignment failed.
         if (
           session.admissionIncompatibility?.kind === "preset" &&
@@ -407,6 +423,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           await this.detach(session, "Compute protocol liveness expired", "offline", "attachment_liveness_timeout");
         }
         if (this.stopped) break;
+        if (this.heldSourceRoots.has(key)) continue;
         if (
           session.channel === undefined &&
           !session.connecting &&
@@ -506,6 +523,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     if (
       !reservation ||
       !session?.ready ||
+      this.heldSourceRoots.has(session.key) ||
       !session.channel ||
       !session.hello ||
       session.hello.agentIncarnation !== input.agentIncarnation
@@ -685,7 +703,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
   async send(environmentId: string, message: ReviewAgentMessage): Promise<void> {
     const environment = this.options.store.get(environmentId);
     const session = environment && this.sessions.get(this.key(environmentId, environment));
-    if (!session?.ready || !session.channel)
+    if (!session?.ready || !session.channel || this.heldSourceRoots.has(session.key))
       throw new RemoteReviewEnvironmentError("Compute environment is not reconciled");
     await session.channel.send(message);
   }
@@ -701,7 +719,11 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     status: ComputeEnvironmentObservation["status"],
     diagnostic?: string,
   ): ComputeEnvironmentObservation {
-    if (status === "ready" && session.admissionIncompatibility !== undefined) {
+    const sourceRoot = this.heldSourceRoots.get(session.key);
+    if (sourceRoot !== undefined) {
+      status = "blocked";
+      diagnostic = `${SOURCE_DRAIN_DIAGNOSTIC} ${sourceRoot}`;
+    } else if (status === "ready" && session.admissionIncompatibility !== undefined) {
       status = "blocked";
       diagnostic = `Executor lacks the admitted review ${session.admissionIncompatibility.kind}; correct the configuration or probe to revalidate admission`;
     } else if (status === "ready" && (this.preset === undefined || !session.hello?.presets.includes(this.preset))) {
@@ -755,6 +777,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     this.options.store.recordObservation(session.environment.id, observation);
     // Null is an observation without an applicable probe; undefined retains ordinary probe handling.
     if (status === "reconciling" || probeGeneration === null) return;
+    if (probeGeneration === undefined && this.heldSourceRoots.has(session.key)) return;
     const probe = this.pendingProbe(session);
     if (probe === undefined) return;
     if (probeGeneration !== undefined) {
@@ -768,6 +791,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       !session.admissionQuarantined && session.capabilityProbe?.generation === probeGeneration
         ? probeGeneration
         : undefined;
+    const canAttach = () => !this.stopped && !session.abort.signal.aborted && !this.heldSourceRoots.has(session.key);
     const environment = session.environment;
     const connection = environment.connection;
     if (!connection) throw new Error("Missing SSH connection");
@@ -775,10 +799,12 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     const endpoint = await (this.options.resolveEndpoint ?? resolveComputeSshEndpoint)(connection, {
       signal: session.abort.signal,
     });
+    if (!canAttach()) return;
     if (environment.pinnedHostKey === null) {
       const candidates = await (this.options.discoverHostKeys ?? discoverComputeSshHostKeys)(endpoint, {
         signal: session.abort.signal,
       });
+      if (!canAttach()) return;
       const preference = [
         "ssh-ed25519",
         "ecdsa-sha2-nistp256",
@@ -811,6 +837,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       ...(connection.cacheRoot === undefined ? {} : { cacheRoot: connection.cacheRoot }),
     };
     const probe = await (this.options.probeLanding ?? probeComputeSshLanding)(config, { signal: session.abort.signal });
+    if (!canAttach()) return;
     const snapshots = this.reservations(session)
       .map((row) => row.configuration)
       .filter((configuration) => configuration.effectiveExecutionMode != null);
@@ -832,13 +859,14 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       { ...config, execution: session.execution },
       { signal: session.abort.signal },
     );
+    if (!canAttach()) return;
     delete session.hello;
     session.journalReconciled = false;
     const transport = await (this.options.connect ?? openComputeSshSession)(
       { ...config, entrypoint, execution: session.execution },
       { signal: session.abort.signal },
     );
-    if (this.stopped || session.abort.signal.aborted) {
+    if (!canAttach()) {
       await transport.close();
       return;
     }
@@ -874,6 +902,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         void this.detach(session, "Compute transport disconnected", "offline", this.attachmentFailure(error));
     });
     const hello = await helloPromise;
+    if (session.channel !== channel || !canAttach()) return;
     if (hello.type !== "hello") throw new Error("Missing agent hello");
     if (
       hello.environmentId !== environment.id ||
@@ -891,7 +920,6 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       );
       return;
     }
-    if (session.channel !== channel || this.stopped) return;
     session.hello = hello;
     this.observe(session, "reconciling", "Reconciling authenticated agent journal");
     await this.reconcile(session, probeQuarantine, capabilityProbeGeneration);
@@ -965,7 +993,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     let reconciled = true;
     const seen = new Set<string>();
     for (const remote of message.attempts) {
-      if (this.stopped || session.channel !== channel) return;
+      if (this.stopped || session.channel !== channel || this.heldSourceRoots.has(session.key)) return;
       if (seen.has(remote.attemptId)) throw new Error("Duplicate reconciled attempt");
       seen.add(remote.attemptId);
       const original = reservations.find((row) => row.claimToken === remote.attemptId);
@@ -1140,6 +1168,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         }
       } else reconciled = false;
     }
+    if (this.heldSourceRoots.has(session.key)) return;
     if (reservations.some((row) => !seen.has(row.claimToken)))
       throw new Error("Incomplete agent journal reconciliation");
     if (session.channel !== channel) throw new Error("Attachment changed during reconciliation");
@@ -1150,7 +1179,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     session.retainedNegativeAcks.clear();
     for (const delivery of session.retainedOrphanAcks.values()) await this.sendOrphanAck(session, delivery);
     session.retainedOrphanAcks.clear();
-    if (this.stopped || session.channel !== channel) return;
+    if (this.stopped || session.channel !== channel || this.heldSourceRoots.has(session.key)) return;
     if (reconciled) {
       if (probeQuarantine) delete session.admissionQuarantined;
       if (
@@ -1784,7 +1813,8 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         }
       }
       if (task.settled || this.stopped) return;
-      if (session.channel === channel) await this.dispatch(session, channel, task);
+      if (session.channel === channel && !this.heldSourceRoots.has(session.key))
+        await this.dispatch(session, channel, task);
       else if (!task.dispatchFenced) throw new RemoteReviewPreparationError("assignment_unavailable");
     });
     this.preparation.set(task.input.attemptId, operation);
@@ -1801,12 +1831,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         }
       } else if (isReviewObjectDrainUnresolved(error)) {
         this.traceAttemptFailure(task, "source_native_drain_unresolved");
-        await this.detach(
-          session,
-          `Controller source process drain is unresolved; staging retained: ${session.heldSourceRoot ?? "unknown"}`,
-          "blocked",
-          "source_native_drain_unresolved",
-        );
+        await this.detach(session, `${SOURCE_DRAIN_DIAGNOSTIC} unknown`, "blocked", "source_native_drain_unresolved");
       } else if (!this.stopped && !task.settled && session.channel === channel) {
         if (error instanceof Error && error.message === "Compute protocol response timed out") {
           this.traceAttemptFailure(task, "source_response_timeout");
@@ -1956,7 +1981,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       await channel.send({ version: 1, type: "start", descriptor: task.descriptor, descriptorDigest: task.digest });
     } catch (error) {
       held = isReviewObjectDrainUnresolved(error);
-      if (held && root !== undefined) session.heldSourceRoot = root;
+      if (held && root !== undefined) this.heldSourceRoots.set(session.key, root);
       throw error;
     } finally {
       if (!held && root !== undefined) await rm(root, { recursive: true, force: true });
@@ -1966,6 +1991,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     if (
       this.stopped ||
       session.channel !== channel ||
+      this.heldSourceRoots.has(session.key) ||
       task.settled ||
       !this.options.hasLiveClaim(task.input.jobId, task.input.attemptId)
     )
@@ -2082,6 +2108,10 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     probeGeneration?: number | null,
   ): Promise<void> {
     const channel = session.channel;
+    if (this.heldSourceRoots.has(session.key)) {
+      status = "blocked";
+      if (reason !== "source_native_drain_unresolved") probeGeneration = null;
+    }
     // A hard block may arrive after the probe's attach returns with an unresolved journal.
     // Only the started probe for this attachment can own that terminal observation.
     if (status === "blocked" && probeGeneration === undefined) {

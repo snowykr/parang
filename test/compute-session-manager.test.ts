@@ -17,6 +17,7 @@ import {
 import { ComputeSessionManager, type ComputeSessionManagerOptions } from "../src/runtime/compute-session-manager.js";
 import { ComputeSshPrerequisiteError, type ComputeSshSession } from "../src/runtime/compute-ssh.js";
 import type { ComputeLanding } from "../src/runtime/compute-wsl.js";
+import { UndrainedCommandError } from "../src/runtime/native-child-process.js";
 import {
   type RemoteReviewComputeInput,
   type RemoteReviewDelivery,
@@ -1283,6 +1284,7 @@ function fixture(
     landing?: ComputeLanding;
     hello?: typeof hello;
     onMessage?: (message: ReviewAgentMessage, transport: TransportFixture) => void;
+    beforeConnect?: (connectionNumber: number) => Promise<void> | undefined;
     options?: Partial<ComputeSessionManagerOptions>;
   } = {},
 ) {
@@ -1312,6 +1314,8 @@ function fixture(
     probeLanding: async () => ({ landing: input.landing ?? native, unavailableDistributions: [] }),
     connect: async (config) => {
       connections.push(config);
+      const connecting = input.beforeConnect?.(connections.length);
+      if (connecting) await connecting;
       const transport = new TransportFixture((message, session) => {
         if (input.onMessage) input.onMessage(message, session);
         else if (message.type === "reconcile")
@@ -1769,15 +1773,18 @@ for (const retry of ["restored", "transient failure", "unresolved journal"] as c
   });
 }
 
-for (const probeState of ["deferred", "started", "superseded"] as const) {
-  test(`native source drain blocks admission and settles only the started capability probe: ${probeState}`, async () => {
+for (const probeState of ["deferred", "connecting", "started", "superseded"] as const) {
+  test(`native source drain blocks admission across capability probe states: ${probeState}`, async () => {
     const before = new Set(await readdir(tmpdir()));
     const entered = Promise.withResolvers<void>();
     const finish = Promise.withResolvers<void>();
+    const finishConnect = Promise.withResolvers<void>();
     const agentHello = { ...hello };
+    const sameOwner = probeState === "deferred" || probeState === "connecting";
     let preset = "review-luna";
     const f = fixture({
       hello: agentHello,
+      beforeConnect: (number) => (probeState === "connecting" && number === 2 ? finishConnect.promise : undefined),
       options: {
         readPreset: async () => preset,
         livenessTimeoutMs: 30_000,
@@ -1787,9 +1794,7 @@ for (const probeState of ["deferred", "started", "superseded"] as const) {
         sourceGit: async () => {
           entered.resolve();
           await finish.promise;
-          const error = new Error("Fixture supervisor did not certify native drain");
-          error.name = "UndrainedCommandError";
-          throw error;
+          throw new UndrainedCommandError("Fixture supervisor did not certify native drain");
         },
       },
       onMessage: (message, transport) => {
@@ -1797,7 +1802,22 @@ for (const probeState of ["deferred", "started", "superseded"] as const) {
           transport.emit({
             version: 1,
             type: "reconcile_ack",
-            attempts: message.attempts.map((attempt) => ({ ...attempt, state: "unknown", resultDigest: null })),
+            attempts: message.attempts.map((attempt) => ({
+              ...attempt,
+              state: probeState === "connecting" ? "drained" : sameOwner ? "preparing" : "unknown",
+              resultDigest: null,
+              ...(probeState === "connecting"
+                ? {
+                    drainReceipt: {
+                      ...attempt,
+                      environmentId: hello.environmentId,
+                      agentId: hello.agentId,
+                      agentIncarnation: hello.agentIncarnation,
+                      evidence: "supervisor_drained" as const,
+                    },
+                  }
+                : {}),
+            })),
           });
         if (message.type === "source_inventory")
           transport.emit({
@@ -1826,11 +1846,16 @@ for (const probeState of ["deferred", "started", "superseded"] as const) {
       const original = f.transports[0]!;
       const dispatched = f.registry.reservations[0]!;
       expect(dispatched.state).toBe("DISPATCHING");
-      preset = "review-sol";
+      if (!sameOwner) preset = "review-sol";
       f.registry.reserve("new-attempt");
-      await expect(f.manager.execute({ ...input, attemptId: "new-attempt", preset })).rejects.toMatchObject({
-        reason: "assignment_incompatible",
-      });
+      await expect(
+        f.manager.execute({
+          ...input,
+          attemptId: "new-attempt",
+          preset,
+          ...(sameOwner ? { policyDigest: "f".repeat(64) } : {}),
+        }),
+      ).rejects.toMatchObject({ reason: "assignment_incompatible" });
       const request = (generation: number) => {
         f.registry.probes = [
           {
@@ -1845,13 +1870,16 @@ for (const probeState of ["deferred", "started", "superseded"] as const) {
       if (probeState !== "deferred") {
         await original.close();
         await until(() => f.registry.reservations[0]!.state === "UNRESOLVED");
-        agentHello.agentIncarnation = "replacement-incarnation";
+        if (!sameOwner) agentHello.agentIncarnation = "replacement-incarnation";
       }
       request(1);
       await f.manager.poll();
       if (probeState === "deferred") {
         expect(f.transports).toHaveLength(1);
         expect(original.ended).toBe(false);
+      } else if (probeState === "connecting") {
+        await until(() => f.connections.length === 2);
+        expect(f.transports).toHaveLength(1);
       } else {
         await until(() => f.registry.observations.at(-1)?.diagnostic === "Waiting for unresolved executions to drain");
         expect(f.transports).toHaveLength(2);
@@ -1879,12 +1907,23 @@ for (const probeState of ["deferred", "started", "superseded"] as const) {
       expect(f.registry.probes.map(({ generation }) => generation)).toEqual(
         probeState === "started" ? [] : [probeState === "superseded" ? 2 : 1],
       );
-      if (probeState === "started") {
-        await f.manager.poll();
-        expect(f.transports).toHaveLength(2);
+      if (probeState === "connecting") {
+        finishConnect.resolve();
+        await until(() => f.transports[1]?.ended === true || f.registry.probes.length === 0);
+        expect(f.registry.observations.slice(observationsBeforeDrain).some(({ ready }) => ready)).toBe(false);
+        expect(f.transports[1]!.messages).toEqual([]);
+        expect(f.registry.probes.map(({ generation }) => generation)).toEqual([1]);
       }
-      expect(f.registry.environment.onlineLanes).toBe(0);
+      const transportCount = f.transports.length;
+      await f.manager.poll();
+      await until(() => f.registry.probes.length === 0);
       expect(f.registry.observations.slice(observationsBeforeDrain).some(({ ready }) => ready)).toBe(false);
+      expect(f.registry.environment.status).toBe("blocked");
+      expect(f.registry.environment.onlineLanes).toBe(0);
+      expect(f.transports).toHaveLength(transportCount);
+      await expect(f.manager.execute({ ...input, attemptId: "new-attempt" })).rejects.toMatchObject({
+        reason: "assignment_unavailable",
+      });
       expect(f.registry.reservations[0]).toMatchObject({
         state: "UNRESOLVED",
         agentIncarnation: dispatched.agentIncarnation,
@@ -1895,6 +1934,7 @@ for (const probeState of ["deferred", "started", "superseded"] as const) {
       expect((await lstat(staging)).isDirectory()).toBe(true);
     } finally {
       finish.resolve();
+      finishConnect.resolve();
     }
   });
 }
