@@ -105,7 +105,7 @@ test("environment controls are authenticated, origin-checked, read-only on GET, 
         }),
       );
     const revision = store.get("local")!.revision;
-    const edit = { action: "update", id: "local", expectedRevision: revision, patch: { laneLimit: 0 } };
+    const edit = { action: "update", id: "local", expectedRevision: revision, patch: { laneLimit: 10 } };
     expect((await dashboard(new Request(url))).status).toBe(401);
     expect((await post(edit, { origin: "https://evil.test" })).status).toBe(403);
     expect((await post(edit, { "content-type": "text/plain" })).status).toBe(400);
@@ -123,13 +123,28 @@ test("environment controls are authenticated, origin-checked, read-only on GET, 
     expect(writes).toBe(0);
     expect(store.get("local")!.revision).toBe(revision);
     expect((await post(edit)).status).toBe(200);
-    expect((await post(edit)).status).toBe(409);
+    const savedRevision = store.get("local")!.revision;
+    expect(savedRevision).toBeGreaterThan(revision);
+    const drain = { ...edit, patch: { laneLimit: 0 } };
+    const conflict = await post(drain);
+    expect(conflict.status).toBe(409);
+    expect(await conflict.json()).toMatchObject({ code: "environment_conflict" });
+    expect((await (await read()).json()).environments[0]).toMatchObject({
+      label: initial.environments[0].label,
+      enabled: initial.environments[0].enabled,
+      priority: initial.environments[0].priority,
+      laneLimit: 10,
+      configuredLanes: 10,
+      onlineLanes: 0,
+      revision: savedRevision,
+    });
+    expect((await post({ ...drain, expectedRevision: savedRevision })).status).toBe(200);
     expect((await (await read()).json()).environments[0]).toMatchObject({
       laneLimit: 0,
       configuredLanes: 0,
       onlineLanes: 0,
     });
-    expect(writes).toBe(2);
+    expect(writes).toBe(3);
   } finally {
     database.close();
   }
@@ -3872,28 +3887,31 @@ test("dashboard webhook toggle is strict, same-origin, and reports convergence",
   ).toBe(403);
 });
 
-test("worker form values retain explicit zero and do not coerce blank capacity to zero", async () => {
+test("worker patches distinguish blank capacity, explicit zero, and cleared SSH overrides", async () => {
   const page = await (
     await handler()(new Request("http://localhost/dashboard", { headers: { authorization: auth } }))
   ).text();
   const script = page.match(/<script>([\s\S]*)<\/script>/)![1]!;
-  const start = script.indexOf("function environmentValues("),
-    end = script.indexOf("async function environmentMutation(", start);
-  const values = new Function(`${script.slice(start, end)};return environmentValues;`)();
+  const start = script.indexOf("const environmentConnectionFields=");
+  const end = script.indexOf("function environmentMessage(", start);
+  if (start === -1 || end === -1) throw new Error("Worker form helpers are missing");
+  const patch = new Function(`${script.slice(start, end)};return environmentPatch;`)();
+  // valueAsNumber returns NaN for blank number inputs and zero for a typed 0.
   const fields = {
-    label: { value: "Local" },
-    laneLimit: { value: "" },
-    priority: { value: "0" },
+    label: { value: "Worker" },
+    laneLimit: { valueAsNumber: NaN },
+    priority: { valueAsNumber: 0 },
     enabled: { checked: true },
   };
-  expect(Number.isNaN(values(fields).laneLimit)).toBeTrue();
-  fields.laneLimit.value = "0";
-  expect(values(fields)).toEqual({ label: "Local", laneLimit: 0, priority: 0, enabled: true });
+  const row = { label: "Worker", laneLimit: 3, priority: 0, enabled: true };
+  expect(patch(fields, row)).toEqual({ laneLimit: NaN });
+  fields.laneLimit.valueAsNumber = 0;
+  expect(patch(fields, row)).toEqual({ laneLimit: 0 });
   const sshFields = {
     ...fields,
     host: { value: "worker" },
     user: { value: "" },
-    port: { value: "" },
+    port: { value: "", valueAsNumber: NaN },
     executionMode: { value: "auto" },
     wslDistribution: { value: "" },
     entrypoint: { value: "" },
@@ -3901,13 +3919,11 @@ test("worker form values retain explicit zero and do not coerce blank capacity t
     workspaceRoot: { value: "" },
     cacheRoot: { value: "" },
   };
-  expect(values(sshFields, { host: "worker", user: "custom", port: 2222 }).connection).toEqual({
-    host: "worker",
-    executionMode: "auto",
-    user: null,
-    port: null,
+  const sshRow = { ...row, laneLimit: 0 };
+  expect(patch(sshFields, { ...sshRow, connection: { host: "worker", user: "custom", port: 2222 } })).toEqual({
+    connection: { user: null, port: null },
   });
-  expect(values(sshFields).connection).toEqual({ host: "worker", executionMode: "auto" });
+  expect(patch(sshFields, { ...sshRow, connection: { host: "worker", executionMode: "auto" } })).toEqual({});
 });
 
 test("dashboard refresh keeps capacity read-only while updating active cards", async () => {

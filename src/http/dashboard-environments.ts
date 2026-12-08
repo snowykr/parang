@@ -215,19 +215,289 @@ export function projectComputeEnvironmentList(value: DashboardComputeEnvironment
   };
 }
 
-export const dashboardEnvironmentsHtml = `<section id="review-compute-environments" tabindex="-1" aria-labelledby="environments-title"><div class="section-head"><h2 id="environments-title">Review compute environments</h2><button class="secondary" id="refresh-environments" type="button">Refresh workers</button></div><p class="inline-message">One lane runs one whole review. Zero drains new starts; edits never cancel existing work. Offline limits are saved, not available capacity.</p><p id="environment-hold" class="inline-message" role="status"></p><p id="environment-message" class="inline-message" role="status" aria-live="polite"></p><p id="environment-draft" class="inline-message" role="status"></p><div id="environments"></div><div class="section-head"><h3>Add SSH environment</h3></div><form id="environment-add" class="panel"></form></section>`;
+export const dashboardEnvironmentsHtml = `<section id="review-compute-environments" tabindex="-1" aria-labelledby="environments-title"><div class="section-head"><h2 id="environments-title">Review compute environments</h2><button class="secondary" id="refresh-environments" type="button">Refresh workers</button></div><p id="environment-hold" class="inline-message" role="status" hidden></p><p id="environment-message" class="inline-message" role="status" hidden></p><div id="environments"></div><div class="section-head"><h3 id="environment-add-title">Add SSH environment</h3></div><form id="environment-add" class="panel worker-card form-grid" aria-labelledby="environment-add-title"></form></section>`;
 
 export const dashboardEnvironmentsScript = `
-let environmentSequence=0,environmentEditing=false,environmentEditSequence=0,environmentInFlight=0;const environmentDirty=new Set();
+let environmentSequence=0,environmentInFlight=0;
+const environmentCards=new Map(),environmentDirty=new Set(),environmentPending=new Set();
 function environmentSummary(value){const sum=key=>value.environments.reduce((total,row)=>total+row[key],0);return 'Review lanes: '+sum('onlineLanes')+' online / '+sum('configuredLanes')+' configured · '+sum('running')+' running · '+sum('availableLanes')+' available · '+sum('reserved')+' reserved · '+sum('unresolved')+' unresolved'+(value.admissionHold?.held?' · admission held: '+value.admissionHold.reasons.join(', '):'')}
-function environmentField(form,name,label,value,type='text',min,max){const wrap=document.createElement('label');wrap.className='form-label';wrap.textContent=label;const input=document.createElement('input');input.className='field';input.name=name;input.type=type;if(type==='checkbox')input.checked=value;else input.value=value??'';if(min!==undefined)input.min=String(min);if(max!==undefined)input.max=String(max);if(type==='number')input.step='1';wrap.append(input);form.append(wrap);return input}
-function environmentForm(form,row){const fields={};fields.label=environmentField(form,'label','Label',row?.label??'');fields.laneLimit=environmentField(form,'laneLimit','Configured lanes (0–32)',row?.laneLimit??3,'number',0,32);fields.priority=environmentField(form,'priority','Dispatch priority (-100–100)',row?.priority??0,'number',-100,100);fields.enabled=environmentField(form,'enabled','Enabled',row?.enabled??true,'checkbox');if(row?.kind!=='local'){const c=row?.connection??{};for(const [key,label] of [['host','SSH host or alias'],['user','SSH user (optional)'],['port','SSH port (optional)'],['wslDistribution','WSL distribution (optional)'],['entrypoint','Entrypoint (optional)'],['runtimePath','Runtime path (optional)'],['workspaceRoot','Workspace root (optional)'],['cacheRoot','Cache root (optional)']])fields[key]=environmentField(form,key,label,c[key]??'');const label=document.createElement('label');label.className='form-label';label.textContent='Execution mode';const select=document.createElement('select');select.name='executionMode';select.className='field';for(const [value,text] of [['auto','Auto'],['native','Native Linux'],['wsl','WSL']]){const option=document.createElement('option');option.value=value;option.textContent=text;option.selected=(c.executionMode??'auto')===value;select.append(option)}label.append(select);form.append(label);fields.executionMode=select}return fields}
-function environmentValues(fields,originalConnection){const value={label:fields.label.value,laneLimit:fields.laneLimit.value.trim()===''?NaN:Number(fields.laneLimit.value),priority:fields.priority.value.trim()===''?NaN:Number(fields.priority.value),enabled:fields.enabled.checked};if(fields.host){const connection={host:fields.host.value,executionMode:fields.executionMode.value};for(const key of ['user','wslDistribution','entrypoint','runtimePath','workspaceRoot','cacheRoot'])if(fields[key].value!=='')connection[key]=fields[key].value;else if(originalConnection?.[key]!==undefined)connection[key]=null;if(fields.port.value!=='')connection.port=Number(fields.port.value);else if(originalConnection?.port!==undefined)connection.port=null;value.connection=connection}return value}
-async function environmentMutation(value,editedId){environmentSequence++;const editSequence=environmentEditSequence;try{const result=await call('/dashboard/api/environments',jsonOptions(value));if(editedId&&editSequence===environmentEditSequence)environmentDirty.delete(editedId);environmentEditing=environmentDirty.size>0;say($('environment-message'),result.status??'Worker settings saved.');await refreshEnvironments(true);return true}catch(error){say($('environment-message'),error.message,true);return false}}
-function renderEnvironment(row,hold){const card=document.createElement('article');card.className='panel';const title=document.createElement('h3');title.textContent=row.label+' · '+(row.kind==='local'?'Local':'SSH');card.append(title);const info=document.createElement('p');const occupied=row.running+row.reserved+row.unresolved,draining=occupied>0&&(occupied>row.laneLimit||!row.enabled||row.laneLimit===0);info.textContent=(row.enabled?'Enabled':'Disabled')+' · '+row.status+(draining?' · draining':'')+' · requested mode '+(row.kind==='local'?'Native Linux':row.connection?.executionMode??'auto')+' · detected '+(row.effectiveExecutionMode??'not verified')+(row.effectiveWslDistribution?' ('+row.effectiveWslDistribution+')':'')+' · priority '+row.priority+' · '+row.configuredLanes+' configured / '+row.onlineLanes+' ready / '+row.availableLanes+' available · '+row.running+' running / '+row.reserved+' reserved / '+row.unresolved+' unresolved · Last contact: '+(row.lastContact?new Date(row.lastContact).toLocaleString():'never');card.append(info);if(row.diagnostic){const note=document.createElement('p');note.textContent=row.diagnostic;card.append(note)}if(row.pinnedHostKey){const key=document.createElement('p');key.textContent='Pinned host key: '+row.pinnedHostKey.fingerprint;card.append(key)}const form=document.createElement('form');form.className='form-grid';const fields=environmentForm(form,row);form.oninput=()=>{environmentDirty.add(row.id);environmentEditSequence++;environmentEditing=true};const actions=document.createElement('div');actions.className='card-actions wide';function button(label,action,danger=false){const b=document.createElement('button');b.type='button';b.className=danger?'danger':'secondary';b.textContent=label;b.onclick=action;actions.append(b);return b}const save=button('Save',()=>form.requestSubmit());form.onsubmit=async event=>{event.preventDefault();save.disabled=true;try{await environmentMutation({action:'update',id:row.id,expectedRevision:row.revision,patch:environmentValues(fields,row.connection)},row.id)}finally{save.disabled=false}};button(row.enabled?'Disable / drain':'Enable',()=>environmentMutation({action:'update',id:row.id,expectedRevision:row.revision,patch:{enabled:!row.enabled}}));button('Reload saved settings',()=>{if(!environmentEditing||window.confirm('Discard unsaved worker edits?')){environmentDirty.clear();environmentEditing=false;void refreshEnvironments(true)}});if(row.kind==='local'){if(hold.reasons.includes('local_confirmation')){const resume=environmentField(form,'resumeAdmission','Also resume operator pause',false,'checkbox');button('Confirm local capacity',()=>environmentMutation({action:'confirm-local',id:'local',expectedRevision:row.revision,laneLimit:environmentValues(fields).laneLimit,priority:environmentValues(fields).priority,resumeAdmission:resume.checked},row.id))}}else{button('Test connection',()=>environmentMutation({action:'test',id:row.id,expectedRevision:row.revision}));button('Retry',()=>environmentMutation({action:'retry',id:row.id,expectedRevision:row.revision}));if(row.hostKeyCandidate){const candidate=document.createElement('p');candidate.textContent='Unverified host key: '+row.hostKeyCandidate.fingerprint;card.append(candidate);button('Approve host key',()=>{if(window.confirm('Verify this fingerprint independently before allowing SSH authentication: '+row.hostKeyCandidate.fingerprint))return environmentMutation({action:'approve-host-key',id:row.id,expectedRevision:row.revision,fingerprint:row.hostKeyCandidate.fingerprint})})}const remove=button('Remove',()=>{if(window.confirm('Remove '+row.label+'? Existing or unresolved work and held worktrees prevent removal.'))return environmentMutation({action:'remove',id:row.id,expectedRevision:row.revision})},true);remove.disabled=row.running+row.reserved+row.unresolved>0}form.append(actions);card.append(form);return card}
-async function refreshEnvironments(force=false){if(!force&&environmentInFlight)return;const sequence=++environmentSequence;environmentInFlight=sequence;try{const value=await call('/dashboard/api/environments',{method:'GET'});if(sequence!==environmentSequence)return;$('environment-summary').textContent=environmentSummary(value);$('environment-hold').textContent=value.admissionHold.held?'Admission held: '+value.admissionHold.reasons.join(', ')+'. Saved limits are unchanged.':'';$('environment-draft').textContent=environmentEditing?'Capacity totals are current; worker cards remain unchanged while there are unsaved edits.':'';if(environmentEditing||(!force&&state.busy))return;$('environments').replaceChildren(...value.environments.map(row=>renderEnvironment(row,value.admissionHold)))}catch(error){if(sequence===environmentSequence){say($('environment-message'),error.message+'. Displayed worker status may be stale.',true);$('environment-summary').textContent='Review capacity unavailable'}}finally{if(environmentInFlight===sequence)environmentInFlight=0}}
+function environmentField(form,name,label,value,{type='text',min,max,placeholder,required=false}={}){
+  const wrap=document.createElement('label'),input=document.createElement('input');
+  input.name=name;input.type=type;
+  if(type==='checkbox'){
+    wrap.className='check toggle-switch';input.defaultChecked=input.checked=value;
+    const caption=document.createElement('span');caption.textContent=label;wrap.append(input,caption);
+  }else{
+    wrap.className='form-label';wrap.textContent=label;input.className='field';
+    input.defaultValue=input.value=value??'';input.required=required;
+    if(placeholder)input.placeholder=placeholder;
+    if(min!==undefined)input.min=String(min);
+    if(max!==undefined)input.max=String(max);
+    if(type==='number')input.step='1';
+    wrap.append(input);
+  }
+  form.append(wrap);return input;
+}
+const environmentConnectionFields=[
+  ['host','SSH host or alias','review-worker.example.com'],
+  ['user','SSH user (optional)','parang'],
+  ['port','SSH port (optional)','22'],
+  ['wslDistribution','WSL distribution (optional)','Ubuntu-24.04'],
+  ['entrypoint','Entrypoint (optional)','/usr/local/bin/parang'],
+  ['runtimePath','Runtime path (optional)','/opt/parang/runtime'],
+  ['workspaceRoot','Workspace root (optional)','/srv/parang/workspaces'],
+  ['cacheRoot','Cache root (optional)','/var/cache/parang'],
+];
+function environmentForm(form,row){
+  const fields={};
+  fields.label=environmentField(form,'label','Label',row?.label??'',{required:true,placeholder:row?undefined:'Linux review worker'});
+  fields.laneLimit=environmentField(form,'laneLimit','Lane limit (0–32)',row?.laneLimit??3,{type:'number',min:0,max:32,required:true});
+  fields.priority=environmentField(form,'priority','Dispatch priority (−100–100)',row?.priority??0,{type:'number',min:-100,max:100,required:true});
+  fields.enabled=environmentField(form,'enabled','Enabled',row?.enabled??true,{type:'checkbox'});
+  if(row?.kind!=='local'){
+    const c=row?.connection??{};
+    for(const [key,label,example] of environmentConnectionFields){
+      fields[key]=environmentField(form,key,label,c[key]??'',{
+        placeholder:row?undefined:example,required:key==='host',
+        ...(key==='port'?{type:'number',min:1,max:65535}:{}),
+      });
+    }
+    const label=document.createElement('label');label.className='form-label';label.textContent='Execution mode';
+    const select=document.createElement('select');select.name='executionMode';select.className='select';
+    for(const [value,text] of [['auto','Auto'],['native','Native Linux'],['wsl','WSL']]){
+      const option=document.createElement('option');option.value=value;option.textContent=text;
+      option.defaultSelected=option.selected=(c.executionMode??'auto')===value;select.append(option);
+    }
+    label.append(select);form.append(label);fields.executionMode=select;
+  }
+  return fields;
+}
+function environmentValues(fields){
+  const value={label:fields.label.value,laneLimit:fields.laneLimit.valueAsNumber,priority:fields.priority.valueAsNumber,enabled:fields.enabled.checked};
+  if(fields.host){
+    const connection={host:fields.host.value};
+    for(const [key] of environmentConnectionFields){
+      if(key==='host'||fields[key].value==='')continue;
+      connection[key]=key==='port'?fields.port.valueAsNumber:fields[key].value;
+    }
+    if(fields.executionMode.value!=='auto')connection.executionMode=fields.executionMode.value;
+    value.connection=connection;
+  }
+  return value;
+}
+function environmentPatch(fields,row){
+  const {connection,...values}=environmentValues(fields),patch={};
+  for(const [key,value] of Object.entries(values))if(value!==row[key])patch[key]=value;
+  if(connection){
+    const saved=row.connection??{},changed={};
+    for(const [key] of environmentConnectionFields)if(connection[key]!==saved[key])changed[key]=connection[key]??null;
+    if((connection.executionMode??'auto')!==(saved.executionMode??'auto'))changed.executionMode=connection.executionMode??'auto';
+    if(Object.keys(changed).length)patch.connection=changed;
+  }
+  return patch;
+}
+function environmentMessage(node,text,error=false){
+  node.hidden=!text;
+  if(node.textContent!==text||node.classList.contains('error')!==error)say(node,text,error);
+}
+function environmentFeedback(form){
+  const message=document.createElement('p');message.className='inline-message worker-feedback wide';
+  message.setAttribute('role','status');message.hidden=true;form.append(message);return message;
+}
+function environmentDraft(id,dirty){
+  if(dirty)environmentDirty.add(id);else environmentDirty.delete(id);
+}
+const environmentResponses={
+  add:['added','SSH environment added. Readiness is shown separately.'],
+  update:['updated','Worker settings saved. Availability is shown separately.'],
+  remove:['removed','Worker removed.'],
+  'confirm-local':['confirmed','Local capacity confirmed.'],
+  'approve-host-key':['approved','Host key approved.'],
+  test:['requested','Connection test requested for the saved settings.'],
+  retry:['requested','Connection retry requested for the saved settings.'],
+};
+async function environmentMutation(value,id,feedback,apply){
+  if(environmentPending.has(id))return;
+  environmentPending.add(id);environmentSequence++;
+  const [expected,success]=environmentResponses[value.action];
+  environmentMessage(feedback,'Submitting…');
+  try{
+    let result;
+    try{
+      result=await call('/dashboard/api/environments',jsonOptions(value));
+      const returnsWorker=['update','confirm-local','approve-host-key'].includes(value.action);
+      if(result?.status!==expected||(returnsWorker&&result.environment?.id!==id)){
+        throw new Error('Worker action was not confirmed. Reload saved settings before retrying.');
+      }
+    }catch(error){environmentMessage(feedback,error.message,true);return;}
+    apply?.(result);
+    environmentMessage(feedback,success);
+    if(value.action==='remove')environmentMessage($('environment-message'),success);
+    await refreshEnvironments(true,id);
+  }finally{environmentPending.delete(id);}
+}
+function renderEnvironment(row,hold){
+  const card=document.createElement('article');card.className='panel worker-card';card.tabIndex=-1;
+  const title=document.createElement('h3');title.textContent=row.label+' · '+(row.kind==='local'?'Local':'SSH');card.append(title);
+  function note(text){const p=document.createElement('p');p.className='worker-meta';p.textContent=text;card.append(p);}
+  const occupied=row.running+row.reserved+row.unresolved;
+  const draining=occupied>0&&(occupied>row.laneLimit||!row.enabled);
+  const counts=[row.configuredLanes+' configured / '+row.onlineLanes+' ready / '+row.availableLanes+' available'];
+  for(const key of ['running','reserved','unresolved'])if(row[key])counts.push(row[key]+' '+key);
+  note((row.enabled?'Enabled':'Disabled')+' · '+row.status+(draining?' · draining':'')+' · '+counts.join(' · '));
+  const runtime=[];
+  if(row.effectiveExecutionMode)runtime.push('Detected '+row.effectiveExecutionMode+(row.effectiveWslDistribution?' ('+row.effectiveWslDistribution+')':''));
+  if(row.lastContact)runtime.push('Last contact: '+new Date(row.lastContact).toLocaleString());
+  if(runtime.length)note(runtime.join(' · '));
+  if(row.diagnostic)note(row.diagnostic);
+  if(row.pinnedHostKey)note('Pinned host key: '+row.pinnedHostKey.fingerprint);
+  if(row.hostKeyCandidate)note('Unverified host key: '+row.hostKeyCandidate.fingerprint);
+
+  const form=document.createElement('form');form.className='form-grid';
+  const fields=environmentForm(form,row);
+  const resume=row.kind==='local'&&hold.reasons.includes('local_confirmation')
+    ? environmentField(form,'resumeAdmission','Also resume operator pause',false,{type:'checkbox'}) : null;
+  const draft=document.createElement('p');draft.className='inline-message worker-draft wide';draft.setAttribute('role','status');draft.hidden=true;
+  const actions=document.createElement('div');actions.className='card-actions worker-actions wide';
+  function button(key,label,action,className='secondary'){
+    const b=document.createElement('button');b.type=action?'button':'submit';b.className=className;
+    b.dataset.workerAction=key;b.textContent=label;if(action)b.onclick=action;actions.append(b);return b;
+  }
+  form.append(draft,actions);
+  const feedback=environmentFeedback(form);
+  let edits=0;
+  function syncDraft(){
+    const settingsChanged=Object.keys(environmentPatch(fields,row)).length>0;
+    draft.hidden=!settingsChanged&&!resume?.checked;
+    const text=settingsChanged?'Unsaved draft. Save settings to apply edits.':'The resume choice applies only when you confirm local capacity.';
+    if(!draft.hidden&&draft.textContent!==text)draft.textContent=text;
+    environmentDraft(row.id,!draft.hidden);
+  }
+  form.oninput=()=>{edits++;syncDraft();};
+  function mutate(action,extra,apply){
+    return environmentMutation({action,id:row.id,expectedRevision:row.revision,...extra},row.id,feedback,result=>{
+      if(result.environment?.id===row.id)row=result.environment;
+      apply?.();syncDraft();
+    });
+  }
+  button('save','Save settings',null,'primary');
+  form.onsubmit=event=>{
+    event.preventDefault();
+    if(environmentPending.has(row.id))return;
+    const patch=environmentPatch(fields,row);
+    if(!Object.keys(patch).length){environmentMessage(feedback,'No settings changed.');return;}
+    return mutate('update',{patch});
+  };
+  button('state',row.enabled?'Disable / drain':'Enable',()=>{
+    if(environmentPending.has(row.id))return;
+    if(environmentDirty.has(row.id)){environmentMessage(feedback,'Save or reload the draft before using this shortcut.',true);return;}
+    const enabled=!row.enabled;
+    fields.enabled.checked=enabled;syncDraft();
+    return mutate('update',{patch:{enabled}});
+  });
+  button('reload','Reload saved settings',()=>{
+    if(environmentPending.has(row.id))return;
+    if(environmentDirty.has(row.id)&&!window.confirm('Discard this worker’s unsaved edits?'))return;
+    const edit=edits;
+    return refreshEnvironments(true,row.id,()=>edit===edits);
+  });
+  if(resume){
+    const confirm=button('confirm','Confirm local capacity',()=>{
+      if(!fields.laneLimit.reportValidity()||!fields.priority.reportValidity())return;
+      const {laneLimit,priority}=environmentValues(fields);
+      const resumeAdmission=resume.checked;
+      return mutate('confirm-local',{laneLimit,priority,resumeAdmission},()=>{
+        resume.checked=false;resume.disabled=true;confirm.disabled=true;
+      });
+    });
+  }
+  if(row.kind==='ssh'){
+    button('test','Test connection',()=>mutate('test'));
+    button('retry','Retry',()=>mutate('retry'));
+    if(row.hostKeyCandidate){
+      const fingerprint=row.hostKeyCandidate.fingerprint;
+      button('approve','Approve host key',()=>{
+        if(window.confirm('Verify this fingerprint independently before allowing SSH authentication: '+fingerprint))return mutate('approve-host-key',{fingerprint});
+      });
+    }
+    const remove=button('remove','Remove',()=>{
+      if(window.confirm('Remove '+row.label+'? Existing or unresolved work and held worktrees prevent removal.')){
+        return environmentMutation({action:'remove',id:row.id,expectedRevision:row.revision},row.id,feedback,()=>environmentDirty.delete(row.id));
+      }
+    },'danger');
+    remove.disabled=occupied>0;
+  }
+  card.append(form);return card;
+}
+function renderEnvironments(value,activeId,reload){
+  const root=$('environments'),ids=new Set(value.environments.map(row=>row.id));
+  for(const [id,record] of environmentCards){
+    if(ids.has(id))continue;
+    if(id!==activeId&&(environmentDirty.has(id)||environmentPending.has(id)||record.card.contains(document.activeElement)))continue;
+    if(environmentDirty.has(id)&&!(id===activeId&&reload))continue;
+    const focused=record.card.contains(document.activeElement);
+    if(focused)$('refresh-environments').focus({preventScroll:true});
+    record.card.remove();environmentCards.delete(id);environmentDirty.delete(id);
+  }
+  for(const [index,row] of value.environments.entries()){
+    const record=environmentCards.get(row.id),active=row.id===activeId;
+    const focused=record?.card.contains(document.activeElement)?document.activeElement:null;
+    const reloading=active&&reload;
+    if(!reloading&&(environmentDirty.has(row.id)||(!active&&(focused||environmentPending.has(row.id)))))continue;
+    const hold=row.kind==='local'?value.admissionHold:{reasons:[]};
+    const signature=JSON.stringify([row,hold]);
+    if(!reloading&&signature===record?.signature)continue;
+    const card=renderEnvironment(row,hold);
+    if(record){
+      const previous=record.card.querySelector('.worker-feedback'),feedback=card.querySelector('.worker-feedback');
+      environmentMessage(feedback,reloading?'Saved settings reloaded.':previous.textContent,!reloading&&previous.classList.contains('error'));
+      focused?.blur();
+      record.card.replaceWith(card);
+      if(focused){
+        const control=Array.from(card.querySelectorAll('input,select,button')).find(node=>
+          !node.disabled&&(focused.name?node.name===focused.name:focused.dataset.workerAction&&node.dataset.workerAction===focused.dataset.workerAction));
+        (control??card).focus({preventScroll:true});
+      }
+    }else{
+      const next=value.environments.slice(index+1).find(candidate=>environmentCards.has(candidate.id));
+      root.insertBefore(card,next?environmentCards.get(next.id).card:null);
+    }
+    environmentCards.set(row.id,{card,signature});
+  }
+}
+async function refreshEnvironments(force=false,activeId,reloadAllowed){
+  if(!force&&environmentInFlight)return;
+  const sequence=++environmentSequence;environmentInFlight=sequence;
+  try{
+    const value=await call('/dashboard/api/environments',{method:'GET'});
+    if(sequence!==environmentSequence)return;
+    $('environment-summary').textContent=environmentSummary(value);
+    environmentMessage($('environment-hold'),value.admissionHold.held?'Admission held: '+value.admissionHold.reasons.join(', ')+'. Saved limits are unchanged.':'');
+    const message=$('environment-message');
+    if(message.classList.contains('error'))environmentMessage(message,'');
+    const reload=reloadAllowed?.()===true;
+    if(reload)environmentDirty.delete(activeId);
+    renderEnvironments(value,reloadAllowed&&!reload?undefined:activeId,reload);
+  }catch(error){
+    if(sequence!==environmentSequence)return;
+    $('environment-summary').textContent='Review capacity unavailable';
+    const feedback=reloadAllowed&&environmentCards.get(activeId)?.card.querySelector('.worker-feedback');
+    if(feedback)environmentMessage(feedback,error.message+'. Draft retained.',true);
+    environmentMessage($('environment-message'),error.message+'. Displayed worker status may be stale.',true);
+  }finally{if(environmentInFlight===sequence)environmentInFlight=0;}
+}
 function manageWorkers(){selectTab('repositories');history.replaceState(null,'','#repositories/review-compute-environments');const section=$('review-compute-environments');section.focus();section.scrollIntoView({block:'start'})}
-$('manage-workers').onclick=event=>{event.preventDefault();manageWorkers()};$('refresh-environments').onclick=()=>refreshEnvironments();
-const environmentAdd=$('environment-add'),environmentAddFields=environmentForm(environmentAdd,null);environmentAdd.classList.add('form-grid');environmentAdd.oninput=()=>{environmentDirty.add('$add');environmentEditSequence++;environmentEditing=true};const addWorker=document.createElement('button');addWorker.type='submit';addWorker.className='primary';addWorker.textContent='Add SSH environment';environmentAdd.append(addWorker);environmentAdd.onsubmit=async event=>{event.preventDefault();addWorker.disabled=true;try{if(await environmentMutation({action:'add',input:environmentValues(environmentAddFields)},'$add')){if(!environmentDirty.has('$add'))environmentAdd.reset()}}finally{addWorker.disabled=false}};
+$('manage-workers').onclick=event=>{event.preventDefault();manageWorkers()};$('refresh-environments').onclick=()=>refreshEnvironments(true);
+const environmentAdd=$('environment-add'),environmentAddFields=environmentForm(environmentAdd,null);
+const addActions=document.createElement('div');addActions.className='card-actions worker-actions wide';
+const addWorker=document.createElement('button');addWorker.type='submit';addWorker.className='primary';addWorker.textContent='Add SSH environment';addActions.append(addWorker);environmentAdd.append(addActions);
+const addFeedback=environmentFeedback(environmentAdd);
+environmentAdd.onsubmit=event=>{
+  event.preventDefault();
+  const input=environmentValues(environmentAddFields),submitted=JSON.stringify(input);
+  return environmentMutation({action:'add',input},'$add',addFeedback,()=>{
+    if(JSON.stringify(environmentValues(environmentAddFields))===submitted)environmentAdd.reset();
+  });
+};
 void refreshEnvironments();setInterval(()=>void refreshEnvironments(),5000);
 `;
