@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { link, lstat, mkdir, readdir, readFile, rename, rm, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { acquireNativeFileLock, UndrainedCommandError } from "./native-child-process.js";
+import { acquireNativeFileLock } from "./native-child-process.js";
 import {
   ensureReviewObjectRoot,
   isReviewObjectDrainUnresolved,
@@ -127,6 +127,21 @@ async function cachePaths(input: {
   };
 }
 
+/**
+ * A later attempt found the repository cache held by an unresolved native
+ * writer it does not own. The holder keeps the flock and its own terminal
+ * unresolved-drain outcome; every other attempt must not inherit that outcome
+ * as its own failure.
+ */
+export class RepositoryCacheHeldError extends Error {
+  readonly code = "controller_repository_cache_held";
+  override readonly name = "RepositoryCacheHeldError";
+}
+
+export function isRepositoryCacheHeld(error: unknown): error is RepositoryCacheHeldError {
+  return error instanceof RepositoryCacheHeldError;
+}
+
 // Share quarantine with this worker's active and future waiters for the same cache.
 // Healthy entries are removed as soon as their last user finishes.
 const cacheLocks = new Map<string, { readonly quarantine: AbortController; users: number }>();
@@ -134,6 +149,7 @@ const cacheLocks = new Map<string, { readonly quarantine: AbortController; users
 // Close-on-exec: a review session another review spawns meanwhile must not
 // inherit the lock and hold it for its whole run.
 async function lockCache(lock: string, timeoutMs: number, signal?: AbortSignal, create = true) {
+  signal?.throwIfAborted();
   cacheLocks.get(lock)?.quarantine.signal.throwIfAborted();
   const metadata = await lstat(lock).catch((error: unknown) => {
     if (isMissing(error)) return undefined;
@@ -169,10 +185,11 @@ async function lockCache(lock: string, timeoutMs: number, signal?: AbortSignal, 
       try {
         if (unresolvedDrain) {
           // Keep the native flock until process exit: losing cancellation authority
-          // is not proof that a writer can no longer touch this cache.
+          // is not proof that a writer can no longer touch this cache. Only this
+          // owner keeps the unresolved-drain outcome; later users see a hold.
           quarantine.abort(
-            new UndrainedCommandError(
-              "Repository cache held after unresolved native drain; verify writers have stopped before restarting the review worker",
+            new RepositoryCacheHeldError(
+              "Repository cache is held by an unresolved native writer from an earlier attempt; verify writers have stopped before restarting the review worker",
             ),
           );
         } else release();
@@ -182,6 +199,8 @@ async function lockCache(lock: string, timeoutMs: number, signal?: AbortSignal, 
     };
   } catch (error) {
     leave();
+    // Prefer this attempt's cancellation when both signals have aborted.
+    signal?.throwIfAborted();
     quarantine.signal.throwIfAborted();
     throw error;
   }

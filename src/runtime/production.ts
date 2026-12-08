@@ -94,7 +94,11 @@ import {
   RemoteReviewSourceFetchError,
   verifyRemoteCheckoutPolicyBlock,
 } from "./remote-review-compute.js";
-import { type RetainedRepositoryEvidence, releaseRepositoryEvidence } from "./repository-object-cache.js";
+import {
+  isRepositoryCacheHeld,
+  type RetainedRepositoryEvidence,
+  releaseRepositoryEvidence,
+} from "./repository-object-cache.js";
 import { type ReviewAgentResult, reviewAgentResultDigest } from "./review-agent-protocol.js";
 import { createReviewDiagnosticStore, type ReviewDiagnosticOutcome } from "./review-diagnostic-store.js";
 import { isReviewObjectDrainUnresolved } from "./review-object-transfer.js";
@@ -2950,6 +2954,31 @@ async function createProductionRoleRuntime(
         if (jobSignal?.aborted) {
           diagnosticOutcome = "cancelled";
           throw jobSignal.reason;
+        }
+        if (sealed === null && isRepositoryCacheHeld(error)) {
+          // The cache is held by another attempt's unresolved writer. This run
+          // owns no drain, so it waits without spending its attempt budget or
+          // announcing a failure; only the holder is terminal.
+          diagnosticOutcome = "deferred";
+          diagnosticError = undefined;
+          const detail = {
+            phase: "controller",
+            code: error.code,
+            reason: error.message,
+            preset,
+          } as const;
+          return {
+            detail,
+            completion: executionCompletion(
+              job,
+              "runtime_failure",
+              detail.code,
+              detail,
+              "defer",
+              "controller",
+              new Date(Date.now() + 60_000).toISOString(),
+            ),
+          };
         }
         throw error;
       } finally {

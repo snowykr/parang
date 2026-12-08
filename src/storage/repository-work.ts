@@ -772,6 +772,10 @@ const DASHBOARD_EXECUTION_DIAGNOSES = new Map<string, string>([
     unresolvedPreparationDrainCode,
     "The controller could not confirm native writers stopped. Verify they have stopped before restarting the review worker.",
   ],
+  [
+    "controller_repository_cache_held",
+    "Another attempt left the repository cache held by an unresolved native writer. This review waits for the review worker to restart.",
+  ],
   ["remote_not_started", "The remote attempt ended without starting a supervised process or producing a result."],
   ["remote_drained_without_result", "The remote supervisor drained without a review result."],
   ["lease_expired", "Worker lease expired before review execution completed."],
@@ -8733,11 +8737,16 @@ export class RepositoryWork extends RepositoryLifecycle {
           AND intents.updated_at >= (SELECT runs.started_at FROM review_runs AS runs WHERE runs.id = ?)
         ORDER BY intents.updated_at DESC LIMIT 1`)
         .get(jobId, claimToken);
+      // A cache held by another attempt's unresolved native writer is not this
+      // attempt's failure: it waits, uncounted, until the worker releases the
+      // quarantine. The exemption is narrow and pre-publication only.
+      const cacheHeld = intent === null && completion.code === "controller_repository_cache_held";
       const bounded =
-        completion.code === "review_session_stale" ||
-        (intent === null &&
-          completion.code !== "github_rate_limited" &&
-          completion.code !== "github_identity_unavailable");
+        !cacheHeld &&
+        (completion.code === "review_session_stale" ||
+          (intent === null &&
+            completion.code !== "github_rate_limited" &&
+            completion.code !== "github_identity_unavailable"));
       if (bounded && this.hasLiveReviewClaim(jobId, claimToken)) {
         const budget = REVIEW_ANALYSIS_RETRY_CODES.includes(completion.code)
           ? REVIEW_ANALYSIS_RETRY_CODES

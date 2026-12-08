@@ -768,6 +768,177 @@ test.each([
   }
 }, 30_000);
 
+test("a cache quarantined by an unresolved drain defers later same-repository jobs without spending their budget", async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "parang-cache-held-")));
+  const path = join(root, "controller.sqlite");
+  const database = new ParangDatabase(path);
+  const worker = new Repositories(database, { notifyReviewFailures: true });
+  let clock = Date.now();
+  setSystemTime(clock);
+  const advance = (ms: number) => {
+    clock += ms;
+    setSystemTime(clock);
+  };
+  let runtime: Awaited<ReturnType<typeof createProductionReviewWorkerRuntime>> | undefined;
+  const logger = spyOn(console, "error").mockImplementation(() => undefined);
+  try {
+    const remote = readyRemote(worker);
+    const held = repository(worker, "held");
+    const independent = repository(worker, "independent");
+    const heldSource = await source(root, held.name, 2);
+    const independentSource = await source(root, independent.name, 1);
+    const owner = queue(worker, held, 1, heldSource.heads[0]!, heldSource.base);
+    const later = queue(worker, held, 2, heldSource.heads[1]!, heldSource.base);
+    const unrelated = queue(worker, independent, 3, independentSource.heads[0]!, independentSource.base);
+    const fixtures = new Map(
+      [owner, later, unrelated].map(({ job, pullRequest, description }) => [
+        job.pullRequestNumber,
+        { pullRequest, description },
+      ]),
+    );
+    const workspace = join(root, "workspace");
+    const heldCache = join(workspace, repositoryCacheDirectoryName, "github.com", "acme", `${held.name}.git`);
+    const heldLock = join(heldCache, "..", `${held.name}.lock`);
+    let drainArmed = true;
+    const starts: string[] = [];
+    const runner: CommandRunner = async (request) => {
+      const gitDir = request.env.GIT_DIR ?? "";
+      if (drainArmed && gitDir === heldCache && request.args[0] === "fetch")
+        throw new UndrainedCommandError("fixture native writer details");
+      return bunCommandRunner({
+        ...request,
+        args:
+          request.args[0] === "remote" && request.args[1] === "add"
+            ? [
+                ...request.args.slice(0, 3),
+                gitDir.includes(`${held.name}.git`) ? heldSource.directory : independentSource.directory,
+              ]
+            : request.args,
+      });
+    };
+    const compute: RemoteReviewCompute = {
+      execute: async (input) => {
+        expect(input.environmentId).toBe(remote.environmentId);
+        input.onPreparationStage?.("descriptor");
+        expect(
+          worker.computeEnvironments.transitionReservation(input.attemptId, "RESERVED", "DISPATCHING", remote),
+        ).toBeTrue();
+        input.onPreparationDispatched?.(Date.now() + executionMs);
+        expect(worker.computeEnvironments.transitionReservation(input.attemptId, "DISPATCHING", "RUNNING")).toBeTrue();
+        starts.push(input.headSha);
+        const stdout = analysisOutput(input.headSha, input.baseSha);
+        const result = {
+          category: "analysis_completed" as const,
+          analysis: stdout,
+          diagnostic: "controlled remote drained",
+          sourceDigest: sha256Hex(canonicalizeJson({ ...input.source.graph })),
+          synthesisDigest: nativeAnalysisDigest(parseNativeReviewAnalysis(stdout, input.headSha, input.baseSha)),
+        };
+        return {
+          kind: "analysis_completed",
+          stdout,
+          result,
+          delivery: { ...remote, attemptId: input.attemptId, resultDigest: reviewAgentResultDigest(result) },
+        };
+      },
+      acknowledge: async (delivery) => {
+        expect(worker.readAcceptedComputeResult(delivery.attemptId)).toMatchObject({
+          resultDigest: delivery.resultDigest,
+        });
+        expect(
+          worker.computeEnvironments.recordReservationDrain(delivery.attemptId, {
+            ...remote,
+            evidence: "supervisor_drained",
+          }),
+        ).toBeTrue();
+      },
+      reject: async () => {
+        throw new Error("Fixture returned valid exact-head analysis");
+      },
+      waitForAttemptPreparation: async () => {}, // No fixture transport source writers.
+    };
+    const gateway: GhGateway = {
+      verifyUser: async () => ({ id: "101", login: "reviewer" }),
+      getPullRequest: async ({ number }) => fixtures.get(number)!.pullRequest,
+      getCoherentPullRequestObservation: async ({ number }) => ({ ...fixtures.get(number)!, checks: [] }),
+      getPullRequestChecks: async () => [],
+      getPullRequestReviews: async () => [],
+      run: async (args, stdin) => {
+        if (!args.includes("POST")) return { exitCode: 0, stdout: "[]", stderr: "" };
+        const number = Number(args[1]?.match(/^repos\/acme\/[^/]+\/pulls\/(\d+)\/reviews$/)?.[1]);
+        const { commit_id, event } = JSON.parse(String(stdin));
+        expect(commit_id).toBe(fixtures.get(number)?.pullRequest.headRefOid);
+        expect(event).toBe("APPROVE");
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ id: number, commit_id, state: "APPROVED", submitted_at: iso(Date.now()) }),
+          stderr: "",
+        };
+      },
+    };
+    runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} }, gjc: { preset: "controlled-provider" } },
+      repositories: worker,
+      runner,
+      remoteReviewCompute: compute,
+      environment: { PARANG_GITHUB_USER_TOKEN: "fixture-token", PARANG_WORKSPACE_ROOT: workspace },
+      seams: { gateway },
+    });
+
+    // The owning attempt keeps the real OS lock and its exact terminal outcome.
+    expect(await runOneReview(worker, runtime.executeReview)).toBeTrue();
+    drainArmed = false;
+    expect(jobState(database, owner.job.id)).toMatchObject({
+      state: "FAILED",
+      completion_code: "controller_preparation_drain_unresolved",
+    });
+    expect(runCodes(database, owner.job.id)).toEqual(["controller_preparation_drain_unresolved"]);
+    expect(failedNotifications(database)).toEqual([{ code: "controller_preparation_drain_unresolved" }]);
+    await expect(
+      acquireNativeFileLock(heldLock, 0, { create: false }).then((release) => release()),
+    ).rejects.toBeInstanceOf(NativeFileLockUnavailableError);
+
+    // More than the bounded pre-intent budget: the later job waits, uncounted.
+    for (let attempt = 1; attempt <= 4; attempt += 1) {
+      advance(60_000);
+      expect(await runOneReview(worker, runtime.executeReview)).toBeTrue();
+      expect(jobState(database, later.job.id)).toMatchObject({
+        state: "QUEUED",
+        completion_code: "controller_repository_cache_held",
+        retry_not_before: iso(clock + 60_000),
+      });
+      expect(runCodes(database, later.job.id)).toEqual(Array(attempt).fill("controller_repository_cache_held"));
+      expect(failedNotifications(database)).toEqual([{ code: "controller_preparation_drain_unresolved" }]);
+      // The later job never records the owner's terminal drain diagnosis.
+      expect(
+        database.sqlite
+          .query(
+            "SELECT count(*) AS count FROM audit_log WHERE event_type LIKE 'review.controller_preparation_drain_unresolved'",
+          )
+          .get(),
+      ).toEqual({ count: 0 });
+    }
+    expect(faultCount(database)).toEqual({ count: 0 });
+    // The quarantine is per cache: an unrelated repository still prepares and dispatches.
+    expect(await runOneReview(worker, runtime.executeReview)).toBeTrue();
+    expect(jobState(database, unrelated.job.id)).toMatchObject({ state: "COMPLETED" });
+    expect(starts).toEqual([unrelated.job.headSha]);
+    expect(failedNotifications(database)).toEqual([{ code: "controller_preparation_drain_unresolved" }]);
+    expect(faultCount(database)).toEqual({ count: 0 });
+    // No later attempt released the owner's native lock or rewrote its outcome.
+    await expect(
+      acquireNativeFileLock(heldLock, 0, { create: false }).then((release) => release()),
+    ).rejects.toBeInstanceOf(NativeFileLockUnavailableError);
+    expect(runCodes(database, owner.job.id)).toEqual(["controller_preparation_drain_unresolved"]);
+  } finally {
+    await runtime?.stopReviewRuntime?.();
+    logger.mockRestore();
+    setSystemTime();
+    database.close();
+    await rm(root, { recursive: true, force: true });
+  }
+}, 30_000);
+
 test("losing a dispatched supervisor still exhausts the remote fault budget without forgiving physical occupancy", () => {
   const database = new ParangDatabase(":memory:");
   let clock = Date.now();

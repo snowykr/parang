@@ -6,7 +6,11 @@ import { join, resolve, sep } from "node:path";
 import { canonicalizeJson, sha256Hex } from "../contracts/canonical.js";
 import type { CommandRunner, GitHubUserCredential } from "../github-user/types.js";
 import { StructuredLogger } from "../observability/logger.js";
-import { discardRepositoryCache, populateFromRepositoryCache } from "./repository-object-cache.js";
+import {
+  discardRepositoryCache,
+  isRepositoryCacheHeld,
+  populateFromRepositoryCache,
+} from "./repository-object-cache.js";
 import { finalizeReviewDiagnosticsForCleanup } from "./review-diagnostic-store.js";
 
 export interface ControllerWorktreeLease {
@@ -575,6 +579,9 @@ export async function createControllerWorktree(input: {
       cached = true;
     } catch (error) {
       input.signal?.throwIfAborted();
+      // A held cache is not a broken cache: another attempt's unresolved native
+      // writer may still reach it, and this attempt owns no drain to settle.
+      if (isRepositoryCacheHeld(error)) throw error;
       new StructuredLogger().warn("repository object cache failed; fetching the review checkout directly", {
         repository: `${input.repository.owner}/${input.repository.name}`,
         pullRequestNumber: input.pullRequestNumber,

@@ -26,6 +26,7 @@ import {
   discardRepositoryCache,
   evictInactiveRepositoryCaches,
   populateFromRepositoryCache,
+  RepositoryCacheHeldError,
   releaseRepositoryEvidence,
   repositoryCacheDirectoryName,
   repositoryCacheMarkerName,
@@ -309,10 +310,11 @@ test("unresolved warm-cache retention keeps its flock and rejects same-worker ca
         return command(args, undefined, { GIT_DIR: gitDir });
       },
     };
+    // Only the originating attempt owns the unresolved drain. Waiters and later
+    // same-cache attempts inherit a distinct, nonterminal hold.
     const expected = {
-      name: "UndrainedCommandError",
-      message:
-        "Repository cache held after unresolved native drain; verify writers have stopped before restarting the review worker",
+      name: "RepositoryCacheHeldError",
+      code: "controller_repository_cache_held",
     };
     waiting = populateFromRepositoryCache({
       ...populate,
@@ -335,12 +337,18 @@ test("unresolved warm-cache retention keeps its flock and rejects same-worker ca
     ).rejects.toMatchObject(expected);
     await expect(
       retainRepositoryEvidence({ ...location, attemptId: "after-hold", signal: AbortSignal.timeout(1_500) }),
-    ).rejects.toMatchObject(expected);
+    ).rejects.toBeInstanceOf(RepositoryCacheHeldError);
     expect(gitCalls).toBe(0);
     expect((await lstat(join(f.cache, "parang-evidence-pins", attemptId))).isFile()).toBeTrue();
     await expect(
       acquireNativeFileLock(join(f.cache, "..", "widget.lock"), 0, { create: false }).then((release) => release()),
     ).rejects.toBeInstanceOf(NativeFileLockUnavailableError);
+    // The local checkout must defer the hold instead of bypassing it directly.
+    const localCalls: CommandRequest[] = [];
+    await expect(checkout(f, localRunner(f, localCalls), 1, "local-after-hold")).rejects.toBeInstanceOf(
+      RepositoryCacheHeldError,
+    );
+    expect(directFetches(localCalls)).toEqual([]);
     await populateFromRepositoryCache({
       ...populate,
       repository: { owner: "acme", name: "different-cache" },
