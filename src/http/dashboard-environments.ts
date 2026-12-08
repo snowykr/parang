@@ -316,13 +316,9 @@ const environmentResponses={
   test:['requested','Connection test requested for the saved settings.'],
   retry:['requested','Connection retry requested for the saved settings.'],
 };
-function advanceEnvironmentSequence(keepReload){
-  for(const reload of environmentReloads.values())if(reload!==keepReload)reload('Reload superseded.');
-  return ++environmentSequence;
-}
 async function environmentMutation(value,id,feedback,apply){
   if(environmentPending.has(id))return;
-  environmentPending.add(id);environmentReloads.delete(id);advanceEnvironmentSequence();
+  environmentPending.add(id);environmentSequence++;
   const [expected,success]=environmentResponses[value.action];
   environmentMessage(feedback,'Submitting…');
   try{
@@ -339,6 +335,10 @@ async function environmentMutation(value,id,feedback,apply){
     if(value.action==='remove')environmentMessage($('environment-message'),success);
     await refreshEnvironments(true,id);
   }finally{environmentPending.delete(id);}
+}
+function discardEnvironmentCard(id,card){
+  if(card.contains(document.activeElement))$('refresh-environments').focus({preventScroll:true});
+  card.remove();environmentCards.delete(id);environmentDirty.delete(id);environmentReloads.delete(id);
 }
 function renderEnvironment(row,hold){
   const card=document.createElement('article');card.className='panel worker-card';card.tabIndex=-1;
@@ -396,9 +396,11 @@ function renderEnvironment(row,hold){
     if(!draft.hidden&&draft.textContent!==text)draft.textContent=text;
     environmentDraft(row.id,!draft.hidden);
   }
-  form.oninput=()=>{edits++;syncDraft();};
+  form.oninput=()=>{if(live){edits++;syncDraft();}};
   function mutate(action,extra,apply){
+    if(!live)return;
     return environmentMutation({action,id:row.id,expectedRevision:row.revision,...extra},row.id,feedback,result=>{
+      if(!live)return;
       if(result.environment?.id===row.id){
         row=result.environment;
         updateStatus(row.revision>=live.revision?row:live);
@@ -409,36 +411,34 @@ function renderEnvironment(row,hold){
   button('save','Save settings',null,'primary');
   form.onsubmit=event=>{
     event.preventDefault();
-    if(environmentPending.has(row.id))return;
+    if(!live||environmentPending.has(row.id))return;
     const patch=environmentPatch(fields,row);
     if(!Object.keys(patch).length){environmentMessage(feedback,'No settings changed.');return;}
     return mutate('update',{patch});
   };
   const state=button('state','',()=>{
-    if(environmentPending.has(row.id))return;
+    if(!live||environmentPending.has(row.id))return;
     if(environmentDirty.has(row.id)){environmentMessage(feedback,'Save or reload the draft before using this shortcut.',true);return;}
     const enabled=!row.enabled;
     fields.enabled.checked=enabled;syncDraft();
     return mutate('update',{patch:{enabled}});
   });
-  button('reload','Reload saved settings',()=>{
-    if(environmentPending.has(row.id))return;
+  const reload=button('reload','Reload saved settings',()=>{
+    if(live&&environmentPending.has(row.id))return;
     if(environmentDirty.has(row.id)&&!window.confirm('Discard this worker’s unsaved edits?'))return;
+    if(!live){discardEnvironmentCard(row.id,card);return;}
     const edit=edits;
-    const reload=error=>{
-      if(environmentReloads.get(row.id)!==reload)return false;
-      environmentReloads.delete(row.id);
-      const reason=error||(edit!==edits?'New edits were made during reload.':'');
-      if(reason)environmentMessage(feedback,reason+' Draft retained.',true);
-      return !reason;
-    };
-    environmentReloads.set(row.id,reload);
+    environmentReloads.set(row.id,{feedback,apply:()=>{
+      if(edit===edits)return true;
+      environmentMessage(feedback,'New edits were made during reload. Draft retained.',true);
+      return false;
+    }});
     environmentMessage(feedback,'Reloading saved settings…');
-    return refreshEnvironments(true,row.id,reload);
+    return refreshEnvironments(true);
   });
   if(resume){
     const confirm=button('confirm','Confirm local capacity',()=>{
-      if(!fields.laneLimit.reportValidity()||!fields.priority.reportValidity())return;
+      if(!live||!fields.laneLimit.reportValidity()||!fields.priority.reportValidity())return;
       const {laneLimit,priority}=environmentValues(fields);
       const resumeAdmission=resume.checked;
       return mutate('confirm-local',{laneLimit,priority,resumeAdmission},()=>{
@@ -450,41 +450,52 @@ function renderEnvironment(row,hold){
     button('test','Test connection',()=>mutate('test'));
     button('retry','Retry',()=>mutate('retry'));
     approve=button('approve','Approve host key',()=>{
-      if(approve.disabled||environmentPending.has(row.id))return;
+      if(!live||approve.disabled||environmentPending.has(row.id))return;
       const fingerprint=live.hostKeyCandidate.fingerprint;
       if(window.confirm('Verify this fingerprint independently before allowing SSH authentication: '+fingerprint))return mutate('approve-host-key',{fingerprint});
     });
     remove=button('remove','Remove',()=>{
-      if(remove.disabled||environmentPending.has(row.id))return;
+      if(!live||remove.disabled||environmentPending.has(row.id))return;
       if(window.confirm('Remove '+row.label+'? Existing or unresolved work and held worktrees prevent removal.')){
         return environmentMutation({action:'remove',id:row.id,expectedRevision:row.revision},row.id,feedback,()=>environmentDirty.delete(row.id));
       }
     },'danger');
   }
+  function markRemoved(){
+    live=null;environmentReloads.delete(row.id);
+    showNote(capacity,'Worker removed. Settings are shown for reference only.');
+    for(const note of [runtimeNote,diagnostic,pinned,candidate])showNote(note,'');
+    if(!draft.hidden)draft.textContent='Unsaved draft retained. This worker no longer exists.';
+    reload.textContent='Discard removed worker settings';
+    if(card.contains(document.activeElement)&&document.activeElement!==card)reload.focus({preventScroll:true});
+    for(const control of form.querySelectorAll('input,select,button'))if(control!==reload)control.disabled=true;
+  }
   card.append(form);updateStatus(row);
-  return {card,updateStatus};
+  return {card,updateStatus,markRemoved,get removed(){return !live;}};
 }
-function renderEnvironments(value,activeId,reload){
+function renderEnvironments(value,activeId){
   const root=$('environments'),ids=new Set(value.environments.map(row=>row.id));
   for(const [id,record] of environmentCards){
-    if(ids.has(id))continue;
-    if(id!==activeId&&(environmentDirty.has(id)||environmentPending.has(id)||record.card.contains(document.activeElement)))continue;
-    if(environmentDirty.has(id)&&!(id===activeId&&reload))continue;
-    const focused=record.card.contains(document.activeElement);
-    if(focused)$('refresh-environments').focus({preventScroll:true});
-    record.card.remove();environmentCards.delete(id);environmentDirty.delete(id);
+    if(ids.has(id)||record.removed)continue;
+    if(environmentDirty.has(id)||record.card.contains(document.activeElement)||environmentReloads.has(id)||
+        (id!==activeId&&environmentPending.has(id)))record.markRemoved();
+    else discardEnvironmentCard(id,record.card);
   }
   for(const [index,row] of value.environments.entries()){
     const record=environmentCards.get(row.id),active=row.id===activeId;
+    if(record?.removed)continue;
     const focused=record?.card.contains(document.activeElement)?document.activeElement:null;
-    const reloading=active&&reload;
+    const intent=active||!environmentPending.has(row.id)?environmentReloads.get(row.id):undefined;
+    if(intent)environmentReloads.delete(row.id);
+    const reloading=intent?.apply()===true;
+    if(reloading)environmentDirty.delete(row.id);
     const hold=row.kind==='local'?value.admissionHold:{reasons:[]};
     const signature=JSON.stringify([row,hold]);
-    if(!reloading&&record&&(environmentDirty.has(row.id)||
+    if(!reloading&&record&&(intent||environmentDirty.has(row.id)||
         (!active&&(focused||environmentPending.has(row.id)))||signature===record.signature)){
       record.updateStatus(row);continue;
     }
-    const {card,updateStatus}=renderEnvironment(row,hold);
+    const nextRecord=renderEnvironment(row,hold),card=nextRecord.card;
     if(record){
       const previous=record.card.querySelector('.worker-feedback'),feedback=card.querySelector('.worker-feedback');
       environmentMessage(feedback,reloading?'Saved settings reloaded.':previous.textContent,!reloading&&previous.classList.contains('error'));
@@ -499,12 +510,12 @@ function renderEnvironments(value,activeId,reload){
       const next=value.environments.slice(index+1).find(candidate=>environmentCards.has(candidate.id));
       root.insertBefore(card,next?environmentCards.get(next.id).card:null);
     }
-    environmentCards.set(row.id,{card,signature,updateStatus});
+    nextRecord.signature=signature;environmentCards.set(row.id,nextRecord);
   }
 }
-async function refreshEnvironments(force=false,activeId,reloadAllowed){
+async function refreshEnvironments(force=false,activeId){
   if(!force&&environmentInFlight)return;
-  const sequence=advanceEnvironmentSequence(reloadAllowed);environmentInFlight=sequence;
+  const sequence=++environmentSequence;environmentInFlight=sequence;
   try{
     const value=await call('/dashboard/api/environments',{method:'GET'});
     if(sequence!==environmentSequence)return;
@@ -512,13 +523,13 @@ async function refreshEnvironments(force=false,activeId,reloadAllowed){
     environmentMessage($('environment-hold'),value.admissionHold.held?'Admission held: '+value.admissionHold.reasons.join(', ')+'. Saved limits are unchanged.':'');
     const message=$('environment-message');
     if(message.classList.contains('error'))environmentMessage(message,'');
-    const reload=reloadAllowed?.()===true;
-    if(reload)environmentDirty.delete(activeId);
-    renderEnvironments(value,reloadAllowed&&!reload?undefined:activeId,reload);
+    renderEnvironments(value,activeId);
   }catch(error){
     if(sequence!==environmentSequence)return;
     $('environment-summary').textContent='Review capacity unavailable';
-    reloadAllowed?.(error.message+'.');
+    for(const [id,intent] of environmentReloads)if(!environmentPending.has(id)){
+      environmentMessage(intent.feedback,error.message+'. Draft retained; reload still pending.',true);
+    }
     environmentMessage($('environment-message'),error.message+'. Displayed worker status may be stale.',true);
   }finally{if(environmentInFlight===sequence)environmentInFlight=0;}
 }
