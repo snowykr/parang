@@ -4,6 +4,7 @@ import { createDashboardControls, createReviewIngress } from "../src/cli/daemon/
 import { policyReviewConfigId } from "../src/cli/policy-identity.js";
 import { createProductionRepositoryCliApi } from "../src/cli/repository-api.js";
 import type { RepositoryConfig } from "../src/config/types.js";
+import { createEnvironmentControls, executeEnvironmentOperation } from "../src/control/environments.js";
 import type { GhGateway } from "../src/github-user/gh-gateway.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { createDashboardHandler, type DashboardControl } from "../src/http/dashboard.js";
@@ -83,15 +84,13 @@ test("environment controls are authenticated, origin-checked, read-only on GET, 
   const database = new ParangDatabase(":memory:");
   try {
     const store = new ComputeEnvironmentStore(database);
+    const controls = createEnvironmentControls(store);
     let writes = 0;
     const dashboard = handler({
-      listComputeEnvironments: () => ({ environments: store.list(), admissionHold: store.admissionHold() }),
+      ...controls,
       mutateComputeEnvironment: (mutation) => {
         writes++;
-        if (mutation.action !== "update") throw new Error("unexpected test action");
-        const { connection, ...settings } = mutation.patch;
-        if (connection !== undefined) throw new Error("This fixture only edits local capacity");
-        return { status: "updated", environment: store.update(mutation.id, mutation.expectedRevision, settings) };
+        return controls.mutateComputeEnvironment(mutation);
       },
     });
     const url = "http://localhost/dashboard/api/environments";
@@ -145,6 +144,67 @@ test("environment controls are authenticated, origin-checked, read-only on GET, 
       onlineLanes: 0,
     });
     expect(writes).toBe(3);
+  } finally {
+    database.close();
+  }
+});
+
+test("shared environment controls distinguish held remote custody from a stale revision", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const store = new ComputeEnvironmentStore(database);
+    const controls = createEnvironmentControls(store);
+    const dashboard = handler(controls);
+    const original = store.add({ label: "Remote", connection: { host: "private-worker" } });
+    const worker = store.update(original.id, original.revision, { laneLimit: 0 });
+    const at = new Date().toISOString();
+    database.sqlite
+      .query(`INSERT INTO remote_worktree_custody(custody_id,environment_id,configuration_revision,configuration_json,workspace_root,checkout_name,attempt_id,claim_token,descriptor_digest,marker_digest,state,created_at,updated_at)
+      VALUES ('custody',?,?,?,'/private/work','checkout','attempt','claim',?,?,'HELD',?,?)`)
+      .run(
+        worker.id,
+        worker.revision,
+        JSON.stringify({ connection: worker.connection, pinnedHostKey: worker.pinnedHostKey }),
+        "d".repeat(64),
+        "a".repeat(64),
+        at,
+        at,
+      );
+    const post = (body: unknown) =>
+      dashboard(
+        new Request("http://localhost/dashboard/api/environments", {
+          method: "POST",
+          headers: { authorization: auth, "content-type": "application/json" },
+          body: JSON.stringify(body),
+        }),
+      );
+    const currentTarget = { id: worker.id, expectedRevision: worker.revision };
+    const staleTarget = { ...currentTarget, expectedRevision: original.revision };
+    const stale = await post({ action: "remove", ...staleTarget });
+    expect(stale.status).toBe(409);
+    expect(await stale.json()).toEqual({
+      code: "environment_conflict",
+      error: "Worker settings changed. Reload saved settings before editing.",
+    });
+    for (const mutation of [
+      { action: "remove", ...currentTarget },
+      { action: "update", ...currentTarget, patch: { connection: { host: "replacement" } } },
+    ]) {
+      const busy = await post(mutation);
+      expect(busy.status).toBe(409);
+      expect(await busy.json()).toEqual({
+        code: "environment_busy",
+        error:
+          "Worker has active, unresolved, or held worktree custody. Drain and reconcile it before removal or connection changes.",
+      });
+    }
+    await expect(executeEnvironmentOperation(controls, "env.remove", staleTarget)).rejects.toMatchObject({
+      code: "CONFLICT",
+    });
+    await expect(executeEnvironmentOperation(controls, "env.remove", currentTarget)).rejects.toMatchObject({
+      code: "CONFLICT",
+    });
+    expect(store.get(worker.id)).toMatchObject({ revision: worker.revision, connection: worker.connection });
   } finally {
     database.close();
   }

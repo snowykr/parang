@@ -14,6 +14,13 @@ export function isEnvironmentOperation(operation: ControlOperation): operation i
   return operation.startsWith("env.");
 }
 
+/** Preserves the busy reason for the dashboard without changing the machine conflict code. */
+export class EnvironmentBusyControlError extends ControlError {
+  constructor(message: string) {
+    super("CONFLICT", message);
+  }
+}
+
 /** These operations need only the controller database, not GitHub credentials, SSH, or a running daemon. */
 export function createEnvironmentControls(store: ComputeEnvironmentStore): Required<EnvironmentControls> {
   return {
@@ -68,8 +75,8 @@ export function createEnvironmentControls(store: ComputeEnvironmentStore): Requi
         }
       } catch (error) {
         if (error instanceof ComputeEnvironmentValidationError) throw new ControlError("USAGE", error.message);
-        if (error instanceof ComputeEnvironmentBusyError || error instanceof ComputeEnvironmentRevisionConflictError)
-          throw new ControlError("CONFLICT", error.message);
+        if (error instanceof ComputeEnvironmentBusyError) throw new EnvironmentBusyControlError(error.message);
+        if (error instanceof ComputeEnvironmentRevisionConflictError) throw new ControlError("CONFLICT", error.message);
         throw error;
       }
     },

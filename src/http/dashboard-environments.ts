@@ -219,7 +219,7 @@ export const dashboardEnvironmentsHtml = `<section id="review-compute-environmen
 
 export const dashboardEnvironmentsScript = `
 let environmentSequence=0,environmentInFlight=0;
-const environmentCards=new Map(),environmentDirty=new Set(),environmentPending=new Set();
+const environmentCards=new Map(),environmentDirty=new Set(),environmentPending=new Set(),environmentReloads=new Map();
 function environmentSummary(value){const sum=key=>value.environments.reduce((total,row)=>total+row[key],0);return 'Review lanes: '+sum('onlineLanes')+' online / '+sum('configuredLanes')+' configured · '+sum('running')+' running · '+sum('availableLanes')+' available · '+sum('reserved')+' reserved · '+sum('unresolved')+' unresolved'+(value.admissionHold?.held?' · admission held: '+value.admissionHold.reasons.join(', '):'')}
 function environmentField(form,name,label,value,{type='text',min,max,placeholder,required=false}={}){
   const wrap=document.createElement('label'),input=document.createElement('input');
@@ -316,9 +316,13 @@ const environmentResponses={
   test:['requested','Connection test requested for the saved settings.'],
   retry:['requested','Connection retry requested for the saved settings.'],
 };
+function advanceEnvironmentSequence(keepReload){
+  for(const reload of environmentReloads.values())if(reload!==keepReload)reload('Reload superseded.');
+  return ++environmentSequence;
+}
 async function environmentMutation(value,id,feedback,apply){
   if(environmentPending.has(id))return;
-  environmentPending.add(id);environmentSequence++;
+  environmentPending.add(id);environmentReloads.delete(id);advanceEnvironmentSequence();
   const [expected,success]=environmentResponses[value.action];
   environmentMessage(feedback,'Submitting…');
   try{
@@ -338,20 +342,39 @@ async function environmentMutation(value,id,feedback,apply){
 }
 function renderEnvironment(row,hold){
   const card=document.createElement('article');card.className='panel worker-card';card.tabIndex=-1;
-  const title=document.createElement('h3');title.textContent=row.label+' · '+(row.kind==='local'?'Local':'SSH');card.append(title);
-  function note(text){const p=document.createElement('p');p.className='worker-meta';p.textContent=text;card.append(p);}
-  const occupied=row.running+row.reserved+row.unresolved;
-  const draining=occupied>0&&(occupied>row.laneLimit||!row.enabled);
-  const counts=[row.configuredLanes+' configured / '+row.onlineLanes+' ready / '+row.availableLanes+' available'];
-  for(const key of ['running','reserved','unresolved'])if(row[key])counts.push(row[key]+' '+key);
-  note((row.enabled?'Enabled':'Disabled')+' · '+row.status+(draining?' · draining':'')+' · '+counts.join(' · '));
-  const runtime=[];
-  if(row.effectiveExecutionMode)runtime.push('Detected '+row.effectiveExecutionMode+(row.effectiveWslDistribution?' ('+row.effectiveWslDistribution+')':''));
-  if(row.lastContact)runtime.push('Last contact: '+new Date(row.lastContact).toLocaleString());
-  if(runtime.length)note(runtime.join(' · '));
-  if(row.diagnostic)note(row.diagnostic);
-  if(row.pinnedHostKey)note('Pinned host key: '+row.pinnedHostKey.fingerprint);
-  if(row.hostKeyCandidate)note('Unverified host key: '+row.hostKeyCandidate.fingerprint);
+  const title=document.createElement('h3');card.append(title);
+  function note(){const p=document.createElement('p');p.className='worker-meta';card.append(p);return p;}
+  const capacity=note(),runtimeNote=note(),diagnostic=note(),pinned=note(),candidate=note();
+  let live=row,approve,remove;
+  function showNote(node,text){
+    node.hidden=!text;
+    if(node.textContent!==text)node.textContent=text;
+  }
+  function updateStatus(current){
+    live=current;
+    const heading=live.label+' · '+(live.kind==='local'?'Local':'SSH');
+    if(title.textContent!==heading)title.textContent=heading;
+    const occupied=live.running+live.reserved+live.unresolved;
+    const draining=occupied>0&&(occupied>live.laneLimit||!live.enabled);
+    const counts=[live.configuredLanes+' configured / '+live.onlineLanes+' ready / '+live.availableLanes+' available'];
+    for(const key of ['running','reserved','unresolved'])if(live[key])counts.push(live[key]+' '+key);
+    showNote(capacity,(live.enabled?'Enabled':'Disabled')+' · '+live.status+(draining?' · draining':'')+' · '+counts.join(' · '));
+    const runtime=[];
+    if(live.effectiveExecutionMode)runtime.push('Detected '+live.effectiveExecutionMode+(live.effectiveWslDistribution?' ('+live.effectiveWslDistribution+')':''));
+    if(live.lastContact)runtime.push('Last contact: '+new Date(live.lastContact).toLocaleString());
+    showNote(runtimeNote,runtime.join(' · '));
+    showNote(diagnostic,live.diagnostic??'');
+    showNote(pinned,live.pinnedHostKey?'Pinned host key: '+live.pinnedHostKey.fingerprint:'');
+    showNote(candidate,live.hostKeyCandidate?'Unverified host key: '+live.hostKeyCandidate.fingerprint:'');
+    const stateLabel=row.enabled?'Disable / drain':'Enable';
+    if(state.textContent!==stateLabel)state.textContent=stateLabel;
+    if(approve){
+      approve.hidden=!live.hostKeyCandidate;
+      approve.disabled=approve.hidden||live.revision!==row.revision;
+      remove.disabled=occupied>0;
+      if((approve.disabled&&document.activeElement===approve)||(remove.disabled&&document.activeElement===remove))card.focus({preventScroll:true});
+    }
+  }
 
   const form=document.createElement('form');form.className='form-grid';
   const fields=environmentForm(form,row);
@@ -376,7 +399,10 @@ function renderEnvironment(row,hold){
   form.oninput=()=>{edits++;syncDraft();};
   function mutate(action,extra,apply){
     return environmentMutation({action,id:row.id,expectedRevision:row.revision,...extra},row.id,feedback,result=>{
-      if(result.environment?.id===row.id)row=result.environment;
+      if(result.environment?.id===row.id){
+        row=result.environment;
+        updateStatus(row.revision>=live.revision?row:live);
+      }
       apply?.();syncDraft();
     });
   }
@@ -388,7 +414,7 @@ function renderEnvironment(row,hold){
     if(!Object.keys(patch).length){environmentMessage(feedback,'No settings changed.');return;}
     return mutate('update',{patch});
   };
-  button('state',row.enabled?'Disable / drain':'Enable',()=>{
+  const state=button('state','',()=>{
     if(environmentPending.has(row.id))return;
     if(environmentDirty.has(row.id)){environmentMessage(feedback,'Save or reload the draft before using this shortcut.',true);return;}
     const enabled=!row.enabled;
@@ -399,7 +425,16 @@ function renderEnvironment(row,hold){
     if(environmentPending.has(row.id))return;
     if(environmentDirty.has(row.id)&&!window.confirm('Discard this worker’s unsaved edits?'))return;
     const edit=edits;
-    return refreshEnvironments(true,row.id,()=>edit===edits);
+    const reload=error=>{
+      if(environmentReloads.get(row.id)!==reload)return false;
+      environmentReloads.delete(row.id);
+      const reason=error||(edit!==edits?'New edits were made during reload.':'');
+      if(reason)environmentMessage(feedback,reason+' Draft retained.',true);
+      return !reason;
+    };
+    environmentReloads.set(row.id,reload);
+    environmentMessage(feedback,'Reloading saved settings…');
+    return refreshEnvironments(true,row.id,reload);
   });
   if(resume){
     const confirm=button('confirm','Confirm local capacity',()=>{
@@ -414,20 +449,20 @@ function renderEnvironment(row,hold){
   if(row.kind==='ssh'){
     button('test','Test connection',()=>mutate('test'));
     button('retry','Retry',()=>mutate('retry'));
-    if(row.hostKeyCandidate){
-      const fingerprint=row.hostKeyCandidate.fingerprint;
-      button('approve','Approve host key',()=>{
-        if(window.confirm('Verify this fingerprint independently before allowing SSH authentication: '+fingerprint))return mutate('approve-host-key',{fingerprint});
-      });
-    }
-    const remove=button('remove','Remove',()=>{
+    approve=button('approve','Approve host key',()=>{
+      if(approve.disabled||environmentPending.has(row.id))return;
+      const fingerprint=live.hostKeyCandidate.fingerprint;
+      if(window.confirm('Verify this fingerprint independently before allowing SSH authentication: '+fingerprint))return mutate('approve-host-key',{fingerprint});
+    });
+    remove=button('remove','Remove',()=>{
+      if(remove.disabled||environmentPending.has(row.id))return;
       if(window.confirm('Remove '+row.label+'? Existing or unresolved work and held worktrees prevent removal.')){
         return environmentMutation({action:'remove',id:row.id,expectedRevision:row.revision},row.id,feedback,()=>environmentDirty.delete(row.id));
       }
     },'danger');
-    remove.disabled=occupied>0;
   }
-  card.append(form);return card;
+  card.append(form);updateStatus(row);
+  return {card,updateStatus};
 }
 function renderEnvironments(value,activeId,reload){
   const root=$('environments'),ids=new Set(value.environments.map(row=>row.id));
@@ -443,11 +478,13 @@ function renderEnvironments(value,activeId,reload){
     const record=environmentCards.get(row.id),active=row.id===activeId;
     const focused=record?.card.contains(document.activeElement)?document.activeElement:null;
     const reloading=active&&reload;
-    if(!reloading&&(environmentDirty.has(row.id)||(!active&&(focused||environmentPending.has(row.id)))))continue;
     const hold=row.kind==='local'?value.admissionHold:{reasons:[]};
     const signature=JSON.stringify([row,hold]);
-    if(!reloading&&signature===record?.signature)continue;
-    const card=renderEnvironment(row,hold);
+    if(!reloading&&record&&(environmentDirty.has(row.id)||
+        (!active&&(focused||environmentPending.has(row.id)))||signature===record.signature)){
+      record.updateStatus(row);continue;
+    }
+    const {card,updateStatus}=renderEnvironment(row,hold);
     if(record){
       const previous=record.card.querySelector('.worker-feedback'),feedback=card.querySelector('.worker-feedback');
       environmentMessage(feedback,reloading?'Saved settings reloaded.':previous.textContent,!reloading&&previous.classList.contains('error'));
@@ -455,19 +492,19 @@ function renderEnvironments(value,activeId,reload){
       record.card.replaceWith(card);
       if(focused){
         const control=Array.from(card.querySelectorAll('input,select,button')).find(node=>
-          !node.disabled&&(focused.name?node.name===focused.name:focused.dataset.workerAction&&node.dataset.workerAction===focused.dataset.workerAction));
+          !node.disabled&&!node.hidden&&(focused.name?node.name===focused.name:focused.dataset.workerAction&&node.dataset.workerAction===focused.dataset.workerAction));
         (control??card).focus({preventScroll:true});
       }
     }else{
       const next=value.environments.slice(index+1).find(candidate=>environmentCards.has(candidate.id));
       root.insertBefore(card,next?environmentCards.get(next.id).card:null);
     }
-    environmentCards.set(row.id,{card,signature});
+    environmentCards.set(row.id,{card,signature,updateStatus});
   }
 }
 async function refreshEnvironments(force=false,activeId,reloadAllowed){
   if(!force&&environmentInFlight)return;
-  const sequence=++environmentSequence;environmentInFlight=sequence;
+  const sequence=advanceEnvironmentSequence(reloadAllowed);environmentInFlight=sequence;
   try{
     const value=await call('/dashboard/api/environments',{method:'GET'});
     if(sequence!==environmentSequence)return;
@@ -481,8 +518,7 @@ async function refreshEnvironments(force=false,activeId,reloadAllowed){
   }catch(error){
     if(sequence!==environmentSequence)return;
     $('environment-summary').textContent='Review capacity unavailable';
-    const feedback=reloadAllowed&&environmentCards.get(activeId)?.card.querySelector('.worker-feedback');
-    if(feedback)environmentMessage(feedback,error.message+'. Draft retained.',true);
+    reloadAllowed?.(error.message+'.');
     environmentMessage($('environment-message'),error.message+'. Displayed worker status may be stale.',true);
   }finally{if(environmentInFlight===sequence)environmentInFlight=0;}
 }

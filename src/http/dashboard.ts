@@ -1,6 +1,7 @@
 import { randomUUID, timingSafeEqual } from "node:crypto";
 import { githubRepositoryId, isValidRepositoryId } from "../config/load.js";
 import type { RepositoryConfig } from "../config/types.js";
+import { EnvironmentBusyControlError } from "../control/environments.js";
 import { ControlError, type RepositoryPolicyPatch } from "../control/protocol.js";
 import { isGhPullRequestNotFound } from "../github-user/gh-gateway-repository.js";
 import { classifyGhError } from "../github-user/rate-limit.js";
@@ -1000,22 +1001,7 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
           ...(result?.environment === undefined ? {} : { environment: projectComputeEnvironment(result.environment) }),
         });
       } catch (error) {
-        const name = error instanceof Error ? error.name : "";
-        if (
-          name === "ComputeEnvironmentRevisionConflictError" ||
-          (error instanceof ControlError && error.code === "CONFLICT")
-        )
-          return json(
-            {
-              error:
-                "Worker settings changed or still has protected work. Reload saved settings and reconcile active or held work before editing.",
-              code: "environment_conflict",
-            },
-            409,
-          );
-        if (error instanceof ControlError && error.code === "NOT_FOUND")
-          return json({ error: "Compute environment not found", code: "not_found" }, 404);
-        if (name === "ComputeEnvironmentBusyError")
+        if (error instanceof EnvironmentBusyControlError)
           return json(
             {
               error:
@@ -1024,7 +1010,17 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
             },
             409,
           );
-        if (name === "ComputeEnvironmentValidationError" || (error instanceof ControlError && error.code === "USAGE"))
+        if (error instanceof ControlError && error.code === "CONFLICT")
+          return json(
+            {
+              error: "Worker settings changed. Reload saved settings before editing.",
+              code: "environment_conflict",
+            },
+            409,
+          );
+        if (error instanceof ControlError && error.code === "NOT_FOUND")
+          return json({ error: "Compute environment not found", code: "not_found" }, 404);
+        if (error instanceof ControlError && error.code === "USAGE")
           return json({ error: "Invalid compute environment settings" }, 400);
         return json({ error: "Unable to change compute environment" }, 503);
       }
