@@ -19,7 +19,7 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 
 ### Upgrade notes
 
-- Drain admitted work before upgrading. Use matching controller and SSH resident versions, keep the resident's existing private state and custody, and verify reconciliation before resuming its lanes. See the [rollout runbook](docs/rollout-runbook.md).
+- Drain admitted work before upgrading. Use matching controller and SSH resident versions, keep the resident's existing private state and custody, and verify reconciliation before resuming its lanes. See the [rollout runbook](https://github.com/snowykr/parang/blob/v0.5.1/docs/rollout-runbook.md).
 
 ## [0.5.0] - 2026-12-08
 
