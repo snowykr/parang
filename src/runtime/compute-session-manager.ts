@@ -415,11 +415,12 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         ) {
           session.connecting = true;
           const generation = capabilityProbe?.generation;
+          const probeGeneration = probe?.generation;
           if (capabilityProbe) capabilityProbe.started = true;
-          session.operation = this.attach(session, probeQuarantine, generation)
+          session.operation = this.attach(session, probeQuarantine, probeGeneration)
             .catch(async (error: unknown) => {
               if (error instanceof ComputeSshPrerequisiteError) {
-                await this.detach(session!, error.message, "blocked", undefined, generation);
+                await this.detach(session!, error.message, "blocked", undefined, probeGeneration ?? null);
                 return;
               }
               await this.detach(
@@ -748,19 +749,25 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     session: Session,
     status: ComputeEnvironmentObservation["status"],
     diagnostic?: string,
-    capabilityProbeGeneration?: number,
+    probeGeneration?: number | null,
   ): void {
     const observation = this.observation(session, status, diagnostic);
     this.options.store.recordObservation(session.environment.id, observation);
-    if (status === "reconciling") return;
+    // Null is an observation without an applicable probe; undefined retains ordinary probe handling.
+    if (status === "reconciling" || probeGeneration === null) return;
     const probe = this.pendingProbe(session);
     if (probe === undefined) return;
-    if (!session.admissionQuarantined && session.capabilityProbe && probe.generation !== capabilityProbeGeneration)
-      return;
+    if (probeGeneration !== undefined) {
+      if (probe.generation !== probeGeneration) return;
+    } else if (!session.admissionQuarantined && session.capabilityProbe) return;
     if (this.options.store.completeProbe(session.environment.id, probe.generation, observation))
       delete session.capabilityProbe;
   }
-  private async attach(session: Session, probeQuarantine: boolean, capabilityProbeGeneration?: number): Promise<void> {
+  private async attach(session: Session, probeQuarantine: boolean, probeGeneration?: number): Promise<void> {
+    const capabilityProbeGeneration =
+      !session.admissionQuarantined && session.capabilityProbe?.generation === probeGeneration
+        ? probeGeneration
+        : undefined;
     const environment = session.environment;
     const connection = environment.connection;
     if (!connection) throw new Error("Missing SSH connection");
@@ -789,7 +796,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         session,
         "blocked",
         "Verify and explicitly approve the observed SSH host key fingerprint; discovery is unauthenticated",
-        capabilityProbeGeneration,
+        probeGeneration ?? null,
       );
       session.nextConnect = performance.now() + (this.options.reconnectMaxMs ?? 30_000);
       return;
@@ -853,6 +860,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
             "SSH host key changed or failed pinned verification; explicit operator approval is required",
             "blocked",
             "host_key_rejected",
+            probeGeneration ?? null,
           );
       },
       () => {},
@@ -874,13 +882,13 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       hello.policyDigest !== this.options.policyDigest ||
       COMPUTE_REQUIRED_CAPABILITIES.some((capability) => !hello.capabilities.includes(capability))
     ) {
-      this.observe(
+      await this.detach(
         session,
-        "blocked",
         "Agent runtime, SDK, policy, or readiness capabilities are incompatible",
-        capabilityProbeGeneration,
+        "blocked",
+        "agent_incompatible",
+        probeGeneration ?? null,
       );
-      await this.detach(session, "Agent compatibility checks failed", "blocked", "agent_incompatible");
       return;
     }
     if (session.channel !== channel || this.stopped) return;
@@ -1948,10 +1956,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       await channel.send({ version: 1, type: "start", descriptor: task.descriptor, descriptorDigest: task.digest });
     } catch (error) {
       held = isReviewObjectDrainUnresolved(error);
-      if (held && root !== undefined) {
-        session.heldSourceRoot = root;
-        this.observe(session, "blocked", `Controller source staging retained pending native drain: ${root}`);
-      }
+      if (held && root !== undefined) session.heldSourceRoot = root;
       throw error;
     } finally {
       if (!held && root !== undefined) await rm(root, { recursive: true, force: true });
@@ -2074,9 +2079,15 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     diagnostic: string,
     status: "offline" | "blocked" | "reconciling" = "offline",
     reason = "manager_detach",
-    capabilityProbeGeneration?: number,
+    probeGeneration?: number | null,
   ): Promise<void> {
     const channel = session.channel;
+    // A hard block may arrive after the probe's attach returns with an unresolved journal.
+    // Only the started probe for this attachment can own that terminal observation.
+    if (status === "blocked" && probeGeneration === undefined) {
+      const probe = session.capabilityProbe;
+      probeGeneration = probe?.started && probe.attachment === session.attachment ? probe.generation : null;
+    }
     if (channel) this.traceAttachmentDetach(session, reason);
     session.pendingOrphanResults.clear();
     delete session.channel;
@@ -2088,7 +2099,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       session,
       status === "offline" && session.admissionQuarantined ? "blocked" : status,
       diagnostic,
-      capabilityProbeGeneration,
+      probeGeneration,
     );
     for (const reservation of this.reservations(session)) {
       this.unresolve(reservation);

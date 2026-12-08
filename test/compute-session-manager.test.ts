@@ -1769,6 +1769,136 @@ for (const retry of ["restored", "transient failure", "unresolved journal"] as c
   });
 }
 
+for (const probeState of ["deferred", "started", "superseded"] as const) {
+  test(`native source drain blocks admission and settles only the started capability probe: ${probeState}`, async () => {
+    const before = new Set(await readdir(tmpdir()));
+    const entered = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    const agentHello = { ...hello };
+    let preset = "review-luna";
+    const f = fixture({
+      hello: agentHello,
+      options: {
+        readPreset: async () => preset,
+        livenessTimeoutMs: 30_000,
+        reconnectGraceMs: 30_000,
+        reconnectBaseMs: 30_000,
+        reconnectMaxMs: 30_000,
+        sourceGit: async () => {
+          entered.resolve();
+          await finish.promise;
+          const error = new Error("Fixture supervisor did not certify native drain");
+          error.name = "UndrainedCommandError";
+          throw error;
+        },
+      },
+      onMessage: (message, transport) => {
+        if (message.type === "reconcile")
+          transport.emit({
+            version: 1,
+            type: "reconcile_ack",
+            attempts: message.attempts.map((attempt) => ({ ...attempt, state: "unknown", resultDigest: null })),
+          });
+        if (message.type === "source_inventory")
+          transport.emit({
+            version: 1,
+            type: "source_inventory_ack",
+            attemptId: message.descriptor.attemptId,
+            descriptorDigest: message.descriptorDigest,
+            prerequisiteShas: [],
+            preparedSha256: null,
+          });
+      },
+    });
+    try {
+      await f.manager.poll();
+      await until(() => f.registry.environment.status === "ready");
+      f.registry.reserve();
+      const input = computeInput(await evidence());
+      void f.manager.execute(input).catch(() => {});
+      await entered.promise;
+      const stagingName = (await readdir(tmpdir())).find(
+        (name) => name.startsWith("parang-source-transfer-") && !before.has(name),
+      );
+      expect(stagingName).toBeDefined();
+      const staging = join(tmpdir(), stagingName!);
+      roots.push(staging);
+      const original = f.transports[0]!;
+      const dispatched = f.registry.reservations[0]!;
+      expect(dispatched.state).toBe("DISPATCHING");
+      preset = "review-sol";
+      f.registry.reserve("new-attempt");
+      await expect(f.manager.execute({ ...input, attemptId: "new-attempt", preset })).rejects.toMatchObject({
+        reason: "assignment_incompatible",
+      });
+      const request = (generation: number) => {
+        f.registry.probes = [
+          {
+            environmentId: "remote",
+            configurationRevision: 2,
+            generation,
+            kind: "retry",
+            requestedAt: new Date().toISOString(),
+          },
+        ];
+      };
+      if (probeState !== "deferred") {
+        await original.close();
+        await until(() => f.registry.reservations[0]!.state === "UNRESOLVED");
+        agentHello.agentIncarnation = "replacement-incarnation";
+      }
+      request(1);
+      await f.manager.poll();
+      if (probeState === "deferred") {
+        expect(f.transports).toHaveLength(1);
+        expect(original.ended).toBe(false);
+      } else {
+        await until(() => f.registry.observations.at(-1)?.diagnostic === "Waiting for unresolved executions to drain");
+        expect(f.transports).toHaveLength(2);
+        expect(f.transports[1]!.messages).toMatchObject([
+          { type: "reconcile", attempts: [{ attemptId: "attempt", descriptorDigest: dispatched.descriptorDigest }] },
+        ]);
+      }
+      expect(f.registry.probes.map(({ generation }) => generation)).toEqual([1]);
+      if (probeState === "superseded") {
+        preset = "review-luna";
+        await f.manager.poll();
+        request(2);
+      }
+
+      const observationsBeforeDrain = f.registry.observations.length;
+      finish.resolve();
+      await expect(f.manager.waitForAttemptPreparation("attempt")).rejects.toThrow("native drain");
+      await until(() => f.transports.at(-1)!.ended);
+      expect(f.registry.observations.at(-1)).toMatchObject({
+        status: "blocked",
+        ready: false,
+        reconciled: false,
+        diagnostic: `Controller source process drain is unresolved; staging retained: ${staging}`,
+      });
+      expect(f.registry.probes.map(({ generation }) => generation)).toEqual(
+        probeState === "started" ? [] : [probeState === "superseded" ? 2 : 1],
+      );
+      if (probeState === "started") {
+        await f.manager.poll();
+        expect(f.transports).toHaveLength(2);
+      }
+      expect(f.registry.environment.onlineLanes).toBe(0);
+      expect(f.registry.observations.slice(observationsBeforeDrain).some(({ ready }) => ready)).toBe(false);
+      expect(f.registry.reservations[0]).toMatchObject({
+        state: "UNRESOLVED",
+        agentIncarnation: dispatched.agentIncarnation,
+        descriptorDigest: dispatched.descriptorDigest,
+      });
+      expect(f.registry.drains.size).toBe(0);
+      expect(f.transports.flatMap(({ messages }) => messages.map(({ type }) => type))).not.toContain("start");
+      expect((await lstat(staging)).isDirectory()).toBe(true);
+    } finally {
+      finish.resolve();
+    }
+  });
+}
+
 test("B-only resident rejoins after admitted preset mismatch and reload from A to B", async () => {
   let preset = "review-luna";
   const agentHello = { ...hello, presets: [...hello.presets] };
