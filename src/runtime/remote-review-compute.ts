@@ -2,13 +2,17 @@ import { canonicalizeJson } from "../contracts/canonical.js";
 import { assertHeadSha, type CommandRunner, type GitHubUserCredential } from "../github-user/types.js";
 import { assertCheckoutPolicyBlock, type CheckoutPolicyBlock } from "../storage/repository-types.js";
 import { assertGjcCheckoutPolicy, CheckoutPolicyBlockedError } from "./gjc-review-session.js";
+import { NativeFileLockUnavailableError } from "./native-child-process.js";
 import {
+  type ControllerSourcePreparationStage,
   populateFromRepositoryCache,
   type RetainedRepositoryEvidence,
   retainRepositoryEvidence,
 } from "./repository-object-cache.js";
 import type { ReviewAgentResult } from "./review-agent-protocol.js";
-import { isReviewObjectDrainUnresolved } from "./review-object-transfer.js";
+import { isReviewObjectDrainUnresolved, reviewObjectGitCommand } from "./review-object-transfer.js";
+
+export type { ControllerSourcePreparationStage } from "./repository-object-cache.js";
 
 /** Controller-only compute request. No process environment or publication credential crosses this boundary. */
 export interface RemoteReviewComputeInput {
@@ -28,7 +32,13 @@ export interface RemoteReviewComputeInput {
   readonly readonlyContext: string;
   readonly source: RetainedRepositoryEvidence;
   readonly deadline: string;
+  /** Fresh assignments start this execution budget only at the descriptor fence. */
+  readonly executionTimeoutMs?: number;
   readonly signal: AbortSignal;
+  /** Revokes controller-only preparation; ignored once the descriptor fence commits. */
+  readonly preparationSignal?: AbortSignal;
+  readonly onPreparationStage?: (stage: "descriptor") => void;
+  readonly onPreparationDispatched?: (deadlineMs: number) => void;
 }
 
 /** Digest covers the canonical protocol result payload, not merely the analysis synthesis. */
@@ -59,6 +69,24 @@ export type RemoteReviewOutcome =
 export class RemoteReviewEnvironmentError extends Error {
   readonly code = "compute_environment_fault";
   override readonly name = "RemoteReviewEnvironmentError";
+}
+
+/** A controller-only failure before any remote protocol request is authorized. */
+export class RemoteReviewPreparationError extends Error {
+  override readonly name = "RemoteReviewPreparationError";
+
+  constructor(
+    readonly reason:
+      | "cache_lock_timeout"
+      | "claim_lost"
+      | "assignment_unavailable"
+      | "assignment_incompatible"
+      | "descriptor_fence_lost"
+      | "descriptor_failed",
+    options?: ErrorOptions & { readonly message?: string },
+  ) {
+    super(options?.message ?? `Controller remote-review preparation failed: ${reason}`, options);
+  }
 }
 
 /** A controller fetch exited unsuccessfully; runner/drain and graph failures are not GitHub outages. */
@@ -121,31 +149,11 @@ export async function verifyRemoteCheckoutPolicyBlock(
       if (cached !== undefined) return cached;
       input.signal.throwIfAborted();
       const result = await input.runner({
-        command: "git",
-        args: [
-          "--no-replace-objects",
-          "-c",
-          "protocol.allow=never",
-          "-c",
-          "core.hooksPath=/dev/null",
-          "-c",
-          "core.fsmonitor=false",
+        ...reviewObjectGitCommand(input.source.gitDir, [
           "ls-tree",
           "-z",
           `${input.headSha}${path === "" ? "" : `:${path}`}`,
-        ],
-        cwd: "/",
-        env: {
-          PATH: process.env.PATH,
-          HOME: "/dev/null",
-          LC_ALL: "C",
-          GIT_DIR: input.source.gitDir,
-          GIT_CONFIG_NOSYSTEM: "1",
-          GIT_CONFIG_GLOBAL: "/dev/null",
-          GIT_NO_LAZY_FETCH: "1",
-          GIT_TERMINAL_PROMPT: "0",
-          GIT_OPTIONAL_LOCKS: "0",
-        },
+        ]),
         signal: input.signal,
       });
       input.signal.throwIfAborted();
@@ -219,41 +227,64 @@ export async function prepareRemoteReviewEvidence(input: {
   readonly credential: GitHubUserCredential;
   readonly runner: CommandRunner;
   readonly signal: AbortSignal;
+  readonly preparationDeadlineMs?: number;
+  readonly onPreparationStage?: (stage: ControllerSourcePreparationStage) => void;
 }): Promise<RetainedRepositoryEvidence> {
   const host = input.credential.host ?? "github.com";
   if (!/^[A-Za-z0-9.-]+(?::[0-9]+)?$/.test(host)) throw new TypeError("GitHub host is invalid");
   const auth = Buffer.from(`x-access-token:${input.credential.token}`).toString("base64");
-  await populateFromRepositoryCache({
-    ...input,
-    host,
-    url: `https://${host}/${input.repository.owner}/${input.repository.name}.git`,
-    git: async (gitDir, ...args) => {
-      const result = await input.runner({
-        command: "git",
-        args,
-        cwd: input.workspaceRoot,
-        env: {
-          PATH: process.env.PATH,
-          GIT_DIR: gitDir,
-          GIT_CONFIG_NOSYSTEM: "1",
-          GIT_CONFIG_SYSTEM: "/dev/null",
-          GIT_CONFIG_GLOBAL: "/dev/null",
-          GIT_TERMINAL_PROMPT: "0",
-          GIT_CONFIG_COUNT: "1",
-          GIT_CONFIG_KEY_0: `http.https://${host}/.extraheader`,
-          GIT_CONFIG_VALUE_0: `Authorization: Basic ${auth}`,
-        },
-        signal: input.signal,
-      });
-      if (result.exitCode !== 0) {
-        const message = `Controller repository evidence git ${args[0]} failed`;
-        if (args[0] === "fetch") throw new RemoteReviewSourceFetchError(message);
-        throw new Error(message);
-      }
-      return result.stdout.trim();
-    },
-  });
-  return retainRepositoryEvidence({ ...input, host });
+  const commandDeadline =
+    input.preparationDeadlineMs === undefined ? {} : { deadlineMs: input.preparationDeadlineMs, timeoutMs: null };
+  try {
+    await populateFromRepositoryCache({
+      ...input,
+      host,
+      url: `https://${host}/${input.repository.owner}/${input.repository.name}.git`,
+      git: async (gitDir, ...args) => {
+        const result = await input.runner({
+          command: "git",
+          args,
+          cwd: input.workspaceRoot,
+          env: {
+            PATH: process.env.PATH,
+            GIT_DIR: gitDir,
+            GIT_CONFIG_NOSYSTEM: "1",
+            GIT_CONFIG_SYSTEM: "/dev/null",
+            GIT_CONFIG_GLOBAL: "/dev/null",
+            GIT_TERMINAL_PROMPT: "0",
+            GIT_CONFIG_COUNT: "1",
+            GIT_CONFIG_KEY_0: `http.https://${host}/.extraheader`,
+            GIT_CONFIG_VALUE_0: `Authorization: Basic ${auth}`,
+          },
+          signal: input.signal,
+          ...commandDeadline,
+        });
+        if (result.exitCode !== 0) {
+          const message = `Controller repository evidence git ${args[0]} failed`;
+          if (args[0] === "fetch") throw new RemoteReviewSourceFetchError(message);
+          throw new Error(message);
+        }
+        return result.stdout.trim();
+      },
+    });
+    return await retainRepositoryEvidence({
+      ...input,
+      host,
+      git: async (gitDir, args, signal) => {
+        const result = await input.runner({
+          ...reviewObjectGitCommand(gitDir, args),
+          ...(signal === undefined ? {} : { signal, ...commandDeadline }),
+          ...(args[0] === "fsck" ? { discardOutput: true } : {}),
+        });
+        if (result.exitCode !== 0) throw new Error(`Controller immutable repository evidence git ${args[0]} failed`);
+        return result.stdout.trim();
+      },
+    });
+  } catch (error) {
+    if (error instanceof NativeFileLockUnavailableError)
+      throw new RemoteReviewPreparationError("cache_lock_timeout", { cause: error });
+    throw error;
+  }
 }
 
 /** The persistent coordinator owns cancellation, journal reconciliation and reservation custody. */

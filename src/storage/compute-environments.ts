@@ -2,6 +2,15 @@ import { createHash, randomUUID } from "node:crypto";
 import { canonicalizeJson } from "../contracts/canonical.js";
 import { assertComputeLinuxPath } from "../runtime/compute-wsl.js";
 import type { ParangDatabase } from "./database.js";
+import { DEFAULT_LEASE_MS, leaseExpiry, now } from "./lease.js";
+
+// A reservation only proves preparation, never remote activity, until the
+// immutable descriptor is fenced. RELEASED rows can be from an older reaper.
+export function undispatchedRemoteReservationSql(alias: string): string {
+  return `${alias}.environment_id <> 'local' AND ${alias}.state IN ('RESERVED','RELEASED')
+    AND ${alias}.descriptor_digest IS NULL AND ${alias}.started_at IS NULL AND ${alias}.accepted_at IS NULL
+    AND ${alias}.attempt_heartbeat_at IS NULL AND ${alias}.attempt_supervisor_sequence IS NULL`;
+}
 
 export type AdmissionHoldReason = "local_confirmation" | "operator_pause" | "update";
 export interface ComputeReservationDrainProof {
@@ -669,6 +678,15 @@ export class ComputeEnvironmentStore {
       return true;
     });
   }
+  preparingRepositoryIds(): string[] {
+    return this.database.sqlite
+      .query<{ repository_id: string }, []>(`SELECT DISTINCT job.repository_id FROM review_jobs job
+        JOIN compute_environment_reservations r ON r.job_id=job.id AND r.claim_token=job.claim_token
+        WHERE job.state='RUNNING' AND ${undispatchedRemoteReservationSql("r")}`)
+      .all()
+      .map((row) => row.repository_id);
+  }
+
   reserve(input: {
     readonly jobId: string;
     readonly claimToken: string;
@@ -700,11 +718,12 @@ export class ComputeEnvironmentStore {
         .get(input.environmentId)!.count;
       if (occupied >= environment.laneLimit) return false;
       const claim = this.database.sqlite
-        .query<{ id: string }, [string, string, string]>(
-          "SELECT id FROM review_jobs WHERE id=? AND claim_token=? AND state='RUNNING' AND lease_expires_at>? AND EXISTS (SELECT 1 FROM review_runs run WHERE run.id=review_jobs.claim_token AND run.job_id=review_jobs.id AND run.state='RUNNING')",
+        .query<{ repository_id: string }, [string, string, string]>(
+          "SELECT repository_id FROM review_jobs WHERE id=? AND claim_token=? AND state='RUNNING' AND lease_expires_at>? AND EXISTS (SELECT 1 FROM review_runs run WHERE run.id=review_jobs.claim_token AND run.job_id=review_jobs.id AND run.state='RUNNING')",
         )
         .get(input.jobId, input.claimToken, at);
-      if (claim === null) return false;
+      if (claim === null || (environment.id !== "local" && this.preparingRepositoryIds().includes(claim.repository_id)))
+        return false;
       const observed = this.database.sqlite
         .query<{ agent_id: string | null; agent_incarnation: string }, [string]>(
           "SELECT agent_id,agent_incarnation FROM compute_environment_observations WHERE environment_id=?",
@@ -800,15 +819,18 @@ export class ComputeEnvironmentStore {
       throw new ComputeEnvironmentValidationError("Dispatch requires an immutable descriptor digest");
     if (details.agentId !== undefined) text(details.agentId, "agent identity", 255);
     const preparingReplay = from === "UNRESOLVED" && to === "DISPATCHING";
-    const timestamp = new Date().toISOString();
-    // Only authenticated start acknowledgement or exact running reconciliation
-    // promotes an attempt to RUNNING. Retain that proof across EOF and drain.
-    return (
+    const transition = (timestamp: string) =>
       this.database.sqlite
-        .query(
-          "UPDATE compute_environment_reservations SET state=?,agent_id=coalesce(agent_id,?),agent_incarnation=coalesce(agent_incarnation,?),descriptor_digest=coalesce(descriptor_digest,?),started_at=CASE WHEN ?='RUNNING' THEN coalesce(started_at,?) ELSE started_at END,updated_at=? WHERE claim_token=? AND state=? AND (? IS NULL OR agent_id=? OR (agent_id IS NULL AND started_at IS NULL AND accepted_at IS NULL)) AND (? IS NULL OR descriptor_digest IS NULL OR descriptor_digest=?) AND (? IS NULL OR agent_incarnation IS NULL OR agent_incarnation=?) AND (?=0 OR (started_at IS NULL AND descriptor_digest=? AND agent_incarnation=?))",
-        )
-        .run(
+        .query<
+          { job_id: string; environment_id: string },
+          (string | number | null)[]
+        >(`UPDATE compute_environment_reservations SET state=?,agent_id=coalesce(agent_id,?),agent_incarnation=coalesce(agent_incarnation,?),descriptor_digest=coalesce(descriptor_digest,?),started_at=CASE WHEN ?='RUNNING' THEN coalesce(started_at,?) ELSE started_at END,updated_at=? WHERE claim_token=? AND state=? AND (? IS NULL OR agent_id=? OR (agent_id IS NULL AND started_at IS NULL AND accepted_at IS NULL)) AND (? IS NULL OR descriptor_digest IS NULL OR descriptor_digest=?) AND (? IS NULL OR agent_incarnation IS NULL OR agent_incarnation=?) AND (?=0 OR (started_at IS NULL AND descriptor_digest=? AND agent_incarnation=?))
+          AND (state<>'RESERVED' OR (descriptor_digest IS NULL AND EXISTS (
+            SELECT 1 FROM review_jobs j JOIN review_runs run ON run.id=j.claim_token AND run.job_id=j.id
+            WHERE j.id=compute_environment_reservations.job_id AND j.claim_token=compute_environment_reservations.claim_token
+              AND j.state='RUNNING' AND run.state='RUNNING' AND j.lease_expires_at>?)))
+          RETURNING job_id,environment_id`)
+        .get(
           to,
           details.agentId ?? null,
           details.agentIncarnation ?? null,
@@ -827,8 +849,24 @@ export class ComputeEnvironmentStore {
           preparingReplay ? 1 : 0,
           details.descriptorDigest ?? null,
           details.agentIncarnation ?? null,
-        ).changes === 1
-    );
+          timestamp,
+        );
+    // Only authenticated start acknowledgement or exact running reconciliation
+    // promotes an attempt to RUNNING. Retain that proof across EOF and drain.
+    if (from !== "RESERVED") return transition(now()) !== null;
+    return this.database.transaction(() => {
+      const timestamp = now();
+      const fenced = transition(timestamp);
+      if (fenced === null) return false;
+      if (fenced.environment_id !== "local") {
+        // The descriptor fence switches from controller preparation to the
+        // execution lease. It is not a heartbeat and cannot extend a replay.
+        this.database.sqlite
+          .query("UPDATE review_jobs SET lease_expires_at=? WHERE id=? AND claim_token=?")
+          .run(leaseExpiry(DEFAULT_LEASE_MS, Date.parse(timestamp)), fenced.job_id, claimToken);
+      }
+      return true;
+    });
   }
   /** Persist verified physical evidence and release exactly its original reservation atomically. */
   recordReservationDrain(claimToken: string, proof: ComputeReservationDrainProof): boolean {
@@ -911,7 +949,7 @@ export class ComputeEnvironmentStore {
     return (
       this.database.sqlite
         .query(
-          "UPDATE compute_environment_reservations SET state='RELEASED',updated_at=? WHERE claim_token=? AND state<>'RELEASED' AND (?='drained' OR state='RESERVED')",
+          "UPDATE compute_environment_reservations SET state='RELEASED',updated_at=? WHERE claim_token=? AND state<>'RELEASED' AND (?='drained' OR (state='RESERVED' AND descriptor_digest IS NULL))",
         )
         .run(new Date().toISOString(), claimToken, proof).changes === 1
     );

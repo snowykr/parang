@@ -57,6 +57,18 @@ export async function runOneReview(
       }
     }
   } catch (error) {
+    if (
+      job.preparationDeadline !== undefined &&
+      !isCancellation(error) &&
+      repositories.retryReviewPreparationFailure(
+        job.id,
+        job.claimToken,
+        Date.now() >= Date.parse(job.preparationDeadline)
+          ? "controller_preparation_timeout"
+          : "controller_preparation_failed",
+      )
+    )
+      return true;
     if (!repositories.hasLiveReviewClaim(job.id, job.claimToken)) return true;
     const message = error instanceof Error ? error.message : String(error);
     if (isCancellation(error)) {

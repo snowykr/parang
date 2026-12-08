@@ -39,6 +39,39 @@ export const repositoryCacheRetentionMs = 14 * 24 * 60 * 60_000;
 /** Runs git against the bare repository at `gitDir` and returns its stdout, or throws. */
 export type RepositoryCacheGit = (gitDir: string, ...args: string[]) => Promise<string>;
 
+export type ControllerSourcePreparationStage =
+  | "populate_lock_wait"
+  | "populate_lock_acquired"
+  | "fetch"
+  | "verify_cache"
+  | "retain_lock_wait"
+  | "retain_lock_acquired"
+  | "verify_pin";
+
+interface RepositoryPreparation {
+  readonly signal?: AbortSignal;
+  readonly preparationDeadlineMs?: number;
+  readonly onPreparationStage?: (stage: ControllerSourcePreparationStage) => void;
+}
+
+function assertPreparationCurrent(input: RepositoryPreparation): void {
+  input.signal?.throwIfAborted();
+  if (input.preparationDeadlineMs !== undefined && Date.now() >= input.preparationDeadlineMs)
+    throw new DOMException("controller_preparation_timeout", "TimeoutError");
+}
+
+function preparationStage(input: RepositoryPreparation, stage: ControllerSourcePreparationStage): void {
+  assertPreparationCurrent(input);
+  input.onPreparationStage?.(stage);
+  assertPreparationCurrent(input);
+}
+
+function preparationLockTimeout(input: RepositoryPreparation): number {
+  return input.preparationDeadlineMs === undefined
+    ? lockTimeoutMs
+    : Math.max(0, input.preparationDeadlineMs - Date.now());
+}
+
 function isMissing(error: unknown): boolean {
   return error instanceof Error && "code" in error && error.code === "ENOENT";
 }
@@ -218,19 +251,33 @@ interface RepositoryEvidenceLocation {
  * survives loss of the entire cache. Fetch first, then retain before dispatch.
  */
 export async function retainRepositoryEvidence(
-  input: RepositoryEvidenceLocation & {
-    readonly headSha: string;
-    readonly baseSha: string;
-  },
+  input: RepositoryEvidenceLocation &
+    RepositoryPreparation & {
+      readonly headSha: string;
+      readonly baseSha: string;
+      readonly git?: (gitDir: string, args: readonly string[], signal?: AbortSignal) => Promise<string>;
+    },
 ): Promise<RetainedRepositoryEvidence> {
   validateReviewTransferId(input.attemptId);
   const { cache, lock } = await cachePaths(input);
-  const release = await lockCache(lock, lockTimeoutMs, input.signal);
+  preparationStage(input, "retain_lock_wait");
+  const release = await lockCache(lock, preparationLockTimeout(input), input.signal);
+  const runGit = (gitDir: string, args: readonly string[], signal?: AbortSignal): Promise<string> =>
+    input.git === undefined ? runReviewObjectGit(gitDir, ...args) : input.git(gitDir, args, signal);
+  const git: RepositoryCacheGit = async (gitDir, ...args) => {
+    assertPreparationCurrent(input);
+    const output = await runGit(gitDir, args, input.signal);
+    assertPreparationCurrent(input);
+    return output;
+  };
   let staging: string | undefined;
   let pinned = false;
+  let unresolvedDrain = false;
   try {
+    preparationStage(input, "retain_lock_acquired");
     if (!(await isMarkedCache(cache))) throw new Error("Repository cache has no parang marker");
-    const graph = await verifyReviewObjectGraph({ ...input, gitDir: cache });
+    preparationStage(input, "verify_pin");
+    const graph = await verifyReviewObjectGraph({ ...input, gitDir: cache, git });
     const generationPath = join(cache, cacheGenerationName);
     let generationId: string;
     try {
@@ -246,15 +293,16 @@ export async function retainRepositoryEvidence(
     );
     const gitDir = join(evidenceRoot, input.attemptId);
     // Reserve a stable identity. An existing attempt must never be overwritten.
+    assertPreparationCurrent(input);
     await mkdir(gitDir, { mode: 0o700 });
     staging = gitDir;
     const pins = await ensureReviewObjectRoot(join(cache, evidencePinsDirectoryName));
     const pin = join(pins, input.attemptId);
     await writeFile(pin, `${generationId}\n`, { flag: "wx", mode: 0o600 });
     pinned = true;
-    await runReviewObjectGit(cache, "update-ref", `refs/parang/attempts/${input.attemptId}/head`, graph.headSha);
-    await runReviewObjectGit(cache, "update-ref", `refs/parang/attempts/${input.attemptId}/base`, graph.baseSha);
-    await runReviewObjectGit(
+    await git(cache, "update-ref", `refs/parang/attempts/${input.attemptId}/head`, graph.headSha);
+    await git(cache, "update-ref", `refs/parang/attempts/${input.attemptId}/base`, graph.baseSha);
+    await git(
       gitDir,
       "init",
       "--bare",
@@ -262,10 +310,11 @@ export async function retainRepositoryEvidence(
       `--object-format=${graph.headSha.length === 64 ? "sha256" : "sha1"}`,
       gitDir,
     );
-    await linkReviewObjectFiles(cache, gitDir);
-    await runReviewObjectGit(gitDir, "update-ref", "refs/parang/head", graph.headSha);
-    await runReviewObjectGit(gitDir, "update-ref", "refs/parang/base", graph.baseSha);
-    await verifyReviewObjectGraph({ ...input, gitDir });
+    await linkReviewObjectFiles(cache, gitDir, git, input.signal);
+    await git(gitDir, "update-ref", "refs/parang/head", graph.headSha);
+    await git(gitDir, "update-ref", "refs/parang/base", graph.baseSha);
+    await verifyReviewObjectGraph({ ...input, gitDir, git });
+    assertPreparationCurrent(input);
     const evidence = { attemptId: input.attemptId, generationId, gitDir, graph };
     await writeFile(
       join(gitDir, "parang-evidence.json"),
@@ -279,15 +328,24 @@ export async function retainRepositoryEvidence(
     staging = undefined;
     return evidence;
   } catch (error) {
-    if (staging !== undefined) await rm(staging, { recursive: true, force: true });
-    if (pinned) {
-      await runReviewObjectGit(cache, "update-ref", "-d", `refs/parang/attempts/${input.attemptId}/head`);
-      await runReviewObjectGit(cache, "update-ref", "-d", `refs/parang/attempts/${input.attemptId}/base`);
-      await rm(join(cache, evidencePinsDirectoryName, input.attemptId));
+    unresolvedDrain = isReviewObjectDrainUnresolved(error);
+    if (unresolvedDrain) throw error;
+    try {
+      // Roll back under the lock, after the cancelled command has drained.
+      if (pinned) {
+        await runGit(cache, ["update-ref", "-d", `refs/parang/attempts/${input.attemptId}/head`]);
+        await runGit(cache, ["update-ref", "-d", `refs/parang/attempts/${input.attemptId}/base`]);
+        await rm(join(cache, evidencePinsDirectoryName, input.attemptId));
+      }
+      if (staging !== undefined) await rm(staging, { recursive: true, force: true });
+    } catch (cleanupError) {
+      unresolvedDrain = isReviewObjectDrainUnresolved(cleanupError);
+      throw cleanupError;
     }
     throw error;
   } finally {
-    release();
+    // Do not let another attempt reuse the live writer's cache in this process.
+    if (!unresolvedDrain) release();
   }
 }
 
@@ -349,25 +407,35 @@ export async function releaseRepositoryEvidence(
  * Mutable tips let subsequent fetches negotiate only missing objects. A broken
  * cache is discarded unless an active attempt retains its generation.
  */
-export async function populateFromRepositoryCache(input: {
-  readonly workspaceRoot: string;
-  readonly host: string;
-  readonly repository: Readonly<{ readonly owner: string; readonly name: string }>;
-  readonly url: string;
-  readonly pullRequestNumber: number;
-  readonly headSha: string;
-  readonly baseSha: string;
-  /** The local checkout's `.git` directory; omit for bare-only remote dispatch. */
-  readonly checkoutGitDir?: string;
-  readonly git: RepositoryCacheGit;
-  readonly signal?: AbortSignal;
-  /** Overrides the pack count above which the cache is collected. */
-  readonly packLimit?: number;
-}): Promise<void> {
+export async function populateFromRepositoryCache(
+  input: RepositoryPreparation & {
+    readonly workspaceRoot: string;
+    readonly host: string;
+    readonly repository: Readonly<{ readonly owner: string; readonly name: string }>;
+    readonly url: string;
+    readonly pullRequestNumber: number;
+    readonly headSha: string;
+    readonly baseSha: string;
+    /** The local checkout's `.git` directory; omit for bare-only remote dispatch. */
+    readonly checkoutGitDir?: string;
+    readonly git: RepositoryCacheGit;
+    /** Overrides the pack count above which the cache is collected. */
+    readonly packLimit?: number;
+  },
+): Promise<void> {
   const { cache, lock } = await cachePaths(input);
-  const release = await lockCache(lock, lockTimeoutMs, input.signal);
+  preparationStage(input, "populate_lock_wait");
+  const release = await lockCache(lock, preparationLockTimeout(input), input.signal);
   let fetchFailed = false;
+  let unresolvedDrain = false;
+  const git: RepositoryCacheGit = async (gitDir, ...args) => {
+    assertPreparationCurrent(input);
+    const output = await input.git(gitDir, ...args);
+    assertPreparationCurrent(input);
+    return output;
+  };
   try {
+    preparationStage(input, "populate_lock_acquired");
     const existing = await lstat(cache).catch((error: unknown) => {
       if (isMissing(error)) return undefined;
       throw error;
@@ -375,12 +443,13 @@ export async function populateFromRepositoryCache(input: {
     if (existing === undefined) {
       // Built aside and renamed in, so a cache that exists is fully configured.
       const staging = `${cache}.new`;
+      assertPreparationCurrent(input);
       await rm(staging, { recursive: true, force: true });
-      await input.git(staging, "init", "--bare", "--quiet");
-      await input.git(staging, "config", "gc.auto", "0");
+      await git(staging, "init", "--bare", "--quiet");
+      await git(staging, "config", "gc.auto", "0");
       // One pack per fetch, so the pack count measures what has accumulated.
-      await input.git(staging, "config", "fetch.unpackLimit", "1");
-      await input.git(staging, "remote", "add", "origin", input.url);
+      await git(staging, "config", "fetch.unpackLimit", "1");
+      await git(staging, "remote", "add", "origin", input.url);
       await writeFile(join(staging, repositoryCacheMarkerName), repositoryCacheMarkerText, { flag: "wx" });
       await rename(staging, cache);
     } else if (existing.isSymbolicLink() || !existing.isDirectory()) {
@@ -389,13 +458,14 @@ export async function populateFromRepositoryCache(input: {
       // Not built by this code: removed below and rebuilt by the next review.
       throw new Error("repository cache has no parang marker");
     }
+    preparationStage(input, "fetch");
     const fetch = async (refspec: string, fallback: string): Promise<void> => {
       try {
-        await input.git(cache, "fetch", "--no-tags", "origin", refspec);
+        await git(cache, "fetch", "--no-tags", "origin", refspec);
       } catch (error) {
         if (isReviewObjectDrainUnresolved(error)) throw error;
-        input.signal?.throwIfAborted();
-        await input.git(cache, "fetch", "--no-tags", "origin", fallback).catch((error: unknown) => {
+        assertPreparationCurrent(input);
+        await git(cache, "fetch", "--no-tags", "origin", fallback).catch((error: unknown) => {
           fetchFailed = true;
           throw error;
         });
@@ -403,37 +473,43 @@ export async function populateFromRepositoryCache(input: {
     };
     await fetch(`+${input.headSha}:refs/parang/head`, `+refs/pull/${input.pullRequestNumber}/head:refs/parang/head`);
     await fetch(`+${input.baseSha}:refs/parang/base`, "+HEAD:refs/parang/base");
+    preparationStage(input, "verify_cache");
     const packs = (await readdir(join(cache, "objects", "pack"))).filter((name) => name.endsWith(".pack"));
     // Active attempts also retain their own refs; settled local checkouts
     // independently retain hard links to objects from older mutable tips.
-    if (packs.length > (input.packLimit ?? defaultPackLimit)) await input.git(cache, "gc", "--prune=now", "--quiet");
-    await input.git(cache, "cat-file", "-e", `${input.headSha}^{commit}`);
-    await input.git(cache, "cat-file", "-e", `${input.baseSha}^{commit}`);
+    if (packs.length > (input.packLimit ?? defaultPackLimit)) await git(cache, "gc", "--prune=now", "--quiet");
+    await git(cache, "cat-file", "-e", `${input.headSha}^{commit}`);
+    await git(cache, "cat-file", "-e", `${input.baseSha}^{commit}`);
     if (input.checkoutGitDir !== undefined)
       await linkObjects(join(cache, "objects"), join(input.checkoutGitDir, "objects"));
     const used = new Date();
     await utimes(lock, used, used).catch(() => undefined);
   } catch (error) {
     // Neither a fallback fetch nor cache removal is safe while native writers may still be alive.
-    if (isReviewObjectDrainUnresolved(error)) throw error;
+    unresolvedDrain = isReviewObjectDrainUnresolved(error);
+    if (unresolvedDrain) throw error;
     // A broken cache is rebuilt by the next review instead of failing every
     // review after it. A failed fetch into a cache that is still a repository
     // (a GitHub outage, an unfetchable head) keeps the warm cache.
-    if (!input.signal?.aborted) {
-      const intact =
-        fetchFailed &&
-        (await input.git(cache, "rev-parse", "--git-dir").then(
-          () => true,
-          (error: unknown) => {
-            if (isReviewObjectDrainUnresolved(error)) throw error;
-            return false;
-          },
-        ));
-      if (!intact && !(await hasRepositoryEvidencePins(cache)))
-        await rm(cache, { recursive: true, force: true }).catch(() => undefined);
+    assertPreparationCurrent(input);
+    const intact =
+      fetchFailed &&
+      (await git(cache, "rev-parse", "--git-dir").then(
+        () => true,
+        (error: unknown) => {
+          unresolvedDrain = isReviewObjectDrainUnresolved(error);
+          if (unresolvedDrain) throw error;
+          assertPreparationCurrent(input);
+          return false;
+        },
+      ));
+    if (!intact && !(await hasRepositoryEvidencePins(cache))) {
+      assertPreparationCurrent(input);
+      await rm(cache, { recursive: true, force: true }).catch(() => undefined);
     }
     throw error;
   } finally {
-    release();
+    // Preserve exclusive custody when the runner cannot prove native writer drain.
+    if (!unresolvedDrain) release();
   }
 }

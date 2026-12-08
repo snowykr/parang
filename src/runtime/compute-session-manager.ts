@@ -39,6 +39,7 @@ import {
   RemoteReviewEnvironmentError,
   type RemoteReviewNegativeOutcome,
   type RemoteReviewOutcome,
+  RemoteReviewPreparationError,
 } from "./remote-review-compute.js";
 import {
   REVIEW_AGENT_MAX_ANALYSIS_BYTES,
@@ -151,8 +152,9 @@ interface Session {
 }
 interface Attempt {
   readonly input: RemoteReviewComputeInput;
-  readonly descriptor: ReviewAttemptDescriptor;
-  readonly digest: string;
+  // A fresh duration-based descriptor is finalized once, at the dispatch fence.
+  descriptor: ReviewAttemptDescriptor;
+  digest: string;
   readonly resolve: (outcome: RemoteReviewOutcome) => void;
   readonly reject: (error: Error) => void;
   readonly cleanup: () => void;
@@ -164,6 +166,7 @@ interface Attempt {
   phaseAttachment?: number;
   firstFailure?: true;
   firstDetach?: true;
+  dispatchFenced: boolean;
   settled: boolean;
 }
 
@@ -217,7 +220,11 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     for (const task of this.attempts.values()) {
       if (!task.settled) {
         this.traceAttemptFailure(task, "coordinator_stop");
-        task.reject(new RemoteReviewEnvironmentError("Compute coordinator stopped"));
+        task.reject(
+          task.dispatchFenced
+            ? new RemoteReviewEnvironmentError("Compute coordinator stopped")
+            : new RemoteReviewPreparationError("assignment_unavailable"),
+        );
       }
       this.retireAttempt(task, "coordinator_stop");
       task.abort.abort();
@@ -439,6 +446,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
             this.retireAttempt(attempt, "completed_delivery_claim_lost");
           continue;
         }
+        if (!attempt.dispatchFenced && attempt.input.executionTimeoutMs !== undefined) continue;
         if (
           Date.now() >= attempt.descriptor.deadlineMs ||
           (attempt.disconnectedAt !== undefined && performance.now() - attempt.disconnectedAt >= this.reconnectGraceMs)
@@ -447,8 +455,10 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           this.traceAttemptFailure(attempt, reason);
           this.retireAttempt(attempt, reason);
           attempt.abort.abort();
-          attempt.reject(new RemoteReviewEnvironmentError("Compute reconnect grace or attempt deadline expired"));
-          await this.cancel(attemptId, "deadline", { local: true });
+          if (attempt.dispatchFenced) {
+            attempt.reject(new RemoteReviewEnvironmentError("Compute reconnect grace or attempt deadline expired"));
+            await this.cancel(attemptId, "deadline", { local: true });
+          } else attempt.reject(new RemoteReviewPreparationError("descriptor_failed"));
         }
       }
     } finally {
@@ -456,31 +466,45 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     }
   }
   async execute(input: RemoteReviewComputeInput): Promise<RemoteReviewOutcome> {
-    if (this.stopped || input.signal.aborted) throw new RemoteReviewEnvironmentError("Compute request was stopped");
-    if (this.attempts.has(input.attemptId))
-      throw new RemoteReviewEnvironmentError("Compute attempt is already attached");
     const reservation = this.options.store
       .listReservations(input.environmentId)
       .find((row) => row.claimToken === input.attemptId && row.jobId === input.jobId);
+    const dispatched = reservation !== undefined && reservation.descriptorDigest !== null;
+    const failure = (reason: RemoteReviewPreparationError["reason"], message: string): Error =>
+      dispatched ? new RemoteReviewEnvironmentError(message) : new RemoteReviewPreparationError(reason, { message });
+    if (this.stopped) throw failure("assignment_unavailable", "Compute request was stopped");
+    if (
+      input.signal.aborted ||
+      (!dispatched && input.preparationSignal?.aborted) ||
+      !this.options.hasLiveClaim(input.jobId, input.attemptId)
+    )
+      throw failure("claim_lost", "Compute request has no live claim");
+    if (this.attempts.has(input.attemptId))
+      throw failure("assignment_unavailable", "Compute attempt is already attached");
     const session = reservation && this.sessions.get(this.key(input.environmentId, reservation.configuration));
     if (
       !reservation ||
       !session?.ready ||
+      !session.channel ||
       !session.hello ||
-      session.hello.agentIncarnation !== input.agentIncarnation ||
-      !this.options.hasLiveClaim(input.jobId, input.attemptId)
+      session.hello.agentIncarnation !== input.agentIncarnation
     )
-      throw new RemoteReviewEnvironmentError("No reconciled compatible session for this remote assignment");
+      throw failure("assignment_unavailable", "No reconciled compatible session for this remote assignment");
     if (session.hello.policyDigest !== input.policyDigest || !session.hello.presets.includes(input.preset)) {
-      // A config change can race placement. Reject only this new assignment;
-      // detaching would strand other attempts using their original descriptors.
-      this.observe(session, "blocked", "Executor lacks the admitted job policy or hot-reloaded preset");
-      throw new RemoteReviewEnvironmentError("Executor is incompatible with the admitted review configuration");
+      // Reject this assignment without detaching or marking its environment offline.
+      throw failure("assignment_incompatible", "Executor is incompatible with the admitted review configuration");
     }
-    const deadlineMs = Date.parse(input.deadline);
-    const timeoutMs = Math.min(86_400_000, deadlineMs - Date.now());
-    if (!Number.isSafeInteger(deadlineMs) || timeoutMs <= 0)
-      throw new RemoteReviewEnvironmentError("Compute deadline expired");
+    const executionTimeoutMs = dispatched ? undefined : input.executionTimeoutMs;
+    const now = Date.now();
+    const deadlineMs = executionTimeoutMs === undefined ? Date.parse(input.deadline) : now + executionTimeoutMs;
+    const timeoutMs = executionTimeoutMs ?? Math.min(86_400_000, deadlineMs - now);
+    if (
+      !Number.isSafeInteger(deadlineMs) ||
+      !Number.isSafeInteger(timeoutMs) ||
+      timeoutMs <= 0 ||
+      timeoutMs > 86_400_000
+    )
+      throw failure("descriptor_failed", "Compute deadline expired");
     const descriptor: ReviewAttemptDescriptor = {
       attemptId: input.attemptId,
       jobId: input.jobId,
@@ -503,7 +527,13 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         authorizationMs: REVIEW_AGENT_MAX_AUTHORIZATION_MS,
       },
     };
-    const digest = reviewAttemptDescriptorDigest(descriptor);
+    let digest: string;
+    try {
+      digest = reviewAttemptDescriptorDigest(descriptor);
+    } catch (error) {
+      if (dispatched) throw error;
+      throw new RemoteReviewPreparationError("descriptor_failed", { cause: error });
+    }
     const negative = this.options.readNegativeResult(input.attemptId);
     if (negative) {
       if (
@@ -520,15 +550,19 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       return negative.outcome;
     }
     if (reservation.state === "CANCELLING" || reservation.state === "RELEASED")
-      throw new RemoteReviewEnvironmentError("Remote attempt is already cancelled or drained");
+      throw failure("claim_lost", "Remote attempt is already cancelled or drained");
+    if (dispatched && reservation.descriptorDigest !== digest)
+      throw new RemoteReviewEnvironmentError("Compute request conflicts with the dispatched descriptor");
     return new Promise((resolve, reject) => {
       const abort = (): void => {
         if (this.attempts.get(input.attemptId) !== task || task.settled) return;
         this.traceAttemptFailure(task, "attempt_signal_aborted");
         this.retireAttempt(task, "attempt_signal_aborted");
         task.abort.abort();
-        reject(new RemoteReviewEnvironmentError("Remote compute claim cancelled"));
-        void this.cancel(input.attemptId, "claim_revoked", { local: true }).catch(() => {});
+        if (task.dispatchFenced) {
+          reject(new RemoteReviewEnvironmentError("Remote compute claim cancelled"));
+          void this.cancel(input.attemptId, "claim_revoked", { local: true }).catch(() => {});
+        } else reject(new RemoteReviewPreparationError("claim_lost"));
       };
       const task: Attempt = {
         input,
@@ -537,14 +571,20 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         resolve,
         reject,
         settled: false,
+        dispatchFenced: dispatched,
         abort: new AbortController(),
         cleanup: () => {
           input.signal.removeEventListener("abort", abort);
+          input.preparationSignal?.removeEventListener("abort", abortPreparation);
         },
+      };
+      const abortPreparation = (): void => {
+        if (!task.dispatchFenced) abort();
       };
       this.attempts.set(input.attemptId, task);
       input.signal.addEventListener("abort", abort, { once: true });
-      if (input.signal.aborted) {
+      if (!dispatched) input.preparationSignal?.addEventListener("abort", abortPreparation, { once: true });
+      if (input.signal.aborted || (!dispatched && input.preparationSignal?.aborted)) {
         abort();
         return;
       }
@@ -1671,11 +1711,23 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           if (isReviewObjectDrainUnresolved(error)) throw error;
         }
       }
-      if (!this.stopped && session.channel === channel && !task.settled) await this.dispatch(session, channel, task);
+      if (task.settled || this.stopped) return;
+      if (session.channel === channel) await this.dispatch(session, channel, task);
+      else if (!task.dispatchFenced) throw new RemoteReviewPreparationError("assignment_unavailable");
     });
     this.preparation.set(task.input.attemptId, operation);
     const work = operation.catch(async (error: unknown) => {
-      if (isReviewObjectDrainUnresolved(error)) {
+      if (!task.dispatchFenced) {
+        if (!task.settled && this.attempts.get(task.input.attemptId) === task) {
+          const failure =
+            error instanceof RemoteReviewPreparationError
+              ? error
+              : new RemoteReviewPreparationError("descriptor_failed", { cause: error });
+          this.traceAttemptFailure(task, failure.reason);
+          this.retireAttempt(task, failure.reason);
+          task.reject(failure);
+        }
+      } else if (isReviewObjectDrainUnresolved(error)) {
         this.traceAttemptFailure(task, "source_native_drain_unresolved");
         await this.detach(
           session,
@@ -1704,33 +1756,40 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       .catch(() => {});
   }
   private async dispatch(session: Session, channel: ComputeAgentChannel, task: Attempt): Promise<void> {
-    const root = await mkdtemp(join(tmpdir(), "parang-source-transfer-"));
     const signal = AbortSignal.any([task.input.signal, task.abort.signal, session.abort.signal]);
+    let root: string | undefined;
     let held = false;
     try {
-      await writeFile(
-        join(root, "transfer.json"),
-        JSON.stringify({
-          attemptId: task.input.attemptId,
-          environmentId: task.input.environmentId,
-          descriptorDigest: task.digest,
-          sourceGitDir: task.input.source.gitDir,
-          generationId: task.input.source.generationId,
-        }),
-        { mode: 0o600, flag: "wx" },
-      );
-      if (task.settled || !this.options.hasLiveClaim(task.input.jobId, task.input.attemptId)) return;
-      const reservation = this.reservations(session).find((row) => row.claimToken === task.input.attemptId);
-      if (!reservation) throw new Error("Missing durable reservation");
-      if (
-        reservation.state === "RESERVED" &&
-        !this.options.store.transitionReservation(reservation.claimToken, "RESERVED", "DISPATCHING", {
-          agentIncarnation: task.input.agentIncarnation,
-          agentId: session.hello!.agentId,
-          descriptorDigest: task.digest,
-        })
-      )
-        throw new Error("Lost dispatch fence");
+      if (task.settled) return;
+      if (!task.dispatchFenced) {
+        task.input.onPreparationStage?.("descriptor");
+        if (
+          signal.aborted ||
+          task.input.preparationSignal?.aborted ||
+          !this.options.hasLiveClaim(task.input.jobId, task.input.attemptId)
+        )
+          throw new RemoteReviewPreparationError("claim_lost");
+        if (session.channel !== channel || !session.hello)
+          throw new RemoteReviewPreparationError("assignment_unavailable");
+        const timeoutMs = task.input.executionTimeoutMs;
+        if (timeoutMs !== undefined) {
+          task.descriptor = { ...task.descriptor, deadlineMs: Date.now() + timeoutMs };
+          task.digest = reviewAttemptDescriptorDigest(task.descriptor);
+        } else if (Date.now() >= task.descriptor.deadlineMs)
+          throw new RemoteReviewPreparationError("descriptor_failed");
+        const reservation = this.reservations(session).find((row) => row.claimToken === task.input.attemptId);
+        if (
+          reservation?.state !== "RESERVED" ||
+          !this.options.store.transitionReservation(reservation.claimToken, "RESERVED", "DISPATCHING", {
+            agentIncarnation: task.input.agentIncarnation,
+            agentId: session.hello.agentId,
+            descriptorDigest: task.digest,
+          })
+        )
+          throw new RemoteReviewPreparationError("descriptor_fence_lost");
+        task.dispatchFenced = true;
+        task.input.onPreparationDispatched?.(task.descriptor.deadlineMs);
+      }
       if (!this.hasDispatchAuthority(session, channel, task)) return;
       const identity = { version: 1 as const, attemptId: task.input.attemptId, descriptorDigest: task.digest };
       this.tracePhase(session, task, "inventory");
@@ -1752,6 +1811,22 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       ]);
       if (inventory.type !== "source_inventory_ack") throw new Error("Invalid source inventory response");
       for (let transfer = 0; inventory.preparedSha256 === null && transfer < 2; transfer++) {
+        if (!this.hasDispatchAuthority(session, channel, task)) return;
+        if (root === undefined) {
+          root = await mkdtemp(join(tmpdir(), "parang-source-transfer-"));
+          await writeFile(
+            join(root, "transfer.json"),
+            JSON.stringify({
+              attemptId: task.input.attemptId,
+              environmentId: task.input.environmentId,
+              descriptorDigest: task.digest,
+              sourceGitDir: task.input.source.gitDir,
+              generationId: task.input.source.generationId,
+            }),
+            { mode: 0o600, flag: "wx" },
+          );
+          if (!this.hasDispatchAuthority(session, channel, task)) return;
+        }
         this.tracePhase(session, task, "bundle");
         const bundle = await createComputeSourceBundle({
           gitDir: task.input.source.gitDir,
@@ -1808,13 +1883,13 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       await channel.send({ version: 1, type: "start", descriptor: task.descriptor, descriptorDigest: task.digest });
     } catch (error) {
       held = isReviewObjectDrainUnresolved(error);
-      if (held) {
+      if (held && root !== undefined) {
         session.heldSourceRoot = root;
         this.observe(session, "blocked", `Controller source staging retained pending native drain: ${root}`);
       }
       throw error;
     } finally {
-      if (!held) await rm(root, { recursive: true, force: true });
+      if (!held && root !== undefined) await rm(root, { recursive: true, force: true });
     }
   }
   private hasDispatchAuthority(session: Session, channel: ComputeAgentChannel, task: Attempt): boolean {

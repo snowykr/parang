@@ -35,7 +35,7 @@ import {
   gjcReviewPolicyDigest,
   runGjcReviewSession,
 } from "../src/runtime/gjc-review-session.js";
-import { acquireNativeFileLock } from "../src/runtime/native-child-process.js";
+import { acquireNativeFileLock, NativeFileLockUnavailableError } from "../src/runtime/native-child-process.js";
 import {
   createProductionControlRuntime,
   createProductionReviewWorkerRuntime,
@@ -49,6 +49,8 @@ import {
 import {
   type RemoteReviewCompute,
   RemoteReviewEnvironmentError,
+  RemoteReviewPreparationError,
+  RemoteReviewSourceFetchError,
   verifyRemoteCheckoutPolicyBlock,
 } from "../src/runtime/remote-review-compute.js";
 import { type ReviewAgentResult, reviewAgentResultDigest } from "../src/runtime/review-agent-protocol.js";
@@ -218,6 +220,40 @@ function admitNativeJob(
   return claimed!;
 }
 
+function readyRemoteReviewEnvironment(repositories: Repositories) {
+  setLocalLaneLimit(repositories, 0);
+  let remote = repositories.computeEnvironments.add({
+    label: "Healthy remote",
+    laneLimit: 1,
+    connection: { host: "worker.example" },
+  });
+  const encoded = Buffer.concat([
+    Buffer.from([0, 0, 0, 11]),
+    Buffer.from("ssh-ed25519"),
+    Buffer.from([0, 0, 0, 32]),
+    Buffer.alloc(32, 7),
+  ]);
+  const key = {
+    publicKey: `ssh-ed25519 ${encoded.toString("base64")}`,
+    fingerprint: `SHA256:${createHash("sha256").update(encoded).digest("base64").replace(/=+$/, "")}`,
+  };
+  expect(repositories.computeEnvironments.recordHostKeyCandidate(remote.id, remote.revision, key)).toBeTrue();
+  remote = repositories.computeEnvironments.approveHostKey(remote.id, remote.revision, key.fingerprint);
+  expect(
+    repositories.computeEnvironments.recordObservation(remote.id, {
+      configurationRevision: remote.revision,
+      agentIncarnation: "healthy-remote-incarnation",
+      status: "ready",
+      ready: true,
+      compatible: true,
+      reconciled: true,
+      heartbeatAt: new Date().toISOString(),
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    }),
+  ).toBeTrue();
+  return remote;
+}
+
 test.each([
   "head fetch failure",
   "base fetch failure",
@@ -233,36 +269,7 @@ test.each([
   const log = spyOn(console, "error").mockImplementation(() => undefined);
   try {
     const repositories = new Repositories(database);
-    setLocalLaneLimit(repositories, 0);
-    let remote = repositories.computeEnvironments.add({
-      label: "Healthy remote",
-      laneLimit: 1,
-      connection: { host: "worker.example" },
-    });
-    const encoded = Buffer.concat([
-      Buffer.from([0, 0, 0, 11]),
-      Buffer.from("ssh-ed25519"),
-      Buffer.from([0, 0, 0, 32]),
-      Buffer.alloc(32, 7),
-    ]);
-    const key = {
-      publicKey: `ssh-ed25519 ${encoded.toString("base64")}`,
-      fingerprint: `SHA256:${createHash("sha256").update(encoded).digest("base64").replace(/=+$/, "")}`,
-    };
-    expect(repositories.computeEnvironments.recordHostKeyCandidate(remote.id, remote.revision, key)).toBeTrue();
-    remote = repositories.computeEnvironments.approveHostKey(remote.id, remote.revision, key.fingerprint);
-    expect(
-      repositories.computeEnvironments.recordObservation(remote.id, {
-        configurationRevision: remote.revision,
-        agentIncarnation: "healthy-remote-incarnation",
-        status: "ready",
-        ready: true,
-        compatible: true,
-        reconciled: true,
-        heartbeatAt: new Date().toISOString(),
-        expiresAt: new Date(Date.now() + 60_000).toISOString(),
-      }),
-    ).toBeTrue();
+    const remote = readyRemoteReviewEnvironment(repositories);
     const source = join(fixtureWorkspaceRoot, "source");
     await mkdir(source);
     await runGit(["init", "--quiet"], source);
@@ -303,6 +310,8 @@ test.each([
     let localCheckouts = 0;
     let posts = 0;
     let captured: unknown;
+    let preparationAbort: unknown;
+    let preparationDeadlineMs: number | undefined;
     const undrained = new UndrainedCommandError("fixture controller fetch has not drained");
     const cache = join(fixtureWorkspaceRoot, ".repository-cache", "github.com", "acme", "widget.git");
     const runner: CommandRunner = async (request) => {
@@ -310,13 +319,19 @@ test.each([
         throw undrained;
       if (request.command === "git" && request.args[0] === "fetch") {
         fetches += 1;
+        expect(request.deadlineMs).toBe(preparationDeadlineMs);
+        expect(request.timeoutMs).toBeNull();
         if (scenario === "undrained fetch" || (scenario === "undrained fallback fetch" && fetches === 2))
           throw undrained;
         if (scenario === "undrained deadline") {
+          const signal = request.signal;
+          if (!signal) throw new Error("controller preparation fetch lacks a cancellation signal");
           await new Promise<void>((resolve) => {
-            if (request.signal?.aborted) resolve();
-            else request.signal?.addEventListener("abort", () => resolve(), { once: true });
+            if (signal.aborted) resolve();
+            else signal.addEventListener("abort", () => resolve(), { once: true });
           });
+          // The abort is only a cancellation request, never native writer drain proof.
+          preparationAbort = signal.reason;
           throw undrained;
         }
         if (
@@ -358,7 +373,7 @@ test.each([
         waitForAttemptPreparation: async () => {},
       },
       seams: {
-        reviewSessionTimeoutMs: scenario === "undrained deadline" ? 2_000 : 10_000,
+        reviewSessionTimeoutMs: 20,
         gateway: nativeGateway({
           verifyUser: async () => ({ id: "101", login: "reviewer" }),
           getPullRequest: async () => exactPullRequest,
@@ -379,49 +394,86 @@ test.each([
         },
       },
     });
-    const work = runOneReview(repositories, async (job) => {
-      expect(job.environmentId).toBe(remote.id);
-      try {
-        return await runtime.executeReview(job);
-      } catch (error) {
-        captured = error;
-        if (error instanceof RemoteReviewEnvironmentError)
-          repositories.retryReviewEnvironmentFailure(job.id, job.claimToken!);
-        throw error;
-      }
+    // Make only the deadline case's real DB preparation lease short, independently of the session timer.
+    const claimNextReviewJob = repositories.claimNextReviewJob.bind(repositories);
+    const claim =
+      scenario === "undrained deadline"
+        ? spyOn(repositories, "claimNextReviewJob").mockImplementation(() => claimNextReviewJob(undefined, 4_000))
+        : undefined;
+    let attemptId: string | undefined;
+    try {
+      expect(
+        await runOneReview(repositories, async (job) => {
+          expect(job.environmentId).toBe(remote.id);
+          if (!job.preparationDeadline || !job.claimToken) throw new Error("Expected a claimed remote preparation");
+          preparationDeadlineMs = Date.parse(job.preparationDeadline);
+          attemptId = job.claimToken;
+          try {
+            return await runtime.executeReview(job);
+          } catch (error) {
+            captured = error;
+            throw error;
+          }
+        }),
+      ).toBeTrue();
+    } finally {
+      claim?.mockRestore();
+    }
+    const code = scenario === "undrained deadline" ? "controller_preparation_timeout" : "controller_preparation_failed";
+    const run = database.sqlite
+      .query<{ state: string; outcome_code: string; finished_at: string }, [string]>(
+        "SELECT state, outcome_code, finished_at FROM review_runs WHERE id=?",
+      )
+      .get(attemptId!);
+    expect(run).toMatchObject({ state: "CANCELLED", outcome_code: code });
+    expect(
+      database.sqlite
+        .query("SELECT state, completion_code, error, retry_not_before FROM review_jobs WHERE id=?")
+        .get(queued!.id),
+    ).toEqual({
+      state: "QUEUED",
+      completion_code: code,
+      error: code,
+      retry_not_before: new Date(Date.parse(run!.finished_at) + 30_000).toISOString(),
     });
+    expect(repositories.claimNextReviewJob()).toBeNull();
+    expect(repositories.computeEnvironments.listReservations(remote.id)).toMatchObject([
+      {
+        claimToken: attemptId,
+        state: "RELEASED",
+        descriptorDigest: null,
+        startedAt: null,
+        attemptHeartbeatAt: null,
+      },
+    ]);
     if (scenario === "head fetch failure" || scenario === "base fetch failure") {
-      expect(await work).toBeTrue();
-      expect(
-        database.sqlite.query("SELECT state, completion_code, error FROM review_jobs WHERE id=?").get(queued!.id),
-      ).toEqual({ state: "QUEUED", completion_code: "github_unavailable", error: "github_unavailable" });
+      expect(captured).toBeInstanceOf(RemoteReviewSourceFetchError);
       expect(fetches).toBe(scenario === "head fetch failure" ? 2 : 3);
-      expect(captured).toBeUndefined();
-    } else {
-      await expect(work).rejects.toThrow(
-        scenario.startsWith("undrained")
-          ? undrained.message
-          : scenario === "graph mismatch"
-            ? "git cat-file failed"
-            : "Unsupported evidence repository: shallow",
+    } else if (scenario.startsWith("undrained")) {
+      expect(captured).toBe(undrained);
+      expect(fetches).toBe(
+        scenario === "undrained init staging"
+          ? 0
+          : scenario === "undrained fallback fetch" || scenario === "undrained cache probe"
+            ? 2
+            : 1,
       );
-      expect(
-        database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id=?").get(queued!.id),
-      ).toEqual({ state: "FAILED", completion_code: "runtime_failure" });
-      if (scenario.startsWith("undrained")) {
-        expect(captured).toBe(undrained);
-        expect(fetches).toBe(
-          scenario === "undrained init staging"
-            ? 0
-            : scenario === "undrained fallback fetch" || scenario === "undrained cache probe"
-              ? 2
-              : 1,
-        );
-        const preserved = scenario === "undrained init staging" ? `${cache}.new` : cache;
-        expect((await lstat(preserved)).isDirectory()).toBeTrue();
-        if (scenario !== "undrained init staging")
-          expect((await lstat(join(cache, "parang-repository-cache"))).isFile()).toBeTrue();
-      }
+      if (scenario === "undrained deadline")
+        expect(preparationAbort).toMatchObject({ name: "TimeoutError", message: "controller_preparation_timeout" });
+      const preserved = scenario === "undrained init staging" ? `${cache}.new` : cache;
+      expect((await lstat(preserved)).isDirectory()).toBeTrue();
+      if (scenario !== "undrained init staging")
+        expect((await lstat(join(cache, "parang-repository-cache"))).isFile()).toBeTrue();
+      // Releasing an undispatched remote lane grants no authority to reuse the cache or staging directory.
+      await expect(
+        acquireNativeFileLock(join(cache, "..", "widget.lock"), 0, { create: false }).then((release) => release()),
+      ).rejects.toBeInstanceOf(NativeFileLockUnavailableError);
+    } else {
+      expect(captured).toMatchObject({
+        message: expect.stringContaining(
+          scenario === "graph mismatch" ? "git cat-file failed" : "Unsupported evidence repository: shallow",
+        ),
+      });
     }
     const events = log.mock.calls
       .map(([line]) => String(line))
@@ -436,10 +488,14 @@ test.each([
           ? "fetch_failed"
           : "preparation_failed",
       jobId: queued!.id,
-      attemptId: expect.any(String),
+      attemptId,
       environmentId: remote.id,
     });
-    expect(repositories.computeEnvironments.get(remote.id)).toMatchObject({ status: "ready", enabled: true });
+    expect(repositories.computeEnvironments.get(remote.id)).toMatchObject({
+      status: "ready",
+      enabled: true,
+      availableLanes: 1,
+    });
     expect(database.sqlite.query("SELECT * FROM review_publication_intents").all()).toEqual([]);
     expect({ starts, localStarts, localCheckouts, posts }).toEqual({
       starts: 0,
@@ -478,27 +534,15 @@ test.each([
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    markLocalReady(repositories);
-    const localJob = admitNativeJob(repositories);
-    const environment = repositories.computeEnvironments.add({
-      label: "Remote",
-      connection: { host: "worker.example" },
-    });
-    const job = { ...localJob, environmentId: environment.id, environmentIncarnation: "remote-incarnation" };
+    const environment = readyRemoteReviewEnvironment(repositories);
+    admitNativeJob(repositories, repository, new Date().toISOString(), false);
+    const job = repositories.claimNextReviewJob();
+    if (!job?.claimToken || !job.environmentIncarnation || !job.preparationDeadline)
+      throw new Error("Expected a claimed remote preparation");
+    expect(job.environmentId).toBe(environment.id);
+    const { claimToken, environmentIncarnation, preparationDeadline } = job;
     const descriptorDigest = "d".repeat(64);
-    database.sqlite
-      .query(`UPDATE compute_environment_reservations SET environment_id=?,agent_incarnation=? WHERE claim_token=?`)
-      .run(environment.id, job.environmentIncarnation, job.claimToken!);
-    expect(
-      repositories.computeEnvironments.transitionReservation(job.claimToken!, "RESERVED", "DISPATCHING", {
-        agentId: "remote-agent",
-        agentIncarnation: job.environmentIncarnation,
-        descriptorDigest,
-      }),
-    ).toBeTrue();
-    expect(
-      repositories.computeEnvironments.transitionReservation(job.claimToken!, "DISPATCHING", "RUNNING"),
-    ).toBeTrue();
+    const executionTimeoutMs = scenario === "deadline" ? 20 : 5_000;
     const graph = { headSha, baseSha, mergeBaseSha: baseSha };
     const citationScenario = scenario.startsWith("citation_");
     const stdout =
@@ -537,9 +581,9 @@ test.each([
       ),
     };
     const delivery = {
-      attemptId: job.claimToken!,
+      attemptId: claimToken,
       environmentId: environment.id,
-      agentIncarnation: job.environmentIncarnation,
+      agentIncarnation: environmentIncarnation,
       descriptorDigest,
       resultDigest: reviewAgentResultDigest(result),
     };
@@ -575,16 +619,31 @@ test.each([
       // This fixture creates no controller source subprocesses.
       waitForAttemptPreparation: async () => {},
       execute: async (input) => {
-        launches += 1;
         expect(input).toMatchObject({
           environmentId: environment.id,
-          agentIncarnation: job.environmentIncarnation,
-          attemptId: job.claimToken,
+          agentIncarnation: environmentIncarnation,
+          attemptId: claimToken,
           preset: "review-luna",
+          executionTimeoutMs,
         });
         expect(JSON.stringify(input)).not.toContain("publisher-secret");
         expect(input).not.toHaveProperty("environment");
         expect(input.readonlyContext).toContain("observedDescriptionDigest");
+        // Waiting on controller descriptor admission may outlast a full model session budget.
+        if (scenario === "deadline") await Bun.sleep(executionTimeoutMs * 2);
+        input.signal.throwIfAborted();
+        expect(input.preparationSignal?.aborted).toBeFalse();
+        input.onPreparationStage?.("descriptor");
+        expect(
+          repositories.computeEnvironments.transitionReservation(claimToken, "RESERVED", "DISPATCHING", {
+            agentId: "remote-agent",
+            agentIncarnation: environmentIncarnation,
+            descriptorDigest,
+          }),
+        ).toBeTrue();
+        input.onPreparationDispatched?.(Date.now() + executionTimeoutMs);
+        expect(repositories.computeEnvironments.transitionReservation(claimToken, "DISPATCHING", "RUNNING")).toBeTrue();
+        launches += 1;
         if (scenario === "deadline" || scenario === "closed") {
           await new Promise<void>((resolve) => {
             input.signal.addEventListener(
@@ -678,12 +737,16 @@ test.each([
             return { exitCode: 0, stdout: JSON.stringify({ submitted_at: new Date().toISOString() }), stderr: "" };
           },
         } as unknown as GhGateway),
-        prepareRemoteEvidence: async () => {
+        prepareRemoteEvidence: async (input) => {
           prepareCalls += 1;
+          expect(input.preparationDeadlineMs).toBe(Date.parse(preparationDeadline));
+          expect(repositories.computeEnvironments.listReservations(environment.id)).toMatchObject([
+            { claimToken, state: "RESERVED", descriptorDigest: null },
+          ]);
           return {
-            attemptId: job.claimToken!,
+            attemptId: claimToken,
             generationId: "test-generation",
-            gitDir: join(fixtureWorkspaceRoot, ".repository-evidence", job.claimToken!),
+            gitDir: join(fixtureWorkspaceRoot, ".repository-evidence", claimToken),
             graph,
           };
         },
@@ -693,7 +756,7 @@ test.each([
         runReviewSession: async () => {
           throw new Error("remote assignment must not start local GJC");
         },
-        reviewSessionTimeoutMs: scenario === "deadline" ? 20 : 5_000,
+        reviewSessionTimeoutMs: executionTimeoutMs,
         remoteObservationIntervalMs: 1,
       },
     });
@@ -701,7 +764,16 @@ test.each([
       ["provenance", "environment_fault", "unavailable", "result_digest"].includes(scenario) ||
       scenario.startsWith("blocked_")
     ) {
-      await expect(runtime.executeReview(job)).rejects.toBeInstanceOf(RemoteReviewEnvironmentError);
+      const execution = runtime.executeReview(job);
+      if (scenario === "unavailable") {
+        await expect(execution).rejects.toBeInstanceOf(RemoteReviewPreparationError);
+        await expect(execution).rejects.toMatchObject({ reason: "assignment_unavailable" });
+        expect(repositories.computeEnvironments.listReservations(environment.id)).toMatchObject([
+          { claimToken, state: "RESERVED", descriptorDigest: null },
+        ]);
+      } else {
+        await expect(execution).rejects.toBeInstanceOf(RemoteReviewEnvironmentError);
+      }
       expect(database.sqlite.query("SELECT * FROM review_checkout_policy_blocks_v1").all()).toEqual([]);
       expect(database.sqlite.query("SELECT * FROM review_checkout_policy_notices_v1").all()).toEqual([]);
       expect(database.sqlite.query("SELECT * FROM review_publication_intents").all()).toEqual([]);
@@ -731,6 +803,8 @@ test.each([
         expect(execution.completion?.kind).toBe("blocked");
       }
     }
+    expect(prepareCalls).toBe(scenario === "unavailable" ? 0 : 1);
+    expect(launches).toBe(scenario === "unavailable" ? 0 : 1);
     expect(rejections).toBe(scenario === "citation_mismatch" || scenario === "citation_ack_lost" ? 1 : 0);
     if (citationScenario) {
       expect(repositories.readNegativeComputeResult(job.claimToken!) !== null).toBe(
@@ -754,9 +828,9 @@ test.each([
         .get()!;
       expect(
         repositories.acceptComputeResult({
-          claimToken: job.claimToken!,
+          claimToken,
           environmentId: environment.id,
-          agentIncarnation: job.environmentIncarnation,
+          agentIncarnation: environmentIncarnation,
           descriptorDigest,
           resultDigest: delivery.resultDigest,
           sealIdentityDigest: receipt.seal_identity_digest,
@@ -764,9 +838,9 @@ test.each([
       ).toBeTrue();
       expect(
         repositories.acceptComputeResult({
-          claimToken: job.claimToken!,
+          claimToken,
           environmentId: environment.id,
-          agentIncarnation: job.environmentIncarnation,
+          agentIncarnation: environmentIncarnation,
           descriptorDigest,
           resultDigest: "f".repeat(64),
           sealIdentityDigest: receipt.seal_identity_digest,

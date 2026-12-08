@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { chmod, lstat, mkdtemp, readdir, rm } from "node:fs/promises";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
@@ -17,7 +17,12 @@ import {
 import { ComputeSessionManager, type ComputeSessionManagerOptions } from "../src/runtime/compute-session-manager.js";
 import { ComputeSshPrerequisiteError, type ComputeSshSession } from "../src/runtime/compute-ssh.js";
 import type { ComputeLanding } from "../src/runtime/compute-wsl.js";
-import type { RemoteReviewComputeInput, RemoteReviewDelivery } from "../src/runtime/remote-review-compute.js";
+import {
+  type RemoteReviewComputeInput,
+  type RemoteReviewDelivery,
+  RemoteReviewEnvironmentError,
+  RemoteReviewPreparationError,
+} from "../src/runtime/remote-review-compute.js";
 import { ResidentReviewAgent } from "../src/runtime/resident-review-agent.js";
 import { REVIEW_AGENT_RESULT_RETENTION_MS, ReviewAgentJournal } from "../src/runtime/review-agent-journal.js";
 import {
@@ -2542,22 +2547,95 @@ test("unaccepted completion remains for a live claim and retires only memory aft
   ).toBeFalse();
 });
 
-test("cancellation before dispatch retires payload and releases only an undispatched reservation", async () => {
+test("cancellation at the descriptor fence leaves the undispatched reservation for controller settlement", async () => {
   const f = fixture();
   await f.manager.poll();
   await until(() => f.registry.environment.status === "ready");
   f.registry.reserve();
-  const abort = new AbortController();
-  const completion = f.manager.execute(computeInput(await evidence(), abort.signal));
-  void completion.catch(() => {});
-  abort.abort();
-  await expect(completion).rejects.toThrow("cancelled");
+  const reservation = { ...f.registry.reservations[0]! };
+  const observations = [...f.registry.observations];
+  const transport = f.transports[0]!;
+  const frames = [...transport.messages];
+  const preparation = new AbortController();
+  const execution = new AbortController();
+  const stages: string[] = [];
+  const completion = f.manager.execute({
+    ...computeInput(await evidence(), execution.signal),
+    preparationSignal: preparation.signal,
+    onPreparationStage: (stage) => {
+      stages.push(stage);
+      preparation.abort();
+    },
+    onPreparationDispatched: () => stages.push("dispatched"),
+  });
+  const error = await completion.catch((error: unknown) => error);
+  expect(error).toBeInstanceOf(RemoteReviewPreparationError);
+  expect(error).toMatchObject({ reason: "claim_lost" });
   await f.manager.waitForAttemptPreparation("attempt");
+  expect(stages).toEqual(["descriptor"]);
   expect(retainedAttemptCount(f.manager)).toBe(0);
-  expect(f.registry.reservations[0]!.state).toBe("RELEASED");
-  expect(f.transports[0]!.messages.some((frame) => frame.type === "source_inventory" || frame.type === "start")).toBe(
-    false,
-  );
+  // Scheduler/storage settle the claim, run and reservation atomically.
+  expect(f.registry.reservations[0]).toEqual(reservation);
+  expect(f.registry.drains.size).toBe(0);
+  expect(f.heartbeats).toEqual([]);
+  expect(f.registry.observations).toEqual(observations);
+  expect(transport.messages).toEqual(frames);
+  expect(transport.ended).toBe(false);
+});
+
+test("the descriptor fence starts the execution budget after admission and only execution can cancel it", async () => {
+  const f = fixture();
+  await f.manager.poll();
+  await until(() => f.registry.environment.status === "ready");
+  f.registry.reserve();
+  const preparation = new AbortController();
+  const execution = new AbortController();
+  const input = computeInput(await evidence(), execution.signal);
+  const executionTimeoutMs = 60_000;
+  const fenceTime = Date.now() + 2 * executionTimeoutMs;
+  let deadline: number | undefined;
+  let restoreClock: (() => void) | undefined;
+  const completion = f.manager.execute({
+    ...input,
+    deadline: new Date(fenceTime - executionTimeoutMs).toISOString(),
+    executionTimeoutMs,
+    preparationSignal: preparation.signal,
+    onPreparationStage: () => {
+      const clock = spyOn(Date, "now").mockReturnValue(fenceTime);
+      restoreClock = () => clock.mockRestore();
+    },
+    onPreparationDispatched: (deadlineMs) => {
+      deadline = deadlineMs;
+      restoreClock?.();
+      preparation.abort();
+    },
+  });
+  const transport = f.transports[0]!;
+  try {
+    // Reject promptly and restore the clock if a pre-fence failure wins.
+    await Promise.race([
+      completion,
+      until(() => transport.messages.some((frame) => frame.type === "source_inventory")),
+    ]);
+  } finally {
+    restoreClock?.();
+  }
+  const inventory = transport.messages.find((frame) => frame.type === "source_inventory");
+  expect(deadline).toBe(fenceTime + executionTimeoutMs);
+  expect(inventory?.descriptor.deadlineMs).toBe(deadline);
+  expect(inventory?.descriptor.limits.timeoutMs).toBe(executionTimeoutMs);
+  expect(preparation.signal.aborted).toBe(true);
+  expect(f.registry.reservations[0]).toMatchObject({
+    state: "DISPATCHING",
+    descriptorDigest: inventory?.descriptorDigest,
+  });
+  execution.abort();
+  const error = await completion.catch((error: unknown) => error);
+  expect(error).toBeInstanceOf(RemoteReviewEnvironmentError);
+  await until(() => transport.messages.some((frame) => frame.type === "cancel"));
+  expect(f.registry.reservations[0]!.state).toBe("CANCELLING");
+  expect(f.registry.drains.size).toBe(0);
+  expect(retainedAttemptCount(f.manager)).toBe(0);
 });
 
 function retainedAttemptCount(manager: ComputeSessionManager): number {

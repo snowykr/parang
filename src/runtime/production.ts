@@ -90,6 +90,7 @@ import {
   type RemoteReviewDelivery,
   RemoteReviewEnvironmentError,
   RemoteReviewOutcomeError,
+  RemoteReviewPreparationError,
   RemoteReviewSourceFetchError,
   verifyRemoteCheckoutPolicyBlock,
 } from "./remote-review-compute.js";
@@ -1634,6 +1635,8 @@ async function createProductionRoleRuntime(
     const executeGjcReview = async (
       job: import("../storage/repositories.js").ReviewJob,
       viewer: { readonly id?: string; readonly login: string },
+      onPreparationStage: (stage: string) => void,
+      onPreparationDispatched: () => void,
     ): Promise<import("../workers/scheduler.js").ReviewExecution> => {
       const executionConfig =
         options.configPath === undefined ? options.config : await loadConfigFile(options.configPath);
@@ -1718,7 +1721,7 @@ async function createProductionRoleRuntime(
         const detail = {
           phase: "controller",
           code,
-          error: error instanceof Error ? error.message : String(error),
+          error: remote ? "GitHub admission read failed" : error instanceof Error ? error.message : String(error),
           preset,
         } as const;
         return {
@@ -1809,7 +1812,10 @@ async function createProductionRoleRuntime(
           processCiObservation(options.repositories, { ...observation, ...authority });
         } catch (error) {
           if (!reviewAborter.signal.aborted)
-            new StructuredLogger().error("unable to admit replacement review head", { error, jobId: job.id });
+            new StructuredLogger().error("unable to admit replacement review head", {
+              ...(remote ? {} : { error }),
+              jobId: job.id,
+            });
         }
       };
       const matchesAutoPrincipal = (
@@ -1829,6 +1835,7 @@ async function createProductionRoleRuntime(
           });
       let pr: Awaited<ReturnType<GhGateway["getPullRequest"]>>;
       let checkoutPolicyNoticePublisher: CheckoutPolicyNoticePublisher;
+      onPreparationStage("github_identity_or_pr");
       try {
         const authenticated = await gateway.verifyUser(credential.login);
         reviewAborter.signal.throwIfAborted();
@@ -1895,6 +1902,7 @@ async function createProductionRoleRuntime(
           "review_request_removed",
         );
       let coherent: CoherentPullRequestObservation;
+      onPreparationStage("github_snapshot");
       const observe = () => observeCoherentPullRequest(gateway, repository, job.pullRequestNumber, job.headSha);
       try {
         // A description edit landing inside this read is read once more: the
@@ -2055,17 +2063,12 @@ async function createProductionRoleRuntime(
       let diagnostics: ReturnType<typeof createReviewDiagnosticStore> | undefined;
       let diagnosticOutcome: ReviewDiagnosticOutcome = "failed";
       let diagnosticError: unknown;
-      const remoteDeadline = Date.now() + (options.seams?.reviewSessionTimeoutMs ?? reviewDeadlineMinutes * 60_000);
       try {
         if (sealed === null && remote) {
           if (options.remoteReviewCompute === undefined)
-            throw new RemoteReviewEnvironmentError("Remote review coordinator is unavailable");
-          if (!job.environmentIncarnation)
-            throw new RemoteReviewEnvironmentError("Remote assignment has no agent incarnation");
-          const sourceDeadline = setTimeout(
-            () => reviewAborter.abort(new DOMException("review execution deadline exceeded", "AbortError")),
-            Math.max(0, remoteDeadline - Date.now()),
-          );
+            throw new RemoteReviewPreparationError("assignment_unavailable");
+          if (!job.environmentIncarnation) throw new RemoteReviewPreparationError("assignment_incompatible");
+
           try {
             remoteEvidence = await (options.seams?.prepareRemoteEvidence ?? prepareRemoteReviewEvidence)({
               workspaceRoot,
@@ -2077,6 +2080,10 @@ async function createProductionRoleRuntime(
               credential,
               runner,
               signal: reviewAborter.signal,
+              ...(job.preparationDeadline === undefined
+                ? {}
+                : { preparationDeadlineMs: Date.parse(job.preparationDeadline) }),
+              onPreparationStage,
             });
             reviewAborter.signal.throwIfAborted();
           } catch (error) {
@@ -2094,34 +2101,7 @@ async function createProductionRoleRuntime(
             );
             if (isReviewObjectDrainUnresolved(error)) throw error;
             if (jobSignal?.aborted) throw jobSignal.reason;
-            if (!reviewAborter.signal.aborted) {
-              if (!(error instanceof RemoteReviewSourceFetchError)) throw error;
-              const detail = { phase: "controller", code: "github_unavailable", error: error.message, preset } as const;
-              return {
-                detail,
-                completion: executionCompletion(job, "runtime_failure", detail.code, detail, "defer", "controller"),
-              };
-            }
-            const detail = {
-              phase: "controller",
-              code: "review_session_stale",
-              reason: "Review source preparation exceeded its deadline.",
-              preset,
-            } as const;
-            return {
-              detail,
-              completion: executionCompletion(
-                job,
-                "runtime_failure",
-                detail.code,
-                detail,
-                "defer",
-                "controller",
-                new Date(Date.now() + 60_000).toISOString(),
-              ),
-            };
-          } finally {
-            clearTimeout(sourceDeadline);
+            throw error;
           }
         }
         if (sealed === null && !remote) {
@@ -2243,21 +2223,22 @@ async function createProductionRoleRuntime(
           }
           return undefined;
         };
+        const executionTimeoutMs = options.seams?.reviewSessionTimeoutMs ?? reviewDeadlineMinutes * 60_000;
         let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
         let timedOut = false;
-        const timeout = new Promise<{ readonly kind: "timeout" }>((resolveTimeout) => {
+        const timeout = Promise.withResolvers<{ readonly kind: "timeout" }>();
+        const startExecutionClock = (deadlineMs: number): void => {
           timeoutTimer = setTimeout(
             () => {
               timedOut = true;
               diagnosticOutcome = "timeout";
               reviewAborter.abort(new DOMException("review execution deadline exceeded", "AbortError"));
-              resolveTimeout({ kind: "timeout" });
+              timeout.resolve({ kind: "timeout" });
             },
-            remote
-              ? Math.max(0, remoteDeadline - Date.now())
-              : (options.seams?.reviewSessionTimeoutMs ?? reviewDeadlineMinutes * 60_000),
+            Math.max(0, deadlineMs - Date.now()),
           );
-        });
+        };
+        if (!remote || sealed !== null) startExecutionClock(Date.now() + executionTimeoutMs);
         try {
           const preparePayload = async (): Promise<
             | import("../workers/scheduler.js").ReviewExecution
@@ -2305,11 +2286,22 @@ async function createProductionRoleRuntime(
                   preset,
                   readonlyContext,
                   source: remoteEvidence!,
-                  deadline: new Date(remoteDeadline).toISOString(),
+                  deadline: new Date(Date.now() + executionTimeoutMs).toISOString(),
+                  executionTimeoutMs,
+                  preparationSignal: reviewAborter.signal,
+                  onPreparationStage,
+                  onPreparationDispatched: (deadlineMs) => {
+                    onPreparationDispatched();
+                    startExecutionClock(deadlineMs);
+                  },
                   signal: reviewAborter.signal,
                 }),
               ).catch((error: unknown) => {
                 reviewAborter.signal.throwIfAborted();
+                if (error instanceof RemoteReviewPreparationError) {
+                  logRemotePreparationFailure("descriptor", error.reason);
+                  throw error;
+                }
                 if (error instanceof RemoteReviewEnvironmentError) throw error;
                 throw new RemoteReviewEnvironmentError("Remote compute transport failed", { cause: error });
               });
@@ -2391,7 +2383,7 @@ async function createProductionRoleRuntime(
             );
             const first = await Promise.race([
               session,
-              timeout,
+              timeout.promise,
               waitForRemoteTerminalState().then((observation) =>
                 observation === undefined ? { kind: "monitor_stopped" as const } : observation,
               ),
@@ -2953,6 +2945,8 @@ async function createProductionRoleRuntime(
         }
       } catch (error) {
         diagnosticError ??= error;
+        // Cancellation ends authority; it does not prove the native cache writer drained.
+        if (isReviewObjectDrainUnresolved(error)) throw error;
         if (jobSignal?.aborted) {
           diagnosticOutcome = "cancelled";
           throw jobSignal.reason;
@@ -3039,6 +3033,35 @@ async function createProductionRoleRuntime(
         const claimToken = job.claimToken;
         const reviewAborter = new AbortController();
         activeJobAborters.set(claimToken, reviewAborter);
+        const deadline = job.preparationDeadline === undefined ? undefined : Date.parse(job.preparationDeadline);
+        const stage = (stage: string): void => {
+          if (deadline === undefined) return;
+          new StructuredLogger().info("controller review preparation", {
+            component: "remote-review",
+            jobId: job.id,
+            attemptId: claimToken,
+            stage,
+            remainingMs: Math.max(0, deadline - Date.now()),
+          });
+        };
+        const preparationTimer =
+          deadline === undefined
+            ? undefined
+            : setTimeout(
+                () => {
+                  reviewAborter.abort(new DOMException("controller_preparation_timeout", "TimeoutError"));
+                },
+                Math.max(0, deadline - Date.now()),
+              );
+        const cancelled = () =>
+          stage(reviewAborter.signal.reason?.name === "TimeoutError" ? "deadline" : "claim_cancelled");
+        reviewAborter.signal.addEventListener("abort", cancelled, { once: true });
+        const endPreparation = () => {
+          clearTimeout(preparationTimer);
+          reviewAborter.signal.removeEventListener("abort", cancelled);
+        };
+        stage("claim");
+        stage("admission");
         try {
           if (viewer.id === undefined) {
             const detail = {
@@ -3090,8 +3113,9 @@ async function createProductionRoleRuntime(
               return deferred();
             }
           }
-          return await executeGjcReview(job, { ...viewer });
+          return await executeGjcReview(job, { ...viewer }, stage, endPreparation);
         } finally {
+          endPreparation();
           activeJobAborters.delete(claimToken);
         }
       },

@@ -846,6 +846,8 @@ export interface ReviewJob {
   /** Durable admission authority, independent of poll/webhook transport. */
   readonly requestAuthority?: "assignment" | "auto_self" | "manual";
   readonly claimToken?: string;
+  /** Absolute controller deadline; only on newly claimed, undispatched remote work. */
+  readonly preparationDeadline?: string;
   /** Immutable placement for this claim; never inferred from transport availability. */
   readonly environmentId?: string;
   readonly environmentIncarnation?: string;

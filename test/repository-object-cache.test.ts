@@ -17,7 +17,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { CommandRequest, CommandRunner } from "../src/github-user/types.js";
 import { ControllerWorktreeGitError, createControllerWorktree } from "../src/runtime/gjc-controller-worktree.js";
-import { acquireNativeFileLock } from "../src/runtime/native-child-process.js";
+import { acquireNativeFileLock, NativeFileLockUnavailableError } from "../src/runtime/native-child-process.js";
 import {
   discardRepositoryCache,
   evictInactiveRepositoryCaches,
@@ -190,6 +190,70 @@ test("bare-only dispatch fetches and retains verified evidence without a control
     expect(await runReviewObjectGit(evidence.gitDir, "merge-base", f.heads[0], f.base)).toBe(f.base);
     await releaseRepositoryEvidence({ ...location, generationId: evidence.generationId });
   } finally {
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test("cancelling retention holds the cache lock until its writer drains and rolls back the pin", async () => {
+  const f = await fixture();
+  const aborter = new AbortController();
+  const writing = Promise.withResolvers<void>();
+  const drain = Promise.withResolvers<void>();
+  let pending: ReturnType<typeof retainRepositoryEvidence> | undefined;
+  try {
+    await checkout(f, localRunner(f), 1, "warm-retain");
+    const location = {
+      workspaceRoot: f.workspace,
+      host: "github.com",
+      repository: { owner: "acme", name: "widget" },
+      attemptId: "cancelled-retain",
+      headSha: f.heads[0],
+      baseSha: f.base,
+    };
+    const ref = `refs/parang/attempts/${location.attemptId}/head`;
+    const lock = join(f.cache, "..", "widget.lock");
+    const stages: string[] = [];
+    pending = retainRepositoryEvidence({
+      ...location,
+      signal: aborter.signal,
+      onPreparationStage: (stage) => stages.push(stage),
+      git: async (gitDir, args, signal) => {
+        if (args[0] === "update-ref" && args[1] === ref) {
+          expect(signal).toBe(aborter.signal);
+          writing.resolve();
+          await drain.promise;
+          // A supervised command may finish a write while its abort drains.
+          // Let Git actually create the ref, then require retention to remove it.
+        }
+        return runReviewObjectGit(gitDir, ...args);
+      },
+    });
+    await Promise.race([
+      writing.promise,
+      pending.then(() => {
+        throw new Error("Retention must reach the controlled writer");
+      }),
+    ]);
+    expect(stages).toEqual(["retain_lock_wait", "retain_lock_acquired", "verify_pin"]);
+    aborter.abort(new Error("preparation cancelled"));
+    const lockOwner = await acquireNativeFileLock(lock, 0).then(
+      (release) => {
+        release();
+        return "acquired";
+      },
+      (error: unknown) => error,
+    );
+    expect(lockOwner).toBeInstanceOf(NativeFileLockUnavailableError);
+    drain.resolve();
+    await expect(pending).rejects.toThrow("preparation cancelled");
+    expect(await runReviewObjectGit(f.cache, "for-each-ref", "--format=%(refname)", ref)).toBe("");
+    const evidence = await retainRepositoryEvidence(location);
+    expect(evidence.graph).toMatchObject({ headSha: f.heads[0], baseSha: f.base });
+    await releaseRepositoryEvidence({ ...location, generationId: evidence.generationId });
+  } finally {
+    aborter.abort();
+    drain.resolve();
+    await pending?.catch(() => {});
     await rm(f.root, { recursive: true, force: true });
   }
 });
