@@ -9,6 +9,8 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-09
+
 ### Fixed
 
 - Dashboard worker settings save only edited fields and distinguish configured limits from immediately available lanes. Worker cards retain unsaved edits and show current status, with SSH examples and consistent Settings controls (#244).
