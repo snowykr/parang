@@ -636,6 +636,68 @@ test("a GitHub outage still fails as a fetch after the cache falls back and keep
   }
 });
 
+test("a cache held during cached checkout verification stops direct refetch", async () => {
+  const f = await fixture();
+  const calls: CommandRequest[] = [];
+  const original = new UndrainedCommandError("fixture writer still active");
+  const runner = localRunner(f, calls, async (request) => {
+    if (request.args[0] !== "rev-list" || request.env.GIT_DIR !== undefined) return undefined;
+    // The local checkout has released the cache lock. A separate retention
+    // now acquires it and cannot certify native drain before local fallback.
+    await expect(
+      retainRepositoryEvidence({
+        workspaceRoot: f.workspace,
+        host: "github.com",
+        repository: { owner: "acme", name: "widget" },
+        attemptId: "holding-retention",
+        headSha: f.heads[0],
+        baseSha: f.base,
+        git: async () => {
+          throw original;
+        },
+      }),
+    ).rejects.toBe(original);
+    return { exitCode: 128, stdout: "", stderr: "missing cached object" };
+  });
+  try {
+    await expect(checkout(f, runner, 1, "local-cached-fallback")).rejects.toBeInstanceOf(RepositoryCacheHeldError);
+    expect(cacheFetches(calls)).toHaveLength(2);
+    expect(directFetches(calls)).toHaveLength(0);
+  } finally {
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+for (const stage of ["populate", "direct-head", "direct-base", "verify"] as const) {
+  test(`local checkout preserves its own unresolved drain during ${stage}`, async () => {
+    const f = await fixture();
+    const calls: CommandRequest[] = [];
+    const original = new UndrainedCommandError("fixture writer still active");
+    const runner = localRunner(f, calls, async (request) => {
+      if (request.args[0] === "fetch") {
+        if (request.env.GIT_DIR !== undefined) {
+          if (stage === "populate") throw original;
+          if (stage !== "verify") return { exitCode: 128, stdout: "", stderr: "cache fetch unavailable" };
+        } else if (
+          (stage === "direct-head" && request.args.at(-1) === f.heads[0]) ||
+          (stage === "direct-base" && request.args.at(-1) === f.base)
+        )
+          throw original;
+      }
+      if (stage === "verify" && request.args[0] === "rev-list") throw original;
+      return undefined;
+    });
+    try {
+      await expect(checkout(f, runner, 1, "local-undrained")).rejects.toBe(original);
+      expect(directFetches(calls).map(({ args }) => args.at(-1))).toEqual(
+        stage === "direct-base" ? [f.heads[0], f.base] : stage === "direct-head" ? [f.heads[0]] : [],
+      );
+    } finally {
+      await rm(f.root, { recursive: true, force: true });
+    }
+  });
+}
+
 test("an abort while a cache fetch runs stops the checkout without a direct fetch", async () => {
   const f = await fixture();
   try {
