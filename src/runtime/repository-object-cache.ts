@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { link, lstat, mkdir, readdir, readFile, rename, rm, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { acquireNativeFileLock } from "./native-child-process.js";
+import { acquireNativeFileLock, UndrainedCommandError } from "./native-child-process.js";
 import {
   ensureReviewObjectRoot,
   isReviewObjectDrainUnresolved,
@@ -127,9 +127,14 @@ async function cachePaths(input: {
   };
 }
 
+// Share quarantine with this worker's active and future waiters for the same cache.
+// Healthy entries are removed as soon as their last user finishes.
+const cacheLocks = new Map<string, { readonly quarantine: AbortController; users: number }>();
+
 // Close-on-exec: a review session another review spawns meanwhile must not
 // inherit the lock and hold it for its whole run.
 async function lockCache(lock: string, timeoutMs: number, signal?: AbortSignal, create = true) {
+  cacheLocks.get(lock)?.quarantine.signal.throwIfAborted();
   const metadata = await lstat(lock).catch((error: unknown) => {
     if (isMissing(error)) return undefined;
     throw error;
@@ -142,11 +147,44 @@ async function lockCache(lock: string, timeoutMs: number, signal?: AbortSignal, 
       (process.getuid !== undefined && metadata.uid !== process.getuid()))
   )
     throw new Error("Repository cache lock is unsafe");
-  return acquireNativeFileLock(lock, timeoutMs, {
-    closeOnExec: true,
-    create,
-    ...(signal === undefined ? {} : { signal }),
-  });
+  let entry = cacheLocks.get(lock);
+  if (entry === undefined) {
+    entry = { quarantine: new AbortController(), users: 0 };
+    cacheLocks.set(lock, entry);
+  }
+  const { quarantine } = entry;
+  quarantine.signal.throwIfAborted();
+  entry.users += 1;
+  const current = entry;
+  const leave = () => {
+    if (--current.users === 0 && !quarantine.signal.aborted) cacheLocks.delete(lock);
+  };
+  try {
+    const release = await acquireNativeFileLock(lock, timeoutMs, {
+      closeOnExec: true,
+      create,
+      signal: signal === undefined ? quarantine.signal : AbortSignal.any([quarantine.signal, signal]),
+    });
+    return (unresolvedDrain = false): void => {
+      try {
+        if (unresolvedDrain) {
+          // Keep the native flock until process exit: losing cancellation authority
+          // is not proof that a writer can no longer touch this cache.
+          quarantine.abort(
+            new UndrainedCommandError(
+              "Repository cache held after unresolved native drain; verify writers have stopped before restarting the review worker",
+            ),
+          );
+        } else release();
+      } finally {
+        leave();
+      }
+    };
+  } catch (error) {
+    leave();
+    quarantine.signal.throwIfAborted();
+    throw error;
+  }
 }
 
 /** Removes the repository's cache under its lock, so the next review rebuilds it. */
@@ -344,8 +382,7 @@ export async function retainRepositoryEvidence(
     }
     throw error;
   } finally {
-    // Do not let another attempt reuse the live writer's cache in this process.
-    if (!unresolvedDrain) release();
+    release(unresolvedDrain);
   }
 }
 
@@ -509,7 +546,6 @@ export async function populateFromRepositoryCache(
     }
     throw error;
   } finally {
-    // Preserve exclusive custody when the runner cannot prove native writer drain.
-    if (!unresolvedDrain) release();
+    release(unresolvedDrain);
   }
 }

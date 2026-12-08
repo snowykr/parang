@@ -1,3 +1,4 @@
+import { RemoteReviewPreparationError } from "../runtime/remote-review-compute.js";
 import type { Repositories, ReviewJob } from "../storage/repositories.js";
 import {
   assertReviewCompletion,
@@ -57,6 +58,16 @@ export async function runOneReview(
       }
     }
   } catch (error) {
+    if (
+      job.preparationDeadline !== undefined &&
+      error instanceof RemoteReviewPreparationError &&
+      error.reason === "native_drain_unresolved"
+    ) {
+      // Only the exact undispatched owner can record this controller outcome.
+      // If the fence has moved, do not fall through to generic job failure.
+      repositories.failReviewPreparationDrainUnresolved(job.id, job.claimToken);
+      return true;
+    }
     if (
       job.preparationDeadline !== undefined &&
       !isCancellation(error) &&

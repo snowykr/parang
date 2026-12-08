@@ -1470,26 +1470,100 @@ test("preset reload withdraws old-only capacity without detaching running attemp
   await until(() => f.registry.environment.status === "ready");
 });
 
-test("incompatible new B assignment does not detach an already-running A attempt", async () => {
-  const f = await runningAttempt();
-  f.registry.reserve("new-attempt");
-  await expect(
-    f.manager.execute({ ...computeInput(await evidence()), attemptId: "new-attempt", preset: "review-sol" }),
-  ).rejects.toThrow("incompatible with the admitted review configuration");
+for (const mismatch of ["policy", "preset"] as const) {
+  test(`incompatible admitted ${mismatch} blocks new placement without detaching a running attempt`, async () => {
+    const f = await runningAttempt({ livenessTimeoutMs: 30_000 });
+    const observationCount = f.registry.observations.length;
+    f.registry.reserve("new-attempt");
+    await expect(
+      f.manager.execute({
+        ...computeInput(await evidence()),
+        attemptId: "new-attempt",
+        ...(mismatch === "policy" ? { policyDigest: "b".repeat(64) } : { preset: "review-sol" }),
+      }),
+    ).rejects.toMatchObject({
+      name: "RemoteReviewPreparationError",
+      reason: "assignment_incompatible",
+      message: "Executor is incompatible with the admitted review configuration",
+    });
+    expect(f.registry.environment.status).toBe("blocked");
+    expect(f.registry.environment.onlineLanes).toBe(0);
+    expect(f.registry.observations.at(-1)).toMatchObject({
+      configurationRevision: f.registry.environment.revision,
+      agentIncarnation: f.agentHello.agentIncarnation,
+      status: "blocked",
+    });
+    await f.manager.poll();
+    expect(f.registry.environment.status).toBe("blocked");
+    expect(f.registry.observations.slice(observationCount).map((row) => row.status)).not.toContain("offline");
+    expect(f.transports[0]!.ended).toBe(false);
+    expect(f.registry.reservations[0]!.state).toBe("RUNNING");
+    expect(f.registry.reservations[1]!).toMatchObject({ state: "RESERVED", descriptorDigest: null });
+    expect(f.transports[0]!.messages.filter((message) => message.type === "start")).toHaveLength(1);
+    f.emit(result);
+    expect((await f.completion).kind).toBe("analysis_completed");
+  });
+}
+
+test("a supported preset correction restores placement on the same attachment", async () => {
+  let preset = "review-luna";
+  const f = fixture({
+    hello: { ...hello, presets: [preset, "review-corrected"] },
+    options: { readPreset: async () => preset, livenessTimeoutMs: 30_000 },
+  });
+  await f.manager.poll();
+  await until(() => f.registry.environment.status === "ready");
+  f.registry.reserve();
+  await expect(f.manager.execute({ ...computeInput(await evidence()), preset: "review-sol" })).rejects.toMatchObject({
+    reason: "assignment_incompatible",
+  });
+  expect(f.registry.environment.status).toBe("blocked");
+
+  preset = "review-corrected";
+  await f.manager.poll();
+  expect(f.registry.environment.status).toBe("ready");
+  expect(f.connections).toHaveLength(1);
   expect(f.transports[0]!.ended).toBe(false);
-  expect(f.registry.reservations[0]!.state).toBe("RUNNING");
-  expect(f.registry.reservations[1]!.state).toBe("RESERVED");
-  expect(f.transports[0]!.messages.filter((message) => message.type === "start")).toHaveLength(1);
-  f.emit(result);
-  expect((await f.completion).kind).toBe("analysis_completed");
 });
 
-test("B-only resident rejoins after preset A to B reload", async () => {
+test("an operator probe can restore placement after admitted policy incompatibility", async () => {
+  const f = fixture({ options: { livenessTimeoutMs: 30_000 } });
+  await f.manager.poll();
+  await until(() => f.registry.environment.status === "ready");
+  f.registry.reserve();
+  const input = { ...computeInput(await evidence()), policyDigest: "b".repeat(64) };
+  await expect(f.manager.execute({ ...input, agentIncarnation: "stale" })).rejects.toMatchObject({
+    reason: "assignment_unavailable",
+  });
+  expect(f.registry.environment.status).toBe("ready");
+  await expect(f.manager.execute(input)).rejects.toMatchObject({ reason: "assignment_incompatible" });
+  expect(f.registry.environment.status).toBe("blocked");
+
+  f.registry.probes.push({
+    environmentId: "remote",
+    configurationRevision: 2,
+    generation: 1,
+    kind: "test",
+    requestedAt: new Date().toISOString(),
+  });
+  await f.manager.poll();
+  await until(() => f.registry.probes.length === 0);
+  expect(f.registry.environment.status).toBe("ready");
+  expect(f.transports).toHaveLength(2);
+  expect(f.transports[0]!.ended).toBe(true);
+});
+
+test("B-only resident rejoins after admitted preset mismatch and reload from A to B", async () => {
   let preset = "review-luna";
   const agentHello = { ...hello, presets: [...hello.presets] };
   const f = fixture({ hello: agentHello, options: { readPreset: async () => preset } });
   await f.manager.poll();
   await until(() => f.registry.environment.status === "ready");
+  f.registry.reserve();
+  await expect(f.manager.execute({ ...computeInput(await evidence()), preset: "review-sol" })).rejects.toMatchObject({
+    reason: "assignment_incompatible",
+  });
+  expect(f.registry.environment.status).toBe("blocked");
   await f.transports[0]!.close();
   await until(() => f.registry.environment.status === "offline");
   preset = "review-sol";

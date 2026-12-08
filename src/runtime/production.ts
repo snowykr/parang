@@ -2099,7 +2099,7 @@ async function createProductionRoleRuntime(
                       ? "fetch_failed"
                       : "preparation_failed",
             );
-            if (isReviewObjectDrainUnresolved(error)) throw error;
+            if (isReviewObjectDrainUnresolved(error)) throw new RemoteReviewPreparationError("native_drain_unresolved");
             if (jobSignal?.aborted) throw jobSignal.reason;
             throw error;
           }
@@ -2946,7 +2946,7 @@ async function createProductionRoleRuntime(
       } catch (error) {
         diagnosticError ??= error;
         // Cancellation ends authority; it does not prove the native cache writer drained.
-        if (isReviewObjectDrainUnresolved(error)) throw error;
+        if (error instanceof RemoteReviewPreparationError && error.reason === "native_drain_unresolved") throw error;
         if (jobSignal?.aborted) {
           diagnosticOutcome = "cancelled";
           throw jobSignal.reason;

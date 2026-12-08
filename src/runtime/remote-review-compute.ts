@@ -77,6 +77,7 @@ export class RemoteReviewPreparationError extends Error {
 
   constructor(
     readonly reason:
+      | "native_drain_unresolved"
       | "cache_lock_timeout"
       | "claim_lost"
       | "assignment_unavailable"

@@ -148,6 +148,9 @@ interface Session {
   readonly retainedOrphanAcks: Map<string, RemoteReviewDelivery>;
   readonly pendingOrphanResults: Map<string, RemoteReviewDelivery>;
   admissionQuarantined?: true;
+  admissionIncompatibility?:
+    | { kind: "policy" }
+    | { kind: "preset"; admittedPreset: string; configuredPreset: string | undefined };
   operation?: Promise<void>;
 }
 interface Attempt {
@@ -366,6 +369,13 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         } else if (session.environment.revision !== environment.revision) {
           session.environment = environment;
         }
+        if (
+          session.admissionIncompatibility?.kind === "preset" &&
+          this.preset !== undefined &&
+          this.preset !== session.admissionIncompatibility.configuredPreset &&
+          session.hello?.presets.includes(this.preset)
+        )
+          delete session.admissionIncompatibility;
         // Refresh scheduling readiness without consuming an explicit journal probe.
         if (session.ready) this.options.store.recordObservation(environment.id, this.observation(session, "ready"));
         const probe = this.options.store
@@ -374,15 +384,14 @@ export class ComputeSessionManager implements RemoteReviewCompute {
             (request) =>
               request.environmentId === environment.id && request.configurationRevision === environment.revision,
           );
-        // A fault withdraws admission, not supervision. Only an explicit probe
-        // can reopen admission, on a fresh attachment that strands no local attempt.
-        const probeQuarantine =
+        // Reopen blocked admission with a fresh probe that strands no local attempt.
+        const probeAdmission =
           probe !== undefined &&
-          session.admissionQuarantined === true &&
+          (session.admissionQuarantined === true || session.admissionIncompatibility !== undefined) &&
           !session.connecting &&
           !this.reservations(session, true).some((row) => this.attempts.has(row.claimToken));
-        if (probeQuarantine && session.channel !== undefined)
-          await this.detach(session, "Revalidating quarantined executor", "reconciling", "operator_probe");
+        if (probeAdmission && session.channel !== undefined)
+          await this.detach(session, "Revalidating executor admission", "reconciling", "operator_probe");
         if (probe !== undefined && session.channel === undefined && !session.connecting) {
           session.nextConnect = 0;
           session.blocked = false;
@@ -401,7 +410,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           performance.now() >= session.nextConnect
         ) {
           session.connecting = true;
-          session.operation = this.attach(session, probeQuarantine)
+          session.operation = this.attach(session, probeAdmission)
             .catch(async (error: unknown) => {
               if (error instanceof ComputeSshPrerequisiteError) {
                 await this.detach(session!, error.message, "blocked");
@@ -490,8 +499,19 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       session.hello.agentIncarnation !== input.agentIncarnation
     )
       throw failure("assignment_unavailable", "No reconciled compatible session for this remote assignment");
-    if (session.hello.policyDigest !== input.policyDigest || !session.hello.presets.includes(input.preset)) {
-      // Reject this assignment without detaching or marking its environment offline.
+    const policyMismatch = session.hello.policyDigest !== input.policyDigest;
+    if (policyMismatch || !session.hello.presets.includes(input.preset)) {
+      if (!dispatched) {
+        if (policyMismatch) session.admissionIncompatibility = { kind: "policy" };
+        else
+          session.admissionIncompatibility ??= {
+            kind: "preset",
+            admittedPreset: input.preset,
+            configuredPreset: this.preset,
+          };
+        // Withdraw placement on this exact session, without changing supervision or consuming a probe.
+        this.options.store.recordObservation(session.environment.id, this.observation(session, "ready"));
+      }
       throw failure("assignment_incompatible", "Executor is incompatible with the admitted review configuration");
     }
     const executionTimeoutMs = dispatched ? undefined : input.executionTimeoutMs;
@@ -674,7 +694,10 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     status: ComputeEnvironmentObservation["status"],
     diagnostic?: string,
   ): ComputeEnvironmentObservation {
-    if (status === "ready" && (this.preset === undefined || !session.hello?.presets.includes(this.preset))) {
+    if (status === "ready" && session.admissionIncompatibility !== undefined) {
+      status = "blocked";
+      diagnostic = `Executor lacks the admitted review ${session.admissionIncompatibility.kind}; correct the configuration or probe to revalidate admission`;
+    } else if (status === "ready" && (this.preset === undefined || !session.hello?.presets.includes(this.preset))) {
       status = "blocked";
       diagnostic =
         this.preset === undefined
@@ -714,7 +737,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     if (probe !== undefined && status !== "reconciling")
       this.options.store.completeProbe(session.environment.id, probe.generation, observation);
   }
-  private async attach(session: Session, probeQuarantine: boolean): Promise<void> {
+  private async attach(session: Session, probeAdmission: boolean): Promise<void> {
     const environment = session.environment;
     const connection = environment.connection;
     if (!connection) throw new Error("Missing SSH connection");
@@ -832,7 +855,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     if (session.channel !== channel || this.stopped) return;
     session.hello = hello;
     this.observe(session, "reconciling", "Reconciling authenticated agent journal");
-    await this.reconcile(session, probeQuarantine);
+    await this.reconcile(session, probeAdmission);
     session.failures = 0;
   }
   private reservations(session: Session, includeReleased = false): readonly ComputeReservation[] {
@@ -852,7 +875,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       !this.options.readOrphanResult(row.claimToken)
     );
   }
-  private async reconcile(session: Session, probeQuarantine = false): Promise<void> {
+  private async reconcile(session: Session, probeAdmission = false): Promise<void> {
     const channel = session.channel;
     if (!channel || !session.hello) throw new Error("Agent is detached");
     // Protect other approved revisions that happen to attach to the same
@@ -1085,7 +1108,15 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     for (const delivery of session.retainedOrphanAcks.values()) await this.sendOrphanAck(session, delivery);
     session.retainedOrphanAcks.clear();
     if (this.stopped || session.channel !== channel) return;
-    if (reconciled && probeQuarantine) delete session.admissionQuarantined;
+    if (reconciled) {
+      if (probeAdmission) delete session.admissionQuarantined;
+      if (
+        probeAdmission ||
+        (session.admissionIncompatibility?.kind === "preset" &&
+          session.hello.presets.includes(session.admissionIncompatibility.admittedPreset))
+      )
+        delete session.admissionIncompatibility;
+    }
     session.ready = reconciled && !session.admissionQuarantined;
     session.lastReconcile = performance.now();
     if (session.admissionQuarantined) this.observe(session, "blocked", ENVIRONMENT_FAULT_DIAGNOSTIC);

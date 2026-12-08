@@ -17,7 +17,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { CommandRequest, CommandRunner } from "../src/github-user/types.js";
 import { ControllerWorktreeGitError, createControllerWorktree } from "../src/runtime/gjc-controller-worktree.js";
-import { acquireNativeFileLock, NativeFileLockUnavailableError } from "../src/runtime/native-child-process.js";
+import {
+  acquireNativeFileLock,
+  NativeFileLockUnavailableError,
+  UndrainedCommandError,
+} from "../src/runtime/native-child-process.js";
 import {
   discardRepositoryCache,
   evictInactiveRepositoryCaches,
@@ -254,6 +258,98 @@ test("cancelling retention holds the cache lock until its writer drains and roll
     aborter.abort();
     drain.resolve();
     await pending?.catch(() => {});
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test("unresolved warm-cache retention keeps its flock and rejects same-worker cache waiters", async () => {
+  const f = await fixture();
+  const writing = Promise.withResolvers<void>();
+  const waiterStarted = Promise.withResolvers<void>();
+  const reportUnresolved = Promise.withResolvers<void>();
+  const original = new UndrainedCommandError("native writer details with a sensitive token");
+  let retention: ReturnType<typeof retainRepositoryEvidence> | undefined;
+  let waiting: ReturnType<typeof populateFromRepositoryCache> | undefined;
+  try {
+    await checkout(f, localRunner(f), 1, "warm-for-held-retain");
+    const location = {
+      workspaceRoot: f.workspace,
+      host: "github.com",
+      repository: { owner: "acme", name: "widget" },
+      headSha: f.heads[0],
+      baseSha: f.base,
+    };
+    const attemptId = "held-retain";
+    retention = retainRepositoryEvidence({
+      ...location,
+      attemptId,
+      git: async (gitDir, args) => {
+        const output = await runReviewObjectGit(gitDir, ...args);
+        if (args[0] === "update-ref" && args[1] === `refs/parang/attempts/${attemptId}/head`) {
+          writing.resolve();
+          await reportUnresolved.promise;
+          throw original;
+        }
+        return output;
+      },
+    });
+    await Promise.race([
+      writing.promise,
+      retention.then(() => {
+        throw new Error("Retention must reach the controlled writer");
+      }),
+    ]);
+    let gitCalls = 0;
+    const populate = {
+      ...location,
+      url: f.remote,
+      pullRequestNumber: 1,
+      git: (gitDir: string, ...args: string[]) => {
+        gitCalls += 1;
+        return command(args, undefined, { GIT_DIR: gitDir });
+      },
+    };
+    const expected = {
+      name: "UndrainedCommandError",
+      message:
+        "Repository cache held after unresolved native drain; verify writers have stopped before restarting the review worker",
+    };
+    waiting = populateFromRepositoryCache({
+      ...populate,
+      signal: AbortSignal.timeout(1_500),
+      onPreparationStage: (stage) => {
+        if (stage === "populate_lock_wait") waiterStarted.resolve();
+      },
+    });
+    await Promise.race([
+      waiterStarted.promise,
+      waiting.then(() => {
+        throw new Error("The contender must reach the cache lock");
+      }),
+    ]);
+    reportUnresolved.resolve();
+    await expect(retention).rejects.toBe(original);
+    await expect(waiting).rejects.toMatchObject(expected);
+    await expect(
+      populateFromRepositoryCache({ ...populate, signal: AbortSignal.timeout(1_500) }),
+    ).rejects.toMatchObject(expected);
+    await expect(
+      retainRepositoryEvidence({ ...location, attemptId: "after-hold", signal: AbortSignal.timeout(1_500) }),
+    ).rejects.toMatchObject(expected);
+    expect(gitCalls).toBe(0);
+    expect((await lstat(join(f.cache, "parang-evidence-pins", attemptId))).isFile()).toBeTrue();
+    await expect(
+      acquireNativeFileLock(join(f.cache, "..", "widget.lock"), 0, { create: false }).then((release) => release()),
+    ).rejects.toBeInstanceOf(NativeFileLockUnavailableError);
+    await populateFromRepositoryCache({
+      ...populate,
+      repository: { owner: "acme", name: "different-cache" },
+      signal: AbortSignal.timeout(1_500),
+    });
+    expect(gitCalls).toBeGreaterThan(0);
+  } finally {
+    reportUnresolved.resolve();
+    await Promise.allSettled([retention, waiting]);
     await rm(f.root, { recursive: true, force: true });
   }
 });

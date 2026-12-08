@@ -263,12 +263,13 @@ test.each([
   "undrained fallback fetch",
   "undrained cache probe",
   "undrained init staging",
+  "undrained retain",
   "undrained deadline",
 ] as const)("remote controller fetch: %s", async (scenario) => {
   const database = new ParangDatabase(":memory:");
   const log = spyOn(console, "error").mockImplementation(() => undefined);
   try {
-    const repositories = new Repositories(database);
+    const repositories = new Repositories(database, { notifyReviewFailures: true });
     const remote = readyRemoteReviewEnvironment(repositories);
     const source = join(fixtureWorkspaceRoot, "source");
     await mkdir(source);
@@ -312,7 +313,7 @@ test.each([
     let captured: unknown;
     let preparationAbort: unknown;
     let preparationDeadlineMs: number | undefined;
-    const undrained = new UndrainedCommandError("fixture controller fetch has not drained");
+    const undrained = new UndrainedCommandError("native command details include undrained-fixture-secret");
     const cache = join(fixtureWorkspaceRoot, ".repository-cache", "github.com", "acme", "widget.git");
     const runner: CommandRunner = async (request) => {
       if (scenario === "undrained cache probe" && request.command === "git" && request.args[0] === "rev-parse")
@@ -350,6 +351,15 @@ test.each([
             : request.args,
       });
       if (scenario === "undrained init staging" && request.args[0] === "init") throw undrained;
+      if (
+        scenario === "undrained retain" &&
+        request.env.GIT_DIR === cache &&
+        request.args.includes("update-ref") &&
+        request.args.some((arg) => arg.startsWith("refs/parang/attempts/") && arg.endsWith("/head"))
+      ) {
+        expect(result.exitCode).toBe(0);
+        throw undrained;
+      }
       if (scenario === "malicious shallow graph" && request.args[0] === "fetch" && fetches === 2)
         await writeFile(join(cache, "shallow"), `${exactHead}\n`);
       return result;
@@ -419,23 +429,37 @@ test.each([
     } finally {
       claim?.mockRestore();
     }
-    const code = scenario === "undrained deadline" ? "controller_preparation_timeout" : "controller_preparation_failed";
+    const terminal = scenario.startsWith("undrained");
+    const code = terminal ? "controller_preparation_drain_unresolved" : "controller_preparation_failed";
     const run = database.sqlite
-      .query<{ state: string; outcome_code: string; finished_at: string }, [string]>(
-        "SELECT state, outcome_code, finished_at FROM review_runs WHERE id=?",
+      .query<{ state: string; outcome_code: string; finished_at: string; detail_json: string | null }, [string]>(
+        "SELECT state, outcome_code, finished_at, detail_json FROM review_runs WHERE id=?",
       )
       .get(attemptId!);
-    expect(run).toMatchObject({ state: "CANCELLED", outcome_code: code });
+    expect(run).toMatchObject({ state: terminal ? "FAILED" : "CANCELLED", outcome_code: code, detail_json: null });
     expect(
       database.sqlite
         .query("SELECT state, completion_code, error, retry_not_before FROM review_jobs WHERE id=?")
         .get(queued!.id),
     ).toEqual({
-      state: "QUEUED",
+      state: terminal ? "FAILED" : "QUEUED",
       completion_code: code,
       error: code,
-      retry_not_before: new Date(Date.parse(run!.finished_at) + 30_000).toISOString(),
+      retry_not_before: terminal ? null : new Date(Date.parse(run!.finished_at) + 30_000).toISOString(),
     });
+    expect(database.sqlite.query("SELECT payload_json FROM outbox WHERE topic='review.failed'").all()).toEqual(
+      terminal
+        ? [
+            {
+              payload_json: JSON.stringify({
+                jobId: queued!.id,
+                code,
+                pullRequestUrl: "https://github.com/acme/widget/pull/7",
+              }),
+            },
+          ]
+        : [],
+    );
     expect(repositories.claimNextReviewJob()).toBeNull();
     expect(repositories.computeEnvironments.listReservations(remote.id)).toMatchObject([
       {
@@ -450,16 +474,27 @@ test.each([
       expect(captured).toBeInstanceOf(RemoteReviewSourceFetchError);
       expect(fetches).toBe(scenario === "head fetch failure" ? 2 : 3);
     } else if (scenario.startsWith("undrained")) {
-      expect(captured).toBe(undrained);
+      expect(captured).toBeInstanceOf(RemoteReviewPreparationError);
+      expect(captured).toMatchObject({ reason: "native_drain_unresolved" });
       expect(fetches).toBe(
         scenario === "undrained init staging"
           ? 0
-          : scenario === "undrained fallback fetch" || scenario === "undrained cache probe"
+          : scenario === "undrained fallback fetch" ||
+              scenario === "undrained cache probe" ||
+              scenario === "undrained retain"
             ? 2
             : 1,
       );
-      if (scenario === "undrained deadline")
+      if (scenario === "undrained deadline") {
         expect(preparationAbort).toMatchObject({ name: "TimeoutError", message: "controller_preparation_timeout" });
+        expect(Date.parse(run!.finished_at)).toBeGreaterThanOrEqual(preparationDeadlineMs!);
+      }
+      if (scenario === "undrained retain") {
+        expect(await runGit(["--git-dir", cache, "rev-parse", `refs/parang/attempts/${attemptId}/head`], source)).toBe(
+          exactHead,
+        );
+        expect((await lstat(join(cache, "parang-evidence-pins", attemptId!))).isFile()).toBeTrue();
+      }
       const preserved = scenario === "undrained init staging" ? `${cache}.new` : cache;
       expect((await lstat(preserved)).isDirectory()).toBeTrue();
       if (scenario !== "undrained init staging")
@@ -475,9 +510,9 @@ test.each([
         ),
       });
     }
-    const events = log.mock.calls
-      .map(([line]) => String(line))
-      .filter((line) => line.includes('"message":"remote review preparation failed"'));
+    const lines = log.mock.calls.map(([line]) => String(line));
+    expect(lines.join("\n")).not.toContain("undrained-fixture-secret");
+    const events = lines.filter((line) => line.includes('"message":"remote review preparation failed"'));
     expect(events).toHaveLength(1);
     expect(JSON.parse(events[0]!).fields).toEqual({
       component: "remote-review",

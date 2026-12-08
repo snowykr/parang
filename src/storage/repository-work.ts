@@ -461,6 +461,7 @@ type DashboardCurrentCiRow = {
   rowid: number;
 };
 type RemotePreparationFailureCode = "controller_preparation_timeout" | "controller_preparation_failed";
+const unresolvedPreparationDrainCode = "controller_preparation_drain_unresolved";
 type ClaimJobRow = JobRow & {
   authorization_id: string;
   authorization_fingerprint: string | null;
@@ -767,6 +768,10 @@ const DASHBOARD_EXECUTION_DIAGNOSES = new Map<string, string>([
   ["controller_context_lost", "The controller no longer owned validation for this review attempt."],
   ["controller_preparation_timeout", "The controller exceeded its deadline preparing this review."],
   ["controller_preparation_failed", "The controller could not prepare this review."],
+  [
+    unresolvedPreparationDrainCode,
+    "The controller could not confirm native writers stopped. Verify they have stopped before restarting the review worker.",
+  ],
   ["remote_not_started", "The remote attempt ended without starting a supervised process or producing a result."],
   ["remote_drained_without_result", "The remote supervisor drained without a review result."],
   ["lease_expired", "Worker lease expired before review execution completed."],
@@ -8879,10 +8884,14 @@ export class RepositoryWork extends RepositoryLifecycle {
   ): boolean {
     if (code !== "controller_preparation_failed" && code !== "controller_preparation_timeout")
       throw new TypeError("Invalid controller preparation failure code");
-    return this.database.transaction(() => {
-      if (this.hasFencedReviewPost(jobId) || this.hasRecoverableSealedReview(jobId)) return false;
-      return this.finishRemotePreparationFailure(jobId, claimToken, now(), code);
-    });
+    return this.database.transaction(() => this.finishRemotePreparationFailure(jobId, claimToken, now(), code));
+  }
+
+  /** Records an unresolved controller drain without spending retry or remote execution budget. */
+  failReviewPreparationDrainUnresolved(jobId: string, claimToken: string): boolean {
+    return this.database.transaction(() =>
+      this.finishRemotePreparationFailure(jobId, claimToken, now(), unresolvedPreparationDrainCode),
+    );
   }
 
   /** Called under the same writer that excludes a concurrent dispatch fence.
@@ -8891,8 +8900,10 @@ export class RepositoryWork extends RepositoryLifecycle {
     jobId: string,
     claimToken: string,
     at: string,
-    explicitCode?: RemotePreparationFailureCode,
+    explicitCode?: RemotePreparationFailureCode | typeof unresolvedPreparationDrainCode,
   ): boolean {
+    if (explicitCode !== undefined && (this.hasFencedReviewPost(jobId) || this.hasRecoverableSealedReview(jobId)))
+      return false;
     const current = this.database.sqlite
       .query<
         { lease_expires_at: string | null; prior_failures: number },
@@ -8907,9 +8918,13 @@ export class RepositoryWork extends RepositoryLifecycle {
       .get(jobId, claimToken);
     if (current === null) return false;
     const expired = current.lease_expires_at === null || current.lease_expires_at <= at;
-    const code = expired ? "controller_preparation_timeout" : explicitCode;
+    // Lease expiry alone is not a stronger outcome than a known unresolved
+    // drain. A reaper that already cleared the claim will not match above.
+    const code =
+      expired && explicitCode !== unresolvedPreparationDrainCode ? "controller_preparation_timeout" : explicitCode;
     if (code === undefined) return false;
-    const delay = REMOTE_PREPARATION_RETRY_DELAYS_MS[current.prior_failures];
+    const delay =
+      code === unresolvedPreparationDrainCode ? undefined : REMOTE_PREPARATION_RETRY_DELAYS_MS[current.prior_failures];
     const terminal = delay === undefined;
     // RETURNING counts the exact owner, not mergeability updates made by triggers.
     const updatedJob = this.database.sqlite
