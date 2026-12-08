@@ -166,6 +166,8 @@ export class ComputeSessionManager implements RemoteReviewCompute {
   private readonly sessions = new Map<string, Session>();
   private readonly attempts = new Map<string, Attempt>();
   private readonly sourceWork = new Set<Promise<void>>();
+  // Durable CANCELLING survives restart; only this process knows it retired the validator locally.
+  private locallyCancelling = new Set<string>();
   // A live drained ACK proves physical drain, but only the journal can
   // distinguish no result from a retained result whose frame is still in flight.
   private readonly awaitingDrainInventory = new Set<string>();
@@ -226,6 +228,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     );
     await Promise.allSettled([...this.sourceWork]);
     this.sessions.clear();
+    this.locallyCancelling.clear();
   }
   /** Exposed for explicit, serialized probe/retry consumption and deterministic drivers. */
   poll(): Promise<void> {
@@ -254,20 +257,22 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       const desired = this.options.store.list().filter((environment) => environment.kind === "ssh");
       const allReservations = this.options.store.listReservations();
       const reservations = allReservations.filter((row) => this.needsReconciliation(row));
+      if (this.locallyCancelling.size > 0) {
+        const active = new Set<string>();
+        for (const row of reservations) {
+          if (
+            row.state === "CANCELLING" &&
+            this.locallyCancelling.has(row.claimToken) &&
+            this.options.hasLiveClaim(row.jobId, row.claimToken)
+          )
+            active.add(row.claimToken);
+        }
+        this.locallyCancelling = active;
+      }
       // Process recovery cannot restore an in-memory validator merely by finding
       // a live lease or SSH peer. Revoke before reconnect, even while offline.
       for (const reservation of allReservations) {
-        if (
-          reservation.environmentId !== "local" &&
-          reservation.descriptorDigest !== null &&
-          reservation.state !== "CANCELLING" &&
-          !this.awaitingDrainInventory.has(reservation.claimToken) &&
-          this.options.hasLiveClaim(reservation.jobId, reservation.claimToken) &&
-          !this.validationTask(reservation) &&
-          !this.options.readAcceptedResult(reservation.claimToken) &&
-          !this.options.readNegativeResult(reservation.claimToken)
-        )
-          await this.cancelUnrestored(reservation);
+        if (this.hasLostValidationContext(reservation)) await this.cancelUnrestored(reservation);
       }
       const held = this.options.custody?.listHeld() ?? [];
       const wanted = new Map<string, ComputeEnvironment>();
@@ -421,7 +426,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           this.retireAttempt(attempt, reason);
           attempt.abort.abort();
           attempt.reject(new RemoteReviewEnvironmentError("Compute reconnect grace or attempt deadline expired"));
-          await this.cancel(attemptId, "deadline");
+          await this.cancel(attemptId, "deadline", { local: true });
         }
       }
     } finally {
@@ -501,7 +506,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         this.retireAttempt(task, "attempt_signal_aborted");
         task.abort.abort();
         reject(new RemoteReviewEnvironmentError("Remote compute claim cancelled"));
-        void this.cancel(input.attemptId, "claim_revoked").catch(() => {});
+        void this.cancel(input.attemptId, "claim_revoked", { local: true }).catch(() => {});
       };
       const task: Attempt = {
         input,
@@ -1362,16 +1367,21 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     )
       return task;
   }
-  private async cancelUnrestored(reservation: ComputeReservation, send = true): Promise<void> {
-    if (this.stopped) return;
-    if (
-      reservation.state !== "CANCELLING" &&
+  private hasLostValidationContext(reservation: ComputeReservation): boolean {
+    return (
+      reservation.environmentId !== "local" &&
+      reservation.descriptorDigest !== null &&
+      !(reservation.state === "CANCELLING" && this.locallyCancelling.has(reservation.claimToken)) &&
       !this.awaitingDrainInventory.has(reservation.claimToken) &&
       !this.validationTask(reservation) &&
       this.options.hasLiveClaim(reservation.jobId, reservation.claimToken) &&
       !this.options.readAcceptedResult(reservation.claimToken) &&
       !this.options.readNegativeResult(reservation.claimToken)
-    ) {
+    );
+  }
+  private async cancelUnrestored(reservation: ComputeReservation, send = true): Promise<void> {
+    if (this.stopped) return;
+    if (this.hasLostValidationContext(reservation)) {
       if (this.options.cancelUnrestoredAttempt(reservation.jobId, reservation.claimToken))
         this.options.logAttemptEvent?.("compute_attempt_context_unavailable", {
           attemptId: reservation.claimToken,
@@ -1379,7 +1389,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           reservationState: reservation.state,
         });
     }
-    await this.cancel(reservation.claimToken, "claim_revoked", send);
+    await this.cancel(reservation.claimToken, "claim_revoked", { send });
   }
   private matchesOrphanReceipt(session: Session, delivery: RemoteReviewDelivery): boolean {
     const receipt = this.options.readOrphanResult(delivery.attemptId);
@@ -1838,7 +1848,11 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     // Source preparation owns its separate drain barrier until its native work
     // finishes; transport replay and physical occupancy belong to durable receipts.
   }
-  private async cancel(attemptId: string, reason: "claim_revoked" | "deadline", send = true): Promise<void> {
+  private async cancel(
+    attemptId: string,
+    reason: "claim_revoked" | "deadline",
+    { send = true, local = false }: { send?: boolean; local?: boolean } = {},
+  ): Promise<void> {
     const reservation = this.options.store.listReservations().find((row) => row.claimToken === attemptId);
     if (!reservation || reservation.state === "RELEASED") return;
     const session = this.findSession(reservation.environmentId, attemptId);
@@ -1846,8 +1860,10 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       this.options.store.releaseReservation(attemptId, "not_dispatched");
       return;
     }
-    if (reservation.state !== "CANCELLING")
+    const cancelling =
+      reservation.state === "CANCELLING" ||
       this.options.store.transitionReservation(attemptId, reservation.state, "CANCELLING");
+    if (local && cancelling) this.locallyCancelling.add(attemptId);
     if (send && reservation.descriptorDigest !== null)
       await session?.channel?.send({
         version: 1,

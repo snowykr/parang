@@ -346,11 +346,13 @@ test("physical drain receipt exact replay is immutable and conflicting evidence 
   }
 });
 
-for (const released of [false, true]) {
-  test(`controller restart revokes taskless claim even offline, previously released=${released}`, async () => {
+for (const state of ["RUNNING", "CANCELLING", "RELEASED"] as const) {
+  test(`controller restart revokes taskless claim even offline, initial state=${state}`, async () => {
     const database = new ParangDatabase(":memory:");
     const repositories = seedControllerAttempt(database);
-    if (released)
+    if (state === "CANCELLING")
+      expect(repositories.computeEnvironments.transitionReservation("attempt", "RUNNING", "CANCELLING")).toBeTrue();
+    if (state === "RELEASED")
       repositories.computeEnvironments.recordReservationDrain("attempt", {
         environmentId: "remote",
         agentId: "agent",
@@ -368,9 +370,12 @@ for (const released of [false, true]) {
       },
     });
     try {
+      expect(repositories.hasLiveReviewClaim("job", "attempt")).toBeTrue();
       await f.manager.poll();
       expect(repositories.hasLiveReviewClaim("job", "attempt")).toBeFalse();
-      expect(repositories.computeEnvironments.listReservations()[0]?.state).toBe(released ? "RELEASED" : "CANCELLING");
+      expect(repositories.computeEnvironments.listReservations()[0]?.state).toBe(
+        state === "RELEASED" ? "RELEASED" : "CANCELLING",
+      );
       expect(database.sqlite.query("SELECT state FROM review_runs WHERE id='attempt'").get()).toEqual({
         state: "CANCELLED",
       });
@@ -2664,7 +2669,13 @@ for (const settlement of ["negative", "cancel", "deadline"] as const) {
 
 for (const settlement of ["cancel", "deadline"] as const) {
   test(`retired ${settlement} attempts resend cancellation after reconnect despite a still-live claim`, async () => {
-    const f = await runningAttempt();
+    let contextLosses = 0;
+    const f = await runningAttempt({
+      cancelUnrestoredAttempt: () => {
+        contextLosses++;
+        return true;
+      },
+    });
     if (settlement === "cancel") f.abort.abort();
     else {
       // Advance just this admitted deadline without changing the host clock.
@@ -2683,6 +2694,7 @@ for (const settlement of ["cancel", "deadline"] as const) {
     await f.manager.poll();
     await until(() => f.transports.length === 2 && f.transports[1]!.messages.some((frame) => frame.type === "cancel"));
     expect(f.registry.reservations[0]!.state).toBe("CANCELLING");
+    expect(contextLosses).toBe(0);
     expect(f.transports[1]!.messages.some((frame) => frame.type === "start" || frame.type === "source_inventory")).toBe(
       false,
     );
@@ -3640,6 +3652,7 @@ for (const scenario of ["unknown", "preparing", "unknown_after_heartbeat"] as co
 for (const scenario of [
   "supervisor",
   "expired_pre_start",
+  "locally_cancelled",
   "operator_stop",
   "retained_result",
   "unknown_inventory",
@@ -3657,7 +3670,9 @@ for (const scenario of [
       agentId: "agent",
       agentIncarnation: "incarnation",
       evidence:
-        scenario === "expired_pre_start" || scenario === "retained_result" ? "not_started" : "supervisor_drained",
+        scenario === "expired_pre_start" || scenario === "locally_cancelled" || scenario === "retained_result"
+          ? "not_started"
+          : "supervisor_drained",
     } as const;
     let digest = "";
     let snapshots = 0;
@@ -3665,6 +3680,7 @@ for (const scenario of [
     const expected = {
       supervisor: { state: "FAILED", code: "remote_drained_without_result" },
       expired_pre_start: { state: "FAILED", code: "remote_not_started" },
+      locally_cancelled: { state: "FAILED", code: "remote_not_started" },
       operator_stop: { state: "CANCELLED", code: "cancelled_by_dashboard" },
       retained_result: { state: "RUNNING", code: null },
       unknown_inventory: { state: "RUNNING", code: null },
@@ -3735,6 +3751,13 @@ for (const scenario of [
         database.sqlite.exec("UPDATE review_jobs SET lease_expires_at='2000-01-01T00:00:00.000Z'");
         abort.abort(new Error("private abort text"));
         await expect(completion).rejects.toThrow("claim cancelled");
+      }
+      if (scenario === "locally_cancelled") {
+        abort.abort();
+        await expect(completion).rejects.toThrow("claim cancelled");
+        await f.manager.poll();
+        expect(store.listReservations()[0]?.state).toBe("CANCELLING");
+        expect(repositories.hasLiveReviewClaim("job", "attempt")).toBeTrue();
       }
       if (scenario === "operator_stop") {
         expect(repositories.cancelReviewJobById("job", "cancelled_by_dashboard")).toBe("cancelled");
