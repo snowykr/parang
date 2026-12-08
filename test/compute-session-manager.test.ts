@@ -295,6 +295,7 @@ function controllerCallbacks(repositories: Repositories): Partial<ComputeSession
   return {
     store: repositories.computeEnvironments,
     hasLiveClaim: (job, token) => repositories.hasLiveReviewClaim(job, token),
+    hasCurrentClaim: (job, token) => repositories.hasCurrentReviewClaim(job, token),
     cancelUnrestoredAttempt: (job, token) => repositories.cancelUnrestoredComputeAttempt(job, token),
     convergeRemoteReviewDrain: (proof) => repositories.convergeRemoteReviewDrain(proof),
     heartbeat: (job, token, evidence) => repositories.heartbeatRemoteReviewJob(job, token, evidence),
@@ -1280,6 +1281,7 @@ function fixture(
     readPreset: async () => "review-luna",
     runtimeVersion: "test-runtime",
     hasLiveClaim: () => true,
+    hasCurrentClaim: () => true,
     readAcceptedResult: (token) => registry.accepted.get(token) ?? null,
     readNegativeResult: (token) => registry.negatives.get(token) ?? null,
     recordNegativeResult: (receipt) => registry.recordNegative(receipt),
@@ -3675,7 +3677,7 @@ for (const scenario of [
           : "supervisor_drained",
     } as const;
     let digest = "";
-    let snapshots = 0;
+    const inventories: string[][] = [];
     let positiveProofs = 0;
     const expected = {
       supervisor: { state: "FAILED", code: "remote_drained_without_result" },
@@ -3697,7 +3699,7 @@ for (const scenario of [
       },
       onMessage: (message, transport) => {
         if (message.type === "reconcile") {
-          snapshots++;
+          inventories.push(message.attempts.map((item) => item.attemptId));
           transport.emit({
             version: 1,
             type: "reconcile_ack",
@@ -3749,6 +3751,8 @@ for (const scenario of [
       if (scenario === "supervisor") await until(() => store.listReservations()[0]?.attemptHeartbeatAt !== null);
       if (scenario === "expired_pre_start") {
         database.sqlite.exec("UPDATE review_jobs SET lease_expires_at='2000-01-01T00:00:00.000Z'");
+        expect(repositories.hasLiveReviewClaim("job", "attempt")).toBeFalse();
+        expect(repositories.hasCurrentReviewClaim("job", "attempt")).toBeTrue();
         abort.abort(new Error("private abort text"));
         await expect(completion).rejects.toThrow("claim cancelled");
       }
@@ -3792,11 +3796,12 @@ for (const scenario of [
         retry_not_before: null,
       });
       await f.manager.poll();
-      await until(() => snapshots === 2 && store.get("remote")?.status === "ready");
-      if (expected.code !== null) await until(() => positiveProofs === 1);
+      await until(() => inventories.length === 2 && store.get("remote")?.status === "ready");
+      const expectProof = expected.code !== null && scenario !== "operator_stop";
+      if (expectProof) await until(() => positiveProofs === 1);
       if (scenario === "supervisor") await expect(completion).rejects.toThrow("drained without a result");
       if (scenario === "retained_result") expect((await completion).kind).toBe("analysis_completed");
-      expect(positiveProofs).toBe(expected.code === null ? 0 : 1);
+      expect(positiveProofs).toBe(expectProof ? 1 : 0);
       expect(job()).toEqual({ state: expected.state, completion_code: expected.code, retry_not_before: null });
       expect(store.listReservations()[0]?.startedAt).toBeNull();
       expect(store.listReservations()[0]?.acceptedAt).toBeNull();
@@ -3807,12 +3812,149 @@ for (const scenario of [
       expect(log.filter(({ event }) => event === "compute_attempt_first_failure")).toHaveLength(
         scenario === "retained_result" || scenario === "unknown_inventory" ? 0 : 1,
       );
+      if (scenario === "unknown_inventory") {
+        expect(inventories).toEqual([[], ["attempt"]]);
+        expect(repositories.cancelReviewJobById("job", "cancelled_by_dashboard")).toBe("cancelled");
+        await f.transports[0]!.close();
+        await until(() => store.get("remote")?.status === "offline");
+        await Bun.sleep(3);
+        await f.manager.poll();
+        await until(() => inventories.length === 3 && store.get("remote")?.status === "ready");
+        expect(inventories[2]).toEqual([]);
+        expect(positiveProofs).toBe(0);
+      }
     } finally {
       await f.manager.stop();
       database.close();
     }
   });
 }
+
+test.each([
+  "durable result",
+  "removed environment",
+] as const)("released drain inventory is pruned after %s", async (scenario) => {
+  const inventories: string[][] = [];
+  const f = await runningAttempt({}, true, (message, transport) => {
+    if (message.type !== "reconcile") return false;
+    inventories.push(message.attempts.map((item) => item.attemptId));
+    transport.emit({
+      version: 1,
+      type: "reconcile_ack",
+      attempts: message.attempts.map((item) => ({ ...item, state: "unknown", resultDigest: null })),
+    });
+    return true;
+  });
+  const descriptorDigest = f.registry.reservations[0]!.descriptorDigest!;
+  f.transports[0]!.emit({
+    version: 1,
+    type: "cancel_ack",
+    attemptId: "attempt",
+    descriptorDigest,
+    state: "drained",
+    drainReceipt: {
+      attemptId: "attempt",
+      environmentId: "remote",
+      agentId: "agent",
+      agentIncarnation: "incarnation",
+      descriptorDigest,
+      evidence: "supervisor_drained",
+    },
+  });
+  await until(() => f.registry.reservations[0]?.state === "RELEASED");
+  if (scenario === "removed environment") {
+    // Tombstoned environments disappear from list() but keep their historical rows.
+    f.registry.list = () => [];
+    await f.manager.poll();
+    // No reconciliation round trip is possible on this path.
+    expect(inventories).toEqual([[]]);
+    const state = f.manager as unknown as { awaitingDrainInventory: ReadonlySet<string> };
+    expect(state.awaitingDrainInventory.size).toBe(0);
+    return;
+  }
+  const negativeResult = {
+    category: "analysis_process_failed",
+    analysis: null,
+    diagnostic: "",
+    sourceDigest: null,
+    synthesisDigest: null,
+  } as const;
+  const resultDigest = reviewAgentResultDigest(negativeResult);
+  expect(
+    f.registry.recordNegative({
+      claimToken: "attempt",
+      jobId: "job",
+      environmentId: "remote",
+      agentId: "agent",
+      agentIncarnation: "incarnation",
+      descriptorDigest,
+      resultDigest,
+      outcome: { kind: "analysis_process_failed", reason: "Remote analysis process failed" },
+    }),
+  ).toBeTrue();
+  await f.manager.poll();
+  await until(() => inventories.length === 2 && f.registry.environment.status === "ready");
+  expect(inventories).toEqual([[], []]);
+  f.emit(negativeResult);
+  await until(() => f.transports[0]!.messages.some((item) => item.type === "result_ack"));
+});
+
+test("reconciliation reserves wire capacity for physical owners and rotates released follow-ups", async () => {
+  const inventories: string[][] = [];
+  const f = await runningAttempt({}, true, (message, transport) => {
+    if (message.type !== "reconcile") return false;
+    inventories.push(message.attempts.map((item) => item.attemptId));
+    transport.emit({
+      version: 1,
+      type: "reconcile_ack",
+      attempts: message.attempts.map((item) => ({
+        ...item,
+        state: item.attemptId === "attempt" ? "running" : "unknown",
+        resultDigest: null,
+      })),
+    });
+    return true;
+  });
+  const followups = Array.from({ length: 257 }, (_, i) => `drained-${i}`);
+  const transport = f.transports[0]!;
+  for (const attemptId of followups) {
+    f.registry.reserve(attemptId, "RUNNING", descriptorDigest);
+    transport.emit({
+      version: 1,
+      type: "cancel_ack",
+      attemptId,
+      descriptorDigest,
+      state: "drained",
+      drainReceipt: {
+        environmentId: "remote",
+        agentId: "agent",
+        agentIncarnation: "incarnation",
+        attemptId,
+        descriptorDigest,
+        evidence: "supervisor_drained",
+      },
+    });
+  }
+  await until(() => f.registry.drains.size === followups.length);
+  for (const generation of [1, 2]) {
+    f.registry.probes.push({
+      environmentId: "remote",
+      configurationRevision: 2,
+      generation,
+      kind: "test",
+      requestedAt: new Date().toISOString(),
+    });
+    await f.manager.poll();
+    await until(() => f.registry.probes.length === 0);
+    expect(f.registry.environment.status).toBe("ready");
+    expect(inventories[generation]).toHaveLength(256);
+    expect(inventories[generation]).toContain("attempt");
+  }
+  expect(new Set(inventories.slice(1).flat())).toEqual(new Set(["attempt", ...followups]));
+  expect(
+    transport.messages.some((message) => message.type === "cancel" || message.type === "cancel_unknown"),
+  ).toBeFalse();
+});
 
 test("lost source ACK reuses verified prepared receipt and starts exactly once", async () => {
   const registry = new RegistryFixture();

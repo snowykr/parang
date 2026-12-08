@@ -85,6 +85,8 @@ export interface ComputeSessionManagerOptions {
   readonly discoverEntrypoint?: typeof discoverComputeSshEntrypoint;
   readonly sourceGit?: (gitDir: string, args: readonly string[], signal: AbortSignal) => Promise<string>;
   readonly hasLiveClaim: (jobId: string, claimToken: string) => boolean;
+  /** Exact RUNNING ownership, without requiring a renewable lease. */
+  readonly hasCurrentClaim: (jobId: string, claimToken: string) => boolean;
   readonly heartbeat: (
     jobId: string,
     claimToken: string,
@@ -133,6 +135,7 @@ interface Session {
   failures: number;
   nextConnect: number;
   lastReconcile: number;
+  lastDrainInventoryClaim?: string;
   seenSequences: Map<string, number>;
   heldSourceRoot?: string;
   journalReconciled?: boolean;
@@ -170,7 +173,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
   private locallyCancelling = new Set<string>();
   // A live drained ACK proves physical drain, but only the journal can
   // distinguish no result from a retained result whose frame is still in flight.
-  private readonly awaitingDrainInventory = new Set<string>();
+  private awaitingDrainInventory = new Set<string>();
   private nextAttachment = 0;
   private readonly preparation = new Map<string, Promise<void>>();
   private preset?: string;
@@ -229,6 +232,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     await Promise.allSettled([...this.sourceWork]);
     this.sessions.clear();
     this.locallyCancelling.clear();
+    this.awaitingDrainInventory.clear();
   }
   /** Exposed for explicit, serialized probe/retry consumption and deterministic drivers. */
   poll(): Promise<void> {
@@ -256,7 +260,22 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       if (this.stopped) return;
       const desired = this.options.store.list().filter((environment) => environment.kind === "ssh");
       const allReservations = this.options.store.listReservations();
-      const reservations = allReservations.filter((row) => this.needsReconciliation(row));
+      if (this.awaitingDrainInventory.size > 0) {
+        const environmentIds = new Set(desired.map(({ id }) => id));
+        this.awaitingDrainInventory = new Set(
+          allReservations
+            .filter(
+              (row) =>
+                this.awaitingDrainInventory.has(row.claimToken) &&
+                environmentIds.has(row.environmentId) &&
+                this.needsDrainInventory(row),
+            )
+            .map(({ claimToken }) => claimToken),
+        );
+      }
+      const reservations = allReservations.filter(
+        (row) => row.state !== "RELEASED" || this.awaitingDrainInventory.has(row.claimToken),
+      );
       if (this.locallyCancelling.size > 0) {
         const active = new Set<string>();
         for (const row of reservations) {
@@ -787,19 +806,45 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           (includeReleased || row.state !== "RELEASED"),
       );
   }
-  private needsReconciliation(row: ComputeReservation): boolean {
-    return row.state !== "RELEASED" || this.awaitingDrainInventory.has(row.claimToken);
+  private needsDrainInventory(row: ComputeReservation): boolean {
+    return (
+      this.options.hasCurrentClaim(row.jobId, row.claimToken) &&
+      !this.options.readAcceptedResult(row.claimToken) &&
+      !this.options.readNegativeResult(row.claimToken) &&
+      !this.options.readOrphanResult(row.claimToken)
+    );
   }
   private async reconcile(session: Session, probeQuarantine = false): Promise<void> {
     const channel = session.channel;
     if (!channel || !session.hello) throw new Error("Agent is detached");
     // Protect other approved revisions that happen to attach to the same
     // resident agent. Reconciliation must not cancel their live supervisors.
-    const inventory = this.options.store
-      .listReservations(session.environment.id)
-      .filter((row) => this.needsReconciliation(row) && row.descriptorDigest !== null);
+    const rows = this.options.store.listReservations(session.environment.id);
+    const inventory = rows.filter((row) => row.state !== "RELEASED" && row.descriptorDigest !== null);
+    const remaining = 256 - inventory.length;
+    if (remaining < 0) throw new Error("Too many unresolved journal entries");
+    if (remaining > 0 && this.awaitingDrainInventory.size > 0) {
+      const followups = rows.filter(
+        (row) =>
+          row.state === "RELEASED" &&
+          row.descriptorDigest !== null &&
+          this.awaitingDrainInventory.has(row.claimToken) &&
+          this.key(row.environmentId, row.configuration) === session.key &&
+          this.needsDrainInventory(row),
+      );
+      // Optional no-result checks must never displace protection for a physical
+      // reservation. Rotate oversubscribed follow-ups in claim order.
+      if (followups.length <= remaining) inventory.push(...followups);
+      else {
+        followups.sort((a, b) => (a.claimToken < b.claimToken ? -1 : 1));
+        const cursor = session.lastDrainInventoryClaim;
+        const next = cursor === undefined ? 0 : followups.findIndex((row) => row.claimToken > cursor);
+        const start = Math.max(0, next);
+        for (let i = 0; i < remaining; i++) inventory.push(followups[(start + i) % followups.length]!);
+        session.lastDrainInventoryClaim = inventory[inventory.length - 1]!.claimToken;
+      }
+    }
     const reservations = inventory.filter((row) => this.key(row.environmentId, row.configuration) === session.key);
-    if (inventory.length > 256) throw new Error("Too many unresolved journal entries");
     const response = channel.waitFor((message) => message.type === "reconcile_ack", this.responseTimeoutMs);
     const [, message] = await Promise.all([
       channel.send({

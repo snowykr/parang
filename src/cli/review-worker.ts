@@ -260,6 +260,7 @@ export async function runReviewWorker(configPath: string, runtime?: ReviewWorker
         policyDigest: gjcReviewPolicyDigest(),
         readPreset: async () => resolveGjcPreset((await loadConfigFile(configPath)).gjc?.preset),
         hasLiveClaim: (jobId, claimToken) => repositories.hasLiveReviewClaim(jobId, claimToken),
+        hasCurrentClaim: (jobId, claimToken) => repositories.hasCurrentReviewClaim(jobId, claimToken),
         heartbeat: (jobId, claimToken, evidence) => repositories.heartbeatRemoteReviewJob(jobId, claimToken, evidence),
         readAcceptedResult: (claimToken) => repositories.readAcceptedComputeResult(claimToken),
         readNegativeResult: (claimToken) => repositories.readNegativeComputeResult(claimToken),

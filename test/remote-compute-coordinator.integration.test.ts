@@ -96,6 +96,7 @@ if (process.env[remoteComputeIntegrationFlag] === "1") {
       readPreset: async () => "controlled-provider",
       runtimeVersion: "integration-1",
       hasLiveClaim: (jobId, token) => repositories.hasLiveReviewClaim(jobId, token),
+      hasCurrentClaim: (jobId, token) => repositories.hasCurrentReviewClaim(jobId, token),
       heartbeat: (jobId, token, evidence) => repositories.heartbeatRemoteReviewJob(jobId, token, evidence),
       readAcceptedResult: (token) => repositories.readAcceptedComputeResult(token),
       readNegativeResult: (token) => repositories.readNegativeComputeResult(token),

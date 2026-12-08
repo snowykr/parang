@@ -8218,6 +8218,17 @@ export class RepositoryWork extends RepositoryLifecycle {
     });
   }
 
+  /** Ownership survives lease expiry until this exact RUNNING claim is fenced or replaced. */
+  hasCurrentReviewClaim(jobId: string, claimToken: string): boolean {
+    return (
+      this.database.sqlite
+        .query<{ id: string }, [string, string]>(
+          "SELECT id FROM review_jobs WHERE id = ? AND state = 'RUNNING' AND claim_token = ?",
+        )
+        .get(jobId, claimToken) !== null
+    );
+  }
+
   hasLiveReviewClaim(jobId: string, claimToken: string): boolean {
     return (
       this.database.sqlite
