@@ -9,6 +9,17 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-08
+
+### Added
+
+- A single review queue can now run local and SSH workers concurrently. Configure per-worker priority and capacity with `parang env` or **Settings → Manage workers**. Offline workers retain their configuration and can rejoin without creating a second review. SSH workers can run on native Linux or Ubuntu under Windows OpenSSH/WSL2; only the controller publishes to GitHub (#233).
+
+### Upgrade notes
+
+- From v0.4.0 or v0.4.1 on schema 105, start the updater from the new source tree, allow it to drain, then explicitly confirm Local capacity. The previous global concurrency target is not silently converted into active lanes. Do not use `--now` or roll back across this schema change. See the compute-environment cutover in the README.
+- Before rotating an SSH executor's host key, drain its work and release retained checkouts. Recovery after an unexpected key change with outstanding custody is tracked in #241.
+
 ## [0.4.1] - 2026-12-07
 
 ### Changed

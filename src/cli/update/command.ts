@@ -9,8 +9,8 @@ import { readEnvFile } from "./env-file.js";
 import { launcherNote } from "./launcher.js";
 import {
   assertSameCutoverSchema,
-  BOOTSTRAP_SCHEMA,
   COMPUTE_CUTOVER_SCHEMA,
+  isSupportedBootstrapSource,
   schemaVersion,
   vacuumInto,
   withDatabase,
@@ -302,12 +302,14 @@ async function preflight(
   checks.push("gh: authenticated");
   const current = await currentSource(deployment);
   if (current.schemaVersion < COMPUTE_CUTOVER_SCHEMA) {
-    if (current.schemaVersion !== BOOTSTRAP_SCHEMA || current.version !== "0.4.0")
+    if (!isSupportedBootstrapSource(current))
       throw new UpdateError(
-        "The only supported pre-cutover bootstrap is v0.4.0/schema 105; start a fresh process: bun run /absolute/new-tree/src/cli/bin.ts update --env-file /absolute/parang.env --yes",
+        "The only supported pre-cutover bootstrap sources are v0.4.0/schema 105 and v0.4.1/schema 105; start a fresh process: bun run /absolute/new-tree/src/cli/bin.ts update --env-file /absolute/parang.env --yes",
       );
     if (options.now)
-      throw new UpdateError("--now is unsupported across the compute cutover; the v0.4.0 bootstrap must drain cleanly");
+      throw new UpdateError(
+        "--now is unsupported across the compute cutover; the v0.4.0 or v0.4.1 bootstrap must drain cleanly",
+      );
   }
   const { remote, slug, release } = await findRelease(deps, deployment, options.to);
   checks.push(`release ${release.tag} of ${slug}`);

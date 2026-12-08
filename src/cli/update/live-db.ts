@@ -1,5 +1,5 @@
 // Raw SQLite access only: opening the deployment must never migrate it before the drain.
-// Scalar concurrency SQL is restricted to the v0.4.0/schema-105 bootstrap.
+// Scalar concurrency SQL is restricted to the v0.4.0 or v0.4.1/schema-105 bootstrap.
 import { Database } from "bun:sqlite";
 import { rm } from "node:fs/promises";
 import { UpdateError } from "./system.js";
@@ -36,6 +36,14 @@ export function schemaVersion(database: Database): number {
 export const COMPUTE_CUTOVER_SCHEMA = 106;
 export const BOOTSTRAP_SCHEMA = 105;
 
+/** These releases share the exact schema-105 migrations and legacy concurrency sidecar contract. */
+export function isSupportedBootstrapSource(source: {
+  readonly version: string;
+  readonly schemaVersion: number;
+}): boolean {
+  return source.schemaVersion === BOOTSTRAP_SCHEMA && (source.version === "0.4.0" || source.version === "0.4.1");
+}
+
 export function assertSameCutoverSchema(from: number, to: number): void {
   if (from < COMPUTE_CUTOVER_SCHEMA !== to < COMPUTE_CUTOVER_SCHEMA)
     throw new UpdateError(
@@ -45,7 +53,7 @@ export function assertSameCutoverSchema(from: number, to: number): void {
 
 function assertBootstrapDatabase(database: Database): void {
   if (schemaVersion(database) !== BOOTSTRAP_SCHEMA)
-    throw new UpdateError("Legacy concurrency SQL is supported only for the v0.4.0/schema-105 bootstrap");
+    throw new UpdateError("Legacy concurrency SQL is supported only for the v0.4.0 or v0.4.1/schema-105 bootstrap");
 }
 
 /** The legacy bootstrap target; never read on the environment-based schema. */

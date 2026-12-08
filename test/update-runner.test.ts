@@ -27,6 +27,7 @@ import {
   withDatabase,
 } from "../src/cli/update/live-db.js";
 import { renderState, renderUpdateResult } from "../src/cli/update/render.js";
+import { recoverUpdate, runUpdate } from "../src/cli/update/runner.js";
 import {
   listStates,
   readState,
@@ -1987,16 +1988,142 @@ test(
   T,
 );
 
+for (const point of ["hold:zero", "switch:reload", "start:control", "start:worker", "restoring:hold"])
+  test(
+    `v0.4.1 bootstrap recovery at ${point} preserves the final sidecar pause without cross-schema rollback`,
+    async () => {
+      const d = await makeBaseDeployment({ versions: ["0.4.1", "0.5.0"] });
+      try {
+        const crash = killAt(point);
+        const { result } = await schedule(
+          d,
+          {},
+          d.deps({
+            checkpoint: async (step) => {
+              if (step === "hold:zero") {
+                const id = readUpdateHold(d.stateDir)!.id;
+                writeFileSync(join(d.stateDir, `${id}.concurrency`), "0\n");
+              }
+              await crash.checkpoint(step);
+            },
+          }),
+        );
+        await crash.killed;
+        kill(d, stateOf(result).id);
+        const before = [...d.services.events];
+        const recovered = stateOf(await runUpdateCommand({ status: true }, d.deps()));
+        expect(recovered.current).toMatchObject({ version: "0.4.1", schemaVersion: 105 });
+        expect(recovered.savedConcurrency).toBe(0);
+        expect(existsSync(join(d.stateDir, `${recovered.id}.concurrency`))).toBe(false);
+        if (point === "hold:zero" || point === "switch:reload") {
+          expect(recovered.outcome).toBe(point === "hold:zero" ? "failed" : "rolled_back");
+          expectSettled(d, "old", 0);
+          expect(withDatabase(d.databasePath, bootstrapTarget)).toBe(0);
+        } else {
+          expect(recovered.outcome).toBe("completed");
+          expect(recovered.error).toBeUndefined();
+          expect(d.services.events.slice(before.length)).toEqual(
+            point === "start:control" ? [`start ${WORKER} ${d.newRoot}`] : [],
+          );
+          expectSettled(d, "new");
+          expect(held(d)).toBe(0);
+          expect(held(d, "operator_pause")).toBe(1);
+          expect(held(d, "local_confirmation")).toBe(1);
+          expect(withDatabase(d.databasePath, concurrencyTarget)).toBe(0);
+          const backup = await readBackup(d.backupsDir, recovered.backupId!);
+          expect(backup.previous).toMatchObject({ version: "0.4.1", schemaVersion: 105 });
+          expect(backup.savedConcurrency).toBe(0);
+          const events = [...d.services.events];
+          await expect(runUpdateCommand({ rollback: true, yes: true }, d.deps())).rejects.toThrow(
+            "Rollback across the compute-environment schema cutover",
+          );
+          expect(d.services.events).toEqual(events);
+          expectSettled(d, "new");
+          expect(held(d, "operator_pause")).toBe(1);
+        }
+      } finally {
+        d.cleanup();
+      }
+    },
+    T,
+  );
+
+test(
+  "v0.4.1 bootstrap runner and recovery reject unsupported source identities and --now without mutation",
+  async () => {
+    const d = await makeBaseDeployment({ versions: ["0.4.1", "0.5.0"] });
+    try {
+      const crash = killAt("hold:saved");
+      const { result } = await schedule(d, {}, d.deps({ checkpoint: crash.checkpoint }));
+      await crash.killed;
+      kill(d, stateOf(result).id);
+      const state = await readState(d.stateDir, stateOf(result).id);
+      const events = [...d.services.events];
+      const env = readFileSync(d.envFile, "utf8");
+      const recorded = readFileSync(join(d.stateDir, `${state.id}.json`), "utf8");
+      const invalid: UpdateState[] = [
+        ...["0.3.0", "0.4.2", "0.4.1-rc.1", "0.4.1+custom"].map((version) => ({
+          ...state,
+          current: { ...state.current, version },
+        })),
+        ...["0.4.0", "0.4.1"].map((version) => ({
+          ...state,
+          current: { ...state.current, version, schemaVersion: 104 },
+        })),
+        { ...state, settings: { ...state.settings, now: true } },
+      ];
+      for (const candidate of invalid) {
+        for (const run of [runUpdate, recoverUpdate]) {
+          await expect(run({ ...d.deps(), stateDir: d.stateDir }, candidate)).rejects.toThrow(
+            candidate.settings.now ? "--now is unsupported" : "only supported pre-cutover bootstrap",
+          );
+          expect(d.services.events).toEqual(events);
+          expect(readFileSync(d.envFile, "utf8")).toBe(env);
+          expect(readFileSync(join(d.stateDir, `${state.id}.json`), "utf8")).toBe(recorded);
+          expect(withDatabase(d.databasePath, schemaVersion)).toBe(105);
+          expect(withDatabase(d.databasePath, bootstrapTarget)).toBe(4);
+          expect(
+            withDatabase(d.databasePath, (database) =>
+              database.query("SELECT name FROM sqlite_master WHERE name = 'compute_update_bootstrap'").get(),
+            ),
+          ).toBeNull();
+        }
+      }
+    } finally {
+      d.cleanup();
+    }
+  },
+  T,
+);
+
 test(
   "bootstrap rejects --now and unsupported source releases before holding or stopping",
   async () => {
-    for (const options of [{ now: true }, {}]) {
-      const d = await makeBaseDeployment(options.now ? {} : { versions: ["0.3.0", "0.5.0"] });
+    for (const [version, now, schema] of [
+      ["0.4.0", true, 105],
+      ["0.4.1", true, 105],
+      ["0.3.0", false, 105],
+      ["0.4.2", false, 105],
+      ["0.4.1-rc.1", false, 105],
+      ["0.4.1+custom", false, 105],
+      ["0.4.0", false, 104],
+      ["0.4.1", false, 104],
+    ] as const) {
+      const d = await makeBaseDeployment({ versions: [version, "0.5.0"] });
       try {
-        await expect(runUpdateCommand({ yes: true, ...options }, d.deps())).rejects.toThrow(
-          options.now ? "--now is unsupported" : "only supported pre-cutover bootstrap",
+        if (schema !== 105)
+          withDatabase(d.databasePath, (database) =>
+            database.exec("DELETE FROM schema_migrations WHERE version = 105"),
+          );
+        await expect(runUpdateCommand({ yes: true, now }, d.deps())).rejects.toThrow(
+          now ? "--now is unsupported" : "only supported pre-cutover bootstrap",
         );
-        expect(withDatabase(d.databasePath, bootstrapTarget)).toBe(4);
+        expect(withDatabase(d.databasePath, schemaVersion)).toBe(schema);
+        expect(
+          withDatabase(d.databasePath, (database) =>
+            database.query("SELECT max_concurrent_reviews FROM dashboard_settings WHERE id = 1").get(),
+          ),
+        ).toEqual({ max_concurrent_reviews: 4 });
         expect(d.services.events).toEqual([]);
       } finally {
         d.cleanup();

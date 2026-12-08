@@ -309,7 +309,7 @@ See the [operations runbook](docs/rollout-runbook.md) for database backups, role
 
 `parang update` upgrades the user-unit deployment above to a GitHub release; system units are refused. It reads `~/.config/parang/parang.env` itself (`--env-file` for another file), uses `gh` with your login, and keeps release sources in `~/.local/share/parang/sources/<tag>`. The launcher `~/.local/bin/parang` reads `PARANG_SOURCE_ROOT` and `PARANG_BUN_SOURCE` from the selected deployment file on every invocation. An unrelated executable or the `install:local` symlink at that path is left alone and reported rather than overwritten.
 
-**Compute-environment cutover:** only the pre-cutover **v0.4.0 / schema 105 → schema 106+** path is supported. Start it from a fresh process in the **new** source tree, not the already-loaded old CLI:
+**Compute-environment cutover:** only **v0.4.0 or v0.4.1, each on schema 105**, are supported pre-cutover sources for **schema 106+**. Other 0.4.x versions are not supported sources. Start it from a fresh process in the **new** source tree, not the already-loaded old CLI:
 
 ```bash
 bun run /absolute/new-tree/src/cli/bin.ts update --env-file /absolute/parang.env --yes
