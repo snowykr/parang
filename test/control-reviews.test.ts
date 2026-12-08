@@ -13,6 +13,7 @@ import {
   publicationMarkerV2,
 } from "../src/storage/repository-types.js";
 import { runOneReview } from "../src/workers/scheduler.js";
+import { markLocalReady } from "./fixtures/compute-environment.js";
 
 const headSha = "a".repeat(40);
 const baseSha = "b".repeat(40);
@@ -118,6 +119,7 @@ function requestPublication(
   );
   if (!queued) throw new Error("Expected publication review job to be queued");
   database.sqlite.query("UPDATE review_jobs SET priority = 50 WHERE id = ?").run(queued.id);
+  markLocalReady(repositories);
   const job = repositories.claimNextReviewJob();
   if (!job?.claimToken || !job.evidenceEpoch || !job.requestEpoch || !job.ciFingerprint) {
     throw new Error("Expected exact live claim for publication fence");
@@ -182,6 +184,7 @@ test("control review reads expose completed jobs independently of dashboard feed
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository("acme/widget", "acme", "widget"));
     const completed = enqueue(repositories, "acme/widget", 7);
+    markLocalReady(repositories);
     const completionClaim = repositories.claimNextReviewJob();
     if (!completionClaim?.claimToken) throw new Error("Expected claim for completed review fixture");
     repositories.completeReviewJob(completed.id, completionClaim.claimToken, "APPROVED", { code: "review_completed" });
@@ -233,6 +236,7 @@ test("control review reads expose safe scheduler failures without their credenti
     repositories.upsertRepository(repository("scheduler-failure", "acme", "scheduler-failure"));
     const queued = enqueue(repositories, "scheduler-failure", 9);
     const secret = "credential=private-token";
+    markLocalReady(repositories);
     await expect(
       runOneReview(repositories, async () => {
         throw new Error(secret);
@@ -448,6 +452,7 @@ test("control review direct lookup reaches beyond default list window and pagina
         .query("UPDATE review_jobs SET requested_at = ? WHERE id = ?")
         .run(new Date(Date.UTC(2026, 9, 13, 0, 0, 0, pullRequestNumber)).toISOString(), created.id);
     }
+    markLocalReady(repositories);
     const firstClaim = repositories.claimNextReviewJob();
     if (!firstClaim?.claimToken || firstClaim.id !== firstId) throw new Error("Expected oldest review to be claimed");
     repositories.completeReviewJob(firstId, firstClaim.claimToken, "APPROVED", { code: "review_completed" });
@@ -472,18 +477,20 @@ test("cancellation identities require live exact claims or pristine queues and s
     const queued = enqueue(repositories, "cancellation", 1);
     const live = enqueue(repositories, "cancellation", 2);
     database.sqlite.query("UPDATE review_jobs SET priority = 10 WHERE id = ?").run(live.id);
+    markLocalReady(repositories);
     const liveClaim = repositories.claimNextReviewJob();
     if (!liveClaim?.claimToken) throw new Error("Expected running review claim");
     const stale = enqueue(repositories, "cancellation", 3);
     database.sqlite.query("UPDATE review_jobs SET priority = 10 WHERE id = ?").run(stale.id);
     const staleClaim = repositories.claimNextReviewJob();
     if (!staleClaim?.claimToken) throw new Error("Expected second running review claim");
-    database.sqlite.query("UPDATE review_jobs SET claim_token = 'stale-claim-token' WHERE id = ?").run(stale.id);
     const terminal = enqueue(repositories, "cancellation", 4);
     database.sqlite
       .query("UPDATE review_jobs SET state = 'COMPLETED', finished_at = ? WHERE id = ?")
       .run("2026-10-13T00:00:10.000Z", terminal.id);
     const fenced = requestPublication(repositories, database, 99, true);
+    // Corrupt the old claim only after live admission: an unmatched claim correctly blocks new starts.
+    database.sqlite.query("UPDATE review_jobs SET claim_token = 'stale-claim-token' WHERE id = ?").run(stale.id);
 
     const reader = createControlReviewReader(database);
     const queuedProjection = reader.get(queued.id);
@@ -541,6 +548,7 @@ test("same-millisecond CI heads follow durable append order rather than lexical 
       currentJob: { id: current.id },
       history: { jobs: [{ id: older.id }] },
     });
+    markLocalReady(repositories);
     const claim = repositories.claimNextReviewJob();
     expect(claim?.id).toBe(current.id);
     expect(await service.execute("review.status", { url: "https://github.com/acme/widget/pull/7" })).toMatchObject({

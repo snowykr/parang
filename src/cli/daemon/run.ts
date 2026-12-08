@@ -1,5 +1,6 @@
 import { ConfigError, configuredGitHubHost, loadConfigFile, parseRepository } from "../../config/load.js";
 import { type ParangConfig, type RepositoryConfig, requiresPassedCi } from "../../config/types.js";
+import { createEnvironmentControls } from "../../control/environments.js";
 import { createControlService } from "../../control/service.js";
 import { isGhPullRequestNotFound } from "../../github-user/gh-gateway-repository.js";
 import { classifyGhError, type RateLimitGate, rateLimitDeadline } from "../../github-user/rate-limit.js";
@@ -57,7 +58,7 @@ import {
   policyRepository,
   type RepositoryCliApi,
 } from "../repository-api.js";
-import { readUpdateHold, saveHeldConcurrency, updateDirectories } from "../update/state.js";
+import { readUpdateHold, updateDirectories } from "../update/state.js";
 import {
   type ControlPlaneRuntime,
   dispatchDaemonWebhook,
@@ -261,18 +262,7 @@ export function createDashboardControls(
     dismissCompleted: (repositoryId, pullRequestNumber, headSha) =>
       repositories.dismissCompletedCard(repositoryId, pullRequestNumber, headSha),
     dismissStopped: (jobId, stopToken) => repositories.dismissStoppedCard(jobId, stopToken),
-    concurrency: () => repositories.dashboardStatus().concurrency,
-    setConcurrency: (value: number) => {
-      // An update holding concurrency at 0 restores its saved target when it ends: the new value replaces that one.
-      const hold = updateStateDir === undefined ? undefined : saveHeldConcurrency(updateStateDir, value);
-      if (hold !== undefined)
-        return {
-          ...repositories.dashboardStatus().concurrency,
-          heldByUpdate: `Saved ${value}; applied when ${hold.kind} ${hold.id} finishes (it holds concurrency at 0 until then)`,
-        };
-      repositories.setDashboardConcurrencyTarget(value);
-      return repositories.dashboardStatus().concurrency;
-    },
+    ...createEnvironmentControls(repositories.computeEnvironments),
     submitReview: async (pullRequestUrl: string) => {
       const result = await requestManualReview(repositories, repositoryLifecycle, ingress, pullRequestUrl, "dashboard");
       return {

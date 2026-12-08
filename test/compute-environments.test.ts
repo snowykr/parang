@@ -1,0 +1,1058 @@
+import { Database } from "bun:sqlite";
+import { expect, test } from "bun:test";
+import { createHash, generateKeyPairSync } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  ComputeEnvironmentBusyError,
+  type ComputeEnvironmentObservation,
+  ComputeEnvironmentRevisionConflictError,
+  ComputeEnvironmentStore,
+  ComputeEnvironmentValidationError,
+  type PinnedHostKey,
+} from "../src/storage/compute-environments.js";
+import { ParangDatabase } from "../src/storage/database.js";
+import { Repositories } from "../src/storage/repositories.js";
+import { COMPUTE_ENVIRONMENT_SCHEMA_VERSION, migrations, SCHEMA_VERSION } from "../src/storage/schema.js";
+
+function withStore(use: (store: ComputeEnvironmentStore, database: ParangDatabase) => void): void {
+  const database = new ParangDatabase(":memory:");
+  try {
+    use(new ComputeEnvironmentStore(database), database);
+  } finally {
+    database.close();
+  }
+}
+function observation(
+  revision: number,
+  patch: Partial<ComputeEnvironmentObservation> = {},
+): ComputeEnvironmentObservation {
+  return {
+    configurationRevision: revision,
+    agentIncarnation: "worker-1",
+    status: "ready",
+    ready: true,
+    compatible: true,
+    reconciled: true,
+    heartbeatAt: new Date().toISOString(),
+    expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    ...patch,
+  };
+}
+function hostKey(): PinnedHostKey {
+  const raw = generateKeyPairSync("ed25519").publicKey.export({ type: "spki", format: "der" }).subarray(-32);
+  const algorithm = Buffer.from("ssh-ed25519");
+  const length = (n: number) => {
+    const result = Buffer.alloc(4);
+    result.writeUInt32BE(n);
+    return result;
+  };
+  const encoded = Buffer.concat([length(algorithm.length), algorithm, length(raw.length), raw]);
+  return {
+    publicKey: `ssh-ed25519 ${encoded.toString("base64")}`,
+    fingerprint: `SHA256:${createHash("sha256").update(encoded).digest("base64").replace(/=+$/, "")}`,
+  };
+}
+function readyRemote(store: ComputeEnvironmentStore, lanes = 1) {
+  let remote = store.add({ label: "Linux", laneLimit: lanes, connection: { host: "worker" } });
+  const key = hostKey();
+  expect(store.recordHostKeyCandidate(remote.id, remote.revision, key)).toBeTrue();
+  remote = store.approveHostKey(remote.id, remote.revision, key.fingerprint);
+  expect(store.recordObservation(remote.id, observation(remote.revision))).toBeTrue();
+  return store.get(remote.id)!;
+}
+function liveClaim(database: ParangDatabase, number: number) {
+  const at = new Date().toISOString();
+  const id = `job-${number}`;
+  const token = `claim-${number}`;
+  new Repositories(database).upsertRepository({
+    id: "repo",
+    provider: "github",
+    externalId: "acme/widget",
+    owner: "acme",
+    name: "widget",
+    defaultBranch: "main",
+  });
+  database.sqlite
+    .query(`INSERT INTO review_jobs(id,repository_id,pull_request_number,head_sha,base_sha,review_config_id,state,requested_at,started_at,claim_token,heartbeat_at,lease_expires_at)
+    VALUES (?,'repo',?,?,?,?,'RUNNING',?,?,?,?,?)`)
+    .run(
+      id,
+      number,
+      "a".repeat(40),
+      "b".repeat(40),
+      "c".repeat(64),
+      at,
+      at,
+      token,
+      at,
+      new Date(Date.now() + 60_000).toISOString(),
+    );
+  database.sqlite
+    .query("INSERT INTO review_runs(id,job_id,attempt,state,started_at) VALUES (?,?,1,'RUNNING',?)")
+    .run(token, id, at);
+  return { jobId: id, claimToken: token };
+}
+async function withLegacy(saved: number | undefined, use: (path: string) => void, bootstrap?: number | null) {
+  const directory = await mkdtemp(join(tmpdir(), "parang-compute-migration-"));
+  const path = join(directory, "state.sqlite");
+  try {
+    const sqlite = new Database(path, { create: true, strict: true });
+    try {
+      sqlite.exec(
+        "BEGIN IMMEDIATE; CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY,applied_at TEXT NOT NULL)",
+      );
+      for (const migration of migrations.filter((row) => row.version < COMPUTE_ENVIRONMENT_SCHEMA_VERSION)) {
+        if (migration.version === 72) sqlite.exec("PRAGMA legacy_alter_table=ON");
+        sqlite.exec(migration.sql);
+        if (migration.version === 72) sqlite.exec("PRAGMA legacy_alter_table=OFF");
+        sqlite.query("INSERT INTO schema_migrations VALUES (?,?)").run(migration.version, "2026-01-01T00:00:00.000Z");
+      }
+      if (saved !== undefined)
+        sqlite.query("INSERT INTO dashboard_settings VALUES (1,?,?)").run(saved, new Date().toISOString());
+      if (bootstrap !== undefined) {
+        sqlite.exec("CREATE TABLE compute_update_bootstrap(saved_concurrency INTEGER)");
+        sqlite.query("INSERT INTO compute_update_bootstrap VALUES (?)").run(bootstrap);
+      }
+      sqlite.exec("COMMIT");
+    } finally {
+      sqlite.close();
+    }
+    use(path);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+}
+
+test("fresh local singleton is configured at three but HTTP/database availability is not executor readiness", () => {
+  withStore((store, database) => {
+    expect(store.list()).toMatchObject([
+      { id: "local", kind: "local", laneLimit: 3, revision: 1, onlineLanes: 0, availableLanes: 0, status: "offline" },
+    ]);
+    expect(store.admissionHold().held).toBeFalse();
+    expect(new Repositories(database).computeEnvironments.get("local")?.id).toBe("local");
+    expect(() => store.remove("local", 1)).toThrow(ComputeEnvironmentValidationError);
+    expect(() => database.sqlite.exec("DELETE FROM compute_environments WHERE id='local'")).toThrow();
+    expect(() => database.sqlite.exec("UPDATE compute_environments SET id='other' WHERE id='local'")).toThrow();
+    expect(database.sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    expect(database.sqlite.query("SELECT max(version) AS version FROM schema_migrations").get()).toEqual({
+      version: SCHEMA_VERSION,
+    });
+  });
+});
+
+for (const saved of [undefined, 0, 1, 19]) {
+  test(`upgrade from actual v105 settings ${String(saved)} never infers a new local limit`, async () => {
+    await withLegacy(saved, (path) => {
+      const database = new ParangDatabase(path);
+      try {
+        const store = new ComputeEnvironmentStore(database);
+        expect(store.get("local")).toMatchObject({ laneLimit: 0, availableLanes: 0 });
+        expect(store.admissionHold().reasons).toContain("local_confirmation");
+        expect(store.admissionHold().reasons.includes("operator_pause")).toBe(saved === 0);
+        expect(store.recordObservation("local", observation(1))).toBeTrue();
+        expect(store.get("local")?.availableLanes).toBe(0);
+        store.confirmLocal(1, { laneLimit: 4 });
+        expect(store.admissionHold().held).toBe(saved === 0);
+      } finally {
+        database.close();
+      }
+    });
+  });
+}
+
+for (const original of [null, 0, 7]) {
+  test(`cutover bootstrap temporary zero preserves original pause ${String(original)} and update hold`, async () => {
+    await withLegacy(
+      0,
+      (path) => {
+        const database = new ParangDatabase(path);
+        try {
+          const store = new ComputeEnvironmentStore(database);
+          expect(store.admissionHold().reasons).toContain("update");
+          expect(store.admissionHold().reasons.includes("operator_pause")).toBe(original === 0);
+          store.confirmLocal(1, { laneLimit: 3, resumeAdmission: true });
+          expect(store.admissionHold().reasons).toEqual(["update"]);
+          expect(
+            database.sqlite.query("SELECT name FROM sqlite_master WHERE name='compute_update_bootstrap'").get(),
+          ).toBeNull();
+        } finally {
+          database.close();
+        }
+      },
+      original,
+    );
+  });
+}
+
+test("reopening and constructing stores are idempotent and preserve desired capacity and holds", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "parang-compute-reopen-"));
+  const path = join(directory, "state.sqlite");
+  try {
+    let database = new ParangDatabase(path);
+    let store = new ComputeEnvironmentStore(database);
+    store.update("local", 1, { laneLimit: 11, priority: -20 });
+    store.setAdmissionHold("operator_pause", true);
+    database.close();
+    database = new ParangDatabase(path);
+    try {
+      store = new ComputeEnvironmentStore(database);
+      expect(store.list()).toHaveLength(1);
+      expect(store.get("local")).toMatchObject({ laneLimit: 11, priority: -20, revision: 2 });
+      expect(store.admissionHold().reasons).toEqual(["operator_pause"]);
+      expect(database.sqlite.query("SELECT count(*) AS count FROM schema_migrations").get()).toEqual({
+        count: SCHEMA_VERSION,
+      });
+    } finally {
+      database.close();
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("an existing migration-history table alone is not proof of fresh installation", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "parang-compute-ambiguous-"));
+  const path = join(directory, "state.sqlite");
+  try {
+    const sqlite = new Database(path);
+    sqlite.exec("CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY,applied_at TEXT NOT NULL)");
+    sqlite.close();
+    const database = new ParangDatabase(path);
+    try {
+      expect(new ComputeEnvironmentStore(database).admissionHold().reasons).toEqual(["local_confirmation"]);
+    } finally {
+      database.close();
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("revision checks reject concurrent desired writes and hold releases without losing edits", () => {
+  withStore((store) => {
+    const original = store.get("local")!;
+    store.setAdmissionHold("update", true);
+    const edited = store.update("local", original.revision, { laneLimit: 9, priority: 100 });
+    expect(() => store.update("local", original.revision, { laneLimit: 1 })).toThrow(
+      ComputeEnvironmentRevisionConflictError,
+    );
+    store.setAdmissionHold("operator_pause", true);
+    const hold = store.admissionHold().holds.find((row) => row.reason === "operator_pause")!;
+    store.setAdmissionHold("operator_pause", false, hold.revision);
+    expect(() => store.setAdmissionHold("operator_pause", true, hold.revision)).toThrow(
+      ComputeEnvironmentRevisionConflictError,
+    );
+    store.confirmLocal(edited.revision, { laneLimit: 9 });
+    expect(store.admissionHold().reasons).toEqual(["update"]);
+    store.setAdmissionHold("update", false);
+    expect(store.get("local")).toMatchObject({ laneLimit: 9, priority: 100 });
+  });
+});
+
+test("local confirmation preserves pause unless the operator explicitly resumes, and never releases update", () => {
+  withStore((store) => {
+    store.setAdmissionHold("operator_pause", true);
+    store.setAdmissionHold("update", true);
+    store.setAdmissionHold("local_confirmation", true);
+    let local = store.confirmLocal(1, { laneLimit: 0 });
+    expect(store.admissionHold().reasons).toEqual(["operator_pause", "update"]);
+    local = store.confirmLocal(local.revision, { laneLimit: 3, resumeAdmission: true });
+    expect(store.admissionHold().reasons).toEqual(["update"]);
+    expect(local.laneLimit).toBe(3);
+  });
+});
+
+test("bounds and runtime types are enforced at desired-write and SQLite boundaries", () => {
+  withStore((store, database) => {
+    for (const laneLimit of [-1, 33, 0.5, NaN, Infinity, "3"])
+      expect(() => store.update("local", 1, { laneLimit: laneLimit as number })).toThrow(
+        ComputeEnvironmentValidationError,
+      );
+    for (const priority of [-101, 101, 0.1, NaN, "0"])
+      expect(() => store.update("local", 1, { priority: priority as number })).toThrow(
+        ComputeEnvironmentValidationError,
+      );
+    expect(() => store.confirmLocal(1, {} as { laneLimit: number })).toThrow(ComputeEnvironmentValidationError);
+    expect(() => database.sqlite.exec("UPDATE compute_environments SET lane_limit=2.5 WHERE id='local'")).toThrow();
+    expect(() => database.sqlite.exec("UPDATE compute_environments SET priority=101 WHERE id='local'")).toThrow();
+    let local = store.update("local", 1, { laneLimit: 32, priority: -100 });
+    local = store.update("local", local.revision, { laneLimit: 0, priority: 100 });
+    expect(local).toMatchObject({ laneLimit: 0, priority: 100 });
+  });
+});
+
+test("SSH desired configuration rejects injection and unsafe roots while preserving valid spaces and Unicode", () => {
+  withStore((store) => {
+    for (const host of ["-oProxyCommand=x", "host name", "host\nname", "host;id", "$(id)"])
+      expect(() => store.add({ label: "Remote", connection: { host } })).toThrow(ComputeEnvironmentValidationError);
+    for (const user of ["-root", "a b", "a\u0000b", "a;id"])
+      expect(() => store.add({ label: "Remote", connection: { host: "worker", user } })).toThrow(
+        ComputeEnvironmentValidationError,
+      );
+    for (const workspaceRoot of ["/", "/safe/../unsafe", "relative", "/tmp/a\n"])
+      expect(() => store.add({ label: "Remote", connection: { host: "worker", workspaceRoot } })).toThrow(
+        ComputeEnvironmentValidationError,
+      );
+    expect(() => store.add({ label: "Remote", connection: { host: "worker", port: 0 } })).toThrow(
+      ComputeEnvironmentValidationError,
+    );
+    const remote = store.add({
+      label: "원격",
+      connection: {
+        host: "worker-alias",
+        executionMode: "wsl",
+        wslDistribution: "Ubuntu 개발",
+        workspaceRoot: "/home/개발/review work",
+        entrypoint: "/opt/리뷰 tool/parang",
+      },
+    });
+    expect(remote.connection?.workspaceRoot).toBe("/home/개발/review work");
+    expect(remote.onlineLanes).toBe(0);
+    expect(remote.pinnedHostKey).toBeNull();
+  });
+});
+
+test("explicit SSH entrypoints require transport-valid absolute Linux paths before any registry write", () => {
+  withStore((store, database) => {
+    const discovered = store.add({ label: "Discover", connection: { host: "worker" } });
+    expect(discovered.connection).toEqual({ host: "worker" });
+    const absolute = store.add({
+      label: "Explicit",
+      connection: { host: "worker", entrypoint: "/opt/리뷰 tool/parang" },
+    });
+    expect(absolute.connection?.entrypoint).toBe("/opt/리뷰 tool/parang");
+    const before = database.sqlite.query("SELECT * FROM compute_environments ORDER BY id").all();
+    const changes = database.sqlite.query("SELECT total_changes() AS changes").get();
+    for (const entrypoint of [
+      "parang",
+      "./parang",
+      "../parang",
+      "/",
+      "/opt/../parang",
+      "/opt/./parang",
+      "/proc/self/exe",
+      "/sys/parang",
+      "/dev/parang",
+      "",
+      "/opt/parang\n",
+    ]) {
+      expect(() => store.add({ label: "Invalid", connection: { host: "worker", entrypoint } })).toThrow(
+        ComputeEnvironmentValidationError,
+      );
+      expect(() =>
+        store.update(absolute.id, absolute.revision, {
+          label: "Must not change",
+          connection: { host: "worker", entrypoint },
+        }),
+      ).toThrow(ComputeEnvironmentValidationError);
+      expect(database.sqlite.query("SELECT * FROM compute_environments ORDER BY id").all()).toEqual(before);
+      expect(database.sqlite.query("SELECT total_changes() AS changes").get()).toEqual(changes);
+    }
+  });
+});
+
+test("host approval requires the exact persisted unauthenticated candidate for the current revision", () => {
+  withStore((store) => {
+    let remote = store.add({ label: "Remote", connection: { host: "worker" } });
+    const key = hostKey();
+    expect(() => store.approveHostKey(remote.id, remote.revision, key)).toThrow(ComputeEnvironmentValidationError);
+    expect(store.recordHostKeyCandidate(remote.id, remote.revision, key)).toBeTrue();
+    expect(() => store.approveHostKey(remote.id, remote.revision, "SHA256:wrong")).toThrow(
+      ComputeEnvironmentValidationError,
+    );
+    remote = store.approveHostKey(remote.id, remote.revision, key.fingerprint);
+    expect(remote.pinnedHostKey).toEqual(key);
+    expect(remote.hostKeyCandidate).toBeNull();
+    remote = store.update(remote.id, remote.revision, { connection: { host: "different" } });
+    expect(remote.pinnedHostKey).toBeNull();
+    expect(remote.hostKeyCandidate).toBeNull();
+    expect(store.recordHostKeyCandidate(remote.id, remote.revision - 1, key)).toBeFalse();
+    expect(() =>
+      store.recordHostKeyCandidate(remote.id, remote.revision, { ...key, fingerprint: "SHA256:wrong" }),
+    ).toThrow(ComputeEnvironmentValidationError);
+  });
+});
+
+test("readiness requires fresh revision-fenced reconciled compatible evidence, independently of saved lanes", () => {
+  withStore((store) => {
+    expect(store.recordObservation("local", observation(1))).toBeTrue();
+    expect(store.get("local")?.onlineLanes).toBe(3);
+    expect(store.get("local", new Date(Date.now() + 120_000).toISOString())).toMatchObject({
+      onlineLanes: 0,
+      availableLanes: 0,
+      laneLimit: 3,
+    });
+    const updated = store.update("local", 1, { laneLimit: 5 });
+    expect(store.get("local")?.onlineLanes).toBe(0);
+    expect(store.recordObservation("local", observation(1))).toBeFalse();
+    for (const gate of ["ready", "compatible", "reconciled"] as const) {
+      expect(store.recordObservation("local", observation(updated.revision, { [gate]: false }))).toBeTrue();
+      expect(store.get("local")?.onlineLanes).toBe(0);
+    }
+    expect(store.recordObservation("local", observation(updated.revision))).toBeTrue();
+    store.setAdmissionHold("update", true);
+    expect(store.get("local")).toMatchObject({ onlineLanes: 5, availableLanes: 0, laneLimit: 5 });
+  });
+});
+
+test("status reads do not enqueue probes or mutate registry, heartbeat, or admission state", () => {
+  withStore((store, database) => {
+    const before = database.sqlite.query("SELECT total_changes() AS changes").get();
+    store.list();
+    store.get("local");
+    store.listEligible();
+    store.admissionHold();
+    store.pendingProbes();
+    expect(database.sqlite.query("SELECT total_changes() AS changes").get()).toEqual(before);
+    expect(store.pendingProbes()).toEqual([]);
+  });
+});
+
+test("probe requests are durable generations and stale probe completions cannot overwrite newer requests", () => {
+  withStore((store) => {
+    const first = store.requestProbe("local", 1, "test");
+    const second = store.requestProbe("local", 1, "retry");
+    expect(second).toBe(first + 1);
+    expect(store.pendingProbes()).toMatchObject([{ environmentId: "local", generation: second, kind: "retry" }]);
+    expect(store.completeProbe("local", first, observation(1))).toBeFalse();
+    expect(store.get("local")?.onlineLanes).toBe(0);
+    expect(store.completeProbe("local", second, observation(1))).toBeTrue();
+    expect(store.pendingProbes()).toEqual([]);
+    const third = store.requestProbe("local", 1, "test");
+    store.update("local", 1, { laneLimit: 4 });
+    expect(store.completeProbe("local", third, observation(1))).toBeFalse();
+    expect(store.get("local")?.onlineLanes).toBe(0);
+  });
+});
+
+test("physical drain proof atomically releases only its exact original reservation and survives incarnation changes", () => {
+  withStore((store, database) => {
+    const remote = readyRemote(store);
+    store.recordObservation(remote.id, observation(remote.revision, { agentId: "original-agent" }));
+    const claim = liveClaim(database, 1);
+    expect(store.reserve({ ...claim, environmentId: remote.id, configurationRevision: remote.revision })).toBe(true);
+    expect(
+      store.transitionReservation(claim.claimToken, "RESERVED", "DISPATCHING", { descriptorDigest: "a".repeat(64) }),
+    ).toBe(true);
+    expect(store.transitionReservation(claim.claimToken, "DISPATCHING", "UNRESOLVED")).toBe(true);
+    store.recordObservation(
+      remote.id,
+      observation(remote.revision, { agentId: "original-agent", agentIncarnation: "worker-2" }),
+    );
+    const proof = {
+      environmentId: remote.id,
+      agentId: "original-agent",
+      agentIncarnation: "worker-1",
+      descriptorDigest: "a".repeat(64),
+      evidence: "supervisor_drained" as const,
+    };
+    for (const changed of [
+      { environmentId: "local" },
+      { agentId: "replacement" },
+      { agentIncarnation: "worker-2" },
+      { descriptorDigest: "b".repeat(64) },
+    ]) {
+      expect(store.recordReservationDrain(claim.claimToken, { ...proof, ...changed })).toBe(false);
+      expect(store.listReservations()[0]?.state).toBe("UNRESOLVED");
+    }
+    expect(store.recordReservationDrain("absent", proof)).toBe(false);
+    database.sqlite.exec(`CREATE TRIGGER prevent_test_release BEFORE UPDATE OF state ON compute_environment_reservations
+      WHEN NEW.state='RELEASED' BEGIN SELECT RAISE(ABORT,'blocked test release'); END;`);
+    expect(() => store.recordReservationDrain(claim.claimToken, proof)).toThrow("blocked test release");
+    expect(database.sqlite.query("SELECT * FROM compute_reservation_drains").all()).toEqual([]);
+    expect(store.listReservations()[0]?.state).toBe("UNRESOLVED");
+    database.sqlite.exec("DROP TRIGGER prevent_test_release");
+    expect(store.recordReservationDrain(claim.claimToken, proof)).toBe(true);
+    expect(store.listReservations()[0]).toMatchObject({
+      state: "RELEASED",
+      agentId: "original-agent",
+      agentIncarnation: "worker-1",
+    });
+    expect(
+      database.sqlite
+        .query(
+          "SELECT environment_id,agent_id,agent_incarnation,descriptor_digest,evidence FROM compute_reservation_drains WHERE claim_token=?",
+        )
+        .get(claim.claimToken),
+    ).toEqual({
+      environment_id: remote.id,
+      agent_id: "original-agent",
+      agent_incarnation: "worker-1",
+      descriptor_digest: "a".repeat(64),
+      evidence: "supervisor_drained",
+    });
+    expect(store.recordReservationDrain(claim.claimToken, proof)).toBe(true);
+    expect(database.sqlite.query("SELECT count(*) AS n FROM compute_reservation_drains").get()).toEqual({ n: 1 });
+  });
+});
+
+test("reservation atomically checks claims, limits, holds, and unresolved occupancy without double-counting RUNNING", () => {
+  withStore((store, database) => {
+    store.update("local", 1, { laneLimit: 1 });
+    store.recordObservation("local", observation(2));
+    const first = liveClaim(database, 1);
+    expect(store.reserve({ ...first, environmentId: "local", configurationRevision: 2 })).toBeTrue();
+    expect(store.get("local")).toMatchObject({ reserved: 1, running: 0, availableLanes: 0 });
+    expect(store.reserve({ ...first, environmentId: "local", configurationRevision: 2 })).toBeFalse();
+    expect(() => store.transitionReservation(first.claimToken, "RESERVED", "DISPATCHING")).toThrow(
+      ComputeEnvironmentValidationError,
+    );
+    expect(
+      store.transitionReservation(first.claimToken, "RESERVED", "DISPATCHING", { descriptorDigest: "a".repeat(64) }),
+    ).toBeTrue();
+    expect(store.transitionReservation(first.claimToken, "DISPATCHING", "UNRESOLVED")).toBeTrue();
+    expect(store.releaseReservation(first.claimToken, "not_dispatched")).toBeFalse();
+    expect(store.get("local")).toMatchObject({ unresolved: 1, availableLanes: 0 });
+    const second = liveClaim(database, 2);
+    expect(store.reserve({ ...second, environmentId: "local", configurationRevision: 2 })).toBeFalse();
+    expect(store.releaseReservation(first.claimToken, "drained")).toBeTrue();
+    store.setAdmissionHold("operator_pause", true);
+    expect(store.reserve({ ...second, environmentId: "local", configurationRevision: 2 })).toBeFalse();
+    store.setAdmissionHold("operator_pause", false);
+    expect(store.reserve({ ...second, environmentId: "local", configurationRevision: 2 })).toBeTrue();
+    expect(database.sqlite.query("SELECT environment_id FROM review_runs WHERE id=?").get(second.claimToken)).toEqual({
+      environment_id: "local",
+    });
+  });
+});
+
+test("pre-upgrade unreserved live claims block admission on every environment", () => {
+  withStore((store, database) => {
+    const remote = readyRemote(store, 2);
+    liveClaim(database, 1);
+    const second = liveClaim(database, 2);
+    expect(store.get(remote.id)?.availableLanes).toBe(0);
+    expect(store.reserve({ ...second, environmentId: remote.id, configurationRevision: remote.revision })).toBeFalse();
+  });
+});
+
+test("durably marked publication-only claims do not consume analysis capacity or bypass legacy fencing", () => {
+  withStore((store, database) => {
+    store.recordObservation("local", observation(1));
+    const publication = liveClaim(database, 1);
+    database.sqlite.query("UPDATE review_runs SET phase='publication_recovery' WHERE id=?").run(publication.claimToken);
+    expect(store.get("local")?.availableLanes).toBe(3);
+    const analysis = liveClaim(database, 2);
+    expect(store.reserve({ ...analysis, environmentId: "local", configurationRevision: 1 })).toBeTrue();
+    expect(store.get("local")?.availableLanes).toBe(2);
+    database.sqlite.query("UPDATE review_runs SET phase='controller' WHERE id=?").run(publication.claimToken);
+    expect(store.get("local")?.availableLanes).toBe(0);
+  });
+});
+
+test("failed outer claim transaction rolls back reservation and slot occupancy", () => {
+  withStore((store, database) => {
+    store.recordObservation("local", observation(1));
+    expect(() =>
+      database.transaction(() => {
+        const claim = liveClaim(database, 1);
+        expect(store.reserve({ ...claim, environmentId: "local", configurationRevision: 1 })).toBeTrue();
+        throw new Error("admission failed after reservation");
+      }),
+    ).toThrow("admission failed after reservation");
+    expect(store.listReservations()).toEqual([]);
+    expect(store.get("local")?.availableLanes).toBe(3);
+    expect(database.sqlite.query("SELECT id FROM review_jobs").all()).toEqual([]);
+  });
+});
+
+test("endpoint edits retain old recovery connection and drain before new revision activation; removal is guarded", () => {
+  withStore((store, database) => {
+    let remote = readyRemote(store, 2);
+    const claim = liveClaim(database, 1);
+    expect(store.reserve({ ...claim, environmentId: remote.id, configurationRevision: remote.revision })).toBeTrue();
+    expect(() => store.remove(remote.id, remote.revision)).toThrow(ComputeEnvironmentBusyError);
+    remote = store.update(remote.id, remote.revision, { connection: { host: "replacement" }, laneLimit: 1 });
+    const key = hostKey();
+    store.recordHostKeyCandidate(remote.id, remote.revision, key);
+    remote = store.approveHostKey(remote.id, remote.revision, key.fingerprint);
+    store.recordObservation(remote.id, observation(remote.revision));
+    expect(store.get(remote.id)).toMatchObject({ onlineLanes: 0, status: "reconciling" });
+    expect(store.listReservations(remote.id)[0]?.configuration.connection?.host).toBe("worker");
+    expect(store.releaseReservation(claim.claimToken, "not_dispatched")).toBeTrue();
+    expect(store.get(remote.id)?.onlineLanes).toBe(1);
+    store.remove(remote.id, remote.revision);
+    expect(store.get(remote.id)).toBeNull();
+    expect(store.listReservations(remote.id)).toHaveLength(1);
+    expect(database.sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
+  });
+});
+
+test("released reservations do not authorize removing or replacing an environment with retained custody", () => {
+  withStore((store, database) => {
+    let remote = readyRemote(store);
+    const claim = liveClaim(database, 1);
+    store.recordObservation(remote.id, observation(remote.revision, { effectiveExecutionMode: "native" }));
+    expect(store.reserve({ ...claim, environmentId: remote.id, configurationRevision: remote.revision })).toBeTrue();
+    expect(store.releaseReservation(claim.claimToken, "not_dispatched")).toBeTrue();
+    const at = new Date().toISOString();
+    database.sqlite
+      .query(`INSERT INTO remote_worktree_custody(custody_id,environment_id,configuration_revision,configuration_json,workspace_root,checkout_name,attempt_id,claim_token,descriptor_digest,marker_digest,state,created_at,updated_at)
+      VALUES ('custody',?,?,?,'/work','checkout','attempt',?,?,?,'HELD',?,?)`)
+      .run(
+        remote.id,
+        remote.revision,
+        JSON.stringify(store.listReservations(remote.id)[0]!.configuration),
+        claim.claimToken,
+        "d".repeat(64),
+        "a".repeat(64),
+        at,
+        at,
+      );
+    expect(() => store.remove(remote.id, remote.revision)).toThrow(ComputeEnvironmentBusyError);
+    expect(() => store.update(remote.id, remote.revision, { connection: { host: "replacement" } })).toThrow(
+      ComputeEnvironmentBusyError,
+    );
+    expect(store.get(remote.id)?.connection?.host).toBe("worker");
+    expect(store.get(remote.id)?.revision).toBe(remote.revision);
+    remote = store.update(remote.id, remote.revision, { laneLimit: 4 });
+    expect(remote.laneLimit).toBe(4);
+    store.recordObservation(remote.id, observation(remote.revision, { effectiveExecutionMode: "native" }));
+    expect(store.get(remote.id)).toMatchObject({ onlineLanes: 4, availableLanes: 4, status: "ready" });
+    store.recordObservation(
+      remote.id,
+      observation(remote.revision, { effectiveExecutionMode: "wsl", effectiveWslDistribution: "Ubuntu" }),
+    );
+    expect(store.get(remote.id)).toMatchObject({ onlineLanes: 0, availableLanes: 0, status: "reconciling" });
+    database.sqlite.exec("UPDATE remote_worktree_custody SET state='RECLAIMED' WHERE custody_id='custody'");
+    store.remove(remote.id, remote.revision);
+    expect(store.get(remote.id)).toBeNull();
+  });
+});
+
+test("controller rejection receipt is immutable nonpublishing authority after the live claim ends", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-rejected-receipt-"));
+  const path = join(root, "controller.sqlite");
+  let database = new ParangDatabase(path);
+  try {
+    const repositories = new Repositories(database);
+    const store = repositories.computeEnvironments;
+    const remote = readyRemote(store);
+    const claim = liveClaim(database, 1);
+    expect(store.reserve({ ...claim, environmentId: remote.id, configurationRevision: remote.revision })).toBeTrue();
+    expect(
+      store.transitionReservation(claim.claimToken, "RESERVED", "DISPATCHING", {
+        agentId: "original-agent",
+        agentIncarnation: "worker-1",
+        descriptorDigest: "d".repeat(64),
+      }),
+    ).toBeTrue();
+    expect(store.transitionReservation(claim.claimToken, "DISPATCHING", "RUNNING")).toBeTrue();
+    const receipt = {
+      ...claim,
+      environmentId: remote.id,
+      agentId: "original-agent",
+      agentIncarnation: "worker-1",
+      descriptorDigest: "d".repeat(64),
+      resultDigest: "e".repeat(64),
+      outcome: {
+        kind: "controller_rejected_analysis" as const,
+        reason: "Controller rejected remote analysis against immutable evidence",
+      },
+    };
+    const reservation = store.listReservations(remote.id)[0];
+    const lease = database.sqlite.query("SELECT lease_expires_at FROM review_jobs WHERE id=?").get(claim.jobId);
+    expect(repositories.recordNegativeComputeResult(receipt)).toBeTrue();
+    expect(store.listReservations(remote.id)[0]).toEqual(reservation);
+    expect(database.sqlite.query("SELECT lease_expires_at FROM review_jobs WHERE id=?").get(claim.jobId)).toEqual(
+      lease,
+    );
+    expect(repositories.readAcceptedComputeResult(claim.claimToken)).toBeNull();
+    expect(database.sqlite.query("SELECT * FROM review_publication_intents").all()).toEqual([]);
+    database.sqlite
+      .query("UPDATE review_jobs SET lease_expires_at='2000-01-01T00:00:00.000Z' WHERE id=?")
+      .run(claim.jobId);
+    database.close();
+    database = new ParangDatabase(path);
+    const restarted = new Repositories(database);
+    expect(restarted.readNegativeComputeResult(claim.claimToken)).toMatchObject(receipt);
+    expect(restarted.recordNegativeComputeResult(receipt)).toBeTrue();
+    for (const conflict of [
+      { agentId: "other-agent" },
+      { agentIncarnation: "other-incarnation" },
+      { descriptorDigest: "f".repeat(64) },
+      { resultDigest: "f".repeat(64) },
+      { outcome: { ...receipt.outcome, reason: "untrusted diagnostic" } },
+    ])
+      expect(restarted.recordNegativeComputeResult({ ...receipt, ...conflict })).toBeFalse();
+    expect(restarted.acceptComputeResult({ ...receipt, sealIdentityDigest: "a".repeat(64) })).toBeFalse();
+    expect(restarted.computeEnvironments.listReservations(remote.id)[0]?.state).toBe("RUNNING");
+    expect(database.sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
+  } finally {
+    database.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+for (const scenario of ["stale", "never_started", "agent", "incarnation", "descriptor", "accepted"] as const) {
+  test(`controller rejection receipt fails closed: ${scenario}`, () => {
+    withStore((store, database) => {
+      const repositories = new Repositories(database);
+      const remote = readyRemote(store);
+      const claim = liveClaim(database, 1);
+      expect(store.reserve({ ...claim, environmentId: remote.id, configurationRevision: remote.revision })).toBeTrue();
+      expect(
+        store.transitionReservation(claim.claimToken, "RESERVED", "DISPATCHING", {
+          agentId: "original-agent",
+          agentIncarnation: "worker-1",
+          descriptorDigest: "d".repeat(64),
+        }),
+      ).toBeTrue();
+      if (scenario !== "never_started")
+        expect(store.transitionReservation(claim.claimToken, "DISPATCHING", "RUNNING")).toBeTrue();
+      if (scenario === "stale")
+        database.sqlite
+          .query("UPDATE review_jobs SET lease_expires_at='2000-01-01T00:00:00.000Z' WHERE id=?")
+          .run(claim.jobId);
+      if (scenario === "accepted")
+        database.sqlite
+          .query("UPDATE compute_environment_reservations SET accepted_at=? WHERE claim_token=?")
+          .run(new Date().toISOString(), claim.claimToken);
+      expect(
+        repositories.recordNegativeComputeResult({
+          ...claim,
+          environmentId: remote.id,
+          agentId: scenario === "agent" ? "other-agent" : "original-agent",
+          agentIncarnation: scenario === "incarnation" ? "other-incarnation" : "worker-1",
+          descriptorDigest: (scenario === "descriptor" ? "f" : "d").repeat(64),
+          resultDigest: "e".repeat(64),
+          outcome: {
+            kind: "controller_rejected_analysis",
+            reason: "Controller rejected remote analysis against immutable evidence",
+          },
+        }),
+      ).toBeFalse();
+      expect(repositories.readNegativeComputeResult(claim.claimToken)).toBeNull();
+    });
+  });
+}
+
+test("effective execution mode is observed rather than inferred from Auto and expires with evidence", () => {
+  withStore((store) => {
+    const remote = readyRemote(store);
+    expect(remote.effectiveExecutionMode).toBeNull();
+    store.recordObservation(
+      remote.id,
+      observation(remote.revision, { effectiveExecutionMode: "wsl", effectiveWslDistribution: "Ubuntu 개발" }),
+    );
+    expect(store.get(remote.id)).toMatchObject({
+      effectiveExecutionMode: "wsl",
+      effectiveWslDistribution: "Ubuntu 개발",
+    });
+    expect(store.get(remote.id, new Date(Date.now() + 120_000).toISOString())).toMatchObject({
+      effectiveExecutionMode: null,
+      effectiveWslDistribution: null,
+    });
+    store.recordObservation(remote.id, observation(remote.revision, { agentIncarnation: "worker-2" }));
+    expect(store.get(remote.id)).toMatchObject({ effectiveExecutionMode: null, effectiveWslDistribution: null });
+    store.update(remote.id, remote.revision, { priority: 1 });
+    expect(store.get(remote.id)?.effectiveExecutionMode).toBeNull();
+  });
+});
+
+for (const kind of ["local", "ssh"] as const) {
+  test(`${kind} scheduling edits reuse reconciled execution identity and account for all active revisions`, () => {
+    withStore((store, database) => {
+      let environment = kind === "local" ? store.update("local", 1, { laneLimit: 2 }) : readyRemote(store, 2);
+      store.recordObservation(environment.id, observation(environment.revision, { effectiveExecutionMode: "native" }));
+      for (const number of [1, 2]) {
+        const claim = liveClaim(database, number);
+        expect(
+          store.reserve({ ...claim, environmentId: environment.id, configurationRevision: environment.revision }),
+        ).toBeTrue();
+        expect(
+          store.transitionReservation(claim.claimToken, "RESERVED", "DISPATCHING", {
+            descriptorDigest: String(number).repeat(64),
+          }),
+        ).toBeTrue();
+        expect(store.transitionReservation(claim.claimToken, "DISPATCHING", "RUNNING")).toBeTrue();
+      }
+      expect(store.get(environment.id)).toMatchObject({ running: 2, availableLanes: 0 });
+      environment = store.update(environment.id, environment.revision, { laneLimit: 3 });
+      expect(environment.availableLanes).toBe(0); // New revision still needs coordinator reconciliation.
+      store.recordObservation(environment.id, observation(environment.revision, { effectiveExecutionMode: "native" }));
+      expect(store.get(environment.id)).toMatchObject({
+        running: 2,
+        onlineLanes: 3,
+        availableLanes: 1,
+        status: "ready",
+      });
+      const firstTwo = store.listReservations(environment.id);
+      environment = store.update(environment.id, environment.revision, { priority: 40 });
+      store.recordObservation(environment.id, observation(environment.revision, { effectiveExecutionMode: "native" }));
+      expect(store.get(environment.id)).toMatchObject({
+        priority: 40,
+        running: 2,
+        onlineLanes: 3,
+        availableLanes: 1,
+        status: "ready",
+      });
+      expect(store.listEligible().map((row) => row.id)).toContain(environment.id);
+      expect(store.listReservations(environment.id)).toEqual(firstTwo);
+      const third = liveClaim(database, 3);
+      expect(
+        store.reserve({ ...third, environmentId: environment.id, configurationRevision: environment.revision }),
+      ).toBeTrue();
+      expect(store.get(environment.id)).toMatchObject({ running: 2, reserved: 1, availableLanes: 0 });
+      environment = store.update(environment.id, environment.revision, { laneLimit: 1 });
+      store.recordObservation(environment.id, observation(environment.revision, { effectiveExecutionMode: "native" }));
+      expect(store.get(environment.id)).toMatchObject({
+        laneLimit: 1,
+        running: 2,
+        reserved: 1,
+        availableLanes: 0,
+        status: "ready",
+      });
+      expect(store.listReservations(environment.id).map((row) => row.state)).toEqual([
+        "RUNNING",
+        "RUNNING",
+        "RESERVED",
+      ]);
+      expect(database.sqlite.query("SELECT state FROM review_jobs ORDER BY id").all()).toEqual([
+        { state: "RUNNING" },
+        { state: "RUNNING" },
+        { state: "RUNNING" },
+      ]);
+    });
+  });
+}
+
+test("same SSH connection fields in a different JSON order preserve host pin and active execution identity", () => {
+  withStore((store, database) => {
+    let remote = store.add({ label: "Remote", connection: { host: "worker", user: "reviewer", port: 2222 } });
+    const key = hostKey();
+    store.recordHostKeyCandidate(remote.id, remote.revision, key);
+    remote = store.approveHostKey(remote.id, remote.revision, key.fingerprint);
+    store.recordObservation(remote.id, observation(remote.revision, { effectiveExecutionMode: "native" }));
+    const claim = liveClaim(database, 1);
+    expect(store.reserve({ ...claim, environmentId: remote.id, configurationRevision: remote.revision })).toBeTrue();
+    remote = store.update(remote.id, remote.revision, {
+      connection: { port: 2222, user: "reviewer", host: "worker" },
+      priority: 10,
+    });
+    store.recordObservation(remote.id, observation(remote.revision, { effectiveExecutionMode: "native" }));
+    expect(store.get(remote.id)).toMatchObject({
+      pinnedHostKey: key,
+      onlineLanes: 3,
+      availableLanes: 2,
+      status: "ready",
+    });
+  });
+});
+
+for (const runtime of [
+  { effectiveExecutionMode: "native" as const },
+  { effectiveExecutionMode: "wsl" as const, effectiveWslDistribution: "Ubuntu-other" },
+]) {
+  test(`changed actual runtime ${JSON.stringify(runtime)} drains active old runtime before admission`, () => {
+    withStore((store, database) => {
+      let remote = readyRemote(store, 2);
+      store.recordObservation(
+        remote.id,
+        observation(remote.revision, { effectiveExecutionMode: "wsl", effectiveWslDistribution: "Ubuntu-current" }),
+      );
+      const claim = liveClaim(database, 1);
+      expect(store.reserve({ ...claim, environmentId: remote.id, configurationRevision: remote.revision })).toBeTrue();
+      remote = store.update(remote.id, remote.revision, { laneLimit: 3 });
+      store.recordObservation(remote.id, observation(remote.revision, runtime));
+      expect(store.get(remote.id)).toMatchObject({ availableLanes: 0, onlineLanes: 0, status: "reconciling" });
+      expect(store.releaseReservation(claim.claimToken, "not_dispatched")).toBeTrue();
+      expect(store.get(remote.id)).toMatchObject({ availableLanes: 3, onlineLanes: 3, status: "ready" });
+    });
+  });
+}
+
+test("stable agent identity survives database reopen and later observation and configuration changes", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "parang-compute-agent-identity-"));
+  const path = join(directory, "state.sqlite");
+  let database = new ParangDatabase(path);
+  try {
+    let store = new ComputeEnvironmentStore(database);
+    let remote = readyRemote(store);
+    expect(store.recordObservation(remote.id, observation(remote.revision, { agentId: "agent-original" }))).toBeTrue();
+    const claim = liveClaim(database, 1);
+    expect(store.reserve({ ...claim, environmentId: remote.id, configurationRevision: remote.revision })).toBeTrue();
+    expect(store.listReservations()[0]).toMatchObject({ agentId: "agent-original", agentIncarnation: "worker-1" });
+    expect(store.listReservations()[0]!.configuration).not.toHaveProperty("agentId");
+    expect(
+      store.transitionReservation(claim.claimToken, "RESERVED", "DISPATCHING", {
+        agentId: "agent-original",
+        descriptorDigest: "a".repeat(64),
+      }),
+    ).toBeTrue();
+    expect(store.transitionReservation(claim.claimToken, "DISPATCHING", "RUNNING")).toBeTrue();
+    const acceptedAt = new Date().toISOString();
+    database.sqlite
+      .query(
+        "UPDATE compute_environment_reservations SET state='RESULT_ACCEPTED',result_digest=?,seal_identity_digest=?,accepted_at=? WHERE claim_token=?",
+      )
+      .run("b".repeat(64), "c".repeat(64), acceptedAt, claim.claimToken);
+    const receipt = new Repositories(database).readAcceptedComputeResult(claim.claimToken);
+    expect(receipt).toMatchObject({
+      agentId: "agent-original",
+      agentIncarnation: "worker-1",
+      descriptorDigest: "a".repeat(64),
+      resultDigest: "b".repeat(64),
+      sealIdentityDigest: "c".repeat(64),
+      acceptedAt,
+    });
+    database.close();
+    database = new ParangDatabase(path);
+    store = new ComputeEnvironmentStore(database);
+    expect(
+      database.sqlite
+        .query("SELECT agent_id FROM compute_environment_observations WHERE environment_id=?")
+        .get(remote.id),
+    ).toEqual({ agent_id: "agent-original" });
+    expect(new Repositories(database).readAcceptedComputeResult(claim.claimToken)).toEqual(receipt);
+    remote = store.update(remote.id, remote.revision, { label: "Renamed worker", priority: 10 });
+    expect(
+      store.recordObservation(
+        remote.id,
+        observation(remote.revision, { agentId: "agent-replacement", agentIncarnation: "worker-2" }),
+      ),
+    ).toBeTrue();
+    expect(
+      database.sqlite
+        .query("SELECT agent_id FROM compute_environment_observations WHERE environment_id=?")
+        .get(remote.id),
+    ).toEqual({ agent_id: "agent-replacement" });
+    expect(store.listReservations()[0]).toMatchObject({
+      agentId: "agent-original",
+      agentIncarnation: "worker-1",
+      configurationRevision: remote.revision - 1,
+    });
+    expect(new Repositories(database).readAcceptedComputeResult(claim.claimToken)).toEqual(receipt);
+    for (const replacement of [null, "agent-replacement"]) {
+      expect(() =>
+        database.sqlite
+          .query("UPDATE compute_environment_reservations SET agent_id=? WHERE claim_token=?")
+          .run(replacement, claim.claimToken),
+      ).toThrow("reservation agent identity is immutable");
+    }
+    expect(store.releaseReservation(claim.claimToken, "drained")).toBeTrue();
+    expect(new Repositories(database).readAcceptedComputeResult(claim.claimToken)).toEqual(receipt);
+    const next = liveClaim(database, 2);
+    expect(store.reserve({ ...next, environmentId: remote.id, configurationRevision: remote.revision })).toBeTrue();
+    expect(store.listReservations().find((row) => row.claimToken === next.claimToken)).toMatchObject({
+      agentId: "agent-replacement",
+      agentIncarnation: "worker-2",
+    });
+  } finally {
+    database.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("authenticated dispatch can capture a missing stable identity but cannot replace a captured identity", () => {
+  withStore((store, database) => {
+    const remote = readyRemote(store);
+    const claim = liveClaim(database, 1);
+    expect(store.reserve({ ...claim, environmentId: remote.id, configurationRevision: remote.revision })).toBeTrue();
+    expect(store.listReservations()[0]?.agentId).toBeNull();
+    expect(
+      store.transitionReservation(claim.claimToken, "RESERVED", "DISPATCHING", {
+        agentId: "agent-original",
+        descriptorDigest: "a".repeat(64),
+      }),
+    ).toBeTrue();
+    expect(
+      store.transitionReservation(claim.claimToken, "DISPATCHING", "RUNNING", { agentId: "agent-replacement" }),
+    ).toBeFalse();
+    expect(store.listReservations()[0]).toMatchObject({ state: "DISPATCHING", agentId: "agent-original" });
+    expect(
+      store.transitionReservation(claim.claimToken, "DISPATCHING", "RUNNING", { agentId: "agent-original" }),
+    ).toBeTrue();
+  });
+});
+
+for (const kind of ["local", "ssh"] as const) {
+  test(`${kind} receipts without stable identity remain readable but never acquire later replay authority`, () => {
+    withStore((store, database) => {
+      store.recordObservation("local", observation(1));
+      const environment = kind === "local" ? store.get("local")! : readyRemote(store);
+      const claim = liveClaim(database, 1);
+      expect(
+        store.reserve({ ...claim, environmentId: environment.id, configurationRevision: environment.revision }),
+      ).toBeTrue();
+      expect(
+        store.transitionReservation(claim.claimToken, "RESERVED", "DISPATCHING", { descriptorDigest: "a".repeat(64) }),
+      ).toBeTrue();
+      expect(store.transitionReservation(claim.claimToken, "DISPATCHING", "RUNNING")).toBeTrue();
+      expect(
+        store.transitionReservation(claim.claimToken, "RUNNING", "UNRESOLVED", { agentId: "late-agent" }),
+      ).toBeFalse();
+      database.sqlite
+        .query(
+          "UPDATE compute_environment_reservations SET state='RESULT_ACCEPTED',result_digest=?,seal_identity_digest=?,accepted_at=? WHERE claim_token=?",
+        )
+        .run("b".repeat(64), "c".repeat(64), new Date().toISOString(), claim.claimToken);
+      store.recordObservation(
+        environment.id,
+        observation(environment.revision, { agentId: "late-agent", agentIncarnation: "worker-2" }),
+      );
+      expect(new Repositories(database).readAcceptedComputeResult(claim.claimToken)).toMatchObject({
+        agentId: null,
+        agentIncarnation: "worker-1",
+      });
+      expect(
+        store.transitionReservation(claim.claimToken, "RESULT_ACCEPTED", "CANCELLING", { agentId: "late-agent" }),
+      ).toBeFalse();
+      expect(() =>
+        database.sqlite
+          .query("UPDATE compute_environment_reservations SET agent_id='late-agent' WHERE claim_token=?")
+          .run(claim.claimToken),
+      ).toThrow("reservation agent identity is immutable");
+      expect(store.transitionReservation(claim.claimToken, "RESULT_ACCEPTED", "CANCELLING")).toBeTrue();
+      expect(store.listReservations()[0]?.agentId).toBeNull();
+    });
+  });
+}
+
+test("stable agent identities reject empty, oversized, and control-character values", () => {
+  withStore((store, database) => {
+    const remote = readyRemote(store);
+    const claim = liveClaim(database, 1);
+    expect(store.reserve({ ...claim, environmentId: remote.id, configurationRevision: remote.revision })).toBeTrue();
+    for (const agentId of ["", "a".repeat(256), "agent\nother"]) {
+      expect(() => store.recordObservation(remote.id, observation(remote.revision, { agentId }))).toThrow(
+        ComputeEnvironmentValidationError,
+      );
+      expect(() =>
+        store.transitionReservation(claim.claimToken, "RESERVED", "DISPATCHING", {
+          agentId,
+          descriptorDigest: "a".repeat(64),
+        }),
+      ).toThrow(ComputeEnvironmentValidationError);
+    }
+    expect(store.listReservations()[0]).toMatchObject({ state: "RESERVED", agentId: null });
+  });
+});
+
+test("dispatch digest and source lifecycle are fenced and decreasing limits never cancels active attempts", () => {
+  withStore((store, database) => {
+    store.recordObservation("local", observation(1));
+    const claim = liveClaim(database, 1);
+    expect(store.reserve({ ...claim, environmentId: "local", configurationRevision: 1 })).toBeTrue();
+    expect(
+      store.transitionReservation(claim.claimToken, "RESERVED", "DISPATCHING", { descriptorDigest: "a".repeat(64) }),
+    ).toBeTrue();
+    expect(
+      store.transitionReservation(claim.claimToken, "DISPATCHING", "RUNNING", { descriptorDigest: "b".repeat(64) }),
+    ).toBeFalse();
+    expect(
+      store.transitionReservation(claim.claimToken, "DISPATCHING", "RUNNING", { agentIncarnation: "other-worker" }),
+    ).toBeFalse();
+    expect(store.transitionReservation(claim.claimToken, "DISPATCHING", "RUNNING")).toBeTrue();
+    expect(store.get("local")?.running).toBe(1);
+    store.update("local", 1, { laneLimit: 0, enabled: false });
+    expect(store.get("local")).toMatchObject({ running: 1, laneLimit: 0, availableLanes: 0 });
+    expect(store.listReservations()[0]?.state).toBe("RUNNING");
+    expect(store.releaseReservation(claim.claimToken, "not_dispatched")).toBeFalse();
+    expect(store.transitionReservation(claim.claimToken, "RUNNING", "RESULT_ACCEPTED")).toBeTrue();
+    expect(store.listReservations()[0]?.state).toBe("RESULT_ACCEPTED");
+    expect(store.releaseReservation(claim.claimToken, "drained")).toBeTrue();
+  });
+});

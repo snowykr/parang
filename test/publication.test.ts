@@ -14,6 +14,7 @@ import {
 } from "../src/storage/repository-types.js";
 import { processCiObservation } from "../src/workers/ci-gate.js";
 import { publishReview } from "../src/workers/publication.js";
+import { markLocalReady } from "./fixtures/compute-environment.js";
 
 const headSha = "a".repeat(40);
 const baseSha = "b".repeat(40);
@@ -107,6 +108,7 @@ function setupPublicationAuthority(repositories: Repositories, authority: "assig
     authority,
   );
   if (!queued) throw new Error("expected publication job to be queued");
+  markLocalReady(repositories);
   const job = repositories.claimNextReviewJob();
   if (!job?.claimToken || !job.evidenceEpoch || !job.requestEpoch || !job.ciFingerprint)
     throw new Error("expected publication job with exact durable authority");

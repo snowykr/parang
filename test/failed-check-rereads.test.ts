@@ -11,6 +11,7 @@ import { createProductionControlRuntime } from "../src/runtime/production.js";
 import { ciStatus, isNeedsHuman } from "../src/runtime/production-command.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
+import { markLocalReady } from "./fixtures/compute-environment.js";
 import { recordCurrentCiSnapshot, seedRepositories } from "./fixtures/repositories.js";
 
 // #198 items 1 and 5: a failed head that stays failed is neither re-read in
@@ -614,6 +615,7 @@ test(
         0,
         "manual",
       );
+      markLocalReady(repositories);
       const claimed = repositories.claimNextReviewJob()!;
       expect(repositories.cancelDashboardJob(claimed.id, "cancelled_by_dashboard").outcome).toBe("cancelled");
       const before = github.calls.length;

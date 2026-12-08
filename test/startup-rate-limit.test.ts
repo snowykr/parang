@@ -12,6 +12,7 @@ import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { createProductionControlRuntime, createProductionReviewWorkerRuntime } from "../src/runtime/production.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
+import { markLocalReady } from "./fixtures/compute-environment.js";
 
 const repository = {
   id: "startup-repo",
@@ -313,6 +314,7 @@ test("control closure durably revokes manual claims without operator-stop author
       0,
       "manual",
     );
+    markLocalReady(repositories);
     const claimed = repositories.claimNextReviewJob()!;
     expect(claimed.state).toBe("RUNNING");
     await runtime.reconcileClosedPullRequest!(repository, 7, "STALE", "b".repeat(40));
@@ -480,6 +482,7 @@ test("a 403 on a review-path read blocks the gate and pauses the worker pump", a
     database.sqlite
       .query("UPDATE review_jobs SET request_authority = 'manual', request_epoch = ? WHERE id = ?")
       .run("2026-09-03T00:00:00.000Z", firstJob.id);
+    markLocalReady(repositories);
     const claimed = repositories.claimNextReviewJob();
     if (claimed === null) throw new Error("expected a claimed review job");
     const settlement = runtime.executeReview(claimed).then(

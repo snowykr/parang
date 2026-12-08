@@ -59,7 +59,6 @@ function status(jobs: readonly DashboardJob[] = [], cards: readonly DashboardCar
     waitingForCi: [],
     completedReviews: [],
     queueDepth: jobs.length,
-    concurrency: { target: 3, active: 0 },
   };
 }
 
@@ -98,8 +97,6 @@ function fixture(
     setPriority: () => "updated",
     cancel: async () => "cancelled",
     dismissMerged: () => "dismissed",
-    concurrency: () => ({ target: 3, active: 0 }),
-    setConcurrency: (value) => ({ target: value, active: 0 }),
     submitReview: async () => ({
       status: "accepted",
       message: "Review queued.",
@@ -827,21 +824,23 @@ test("optional repository onboarding and policy capabilities fail as unavailable
   await expectControlError("repo.update", { id: repository.id, patch: { enabled: false } }, "UNAVAILABLE", service);
 });
 
-test("concurrency accepts only bounded safe integers", async () => {
-  const setValues: number[] = [];
+test("environment mutation validates the lane and action before invoking the operator control", async () => {
+  const seen: unknown[] = [];
   const { service } = fixture({
     controls: {
-      concurrency: () => ({ target: 2, active: 1 }),
-      setConcurrency: (value) => {
-        setValues.push(value);
-        return { target: value, active: 1 };
+      mutateComputeEnvironment: (mutation) => {
+        seen.push(mutation);
+        return { status: "updated" };
       },
     },
   });
-  expect(await service.execute("runtime.concurrency.get", {})).toEqual({ target: 2, active: 1 });
-  expect(await service.execute("runtime.concurrency.set", { value: 32 })).toEqual({ target: 32, active: 1 });
-  expect(setValues).toEqual([32]);
-  await expectControlError("runtime.concurrency.set", { value: 1.5 }, "USAGE", service);
-  await expectControlError("runtime.concurrency.set", { value: 33 }, "USAGE", service);
-  expect(setValues).toEqual([32]);
+  const target = { id: "local", expectedRevision: 2 };
+  await expect(service.execute("env.update", { ...target, patch: { laneLimit: 0 } })).resolves.toEqual({
+    status: "updated",
+  });
+  for (const laneLimit of [1.5, -1, 33])
+    await expectControlError("env.update", { ...target, patch: { laneLimit } }, "USAGE", service);
+  await expectControlError("env.update", { ...target, action: "remove", patch: { priority: 4 } }, "USAGE", service);
+  await expectControlError("env.remove", target, "USAGE", service);
+  expect(seen).toEqual([{ action: "update", ...target, patch: { laneLimit: 0 } }]);
 });

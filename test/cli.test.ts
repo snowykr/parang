@@ -42,6 +42,7 @@ import {
   publicationBodyDigestV2,
   publicationMarkerV2,
 } from "../src/storage/repository-types.js";
+import { markLocalReady } from "./fixtures/compute-environment.js";
 import { seedRepositories } from "./fixtures/repositories.js";
 
 function fakeIo(): { io: CliIo; stdout: string[]; stderr: string[] } {
@@ -238,7 +239,9 @@ test("top-level and nested help expose the command contract without dependencies
   expect(await runCli([], dependencies)).toBe(0);
   expect(output.stdout[0]).toContain("Usage: parang <command>");
   expect(output.stdout[0]).toContain("review request <url>");
-  expect(output.stdout[0]).toContain("runtime concurrency set <value>");
+  expect(output.stdout[0]).toContain("env list");
+  expect(output.stdout[0]).toContain("env confirm-local <revision> <lanes>");
+  expect(output.stdout[0]).not.toContain("runtime concurrency");
   expect(await runCli(["--help"], { io: output.io })).toBe(0);
   expect(await runCli(["help", "repo", "update"], { io: output.io })).toBe(0);
   expect(output.stdout.at(-1)).toContain("--required-ci-checks <json-array>");
@@ -260,6 +263,23 @@ test("top-level and nested help expose the command contract without dependencies
   expect(output.stdout[0]).toContain(
     "Exit codes: 0 success, 1 FAILED, 2 USAGE, 3 NOT_FOUND, 4 CONFLICT, 5 UNAUTHORIZED or UNAVAILABLE.",
   );
+  for (const verb of [
+    "list",
+    "show",
+    "add",
+    "update",
+    "remove",
+    "test",
+    "retry",
+    "approve-host-key",
+    "confirm-local",
+  ]) {
+    expect(await runCli(["env", verb, "--help"], dependencies)).toBe(0);
+    expect(output.stdout.at(-1)).toContain(`Usage: parang env ${verb}`);
+  }
+  expect(await runCli(["env", "confirm-local", "--help"], dependencies)).toBe(0);
+  expect(output.stdout.at(-1)).toContain("Does not release an update hold");
+  expect(output.stdout.at(-1)).toContain("--resume-admission");
   expect(await runCli(["repo", "remove", "--help"], { io: output.io })).toBe(0);
   expect(output.stdout.at(-1)).toContain("Remove a repository from the list.");
   for (const command of ["list", "show"]) {
@@ -357,11 +377,109 @@ test("every operational command routes exact protocol operation and payload", as
       },
     },
     { argv: ["repo", "remove", "widget", "--json"], operation: "repo.remove", input: { id: "widget" } },
-    { argv: ["runtime", "concurrency", "get", "--json"], operation: "runtime.concurrency.get", input: {} },
+    { argv: ["env", "list", "--json"], operation: "env.list", input: {} },
+    { argv: ["env", "show", "local", "--json"], operation: "env.show", input: { id: "local" } },
     {
-      argv: ["runtime", "concurrency", "set", "32", "--json"],
-      operation: "runtime.concurrency.set",
-      input: { value: 32 },
+      argv: ["env", "add", "Review worker", "review-host", "--json"],
+      operation: "env.add",
+      input: { label: "Review worker", connection: { host: "review-host" }, laneLimit: 1, priority: 0 },
+    },
+    {
+      argv: [
+        "env",
+        "add",
+        "WSL worker",
+        "review-host",
+        "--lanes",
+        "32",
+        "--priority",
+        "HIGH",
+        "--enabled",
+        "false",
+        "--user",
+        "reviewer",
+        "--port",
+        "2222",
+        "--mode",
+        "wsl",
+        "--distro",
+        "Ubuntu",
+        "--entrypoint",
+        "/opt/parang/agent",
+        "--runtime-path",
+        "/opt/parang",
+        "--workspace-root",
+        "/srv/reviews",
+        "--cache-root",
+        "/srv/cache",
+        "--json",
+      ],
+      operation: "env.add",
+      input: {
+        label: "WSL worker",
+        laneLimit: 32,
+        priority: 50,
+        enabled: false,
+        connection: {
+          host: "review-host",
+          user: "reviewer",
+          port: 2222,
+          executionMode: "wsl",
+          wslDistribution: "Ubuntu",
+          entrypoint: "/opt/parang/agent",
+          runtimePath: "/opt/parang",
+          workspaceRoot: "/srv/reviews",
+          cacheRoot: "/srv/cache",
+        },
+      },
+    },
+    {
+      argv: [
+        "env",
+        "update",
+        "local",
+        "3",
+        "--lanes",
+        "0",
+        "--priority",
+        "-100",
+        "--enabled",
+        "false",
+        "--label",
+        "Local reviews",
+        "--json",
+      ],
+      operation: "env.update",
+      input: {
+        id: "local",
+        expectedRevision: 3,
+        patch: { laneLimit: 0, priority: -100, enabled: false, label: "Local reviews" },
+      },
+    },
+    {
+      argv: ["env", "update", "worker-1", "4", "--port", "2222", "--json"],
+      operation: "env.update",
+      input: { id: "worker-1", expectedRevision: 4, patch: { connection: { port: 2222 } } },
+    },
+    ...(["remove", "test", "retry"] as const).map((verb) => ({
+      argv: ["env", verb, "worker-1", "4", "--json"],
+      operation: `env.${verb}` as ControlOperation,
+      input: { id: "worker-1", expectedRevision: 4 },
+    })),
+    {
+      argv: ["env", "approve-host-key", "worker-1", "4", `SHA256:${"A".repeat(43)}`, "--json"],
+      operation: "env.approve-host-key",
+      input: { id: "worker-1", expectedRevision: 4, fingerprint: `SHA256:${"A".repeat(43)}` },
+    },
+    {
+      argv: ["env", "confirm-local", "2", "3", "--json"],
+      operation: "env.confirm-local",
+      input: { id: "local", expectedRevision: 2, laneLimit: 3, resumeAdmission: false },
+    },
+    {
+      argv: ["env", "confirm-local", "2", "0", "--resume-admission", "--json"],
+      operation: "env.confirm-local",
+      input: { id: "local", expectedRevision: 2, laneLimit: 0, resumeAdmission: true },
     },
   ];
   const output = fakeIo();
@@ -429,8 +547,27 @@ test("syntax and value validation finish before control access", async () => {
     ["repo", "update", "widget", "--enabled", "yes"],
     ["repo", "update", "widget", "--required-ci-checks", "[1]"],
     ["repo", "update", "widget", "--required-ci-checks", "not-json"],
-    ["runtime", "concurrency", "set", "33"],
-    ["runtime", "concurrency", "set", "1.5"],
+    ["runtime", "concurrency", "get"],
+    ["runtime", "concurrency", "set", "2"],
+    ["env", "add", "Worker", "review-host", "--lanes", "33"],
+    ["env", "add", "Worker", "review-host", "--lanes", "-1"],
+    ["env", "add", "Worker", "review-host", "--lanes", "1.5"],
+    ["env", "add", "Worker", "review-host", "--priority", "101"],
+    ["env", "add", "Worker", "review-host", "--priority", "-101"],
+    ["env", "add", "Worker", "review-host", "--port", "0"],
+    ["env", "add", "Worker", "review-host", "--port", "65536"],
+    ["env", "add", "Worker", "review-host", "--mode", "windows"],
+    ["env", "add", "Worker", "review-host", "--enabled", "yes"],
+    ["env", "update", "local", "1"],
+    ["env", "update", "local", "0", "--lanes", "1"],
+    ["env", "test", "worker-1"],
+    ["env", "retry", "worker-1", "1.5"],
+    ["env", "remove", "worker-1", "-1"],
+    ["env", "approve-host-key", "worker-1", "1"],
+    ["env", "confirm-local", "1", "33"],
+    ["env", "confirm-local", "1", "-1"],
+    ["env", "confirm-local", "0", "3"],
+    ["env", "confirm-local", "1", "3", "--resume-admission", "true"],
     ["status", "unexpected"],
     ["status", "--json", "--json"],
   ];
@@ -1556,6 +1693,7 @@ test("bin Enterprise host binding and recovery are tokenless, pre-seed and prese
     ];
     try {
       const repositories = new Repositories(database);
+      markLocalReady(repositories);
       repositories.upsertRepository({
         ...repository,
         githubHost: hostBinding.toHost,
@@ -1803,6 +1941,7 @@ function productionCliRequestFixture(
   const configuredRepository: RepositoryConfig = { ...repository, requirePassedCi };
   const config: ParangConfig = { providers: {} };
   const repositories = new Repositories(database);
+  markLocalReady(repositories);
   seedRepositories(repositories, [configuredRepository]);
   const headSha = "a".repeat(40);
   const baseSha = "b".repeat(40);

@@ -15,6 +15,7 @@ import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import { runOneReview } from "../src/workers/scheduler.js";
+import { markLocalReady } from "./fixtures/compute-environment.js";
 import { seedRepositories } from "./fixtures/repositories.js";
 
 class FakeOutboxStore implements OutboxStore {
@@ -336,6 +337,7 @@ const jobState = (repositories: Repositories, jobId: string) =>
 /** A review that fails in the worker, through the real scheduler and storage. */
 async function failOneReview(repositories: Repositories): Promise<string> {
   const jobId = queueOneReview(repositories);
+  markLocalReady(repositories);
   await expect(
     runOneReview(repositories, async () => {
       throw new Error("model backend exploded");
@@ -400,6 +402,7 @@ test("a review failed by its bounded deferrals is notified once", () => {
       detail: { phase: "publication", code },
     } as const;
     for (let attempt = 1; attempt <= 3; attempt += 1) {
+      markLocalReady(repositories);
       const claimed = repositories.claimNextReviewJob();
       expect(claimed?.id).toBe(jobId);
       repositories.deferReviewJob(jobId, claimed!.claimToken!, completion, "2000-01-01T00:00:00.000Z");
@@ -426,6 +429,7 @@ test("a review whose worker died is notified once when lease recovery fails it",
   try {
     const repositories = new Repositories(database, { notifyReviewFailures: true });
     const jobId = queueOneReview(repositories);
+    markLocalReady(repositories);
     expect(repositories.claimNextReviewJob()?.id).toBe(jobId);
     database.sqlite.query("UPDATE review_jobs SET lease_expires_at = '2000-01-01T00:00:00.000Z'").run();
     repositories.reconcileExpiredLeases();

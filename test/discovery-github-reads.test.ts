@@ -13,6 +13,7 @@ import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import { makeAutoSelfReviewEpoch } from "../src/storage/repository-types.js";
 import { type CiObservation, processCiObservation } from "../src/workers/ci-gate.js";
+import { markLocalReady, setLocalLaneLimit } from "./fixtures/compute-environment.js";
 
 const BASE = "b".repeat(40);
 const head = (n: number) => n.toString(16).padStart(40, "0");
@@ -63,6 +64,7 @@ type Kind = "list" | "user" | "pr_view" | "graphql" | "check_run" | "reviews" | 
 async function world(pulls: Record<number, Remote>) {
   const database = new ParangDatabase(":memory:");
   const repositories = new Repositories(database);
+  markLocalReady(repositories);
   repositories.upsertRepository(configured);
   const calls: { kind: Kind; number?: number }[] = [];
   const reads = new Map<number, number>();
@@ -413,7 +415,11 @@ test("a rate-limited discovery read withholds CI authority from every queued rev
           .query("SELECT status FROM ci_snapshots WHERE pull_request_number = ? ORDER BY rowid DESC LIMIT 1")
           .get(number),
       ).toEqual({ status: "PENDING" });
-    w.repositories.setDashboardConcurrencyTarget(jobs.length);
+    setLocalLaneLimit(w.repositories, jobs.length);
+    expect(w.repositories.computeEnvironments.get("local")).toMatchObject({
+      onlineLanes: jobs.length,
+      availableLanes: jobs.length,
+    });
     expect(w.repositories.claimNextReviewJob()).toBeNull();
     // A pass under the closed gate spawns no gh command and records no evidence.
     const snapshots = () =>
@@ -635,7 +641,7 @@ test("a newer-head request cleared after its PR was skipped is restored and admi
       state: "QUEUED",
       requestAuthority: "auto_self",
     });
-    w.repositories.setDashboardConcurrencyTarget(2);
+    setLocalLaneLimit(w.repositories, 2);
     const claimed = [w.repositories.claimNextReviewJob(), w.repositories.claimNextReviewJob()];
     expect(claimed.map((job) => job?.headSha)).toContain(head(90));
   } finally {

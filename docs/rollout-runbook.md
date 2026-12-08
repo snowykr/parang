@@ -30,8 +30,8 @@ keeps the listener on loopback for the HTTPS reverse proxy.
 
 `/etc/parang/config.toml` holds process wiring only: `providers.github.apiUrl`,
 `gjc.preset` and the chat ingress allowlists. Repositories, their settings and
-review concurrency are saved in the database; manage them on the dashboard, or
-with `parang repo ...` and `parang runtime concurrency ...` on the host (with
+compute environments are saved in the database; manage them on the dashboard, or
+with `parang repo ...` and `parang env ...` on the host (with
 `PARANG_ENV_FILE=/etc/parang/parang.env` on the system units; see "Ingress"). If the
 file still has `[[repositories]]` or `maxConcurrentReviews`, the daemon logs a
 warning and ignores them; the dashboard's repository list (or
@@ -639,8 +639,8 @@ remain unreclaimable automatically, including existing `REAPING` grants. New
 attempts continue to reclaim normally after verified drain; this does not
 authorize deleting the old artifacts.
 
-Such pre-protocol records and `PRESERVED` artifacts are **held for the
-operator**. Each worker start logs `controller worktrees await operator release`
+For legacy controller-local custody, such pre-protocol records and `PRESERVED`
+artifacts are **held for the operator**. Each worker start logs `controller worktrees await operator release`
 with their names, and the hourly scan passes them without a diagnostic. The
 scan also passes the shared `.gjc`, `.review-diagnostics` and `.repository-cache`
 children silently. After inspecting a held checkout, `parang worktree list` and
@@ -649,7 +649,29 @@ run as the account that runs the review worker (never root; another account is
 refused before anything changes), remove it through the same recorded quarantine. The release requires that the
 owning claim no longer runs, that no owner recovery action is unresolved, and
 that the custody marker matches. A mismatch stays `PRESERVED`. The operator's
-release stands in for the drain proof; nothing is removed automatically.
+release stands in for the legacy drain proof; nothing is removed automatically.
+
+Environment-scoped custody (including environment `local`) instead uses the
+custody ID, never an executor path or the legacy checkout-name release:
+
+```sh
+parang worktree list --environment '<environment-id>' --json
+# Inspect on the owning host before requesting release.
+parang worktree release '<custody-id>' --environment '<environment-id>' --json
+parang worktree list --environment '<environment-id>' --json
+```
+
+Run these on the deployment host as the database owner, with its environment
+file and absolute `PARANG_DATABASE_PATH`; they are not HTTPS control operations.
+The filtered path does not require the controller workspace root or access to
+executor paths. Unfiltered list includes both custody types. Release returns
+`outcome: requested` with an idempotent request ID, **not deletion success**.
+Only verified executor drain, a matching host marker and a fenced host
+acknowledgement settle `RECLAIMED`. Offline or unsafe custody remains held;
+reported remote paths never authorize controller deletion. Do not apply the
+legacy manual-removal workaround to environment custody. Retained custody can
+block environment connection edits and removal. See
+[CLI → Held review checkouts](cli.md#held-review-checkouts) for both contracts.
 
 Unknown/unowned or legacy unmarked children, `QUARANTINED`/`PRESERVED` artifacts,
 shared `.gjc` and credentials, external/session worktrees, independently owned
@@ -808,7 +830,8 @@ poll. Restrict the reverse proxy to HTTPS and expose `/metrics` only to the
 monitoring network. Publish `/dashboard` only through that HTTPS proxy, with
 the proxy forwarding the original host and origin. The dashboard is an
 inline, dependency-free board; it polls bounded status data and provides
-priority, cancellation, and hot concurrency controls. Leave both dashboard
+review priority, cancellation, and per-environment lane/dispatch-priority controls
+under Settings → Review compute environments (Overview → Manage workers). Leave both dashboard
 variables unset, and `PARANG_DASHBOARD_TRUST_TAILNET` off, when the operator UI
 is not required.
 
@@ -890,8 +913,14 @@ not be interpreted as a live remote head guarantee. History paging never changes
 the selected current-head job. A completed job is not proof of publication; inspect
 native attempt/publication evidence. Missing private and nonexistent PRs cannot be
 distinguished without a remote access check, which this operation never performs.
-`parang runtime concurrency get` / `set <0..32>` controls simultaneous PRs durably;
-zero pauses starts, and lowering the limit drains existing reviews without aborts.
+`parang env list` / `show <id>` reads saved environment observations without
+connecting. `parang env update <id> <revision> --lanes <0..32>` changes only that
+environment's saved capacity; zero drains that environment, not the installation.
+Read its latest revision before each action. Full Local/SSH commands, sparse
+connection updates, verified key pinning and examples are in
+[CLI → Compute environments](cli.md#compute-environments). The CLI and dashboard
+use the same revision-fenced operations; there is no current `runtime concurrency`
+command.
 
 The daemon never creates or changes repositories from `config.toml`; a removal
 and every policy edit survive restart. At start it recomputes each row's review
@@ -939,7 +968,7 @@ card. This includes **In progress**: the **Stop** button of a sixth or later
 running review is reachable only under **All cards**. Both choices are local to
 the open page and survive polling/tab changes; a full reload starts folded and
 newest-first. Toggling either does not make a request, change priority,
-overwrite an edited concurrency target, or replace a refresh error with a
+overwrite edited compute-environment settings, or replace a refresh error with a
 success message. Worker scheduling remains unchanged.
 Activity uses the displayed request/job/run, CI status transition, submitted
 review, publication event, or operator stop. Repeated unchanged observations and
@@ -948,22 +977,37 @@ merge observation, not an upstream merge time. Priority-only edits do not have a
 durable event timestamp and therefore do not move a card by time; reconciliation
 cards retain their publication fence time until stronger event evidence exists.
 
-Set the Overview concurrency target to **0** to pause new review execution, or
-POST `{"value":0}` to `/dashboard/api/concurrency` with the dashboard's normal
-authentication and same-origin requirements. Eligible queued PRs, manual
-requests, and Retry attempts remain queued; priority does not bypass the pause.
-Review executions already in progress retain their leases and finish normally;
-this is not a publication kill switch. A claim committed before
-the zero-setting write belongs to that draining population. Set **1–32** to
-resume on the next worker poll (normally within one second, subject to rate
-limits and admission gates), without a restart. Discovery, CI observation,
-webhooks, lease reconciliation, and cleanup continue while paused.
+To drain an environment, set its configured lanes to **0** or disable it in
+Settings → Review compute environments, or use
+`parang env update <id> <revision> --lanes 0`. Read `env show <id>` first and
+reload after each change: stale settings revisions conflict. **Local at zero
+only drains Local; SSH environments can still start reviews.** Record each
+saved setting and drain every environment to stop starts installation-wide.
+Eligible PRs, manual requests and Retry remain queued when no capacity is
+available. Already-claimed work drains without cancellation; a disconnected or
+unresolved execution retains its reservation until reconciled. This is not a
+publication kill switch. Discovery, CI, webhooks, reconciliation and cleanup
+continue. Restore the recorded enabled/lanes values with fresh revisions to resume.
 
-Concurrency is the saved dashboard target, or **3** when none has been saved.
-The saved target, including **0**, survives process restarts. `maxConcurrentReviews`
-in `config.toml` is ignored (the daemon logs a warning). While `parang update`
-holds concurrency at 0, a newly saved target applies only when the update
-finishes (see "Updating" > "The runner").
+Local is built in and cannot be removed or given SSH settings. Fresh databases
+configure it for **3 lanes**; upgraded databases require explicit confirmation
+(see [cutover](#compute-environment-cutover)). Missing local provider/preset or
+sandbox readiness blocks only Local. A lane is one whole PR review, not a critic.
+Configured lanes are desired capacity; online lanes need fresh compatible,
+reconciled readiness (SSH also needs a verified pinned host key); available lanes
+subtract running, reserved and unresolved work. Offline limits are not usable
+capacity. Higher environment priority chooses among eligible executors; queued
+review priority orders PRs. Neither bypasses holds or preempts running work.
+
+`env list --json` reports `admissionHold` separately from saved lane limits.
+The installation-wide `update`, `local_confirmation` and migrated `operator_pause`
+holds force available capacity to zero without rewriting those limits. Editing a
+lane does not release a hold. Update completion releases only `update`.
+`env confirm-local <revision> <lanes>` clears only Local confirmation; add
+`--resume-admission` only to explicitly release a migrated operator pause too.
+Confirmation does not prove executor readiness. There is no current global
+concurrency editor, `/dashboard/api/concurrency` endpoint or `runtime concurrency`
+command; `maxConcurrentReviews` in TOML remains ignored with a warning.
 
 An explicit dashboard/chat stop applies to the head that was stopped: that head
 stays in **Inactive** and is not run again until the operator uses **Retry** or
@@ -1100,7 +1144,10 @@ has its own budget of three (`publication_retry_exhausted`).
 
 `parang update` upgrades the user-unit deployment ("User-service installation")
 to a GitHub release by itself. It is refused on the system units, which are
-upgraded by hand (see the appendix). Run it as the service user. The first
+upgraded by hand (see [Manual shared-database upgrades](#manual-shared-database-upgrades)).
+Read [Compute-environment cutover](#compute-environment-cutover) first: crossing
+schema 106 requires the fresh new-tree process, not the old launcher. Run it as
+the service user. For updates already on the post-cutover side, the first
 time, run it from the current source tree, the one `PARANG_SOURCE_ROOT` names
 (`<PARANG_BUN_SOURCE> run src/cli/bin.ts update`): a `parang` installed from
 0.1.0 has no `update`. Each update and rollback started by a 0.2.5 or later
@@ -1139,15 +1186,70 @@ units.
 parang update --check               # running version and revision, latest release
 parang update --dry-run             # the whole preflight; changes nothing in the running deployment
 parang update                       # schedule the update to the latest release
-parang update --to v0.3.0           # a specific release, newer than the running one
-parang update --now                 # do not wait for running reviews
+parang update --to <newer-release-tag> # target must support schema 106 or newer
+parang update --now                 # refused across cutover; never bypasses remote drain
 parang update --status [<id>]       # where it stands (finishes an update whose runner died)
-parang update --cancel [<id>]       # before the stop begins: restores concurrency
+parang update --cancel [<id>]       # before the stop begins: releases only the update hold
 parang update --rollback [--backup <id>] [--now]
 ```
 
 Without `--yes` it asks for confirmation, which needs a terminal (otherwise:
 `No terminal to confirm on; pass --yes`). `--json` prints the result as JSON.
+
+### Compute-environment cutover
+
+**Current procedure (schema 106 and newer):** do not use an old updater or the
+historical scalar-concurrency procedures below to cross this boundary. The only
+supported pre-cutover bootstrap is **v0.4.0 / schema 105**. Older deployments must
+reach that baseline with their matching historical release procedures first.
+Start a fresh process from the new, installed/prepared source tree, not a launcher
+that still resolves to old code:
+
+```sh
+bun run /absolute/new-tree/src/cli/bin.ts update --env-file /absolute/parang.env --yes
+```
+
+Use the service account and its Bun. The command coordinates user units; system
+units require the [manual shared-database procedure](#manual-shared-database-upgrades).
+The preflight checks the baseline, source and migration copy before touching the
+live schema. Across cutover **`--now` and rollback are refused**. The bootstrap
+uses the old scalar only to drain the old build, stops both roles before migration,
+and never restores that scalar as active capacity in the new schema. Preserve a
+stopped-deployment backup, matched runtime, config and provider state.
+
+After migration, Local stays at zero and `local_confirmation` remains held.
+An existing operator pause is preserved separately. Inspect before admitting work:
+
+```sh
+parang env list --json
+parang env show local --json
+# Use the revision just read and the intentionally chosen capacity.
+parang env confirm-local <revision> <lanes> --json
+# Only when explicitly resuming a migrated operator pause as well:
+# parang env confirm-local <revision> <lanes> --resume-admission --json
+```
+
+For post-cutover updates, the runner holds `update` in SQLite without changing
+saved environment limits, drains all outstanding execution reservations (not just
+unexpired local leases), stops both roles, backs up, switches sources/stager,
+starts the control plane first and then the matching worker, and releases only
+`update`. Its default drain timeout is `2h`; `--now` is not proof of remote drain
+and does not bypass post-cutover outstanding-execution reconciliation. Limits
+edited during a hold remain saved but cannot admit work while any hold remains.
+Read observed readiness/capacity after completion; registration and confirmation
+are not connection or sandbox success.
+
+After cutover migration, if a runner dies or fails in `starting`, run
+`parang update --status` from
+the cutover-aware tree/launcher for **forward recovery**, not old code against the
+new database. It verifies target schema, clean revision/version, stager, backup
+and recorded operation identities; mismatches fail closed. `update` remains held
+during restart/readiness, and retryable failures remain in `starting`. Legacy
+updater state must first be recovered with its original release; it cannot be
+adopted by this updater. Rollback is supported only within the post-cutover side
+with a matched runtime/database backup; cross-cutover rollback is refused.
+Rollback still protects published heads (`published_before_rollback`); Retry
+cannot intentionally repost one, but an explicit **Queue review** can.
 
 ### Manual shared-database upgrades
 
@@ -1157,12 +1259,18 @@ the independent COMMENT permission column still read by older workers; a new
 control plane migrating the shared database can break their repository reads
 and pre-POST publication fences. Schemas 98–100 add immutable checkout-block
 receipts, purpose-specific notices and display-only mergeability evidence; use
-this same coordinated procedure through schema 100. Mixed-version operation is
+this same coordinated procedure through schema 100. Schema 106 also changes the
+shared capacity contract; follow the cutover constraints above in addition to
+this stop/backup/start ordering. Mixed-version operation is
 not supported. `parang update` already coordinates the user-unit upgrade; for a
 manual upgrade:
 
-1. Record the concurrency target, set it to **0**, and let running reviews finish.
-   Then stop the worker first and the control plane second. Confirm both are
+1. Record every environment's enabled state and lane limit, then set each to
+   **0** lanes or disable it. Local alone is insufficient. Wait for running,
+   reserved and unresolved work to reconcile. On the v0.4.0/schema-105 bootstrap
+   only, use that build's old global zero control to drain; current builds use
+   `env update <id> <revision> --lanes 0`. Then stop the worker first and the
+   control plane second. Confirm both are
    stopped, including any direct foreground instances, before changing the
    checkout or running any new-code command that opens the shared database.
 
@@ -1181,9 +1289,12 @@ manual upgrade:
    and service units if changed, and reload systemd after unit changes. Keep
    both roles stopped throughout; staging one role does not update the other.
 3. Start **only the control plane**, confirm successful migration and stable
-   startup using its status, journal and dashboard, and keep concurrency at 0.
-   Only then start the matching worker, check its status/journal, and restore
-   the recorded concurrency target.
+   startup using its status, journal and dashboard, and keep every environment
+   drained. Only then start the matching worker and check its status/journal.
+   After cutover inspect `env list` and explicitly confirm Local at the chosen
+   capacity with its latest revision; retain any operator pause unless explicitly
+   resuming it. On later upgrades restore recorded per-environment enabled/lanes
+   settings with fresh revisions, then check readiness and available capacity.
 
    ```sh
    systemctl --user start parang.service
@@ -1207,7 +1318,15 @@ waits on failed CI, or on a merge conflict with no checks, is commented on a sec
 time once a build with notices runs again. Never remove migration rows or receipts to force a
 rollback. These steps do not deploy anything automatically.
 
-### Preflight
+### Preflight (historical pre-cutover updater)
+
+> **Historical scope:** this subsection and the following runner, cancellation,
+> recovery, rollback and first-upgrade subsections describe the old updater's
+> scalar contract. Keep them only for matching
+> old releases and their recovery records. They do not authorize current scalar
+> commands, lease-only drain, automatic cross-cutover rollback, or starting old
+> code after migration. Current operators must use
+> [Compute-environment cutover](#compute-environment-cutover) above.
 
 Nothing stops during the preflight and nothing in the running deployment
 changes (it may clone and install the release's source tree and create the
@@ -1252,7 +1371,7 @@ backup directory), and any failure ends the command with its cause:
 Until both units are stopped, the live database is opened only with raw SQLite,
 never with Parang's storage layer, which migrates on open.
 
-### The runner
+### The runner (historical pre-cutover updater)
 
 The update itself runs in the transient user unit `parang-update-<id>`
 (`systemd-run --user --collect`), from the release's source tree. It survives
@@ -1327,7 +1446,7 @@ the control plane is stopping).
 The unit files themselves are not reinstalled. A release that changes them says
 so in its changelog.
 
-### One at a time, cancel, and a runner that dies
+### One at a time, cancel, and a runner that dies (historical pre-cutover updater)
 
 The runner and every error print a remote URL without the credentials in it
 (`https://user:token@…`).
@@ -1372,7 +1491,10 @@ alone takes three); it says so when it starts. If it is interrupted, run
 A plain `parang update` that did such a recovery stops after reporting it; run
 it again to update.
 
-### Rollback
+### Rollback (historical pre-cutover updater)
+
+> This scalar-concurrency procedure is for old builds only. Current rollback is
+> post-cutover-only; see [Compute-environment cutover](#compute-environment-cutover).
 
 `parang update --rollback` returns to the version and the database of a backup
 (normally of a completed update; after a `rollback_failed` update, the backup
@@ -1416,6 +1538,9 @@ published too, so a second rollback does not run them either. Its runner runs fr
 neither tree is changed by the rollback.
 
 ### First upgrade from 0.1.0
+
+> Historical 0.1.0 → 0.2.5 instructions, not a direct route to the current build.
+> Reach v0.4.0/schema 105 before the [current cutover](#compute-environment-cutover).
 
 0.1.0 has no `update`. Clone the release from GitHub next to the current source
 tree, install it, and run `update` from there; the runner then runs from that
@@ -1465,7 +1590,7 @@ These variables, in the shell that runs `parang update`, override its defaults
 | `PARANG_ENV_FILE` | `~/.config/parang/parang.env`. `--env-file` overrides it for that update only; the launcher still selects its file with `PARANG_ENV_FILE`. Neither changes the units' `EnvironmentFile`; configure both installed units for a custom file |
 | `PARANG_UPDATE_SOURCES_DIR` | `~/.local/share/parang/sources` (`--source-root-dir` wins) |
 | `PARANG_UPDATE_BACKUP_DIR` | `~/.local/share/parang/backups` |
-| `PARANG_UPDATE_STATE_DIR` | `~/.local/state/parang/update`. The control plane reads the hold from here too, with the value in its own environment, so an override must also be in `parang.env` |
+| `PARANG_UPDATE_STATE_DIR` | `~/.local/state/parang/update`. Updater state/locks live here; post-cutover admission holds are authoritative in SQLite, not scalar state-file overrides |
 | `PARANG_UPDATE_STAGER` | `~/.local/bin/parang-stage-runtime` |
 | `PARANG_UPDATE_LAUNCHER` | `parang` next to the stager (`~/.local/bin/parang`) |
 | `PARANG_UPDATE_CONTROL_UNIT`, `PARANG_UPDATE_WORKER_UNIT` | `parang.service`, `parang-review-worker.service` |
@@ -1475,6 +1600,12 @@ These variables, in the shell that runs `parang update`, override its defaults
 | `PARANG_UPDATE_POLL_SECONDS` | `2` |
 
 ## Upgrading a schema-82 deployment
+
+> **Historical procedure:** this section targets 0.1.0 → 0.2.5 only, not the
+> current compute-environment release. Its scalar controls and old worker startup
+> assumptions apply only to those builds. Reach v0.4.0/schema 105 before following
+> the current [fresh-process cutover](#compute-environment-cutover); do not run
+> these commands against a current-schema database.
 
 This moves a deployment of the previous release (0.1.0: schema 82, engine
 launched as the `gjc` CLI) to this one (0.2.5: schema 93, sandboxed SDK review
@@ -1899,7 +2030,7 @@ Purpose-safe history rediscovery preserves genuine pre-real-review restore cover
 and normal v2 POST fences rather than treating `blocked.v1` as a reviewed head.
 
 Use the existing [update](#updating), [manual shared-database upgrade](#manual-shared-database-upgrades)
-and [rollback](#rollback) procedures and their commands: hold new starts, drain,
+and [current cutover/rollback](#compute-environment-cutover) procedures and their commands: hold new starts, drain,
 stop both roles, take a consistent backup, qualify an isolated restore, stage the
 matching runtime and check control-plane migration/health before its matching worker.
 Keep production credentials and live workers out of isolated restore qualification;
@@ -1962,6 +2093,11 @@ cleanup procedure is introduced here. This guidance is not a release, deployment
 or full-verification claim.
 
 ## Appendix: upgrading a schema-82 deployment by hand
+
+> **Historical 0.1.0 → 0.2.5 procedure only.** The `runtime concurrency` commands
+> and dashboard scalar below are not present in current builds. For current
+> upgrades use [Compute-environment cutover](#compute-environment-cutover) and
+> [Manual shared-database upgrades](#manual-shared-database-upgrades).
 
 The fallback for "Upgrading a schema-82 deployment": the steps `parang update`
 performs on the user units, and the only way on the system units. Steps 1 to 5

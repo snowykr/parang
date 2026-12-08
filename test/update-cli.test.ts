@@ -67,13 +67,13 @@ test(
     try {
       const check = await cli(["update", "--check", "--env-file", d.envFile], d.deps());
       expect(check).toMatchObject({ exit: 0, stderr: "" });
-      expect(check.stdout).toContain("Running 0.1.0 (");
+      expect(check.stdout).toContain("Running 0.4.0 (");
       expect(check.stdout).toContain(`from ${d.oldRoot}`);
-      expect(check.stdout).toContain("Latest release v0.2.0 (2026-11-20T00:00:00Z): update available");
+      expect(check.stdout).toContain("Latest release v0.5.0 (2026-11-20T00:00:00Z): update available");
       const json = await cli(["update", "--check", "--json"], d.deps());
       expect(JSON.parse(json.stdout)).toMatchObject({
         ok: true,
-        data: { mode: "check", current: { version: "0.1.0" }, latest: { tag: "v0.2.0" }, updateAvailable: true },
+        data: { mode: "check", current: { version: "0.4.0" }, latest: { tag: "v0.5.0" }, updateAvailable: true },
       });
       const missing = await cli(["update", "--check", "--env-file", join(d.root, "absent.env")], d.deps());
       expect(missing.exit).toBe(1);
@@ -135,11 +135,11 @@ test(
       expect(dryRun.stdout).toContain(`ok: ${WORKER}: inactive (the update starts it)`);
       expect(dryRun.stdout).toContain(`ok: ${CONTROL}: active`);
       d.services.units.get(WORKER)!.active = true;
-      expect(dryRun.stdout).toContain(`ok: config validate ${d.configPath} with v0.2.0`);
+      expect(dryRun.stdout).toContain(`ok: config validate ${d.configPath} with v0.5.0`);
       expect(dryRun.stdout).toContain(`ok: migration dry run: schema ${OLD_SCHEMA} -> ${SCHEMA_VERSION} in `);
       expect(dryRun.stdout).toContain("integrity ok, 0 foreign key violation(s)");
       expect(dryRun.stdout).toContain("ok: bun 1.4.2 (>=1.4.0)");
-      expect(dryRun.stdout).toContain("Dry run passed: 0.1.0 -> v0.2.0; nothing was changed");
+      expect(dryRun.stdout).toContain("Dry run passed: 0.4.0 -> v0.5.0; nothing was changed");
       // The target tree exists for the update; the running deployment and the live database are as they were.
       expect(existsSync(join(d.newRoot, "package.json"))).toBe(true);
       expectUntouched(d);
@@ -155,7 +155,7 @@ test(
       // A Bun older than the target's engines.bun is refused before anything stops.
       d.bunVersion = "1.3.9";
       expect((await cli(["update", "--yes"], d.deps())).stderr).toBe(
-        `FAILED: v0.2.0 needs Bun >=1.4.0, but ${FAKE_BUN} is 1.3.9\n`,
+        `FAILED: v0.5.0 needs Bun >=1.4.0, but ${FAKE_BUN} is 1.3.9\n`,
       );
       expectUntouched(d);
     } finally {
@@ -166,20 +166,113 @@ test(
 );
 
 test(
+  "post-cutover remote-only update validates controller config without local provisioning",
+  async () => {
+    for (const [enabled, lanes] of [
+      [0, 4],
+      [1, 0],
+    ] as const) {
+      const d = await makeDeployment({ postCutover: true });
+      try {
+        withDatabase(d.databasePath, (database) => {
+          database
+            .query("UPDATE compute_environments SET enabled = ?, lane_limit = ? WHERE id = 'local'")
+            .run(enabled, lanes);
+          database.exec(`INSERT INTO compute_environments
+            (id,label,kind,enabled,lane_limit,priority,revision,connection_json,created_at,updated_at)
+            VALUES ('remote','Remote','ssh',1,2,0,1,'{"host":"executor"}',datetime('now'),datetime('now'))`);
+        });
+        cloneThisCodeAsRelease(d);
+        d.execOverride = async (argv, options) =>
+          argv[0] === FAKE_BUN && argv[1] === "run" && argv[3] === "config"
+            ? realExec([process.execPath, ...argv.slice(1)], options)
+            : undefined;
+        // Neither a directory from the caller's shell nor an unusable local preset is relevant.
+        d.environment.PARANG_GJC_AGENT_DIR = join(d.root, "shell-agent");
+        for (const agentDir of [undefined, d.agentDir]) {
+          const env = readFileSync(d.envFile, "utf8").replace(/^PARANG_GJC_AGENT_DIR=.*\n/m, "");
+          writeFileSync(d.envFile, `${env}${agentDir === undefined ? "" : `PARANG_GJC_AGENT_DIR=${agentDir}\n`}`);
+          writeFileSync(join(d.agentDir, "models.yml"), "profiles: {}\n");
+          const result = await cli(["update", "--dry-run"], d.deps());
+          expect(result).toMatchObject({ exit: 0, stderr: "" });
+          expect(result.stdout).toContain(`ok: config validate ${d.configPath} with v0.5.0`);
+          expect(result.stdout).toContain("gjc.preset was not checked: PARANG_GJC_AGENT_DIR is not set");
+          const validations = d.execCalls.filter((call) => call.argv[3] === "config");
+          expect(validations.at(-1)?.env?.PARANG_GJC_AGENT_DIR).toBe("");
+        }
+        writeFileSync(d.configPath, "not valid TOML [");
+        const invalid = await cli(["update", "--dry-run"], d.deps());
+        expect(invalid.exit).toBe(1);
+        expect(invalid.stderr).toContain("config validate with v0.5.0 failed");
+        expect(d.services.events).toEqual([]);
+        expect(d.services.sourceRoot()).toBe(d.oldRoot);
+        expect(withDatabase(d.databasePath, schemaVersion)).toBe(SCHEMA_VERSION);
+        expect(
+          withDatabase(d.databasePath, (database) =>
+            database.query("SELECT enabled,lane_limit FROM compute_environments WHERE id='local'").get(),
+          ),
+        ).toEqual({ enabled, lane_limit: lanes });
+      } finally {
+        d.cleanup();
+      }
+    }
+  },
+  T,
+);
+
+test(
+  "update still requires local provisioning for enabled Local capacity and the legacy cutover",
+  async () => {
+    for (const postCutover of [false, true]) {
+      const d = await makeDeployment({ postCutover });
+      try {
+        cloneThisCodeAsRelease(d);
+        d.execOverride = async (argv, options) =>
+          argv[0] === FAKE_BUN && argv[1] === "run" && argv[3] === "config"
+            ? realExec([process.execPath, ...argv.slice(1)], options)
+            : undefined;
+        if (postCutover) {
+          // Holds and absent readiness do not change desired Local capacity.
+          withDatabase(d.databasePath, (database) => database.exec("UPDATE compute_admission_holds SET held = 1"));
+        }
+        const env = readFileSync(d.envFile, "utf8");
+        writeFileSync(d.envFile, env.replace(/^PARANG_GJC_AGENT_DIR=.*\n/m, ""));
+        const missing = await cli(["update", "--dry-run"], d.deps());
+        expect(missing.exit).toBe(1);
+        expect(missing.stderr).toContain("does not set PARANG_GJC_AGENT_DIR");
+        writeFileSync(d.envFile, env);
+        writeFileSync(join(d.agentDir, "models.yml"), "profiles: {}\n");
+        const invalid = await cli(["update", "--dry-run"], d.deps());
+        expect(invalid.exit).toBe(1);
+        expect(invalid.stderr).toContain("config validate with v0.5.0 failed");
+        expect(d.execCalls.filter((call) => call.argv[3] === "config").at(-1)?.env?.PARANG_GJC_AGENT_DIR).toBe(
+          d.agentDir,
+        );
+        expect(d.services.events).toEqual([]);
+        expect(withDatabase(d.databasePath, schemaVersion)).toBe(d.initialSchema);
+      } finally {
+        d.cleanup();
+      }
+    }
+  },
+  T,
+);
+
+test(
   "the release must be newer; an update with linger off needs --foreground; usage errors",
   async () => {
-    const d = await makeDeployment({ versions: ["0.1.0", "0.2.0"], current: "0.2.0" });
+    const d = await makeDeployment({ versions: ["0.4.0", "0.5.0"], current: "0.5.0", postCutover: true });
     try {
       d.services.schemas.set(d.oldRoot, SCHEMA_VERSION);
       const current = await cli(["update", "--yes"], d.deps());
-      expect(current.stdout).toContain("Up to date: 0.2.0 is the latest release (v0.2.0)");
+      expect(current.stdout).toContain("Up to date: 0.5.0 is the latest release (v0.5.0)");
       // Nothing to update, but `parang update` still installs the launcher of the deployed version.
       const launcher = join(d.home, ".local", "bin", "parang");
       expect(current.stdout).toContain(`launcher ${launcher} written: parang runs the deployed version`);
       expect(readFileSync(launcher, "utf8")).toBe(readFileSync(LAUNCHER_SOURCE, "utf8"));
       expect((await cli(["update", "--yes"], d.deps())).stdout).toContain(`launcher ${launcher} is current`);
-      expect((await cli(["update", "--to", "v0.1.0", "--yes"], d.deps())).stderr).toBe(
-        "FAILED: v0.1.0 is not newer than the running 0.2.0; to go back, use parang update --rollback\n",
+      expect((await cli(["update", "--to", "v0.4.0", "--yes"], d.deps())).stderr).toBe(
+        "FAILED: v0.4.0 is not newer than the running 0.5.0; to go back, use parang update --rollback\n",
       );
       d.services.linger = false;
       expect((await cli(["update", "--yes"], d.deps())).stderr).toContain("Linger is off for this user");
@@ -218,9 +311,11 @@ test("update --help says what --rollback, --to and --now do", async () => {
   expect(help).toContain(
     "--rollback restores the backup that made the running deployment, one step back along its history (or --backup <id>)",
   );
-  expect(help).toContain("--to picks a release newer than the running version instead of the latest");
-  expect(help).toContain("a review running under 0.1.0 fails at the stop");
-  expect(help).toContain("a failure at the switch or the start rolls back to the backup automatically");
+  expect(help).toContain("--to selects a specific newer release");
+  expect(help).toContain("schema 105");
+  expect(help).toContain("src/cli/bin.ts");
+  expect(help).toContain("--now");
+  expect(help).toContain("cutover");
   expect(help).toContain("--cancel is accepted while the update is scheduled, holding or draining");
   expect(help).toContain("Queued, running and claim_cancelled reviews of heads published since the backup");
   expect(help).not.toContain("A failure after the stop rolls back");
@@ -255,16 +350,16 @@ test("update help explains launcher installation for updates and rollbacks", asy
   }
 });
 
-/** sources/v0.2.0 as the operator clones it for the bootstrap: this checkout's code, tagged. */
+/** sources/v0.5.0 as the operator clones it for the bootstrap: this checkout's code, tagged. */
 function cloneThisCodeAsRelease(d: Deployment): void {
   const root = d.newRoot;
   mkdirSync(root, { recursive: true });
   for (const entry of ["src", "systemd", "package.json", "bun.lock", "tsconfig.json", "biome.json", ".gitignore"])
     cpSync(resolve(entry), join(root, entry), { recursive: true });
   symlinkSync(resolve("node_modules"), join(root, "node_modules"));
-  // The fixture's release is v0.2.0 whatever version this checkout is at; preflight requires them to match.
+  // The fixture's release is v0.5.0 whatever version this checkout is at; preflight requires them to match.
   const manifest = join(root, "package.json");
-  writeFileSync(manifest, readFileSync(manifest, "utf8").replace(/"version": "[^"]*"/, '"version": "0.2.0"'));
+  writeFileSync(manifest, readFileSync(manifest, "utf8").replace(/"version": "[^"]*"/, '"version": "0.5.0"'));
   const git = (...args: string[]) =>
     execFileSync("git", ["-c", "user.name=Parang Test", "-c", "user.email=test@example.com", ...args], {
       cwd: root,
@@ -272,12 +367,12 @@ function cloneThisCodeAsRelease(d: Deployment): void {
     });
   git("init", "--quiet");
   git("add", ".");
-  git("commit", "--quiet", "-m", "Release 0.2.0");
-  git("tag", "-a", "v0.2.0", "-m", "v0.2.0");
+  git("commit", "--quiet", "-m", "Release 0.5.0");
+  git("tag", "-a", "v0.5.0", "-m", "v0.5.0");
 }
 
 test(
-  "bootstrap: `bun run src/cli/bin.ts update --to v0.2.0` from a hand-cloned target updates a 0.1.0 deployment",
+  "bootstrap: `bun run src/cli/bin.ts update --to v0.5.0` from a hand-cloned target updates a 0.4.0 deployment",
   async () => {
     const d = await makeDeployment();
     try {
@@ -285,7 +380,7 @@ test(
       // The target's own code runs `config validate` and the migration of the copy, with the real Bun.
       d.execOverride = async (argv, options) =>
         argv[0] === FAKE_BUN && argv[1] === "run" ? realExec([process.execPath, ...argv.slice(1)], options) : undefined;
-      const result = await cli(["update", "--to", "v0.2.0", "--yes", "--foreground", "--env-file", d.envFile], {
+      const result = await cli(["update", "--to", "v0.5.0", "--yes", "--foreground", "--env-file", d.envFile], {
         ...d.deps(),
         // The runner the CLI starts attached; it runs from the target tree like `bun run src/cli/bin.ts update --run <id>`.
         runAttached: async (argv, options) => {
@@ -313,9 +408,75 @@ test(
   T,
 );
 
-/** The fixture's v0.2.0 cloned by hand from GitHub, as the bootstrap does: its origin is the GitHub URL. */
+test(
+  "the documented bootstrap entrypoint runs in a fresh cutover-aware CLI process",
+  async () => {
+    const d = await makeDeployment();
+    try {
+      cloneThisCodeAsRelease(d);
+      const preload = join(d.root, "bootstrap-preload.ts");
+      const receipt = join(d.root, "bootstrap-receipt.json");
+      // Only deployment I/O is faked. The new release's actual bin.ts, argument parsing,
+      // initiator protocol and runner execute in a separate process, never the old launcher.
+      writeFileSync(
+        preload,
+        `
+      import { mock } from 'bun:test';
+      import { writeFileSync } from 'node:fs';
+      import { makeDeployment } from ${JSON.stringify(resolve("test/fixtures/update-deployment.ts"))};
+      import { schemaVersion, withDatabase } from ${JSON.stringify(join(d.newRoot, "src/cli/update/live-db.ts"))};
+      const commandPath = ${JSON.stringify(join(d.newRoot, "src/cli/update/command.ts"))};
+      const command = await import(commandPath);
+      const deployment = await makeDeployment();
+      process.on('exit', () => deployment.cleanup());
+      mock.module(commandPath, () => ({ ...command, defaultUpdateDeps: (log) => deployment.deps({
+        codeRoot: ${JSON.stringify(d.newRoot)}, log,
+        runAttached: async (argv) => {
+          const result = await command.runUpdateCommand({ run: argv.at(-1) }, deployment.deps({ log }));
+          writeFileSync(${JSON.stringify(receipt)}, JSON.stringify({
+            state: result.state,
+            schema: withDatabase(deployment.databasePath, schemaVersion),
+            holds: withDatabase(deployment.databasePath, db => db.query('SELECT reason,held FROM compute_admission_holds ORDER BY reason').all()),
+            lanes: withDatabase(deployment.databasePath, db => db.query("SELECT lane_limit FROM compute_environments WHERE id = 'local'").get()),
+          }));
+          return 0;
+        },
+      }) }));
+    `,
+      );
+      const output = execFileSync(
+        process.execPath,
+        ["--preload", preload, join(d.newRoot, "src/cli/bin.ts"), "update", "--yes", "--foreground", "--json"],
+        {
+          encoding: "utf8",
+          env: { ...process.env, PARANG_ENV_FILE: d.envFile },
+          timeout: 60_000,
+        },
+      );
+      expect(JSON.parse(output)).toMatchObject({
+        ok: true,
+        data: { state: { updaterProtocol: 2, outcome: "completed" } },
+      });
+      expect(JSON.parse(readFileSync(receipt, "utf8"))).toMatchObject({
+        state: { updaterProtocol: 2, current: { version: "0.4.0", schemaVersion: 105 }, outcome: "completed" },
+        schema: SCHEMA_VERSION,
+        lanes: { lane_limit: 0 },
+        holds: [
+          { reason: "local_confirmation", held: 1 },
+          { reason: "operator_pause", held: 0 },
+          { reason: "update", held: 0 },
+        ],
+      });
+    } finally {
+      d.cleanup();
+    }
+  },
+  T,
+);
+
+/** The fixture's v0.5.0 cloned by hand from GitHub, as the bootstrap does: its origin is the GitHub URL. */
 function handCloneRelease(d: Deployment, root: string): void {
-  execFileSync("git", ["-c", "advice.detachedHead=false", "clone", "--quiet", "--branch", "v0.2.0", d.remote, root], {
+  execFileSync("git", ["-c", "advice.detachedHead=false", "clone", "--quiet", "--branch", "v0.5.0", d.remote, root], {
     stdio: "ignore",
   });
   execFileSync("git", ["-C", root, "remote", "set-url", "origin", GITHUB_URL], { stdio: "ignore" });
@@ -323,7 +484,7 @@ function handCloneRelease(d: Deployment, root: string): void {
 const GITHUB_URL = "https://github.com/acme/parang.git";
 
 test(
-  "production layout: a dirty 0.1.0 tree whose origin is a local directory, without PARANG_UPDATE_REPOSITORY: check, dry run, update, rollback, update again",
+  "production layout: a dirty 0.4.0 tree whose origin is a local directory: bootstrap, reject rollback, remain current",
   async () => {
     const d = await makeDeployment();
     try {
@@ -344,22 +505,23 @@ test(
       };
       const check = await cli(["update", "--check"], deps);
       expect(check).toMatchObject({ exit: 0, stderr: "" });
-      expect(check.stdout).toContain("Latest release v0.2.0 (2026-11-20T00:00:00Z): update available");
-      const dryRun = await cli(["update", "--dry-run", "--to", "v0.2.0"], deps);
+      expect(check.stdout).toContain("Latest release v0.5.0 (2026-11-20T00:00:00Z): update available");
+      const dryRun = await cli(["update", "--dry-run", "--to", "v0.5.0"], deps);
       expect(dryRun).toMatchObject({ exit: 0, stderr: "" });
-      expect(dryRun.stdout).toContain("ok: release v0.2.0 of acme/parang");
-      expect(dryRun.stdout).toContain("Dry run passed: 0.1.0 -> v0.2.0; nothing was changed");
-      for (const [argv, settled] of [
-        [["update", "--yes", "--foreground"], "new"],
-        [["update", "--rollback", "--yes", "--foreground"], "old"],
-        [["update", "--yes", "--foreground"], "new"],
-      ] as const) {
-        const run = await cli(argv, deps);
-        expect(run.stderr).toBe("");
-        expect(run.exit).toBe(0);
-        expect(run.stdout).toContain(": completed");
-        expectSettled(d, settled);
-      }
+      expect(dryRun.stdout).toContain("ok: release v0.5.0 of acme/parang");
+      expect(dryRun.stdout).toContain("Dry run passed: 0.4.0 -> v0.5.0; nothing was changed");
+      const run = await cli(["update", "--yes", "--foreground"], deps);
+      expect(run.stderr).toBe("");
+      expect(run.exit).toBe(0);
+      expect(run.stdout).toContain(": completed");
+      expectSettled(d, "new");
+      const rollback = await cli(["update", "--rollback", "--yes", "--foreground"], deps);
+      expect(rollback.exit).toBe(1);
+      expect(rollback.stderr).toContain("Rollback across the compute-environment schema cutover");
+      const again = await cli(["update", "--yes", "--foreground"], deps);
+      expect(again.exit).toBe(0);
+      expect(again.stdout).toContain("Up to date");
+      expectSettled(d, "new");
       const releases = d.execCalls.filter((call) => call.argv[0] === "gh" && call.argv[1] === "api");
       expect(releases.length).toBeGreaterThan(0);
       for (const call of releases) expect(call.argv[2]).toStartWith("repos/acme/parang/releases/");
@@ -385,7 +547,7 @@ test(
           mkdirSync(cliRoot);
           writeFileSync(
             join(cliRoot, "package.json"),
-            JSON.stringify({ name: "parang", version: "0.2.0", repository: { type: "git", url: GITHUB_URL } }),
+            JSON.stringify({ name: "parang", version: "0.5.0", repository: { type: "git", url: GITHUB_URL } }),
           );
         }
         const clones: string[] = [];
@@ -408,7 +570,7 @@ test(
           continue;
         }
         expect(dryRun).toMatchObject({ exit: 0, stderr: "" });
-        expect(dryRun.stdout).toContain("ok: release v0.2.0 of acme/parang");
+        expect(dryRun.stdout).toContain("ok: release v0.5.0 of acme/parang");
         expect(clones).toEqual([GITHUB_URL]);
         expect(existsSync(join(d.newRoot, "package.json"))).toBe(true);
       } finally {
@@ -494,7 +656,7 @@ test("the PARANG_SOURCE_ROOT line the switch writes reads back as written; the f
   try {
     const env = join(directory, "parang.env");
     writeFileSync(env, "# c\nPARANG_SOURCE_ROOT=/old\nPARANG_GITHUB_USER_TOKEN=secret\n", { mode: 0o600 });
-    for (const root of ["/new root/$x", '/a "quoted" \\ `tree`', "/plain/v0.2.0"]) {
+    for (const root of ["/new root/$x", '/a "quoted" \\ `tree`', "/plain/v0.5.0"]) {
       await setSourceRoot(env, root);
       expect(parseEnvFile(readFileSync(env, "utf8")).get("PARANG_SOURCE_ROOT")).toBe(root);
       expect(parseEnvFile(readFileSync(env, "utf8")).get("PARANG_GITHUB_USER_TOKEN")).toBe("secret");
@@ -541,7 +703,7 @@ test(
 test("the runner's PATH drops what `bun run` added to it", () => {
   expect(
     runnerPath(
-      "/home/u/sources/v0.2.0/node_modules/.bin:/tmp/bun-node-1a2b3c:/home/u/.bun/bin:/usr/local/bin:/usr/bin:/bin",
+      "/home/u/sources/v0.5.0/node_modules/.bin:/tmp/bun-node-1a2b3c:/home/u/.bun/bin:/usr/local/bin:/usr/bin:/bin",
     ),
   ).toBe("/home/u/.bun/bin:/usr/local/bin:/usr/bin:/bin");
   expect(runnerPath(undefined)).toBe("/usr/local/bin:/usr/bin:/bin");

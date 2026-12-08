@@ -4,6 +4,7 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ParangDatabase } from "../src/storage/database.js";
+import { SCHEMA_VERSION } from "../src/storage/schema.js";
 
 // Fresh schemas commit many migrations to disk; CI filesystem latency is not
 // the behavior under test. Lock and reopening latency assertions remain strict.
@@ -174,6 +175,117 @@ test("busy transaction bodies roll back once and are never retried", () => {
     database.close();
   }
 });
+
+test.each([
+  { emptyWal: false, synchronized: true },
+  { emptyWal: true, synchronized: true },
+  { emptyWal: false, synchronized: false },
+])(
+  "concurrent fresh initialization preserves provenance and applies each migration once (empty WAL=$emptyWal, barriers=$synchronized)",
+  async ({ emptyWal, synchronized }) => {
+    const directory = mkdtempSync(join(tmpdir(), "parang-database-concurrent-startup-"));
+    const path = join(directory, "state.sqlite");
+    if (emptyWal) {
+      const empty = new Database(path);
+      empty.exec("PRAGMA journal_mode = WAL");
+      empty.close();
+    }
+    const children = Array.from({ length: synchronized ? 2 : 4 }, (_, index) =>
+      Bun.spawn(
+        [
+          process.execPath,
+          "-e",
+          `import { existsSync, writeFileSync } from "node:fs";
+           import { ParangDatabase } from ${JSON.stringify(new URL("../src/storage/database.ts", import.meta.url).href)};
+           const transaction = ParangDatabase.prototype.transaction;
+           let calls = 0;
+           ParangDatabase.prototype.transaction = function (operation) {
+             calls++;
+             if (${synchronized} && calls <= 2) {
+               writeFileSync(process.env.PARANG_TEST_BARRIER + "-ready-${index}-" + calls, "ready");
+               const deadline = Date.now() + 10_000;
+               while (!existsSync(process.env.PARANG_TEST_BARRIER + "-release-" + calls)) {
+                 if (Date.now() >= deadline) throw new Error("startup barrier timed out");
+                 Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+               }
+             }
+             return transaction.call(this, operation);
+           };
+           const database = new ParangDatabase(process.env.PARANG_TEST_DATABASE_PATH);
+           database.close();`,
+        ],
+        {
+          env: { ...process.env, PARANG_TEST_DATABASE_PATH: path, PARANG_TEST_BARRIER: join(directory, "barrier") },
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      ),
+    );
+    try {
+      // Force both the absent-history initialization race and a stale migration
+      // list: neither process can start migration 1 until both have read history.
+      for (const phase of synchronized ? [1, 2] : []) {
+        await until(() => [0, 1].every((index) => existsSync(join(directory, `barrier-ready-${index}-${phase}`))));
+        writeFileSync(join(directory, `barrier-release-${phase}`), "release");
+      }
+      for (const child of children) {
+        const stderr = await new Response(child.stderr).text();
+        expect({ exitCode: await child.exited, stderr }).toEqual({ exitCode: 0, stderr: "" });
+      }
+      const database = new ParangDatabase(path);
+      try {
+        expect(
+          database.sqlite.query("SELECT count(*) AS count, max(version) AS version FROM schema_migrations").get(),
+        ).toEqual({ count: SCHEMA_VERSION, version: SCHEMA_VERSION });
+        expect(database.sqlite.query("SELECT lane_limit FROM compute_environments WHERE id = 'local'").get()).toEqual({
+          lane_limit: 3,
+        });
+        expect(
+          database.sqlite.query("SELECT held FROM compute_admission_holds WHERE reason = 'local_confirmation'").get(),
+        ).toEqual({ held: 0 });
+        expect(
+          database.sqlite.query("SELECT name FROM sqlite_master WHERE name = 'fresh_install_provenance'").get(),
+        ).toBeNull();
+        expect(database.sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
+      } finally {
+        database.close();
+      }
+    } finally {
+      for (const child of children) child.kill();
+      await Promise.all(children.map((child) => child.exited));
+      rmSync(directory, { recursive: true, force: true });
+    }
+  },
+  fileDatabaseTestTimeoutMs,
+);
+
+test.each(["user_version", "unrelated_table"])(
+  "initialization without migration history does not infer fresh provenance from %s",
+  (evidence) => {
+    const directory = mkdtempSync(join(tmpdir(), "parang-database-existing-startup-"));
+    const path = join(directory, "state.sqlite");
+    const existing = new Database(path);
+    existing.exec(evidence === "user_version" ? "PRAGMA user_version = 1" : "CREATE TABLE unrelated (value INTEGER)");
+    existing.close();
+    let database: ParangDatabase | undefined;
+    try {
+      database = new ParangDatabase(path);
+      expect(database.sqlite.query("SELECT lane_limit FROM compute_environments WHERE id = 'local'").get()).toEqual({
+        lane_limit: 0,
+      });
+      expect(
+        database.sqlite.query("SELECT held FROM compute_admission_holds WHERE reason = 'local_confirmation'").get(),
+      ).toEqual({ held: 1 });
+      expect(
+        database.sqlite.query("SELECT name FROM sqlite_master WHERE name = 'fresh_install_provenance'").get(),
+      ).toBeNull();
+    } finally {
+      database?.close();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  },
+  fileDatabaseTestTimeoutMs,
+);
 
 test(
   "reopening an established WAL database does not wait for another writer's transaction",

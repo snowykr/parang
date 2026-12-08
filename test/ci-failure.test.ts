@@ -17,6 +17,7 @@ import {
 import type { CiObservation } from "../src/workers/ci-gate.js";
 import { processCiObservation } from "../src/workers/ci-gate.js";
 import { runOneReview } from "../src/workers/scheduler.js";
+import { markLocalReady, setLocalLaneLimit } from "./fixtures/compute-environment.js";
 import { activeReviewJobs, seedRepositories } from "./fixtures/repositories.js";
 
 const repositoryConfig = {
@@ -41,6 +42,7 @@ test("CI ingress preserves captured policy context with or without an admission 
     const database = new ParangDatabase(":memory:");
     try {
       const repositories = new Repositories(database);
+      markLocalReady(repositories);
       const capturedPolicy = { reviewConfigId: repository.reviewConfigId, policyDigest: "f".repeat(64) };
       repositories.upsertRepository({ ...repository, requirePassedCi: true, ...capturedPolicy });
       const observation: CiObservation = {
@@ -226,6 +228,7 @@ test("stale CI policy observations remain evidence without mutating current-poli
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     const policyA = { reviewConfigId: "a".repeat(64), policyDigest: "d".repeat(64) };
     const policyB = { reviewConfigId: "b".repeat(64), policyDigest: "e".repeat(64) };
     repositories.upsertRepository({ ...repository, ...policyA, requirePassedCi: true });
@@ -461,6 +464,7 @@ test("claim selection does not fall back past a compatible wrong-head or unknown
     const database = new ParangDatabase(":memory:");
     try {
       const repositories = new Repositories(database);
+      markLocalReady(repositories);
       repositories.upsertRepository({ ...repository, ...policy, requirePassedCi: true });
       const requestEpoch = "2026-09-02T00:00:00.000Z";
       repositories.upsertReviewRequest({
@@ -534,6 +538,7 @@ test("compatible current-policy CI cannot authorize an older-digest queued job",
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     const oldPolicy = { reviewConfigId: "a".repeat(64), policyDigest: "d".repeat(64) };
     const currentPolicy = { reviewConfigId: oldPolicy.reviewConfigId, policyDigest: "e".repeat(64) };
     repositories.upsertRepository({ ...repository, ...oldPolicy, requirePassedCi: true });
@@ -591,10 +596,11 @@ test("foreign-policy revocations neither alter fresh-pass authority nor hide run
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     const policyA = { reviewConfigId: repository.reviewConfigId, policyDigest: "d".repeat(64) };
     const policyB = { reviewConfigId: repository.reviewConfigId, policyDigest: "e".repeat(64) };
     repositories.upsertRepository({ ...repository, ...policyB, requirePassedCi: true });
-    repositories.setDashboardConcurrencyTarget(1);
+    setLocalLaneLimit(repositories, 1);
 
     const queuePassedJob = (pullRequestNumber: number, requestEpoch: string, seedRequest = true) => {
       if (seedRequest)
@@ -683,10 +689,11 @@ for (const authority of ["assignment", "manual"] as const) {
       const database = new ParangDatabase(":memory:");
       try {
         const repositories = new Repositories(database);
+        markLocalReady(repositories);
         const policyD1 = { reviewConfigId: repository.reviewConfigId, policyDigest: "d".repeat(64) };
         const policyD2 = { ...policyD1, policyDigest: "e".repeat(64) };
         repositories.upsertRepository({ ...repository, ...policyD1, requirePassedCi: true });
-        repositories.setDashboardConcurrencyTarget(0);
+        setLocalLaneLimit(repositories, 0);
 
         const queuePassedJob = (
           pullRequestNumber: number,
@@ -738,7 +745,7 @@ for (const authority of ["assignment", "manual"] as const) {
 
         const first = queuePassedJob(7, policyD1, authority);
         expect(repositories.claimNextReviewJob()).toBeNull();
-        repositories.setDashboardConcurrencyTarget(1);
+        setLocalLaneLimit(repositories, 1);
         const running = repositories.claimNextReviewJob();
         if (!running?.claimToken) throw new Error("expected D1 review claim");
         expect(running).toMatchObject({
@@ -803,9 +810,9 @@ for (const authority of ["assignment", "manual"] as const) {
           });
         }
         expect(repositories.hasLiveReviewClaim(running.id, running.claimToken)).toBeFalse();
-        repositories.setDashboardConcurrencyTarget(0);
+        setLocalLaneLimit(repositories, 0);
         expect(repositories.claimNextReviewJob()).toBeNull();
-        repositories.setDashboardConcurrencyTarget(1);
+        setLocalLaneLimit(repositories, 1);
         expect(repositories.claimNextReviewJob()).toMatchObject({
           id: second.id,
           state: "RUNNING",
@@ -822,6 +829,7 @@ test("same-config stale digest edits cannot replace current job or publication a
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     const currentPolicy = { reviewConfigId: repository.reviewConfigId, policyDigest: "e".repeat(64) };
     const requestEpoch = "2026-09-01T00:00:00.000Z";
     repositories.upsertRepository({ ...repository, ...currentPolicy, requirePassedCi: true });
@@ -974,6 +982,7 @@ test("a repeated same-head CI failure updates status without publishing a review
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     repositories.upsertRepository({ ...repository, useWebhook: true });
     repositories.upsertReviewRequest({
       requestAuthority: "assignment",
@@ -1059,6 +1068,7 @@ test("FAILED and a later PASSED leave a claimed same-head review running without
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     repositories.upsertRepository(repository);
     recordSealedCi(repositories, "PASSED");
     const running = repositories.claimNextReviewJob();
@@ -1090,6 +1100,7 @@ test("an operator stop blocks CI rediscovery of the stopped head; a later head i
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     seedRepositories(repositories, [{ ...repositoryConfig, requirePassedCi: false }]);
     const original = sealedCiObservation(repositories, "PASSED");
     repositories.upsertReviewRequest({
@@ -1138,6 +1149,7 @@ test("PENDING and stale observations never publish a CI verdict", async () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     repositories.upsertRepository({ ...repository, useWebhook: true });
     let publications = 0;
     const observations: Array<CiObservation | undefined> = [
@@ -1183,6 +1195,7 @@ test("cancelled CI observations are recorded without attempting to queue a revie
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     repositories.upsertRepository({ ...repository, useWebhook: true });
     const runtime = {
       automaticReviewEligibility: async () => ({
@@ -1224,6 +1237,7 @@ test("an in-progress check defers review until the exact head has no running che
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     seedRepositories(repositories, [{ ...repositoryConfig, requirePassedCi: false }]);
     repositories.upsertReviewRequest({
       requestAuthority: "assignment",
@@ -1257,6 +1271,7 @@ test("a fresh review request requeues a failed review even when CI failed", () =
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     seedRepositories(repositories, [{ ...repositoryConfig, requirePassedCi: false }]);
     repositories.upsertReviewRequest({
       requestAuthority: "assignment",
@@ -1300,6 +1315,7 @@ test("current request evidence is carried into pending FAILED CI admission", () 
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
+    markLocalReady(repositories);
     seedRepositories(repositories, [{ ...repositoryConfig, requirePassedCi: false }]);
     repositories.upsertReviewRequest({
       requestAuthority: "assignment",

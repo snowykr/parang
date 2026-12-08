@@ -15,6 +15,7 @@ import {
 import { persistCiObservationSnapshot, processCiObservation } from "../src/workers/ci-gate.js";
 import { type PublicationDependencies, publishReview } from "../src/workers/publication.js";
 import { runOneReview } from "../src/workers/scheduler.js";
+import { markLocalReady } from "./fixtures/compute-environment.js";
 import { seedRepositories } from "./fixtures/repositories.js";
 
 const headSha = "a".repeat(40);
@@ -416,6 +417,7 @@ test("CI polling persists PENDING before scheduling exactly one PASSED current-h
     ]);
 
     expect(processCiObservation(repositories, sealedObservation(repositories, "PENDING")).job).toBeNull();
+    markLocalReady(repositories);
     expect(repositories.claimNextReviewJob()).toBeNull();
     const scheduled = processCiObservation(repositories, sealedObservation(repositories, "PASSED")).job;
     expect(scheduled).toMatchObject({ repositoryId: "repo-1", pullRequestNumber: 7, headSha, state: "QUEUED" });
@@ -441,6 +443,7 @@ test("an unposted owner-confirmation verdict fails its durable job for explicit 
     ]);
     const job = processCiObservation(repositories, sealedObservation(repositories, "PASSED")).job!;
 
+    markLocalReady(repositories);
     expect(
       await runOneReview(repositories, async () => ({
         verdict: "OWNER_CONFIRMATION_REQUIRED",
@@ -478,6 +481,7 @@ test("untyped review failures are terminal because lane retry is tree-local", as
       throw new Error(failureMessage);
     };
 
+    markLocalReady(repositories);
     await expect(runOneReview(repositories, fail)).rejects.toThrow("transient review failure");
     expect(
       database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(job.id)
@@ -538,6 +542,7 @@ test("a submitted GJC review completes the job without inventing a verdict", asy
       retry: "none",
       phase: "agent",
     } as const;
+    markLocalReady(repositories);
     expect(
       await runOneReview(repositories, async () => ({
         detail: completion.detail,
@@ -587,6 +592,7 @@ test("aborted review generation becomes terminally cancelled without retry", asy
       },
     ]);
     const job = processCiObservation(repositories, sealedObservation(repositories, "PASSED")).job!;
+    markLocalReady(repositories);
     await expect(
       runOneReview(repositories, async () => {
         throw new DOMException("cancelled", "AbortError");
@@ -638,6 +644,7 @@ test("only an exact-head formal review can settle queued work", () => {
     repositories.clearReviewRequest("repo-1", 7, "verified removal", headSha);
     // A cleared request projection is visibility-only: already admitted work
     // stays claimable until positive lifecycle evidence cancels it.
+    markLocalReady(repositories);
     expect(repositories.claimNextReviewJob()).toMatchObject({ id: job.id, state: "RUNNING" });
   } finally {
     database.close();
@@ -672,6 +679,7 @@ test.each([true, false])("CI approval waiting does not change admission when CI 
       expect(stored).toEqual({ ci_approval_waiting: ciApprovalWaiting ? 1 : 0 });
       const pendingCards = repositories.dashboardStatus().cards ?? [];
       const passed = processCiObservation(repositories, sealedObservation(repositories, "PASSED")).job;
+      markLocalReady(repositories);
       return {
         pending: pending === null ? null : { state: pending.state, ciFingerprint: pending.ciFingerprint },
         pendingCards: pendingCards.map((card) => ({ kind: card.kind, lane: card.lane, tag: card.tag })),

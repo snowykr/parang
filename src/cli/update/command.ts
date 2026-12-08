@@ -4,10 +4,17 @@ import { mkdir, readFile, rm, stat, statfs, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { acquireNativeFileLock } from "../../runtime/native-child-process.js";
 import { parangRevision } from "../../version.js";
-import { type BackupMeta, readBackup, readHead, readPublishedHeads } from "./backups.js";
+import { BACKUP_DATABASE, type BackupMeta, readBackup, readHead, readPublishedHeads } from "./backups.js";
 import { readEnvFile } from "./env-file.js";
 import { launcherNote } from "./launcher.js";
-import { schemaVersion, vacuumInto, withDatabase } from "./live-db.js";
+import {
+  assertSameCutoverSchema,
+  BOOTSTRAP_SCHEMA,
+  COMPUTE_CUTOVER_SCHEMA,
+  schemaVersion,
+  vacuumInto,
+  withDatabase,
+} from "./live-db.js";
 import { type RunnerDeps, recoverUpdate, runRollback, runUpdate } from "./runner.js";
 import {
   describeSource,
@@ -23,6 +30,7 @@ import {
   withoutCredentials,
 } from "./source-tree.js";
 import {
+  assertCutoverAwareState,
   cancelPath,
   isTerminal,
   listStates,
@@ -293,6 +301,14 @@ async function preflight(
   await runChecked(exec, ["gh", "auth", "status"], "gh auth status");
   checks.push("gh: authenticated");
   const current = await currentSource(deployment);
+  if (current.schemaVersion < COMPUTE_CUTOVER_SCHEMA) {
+    if (current.schemaVersion !== BOOTSTRAP_SCHEMA || current.version !== "0.4.0")
+      throw new UpdateError(
+        "The only supported pre-cutover bootstrap is v0.4.0/schema 105; start a fresh process: bun run /absolute/new-tree/src/cli/bin.ts update --env-file /absolute/parang.env --yes",
+      );
+    if (options.now)
+      throw new UpdateError("--now is unsupported across the compute cutover; the v0.4.0 bootstrap must drain cleanly");
+  }
   const { remote, slug, release } = await findRelease(deps, deployment, options.to);
   checks.push(`release ${release.tag} of ${slug}`);
   if (Bun.semver.order(release.version, current.version) <= 0) {
@@ -328,8 +344,21 @@ async function preflight(
       `${deployment.backupsDir} has ${Math.floor(free / 2 ** 20)} MiB free; the copies need ${Math.ceil(needed / 2 ** 20)} MiB`,
     );
   checks.push(`disk: ${Math.floor(free / 2 ** 20)} MiB free`);
-  if (deployment.agentDir === undefined)
-    throw new UpdateError(`${deployment.envFile} does not set PARANG_GJC_AGENT_DIR, which the review worker needs`);
+  // Desired Local capacity, not transient readiness or an admission hold, determines whether
+  // local provisioning is required. The legacy bootstrap remains local-only.
+  const needsLocalProvisioning =
+    current.schemaVersion < COMPUTE_CUTOVER_SCHEMA ||
+    withDatabase(deployment.databasePath, (database) => {
+      const local = database
+        .query<{ enabled: number; lane_limit: number }, []>(
+          "SELECT enabled, lane_limit FROM compute_environments WHERE id = 'local' AND kind = 'local' AND removed_at IS NULL",
+        )
+        .get();
+      if (!local) throw new UpdateError("The database has no Local compute environment");
+      return local.enabled === 1 && local.lane_limit > 0;
+    });
+  if (needsLocalProvisioning && deployment.agentDir === undefined)
+    throw new UpdateError(`${deployment.envFile} does not set PARANG_GJC_AGENT_DIR, which Local execution needs`);
   const run = (args: readonly string[], what: string, env: Record<string, string | undefined> = {}) =>
     runChecked(exec, [deployment.bun, "run", "src/cli/bin.ts", ...args, "--json"], what, {
       cwd: targetRoot,
@@ -337,13 +366,17 @@ async function preflight(
     });
   const validation = JSON.parse(
     await run(["config", "validate", deployment.configPath], `config validate with ${release.tag}`, {
-      PARANG_GJC_AGENT_DIR: deployment.agentDir,
+      // Clear even a stale deployment/shell directory: only the controller configuration applies
+      // while Local is disabled or has zero desired lanes. Remote presets are checked on executors.
+      PARANG_GJC_AGENT_DIR: needsLocalProvisioning ? deployment.agentDir : "",
     }),
   ) as { data: { warnings: string[] } };
   checks.push(`config validate ${deployment.configPath} with ${release.tag}`);
   const migration = await migrateCopy(deployment, (copy) =>
     run(["db", "migrate-copy", copy], `the migration dry run with ${release.tag}`),
   );
+  if (migration.toVersion < COMPUTE_CUTOVER_SCHEMA)
+    throw new UpdateError("The target must support the compute-environment schema (106 or newer)");
   checks.push(
     `migration dry run: schema ${migration.fromVersion} -> ${migration.toVersion} in ${migration.durationMs} ms, integrity ${migration.integrity}, ${migration.foreignKeyViolations} foreign key violation(s)`,
   );
@@ -429,6 +462,7 @@ async function recoverIfOrphaned(
   state: UpdateState,
 ): Promise<UpdateState | undefined> {
   if (isTerminal(state)) return state;
+  assertCutoverAwareState(state);
   if (isStarting(state)) return undefined;
   const release = await tryUpdateLock(deps, stateDir, `recovery of ${state.id} (pid ${process.pid})`);
   if (release === undefined) return undefined;
@@ -452,6 +486,7 @@ async function recoverIfOrphaned(
 async function settleUnfinished(deps: UpdateDeps, stateDir: string): Promise<UpdateState[]> {
   const recovered: UpdateState[] = [];
   for (const state of (await listStates(stateDir)).filter((candidate) => !isTerminal(candidate))) {
+    assertCutoverAwareState(state);
     if (isStarting(state))
       throw new UpdateError(
         `${state.kind === "update" ? "Update" : "Rollback"} ${state.id} is starting; follow it with parang update --status`,
@@ -622,6 +657,7 @@ async function prepareUpdate(
   const id = newUpdateId(at);
   const state: UpdateState = {
     format: 1,
+    updaterProtocol: 2,
     id,
     kind: "update",
     phase: "scheduled",
@@ -675,6 +711,13 @@ async function prepareRollback(
       `The source tree of backup ${backup.id}, ${backup.previous.sourceRoot}, is at ${revision?.slice(0, 12) ?? "an unknown revision"}, not at the recorded ${backup.previous.revision.slice(0, 12)}; check out ${backup.previous.revision} there first`,
     );
   const current = await currentSource(deployment);
+  assertSameCutoverSchema(current.schemaVersion, backup.previous.schemaVersion);
+  const backupSchema = withDatabase(join(deployment.backupsDir, backup.id, BACKUP_DATABASE), schemaVersion);
+  assertSameCutoverSchema(current.schemaVersion, backupSchema);
+  if (backupSchema !== backup.previous.schemaVersion)
+    throw new UpdateError("The backup database schema does not match its recorded metadata");
+  if (current.schemaVersion < COMPUTE_CUTOVER_SCHEMA)
+    throw new UpdateError("The cutover-aware updater supports --rollback only within schema 106 or newer");
   await confirmOrRefuse(
     deps,
     options,
@@ -683,6 +726,7 @@ async function prepareRollback(
   const at = new Date();
   const state: UpdateState = {
     format: 1,
+    updaterProtocol: 2,
     id: newUpdateId(at),
     kind: "rollback",
     phase: "scheduled",
@@ -710,6 +754,9 @@ function requireCompleted(state: UpdateState): UpdateState {
 async function runScheduled(deps: UpdateDeps, stateDir: string, id: string): Promise<UpdateState> {
   const state = await readState(stateDir, id);
   if (isTerminal(state)) return state;
+  assertCutoverAwareState(state);
+  if (state.kind === "rollback")
+    assertSameCutoverSchema(withDatabase(state.settings.databasePath, schemaVersion), state.target.schemaVersion);
   // A command or a --status recovery may hold the lock for a moment (the command until just before it starts this runner).
   const release = await takeUpdateLock(deps, stateDir, `${state.kind} ${id} (runner pid ${process.pid})`, 10_000);
   try {
@@ -742,6 +789,7 @@ async function cancel(deps: UpdateDeps, stateDir: string, id?: string): Promise<
   const state = id === undefined ? await newestUnfinished(stateDir) : await readState(stateDir, id);
   if (state === undefined) throw new UpdateError("There is no unfinished update to cancel");
   if (isTerminal(state)) throw new UpdateError(`${state.kind} ${state.id} already ended: ${state.outcome}`);
+  assertCutoverAwareState(state);
   // The request comes first, so that a runner that died before it ends cancelled when it is recovered.
   if (CANCELLABLE.has(state.phase)) await writeFile(cancelPath(stateDir, state.id), "");
   const recovered = await recoverIfOrphaned(deps, stateDir, state);

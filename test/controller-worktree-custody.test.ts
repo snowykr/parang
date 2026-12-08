@@ -4,6 +4,7 @@ import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js"
 import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
+import { markLocalReady } from "./fixtures/compute-environment.js";
 
 const repositoryConfig = {
   id: "custody-repository",
@@ -34,6 +35,7 @@ function runningFixture() {
     projectionDigest: description.projection.projectionDigest,
   });
   if (!queued) throw new Error("expected queued job");
+  markLocalReady(repositories);
   const job = repositories.claimNextReviewJob();
   if (!job) throw new Error("expected running job");
   const identity = {

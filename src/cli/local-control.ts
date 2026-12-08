@@ -2,6 +2,11 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { ConfigError, loadConfigFile } from "../config/load.js";
+import {
+  createEnvironmentControls,
+  executeEnvironmentOperation,
+  isEnvironmentOperation,
+} from "../control/environments.js";
 import { ControlError, type ControlOperation, type ControlService } from "../control/protocol.js";
 import { createControlService } from "../control/service.js";
 import type { GhGateway } from "../github-user/gh-gateway.js";
@@ -9,6 +14,7 @@ import { notificationTargetsConfigured } from "../notifications/outbox.js";
 import { redactLogFields } from "../observability/logger.js";
 import { gjcReviewPolicyDigest } from "../runtime/gjc-review-session.js";
 import { createProductionControlRuntime } from "../runtime/production.js";
+import { ComputeEnvironmentStore } from "../storage/compute-environments.js";
 import { createControlReviewReader } from "../storage/control-reviews.js";
 import { DatabaseSchemaError, ParangDatabase } from "../storage/database.js";
 import { Repositories } from "../storage/repositories.js";
@@ -95,6 +101,18 @@ async function executeLocally(
     throw new ConfigError(
       "PARANG_DATABASE_PATH must be set: run on the deployment host (its environment file is read from PARANG_ENV_FILE or ~/.config/parang/parang.env), or pass --endpoint for a remote daemon",
     );
+  if (isEnvironmentOperation(operation)) {
+    const database = ParangDatabase.openExisting(databasePath);
+    try {
+      return await executeEnvironmentOperation(
+        createEnvironmentControls(new ComputeEnvironmentStore(database)),
+        operation,
+        input,
+      );
+    } finally {
+      database.close();
+    }
+  }
   // The daemon's GitHub account, which the operations that read GitHub use as the daemon does.
   if (!environment.PARANG_GITHUB_USER_TOKEN && options.gateway === undefined)
     throw new ConfigError("PARANG_GITHUB_USER_TOKEN must be set, as in the environment file of the units");

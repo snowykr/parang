@@ -2,7 +2,7 @@
 # PARANG_GITHUB_USER_TOKEN, not this file.
 # Notification targets are set in parang.env (PARANG_DISCORD_WEBHOOK_URL and friends).
 # Repositories, their settings and review concurrency live in the database: manage
-# them on the dashboard, or with `parang repo ...` and `parang runtime concurrency ...`
+# them on the dashboard, or with `parang repo ...` and `parang env ...`
 # on the deployment host. This file does not hold them.
 # Auto self-review (autoSelfReview) defaults ON for new registrations. Its
 # introductory migration initialized existing rows ON; later upgrades preserve
@@ -28,9 +28,9 @@
 # their captured preset. Use atomic file
 # replacement: unreadable/invalid configuration fails execution rather than
 # silently using the previous preset. GJC rejects unavailable profile names.
-# The review worker refuses to start when gjc.preset is not a profile of
-# PARANG_GJC_AGENT_DIR; `parang config validate` checks it too when that
-# variable is set.
+# An unavailable gjc.preset blocks the affected executor, not the queue or
+# other ready executors. `parang config validate` checks the preset when
+# PARANG_GJC_AGENT_DIR is set.
 # Preset-only changes do not change admission policy or reopen completed work.
 # The preset is the only setting a new execution takes from the file. The
 # worker also rereads it at the start of each execution and again just before

@@ -29,6 +29,7 @@ import {
 } from "../src/storage/repository-types.js";
 import { RepositoryWork } from "../src/storage/repository-work.js";
 import { migrations, SCHEMA_VERSION } from "../src/storage/schema.js";
+import { markLocalReady } from "./fixtures/compute-environment.js";
 
 const databases: ParangDatabase[] = [];
 afterEach(() => {
@@ -171,6 +172,7 @@ function fixture(authority: "assignment" | "manual" = "assignment", path = ":mem
     } else {
       expect(enqueue()).not.toBeNull();
     }
+    markLocalReady(repositories);
     const job = repositories.claimNextReviewJob();
     if (
       !job?.claimToken ||
@@ -591,7 +593,7 @@ describe("checkout-policy notice atomic admission", () => {
   });
 
   test("migration 99 preserves 98 and does not backfill genuine historical blocks or generic failures", () => {
-    expect(SCHEMA_VERSION).toBe(105);
+    expect(SCHEMA_VERSION).toBe(109);
     const migration98 = migrations.find((migration) => migration.version === 98);
     const migration99 = migrations.find((migration) => migration.version === 99);
     expect(migration98?.sql).toContain("CREATE TABLE review_checkout_policy_blocks_v1");
@@ -960,6 +962,7 @@ describe("checkout-policy notice normal-review request epoch isolation", () => {
     expect(f.repositories.hasEffectiveFormalReview(repositoryId, pr, headSha, firstRequest)).toBe(true);
     for (let attempt = 0; attempt < 2; attempt += 1) {
       expect(rediscover(f, first, firstRequest)).toBeNull();
+      markLocalReady(f.repositories);
       expect(f.repositories.claimNextReviewJob()).toBeNull();
     }
     expect(normalReviewHistory(f.database, first)).toEqual(history);
@@ -990,6 +993,7 @@ describe("checkout-policy notice normal-review request epoch isolation", () => {
         evidenceEpoch: first.evidenceEpoch,
         requestEpoch: firstRequest,
       });
+      markLocalReady(f.repositories);
       expect(f.repositories.claimNextReviewJob()).toBeNull();
     }
     expect(normalReviewHistory(f.database, first)).toEqual(history);
@@ -1028,6 +1032,7 @@ describe("checkout-policy notice normal-review request epoch isolation", () => {
           evidenceEpoch: first.evidenceEpoch,
           requestEpoch: firstRequest,
         });
+        markLocalReady(f.repositories);
         expect(f.repositories.claimNextReviewJob()).toBeNull();
         expect(f.database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(first.id)).toEqual(owner);
       }
