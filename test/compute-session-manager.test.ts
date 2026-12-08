@@ -202,12 +202,17 @@ class RegistryFixture {
     );
     return true;
   }
-  reserve(token = "attempt", state: ComputeReservation["state"] = "RESERVED", digest: string | null = null) {
+  reserve(
+    token = "attempt",
+    state: ComputeReservation["state"] = "RESERVED",
+    digest: string | null = null,
+    revision = 2,
+  ) {
     this.reservations.push({
       claimToken: token,
       jobId: "job",
       environmentId: "remote",
-      configurationRevision: 2,
+      configurationRevision: revision,
       configuration: { connection: this.environment.connection, pinnedHostKey: this.environment.pinnedHostKey },
       state,
       agentIncarnation: "incarnation",
@@ -1942,6 +1947,128 @@ for (const probeState of ["deferred", "connecting", "started", "superseded"] as 
   });
 }
 
+for (const identityChange of ["alias", "auto", "alias-before-failure"] as const) {
+  test(`retained controller source writer blocks ${identityChange} transport identity change`, async () => {
+    const before = new Set(await readdir(tmpdir()));
+    const entered = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    const f = fixture({
+      options: {
+        readPreset: async () => "review-luna",
+        livenessTimeoutMs: 30_000,
+        reconnectGraceMs: 30_000,
+        sourceGit: async () => {
+          entered.resolve();
+          await finish.promise;
+          throw new UndrainedCommandError("Fixture supervisor did not certify native drain");
+        },
+      },
+      onMessage: (message, transport) => {
+        if (message.type === "reconcile")
+          transport.emit({
+            version: 1,
+            type: "reconcile_ack",
+            attempts: message.attempts.map((attempt) => ({
+              ...attempt,
+              state: "drained",
+              resultDigest: null,
+              drainReceipt: {
+                ...attempt,
+                environmentId: hello.environmentId,
+                agentId: hello.agentId,
+                agentIncarnation: hello.agentIncarnation,
+                evidence: "supervisor_drained" as const,
+              },
+            })),
+          });
+        if (message.type === "source_inventory")
+          transport.emit({
+            version: 1,
+            type: "source_inventory_ack",
+            attemptId: message.descriptor.attemptId,
+            descriptorDigest: message.descriptorDigest,
+            prerequisiteShas: [],
+            preparedSha256: null,
+          });
+      },
+    });
+    try {
+      await f.manager.poll();
+      await until(() => f.registry.environment.status === "ready");
+      f.registry.reserve();
+      const input = computeInput(await evidence());
+      void f.manager.execute(input).catch(() => {});
+      await entered.promise;
+      const stagingName = (await readdir(tmpdir())).find(
+        (name) => name.startsWith("parang-source-transfer-") && !before.has(name),
+      );
+      expect(stagingName).toBeDefined();
+      const staging = join(tmpdir(), stagingName!);
+      roots.push(staging);
+      const reconfigure = () => {
+        f.registry.environment = {
+          ...f.registry.environment,
+          revision: 3,
+          status: "offline",
+          connection:
+            identityChange === "auto"
+              ? { ...environments.connection!, executionMode: "auto" }
+              : { ...environments.connection, host: "fixture-alias" },
+        };
+        f.registry.reserve("new-attempt", "RESERVED", null, 3);
+      };
+      const transportCount = f.transports.length;
+      const lateFailure = identityChange === "alias-before-failure";
+      if (lateFailure) {
+        reconfigure();
+        await f.manager.poll();
+        await until(() => f.registry.environment.status === "ready");
+      }
+      const observedBeforeFailure = f.registry.observations.length;
+      finish.resolve();
+      await expect(f.manager.waitForAttemptPreparation("attempt")).rejects.toThrow("native drain");
+      await until(
+        () =>
+          f.registry.observations.at(-1)?.diagnostic ===
+          `Controller source process drain is unresolved; staging retained: ${staging}`,
+      );
+      expect(f.registry.environment.status).toBe("blocked");
+      if (!lateFailure) reconfigure();
+      await f.manager.poll();
+      // Allow the old, authenticated custody session to complete its reconnect backoff.
+      await Bun.sleep(10);
+      await f.manager.poll();
+
+      // The exact historic owner still authenticates its remote drain.
+      await until(() => f.registry.drains.has("attempt"));
+      expect(f.registry.reservations.find(({ claimToken }) => claimToken === "attempt")?.state).toBe("RELEASED");
+      // The current revision reconciles on its changed transport identity but stays blocked.
+      await until(
+        () =>
+          f.transports
+            .slice(transportCount)
+            .filter((transport) => transport.messages.some(({ type }) => type === "reconcile")).length >= 2,
+      );
+      expect(f.registry.observations.filter(({ configurationRevision }) => configurationRevision === 3)).not.toEqual(
+        [],
+      );
+      expect(
+        f.registry.observations
+          .slice(observedBeforeFailure)
+          .some(({ configurationRevision, ready }) => configurationRevision === 3 && ready),
+      ).toBe(false);
+      expect(f.registry.environment.status).toBe("blocked");
+      await expect(f.manager.execute({ ...input, attemptId: "new-attempt" })).rejects.toMatchObject({
+        reason: "assignment_unavailable",
+      });
+      expect(f.transports.flatMap(({ messages }) => messages.map(({ type }) => type))).not.toContain("start");
+      expect((await lstat(staging)).isDirectory()).toBe(true);
+    } finally {
+      finish.resolve();
+    }
+  });
+}
+
 test("B-only resident rejoins after admitted preset mismatch and reload from A to B", async () => {
   let preset = "review-luna";
   const agentHello = { ...hello, presets: [...hello.presets] };
@@ -2707,7 +2834,7 @@ for (const replayResult of [false, true]) {
         if (incarnation === "restarted-again") {
           f.transports[0]!.emit({ ...releases[0]!, type: "worktree_release_ack", outcome: "reclaimed", drained: true });
           await until(() => custody.listHeld().length === 0);
-          expect(custody.pendingReleases("remote", incarnation)).toEqual([]);
+          expect(custody.pendingReleases("remote", incarnation, hello.agentId)).toEqual([]);
           expect(custody.queueAcceptedRelease("attempt")).toBeNull();
         }
         await f.manager.stop();

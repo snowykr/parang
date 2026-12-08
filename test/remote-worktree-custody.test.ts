@@ -18,7 +18,7 @@ function fixture() {
     defaultBranch: "main",
   });
   let sequence = 0;
-  const seed = (host: string) => {
+  const seed = (host: string, agentId: string | null = "agent-one") => {
     sequence += 1;
     const environment = environments.add({
       label: "same-label",
@@ -40,14 +40,15 @@ function fixture() {
       .run(jobId, sequence, "a".repeat(40), "b".repeat(40), "c".repeat(64), now);
     database.sqlite
       .query(`INSERT INTO compute_environment_reservations
-      (claim_token,job_id,environment_id,configuration_revision,configuration_json,state,agent_incarnation,descriptor_digest,reserved_at,updated_at)
-      VALUES (?,?,?,?,?,'RELEASED','boot-one',?,?,?)`)
+      (claim_token,job_id,environment_id,configuration_revision,configuration_json,state,agent_id,agent_incarnation,descriptor_digest,reserved_at,updated_at)
+      VALUES (?,?,?,?,?,'RELEASED',?,'boot-one',?,?,?)`)
       .run(
         claimToken,
         jobId,
         environment.id,
         environment.revision,
         JSON.stringify(configuration),
+        agentId,
         descriptorDigest,
         now,
         now,
@@ -148,8 +149,8 @@ test("release outbox and ACKs are idempotent and fence current incarnation, mark
     const requested = f.custody.requestRelease(a.environment.id, row.custodyId)!;
     expect(requested.outcome).toBe("requested");
     expect(f.custody.requestRelease(a.environment.id, row.custodyId)).toEqual(requested);
-    const first = f.custody.pendingReleases(a.environment.id, "boot-one")[0]!;
-    expect(f.custody.pendingReleases(a.environment.id, "boot-two")).toEqual([
+    const first = f.custody.pendingReleases(a.environment.id, "boot-one", "agent-one")[0]!;
+    expect(f.custody.pendingReleases(a.environment.id, "boot-two", "agent-one")).toEqual([
       { ...first, agentIncarnation: "boot-two" },
     ]);
     const ack: ReviewWorktreeReleaseAck = {
@@ -158,7 +159,7 @@ test("release outbox and ACKs are idempotent and fence current incarnation, mark
       outcome: "reclaimed",
       drained: true,
     };
-    expect(f.custody.acknowledgeRelease(ack, "boot-two")).toBeFalse();
+    expect(f.custody.acknowledgeRelease(ack, "boot-two", "agent-one")).toBeFalse();
     for (const changed of [
       { environmentId: b.environment.id },
       { requestId: "other-request" },
@@ -166,13 +167,13 @@ test("release outbox and ACKs are idempotent and fence current incarnation, mark
       { attemptId: b.claimToken },
       { descriptorDigest: "f".repeat(64) },
     ])
-      expect(f.custody.acknowledgeRelease({ ...ack, ...changed }, "boot-one")).toBeFalse();
+      expect(f.custody.acknowledgeRelease({ ...ack, ...changed }, "boot-one", "agent-one")).toBeFalse();
     expect(f.custody.listHeld(a.environment.id)).toHaveLength(1);
     const current = { ...ack, agentIncarnation: "boot-two" };
-    expect(f.custody.acknowledgeRelease(current, "boot-two")).toBeTrue();
-    expect(f.custody.acknowledgeRelease(current, "boot-two")).toBeTrue();
-    expect(f.custody.acknowledgeRelease({ ...current, outcome: "gone" }, "boot-two")).toBeFalse();
-    expect(f.custody.pendingReleases(a.environment.id, "boot-two")).toEqual([]);
+    expect(f.custody.acknowledgeRelease(current, "boot-two", "agent-one")).toBeTrue();
+    expect(f.custody.acknowledgeRelease(current, "boot-two", "agent-one")).toBeTrue();
+    expect(f.custody.acknowledgeRelease({ ...current, outcome: "gone" }, "boot-two", "agent-one")).toBeFalse();
+    expect(f.custody.pendingReleases(a.environment.id, "boot-two", "agent-one")).toEqual([]);
     expect(f.custody.listHeld(a.environment.id)).toEqual([]);
     expect(f.custody.listHeld(b.environment.id)).toHaveLength(1);
     const currentEnvironment = f.environments.get(a.environment.id)!;
@@ -208,15 +209,16 @@ test("automatic release requires exact accepted result, explicit registration po
       expect(f.custody.queueAcceptedRelease(a.claimToken)).toEqual(queued);
       expect(f.custody.recordHeld(complete, a.claimToken, "boot-one")).toBeTrue();
       expect(f.custody.queueAcceptedRelease(a.claimToken)).toEqual(queued);
-      const request = f.custody.pendingReleases(a.environment.id, "boot-two")[0]!;
+      const request = f.custody.pendingReleases(a.environment.id, "boot-two", "agent-one")[0]!;
       expect(request.requestId).toBe(queued.requestId);
-      expect(f.custody.pendingReleases(a.environment.id, "boot-three")).toEqual([
+      expect(f.custody.pendingReleases(a.environment.id, "boot-three", "agent-one")).toEqual([
         { ...request, agentIncarnation: "boot-three" },
       ]);
       expect(
         f.custody.acknowledgeRelease(
           { ...request, type: "worktree_release_ack", outcome: "gone", drained: true },
           "boot-two",
+          "agent-one",
         ),
       ).toBeTrue();
       expect(f.custody.queueAcceptedRelease(a.claimToken)).toBeNull();
@@ -267,7 +269,7 @@ test("manual, operator-held and incomplete or mismatched accepted custody never 
           .query(`UPDATE compute_environment_reservations SET ${changes[variant]} WHERE claim_token=?`)
           .run(a.claimToken);
       expect(f.custody.queueAcceptedRelease(a.claimToken)).toBeNull();
-      expect(f.custody.pendingReleases(a.environment.id, "boot-one")).toEqual([]);
+      expect(f.custody.pendingReleases(a.environment.id, "boot-one", "agent-one")).toEqual([]);
       expect(f.custody.listHeld()).toMatchObject([{ state: "HELD" }]);
       // Explicit operator release remains available independently of automatic policy.
       expect(f.custody.requestRelease(a.environment.id, f.custody.listHeld()[0]!.custodyId)).not.toBeNull();
@@ -305,7 +307,7 @@ test("conflicting authenticated custody replay permanently blocks auto release w
         expect(f.custody.listHeld()).toMatchObject([
           { dispositionAmbiguous: true, state: operator ? "RELEASE_REQUESTED" : "HELD" },
         ]);
-        expect(f.custody.pendingReleases(a.environment.id, "boot-one")).toHaveLength(operator ? 1 : 0);
+        expect(f.custody.pendingReleases(a.environment.id, "boot-one", "agent-one")).toHaveLength(operator ? 1 : 0);
       } finally {
         f.database.close();
       }
@@ -326,15 +328,15 @@ test("conflicts suppress already-dispatched automatic replay but preserve an exp
     };
     f.custody.recordHeld(complete, a.claimToken, "boot-one");
     const queued = f.custody.queueAcceptedRelease(a.claimToken)!;
-    expect(f.custody.pendingReleases(a.environment.id, "boot-one")).toHaveLength(1);
+    expect(f.custody.pendingReleases(a.environment.id, "boot-one", "agent-one")).toHaveLength(1);
     expect(
       f.custody.recordHeld({ ...complete, custodyDisposition: "operator_hold" }, a.claimToken, "boot-one"),
     ).toBeFalse();
     expect(f.custody.listHeld()).toMatchObject([{ state: "RELEASE_REQUESTED", releaseRequestId: queued.requestId }]);
-    expect(f.custody.pendingReleases(a.environment.id, "boot-two")).toEqual([]);
+    expect(f.custody.pendingReleases(a.environment.id, "boot-two", "agent-one")).toEqual([]);
     expect(f.custody.queueAcceptedRelease(a.claimToken)).toBeNull();
     expect(f.custody.requestRelease(a.environment.id, queued.custodyId)).toEqual(queued);
-    expect(f.custody.pendingReleases(a.environment.id, "boot-two")).toHaveLength(1);
+    expect(f.custody.pendingReleases(a.environment.id, "boot-two", "agent-one")).toHaveLength(1);
   } finally {
     f.database.close();
   }
@@ -394,16 +396,17 @@ test("a refused automatic release does not spin new requests and still permits o
     };
     f.custody.recordHeld(complete, a.claimToken, "boot-one");
     const first = f.custody.queueAcceptedRelease(a.claimToken)!;
-    const request = f.custody.pendingReleases(a.environment.id, "boot-one")[0]!;
+    const request = f.custody.pendingReleases(a.environment.id, "boot-one", "agent-one")[0]!;
     expect(
       f.custody.acknowledgeRelease(
         { ...request, type: "worktree_release_ack", outcome: "refused", drained: true },
         "boot-one",
+        "agent-one",
       ),
     ).toBeTrue();
     f.custody.recordHeld(complete, a.claimToken, "boot-one");
     expect(f.custody.queueAcceptedRelease(a.claimToken)).toBeNull();
-    expect(f.custody.pendingReleases(a.environment.id, "boot-one")).toEqual([]);
+    expect(f.custody.pendingReleases(a.environment.id, "boot-one", "agent-one")).toEqual([]);
     expect(f.custody.requestRelease(a.environment.id, first.custodyId)!.requestId).not.toBe(first.requestId);
   } finally {
     f.database.close();
@@ -422,10 +425,11 @@ test("release ACK and RELEASED reservation alone are not automatic cleanup drain
     );
     const row = f.custody.listHeld()[0]!;
     f.custody.requestRelease(a.environment.id, row.custodyId);
-    const request = f.custody.pendingReleases(a.environment.id, "boot-one")[0]!;
+    const request = f.custody.pendingReleases(a.environment.id, "boot-one", "agent-one")[0]!;
     f.custody.acknowledgeRelease(
       { ...request, type: "worktree_release_ack", outcome: "refused", drained: true },
       "boot-one",
+      "agent-one",
     );
     expect(f.custody.listHeld()).toMatchObject([{ drained: false }]);
     expect(f.custody.queueAcceptedRelease(a.claimToken)).toBeNull();
@@ -441,15 +445,87 @@ test("refused releases retain custody and a later operator retry gets a fresh re
     f.custody.recordHeld(a.message, a.claimToken, "boot-one");
     const row = f.custody.listHeld()[0]!;
     const first = f.custody.requestRelease(a.environment.id, row.custodyId)!;
-    const request = f.custody.pendingReleases(a.environment.id, "boot-one")[0]!;
+    const request = f.custody.pendingReleases(a.environment.id, "boot-one", "agent-one")[0]!;
     expect(
       f.custody.acknowledgeRelease(
         { ...request, type: "worktree_release_ack", outcome: "refused", drained: false },
         "boot-one",
+        "agent-one",
       ),
     ).toBeTrue();
     expect(f.custody.listHeld()).toMatchObject([{ state: "HELD", releaseRequestId: null }]);
     expect(f.custody.requestRelease(a.environment.id, row.custodyId)!.requestId).not.toBe(first.requestId);
+  } finally {
+    f.database.close();
+  }
+});
+
+test("release authority binds to the stable reservation owner across a new incarnation", () => {
+  const f = fixture();
+  try {
+    const a = f.seed("first-host");
+    f.accept(a.claimToken);
+    f.custody.recordHeld(
+      { ...a.message, custodyDisposition: "normal_success", resultDigest: "e".repeat(64), drained: true },
+      a.claimToken,
+      "boot-one",
+    );
+    const queued = f.custody.queueAcceptedRelease(a.claimToken)!;
+    // A different resident at the same SSH configuration never receives the queued request.
+    expect(f.custody.pendingReleases(a.environment.id, "boot-one", "agent-two")).toEqual([]);
+    expect(
+      f.database.sqlite
+        .query("SELECT state,release_dispatched FROM remote_worktree_custody WHERE custody_id=?")
+        .get(queued.custodyId),
+    ).toEqual({ state: "RELEASE_REQUESTED", release_dispatched: 0 });
+    // The original stable owner may return at a new incarnation.
+    const request = f.custody.pendingReleases(a.environment.id, "boot-two", "agent-one")[0]!;
+    expect(request).toMatchObject({ requestId: queued.requestId, agentIncarnation: "boot-two" });
+    const ack: ReviewWorktreeReleaseAck = {
+      ...request,
+      type: "worktree_release_ack",
+      outcome: "reclaimed",
+      drained: true,
+    };
+    // A different resident never settles the request.
+    expect(f.custody.acknowledgeRelease(ack, "boot-two", "agent-two")).toBeFalse();
+    expect(f.custody.listHeld(a.environment.id)).toMatchObject([{ state: "RELEASE_REQUESTED" }]);
+    expect(f.custody.acknowledgeRelease(ack, "boot-two", "agent-one")).toBeTrue();
+    expect(f.custody.listHeld(a.environment.id)).toEqual([]);
+  } finally {
+    f.database.close();
+  }
+});
+
+test("release authority fails closed without a captured reservation owner identity", () => {
+  const f = fixture();
+  try {
+    const a = f.seed("first-host", null);
+    f.custody.recordHeld(a.message, a.claimToken, "boot-one");
+    const row = f.custody.listHeld()[0]!;
+    const queued = f.custody.requestRelease(a.environment.id, row.custodyId)!;
+    for (const agentId of ["", "agent-one"])
+      expect(f.custody.pendingReleases(a.environment.id, "boot-one", agentId)).toEqual([]);
+    expect(
+      f.database.sqlite
+        .query("SELECT state,release_dispatched FROM remote_worktree_custody WHERE custody_id=?")
+        .get(queued.custodyId),
+    ).toEqual({ state: "RELEASE_REQUESTED", release_dispatched: 0 });
+    const ack: ReviewWorktreeReleaseAck = {
+      version: 1,
+      type: "worktree_release_ack",
+      environmentId: a.environment.id,
+      agentIncarnation: "boot-one",
+      attemptId: a.claimToken,
+      descriptorDigest: a.message.descriptorDigest,
+      markerDigest: a.message.markerDigest,
+      requestId: queued.requestId,
+      outcome: "reclaimed",
+      drained: true,
+    };
+    expect(f.custody.acknowledgeRelease(ack, "boot-one", "agent-one")).toBeFalse();
+    expect(f.custody.acknowledgeRelease(ack, "boot-one", "")).toBeFalse();
+    expect(f.custody.listHeld(a.environment.id)).toMatchObject([{ state: "RELEASE_REQUESTED" }]);
   } finally {
     f.database.close();
   }
