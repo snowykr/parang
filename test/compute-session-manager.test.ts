@@ -33,6 +33,7 @@ import {
   type ReviewAgentMessage,
   type ReviewAttemptDescriptor,
   reviewAgentResultDigest,
+  reviewAttemptDescriptorDigest,
 } from "../src/runtime/review-agent-protocol.js";
 import type {
   ComputeEnvironment,
@@ -42,6 +43,7 @@ import type {
   ComputeReservation,
 } from "../src/storage/compute-environments.js";
 import { ParangDatabase } from "../src/storage/database.js";
+import { DEFAULT_LEASE_MS } from "../src/storage/lease.js";
 import { RemoteWorktreeCustody } from "../src/storage/remote-worktree-custody.js";
 import { Repositories } from "../src/storage/repositories.js";
 import { CHECKOUT_POLICY_DIGEST } from "../src/storage/repository-types.js";
@@ -156,6 +158,10 @@ class RegistryFixture {
     if (!probe) return false;
     this.probes = this.probes.filter((row) => row !== probe);
     return true;
+  }
+  fenceReservationDispatch<T extends { descriptorDigest: string }>(token: string, describe: (fencedAtMs: number) => T) {
+    const details = describe(Date.now());
+    return this.transitionReservation(token, "RESERVED", "DISPATCHING", details) ? details : null;
   }
   transitionReservation(
     token: string,
@@ -2712,6 +2718,90 @@ test.each([
   expect(f.registry.reservations[0]!.state).toBe("CANCELLING");
   expect(f.registry.drains.size).toBe(0);
   expect(retainedAttemptCount(f.manager)).toBe(0);
+});
+
+test.each([
+  "live",
+  "expired",
+] as const)("descriptor fence checks %s preparation after SQLite write admission", async (preparation) => {
+  const database = new ParangDatabase(":memory:");
+  const repositories = seedControllerAttempt(database, descriptorDigest, false);
+  database.sqlite.exec(`UPDATE compute_environment_reservations SET state='RESERVED',descriptor_digest=NULL,
+    configuration_json=json_set(configuration_json,'$.effectiveExecutionMode','native')`);
+  const store = repositories.computeEnvironments;
+  const f = fixture({ options: controllerCallbacks(repositories) });
+  const execution = new AbortController();
+  try {
+    await f.manager.poll();
+    await until(() => store.get("remote")?.status === "ready");
+    const input = computeInput(await evidence(), execution.signal);
+    const transport = f.transports[0]!;
+    const frameCount = transport.messages.length;
+    const initialTime = Date.now();
+    const fenceTime = initialTime + 90_000;
+    const preparationExpiry = new Date(fenceTime + (preparation === "live" ? 1 : 0)).toISOString();
+    database.sqlite.query("UPDATE review_jobs SET lease_expires_at=? WHERE id='job'").run(preparationExpiry);
+    const clock = spyOn(Date, "now").mockReturnValue(initialTime);
+    const transaction = database.transaction.bind(database);
+    let committed = false;
+    const admission = spyOn(database, "transaction").mockImplementationOnce(<T>(operation: () => T): T => {
+      const result = transaction(() => {
+        // Deterministically advance from the preflight time to the time the
+        // transaction body actually gains write authority.
+        clock.mockReturnValue(fenceTime);
+        const value = operation();
+        expect(transport.messages).toHaveLength(frameCount);
+        return value;
+      });
+      committed = true;
+      return result;
+    });
+    const executionTimeoutMs = 30_000;
+    let publishedDeadline: number | undefined;
+    const settled = f.manager
+      .execute({
+        ...input,
+        executionTimeoutMs,
+        onPreparationDispatched: (deadlineMs) => {
+          expect(committed).toBeTrue();
+          publishedDeadline = deadlineMs;
+        },
+      })
+      .catch((error: unknown) => error);
+    try {
+      if (preparation === "expired") {
+        expect(await settled).toMatchObject({ reason: "descriptor_fence_lost" });
+        expect(publishedDeadline).toBeUndefined();
+        expect(transport.messages).toHaveLength(frameCount);
+        expect(store.listReservations("remote")[0]).toMatchObject({ state: "RESERVED", descriptorDigest: null });
+        expect(database.sqlite.query("SELECT lease_expires_at FROM review_jobs WHERE id='job'").get()).toEqual({
+          lease_expires_at: preparationExpiry,
+        });
+        return;
+      }
+      await Promise.race([settled, until(() => transport.messages.some((frame) => frame.type === "source_inventory"))]);
+      const inventory = transport.messages.find((frame) => frame.type === "source_inventory");
+      expect(publishedDeadline).toBe(fenceTime + executionTimeoutMs);
+      expect(inventory?.descriptor.deadlineMs).toBe(publishedDeadline);
+      expect(inventory?.descriptorDigest).toBe(reviewAttemptDescriptorDigest(inventory!.descriptor));
+      expect(store.listReservations("remote")[0]).toMatchObject({
+        state: "DISPATCHING",
+        descriptorDigest: inventory?.descriptorDigest,
+        updatedAt: new Date(fenceTime).toISOString(),
+      });
+      expect(database.sqlite.query("SELECT lease_expires_at FROM review_jobs WHERE id='job'").get()).toEqual({
+        lease_expires_at: new Date(fenceTime + DEFAULT_LEASE_MS).toISOString(),
+      });
+    } finally {
+      admission.mockRestore();
+      clock.mockRestore();
+      execution.abort();
+      await settled;
+    }
+  } finally {
+    await f.manager.stop();
+    database.close();
+  }
 });
 
 function retainedAttemptCount(manager: ComputeSessionManager): number {

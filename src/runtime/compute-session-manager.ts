@@ -1795,24 +1795,25 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           !this.options.hasLiveClaim(task.input.jobId, task.input.attemptId)
         )
           throw new RemoteReviewPreparationError("claim_lost");
-        if (session.channel !== channel || !session.hello)
-          throw new RemoteReviewPreparationError("assignment_unavailable");
-        const timeoutMs = task.input.executionTimeoutMs;
-        if (timeoutMs !== undefined) {
-          task.descriptor = { ...task.descriptor, deadlineMs: Date.now() + timeoutMs };
-          task.digest = reviewAttemptDescriptorDigest(task.descriptor);
-        } else if (Date.now() >= task.descriptor.deadlineMs)
-          throw new RemoteReviewPreparationError("descriptor_failed");
+        const hello = session.hello;
+        if (session.channel !== channel || !hello) throw new RemoteReviewPreparationError("assignment_unavailable");
         const reservation = this.reservations(session).find((row) => row.claimToken === task.input.attemptId);
-        if (
-          reservation?.state !== "RESERVED" ||
-          !this.options.store.transitionReservation(reservation.claimToken, "RESERVED", "DISPATCHING", {
+        if (reservation?.state !== "RESERVED") throw new RemoteReviewPreparationError("descriptor_fence_lost");
+        const committed = this.options.store.fenceReservationDispatch(reservation.claimToken, (fencedAtMs) => {
+          const timeoutMs = task.input.executionTimeoutMs;
+          const descriptor =
+            timeoutMs === undefined ? task.descriptor : { ...task.descriptor, deadlineMs: fencedAtMs + timeoutMs };
+          if (fencedAtMs >= descriptor.deadlineMs) throw new RemoteReviewPreparationError("descriptor_failed");
+          return {
             agentIncarnation: task.input.agentIncarnation,
-            agentId: session.hello.agentId,
-            descriptorDigest: task.digest,
-          })
-        )
-          throw new RemoteReviewPreparationError("descriptor_fence_lost");
+            agentId: hello.agentId,
+            descriptor,
+            descriptorDigest: reviewAttemptDescriptorDigest(descriptor),
+          };
+        });
+        if (!committed) throw new RemoteReviewPreparationError("descriptor_fence_lost");
+        task.descriptor = committed.descriptor;
+        task.digest = committed.descriptorDigest;
         task.dispatchFenced = true;
         task.input.onPreparationDispatched?.(task.descriptor.deadlineMs);
       }

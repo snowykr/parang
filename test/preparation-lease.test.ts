@@ -10,7 +10,11 @@ import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js"
 import type { CommandRunner } from "../src/github-user/types.js";
 import { nativeAnalysisDigest, parseNativeReviewAnalysis } from "../src/review/analysis.js";
 import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
-import { acquireNativeFileLock } from "../src/runtime/native-child-process.js";
+import {
+  acquireNativeFileLock,
+  NativeFileLockUnavailableError,
+  UndrainedCommandError,
+} from "../src/runtime/native-child-process.js";
 import { createProductionReviewWorkerRuntime } from "../src/runtime/production.js";
 import { bunCommandRunner } from "../src/runtime/production-command.js";
 import { prepareRemoteReviewEvidence, type RemoteReviewCompute } from "../src/runtime/remote-review-compute.js";
@@ -26,6 +30,7 @@ const executionMs = 5 * 60_000;
 const preparationMs = 15 * 60_000;
 const retryDelays = [30_000, 60_000, 120_000] as const;
 const descriptorDigest = "d".repeat(64);
+const unresolvedDrainEvent = "review.controller_preparation_drain_unresolved";
 const iso = (at: number) => new Date(at).toISOString();
 
 function readyRemote(repositories: Repositories, priority = 10, laneLimit = 1) {
@@ -578,6 +583,12 @@ test.each([
         expect(repositories.retryReviewPreparationFailure(job.id, token)).toBeTrue();
       }
       expect(repositories.retryReviewPreparationFailure(job.id, token)).toBeFalse();
+      if (mode === "explicit failure") {
+        expect(repositories.failReviewPreparationDrainUnresolved(job.id, token)).toBeFalse();
+        expect(
+          database.sqlite.query("SELECT subject FROM audit_log WHERE event_type=?").all(unresolvedDrainEvent),
+        ).toEqual([]);
+      }
       expect(store.transitionReservation(token, "RESERVED", "DISPATCHING", remote)).toBeFalse();
       expect(store.listReservations().find((reservation) => reservation.claimToken === token)).toMatchObject({
         state: "RELEASED",
@@ -617,6 +628,145 @@ test.each([
     database.close();
   }
 });
+
+test.each([
+  "retry with successor",
+  "fourth expiry",
+] as const)("late unresolved native drain after preparation reaper wins: %s", async (mode) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "parang-late-preparation-drain-")));
+  const path = join(root, "controller.sqlite");
+  const database = new ParangDatabase(path);
+  const observerDatabase = new ParangDatabase(path);
+  const worker = new Repositories(database, { notifyReviewFailures: true });
+  const reaper = new Repositories(observerDatabase, { notifyReviewFailures: true });
+  const fetching = Promise.withResolvers<void>();
+  const reportDrain = Promise.withResolvers<void>();
+  const advance = (ms: number) => setSystemTime(Date.now() + ms);
+  let runtime: Awaited<ReturnType<typeof createProductionReviewWorkerRuntime>> | undefined;
+  let pending: Promise<boolean> | undefined;
+  const logger = spyOn(console, "error").mockImplementation(() => undefined);
+  setSystemTime(Date.now());
+  try {
+    const remote = readyRemote(worker);
+    const configured = repository(worker, "blocked");
+    const { job, pullRequest, description } = queue(worker, configured, 1, "a".repeat(40), "b".repeat(40));
+    if (mode === "fourth expiry") {
+      for (const delay of retryDelays) {
+        expect(worker.claimNextReviewJob()).toMatchObject({ id: job.id });
+        advance(preparationMs);
+        expect(reconcileExpiredLeases({ repositories: reaper }).recoveredReviewJobs).toBe(1);
+        advance(delay);
+      }
+    }
+    const gateway: GhGateway = {
+      verifyUser: async () => ({ id: "101", login: "reviewer" }),
+      getPullRequest: async () => pullRequest,
+      getCoherentPullRequestObservation: async () => ({ pullRequest, description, checks: [] }),
+      getPullRequestChecks: async () => [],
+      getPullRequestReviews: async () => [],
+      run: async () => {
+        throw new Error("No review publication expected");
+      },
+    };
+    const workspace = join(root, "workspace");
+    const cacheLock = join(workspace, repositoryCacheDirectoryName, "github.com", "acme", "blocked.lock");
+    const remoteExecute = async () => {
+      throw new Error("No remote dispatch expected");
+    };
+    runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} } },
+      repositories: worker,
+      runner: async (request) => {
+        if (request.args[0] !== "fetch") return bunCommandRunner(request);
+        fetching.resolve();
+        await reportDrain.promise;
+        throw new UndrainedCommandError("native command details include late-drain-fixture-secret");
+      },
+      remoteReviewCompute: {
+        execute: remoteExecute,
+        acknowledge: remoteExecute,
+        reject: remoteExecute,
+        waitForAttemptPreparation: remoteExecute,
+      },
+      environment: { PARANG_GITHUB_USER_TOKEN: "fixture-token", PARANG_WORKSPACE_ROOT: workspace },
+      seams: { gateway },
+    });
+    pending = runOneReview(worker, runtime.executeReview);
+    await Promise.race([
+      fetching.promise,
+      pending.then(() => {
+        throw new Error("Preparation settled before entering the cache writer");
+      }),
+    ]);
+    const reservation = worker.computeEnvironments.listReservations().find((row) => row.state === "RESERVED");
+    if (!reservation) throw new Error("Expected an active preparation reservation");
+    const attemptId = reservation.claimToken;
+    advance(preparationMs);
+    expect(reconcileExpiredLeases({ repositories: reaper }).recoveredReviewJobs).toBe(1);
+    expect(jobState(observerDatabase, job.id)).toMatchObject({
+      state: mode === "fourth expiry" ? "FAILED" : "QUEUED",
+      completion_code: "controller_preparation_timeout",
+    });
+    const diagnostics = () =>
+      observerDatabase.sqlite
+        .query("SELECT * FROM audit_log WHERE event_type=? ORDER BY subject")
+        .all(unresolvedDrainEvent);
+    expect(worker.failReviewPreparationDrainUnresolved("different-job", attemptId)).toBeFalse();
+    expect(diagnostics()).toEqual([]);
+    if (mode === "retry with successor") {
+      advance(retryDelays[0]);
+      const successor = reaper.claimNextReviewJob();
+      expect(successor).toMatchObject({ id: job.id, claimToken: expect.any(String) });
+      expect(successor?.claimToken).not.toBe(attemptId);
+    }
+    const settled = () => ({
+      job: observerDatabase.sqlite.query("SELECT * FROM review_jobs WHERE id=?").get(job.id),
+      runs: observerDatabase.sqlite.query("SELECT * FROM review_runs WHERE job_id=? ORDER BY attempt").all(job.id),
+      reservations: observerDatabase.sqlite
+        .query("SELECT * FROM compute_environment_reservations WHERE job_id=? ORDER BY claim_token")
+        .all(job.id),
+      observation: observation(observerDatabase, remote.environmentId),
+      notifications: observerDatabase.sqlite.query("SELECT * FROM outbox WHERE topic='review.failed'").all(),
+    });
+    const before = settled();
+    runtime.abortReviewJob?.(attemptId, "review lease expired");
+    reportDrain.resolve();
+    expect(await pending).toBeTrue();
+    const verifyLockStillHeld = () =>
+      expect(
+        acquireNativeFileLock(cacheLock, 0, { create: false }).then((release) => release()),
+      ).rejects.toBeInstanceOf(NativeFileLockUnavailableError);
+    await verifyLockStillHeld();
+    expect(settled()).toEqual(before);
+    const recordedAt = iso(Date.now());
+    expect(diagnostics()).toEqual([
+      {
+        id: expect.any(String),
+        repository_id: configured.id,
+        subject: attemptId,
+        event_type: unresolvedDrainEvent,
+        detail_json: canonicalizeJson({ code: "controller_preparation_drain_unresolved", jobId: job.id }),
+        created_at: recordedAt,
+        reconciliation_key: `${unresolvedDrainEvent}:${attemptId}`,
+      },
+    ]);
+    const recorded = diagnostics();
+    advance(1);
+    expect(worker.failReviewPreparationDrainUnresolved(job.id, attemptId)).toBeFalse();
+    expect(diagnostics()).toEqual(recorded);
+    expect(settled()).toEqual(before);
+    await verifyLockStillHeld();
+  } finally {
+    reportDrain.resolve();
+    await pending?.catch(() => {});
+    await runtime?.stopReviewRuntime?.();
+    logger.mockRestore();
+    setSystemTime();
+    observerDatabase.close();
+    database.close();
+    await rm(root, { recursive: true, force: true });
+  }
+}, 30_000);
 
 test("losing a dispatched supervisor still exhausts the remote fault budget without forgiving physical occupancy", () => {
   const database = new ParangDatabase(":memory:");
@@ -677,7 +827,11 @@ test("losing a dispatched supervisor still exhausts the remote fault budget with
     for (const { token, remote } of undrained) {
       expect(store.recordReservationDrain(token, { ...remote, evidence: "supervisor_drained" })).toBeTrue();
       expect(store.listReservations(remote.environmentId)).toMatchObject([{ claimToken: token, state: "RELEASED" }]);
+      expect(repositories.failReviewPreparationDrainUnresolved(job.id, token)).toBeFalse();
     }
+    expect(database.sqlite.query("SELECT subject FROM audit_log WHERE event_type=?").all(unresolvedDrainEvent)).toEqual(
+      [],
+    );
   } finally {
     setSystemTime();
     database.close();

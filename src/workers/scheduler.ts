@@ -64,7 +64,7 @@ export async function runOneReview(
       error.reason === "native_drain_unresolved"
     ) {
       // Only the exact undispatched owner can record this controller outcome.
-      // If the fence has moved, do not fall through to generic job failure.
+      // After expiry, record late evidence without changing the settled run or its successor.
       repositories.failReviewPreparationDrainUnresolved(job.id, job.claimToken);
       return true;
     }

@@ -8887,11 +8887,38 @@ export class RepositoryWork extends RepositoryLifecycle {
     return this.database.transaction(() => this.finishRemotePreparationFailure(jobId, claimToken, now(), code));
   }
 
-  /** Records an unresolved controller drain without spending retry or remote execution budget. */
+  /** Ends an owned preparation without spending retry or remote execution budget.
+   * If expiry already settled the attempt, preserve that outcome and append only the late diagnosis. */
   failReviewPreparationDrainUnresolved(jobId: string, claimToken: string): boolean {
-    return this.database.transaction(() =>
-      this.finishRemotePreparationFailure(jobId, claimToken, now(), unresolvedPreparationDrainCode),
-    );
+    return this.database.transaction(() => {
+      const at = now();
+      if (this.finishRemotePreparationFailure(jobId, claimToken, at, unresolvedPreparationDrainCode)) return true;
+
+      // Only the exact historical preparation timeout is eligible, regardless of the current job state or epoch.
+      const eventType = `review.${unresolvedPreparationDrainCode}`;
+      this.database.sqlite
+        .query(`INSERT INTO audit_log (id, repository_id, event_type, subject, detail_json, created_at, reconciliation_key)
+          SELECT ?, job.repository_id, ?, run.id, ?, ?, ?
+          FROM review_runs run JOIN review_jobs job ON job.id=run.job_id
+          JOIN compute_environment_reservations r ON r.claim_token=run.id AND r.job_id=run.job_id
+          WHERE run.id=? AND run.job_id=? AND run.state IN ('CANCELLED','FAILED') AND run.finished_at IS NOT NULL
+            AND run.phase='controller' AND run.outcome_kind='runtime_failure'
+            AND run.outcome_code='controller_preparation_timeout'
+            AND r.state='RELEASED' AND ${undispatchedRemoteReservationSql("r")}
+            AND r.result_digest IS NULL AND r.seal_identity_digest IS NULL
+            AND NOT EXISTS (SELECT 1 FROM compute_reservation_drains drain WHERE drain.claim_token=r.claim_token)
+          ON CONFLICT (reconciliation_key) WHERE reconciliation_key IS NOT NULL DO NOTHING`)
+        .run(
+          randomUUID(),
+          eventType,
+          canonicalizeJson({ code: unresolvedPreparationDrainCode, jobId }),
+          at,
+          `${eventType}:${claimToken}`,
+          claimToken,
+          jobId,
+        );
+      return false;
+    });
   }
 
   /** Called under the same writer that excludes a concurrent dispatch fence.
