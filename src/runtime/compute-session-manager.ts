@@ -43,6 +43,7 @@ import {
 import {
   REVIEW_AGENT_MAX_ANALYSIS_BYTES,
   REVIEW_AGENT_MAX_AUTHORIZATION_MS,
+  REVIEW_AGENT_MAX_RECONCILE_ATTEMPTS,
   REVIEW_AGENT_MAX_SOURCE_BYTES,
   REVIEW_AGENT_MAX_SOURCE_CHUNK_BYTES,
   type ReviewAgentDrainReceipt,
@@ -53,6 +54,8 @@ import {
 import { isReviewObjectDrainUnresolved } from "./review-object-transfer.js";
 
 const ENVIRONMENT_FAULT_DIAGNOSTIC = "Executor reported an environment fault";
+// ReviewAgentJournal allows at most 32 occupied lanes per environment.
+const MAX_RESIDENT_ORPHANS = 32;
 
 type Hello = Extract<ReviewAgentMessage, { type: "hello" }>;
 type AcceptedReceipt = Pick<
@@ -821,8 +824,11 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     // resident agent. Reconciliation must not cancel their live supervisors.
     const rows = this.options.store.listReservations(session.environment.id);
     const inventory = rows.filter((row) => row.state !== "RELEASED" && row.descriptorDigest !== null);
-    const remaining = 256 - inventory.length;
-    if (remaining < 0) throw new Error("Too many unresolved journal entries");
+    const physicalHeadroom = REVIEW_AGENT_MAX_RECONCILE_ATTEMPTS - inventory.length;
+    if (physicalHeadroom < 0) throw new Error("Too many unresolved journal entries");
+    // The resident appends unrequested occupied attempts to the same bounded reply.
+    // Leave room for all of them when adding optional RELEASED follow-ups.
+    const remaining = physicalHeadroom - MAX_RESIDENT_ORPHANS;
     if (remaining > 0 && this.awaitingDrainInventory.size > 0) {
       const followups = rows.filter(
         (row) =>

@@ -22,9 +22,11 @@ import { ResidentReviewAgent } from "../src/runtime/resident-review-agent.js";
 import { REVIEW_AGENT_RESULT_RETENTION_MS, ReviewAgentJournal } from "../src/runtime/review-agent-journal.js";
 import {
   encodeReviewAgentFrame,
+  REVIEW_AGENT_MAX_RECONCILE_ATTEMPTS,
   type ReviewAgentDrainReceipt,
   ReviewAgentFrameDecoder,
   type ReviewAgentMessage,
+  type ReviewAttemptDescriptor,
   reviewAgentResultDigest,
 } from "../src/runtime/review-agent-protocol.js";
 import type {
@@ -3899,6 +3901,152 @@ test.each([
   await until(() => f.transports[0]!.messages.some((item) => item.type === "result_ack"));
 });
 
+test("released follow-ups leave room for a resident to report every occupied orphan", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-orphan-inventory-"));
+  roots.push(root);
+  const runtimeRoot = join(root, "agent");
+  const orphanCount = 32;
+  const descriptor: ReviewAttemptDescriptor = {
+    attemptId: "unused",
+    jobId: "job",
+    environmentId: hello.environmentId,
+    agentIncarnation: hello.agentIncarnation,
+    repositoryId: "acme/widgets",
+    pullRequestUrl: "https://github.example/acme/widgets/pull/23",
+    headSha: "a".repeat(40),
+    baseSha: "b".repeat(40),
+    admissionDigest: descriptorDigest,
+    contextDigest: sha256Hex("context"),
+    admittedContext: "context",
+    policyDigest,
+    runtimeDigest: descriptorDigest,
+    preset: "review-luna",
+    deadlineMs: Date.now() + 60_000,
+    limits: { timeoutMs: 60_000, outputBytes: 131_072, authorizationMs: 10_000 },
+  };
+  const resident = new ResidentReviewAgent({
+    runtimeRoot,
+    environmentId: hello.environmentId,
+    agentId: hello.agentId,
+    agentIncarnation: hello.agentIncarnation,
+    runtimeVersion: hello.runtimeVersion,
+    sdkVersion: hello.sdkVersion,
+    policyDigest,
+    runtimeDigest: descriptor.runtimeDigest,
+    presets: hello.presets,
+    capabilities: hello.capabilities,
+    laneLimit: orphanCount,
+    execute: async () => {
+      throw new Error("No attempt should launch");
+    },
+  });
+  await resident.listen();
+  const journal = new ReviewAgentJournal(join(runtimeRoot, "attempts.sqlite"));
+  const registry = new RegistryFixture();
+  const sibling = { ...environments, id: "healthy", connection: { ...environments.connection, host: "healthy" } };
+  registry.list = () => [registry.environment, sibling];
+  const siblingStatuses: ComputeEnvironmentObservation["status"][] = [];
+  const observe = registry.recordObservation.bind(registry);
+  registry.recordObservation = (id, observation) => {
+    if (id !== sibling.id) return observe(id, observation);
+    siblingStatuses.push(observation.status);
+    return true;
+  };
+  let remote!: TransportFixture;
+  const received: ReviewAgentMessage[] = [];
+  const converged = new Set<string>();
+  let siblingConnections = 0;
+  let socket: ReturnType<typeof connect> | undefined;
+  const f = fixture({
+    registry,
+    options: {
+      livenessTimeoutMs: 30_000,
+      convergeRemoteReviewDrain: ({ claimToken }) => {
+        converged.add(claimToken);
+        return true;
+      },
+      connect: async (config) => {
+        if (config.environmentId === sibling.id) {
+          siblingConnections++;
+          const healthy = new TransportFixture((message, transport) => {
+            if (message.type === "reconcile") transport.emit({ version: 1, type: "reconcile_ack", attempts: [] });
+          });
+          queueMicrotask(() => healthy.emit({ ...hello, environmentId: sibling.id }));
+          return healthy;
+        }
+        const attachment = connect(resident.socketPath);
+        socket = attachment;
+        const decoder = new ReviewAgentFrameDecoder();
+        remote = new TransportFixture((message) => attachment.write(encodeReviewAgentFrame(message)));
+        const transport = remote;
+        attachment.on("data", (bytes) => {
+          for (const frame of decoder.push(typeof bytes === "string" ? Buffer.from(bytes) : bytes)) {
+            received.push(frame);
+            transport.emit(frame);
+          }
+        });
+        attachment.on("error", () => attachment.destroy());
+        attachment.on("close", () => void transport.close());
+        return transport;
+      },
+    },
+  });
+  try {
+    await f.manager.poll();
+    await until(() => registry.environment.status === "ready" && siblingStatuses.at(-1) === "ready");
+    // Seed exact drained attempts; only their real journal snapshots can settle no-result.
+    for (let index = 0; index < REVIEW_AGENT_MAX_RECONCILE_ATTEMPTS; index++) {
+      const attemptId = `drained-${index}`;
+      const { attempt } = journal.prepare({ ...descriptor, attemptId }, orphanCount);
+      const { descriptorDigest } = attempt;
+      const drainReceipt = {
+        attemptId,
+        descriptorDigest,
+        environmentId: hello.environmentId,
+        agentId: hello.agentId,
+        agentIncarnation: hello.agentIncarnation,
+        evidence: "not_started" as const,
+      };
+      journal.markDrained(attemptId, descriptorDigest, { notStarted: true }, drainReceipt);
+      registry.reserve(attemptId, "RUNNING", descriptorDigest);
+      remote.emit({ version: 1, type: "cancel_ack", attemptId, descriptorDigest, state: "drained", drainReceipt });
+    }
+    await until(() => registry.drains.size === REVIEW_AGENT_MAX_RECONCILE_ATTEMPTS);
+    const orphans = new Set<string>();
+    for (let index = 0; index < orphanCount; index++) {
+      const attemptId = `orphan-${index}`;
+      journal.prepare({ ...descriptor, attemptId }, orphanCount);
+      orphans.add(attemptId);
+    }
+    await f.manager.poll();
+    await until(
+      () =>
+        remote.ended ||
+        (registry.environment.status === "reconciling" &&
+          remote.messages.filter((message) => message.type === "cancel").length === orphanCount),
+    );
+    expect(siblingStatuses.at(-1)).toBe("ready");
+    expect(siblingConnections).toBe(1);
+    expect(remote.ended).toBeFalse();
+    expect(registry.environment.status).toBe("reconciling");
+    const request = remote.messages.filter((message) => message.type === "reconcile").at(-1)!;
+    const ack = received.filter((message) => message.type === "reconcile_ack").at(-1)!;
+    expect(request.attempts).toHaveLength(REVIEW_AGENT_MAX_RECONCILE_ATTEMPTS - orphanCount);
+    expect(ack.attempts).toHaveLength(REVIEW_AGENT_MAX_RECONCILE_ATTEMPTS);
+    expect(converged).toEqual(new Set(request.attempts.map(({ attemptId }) => attemptId)));
+    const discovered = ack.attempts.filter((attempt) => attempt.state === "cancelling");
+    expect(new Set(discovered.map(({ attemptId }) => attemptId))).toEqual(orphans);
+    const cancels = remote.messages.filter((message) => message.type === "cancel");
+    expect(new Set(cancels.map(({ attemptId }) => attemptId))).toEqual(orphans);
+    for (const attemptId of orphans) expect(journal.get(attemptId)?.state).toBe("cancelling");
+  } finally {
+    socket?.destroy();
+    await f.manager.stop();
+    journal.close();
+    await resident.close();
+  }
+});
+
 test("reconciliation reserves wire capacity for physical owners and rotates released follow-ups", async () => {
   const inventories: string[][] = [];
   const f = await runningAttempt({}, true, (message, transport) => {
@@ -3915,7 +4063,7 @@ test("reconciliation reserves wire capacity for physical owners and rotates rele
     });
     return true;
   });
-  const followups = Array.from({ length: 257 }, (_, i) => `drained-${i}`);
+  const followups = Array.from({ length: REVIEW_AGENT_MAX_RECONCILE_ATTEMPTS + 1 }, (_, i) => `drained-${i}`);
   const transport = f.transports[0]!;
   for (const attemptId of followups) {
     f.registry.reserve(attemptId, "RUNNING", descriptorDigest);
@@ -3947,7 +4095,7 @@ test("reconciliation reserves wire capacity for physical owners and rotates rele
     await f.manager.poll();
     await until(() => f.registry.probes.length === 0);
     expect(f.registry.environment.status).toBe("ready");
-    expect(inventories[generation]).toHaveLength(256);
+    expect(inventories[generation]).toHaveLength(REVIEW_AGENT_MAX_RECONCILE_ATTEMPTS - 32);
     expect(inventories[generation]).toContain("attempt");
   }
   expect(new Set(inventories.slice(1).flat())).toEqual(new Set(["attempt", ...followups]));
