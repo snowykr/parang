@@ -318,7 +318,8 @@ const environmentResponses={
 };
 async function environmentMutation(value,id,feedback,apply){
   if(environmentPending.has(id))return;
-  environmentPending.add(id);environmentSequence++;
+  environmentPending.add(id);environmentReloads.delete(id);environmentSequence++;
+  const record=environmentCards.get(id);
   const [expected,success]=environmentResponses[value.action];
   environmentMessage(feedback,'Submitting…');
   try{
@@ -329,9 +330,12 @@ async function environmentMutation(value,id,feedback,apply){
       if(result?.status!==expected||(returnsWorker&&result.environment?.id!==id)){
         throw new Error('Worker action was not confirmed. Reload saved settings before retrying.');
       }
-    }catch(error){environmentMessage(feedback,error.message,true);return;}
+    }catch(error){
+      if(!record?.removed)environmentMessage(feedback,error.message,true);
+      return;
+    }
     apply?.(result);
-    environmentMessage(feedback,success);
+    if(!record?.removed)environmentMessage(feedback,success);
     if(value.action==='remove')environmentMessage($('environment-message'),success);
     await refreshEnvironments(true,id);
   }finally{environmentPending.delete(id);}
@@ -463,8 +467,8 @@ function renderEnvironment(row,hold){
   }
   function markRemoved(){
     live=null;environmentReloads.delete(row.id);
-    showNote(capacity,'Worker removed. Settings are shown for reference only.');
-    for(const note of [runtimeNote,diagnostic,pinned,candidate])showNote(note,'');
+    environmentMessage(feedback,'Worker removed. Settings are shown for reference only.');
+    for(const note of [capacity,runtimeNote,diagnostic,pinned,candidate])showNote(note,'');
     if(!draft.hidden)draft.textContent='Unsaved draft retained. This worker no longer exists.';
     reload.textContent='Discard removed worker settings';
     if(card.contains(document.activeElement)&&document.activeElement!==card)reload.focus({preventScroll:true});

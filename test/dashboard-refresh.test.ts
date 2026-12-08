@@ -551,6 +551,92 @@ test("a failed forced list and another worker's mutation preserve a confirmed re
   expect(workerField(root.children[0]!, "laneLimit").value).toBe("6");
 });
 
+test("a conflicting save supersedes only its own pending reload", async () => {
+  const { refresh, requests, node } = await makeWorkerHarness();
+  const initial = refresh();
+  requests[0]!.resolve(workerSnapshot([localWorker, sshWorker]));
+  await initial;
+  const root = node("environments");
+  const [local, remote] = root.children;
+  editWorkerField(workerForm(local!), "laneLimit", "4");
+  editWorkerField(workerForm(remote!), "laneLimit", "7");
+  const localReload = workerAction(local!, "reload").onclick!();
+  const remoteReload = workerAction(remote!, "reload").onclick!();
+  const save = submitWorkerForm(workerForm(local!));
+  expect(requests[3]!.body).toEqual({ action: "update", id: "local", expectedRevision: 2, patch: { laneLimit: 4 } });
+  const conflict = "Worker settings changed. Reload saved settings.";
+  requests[3]!.reject(Object.assign(new Error(conflict), { status: 409 }));
+  await save;
+  const current = workerSnapshot([
+    { ...localWorker, laneLimit: 8, revision: 3 },
+    { ...sshWorker, laneLimit: 6, revision: 3 },
+  ]);
+  requests[1]!.resolve(current);
+  requests[2]!.resolve(current);
+  await Promise.all([localReload, remoteReload]);
+  const poll = refresh();
+  expect(requests[4]!.method).toBe("GET");
+  requests[4]!.resolve(current);
+  await poll;
+  expect(root.children[0]).toBe(local);
+  expect(workerField(local!, "laneLimit").value).toBe("4");
+  expect(workerStatus(local!, "worker-draft").hidden).toBeFalse();
+  const feedback = workerStatus(local!, "worker-feedback");
+  expect(feedback.textContent).toBe(conflict);
+  expect(feedback.classList.contains("error")).toBeTrue();
+  expect(workerField(root.children[1]!, "laneLimit").value).toBe("6");
+  expect(workerStatus(root.children[1]!, "worker-feedback").textContent).toBe("Saved settings reloaded.");
+});
+
+test.each([
+  "in flight",
+  "awaiting retry",
+])("removal replaces %s reload feedback with a terminal status", async (mode) => {
+  const { refresh, requests, node } = await makeWorkerHarness();
+  const initial = refresh();
+  requests[0]!.resolve(workerSnapshot([sshWorker]));
+  await initial;
+  const card = node("environments").children[0]!;
+  editWorkerField(workerForm(card), "laneLimit", "7");
+  const reload = workerAction(card, "reload").onclick!();
+  const feedback = workerStatus(card, "worker-feedback");
+  if (mode === "awaiting retry") {
+    requests[1]!.reject(new Error("list failed"));
+    await reload;
+    expect(feedback.textContent).toContain("reload still pending");
+  } else expect(feedback.textContent).toBe("Reloading saved settings…");
+  const poll = refresh(true);
+  requests[2]!.resolve(workerSnapshot([]));
+  await poll;
+  if (mode === "in flight") {
+    requests[1]!.resolve(workerSnapshot([sshWorker]));
+    await reload;
+  }
+  expect(feedback.textContent).toBe("Worker removed. Settings are shown for reference only.");
+  expect(feedback.classList.contains("error")).toBeFalse();
+  expect(workerField(card, "laneLimit").value).toBe("7");
+});
+
+test("a late save conflict cannot overwrite terminal removal feedback", async () => {
+  const { refresh, requests, node } = await makeWorkerHarness();
+  const initial = refresh();
+  requests[0]!.resolve(workerSnapshot([sshWorker]));
+  await initial;
+  const card = node("environments").children[0]!;
+  const form = workerForm(card);
+  editWorkerField(form, "laneLimit", "7");
+  const save = submitWorkerForm(form);
+  const poll = refresh(true);
+  requests[2]!.resolve(workerSnapshot([]));
+  await poll;
+  requests[1]!.reject(Object.assign(new Error("Worker settings changed."), { status: 409 }));
+  await save;
+  expect(workerStatus(card, "worker-feedback").textContent).toBe(
+    "Worker removed. Settings are shown for reference only.",
+  );
+  expect(workerField(form, "laneLimit").value).toBe("7");
+});
+
 test.each(["focused", "dirty"])("a removed %s worker is read-only until explicitly discarded", async (mode) => {
   const { refresh, requests, node, document, confirmations } = await makeWorkerHarness();
   const dirty = mode === "dirty";
