@@ -16,6 +16,8 @@ import {
 } from "../src/storage/repository-types.js";
 import { runOneReview } from "../src/workers/scheduler.js";
 import { markLocalReady, setLocalLaneLimit } from "./fixtures/compute-environment.js";
+import { createDashboardApp } from "./fixtures/dashboard-app.js";
+import { createDashboardPreview } from "./fixtures/dashboard-ui.js";
 import { recordCurrentCiSnapshot } from "./fixtures/repositories.js";
 
 const head = (digit: string): string => digit.repeat(40);
@@ -68,6 +70,41 @@ function stopTokenOf(repositories: Repositories, jobId: string): string | undefi
 function completion(code: string): ReviewCompletion {
   return { kind: "runtime_failure", code, retry: "defer", phase: "admission", detail: { phase: "admission", code } };
 }
+test("confirmed checkout-policy notices keep a same-PR receipt under a disclosure", async () => {
+  const app = await createDashboardApp();
+  const item = app.preview.state.cards.find((card) => card.kind === "INACTIVE" && card.tag === "BLOCKED");
+  if (!item) throw new Error("Missing checkout-policy block fixture");
+  const url = `${item.pullRequestUrl}#pullrequestreview-42`;
+  const draw = (state: string, reviewUrl: string) =>
+    app.client.drawCards({ cards: [{ ...item, checkoutPolicyNotice: { state, reviewUrl } }] });
+  draw("CONFIRMED", url);
+  const receipt = app.document.querySelector("details.checkout-policy-notice a");
+  expect(receipt?.getAttribute("href")).toBe(url);
+  const disclosure = receipt?.closest("details");
+  expect(disclosure?.hasAttribute("open")).toBeFalse();
+  disclosure?.setAttribute("open", "");
+  draw("CONFIRMED", url);
+  expect(app.document.querySelector("details.checkout-policy-notice[open] a")?.getAttribute("href")).toBe(url);
+  for (const [state, invalid] of [
+    ["PENDING", url],
+    ["CONFIRMED", "https://github.com/acme/other/pull/1#pullrequestreview-42"],
+    ["CONFIRMED", `${item.pullRequestUrl}#pullrequestreview-0`],
+  ]) {
+    draw(state!, invalid!);
+    expect(app.document.querySelector(".checkout-policy-notice a")).toBeNull();
+  }
+});
+
+test("dashboard preview mutations do not leak to another fixture", () => {
+  const first = createDashboardPreview();
+  const second = createDashboardPreview();
+  Object.assign(first.state.environments[1]!, { revision: 99 });
+  Object.assign(first.state.repositories[0]!, { enabled: false });
+  expect(second.state.environments[1]?.revision).not.toBe(99);
+  expect(second.state.repositories[0]?.enabled).toBeTrue();
+  expect(createDashboardPreview().state.environments[1]?.revision).toBe(second.state.environments[1]?.revision);
+});
+
 test("card status uses repository metadata casing and hyphens without changing durable identity", async () => {
   const database = new ParangDatabase(":memory:");
   const repositories = new Repositories(database);
@@ -4217,76 +4254,31 @@ test("missing or invalid RFC 3339 event evidence stays absent and valid dates no
 });
 
 test("dashboard renderer consumes the typed card projection", async () => {
-  const handler = createDashboardHandler({
-    controls: {
-      status: () => ({
-        cards: [
-          {
-            kind: "QUEUED",
-            lane: "Queued",
-            gate: { kind: "CI_RUNNING", tag: "CI RUNNING", copy: "Waiting for CI checks to finish." },
-            tag: "CI RUNNING",
-            copy: "Waiting for CI checks to finish.",
-            repositoryId: "repo",
-            pullRequestNumber: 7,
-            pullRequestUrl: "https://github.com/acme/cards/pull/7",
-            headSha: head("a"),
-            cancellable: false,
-          },
-        ],
-        jobs: [],
-        waitingForCi: [],
-        completedReviews: [],
-        requested: [],
-        queueDepth: 1,
-      }),
-      setPriority: () => "updated",
-      cancel: async () => "cancelled",
-      dismissMerged: () => "dismissed",
-      listComputeEnvironments: () => ({ environments: [], admissionHold: { held: false, reasons: [] } }),
-    },
-  });
-  const html = await (await handler(new Request("http://localhost/dashboard"))).text();
+  const preview = createDashboardPreview();
+  const html = await (
+    await preview.handler(new Request("http://localhost/dashboard", { headers: { authorization: preview.auth } }))
+  ).text();
   expect(html).toContain("drawCards");
   expect(html).toContain("renderTypedCard");
-  expect(html).toContain("item.gate.tag");
+  expect(html).toContain("item.gate?.copy");
   expect(html).toContain("card-top-actions");
-  expect(html).toContain("Open GitHub pull request #");
-  expect(html).not.toContain("link.textContent='Open'");
+  expect(html).toContain("Open pull request ");
+  expect(html).toContain("/dashboard/api/cancel-queued");
+  expect(html).toContain("/dashboard/api/retry");
+  expect(html).toContain("/dashboard/api/dismiss");
+  expect(html).toContain("unresolvedPost: true");
+  expect(html).toContain("confirmDialog");
   const rendererStart = html.indexOf("function renderTypedCard");
   const rendererEnd = html.indexOf("function drawCards", rendererStart);
   if (rendererStart < 0 || rendererEnd < 0) throw new Error("typed card renderer is missing");
   const renderer = html.slice(rendererStart, rendererEnd);
-  expect(renderer).toContain("icon-button danger");
-  expect(renderer).toContain("icon-button retry-button");
-  expect(renderer).toContain("icon-button dismiss-button");
-  expect(renderer).toContain("icon-button pr-link-button");
-  expect(html).toContain(
-    ".card-top-actions .icon-button{width:32px;min-width:32px;height:32px;min-height:32px;padding:0;display:grid;place-items:center;border-radius:50%}",
-  );
-  expect(renderer).toContain("svg.setAttribute('aria-hidden','true')");
-  expect(renderer).toContain("const queued=item.kind==='QUEUED'||item.kind==='CONFLICTING'");
-  expect(renderer).toContain("item.cancellable&&item.jobId&&(queued||item.kind==='RUNNING')");
-  expect(renderer).toContain("if(item.jobId&&(item.retryable===true||item.unresolvedPost===true))");
-  // Retry of an unresolved review POST asks the operator to check GitHub first and sends the confirmation.
-  expect(renderer).toContain(
-    "window.confirm('Check the pull request on GitHub first. If no Parang review was posted for this head, retry; if one was posted, this posts a second one.')",
-  );
-  expect(renderer).toContain("jsonOptions({jobId:item.jobId,unresolvedPost:true,headSha:item.headSha})");
-  expect(renderer).toContain("item.kind==='COMPLETED'&&item.mergedWithoutFix");
-  expect(renderer.indexOf("topActions.append(stop)")).toBeLessThan(renderer.indexOf("topActions.append(retry)"));
-  expect(renderer.indexOf("topActions.append(retry)")).toBeLessThan(renderer.indexOf("topActions.append(dismiss)"));
-  expect(renderer.indexOf("topActions.append(dismiss)")).toBeLessThan(renderer.indexOf("topActions.append(link)"));
-  expect(renderer).toContain("M6 6h12v12H6V6Z");
-  expect(renderer).toContain("M12 5a7 7 0 1 1-6.7 5H3");
-  expect(renderer).toContain("M6.4 7.8 7.8 6.4");
-  expect(renderer).toContain("M14 3h7v7h-2V6.41");
-  expect(renderer).toContain("linkSvg.append(linkPath)");
+  expect(renderer.indexOf("addAction('stop'")).toBeLessThan(renderer.indexOf("addAction('retry'"));
+  expect(renderer.indexOf("addAction('retry'")).toBeLessThan(renderer.indexOf("addAction('dismiss'"));
+  expect(renderer.indexOf("addAction('dismiss'")).toBeLessThan(renderer.indexOf("addAction('hide-completed'"));
+  expect(renderer).toContain("iconSvg('external', 13)");
   expect(renderer).not.toMatch(/textContent='(?:Stop|Retry|Restart|Dismiss)'/);
-  expect(renderer).toContain("jsonOptions({jobId:item.jobId})");
-  expect(html).not.toContain("startsWith");
+  expect(html).not.toContain("priorityLabels");
   expect(html).not.toContain("jobsFrom(status)");
-  expect(html).not.toContain("job.id");
   expect(html).not.toContain("statusName(");
   expect(html).not.toContain("const baseCard=card");
   expect(html).not.toContain("const renderCard=card");

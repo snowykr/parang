@@ -56,7 +56,7 @@ async function dashboardScript(): Promise<string> {
 }
 
 function refreshSource(script: string): string {
-  const refreshStart = script.indexOf("async function refresh");
+  const refreshStart = script.indexOf("function overviewRefreshBlocked");
   const openStopStart = script.indexOf("function openStop", refreshStart);
   if (refreshStart < 0 || openStopStart < 0) throw new Error("dashboard refresh function is missing");
   return script.slice(refreshStart, openStopStart);
@@ -74,6 +74,8 @@ function makeRefresh(
   const createRefresh = new Function(
     "state",
     "$",
+    "document",
+    "boardCardMutations",
     "drawCards",
     "call",
     "say",
@@ -85,7 +87,11 @@ function makeRefresh(
     if (id === "dismiss-dialog") return dismissDialog;
     return undefined;
   };
-  return createRefresh(state, lookup, drawCards, call, say, {});
+  const documentStub = {
+    querySelector: (selector: string) =>
+      selector.startsWith("dialog[open]") && (stopDialog.open || dismissDialog.open) ? { open: true } : null,
+  };
+  return createRefresh(state, lookup, documentStub, 0, drawCards, call, say, {});
 }
 
 async function makeHarness(): Promise<DashboardScriptHarness> {
@@ -118,7 +124,7 @@ async function makeHarness(): Promise<DashboardScriptHarness> {
 class WorkerElement {
   constructor(
     readonly tagName: string,
-    private readonly document: { activeElement: WorkerElement | null },
+    readonly document: { activeElement: WorkerElement | null },
   ) {}
   children: WorkerElement[] = [];
   textContent = "";
@@ -129,6 +135,7 @@ class WorkerElement {
   checked = false;
   disabled = false;
   hidden = false;
+  readOnly = false;
   className = "";
   name = "";
   type = "";
@@ -136,8 +143,9 @@ class WorkerElement {
   readonly dataset: Record<string, string> = {};
   onclick?: () => Promise<void> | undefined;
   oninput?: (event: { target: WorkerElement }) => void;
+  onchange?: () => void;
   onsubmit?: (event: { currentTarget: WorkerElement; preventDefault: () => void }) => Promise<void>;
-  private parent: WorkerElement | undefined;
+  parent: WorkerElement | undefined;
   private valueOverride: string | undefined;
   get value(): string {
     return this.valueOverride ?? this.children.find((child) => child.selected)?.value ?? String(this.defaultValue);
@@ -150,6 +158,15 @@ class WorkerElement {
   }
   readonly classList = {
     contains: (name: string) => this.className.split(/\s+/).includes(name),
+    add: (name: string) => {
+      this.className = [...new Set([...this.className.split(/\s+/).filter(Boolean), name])].join(" ");
+    },
+    remove: (name: string) => {
+      this.className = this.className
+        .split(/\s+/)
+        .filter((item) => item && item !== name)
+        .join(" ");
+    },
     toggle: (name: string, enabled: boolean) => {
       const names = new Set(this.className.split(/\s+/).filter(Boolean));
       if (enabled) names.add(name);
@@ -157,8 +174,42 @@ class WorkerElement {
       this.className = [...names].join(" ");
     },
   };
-  append(...nodes: WorkerElement[]) {
-    for (const node of nodes) this.insertBefore(node, null);
+  prepend(...nodes: (WorkerElement | string)[]) {
+    const before = this.children[0] ?? null;
+    for (const node of nodes) {
+      if (typeof node === "string") {
+        const text = new WorkerElement("text", this.document);
+        text.textContent = node;
+        this.insertBefore(text, before);
+      } else this.insertBefore(node, before);
+    }
+  }
+  replaceChildren(...nodes: (WorkerElement | string)[]) {
+    this.children = [];
+    this.append(...nodes);
+  }
+  matches(selector: string) {
+    if (selector.startsWith("input")) {
+      if (this.tagName !== "input") return false;
+      return !selector.includes(":not([type=checkbox])") || this.type !== "checkbox";
+    }
+    return this.tagName === selector;
+  }
+  addEventListener() {}
+  reportValidity() {
+    return true;
+  }
+  removeAttribute(name: string) {
+    this.attributes.delete(name);
+  }
+  append(...nodes: (WorkerElement | string)[]) {
+    for (const node of nodes) {
+      if (typeof node === "string") {
+        const text = new WorkerElement("text", this.document);
+        text.textContent = node;
+        this.insertBefore(text, null);
+      } else this.insertBefore(node, null);
+    }
   }
   insertBefore(node: WorkerElement, before: WorkerElement | null) {
     const index = before === null ? this.children.length : this.children.indexOf(before);
@@ -185,8 +236,9 @@ class WorkerElement {
     this.remove();
   }
   querySelector(selector: string) {
-    if (!selector.startsWith(".")) throw new Error(`Unsupported worker selector: ${selector}`);
-    return workerNodes(this).find((element) => element.classList.contains(selector.slice(1)));
+    if (selector.startsWith("."))
+      return workerNodes(this).find((element) => element.classList.contains(selector.slice(1)));
+    return workerNodes(this).find((element) => element.tagName === selector);
   }
   querySelectorAll(selector: string) {
     const tags = selector.split(",");
@@ -247,24 +299,76 @@ async function makeWorkerHarness() {
     let element = nodes.get(id);
     if (!element) {
       element = document.createElement(id === "environment-add" ? "form" : "div");
+      if (id === "environment-add-feedback") element.hidden = true;
       nodes.set(id, element);
     }
     return element;
+  };
+  const iconSvg = () => document.createElement("svg");
+  const badge = (text: string, tone = "neutral") => {
+    const element = document.createElement("span");
+    element.className = "badge tone-" + tone;
+    element.textContent = String(text);
+    return element;
+  };
+  const uiTime = () => null;
+  const uiSwitch = ({
+    label,
+    checked,
+    name,
+    visibleLabel = false,
+    onChange,
+  }: {
+    label: string;
+    checked?: boolean;
+    name?: string;
+    visibleLabel?: boolean;
+    onChange?: (value: boolean, input: WorkerElement) => void;
+  }) => {
+    const wrap = document.createElement("label");
+    wrap.className = "ui-switch";
+    const input = document.createElement("input");
+    input.type = "checkbox";
+    input.checked = checked === true;
+    input.name = name ?? "";
+    input.setAttribute("role", "switch");
+    input.setAttribute("aria-label", label);
+    input.onchange = () => onChange?.(input.checked, input);
+    if (visibleLabel) {
+      const text = document.createElement("span");
+      text.textContent = label;
+      wrap.append(text);
+    }
+    wrap.insertBefore(input, wrap.children[0] ?? null);
+    return wrap;
+  };
+  const confirmDialog = async ({
+    title,
+    copy,
+  }: {
+    title: string;
+    copy: string;
+    confirmLabel?: string;
+    cancelLabel?: string;
+    danger?: boolean;
+  }) => {
+    confirmations.push(title + " " + copy);
+    return true;
   };
   const refresh = new Function(
     "document",
     "window",
     "call",
     "$",
+    "iconSvg",
+    "badge",
+    "uiTime",
+    "uiSwitch",
+    "confirmDialog",
     `${script.slice(say, call)}${script.slice(json, busy)}${script.slice(start, end)};return refreshEnvironments;`,
   )(
     document,
-    {
-      confirm: (message: string) => {
-        confirmations.push(message);
-        return true;
-      },
-    },
+    {},
     (path: string, options: { method: string; body?: string }) => {
       expect(path).toBe("/dashboard/api/environments");
       const request = deferred<unknown>();
@@ -272,6 +376,11 @@ async function makeWorkerHarness() {
       return request.promise;
     },
     node,
+    iconSvg,
+    badge,
+    uiTime,
+    uiSwitch,
+    confirmDialog,
   ) as Refresh;
   return { refresh, requests, node, document, confirmations };
 }
@@ -348,7 +457,7 @@ test("a lane-only worker edit sends a sparse revision-fenced patch and shows sav
   const card = root.children[1]!;
   const form = workerForm(card);
   expect(workerNodes(form).find((element) => element.dataset.workerAction === "save")?.type).toBe("submit");
-  expect(workerStatus(form, "worker-feedback").hidden).toBeTrue();
+  expect(workerStatus(card, "worker-feedback").hidden).toBeTrue();
   expect(workerStatus(form, "worker-draft").hidden).toBeTrue();
   expect(workerField(form, "laneLimit").value).toBe("5");
   editWorkerField(form, "laneLimit", "10");
@@ -448,15 +557,19 @@ test.each(["failed", "superseded"])("Disable acknowledgement survives a %s worke
   requests[0]!.resolve(workerSnapshot([sshWorker]));
   await initial;
   const root = node("environments");
-  const state = workerAction(root.children[0]!, "state");
-  expect(state.textContent).toBe("Disable / drain");
-  const disable = state.onclick!();
+  const card = root.children[0]!;
+  const admission = workerNodes(card).find((element) => element.dataset.workerAction === "admission")!;
+  expect(admission.checked).toBeTrue();
+  expect(admission.attributes.get("aria-label")).toBe("Accept new reviews for <img onerror=alert(1)>");
+  admission.checked = false;
+  admission.onchange!();
+  for (let tick = 0; tick < 4; tick++) await Promise.resolve();
   expect(requests[1]!.body).toEqual({ action: "update", id: "remote", expectedRevision: 2, patch: { enabled: false } });
   const disabled = { ...sshWorker, enabled: false, revision: 3 };
   requests[1]!.resolve({ status: "updated", environment: disabled });
   await Promise.resolve();
   expect(requests[2]!.method).toBe("GET");
-  expect(workerAction(root.children[0]!, "state").textContent).toBe("Enable");
+  expect(admission.checked).toBeFalse();
   if (outcome === "superseded") {
     const latest = refresh(true);
     requests[3]!.reject(new Error("latest list failed"));
@@ -465,12 +578,12 @@ test.each(["failed", "superseded"])("Disable acknowledgement survives a %s worke
   } else {
     requests[2]!.reject(new Error("list failed"));
   }
-  await disable;
-  const card = root.children[0]!;
-  expect(workerStatus(card, "worker-feedback").textContent).toContain("Worker settings saved");
-  expect(workerField(card, "enabled").checked).toBeFalse();
-  expect(workerAction(card, "state").textContent).toBe("Enable");
-  const enable = workerAction(card, "state").onclick!();
+  for (let tick = 0; tick < 4; tick++) await Promise.resolve();
+  expect(workerStatus(card, "worker-feedback").textContent).toContain("Admission disabled.");
+  expect(admission.checked).toBeFalse();
+  admission.checked = true;
+  admission.onchange!();
+  for (let tick = 0; tick < 4; tick++) await Promise.resolve();
   expect(requests.at(-1)!.body).toEqual({
     action: "update",
     id: "remote",
@@ -478,7 +591,6 @@ test.each(["failed", "superseded"])("Disable acknowledgement survives a %s worke
     patch: { enabled: true },
   });
   requests.at(-1)!.reject(new Error("test complete"));
-  await enable;
 });
 
 test.each([false, true])("overlapping per-card reloads honor each intent (new edits: %s)", async (editDuringReload) => {
@@ -493,6 +605,7 @@ test.each([false, true])("overlapping per-card reloads honor each intent (new ed
   editWorkerField(remoteForm, "laneLimit", "6");
   const localReload = workerAction(local!, "reload").onclick!();
   const remoteReload = workerAction(remote!, "reload").onclick!();
+  for (let tick = 0; tick < 4; tick++) await Promise.resolve();
   if (editDuringReload) editWorkerField(remoteForm, "laneLimit", "7");
   const latest = workerSnapshot([
     { ...localWorker, revision: 3 },
@@ -517,6 +630,7 @@ test.each([false, true])("overlapping per-card reloads honor each intent (new ed
   const successfulReload = workerAction(remote!, "reload");
   successfulReload.focus();
   const reloading = successfulReload.onclick!();
+  for (let tick = 0; tick < 4; tick++) await Promise.resolve();
   requests[3]!.resolve(latest);
   await reloading;
   const reloaded = node("environments").children[1]!;
@@ -535,6 +649,7 @@ test("a failed forced list and another worker's mutation preserve a confirmed re
   const [local, remote] = root.children;
   editWorkerField(workerForm(local!), "laneLimit", "4");
   const reload = workerAction(local!, "reload").onclick!();
+  for (let tick = 0; tick < 4; tick++) await Promise.resolve();
   const force = refresh(true);
   requests[2]!.reject(new Error("list failed"));
   await force;
@@ -562,6 +677,7 @@ test("a conflicting save supersedes only its own pending reload", async () => {
   editWorkerField(workerForm(remote!), "laneLimit", "7");
   const localReload = workerAction(local!, "reload").onclick!();
   const remoteReload = workerAction(remote!, "reload").onclick!();
+  for (let tick = 0; tick < 4; tick++) await Promise.resolve();
   const save = submitWorkerForm(workerForm(local!));
   expect(requests[3]!.body).toEqual({ action: "update", id: "local", expectedRevision: 2, patch: { laneLimit: 4 } });
   const conflict = "Worker settings changed. Reload saved settings.";
@@ -599,6 +715,7 @@ test.each([
   const card = node("environments").children[0]!;
   editWorkerField(workerForm(card), "laneLimit", "7");
   const reload = workerAction(card, "reload").onclick!();
+  for (let tick = 0; tick < 4; tick++) await Promise.resolve();
   const feedback = workerStatus(card, "worker-feedback");
   if (mode === "awaiting retry") {
     requests[1]!.reject(new Error("list failed"));
@@ -631,6 +748,7 @@ test.each([
   const remove = workerAction(card, "remove");
   (focus === "Remove" ? remove : card).focus();
   const removal = remove.onclick!();
+  for (let tick = 0; tick < 4; tick++) await Promise.resolve();
   expect(requests[1]!.body).toEqual({ action: "remove", id: "remote", expectedRevision: 2 });
   const stale = refresh(true);
   requests[1]!.resolve({ status: "removed" });
@@ -689,15 +807,20 @@ test.each(["focused", "dirty"])("a removed %s worker is read-only until explicit
   await poll;
   expect(root.children).toContain(card);
   expect(workerField(card, "laneLimit").value).toBe(dirty ? "9" : "5");
-  expect(workerField(card, "laneLimit").disabled).toBeTrue();
+  if (dirty) expect(workerField(card, "laneLimit").disabled).toBeTrue();
+  else {
+    expect(workerField(card, "laneLimit").readOnly).toBeTrue();
+    expect(workerField(card, "laneLimit").disabled).toBeFalse();
+  }
   const draft = workerStatus(card, "worker-draft");
   expect(draft.hidden).toBe(!dirty);
   if (dirty) expect(draft.textContent).toContain("Unsaved draft retained");
   expect(
     workerNodes(card).some((element) => !element.hidden && /worker removed/i.test(element.textContent)),
   ).toBeTrue();
-  expect(workerNodes(card).some((element) => !element.hidden && element.textContent.includes("5 ready"))).toBeFalse();
-  const actions = ["state", "test", "retry", "approve", "remove"].map((action) => workerAction(card, action));
+  const admission = workerNodes(card).find((element) => element.dataset.workerAction === "admission")!;
+  expect(admission.disabled).toBeTrue();
+  const actions = ["test", "retry", "approve", "remove"].map((action) => workerAction(card, action));
   expect(actions.every((action) => action.disabled)).toBeTrue();
   expect(workerNodes(form).find((element) => element.dataset.workerAction === "save")?.disabled).toBeTrue();
   await submitWorkerForm(form);
@@ -753,13 +876,14 @@ test.each(["dirty input", "Test connection button"])("polling updates a worker w
   expect(document.activeElement).toBe(control);
   expect(workerField(form, "laneLimit")).toBe(input);
   expect(input.value).toBe(dirty ? "10" : "5");
-  expect(workerNodes(card).some((element) => element.textContent.includes("Detected wsl (Debian)"))).toBeTrue();
+  expect(workerNodes(card).some((element) => element.textContent.includes("Detected: WSL (Debian)"))).toBeTrue();
   expect(workerNodes(card).some((element) => element.textContent === "Latest handshake")).toBeTrue();
   expect(workerNodes(card).some((element) => element.textContent === "Unverified host key: SHA256:latest")).toBeTrue();
-  expect(workerNodes(card).some((element) => element.textContent.includes("2 unresolved"))).toBeFalse();
+  expect(workerNodes(card).some((element) => element.textContent.includes("Unresolved: 2"))).toBeFalse();
   expect(workerAction(card, "remove").disabled).toBeFalse();
   const approve = workerAction(card, "approve");
   const approval = approve.onclick!();
+  for (let tick = 0; tick < 4; tick++) await Promise.resolve();
   expect(confirmations.at(-1)).toContain("SHA256:latest");
   expect(requests[2]!.body).toEqual({
     action: "approve-host-key",
@@ -776,7 +900,7 @@ test.each(["dirty input", "Test connection button"])("polling updates a worker w
   expect(workerNodes(card).some((node) => node.textContent === "Unverified host key: SHA256:reconfigured")).toBeTrue();
   expect(workerAction(card, "remove").disabled).toBeTrue();
   expect(approve.disabled).toBeTrue();
-  expect(approve.onclick!()).toBeUndefined();
+  await approve.onclick!();
   expect(requests).toHaveLength(4);
 
   const cleared = refresh();
@@ -808,7 +932,7 @@ test("adding an SSH worker does not submit optional connection placeholders", as
     expect(input.placeholder).not.toBe("");
     expect(input.value).toBe("");
   }
-  const feedback = workerStatus(form, "worker-feedback");
+  const feedback = node("environment-add-feedback");
   expect(feedback.hidden).toBeTrue();
   editWorkerField(form, "label", "New worker");
   editWorkerField(form, "host", "new-worker");
@@ -841,16 +965,13 @@ test("environment cards distinguish disabled/offline capacity and restrict Local
   expect(localButtons).toContain("Confirm local capacity");
   for (const forbidden of ["Test connection", "Retry", "Remove", "Approve host key"])
     expect(localButtons).not.toContain(forbidden);
-  expect(localNodes.find((node) => node.textContent.startsWith("Disabled"))!.textContent).toContain(
-    "0 ready / 0 available",
-  );
-  expect(localNodes.find((node) => node.textContent.startsWith("Disabled"))!.textContent).toContain(
-    "offline · draining",
-  );
+  expect(localNodes.some((node) => node.textContent === "Disabled · draining")).toBeTrue();
+  expect(localNodes.some((node) => node.textContent === "3/3")).toBeTrue();
   const remoteNodes = workerNodes(remote!);
   expect(remoteNodes.find((node) => node.textContent === "Remove")!.disabled).toBeTrue();
   expect(remoteNodes.some((node) => node.textContent === "Approve host key")).toBeTrue();
-  expect(remoteNodes.some((node) => node.textContent === "<img onerror=alert(1)> · SSH")).toBeTrue();
+  expect(remoteNodes.some((node) => node.textContent === "<img onerror=alert(1)>")).toBeTrue();
+  expect(remoteNodes.some((node) => node.textContent === " · SSH")).toBeTrue();
   expect(node("environment-summary").textContent).toContain(
     "Review lanes: 0 online / 8 configured · 3 running · 0 available · 1 reserved · 2 unresolved",
   );
@@ -858,11 +979,12 @@ test("environment cards distinguish disabled/offline capacity and restrict Local
     [local!, false],
     [remote!, true],
   ] as const) {
-    const input = workerField(card, "enabled");
+    const input = workerNodes(card).find((element) => element.dataset.workerAction === "admission")!;
     const label = workerNodes(card).find((element) => element.children.includes(input));
     expect(label?.tagName).toBe("label");
-    expect(label?.className.split(" ")).toEqual(expect.arrayContaining(["check", "toggle-switch"]));
+    expect(label?.className.split(" ")).toEqual(expect.arrayContaining(["ui-switch"]));
     expect(input.type).toBe("checkbox");
+    expect(input.attributes.get("role")).toBe("switch");
     expect(input.checked).toBe(enabled);
     expect(input.className.split(" ")).not.toContain("field");
   }
