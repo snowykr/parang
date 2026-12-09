@@ -9,6 +9,8 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-09
+
 ### Changed
 
 - Redesigned the dashboard while keeping the same review and worker controls. Overview adds repository filtering and independent lane expansion. Reviews filters and paginates the latest 200 execution attempts. Settings separates worker status and usage from editable settings, and offers browser-local System, Light, and Dark appearance with seven palettes (#253).
