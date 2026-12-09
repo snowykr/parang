@@ -458,10 +458,10 @@ test("a lane-only worker edit sends a sparse revision-fenced patch and shows sav
   const form = workerForm(card);
   expect(workerNodes(form).find((element) => element.dataset.workerAction === "save")?.type).toBe("submit");
   expect(workerStatus(card, "worker-feedback").hidden).toBeTrue();
-  expect(workerStatus(form, "worker-draft").hidden).toBeTrue();
+  expect(workerStatus(card, "worker-draft").hidden).toBeTrue();
   expect(workerField(form, "laneLimit").value).toBe("5");
   editWorkerField(form, "laneLimit", "10");
-  expect(workerStatus(form, "worker-draft").hidden).toBeFalse();
+  expect(workerStatus(card, "worker-draft").hidden).toBeFalse();
   const save = submitWorkerForm(form);
   expect(requests[1]!.method).toBe("POST");
   expect(requests[1]!.body).toEqual({ action: "update", id: "remote", expectedRevision: 2, patch: { laneLimit: 10 } });
@@ -517,7 +517,7 @@ test("environment saves preserve edits typed during requests and conflict respon
   await poll;
   expect(root.children[1]).toBe(card);
   expect(workerField(form, "laneLimit").value).toBe("11");
-  expect(workerStatus(form, "worker-draft").hidden).toBeFalse();
+  expect(workerStatus(card, "worker-draft").hidden).toBeFalse();
 });
 
 test("environment polling rejects stale replies and preserves dirty form nodes while updating truthful totals", async () => {

@@ -186,12 +186,15 @@ function overviewCardBadge(item) {
       return item.ciRunning === false && item.ciStatus ? ['Ready', 'ok'] : ['Review requested', 'neutral'];
     case 'QUEUED': {
       const ci = item.ciObservation;
+      if (ci?.ciApprovalWaiting === true && ci.policyCurrent === true && ci.status === 'PENDING') {
+        return ['CI APPROVAL WAITING', 'neutral'];
+      }
+      if (item.gate.kind === 'CI_RUNNING') return ['CI in progress', 'warn'];
       if (!ci) return item.ciBypass === true ? ['Ready', 'ok'] : ['Review requested', 'neutral'];
-      const currentPending = ci.policyCurrent === true && ci.status === 'PENDING';
-      if (ci.ciApprovalWaiting === true && currentPending) return ['CI APPROVAL WAITING', 'neutral'];
-      if (ci.running || currentPending) return ['CI in progress', 'warn'];
       if (ci.policyCurrent !== true) return ['Review requested', 'neutral'];
-      if (ci.requirePassedCi && ci.status !== 'PASSED') return ['CI failed', 'danger'];
+      if (ci.requirePassedCi && ci.status !== 'PASSED') {
+        return ci.status === 'PENDING' ? ['Review requested', 'neutral'] : ['CI failed', 'danger'];
+      }
       return ['Ready', 'ok'];
     }
     case 'COMPLETED':

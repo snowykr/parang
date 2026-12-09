@@ -23,8 +23,8 @@ $('review-form').onsubmit=async event=>{event.preventDefault();const url=$('revi
 if(!url){say(feedback,'Enter a pull request URL to queue a review.',true);$('review-url').focus();return}
 try{const result=await call('/dashboard/api/reviews',jsonOptions({pullRequestUrl:url}));say(feedback,typeof result.message==='string'?result.message:'Review queued.');$('review-url').value='';await refresh(true)}catch(error){say(feedback,error.message,true)}};
 function markSettingsSection(id){for(const link of document.querySelectorAll('[data-settings-jump]')){if(link.dataset.settingsJump===id)link.setAttribute('aria-current','location');else link.removeAttribute('aria-current')}}
-function jumpSettings(id){const target=$(id);if(!target)return;markSettingsSection(id);if(id!=='repositories'){target.setAttribute('tabindex','-1');target.focus({preventScroll:true})}target.scrollIntoView({block:'start'});syncTopbarHeight()}
-for(const link of document.querySelectorAll('[data-settings-jump]'))link.addEventListener('click',event=>{event.preventDefault();const id=link.dataset.settingsJump;history.replaceState(null,'',id==='repositories'?'#repositories':'#repositories/'+id);selectTab('repositories',false);jumpSettings(id)});
+function jumpSettings(id, focus = id!=='repositories'){const target=$(id);if(!target)return;markSettingsSection(id);if(focus)target.focus({preventScroll:true});target.scrollIntoView({block:'start'});syncTopbarHeight()}
+for(const link of document.querySelectorAll('[data-settings-jump]'))link.addEventListener('click',event=>{event.preventDefault();const id=link.dataset.settingsJump;history.replaceState(null,'',id==='repositories'?'#repositories':'#repositories/'+id);selectTab('repositories',false);jumpSettings(id,true)});
 function routeHash(){const settings=settingsHash();if(settings!==null){selectTab('repositories',false);jumpSettings(settings);return}const name=location.hash.slice(1).split('/')[0]||'overview';selectTab(name,false);if(name==='repositories')jumpSettings('repositories')}
 window.addEventListener('hashchange',routeHash);
 `;

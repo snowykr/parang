@@ -409,7 +409,7 @@ function renderEnvironment(row,hold){
     const b=document.createElement('button');b.type=action?'button':'submit';b.className=className;
     b.dataset.workerAction=key;b.textContent=label;if(action)b.onclick=action;actions.append(b);return b;
   }
-  form.append(draft,actions);editor.append(form);card.append(editor);
+  form.append(actions);editor.append(form);card.append(draft,editor);
   const feedback=environmentFeedback(card);
   let live=row,approve,remove,confirmCapacity,localConfirmation=false,confirming=false,edits=0,lastContact;
   const occupied=()=>live.running+live.reserved+live.unresolved;

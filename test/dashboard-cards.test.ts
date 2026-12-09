@@ -3647,10 +3647,17 @@ test("long unchanged CI histories resolve the current change boundary without qu
   }
 }, 5000);
 
-test.each([false, true])("queued PENDING CI derives its gate from stored running=%s", (running) => {
+test.each([false, true])("Overview renders queued CI badges from stored running=%s", async (running) => {
+  const app = await createDashboardApp();
   const { database, repositories } = fixture();
   try {
     const sha = head("b");
+    const drawCard = () => {
+      const card = cards(repositories).find((candidate) => candidate.pullRequestNumber === 623);
+      if (!card) throw new Error("expected projected review card");
+      app.client.drawCards({ cards: [card] });
+      return card;
+    };
     repositories.upsertReviewRequest({
       requestAuthority: "assignment",
       repositoryId: repository.id,
@@ -3673,8 +3680,11 @@ test.each([false, true])("queued PENDING CI derives its gate from stored running
     });
     const queued = repositories.recordCiAndEnqueue(repository.id, 623, sha, "PASSED", undefined, currentIdentity);
     if (!queued) throw new Error("expected queued review");
+    drawCard();
+    expect(app.document.querySelector("#board .card-state .badge.tone-ok")?.textContent).toBe("Ready");
+
     repositories.recordCiSnapshot(repository.id, 623, sha, "PENDING", undefined, running, undefined, identity);
-    expect(cards(repositories).find((card) => card.pullRequestNumber === 623)).toMatchObject({
+    expect(drawCard()).toMatchObject({
       kind: "QUEUED",
       jobId: queued.id,
       gate: running
@@ -3682,7 +3692,24 @@ test.each([false, true])("queued PENDING CI derives its gate from stored running
         : { kind: "NONE", tag: "QUEUED", copy: "Queued for review." },
       ciObservation: { status: "PENDING", running, requirePassedCi: true, policyCurrent: true },
     });
+    const tone = running ? "warn" : "neutral";
+    expect(app.document.querySelector(`#board .card-state .badge.tone-${tone}`)?.textContent).toBe(
+      running ? "CI in progress" : "Review requested",
+    );
+    expect(app.document.querySelector("#board .card-reason")?.textContent).toBe(
+      running ? "Waiting for CI checks to finish." : "Queued for review.",
+    );
     expect(repositories.claimNextReviewJob()).toBeNull();
+
+    repositories.recordCiSnapshot(repository.id, 623, sha, "PENDING", undefined, running, undefined, identity, true);
+    expect(drawCard()).toMatchObject({
+      kind: "QUEUED",
+      jobId: queued.id,
+      ciObservation: { status: "PENDING", running, policyCurrent: true, ciApprovalWaiting: true },
+    });
+    expect(app.document.querySelector("#board .card-state .badge.tone-neutral")?.textContent).toBe(
+      "CI APPROVAL WAITING",
+    );
   } finally {
     database.close();
   }
@@ -4260,7 +4287,6 @@ test("dashboard renderer consumes the typed card projection", async () => {
   ).text();
   expect(html).toContain("drawCards");
   expect(html).toContain("renderTypedCard");
-  expect(html).toContain("item.gate?.copy");
   expect(html).toContain("card-top-actions");
   expect(html).toContain("Open pull request ");
   expect(html).toContain("/dashboard/api/cancel-queued");

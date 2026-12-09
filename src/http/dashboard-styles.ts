@@ -89,7 +89,8 @@ main{max-width:var(--page-max);margin:0 auto;padding:var(--space-5) max(var(--pa
 textarea.field{min-height:88px;padding:9px 10px;resize:vertical}
 .form-label{display:flex;flex-direction:column;gap:6px;color:var(--muted);font-size:12px;min-width:0}
 .form-label .req{color:var(--danger)}
-.form-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:var(--space-3)}
+.form-grid,.policy-grid{--field-gap:var(--space-4);display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,max(245px,calc((100% - 2 * var(--field-gap)) / 3))),1fr));gap:var(--space-3) var(--field-gap)}
+.repo-body > .form-grid{grid-template-columns:repeat(auto-fit,minmax(min(100%,max(245px,calc((100% - var(--field-gap)) / 2))),1fr))}
 .form-grid .wide{grid-column:1/-1}
 .form-grid .half{grid-column:span 1}
 .check{display:flex;align-items:center;gap:8px;color:var(--muted);font-size:13px;min-height:40px}
@@ -242,7 +243,6 @@ details[open] > summary .chev{transform:rotate(90deg)}
 .repo-title .name{overflow-wrap:anywhere}
 .repo-summary{color:var(--faint);font-size:12px}
 .repo-body{padding-top:var(--space-4);margin-top:var(--space-3);border-top:1px solid var(--line);display:flex;flex-direction:column;gap:var(--space-3)}
-.policy-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:var(--space-3) var(--space-4)}
 .policy-grid .ui-switch{min-height:36px;font-size:13px;color:var(--text)}
 .repo-actions{display:flex;justify-content:flex-end;gap:var(--space-2);align-items:center;padding-top:var(--space-3);border-top:1px solid var(--line)}
 .add-card{background:var(--surface);border:1px solid var(--line);border-radius:var(--radius-card);padding:var(--space-4)}
@@ -307,10 +307,6 @@ dialog::backdrop{background:var(--backdrop);backdrop-filter:blur(3px)}
 
 @media (max-width:1199px){
 .board{grid-template-columns:repeat(2,minmax(0,1fr))}
-.form-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
-}
-@media (max-width:1000px){
-.policy-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
 }
 @media (max-width:860px){
 .settings-layout{grid-template-columns:1fr;gap:var(--space-3)}
@@ -339,9 +335,6 @@ dialog::backdrop{background:var(--backdrop);backdrop-filter:blur(3px)}
 .history-toolbar .clear{margin-left:0;width:100%}
 .manual-row{flex-direction:column;align-items:stretch}
 .manual-row .btn{align-self:flex-end}
-.form-grid{grid-template-columns:1fr}
-.form-grid .wide{grid-column:auto}
-.policy-grid{grid-template-columns:1fr}
 .settings-main{gap:var(--space-5)}
 .repo-actions{justify-content:stretch;flex-wrap:wrap}
 .repo-actions .btn{flex:1}

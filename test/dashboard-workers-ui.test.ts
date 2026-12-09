@@ -95,7 +95,7 @@ test("a dirty worker draft survives polling, preserves focus and does not rewrit
   const { app, cards } = await workers();
   const card = workerCard(cards, "WSL");
   const editor = card.querySelector<HTMLDetailsElement>("details.worker-section")!;
-  editor.open = true;
+  editor.setAttribute("open", "");
   const laneLimit = card.querySelector<HTMLInputElement>("input[name='laneLimit']")!;
   expect(laneLimit.value).toBe("20");
   laneLimit.value = "12";
@@ -107,7 +107,23 @@ test("a dirty worker draft survives polling, preserves focus and does not rewrit
   expect(refreshed).toBe(card);
   expect(refreshed.querySelector<HTMLInputElement>("input[name='laneLimit']")?.value).toBe("12");
   expect(app.document.activeElement).toBe(laneLimit);
-  expect(refreshed.querySelector<HTMLElement>(".worker-draft")?.hidden).toBe(false);
+  editor.removeAttribute("open");
+  const draft = refreshed.querySelector<HTMLElement>(".worker-draft");
+  expect(draft?.hidden).toBe(false);
+  expect(draft?.closest("details")).toBeNull();
+  expect(draft?.textContent).toContain("Save or reload settings before changing admission");
+  expect(refreshed.querySelector<HTMLInputElement>("[data-worker-action=admission]")?.disabled).toBeTrue();
+});
+
+test("the Repositories jump focuses its destination without mutating settings", async () => {
+  const { app } = await workers();
+  const jump = app.document.querySelector<HTMLAnchorElement>("[data-settings-jump=repositories]")!;
+  jump.focus();
+  jump.click();
+  await app.settle();
+  expect(app.document.activeElement).toBe(app.document.getElementById("repositories"));
+  expect(jump.getAttribute("aria-current")).toBe("location");
+  expect(app.preview.state.writes).toEqual([]);
 });
 
 test("removing a worker requires the native confirmation and discards the card after success", async () => {
@@ -249,7 +265,7 @@ test("a stale worker revision reports a conflict and preserves the draft", async
   const { app, cards } = await workers();
   const card = workerCard(cards, "WSL");
   const editor = card.querySelector<HTMLDetailsElement>("details.worker-section")!;
-  editor.open = true;
+  editor.setAttribute("open", "");
   const laneLimit = card.querySelector<HTMLInputElement>("input[name='laneLimit']")!;
   laneLimit.value = "11";
   laneLimit.dispatchEvent(new app.window.Event("input", { bubbles: true }));

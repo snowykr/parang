@@ -7,6 +7,7 @@ import {
   DEFAULT_LIGHT_PALETTE,
   dashboardPaletteCss,
 } from "../src/http/dashboard-theme.js";
+import { createDashboardApp } from "./fixtures/dashboard-app.js";
 
 function luminance(hex: string): number {
   const value = hex.replace("#", "");
@@ -173,4 +174,95 @@ test("theme boot resolves System live, validates stored ids, and survives blocke
   expect(blocked.root.dataset.theme).toBe("parang-light");
   blocked.window.__parangAppearance!.save({ mode: "dark" });
   expect(blocked.root.dataset.theme).toBe("parang-dark");
+});
+
+test("collapsed dashboard selects expose their selected labels without changing their action names", async () => {
+  const app = await createDashboardApp();
+  const repository = app.document.querySelector<HTMLButtonElement>("#board-repository-trigger")!;
+  const sort = app.document.querySelector<HTMLButtonElement>("#board-sort-trigger")!;
+  const description = (trigger: HTMLButtonElement) =>
+    app.document.getElementById(trigger.getAttribute("aria-describedby") ?? "");
+
+  expect(repository.getAttribute("aria-label")).toBe("Repository");
+  expect(description(repository)?.textContent).toBe("All repositories");
+  expect(sort.getAttribute("aria-label")).toBe("Sort pull requests");
+  expect(description(sort)?.textContent).toBe("Recently updated");
+  expect(description(sort)?.id).not.toBe(description(repository)?.id);
+
+  await app.click("#board-sort-trigger");
+  await app.click("#board-sort [data-value=asc]");
+  expect(sort.getAttribute("aria-expanded")).toBe("false");
+  expect(sort.getAttribute("aria-label")).toBe("Sort pull requests");
+  expect(description(sort)?.textContent).toBe("Least recently updated");
+});
+
+test("dashboard select fits the sticky header and a panned, shrinking visual viewport", async () => {
+  const app = await createDashboardApp();
+  const trigger = app.document.querySelector<HTMLButtonElement>("#board-sort-trigger")!;
+  const root = trigger.closest<HTMLElement>(".ui-select")!;
+  const menu = root.querySelector<HTMLElement>(".ui-select-menu")!;
+  const header = app.document.querySelector<HTMLElement>(".topbar")!;
+  const viewport = Object.assign(new EventTarget(), { offsetTop: 40, offsetLeft: 120, height: 210, width: 166 });
+  const originalViewport = Object.getOwnPropertyDescriptor(app.window, "visualViewport");
+  Object.defineProperty(app.window, "visualViewport", { configurable: true, value: viewport });
+  const rootRect = { top: 171, bottom: 211, left: 230, width: 180 };
+  Object.defineProperty(header, "getBoundingClientRect", { value: () => ({ bottom: 100, height: 100 }) });
+  for (const node of [trigger, root]) Object.defineProperty(node, "getBoundingClientRect", { value: () => rootRect });
+  const menuHeight = () => Math.min(82, Number.parseFloat(menu.style.maxHeight) || 82);
+  Object.defineProperties(menu, {
+    scrollHeight: { value: 80 },
+    clientTop: { value: 1 },
+    clientHeight: { get: () => menuHeight() - 2 },
+    getBoundingClientRect: {
+      value: () => {
+        const height = menuHeight();
+        const top =
+          menu.dataset.side === "up"
+            ? rootRect.bottom - Number.parseFloat(menu.style.bottom) - height
+            : rootRect.top + Number.parseFloat(menu.style.top);
+        return { top, bottom: top + height, height };
+      },
+    },
+  });
+
+  try {
+    trigger.click();
+    expect(menu.dataset.side).toBe("up");
+    expect(menu.style.maxHeight).toBe("59px");
+    expect(menu.style.left).toBe("-102px");
+    expect(menu.style.width).toBe("150px");
+    expect(menu.getBoundingClientRect().top).toBe(108);
+
+    menu.scrollTop = 0;
+    const options = [...menu.querySelectorAll<HTMLElement>("[role=option]")];
+    for (const [index, option] of options.entries()) {
+      Object.defineProperty(option, "getBoundingClientRect", {
+        value: () => {
+          const top = menu.getBoundingClientRect().top + 5 + index * 36 - menu.scrollTop;
+          return { top, bottom: top + 36, height: 36 };
+        },
+      });
+    }
+    const end = new app.window.Event("keydown", { bubbles: true, cancelable: true });
+    Object.defineProperty(end, "key", { value: "End" });
+    options[0]!.dispatchEvent(end);
+    expect(app.document.activeElement).toBe(options[1]!);
+    expect(menu.scrollTop).toBe(19);
+
+    viewport.offsetTop = 150;
+    viewport.height = 108;
+    viewport.dispatchEvent(new Event("resize"));
+    expect(menu.style.maxHeight).toBe("92px");
+    expect(menu.getBoundingClientRect().bottom).toBe(250);
+    expect(menu.getBoundingClientRect().top).toBeGreaterThanOrEqual(158);
+    expect(app.document.activeElement).toBe(options[1]!);
+
+    app.document.querySelector<HTMLButtonElement>("#board-repository-trigger")!.click();
+    expect(menu.hidden).toBe(true);
+    expect(trigger.getAttribute("aria-expanded")).toBe("false");
+  } finally {
+    app.document.body.dispatchEvent(new app.window.Event("pointerdown", { bubbles: true }));
+    if (originalViewport) Object.defineProperty(app.window, "visualViewport", originalViewport);
+    else Reflect.deleteProperty(app.window, "visualViewport");
+  }
 });
