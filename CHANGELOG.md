@@ -9,6 +9,14 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 
 ## [Unreleased]
 
+### Changed
+
+- Redesigned the dashboard while keeping the same review and worker controls. Overview adds repository filtering and independent lane expansion. Reviews filters and paginates the latest 200 execution attempts. Settings separates worker status and usage from editable settings, and offers browser-local System, Light, and Dark appearance with seven palettes (#253).
+
+### Upgrade notes
+
+- The dashboard changes do not change the review queue, schema, or publication safeguards. For installs with SSH workers, drain admitted work, use matching controller and resident versions, and verify reconciliation before restoring admission. See the [rollout runbook](https://github.com/snowykr/parang/blob/v0.5.2/docs/rollout-runbook.md).
+
 ## [0.5.1] - 2026-12-09
 
 ### Fixed
