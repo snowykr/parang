@@ -1,0 +1,268 @@
+import { expect, test } from "bun:test";
+import { dashboardAppearanceMarkup, dashboardThemeBootScript } from "../src/http/dashboard-appearance.js";
+import { dashboardStyles } from "../src/http/dashboard-styles.js";
+import {
+  DASHBOARD_PALETTES,
+  DEFAULT_DARK_PALETTE,
+  DEFAULT_LIGHT_PALETTE,
+  dashboardPaletteCss,
+} from "../src/http/dashboard-theme.js";
+import { createDashboardApp } from "./fixtures/dashboard-app.js";
+
+function luminance(hex: string): number {
+  const value = hex.replace("#", "");
+  const channels = [0, 2, 4].map((offset) => Number.parseInt(value.slice(offset, offset + 2), 16) / 255);
+  const linear = channels.map((channel) => (channel <= 0.03928 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4));
+  return 0.2126 * linear[0]! + 0.7152 * linear[1]! + 0.0722 * linear[2]!;
+}
+
+function contrast(foreground: string, background: string): number {
+  const [lighter, darker] = [luminance(foreground), luminance(background)].sort((left, right) => right - left);
+  return (lighter! + 0.05) / (darker! + 0.05);
+}
+
+test("appearance ships the two foundation palettes plus the five curated presets", () => {
+  expect(DASHBOARD_PALETTES).toHaveLength(7);
+  expect(DASHBOARD_PALETTES.filter((palette) => palette.mode === "light").map((palette) => palette.id)).toEqual([
+    "parang-light",
+    "xcode-light",
+  ]);
+  expect(DASHBOARD_PALETTES.filter((palette) => palette.mode === "dark").map((palette) => palette.id)).toEqual([
+    "parang-dark",
+    "gruvbox-dark",
+    "kanagawa-wave-dark",
+    "nord-dark",
+    "darcula-dark",
+  ]);
+  expect(DEFAULT_LIGHT_PALETTE).toBe("parang-light");
+  expect(DEFAULT_DARK_PALETTE).toBe("parang-dark");
+  const css = dashboardPaletteCss();
+  for (const palette of DASHBOARD_PALETTES) {
+    expect(css).toContain(`html[data-theme="${palette.id}"]`);
+    for (const token of [
+      "--canvas",
+      "--surface",
+      "--raised",
+      "--text",
+      "--muted",
+      "--line",
+      "--control",
+      "--accent",
+      "--on-accent",
+      "--focus",
+      "--ok",
+      "--warn",
+      "--danger",
+      "--info",
+      "--merged",
+      "--backdrop",
+    ]) {
+      expect(css).toContain(token);
+    }
+  }
+});
+
+test("every palette meets WCAG AA for real semantic token pairs", () => {
+  for (const palette of DASHBOARD_PALETTES) {
+    const pairs: Array<[string, string, string, number]> = [
+      ["text/canvas", palette.text, palette.canvas, 4.5],
+      ["muted/surface", palette.muted, palette.surface, 4.5],
+      ["on-accent/accent", palette.onAccent, palette.accent, 4.5],
+      ["on-accent/accent-hover", palette.onAccent, palette.accentHover, 4.5],
+      ["control/canvas boundary", palette.control, palette.canvas, 3],
+      ["focus/surface ring", palette.focus, palette.surface, 3],
+      ["ok", palette.ok, palette.okBg, 4.5],
+      ["warn", palette.warn, palette.warnBg, 4.5],
+      ["danger", palette.danger, palette.dangerBg, 4.5],
+      ["info", palette.info, palette.infoBg, 4.5],
+      ["merged", palette.merged, palette.mergedBg, 4.5],
+    ];
+    for (const [label, foreground, background, minimum] of pairs) {
+      expect(contrast(foreground, background), `${palette.id} ${label}`).toBeGreaterThanOrEqual(minimum);
+    }
+  }
+});
+
+test("the stylesheet keeps shipped badge families on semantic roles in every theme", () => {
+  expect(dashboardStyles).toContain(".chip.verdict-approved,.chip.queued-ready{color:var(--ok)");
+  expect(dashboardStyles).toContain(".chip.verdict-changes,.chip.queued-ci-failed");
+  expect(dashboardStyles).toContain(".chip.verdict-ci,.chip.queued-ci-running{color:var(--warn)");
+  expect(dashboardStyles).toContain(".chip.verdict-merged{color:var(--merged)");
+  expect(dashboardStyles).not.toContain("#a78bfa");
+  expect(dashboardStyles).toContain("[hidden]{display:none!important}");
+  expect(dashboardStyles).toContain("@media (forced-colors:active)");
+  expect(dashboardStyles).toContain("@media (prefers-reduced-motion:reduce)");
+  expect(dashboardStyles).toContain("@media (pointer:coarse)");
+  expect(dashboardStyles).toContain("min-height:44px");
+});
+
+test("appearance exposes only mode and palette controls, never a reset action", () => {
+  expect(dashboardAppearanceMarkup).toContain('id="appearance"');
+  expect(dashboardAppearanceMarkup).toContain('data-appearance-mode="system"');
+  expect(dashboardAppearanceMarkup).toContain('data-appearance-mode="light"');
+  expect(dashboardAppearanceMarkup).toContain('data-appearance-mode="dark"');
+  expect(dashboardAppearanceMarkup).toContain('id="appearance-light"');
+  expect(dashboardAppearanceMarkup).toContain('id="appearance-dark"');
+  expect(dashboardAppearanceMarkup).not.toMatch(/reset/i);
+  expect(dashboardAppearanceMarkup).not.toContain("swatch");
+});
+
+interface FakeStorage {
+  readonly getItem: (key: string) => string | null;
+  readonly setItem: (key: string, value: string) => void;
+}
+
+function boot(storage: FakeStorage, prefersDark: boolean) {
+  const root = { dataset: {} as Record<string, string> };
+  const window = {
+    matchMedia: () => ({ matches: prefersDark, addEventListener: () => {} }),
+    dispatchEvent: () => true,
+    __parangAppearance: undefined as unknown,
+  } as {
+    matchMedia: () => { matches: boolean; addEventListener: () => void };
+    dispatchEvent: () => boolean;
+    __parangAppearance?: {
+      state: { mode: string; light: string; dark: string };
+      resolve: () => { mode: string; palette: string };
+      save: (next: Record<string, string>) => void;
+    };
+  };
+  const document = { documentElement: root };
+  new Function("window", "document", "localStorage", dashboardThemeBootScript)(window, document, storage);
+  return { window, root };
+}
+
+test("theme boot resolves System live, validates stored ids, and survives blocked storage", () => {
+  const writes: string[] = [];
+  const memory = new Map<string, string>();
+  const storage: FakeStorage = {
+    getItem: (key) => memory.get(key) ?? null,
+    setItem: (key, value) => {
+      memory.set(key, value);
+      writes.push(value);
+    },
+  };
+  const system = boot(storage, true);
+  expect(system.root.dataset.theme).toBe("parang-dark");
+  expect(system.root.dataset.mode).toBe("system");
+  system.window.__parangAppearance!.save({ mode: "light" });
+  expect(system.root.dataset.theme).toBe("parang-light");
+  expect(JSON.parse(writes.at(-1)!)).toEqual({ mode: "light", light: "parang-light", dark: "parang-dark" });
+
+  memory.set("parang.appearance.v1", JSON.stringify({ mode: "system", light: "nord-dark", dark: "parang-dark" }));
+  expect(boot(storage, true).root.dataset.theme).toBe("parang-dark");
+  memory.set("parang.appearance.v1", JSON.stringify({ mode: "not-a-mode", light: "nope", dark: "also-nope" }));
+  const invalid = boot(storage, false);
+  expect(invalid.root.dataset.theme).toBe("parang-light");
+  expect(invalid.window.__parangAppearance!.state).toEqual({
+    mode: "system",
+    light: "parang-light",
+    dark: "parang-dark",
+  });
+
+  const blocked = boot(
+    {
+      getItem: () => {
+        throw new Error("SecurityError");
+      },
+      setItem: () => {
+        throw new Error("SecurityError");
+      },
+    },
+    false,
+  );
+  expect(blocked.root.dataset.theme).toBe("parang-light");
+  blocked.window.__parangAppearance!.save({ mode: "dark" });
+  expect(blocked.root.dataset.theme).toBe("parang-dark");
+});
+
+test("collapsed dashboard selects expose their selected labels without changing their action names", async () => {
+  const app = await createDashboardApp();
+  const repository = app.document.querySelector<HTMLButtonElement>("#board-repository-trigger")!;
+  const sort = app.document.querySelector<HTMLButtonElement>("#board-sort-trigger")!;
+  const description = (trigger: HTMLButtonElement) =>
+    app.document.getElementById(trigger.getAttribute("aria-describedby") ?? "");
+
+  expect(repository.getAttribute("aria-label")).toBe("Repository");
+  expect(description(repository)?.textContent).toBe("All repositories");
+  expect(sort.getAttribute("aria-label")).toBe("Sort pull requests");
+  expect(description(sort)?.textContent).toBe("Recently updated");
+  expect(description(sort)?.id).not.toBe(description(repository)?.id);
+
+  await app.click("#board-sort-trigger");
+  await app.click("#board-sort [data-value=asc]");
+  expect(sort.getAttribute("aria-expanded")).toBe("false");
+  expect(sort.getAttribute("aria-label")).toBe("Sort pull requests");
+  expect(description(sort)?.textContent).toBe("Least recently updated");
+});
+
+test("dashboard select fits the sticky header and a panned, shrinking visual viewport", async () => {
+  const app = await createDashboardApp();
+  const trigger = app.document.querySelector<HTMLButtonElement>("#board-sort-trigger")!;
+  const root = trigger.closest<HTMLElement>(".ui-select")!;
+  const menu = root.querySelector<HTMLElement>(".ui-select-menu")!;
+  const header = app.document.querySelector<HTMLElement>(".topbar")!;
+  const viewport = Object.assign(new EventTarget(), { offsetTop: 40, offsetLeft: 120, height: 210, width: 166 });
+  const originalViewport = Object.getOwnPropertyDescriptor(app.window, "visualViewport");
+  Object.defineProperty(app.window, "visualViewport", { configurable: true, value: viewport });
+  const rootRect = { top: 171, bottom: 211, left: 230, width: 180 };
+  Object.defineProperty(header, "getBoundingClientRect", { value: () => ({ bottom: 100, height: 100 }) });
+  for (const node of [trigger, root]) Object.defineProperty(node, "getBoundingClientRect", { value: () => rootRect });
+  const menuHeight = () => Math.min(82, Number.parseFloat(menu.style.maxHeight) || 82);
+  Object.defineProperties(menu, {
+    scrollHeight: { value: 80 },
+    clientTop: { value: 1 },
+    clientHeight: { get: () => menuHeight() - 2 },
+    getBoundingClientRect: {
+      value: () => {
+        const height = menuHeight();
+        const top =
+          menu.dataset.side === "up"
+            ? rootRect.bottom - Number.parseFloat(menu.style.bottom) - height
+            : rootRect.top + Number.parseFloat(menu.style.top);
+        return { top, bottom: top + height, height };
+      },
+    },
+  });
+
+  try {
+    trigger.click();
+    expect(menu.dataset.side).toBe("up");
+    expect(menu.style.maxHeight).toBe("59px");
+    expect(menu.style.left).toBe("-102px");
+    expect(menu.style.width).toBe("150px");
+    expect(menu.getBoundingClientRect().top).toBe(108);
+
+    menu.scrollTop = 0;
+    const options = [...menu.querySelectorAll<HTMLElement>("[role=option]")];
+    for (const [index, option] of options.entries()) {
+      Object.defineProperty(option, "getBoundingClientRect", {
+        value: () => {
+          const top = menu.getBoundingClientRect().top + 5 + index * 36 - menu.scrollTop;
+          return { top, bottom: top + 36, height: 36 };
+        },
+      });
+    }
+    const end = new app.window.Event("keydown", { bubbles: true, cancelable: true });
+    Object.defineProperty(end, "key", { value: "End" });
+    options[0]!.dispatchEvent(end);
+    expect(app.document.activeElement).toBe(options[1]!);
+    expect(menu.scrollTop).toBe(19);
+
+    viewport.offsetTop = 150;
+    viewport.height = 108;
+    viewport.dispatchEvent(new Event("resize"));
+    expect(menu.style.maxHeight).toBe("92px");
+    expect(menu.getBoundingClientRect().bottom).toBe(250);
+    expect(menu.getBoundingClientRect().top).toBeGreaterThanOrEqual(158);
+    expect(app.document.activeElement).toBe(options[1]!);
+
+    app.document.querySelector<HTMLButtonElement>("#board-repository-trigger")!.click();
+    expect(menu.hidden).toBe(true);
+    expect(trigger.getAttribute("aria-expanded")).toBe("false");
+  } finally {
+    app.document.body.dispatchEvent(new app.window.Event("pointerdown", { bubbles: true }));
+    if (originalViewport) Object.defineProperty(app.window, "visualViewport", originalViewport);
+    else Reflect.deleteProperty(app.window, "visualViewport");
+  }
+});
