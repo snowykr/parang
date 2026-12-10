@@ -811,6 +811,7 @@ async function createProductionRoleRuntime(
     pullRequestNumber: number,
     headSha: string,
     current: CoherentPullRequestObservation["pullRequest"],
+    skipListWhenIneligible = false,
   ): Promise<Partial<CiObservation>> => {
     const admitted = options.repositories.getActiveReviewJobForHead(repository.id, pullRequestNumber, headSha);
     if (admitted?.requestAuthority === "manual")
@@ -860,6 +861,17 @@ async function createProductionRoleRuntime(
         ...(projection.requestEpoch === undefined ? {} : { requestEpoch: projection.requestEpoch }),
       };
     if (!readGateway.listOpenPullRequests) return {};
+    if (skipListWhenIneligible) {
+      const login = viewer.login.toLowerCase();
+      // The closing view rules out both fallbacks regardless of what the list says.
+      if (
+        current.authorLogin.toLowerCase() !== login &&
+        !current.requestedReviewers.some((reviewer) => reviewer.toLowerCase() === login)
+      ) {
+        readGateway.rateLimitGate?.assertOpen();
+        return {};
+      }
+    }
     const listed = await readGateway.listOpenPullRequests({ owner: repository.owner, repo: repository.name });
     const decision = await automaticDecision(readGateway, repository, pullRequestNumber, listed, current);
     if (!decision.requested) return {};
@@ -1416,6 +1428,7 @@ async function createProductionRoleRuntime(
           entry.pullRequestNumber,
           entry.headSha,
           observed,
+          true,
         );
         output.set(key, {
           ...authority,
