@@ -429,6 +429,7 @@ test("a revision-conflict response blocks worker actions before the next poll", 
   expect(save.getAttribute("aria-disabled")).toBe("true");
   expect(card.querySelector<HTMLElement>(".worker-stale")?.hidden).toBeFalse();
   expect(label.value).toBe("Unsaved worker label");
+  expect(card.querySelector<HTMLElement>(".worker-feedback")?.hidden).toBeTrue();
   form.dispatchEvent(new app.window.Event("submit", { bubbles: true, cancelable: true }));
   await app.settle();
   expect(writes).toBe(1);

@@ -355,8 +355,10 @@ async function environmentMutation(value,id,feedback,apply){
       }
     }catch(error){
       if(!record?.removed){
-        if(error.code==='environment_conflict')record?.markSettingsConflict();
-        environmentMessage(feedback,error.message,true);
+        if(error.code==='environment_conflict'&&record){
+          record.markSettingsConflict();
+          environmentMessage(feedback,'');
+        }else environmentMessage(feedback,error.message,true);
       }
       return;
     }
