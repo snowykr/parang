@@ -2,6 +2,7 @@
 // review runs, through the real control and worker runtimes, the dashboard handler and the CLI.
 // The GitHub gateway and the model session are the only fakes.
 import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { copyFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -24,15 +25,18 @@ import { GhApiError } from "../src/github-user/gh-gateway-repository.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { GhRateLimitedError } from "../src/github-user/rate-limit.js";
 import { createDashboardHandler } from "../src/http/dashboard.js";
+import { nativeAnalysisDigest, parseNativeReviewAnalysis } from "../src/review/analysis.js";
 import { GjcReviewSessionExitError, gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { createProductionControlRuntime, createProductionReviewWorkerRuntime } from "../src/runtime/production.js";
 import { CommandExecutionError } from "../src/runtime/production-command.js";
+import type { RemoteReviewCompute, RemoteReviewComputeInput } from "../src/runtime/remote-review-compute.js";
+import { reviewAgentResultDigest } from "../src/runtime/review-agent-protocol.js";
 import { createControlReviewReader } from "../src/storage/control-reviews.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import { type CiObservation, processCiObservation } from "../src/workers/ci-gate.js";
 import { runOneReview } from "../src/workers/scheduler.js";
-import { markLocalReady } from "./fixtures/compute-environment.js";
+import { markLocalReady, setLocalLaneLimit } from "./fixtures/compute-environment.js";
 
 let workspaceRoot: string;
 beforeAll(async () => {
@@ -172,6 +176,8 @@ interface World {
   };
   /** Review sessions launched, and GitHub reads of pull request 7. */
   readonly counts: { launches: number; pullRequestReads: number };
+  /** One-shot barrier after the next successful ordinary PR read captures its response. */
+  onPullRequestRead?: (() => Promise<void> | void) | undefined;
   readonly posts: string[];
   /** The abort signal of each review session launched, in order. */
   readonly sessionSignals: (AbortSignal | undefined)[];
@@ -207,10 +213,18 @@ const latestClaim = (w: World, jobId: string): string =>
 const offersRetry = (card: CardView | undefined): boolean =>
   card !== undefined && typeof card.jobId === "string" && card.retryable === true;
 
+interface RemoteFixture {
+  beforeDispatch?: () => Promise<void>;
+  analyze?: (input: RemoteReviewComputeInput) => Promise<void>;
+  acknowledge?: () => Promise<void>;
+  intervalMs?: number;
+}
+
 async function makeWorld(
   options: {
     requested?: boolean;
     timeoutMs?: number;
+    remote?: RemoteFixture;
     requirePassedCi?: boolean;
     requiredCiChecks?: string[];
     /** PARANG_GITHUB_USER_LOGIN, the configured login pin. */
@@ -283,7 +297,11 @@ async function makeWorld(
       counts.pullRequestReads += 1;
       const failure = live.failPullRequestReads.shift();
       if (failure !== undefined) throw failure;
-      return livePullRequest();
+      const pullRequest = livePullRequest();
+      const onRead = w.onPullRequestRead;
+      w.onPullRequestRead = undefined;
+      if (onRead !== undefined) await onRead();
+      return pullRequest;
     },
     getCoherentPullRequestObservation: async () => {
       counts.pullRequestReads += 1;
@@ -402,6 +420,91 @@ async function makeWorld(
     close: () => database.close(),
   } as World;
 
+  const remote = options.remote;
+  const graph = { headSha: HEAD_A, baseSha: BASE, mergeBaseSha: BASE };
+  let remoteReviewCompute: RemoteReviewCompute | undefined;
+  if (remote !== undefined) {
+    setLocalLaneLimit(repositories, 0);
+    const store = repositories.computeEnvironments;
+    let worker = store.add({ label: "Remote fixture", laneLimit: 1, connection: { host: "worker.example" } });
+    const keyBytes = Buffer.concat([
+      Buffer.from([0, 0, 0, 11]),
+      Buffer.from("ssh-ed25519"),
+      Buffer.from([0, 0, 0, 32]),
+      Buffer.alloc(32, 7),
+    ]);
+    const fingerprint = `SHA256:${createHash("sha256").update(keyBytes).digest("base64").replace(/=+$/, "")}`;
+    expect(
+      store.recordHostKeyCandidate(worker.id, worker.revision, {
+        publicKey: `ssh-ed25519 ${keyBytes.toString("base64")}`,
+        fingerprint,
+      }),
+    ).toBeTrue();
+    worker = store.approveHostKey(worker.id, worker.revision, fingerprint);
+    expect(
+      store.recordObservation(worker.id, {
+        configurationRevision: worker.revision,
+        agentIncarnation: "remote-fixture-incarnation",
+        status: "ready",
+        ready: true,
+        compatible: true,
+        reconciled: true,
+        heartbeatAt: new Date().toISOString(),
+        expiresAt: new Date(Date.now() + T).toISOString(),
+      }),
+    ).toBeTrue();
+    remoteReviewCompute = {
+      execute: async (input) => {
+        expect(input.environmentId).toBe(worker.id);
+        await remote.beforeDispatch?.();
+        input.signal.throwIfAborted();
+        const { attemptId, environmentId, agentIncarnation } = input;
+        const descriptorDigest = "d".repeat(64);
+        expect(
+          store.transitionReservation(attemptId, "RESERVED", "DISPATCHING", {
+            agentId: "remote-fixture-agent",
+            agentIncarnation,
+            descriptorDigest,
+          }),
+        ).toBeTrue();
+        if (input.executionTimeoutMs === undefined) throw new Error("Expected the remote execution budget");
+        input.onPreparationDispatched?.(Date.now() + input.executionTimeoutMs);
+        expect(store.transitionReservation(attemptId, "DISPATCHING", "RUNNING")).toBeTrue();
+        counts.launches += 1;
+        sessionSignals.push(input.signal);
+        await remote.analyze?.(input);
+        input.signal.throwIfAborted();
+        const stdout = analysisOutput(input.headSha, input.baseSha);
+        const result = {
+          category: "analysis_completed" as const,
+          analysis: stdout,
+          diagnostic: "remote fixture drained",
+          sourceDigest: sha256Hex(canonicalizeJson(graph)),
+          synthesisDigest: nativeAnalysisDigest(parseNativeReviewAnalysis(stdout, input.headSha, input.baseSha)),
+        };
+        return {
+          kind: "analysis_completed",
+          stdout,
+          result,
+          delivery: {
+            attemptId,
+            environmentId,
+            agentIncarnation,
+            descriptorDigest,
+            resultDigest: reviewAgentResultDigest(result),
+          },
+        };
+      },
+      acknowledge: async () => {
+        await remote.acknowledge?.();
+      },
+      reject: async () => {
+        throw new Error("Remote fixture result was unexpectedly rejected");
+      },
+      // The fixture creates no controller Git subprocesses.
+      waitForAttemptPreparation: async () => {},
+    };
+  }
   const pin = options.loginPin === undefined ? {} : { PARANG_GITHUB_USER_LOGIN: options.loginPin };
   w.rebuild = async () => {
     const config = { providers: { github: {} }, repositories: [configured] };
@@ -414,6 +517,7 @@ async function makeWorld(
     w.worker = await createProductionReviewWorkerRuntime({
       config,
       repositories,
+      ...(remoteReviewCompute === undefined ? {} : { remoteReviewCompute }),
       environment: {
         PARANG_GITHUB_USER_TOKEN: "github-token",
         ...pin,
@@ -425,6 +529,17 @@ async function makeWorld(
         ...(options.timeoutMs === undefined
           ? {}
           : { reviewSessionTimeoutMs: options.timeoutMs, remoteObservationIntervalMs: 20 }),
+        ...(remote?.intervalMs === undefined ? {} : { remoteObservationIntervalMs: remote.intervalMs }),
+        ...(remote === undefined
+          ? {}
+          : {
+              prepareRemoteEvidence: async ({ attemptId }: { attemptId: string }) => ({
+                attemptId,
+                generationId: "fixture-generation",
+                gitDir: join(workspaceRoot, ".repository-evidence", attemptId),
+                graph,
+              }),
+            }),
         createWorktree: async () => ({ path: "/reviews/acme-widget-pr7-retry", cleanup: async () => {} }),
         runReviewSession: async (input) => {
           counts.launches += 1;
@@ -495,8 +610,17 @@ async function makeWorld(
     markLocalReady(repositories);
     try {
       const ran = await runOneReview(repositories, async (job) => {
-        if (!job.claimToken || job.environmentId !== "local") throw new Error("Expected a claimed local review");
+        if (!job.claimToken) throw new Error("Expected a claimed review");
         if (job.publicationOnly) return w.worker.executeReview(job);
+        if (remote !== undefined) {
+          expect(job.environmentId).not.toBe("local");
+          try {
+            return await w.worker.executeReview(job);
+          } finally {
+            expect(repositories.computeEnvironments.releaseReservation(job.claimToken, "drained")).toBeTrue();
+          }
+        }
+        if (job.environmentId !== "local") throw new Error("Expected a claimed local review");
         const descriptorDigest = sha256Hex(
           canonicalizeJson({
             jobId: job.id,
@@ -581,7 +705,7 @@ interface Built {
 /** An assigned review of required CI, admitted as the daemon admits it (refreshCi -> processCiObservation). */
 async function assigned(
   history: History = "passed-only",
-  options: { timeoutMs?: number; requirePassedCi?: boolean; notify?: boolean } = {},
+  options: { timeoutMs?: number; remote?: RemoteFixture; requirePassedCi?: boolean; notify?: boolean } = {},
 ): Promise<Built> {
   const w = await makeWorld(options);
   w.live.checks = history === "pending-then-passed" ? [] : [...PASSED];
@@ -4125,6 +4249,258 @@ const failureNotices = (w: World) =>
   w.database.sqlite
     .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM outbox WHERE topic = 'review.failed'")
     .get()?.count;
+
+// Capture only fixture timers. Driving callbacks by hand orders reads and settlement without wall-clock sleeps.
+function captureReviewTimers(matches: (ms: number) => boolean) {
+  const timers: { delay: number; expire: () => void }[] = [];
+  const original = globalThis.setTimeout;
+  const spy = spyOn(globalThis, "setTimeout").mockImplementation(((
+    callback: (...args: unknown[]) => void,
+    delay?: number,
+    ...args: unknown[]
+  ) => {
+    if (delay !== undefined && matches(delay)) {
+      timers.push({ delay, expire: () => callback(...args) });
+      return original(() => {}, 0);
+    }
+    return original(callback, delay, ...args);
+  }) as typeof setTimeout);
+  return { timers, restore: () => spy.mockRestore() };
+}
+
+const flushReviewCallbacks = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+test.each(["direct publication", "sealed publication retry", "post-analysis 502"] as const)(
+  "fast remote analysis skips the redundant PR read (%s)",
+  async (route) => {
+    const preparing = Promise.withResolvers<void>();
+    const dispatch = Promise.withResolvers<void>();
+    const { w, jobId } = await assigned("passed-only", {
+      remote: {
+        beforeDispatch: async () => {
+          preparing.resolve();
+          await dispatch.promise;
+        },
+        analyze: async () => {
+          if (route === "post-analysis 502") w.live.failPullRequestReads.push(badGateway());
+        },
+        acknowledge: async () => {
+          if (route === "sealed publication retry") throw new Error("fixture lost the remote acknowledgement");
+        },
+      },
+    });
+    const clock = captureReviewTimers((ms) => ms === 60_000 || ms === 120_000);
+    const reads = w.counts.pullRequestReads;
+    const pending = w.work();
+    try {
+      await Promise.race([preparing.promise, pending]);
+      expect(clock.timers).toEqual([]);
+      expect(w.counts.pullRequestReads - reads).toBe(2); // admission + coherent snapshot
+      dispatch.resolve();
+      expect(await pending).toEqual({ ran: true });
+      // Admission, post-analysis, and (when direct) both publication preflights. Previously one more read each.
+      expect(w.counts.pullRequestReads - reads).toBe(route === "direct publication" ? 5 : 3);
+      expect(clock.timers.map(({ delay }) => delay)).toEqual([120_000]);
+      // Even a callback already queued for the old attempt must not read after settlement.
+      const settledReads = w.counts.pullRequestReads;
+      clock.timers[0]!.expire();
+      if (route === "sealed publication retry") {
+        expect(w.job(jobId)).toMatchObject({ state: "QUEUED", completion_code: "publication_prepost_transient" });
+        expect(w.posts).toEqual([]);
+        elapseDeferral(w);
+        expect(await w.work()).toEqual({ ran: true });
+        expect(w.counts.pullRequestReads - settledReads).toBe(4); // admission plus both publication preflights
+      } else {
+        await flushReviewCallbacks();
+        expect(w.counts.pullRequestReads).toBe(settledReads);
+      }
+      expect(clock.timers.map(({ delay }) => delay)).toEqual([120_000]);
+      expect(w.counts.launches).toBe(1);
+      if (route === "post-analysis 502") {
+        expect(w.job(jobId)).toMatchObject({ state: "QUEUED", completion_code: "github_unavailable" });
+        expect(w.live.failPullRequestReads).toEqual([]);
+        expect(w.actions()).toEqual([]);
+        expect(w.posts).toEqual([]);
+        return;
+      }
+      expect(w.posts).toEqual(["APPROVE"]);
+      expect(w.job(jobId)).toMatchObject({ state: "COMPLETED", completion_code: "completed_publication" });
+    } finally {
+      dispatch.resolve();
+      await pending;
+      clock.restore();
+      w.close();
+    }
+  },
+  T,
+);
+
+test(
+  "an active remote analysis polls at its configured interval, tolerates a 502 and cancels on closure",
+  async () => {
+    const entered = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    const intervalMs = 1371;
+    const { w, jobId } = await assigned("passed-only", {
+      remote: {
+        intervalMs,
+        analyze: async (input) => {
+          input.signal.addEventListener("abort", () => finish.resolve(), { once: true });
+          entered.resolve();
+          await finish.promise;
+        },
+      },
+    });
+    const clock = captureReviewTimers((ms) => ms === intervalMs);
+    const reads = w.counts.pullRequestReads;
+    const pending = w.work();
+    try {
+      await Promise.race([entered.promise, pending]);
+      expect(w.counts.pullRequestReads - reads).toBe(2);
+      expect(clock.timers.map(({ delay }) => delay)).toEqual([intervalMs]);
+      w.live.failPullRequestReads.push(badGateway());
+      clock.timers[0]!.expire();
+      await flushReviewCallbacks();
+      expect(w.counts.pullRequestReads - reads).toBe(3);
+      expect(w.live.failPullRequestReads).toEqual([]);
+      expect(w.sessionSignals[0]?.aborted).toBeFalse();
+      expect(clock.timers.map(({ delay }) => delay)).toEqual([intervalMs, intervalMs]);
+
+      w.live.state = "CLOSED";
+      clock.timers[1]!.expire();
+      expect(await pending).toEqual({ ran: true });
+      expect(w.counts.pullRequestReads - reads).toBe(4);
+      expect(w.sessionSignals[0]?.aborted).toBeTrue();
+      expect(w.job(jobId)).toMatchObject({ state: "CANCELLED", completion_code: "pull_request_closed" });
+      expect(w.posts).toEqual([]);
+      expect(clock.timers).toHaveLength(2);
+    } finally {
+      finish.resolve();
+      await pending;
+      clock.restore();
+      w.close();
+    }
+  },
+  T,
+);
+
+for (const observation of ["OPEN", "CLOSED"] as const)
+  test(
+    `a late remote ${observation} observation cannot restart polling or change the last POST fence`,
+    async () => {
+      const entered = Promise.withResolvers<void>();
+      const finish = Promise.withResolvers<void>();
+      const reading = Promise.withResolvers<void>();
+      const returnRead = Promise.withResolvers<void>();
+      const reserved = Promise.withResolvers<void>();
+      const allowPreflight = Promise.withResolvers<void>();
+      const intervalMs = 1371;
+      const { w, jobId } = await assigned("passed-only", {
+        remote: {
+          intervalMs,
+          analyze: async () => {
+            entered.resolve();
+            await finish.promise;
+          },
+        },
+      });
+      const clock = captureReviewTimers((ms) => ms === intervalMs);
+      const reads = w.counts.pullRequestReads;
+      const pending = w.work();
+      try {
+        await Promise.race([entered.promise, pending]);
+        w.live.state = observation;
+        w.onPullRequestRead = async () => {
+          w.live.state = "OPEN";
+          reading.resolve();
+          await returnRead.promise;
+        };
+        clock.timers[0]!.expire();
+        await Promise.race([reading.promise, pending]);
+        expect(w.counts.pullRequestReads - reads).toBe(3);
+        w.live.onReserved = async () => {
+          reserved.resolve();
+          await allowPreflight.promise;
+          w.live.isDraft = true;
+        };
+        finish.resolve();
+        await Promise.race([reserved.promise, pending]);
+        expect(w.counts.pullRequestReads - reads).toBe(5); // includes fresh post-analysis and initial publication reads
+        returnRead.resolve();
+        await flushReviewCallbacks();
+        expect(clock.timers).toHaveLength(1);
+        expect(w.counts.pullRequestReads - reads).toBe(5);
+        expect(w.sessionSignals[0]?.aborted).toBeFalse();
+
+        allowPreflight.resolve();
+        expect(await pending).toEqual({ ran: true });
+        expect(w.counts.pullRequestReads - reads).toBe(6); // last POST fence still reads the draft
+        expect(w.job(jobId)).toMatchObject({ state: "CANCELLED", completion_code: "pull_request_draft" });
+        expect(
+          w.database.sqlite.query("SELECT 1 FROM completed_review_snapshots WHERE stale_reason = 'closed'").get(),
+        ).toBeNull();
+        expect(w.posts).toEqual([]);
+      } finally {
+        returnRead.resolve();
+        allowPreflight.resolve();
+        finish.resolve();
+        await pending;
+        clock.restore();
+        w.close();
+      }
+    },
+    T,
+  );
+
+for (const settlement of ["deadline", "cancellation"] as const)
+  test(
+    `remote ${settlement} prevents an already-expired observation timer from starting a read`,
+    async () => {
+      const entered = Promise.withResolvers<void>();
+      const finish = Promise.withResolvers<void>();
+      const intervalMs = 1371;
+      const timeoutMs = 10_000;
+      const { w, jobId } = await assigned("passed-only", {
+        timeoutMs,
+        remote: {
+          intervalMs,
+          analyze: async (input) => {
+            input.signal.addEventListener("abort", () => finish.resolve(), { once: true });
+            entered.resolve();
+            await finish.promise;
+          },
+        },
+      });
+      const clock = captureReviewTimers((ms) => ms === intervalMs || (ms > timeoutMs - 100 && ms <= timeoutMs));
+      const reads = w.counts.pullRequestReads;
+      const pending = w.work();
+      try {
+        await Promise.race([entered.promise, pending]);
+        expect(clock.timers).toHaveLength(2);
+        expect(clock.timers[1]?.delay).toBe(intervalMs);
+        // Wake the delay, then settle the review before the polling continuation runs.
+        clock.timers[1]!.expire();
+        if (settlement === "deadline") clock.timers[0]!.expire();
+        else w.worker.abortReviewJob?.(latestClaim(w, jobId), "cancelled by fixture");
+        expect(await pending).toEqual({ ran: true });
+        expect(w.sessionSignals[0]?.aborted).toBeTrue();
+        expect(w.counts.pullRequestReads - reads).toBe(settlement === "deadline" ? 3 : 2);
+        expect(w.job(jobId)).toMatchObject(
+          settlement === "deadline"
+            ? { state: "QUEUED", completion_code: "review_session_stale" }
+            : { state: "CANCELLED", completion_code: "claim_cancelled" },
+        );
+        expect(w.posts).toEqual([]);
+        expect(clock.timers).toHaveLength(2);
+      } finally {
+        finish.resolve();
+        await pending;
+        clock.restore();
+        w.close();
+      }
+    },
+    T,
+  );
 
 for (const read of ["admission", "coherent observation"] as const)
   test(
