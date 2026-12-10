@@ -127,6 +127,7 @@ function webhookFixture(
     loseCreateResponse: false,
     losePatchResponse: false,
     rejectCreate: false,
+    rateLimitPatch: false,
     unrelatedId: 0,
     wrongReceipt: "",
     listUnavailable: false,
@@ -180,6 +181,15 @@ function webhookFixture(
     expect(args).not.toContain(body.config.secret);
     if (remote.rejectWrite)
       return { exitCode: 1, stdout: JSON.stringify(body), stderr: `gh: Not Found (HTTP 404): ${body.config.secret}` };
+    if (method === "PATCH" && remote.rateLimitPatch) {
+      const error = JSON.stringify({ message: "You have exceeded a secondary rate limit." });
+      const headers = "HTTP/2.0 403 Forbidden\nX-Github-Request-Id: C3:D4\r\n\r\n";
+      return {
+        exitCode: 1,
+        stdout: args.includes("--include") ? headers + error : error,
+        stderr: "gh: You have exceeded a secondary rate limit. Retry-After: 60 (HTTP 403)",
+      };
+    }
     if (method === "POST") {
       expect(endpoint).toBe("repos/acme/widget/hooks");
       expect(remote.exists).toBe(false);
@@ -539,6 +549,41 @@ test.each(["POST", "PATCH"] as const)("quota refusal after LIST releases reserve
     expect(await lifecycle.setUseWebhook!(repository.id, true)).toBe("updated");
     expect(f.stored()).toMatchObject({ webhookState: "enabled", webhookId: f.remote.id });
     expect(f.methods).toEqual(["GET", "GET", method]);
+  } finally {
+    f.close();
+  }
+});
+
+test("a verified rate limit rejection of an adoption PATCH leaves scheduled retry available", async () => {
+  setSystemTime(startedAt);
+  const f = webhookFixture(true);
+  const gate = new RateLimitGate();
+  const lifecycle = f.createLifecycle(webhookUrl, webhookSecret, gate);
+  try {
+    const originalSecret = f.remote.secret;
+    f.remote.rateLimitPatch = true;
+    await f.sweep(lifecycle);
+    const blockedUntil = gate.blockedUntil();
+    if (blockedUntil === undefined) throw new Error("expected the dispatched rejection to block the rate-limit gate");
+    expect(f.methods).toEqual(["GET", "PATCH"]);
+    expect(f.remote.secret).toBe(originalSecret);
+    expect(f.stored().webhookId).toBeUndefined();
+    const rejection = {
+      pendingMutation: f.repositories.hasUnresolvedWebhookMutation(repository.id),
+      diagnostic: f.stored().webhookLastError,
+    };
+    f.remote.rateLimitPatch = false;
+    await f.sweep(lifecycle);
+    expect(f.methods).toEqual(["GET", "PATCH"]);
+    setSystemTime(blockedUntil);
+    await f.sweep(lifecycle);
+    expect({ rejection, state: f.stored().webhookState, methods: f.methods }).toEqual({
+      rejection: { pendingMutation: false, diagnostic: "GitHub rate limited webhook enable" },
+      state: "enabled",
+      methods: ["GET", "PATCH", "GET", "PATCH"],
+    });
+    expect(f.stored().webhookId).toBe(f.remote.id);
+    expect(f.remote.secret).toBe(webhookSecret);
   } finally {
     f.close();
   }
