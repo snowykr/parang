@@ -371,7 +371,7 @@ async function environmentMutation(value,id,feedback,apply){
       if(!record?.removed)environmentMessage(feedback,success);
     }
     // Invalidate reads started before the acknowledgement. The drain banner lives in Overview status.
-    if(updatesAdmission)void refresh(true);
+    if(updatesAdmission)void refreshWorkerActivity();
     await refreshEnvironments(true,id);
   }finally{environmentPending.delete(id);record?.syncAdmission();}
 }

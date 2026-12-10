@@ -112,6 +112,39 @@ test("acknowledged worker admission changes refresh the drain banner", async () 
   expect(banner.textContent).toContain("WSL disabled");
 });
 
+test("an acknowledged admission change does not leave old drain claims after status failure", async () => {
+  const { app, cards } = await workers();
+  const banner = app.document.querySelector<HTMLElement>("#disabled-environment-drain")!;
+  const admission = workerCard(cards, "WSL").querySelector<HTMLInputElement>("[data-worker-action=admission]")!;
+  const statusRead = Promise.withResolvers<Response>();
+  let interceptStatus = true;
+  app.hooks.push((path, init) => {
+    if (interceptStatus && path === "/dashboard/api/status" && init.method === "GET") return statusRead.promise;
+  });
+  expect(banner.textContent).toContain("No new reviews will be assigned");
+  admission.focus();
+  admission.checked = true;
+  admission.dispatchEvent(new app.window.Event("change", { bubbles: true }));
+  await app.settle();
+
+  expect(admission.checked).toBeTrue();
+  expect(app.document.activeElement).toBe(admission);
+  expect(banner.hidden).toBeFalse();
+  expect(banner.textContent).toContain("Refreshing worker activity");
+  expect(banner.textContent).not.toContain("No new reviews will be assigned");
+  statusRead.resolve(Response.json({ error: "Status unavailable" }, { status: 503 }));
+  await app.settle();
+  expect(banner.textContent).toContain("Could not refresh worker activity");
+  expect(banner.textContent).not.toContain("No new reviews will be assigned");
+
+  interceptStatus = false;
+  await app.client.refresh(true);
+  expect(admission.checked).toBeTrue();
+  expect(app.document.activeElement).toBe(admission);
+  expect(banner.hidden).toBeTrue();
+  expect(app.preview.state.environmentMutations).toHaveLength(1);
+});
+
 test.each(["admission", "test"])("a focused clean worker blocks stale %s activation until reload", async (action) => {
   const { app, cards } = await workers();
   const card = workerCard(cards, "WSL");

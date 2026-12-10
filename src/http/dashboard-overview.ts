@@ -237,14 +237,10 @@ function drawReviewActivity(activity, queueDepth) {
   $('metric-queued').textContent = String(queueDepth);
   $('metric-queued-note').textContent = 'Not yet claimed';
 
-  const banner = $('disabled-environment-drain');
-  const copy = activity.runningOnDisabled.map(({ label, count }) =>
+  setDrainNotice(activity.runningOnDisabled.map(({ label, count }) =>
     label + ' disabled · No new reviews will be assigned. ' +
     (count === 1 ? '1 existing review is still running.' : count + ' existing reviews are still running.')
-  ).join(' ');
-  const notice = banner.querySelector('p');
-  if (notice.textContent !== copy) notice.textContent = copy;
-  banner.hidden = copy === '';
+  ).join(' '));
 }
 
 function drawCards(status) {
@@ -394,6 +390,16 @@ function overviewRefreshBlocked() {
 function resumeBoardRefresh() {
   if (state.refreshPending && !overviewRefreshBlocked()) void refresh();
 }
+function setDrainNotice(copy) {
+  const banner = $('disabled-environment-drain');
+  const notice = banner.querySelector('p');
+  if (notice.textContent !== copy) notice.textContent = copy;
+  banner.hidden = copy === '';
+}
+function refreshWorkerActivity() {
+  setDrainNotice('Refreshing worker activity…');
+  return refresh(true);
+}
 async function refresh(force = false) {
   if (!force && overviewRefreshBlocked()) { state.refreshPending = true; return; }
   if (!force && state.refreshInFlight !== 0) return;
@@ -407,6 +413,8 @@ async function refresh(force = false) {
     drawCards(status);
   } catch (error) {
     if (requestSequence === state.refreshSequence) {
+      if ($('disabled-environment-drain')?.hidden === false)
+        setDrainNotice('Could not refresh worker activity. Current drain status is unknown.');
       say(message, error.message + (state.lastStatus ? ' Displayed reviews may be out of date.' : ''), true);
     }
   } finally {
