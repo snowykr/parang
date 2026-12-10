@@ -486,7 +486,7 @@ export class RepositoryLifecycle {
   webhookIntentVersion(id: string): string | undefined {
     return this.database.sqlite
       .query<{ intent: string }, [string]>(
-        `SELECT json_array(provider, external_id, owner, name, github_host, enabled, use_webhook,
+        `SELECT json_array(${webhookRepositoryScope}, enabled, use_webhook,
           (SELECT id FROM audit_log WHERE repository_id = repositories.id
             AND event_type IN ('webhook.enable_requested', 'webhook.disable_requested') ORDER BY rowid DESC LIMIT 1)
           ) AS intent FROM repositories WHERE id = ?`,
@@ -622,14 +622,15 @@ export class RepositoryLifecycle {
         const sameTrackedHook =
           current.webhook_id === (attempted.hookId ?? null) && current.webhook_url === (attempted.hookUrl ?? null);
         if (!sameTrackedHook || this.webhookIntentVersion(id) !== attempted.intentVersion) {
-          // Retain a late replacement only while its predecessor is still tracked. It is a
-          // cleanup/reconciliation handle, not confirmation of the newer intent.
+          // A late receipt can supply a cleanup handle only in its original repository
+          // scope and while the predecessor still matches. It does not confirm newer intent.
           if (sameTrackedHook && hook !== undefined && hook.id !== current.webhook_id)
             this.database.sqlite
               .query(`UPDATE repositories SET webhook_id = ?, webhook_url = ?, updated_at = ?,
                 webhook_state = CASE WHEN use_webhook = 0 THEN 'cleanup_pending' ELSE webhook_state END
-                WHERE id = ?`)
-              .run(hook.id, hook.url ?? null, now(), id);
+                WHERE id = ? AND ${webhookRepositoryScope} =
+                  CASE WHEN json_valid(?5) THEN json_extract(?5, '$[0]') END`)
+              .run(hook.id, hook.url ?? null, now(), id, attempted.intentVersion);
           return false;
         }
       }
