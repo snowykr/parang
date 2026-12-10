@@ -71,6 +71,17 @@ async function runWorktreeCli(f: Fixture, ...argv: string[]) {
   return { code, out: stdout ? JSON.parse(stdout) : undefined, err: stderr ? JSON.parse(stderr) : undefined };
 }
 
+test("worktree list help describes retry with the original listed checkout name", async () => {
+  let help = "";
+  expect(
+    await runCli(["worktree", "list", "--help"], {
+      io: { writeStdout: (value) => (help += value), writeStderr: () => {} },
+    }),
+  ).toBe(0);
+  expect(help).toContain("reason release_retry");
+  expect(help).toContain("rerun worktree release with the listed checkout name, not its quarantine name");
+});
+
 function state(f: Fixture, checkoutName: string) {
   return f.database.sqlite
     .query<{ state: string; quarantine_name: string | null }, [string, string]>(
