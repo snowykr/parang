@@ -222,14 +222,48 @@ async function mutateBoardCard(path, body) {
   }
 }
 
+function activityCount(value) {
+  return Number.isSafeInteger(value) && value >= 0;
+}
+function drawReviewActivity(activity) {
+  if (!Array.isArray(activity?.runningOnDisabled) ||
+      ![activity.runningOnEnabled, activity.starting, activity.unresolved,
+        activity.finishing, activity.publicationRecovery, activity.unplaced].every(activityCount) ||
+      !activity.runningOnDisabled.every(worker => typeof worker?.environmentId === 'string' &&
+        worker.environmentId.length > 0 && typeof worker.label === 'string' &&
+        activityCount(worker.count) && worker.count > 0)) {
+    $('metric-active').textContent = '—';
+    $('metric-active-note').textContent = 'Worker activity unavailable';
+    setDrainNotice('Worker activity unavailable. Current drain status is unknown.');
+    return;
+  }
+  const disabledRunning = activity.runningOnDisabled.reduce((total, worker) => total + worker.count, 0);
+  $('metric-active').textContent = String(activity.runningOnEnabled + disabledRunning);
+  const other = [
+    [activity.starting, 'starting'],
+    [activity.unresolved, 'stop or state unconfirmed'],
+    [activity.finishing, 'finishing after execution'],
+    [activity.publicationRecovery, 'recovering publication'],
+    [activity.unplaced, 'without confirmed placement'],
+  ].filter(([count]) => count > 0).map(([count, label]) => count + ' ' + label);
+  $('metric-active-note').textContent = activity.runningOnEnabled + ' on enabled workers + ' +
+    disabledRunning + ' continuing on disabled workers' + (other.length ? ' · Not counted: ' + other.join(', ') : '');
+  setDrainNotice(activity.runningOnDisabled.map(({ label, count }) =>
+    label + ' disabled · No new reviews will be assigned. ' +
+    (count === 1 ? '1 existing review is still running.' : count + ' existing reviews are still running.')
+  ).join(' '));
+}
+
 function drawCards(status) {
-  if (!Array.isArray(status?.cards)) throw new Error('Invalid dashboard status response.');
+  if (!Array.isArray(status?.cards) || !Number.isSafeInteger(status.queueDepth))
+    throw new Error('Invalid dashboard status response.');
   const cards = status.cards;
   updateBoardRepositoryOptions(cards);
   renderCardBoard(cards);
   state.lastStatus = status;
-  $('metric-active').textContent = String(cards.filter((item) => item.kind === 'RUNNING').length);
-  $('metric-queued').textContent = String(cards.filter((item) => item.lane === 'Queued').length);
+  drawReviewActivity(status.reviewActivity);
+  $('metric-queued').textContent = String(status.queueDepth);
+  $('metric-queued-note').textContent = 'Not yet claimed';
   $('metric-completed').textContent = String(cards.filter((item) => item.lane === 'Completed').length);
   $('metric-inactive').textContent = String(cards.filter((item) => item.lane === 'Inactive').length);
   const hold = status.updateHold;
@@ -369,6 +403,16 @@ function overviewRefreshBlocked() {
 function resumeBoardRefresh() {
   if (state.refreshPending && !overviewRefreshBlocked()) void refresh();
 }
+function setDrainNotice(copy) {
+  const banner = $('disabled-environment-drain');
+  const notice = banner.querySelector('p');
+  if (notice.textContent !== copy) notice.textContent = copy;
+  banner.hidden = copy === '';
+}
+function refreshWorkerActivity() {
+  setDrainNotice('Refreshing worker activity…');
+  return refresh(true);
+}
 async function refresh(force = false) {
   if (!force && overviewRefreshBlocked()) { state.refreshPending = true; return; }
   if (!force && state.refreshInFlight !== 0) return;
@@ -382,6 +426,8 @@ async function refresh(force = false) {
     drawCards(status);
   } catch (error) {
     if (requestSequence === state.refreshSequence) {
+      if ($('disabled-environment-drain')?.hidden === false)
+        setDrainNotice('Could not refresh worker activity. Current drain status is unknown.');
       say(message, error.message + (state.lastStatus ? ' Displayed reviews may be out of date.' : ''), true);
     }
   } finally {

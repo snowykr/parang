@@ -393,6 +393,23 @@ export interface DashboardPreview {
   };
 }
 
+export const emptyDashboardStatus: DashboardStatus = {
+  cards: [],
+  jobs: [],
+  waitingForCi: [],
+  completedReviews: [],
+  queueDepth: 0,
+  reviewActivity: {
+    runningOnEnabled: 0,
+    runningOnDisabled: [],
+    starting: 0,
+    unresolved: 0,
+    finishing: 0,
+    publicationRecovery: 0,
+    unplaced: 0,
+  },
+};
+
 const auth = `Basic ${Buffer.from("operator:secret").toString("base64")}`;
 
 export function createDashboardPreview(): DashboardPreview {
@@ -417,11 +434,18 @@ export function createDashboardPreview(): DashboardPreview {
     },
   };
   const status = (): DashboardStatus => ({
+    ...emptyDashboardStatus,
     cards: state.cards,
-    jobs: [],
-    waitingForCi: [],
-    completedReviews: [],
-    queueDepth: state.cards.filter((card) => card.lane === "Queued").length,
+    queueDepth: state.cards.filter((card) => card.kind === "QUEUED").length,
+    reviewActivity: {
+      ...emptyDashboardStatus.reviewActivity,
+      runningOnEnabled: state.environments.reduce((count, row) => count + (row.enabled ? row.running : 0), 0),
+      runningOnDisabled: state.environments
+        .filter((row) => !row.enabled && row.running > 0)
+        .map((row) => ({ environmentId: row.id, label: row.label, count: row.running })),
+      starting: state.environments.reduce((count, row) => count + row.reserved, 0),
+      unresolved: state.environments.reduce((count, row) => count + row.unresolved, 0),
+    },
     updateHold: state.updateHold,
   });
   const environmentList = (): DashboardComputeEnvironmentList => ({

@@ -341,7 +341,8 @@ async function environmentMutation(value,id,feedback,apply){
   const record=environmentCards.get(id);
   record?.syncAdmission();
   const [expected,saved]=environmentResponses[value.action];
-  const success=value.action==='update'&&typeof value.patch.enabled==='boolean'
+  const updatesAdmission=value.action==='update'&&typeof value.patch.enabled==='boolean';
+  const success=updatesAdmission
     ? value.patch.enabled?'Admission enabled. Readiness is shown separately.':'Admission disabled. Existing work continues.'
     : saved;
   environmentMessage(feedback,'Submitting…');
@@ -369,7 +370,8 @@ async function environmentMutation(value,id,feedback,apply){
       apply?.(result);
       if(!record?.removed)environmentMessage(feedback,success);
     }
-    // The forced read invalidates snapshots started before the acknowledgement.
+    // Invalidate reads started before the acknowledgement. The drain banner lives in Overview status.
+    if(updatesAdmission)void refreshWorkerActivity();
     await refreshEnvironments(true,id);
   }finally{environmentPending.delete(id);record?.syncAdmission();}
 }

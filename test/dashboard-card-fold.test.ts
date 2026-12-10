@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import type { DashboardCard } from "../src/storage/repository-types.js";
 import { createDashboardApp } from "./fixtures/dashboard-app.js";
+import { emptyDashboardStatus } from "./fixtures/dashboard-ui.js";
 
 function queued(number: number, minutes: number): DashboardCard {
   return {
@@ -32,7 +33,7 @@ function laneCards(app: Awaited<ReturnType<typeof createDashboardApp>>): Element
 
 test("a folded lane shows its first five cards in the current order and counts every card", async () => {
   const app = await createDashboardApp();
-  app.client.drawCards({ cards: cards(8) });
+  app.client.drawCards({ ...emptyDashboardStatus, cards: cards(8), queueDepth: 8 });
   await app.settle();
   const queuedLane = laneCards(app).find((lane) => lane.textContent?.includes("Queued"))!;
   expect(queuedLane.querySelectorAll(".card")).toHaveLength(5);
@@ -64,11 +65,11 @@ test("the fold toggle redraws from the last status without a request and its mod
 
 test("the fold choice works before the first status response", async () => {
   const app = await createDashboardApp();
-  app.client.drawCards({ cards: [] });
+  app.client.drawCards(emptyDashboardStatus);
   await app.click("#board-show .ui-select-trigger");
   await app.click("#board-show .ui-select-option[data-value='all']");
   expect(app.client.state.showAllCards).toBe(true);
-  app.client.drawCards({ cards: cards(7) });
+  app.client.drawCards({ ...emptyDashboardStatus, cards: cards(7), queueDepth: 7 });
   await app.settle();
   const queuedLane = laneCards(app).find((lane) => lane.textContent?.includes("Queued"))!;
   expect(queuedLane.querySelectorAll(".card")).toHaveLength(7);

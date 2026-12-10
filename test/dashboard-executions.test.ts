@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { createDashboardHandler, type DashboardControl } from "../src/http/dashboard.js";
 import type { DashboardReviewExecution } from "../src/storage/repository-types.js";
 import { createDashboardApp } from "./fixtures/dashboard-app.js";
+import { emptyDashboardStatus } from "./fixtures/dashboard-ui.js";
 
 const execution: DashboardReviewExecution = {
   jobId: "job",
@@ -317,7 +318,7 @@ test("execution rows name the repository by owner/name, never by the internal re
 test("execution cancellation rejects invalid attempts before dispatch", async () => {
   let calls = 0;
   const controls: DashboardControl = {
-    status: () => ({ cards: [], jobs: [], waitingForCi: [], queueDepth: 0 }),
+    status: () => emptyDashboardStatus,
     setPriority: () => "updated",
     cancel: async () => {
       calls++;
@@ -342,7 +343,7 @@ test("execution cancellation rejects invalid attempts before dispatch", async ()
 test("queued cancellation requires a separate complete queue identity and mutation guards", async () => {
   const calls: unknown[] = [];
   const controls: DashboardControl = {
-    status: () => ({ cards: [], jobs: [], waitingForCi: [], queueDepth: 0 }),
+    status: () => emptyDashboardStatus,
     setPriority: () => "updated",
     cancel: async () => "cancelled",
     cancelQueued: async (jobId, queuedAt, afterAttempt) => {
