@@ -8,7 +8,9 @@ import {
   interpretGitHubCheckSuiteEvent,
   interpretGitHubPullRequestEvent,
 } from "../src/cli/main.js";
-import { createProductionRepositoryCliApiFromEnvironment } from "../src/cli/repository-api.js";
+import { createProductionRepositoryCliApi } from "../src/cli/repository-api.js";
+import { createGhGateway } from "../src/github-user/gh-gateway.js";
+import { RateLimitGate } from "../src/github-user/rate-limit.js";
 import type { CommandRunner } from "../src/github-user/types.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
@@ -195,17 +197,14 @@ function webhookFixture(visibleHookExists = false, databasePath = ":memory:") {
     const headers = method === "POST" ? "HTTP/2.0 201 Created\nX-Github-Request-Id: A1:B2\r\n\r\n" : "";
     return { exitCode: 0, stdout: headers + JSON.stringify(receipt), stderr: "" };
   };
-  const createLifecycle = (url = webhookUrl, secret = webhookSecret) =>
-    createProductionRepositoryCliApiFromEnvironment(
-      { providers: {} },
+  const createLifecycle = (url = webhookUrl, secret = webhookSecret, gate?: RateLimitGate) =>
+    createProductionRepositoryCliApi({
+      config: { providers: {} },
       repositories,
-      {
-        PARANG_GITHUB_USER_TOKEN: "fixture-token",
-        PARANG_GITHUB_WEBHOOK_URL: url,
-        PARANG_GITHUB_WEBHOOK_SECRET: secret,
-      },
-      runner,
-    );
+      gateway: createGhGateway({ kind: "github_user", token: "fixture-token" }, runner, {}, gate),
+      webhookUrl: url,
+      webhookSecret: secret,
+    });
   const lifecycle = createLifecycle();
   return {
     database,
@@ -482,6 +481,33 @@ test("a DELETE 404 retains the exact handle until an authorized list confirms ab
     expect(f.stored().webhookId).toBeUndefined();
     expect(f.stored().webhookState).toBe("disabled");
     expect(f.methods).toEqual(["GET", "POST", "DELETE", "GET", "DELETE", "GET", "DELETE", "GET"]);
+  } finally {
+    f.close();
+  }
+});
+
+test("quota refusal after LIST releases the reserved webhook create without dispatch", async () => {
+  setSystemTime(startedAt);
+  const f = webhookFixture();
+  const gate = new RateLimitGate();
+  const lifecycle = f.createLifecycle(webhookUrl, webhookSecret, gate);
+  try {
+    let reopensAt = 0;
+    f.remote.beforeList = async () => {
+      reopensAt = gate.recordBlocked("rest_primary");
+    };
+    await f.sweep(lifecycle);
+    expect(f.methods).toEqual(["GET"]);
+    expect(f.repositories.hasUnresolvedWebhookCreate(repository.id)).toBe(false);
+    expect(f.stored()).toMatchObject({
+      webhookState: "enable_retry",
+      webhookLastError: "GitHub rate limited webhook enable",
+    });
+    f.remote.beforeList = async () => {};
+    setSystemTime(reopensAt);
+    expect(await lifecycle.setUseWebhook!(repository.id, true)).toBe("updated");
+    expect(f.stored()).toMatchObject({ webhookState: "enabled", webhookId: f.remote.id });
+    expect(f.methods).toEqual(["GET", "GET", "POST"]);
   } finally {
     f.close();
   }
