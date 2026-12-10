@@ -105,10 +105,10 @@ const webhookUrl = "https://parang.example/webhook";
 const webhookSecret = "fixture-webhook-secret";
 const desiredEvents = ["pull_request", "pull_request_review", "check_run", "check_suite"];
 
-function webhookFixture(visibleHookExists = false, databasePath = ":memory:") {
+function webhookFixture(visibleHookExists = false, databasePath = ":memory:", githubHost?: string) {
   let database = new ParangDatabase(databasePath);
   let repositories = new Repositories(database);
-  repositories.createRepository(repository);
+  repositories.createRepository({ ...repository, ...(githubHost === undefined ? {} : { githubHost }) });
   const remote = {
     id: 7,
     exists: visibleHookExists,
@@ -213,8 +213,12 @@ function webhookFixture(visibleHookExists = false, databasePath = ":memory:") {
     });
   const lifecycle = createLifecycle();
   return {
-    database,
-    repositories,
+    get database() {
+      return database;
+    },
+    get repositories() {
+      return repositories;
+    },
     remote,
     methods,
     scopedRequests,
@@ -540,9 +544,9 @@ test("an authenticated validation rejection releases only its create attempt and
 test.each(["OFF", "remove"] as const)("%s retires only the exact former hook after restart", async (action) => {
   setSystemTime(startedAt);
   const directory = mkdtempSync(join(tmpdir(), "parang-hook-replacement-"));
-  const f = webhookFixture(false, join(directory, "storage.sqlite"));
+  const f = webhookFixture(false, join(directory, "storage.sqlite"), "github.com");
   try {
-    f.repositories.upsertRepository({ ...f.stored(), githubHost: "github.com" });
+    expect(f.stored().githubHost).toBe("github.com");
     await f.sweep();
     const priorId = f.remote.id;
     expect(f.stored()).toMatchObject({ webhookId: priorId, webhookState: "enabled" });
