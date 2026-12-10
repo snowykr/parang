@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { canonicalizeJson } from "../contracts/canonical.js";
 import type { ParangDatabase } from "./database.js";
 import { DEFAULT_LEASE_MS, leaseExpiry, now } from "./lease.js";
@@ -7,6 +7,8 @@ import type { DiscoveryFailureKind, DiscoveryHealthComponent } from "./repositor
 
 const bool = (value: boolean | undefined): number => (value === false ? 0 : 1);
 const webhookBool = (value: boolean | undefined): number => (value === true ? 1 : 0);
+const webhookRepositoryScope = "json_array(provider, external_id, owner, name, github_host)";
+const webhookCreateUnresolved = "EXISTS (SELECT 1 FROM webhook_create_attempts WHERE repository_id = repositories.id)";
 const ciChecks = (value: readonly string[] | undefined): string => canonicalizeJson([...(value ?? [])]);
 function parseCiChecks(value: string): readonly string[] {
   const parsed: unknown = JSON.parse(value);
@@ -453,7 +455,13 @@ export class RepositoryLifecycle {
         .query<{ webhook_id: number | null }, [string]>("SELECT webhook_id FROM repositories WHERE id = ?")
         .get(id);
       if (!row) return "not_found";
-      const state = useWebhook ? "enabling" : row.webhook_id === null ? "disabled" : "disabling";
+      const state = useWebhook
+        ? "enabling"
+        : this.hasUnresolvedWebhookCreate(id)
+          ? "cleanup_pending"
+          : row.webhook_id === null
+            ? "disabled"
+            : "disabling";
       const result = this.database.sqlite
         .query(
           "UPDATE repositories SET use_webhook = ?, webhook_state = ?, webhook_last_error = NULL, webhook_attempts = 0, webhook_next_attempt_at = NULL, updated_at = ? WHERE id = ?",
@@ -477,6 +485,57 @@ export class RepositoryLifecycle {
       )
       .get(id)?.intent;
   }
+  hasUnresolvedWebhookCreate(id: string): boolean {
+    return this.database.sqlite.query("SELECT 1 FROM webhook_create_attempts WHERE repository_id = ?").get(id) !== null;
+  }
+  /** The create is possibly effective from this commit onward, even if no response arrives. */
+  reserveWebhookCreate(
+    id: string,
+    intentVersion: string,
+    url: string,
+    previousHookId?: number,
+    previousHookUrl?: string,
+  ): string | undefined {
+    return this.database.transaction(() => {
+      if (this.webhookIntentVersion(id) !== intentVersion) return undefined;
+      const token = randomUUID();
+      return this.database.sqlite
+        .query(`INSERT INTO webhook_create_attempts
+          (repository_id, token, repository_scope, destination_digest, previous_hook_id, previous_hook_url)
+          SELECT id, ?, ${webhookRepositoryScope}, ?, webhook_id, webhook_url FROM repositories
+          WHERE id = ? AND enabled = 1 AND use_webhook = 1 AND webhook_id IS ? AND webhook_url IS ?
+          ON CONFLICT(repository_id) DO NOTHING RETURNING token`)
+        .get(
+          token,
+          createHash("sha256").update(url).digest("hex"),
+          id,
+          previousHookId ?? null,
+          previousHookUrl ?? null,
+        ) === null
+        ? undefined
+        : token;
+    });
+  }
+  /** Only the successful POST for this exact attempt supplies the cleanup handle. */
+  retainCreatedWebhook(id: string, token: string, hookId: number, url: string): boolean {
+    if (!Number.isSafeInteger(hookId) || hookId < 1) return false;
+    return this.database.transaction(() => {
+      const updated = this.database.sqlite
+        .query(`UPDATE repositories SET webhook_id = ?, webhook_url = ?, updated_at = ?,
+          webhook_state = CASE WHEN use_webhook = 0 THEN 'cleanup_pending' ELSE 'enabling' END
+          WHERE id = ? AND EXISTS (SELECT 1 FROM webhook_create_attempts a
+            WHERE a.repository_id = repositories.id AND a.token = ? AND a.destination_digest = ?
+              AND a.repository_scope = ${webhookRepositoryScope}
+              AND a.previous_hook_id IS webhook_id AND a.previous_hook_url IS webhook_url)
+          RETURNING id`)
+        .get(hookId, url, now(), id, token, createHash("sha256").update(url).digest("hex"));
+      if (updated === null) return false;
+      this.database.sqlite
+        .query("DELETE FROM webhook_create_attempts WHERE repository_id = ? AND token = ?")
+        .run(id, token);
+      return true;
+    });
+  }
   completeWebhookLifecycle(
     id: string,
     useWebhook: boolean,
@@ -491,7 +550,7 @@ export class RepositoryLifecycle {
           "SELECT use_webhook, webhook_id, webhook_url FROM repositories WHERE id = ?",
         )
         .get(id);
-      if (current === null) return false;
+      if (current === null || this.hasUnresolvedWebhookCreate(id)) return false;
       if (useWebhook && attempted !== undefined) {
         const sameTrackedHook =
           current.webhook_id === (attempted.hookId ?? null) && current.webhook_url === (attempted.hookUrl ?? null);
@@ -735,7 +794,7 @@ export class RepositoryLifecycle {
       this.database.sqlite
         .query(
           `UPDATE repositories SET listed = 0, enabled = 0, use_webhook = 0,
-            webhook_state = CASE WHEN webhook_id IS NULL THEN 'disabled' ELSE 'cleanup_pending' END,
+            webhook_state = CASE WHEN webhook_id IS NULL AND NOT ${webhookCreateUnresolved} THEN 'disabled' ELSE 'cleanup_pending' END,
             webhook_last_error = NULL, webhook_attempts = 0, webhook_next_attempt_at = NULL,
             updated_at = ? WHERE id = ? AND listed = 1 RETURNING id`,
         )

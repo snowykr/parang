@@ -886,7 +886,7 @@ test("webhook creation sends its secret only in the JSON stdin body", async () =
       stdout: JSON.stringify({
         id: 7,
         active: true,
-        config: { url: "https://parang.example/webhook" },
+        config: { url: "https://parang.example/webhook", content_type: "json" },
         events: ["pull_request", "pull_request_review", "check_run", "check_suite"],
       }),
       stderr: "",
@@ -929,8 +929,8 @@ test("webhook reconciliation updates a pull-request-only hook with both policy e
       stdout: JSON.stringify({
         id: 7,
         active: true,
-        config: { url: "https://parang.example/webhook" },
-        events: ["pull_request", "pull_request_review"],
+        config: { url: "https://parang.example/webhook", content_type: "json" },
+        events: ["pull_request", "pull_request_review", "check_run", "check_suite"],
       }),
       stderr: "",
     };
@@ -976,8 +976,8 @@ test("webhook reconciliation recognizes policy events in any order", async () =>
       stdout: JSON.stringify({
         id: 8,
         active: true,
-        config: { url: "https://parang.example/webhook" },
-        events: ["pull_request", "pull_request_review"],
+        config: { url: "https://parang.example/webhook", content_type: "json" },
+        events: ["pull_request", "pull_request_review", "check_run", "check_suite"],
       }),
       stderr: "",
     };

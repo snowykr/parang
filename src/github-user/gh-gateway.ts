@@ -19,7 +19,13 @@ import {
   type ObservePullRequestChecks,
   type PullRequestChecksObservation,
 } from "./gh-gateway-pr.js";
-import { createPullRequestWebhook, GhApiError, preflightRepository } from "./gh-gateway-repository.js";
+import {
+  createPullRequestWebhook,
+  GhApiError,
+  isGhNotFound,
+  preflightRepository,
+  type ReserveWebhookCreate,
+} from "./gh-gateway-repository.js";
 import { classifyGhError, GhRateLimitedError, RateLimitGate, rateLimitDeadline } from "./rate-limit.js";
 import {
   assertHeadSha,
@@ -134,9 +140,10 @@ export interface GhGateway {
     expectedLogin?: string,
   ): Promise<RepositoryPreflight>;
   createPullRequestWebhook?(
-    repository: Readonly<{ owner: string; name: string }>,
+    repository: Readonly<{ owner: string; name: string; webhookId?: number }>,
     url: string,
     secret: string,
+    reserveCreate?: ReserveWebhookCreate,
   ): Promise<GitHubWebhook>;
   removePullRequestWebhooks?(repository: Readonly<{ owner: string; name: string }>, hookId: number): Promise<void>;
   getExactHeadObservations?(
@@ -342,8 +349,8 @@ export function createGhGateway(
     },
     preflightRepository: (repository, expectedLogin) =>
       preflightRepository(run, gateway.verifyUser, repository, expectedLogin),
-    createPullRequestWebhook: (repository, url, secret) =>
-      createPullRequestWebhook(run, runner, env, repository, url, secret),
+    createPullRequestWebhook: (repository, url, secret, reserveCreate) =>
+      createPullRequestWebhook(run, repository, url, secret, reserveCreate),
     createIssueComment: (pr, body) => createIssueComment(run, pr, body),
     updateIssueComment: (repository, commentId, body) => updateIssueComment(run, repository, commentId, body),
     listIssueComments: (pr) => listIssueComments(run, pr),
@@ -361,7 +368,7 @@ export function createGhGateway(
           "DELETE",
         ]);
       } catch (error) {
-        if (error instanceof GhApiError && (error.exitCode === 404 || /\b404\b|not found/i.test(error.stderr))) return;
+        if (isGhNotFound(error)) return;
         throw error;
       }
     },

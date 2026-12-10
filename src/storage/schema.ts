@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 109;
+export const SCHEMA_VERSION = 110;
 export const COMPUTE_ENVIRONMENT_SCHEMA_VERSION = 106;
 
 // NEW is a notice row. Attachment is permitted only while its new receipt's
@@ -4205,6 +4205,19 @@ CREATE TRIGGER compute_orphan_result_receipts_immutable BEFORE UPDATE ON compute
 BEGIN SELECT RAISE(ABORT, 'orphan result receipts are immutable'); END;
 CREATE TRIGGER compute_orphan_result_receipts_retained BEFORE DELETE ON compute_orphan_result_receipts
 BEGIN SELECT RAISE(ABORT, 'orphan result receipts must be retained'); END;
+`,
+  },
+  {
+    version: 110,
+    sql: `
+CREATE TABLE webhook_create_attempts (
+  repository_id TEXT PRIMARY KEY NOT NULL REFERENCES repositories(id) ON DELETE RESTRICT,
+  token TEXT NOT NULL UNIQUE,
+  repository_scope TEXT NOT NULL,
+  destination_digest TEXT NOT NULL CHECK (length(destination_digest) = 64),
+  previous_hook_id INTEGER,
+  previous_hook_url TEXT
+);
 `,
   },
 ];

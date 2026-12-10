@@ -1,7 +1,7 @@
 import type { GitHubUserIdentity, GitHubWebhook, RepositoryPreflight } from "./gh-gateway.js";
 import { array, boolean, number, object, parseJson, slurpedPaginatedArray, string } from "./gh-gateway-json.js";
 import { classifyGhError, GhRateLimitedError } from "./rate-limit.js";
-import { type CommandResult, type CommandRunner, repositorySlug } from "./types.js";
+import { type CommandResult, repositorySlug } from "./types.js";
 
 type Run = (args: readonly string[], stdin?: string | Uint8Array) => Promise<CommandResult>;
 
@@ -162,18 +162,17 @@ async function runWebhook(
   }
 }
 
+export type ReserveWebhookCreate = () => (hookId: number) => void;
+
 export async function createPullRequestWebhook(
   run: Run,
-  runner: CommandRunner,
-  env: Readonly<Record<string, string | undefined>>,
   repository: Readonly<{ owner: string; name: string; webhookId?: number }>,
   url: string,
   secret: string,
+  reserveCreate?: ReserveWebhookCreate,
 ): Promise<GitHubWebhook> {
-  void runner;
-  void env;
   const tracked = repository.webhookId === undefined ? undefined : { id: repository.webhookId, secretApplied: false };
-  return (await reconcilePullRequestWebhook(run, repository, url, secret, tracked)).hook;
+  return (await reconcilePullRequestWebhook(run, repository, url, secret, tracked, reserveCreate)).hook;
 }
 
 export async function reconcilePullRequestWebhook(
@@ -182,6 +181,7 @@ export async function reconcilePullRequestWebhook(
   url: string,
   secret: string,
   previous?: Readonly<{ id: number; secretApplied: boolean }>,
+  reserveCreate?: ReserveWebhookCreate,
 ): Promise<{ readonly hook: GitHubWebhook; readonly applied: boolean }> {
   const endpoint = `repos/${repositorySlug({ owner: repository.owner, repo: repository.name })}/hooks`;
   const listed = await runWebhook(run, "list", [
@@ -218,10 +218,25 @@ export async function reconcilePullRequestWebhook(
     events: webhookEvents,
     config: { url, secret, content_type: "json" },
   });
+  const existingId = existing === undefined ? undefined : number(existing.id, "id");
+  if (existingId !== undefined && (!Number.isSafeInteger(existingId) || existingId < 1))
+    throw new TypeError("GitHub webhook ID must be a positive safe integer");
   const args =
-    existing === undefined
+    existingId === undefined
       ? ["api", endpoint, "--method", "POST", "--input", "-"]
-      : ["api", `${endpoint}/${number(existing.id, "id")}`, "--method", "PATCH", "--input", "-"];
-  const result = await runWebhook(run, existing === undefined ? "create" : "update", args, body);
-  return { hook: parseWebhook(parseJson(result.stdout)), applied: true };
+      : ["api", `${endpoint}/${existingId}`, "--method", "PATCH", "--input", "-"];
+  const retainCreated = existingId === undefined ? reserveCreate?.() : undefined;
+  const result = await runWebhook(run, existingId === undefined ? "create" : "update", args, body);
+  const receipt = object(parseJson(result.stdout));
+  if (existingId === undefined) retainCreated?.(number(receipt.id, "id"));
+  const hook = parseWebhook(receipt);
+  if (
+    (existingId !== undefined && hook.id !== existingId) ||
+    !hook.active ||
+    hook.url !== url ||
+    object(receipt.config).content_type !== "json" ||
+    !hasExactWebhookEvents(hook.events)
+  )
+    throw new Error("GitHub webhook mutation did not return the requested configuration");
+  return { hook, applied: true };
 }

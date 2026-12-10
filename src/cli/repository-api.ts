@@ -13,6 +13,7 @@ import { object, parseJson, string } from "../github-user/gh-gateway-json.js";
 import {
   GhWebhookRequestError,
   hasExactWebhookEvents,
+  type ReserveWebhookCreate,
   reconcilePullRequestWebhook,
   webhookHttpStatus,
 } from "../github-user/gh-gateway-repository.js";
@@ -202,7 +203,10 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
     }
     return { url: webhookUrl, secret: webhookSecret };
   };
+  class UnresolvedWebhookCreateError extends Error {}
   const webhookFailureMessage = (error: unknown, phase: "preflight" | "enable" | "remove"): string => {
+    if (error instanceof UnresolvedWebhookCreateError)
+      return "Previous GitHub webhook create outcome is unknown; reconciliation remains pending";
     if (error instanceof GhWebhookRequestError) return error.message;
     if (error instanceof GhRateLimitedError) return `GitHub rate limited webhook ${phase}`;
     if (phase === "enable" && (webhookUrl.length === 0 || webhookSecret.length === 0))
@@ -464,6 +468,7 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
     )
       return "updated";
     try {
+      if (options.repositories.hasUnresolvedWebhookCreate(repositoryId)) throw new UnresolvedWebhookCreateError();
       if (attemptedIntent) {
         if (!current.enabled) return "updated";
         const { url, secret } = mutationWebhook();
@@ -481,21 +486,48 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
             ? proof
             : undefined;
         if (reusable !== undefined && nowMs < reusable.verifiedAt + WEBHOOK_VERIFY_INTERVAL_MS) return "updated";
+        let createdHookId: number | undefined;
+        const reserveCreate: ReserveWebhookCreate = () => {
+          const token = options.repositories.reserveWebhookCreate(
+            repositoryId,
+            intentVersion,
+            url,
+            trackedHook?.id,
+            current.webhookUrl,
+          );
+          if (token === undefined) throw new UnresolvedWebhookCreateError();
+          return (id) => {
+            if (!options.repositories.retainCreatedWebhook(repositoryId, token, id, url))
+              throw new UnresolvedWebhookCreateError();
+            createdHookId = id;
+          };
+        };
         // Pass the durable hook ID through so the gateway can repair its URL without creating a second hook.
         const reconciled =
           reusable === undefined
-            ? { hook: await createPullRequestWebhook(current, url, secret), applied: true }
-            : await reconcilePullRequestWebhook(options.gateway.run, current, url, secret, {
-                id: reusable.hookId,
-                secretApplied: true,
-              });
+            ? { hook: await createPullRequestWebhook(current, url, secret, reserveCreate), applied: true }
+            : await reconcilePullRequestWebhook(
+                options.gateway.run,
+                current,
+                url,
+                secret,
+                {
+                  id: reusable.hookId,
+                  secretApplied: true,
+                },
+                reserveCreate,
+              );
         const { hook } = reconciled;
         const refreshed = reconciled.applied
           ? options.repositories.completeWebhookLifecycle(
               repositoryId,
               true,
               { id: hook.id, url },
-              { intentVersion, hookId: trackedHook?.id, hookUrl: current.webhookUrl },
+              {
+                intentVersion,
+                hookId: createdHookId ?? trackedHook?.id,
+                hookUrl: createdHookId === undefined ? current.webhookUrl : url,
+              },
             )
           : options.repositories.webhookIntentVersion(repositoryId) === intentVersion;
         const completedAt = Date.now();
@@ -522,11 +554,6 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
       }
     } catch (error) {
       verifiedWebhooks.delete(repositoryId);
-      if (!attemptedIntent && /\b404\b|not found/i.test(error instanceof Error ? error.message : String(error))) {
-        options.repositories.completeWebhookLifecycle(repositoryId, false, trackedHook);
-        failedWebhookIntents.delete(repositoryId);
-        return "updated";
-      }
       recordWebhookFailure(repositoryId, error, attemptedIntent ? "enable" : "remove", intentVersion);
       throw error;
     }

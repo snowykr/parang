@@ -1,4 +1,7 @@
 import { expect, setSystemTime, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { provisionRepositoryWebhooks, startRepositoryWebhookConvergence } from "../src/cli/daemon/run.js";
 import {
   interpretGitHubCheckRunEvent,
@@ -100,9 +103,9 @@ const webhookUrl = "https://parang.example/webhook";
 const webhookSecret = "fixture-webhook-secret";
 const desiredEvents = ["pull_request", "pull_request_review", "check_run", "check_suite"];
 
-function webhookFixture(visibleHookExists = false) {
-  const database = new ParangDatabase(":memory:");
-  const repositories = new Repositories(database);
+function webhookFixture(visibleHookExists = false, databasePath = ":memory:") {
+  let database = new ParangDatabase(databasePath);
+  let repositories = new Repositories(database);
   repositories.createRepository(repository);
   const remote = {
     id: 7,
@@ -113,6 +116,9 @@ function webhookFixture(visibleHookExists = false) {
     secret: "unobservable-remote-secret",
     admin: true,
     rejectWrite: false,
+    loseCreateResponse: false,
+    wrongReceipt: "",
+    listUnavailable: false,
     preflightFailure: "",
     beforeWrite: async () => {},
   };
@@ -127,6 +133,7 @@ function webhookFixture(visibleHookExists = false) {
     const response = () => ({ id: remote.id, active: remote.active, events: remote.events, config: remote.config });
     if (method === "GET") {
       expect(endpoint).toBe("repos/acme/widget/hooks?per_page=100");
+      if (remote.listUnavailable) return { exitCode: 1, stdout: "", stderr: "transport timeout" };
       return { exitCode: 0, stdout: JSON.stringify([remote.exists ? [response()] : []]), stderr: "" };
     }
     if (method === "DELETE") {
@@ -158,7 +165,12 @@ function webhookFixture(visibleHookExists = false) {
     const { secret, ...config } = body.config;
     remote.config = config;
     remote.secret = secret;
-    return { exitCode: 0, stdout: JSON.stringify(response()), stderr: "" };
+    if (method === "POST" && remote.loseCreateResponse)
+      return { exitCode: 1, stdout: "", stderr: "connection closed without response" };
+    const receipt = response();
+    if (remote.wrongReceipt === "id") receipt.id += 1;
+    if (remote.wrongReceipt === "content-type") receipt.config = { ...receipt.config, content_type: "form" };
+    return { exitCode: 0, stdout: JSON.stringify(receipt), stderr: "" };
   };
   const createLifecycle = (url = webhookUrl, secret = webhookSecret) =>
     createProductionRepositoryCliApiFromEnvironment(
@@ -179,6 +191,11 @@ function webhookFixture(visibleHookExists = false) {
     methods,
     lifecycle,
     createLifecycle,
+    reopen() {
+      database.close();
+      database = new ParangDatabase(databasePath);
+      repositories = new Repositories(database);
+    },
     sweep: (api = lifecycle) => provisionRepositoryWebhooks(repositories, api),
     stored: () => repositories.getRepository(repository.id)!,
     close: () => {
@@ -410,6 +427,81 @@ test("a rejected webhook write never persists an echoed secret or earns verifica
     f.close();
   }
 });
+
+test("a timed-out webhook list never arms or dispatches a create", async () => {
+  const f = webhookFixture();
+  try {
+    f.remote.listUnavailable = true;
+    await f.sweep();
+    expect(f.repositories.hasUnresolvedWebhookCreate(repository.id)).toBe(false);
+    expect(await f.lifecycle.setUseWebhook!(repository.id, false)).toBe("updated");
+    expect(f.stored().webhookState).toBe("disabled");
+    expect(f.methods).toEqual(["GET"]);
+  } finally {
+    f.close();
+  }
+});
+
+test("incoherent write receipts do not enable a hook or move custody to the wrong ID", async () => {
+  const f = webhookFixture();
+  try {
+    f.remote.wrongReceipt = "content-type";
+    await f.sweep();
+    const id = f.remote.id;
+    expect(f.stored()).toMatchObject({ webhookId: id, webhookState: "enable_retry" });
+    expect(f.repositories.hasUnresolvedWebhookCreate(repository.id)).toBe(false);
+    f.remote.wrongReceipt = "id";
+    expect(await f.lifecycle.setUseWebhook!(repository.id, true)).toBe("pending");
+    expect(f.stored()).toMatchObject({ webhookId: id, webhookState: "enable_retry" });
+    expect(await f.lifecycle.setUseWebhook!(repository.id, false)).toBe("updated");
+    expect(f.methods).toEqual(["GET", "POST", "GET", "PATCH", "DELETE"]);
+    expect(f.remote.exists).toBe(false);
+  } finally {
+    f.close();
+  }
+});
+
+for (const remove of [false, true]) {
+  test(`lost create response leaves ${remove ? "unlisted repository" : "explicit OFF"} cleanup pending`, async () => {
+    const directory = mkdtempSync(join(tmpdir(), "parang-hook-create-"));
+    const f = webhookFixture(false, join(directory, "storage.sqlite"));
+    const writing = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    f.remote.loseCreateResponse = true;
+    f.remote.beforeWrite = async () => {
+      writing.resolve();
+      await release.promise;
+    };
+    const sweep = f.sweep();
+    try {
+      await Promise.race([
+        writing.promise,
+        sweep.then(() => {
+          throw new Error("expected webhook create");
+        }),
+      ]);
+      expect(f.repositories.hasUnresolvedWebhookCreate(repository.id)).toBe(true);
+      const turningOff = remove ? f.lifecycle.remove(repository.id) : f.lifecycle.setUseWebhook!(repository.id, false);
+      release.resolve();
+      await sweep;
+      expect(await turningOff).toBe(remove ? true : "pending");
+      expect(f.remote.exists).toBe(true);
+      expect(f.stored()).toMatchObject({ useWebhook: false, listed: !remove, webhookState: "cleanup_pending" });
+      expect(f.stored().webhookId).toBeUndefined();
+      f.reopen();
+      const restarted = f.createLifecycle("https://rotated.example/webhook");
+      await f.sweep(restarted);
+      expect(f.stored().webhookState).toBe("cleanup_pending");
+      if (!remove) expect(await restarted.setUseWebhook!(repository.id, true)).toBe("pending");
+      expect(f.methods).toEqual(["GET", "POST"]);
+    } finally {
+      release.resolve();
+      await sweep;
+      f.close();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+}
 
 for (const latestIntent of [false, true]) {
   test(`late webhook application remains only a cleanup handle after newer ${latestIntent ? "OFF→ON" : "OFF"} intent`, async () => {
