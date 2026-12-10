@@ -145,6 +145,7 @@ export interface GhGateway {
     url: string,
     secret: string,
     guards?: WebhookMutationGuards,
+    expectedHost?: string,
   ): Promise<GitHubWebhook>;
   removePullRequestWebhooks?(
     repository: Readonly<{ owner: string; name: string }>,
@@ -364,8 +365,11 @@ export function createGhGateway(
     },
     preflightRepository: (repository, expectedLogin) =>
       preflightRepository(run, gateway.verifyUser, repository, expectedLogin),
-    createPullRequestWebhook: (repository, url, secret, guards) =>
-      createPullRequestWebhook(run, repository, url, secret, guards),
+    createPullRequestWebhook: async (repository, url, secret, guards, expectedHost) => {
+      if (expectedHost !== undefined && expectedHost !== canonicalGitHubHost(credential.host))
+        throw new Error("Webhook provisioning host does not match the GitHub credential");
+      return createPullRequestWebhook(run, repository, url, secret, guards, expectedHost);
+    },
     createIssueComment: (pr, body) => createIssueComment(run, pr, body),
     updateIssueComment: (repository, commentId, body) => updateIssueComment(run, repository, commentId, body),
     listIssueComments: (pr) => listIssueComments(run, pr),

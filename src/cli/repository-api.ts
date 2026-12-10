@@ -204,10 +204,19 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
     return { url: webhookUrl, secret: webhookSecret };
   };
   class UnresolvedWebhookMutationError extends Error {}
+  class WebhookHostBindingError extends Error {
+    constructor(boundHost: string | undefined) {
+      super(
+        boundHost === undefined
+          ? "Repository has no durable GitHub host binding; verify its host and use repo bind-host before retrying"
+          : "Repository GitHub host binding does not match configuration; use the bound GitHub host before retrying",
+      );
+    }
+  }
   const webhookFailureMessage = (error: unknown, phase: "preflight" | "enable" | "remove"): string => {
     if (error instanceof UnresolvedWebhookMutationError)
       return "Previous GitHub webhook mutation outcome is unknown; reconciliation remains pending";
-    if (error instanceof GhWebhookRequestError) return error.message;
+    if (error instanceof WebhookHostBindingError || error instanceof GhWebhookRequestError) return error.message;
     if (error instanceof GhRateLimitedError) return `GitHub rate limited webhook ${phase}`;
     if (phase === "enable" && (webhookUrl.length === 0 || webhookSecret.length === 0))
       return "Webhook URL and signing secret must be configured";
@@ -468,7 +477,10 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
     )
       return "updated";
     try {
-      if (options.repositories.hasUnresolvedWebhookMutation(repositoryId)) {
+      const unresolved = options.repositories.hasUnresolvedWebhookMutation(repositoryId);
+      const needsBoundHost = attemptedIntent ? current.enabled : trackedHook !== undefined || unresolved;
+      if (needsBoundHost && current.githubHost !== githubHost) throw new WebhookHostBindingError(current.githubHost);
+      if (unresolved) {
         if (!attemptedIntent && removePullRequestWebhooks !== undefined) {
           const predecessor = options.repositories.readPendingWebhookPredecessor(
             repositoryId,
@@ -509,6 +521,7 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
             const token = options.repositories.reserveWebhookMutation(
               repositoryId,
               intentVersion,
+              githubHost,
               url,
               targetHookId,
               trackedHook?.id,
@@ -525,14 +538,22 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
             };
           },
           assertCanPatchTracked() {
-            if (!options.repositories.canPatchWebhook(repositoryId, intentVersion, trackedHook?.id, current.webhookUrl))
+            if (
+              !options.repositories.canPatchWebhook(
+                repositoryId,
+                intentVersion,
+                githubHost,
+                trackedHook?.id,
+                current.webhookUrl,
+              )
+            )
               throw new Error("Webhook patch intent is no longer current");
           },
         };
         // Pass the durable hook ID through so the gateway can repair its URL without creating a second hook.
         const reconciled =
           reusable === undefined
-            ? { hook: await createPullRequestWebhook(current, url, secret, guards), applied: true }
+            ? { hook: await createPullRequestWebhook(current, url, secret, guards, githubHost), applied: true }
             : await reconcilePullRequestWebhook(
                 options.gateway.run,
                 current,
@@ -543,6 +564,7 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
                   secretApplied: true,
                 },
                 guards,
+                githubHost,
               );
         const { hook } = reconciled;
         const refreshed = reconciled.applied
@@ -575,7 +597,7 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
         if (trackedHook !== undefined) {
           if (removePullRequestWebhooks === undefined)
             throw new ConfigError("GitHub gateway does not support webhook removal");
-          await removePullRequestWebhooks(policy(current), trackedHook.id);
+          await removePullRequestWebhooks(policy(current), trackedHook.id, githubHost);
         }
         options.repositories.completeWebhookLifecycle(repositoryId, false, trackedHook);
       }
@@ -583,7 +605,9 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
       verifiedWebhooks.delete(repositoryId);
       recordWebhookFailure(
         repositoryId,
-        options.repositories.hasUnresolvedWebhookMutation(repositoryId) ? new UnresolvedWebhookMutationError() : error,
+        error instanceof WebhookHostBindingError || !options.repositories.hasUnresolvedWebhookMutation(repositoryId)
+          ? error
+          : new UnresolvedWebhookMutationError(),
         attemptedIntent ? "enable" : "remove",
         intentVersion,
       );

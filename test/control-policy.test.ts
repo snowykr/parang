@@ -434,6 +434,7 @@ test("webhook enable failures are persisted and reported as pending", async () =
     repositories.upsertRepository({
       ...baseRepository,
       reviewConfigId: policyReviewConfigId(baseRepository, "github.com"),
+      githubHost: "github.com",
     });
     const gateway = makeGateway(undefined, async () => {
       throw new Error("temporary GitHub failure");
@@ -653,6 +654,7 @@ test("disabling is durable before webhook cleanup waits on GitHub", async () => 
       webhookUrl: "https://parang.example/webhook",
       webhookId: 72,
       webhookState: "enabled",
+      githubHost: "github.com",
     });
     let beginCleanup!: () => void;
     const cleanupStarted = new Promise<void>((resolve) => {
@@ -686,6 +688,7 @@ test("queued disable wins over an in-flight webhook provision without restoring 
     repositories.upsertRepository({
       ...baseRepository,
       reviewConfigId: policyReviewConfigId(baseRepository, "github.com"),
+      githubHost: "github.com",
     });
     let beginProvision!: () => void;
     const provisionStarted = new Promise<void>((resolve) => {
@@ -746,7 +749,12 @@ for (const failure of [false, true]) {
     const networkError = new GhRateLimitedError("secondary", 123_456, "gated reconciliation failure");
     try {
       const repositories = new Repositories(database);
-      repositories.upsertRepository({ ...baseRepository, useWebhook: true, webhookState: "enabled" });
+      repositories.upsertRepository({
+        ...baseRepository,
+        useWebhook: true,
+        webhookState: "enabled",
+        githubHost: "github.com",
+      });
       const hooks = new Set<number>();
       const gateway = makeGateway();
       gateway.createPullRequestWebhook = async () => {
@@ -806,7 +814,13 @@ for (const failure of [false, true]) {
     const response = gate();
     try {
       const repositories = new Repositories(database);
-      repositories.upsertRepository({ ...baseRepository, useWebhook: true, webhookId: 72, webhookState: "enabled" });
+      repositories.upsertRepository({
+        ...baseRepository,
+        useWebhook: true,
+        webhookId: 72,
+        webhookState: "enabled",
+        githubHost: "github.com",
+      });
       const hooks = new Set([72]);
       let creates = 0;
       const gateway = makeGateway();
@@ -856,7 +870,7 @@ test("ON OFF ON supersession never replays a captured queued OFF", async () => {
   const response = gate();
   try {
     const repositories = new Repositories(database);
-    repositories.upsertRepository(baseRepository);
+    repositories.upsertRepository({ ...baseRepository, githubHost: "github.com" });
     const hooks = new Set<number>();
     let creates = 0;
     let deletes = 0;

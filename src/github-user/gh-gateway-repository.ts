@@ -199,9 +199,10 @@ export async function createPullRequestWebhook(
   url: string,
   secret: string,
   guards?: WebhookMutationGuards,
+  hostname?: string,
 ): Promise<GitHubWebhook> {
   const tracked = repository.webhookId === undefined ? undefined : { id: repository.webhookId, secretApplied: false };
-  return (await reconcilePullRequestWebhook(run, repository, url, secret, tracked, guards)).hook;
+  return (await reconcilePullRequestWebhook(run, repository, url, secret, tracked, guards, hostname)).hook;
 }
 
 async function listRepositoryWebhooks(
@@ -259,9 +260,11 @@ export async function reconcilePullRequestWebhook(
   secret: string,
   previous?: Readonly<{ id: number; secretApplied: boolean }>,
   guards?: WebhookMutationGuards,
+  hostname?: string,
 ): Promise<{ readonly hook: GitHubWebhook; readonly applied: boolean }> {
   const endpoint = `repos/${repositorySlug({ owner: repository.owner, repo: repository.name })}/hooks`;
-  const hooks = await listRepositoryWebhooks(run, endpoint);
+  const hostnameArgs = hostname === undefined ? [] : ["--hostname", hostname];
+  const hooks = await listRepositoryWebhooks(run, endpoint, hostnameArgs);
   const tracked = previous === undefined ? undefined : hooks.find((hook) => hook.id === previous.id);
   const matching = hooks.filter((hook) => object(hook.config).url === url);
   if (matching.length > 1 || (tracked !== undefined && matching[0] !== undefined && matching[0] !== tracked))
@@ -300,7 +303,7 @@ export async function reconcilePullRequestWebhook(
   const result = await runWebhook(
     run,
     existingId === undefined ? "create" : "update",
-    args,
+    [...args, ...hostnameArgs],
     body,
     attempt === undefined
       ? undefined

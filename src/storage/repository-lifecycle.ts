@@ -541,15 +541,15 @@ export class RepositoryLifecycle {
       return true;
     });
   }
-  canPatchWebhook(id: string, intentVersion: string, hookId?: number, hookUrl?: string): boolean {
+  canPatchWebhook(id: string, intentVersion: string, githubHost: string, hookId?: number, hookUrl?: string): boolean {
     return this.database.transaction(
       () =>
         this.webhookIntentVersion(id) === intentVersion &&
         this.database.sqlite
           .query(`SELECT 1 FROM repositories
-        WHERE id = ? AND enabled = 1 AND use_webhook = 1 AND webhook_id IS ? AND webhook_url IS ?
+        WHERE id = ? AND github_host = ? AND enabled = 1 AND use_webhook = 1 AND webhook_id IS ? AND webhook_url IS ?
           AND NOT ${webhookMutationUnresolved}`)
-          .get(id, hookId ?? null, hookUrl ?? null) !== null,
+          .get(id, githubHost, hookId ?? null, hookUrl ?? null) !== null,
     );
   }
   /** Call only on authoritative evidence the exact request had no effect. */
@@ -562,6 +562,7 @@ export class RepositoryLifecycle {
   reserveWebhookMutation(
     id: string,
     intentVersion: string,
+    githubHost: string,
     url: string,
     targetHookId: number | null,
     previousHookId?: number,
@@ -579,13 +580,14 @@ export class RepositoryLifecycle {
         .query(`INSERT INTO webhook_mutation_attempts
           (repository_id, token, repository_scope, destination_digest, target_hook_id, previous_hook_id, previous_hook_url)
           SELECT id, ?, ${webhookRepositoryScope}, ?, ?, webhook_id, webhook_url FROM repositories
-          WHERE id = ? AND enabled = 1 AND use_webhook = 1 AND webhook_id IS ? AND webhook_url IS ?
+          WHERE id = ? AND github_host = ? AND enabled = 1 AND use_webhook = 1 AND webhook_id IS ? AND webhook_url IS ?
           ON CONFLICT(repository_id) DO NOTHING RETURNING token`)
         .get(
           token,
           createHash("sha256").update(url).digest("hex"),
           targetHookId,
           id,
+          githubHost,
           previousHookId ?? null,
           previousHookUrl ?? null,
         ) === null

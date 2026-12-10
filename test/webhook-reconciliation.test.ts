@@ -106,10 +106,15 @@ const webhookSecret = "fixture-webhook-secret";
 const githubToken = "fixture-token";
 const desiredEvents = ["pull_request", "pull_request_review", "check_run", "check_suite"];
 
-function webhookFixture(visibleHookExists = false, databasePath = ":memory:", githubHost?: string) {
+function webhookFixture(
+  visibleHookExists = false,
+  databasePath = ":memory:",
+  githubHost: string | null = "github.com",
+  configuredHost?: string,
+) {
   let database = new ParangDatabase(databasePath);
   let repositories = new Repositories(database);
-  repositories.createRepository({ ...repository, ...(githubHost === undefined ? {} : { githubHost }) });
+  repositories.createRepository({ ...repository, ...(githubHost === null ? {} : { githubHost }) });
   const remote = {
     id: 7,
     exists: visibleHookExists,
@@ -212,9 +217,14 @@ function webhookFixture(visibleHookExists = false, databasePath = ":memory:", gi
   };
   const createLifecycle = (url = webhookUrl, secret = webhookSecret, gate?: RateLimitGate) =>
     createProductionRepositoryCliApi({
-      config: { providers: {} },
+      config: { providers: configuredHost === undefined ? {} : { github: { apiUrl: `https://${configuredHost}` } } },
       repositories,
-      gateway: createGhGateway({ kind: "github_user", token: githubToken }, runner, {}, gate),
+      gateway: createGhGateway(
+        { kind: "github_user", token: githubToken, ...(configuredHost === undefined ? {} : { host: configuredHost }) },
+        runner,
+        {},
+        gate,
+      ),
       webhookUrl: url,
       webhookSecret: secret,
     });
@@ -592,6 +602,10 @@ test.each([
     expect(f.remote.exists).toBe(true);
     expect(f.methods).toEqual(["GET", "POST", "GET", method, "DELETE", "GET"]);
     expect(f.scopedRequests).toEqual([
+      ["GET", "repos/acme/widget/hooks?per_page=100", "github.com"],
+      ["POST", "repos/acme/widget/hooks", "github.com"],
+      ["GET", "repos/acme/widget/hooks?per_page=100", "github.com"],
+      [method, method === "POST" ? "repos/acme/widget/hooks" : `repos/acme/widget/hooks/${f.remote.id}`, "github.com"],
       ["DELETE", `repos/acme/widget/hooks/${priorId}`, "github.com"],
       ["GET", "repos/acme/widget/hooks?per_page=100", "github.com"],
     ]);
@@ -616,8 +630,13 @@ test.each([
     repositories.createRepository({ ...repository, githubHost: "github.com", webhookId: 7, webhookUrl });
     const on = repositories.webhookIntentVersion(id)!;
     const target = method === "PATCH" ? 8 : null;
-    expect(repositories.reserveWebhookMutation(id, on, webhookUrl, 7, 7, webhookUrl)).toBeUndefined();
-    const token = repositories.reserveWebhookMutation(id, on, webhookUrl, target, 7, webhookUrl)!;
+    expect(repositories.canPatchWebhook(id, on, "other.example", 7, webhookUrl)).toBe(false);
+    expect(repositories.canPatchWebhook(id, on, "github.com", 7, webhookUrl)).toBe(true);
+    expect(
+      repositories.reserveWebhookMutation(id, on, "other.example", webhookUrl, target, 7, webhookUrl),
+    ).toBeUndefined();
+    expect(repositories.reserveWebhookMutation(id, on, "github.com", webhookUrl, 7, 7, webhookUrl)).toBeUndefined();
+    const token = repositories.reserveWebhookMutation(id, on, "github.com", webhookUrl, target, 7, webhookUrl)!;
     expect(token).toBeDefined();
     repositories.rejectWebhookMutation(id, "wrong-token");
     expect(repositories.hasUnresolvedWebhookMutation(id)).toBe(true);
@@ -769,6 +788,8 @@ test("a webhook bound to another GitHub host cannot adopt a hook from the config
       secret: originalSecret,
     });
     expect(stored.webhookState).toBe("enable_retry");
+    expect(stored.webhookLastError).toContain("use the bound GitHub host");
+    expect(stored.webhookUrl).toBeUndefined();
     expect(f.repositories.hasUnresolvedWebhookMutation(repository.id)).toBe(false);
   } finally {
     f.close();
@@ -789,9 +810,124 @@ test("OFF cannot delete a tracked webhook using credentials for a different GitH
       hookExists: true,
     });
     expect(stored.webhookState).toBe("cleanup_pending");
+    expect(stored.webhookLastError).toContain("use the bound GitHub host");
+    expect(stored.webhookUrl).toBe(webhookUrl);
+    expect(f.repositories.hasUnresolvedWebhookMutation(repository.id)).toBe(false);
   } finally {
     f.close();
   }
+});
+
+test("webhook work cannot infer a missing durable GitHub host", async () => {
+  const f = webhookFixture(true, ":memory:", null);
+  try {
+    const disabled = { ...repository, enabled: false };
+    f.repositories.upsertRepository(disabled);
+    const disabledRow = f.stored();
+    await f.lifecycle.ensureWebhookEvents!(disabled);
+    expect(f.stored()).toEqual(disabledRow);
+    f.repositories.upsertRepository(repository);
+
+    const originalSecret = f.remote.secret;
+    expect(await f.lifecycle.setUseWebhook!(repository.id, true)).toBe("pending");
+    expect(f.stored()).toMatchObject({
+      webhookState: "enable_retry",
+      webhookLastError: expect.stringContaining("repo bind-host"),
+    });
+    expect(f.stored().githubHost).toBeUndefined();
+    expect(f.stored().webhookId).toBeUndefined();
+    expect(f.stored().webhookUrl).toBeUndefined();
+    expect(f.repositories.hasUnresolvedWebhookMutation(repository.id)).toBe(false);
+    expect(await f.lifecycle.setUseWebhook!(repository.id, false)).toBe("updated");
+    expect(f.stored().webhookState).toBe("disabled");
+
+    const hookId = f.remote.id;
+    f.repositories.upsertRepository({ ...f.stored(), webhookId: hookId, webhookUrl });
+    expect(await f.lifecycle.setUseWebhook!(repository.id, false)).toBe("pending");
+    expect(f.stored()).toMatchObject({
+      webhookId: hookId,
+      webhookUrl,
+      webhookState: "cleanup_pending",
+      webhookLastError: expect.stringContaining("repo bind-host"),
+    });
+    expect(f.stored().githubHost).toBeUndefined();
+    expect(f.requests).toEqual([]);
+    expect(f.remote).toMatchObject({ exists: true, secret: originalSecret });
+  } finally {
+    f.close();
+  }
+});
+
+test("an unbound repository keeps evidence of a possible webhook mutation when OFF", async () => {
+  const f = webhookFixture();
+  try {
+    f.remote.loseCreateResponse = true;
+    expect(await f.lifecycle.setUseWebhook!(repository.id, true)).toBe("pending");
+    const attempt = f.database.sqlite.query("SELECT * FROM webhook_mutation_attempts").get();
+    expect(attempt).not.toBeNull();
+    f.database.sqlite.query("UPDATE repositories SET github_host = NULL WHERE id = ?").run(repository.id);
+    expect(await f.lifecycle.setUseWebhook!(repository.id, false)).toBe("pending");
+    expect(f.stored()).toMatchObject({
+      webhookState: "cleanup_pending",
+      webhookLastError: expect.stringContaining("repo bind-host"),
+    });
+    expect(f.stored().githubHost).toBeUndefined();
+    expect(f.stored().webhookId).toBeUndefined();
+    expect(f.database.sqlite.query("SELECT * FROM webhook_mutation_attempts").get()).toEqual(attempt);
+    expect(f.methods).toEqual(["GET", "POST"]);
+    expect(f.remote.exists).toBe(true);
+  } finally {
+    f.close();
+  }
+});
+
+test("webhook requests use the exact matched GitHub host, including scheduled repair and masked DELETE", async () => {
+  setSystemTime(startedAt);
+  const host = "git.example";
+  const f = webhookFixture(false, ":memory:", host, "Git.Example");
+  try {
+    await f.sweep();
+    const hookId = f.remote.id;
+    expect(f.stored()).toMatchObject({ githubHost: host, webhookId: hookId, webhookState: "enabled" });
+    setSystemTime(startedAt + 15 * minute);
+    f.remote.active = false;
+    await f.sweep();
+    expect(f.stored()).toMatchObject({ webhookId: hookId, webhookState: "enabled" });
+    expect(f.remote.active).toBe(true);
+
+    f.remote.deleteMiss = true;
+    f.remote.exists = false;
+    expect(await f.lifecycle.setUseWebhook!(repository.id, false)).toBe("updated");
+    expect(f.stored().webhookState).toBe("disabled");
+    expect(f.stored().webhookId).toBeUndefined();
+    expect(f.methods).toEqual(["GET", "POST", "GET", "PATCH", "DELETE", "GET"]);
+    expect(f.scopedRequests).toEqual([
+      ["GET", "repos/acme/widget/hooks?per_page=100", host],
+      ["POST", "repos/acme/widget/hooks", host],
+      ["GET", "repos/acme/widget/hooks?per_page=100", host],
+      ["PATCH", `repos/acme/widget/hooks/${hookId}`, host],
+      ["DELETE", `repos/acme/widget/hooks/${hookId}`, host],
+      ["GET", "repos/acme/widget/hooks?per_page=100", host],
+    ]);
+  } finally {
+    f.close();
+  }
+});
+
+test("the webhook provisioning adapter rejects a host different from its GitHub credential", async () => {
+  const requests: unknown[] = [];
+  const gateway = createGhGateway(
+    { kind: "github_user", token: githubToken },
+    async (request) => {
+      requests.push(request.args);
+      return { exitCode: 0, stdout: "[[]]", stderr: "" };
+    },
+    {},
+  );
+  await expect(
+    gateway.createPullRequestWebhook!(repository, webhookUrl, webhookSecret, undefined, "other.example"),
+  ).rejects.toThrow("host does not match the GitHub credential");
+  expect(requests).toEqual([]);
 });
 
 test("OFF during LIST stops stale PATCH of an untracked hook", async () => {
