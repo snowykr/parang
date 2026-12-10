@@ -1543,7 +1543,7 @@ test("dashboard exposes strict administration controls and renders the PR card U
   expect(page.indexOf('id="metric-active"')).toBeLessThan(page.indexOf('id="metric-queued"'));
   expect(page.indexOf('id="metric-queued"')).toBeLessThan(page.indexOf('id="metric-completed"'));
   expect(page.indexOf('id="metric-completed"')).toBeLessThan(page.indexOf('id="metric-inactive"'));
-  expect(page).toContain("drawReviewActivity(status.reviewActivity, status.queueDepth)");
+  expect(page).toContain('id="disabled-environment-drain" role="status" hidden');
   expect(page).toContain("lane === 'Inactive'");
   expect(page).toContain("state.refreshPending");
   expect(page).toContain("renderTypedCard");
