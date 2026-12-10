@@ -29,8 +29,8 @@ export type ObservePullRequestChecks = (
 ) => Promise<PullRequestChecksObservation>;
 
 /**
- * Observed checks. `ciApprovalWaiting` is display-only: no check is running or
- * done yet because GitHub holds the head's workflows for maintainer approval.
+ * Observed checks. `ciApprovalWaiting` is display-only: a head suite is held for
+ * maintainer approval and the selected contexts are absent or all pending.
  */
 export type PullRequestChecksObservation = readonly PullRequestCheck[] & { readonly ciApprovalWaiting?: true };
 
@@ -50,7 +50,10 @@ const OPEN_PULL_REQUEST_PAGE_SIZE = 100;
 const OPEN_PULL_REQUEST_PAGE_LIMIT = 10;
 const OPEN_PULL_REQUEST_ITEM_LIMIT = OPEN_PULL_REQUEST_PAGE_SIZE * OPEN_PULL_REQUEST_PAGE_LIMIT;
 const REVIEW_AUTHORITY_HISTORY_LIMIT = 1_000;
-const CHECK_SUITE_LIMIT = 50;
+const CHECK_SUITE_PAGE_SIZE = 50;
+// Approval is an optional hint: spend at most two additional GraphQL reads per observation.
+const CHECK_SUITE_PAGE_LIMIT = 3;
+const CHECK_SUITE_FIELDS = "pageInfo { hasNextPage endCursor } nodes { status conclusion checkRuns { totalCount } }";
 const ROLLUP_QUERY = `query($owner:String!, $name:String!, $number:Int!) {
   repository(owner:$owner, name:$name) {
     pullRequest(number:$number) {
@@ -61,12 +64,8 @@ const ROLLUP_QUERY = `query($owner:String!, $name:String!, $number:Int!) {
           commit {
             id
             oid
-            checkSuites(first:${CHECK_SUITE_LIMIT}) {
-              nodes {
-                status
-                conclusion
-                checkRuns { totalCount }
-              }
+            checkSuites(first:${CHECK_SUITE_PAGE_SIZE}) {
+              ${CHECK_SUITE_FIELDS}
             }
             statusCheckRollup {
               state
@@ -131,6 +130,17 @@ const ROLLUP_PAGE_QUERY = `query($id:ID!, $after:String) {
             }
           }
         }
+      }
+    }
+  }
+}`;
+
+const CHECK_SUITE_PAGE_QUERY = `query($id:ID!, $after:String!) {
+  node(id:$id) {
+    ... on Commit {
+      oid
+      checkSuites(first:${CHECK_SUITE_PAGE_SIZE}, after:$after) {
+        ${CHECK_SUITE_FIELDS}
       }
     }
   }
@@ -747,25 +757,68 @@ function mapRollupContexts(values: readonly unknown[]): readonly MappedRollupCon
   });
 }
 
-// Display-only and lenient: null or unexpected suite values simply do not
-// count. A GraphQL error on the field still fails the whole read, as for any
-// other field of the query.
-function awaitingWorkflowApproval(checkSuites: unknown): boolean {
-  if (checkSuites === null || typeof checkSuites !== "object") return false;
-  const nodes = (checkSuites as Record<string, unknown>).nodes;
-  if (!Array.isArray(nodes)) return false;
-  return nodes.some((node: unknown) => {
-    if (node === null || typeof node !== "object") return false;
-    const suite = node as Record<string, unknown>;
-    const checkRuns = suite.checkRuns;
-    return (
-      suite.status === "COMPLETED" &&
-      suite.conclusion === "ACTION_REQUIRED" &&
-      checkRuns !== null &&
-      typeof checkRuns === "object" &&
-      (checkRuns as Record<string, unknown>).totalCount === 0
-    );
-  });
+function isApprovalHeldSuite(node: unknown): boolean {
+  if (node === null || typeof node !== "object") return false;
+  const suite = node as Record<string, unknown>;
+  const checkRuns = suite.checkRuns;
+  return (
+    suite.status === "COMPLETED" &&
+    suite.conclusion === "ACTION_REQUIRED" &&
+    checkRuns !== null &&
+    typeof checkRuns === "object" &&
+    (checkRuns as Record<string, unknown>).totalCount === 0
+  );
+}
+
+async function awaitingWorkflowApproval(
+  run: Run,
+  commitId: string,
+  commitOid: string,
+  checkSuites: unknown,
+): Promise<boolean> {
+  const cursors = new Set<string>();
+  try {
+    for (let page = 1; page <= CHECK_SUITE_PAGE_LIMIT && checkSuites != null; page += 1) {
+      const connection = object(checkSuites);
+      const nodes = connection.nodes;
+      if (!Array.isArray(nodes) || nodes.length > CHECK_SUITE_PAGE_SIZE) return false;
+      if (nodes.some(isApprovalHeldSuite)) return true;
+      if (page === CHECK_SUITE_PAGE_LIMIT || connection.pageInfo == null) return false;
+      const { hasNextPage, endCursor } = object(connection.pageInfo);
+      if (
+        hasNextPage !== true ||
+        typeof endCursor !== "string" ||
+        endCursor.trim().length === 0 ||
+        cursors.has(endCursor)
+      ) {
+        return false;
+      }
+      cursors.add(endCursor);
+      const result = await run([
+        "api",
+        "graphql",
+        "-f",
+        `id=${commitId}`,
+        "-f",
+        `after=${endCursor}`,
+        "-f",
+        `query=${CHECK_SUITE_PAGE_QUERY}`,
+      ]);
+      if (result.exitCode !== 0) {
+        const classified = classifyGhError(result);
+        if (classified) throw classified;
+        return false;
+      }
+      const nextCommit = object(graphQlPayload(result.stdout).node);
+      if (string(nextCommit.oid, "commit.oid").toLowerCase() !== commitOid) return false;
+      checkSuites = nextCommit.checkSuites;
+    }
+  } catch (error) {
+    const classified = classifyGhError(error);
+    if (classified) throw classified;
+    // Unlike the required rollup, an unavailable suite page supplies no approval hint.
+  }
+  return false;
 }
 
 async function collectPullRequestRollup(
@@ -810,15 +863,12 @@ async function collectPullRequestRollup(
   const commitOid = string(commit.oid, "commit.oid").toLowerCase();
   assertHeadSha(commitOid);
   if (commitOid !== headRefOid) throw new Error("gh GraphQL pull request head commit does not match headRefOid");
-  const suiteAwaitsApproval = awaitingWorkflowApproval(commit.checkSuites);
   const rollup = commit.statusCheckRollup;
-  if (rollup === null)
-    return { head: headRefOid, base: baseRefOid, contexts: [], ciApprovalWaiting: suiteAwaitsApproval };
-  let page = rollupPage(object(rollup).contexts);
-  const contexts = [...page.nodes];
+  let page = rollup === null ? null : rollupPage(object(rollup).contexts);
+  const contexts = [...(page?.nodes ?? [])];
   let pages = 1;
   const cursors = new Set<string>();
-  while (page.hasNextPage) {
+  while (page?.hasNextPage) {
     if (pages >= ROLLUP_PAGE_LIMIT) throw new Error("gh GraphQL status-check rollup exceeds the supported page limit");
     if (page.endCursor === null || page.endCursor.length === 0)
       throw new Error("gh GraphQL status-check rollup pagination cursor is missing");
@@ -854,8 +904,10 @@ async function collectPullRequestRollup(
     head: headRefOid,
     base: baseRefOid,
     contexts: mapped,
-    // Nothing has run or finished: no contexts, or only pending ones.
-    ciApprovalWaiting: suiteAwaitsApproval && mapped.every(({ check }) => check.bucket === "pending"),
+    // The hint applies only when GitHub selected no contexts, or only pending ones.
+    ciApprovalWaiting:
+      mapped.every(({ check }) => check.bucket === "pending") &&
+      (await awaitingWorkflowApproval(run, commitId, commitOid, commit.checkSuites)),
   };
 }
 
