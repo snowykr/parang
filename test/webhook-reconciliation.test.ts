@@ -756,6 +756,44 @@ test("a dispatched adoption PATCH with a plain HTTP status remains unresolved", 
   }
 });
 
+test("a webhook bound to another GitHub host cannot adopt a hook from the configured host", async () => {
+  const f = webhookFixture(true, ":memory:", "other.example");
+  try {
+    const originalSecret = f.remote.secret;
+    const outcome = await f.lifecycle.setUseWebhook!(repository.id, true);
+    const stored = f.stored();
+    expect({ outcome, methods: f.methods, hookId: stored.webhookId, secret: f.remote.secret }).toEqual({
+      outcome: "pending",
+      methods: [],
+      hookId: undefined,
+      secret: originalSecret,
+    });
+    expect(stored.webhookState).toBe("enable_retry");
+    expect(f.repositories.hasUnresolvedWebhookMutation(repository.id)).toBe(false);
+  } finally {
+    f.close();
+  }
+});
+
+test("OFF cannot delete a tracked webhook using credentials for a different GitHub host", async () => {
+  const f = webhookFixture(true, ":memory:", "other.example");
+  try {
+    const hookId = f.remote.id;
+    expect(f.repositories.completeWebhookLifecycle(repository.id, true, { id: hookId, url: webhookUrl })).toBe(true);
+    const outcome = await f.lifecycle.setUseWebhook!(repository.id, false);
+    const stored = f.stored();
+    expect({ outcome, methods: f.methods, hookId: stored.webhookId, hookExists: f.remote.exists }).toEqual({
+      outcome: "pending",
+      methods: [],
+      hookId,
+      hookExists: true,
+    });
+    expect(stored.webhookState).toBe("cleanup_pending");
+  } finally {
+    f.close();
+  }
+});
+
 test("OFF during LIST stops stale PATCH of an untracked hook", async () => {
   const f = webhookFixture(true);
   const listing = Promise.withResolvers<void>();
