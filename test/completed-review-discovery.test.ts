@@ -102,6 +102,83 @@ function gatewayFor(
   };
 }
 
+test.each(["all", "terminal_candidates"] as const)("completed-review %s sweep lists open PRs once", async (scope) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({ ...repository, githubHost: "github.com" });
+    const calls: string[] = [];
+    const exact = pullRequest(7, "OPEN", head("a"));
+    const control = await createProductionControlRuntime({
+      config,
+      repositories,
+      environment: { PARANG_GITHUB_USER_TOKEN: "fixture-token" },
+      runner: async ({ command, args, env }) => {
+        expect(command).toBe("gh");
+        expect(env.GH_TOKEN).toBe("fixture-token");
+        const ok = (value: unknown): CommandResult => ({ exitCode: 0, stdout: JSON.stringify(value), stderr: "" });
+        if (args[0] === "api" && args[1] === "user") {
+          calls.push("identity");
+          return ok({ id: 123, login: "reviewer" });
+        }
+        if (args[0] === "api" && args[1] === "repos/acme/widget/pulls?state=open&per_page=100&page=1") {
+          expect(args).toEqual(["api", args[1], "--method", "GET"]);
+          calls.push("open");
+          if (scope === "terminal_candidates") return ok([{ number: 7 }]);
+          return ok([
+            { number: 7, head: { sha: head("7") }, base: { sha: exact.baseRefOid }, user: { login: "reviewer" } },
+          ]);
+        }
+        if (args[0] === "pr" && args[1] === "list" && args.includes("reviewed-by:@me")) {
+          calls.push("reviewed");
+          return ok([]);
+        }
+        if (args[0] === "pr" && args[1] === "view" && args[2] === "7") {
+          calls.push("exact");
+          return ok({ ...exact, author: { login: "reviewer" }, reviewRequests: [] });
+        }
+        if (args[1] === "repos/acme/widget/pulls/7/reviews?per_page=100") {
+          calls.push("reviews");
+          return ok([
+            [
+              {
+                id: 12345,
+                user: { login: "reviewer" },
+                state: "COMMENTED",
+                commit_id: exact.headRefOid,
+                submitted_at: reviewAt,
+                body: canonicalBody(exact.headRefOid),
+              },
+            ],
+          ]);
+        }
+        if (args[1] === "repos/acme/widget/issues/7/timeline?per_page=100") {
+          calls.push("timeline");
+          return ok([[]]);
+        }
+        throw new Error(`Unexpected completed-review command: ${args.join(" ")}`);
+      },
+    });
+    const result = await control.discoverCompletedReviews!(repository, scope);
+    if (scope === "all") {
+      expect(result).toMatchObject([
+        { headSha: exact.headRefOid, pullRequestNumber: 7, status: "RESOLVED", reviewState: "COMMENTED" },
+      ]);
+      expect(
+        database.sqlite
+          .query("SELECT head_sha, publisher_user_id FROM completed_review_snapshots WHERE verified_comment_review = 1")
+          .all(),
+      ).toEqual([{ head_sha: exact.headRefOid, publisher_user_id: "123" }]);
+      expect(calls).toEqual(["identity", "open", "reviewed", "exact", "reviews", "timeline"]);
+    } else {
+      expect(result).toEqual([]);
+      expect(calls).toEqual(["identity", "open"]);
+    }
+  } finally {
+    database.close();
+  }
+});
+
 test.each([
   "qualified",
   "not_requested",
@@ -907,6 +984,51 @@ function countingGateway(
     },
   };
 }
+
+test("completed sweep does not prioritize an irrelevant open PR as a closure", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const closed = pullRequest(1, "CLOSED");
+    const irrelevant = { ...pullRequest(2, "OPEN"), requestedReviewers: [] };
+    const assigned = pullRequest(3, "OPEN");
+    for (const [pr, observedAt] of [
+      [closed, "2026-10-01T00:00:00Z"],
+      [irrelevant, "2026-10-02T00:00:00Z"],
+    ] as const)
+      repositories.recordCompletedReviewSnapshot({
+        repositoryId: repository.id,
+        pullRequestNumber: pr.number,
+        headSha: pr.headRefOid,
+        status: "RESOLVED",
+        reviewState: "APPROVED",
+        submittedAt: reviewAt,
+        observedAt,
+      });
+    const read: number[] = [];
+    const gateway = countingGateway(
+      new Map([closed, irrelevant, assigned].map((pr) => [pr.number, pr])),
+      new Map(),
+      new Map(),
+      new Map([[assigned.number, undefined]]),
+      read,
+    );
+    const runtime = await createProductionControlRuntime({
+      config,
+      repositories,
+      environment: { PARANG_GITHUB_USER_TOKEN: "fixture-token" },
+      seams: { gateway },
+    });
+    const observations = await runtime.discoverCompletedReviews!(repository, "all");
+    expect(read).toEqual([closed.number, assigned.number, irrelevant.number]);
+    expect(observations).toContainEqual(
+      expect.objectContaining({ pullRequestNumber: closed.number, status: "STALE", staleReason: "closed" }),
+    );
+  } finally {
+    database.close();
+  }
+});
 
 /** One discovery pass, recorded as the daemon records it; returns the pull requests it read. */
 async function discoveryPass(
