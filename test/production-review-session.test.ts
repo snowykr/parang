@@ -9067,28 +9067,35 @@ async function pendingCiListFixture(database: ParangDatabase) {
   return { configured, repositories, runtime, reads, views, listRows, hooks, requestAt, selfEpoch, registry, gate };
 }
 
-test("production pending CI batch reuses only the fallback listing, preserving exact observations and fresh callers", async () => {
+test("production pending CI batch skips only the ineligible fallback list and matches single-PR refresh", async () => {
   const database = new ParangDatabase(":memory:");
   try {
-    const { configured, runtime, reads, requestAt, selfEpoch } = await pendingCiListFixture(database);
+    const { configured, runtime, reads, views, hooks, listRows, requestAt, selfEpoch } =
+      await pendingCiListFixture(database);
+    views.set(9, { ...views.get(9)!, requestedReviewers: ["other-user"] });
+    const listedAfter: number[] = [];
+    hooks.list = async () => {
+      listedAfter.push(reads.current.at(-1)!);
+      // The list can still mention an assignment that the closing exact view rules out.
+      return listRows().map((row) => (row.number === 9 ? { ...row, requestedReviewers: ["REVIEWER"] } : row));
+    };
     const pending = [9, 8, 7].map((pullRequestNumber) => ({ pullRequestNumber, headSha }));
     const key = (number: number) => `${number}:${headSha}`;
-    // Singleton batches run the identical observation path with no opportunity for reuse.
     const baseline = new Map<string, CiObservation | undefined>();
     for (const entry of pending) {
-      const observation = await runtime.refreshCiBatch!(configured, [entry]);
-      baseline.set(key(entry.pullRequestNumber), observation.get(key(entry.pullRequestNumber)));
+      baseline.set(key(entry.pullRequestNumber), await runtime.refreshCi(configured, entry.pullRequestNumber, headSha));
     }
     expect(reads).toEqual({
       listings: 3,
-      current: [9, 9, 8, 8, 7, 7],
+      current: [9, 9, 9, 8, 8, 8, 7, 7, 7],
       ci: [9, 8, 7],
-      timeline: [9, 7],
-      reviews: [9, 8, 7],
+      timeline: [7],
+      reviews: [8, 7],
     });
     const batch = await runtime.refreshCiBatch!(configured, pending);
     expect([...batch]).toEqual([...baseline]);
-    expect(batch.get(key(9))).toMatchObject({ requestAuthority: "assignment", requestEpoch: requestAt(9) });
+    expect(batch.get(key(9))).toMatchObject({ status: "PENDING" });
+    expect(batch.get(key(9))?.requestAuthority).toBeUndefined();
     expect(batch.get(key(8))).toMatchObject({
       requestAuthority: "auto_self",
       requestEpoch: selfEpoch(8),
@@ -9096,16 +9103,15 @@ test("production pending CI batch reuses only the fallback listing, preserving e
       autoSelfReviewHost: "github.com",
     });
     expect(batch.get(key(7))).toMatchObject({ requestAuthority: "assignment", requestEpoch: requestAt(7) });
+    expect(listedAfter).toEqual([9, 8, 7, 8, 7]);
     expect(reads).toEqual({
-      listings: 4,
-      current: [9, 9, 8, 8, 7, 7, 9, 9, 8, 8, 7, 7],
+      listings: 5,
+      current: [9, 9, 9, 8, 8, 8, 7, 7, 7, 9, 9, 8, 8, 7, 7],
       ci: [9, 8, 7, 9, 8, 7],
-      timeline: [9, 7, 9, 7],
-      reviews: [9, 8, 7, 9, 8, 7],
+      timeline: [7, 7],
+      reviews: [8, 7, 8, 7],
     });
 
-    expect([...(await runtime.refreshCiBatch!(configured, pending))]).toEqual([...baseline]);
-    expect(reads.listings).toBe(5);
     expect(await runtime.refreshCi(configured, 7, headSha)).toEqual(batch.get(key(7)));
     expect(reads.listings).toBe(6);
     expect(await runtime.automaticReviewEligibility!(configured, 7, headSha)).toEqual({
@@ -9162,110 +9168,35 @@ test.each([
   }
 });
 
-test.each([
-  "missing_reviewers",
-  "missing_draft",
-  "duplicate",
-] as const)("production pending CI batch rereads normalized REST metadata: %s", async (scenario) => {
+test("production pending CI batch freshly verifies a new assignment and honors a later list omission", async () => {
   const database = new ParangDatabase(":memory:");
   try {
-    const { configured, runtime, reads, hooks, views } = await pendingCiListFixture(database);
-    const wire = (number: number) => {
-      const pr = views.get(number)!;
-      return {
-        number,
-        head: { sha: pr.headRefOid },
-        base: { sha: pr.baseRefOid },
-        user: { login: pr.authorLogin },
-        ...(number === 8 && scenario === "missing_draft" ? {} : { draft: pr.isDraft }),
-        ...(number === 8 && scenario === "missing_reviewers"
-          ? {}
-          : { requested_reviewers: pr.requestedReviewers.map((login) => ({ login })) }),
-      };
+    const { configured, runtime, reads, views, listRows, hooks, requestAt } = await pendingCiListFixture(database);
+    views.set(8, { ...views.get(8)!, authorLogin: "contributor" });
+    hooks.beforePullRequest = async (number) => {
+      if (number !== 8 || reads.current.at(-2) !== 8) return;
+      expect(reads.listings).toBe(1);
+      views.set(8, { ...views.get(8)!, requestedReviewers: ["Reviewer"] });
     };
-    const other = wire(8);
-    const first = [wire(7), ...(scenario === "duplicate" ? [{ ...other, draft: true }] : []), other];
-    const concrete = createGhGateway({ kind: "github_user", token: "fixture-token" }, async ({ args }) => {
-      expect(args).toEqual(["api", "repos/acme/widget/pulls?state=open&per_page=100&page=1", "--method", "GET"]);
-      return { exitCode: 0, stdout: JSON.stringify(reads.listings === 1 ? first : [wire(7)]), stderr: "" };
-    });
-    hooks.list = concrete.listOpenPullRequests!;
-    const result = await runtime.refreshCiBatch!(
-      configured,
-      [7, 8].map((pullRequestNumber) => ({ pullRequestNumber, headSha })),
-    );
-    expect(result.get(`7:${headSha}`)?.requestAuthority).toBe("assignment");
-    expect(reads.listings).toBe(2);
-    expect(result.get(`8:${headSha}`)?.requestAuthority).toBeUndefined();
-  } finally {
-    database.close();
-  }
-});
-
-test.each([
-  "new_assignment",
-  "removed_assignment",
-  "head",
-  "base",
-  "author",
-  "missing",
-  "duplicate",
-  "unknown_reviewers",
-  "draft",
-] as const)("production pending CI batch reacquires an incompatible fallback listing: %s", async (scenario) => {
-  const database = new ParangDatabase(":memory:");
-  try {
-    const { configured, runtime, reads, views, listRows, hooks, requestAt, selfEpoch } =
-      await pendingCiListFixture(database);
-    const current = views.get(8)!;
-    const secondHead = scenario === "head" ? "d".repeat(40) : headSha;
-    const secondBase = scenario === "base" ? "e".repeat(40) : baseSha;
-    if (scenario === "removed_assignment") views.set(8, { ...current, requestedReviewers: ["reviewer"] });
     hooks.list = async () => {
       const rows = listRows();
-      if (reads.listings !== 1) return rows.filter((row) => row.number !== 9);
-      if (scenario === "missing") return rows.filter((row) => row.number !== 8);
-      const candidate = rows.find((row) => row.number === 8)!;
-      if (scenario === "duplicate") return [...rows, { ...candidate, headSha: "f".repeat(40) }];
-      if (scenario === "unknown_reviewers")
-        return rows.map(({ requestedReviewers, ...row }) => (row.number === 8 ? row : { ...row, requestedReviewers }));
-      if (scenario === "draft") return rows.map((row) => (row === candidate ? { ...row, draft: true } : row));
-      return rows;
+      return reads.listings === 3 ? rows.filter((row) => row.number !== 9) : rows;
     };
-    hooks.beforePullRequest = async (number) => {
-      if (number !== 8) return;
-      delete hooks.beforePullRequest;
-      await Promise.resolve();
-      expect(reads.listings).toBe(1);
-      views.set(8, {
-        ...current,
-        headRefOid: secondHead,
-        baseRefOid: secondBase,
-        authorLogin: scenario === "author" ? "contributor" : current.authorLogin,
-        requestedReviewers: scenario === "new_assignment" ? ["reviewer"] : current.requestedReviewers,
-      });
-    };
-    const batch = await runtime.refreshCiBatch!(configured, [
-      { pullRequestNumber: 7, headSha },
-      { pullRequestNumber: 8, headSha: secondHead },
-      { pullRequestNumber: 9, headSha },
-    ]);
+    const batch = await runtime.refreshCiBatch!(
+      configured,
+      [7, 8, 9].map((pullRequestNumber) => ({ pullRequestNumber, headSha })),
+    );
+    expect(batch.get(`8:${headSha}`)).toMatchObject({ requestAuthority: "assignment", requestEpoch: requestAt(8) });
+    expect(batch.get(`8:${headSha}`)?.autoSelfReviewUserId).toBeUndefined();
+    expect(batch.get(`9:${headSha}`)).toMatchObject({ status: "PENDING" });
     expect(batch.get(`9:${headSha}`)?.requestAuthority).toBeUndefined();
-    expect(reads.listings).toBe(3);
-    expect(reads.current).toEqual([7, 7, 8, 8, 9, 9]);
-    expect(reads.ci).toEqual([7, 8, 9]);
-    const observation = batch.get(`8:${secondHead}`)!;
-    expect(observation.baseSha).toBe(secondBase);
-    if (scenario === "new_assignment") {
-      expect(observation).toMatchObject({ requestAuthority: "assignment", requestEpoch: requestAt(8) });
-      expect(observation.autoSelfReviewUserId).toBeUndefined();
-      expect(reads.timeline).toEqual([7, 8]);
-    } else if (scenario === "author") {
-      expect(observation.requestAuthority).toBeUndefined();
-      expect(reads.reviews).toEqual([7]);
-    } else {
-      expect(observation).toMatchObject({ requestAuthority: "auto_self", requestEpoch: selfEpoch(8, secondHead) });
-    }
+    expect(reads).toEqual({
+      listings: 3,
+      current: [7, 7, 8, 8, 9, 9],
+      ci: [7, 8, 9],
+      timeline: [7, 8],
+      reviews: [7, 8],
+    });
   } finally {
     database.close();
   }
@@ -9274,7 +9205,7 @@ test.each([
 test.each([
   "failure",
   "rate_limited",
-] as const)("production pending CI list fallback discards a failed batch and reacquires on retry: %s", async (outcome) => {
+] as const)("production pending CI list fallback discards a failed batch and reads fresh on retry: %s", async (outcome) => {
   const database = new ParangDatabase(":memory:");
   try {
     const { configured, runtime, reads, listRows, hooks, registry } = await pendingCiListFixture(database);
@@ -9282,8 +9213,7 @@ test.each([
       outcome === "rate_limited" ? new GhRateLimitedError("rest_primary") : new Error("listing unavailable");
     hooks.list = async () => {
       if (reads.listings === 2) throw error;
-      const rows = listRows();
-      return reads.listings === 1 ? rows.filter((row) => row.number !== 8) : rows;
+      return listRows();
     };
     const pending = [7, 8, 9].map((pullRequestNumber) => ({ pullRequestNumber, headSha }));
     await expect(runtime.refreshCiBatch!(configured, pending)).rejects.toBe(error);
@@ -9295,7 +9225,7 @@ test.each([
     expect(database.sqlite.query("SELECT COUNT(*) AS count FROM ci_snapshots").get()).toEqual({ count: 0 });
 
     const next = await runtime.refreshCiBatch!(configured, pending);
-    expect(reads.listings).toBe(3);
+    expect(reads.listings).toBe(5);
     expect([...next.values()].map((observation) => observation?.requestAuthority)).toEqual([
       "assignment",
       "auto_self",
@@ -9310,7 +9240,7 @@ test("production pending CI batch does not bypass a rate limit opened during the
   const database = new ParangDatabase(":memory:");
   try {
     const { configured, runtime, reads, views, hooks, gate, registry } = await pendingCiListFixture(database);
-    // This exact cached row would not consult history, so reuse itself must honor the gate.
+    // The closing view rules out list fallback, but the shortcut must still honor the gate.
     views.set(8, { ...views.get(8)!, authorLogin: "contributor" });
     hooks.beforePullRequest = async (number) => {
       if (number === 8 && reads.current.at(-2) === 8) gate.recordBlocked("secondary");
@@ -9335,8 +9265,11 @@ test("production pending CI batch does not bypass a rate limit opened during the
 test("production pending CI batch keeps admitted manual and durable assignment authority off the fallback list", async () => {
   const database = new ParangDatabase(":memory:");
   try {
-    const { configured, repositories, runtime, reads, hooks, requestAt } = await pendingCiListFixture(database);
+    const { configured, repositories, runtime, reads, views, hooks, requestAt } = await pendingCiListFixture(database);
     const manual = admitNativeJob(repositories, configured, requestAt(7), false);
+    for (const number of [7, 8]) {
+      views.set(number, { ...views.get(number)!, authorLogin: "contributor", requestedReviewers: [] });
+    }
     repositories.upsertReviewRequest({
       repositoryId: configured.id,
       pullRequestNumber: 8,
