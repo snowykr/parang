@@ -1370,13 +1370,13 @@ async function createProductionRoleRuntime(
       captureQueuedCiRefreshAuthority(repository, entry.pullRequestNumber, entry.headSha),
     );
     const output = new Map<string, CiObservation | undefined>();
-    let firstListing: readonly OpenPullRequest[] | undefined;
+    let latestListing: readonly OpenPullRequest[] | undefined;
     const readBatchListing = async (
       pullRequestNumber: number,
       current: CoherentPullRequestObservation["pullRequest"],
     ) => {
       // Reuse only corroborated list metadata, never authority or request history.
-      const rows = firstListing?.filter((row) => row?.number === pullRequestNumber);
+      const rows = latestListing?.filter((row) => row?.number === pullRequestNumber);
       const row = rows?.[0];
       const login = viewer.login.toLowerCase();
       if (
@@ -1404,7 +1404,7 @@ async function createProductionRoleRuntime(
       // observationAuthority has checked the endpoint is available. A mismatch
       // must not let stale missing assignment evidence turn into self authority.
       const fresh = await gateway.listOpenPullRequests!({ owner: repository.owner, repo: repository.name });
-      firstListing ??= fresh;
+      latestListing = fresh;
       return fresh;
     };
     // The base each entry's read saw, for the entries a failed batch discards.
