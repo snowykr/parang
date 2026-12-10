@@ -124,6 +124,7 @@ function webhookFixture(visibleHookExists = false, databasePath = ":memory:") {
     wrongReceipt: "",
     listUnavailable: false,
     deleteMiss: false,
+    absentTrackedHookId: 0,
     preflightFailure: "",
     beforeList: async () => {},
     beforeWrite: async () => {},
@@ -151,6 +152,8 @@ function webhookFixture(visibleHookExists = false, databasePath = ":memory:") {
       return { exitCode: 0, stdout: JSON.stringify([hooks]), stderr: "" };
     }
     if (method === "DELETE") {
+      if (remote.absentTrackedHookId !== 0 && endpoint === `repos/acme/widget/hooks/${remote.absentTrackedHookId}`)
+        return { exitCode: 1, stdout: "", stderr: "gh: Not Found (HTTP 404)" };
       expect(endpoint).toBe(`repos/acme/widget/hooks/${remote.id}`);
       if (remote.deleteMiss) return { exitCode: 1, stdout: "", stderr: "gh: Not Found (HTTP 404)" };
       remote.exists = false;
@@ -527,6 +530,38 @@ test("an authenticated validation rejection releases only its create attempt and
     expect(f.methods).toEqual(["GET", "POST", "GET", "POST"]);
   } finally {
     f.close();
+  }
+});
+
+test("OFF settles the exact former hook after restart without settling its uncertain replacement", async () => {
+  setSystemTime(startedAt);
+  const directory = mkdtempSync(join(tmpdir(), "parang-hook-replacement-"));
+  const f = webhookFixture(false, join(directory, "storage.sqlite"));
+  try {
+    await f.sweep();
+    const priorId = f.remote.id;
+    expect(f.stored()).toMatchObject({ webhookId: priorId, webhookState: "enabled" });
+    f.remote.exists = false;
+    f.remote.absentTrackedHookId = priorId;
+    f.remote.loseCreateResponse = true;
+    setSystemTime(startedAt + 15 * minute);
+    await f.sweep();
+    expect(f.remote.id).not.toBe(priorId);
+    expect(f.stored().webhookId).toBe(priorId);
+    expect(f.repositories.hasUnresolvedWebhookCreate(repository.id)).toBe(true);
+    f.reopen();
+    const lifecycle = f.createLifecycle();
+    expect(await lifecycle.setUseWebhook!(repository.id, false)).toBe("pending");
+    expect(f.stored().webhookId).toBeUndefined();
+    expect(f.stored().webhookState).toBe("cleanup_pending");
+    expect(f.repositories.hasUnresolvedWebhookCreate(repository.id)).toBe(true);
+    expect(f.remote.exists).toBe(true);
+    expect(f.methods).toEqual(["GET", "POST", "GET", "POST", "DELETE", "GET"]);
+    expect(await lifecycle.setUseWebhook!(repository.id, false)).toBe("pending");
+    expect(f.methods).toEqual(["GET", "POST", "GET", "POST", "DELETE", "GET"]);
+  } finally {
+    f.close();
+    rmSync(directory, { recursive: true, force: true });
   }
 });
 
