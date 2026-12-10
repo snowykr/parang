@@ -11,6 +11,7 @@ import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { createProductionControlRuntime } from "../src/runtime/production.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
+import { WAITING_MERGEABILITY_MAX_AGE_MS } from "../src/storage/repository-types.js";
 
 const BASE = "b".repeat(40);
 const START = "2026-12-06T05:46:30.000Z";
@@ -100,6 +101,7 @@ async function world(
   const checksReads = new Map<number, number>();
   /** Runs once, when the listing of open pull requests has next been answered. */
   let afterListing: (() => void) | undefined;
+  let nextChecksRead: { number: number; run: () => void } | undefined;
   const unexpected: string[] = [];
   const ok = (value: unknown) => ({ exitCode: 0, stdout: JSON.stringify(value), stderr: "" });
   /** GitHub answers no read; comments can still be listed and written. */
@@ -154,6 +156,11 @@ async function world(
         return { exitCode: 1, stdout: "", stderr: "unexpected graphql" };
       }
       checksReads.set(number, (checksReads.get(number) ?? 0) + 1);
+      if (nextChecksRead?.number === number) {
+        const { run } = nextChecksRead;
+        nextChecksRead = undefined;
+        run();
+      }
       if (pull.failChecks === true) return { exitCode: 1, stdout: "", stderr: "gh: HTTP 502: Bad Gateway (fixture)" };
       return ok({
         data: {
@@ -283,6 +290,9 @@ async function world(
     afterListing: (change: () => void) => {
       afterListing = change;
     },
+    beforeChecks: (number: number, run: () => void) => {
+      nextChecksRead = { number, run };
+    },
     /** The open review requests, as `#number head`. */
     requests: () =>
       repositories
@@ -339,6 +349,23 @@ async function world(
         .query<{ mergeability: string | null; no_checks: number }, [number]>(
           "SELECT mergeability, no_checks FROM pull_request_mergeability_display_v1 WHERE pull_request_number = ?",
         )
+        .get(number),
+    displaySettlement: (number: number) =>
+      database.sqlite
+        .query<
+          {
+            base_sha: string | null;
+            mergeability: string | null;
+            mergeable: number;
+            no_checks: number;
+            observed_at: string | null;
+            expires_at: string | null;
+            display_cursor: string;
+            commit_order: number;
+          },
+          [number]
+        >(`SELECT base_sha, mergeability, mergeable, no_checks, observed_at, expires_at, display_cursor, commit_order
+          FROM pull_request_mergeability_display_v1 WHERE pull_request_number = ?`)
         .get(number),
     card: (number: number) =>
       repositories.dashboardStatus().cards.find((candidate) => candidate.pullRequestNumber === number)?.kind,
@@ -689,14 +716,75 @@ test("comments the write budget kept back are read again and written by the next
   }
 });
 
-// A change on GitHub between a pass's listing of open pull requests and its reads of them: the request is
-// not known to be gone, so it and the comments that hang on it stay, for both kinds of notice.
 const NEXT_BASE = "c".repeat(40);
 const failed = (id: number) => [checkRun("CI", "COMPLETED", "FAILURE", id)];
 const passed = (id: number) => [checkRun("CI", "COMPLETED", "SUCCESS", id)];
 /** The time of the nth pass after startup. Every fourth one reads every listed pull request. */
 const passAt = (n: number) => new Date(Date.parse(START) + n * 120_000).toISOString().slice(11, 19);
 
+test("conflicts that age in a CI batch settle the display without writing a notice until a fresh read", async () => {
+  const numbers = [1, 2, 3, 4, 5];
+  const pulls: Record<number, Remote> = {};
+  for (const number of numbers) pulls[number] = { head: headOf(number), mergeable: "CONFLICTING", rollup: null };
+  const w = await world(pulls);
+  try {
+    expect(w.writes).toEqual(["post #1", "post #2", "post #3"]);
+    const originalBody = w.comments[0]!.body;
+    const sameBase = w.displaySettlement(4)!;
+    const oldBase = w.displaySettlement(1)!;
+    expect(sameBase).toMatchObject({ base_sha: BASE, mergeability: "CONFLICTING", no_checks: 1 });
+    expect(oldBase).toMatchObject({ base_sha: BASE, mergeability: "CONFLICTING", no_checks: 1 });
+
+    // The unchanged listing leaves #1 for the CI batch. #5 was waiting for a notice too,
+    // so its check read follows all four entries that the regular window selected.
+    pulls[1]!.base = NEXT_BASE;
+    pulls[1]!.listedBase = BASE;
+    pulls[5]!.mergeable = "MERGEABLE";
+    let readsAtDelay: number[] | undefined;
+    w.beforeChecks(5, () => {
+      readsAtDelay = w.checksReads(numbers);
+      setSystemTime(Date.now() + WAITING_MERGEABILITY_MAX_AGE_MS);
+    });
+    await w.pass(passAt(1));
+    expect(readsAtDelay).toEqual([2, 2, 2, 2, 2]);
+    expect(w.checksReads(numbers)).toEqual([2, 2, 2, 2, 2]);
+
+    expect(w.displaySettlement(4)).toMatchObject({
+      base_sha: BASE,
+      mergeability: "CONFLICTING",
+      observed_at: sameBase.observed_at,
+      expires_at: sameBase.expires_at,
+      no_checks: 0,
+    });
+    expect(w.displaySettlement(4)?.display_cursor).not.toBe(sameBase.display_cursor);
+    expect(w.displaySettlement(4)!.commit_order).toBeGreaterThan(sameBase.commit_order);
+    expect(w.card(4)).toBe("CONFLICTING");
+    expect(w.displaySettlement(1)).toMatchObject({
+      base_sha: null,
+      mergeability: null,
+      mergeable: 0,
+      observed_at: new Date(`2026-12-06T${passAt(2)}.000Z`).toISOString(),
+      no_checks: 0,
+    });
+    expect(w.displaySettlement(1)?.display_cursor).not.toBe(oldBase.display_cursor);
+    expect(w.card(1)).toBe("REQUESTED_AWAITING_CI");
+    expect(w.writes.slice(3)).toEqual([]);
+    expect(w.comments[0]?.body).toBe(originalBody);
+
+    pulls[1]!.listedBase = NEXT_BASE;
+    await w.pass(passAt(3));
+    expect(w.writes.slice(3)).toEqual(["patch #1", "post #4"]);
+    expect(w.comments[0]!.body).toContain("- Base: `ccccccc`");
+    expect(w.comments[0]!.body).not.toContain("**Fixed.**");
+    expect(w.displaySettlement(4)).toMatchObject({ base_sha: BASE, mergeability: "CONFLICTING", no_checks: 1 });
+    expect({ unexpected: w.unexpected, diagnostics: w.diagnostics }).toEqual({ unexpected: [], diagnostics: [] });
+  } finally {
+    await w.close();
+  }
+});
+
+// A change on GitHub between a pass's listing of open pull requests and its reads of them: the request is
+// not known to be gone, so it and the comments that hang on it stay, for both kinds of notice.
 test("a base that changes between a pass's listing and its reads takes no request away, and the next pass gives each comment its usual edit", async () => {
   const pulls: Record<number, Remote> = {
     1: { head: head("1"), mergeable: "CONFLICTING", rollup: null },
