@@ -129,6 +129,21 @@ export function hasExactWebhookEvents(events: readonly string[]): boolean {
   return events.length === webhookEvents.length && webhookEvents.every((event) => events.includes(event));
 }
 
+export function webhookHttpStatus(error: unknown): string | undefined {
+  return error instanceof GhApiError ? /\bHTTP (401|403|404)\b/.exec(error.stderr)?.[1] : undefined;
+}
+
+export class GhWebhookRequestError extends Error {
+  constructor(operation: "list" | "create" | "update", error: unknown) {
+    const status = webhookHttpStatus(error);
+    super(
+      status === undefined
+        ? `gh failed to ${operation} pull request webhook`
+        : `GitHub refused to ${operation} pull request webhook (HTTP ${status}; check repository admin access)`,
+    );
+  }
+}
+
 async function runWebhook(
   run: Run,
   operation: "list" | "create" | "update",
@@ -143,12 +158,7 @@ async function runWebhook(
     const limited = classifyGhError(error);
     if (limited !== undefined) throw new GhRateLimitedError(limited.kind, limited.retryAtMs);
     // GitHub or gh can echo request data. Surface only a known status, never the raw response.
-    const status = error instanceof GhApiError ? /\bHTTP (401|403|404)\b/.exec(error.stderr)?.[1] : undefined;
-    throw new Error(
-      status === undefined
-        ? `gh failed to ${operation} pull request webhook`
-        : `GitHub refused to ${operation} pull request webhook (HTTP ${status}; check repository admin access)`,
-    );
+    throw new GhWebhookRequestError(operation, error);
   }
 }
 

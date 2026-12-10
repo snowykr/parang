@@ -113,6 +113,7 @@ function webhookFixture(visibleHookExists = false) {
     secret: "unobservable-remote-secret",
     admin: true,
     rejectWrite: false,
+    preflightFailure: "",
     beforeWrite: async () => {},
   };
   const methods: string[] = [];
@@ -120,6 +121,8 @@ function webhookFixture(visibleHookExists = false) {
     const method = args[args.indexOf("--method") + 1]!;
     const endpoint = args[1];
     methods.push(method);
+    if (endpoint === "user" && remote.preflightFailure !== "")
+      return { exitCode: 1, stdout: "", stderr: `gh: HTTP 403: ${remote.preflightFailure}` };
     if (!remote.admin) return { exitCode: 1, stdout: "", stderr: `gh: Forbidden (HTTP 403): ${webhookSecret}` };
     const response = () => ({ id: remote.id, active: remote.active, events: remote.events, config: remote.config });
     if (method === "GET") {
@@ -184,6 +187,27 @@ function webhookFixture(visibleHookExists = false) {
     },
   };
 }
+
+test("repository preflight errors retain only safe webhook diagnostic facts", async () => {
+  const f = webhookFixture();
+  const target = { ...repository, id: "other-repo", name: "other", externalId: "acme/other" };
+  const unrelatedProviderDetail = "fixture-provider-private-diagnostic";
+  try {
+    f.remote.preflightFailure = unrelatedProviderDetail;
+    await f.lifecycle.add(target);
+    expect(f.repositories.getRepository(target.id)).toMatchObject({
+      webhookState: "enable_retry",
+      webhookLastError: expect.stringContaining("HTTP 403"),
+    });
+    expect(JSON.stringify(f.repositories.getRepository(target.id))).not.toContain(unrelatedProviderDetail);
+    expect(JSON.stringify(f.database.sqlite.query("SELECT detail_json FROM audit_log").all())).not.toContain(
+      unrelatedProviderDetail,
+    );
+    expect(f.methods).toEqual(["GET"]);
+  } finally {
+    f.close();
+  }
+});
 
 test("stopping periodic webhook convergence waits for the in-flight outcome", async () => {
   const f = webhookFixture(false);

@@ -10,8 +10,14 @@ import { type ParangConfig, type RepositoryConfig, requiresPassedCi } from "../c
 import { ControlError, type RepositoryPolicyPatch } from "../control/protocol.js";
 import { createGhGateway, type GhGateway } from "../github-user/gh-gateway.js";
 import { object, parseJson, string } from "../github-user/gh-gateway-json.js";
-import { hasExactWebhookEvents, reconcilePullRequestWebhook } from "../github-user/gh-gateway-repository.js";
+import {
+  GhWebhookRequestError,
+  hasExactWebhookEvents,
+  reconcilePullRequestWebhook,
+  webhookHttpStatus,
+} from "../github-user/gh-gateway-repository.js";
 import { createDescriptionObservationV1 } from "../github-user/pr-intent.js";
+import { GhRateLimitedError } from "../github-user/rate-limit.js";
 import type { CommandRunner, GitHubUserCredential } from "../github-user/types.js";
 import { ReviewIngressDispatcher, ReviewIngressQueueRefused } from "../ingress/dispatch.js";
 import { manualGitHubReviewIntent, parseGitHubRepositorySlug } from "../ingress/github.js";
@@ -196,12 +202,15 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
     }
     return { url: webhookUrl, secret: webhookSecret };
   };
-  const webhookFailureMessage = (error: unknown): string => {
-    const message = error instanceof Error ? error.message : String(error);
-    return webhookSecret.length > 0 &&
-      (message.includes(webhookSecret) || message.includes(JSON.stringify(webhookSecret).slice(1, -1)))
-      ? "GitHub webhook operation failed (sensitive details omitted)"
-      : message;
+  const webhookFailureMessage = (error: unknown, phase: "preflight" | "enable" | "remove"): string => {
+    if (error instanceof GhWebhookRequestError) return error.message;
+    if (error instanceof GhRateLimitedError) return `GitHub rate limited webhook ${phase}`;
+    if (phase === "enable" && (webhookUrl.length === 0 || webhookSecret.length === 0))
+      return "Webhook URL and signing secret must be configured";
+    const status = webhookHttpStatus(error);
+    return status === undefined
+      ? `GitHub webhook ${phase} failed`
+      : `GitHub rejected webhook ${phase} (HTTP ${status}; check repository admin access)`;
   };
   /** Observes the pull request afresh and queues its current head as the operator retry of `retry.jobId`. */
   const admitRetry = async (
@@ -418,9 +427,21 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
   >();
   // Honor retry deadlines for failures of this configuration, not a previous instance's configuration.
   const failedWebhookIntents = new Map<string, { readonly intentVersion: string; readonly failedAt: number }>();
-  const recordWebhookFailure = (id: string, error: unknown, useWebhook: boolean, intentVersion: string): void => {
+  const recordWebhookFailure = (
+    id: string,
+    error: unknown,
+    phase: "preflight" | "enable" | "remove",
+    intentVersion: string,
+  ): void => {
     const failedAt = Date.now();
-    if (options.repositories.failWebhookLifecycle(id, webhookFailureMessage(error), useWebhook, intentVersion))
+    if (
+      options.repositories.failWebhookLifecycle(
+        id,
+        webhookFailureMessage(error, phase),
+        phase !== "remove",
+        intentVersion,
+      )
+    )
       failedWebhookIntents.set(id, { intentVersion, failedAt });
   };
   const reconcileCurrentWebhookIntent = async (
@@ -506,7 +527,7 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
         failedWebhookIntents.delete(repositoryId);
         return "updated";
       }
-      recordWebhookFailure(repositoryId, error, attemptedIntent, intentVersion);
+      recordWebhookFailure(repositoryId, error, attemptedIntent ? "enable" : "remove", intentVersion);
       throw error;
     }
     failedWebhookIntents.delete(repositoryId);
@@ -739,7 +760,7 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
           throw new ConfigError("GitHub gateway does not support repository preflight");
         await preflightRepository(normalized, options.expectedLogin);
       } catch (error) {
-        if (intentVersion !== undefined) recordWebhookFailure(normalized.id, error, true, intentVersion);
+        if (intentVersion !== undefined) recordWebhookFailure(normalized.id, error, "preflight", intentVersion);
         return policy(repositoryById(normalized.id)!);
       }
       await enqueueWebhookOperation(normalized.id, () => performSetUseWebhook(normalized.id));
