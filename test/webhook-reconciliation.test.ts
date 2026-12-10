@@ -127,7 +127,7 @@ function webhookFixture(
     loseCreateResponse: false,
     losePatchResponse: false,
     rejectCreate: false,
-    rateLimitPatch: false,
+    rateLimitPatch: undefined as 403 | 429 | undefined,
     unrelatedId: 0,
     wrongReceipt: "",
     listUnavailable: false,
@@ -181,13 +181,15 @@ function webhookFixture(
     expect(args).not.toContain(body.config.secret);
     if (remote.rejectWrite)
       return { exitCode: 1, stdout: JSON.stringify(body), stderr: `gh: Not Found (HTTP 404): ${body.config.secret}` };
-    if (method === "PATCH" && remote.rateLimitPatch) {
+    if (method === "PATCH" && remote.rateLimitPatch !== undefined) {
       const error = JSON.stringify({ message: "You have exceeded a secondary rate limit." });
-      const headers = "HTTP/2.0 403 Forbidden\nX-Github-Request-Id: C3:D4\r\n\r\n";
+      const status = remote.rateLimitPatch;
+      const reason = status === 403 ? "Forbidden" : "Too Many Requests";
+      const headers = `HTTP/2.0 ${status} ${reason}\nX-Github-Request-Id: C3:D4\r\n\r\n`;
       return {
         exitCode: 1,
         stdout: args.includes("--include") ? headers + error : error,
-        stderr: "gh: You have exceeded a secondary rate limit. Retry-After: 60 (HTTP 403)",
+        stderr: `gh: You have exceeded a secondary rate limit. Retry-After: 60 (HTTP ${status})`,
       };
     }
     if (method === "POST") {
@@ -222,7 +224,8 @@ function webhookFixture(
     if (remote.wrongReceipt === "url") receipt.config = { ...receipt.config, url: "https://other.example/hook" };
     if (remote.wrongReceipt === "inactive") receipt.active = false;
     if (remote.wrongReceipt === "events") receipt.events = receipt.events.slice(1);
-    const headers = method === "POST" ? "HTTP/2.0 201 Created\nX-Github-Request-Id: A1:B2\r\n\r\n" : "";
+    const status = method === "POST" ? "201 Created" : "200 OK";
+    const headers = args.includes("--include") ? `HTTP/2.0 ${status}\nX-Github-Request-Id: A1:B2\r\n\r\n` : "";
     return { exitCode: 0, stdout: headers + JSON.stringify(receipt), stderr: "" };
   };
   const createLifecycle = (url = webhookUrl, secret = webhookSecret, gate?: RateLimitGate) =>
@@ -561,7 +564,7 @@ test("a verified rate limit rejection of an adoption PATCH leaves scheduled retr
   const lifecycle = f.createLifecycle(webhookUrl, webhookSecret, gate);
   try {
     const originalSecret = f.remote.secret;
-    f.remote.rateLimitPatch = true;
+    f.remote.rateLimitPatch = 403;
     await f.sweep(lifecycle);
     const blockedUntil = gate.blockedUntil();
     if (blockedUntil === undefined) throw new Error("expected the dispatched rejection to block the rate-limit gate");
@@ -572,7 +575,7 @@ test("a verified rate limit rejection of an adoption PATCH leaves scheduled retr
       pendingMutation: f.repositories.hasUnresolvedWebhookMutation(repository.id),
       diagnostic: f.stored().webhookLastError,
     };
-    f.remote.rateLimitPatch = false;
+    f.remote.rateLimitPatch = undefined;
     await f.sweep(lifecycle);
     expect(f.methods).toEqual(["GET", "PATCH"]);
     setSystemTime(blockedUntil);
@@ -584,6 +587,21 @@ test("a verified rate limit rejection of an adoption PATCH leaves scheduled retr
     });
     expect(f.stored().webhookId).toBe(f.remote.id);
     expect(f.remote.secret).toBe(webhookSecret);
+  } finally {
+    f.close();
+  }
+});
+
+test("a structured 429 still cannot settle a dispatched adoption PATCH", async () => {
+  const f = webhookFixture(true);
+  try {
+    f.remote.rateLimitPatch = 429;
+    await f.sweep();
+    expect(f.repositories.hasUnresolvedWebhookMutation(repository.id)).toBe(true);
+    expect(await f.lifecycle.setUseWebhook!(repository.id, false)).toBe("pending");
+    expect(f.stored()).toMatchObject({ useWebhook: false, webhookState: "cleanup_pending" });
+    expect(f.stored().webhookId).toBeUndefined();
+    expect(f.methods).toEqual(["GET", "PATCH"]);
   } finally {
     f.close();
   }

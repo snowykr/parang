@@ -173,7 +173,7 @@ export interface WebhookMutationGuards {
   assertCanPatchTracked(): void;
 }
 
-function parseWebhookCreateResponse(stdout: string): { status: number; body: string } | undefined {
+function parseWebhookMutationResponse(stdout: string): { status: number; body: string } | undefined {
   const boundary = /\r?\n\r?\n/.exec(stdout.slice(0, 16_384));
   if (boundary === null) return undefined;
   const headers = stdout.slice(0, boundary.index);
@@ -182,9 +182,9 @@ function parseWebhookCreateResponse(stdout: string): { status: number; body: str
   return { status: Number(status), body: stdout.slice(boundary.index + boundary[0].length) };
 }
 
-function webhookCreateWasRejected(error: unknown): boolean {
+function webhookMutationWasRejected(error: unknown): boolean {
   if (!(error instanceof GhApiError)) return false;
-  const response = parseWebhookCreateResponse(error.stdout);
+  const response = parseWebhookMutationResponse(error.stdout);
   if (response === undefined || ![400, 401, 403, 404, 422].includes(response.status)) return false;
   try {
     return typeof object(parseJson(response.body)).message === "string";
@@ -293,27 +293,36 @@ export async function reconcilePullRequestWebhook(
   const existingId = existing === undefined ? undefined : number(existing.id, "id");
   if (existingId !== undefined && (!Number.isSafeInteger(existingId) || existingId < 1))
     throw new TypeError("GitHub webhook ID must be a positive safe integer");
-  const args =
-    existingId === undefined
-      ? ["api", endpoint, "--method", "POST", "--input", "-", "--include"]
-      : ["api", `${endpoint}/${existingId}`, "--method", "PATCH", "--input", "-"];
   if (tracked !== undefined) guards?.assertCanPatchTracked();
   // A URL match does not confer custody unless the exact adoption receipt is validated.
   const attempt = tracked === undefined ? guards?.reserveMutation(existingId ?? null) : undefined;
+  const creating = existingId === undefined;
+  const includeReceipt = creating || attempt !== undefined;
+  const args = [
+    "api",
+    creating ? endpoint : `${endpoint}/${existingId}`,
+    "--method",
+    creating ? "POST" : "PATCH",
+    "--input",
+    "-",
+    ...(includeReceipt ? ["--include"] : []),
+    ...hostnameArgs,
+  ];
   const result = await runWebhook(
     run,
-    existingId === undefined ? "create" : "update",
-    [...args, ...hostnameArgs],
+    creating ? "create" : "update",
+    args,
     body,
     attempt === undefined
       ? undefined
       : (error, dispatched) => {
-          if (!dispatched || (existingId === undefined && webhookCreateWasRejected(error))) attempt.reject();
+          if (!dispatched || webhookMutationWasRejected(error)) attempt.reject();
         },
   );
-  const response = existingId === undefined ? parseWebhookCreateResponse(result.stdout) : undefined;
-  if (existingId === undefined && response?.status !== 201)
-    throw new Error("GitHub webhook create receipt lacks HTTP 201");
+  const response = includeReceipt ? parseWebhookMutationResponse(result.stdout) : undefined;
+  if (creating && response?.status !== 201) throw new Error("GitHub webhook create receipt lacks HTTP 201");
+  if (!creating && includeReceipt && response?.status !== 200)
+    throw new Error("GitHub webhook adoption receipt lacks HTTP 200");
   const receipt = object(parseJson(response?.body ?? result.stdout));
   if (existingId === undefined) {
     const id = number(receipt.id, "id");
