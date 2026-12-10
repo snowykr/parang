@@ -43,15 +43,16 @@ export interface IncompleteControllerWorktreeCustody {
   readonly state: "MATERIALIZING" | "QUARANTINED" | "NEVER_MATERIALIZED";
 }
 
-/** A checkout no automatic cleanup path will reclaim; only an operator release frees it. */
+/** A checkout that waits for an operator release or whose exact release can be retried. */
 export interface HeldControllerWorktree {
   readonly checkoutName: string;
   readonly state: ControllerWorktreeCustodyState;
   /**
    * `preserved`: a refused or ambiguous reclaim kept it; `materialization_failed`:
-   * a failed checkout of a claim that no longer runs; `no_drain_proof`: it predates execution receipts.
+   * a failed checkout of a claim that no longer runs; `no_drain_proof`: automatic cleanup lacks drain proof;
+   * `release_retry`: a pending operator release can resume its exact grant.
    */
-  readonly reason: "preserved" | "materialization_failed" | "no_drain_proof";
+  readonly reason: "preserved" | "materialization_failed" | "no_drain_proof" | "release_retry";
   readonly jobId: string;
   readonly jobState: string;
   readonly repositoryId: string;
@@ -69,14 +70,16 @@ export type OperatorReleaseClaim =
  * record that is not yet RECLAIMED, or a REAPING grant without drain proof.
  * Every automatic claim requires that proof, so these wait for the operator.
  * A checkout QUARANTINED by a failed materialization joins them once its
- * claim no longer runs; until a restart nothing else moves it.
+ * claim no longer runs. An in-progress operator release is also visible and
+ * retryable, even if automatic recovery has independent drain proof.
  */
 const heldCondition = `(custody.state = 'PRESERVED'
   OR (custody.state = 'QUARANTINED' AND NOT EXISTS (
     SELECT 1 FROM review_jobs owner WHERE owner.id = custody.job_id AND owner.state = 'RUNNING'
       AND (custody.claim_token = '' OR owner.claim_token IS custody.claim_token)))
   OR (custody.execution_protocol = 0 AND custody.state IN ('RESERVED', 'MATERIALIZING', 'MATERIALIZED'))
-  OR (custody.state = 'REAPING' AND (custody.execution_protocol = 0 OR EXISTS (
+  OR (custody.state = 'REAPING' AND (custody.operator_release_quarantine_name IS NOT NULL
+    OR custody.execution_protocol = 0 OR EXISTS (
     SELECT 1 FROM controller_worktree_executions_v1 execution
     WHERE execution.workspace_root = custody.workspace_root AND execution.checkout_name = custody.checkout_name
       AND execution.state NOT IN ('DRAINED', 'NOT_STARTED')))))`;
@@ -672,7 +675,7 @@ export class ControllerWorktreeCustody {
       this.database.sqlite
         .query(
           `UPDATE controller_worktree_custody_v1
-         SET state = 'RECLAIMED', updated_at = ?, reclaimed_at = ?
+         SET state = 'RECLAIMED', updated_at = ?, reclaimed_at = ?, operator_release_quarantine_name = NULL
          WHERE workspace_root = ? AND checkout_name = ? AND quarantine_name = ? AND state = 'REAPING'`,
         )
         .run(timestamp, timestamp, workspaceRoot, checkoutName, quarantineName).changes === 1
@@ -683,10 +686,26 @@ export class ControllerWorktreeCustody {
     return (
       this.database.sqlite
         .query(
-          "UPDATE controller_worktree_custody_v1 SET state = 'PRESERVED', updated_at = ? WHERE workspace_root = ? AND checkout_name = ? AND quarantine_name = ? AND state = 'REAPING'",
+          `UPDATE controller_worktree_custody_v1
+           SET state = 'PRESERVED', updated_at = ?, operator_release_quarantine_name = NULL
+           WHERE workspace_root = ? AND checkout_name = ? AND quarantine_name = ? AND state = 'REAPING'`,
         )
         .run(new Date().toISOString(), workspaceRoot, checkoutName, quarantineName).changes === 1
     );
+  }
+
+  /** Another reaper can settle the same grant, but never substitute a different quarantine. */
+  reclaimSettlement({
+    workspaceRoot,
+    checkoutName,
+    quarantineName,
+  }: AuthorizedControllerWorktreeReclaim): "PRESERVED" | "RECLAIMED" | undefined {
+    return this.database.sqlite
+      .query<{ state: "PRESERVED" | "RECLAIMED" }, [string, string, string]>(
+        `SELECT state FROM controller_worktree_custody_v1
+         WHERE workspace_root = ? AND checkout_name = ? AND quarantine_name = ? AND state IN ('PRESERVED', 'RECLAIMED')`,
+      )
+      .get(workspaceRoot, checkoutName, quarantineName)?.state;
   }
 
   /** Accepts the checkout name or its recorded quarantine name, as the workspace scan sees either. */
@@ -713,11 +732,12 @@ export class ControllerWorktreeCustody {
           pull_request_number: number;
           created_at: string;
           updated_at: string;
+          operator_release_quarantine_name: string | null;
         },
         [string]
       >(
         `SELECT custody.checkout_name, custody.state, custody.job_id, job.state AS job_state, custody.repository_id,
-           custody.pull_request_number, custody.created_at, custody.updated_at
+           custody.pull_request_number, custody.created_at, custody.updated_at, custody.operator_release_quarantine_name
          FROM controller_worktree_custody_v1 custody JOIN review_jobs job ON job.id = custody.job_id
          WHERE custody.workspace_root = ? AND ${heldCondition}
          ORDER BY custody.created_at, custody.checkout_name`,
@@ -731,7 +751,9 @@ export class ControllerWorktreeCustody {
             ? "preserved"
             : row.state === "QUARANTINED"
               ? "materialization_failed"
-              : "no_drain_proof",
+              : row.operator_release_quarantine_name !== null
+                ? "release_retry"
+                : "no_drain_proof",
         jobId: row.job_id,
         jobState: row.job_state,
         repositoryId: row.repository_id,
@@ -747,7 +769,11 @@ export class ControllerWorktreeCustody {
    * runs and that no recovery action of the owner is unresolved; the caller
    * then reclaims through the same marker-verified quarantine path.
    */
-  claimOperatorRelease(workspaceRoot: string, checkoutName: string): OperatorReleaseClaim {
+  claimOperatorRelease(
+    workspaceRoot: string,
+    checkoutName: string,
+    expectedQuarantineName?: string,
+  ): OperatorReleaseClaim {
     return this.database.transaction((): OperatorReleaseClaim => {
       const row = this.database.sqlite
         .query<
@@ -775,18 +801,33 @@ export class ControllerWorktreeCustody {
         )
         .get(workspaceRoot, checkoutName);
       if (!row) return { kind: "not_found" };
+      if (expectedQuarantineName !== undefined && row.quarantine_name !== expectedQuarantineName)
+        return { kind: "changed" };
       if (row.held !== 1) return { kind: "not_held" };
       if (row.owner_running === 1) return { kind: "owner_running" };
       if (row.recovery_live === 1) return { kind: "recovery_live" };
-      // A recorded quarantine may already hold the renamed tree; reuse it.
+
+      // Resume without replacing the grant or adding provenance to an existing REAPING row.
+      if (row.state === "REAPING" && row.quarantine_name === null) return { kind: "changed" };
       const quarantineName = row.quarantine_name ?? `.reaping-${checkoutName}-${randomUUID()}`;
-      const changed = this.database.sqlite
-        .query(
-          `UPDATE controller_worktree_custody_v1 SET state = 'REAPING', quarantine_name = ?, updated_at = ?
-           WHERE workspace_root = ? AND checkout_name = ? AND state = ?`,
-        )
-        .run(quarantineName, new Date().toISOString(), workspaceRoot, checkoutName, row.state).changes;
-      if (changed !== 1) return { kind: "changed" };
+      if (row.state !== "REAPING") {
+        const changed = this.database.sqlite
+          .query(
+            `UPDATE controller_worktree_custody_v1
+             SET state = 'REAPING', quarantine_name = ?, operator_release_quarantine_name = ?, updated_at = ?
+             WHERE workspace_root = ? AND checkout_name = ? AND state = ? AND quarantine_name IS ?`,
+          )
+          .run(
+            quarantineName,
+            quarantineName,
+            new Date().toISOString(),
+            workspaceRoot,
+            checkoutName,
+            row.state,
+            row.quarantine_name,
+          ).changes;
+        if (changed !== 1) return { kind: "changed" };
+      }
       return {
         kind: "authorized",
         reclaim: {
