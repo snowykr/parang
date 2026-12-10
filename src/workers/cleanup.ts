@@ -10,7 +10,11 @@ import {
 } from "../runtime/gjc-controller-worktree.js";
 import { evictInactiveRepositoryCaches, repositoryCacheDirectoryName } from "../runtime/repository-object-cache.js";
 import { pruneReviewDiagnostics, reviewDiagnosticsDirectoryName } from "../runtime/review-diagnostic-store.js";
-import type { ControllerWorktreeCustody, OperatorReleaseClaim } from "../storage/controller-worktree-custody.js";
+import type {
+  AuthorizedControllerWorktreeReclaim,
+  ControllerWorktreeCustody,
+  OperatorReleaseClaim,
+} from "../storage/controller-worktree-custody.js";
 
 export interface StaleArtifactCleanupOptions {
   readonly workspaceRoot: string;
@@ -19,8 +23,8 @@ export interface StaleArtifactCleanupOptions {
   readonly reclaim: (name: string) => Promise<"removed" | "gone" | "refused">;
   /**
    * Whether custody holds this checkout or quarantine name for the operator.
-   * A held tree is passed silently whatever its marker or path shows; it was
-   * reported when it was kept.
+   * A held tree is passed silently whatever its marker or path shows; this
+   * scan does not take over an operator release.
    */
   readonly isHeld?: (name: string) => boolean;
   readonly now?: () => Date;
@@ -212,8 +216,8 @@ export type HeldControllerWorktreeRelease =
 /**
  * The operator path for a held checkout (`parang worktree release`). It removes
  * only the exact tree whose marker matches the custody record; a mismatch keeps
- * it PRESERVED for inspection. A failure leaves REAPING, and the release can be
- * run again.
+ * it PRESERVED for inspection. An interruption leaves the exact grant REAPING
+ * and available to another explicit release.
  */
 export async function releaseHeldControllerWorktree(options: {
   readonly workspaceRoot: string;
@@ -221,37 +225,45 @@ export async function releaseHeldControllerWorktree(options: {
   readonly checkoutName: string;
 }): Promise<HeldControllerWorktreeRelease> {
   const workspaceRoot = rootedDirectory(options.workspaceRoot, "workspaceRoot");
-  const claim = options.custody.claimOperatorRelease(workspaceRoot, options.checkoutName);
-  if (claim.kind !== "authorized") return claim.kind;
-  const { reclaim } = claim;
-  const marker = controllerWorktreeMarker({
-    workspaceRoot,
-    checkoutName: reclaim.checkoutName,
-    headSha: reclaim.headSha,
-    baseSha: reclaim.baseSha,
-  });
-  const outcome =
-    marker.digest !== reclaim.markerDigest
-      ? "refused"
-      : await reclaimAuthorizedControllerWorktree({
-          workspaceRoot,
-          name: reclaim.checkoutName,
-          quarantineName: reclaim.quarantineName,
-          marker,
-        });
-  if (outcome === "refused") {
-    options.custody.markPreserved(workspaceRoot, reclaim.checkoutName, reclaim.quarantineName);
-    return "refused";
+  let retry: AuthorizedControllerWorktreeReclaim | undefined;
+  for (;;) {
+    const claim = options.custody.claimOperatorRelease(workspaceRoot, options.checkoutName, retry?.quarantineName);
+    if (claim.kind !== "authorized") {
+      if (retry !== undefined && claim.kind === "not_held" && options.custody.reclaimSettlement(retry) === "RECLAIMED")
+        return "gone";
+      return claim.kind;
+    }
+    const { reclaim } = claim;
+    const marker = controllerWorktreeMarker({
+      workspaceRoot,
+      checkoutName: reclaim.checkoutName,
+      headSha: reclaim.headSha,
+      baseSha: reclaim.baseSha,
+    });
+    const outcome =
+      marker.digest !== reclaim.markerDigest
+        ? "refused"
+        : await reclaimAuthorizedControllerWorktree({
+            workspaceRoot,
+            name: reclaim.checkoutName,
+            quarantineName: reclaim.quarantineName,
+            marker,
+          });
+    const recorded =
+      outcome === "refused"
+        ? options.custody.markPreserved(workspaceRoot, reclaim.checkoutName, reclaim.quarantineName)
+        : options.custody.markReclaimed(workspaceRoot, reclaim.checkoutName, reclaim.quarantineName);
+    if (recorded) return outcome === "removed" ? "reclaimed" : outcome;
+
+    const settled = options.custody.reclaimSettlement(reclaim);
+    if (settled === "RECLAIMED") return outcome === "removed" ? "reclaimed" : "gone";
+    if (settled !== "PRESERVED") return "changed";
+    if (outcome === "refused") return "refused";
+    // A competing reaper may have refused a tree while we removed it. Recheck
+    // the filesystem once after reauthorizing the same grant, not a new path.
+    if (retry !== undefined) return "changed";
+    retry = reclaim;
   }
-  // A worker reaper may settle the same REAPING grant first (a released record
-  // with drain proof is also its to reclaim). Seeing this half-removed tree, it
-  // keeps it PRESERVED; releasing once more then finds it gone.
-  if (
-    !options.custody.markReclaimed(workspaceRoot, reclaim.checkoutName, reclaim.quarantineName) &&
-    options.custody.isHeldForOperator(workspaceRoot, reclaim.checkoutName)
-  )
-    return releaseHeldControllerWorktree(options);
-  return outcome === "removed" ? "reclaimed" : "gone";
 }
 
 /** Age-independent catch-up, not filesystem discovery or permission to bypass a live owner. */
@@ -302,8 +314,13 @@ export async function cleanupLiveControllerWorktrees(options: {
         outcome === "refused"
           ? options.custody.markPreserved(workspaceRoot, reclaim.checkoutName, reclaim.quarantineName)
           : options.custody.markReclaimed(workspaceRoot, reclaim.checkoutName, reclaim.quarantineName);
-      if (!recorded) throw new Error("controller worktree cleanup outcome lost its custody fence");
-      attempts.push({ ...identity, outcome: outcome === "removed" ? "reclaimed" : outcome });
+      if (recorded) {
+        attempts.push({ ...identity, outcome: outcome === "removed" ? "reclaimed" : outcome });
+        continue;
+      }
+      const settled = options.custody.reclaimSettlement(reclaim);
+      if (settled === undefined) throw new Error("controller worktree cleanup outcome lost its custody fence");
+      attempts.push({ ...identity, outcome: settled === "RECLAIMED" ? "gone" : "refused" });
     } catch (error) {
       // Operational failures keep REAPING authority recoverable, including after rename.
       attempts.push({ ...identity, outcome: "failed", error });

@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 109;
+export const SCHEMA_VERSION = 110;
 export const COMPUTE_ENVIRONMENT_SCHEMA_VERSION = 106;
 
 // NEW is a notice row. Attachment is permitted only while its new receipt's
@@ -4205,6 +4205,15 @@ CREATE TRIGGER compute_orphan_result_receipts_immutable BEFORE UPDATE ON compute
 BEGIN SELECT RAISE(ABORT, 'orphan result receipts are immutable'); END;
 CREATE TRIGGER compute_orphan_result_receipts_retained BEFORE DELETE ON compute_orphan_result_receipts
 BEGIN SELECT RAISE(ABORT, 'orphan result receipts must be retained'); END;
+`,
+  },
+  {
+    version: 110,
+    sql: `
+-- Historical REAPING grants have no recorded operator provenance.
+ALTER TABLE controller_worktree_custody_v1 ADD COLUMN operator_release_quarantine_name TEXT
+  CHECK (operator_release_quarantine_name IS NULL OR
+    (state = 'REAPING' AND operator_release_quarantine_name IS quarantine_name));
 `,
   },
 ];
