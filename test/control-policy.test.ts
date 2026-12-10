@@ -1084,7 +1084,12 @@ test("reconciliation preserves rate-limit classification and records failure onc
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
-    repositories.upsertRepository({ ...baseRepository, useWebhook: true, webhookState: "enabled" });
+    repositories.upsertRepository({
+      ...baseRepository,
+      useWebhook: true,
+      webhookState: "enabled",
+      githubHost: "github.com",
+    });
     const failure = new GhRateLimitedError("rest_primary", 123_456);
     let calls = 0;
     const gateway = makeGateway(undefined, async () => {
