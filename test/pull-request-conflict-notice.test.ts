@@ -11,6 +11,7 @@ import { startDaemonLifecycle } from "../src/cli/daemon/lifecycle.js";
 import { policyReviewConfigId } from "../src/cli/policy-identity.js";
 import { sha256Hex } from "../src/contracts/canonical.js";
 import type { GhGateway } from "../src/github-user/gh-gateway.js";
+import { getPullRequestGraphQlChecks } from "../src/github-user/gh-gateway-pr.js";
 import { GhApiError } from "../src/github-user/gh-gateway-repository.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import type { CommandRunner } from "../src/github-user/types.js";
@@ -504,17 +505,61 @@ test("a head that carries any check, or whose latest snapshot says otherwise, ge
   }
 });
 
-test("a head whose workflows wait for a maintainer's approval gets no conflict comment", async () => {
+test("a head whose 51st suite waits for a maintainer's approval gets no conflict comment", async () => {
   const w = world();
+  const sha = head("a");
+  const pr = { owner: repository.owner, repo: repository.name, number: 7 };
+  const refs = { headRefOid: sha, baseRefOid: baseSha };
+  const queuedSuite = { status: "QUEUED", conclusion: null, checkRuns: { totalCount: 0 } };
+  const heldSuite = { status: "COMPLETED", conclusion: "ACTION_REQUIRED", checkRuns: { totalCount: 0 } };
+  const commit = {
+    id: "commit-id",
+    oid: sha,
+    statusCheckRollup: null,
+    checkSuites: { nodes: Array(50).fill(queuedSuite), pageInfo: { hasNextPage: true, endCursor: "suite-50" } },
+  };
+  const response = (value: unknown) => ({ exitCode: 0, stdout: JSON.stringify(value), stderr: "" });
+  const observeChecks = (approvalWaiting: boolean) =>
+    getPullRequestGraphQlChecks(
+      async (args) => {
+        if (args[0] === "pr") {
+          return response({
+            ...refs,
+            number: pr.number,
+            author: { login: "contributor" },
+            reviewRequests: [],
+            baseRefName: "main",
+            title: "PR",
+            body: "",
+            state: "OPEN",
+            isDraft: false,
+            mergeable: "CONFLICTING",
+          });
+        }
+        if (args.includes("after=suite-50")) {
+          const checkSuites = {
+            nodes: [approvalWaiting ? heldSuite : queuedSuite],
+            pageInfo: { hasNextPage: false, endCursor: null },
+          };
+          return response({ data: { node: { oid: sha, checkSuites } } });
+        }
+        return response({ data: { repository: { pullRequest: { ...refs, commits: { nodes: [{ commit }] } } } } });
+      },
+      pr,
+      sha,
+    );
   try {
-    w.request(7, head("a"));
+    w.request(7, sha);
     // One read found the conflict and no checks, because GitHub holds the workflows: CI waits
     // for the approval.
-    const held = (approvalWaiting: boolean) =>
+    const held = async (approvalWaiting: boolean) => {
+      const checks = await observeChecks(approvalWaiting);
+      expect(checks).toHaveLength(0);
+      expect(checks.ciApprovalWaiting).toBe(approvalWaiting ? true : undefined);
       w.repositories.recordCiAndEnqueue(
         repository.id,
         7,
-        head("a"),
+        sha,
         "PENDING",
         undefined,
         identity,
@@ -524,10 +569,11 @@ test("a head whose workflows wait for a maintainer's approval gets no conflict c
         undefined,
         undefined,
         undefined,
-        approvalWaiting,
+        checks.ciApprovalWaiting === true,
       );
-    held(true);
-    w.tag(7, head("a"), baseSha, true);
+    };
+    await held(true);
+    w.tag(7, sha, baseSha, true);
     expect(w.cardKind(7)).toBe("CONFLICTING");
     expect(w.repositories.pullRequestNoticeSubjects()).toEqual([]);
     await w.pass();
@@ -535,8 +581,8 @@ test("a head whose workflows wait for a maintainer's approval gets no conflict c
     expect(w.notices()).toEqual([]);
 
     // The same head and conflict with no workflow held is reported.
-    held(false);
-    w.tag(7, head("a"), baseSha, true);
+    await held(false);
+    w.tag(7, sha, baseSha, true);
     await w.pass();
     expect(w.calls.map(({ kind, number }) => ({ kind, number }))).toEqual([{ kind: "post", number: 7 }]);
   } finally {

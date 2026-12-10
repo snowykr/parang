@@ -1584,20 +1584,36 @@ function checkSuite(status: string, conclusion: string | null, runs: number) {
   return { status, conclusion, checkRuns: { totalCount: runs } };
 }
 
-function suiteRunner(nodes: readonly unknown[] | null, checkSuites: unknown, calls: string[][] = []) {
+function suitePage(nodes: readonly unknown[], hasNextPage = false, endCursor: string | null = null) {
+  return { nodes, pageInfo: { hasNextPage, endCursor } };
+}
+
+function suiteContinuation(checkSuites: unknown, oid = HEAD_SHA) {
+  return { data: { node: { oid, checkSuites } } };
+}
+
+function suiteRunner(
+  nodes: readonly unknown[] | null,
+  checkSuites: unknown,
+  calls: string[][] = [],
+  next?: (args: readonly string[]) => CommandResult,
+) {
   return async (args: readonly string[]): Promise<CommandResult> => {
     calls.push([...args]);
-    if (args[0] === "api" && args[1] === "graphql") {
+    if (args[0] === "api" && args[1] === "graphql" && !args.some((arg) => arg.startsWith("after="))) {
       const response = rollup(nodes);
       Object.assign(response.data.repository.pullRequest.commits.nodes[0]!.commit, { checkSuites });
       return result(response);
     }
+    if (args[0] === "api" && args[1] === "graphql" && next) return next(args);
     if (args[0] === "pr" && args[1] === "view") return { exitCode: 0, stdout: pullRequestResponse(), stderr: "" };
     throw new Error(`unexpected command: ${args.join(" ")}`);
   };
 }
 
-const approvalSuites = { nodes: [1, 2, 3].map(() => checkSuite("COMPLETED", "ACTION_REQUIRED", 0)) };
+const heldSuite = checkSuite("COMPLETED", "ACTION_REQUIRED", 0);
+const queuedSuite = checkSuite("QUEUED", null, 0);
+const approvalSuites = suitePage([heldSuite], true, "unneeded");
 
 test("both modes flag workflows awaiting approval from the same bounded rollup query", async () => {
   for (const observe of checkObservers) {
@@ -1679,6 +1695,179 @@ test("pending contexts beside an approval-waiting suite still flag approval wait
     const checks = await observe(suiteRunner([legacyStatus("external", "PENDING")], approvalSuites), PR, HEAD_SHA);
     expect(checks.ciApprovalWaiting).toBeTrue();
     expect(checks.map((check) => check.running)).toEqual([true]);
+  }
+});
+
+test("both modes find the 51st suite with null, empty or all-pending contexts without changing CI", async () => {
+  const policy = { requiredCiChecks: [] };
+  const first = suitePage(
+    Array.from({ length: 50 }, () => queuedSuite),
+    true,
+    "suite-50",
+  );
+  const pending = [legacyStatus("external", "PENDING"), checkRun(1, "CI", { status: "IN_PROGRESS", conclusion: null })];
+  for (const observe of checkObservers) {
+    for (const nodes of [null, [], pending]) {
+      const calls: string[][] = [];
+      const checks = await observe(
+        suiteRunner(nodes, first, calls, () => result(suiteContinuation(suitePage([heldSuite], true, "unneeded")))),
+        PR,
+        HEAD_SHA,
+      );
+      const baseline = await observe(suiteRunner(nodes, suitePage([])), PR, HEAD_SHA);
+      expect(checks.ciApprovalWaiting).toBeTrue();
+      expect([...checks]).toEqual([...baseline]);
+      expect(ciStatus(policy, checks)).toBe("PENDING");
+      expect(ciProofPassed(policy, checks)).toBeFalse();
+      expect(ciAuthorizationFingerprint(policy, HEAD_SHA, BASE_SHA, checks)).toBe(
+        ciAuthorizationFingerprint(policy, HEAD_SHA, BASE_SHA, baseline),
+      );
+      expect(calls.map((args) => args.slice(0, 2))).toEqual([
+        ["api", "graphql"],
+        ["api", "graphql"],
+        ["pr", "view"],
+      ]);
+      expect(calls[0]?.find((arg) => arg.startsWith("query="))).toContain("pageInfo { hasNextPage endCursor }");
+      expect(calls[1]).toContain("id=commit-id");
+      expect(calls[1]).toContain("after=suite-50");
+      const query = calls[1]?.find((arg) => arg.startsWith("query="));
+      expect(query).toContain("checkSuites(first:50, after:$after)");
+      expect(query).not.toContain("statusCheckRollup");
+    }
+  }
+});
+
+test("both modes finish required context paging before deciding whether to fetch more suites", async () => {
+  for (const observe of checkObservers) {
+    for (const state of ["PENDING", "SUCCESS", null]) {
+      const first = rollup([legacyStatus("external", "PENDING")], true, "context-next");
+      Object.assign(first.data.repository.pullRequest.commits.nodes[0]!.commit, {
+        checkSuites: suitePage([queuedSuite], true, "suite-next"),
+      });
+      const cursors: (string | undefined)[] = [];
+      const checks = observe(
+        fixtureRunner([], (args) => {
+          if (args[1] !== "graphql") return undefined;
+          const cursor = args.find((arg) => arg.startsWith("after="));
+          cursors.push(cursor);
+          if (cursor === undefined) return result(first);
+          if (cursor === "after=suite-next") return result(suiteContinuation(suitePage([heldSuite])));
+          return result(rollupPage([state === null ? null : legacyStatus("second", state)]));
+        }),
+        PR,
+        HEAD_SHA,
+      );
+      if (state === null) {
+        await expect(checks).rejects.toThrow("unexpected JSON shape");
+      } else {
+        const observed = await checks;
+        expect(observed.ciApprovalWaiting).toBe(state === "PENDING" ? true : undefined);
+        expect(observed.map(({ state }) => state)).toEqual(["PENDING", state]);
+      }
+      expect(cursors).toEqual(
+        state === "PENDING" ? [undefined, "after=context-next", "after=suite-next"] : [undefined, "after=context-next"],
+      );
+    }
+  }
+});
+
+test("both modes bound suite scanning independently of the required rollup", async () => {
+  for (const observe of checkObservers) {
+    for (const heldOnLastPage of [false, true]) {
+      const calls: string[][] = [];
+      let page = 1;
+      const checks = await observe(
+        suiteRunner([], suitePage([queuedSuite], true, "1"), calls, () => {
+          page += 1;
+          const suite = heldOnLastPage && page === 3 ? heldSuite : queuedSuite;
+          return result(suiteContinuation(suitePage([suite], true, String(page))));
+        }),
+        PR,
+        HEAD_SHA,
+      );
+      expect(checks).toHaveLength(0);
+      expect(checks.ciApprovalWaiting).toBe(heldOnLastPage ? true : undefined);
+      expect(calls.slice(1, -1).map((args) => args.find((arg) => arg.startsWith("after=")))).toEqual([
+        "after=1",
+        "after=2",
+      ]);
+      expect(calls.at(-1)?.slice(0, 2)).toEqual(["pr", "view"]);
+    }
+  }
+});
+
+test.each([
+  ["missing cursor", null, undefined, 0],
+  ["blank cursor", " ", undefined, 0],
+  ["repeated cursor", "next", suiteContinuation(suitePage([queuedSuite], true, "next")), 1],
+  ["missing commit", "next", { data: { node: null } }, 1],
+  ["changed commit with a positive", "next", suiteContinuation(suitePage([heldSuite]), BASE_SHA), 1],
+  ["unavailable suites", "next", suiteContinuation(null), 1],
+  ["oversized suite page", "next", suiteContinuation(suitePage(Array(51).fill(heldSuite))), 1],
+  [
+    "partial response with a positive",
+    "next",
+    { ...suiteContinuation(suitePage([heldSuite])), errors: [{ message: "forbidden" }] },
+    1,
+  ],
+] as const)("both modes leave unavailable suite evidence unset: %s", async (_label, cursor, continuation, reads) => {
+  const nodes = [legacyStatus("external", "PENDING")];
+  for (const observe of checkObservers) {
+    const calls: string[][] = [];
+    const checks = await observe(
+      suiteRunner(nodes, suitePage([queuedSuite], true, cursor), calls, () => result(continuation)),
+      PR,
+      HEAD_SHA,
+    );
+    expect(checks).not.toHaveProperty("ciApprovalWaiting");
+    expect(checks).toHaveLength(1);
+    expect(checks[0]).toMatchObject({ state: "PENDING", running: true });
+    expect(calls.filter((args) => args[1] === "graphql")).toHaveLength(1 + reads);
+    expect(calls.at(-1)?.slice(0, 2)).toEqual(["pr", "view"]);
+  }
+});
+
+test("both modes treat an optional command failure as unknown but preserve a provider rate limit", async () => {
+  for (const observe of checkObservers) {
+    const calls: string[][] = [];
+    const first = suitePage([queuedSuite], true, "next");
+    const unavailable = await observe(
+      suiteRunner(null, first, calls, () => {
+        throw new Error("optional read unavailable");
+      }),
+      PR,
+      HEAD_SHA,
+    );
+    expect(unavailable).toEqual([]);
+    expect(unavailable).not.toHaveProperty("ciApprovalWaiting");
+    expect(calls.at(-1)?.slice(0, 2)).toEqual(["pr", "view"]);
+    const limited = suiteRunner(null, first, [], () =>
+      result({ errors: [{ type: "RATE_LIMITED", message: "API rate limit exceeded" }] }),
+    );
+    await expect(observe(limited, PR, HEAD_SHA)).rejects.toMatchObject({
+      name: "GhRateLimitedError",
+      kind: "graphql_primary",
+    });
+  }
+});
+
+test("both modes reject final PR ref drift after finding a later positive suite", async () => {
+  for (const observe of checkObservers) {
+    for (const field of ["headRefOid", "baseRefOid"]) {
+      const continued = suiteRunner(null, suitePage([queuedSuite], true, "next"), [], () =>
+        result(suiteContinuation(suitePage([heldSuite]))),
+      );
+      await expect(
+        observe(
+          async (args) =>
+            args[0] === "pr"
+              ? result({ ...JSON.parse(pullRequestResponse()), [field]: "c".repeat(40) })
+              : continued(args),
+          PR,
+          HEAD_SHA,
+        ),
+      ).rejects.toThrow("head or base changed");
+    }
   }
 });
 
