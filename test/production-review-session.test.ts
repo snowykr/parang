@@ -9128,6 +9128,46 @@ test("production pending CI batch reuses only the fallback listing, preserving e
 });
 
 test.each([
+  "missing_reviewers",
+  "missing_draft",
+  "duplicate",
+] as const)("production pending CI batch rereads normalized REST metadata: %s", async (scenario) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const { configured, runtime, reads, hooks, views } = await pendingCiListFixture(database);
+    const wire = (number: number) => {
+      const pr = views.get(number)!;
+      return {
+        number,
+        head: { sha: pr.headRefOid },
+        base: { sha: pr.baseRefOid },
+        user: { login: pr.authorLogin },
+        ...(number === 8 && scenario === "missing_draft" ? {} : { draft: pr.isDraft }),
+        ...(number === 8 && scenario === "missing_reviewers"
+          ? {}
+          : { requested_reviewers: pr.requestedReviewers.map((login) => ({ login })) }),
+      };
+    };
+    const other = wire(8);
+    const first = [wire(7), ...(scenario === "duplicate" ? [{ ...other, draft: true }] : []), other];
+    const concrete = createGhGateway({ kind: "github_user", token: "fixture-token" }, async ({ args }) => {
+      expect(args).toEqual(["api", "repos/acme/widget/pulls?state=open&per_page=100&page=1", "--method", "GET"]);
+      return { exitCode: 0, stdout: JSON.stringify(reads.listings === 1 ? first : [wire(7)]), stderr: "" };
+    });
+    hooks.list = concrete.listOpenPullRequests!;
+    const result = await runtime.refreshCiBatch!(
+      configured,
+      [7, 8].map((pullRequestNumber) => ({ pullRequestNumber, headSha })),
+    );
+    expect(result.get(`7:${headSha}`)?.requestAuthority).toBe("assignment");
+    expect(reads.listings).toBe(2);
+    expect(result.get(`8:${headSha}`)?.requestAuthority).toBeUndefined();
+  } finally {
+    database.close();
+  }
+});
+
+test.each([
   "new_assignment",
   "removed_assignment",
   "head",
