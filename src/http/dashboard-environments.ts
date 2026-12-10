@@ -621,9 +621,7 @@ function renderEnvironment(row,hold){
       if(reloading&&resume)resume.checked=false;
       syncDraft();
       if(reloading)environmentMessage(feedback,'Saved settings reloaded.');
-    }else if(reloading){
-      environmentMessage(feedback,'The current settings are not available yet. Reload again to discard the draft.',true);
-    }
+    }else if(reloading)environmentMessage(feedback,'');
     updateStatus(current);
   }
   update(row,hold,false);

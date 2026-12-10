@@ -448,6 +448,8 @@ test("a revision-conflict response blocks worker actions before the next poll", 
   await discardAndReload();
   expect(label.value).toBe("Unsaved worker label");
   expect(save.disabled).toBeTrue();
+  expect(card.querySelector<HTMLElement>(".worker-stale")?.hidden).toBeFalse();
+  expect(card.querySelector<HTMLElement>(".worker-feedback")?.hidden).toBeTrue();
 
   const worker = app.preview.state.environments.find((entry) => entry.id === "wsl")!;
   Object.assign(worker, { label: "New saved label", revision: worker.revision + 1 });
