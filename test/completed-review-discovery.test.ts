@@ -985,6 +985,51 @@ function countingGateway(
   };
 }
 
+test("completed sweep does not prioritize an irrelevant open PR as a closure", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const closed = pullRequest(1, "CLOSED");
+    const irrelevant = { ...pullRequest(2, "OPEN"), requestedReviewers: [] };
+    const assigned = pullRequest(3, "OPEN");
+    for (const [pr, observedAt] of [
+      [closed, "2026-10-01T00:00:00Z"],
+      [irrelevant, "2026-10-02T00:00:00Z"],
+    ] as const)
+      repositories.recordCompletedReviewSnapshot({
+        repositoryId: repository.id,
+        pullRequestNumber: pr.number,
+        headSha: pr.headRefOid,
+        status: "RESOLVED",
+        reviewState: "APPROVED",
+        submittedAt: reviewAt,
+        observedAt,
+      });
+    const read: number[] = [];
+    const gateway = countingGateway(
+      new Map([closed, irrelevant, assigned].map((pr) => [pr.number, pr])),
+      new Map(),
+      new Map(),
+      new Map([[assigned.number, undefined]]),
+      read,
+    );
+    const runtime = await createProductionControlRuntime({
+      config,
+      repositories,
+      environment: { PARANG_GITHUB_USER_TOKEN: "fixture-token" },
+      seams: { gateway },
+    });
+    const observations = await runtime.discoverCompletedReviews!(repository, "all");
+    expect(read).toEqual([closed.number, assigned.number, irrelevant.number]);
+    expect(observations).toContainEqual(
+      expect.objectContaining({ pullRequestNumber: closed.number, status: "STALE", staleReason: "closed" }),
+    );
+  } finally {
+    database.close();
+  }
+});
+
 /** One discovery pass, recorded as the daemon records it; returns the pull requests it read. */
 async function discoveryPass(
   runtime: Awaited<ReturnType<typeof createProductionControlRuntime>>,
