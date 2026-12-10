@@ -2918,17 +2918,21 @@ test("production lifecycle adapter uses GitHub USER runner and durable webhook s
           ]),
           stderr: "",
         };
-      if (endpoint?.endsWith("/hooks/7") && args.includes("PATCH"))
+      if (endpoint?.endsWith("/hooks/7") && args.includes("PATCH")) {
+        const headers = args.includes("--include") ? "HTTP/2.0 200 OK\nX-Github-Request-Id: C3:D4\r\n\r\n" : "";
         return {
           exitCode: 0,
-          stdout: JSON.stringify({
-            id: 7,
-            active: true,
-            config: { url: "https://parang.example/webhook" },
-            events: ["pull_request"],
-          }),
+          stdout:
+            headers +
+            JSON.stringify({
+              id: 7,
+              active: true,
+              config: { url: "https://parang.example/webhook", content_type: "json" },
+              events: ["pull_request", "pull_request_review", "check_run", "check_suite"],
+            }),
           stderr: "",
         };
+      }
       return { exitCode: 0, stdout: "", stderr: "" };
     };
     const config: ParangConfig = { providers: {} };

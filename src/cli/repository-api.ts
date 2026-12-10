@@ -10,7 +10,15 @@ import { type ParangConfig, type RepositoryConfig, requiresPassedCi } from "../c
 import { ControlError, type RepositoryPolicyPatch } from "../control/protocol.js";
 import { createGhGateway, type GhGateway } from "../github-user/gh-gateway.js";
 import { object, parseJson, string } from "../github-user/gh-gateway-json.js";
+import {
+  GhWebhookRequestError,
+  hasExactWebhookEvents,
+  reconcilePullRequestWebhook,
+  type WebhookMutationGuards,
+  webhookHttpStatus,
+} from "../github-user/gh-gateway-repository.js";
 import { createDescriptionObservationV1 } from "../github-user/pr-intent.js";
+import { GhRateLimitedError } from "../github-user/rate-limit.js";
 import type { CommandRunner, GitHubUserCredential } from "../github-user/types.js";
 import { ReviewIngressDispatcher, ReviewIngressQueueRefused } from "../ingress/dispatch.js";
 import { manualGitHubReviewIntent, parseGitHubRepositorySlug } from "../ingress/github.js";
@@ -76,7 +84,7 @@ export interface RepositoryCliApi extends RepositoryHostBindingCliApi {
   }): Promise<void>;
   /** `unresolvedPostHead`: the operator confirms the unresolved review POST of that head was not posted. */
   retryReview?(jobId: string, unresolvedPostHead?: string): Promise<RetryReviewOutcome>;
-  ensureWebhookEvents?(repository: RepositoryConfig): Promise<void>;
+  ensureWebhookEvents?(repository: RepositoryConfig, mode?: "scheduled"): Promise<void>;
   setUseWebhook?(
     repositoryId: string,
     useWebhook: boolean,
@@ -173,6 +181,9 @@ function invalidPolicyPatch(patch: unknown): boolean {
   );
 }
 
+const WEBHOOK_VERIFY_INTERVAL_MS = 15 * 60_000;
+const WEBHOOK_REAPPLY_INTERVAL_MS = 6 * 60 * 60_000;
+
 /** Production repository administration backed by durable state and a GitHub USER gateway. */
 export function createProductionRepositoryCliApi(options: ProductionRepositoryCliOptions): RepositoryCliApi {
   const preflightRepository = options.gateway.preflightRepository;
@@ -184,11 +195,35 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
     reviewConfigId: policyReviewConfigId(repository, githubHost),
     policyDigest: gjcReviewPolicyDigest(),
   });
+  // Configuration is fixed for this API instance. A restart or rotation cannot reuse its proof.
+  const { webhookUrl, webhookSecret } = options;
   const mutationWebhook = (): { readonly url: string; readonly secret: string } => {
-    if (options.webhookUrl.length === 0 || options.webhookSecret.length === 0) {
+    if (webhookUrl.length === 0 || webhookSecret.length === 0) {
       throw new ConfigError("PARANG_GITHUB_WEBHOOK_URL and PARANG_GITHUB_WEBHOOK_SECRET must be set to use a webhook");
     }
-    return { url: options.webhookUrl, secret: options.webhookSecret };
+    return { url: webhookUrl, secret: webhookSecret };
+  };
+  class UnresolvedWebhookMutationError extends Error {}
+  class WebhookHostBindingError extends Error {
+    constructor(boundHost: string | undefined) {
+      super(
+        boundHost === undefined
+          ? "Repository has no durable GitHub host binding; verify its host and use repo bind-host before retrying"
+          : "Repository GitHub host binding does not match configuration; use the bound GitHub host before retrying",
+      );
+    }
+  }
+  const webhookFailureMessage = (error: unknown, phase: "preflight" | "enable" | "remove"): string => {
+    if (error instanceof UnresolvedWebhookMutationError)
+      return "Previous GitHub webhook mutation outcome is unknown; reconciliation remains pending";
+    if (error instanceof WebhookHostBindingError || error instanceof GhWebhookRequestError) return error.message;
+    if (error instanceof GhRateLimitedError) return `GitHub rate limited webhook ${phase}`;
+    if (phase === "enable" && (webhookUrl.length === 0 || webhookSecret.length === 0))
+      return "Webhook URL and signing secret must be configured";
+    const status = webhookHttpStatus(error);
+    return status === undefined
+      ? `GitHub webhook ${phase} failed`
+      : `GitHub rejected webhook ${phase} (HTTP ${status}; check repository admin access)`;
   };
   /** Observes the pull request afresh and queues its current head as the operator retry of `retry.jobId`. */
   const admitRetry = async (
@@ -399,45 +434,190 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
       if (webhookOperations.get(repositoryId) === queued) webhookOperations.delete(repositoryId);
     });
   };
-  const reconcileCurrentWebhookIntent = async (repositoryId: string): Promise<"updated" | "not_found"> => {
+  const verifiedWebhooks = new Map<
+    string,
+    { readonly intentVersion: string; readonly hookId: number; readonly appliedAt: number; readonly verifiedAt: number }
+  >();
+  // Honor retry deadlines for failures of this configuration, not a previous instance's configuration.
+  const failedWebhookIntents = new Map<string, { readonly intentVersion: string; readonly failedAt: number }>();
+  const recordWebhookFailure = (
+    id: string,
+    error: unknown,
+    phase: "preflight" | "enable" | "remove",
+    intentVersion: string,
+  ): void => {
+    const failedAt = Date.now();
+    if (
+      options.repositories.failWebhookLifecycle(
+        id,
+        webhookFailureMessage(error, phase),
+        phase !== "remove",
+        intentVersion,
+      )
+    )
+      failedWebhookIntents.set(id, { intentVersion, failedAt });
+  };
+  const reconcileCurrentWebhookIntent = async (
+    repositoryId: string,
+    mode?: "scheduled",
+  ): Promise<"updated" | "not_found"> => {
+    const intentVersion = options.repositories.webhookIntentVersion(repositoryId);
     const current = repositoryById(repositoryId);
-    if (current === undefined) return "not_found";
+    if (current === undefined || intentVersion === undefined) return "not_found";
     const attemptedIntent = current.useWebhook === true;
-    const removedHook = current.webhookId === undefined ? undefined : { id: current.webhookId };
+    const trackedHook = current.webhookId === undefined ? undefined : { id: current.webhookId };
+    const nowMs = Date.now();
+    const failed = failedWebhookIntents.get(repositoryId);
+    if (
+      mode === "scheduled" &&
+      failed?.intentVersion === intentVersion &&
+      current.webhookNextAttemptAt !== undefined &&
+      nowMs >= failed.failedAt &&
+      nowMs < Date.parse(current.webhookNextAttemptAt)
+    )
+      return "updated";
     try {
+      const unresolved = options.repositories.hasUnresolvedWebhookMutation(repositoryId);
+      const needsBoundHost = attemptedIntent ? current.enabled : trackedHook !== undefined || unresolved;
+      if (needsBoundHost && current.githubHost !== githubHost) throw new WebhookHostBindingError(current.githubHost);
+      if (unresolved) {
+        if (!attemptedIntent && removePullRequestWebhooks !== undefined) {
+          const predecessor = options.repositories.readPendingWebhookPredecessor(
+            repositoryId,
+            intentVersion,
+            githubHost,
+          );
+          if (predecessor !== undefined) {
+            await removePullRequestWebhooks(
+              { owner: predecessor.owner, name: predecessor.name },
+              predecessor.hookId,
+              githubHost,
+            );
+            options.repositories.retirePendingWebhookPredecessor(repositoryId, predecessor);
+          }
+        }
+        throw new UnresolvedWebhookMutationError();
+      }
       if (attemptedIntent) {
         if (!current.enabled) return "updated";
-        const webhook = mutationWebhook();
+        const { url, secret } = mutationWebhook();
         if (createPullRequestWebhook === undefined)
           throw new ConfigError("GitHub gateway does not support webhook provisioning");
-        const reconciled = await createPullRequestWebhook(policy(current), webhook.url, webhook.secret);
-        options.repositories.completeWebhookLifecycle(repositoryId, true, { id: reconciled.id, url: webhook.url });
-        return "updated";
+        const proof = verifiedWebhooks.get(repositoryId);
+        const reusable =
+          proof !== undefined &&
+          proof.intentVersion === intentVersion &&
+          proof.hookId === trackedHook?.id &&
+          current.webhookState === "enabled" &&
+          current.webhookUrl === url &&
+          nowMs >= proof.verifiedAt &&
+          nowMs < proof.appliedAt + WEBHOOK_REAPPLY_INTERVAL_MS
+            ? proof
+            : undefined;
+        if (reusable !== undefined && nowMs < reusable.verifiedAt + WEBHOOK_VERIFY_INTERVAL_MS) return "updated";
+        let retainedHookId: number | undefined;
+        const guards: WebhookMutationGuards = {
+          reserveMutation(targetHookId) {
+            const token = options.repositories.reserveWebhookMutation(
+              repositoryId,
+              intentVersion,
+              githubHost,
+              url,
+              targetHookId,
+              trackedHook?.id,
+              current.webhookUrl,
+            );
+            if (token === undefined) throw new Error("Webhook mutation intent is no longer current");
+            return {
+              retain(id) {
+                if (!options.repositories.retainWebhookMutation(repositoryId, token, targetHookId, id, url))
+                  throw new UnresolvedWebhookMutationError();
+                retainedHookId = id;
+              },
+              reject: () => options.repositories.rejectWebhookMutation(repositoryId, token),
+            };
+          },
+          assertCanPatchTracked() {
+            if (
+              !options.repositories.canPatchWebhook(
+                repositoryId,
+                intentVersion,
+                githubHost,
+                trackedHook?.id,
+                current.webhookUrl,
+              )
+            )
+              throw new Error("Webhook patch intent is no longer current");
+          },
+        };
+        // Pass the durable hook ID through so the gateway can repair its URL without creating a second hook.
+        const reconciled =
+          reusable === undefined
+            ? { hook: await createPullRequestWebhook(current, url, secret, guards, githubHost), applied: true }
+            : await reconcilePullRequestWebhook(
+                options.gateway.run,
+                current,
+                url,
+                secret,
+                {
+                  id: reusable.hookId,
+                  secretApplied: true,
+                },
+                guards,
+                githubHost,
+              );
+        const { hook } = reconciled;
+        const refreshed = reconciled.applied
+          ? options.repositories.completeWebhookLifecycle(
+              repositoryId,
+              true,
+              { id: hook.id, url },
+              {
+                intentVersion,
+                hookId: retainedHookId ?? trackedHook?.id,
+                hookUrl: retainedHookId === undefined ? current.webhookUrl : url,
+              },
+            )
+          : options.repositories.webhookIntentVersion(repositoryId) === intentVersion;
+        const completedAt = Date.now();
+        const appliedAt = reconciled.applied ? completedAt : reusable?.appliedAt;
+        if (
+          refreshed &&
+          appliedAt !== undefined &&
+          hook.active &&
+          hook.url === url &&
+          hasExactWebhookEvents(hook.events)
+        ) {
+          verifiedWebhooks.set(repositoryId, { intentVersion, hookId: hook.id, appliedAt, verifiedAt: completedAt });
+        } else {
+          verifiedWebhooks.delete(repositoryId);
+        }
+      } else {
+        verifiedWebhooks.delete(repositoryId);
+        if (trackedHook !== undefined) {
+          if (removePullRequestWebhooks === undefined)
+            throw new ConfigError("GitHub gateway does not support webhook removal");
+          await removePullRequestWebhooks(policy(current), trackedHook.id, githubHost);
+        }
+        options.repositories.completeWebhookLifecycle(repositoryId, false, trackedHook);
       }
-      if (current.webhookId !== undefined) {
-        if (removePullRequestWebhooks === undefined)
-          throw new ConfigError("GitHub gateway does not support webhook removal");
-        await removePullRequestWebhooks(policy(current), current.webhookId);
-      }
-      options.repositories.completeWebhookLifecycle(repositoryId, false, removedHook);
     } catch (error) {
-      if (!attemptedIntent && /\b404\b|not found/i.test(error instanceof Error ? error.message : String(error))) {
-        options.repositories.completeWebhookLifecycle(repositoryId, false, removedHook);
-        return "updated";
-      }
-      options.repositories.failWebhookLifecycle(
+      verifiedWebhooks.delete(repositoryId);
+      recordWebhookFailure(
         repositoryId,
-        error instanceof Error ? error.message : String(error),
-        attemptedIntent,
+        error instanceof WebhookHostBindingError || !options.repositories.hasUnresolvedWebhookMutation(repositoryId)
+          ? error
+          : new UnresolvedWebhookMutationError(),
+        attemptedIntent ? "enable" : "remove",
+        intentVersion,
       );
       throw error;
     }
+    failedWebhookIntents.delete(repositoryId);
     return "updated";
   };
-  const enqueueWebhookReconciliation = (repositoryId: string) =>
-    enqueueWebhookOperation(repositoryId, () => reconcileCurrentWebhookIntent(repositoryId));
-  const ensureWebhookEvents = async (repository: RepositoryConfig): Promise<void> => {
-    await enqueueWebhookReconciliation(repository.id);
+  const ensureWebhookEvents = async (repository: RepositoryConfig, mode?: "scheduled"): Promise<void> => {
+    await enqueueWebhookOperation(repository.id, () => reconcileCurrentWebhookIntent(repository.id, mode));
   };
   const performSetUseWebhook = async (repositoryId: string): Promise<"updated" | "not_found" | "pending"> => {
     try {
@@ -657,16 +837,13 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
           `Repository ${repository.externalId} or id ${repository.id} is already configured`,
         );
       if (!normalized.enabled || normalized.useWebhook !== true) return policy(repositoryById(normalized.id)!);
+      const intentVersion = options.repositories.webhookIntentVersion(normalized.id);
       try {
         if (preflightRepository === undefined)
           throw new ConfigError("GitHub gateway does not support repository preflight");
         await preflightRepository(normalized, options.expectedLogin);
       } catch (error) {
-        options.repositories.failWebhookLifecycle(
-          normalized.id,
-          error instanceof Error ? error.message : String(error),
-          true,
-        );
+        if (intentVersion !== undefined) recordWebhookFailure(normalized.id, error, "preflight", intentVersion);
         return policy(repositoryById(normalized.id)!);
       }
       await enqueueWebhookOperation(normalized.id, () => performSetUseWebhook(normalized.id));

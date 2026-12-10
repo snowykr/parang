@@ -19,7 +19,14 @@ import {
   type ObservePullRequestChecks,
   type PullRequestChecksObservation,
 } from "./gh-gateway-pr.js";
-import { createPullRequestWebhook, GhApiError, preflightRepository } from "./gh-gateway-repository.js";
+import {
+  createPullRequestWebhook,
+  GhApiError,
+  type ObserveGhRequestFailure,
+  preflightRepository,
+  removePullRequestWebhooks,
+  type WebhookMutationGuards,
+} from "./gh-gateway-repository.js";
 import { classifyGhError, GhRateLimitedError, RateLimitGate, rateLimitDeadline } from "./rate-limit.js";
 import {
   assertHeadSha,
@@ -134,11 +141,17 @@ export interface GhGateway {
     expectedLogin?: string,
   ): Promise<RepositoryPreflight>;
   createPullRequestWebhook?(
-    repository: Readonly<{ owner: string; name: string }>,
+    repository: Readonly<{ owner: string; name: string; webhookId?: number }>,
     url: string,
     secret: string,
+    guards?: WebhookMutationGuards,
+    expectedHost?: string,
   ): Promise<GitHubWebhook>;
-  removePullRequestWebhooks?(repository: Readonly<{ owner: string; name: string }>, hookId: number): Promise<void>;
+  removePullRequestWebhooks?(
+    repository: Readonly<{ owner: string; name: string }>,
+    hookId: number,
+    expectedHost?: string,
+  ): Promise<void>;
   getExactHeadObservations?(
     pr: PullRequestRef,
     headSha: string,
@@ -149,7 +162,11 @@ export interface GhGateway {
   /** PATCHes an issue comment's whole body. */
   updateIssueComment?(repository: RepositoryRef, commentId: number, body: string): Promise<void>;
   listIssueComments?(pr: PullRequestRef): Promise<readonly IssueComment[]>;
-  run(args: readonly string[], stdin?: string | Uint8Array): Promise<CommandResult>;
+  run(
+    args: readonly string[],
+    stdin?: string | Uint8Array,
+    observeFailure?: ObserveGhRequestFailure,
+  ): Promise<CommandResult>;
   readonly rateLimitGate?: RateLimitGate;
 }
 
@@ -234,10 +251,15 @@ export function createGhGateway(
     recordedRateErrors.add(result);
     return result;
   };
-  const run = async (args: readonly string[], stdin?: string | Uint8Array): Promise<CommandResult> => {
+  const run = async (
+    args: readonly string[],
+    stdin?: string | Uint8Array,
+    observeFailure?: ObserveGhRequestFailure,
+  ): Promise<CommandResult> => {
     try {
       gate.assertOpen();
     } catch (error) {
+      observeFailure?.(error, false);
       if (error instanceof GhRateLimitedError) recordedRateErrors.add(error);
       throw error;
     }
@@ -247,6 +269,7 @@ export function createGhGateway(
       gate.recordSuccess(admissionGeneration);
       return result;
     } catch (error) {
+      observeFailure?.(error, true);
       const blocked = await tripGate(error);
       if (blocked) throw blocked;
       throw error;
@@ -342,28 +365,21 @@ export function createGhGateway(
     },
     preflightRepository: (repository, expectedLogin) =>
       preflightRepository(run, gateway.verifyUser, repository, expectedLogin),
-    createPullRequestWebhook: (repository, url, secret) =>
-      createPullRequestWebhook(run, runner, env, repository, url, secret),
+    createPullRequestWebhook: async (repository, url, secret, guards, expectedHost) => {
+      if (expectedHost !== undefined && expectedHost !== canonicalGitHubHost(credential.host))
+        throw new Error("Webhook provisioning host does not match the GitHub credential");
+      return createPullRequestWebhook(run, repository, url, secret, guards, expectedHost);
+    },
     createIssueComment: (pr, body) => createIssueComment(run, pr, body),
     updateIssueComment: (repository, commentId, body) => updateIssueComment(run, repository, commentId, body),
     listIssueComments: (pr) => listIssueComments(run, pr),
     listOpenPullRequests: (repository) => listOpenPullRequests(run, repository),
     listReviewedByMePullRequests: (repository) => listReviewedByMePullRequests(run, repository),
     listOpenPullRequestNumbers: (repository) => listOpenPullRequestNumbers(run, repository),
-    async removePullRequestWebhooks(repository, hookId): Promise<void> {
-      if (!Number.isSafeInteger(hookId) || hookId < 1)
-        throw new TypeError("GitHub webhook ID must be a positive safe integer");
-      try {
-        await run([
-          "api",
-          `repos/${repositorySlug({ owner: repository.owner, repo: repository.name })}/hooks/${hookId}`,
-          "--method",
-          "DELETE",
-        ]);
-      } catch (error) {
-        if (error instanceof GhApiError && (error.exitCode === 404 || /\b404\b|not found/i.test(error.stderr))) return;
-        throw error;
-      }
+    removePullRequestWebhooks: async (repository, hookId, expectedHost) => {
+      if (expectedHost !== undefined && expectedHost !== canonicalGitHubHost(credential.host))
+        throw new Error("Webhook cleanup host does not match the GitHub credential");
+      await removePullRequestWebhooks(run, repository, hookId, expectedHost);
     },
   };
   gateway.getExactHeadObservations = async (pr, headSha) => {

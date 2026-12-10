@@ -623,7 +623,7 @@ test("the dashboard webhook toggle refuses a repository with automatic reviews o
     // Automatic reviews on, but PARANG_GITHUB_WEBHOOK_URL is unset: the reason is on the dashboard and in repo show.
     expect(await w.setEnabled(true)).toBe(200);
     expect((await toggle(true)).status).toBe(202);
-    const reason = "PARANG_GITHUB_WEBHOOK_URL and PARANG_GITHUB_WEBHOOK_SECRET must be set to use a webhook";
+    const reason = "Webhook URL and signing secret must be configured";
     expect(await status()).toMatchObject({ useWebhook: true, webhookState: "enable_retry", webhookLastError: reason });
     const shown = await w.cli(["repo", "show", listed.id]);
     expect(shown.out?.data).toMatchObject({ runtime: { repositories: [{ webhookLastError: reason }] } });

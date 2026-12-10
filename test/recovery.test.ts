@@ -125,7 +125,7 @@ test("rate-limited startup opt-in webhook provisioning does not stop the daemon"
   try {
     const repositories = new Repositories(database);
     const config = { providers: {}, repositories: [{ ...repository, enabled: true, useWebhook: true }] };
-    repositories.createRepository({ ...repository, useWebhook: true });
+    repositories.createRepository({ ...repository, useWebhook: true, githubHost: "github.com" });
     let attempted = 0;
     const gateway = {
       createPullRequestWebhook: async () => {
@@ -159,8 +159,8 @@ test("a reconciliation cycle never reauthors an intent captured before an earlie
     const repositories = new Repositories(database);
     const first = { ...repository, id: "a", externalId: "acme/alpha", name: "alpha", enabled: true, useWebhook: true };
     const second = { ...repository, id: "b", externalId: "acme/beta", name: "beta", enabled: true, useWebhook: true };
-    repositories.upsertRepository({ ...first, webhookId: 72, webhookState: "enabled" });
-    repositories.upsertRepository({ ...second, webhookId: 73, webhookState: "enabling" });
+    repositories.upsertRepository({ ...first, webhookId: 72, webhookState: "enabled", githubHost: "github.com" });
+    repositories.upsertRepository({ ...second, webhookId: 73, webhookState: "enabling", githubHost: "github.com" });
     let started!: () => void;
     let release!: () => void;
     const began = new Promise<void>((resolve) => {

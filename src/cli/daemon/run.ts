@@ -115,19 +115,19 @@ export async function runDaemon(configPath: string, runtime?: ControlPlaneRuntim
     if (shutdown.signal.aborted) return;
     const daemonRuntime = { ...createdRuntime, metrics, reconciliationIntervalMs };
     const repositoryLifecycle = createProductionRepositoryCliApiFromEnvironment(config, repositories);
-    await provisionRepositoryWebhooks(repositories, repositoryLifecycle, daemonRuntime.rateLimitGate);
+    const convergeWebhooks = () =>
+      provisionRepositoryWebhooks(repositories, repositoryLifecycle, daemonRuntime.rateLimitGate, shutdown.signal);
+    await convergeWebhooks();
     if (shutdown.signal.aborted) return;
     // Everything started below is stopped in the finally, also when a later start step throws.
-    let webhookConvergenceTimer: ReturnType<typeof setInterval> | undefined;
+    let stopWebhookConvergence = async (): Promise<void> => {};
     let stopWorkers = async (): Promise<void> => {};
     let stopLifecycle = async (): Promise<void> => {};
     let server: ReturnType<typeof startWebhookServer> | undefined;
     try {
-      webhookConvergenceTimer = setInterval(() => {
-        void provisionRepositoryWebhooks(repositories, repositoryLifecycle, daemonRuntime.rateLimitGate).catch(
-          (error) => daemonRuntime.diagnose?.({ component: "reconciliation", error }),
-        );
-      }, pollIntervalMs);
+      stopWebhookConvergence = startRepositoryWebhookConvergence(convergeWebhooks, pollIntervalMs, (error) =>
+        daemonRuntime.diagnose?.({ component: "reconciliation", error }),
+      );
       const diagnose = (component: "outbox", error: unknown): void => daemonRuntime.diagnose?.({ component, error });
       const dispatcher = createOutboxDispatcher(repositories, config, (error) => diagnose("outbox", error));
       if (dispatcher !== undefined) stopWorkers = startOutboxWorker(dispatcher, diagnose);
@@ -186,10 +186,15 @@ export async function runDaemon(configPath: string, runtime?: ControlPlaneRuntim
       });
       await shutdown.wait;
     } finally {
-      clearInterval(webhookConvergenceTimer);
-      server?.stop(true);
-      await stopLifecycle();
-      await stopWorkers();
+      const settlingWebhooks = stopWebhookConvergence();
+      try {
+        server?.stop(true);
+        await stopLifecycle();
+        await stopWorkers();
+      } finally {
+        // Keep the database open for a provider response even if another subsystem fails to stop.
+        await settlingWebhooks;
+      }
       databaseClosed = true;
       database.close();
     }
@@ -762,13 +767,35 @@ export function reconcileRepositoryPolicies(config: ParangConfig, repositories: 
   }
 }
 
+export function startRepositoryWebhookConvergence(
+  sweep: () => Promise<void>,
+  intervalMs: number,
+  diagnose: (error: unknown) => void,
+): () => Promise<void> {
+  let pending: Promise<void> | undefined;
+  const timer = setInterval(() => {
+    if (pending !== undefined) return;
+    pending = sweep()
+      .catch(diagnose)
+      .finally(() => {
+        pending = undefined;
+      });
+  }, intervalMs);
+  return async () => {
+    clearInterval(timer);
+    await pending;
+  };
+}
+
 export async function provisionRepositoryWebhooks(
   repositories: Repositories,
   lifecycle: RepositoryCliApi,
   rateLimitGate?: RateLimitGate,
+  signal?: AbortSignal,
 ): Promise<void> {
-  if (rateLimitGate?.isBlocked()) return;
+  if (signal?.aborted || rateLimitGate?.isBlocked()) return;
   for (const repository of repositories.listRepositories()) {
+    if (signal?.aborted || rateLimitGate?.isBlocked()) break;
     try {
       const current = repositories.listRepositories().find((candidate) => candidate.id === repository.id);
       if (current === undefined || lifecycle.ensureWebhookEvents === undefined) continue;
@@ -777,7 +804,7 @@ export async function provisionRepositoryWebhooks(
         current.webhookId !== undefined ||
         (current.webhookState !== "disabled" && current.webhookState !== "enabled")
       )
-        await lifecycle.ensureWebhookEvents(policyRepository(current));
+        await lifecycle.ensureWebhookEvents(policyRepository(current), "scheduled");
     } catch (error) {
       const classified = classifyGhError(error);
       if (classified) {
@@ -794,7 +821,7 @@ export async function provisionRepositoryWebhooks(
         repository.id,
         repository.useWebhook === true ? "webhook.provision_failed" : "webhook.migration_failed",
         repository.externalId,
-        { error: error instanceof Error ? error.message : String(error) },
+        {}, // Provider diagnostics are recorded by the lifecycle, with secrets removed.
       );
     }
   }
