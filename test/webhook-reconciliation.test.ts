@@ -174,7 +174,7 @@ function webhookFixture(visibleHookExists = false, databasePath = ":memory:", gi
     };
     expect(args).not.toContain(body.config.secret);
     if (remote.rejectWrite)
-      return { exitCode: 1, stdout: JSON.stringify(body), stderr: `gh: rejected ${body.config.secret}` };
+      return { exitCode: 1, stdout: JSON.stringify(body), stderr: `gh: Not Found (HTTP 404): ${body.config.secret}` };
     if (method === "POST") {
       expect(endpoint).toBe("repos/acme/widget/hooks");
       expect(remote.exists).toBe(false);
@@ -204,6 +204,9 @@ function webhookFixture(visibleHookExists = false, databasePath = ":memory:", gi
     if (remote.wrongReceipt === "id") receipt.id += 1;
     if (remote.wrongReceipt === "unrelated") receipt.id = remote.unrelatedId;
     if (remote.wrongReceipt === "content-type") receipt.config = { ...receipt.config, content_type: "form" };
+    if (remote.wrongReceipt === "url") receipt.config = { ...receipt.config, url: "https://other.example/hook" };
+    if (remote.wrongReceipt === "inactive") receipt.active = false;
+    if (remote.wrongReceipt === "events") receipt.events = receipt.events.slice(1);
     const headers = method === "POST" ? "HTTP/2.0 201 Created\nX-Github-Request-Id: A1:B2\r\n\r\n" : "";
     return { exitCode: 0, stdout: headers + JSON.stringify(receipt), stderr: "" };
   };
@@ -441,10 +444,11 @@ test("lost webhook admin access stays degraded, retries on a bounded schedule, a
   }
 });
 
-test("a rejected webhook write never persists an echoed secret or earns verification credit", async () => {
+test("a rejected tracked PATCH never persists an echoed secret or earns verification credit", async () => {
   setSystemTime(startedAt);
   const f = webhookFixture(true);
   try {
+    f.repositories.upsertRepository({ ...f.stored(), webhookId: f.remote.id, webhookUrl });
     f.remote.rejectWrite = true;
     await f.sweep();
     expect(f.methods).toEqual(["GET", "PATCH"]);
@@ -453,6 +457,7 @@ test("a rejected webhook write never persists an echoed secret or earns verifica
     expect(JSON.stringify(f.database.sqlite.query("SELECT detail_json FROM audit_log").all())).not.toContain(
       webhookSecret,
     );
+    expect(f.repositories.hasUnresolvedWebhookMutation(repository.id)).toBe(false);
     expect(f.remote.secret).not.toBe(webhookSecret);
 
     f.remote.rejectWrite = false;
@@ -471,7 +476,7 @@ test("a timed-out webhook list never arms or dispatches a create", async () => {
   try {
     f.remote.listUnavailable = true;
     await f.sweep();
-    expect(f.repositories.hasUnresolvedWebhookCreate(repository.id)).toBe(false);
+    expect(f.repositories.hasUnresolvedWebhookMutation(repository.id)).toBe(false);
     expect(await f.lifecycle.setUseWebhook!(repository.id, false)).toBe("updated");
     expect(f.stored().webhookState).toBe("disabled");
     expect(f.methods).toEqual(["GET"]);
@@ -502,9 +507,9 @@ test("a DELETE 404 retains the exact handle until an authorized list confirms ab
   }
 });
 
-test("quota refusal after LIST releases the reserved webhook create without dispatch", async () => {
+test.each(["POST", "PATCH"] as const)("quota refusal after LIST releases reserved webhook %s", async (method) => {
   setSystemTime(startedAt);
-  const f = webhookFixture();
+  const f = webhookFixture(method === "PATCH");
   const gate = new RateLimitGate();
   const lifecycle = f.createLifecycle(webhookUrl, webhookSecret, gate);
   try {
@@ -514,7 +519,7 @@ test("quota refusal after LIST releases the reserved webhook create without disp
     };
     await f.sweep(lifecycle);
     expect(f.methods).toEqual(["GET"]);
-    expect(f.repositories.hasUnresolvedWebhookCreate(repository.id)).toBe(false);
+    expect(f.repositories.hasUnresolvedWebhookMutation(repository.id)).toBe(false);
     expect(f.stored()).toMatchObject({
       webhookState: "enable_retry",
       webhookLastError: "GitHub rate limited webhook enable",
@@ -523,7 +528,7 @@ test("quota refusal after LIST releases the reserved webhook create without disp
     setSystemTime(reopensAt);
     expect(await lifecycle.setUseWebhook!(repository.id, true)).toBe("updated");
     expect(f.stored()).toMatchObject({ webhookState: "enabled", webhookId: f.remote.id });
-    expect(f.methods).toEqual(["GET", "GET", "POST"]);
+    expect(f.methods).toEqual(["GET", "GET", method]);
   } finally {
     f.close();
   }
@@ -535,7 +540,7 @@ test("an authenticated validation rejection releases only its create attempt and
     f.remote.rejectCreate = true;
     await f.sweep();
     expect(f.stored().webhookState).toBe("enable_retry");
-    expect(f.repositories.hasUnresolvedWebhookCreate(repository.id)).toBe(false);
+    expect(f.repositories.hasUnresolvedWebhookMutation(repository.id)).toBe(false);
     expect(f.remote.exists).toBe(false);
     f.remote.rejectCreate = false;
     expect(await f.lifecycle.setUseWebhook!(repository.id, true)).toBe("updated");
@@ -546,7 +551,12 @@ test("an authenticated validation rejection releases only its create attempt and
   }
 });
 
-test.each(["OFF", "remove"] as const)("%s retires only the exact former hook after restart", async (action) => {
+test.each([
+  ["OFF", "POST"],
+  ["remove", "POST"],
+  ["OFF", "PATCH"],
+  ["remove", "PATCH"],
+] as const)("%s retires only the exact former hook after lost %s and restart", async (action, method) => {
   setSystemTime(startedAt);
   const directory = mkdtempSync(join(tmpdir(), "parang-hook-replacement-"));
   const f = webhookFixture(false, join(directory, "storage.sqlite"), "github.com");
@@ -555,14 +565,19 @@ test.each(["OFF", "remove"] as const)("%s retires only the exact former hook aft
     await f.sweep();
     const priorId = f.remote.id;
     expect(f.stored()).toMatchObject({ webhookId: priorId, webhookState: "enabled" });
-    f.remote.exists = false;
     f.remote.absentTrackedHookId = priorId;
-    f.remote.loseCreateResponse = true;
+    if (method === "POST") {
+      f.remote.exists = false;
+      f.remote.loseCreateResponse = true;
+    } else {
+      f.remote.id += 1;
+      f.remote.losePatchResponse = true;
+    }
     setSystemTime(startedAt + 15 * minute);
     await f.sweep();
     expect(f.remote.id).not.toBe(priorId);
     expect(f.stored().webhookId).toBe(priorId);
-    expect(f.repositories.hasUnresolvedWebhookCreate(repository.id)).toBe(true);
+    expect(f.repositories.hasUnresolvedWebhookMutation(repository.id)).toBe(true);
     f.reopen();
     const lifecycle = f.createLifecycle();
     if (action === "remove") {
@@ -573,30 +588,44 @@ test.each(["OFF", "remove"] as const)("%s retires only the exact former hook aft
     }
     expect(f.stored().webhookId).toBeUndefined();
     expect(f.stored().webhookState).toBe("cleanup_pending");
-    expect(f.repositories.hasUnresolvedWebhookCreate(repository.id)).toBe(true);
+    expect(f.repositories.hasUnresolvedWebhookMutation(repository.id)).toBe(true);
     expect(f.remote.exists).toBe(true);
-    expect(f.methods).toEqual(["GET", "POST", "GET", "POST", "DELETE", "GET"]);
+    expect(f.methods).toEqual(["GET", "POST", "GET", method, "DELETE", "GET"]);
     expect(f.scopedRequests).toEqual([
       ["DELETE", `repos/acme/widget/hooks/${priorId}`, "github.com"],
       ["GET", "repos/acme/widget/hooks?per_page=100", "github.com"],
     ]);
     expect(await lifecycle.setUseWebhook!(repository.id, false)).toBe("pending");
-    expect(f.methods).toEqual(["GET", "POST", "GET", "POST", "DELETE", "GET"]);
+    expect(f.methods).toEqual(["GET", "POST", "GET", method, "DELETE", "GET"]);
   } finally {
     f.close();
     rmSync(directory, { recursive: true, force: true });
   }
 });
 
-test.each(["receipt first", "retirement first"] as const)("retaining a replacement is safe with %s", (ordering) => {
+test.each([
+  ["POST", "receipt first"],
+  ["POST", "retirement first"],
+  ["PATCH", "receipt first"],
+  ["PATCH", "retirement first"],
+] as const)("retaining a %s replacement is safe with %s", (method, ordering) => {
   const database = new ParangDatabase(":memory:");
   const repositories = new Repositories(database);
   const id = repository.id;
   try {
     repositories.createRepository({ ...repository, githubHost: "github.com", webhookId: 7, webhookUrl });
     const on = repositories.webhookIntentVersion(id)!;
-    const token = repositories.reserveWebhookCreate(id, on, webhookUrl, 7, webhookUrl)!;
+    const target = method === "PATCH" ? 8 : null;
+    expect(repositories.reserveWebhookMutation(id, on, webhookUrl, 7, 7, webhookUrl)).toBeUndefined();
+    const token = repositories.reserveWebhookMutation(id, on, webhookUrl, target, 7, webhookUrl)!;
     expect(token).toBeDefined();
+    repositories.rejectWebhookMutation(id, "wrong-token");
+    expect(repositories.hasUnresolvedWebhookMutation(id)).toBe(true);
+    expect(repositories.retainWebhookMutation(id, "wrong-token", target, 8, webhookUrl)).toBe(false);
+    expect(repositories.retainWebhookMutation(id, token, target === null ? 8 : null, 8, webhookUrl)).toBe(false);
+    expect(repositories.retainWebhookMutation(id, token, target, 8, "https://other.example/hook")).toBe(false);
+    if (method === "PATCH") expect(repositories.retainWebhookMutation(id, token, target, 9, webhookUrl)).toBe(false);
+    expect(repositories.getRepository(id)?.webhookId).toBe(7);
     repositories.setUseWebhookIntent(id, false);
     const off = repositories.webhookIntentVersion(id)!;
     expect(repositories.readPendingWebhookPredecessor(id, on, "github.com")).toBeUndefined();
@@ -606,16 +635,17 @@ test.each(["receipt first", "retirement first"] as const)("retaining a replaceme
     // ON arrives after the exact predecessor DELETE was admitted under OFF.
     repositories.setUseWebhookIntent(id, true);
     if (ordering === "receipt first") {
-      expect(repositories.retainCreatedWebhook(id, token, 8, webhookUrl)).toBe(true);
+      expect(repositories.retainWebhookMutation(id, token, target, 8, webhookUrl)).toBe(true);
       expect(repositories.retirePendingWebhookPredecessor(id, predecessor)).toBe(false);
     } else {
       expect(repositories.retirePendingWebhookPredecessor(id, predecessor)).toBe(true);
-      expect(repositories.hasUnresolvedWebhookCreate(id)).toBe(true);
+      expect(repositories.hasUnresolvedWebhookMutation(id)).toBe(true);
       expect(repositories.getRepository(id)?.webhookId).toBeUndefined();
-      expect(repositories.retainCreatedWebhook(id, token, 8, webhookUrl)).toBe(true);
+      expect(repositories.retainWebhookMutation(id, token, target, 8, webhookUrl)).toBe(true);
     }
     expect(repositories.getRepository(id)).toMatchObject({ useWebhook: true, webhookState: "enabling", webhookId: 8 });
-    expect(repositories.hasUnresolvedWebhookCreate(id)).toBe(false);
+    expect(repositories.hasUnresolvedWebhookMutation(id)).toBe(false);
+    expect(repositories.retainWebhookMutation(id, token, target, 8, webhookUrl)).toBe(false);
   } finally {
     database.close();
   }
@@ -628,7 +658,7 @@ test("an ID already observed on another hook never gains DELETE authority", asyn
     f.remote.unrelatedId = 19;
     f.remote.wrongReceipt = "unrelated";
     await f.sweep();
-    expect(f.repositories.hasUnresolvedWebhookCreate(repository.id)).toBe(true);
+    expect(f.repositories.hasUnresolvedWebhookMutation(repository.id)).toBe(true);
     expect(f.stored().webhookId).toBeUndefined();
     f.reopen();
     expect(await f.createLifecycle().setUseWebhook!(repository.id, false)).toBe("pending");
@@ -682,6 +712,50 @@ test("lost PATCH response for an untracked hook leaves explicit OFF cleanup pend
   }
 });
 
+test.each([
+  "content-type",
+  "url",
+  "inactive",
+  "events",
+  "id",
+] as const)("invalid adoption PATCH receipt (%s) leaves the target outside cleanup custody", async (badReceipt) => {
+  const f = webhookFixture(true);
+  try {
+    const hookId = f.remote.id;
+    f.remote.wrongReceipt = badReceipt;
+    expect(await f.lifecycle.setUseWebhook!(repository.id, true)).toBe("pending");
+    expect(f.remote).toMatchObject({ id: hookId, exists: true, secret: webhookSecret });
+    expect(f.stored().webhookState).toBe("enable_retry");
+    expect(f.repositories.hasUnresolvedWebhookMutation(repository.id)).toBe(true);
+    expect(await f.lifecycle.setUseWebhook!(repository.id, false)).toBe("pending");
+    expect(f.stored().webhookState).toBe("cleanup_pending");
+    expect(f.stored().webhookId).toBeUndefined();
+    expect(f.stored().webhookUrl).toBeUndefined();
+    expect(f.methods).toEqual(["GET", "PATCH"]);
+  } finally {
+    f.close();
+  }
+});
+
+test("a dispatched adoption PATCH with a plain HTTP status remains unresolved", async () => {
+  const f = webhookFixture(true);
+  try {
+    f.remote.rejectWrite = true;
+    expect(await f.lifecycle.setUseWebhook!(repository.id, true)).toBe("pending");
+    expect(f.repositories.hasUnresolvedWebhookMutation(repository.id)).toBe(true);
+    f.remote.rejectWrite = false;
+    expect(await f.lifecycle.setUseWebhook!(repository.id, true)).toBe("pending");
+    expect(await f.lifecycle.setUseWebhook!(repository.id, false)).toBe("pending");
+    expect(f.stored().webhookState).toBe("cleanup_pending");
+    expect(f.stored().webhookId).toBeUndefined();
+    expect(f.stored().webhookUrl).toBeUndefined();
+    expect(f.methods).toEqual(["GET", "PATCH"]);
+    expect(f.remote.exists).toBe(true);
+  } finally {
+    f.close();
+  }
+});
+
 test("OFF during LIST stops stale PATCH of an untracked hook", async () => {
   const f = webhookFixture(true);
   const listing = Promise.withResolvers<void>();
@@ -703,6 +777,7 @@ test("OFF during LIST stops stale PATCH of an untracked hook", async () => {
     await sweep;
     expect(await turningOff).toBe("updated");
     expect(f.stored().webhookState).toBe("disabled");
+    expect(f.repositories.hasUnresolvedWebhookMutation(repository.id)).toBe(false);
     expect(f.methods).toEqual(["GET"]);
     expect(f.remote.exists).toBe(true);
   } finally {
@@ -719,7 +794,7 @@ test("incoherent write receipts do not enable a hook or move custody to the wron
     await f.sweep();
     const id = f.remote.id;
     expect(f.stored()).toMatchObject({ webhookId: id, webhookState: "enable_retry" });
-    expect(f.repositories.hasUnresolvedWebhookCreate(repository.id)).toBe(false);
+    expect(f.repositories.hasUnresolvedWebhookMutation(repository.id)).toBe(false);
     f.remote.wrongReceipt = "id";
     expect(await f.lifecycle.setUseWebhook!(repository.id, true)).toBe("pending");
     expect(f.stored()).toMatchObject({ webhookId: id, webhookState: "enable_retry" });
@@ -750,7 +825,7 @@ for (const remove of [false, true]) {
           throw new Error("expected webhook create");
         }),
       ]);
-      expect(f.repositories.hasUnresolvedWebhookCreate(repository.id)).toBe(true);
+      expect(f.repositories.hasUnresolvedWebhookMutation(repository.id)).toBe(true);
       const turningOff = remove ? f.lifecycle.remove(repository.id) : f.lifecycle.setUseWebhook!(repository.id, false);
       release.resolve();
       await sweep;
@@ -790,6 +865,7 @@ test.each(["owner", "host"] as const)("late exact PATCH cannot grant custody aft
       }),
     ]);
     expect(f.methods).toEqual(["GET", "PATCH"]);
+    expect(f.repositories.hasUnresolvedWebhookMutation(repository.id)).toBe(true);
     const original = f.stored();
     expect(original.webhookId).toBeUndefined();
     expect(original.webhookUrl).toBeUndefined();
@@ -817,11 +893,14 @@ test.each(["owner", "host"] as const)("late exact PATCH cannot grant custody aft
     expect({ webhookId, retainedUrl, outcome, methods: f.methods, oldHookExists: f.remote.exists }).toEqual({
       webhookId: undefined,
       retainedUrl: undefined,
-      outcome: "updated",
+      outcome: "pending",
       methods: ["GET", "PATCH"],
       oldHookExists: true,
     });
-    expect(f.stored()).toMatchObject({ ...nextScope, useWebhook: false, webhookState: "disabled" });
+    expect(f.stored()).toMatchObject({ ...nextScope, useWebhook: false, webhookState: "cleanup_pending" });
+    expect(f.stored().webhookId).toBeUndefined();
+    expect(f.stored().webhookUrl).toBeUndefined();
+    expect(f.repositories.hasUnresolvedWebhookMutation(repository.id)).toBe(true);
   } finally {
     release.resolve();
     await pending;

@@ -203,10 +203,10 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
     }
     return { url: webhookUrl, secret: webhookSecret };
   };
-  class UnresolvedWebhookCreateError extends Error {}
+  class UnresolvedWebhookMutationError extends Error {}
   const webhookFailureMessage = (error: unknown, phase: "preflight" | "enable" | "remove"): string => {
-    if (error instanceof UnresolvedWebhookCreateError)
-      return "Previous GitHub webhook create outcome is unknown; reconciliation remains pending";
+    if (error instanceof UnresolvedWebhookMutationError)
+      return "Previous GitHub webhook mutation outcome is unknown; reconciliation remains pending";
     if (error instanceof GhWebhookRequestError) return error.message;
     if (error instanceof GhRateLimitedError) return `GitHub rate limited webhook ${phase}`;
     if (phase === "enable" && (webhookUrl.length === 0 || webhookSecret.length === 0))
@@ -468,7 +468,7 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
     )
       return "updated";
     try {
-      if (options.repositories.hasUnresolvedWebhookCreate(repositoryId)) {
+      if (options.repositories.hasUnresolvedWebhookMutation(repositoryId)) {
         if (!attemptedIntent && removePullRequestWebhooks !== undefined) {
           const predecessor = options.repositories.readPendingWebhookPredecessor(
             repositoryId,
@@ -484,7 +484,7 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
             options.repositories.retirePendingWebhookPredecessor(repositoryId, predecessor);
           }
         }
-        throw new UnresolvedWebhookCreateError();
+        throw new UnresolvedWebhookMutationError();
       }
       if (attemptedIntent) {
         if (!current.enabled) return "updated";
@@ -503,27 +503,28 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
             ? proof
             : undefined;
         if (reusable !== undefined && nowMs < reusable.verifiedAt + WEBHOOK_VERIFY_INTERVAL_MS) return "updated";
-        let createdHookId: number | undefined;
+        let retainedHookId: number | undefined;
         const guards: WebhookMutationGuards = {
-          reserveCreate() {
-            const token = options.repositories.reserveWebhookCreate(
+          reserveMutation(targetHookId) {
+            const token = options.repositories.reserveWebhookMutation(
               repositoryId,
               intentVersion,
               url,
+              targetHookId,
               trackedHook?.id,
               current.webhookUrl,
             );
-            if (token === undefined) throw new Error("Webhook create intent is no longer current");
+            if (token === undefined) throw new Error("Webhook mutation intent is no longer current");
             return {
               retain(id) {
-                if (!options.repositories.retainCreatedWebhook(repositoryId, token, id, url))
-                  throw new UnresolvedWebhookCreateError();
-                createdHookId = id;
+                if (!options.repositories.retainWebhookMutation(repositoryId, token, targetHookId, id, url))
+                  throw new UnresolvedWebhookMutationError();
+                retainedHookId = id;
               },
-              reject: () => options.repositories.rejectWebhookCreate(repositoryId, token),
+              reject: () => options.repositories.rejectWebhookMutation(repositoryId, token),
             };
           },
-          assertCanPatch() {
+          assertCanPatchTracked() {
             if (!options.repositories.canPatchWebhook(repositoryId, intentVersion, trackedHook?.id, current.webhookUrl))
               throw new Error("Webhook patch intent is no longer current");
           },
@@ -551,8 +552,8 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
               { id: hook.id, url },
               {
                 intentVersion,
-                hookId: createdHookId ?? trackedHook?.id,
-                hookUrl: createdHookId === undefined ? current.webhookUrl : url,
+                hookId: retainedHookId ?? trackedHook?.id,
+                hookUrl: retainedHookId === undefined ? current.webhookUrl : url,
               },
             )
           : options.repositories.webhookIntentVersion(repositoryId) === intentVersion;
@@ -582,7 +583,7 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
       verifiedWebhooks.delete(repositoryId);
       recordWebhookFailure(
         repositoryId,
-        options.repositories.hasUnresolvedWebhookCreate(repositoryId) ? new UnresolvedWebhookCreateError() : error,
+        options.repositories.hasUnresolvedWebhookMutation(repositoryId) ? new UnresolvedWebhookMutationError() : error,
         attemptedIntent ? "enable" : "remove",
         intentVersion,
       );

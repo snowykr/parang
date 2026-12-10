@@ -4219,13 +4219,17 @@ ALTER TABLE controller_worktree_custody_v1 ADD COLUMN operator_release_quarantin
   {
     version: 111,
     sql: `
-CREATE TABLE webhook_create_attempts (
+CREATE TABLE webhook_mutation_attempts (
   repository_id TEXT PRIMARY KEY NOT NULL REFERENCES repositories(id) ON DELETE RESTRICT,
   token TEXT NOT NULL UNIQUE,
   repository_scope TEXT NOT NULL,
   destination_digest TEXT NOT NULL CHECK (length(destination_digest) = 64),
   previous_hook_id INTEGER,
-  previous_hook_url TEXT
+  previous_hook_url TEXT,
+  -- NULL is POST; an exact untracked hook ID is an adoption PATCH.
+  target_hook_id INTEGER CHECK (target_hook_id IS NULL OR
+    (typeof(target_hook_id) = 'integer' AND target_hook_id BETWEEN 1 AND 9007199254740991
+      AND target_hook_id IS NOT previous_hook_id))
 );
 `,
   },

@@ -169,8 +169,8 @@ async function runWebhook(
 }
 
 export interface WebhookMutationGuards {
-  reserveCreate(): { retain(hookId: number): void; reject(): void };
-  assertCanPatch(): void;
+  reserveMutation(targetHookId: number | null): { retain(hookId: number): void; reject(): void };
+  assertCanPatchTracked(): void;
 }
 
 function parseWebhookCreateResponse(stdout: string): { status: number; body: string } | undefined {
@@ -294,17 +294,18 @@ export async function reconcilePullRequestWebhook(
     existingId === undefined
       ? ["api", endpoint, "--method", "POST", "--input", "-", "--include"]
       : ["api", `${endpoint}/${existingId}`, "--method", "PATCH", "--input", "-"];
-  if (existingId !== undefined) guards?.assertCanPatch();
-  const create = existingId === undefined ? guards?.reserveCreate() : undefined;
+  if (tracked !== undefined) guards?.assertCanPatchTracked();
+  // A URL match does not confer custody unless the exact adoption receipt is validated.
+  const attempt = tracked === undefined ? guards?.reserveMutation(existingId ?? null) : undefined;
   const result = await runWebhook(
     run,
     existingId === undefined ? "create" : "update",
     args,
     body,
-    create === undefined
+    attempt === undefined
       ? undefined
       : (error, dispatched) => {
-          if (!dispatched || webhookCreateWasRejected(error)) create.reject();
+          if (!dispatched || (existingId === undefined && webhookCreateWasRejected(error))) attempt.reject();
         },
   );
   const response = existingId === undefined ? parseWebhookCreateResponse(result.stdout) : undefined;
@@ -315,7 +316,7 @@ export async function reconcilePullRequestWebhook(
     const id = number(receipt.id, "id");
     if (id < 1 || id === previous?.id || hooks.some((hook) => hook.id === id))
       throw new Error("GitHub webhook create receipt contradicts the observed hook identities");
-    create?.retain(id);
+    attempt?.retain(id);
   }
   const hook = parseWebhook(receipt);
   if (
@@ -326,5 +327,6 @@ export async function reconcilePullRequestWebhook(
     !hasExactWebhookEvents(hook.events)
   )
     throw new Error("GitHub webhook mutation did not return the requested configuration");
+  if (existingId !== undefined) attempt?.retain(hook.id);
   return { hook, applied: true };
 }
