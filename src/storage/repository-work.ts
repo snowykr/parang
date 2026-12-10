@@ -4856,7 +4856,13 @@ export class RepositoryWork extends RepositoryLifecycle {
    * tokens and controller internals so status cannot expose execution authority.
    */
   dashboardStatus(): DashboardStatus {
-    return { ...this.readDashboardStatus(true), reviewActivity: this.dashboardReviewActivity() };
+    const sqlite = this.database.sqlite;
+    const read = (): DashboardStatus => ({
+      ...this.readDashboardStatus(true),
+      reviewActivity: this.dashboardReviewActivity(),
+    });
+    // Keep both projections on the same snapshot without taking the WAL writer lock.
+    return sqlite.inTransaction ? read() : sqlite.transaction(read).deferred();
   }
 
   private dashboardReviewActivity(): DashboardReviewActivity {
@@ -5839,7 +5845,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         .query<{ id: string }, [string]>("SELECT id FROM repositories WHERE id = ?")
         .get(repositoryId);
       if (!repository) return "not_found";
-      const projected = this.dashboardStatus().cards.filter(
+      const projected = this.readDashboardStatus(true).cards.filter(
         (card): card is DashboardCompletedCard =>
           card.kind === "COMPLETED" &&
           card.lane === "Completed" &&

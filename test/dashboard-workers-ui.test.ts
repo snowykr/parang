@@ -91,6 +91,27 @@ test("the single admission switch sends a revision-fenced patch and rolls back o
   );
 });
 
+test("acknowledged worker admission changes refresh the drain banner", async () => {
+  const { app, cards } = await workers();
+  const banner = app.document.querySelector<HTMLElement>("#disabled-environment-drain")!;
+  const admission = workerCard(cards, "WSL").querySelector<HTMLInputElement>("[data-worker-action=admission]")!;
+  expect(banner.hidden).toBeFalse();
+  expect(banner.textContent).toContain("WSL disabled");
+
+  admission.checked = true;
+  admission.dispatchEvent(new app.window.Event("change", { bubbles: true }));
+  await app.settle();
+  expect(admission.checked).toBeTrue();
+  expect(banner.hidden).toBeTrue();
+
+  admission.checked = false;
+  admission.dispatchEvent(new app.window.Event("change", { bubbles: true }));
+  await app.settle();
+  expect(admission.checked).toBeFalse();
+  expect(banner.hidden).toBeFalse();
+  expect(banner.textContent).toContain("WSL disabled");
+});
+
 test("a dirty worker draft survives polling, preserves focus and does not rewrite the saved baseline", async () => {
   const { app, cards } = await workers();
   const card = workerCard(cards, "WSL");

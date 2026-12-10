@@ -1,5 +1,9 @@
-import { expect, test } from "bun:test";
+import type { SQLQueryBindings } from "bun:sqlite";
+import { expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createDashboardControls, createReviewIngress } from "../src/cli/daemon/run.js";
 import { policyReviewConfigId } from "../src/cli/policy-identity.js";
 import { createProductionRepositoryCliApi } from "../src/cli/repository-api.js";
@@ -2693,6 +2697,72 @@ test("overview separates six active reviews from five queued retries and clears 
     database.close();
   }
 });
+
+test("dashboard queue and activity share a snapshot across a concurrent claim", () => {
+  const directory = mkdtempSync(join(tmpdir(), "parang-dashboard-snapshot-"));
+  const path = join(directory, "state.sqlite");
+  const reader = new ParangDatabase(path);
+  const writer = ParangDatabase.openExisting(path);
+  try {
+    expect(reader.sqlite.query("PRAGMA journal_mode").get()).toEqual({ journal_mode: "wal" });
+    writer.sqlite.exec("PRAGMA busy_timeout = 0");
+    const dashboard = new Repositories(reader);
+    const worker = new Repositories(writer);
+    const repository: RepositoryConfig = {
+      id: "repo",
+      provider: "github",
+      externalId: "acme/widget",
+      owner: "acme",
+      name: "widget",
+      defaultBranch: "main",
+      enabled: true,
+    };
+    seedRepositories(worker, [repository]);
+    markLocalReady(worker);
+    const queued = worker.recordCiAndEnqueue(
+      repository.id,
+      1,
+      "a".repeat(40),
+      "PASSED",
+      undefined,
+      reviewJobIdentity("b".repeat(40), repository),
+    );
+    if (!queued) throw new Error("Expected a queued review");
+
+    const query = reader.sqlite.query.bind(reader.sqlite);
+    let writerFinished = false;
+    const activityBoundary = spyOn(reader.sqlite, "query").mockImplementation(
+      <Row, Params extends SQLQueryBindings | SQLQueryBindings[]>(sql: string) => {
+        if (sql.startsWith("WITH live_claims AS (")) {
+          // The queue has already been read; commit the claim before the real activity query runs.
+          expect(worker.claimNextReviewJob()).toMatchObject({ id: queued.id, state: "RUNNING" });
+          expect(writer.sqlite.inTransaction).toBeFalse();
+          writerFinished = true;
+        }
+        return query<Row, Params>(sql);
+      },
+    );
+    try {
+      const first = dashboard.dashboardStatus();
+      expect(writerFinished).toBeTrue();
+      expect(first.queueDepth).toBe(1);
+      expect(first.jobs).toMatchObject([{ id: queued.id, state: "QUEUED" }]);
+      expect(first.reviewActivity).toEqual(emptyDashboardStatus.reviewActivity);
+    } finally {
+      activityBoundary.mockRestore();
+    }
+
+    expect(reader.sqlite.inTransaction).toBeFalse();
+    const next = dashboard.dashboardStatus();
+    expect(next.queueDepth).toBe(0);
+    expect(next.jobs).toMatchObject([{ id: queued.id, state: "RUNNING" }]);
+    expect(next.reviewActivity).toEqual({ ...emptyDashboardStatus.reviewActivity, starting: 1 });
+  } finally {
+    writer.close();
+    reader.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+}, 15_000);
 
 test("dashboard activity excludes preparation, uncertain stop, drained and unplaced claims", () => {
   const database = new ParangDatabase(":memory:");

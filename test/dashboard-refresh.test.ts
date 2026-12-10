@@ -296,6 +296,7 @@ async function makeWorkerHarness() {
     createElement: (name: string) => new WorkerElement(name, document),
   };
   const confirmations: string[] = [];
+  const overviewRefreshes: boolean[] = [];
   const nodes = new Map<string, WorkerElement>();
   const node = (id: string) => {
     let element = nodes.get(id);
@@ -367,6 +368,7 @@ async function makeWorkerHarness() {
     "uiTime",
     "uiSwitch",
     "confirmDialog",
+    "refresh",
     `${script.slice(say, call)}${script.slice(json, busy)}${script.slice(start, end)};return refreshEnvironments;`,
   )(
     document,
@@ -383,8 +385,11 @@ async function makeWorkerHarness() {
     uiTime,
     uiSwitch,
     confirmDialog,
+    (force: boolean) => {
+      overviewRefreshes.push(force);
+    },
   ) as Refresh;
-  return { refresh, requests, node, document, confirmations };
+  return { refresh, requests, node, document, confirmations, overviewRefreshes };
 }
 
 const localWorker: DashboardComputeEnvironment = {
@@ -554,7 +559,7 @@ test("environment polling rejects stale replies and preserves dirty form nodes w
 });
 
 test.each(["failed", "superseded"])("Disable acknowledgement survives a %s worker list refresh", async (outcome) => {
-  const { refresh, requests, node } = await makeWorkerHarness();
+  const { refresh, requests, node, overviewRefreshes } = await makeWorkerHarness();
   const initial = refresh();
   requests[0]!.resolve(workerSnapshot([sshWorker]));
   await initial;
@@ -582,6 +587,7 @@ test.each(["failed", "superseded"])("Disable acknowledgement survives a %s worke
   }
   for (let tick = 0; tick < 4; tick++) await Promise.resolve();
   expect(workerStatus(card, "worker-feedback").textContent).toContain("Admission disabled.");
+  expect(overviewRefreshes).toEqual([true]);
   expect(admission.checked).toBeFalse();
   admission.checked = true;
   admission.onchange!();
