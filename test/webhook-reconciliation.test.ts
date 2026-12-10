@@ -103,6 +103,7 @@ const minute = 60_000;
 const startedAt = Date.parse("2026-12-04T02:00:00.000Z");
 const webhookUrl = "https://parang.example/webhook";
 const webhookSecret = "fixture-webhook-secret";
+const githubToken = "fixture-token";
 const desiredEvents = ["pull_request", "pull_request_review", "check_run", "check_suite"];
 
 function webhookFixture(visibleHookExists = false, databasePath = ":memory:", githubHost?: string) {
@@ -119,6 +120,7 @@ function webhookFixture(visibleHookExists = false, databasePath = ":memory:", gi
     admin: true,
     rejectWrite: false,
     loseCreateResponse: false,
+    losePatchResponse: false,
     rejectCreate: false,
     unrelatedId: 0,
     wrongReceipt: "",
@@ -130,13 +132,15 @@ function webhookFixture(visibleHookExists = false, databasePath = ":memory:", gi
     beforeWrite: async () => {},
   };
   const methods: string[] = [];
+  const requests: [method: string, endpoint: string][] = [];
   const scopedRequests: string[][] = [];
   const runner: CommandRunner = async ({ args, stdin }) => {
     const method = args[args.indexOf("--method") + 1]!;
-    const endpoint = args[1];
+    const endpoint = args[1]!;
     methods.push(method);
+    requests.push([method, endpoint]);
     const hostnameIndex = args.indexOf("--hostname");
-    if (hostnameIndex !== -1) scopedRequests.push([method, endpoint!, args[hostnameIndex + 1]!]);
+    if (hostnameIndex !== -1) scopedRequests.push([method, endpoint, args[hostnameIndex + 1]!]);
     if (endpoint === "user" && remote.preflightFailure !== "")
       return { exitCode: 1, stdout: "", stderr: `gh: HTTP 403: ${remote.preflightFailure}` };
     if (!remote.admin) return { exitCode: 1, stdout: "", stderr: `gh: Forbidden (HTTP 403): ${webhookSecret}` };
@@ -194,7 +198,7 @@ function webhookFixture(visibleHookExists = false, databasePath = ":memory:", gi
     const { secret, ...config } = body.config;
     remote.config = config;
     remote.secret = secret;
-    if (method === "POST" && remote.loseCreateResponse)
+    if ((method === "POST" && remote.loseCreateResponse) || (method === "PATCH" && remote.losePatchResponse))
       return { exitCode: 1, stdout: "", stderr: "connection closed without response" };
     const receipt = response();
     if (remote.wrongReceipt === "id") receipt.id += 1;
@@ -207,7 +211,7 @@ function webhookFixture(visibleHookExists = false, databasePath = ":memory:", gi
     createProductionRepositoryCliApi({
       config: { providers: {} },
       repositories,
-      gateway: createGhGateway({ kind: "github_user", token: "fixture-token" }, runner, {}, gate),
+      gateway: createGhGateway({ kind: "github_user", token: githubToken }, runner, {}, gate),
       webhookUrl: url,
       webhookSecret: secret,
     });
@@ -221,6 +225,7 @@ function webhookFixture(visibleHookExists = false, databasePath = ":memory:", gi
     },
     remote,
     methods,
+    requests,
     scopedRequests,
     lifecycle,
     createLifecycle,
@@ -629,6 +634,48 @@ test("an ID already observed on another hook never gains DELETE authority", asyn
     expect(await f.createLifecycle().setUseWebhook!(repository.id, false)).toBe("pending");
     expect(f.stored().webhookState).toBe("cleanup_pending");
     expect(f.methods).toEqual(["GET", "POST"]);
+  } finally {
+    f.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("lost PATCH response for an untracked hook leaves explicit OFF cleanup pending after restart", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "parang-hook-adoption-"));
+  const f = webhookFixture(true, join(directory, "storage.sqlite"));
+  try {
+    const hookId = f.remote.id;
+    expect(f.remote.exists).toBe(true);
+    expect(f.remote.config.url).toBe(webhookUrl);
+    expect(f.remote.secret).not.toBe(webhookSecret);
+    expect(f.stored().webhookId).toBeUndefined();
+    expect(f.stored().webhookUrl).toBeUndefined();
+
+    f.remote.losePatchResponse = true;
+    await f.sweep();
+    const enableError = f.stored().webhookLastError;
+    f.reopen();
+    const off = await f.createLifecycle().setUseWebhook!(repository.id, false);
+    const stored = f.stored();
+
+    expect(f.requests).toEqual([
+      ["GET", "repos/acme/widget/hooks?per_page=100"],
+      ["PATCH", `repos/acme/widget/hooks/${hookId}`],
+    ]);
+    expect(f.remote).toMatchObject({ id: hookId, exists: true, secret: webhookSecret });
+    expect(enableError).toBeDefined();
+    const diagnostics = JSON.stringify({
+      enableError,
+      offError: stored.webhookLastError,
+      audit: f.database.sqlite.query("SELECT detail_json FROM audit_log").all(),
+    });
+    expect(diagnostics).not.toContain(webhookSecret);
+    expect(diagnostics).not.toContain(githubToken);
+    expect({ off, useWebhook: stored.useWebhook, state: stored.webhookState }).toEqual({
+      off: "pending",
+      useWebhook: false,
+      state: "cleanup_pending",
+    });
   } finally {
     f.close();
     rmSync(directory, { recursive: true, force: true });
