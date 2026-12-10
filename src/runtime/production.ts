@@ -978,12 +978,15 @@ async function createProductionRoleRuntime(
     for (const candidate of terminalCandidates.filter((terminal) => terminal.inactiveCard).slice(0, 100))
       candidates.set(candidate.pullRequestNumber, candidate.headSha);
     const repositorySnapshots = storedSnapshots.filter((snapshot) => snapshot.repositoryId === repository.id);
+    const repo = { owner: repository.owner, repo: repository.name };
+    // Reuse candidate metadata only in this sweep. The exact PR read below still establishes closure and head.
+    const openPullRequests = scope === "all" ? await gateway.listOpenPullRequests?.(repo) : undefined;
     // Then every candidate that is no longer open, newest first: one listing of the
     // open pull requests shows which merged or closed, so a fresh merge leaves the
     // dashboard on the next pass however long the backlog behind it is.
     if (gateway.listOpenPullRequestNumbers) {
       const open = new Set(
-        await gateway.listOpenPullRequestNumbers({ owner: repository.owner, repo: repository.name }),
+        openPullRequests?.map((pullRequest) => pullRequest.number) ?? (await gateway.listOpenPullRequestNumbers(repo)),
       );
       const ended = [
         ...terminalCandidates.map((candidate) => ({
@@ -1008,9 +1011,9 @@ async function createProductionRoleRuntime(
       }
     }
     const candidateClasses: Array<Array<readonly [number, string]>> = [];
-    if (scope === "all" && gateway.listOpenPullRequests) {
+    if (openPullRequests !== undefined) {
       candidateClasses.push(
-        (await gateway.listOpenPullRequests({ owner: repository.owner, repo: repository.name }))
+        openPullRequests
           .filter((pr) => relevantCandidate(repository, pr))
           .map((pullRequest) => [pullRequest.number, pullRequest.headSha] as const),
       );
@@ -1029,7 +1032,7 @@ async function createProductionRoleRuntime(
       );
     if (scope === "all" && gateway.listReviewedByMePullRequests) {
       candidateClasses.push(
-        (await gateway.listReviewedByMePullRequests({ owner: repository.owner, repo: repository.name })).map(
+        (await gateway.listReviewedByMePullRequests(repo)).map(
           (pullRequest) => [pullRequest.number, pullRequest.headSha] as const,
         ),
       );
