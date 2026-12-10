@@ -9215,19 +9215,19 @@ test.each([
       { pullRequestNumber: 8, headSha: secondHead },
       { pullRequestNumber: 9, headSha },
     ]);
-    expect(reads.listings).toBe(2);
+    expect(batch.get(`9:${headSha}`)?.requestAuthority).toBeUndefined();
+    expect(reads.listings).toBe(3);
     expect(reads.current).toEqual([7, 7, 8, 8, 9, 9]);
     expect(reads.ci).toEqual([7, 8, 9]);
-    expect(batch.get(`9:${headSha}`)).toMatchObject({ requestAuthority: "assignment", requestEpoch: requestAt(9) });
     const observation = batch.get(`8:${secondHead}`)!;
     expect(observation.baseSha).toBe(secondBase);
     if (scenario === "new_assignment") {
       expect(observation).toMatchObject({ requestAuthority: "assignment", requestEpoch: requestAt(8) });
       expect(observation.autoSelfReviewUserId).toBeUndefined();
-      expect(reads.timeline).toEqual([7, 8, 9]);
+      expect(reads.timeline).toEqual([7, 8]);
     } else if (scenario === "author") {
       expect(observation.requestAuthority).toBeUndefined();
-      expect(reads.reviews).toEqual([7, 9]);
+      expect(reads.reviews).toEqual([7]);
     } else {
       expect(observation).toMatchObject({ requestAuthority: "auto_self", requestEpoch: selfEpoch(8, secondHead) });
     }
