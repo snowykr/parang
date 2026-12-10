@@ -112,7 +112,8 @@ export { makeAutoSelfReviewEpoch } from "../storage/repository-types.js";
 export { bunCommandRunner, MAX_COMMAND_STDIN_BYTES } from "./production-command.js";
 
 /** Active analysis sessions observe PR closure, never remote publication success. */
-export const REMOTE_REVIEW_OBSERVATION_INTERVAL_MS = 60_000;
+export const REMOTE_REVIEW_OBSERVATION_INTERVAL_MS = 120_000;
+const LOCAL_REVIEW_OBSERVATION_INTERVAL_MS = 60_000;
 
 /** Wall-clock deadline of one review session (`PARANG_REVIEW_DEADLINE_MINUTES`). */
 export const DEFAULT_REVIEW_DEADLINE_MINUTES = 60;
@@ -1670,9 +1671,8 @@ async function createProductionRoleRuntime(
         );
       if (job.policyDigest !== undefined && job.policyDigest !== policyDigest)
         return detailFailure("controller_policy_changed", "Review policy changed after admission.", "stale_policy");
-      // The review signal is wired before the first review-path read, and every
-      // read below - admission, remote poll, post-race confirmation, publication
-      // preflight - is issued through this one gateway.
+      // Bind review-path reads to the claim before admission. The remote closure
+      // monitor also stops when compute settles; it uses the same host rate gate.
       const jobSignal = job.claimToken === undefined ? undefined : activeJobAborters.get(job.claimToken)?.signal;
       const reviewAborter = new AbortController();
       const abortReview = (): void =>
@@ -2201,29 +2201,43 @@ async function createProductionRoleRuntime(
         }
         const pullRequestUrl = `https://${identityHost}/${repository.owner}/${repository.name}/pull/${job.pullRequestNumber}`;
         const pollingAborter = new AbortController();
-        const waitForRemoteTerminalState = async (): Promise<
-          | { readonly kind: "closed"; readonly pullRequest: { readonly state: string; readonly headRefOid: string } }
-          | undefined
-        > => {
-          while (!pollingAborter.signal.aborted) {
-            const current = await gateway.getPullRequest(reviewRef).catch(() => undefined);
-            if (pollingAborter.signal.aborted) return undefined;
-            if (current !== undefined && current.state !== "OPEN") return { kind: "closed", pullRequest: current };
-            await new Promise<void>((resolveDelay) => {
-              const finish = (): void => {
-                clearTimeout(timer);
-                pollingAborter.signal.removeEventListener("abort", finish);
-                resolveDelay();
-              };
-              const timer = setTimeout(
-                finish,
-                options.seams?.remoteObservationIntervalMs ?? REMOTE_REVIEW_OBSERVATION_INTERVAL_MS,
-              );
-              if (pollingAborter.signal.aborted) finish();
-              else pollingAborter.signal.addEventListener("abort", finish, { once: true });
-            });
-          }
-          return undefined;
+        const pollingSignal = remote
+          ? AbortSignal.any([pollingAborter.signal, reviewAborter.signal])
+          : pollingAborter.signal;
+        const observedClosure = Promise.withResolvers<{
+          readonly kind: "closed";
+          readonly pullRequest: { readonly state: string; readonly headRefOid: string };
+        }>();
+        const startClosureMonitor = (): void => {
+          const intervalMs =
+            options.seams?.remoteObservationIntervalMs ??
+            (remote ? REMOTE_REVIEW_OBSERVATION_INTERVAL_MS : LOCAL_REVIEW_OBSERVATION_INTERVAL_MS);
+          const observe = async (): Promise<void> => {
+            let monitorGateway = remote ? undefined : gateway;
+            // Admission already checked the remote PR. Preserve the Local monitor's eager first read.
+            for (let waitForInterval = remote; !pollingSignal.aborted; waitForInterval = true) {
+              if (waitForInterval) {
+                await new Promise<void>((resolveDelay) => {
+                  const finish = (): void => {
+                    clearTimeout(timer);
+                    pollingSignal.removeEventListener("abort", finish);
+                    resolveDelay();
+                  };
+                  const timer = setTimeout(finish, intervalMs);
+                  pollingSignal.addEventListener("abort", finish, { once: true });
+                });
+              }
+              if (pollingSignal.aborted) return;
+              monitorGateway ??= boundGateway(pollingSignal);
+              const current = await monitorGateway.getPullRequest(reviewRef).catch(() => undefined);
+              if (pollingSignal.aborted) return;
+              if (current !== undefined && current.state !== "OPEN") {
+                observedClosure.resolve({ kind: "closed", pullRequest: current });
+                return;
+              }
+            }
+          };
+          void observe().catch(observedClosure.reject);
         };
         const executionTimeoutMs = options.seams?.reviewSessionTimeoutMs ?? reviewDeadlineMinutes * 60_000;
         let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
@@ -2272,8 +2286,8 @@ async function createProductionRoleRuntime(
               ...boundedReviewCheckContext(coherent.checks),
             });
             const runRemote = async (): Promise<{ readonly stdout: string }> => {
-              const result = await untilAborted(reviewAborter.signal, () =>
-                options.remoteReviewCompute!.execute({
+              const result = await untilAborted(reviewAborter.signal, () => {
+                const execution = options.remoteReviewCompute!.execute({
                   jobId: job.id,
                   attemptId,
                   environmentId: job.environmentId!,
@@ -2295,10 +2309,12 @@ async function createProductionRoleRuntime(
                   onPreparationDispatched: (deadlineMs) => {
                     onPreparationDispatched();
                     startExecutionClock(deadlineMs);
+                    startClosureMonitor();
                   },
                   signal: reviewAborter.signal,
-                }),
-              ).catch((error: unknown) => {
+                });
+                return execution.finally(() => pollingAborter.abort());
+              }).catch((error: unknown) => {
                 reviewAborter.signal.throwIfAborted();
                 if (error instanceof RemoteReviewPreparationError) {
                   logRemotePreparationFailure("descriptor", error.reason);
@@ -2383,13 +2399,8 @@ async function createProductionRoleRuntime(
               },
               (error: unknown) => ({ kind: "failed" as const, error }),
             );
-            const first = await Promise.race([
-              session,
-              timeout.promise,
-              waitForRemoteTerminalState().then((observation) =>
-                observation === undefined ? { kind: "monitor_stopped" as const } : observation,
-              ),
-            ]);
+            if (!remote) startClosureMonitor();
+            const first = await Promise.race([session, timeout.promise, observedClosure.promise]);
             if (first.kind === "closed" || first.kind === "timeout") {
               diagnosticOutcome = first.kind;
               pollingAborter.abort();
