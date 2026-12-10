@@ -405,6 +405,59 @@ test("adding an SSH worker omits blank optional placeholders", async () => {
     expect(mutation.input.connection).not.toHaveProperty(key);
 });
 
+test("a revision-conflict response blocks worker actions before the next poll", async () => {
+  const { app, cards } = await workers();
+  const card = workerCard(cards, "WSL");
+  card.querySelector("details.worker-section")!.setAttribute("open", "");
+  const label = card.querySelector<HTMLInputElement>("input[name=label]")!;
+  const save = card.querySelector<HTMLButtonElement>("[data-worker-action=save]")!;
+  const conflict = "Worker settings changed. Reload saved settings before editing.";
+  let writes = 0;
+  app.hooks.push((path, init) => {
+    if (path !== "/dashboard/api/environments" || init.method !== "POST") return;
+    writes++;
+    return Promise.resolve(Response.json({ error: conflict, code: "environment_conflict" }, { status: 409 }));
+  });
+  label.value = "Unsaved worker label";
+  label.dispatchEvent(new app.window.Event("input", { bubbles: true }));
+  save.focus();
+  const form = card.querySelector("form")!;
+  form.dispatchEvent(new app.window.Event("submit", { bubbles: true, cancelable: true }));
+  await app.settle();
+  expect(writes).toBe(1);
+  expect(app.document.activeElement).toBe(save);
+  expect(save.getAttribute("aria-disabled")).toBe("true");
+  expect(card.querySelector<HTMLElement>(".worker-stale")?.hidden).toBeFalse();
+  expect(label.value).toBe("Unsaved worker label");
+  form.dispatchEvent(new app.window.Event("submit", { bubbles: true, cancelable: true }));
+  await app.settle();
+  expect(writes).toBe(1);
+
+  const reload = card.querySelector<HTMLButtonElement>("[data-worker-action=reload]")!;
+  const discardAndReload = async () => {
+    reload.focus();
+    reload.click();
+    await app.settle();
+    const discard = [...app.document.querySelectorAll<HTMLButtonElement>("dialog[open] button")].find(
+      (button) => button.textContent === "Discard edits",
+    )!;
+    discard.click();
+    await app.settle();
+  };
+  await discardAndReload();
+  expect(label.value).toBe("Unsaved worker label");
+  expect(save.disabled).toBeTrue();
+
+  const worker = app.preview.state.environments.find((entry) => entry.id === "wsl")!;
+  Object.assign(worker, { label: "New saved label", revision: worker.revision + 1 });
+  await discardAndReload();
+  expect(app.document.activeElement).toBe(reload);
+  expect(label.value).toBe("New saved label");
+  expect(save.disabled).toBeFalse();
+  expect(card.querySelector<HTMLElement>(".worker-stale")?.hidden).toBeTrue();
+  expect(writes).toBe(1);
+});
+
 test("a stale worker revision reports a conflict and preserves the draft", async () => {
   const { app, cards } = await workers();
   const card = workerCard(cards, "WSL");

@@ -354,7 +354,10 @@ async function environmentMutation(value,id,feedback,apply){
         throw new Error('Worker action was not confirmed. Reload saved settings before retrying.');
       }
     }catch(error){
-      if(!record?.removed)environmentMessage(feedback,error.message,true);
+      if(!record?.removed){
+        if(error.code==='environment_conflict')record?.markSettingsConflict();
+        environmentMessage(feedback,error.message,true);
+      }
       return;
     }
     if(value.action==='remove'){
@@ -414,7 +417,8 @@ function renderEnvironment(row,hold){
   const feedback=environmentFeedback(card);
   let live=row,testConnection,retry,approve,remove,confirmCapacity,localConfirmation=false,confirming=false,edits=0,lastContact;
   const occupied=()=>live.running+live.reserved+live.unresolved;
-  const hasStaleSettings=()=>live!==null&&live.revision!==row.revision;
+  let settingsConflict=false;
+  const hasStaleSettings=()=>live!==null&&(settingsConflict||live.revision!==row.revision);
   function showNote(node,text){
     node.hidden=!text;
     if(node.textContent!==text)node.textContent=text;
@@ -577,7 +581,7 @@ function renderEnvironment(row,hold){
         environmentMessage(feedback,'Worker status or saved settings changed. Review the current worker before removing it.',true);
         return;
       }
-      return environmentMutation({action:'remove',id:row.id,expectedRevision:revision},row.id,feedback);
+      return mutate('remove');
     },'btn btn-danger');
   }
   function markRemoved(){
@@ -598,7 +602,8 @@ function renderEnvironment(row,hold){
   function update(current,nextHold,load,reloading=false){
     if(current.revision<row.revision||current.revision<live.revision)return;
     localConfirmation=nextHold.reasons.includes('local_confirmation');
-    if(load){
+    if(load&&(!settingsConflict||current.revision>row.revision)){
+      settingsConflict=false;
       row=current;
       for(const key of ['label','laneLimit','priority']){
         if(fields[key].value!==String(row[key]))fields[key].value=row[key];
@@ -614,11 +619,14 @@ function renderEnvironment(row,hold){
       if(reloading&&resume)resume.checked=false;
       syncDraft();
       if(reloading)environmentMessage(feedback,'Saved settings reloaded.');
+    }else if(reloading){
+      environmentMessage(feedback,'The current settings are not available yet. Reload again to discard the draft.',true);
     }
     updateStatus(current);
   }
   update(row,hold,false);
-  return {card,update,markRemoved,syncAdmission,get confirming(){return confirming;},get removed(){return !live;}};
+  return {card,update,markRemoved,syncAdmission,markSettingsConflict(){settingsConflict=true;updateStatus(live);},
+    get confirming(){return confirming;},get removed(){return !live;}};
 }
 function renderEnvironments(value,activeId){
   const root=$('environments'),ids=new Set(value.environments.map(row=>row.id));
