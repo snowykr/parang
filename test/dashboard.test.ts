@@ -3354,6 +3354,7 @@ test("dashboard renders the merged-without-fix exception in Inactive", async () 
   const inactive = [...app.document.querySelectorAll("#board .lane")].find(
     (lane) => lane.querySelector("h3")?.textContent === "Inactive",
   );
+  if (!inactive) throw new Error("missing Inactive lane");
   const merged = overviewCard(app.document, "acme/cli", 305);
   expect(merged.closest(".lane")).toBe(inactive);
   expect(merged.querySelector(".card-reason")).toBeNull();
