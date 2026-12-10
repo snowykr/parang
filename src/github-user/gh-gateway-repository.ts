@@ -1,5 +1,6 @@
 import type { GitHubUserIdentity, GitHubWebhook, RepositoryPreflight } from "./gh-gateway.js";
 import { array, boolean, number, object, parseJson, slurpedPaginatedArray, string } from "./gh-gateway-json.js";
+import { classifyGhError, GhRateLimitedError } from "./rate-limit.js";
 import { type CommandResult, type CommandRunner, repositorySlug } from "./types.js";
 
 type Run = (args: readonly string[], stdin?: string | Uint8Array) => Promise<CommandResult>;
@@ -124,50 +125,93 @@ export function parseWebhook(value: unknown): GitHubWebhook {
 
 export const webhookEvents = ["pull_request", "pull_request_review", "check_run", "check_suite"] as const;
 
-function hasPolicyWebhookEvents(events: unknown): boolean {
-  if (!Array.isArray(events) || !events.every((event) => typeof event === "string")) {
-    throw new TypeError("GitHub webhook events must be an array of strings");
+export function hasExactWebhookEvents(events: readonly string[]): boolean {
+  return events.length === webhookEvents.length && webhookEvents.every((event) => events.includes(event));
+}
+
+async function runWebhook(
+  run: Run,
+  operation: "list" | "create" | "update",
+  args: readonly string[],
+  body?: string,
+): Promise<CommandResult> {
+  try {
+    const result = await run(args, body);
+    if (result.exitCode !== 0) throw new GhApiError(result.exitCode, result.stderr, result.stdout);
+    return result;
+  } catch (error) {
+    const limited = classifyGhError(error);
+    if (limited !== undefined) throw new GhRateLimitedError(limited.kind, limited.retryAtMs);
+    // GitHub or gh can echo request data. Surface only a known status, never the raw response.
+    const status = error instanceof GhApiError ? /\bHTTP (401|403|404)\b/.exec(error.stderr)?.[1] : undefined;
+    throw new Error(
+      status === undefined
+        ? `gh failed to ${operation} pull request webhook`
+        : `GitHub refused to ${operation} pull request webhook (HTTP ${status}; check repository admin access)`,
+    );
   }
-  return webhookEvents.every((event) => events.includes(event));
 }
 
 export async function createPullRequestWebhook(
   run: Run,
   runner: CommandRunner,
   env: Readonly<Record<string, string | undefined>>,
-  repository: Readonly<{ owner: string; name: string }>,
+  repository: Readonly<{ owner: string; name: string; webhookId?: number }>,
   url: string,
   secret: string,
 ): Promise<GitHubWebhook> {
-  const slug = repositorySlug({ owner: repository.owner, repo: repository.name });
+  void runner;
+  void env;
+  const tracked = repository.webhookId === undefined ? undefined : { id: repository.webhookId, secretApplied: false };
+  return (await reconcilePullRequestWebhook(run, repository, url, secret, tracked)).hook;
+}
+
+export async function reconcilePullRequestWebhook(
+  run: Run,
+  repository: Readonly<{ owner: string; name: string }>,
+  url: string,
+  secret: string,
+  previous?: Readonly<{ id: number; secretApplied: boolean }>,
+): Promise<{ readonly hook: GitHubWebhook; readonly applied: boolean }> {
+  const endpoint = `repos/${repositorySlug({ owner: repository.owner, repo: repository.name })}/hooks`;
+  const listed = await runWebhook(run, "list", [
+    "api",
+    `${endpoint}?per_page=100`,
+    "--method",
+    "GET",
+    "--paginate",
+    "--slurp",
+  ]);
+  const hooks = slurpedPaginatedArray(listed.stdout, "gh hooks JSON must be a slurped array").map(object);
+  const tracked = previous === undefined ? undefined : hooks.find((hook) => hook.id === previous.id);
+  const matching = hooks.filter((hook) => object(hook.config).url === url);
+  if (matching.length > 1 || (tracked !== undefined && matching[0] !== undefined && matching[0] !== tracked))
+    throw new Error("Multiple matching pull request webhooks require manual reconciliation");
+  const existing = tracked ?? matching[0];
+  if (existing !== undefined) {
+    if (!Array.isArray(existing.events) || !existing.events.every((event) => typeof event === "string"))
+      throw new TypeError("GitHub webhook events must be an array of strings");
+    // Only a successful local application establishes the secret. The list never does.
+    if (
+      tracked !== undefined &&
+      previous?.secretApplied === true &&
+      tracked.active === true &&
+      object(tracked.config).url === url &&
+      object(tracked.config).content_type === "json" &&
+      hasExactWebhookEvents(existing.events)
+    )
+      return { hook: parseWebhook(tracked), applied: false };
+  }
   const body = JSON.stringify({
     name: "web",
     active: true,
     events: webhookEvents,
     config: { url, secret, content_type: "json" },
   });
-  const hooks = slurpedPaginatedArray(
-    (await run(["api", `repos/${slug}/hooks?per_page=100`, "--method", "GET", "--paginate", "--slurp"])).stdout,
-    "gh hooks JSON must be a slurped array",
-  ).map(object);
-  const matching = hooks.filter((hook) => {
-    const config = object(hook.config);
-    if (config.url !== url) return false;
-    hasPolicyWebhookEvents(hook.events);
-    return true;
-  });
-  if (matching.length > 1) throw new Error("Multiple matching pull request webhooks require manual reconciliation");
-  const existing = matching[0];
   const args =
     existing === undefined
-      ? ["api", `repos/${slug}/hooks`, "--method", "POST", "--input", "-"]
-      : ["api", `repos/${slug}/hooks/${number(existing.id, "id")}`, "--method", "PATCH", "--input", "-"];
-  void runner;
-  void env;
-  const result = await run(args, body);
-  if (result.exitCode !== 0)
-    throw new Error(
-      existing === undefined ? "gh failed to create pull request webhook" : "gh failed to update pull request webhook",
-    );
-  return parseWebhook(parseJson(result.stdout));
+      ? ["api", endpoint, "--method", "POST", "--input", "-"]
+      : ["api", `${endpoint}/${number(existing.id, "id")}`, "--method", "PATCH", "--input", "-"];
+  const result = await runWebhook(run, existing === undefined ? "create" : "update", args, body);
+  return { hook: parseWebhook(parseJson(result.stdout)), applied: true };
 }

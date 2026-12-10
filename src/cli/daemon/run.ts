@@ -115,18 +115,25 @@ export async function runDaemon(configPath: string, runtime?: ControlPlaneRuntim
     if (shutdown.signal.aborted) return;
     const daemonRuntime = { ...createdRuntime, metrics, reconciliationIntervalMs };
     const repositoryLifecycle = createProductionRepositoryCliApiFromEnvironment(config, repositories);
-    await provisionRepositoryWebhooks(repositories, repositoryLifecycle, daemonRuntime.rateLimitGate);
+    const convergeWebhooks = () =>
+      provisionRepositoryWebhooks(repositories, repositoryLifecycle, daemonRuntime.rateLimitGate, shutdown.signal);
+    await convergeWebhooks();
     if (shutdown.signal.aborted) return;
     // Everything started below is stopped in the finally, also when a later start step throws.
     let webhookConvergenceTimer: ReturnType<typeof setInterval> | undefined;
+    let webhookConverging = false;
     let stopWorkers = async (): Promise<void> => {};
     let stopLifecycle = async (): Promise<void> => {};
     let server: ReturnType<typeof startWebhookServer> | undefined;
     try {
       webhookConvergenceTimer = setInterval(() => {
-        void provisionRepositoryWebhooks(repositories, repositoryLifecycle, daemonRuntime.rateLimitGate).catch(
-          (error) => daemonRuntime.diagnose?.({ component: "reconciliation", error }),
-        );
+        if (webhookConverging) return;
+        webhookConverging = true;
+        void convergeWebhooks()
+          .catch((error) => daemonRuntime.diagnose?.({ component: "reconciliation", error }))
+          .finally(() => {
+            webhookConverging = false;
+          });
       }, pollIntervalMs);
       const diagnose = (component: "outbox", error: unknown): void => daemonRuntime.diagnose?.({ component, error });
       const dispatcher = createOutboxDispatcher(repositories, config, (error) => diagnose("outbox", error));
@@ -766,9 +773,11 @@ export async function provisionRepositoryWebhooks(
   repositories: Repositories,
   lifecycle: RepositoryCliApi,
   rateLimitGate?: RateLimitGate,
+  signal?: AbortSignal,
 ): Promise<void> {
-  if (rateLimitGate?.isBlocked()) return;
+  if (signal?.aborted || rateLimitGate?.isBlocked()) return;
   for (const repository of repositories.listRepositories()) {
+    if (signal?.aborted || rateLimitGate?.isBlocked()) break;
     try {
       const current = repositories.listRepositories().find((candidate) => candidate.id === repository.id);
       if (current === undefined || lifecycle.ensureWebhookEvents === undefined) continue;
@@ -777,7 +786,7 @@ export async function provisionRepositoryWebhooks(
         current.webhookId !== undefined ||
         (current.webhookState !== "disabled" && current.webhookState !== "enabled")
       )
-        await lifecycle.ensureWebhookEvents(policyRepository(current));
+        await lifecycle.ensureWebhookEvents(policyRepository(current), "scheduled");
     } catch (error) {
       const classified = classifyGhError(error);
       if (classified) {
@@ -794,7 +803,7 @@ export async function provisionRepositoryWebhooks(
         repository.id,
         repository.useWebhook === true ? "webhook.provision_failed" : "webhook.migration_failed",
         repository.externalId,
-        { error: error instanceof Error ? error.message : String(error) },
+        {}, // Provider diagnostics are recorded by the lifecycle, with secrets removed.
       );
     }
   }
