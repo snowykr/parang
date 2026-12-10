@@ -1447,6 +1447,21 @@ export interface CompletedReviewObservation {
   readonly submittedAt?: string;
   readonly observedAt?: string;
 }
+export interface DashboardReviewActivity {
+  /** Only current executions with a confirmed start, excluding preparation and settlement. */
+  readonly runningOnEnabled: number;
+  readonly runningOnDisabled: readonly {
+    readonly environmentId: string;
+    readonly label: string;
+    readonly count: number;
+  }[];
+  readonly starting: number;
+  readonly unresolved: number;
+  readonly finishing: number;
+  readonly publicationRecovery: number;
+  readonly unplaced: number;
+}
+
 export interface DashboardStatus {
   /** Exactly one typed card per projected repository/pull-request identity. */
   readonly cards: readonly DashboardCard[];
@@ -1456,6 +1471,7 @@ export interface DashboardStatus {
   readonly completedReviews: readonly DashboardCompletedReview[];
   /** Current verified review requests with no higher-precedence evidence yet. */
   readonly requested: readonly DashboardRequestedReview[];
+  readonly reviewActivity: DashboardReviewActivity;
   readonly queueDepth: number;
 }
 

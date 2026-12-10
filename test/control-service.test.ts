@@ -17,6 +17,7 @@ import { StructuredLogger } from "../src/observability/logger.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import type { DashboardCard } from "../src/storage/repository-types.js";
+import { emptyDashboardStatus } from "./fixtures/dashboard-ui.js";
 
 const pullRequestUrl = "https://github.com/acme/widget/pull/7";
 const diagnosticIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -53,13 +54,7 @@ function job(overrides: Partial<DashboardJob> = {}): DashboardJob {
 }
 
 function status(jobs: readonly DashboardJob[] = [], cards: readonly DashboardCard[] = []): DashboardStatus {
-  return {
-    cards,
-    jobs,
-    waitingForCi: [],
-    completedReviews: [],
-    queueDepth: jobs.length,
-  };
+  return { ...emptyDashboardStatus, cards, jobs, queueDepth: jobs.length };
 }
 
 function reviewJobView(value: DashboardJob, cards: readonly DashboardCard[]): ControlReviewJob {

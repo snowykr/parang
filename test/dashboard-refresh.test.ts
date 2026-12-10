@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { createDashboardHandler, type DashboardControl, type DashboardStatus } from "../src/http/dashboard.js";
 import type { DashboardComputeEnvironment } from "../src/http/dashboard-environments.js";
+import { emptyDashboardStatus } from "./fixtures/dashboard-ui.js";
 
 type Deferred<T> = {
   promise: Promise<T>;
@@ -38,6 +39,7 @@ function emptyStatus(): DashboardStatus {
     waitingForCi: [],
     completedReviews: [],
     queueDepth: 0,
+    reviewActivity: emptyDashboardStatus.reviewActivity,
   };
 }
 

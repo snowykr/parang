@@ -17,7 +17,7 @@ import {
 import { runOneReview } from "../src/workers/scheduler.js";
 import { markLocalReady, setLocalLaneLimit } from "./fixtures/compute-environment.js";
 import { createDashboardApp } from "./fixtures/dashboard-app.js";
-import { createDashboardPreview } from "./fixtures/dashboard-ui.js";
+import { createDashboardPreview, emptyDashboardStatus } from "./fixtures/dashboard-ui.js";
 import { recordCurrentCiSnapshot } from "./fixtures/repositories.js";
 
 const head = (digit: string): string => digit.repeat(40);
@@ -76,7 +76,7 @@ test("confirmed checkout-policy notices keep a same-PR receipt under a disclosur
   if (!item) throw new Error("Missing checkout-policy block fixture");
   const url = `${item.pullRequestUrl}#pullrequestreview-42`;
   const draw = (state: string, reviewUrl: string) =>
-    app.client.drawCards({ cards: [{ ...item, checkoutPolicyNotice: { state, reviewUrl } }] });
+    app.client.drawCards({ ...emptyDashboardStatus, cards: [{ ...item, checkoutPolicyNotice: { state, reviewUrl } }] });
   draw("CONFIRMED", url);
   const receipt = app.document.querySelector("details.checkout-policy-notice a");
   expect(receipt?.getAttribute("href")).toBe(url);
@@ -3653,9 +3653,10 @@ test.each([false, true])("Overview renders queued CI badges from stored running=
   try {
     const sha = head("b");
     const drawCard = () => {
-      const card = cards(repositories).find((candidate) => candidate.pullRequestNumber === 623);
+      const status = repositories.dashboardStatus();
+      const card = status.cards.find((candidate) => candidate.pullRequestNumber === 623);
       if (!card) throw new Error("expected projected review card");
-      app.client.drawCards({ cards: [card] });
+      app.client.drawCards({ ...status, cards: [card] });
       return card;
     };
     repositories.upsertReviewRequest({

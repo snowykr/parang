@@ -222,14 +222,39 @@ async function mutateBoardCard(path, body) {
   }
 }
 
+function drawReviewActivity(activity, queueDepth) {
+  const disabledRunning = activity.runningOnDisabled.reduce((total, worker) => total + worker.count, 0);
+  $('metric-active').textContent = String(activity.runningOnEnabled + disabledRunning);
+  const other = [
+    [activity.starting, 'starting'],
+    [activity.unresolved, 'stop or state unconfirmed'],
+    [activity.finishing, 'finishing after execution'],
+    [activity.publicationRecovery, 'recovering publication'],
+    [activity.unplaced, 'without confirmed placement'],
+  ].filter(([count]) => count > 0).map(([count, label]) => count + ' ' + label);
+  $('metric-active-note').textContent = activity.runningOnEnabled + ' on enabled workers + ' +
+    disabledRunning + ' continuing on disabled workers' + (other.length ? ' · Not counted: ' + other.join(', ') : '');
+  $('metric-queued').textContent = String(queueDepth);
+  $('metric-queued-note').textContent = 'Not yet claimed';
+
+  const banner = $('disabled-environment-drain');
+  const copy = activity.runningOnDisabled.map(({ label, count }) =>
+    label + ' disabled · No new reviews will be assigned. ' +
+    (count === 1 ? '1 existing review is still running.' : count + ' existing reviews are still running.')
+  ).join(' ');
+  const notice = banner.querySelector('p');
+  if (notice.textContent !== copy) notice.textContent = copy;
+  banner.hidden = copy === '';
+}
+
 function drawCards(status) {
-  if (!Array.isArray(status?.cards)) throw new Error('Invalid dashboard status response.');
+  if (!Array.isArray(status?.cards) || !Array.isArray(status.reviewActivity?.runningOnDisabled) ||
+      !Number.isSafeInteger(status.queueDepth)) throw new Error('Invalid dashboard status response.');
   const cards = status.cards;
   updateBoardRepositoryOptions(cards);
   renderCardBoard(cards);
   state.lastStatus = status;
-  $('metric-active').textContent = String(cards.filter((item) => item.kind === 'RUNNING').length);
-  $('metric-queued').textContent = String(cards.filter((item) => item.lane === 'Queued').length);
+  drawReviewActivity(status.reviewActivity, status.queueDepth);
   $('metric-completed').textContent = String(cards.filter((item) => item.lane === 'Completed').length);
   $('metric-inactive').textContent = String(cards.filter((item) => item.lane === 'Inactive').length);
   const hold = status.updateHold;

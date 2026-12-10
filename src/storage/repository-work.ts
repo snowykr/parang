@@ -38,6 +38,7 @@ import type {
   DashboardConflictingCard,
   DashboardInactiveCard,
   DashboardQueuedCard,
+  DashboardReviewActivity,
   DashboardReviewExecution,
   DashboardStatus,
   DismissCompletedCardOutcome,
@@ -4855,7 +4856,70 @@ export class RepositoryWork extends RepositoryLifecycle {
    * tokens and controller internals so status cannot expose execution authority.
    */
   dashboardStatus(): DashboardStatus {
-    return this.readDashboardStatus(true);
+    return { ...this.readDashboardStatus(true), reviewActivity: this.dashboardReviewActivity() };
+  }
+
+  private dashboardReviewActivity(): DashboardReviewActivity {
+    // A job becomes RUNNING on claim, before compute starts. Count only an exact
+    // live attempt with a confirmed start on its original placement, classified
+    // by today's enabled flag (not the configuration revision at admission).
+    const rows = this.database.sqlite
+      .query<
+        {
+          activity: "running" | "starting" | "unresolved" | "finishing" | "publicationRecovery" | "unplaced";
+          environment_id: string | null;
+          label: string | null;
+          enabled: number | null;
+          count: number;
+        },
+        [string]
+      >(`WITH live_claims AS (
+        SELECT jobs.id AS job_id, runs.id AS claim_token, runs.phase
+        FROM review_jobs AS jobs
+        JOIN review_runs AS runs ON runs.id = jobs.claim_token AND runs.job_id = jobs.id
+          AND runs.state = 'RUNNING' AND runs.evidence_epoch IS jobs.evidence_epoch
+          AND runs.request_epoch IS jobs.request_epoch AND runs.ci_fingerprint IS jobs.ci_fingerprint
+        WHERE jobs.state = 'RUNNING' AND jobs.lease_expires_at > ?
+      ), work AS (
+        SELECT reservations.environment_id, CASE
+          WHEN reservations.state = 'RESULT_ACCEPTED' THEN 'finishing'
+          WHEN reservations.state IN ('CANCELLING','UNRESOLVED') OR live.claim_token IS NULL THEN 'unresolved'
+          WHEN reservations.state IN ('RESERVED','DISPATCHING') THEN 'starting'
+          WHEN reservations.state = 'RUNNING' AND reservations.started_at IS NOT NULL THEN CASE
+            WHEN reservations.accepted_at IS NOT NULL OR EXISTS (
+              SELECT 1 FROM compute_negative_result_receipts AS receipt
+              WHERE receipt.claim_token = reservations.claim_token AND receipt.job_id = reservations.job_id
+            ) THEN 'finishing' ELSE 'running' END
+          ELSE 'unresolved' END AS activity
+        FROM compute_environment_reservations AS reservations
+        LEFT JOIN live_claims AS live ON live.claim_token = reservations.claim_token AND live.job_id = reservations.job_id
+        WHERE reservations.state <> 'RELEASED' AND (reservations.state <> 'RESERVED' OR live.claim_token IS NOT NULL)
+        UNION ALL
+        SELECT NULL, CASE
+          WHEN live.phase = 'publication_recovery' THEN 'publicationRecovery'
+          WHEN reservations.started_at IS NOT NULL THEN 'finishing'
+          ELSE 'unplaced' END
+        FROM live_claims AS live
+        LEFT JOIN compute_environment_reservations AS reservations
+          ON reservations.claim_token = live.claim_token AND reservations.job_id = live.job_id
+        WHERE reservations.claim_token IS NULL OR reservations.state = 'RELEASED'
+      )
+      SELECT work.activity, environments.id AS environment_id, environments.label, environments.enabled, count(*) AS count
+      FROM work
+      LEFT JOIN compute_environments AS environments ON environments.id = work.environment_id AND work.activity = 'running'
+      GROUP BY work.activity, environments.id
+      ORDER BY environments.label, environments.id`)
+      .all(now());
+    let runningOnEnabled = 0;
+    const runningOnDisabled: DashboardReviewActivity["runningOnDisabled"][number][] = [];
+    const other = { starting: 0, unresolved: 0, finishing: 0, publicationRecovery: 0, unplaced: 0 };
+    for (const row of rows) {
+      if (row.activity !== "running") other[row.activity] = row.count;
+      else if (row.enabled === 1) runningOnEnabled += row.count;
+      else if (row.environment_id !== null && row.label !== null)
+        runningOnDisabled.push({ environmentId: row.environment_id, label: row.label, count: row.count });
+    }
+    return { runningOnEnabled, runningOnDisabled, ...other };
   }
 
   /**
@@ -4863,7 +4927,7 @@ export class RepositoryWork extends RepositoryLifecycle {
    * a notice is decided from a request's card, and must not depend on which requests fit on
    * that page. The review history each card is built from stays bounded as it is.
    */
-  private readDashboardStatus(includeMergeability: boolean, everyRequest = false): DashboardStatus {
+  private readDashboardStatus(includeMergeability: boolean, everyRequest = false): Omit<DashboardStatus, "reviewActivity"> {
     // SQLite reads a negative LIMIT as no limit.
     const requestLimit = everyRequest ? -1 : DASHBOARD_JOB_LIMIT;
     const rows = this.database.sqlite

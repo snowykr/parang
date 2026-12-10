@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { versionLine } from "../src/version.js";
 import { createDashboardApp } from "./fixtures/dashboard-app.js";
+import { emptyDashboardStatus } from "./fixtures/dashboard-ui.js";
 
 test("every status response rewrites the footer and one without a version clears it", async () => {
   const app = await createDashboardApp();
@@ -12,7 +13,7 @@ test("every status response rewrites the footer and one without a version clears
     "",
     versionLine({ version: "0.3.3", revision: undefined }),
   ]) {
-    app.client.drawCards({ cards: [], version });
+    app.client.drawCards({ ...emptyDashboardStatus, version });
     expect(footer.textContent).toBe(version);
   }
   expect(app.document.querySelector("#updated-at")?.textContent).toMatch(/^Updated /);
