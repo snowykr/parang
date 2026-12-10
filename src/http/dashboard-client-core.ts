@@ -4,7 +4,7 @@ const $=id=>document.getElementById(id), state={busy:0,dialogJob:null,dismissJob
 state.showAllCards=false;
 const message=$('message');
 function say(node,text,error=false){node.textContent=text;node.classList.toggle('error',error)}
-async function call(path,options={}){const response=await fetch(path,{credentials:'same-origin',...options});let body=null;try{body=await response.json()}catch{}if(!response.ok){const message=body&&typeof body.error==='string'?body.error:'Request failed ('+response.status+')';throw new Error(body&&typeof body.diagnosticId==='string'?message+' [diagnostic '+body.diagnosticId+']':message)}return body}
+async function call(path,options={}){const response=await fetch(path,{credentials:'same-origin',...options});let body=null;try{body=await response.json()}catch{}if(!response.ok){const message=body&&typeof body.error==='string'?body.error:'Request failed ('+response.status+')';const error=new Error(body&&typeof body.diagnosticId==='string'?message+' [diagnostic '+body.diagnosticId+']':message);if(typeof body?.code==='string')error.code=body.code;throw error}return body}
 function jsonOptions(body){return {method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)}}
 function busyElement(target){return target&&target.matches('input,select,textarea,[contenteditable=true]')}
 function enterBusy(event){if(busyElement(event.target))state.busy++}

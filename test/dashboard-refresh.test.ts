@@ -911,16 +911,11 @@ test.each(["dirty input", "Test connection button"])("polling updates a worker w
   ).toBeFalse();
   expect(approve.hidden).toBeTrue();
   expect(document.activeElement).toBe(control);
+  expect(workerStatus(card, "worker-stale").hidden).toBeFalse();
   if (dirty) {
-    const save = submitWorkerForm(form);
-    expect(requests[5]!.body).toEqual({
-      action: "update",
-      id: "remote",
-      expectedRevision: 2,
-      patch: { laneLimit: 10 },
-    });
-    requests[5]!.reject(new Error("revision changed"));
-    await save;
+    await submitWorkerForm(form);
+    expect(requests).toHaveLength(5);
+    expect(input.value).toBe("10");
   }
 });
 
