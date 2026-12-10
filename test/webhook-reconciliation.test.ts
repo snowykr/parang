@@ -538,6 +538,7 @@ test("OFF settles the exact former hook after restart without settling its uncer
   const directory = mkdtempSync(join(tmpdir(), "parang-hook-replacement-"));
   const f = webhookFixture(false, join(directory, "storage.sqlite"));
   try {
+    f.repositories.upsertRepository({ ...f.stored(), githubHost: "github.com" });
     await f.sweep();
     const priorId = f.remote.id;
     expect(f.stored()).toMatchObject({ webhookId: priorId, webhookState: "enabled" });
