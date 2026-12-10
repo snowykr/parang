@@ -1668,9 +1668,8 @@ async function createProductionRoleRuntime(
         );
       if (job.policyDigest !== undefined && job.policyDigest !== policyDigest)
         return detailFailure("controller_policy_changed", "Review policy changed after admission.", "stale_policy");
-      // The review signal is wired before the first review-path read, and every
-      // read below - admission, remote poll, post-race confirmation, publication
-      // preflight - is issued through this one gateway.
+      // Bind review-path reads to the claim before admission. The remote closure
+      // monitor also stops when compute settles; it uses the same host rate gate.
       const jobSignal = job.claimToken === undefined ? undefined : activeJobAborters.get(job.claimToken)?.signal;
       const reviewAborter = new AbortController();
       const abortReview = (): void =>
