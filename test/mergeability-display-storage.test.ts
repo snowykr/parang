@@ -438,10 +438,7 @@ describe("waiting mergeability freshness and committed CAS", () => {
       expect(f.observe(f.capture(1), "CONFLICTING", originalAt, baseSha, originalLifetimeMs, true)).toBe("applied");
       expect(f.observe(f.capture(2), "UNKNOWN", originalAt, baseSha, originalLifetimeMs)).toBe("applied");
       const captured = f.capture(1);
-      const [first, second] = f.display() as [
-        { no_checks: number; commit_order: number },
-        { commit_order: number },
-      ];
+      const [first, second] = f.display() as [{ no_checks: number; commit_order: number }, { commit_order: number }];
       expect(first.no_checks).toBe(1);
       const order = () =>
         f.repositories.listWaitingMergeabilityCandidates().map(({ pullRequestNumber }) => pullRequestNumber);

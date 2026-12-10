@@ -4198,8 +4198,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         return "stale";
       const conflicting = observation.mergeability === "CONFLICTING" && baseSha !== null;
       const fresh = at - observedAt < WAITING_MERGEABILITY_MAX_AGE_MS;
-      if (conflicting && !fresh)
-        return this.settleInconclusiveWaitingMergeability(authority, lifetimeMs, baseSha, at);
+      if (conflicting && !fresh) return this.settleInconclusiveWaitingMergeability(authority, lifetimeMs, baseSha, at);
       return this.writeWaitingMergeabilityDisplay(
         authority,
         conflicting ? baseSha : null,
