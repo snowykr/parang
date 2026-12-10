@@ -1025,8 +1025,11 @@ test("worker preserves interrupted materialization on restart and reclaims live 
     await writeFile(
       materializerFixturePath,
       `
-import { writeFileSync } from "node:fs";
-writeFileSync(process.env.READY!, process.cwd());
+import { renameSync, writeFileSync } from "node:fs";
+const ready = process.env.READY!;
+const staged = ready + ".tmp";
+writeFileSync(staged, process.cwd());
+renameSync(staged, ready);
 setInterval(() => {}, 1_000);
 `,
     );
