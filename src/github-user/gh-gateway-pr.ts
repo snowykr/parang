@@ -918,8 +918,6 @@ async function collectPullRequestRollup(
   assertHeadSha(baseRefOid);
   if (expectedHeadSha !== undefined && headRefOid !== expectedHeadSha.toLowerCase())
     throw new Error("Pull request head does not match the requested exact SHA");
-  if (expectedBaseSha !== undefined && baseRefOid !== expectedBaseSha.toLowerCase())
-    throw new Error("Pull request head or base changed while observing CI");
   const commits = object(pullRequest.commits);
   const commitNodes = array(commits.nodes, "gh GraphQL pull request commits.nodes must be an array");
   if (commitNodes.length !== 1) throw new Error("gh GraphQL pull request head commit is missing");
@@ -929,6 +927,15 @@ async function collectPullRequestRollup(
   const commitOid = string(commit.oid, "commit.oid").toLowerCase();
   assertHeadSha(commitOid);
   if (commitOid !== headRefOid) throw new Error("gh GraphQL pull request head commit does not match headRefOid");
+  if (expectedBaseSha !== undefined && baseRefOid !== expectedBaseSha.toLowerCase()) {
+    // Reject this rollup either way. Only a fresh PR view establishes drift
+    // for display settlement; an A→B→A rollup must not clear the A display.
+    const confirmed = await getPullRequest(run, pr);
+    if (confirmed.headRefOid.toLowerCase() !== headRefOid) throw new CoherentPullRequestObservationError("head_drift");
+    if (confirmed.baseRefOid.toLowerCase() !== expectedBaseSha.toLowerCase())
+      throw new CoherentPullRequestObservationError("base_drift");
+    throw new Error("Pull request head or base changed while observing CI");
+  }
   const rollup = commit.statusCheckRollup;
   let page = rollup === null ? null : rollupPage(object(rollup).contexts);
   const contexts = [...(page?.nodes ?? [])];

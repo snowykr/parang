@@ -8493,13 +8493,49 @@ test("exact refreshCi rejects an incomplete page and keeps the shared gate on a 
   }
 });
 
+test.each([
+  false,
+  true,
+])("exact refreshCi clears an obsolete conflict without erasing a newer commit: %s", async (refreshDisplayDuringRead) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const { refresh, remote, repositories } = await ciRefreshBracketFixture(database);
+    const replacementBase = "d".repeat(40);
+    const commitConflict = (base: string) => {
+      const authority = repositories.captureWaitingMergeabilityAuthority(repository.id, 7, headSha);
+      if (!authority) throw new Error("expected waiting display authority");
+      expect(
+        repositories.commitWaitingMergeabilityIfCurrent(authority, {
+          headSha,
+          baseSha: base,
+          mergeability: "CONFLICTING",
+          observedAt: new Date().toISOString(),
+        }),
+      ).toBe("applied");
+    };
+    commitConflict(baseSha);
+    const readDisplay = () =>
+      database.sqlite.query("SELECT mergeability, base_sha FROM pull_request_mergeability_display_v1").get();
+    expect(readDisplay()).toEqual({ mergeability: "CONFLICTING", base_sha: baseSha });
+    remote.rollupBase = replacementBase;
+    remote.after = { baseRefOid: replacementBase };
+    if (refreshDisplayDuringRead) remote.onInitialRead = () => commitConflict(replacementBase);
+    await expect(refresh()).rejects.toMatchObject({ kind: "base_drift" });
+    expect(readDisplay()).toMatchObject(
+      refreshDisplayDuringRead ? { mergeability: "CONFLICTING", base_sha: replacementBase } : { mergeability: null },
+    );
+  } finally {
+    database.close();
+  }
+});
+
 test.each(["rollupHead", "rollupBase"] as const)("exact refreshCi refuses A→B→A drift at %s", async (field) => {
   const database = new ParangDatabase(":memory:");
   try {
     const { calls, refresh, remote } = await ciRefreshBracketFixture(database);
     remote[field] = "d".repeat(40);
     await expect(refresh()).rejects.toThrow(field === "rollupHead" ? "requested exact SHA" : "head or base changed");
-    expect(calls).toEqual(["pr view", "api graphql"]);
+    expect(calls).toEqual(field === "rollupHead" ? ["pr view", "api graphql"] : ciRefreshBracketCalls);
     remote[field] = field === "rollupHead" ? headSha : baseSha;
     await expect(refresh()).resolves.toMatchObject({ status: "PASSED", baseSha });
     expect(calls).toEqual(ciRefreshBracketCalls);
