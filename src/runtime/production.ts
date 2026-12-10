@@ -48,7 +48,12 @@ import {
   deliverCheckoutPolicyNotice,
   reconcileCheckoutPolicyNotice,
 } from "../workers/checkout-policy-notice.js";
-import { type CiObservation, captureWaitingMergeability, processCiObservation } from "../workers/ci-gate.js";
+import {
+  type CiObservation,
+  captureWaitingMergeability,
+  persistWaitingMergeability,
+  processCiObservation,
+} from "../workers/ci-gate.js";
 import { type PublicationOutcome, publishReview } from "../workers/publication.js";
 import {
   conflictNoticesAwaitingRead,
@@ -1321,17 +1326,7 @@ async function createProductionRoleRuntime(
       });
       const mergeabilityObservedAt = new Date().toISOString();
       const display = waitingDisplayObservation(authority, { pullRequest: pr, mergeabilityObservedAt }, lifetimeMs);
-      if (display.waitingMergeability) {
-        try {
-          options.repositories.commitWaitingMergeabilityIfCurrent(
-            authority,
-            display.waitingMergeability.observation,
-            lifetimeMs,
-          );
-        } catch (error) {
-          new StructuredLogger().error("unable to persist waiting mergeability display", { error });
-        }
-      }
+      persistWaitingMergeability(options.repositories, display);
     } catch (error) {
       releaseWaitingDisplay(authority, lifetimeMs);
       throw error;

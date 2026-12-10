@@ -8,7 +8,11 @@ import {
   type ReviewIdentity,
   type ReviewJob,
 } from "../storage/repositories.js";
-import type { CompletedReviewObservation, WaitingMergeabilityAuthority } from "../storage/repository-types.js";
+import type {
+  CompletedReviewObservation,
+  WaitingMergeabilityAuthority,
+  WaitingMergeabilityObservation,
+} from "../storage/repository-types.js";
 
 export interface CiCheckFailure {
   readonly name: string;
@@ -24,12 +28,7 @@ export interface CiObservation {
   /** Independent display CAS captured before remote I/O; never admission authority. */
   readonly waitingMergeability?: {
     readonly authority: WaitingMergeabilityAuthority;
-    readonly observation: {
-      readonly headSha: string;
-      readonly baseSha: string | null;
-      readonly mergeability: string | null;
-      readonly observedAt: string;
-    };
+    readonly observation: WaitingMergeabilityObservation;
     /** How long the committed observation stays current; unset keeps the fixed ceiling. */
     readonly lifetimeMs?: number;
   };
@@ -89,18 +88,21 @@ export function captureWaitingMergeability(
 }
 
 /**
- * Commits the conflict a read found. For a read that also read the head's checks, call it
- * only once that CI state is stored: a read whose CI state was dropped as stale must not
- * leave its conflict next to the CI state of another read, where the two together could say
- * what neither read saw.
+ * Settles a conflict read under its captured display CAS. Storage treats a positive
+ * that expired in transit as inconclusive. For a read that also read the head's checks,
+ * call only once that CI state is stored: dropped CI must not change the display alongside
+ * a CI state from another read.
  */
-export function persistWaitingMergeability(repositories: Repositories, observation: CiObservation): void {
-  if (!observation.waitingMergeability) return;
+export function persistWaitingMergeability(
+  repositories: Repositories,
+  { waitingMergeability }: Pick<CiObservation, "waitingMergeability">,
+): void {
+  if (!waitingMergeability) return;
   try {
     repositories.commitWaitingMergeabilityIfCurrent(
-      observation.waitingMergeability.authority,
-      observation.waitingMergeability.observation,
-      observation.waitingMergeability.lifetimeMs,
+      waitingMergeability.authority,
+      waitingMergeability.observation,
+      waitingMergeability.lifetimeMs,
     );
   } catch (error) {
     new StructuredLogger().error("unable to persist waiting mergeability display", { error });

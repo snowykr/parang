@@ -21,6 +21,7 @@ import {
   waitingMergeabilityLifetimeMs,
 } from "../src/storage/repository-types.js";
 import { migrations, SCHEMA_VERSION } from "../src/storage/schema.js";
+import { persistCiObservationSnapshot, processCiObservation } from "../src/workers/ci-gate.js";
 import { markLocalReady } from "./fixtures/compute-environment.js";
 
 const databases: ParangDatabase[] = [];
@@ -142,12 +143,14 @@ function fixture(options: { requirePassedCi?: boolean; githubHost?: string | nul
     observedAt = new Date().toISOString(),
     base: string | null = baseSha,
     lifetimeMs?: number,
+    noChecks = false,
   ) {
     const observation: WaitingMergeabilityObservation = {
       headSha: authority.headSha,
       baseSha: base,
       mergeability,
       observedAt,
+      noChecks,
     };
     return repositories.commitWaitingMergeabilityIfCurrent(authority, observation, lifetimeMs);
   }
@@ -405,16 +408,133 @@ describe("waiting mergeability freshness and committed CAS", () => {
       expect(f.card()?.kind).not.toBe("CONFLICTING");
     }));
 
-  test("an expired buffered positive cannot revive red even when its authority and cursor still match", () =>
+  test("a buffered conflict at the freshness boundary counts as a read without reviving red", () =>
     withClock(() => {
       const f = fixture();
       f.request();
       const captured = f.capture();
-      setSystemTime(clock + WAITING_MERGEABILITY_MAX_AGE_MS);
-      expect(f.observe(captured, "CONFLICTING", new Date(clock).toISOString())).toBe("stale");
-      expect(f.card()?.kind).not.toBe("CONFLICTING");
+      const at = clock + WAITING_MERGEABILITY_MAX_AGE_MS;
+      setSystemTime(at);
+      expect(f.observe(captured, "CONFLICTING", new Date(clock).toISOString())).toBe("applied");
+      expect(f.capture().expectedDisplayCursor).not.toBe(captured.expectedDisplayCursor);
+      expect(f.display()[0]).toMatchObject({
+        mergeability: null,
+        observed_at: new Date(at).toISOString(),
+        mergeable: 0,
+        no_checks: 0,
+      });
+      expect(f.card()?.kind).toBe("REQUESTED_AWAITING_CI");
       expect(f.observe(f.capture(), "CONFLICTING", new Date(clock + 1).toISOString())).toBe("applied");
       expect(f.card()?.kind).toBe("CONFLICTING");
+    }));
+
+  test("a late same-base conflict preserves the original expiry and moves to the end without notice evidence", () =>
+    withClock(() => {
+      const f = fixture();
+      f.request(1);
+      f.request(2);
+      const originalAt = new Date(clock - 1_000).toISOString();
+      const originalLifetimeMs = 480_000;
+      expect(f.observe(f.capture(1), "CONFLICTING", originalAt, baseSha, originalLifetimeMs, true)).toBe("applied");
+      expect(f.observe(f.capture(2), "UNKNOWN", originalAt, baseSha, originalLifetimeMs)).toBe("applied");
+      const captured = f.capture(1);
+      const [first, second] = f.display() as [{ no_checks: number; commit_order: number }, { commit_order: number }];
+      expect(first.no_checks).toBe(1);
+      const order = () =>
+        f.repositories.listWaitingMergeabilityCandidates().map(({ pullRequestNumber }) => pullRequestNumber);
+      expect(order()).toEqual([1, 2]);
+
+      setSystemTime(clock + WAITING_MERGEABILITY_MAX_AGE_MS);
+      expect(
+        f.observe(captured, "CONFLICTING", new Date(clock).toISOString(), baseSha.toUpperCase(), 960_000, true),
+      ).toBe("kept");
+      const current = f.capture(1);
+      expect(current.expectedDisplayCursor).not.toBe(captured.expectedDisplayCursor);
+      expect(f.display()).toEqual([
+        {
+          ...first,
+          display_cursor: current.expectedDisplayCursor,
+          commit_order: second.commit_order + 1,
+          no_checks: 0,
+        },
+        second,
+      ]);
+      expect(order()).toEqual([2, 1]);
+      expect(f.conflicting(1).mergeabilityObservedAt).toBe(originalAt);
+      setSystemTime(clock - 1_000 + originalLifetimeMs);
+      expect(f.card(1)?.kind).toBe("REQUESTED_AWAITING_CI");
+    }));
+
+  test("a late conflict against a different unpinned base clears the old conflict without proving mergeable", () =>
+    withClock(() => {
+      const f = fixture();
+      f.request();
+      const observedAt = new Date(clock).toISOString();
+      expect(f.observe(f.capture(), "CONFLICTING", observedAt, baseSha, 480_000, true)).toBe("applied");
+      const captured = f.capture();
+      const at = clock + WAITING_MERGEABILITY_MAX_AGE_MS;
+      setSystemTime(at);
+      expect(f.observe(captured, "CONFLICTING", observedAt, "c".repeat(40), 480_000, true)).toBe("applied");
+      expect(f.capture().expectedDisplayCursor).not.toBe(captured.expectedDisplayCursor);
+      expect(f.display()[0]).toMatchObject({
+        mergeability: null,
+        base_sha: null,
+        observed_at: new Date(at).toISOString(),
+        mergeable: 0,
+        no_checks: 0,
+      });
+      expect(f.card()?.kind).toBe("REQUESTED_AWAITING_CI");
+    }));
+
+  test("invalid or superseded late conflict observations cannot settle the display", () =>
+    withClock(() => {
+      const f = fixture();
+      f.queue();
+      const observedAt = new Date(clock).toISOString();
+      const superseded = f.capture();
+      expect(f.observe(superseded, "CONFLICTING", observedAt, baseSha, 480_000, true)).toBe("applied");
+      const current = f.capture();
+      expect(current.baseSha).toBe(baseSha);
+      const before = f.display();
+      const at = clock + WAITING_MERGEABILITY_MAX_AGE_MS;
+      setSystemTime(at);
+      expect(f.observe(superseded, "CONFLICTING", observedAt, baseSha, 480_000)).toBe("stale");
+      expect(f.observe(current, "CONFLICTING", observedAt, "c".repeat(40), 480_000)).toBe("stale");
+      expect(f.observe(current, "CONFLICTING", observedAt, "not-a-commit", 480_000)).toBe("stale");
+      expect(f.observe(current, "CONFLICTING", "2026-02-30T00:00:00.000Z", baseSha, 480_000)).toBe("stale");
+      expect(f.observe(current, "CONFLICTING", new Date(at + 1).toISOString(), baseSha, 480_000)).toBe("stale");
+      expect(f.display()).toEqual(before);
+    }));
+
+  test("a late conflict whose CI snapshot is dropped does not settle an otherwise matching display", () =>
+    withClock(() => {
+      const f = fixture();
+      f.request();
+      const observedAt = new Date(clock).toISOString();
+      expect(f.observe(f.capture(), "CONFLICTING", observedAt, baseSha, 480_000, true)).toBe("applied");
+      const authority = f.capture();
+      const ciSnapshotCursor = f.repositories.captureCiObservationCursor(f.repositoryId, 7);
+      setSystemTime(clock + WAITING_MERGEABILITY_MAX_AGE_MS);
+      const newer = f.repositories.recordCiSnapshot(f.repositoryId, 7, headSha, "PENDING");
+      expect(newer).not.toBe(ciSnapshotCursor);
+      expect(f.capture()).toEqual(authority);
+      const buffered = {
+        repositoryId: f.repositoryId,
+        pullRequestNumber: 7,
+        headSha,
+        status: "PENDING" as const,
+        ciSnapshotCursor,
+        waitingMergeability: {
+          authority,
+          observation: { headSha, baseSha, mergeability: "CONFLICTING", observedAt, noChecks: true },
+          lifetimeMs: 480_000,
+        },
+      };
+      const before = f.display();
+      expect(persistCiObservationSnapshot(f.repositories, buffered)).toBeUndefined();
+      expect(processCiObservation(f.repositories, buffered).job).toBeNull();
+      expect(f.repositories.captureCiObservationCursor(f.repositoryId, 7)).toBe(newer);
+      expect(f.display()).toEqual(before);
     }));
 
   test("the lifetime is one polling cycle of the reconciliation cadence, by default the commit freshness", () => {
@@ -446,18 +566,17 @@ describe("waiting mergeability freshness and committed CAS", () => {
         expect(f.card()?.kind).toBe("CONFLICTING");
       }));
 
-  test("a lifetime never makes a read committable that is older than the commit freshness", () =>
+  test("a late conflict cannot renew an expired conflict even when the late read has a longer lifetime", () =>
     withClock(() => {
       const f = fixture();
       f.request();
+      const observedAt = new Date(clock).toISOString();
+      expect(f.observe(f.capture(), "CONFLICTING", observedAt)).toBe("applied");
       const captured = f.capture();
       setSystemTime(clock + WAITING_MERGEABILITY_MAX_AGE_MS);
-      expect(f.observe(captured, "CONFLICTING", new Date(clock).toISOString(), baseSha, 480_000)).toBe("stale");
-      expect(f.card()?.kind).not.toBe("CONFLICTING");
-      expect(f.observe(f.capture(), "CONFLICTING", new Date(clock + 1).toISOString(), baseSha, 480_000)).toBe(
-        "applied",
-      );
-      expect(f.card()?.kind).toBe("CONFLICTING");
+      expect(f.observe(captured, "CONFLICTING", observedAt, baseSha, 480_000)).toBe("applied");
+      expect(f.display()[0]).toMatchObject({ mergeability: null, mergeable: 0, no_checks: 0 });
+      expect(f.card()?.kind).toBe("REQUESTED_AWAITING_CI");
     }));
 
   test("a commit without a lifetime replaces the stamp that an invalidation left on the row", () =>
