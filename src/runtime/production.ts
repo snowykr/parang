@@ -16,7 +16,11 @@ import {
   type PullRequestReview,
   type PullRequestReviewRequest,
 } from "../github-user/gh-gateway.js";
-import type { CoherentPullRequestObservation, PullRequestChecksObservation } from "../github-user/gh-gateway-pr.js";
+import {
+  type CoherentPullRequestObservation,
+  hasAmbiguousOpenPullRequestMetadata,
+  type PullRequestChecksObservation,
+} from "../github-user/gh-gateway-pr.js";
 import { isGhPullRequestNotFound } from "../github-user/gh-gateway-repository.js";
 import { CoherentPullRequestObservationError, createDescriptionObservationV1 } from "../github-user/pr-intent.js";
 import { type MutationTarget, PublicationFailure, reconcilePublishedVerdict } from "../github-user/publisher.js";
@@ -1375,6 +1379,7 @@ async function createProductionRoleRuntime(
         rows?.length === 1 &&
         current.number === pullRequestNumber &&
         row?.draft === false &&
+        !hasAmbiguousOpenPullRequestMetadata(row) &&
         typeof row.headSha === "string" &&
         row.headSha.toLowerCase() === current.headRefOid.toLowerCase() &&
         typeof row.baseSha === "string" &&

@@ -359,6 +359,14 @@ function mapRollupContext(value: unknown): PullRequestCheck {
   }
   throw new Error(`Unsupported status-check rollup context type ${typeName}`);
 }
+// Keep the existing normalized listing contract for fresh reads. A cache reuse
+// must not mistake defaults or deduplication for explicit provider evidence.
+const ambiguousOpenPullRequestMetadata = new WeakSet<OpenPullRequest>();
+
+export function hasAmbiguousOpenPullRequestMetadata(row: OpenPullRequest): boolean {
+  return ambiguousOpenPullRequestMetadata.has(row);
+}
+
 /** Bounded REST listing of every open pull request, independent of review assignment. */
 export async function listOpenPullRequests(run: Run, repository: RepositoryRef): Promise<readonly OpenPullRequest[]> {
   const values: unknown[] = [];
@@ -417,6 +425,8 @@ export async function listOpenPullRequests(run: Run, repository: RepositoryRef):
     if (previous !== undefined && (previous.headSha !== current.headSha || previous.baseSha !== current.baseSha)) {
       throw new Error("Duplicate open pull request has conflicting exact SHAs");
     }
+    if (previous !== undefined || typeof pull.draft !== "boolean" || !Array.isArray(pull.requested_reviewers))
+      ambiguousOpenPullRequestMetadata.add(current);
     pullRequests.set(current.number, current);
   }
   return [...pullRequests.values()];
