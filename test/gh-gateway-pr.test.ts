@@ -1700,11 +1700,12 @@ test("pending contexts beside an approval-waiting suite still flag approval wait
 
 test("both modes find the 51st suite with null, empty or all-pending contexts without changing CI", async () => {
   const policy = { requiredCiChecks: [] };
-  const first = suitePage(Array.from({ length: 50 }, () => queuedSuite), true, "suite-50");
-  const pending = [
-    legacyStatus("external", "PENDING"),
-    checkRun(1, "CI", { status: "IN_PROGRESS", conclusion: null }),
-  ];
+  const first = suitePage(
+    Array.from({ length: 50 }, () => queuedSuite),
+    true,
+    "suite-50",
+  );
+  const pending = [legacyStatus("external", "PENDING"), checkRun(1, "CI", { status: "IN_PROGRESS", conclusion: null })];
   for (const observe of checkObservers) {
     for (const nodes of [null, [], pending]) {
       const calls: string[][] = [];
@@ -1858,9 +1859,10 @@ test("both modes reject final PR ref drift after finding a later positive suite"
       );
       await expect(
         observe(
-          async (args) => args[0] === "pr"
-            ? result({ ...JSON.parse(pullRequestResponse()), [field]: "c".repeat(40) })
-            : continued(args),
+          async (args) =>
+            args[0] === "pr"
+              ? result({ ...JSON.parse(pullRequestResponse()), [field]: "c".repeat(40) })
+              : continued(args),
           PR,
           HEAD_SHA,
         ),
