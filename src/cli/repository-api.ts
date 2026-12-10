@@ -13,8 +13,8 @@ import { object, parseJson, string } from "../github-user/gh-gateway-json.js";
 import {
   GhWebhookRequestError,
   hasExactWebhookEvents,
-  type ReserveWebhookCreate,
   reconcilePullRequestWebhook,
+  type WebhookMutationGuards,
   webhookHttpStatus,
 } from "../github-user/gh-gateway-repository.js";
 import { createDescriptionObservationV1 } from "../github-user/pr-intent.js";
@@ -487,25 +487,34 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
             : undefined;
         if (reusable !== undefined && nowMs < reusable.verifiedAt + WEBHOOK_VERIFY_INTERVAL_MS) return "updated";
         let createdHookId: number | undefined;
-        const reserveCreate: ReserveWebhookCreate = () => {
-          const token = options.repositories.reserveWebhookCreate(
-            repositoryId,
-            intentVersion,
-            url,
-            trackedHook?.id,
-            current.webhookUrl,
-          );
-          if (token === undefined) throw new UnresolvedWebhookCreateError();
-          return (id) => {
-            if (!options.repositories.retainCreatedWebhook(repositoryId, token, id, url))
-              throw new UnresolvedWebhookCreateError();
-            createdHookId = id;
-          };
+        const guards: WebhookMutationGuards = {
+          reserveCreate() {
+            const token = options.repositories.reserveWebhookCreate(
+              repositoryId,
+              intentVersion,
+              url,
+              trackedHook?.id,
+              current.webhookUrl,
+            );
+            if (token === undefined) throw new Error("Webhook create intent is no longer current");
+            return {
+              retain(id) {
+                if (!options.repositories.retainCreatedWebhook(repositoryId, token, id, url))
+                  throw new UnresolvedWebhookCreateError();
+                createdHookId = id;
+              },
+              reject: () => options.repositories.rejectWebhookCreate(repositoryId, token),
+            };
+          },
+          assertCanPatch() {
+            if (!options.repositories.canPatchWebhook(repositoryId, intentVersion, trackedHook?.id, current.webhookUrl))
+              throw new Error("Webhook patch intent is no longer current");
+          },
         };
         // Pass the durable hook ID through so the gateway can repair its URL without creating a second hook.
         const reconciled =
           reusable === undefined
-            ? { hook: await createPullRequestWebhook(current, url, secret, reserveCreate), applied: true }
+            ? { hook: await createPullRequestWebhook(current, url, secret, guards), applied: true }
             : await reconcilePullRequestWebhook(
                 options.gateway.run,
                 current,
@@ -515,7 +524,7 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
                   id: reusable.hookId,
                   secretApplied: true,
                 },
-                reserveCreate,
+                guards,
               );
         const { hook } = reconciled;
         const refreshed = reconciled.applied
@@ -554,7 +563,12 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
       }
     } catch (error) {
       verifiedWebhooks.delete(repositoryId);
-      recordWebhookFailure(repositoryId, error, attemptedIntent ? "enable" : "remove", intentVersion);
+      recordWebhookFailure(
+        repositoryId,
+        options.repositories.hasUnresolvedWebhookCreate(repositoryId) ? new UnresolvedWebhookCreateError() : error,
+        attemptedIntent ? "enable" : "remove",
+        intentVersion,
+      );
       throw error;
     }
     failedWebhookIntents.delete(repositoryId);

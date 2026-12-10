@@ -488,6 +488,23 @@ export class RepositoryLifecycle {
   hasUnresolvedWebhookCreate(id: string): boolean {
     return this.database.sqlite.query("SELECT 1 FROM webhook_create_attempts WHERE repository_id = ?").get(id) !== null;
   }
+  canPatchWebhook(id: string, intentVersion: string, hookId?: number, hookUrl?: string): boolean {
+    return this.database.transaction(
+      () =>
+        this.webhookIntentVersion(id) === intentVersion &&
+        this.database.sqlite
+          .query(`SELECT 1 FROM repositories
+        WHERE id = ? AND enabled = 1 AND use_webhook = 1 AND webhook_id IS ? AND webhook_url IS ?
+          AND NOT ${webhookCreateUnresolved}`)
+          .get(id, hookId ?? null, hookUrl ?? null) !== null,
+    );
+  }
+  /** Call only on authoritative evidence the exact request had no effect. */
+  rejectWebhookCreate(id: string, token: string): void {
+    this.database.sqlite
+      .query("DELETE FROM webhook_create_attempts WHERE repository_id = ? AND token = ?")
+      .run(id, token);
+  }
   /** The create is possibly effective from this commit onward, even if no response arrives. */
   reserveWebhookCreate(
     id: string,

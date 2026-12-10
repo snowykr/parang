@@ -3,7 +3,12 @@ import { array, boolean, number, object, parseJson, slurpedPaginatedArray, strin
 import { classifyGhError, GhRateLimitedError } from "./rate-limit.js";
 import { type CommandResult, repositorySlug } from "./types.js";
 
-type Run = (args: readonly string[], stdin?: string | Uint8Array) => Promise<CommandResult>;
+export type ObserveGhRequestFailure = (error: unknown, dispatched: boolean) => void;
+type Run = (
+  args: readonly string[],
+  stdin?: string | Uint8Array,
+  observeFailure?: ObserveGhRequestFailure,
+) => Promise<CommandResult>;
 
 export class GhApiError extends Error {
   constructor(
@@ -149,9 +154,10 @@ async function runWebhook(
   operation: "list" | "create" | "update",
   args: readonly string[],
   body?: string,
+  observeFailure?: ObserveGhRequestFailure,
 ): Promise<CommandResult> {
   try {
-    const result = await run(args, body);
+    const result = await run(args, body, observeFailure);
     if (result.exitCode !== 0) throw new GhApiError(result.exitCode, result.stderr, result.stdout);
     return result;
   } catch (error) {
@@ -162,17 +168,78 @@ async function runWebhook(
   }
 }
 
-export type ReserveWebhookCreate = () => (hookId: number) => void;
+export interface WebhookMutationGuards {
+  reserveCreate(): { retain(hookId: number): void; reject(): void };
+  assertCanPatch(): void;
+}
+
+function parseWebhookCreateResponse(stdout: string): { status: number; body: string } | undefined {
+  const boundary = /\r?\n\r?\n/.exec(stdout.slice(0, 16_384));
+  if (boundary === null) return undefined;
+  const headers = stdout.slice(0, boundary.index);
+  const status = /^HTTP\/\d(?:\.\d)? (\d{3})(?: [^\r\n]*)?\r?\n/.exec(headers)?.[1];
+  if (status === undefined || !/^x-github-request-id: [a-z0-9:]+\r?$/im.test(headers)) return undefined;
+  return { status: Number(status), body: stdout.slice(boundary.index + boundary[0].length) };
+}
+
+function webhookCreateWasRejected(error: unknown): boolean {
+  if (!(error instanceof GhApiError)) return false;
+  const response = parseWebhookCreateResponse(error.stdout);
+  if (response === undefined || ![400, 401, 403, 404, 422].includes(response.status)) return false;
+  try {
+    return typeof object(parseJson(response.body)).message === "string";
+  } catch {
+    return false;
+  }
+}
 
 export async function createPullRequestWebhook(
   run: Run,
   repository: Readonly<{ owner: string; name: string; webhookId?: number }>,
   url: string,
   secret: string,
-  reserveCreate?: ReserveWebhookCreate,
+  guards?: WebhookMutationGuards,
 ): Promise<GitHubWebhook> {
   const tracked = repository.webhookId === undefined ? undefined : { id: repository.webhookId, secretApplied: false };
-  return (await reconcilePullRequestWebhook(run, repository, url, secret, tracked, reserveCreate)).hook;
+  return (await reconcilePullRequestWebhook(run, repository, url, secret, tracked, guards)).hook;
+}
+
+async function listRepositoryWebhooks(run: Run, endpoint: string): Promise<readonly Record<string, unknown>[]> {
+  const result = await runWebhook(run, "list", [
+    "api",
+    `${endpoint}?per_page=100`,
+    "--method",
+    "GET",
+    "--paginate",
+    "--slurp",
+  ]);
+  const message = "gh hooks JSON must contain at least one slurped page";
+  const pages = array(parseJson(result.stdout), message);
+  if (pages.length === 0) throw new Error(message);
+  return pages.flatMap((page) =>
+    array(page, message).map((value) => {
+      const hook = object(value);
+      if (number(hook.id, "id") < 1) throw new Error("GitHub webhook ID must be positive");
+      return hook;
+    }),
+  );
+}
+
+export async function removePullRequestWebhooks(
+  run: Run,
+  repository: Readonly<{ owner: string; name: string }>,
+  hookId: number,
+): Promise<void> {
+  if (!Number.isSafeInteger(hookId) || hookId < 1)
+    throw new TypeError("GitHub webhook ID must be a positive safe integer");
+  const endpoint = `repos/${repositorySlug({ owner: repository.owner, repo: repository.name })}/hooks`;
+  try {
+    await run(["api", `${endpoint}/${hookId}`, "--method", "DELETE"]);
+  } catch (error) {
+    // A 404 can mask revoked access. Only a successful authorized list can confirm absence.
+    if (!isGhNotFound(error) || (await listRepositoryWebhooks(run, endpoint)).some((hook) => hook.id === hookId))
+      throw error;
+  }
 }
 
 export async function reconcilePullRequestWebhook(
@@ -181,18 +248,10 @@ export async function reconcilePullRequestWebhook(
   url: string,
   secret: string,
   previous?: Readonly<{ id: number; secretApplied: boolean }>,
-  reserveCreate?: ReserveWebhookCreate,
+  guards?: WebhookMutationGuards,
 ): Promise<{ readonly hook: GitHubWebhook; readonly applied: boolean }> {
   const endpoint = `repos/${repositorySlug({ owner: repository.owner, repo: repository.name })}/hooks`;
-  const listed = await runWebhook(run, "list", [
-    "api",
-    `${endpoint}?per_page=100`,
-    "--method",
-    "GET",
-    "--paginate",
-    "--slurp",
-  ]);
-  const hooks = slurpedPaginatedArray(listed.stdout, "gh hooks JSON must be a slurped array").map(object);
+  const hooks = await listRepositoryWebhooks(run, endpoint);
   const tracked = previous === undefined ? undefined : hooks.find((hook) => hook.id === previous.id);
   const matching = hooks.filter((hook) => object(hook.config).url === url);
   if (matching.length > 1 || (tracked !== undefined && matching[0] !== undefined && matching[0] !== tracked))
@@ -223,12 +282,31 @@ export async function reconcilePullRequestWebhook(
     throw new TypeError("GitHub webhook ID must be a positive safe integer");
   const args =
     existingId === undefined
-      ? ["api", endpoint, "--method", "POST", "--input", "-"]
+      ? ["api", endpoint, "--method", "POST", "--input", "-", "--include"]
       : ["api", `${endpoint}/${existingId}`, "--method", "PATCH", "--input", "-"];
-  const retainCreated = existingId === undefined ? reserveCreate?.() : undefined;
-  const result = await runWebhook(run, existingId === undefined ? "create" : "update", args, body);
-  const receipt = object(parseJson(result.stdout));
-  if (existingId === undefined) retainCreated?.(number(receipt.id, "id"));
+  if (existingId !== undefined) guards?.assertCanPatch();
+  const create = existingId === undefined ? guards?.reserveCreate() : undefined;
+  const result = await runWebhook(
+    run,
+    existingId === undefined ? "create" : "update",
+    args,
+    body,
+    create === undefined
+      ? undefined
+      : (error, dispatched) => {
+          if (!dispatched || webhookCreateWasRejected(error)) create.reject();
+        },
+  );
+  const response = existingId === undefined ? parseWebhookCreateResponse(result.stdout) : undefined;
+  if (existingId === undefined && response?.status !== 201)
+    throw new Error("GitHub webhook create receipt lacks HTTP 201");
+  const receipt = object(parseJson(response?.body ?? result.stdout));
+  if (existingId === undefined) {
+    const id = number(receipt.id, "id");
+    if (id < 1 || id === previous?.id || hooks.some((hook) => hook.id === id))
+      throw new Error("GitHub webhook create receipt contradicts the observed hook identities");
+    create?.retain(id);
+  }
   const hook = parseWebhook(receipt);
   if (
     (existingId !== undefined && hook.id !== existingId) ||

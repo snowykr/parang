@@ -117,9 +117,13 @@ function webhookFixture(visibleHookExists = false, databasePath = ":memory:") {
     admin: true,
     rejectWrite: false,
     loseCreateResponse: false,
+    rejectCreate: false,
+    unrelatedId: 0,
     wrongReceipt: "",
     listUnavailable: false,
+    deleteMiss: false,
     preflightFailure: "",
+    beforeList: async () => {},
     beforeWrite: async () => {},
   };
   const methods: string[] = [];
@@ -133,11 +137,20 @@ function webhookFixture(visibleHookExists = false, databasePath = ":memory:") {
     const response = () => ({ id: remote.id, active: remote.active, events: remote.events, config: remote.config });
     if (method === "GET") {
       expect(endpoint).toBe("repos/acme/widget/hooks?per_page=100");
+      await remote.beforeList();
       if (remote.listUnavailable) return { exitCode: 1, stdout: "", stderr: "transport timeout" };
-      return { exitCode: 0, stdout: JSON.stringify([remote.exists ? [response()] : []]), stderr: "" };
+      const hooks = remote.exists ? [response()] : [];
+      if (remote.unrelatedId !== 0)
+        hooks.push({
+          ...response(),
+          id: remote.unrelatedId,
+          config: { url: "https://other.example/hook", content_type: "json" },
+        });
+      return { exitCode: 0, stdout: JSON.stringify([hooks]), stderr: "" };
     }
     if (method === "DELETE") {
       expect(endpoint).toBe(`repos/acme/widget/hooks/${remote.id}`);
+      if (remote.deleteMiss) return { exitCode: 1, stdout: "", stderr: "gh: Not Found (HTTP 404)" };
       remote.exists = false;
       return { exitCode: 0, stdout: "", stderr: "" };
     }
@@ -153,6 +166,14 @@ function webhookFixture(visibleHookExists = false, databasePath = ":memory:") {
     if (method === "POST") {
       expect(endpoint).toBe("repos/acme/widget/hooks");
       expect(remote.exists).toBe(false);
+      expect(args).toContain("--include");
+      if (remote.rejectCreate)
+        return {
+          exitCode: 1,
+          stdout:
+            'HTTP/2.0 422 Unprocessable Entity\nX-Github-Request-Id: A1:B2\r\n\r\n{"message":"Validation failed"}',
+          stderr: "gh: Validation failed (HTTP 422)",
+        };
       remote.id += 1;
     } else {
       expect(method).toBe("PATCH");
@@ -169,8 +190,10 @@ function webhookFixture(visibleHookExists = false, databasePath = ":memory:") {
       return { exitCode: 1, stdout: "", stderr: "connection closed without response" };
     const receipt = response();
     if (remote.wrongReceipt === "id") receipt.id += 1;
+    if (remote.wrongReceipt === "unrelated") receipt.id = remote.unrelatedId;
     if (remote.wrongReceipt === "content-type") receipt.config = { ...receipt.config, content_type: "form" };
-    return { exitCode: 0, stdout: JSON.stringify(receipt), stderr: "" };
+    const headers = method === "POST" ? "HTTP/2.0 201 Created\nX-Github-Request-Id: A1:B2\r\n\r\n" : "";
+    return { exitCode: 0, stdout: headers + JSON.stringify(receipt), stderr: "" };
   };
   const createLifecycle = (url = webhookUrl, secret = webhookSecret) =>
     createProductionRepositoryCliApiFromEnvironment(
@@ -438,6 +461,94 @@ test("a timed-out webhook list never arms or dispatches a create", async () => {
     expect(f.stored().webhookState).toBe("disabled");
     expect(f.methods).toEqual(["GET"]);
   } finally {
+    f.close();
+  }
+});
+
+test("a DELETE 404 retains the exact handle until an authorized list confirms absence", async () => {
+  const f = webhookFixture();
+  try {
+    await f.sweep();
+    const id = f.remote.id;
+    f.remote.deleteMiss = true;
+    f.remote.listUnavailable = true;
+    expect(await f.lifecycle.setUseWebhook!(repository.id, false)).toBe("pending");
+    expect(f.stored()).toMatchObject({ webhookId: id, webhookState: "cleanup_pending" });
+    f.remote.listUnavailable = false;
+    expect(await f.lifecycle.setUseWebhook!(repository.id, false)).toBe("pending");
+    expect(f.stored()).toMatchObject({ webhookId: id, webhookState: "cleanup_pending" });
+    f.remote.exists = false;
+    expect(await f.lifecycle.setUseWebhook!(repository.id, false)).toBe("updated");
+    expect(f.stored().webhookId).toBeUndefined();
+    expect(f.stored().webhookState).toBe("disabled");
+    expect(f.methods).toEqual(["GET", "POST", "DELETE", "GET", "DELETE", "GET", "DELETE", "GET"]);
+  } finally {
+    f.close();
+  }
+});
+
+test("an authenticated validation rejection releases only its create attempt and permits retry", async () => {
+  const f = webhookFixture();
+  try {
+    f.remote.rejectCreate = true;
+    await f.sweep();
+    expect(f.stored().webhookState).toBe("enable_retry");
+    expect(f.repositories.hasUnresolvedWebhookCreate(repository.id)).toBe(false);
+    expect(f.remote.exists).toBe(false);
+    f.remote.rejectCreate = false;
+    expect(await f.lifecycle.setUseWebhook!(repository.id, true)).toBe("updated");
+    expect(f.stored()).toMatchObject({ webhookState: "enabled", webhookId: f.remote.id });
+    expect(f.methods).toEqual(["GET", "POST", "GET", "POST"]);
+  } finally {
+    f.close();
+  }
+});
+
+test("an ID already observed on another hook never gains DELETE authority", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "parang-hook-conflict-"));
+  const f = webhookFixture(false, join(directory, "storage.sqlite"));
+  try {
+    f.remote.unrelatedId = 19;
+    f.remote.wrongReceipt = "unrelated";
+    await f.sweep();
+    expect(f.repositories.hasUnresolvedWebhookCreate(repository.id)).toBe(true);
+    expect(f.stored().webhookId).toBeUndefined();
+    f.reopen();
+    expect(await f.createLifecycle().setUseWebhook!(repository.id, false)).toBe("pending");
+    expect(f.stored().webhookState).toBe("cleanup_pending");
+    expect(f.methods).toEqual(["GET", "POST"]);
+  } finally {
+    f.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("OFF during LIST stops stale PATCH of an untracked hook", async () => {
+  const f = webhookFixture(true);
+  const listing = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  f.remote.beforeList = async () => {
+    listing.resolve();
+    await release.promise;
+  };
+  const sweep = f.sweep();
+  try {
+    await Promise.race([
+      listing.promise,
+      sweep.then(() => {
+        throw new Error("expected webhook list");
+      }),
+    ]);
+    const turningOff = f.lifecycle.setUseWebhook!(repository.id, false);
+    release.resolve();
+    await sweep;
+    expect(await turningOff).toBe("updated");
+    expect(f.stored().webhookState).toBe("disabled");
+    expect(f.methods).toEqual(["GET"]);
+    expect(f.remote.exists).toBe(true);
+  } finally {
+    release.resolve();
+    await sweep;
     f.close();
   }
 });
