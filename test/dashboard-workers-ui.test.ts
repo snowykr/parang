@@ -91,6 +91,98 @@ test("the single admission switch sends a revision-fenced patch and rolls back o
   );
 });
 
+test.each(["admission", "test"])("a focused clean worker blocks stale %s activation until reload", async (action) => {
+  const { app, cards } = await workers();
+  const card = workerCard(cards, "WSL");
+  card.querySelector("details.worker-section")!.setAttribute("open", "");
+  const admission = card.querySelector<HTMLInputElement>("[data-worker-action=admission]")!;
+  const button = (key: string) => card.querySelector<HTMLButtonElement>(`[data-worker-action=${key}]`)!;
+  const focused = action === "admission" ? admission : button(action);
+  const label = card.querySelector<HTMLInputElement>("input[name=label]")!;
+  const laneLimit = card.querySelector<HTMLInputElement>("input[name=laneLimit]")!;
+  const reload = button("reload");
+  focused.focus();
+
+  const otherOperator = await app.preview.handler(
+    new Request("http://localhost/dashboard/api/environments", {
+      method: "POST",
+      headers: { authorization: app.preview.auth, "content-type": "application/json" },
+      body: JSON.stringify({
+        action: "update",
+        id: "wsl",
+        expectedRevision: 7,
+        patch: { label: "Renamed worker", enabled: true, laneLimit: 14 },
+      }),
+    }),
+  );
+  expect(otherOperator.status).toBe(200);
+  Object.assign(app.preview.state.environments.find((worker) => worker.id === "wsl")!, {
+    status: "ready",
+    running: 0,
+    reserved: 0,
+  });
+  await app.client.refreshEnvironments(true);
+
+  expect(app.document.activeElement).toBe(focused);
+  expect(workerCard([...app.document.querySelectorAll<HTMLElement>(".worker-card")], "Renamed worker")).toBe(card);
+  expect(card.querySelector(".worker-state .badge")?.textContent).toBe("Ready");
+  expect(card.querySelector(".capacity-trigger strong")?.textContent).toBe("0/14");
+  expect(admission.checked).toBeTrue();
+  expect(label.value).toBe("WSL");
+  expect(laneLimit.value).toBe("20");
+  expect(card.querySelector<HTMLElement>(".worker-draft")?.hidden).toBeTrue();
+  if (action === "admission") {
+    admission.checked = false;
+    admission.dispatchEvent(new app.window.Event("change", { bubbles: true }));
+    expect(admission.checked).toBeTrue();
+  } else {
+    focused.click();
+  }
+  await app.settle();
+  expect(app.preview.state.environmentMutations).toHaveLength(1);
+  expect(app.document.activeElement).toBe(focused);
+  expect(focused.getAttribute("aria-disabled")).toBe("true");
+  expect(focused.disabled).toBeFalse();
+  for (const key of ["admission", "save", "test", "retry", "approve", "remove"]) {
+    if (key !== action) expect((key === "admission" ? admission : button(key)).disabled).toBeTrue();
+  }
+  expect(reload.disabled).toBeFalse();
+  const stale = card.querySelector<HTMLElement>(".worker-stale")!;
+  expect(stale.hidden).toBeFalse();
+  expect(stale.getAttribute("role")).toBe("status");
+  expect(stale.closest("details")).toBeNull();
+  expect(stale.textContent).toContain("Saved settings changed. Reload saved settings");
+  focused.blur();
+  expect(focused.disabled).toBeTrue();
+  reload.focus();
+  reload.click();
+  await app.settle();
+
+  expect(app.document.activeElement).toBe(reload);
+  expect(stale.hidden).toBeTrue();
+  expect(card.querySelector(".worker-feedback")?.textContent).toBe("Saved settings reloaded.");
+  expect(label.value).toBe("Renamed worker");
+  expect(laneLimit.value).toBe("14");
+  expect(focused.getAttribute("aria-disabled")).toBeNull();
+  expect(focused.disabled).toBeFalse();
+  expect(button("save").disabled).toBeFalse();
+  expect(app.preview.state.environmentMutations).toHaveLength(1);
+
+  laneLimit.focus();
+  laneLimit.value = "12";
+  laneLimit.dispatchEvent(new app.window.Event("input", { bubbles: true }));
+  card.querySelector("form")!.dispatchEvent(new app.window.Event("submit", { bubbles: true, cancelable: true }));
+  await app.settle();
+  expect(app.preview.state.environmentMutations).toHaveLength(2);
+  expect(app.preview.state.environmentMutations.at(-1)).toEqual({
+    action: "update",
+    id: "wsl",
+    expectedRevision: 8,
+    patch: { laneLimit: 12 },
+  });
+  expect(laneLimit.value).toBe("12");
+});
+
 test("a dirty worker draft survives polling, preserves focus and does not rewrite the saved baseline", async () => {
   const { app, cards } = await workers();
   const card = workerCard(cards, "WSL");
@@ -101,12 +193,37 @@ test("a dirty worker draft survives polling, preserves focus and does not rewrit
   laneLimit.value = "12";
   laneLimit.dispatchEvent(new app.window.Event("input", { bubbles: true }));
   laneLimit.focus();
+  Object.assign(app.preview.state.environments.find((worker) => worker.id === "wsl")!, {
+    revision: 8,
+    laneLimit: 16,
+    configuredLanes: 16,
+  });
   await app.client.refreshEnvironments(true);
   await app.settle();
   const refreshed = workerCard([...app.document.querySelectorAll<HTMLElement>(".worker-card")], "WSL");
   expect(refreshed).toBe(card);
   expect(refreshed.querySelector<HTMLInputElement>("input[name='laneLimit']")?.value).toBe("12");
   expect(app.document.activeElement).toBe(laneLimit);
+  expect(refreshed.querySelector(".capacity-trigger strong")?.textContent).toBe("2/16");
+  expect(refreshed.querySelector<HTMLElement>(".worker-stale")?.hidden).toBeFalse();
+  expect(refreshed.querySelector<HTMLButtonElement>("[data-worker-action=save]")?.disabled).toBeTrue();
+  card.querySelector("form")!.dispatchEvent(new app.window.Event("submit", { bubbles: true, cancelable: true }));
+  await app.settle();
+  expect(app.preview.state.environmentMutations).toEqual([]);
+
+  const reload = refreshed.querySelector<HTMLButtonElement>("[data-worker-action=reload]")!;
+  reload.focus();
+  reload.click();
+  await app.settle();
+  const keepEditing = [...app.document.querySelectorAll<HTMLButtonElement>("dialog[open] button")].find(
+    (button) => button.textContent === "Keep editing",
+  )!;
+  keepEditing.click();
+  await app.settle();
+  expect(app.document.activeElement).toBe(reload);
+  expect(laneLimit.value).toBe("12");
+  expect(refreshed.querySelector<HTMLElement>(".worker-stale")?.hidden).toBeFalse();
+
   editor.removeAttribute("open");
   const draft = refreshed.querySelector<HTMLElement>(".worker-draft");
   expect(draft?.hidden).toBe(false);
@@ -233,11 +350,15 @@ test("test connection keeps focus while a poll updates observed status", async (
   testConnection.click();
   await app.settle();
   expect(app.preview.state.environmentMutations.at(-1)).toMatchObject({ action: "test", id: "remote-gpu" });
+  Object.assign(app.preview.state.environments.find((worker) => worker.id === "remote-gpu")!, { status: "ready" });
   await app.client.refreshEnvironments(true);
   await app.settle();
   const refreshed = workerCard([...app.document.querySelectorAll<HTMLElement>(".worker-card")], "Remote GPU");
   expect(app.document.activeElement?.getAttribute("data-worker-action")).toBe("test");
-  expect(refreshed.querySelector("[data-worker-action='test']")).not.toBeNull();
+  expect(refreshed.querySelector("[data-worker-action='test']")).toBe(testConnection);
+  expect(testConnection.disabled).toBeFalse();
+  expect(refreshed.querySelector(".worker-state .badge")?.textContent).toBe("Ready");
+  expect(refreshed.querySelector<HTMLElement>(".worker-stale")?.hidden).toBeTrue();
 });
 
 test("adding an SSH worker omits blank optional placeholders", async () => {
