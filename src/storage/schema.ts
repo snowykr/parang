@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 110;
+export const SCHEMA_VERSION = 111;
 export const COMPUTE_ENVIRONMENT_SCHEMA_VERSION = 106;
 
 // NEW is a notice row. Attachment is permitted only while its new receipt's
@@ -4209,6 +4209,15 @@ BEGIN SELECT RAISE(ABORT, 'orphan result receipts must be retained'); END;
   },
   {
     version: 110,
+    sql: `
+-- Historical REAPING grants have no recorded operator provenance.
+ALTER TABLE controller_worktree_custody_v1 ADD COLUMN operator_release_quarantine_name TEXT
+  CHECK (operator_release_quarantine_name IS NULL OR
+    (state = 'REAPING' AND operator_release_quarantine_name IS quarantine_name));
+`,
+  },
+  {
+    version: 111,
     sql: `
 CREATE TABLE webhook_create_attempts (
   repository_id TEXT PRIMARY KEY NOT NULL REFERENCES repositories(id) ON DELETE RESTRICT,

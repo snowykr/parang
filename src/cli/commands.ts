@@ -715,6 +715,7 @@ const localCommands: readonly LocalCommand[] = [
       "Reads the deployment database and lists local legacy checkouts plus environment-scoped retained custody; --environment selects a stable environment ID without accessing its host paths.",
       "reason preserved: a reclaim was refused (marker or path mismatch) or an interrupted materialization was kept at startup.",
       "reason materialization_failed: a failed checkout left a partial tree QUARANTINED and its review claim no longer runs.",
+      "reason release_retry: an operator release was interrupted. Resolve the filesystem error, then rerun worktree release with the listed checkout name, not its quarantine name.",
       "reason no_drain_proof: the record predates execution-drain receipts, so no automatic cleanup can prove its processes exited.",
     ],
     positionals: noPositionals,
