@@ -146,7 +146,11 @@ export interface GhGateway {
     secret: string,
     guards?: WebhookMutationGuards,
   ): Promise<GitHubWebhook>;
-  removePullRequestWebhooks?(repository: Readonly<{ owner: string; name: string }>, hookId: number): Promise<void>;
+  removePullRequestWebhooks?(
+    repository: Readonly<{ owner: string; name: string }>,
+    hookId: number,
+    expectedHost?: string,
+  ): Promise<void>;
   getExactHeadObservations?(
     pr: PullRequestRef,
     headSha: string,
@@ -368,7 +372,11 @@ export function createGhGateway(
     listOpenPullRequests: (repository) => listOpenPullRequests(run, repository),
     listReviewedByMePullRequests: (repository) => listReviewedByMePullRequests(run, repository),
     listOpenPullRequestNumbers: (repository) => listOpenPullRequestNumbers(run, repository),
-    removePullRequestWebhooks: (repository, hookId) => removePullRequestWebhooks(run, repository, hookId),
+    removePullRequestWebhooks: async (repository, hookId, expectedHost) => {
+      if (expectedHost !== undefined && expectedHost !== canonicalGitHubHost(credential.host))
+        throw new Error("Webhook cleanup host does not match the GitHub credential");
+      await removePullRequestWebhooks(run, repository, hookId, expectedHost);
+    },
   };
   gateway.getExactHeadObservations = async (pr, headSha) => {
     assertPullRequestRef(pr);

@@ -9,6 +9,14 @@ const bool = (value: boolean | undefined): number => (value === false ? 0 : 1);
 const webhookBool = (value: boolean | undefined): number => (value === true ? 1 : 0);
 const webhookRepositoryScope = "json_array(provider, external_id, owner, name, github_host)";
 const webhookCreateUnresolved = "EXISTS (SELECT 1 FROM webhook_create_attempts WHERE repository_id = repositories.id)";
+interface PendingWebhookPredecessor {
+  readonly token: string;
+  readonly scope: string;
+  readonly hookId: number;
+  readonly owner: string;
+  readonly name: string;
+}
+
 const ciChecks = (value: readonly string[] | undefined): string => canonicalizeJson([...(value ?? [])]);
 function parseCiChecks(value: string): readonly string[] {
   const parsed: unknown = JSON.parse(value);
@@ -487,6 +495,48 @@ export class RepositoryLifecycle {
   }
   hasUnresolvedWebhookCreate(id: string): boolean {
     return this.database.sqlite.query("SELECT 1 FROM webhook_create_attempts WHERE repository_id = ?").get(id) !== null;
+  }
+  /** A possible replacement does not grant cleanup authority beyond its still-tracked predecessor. */
+  readPendingWebhookPredecessor(
+    id: string,
+    intentVersion: string,
+    githubHost: string,
+  ): PendingWebhookPredecessor | undefined {
+    return this.database.transaction(() => {
+      if (this.webhookIntentVersion(id) !== intentVersion) return undefined;
+      return (
+        this.database.sqlite
+          .query<PendingWebhookPredecessor, [string, string]>(`SELECT a.token, a.repository_scope AS scope,
+            a.previous_hook_id AS hookId, r.owner, r.name
+            FROM repositories r JOIN webhook_create_attempts a ON a.repository_id = r.id
+            WHERE r.id = ? AND r.provider = 'github' AND r.github_host = ? AND r.use_webhook = 0
+              AND a.repository_scope = ${webhookRepositoryScope}
+              AND a.previous_hook_id BETWEEN 1 AND ${Number.MAX_SAFE_INTEGER}
+              AND a.previous_hook_id IS r.webhook_id AND a.previous_hook_url IS r.webhook_url`)
+          .get(id, githubHost) ?? undefined
+      );
+    });
+  }
+  /** Record exact predecessor absence without erasing the unresolved replacement's ability to retain its own receipt. */
+  retirePendingWebhookPredecessor(id: string, predecessor: PendingWebhookPredecessor): boolean {
+    return this.database.transaction(() => {
+      const cleared = this.database.sqlite
+        .query(`UPDATE repositories SET webhook_id = NULL, webhook_url = NULL, updated_at = ?,
+          webhook_state = CASE WHEN use_webhook = 0 THEN 'cleanup_pending' ELSE webhook_state END
+          WHERE id = ? AND webhook_id = ? AND EXISTS (SELECT 1 FROM webhook_create_attempts a
+            WHERE a.repository_id = repositories.id AND a.token = ? AND a.repository_scope = ?
+              AND a.repository_scope = ${webhookRepositoryScope}
+              AND a.previous_hook_id IS webhook_id AND a.previous_hook_url IS webhook_url)
+          RETURNING id`)
+        .get(now(), id, predecessor.hookId, predecessor.token, predecessor.scope);
+      if (cleared === null) return false;
+      const rebased = this.database.sqlite
+        .query(`UPDATE webhook_create_attempts SET previous_hook_id = NULL, previous_hook_url = NULL
+          WHERE repository_id = ? AND token = ? RETURNING token`)
+        .get(id, predecessor.token);
+      if (rebased === null) throw new Error("Webhook predecessor retirement lost its create attempt");
+      return true;
+    });
   }
   canPatchWebhook(id: string, intentVersion: string, hookId?: number, hookUrl?: string): boolean {
     return this.database.transaction(

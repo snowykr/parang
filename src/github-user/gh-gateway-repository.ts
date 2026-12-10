@@ -204,7 +204,11 @@ export async function createPullRequestWebhook(
   return (await reconcilePullRequestWebhook(run, repository, url, secret, tracked, guards)).hook;
 }
 
-async function listRepositoryWebhooks(run: Run, endpoint: string): Promise<readonly Record<string, unknown>[]> {
+async function listRepositoryWebhooks(
+  run: Run,
+  endpoint: string,
+  hostnameArgs: readonly string[] = [],
+): Promise<readonly Record<string, unknown>[]> {
   const result = await runWebhook(run, "list", [
     "api",
     `${endpoint}?per_page=100`,
@@ -212,6 +216,7 @@ async function listRepositoryWebhooks(run: Run, endpoint: string): Promise<reado
     "GET",
     "--paginate",
     "--slurp",
+    ...hostnameArgs,
   ]);
   const message = "gh hooks JSON must contain at least one slurped page";
   const pages = array(parseJson(result.stdout), message);
@@ -229,15 +234,20 @@ export async function removePullRequestWebhooks(
   run: Run,
   repository: Readonly<{ owner: string; name: string }>,
   hookId: number,
+  hostname?: string,
 ): Promise<void> {
   if (!Number.isSafeInteger(hookId) || hookId < 1)
     throw new TypeError("GitHub webhook ID must be a positive safe integer");
   const endpoint = `repos/${repositorySlug({ owner: repository.owner, repo: repository.name })}/hooks`;
+  const hostnameArgs = hostname === undefined ? [] : ["--hostname", hostname];
   try {
-    await run(["api", `${endpoint}/${hookId}`, "--method", "DELETE"]);
+    await run(["api", `${endpoint}/${hookId}`, "--method", "DELETE", ...hostnameArgs]);
   } catch (error) {
     // A 404 can mask revoked access. Only a successful authorized list can confirm absence.
-    if (!isGhNotFound(error) || (await listRepositoryWebhooks(run, endpoint)).some((hook) => hook.id === hookId))
+    if (
+      !isGhNotFound(error) ||
+      (await listRepositoryWebhooks(run, endpoint, hostnameArgs)).some((hook) => hook.id === hookId)
+    )
       throw error;
   }
 }

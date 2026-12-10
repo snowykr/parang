@@ -130,10 +130,13 @@ function webhookFixture(visibleHookExists = false, databasePath = ":memory:") {
     beforeWrite: async () => {},
   };
   const methods: string[] = [];
+  const scopedRequests: string[][] = [];
   const runner: CommandRunner = async ({ args, stdin }) => {
     const method = args[args.indexOf("--method") + 1]!;
     const endpoint = args[1];
     methods.push(method);
+    const hostnameIndex = args.indexOf("--hostname");
+    if (hostnameIndex !== -1) scopedRequests.push([method, endpoint!, args[hostnameIndex + 1]!]);
     if (endpoint === "user" && remote.preflightFailure !== "")
       return { exitCode: 1, stdout: "", stderr: `gh: HTTP 403: ${remote.preflightFailure}` };
     if (!remote.admin) return { exitCode: 1, stdout: "", stderr: `gh: Forbidden (HTTP 403): ${webhookSecret}` };
@@ -214,6 +217,7 @@ function webhookFixture(visibleHookExists = false, databasePath = ":memory:") {
     repositories,
     remote,
     methods,
+    scopedRequests,
     lifecycle,
     createLifecycle,
     reopen() {
@@ -533,7 +537,7 @@ test("an authenticated validation rejection releases only its create attempt and
   }
 });
 
-test("OFF settles the exact former hook after restart without settling its uncertain replacement", async () => {
+test.each(["OFF", "remove"] as const)("%s retires only the exact former hook after restart", async (action) => {
   setSystemTime(startedAt);
   const directory = mkdtempSync(join(tmpdir(), "parang-hook-replacement-"));
   const f = webhookFixture(false, join(directory, "storage.sqlite"));
@@ -552,17 +556,59 @@ test("OFF settles the exact former hook after restart without settling its uncer
     expect(f.repositories.hasUnresolvedWebhookCreate(repository.id)).toBe(true);
     f.reopen();
     const lifecycle = f.createLifecycle();
-    expect(await lifecycle.setUseWebhook!(repository.id, false)).toBe("pending");
+    if (action === "remove") {
+      expect(await lifecycle.remove(repository.id)).toBe(true);
+      expect(f.stored().listed).toBe(false);
+    } else {
+      expect(await lifecycle.setUseWebhook!(repository.id, false)).toBe("pending");
+    }
     expect(f.stored().webhookId).toBeUndefined();
     expect(f.stored().webhookState).toBe("cleanup_pending");
     expect(f.repositories.hasUnresolvedWebhookCreate(repository.id)).toBe(true);
     expect(f.remote.exists).toBe(true);
     expect(f.methods).toEqual(["GET", "POST", "GET", "POST", "DELETE", "GET"]);
+    expect(f.scopedRequests).toEqual([
+      ["DELETE", `repos/acme/widget/hooks/${priorId}`, "github.com"],
+      ["GET", "repos/acme/widget/hooks?per_page=100", "github.com"],
+    ]);
     expect(await lifecycle.setUseWebhook!(repository.id, false)).toBe("pending");
     expect(f.methods).toEqual(["GET", "POST", "GET", "POST", "DELETE", "GET"]);
   } finally {
     f.close();
     rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test.each(["receipt first", "retirement first"] as const)("retaining a replacement is safe with %s", (ordering) => {
+  const database = new ParangDatabase(":memory:");
+  const repositories = new Repositories(database);
+  const id = repository.id;
+  try {
+    repositories.createRepository({ ...repository, githubHost: "github.com", webhookId: 7, webhookUrl });
+    const on = repositories.webhookIntentVersion(id)!;
+    const token = repositories.reserveWebhookCreate(id, on, webhookUrl, 7, webhookUrl)!;
+    expect(token).toBeDefined();
+    repositories.setUseWebhookIntent(id, false);
+    const off = repositories.webhookIntentVersion(id)!;
+    expect(repositories.readPendingWebhookPredecessor(id, on, "github.com")).toBeUndefined();
+    expect(repositories.readPendingWebhookPredecessor(id, off, "other.example")).toBeUndefined();
+    const predecessor = repositories.readPendingWebhookPredecessor(id, off, "github.com")!;
+    expect(predecessor.hookId).toBe(7);
+    // ON arrives after the exact predecessor DELETE was admitted under OFF.
+    repositories.setUseWebhookIntent(id, true);
+    if (ordering === "receipt first") {
+      expect(repositories.retainCreatedWebhook(id, token, 8, webhookUrl)).toBe(true);
+      expect(repositories.retirePendingWebhookPredecessor(id, predecessor)).toBe(false);
+    } else {
+      expect(repositories.retirePendingWebhookPredecessor(id, predecessor)).toBe(true);
+      expect(repositories.hasUnresolvedWebhookCreate(id)).toBe(true);
+      expect(repositories.getRepository(id)?.webhookId).toBeUndefined();
+      expect(repositories.retainCreatedWebhook(id, token, 8, webhookUrl)).toBe(true);
+    }
+    expect(repositories.getRepository(id)).toMatchObject({ useWebhook: true, webhookState: "enabling", webhookId: 8 });
+    expect(repositories.hasUnresolvedWebhookCreate(id)).toBe(false);
+  } finally {
+    database.close();
   }
 });
 

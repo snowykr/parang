@@ -468,7 +468,24 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
     )
       return "updated";
     try {
-      if (options.repositories.hasUnresolvedWebhookCreate(repositoryId)) throw new UnresolvedWebhookCreateError();
+      if (options.repositories.hasUnresolvedWebhookCreate(repositoryId)) {
+        if (!attemptedIntent && removePullRequestWebhooks !== undefined) {
+          const predecessor = options.repositories.readPendingWebhookPredecessor(
+            repositoryId,
+            intentVersion,
+            githubHost,
+          );
+          if (predecessor !== undefined) {
+            await removePullRequestWebhooks(
+              { owner: predecessor.owner, name: predecessor.name },
+              predecessor.hookId,
+              githubHost,
+            );
+            options.repositories.retirePendingWebhookPredecessor(repositoryId, predecessor);
+          }
+        }
+        throw new UnresolvedWebhookCreateError();
+      }
       if (attemptedIntent) {
         if (!current.enabled) return "updated";
         const { url, secret } = mutationWebhook();
