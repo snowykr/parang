@@ -533,87 +533,86 @@ test("operator release waits for the owner's unresolved publication", async () =
   }
 });
 
-test.each(["reclaimed", "refused"] as const)(
-  "an interrupted protocol-1 release is listed and immediately retried as %s",
-  async (outcome) => {
-    const f = fixture();
-    try {
-      const name = "acme-widget-pr5-aclaim-5";
-      const { checkout, job } = await seed(f, name, 5, "reaping_preserved", {
-        protocol: 1,
-        notStartedExecution: true,
-      });
-      const custody = f.repositories.controllerWorktrees;
-      const quarantineName = state(f, name)?.quarantine_name;
-      if (!quarantineName) throw new Error("expected preserved quarantine name");
-      const quarantine = join(f.workspaceRoot, quarantineName);
-      renameSync(checkout, quarantine);
-      expect(custody.hasRecordedExecutionDrainProof(f.workspaceRoot, name)).toBeTrue();
+test.each([
+  "reclaimed",
+  "refused",
+] as const)("an interrupted protocol-1 release is listed and immediately retried as %s", async (outcome) => {
+  const f = fixture();
+  try {
+    const name = "acme-widget-pr5-aclaim-5";
+    const { checkout, job } = await seed(f, name, 5, "reaping_preserved", {
+      protocol: 1,
+      notStartedExecution: true,
+    });
+    const custody = f.repositories.controllerWorktrees;
+    const quarantineName = state(f, name)?.quarantine_name;
+    if (!quarantineName) throw new Error("expected preserved quarantine name");
+    const quarantine = join(f.workspaceRoot, quarantineName);
+    renameSync(checkout, quarantine);
+    expect(custody.hasRecordedExecutionDrainProof(f.workspaceRoot, name)).toBeTrue();
 
-      // The diagnostics lookup inside filesystem reclamation throws ENOTDIR after the durable grant commits.
-      const blockedDiagnostics = join(f.workspaceRoot, ".review-diagnostics");
-      await writeFile(blockedDiagnostics, "not a directory");
-      const interrupted = await runWorktreeCli(f, "release", name);
-      expect(interrupted.code).toBe(1);
-      expect(interrupted.err.error.message).toContain("ENOTDIR");
-      expect(state(f, name)).toEqual({ state: "REAPING", quarantine_name: quarantineName });
-      expect(readFileSync(join(quarantine, "README.md"), "utf8")).toBe("checked out");
-      rmSync(blockedDiagnostics);
+    // The diagnostics lookup inside filesystem reclamation throws ENOTDIR after the durable grant commits.
+    const blockedDiagnostics = join(f.workspaceRoot, ".review-diagnostics");
+    await writeFile(blockedDiagnostics, "not a directory");
+    const interrupted = await runWorktreeCli(f, "release", name);
+    expect(interrupted.code).toBe(1);
+    expect(interrupted.err.error.message).toContain("ENOTDIR");
+    expect(state(f, name)).toEqual({ state: "REAPING", quarantine_name: quarantineName });
+    expect(readFileSync(join(quarantine, "README.md"), "utf8")).toBe("checked out");
+    rmSync(blockedDiagnostics);
 
-      const listed = await runWorktreeCli(f, "list");
-      expect(listed.code).toBe(0);
-      expect(listed.out.data.worktrees).toEqual([
-        expect.objectContaining({ checkoutName: name, state: "REAPING", reason: "release_retry", jobId: job.id }),
-      ]);
-      expect(custody.isHeldForOperator(f.workspaceRoot, quarantineName)).toBeTrue();
-      expect((await runWorktreeCli(f, "release", quarantineName)).code).toBe(3);
-      expect(custody.claimOperatorRelease(join(f.workspaceRoot, "other"), name)).toEqual({ kind: "not_found" });
-      expect(custody.claimOperatorRelease(f.workspaceRoot, name, `${quarantineName}-other`)).toEqual({ kind: "changed" });
-      expect(() =>
-        f.database.sqlite
-          .query(
-            `UPDATE controller_worktree_custody_v1 SET quarantine_name = ?
+    const listed = await runWorktreeCli(f, "list");
+    expect(listed.code).toBe(0);
+    expect(listed.out.data.worktrees).toEqual([
+      expect.objectContaining({ checkoutName: name, state: "REAPING", reason: "release_retry", jobId: job.id }),
+    ]);
+    expect(custody.isHeldForOperator(f.workspaceRoot, quarantineName)).toBeTrue();
+    expect((await runWorktreeCli(f, "release", quarantineName)).code).toBe(3);
+    expect(custody.claimOperatorRelease(join(f.workspaceRoot, "other"), name)).toEqual({ kind: "not_found" });
+    expect(custody.claimOperatorRelease(f.workspaceRoot, name, `${quarantineName}-other`)).toEqual({ kind: "changed" });
+    expect(() =>
+      f.database.sqlite
+        .query(
+          `UPDATE controller_worktree_custody_v1 SET quarantine_name = ?
              WHERE workspace_root = ? AND checkout_name = ?`,
-          )
-          .run(`${quarantineName}-other`, f.workspaceRoot, name),
-      ).toThrow("CHECK constraint failed");
+        )
+        .run(`${quarantineName}-other`, f.workspaceRoot, name),
+    ).toThrow("CHECK constraint failed");
 
-      const owner = f.database.sqlite.query("UPDATE review_jobs SET state = ?, claim_token = ? WHERE id = ?");
-      owner.run("RUNNING", job.claimToken!, job.id);
-      expect(custody.claimOperatorRelease(f.workspaceRoot, name)).toEqual({ kind: "owner_running" });
-      owner.run("CANCELLED", null, job.id);
-      addOwnedAction(f, job, 5);
-      expect(custody.claimOperatorRelease(f.workspaceRoot, name)).toEqual({ kind: "recovery_live" });
-      expect(state(f, name)).toEqual({ state: "REAPING", quarantine_name: quarantineName });
+    const owner = f.database.sqlite.query("UPDATE review_jobs SET state = ?, claim_token = ? WHERE id = ?");
+    owner.run("RUNNING", job.claimToken!, job.id);
+    expect(custody.claimOperatorRelease(f.workspaceRoot, name)).toEqual({ kind: "owner_running" });
+    owner.run("CANCELLED", null, job.id);
+    addOwnedAction(f, job, 5);
+    expect(custody.claimOperatorRelease(f.workspaceRoot, name)).toEqual({ kind: "recovery_live" });
+    expect(state(f, name)).toEqual({ state: "REAPING", quarantine_name: quarantineName });
+    expect(readFileSync(join(quarantine, "README.md"), "utf8")).toBe("checked out");
+    f.database.sqlite.query("UPDATE action_reservations SET state = 'RELEASED' WHERE id = 'held-action'").run();
+
+    if (outcome === "refused") await writeFile(join(quarantine, ".git", controllerWorktreeMarkerName), "tampered\n");
+    const retried = await runWorktreeCli(f, "release", name);
+    const after = await runWorktreeCli(f, "list");
+    if (outcome === "reclaimed") {
+      expect(retried.code).toBe(0);
+      expect(retried.out.data).toEqual({ checkoutName: name, outcome });
+      expect(state(f, name)).toEqual({ state: "RECLAIMED", quarantine_name: quarantineName });
+      expect(existsSync(quarantine)).toBeFalse();
+      expect(after.out.data.worktrees).toEqual([]);
+    } else {
+      expect(retried.code).toBe(4);
+      expect(retried.err.error.code).toBe("CONFLICT");
+      expect(state(f, name)).toEqual({ state: "PRESERVED", quarantine_name: quarantineName });
       expect(readFileSync(join(quarantine, "README.md"), "utf8")).toBe("checked out");
-      f.database.sqlite.query("UPDATE action_reservations SET state = 'RELEASED' WHERE id = 'held-action'").run();
-
-      if (outcome === "refused")
-        await writeFile(join(quarantine, ".git", controllerWorktreeMarkerName), "tampered\n");
-      const retried = await runWorktreeCli(f, "release", name);
-      const after = await runWorktreeCli(f, "list");
-      if (outcome === "reclaimed") {
-        expect(retried.code).toBe(0);
-        expect(retried.out.data).toEqual({ checkoutName: name, outcome });
-        expect(state(f, name)).toEqual({ state: "RECLAIMED", quarantine_name: quarantineName });
-        expect(existsSync(quarantine)).toBeFalse();
-        expect(after.out.data.worktrees).toEqual([]);
-      } else {
-        expect(retried.code).toBe(4);
-        expect(retried.err.error.code).toBe("CONFLICT");
-        expect(state(f, name)).toEqual({ state: "PRESERVED", quarantine_name: quarantineName });
-        expect(readFileSync(join(quarantine, "README.md"), "utf8")).toBe("checked out");
-        expect(after.out.data.worktrees).toEqual([
-          expect.objectContaining({ checkoutName: name, state: "PRESERVED", reason: "preserved" }),
-        ]);
-      }
-      expect(existsSync(checkout)).toBeFalse();
-    } finally {
-      f.database.close();
-      rmSync(f.directory, { recursive: true, force: true });
+      expect(after.out.data.worktrees).toEqual([
+        expect.objectContaining({ checkoutName: name, state: "PRESERVED", reason: "preserved" }),
+      ]);
     }
-  },
-);
+    expect(existsSync(checkout)).toBeFalse();
+  } finally {
+    f.database.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
 
 test("migration 110 does not give a v109 REAPING grant or a new automatic grant operator provenance", async () => {
   const f = fixture((path) => {
@@ -647,7 +646,9 @@ test("migration 110 does not give a v109 REAPING grant or a new automatic grant 
     const old = f.repositories.controllerWorktrees.claimTerminalCleanup(f.workspaceRoot, name);
     if (!old) throw new Error("expected a v109 REAPING grant");
     const rowSql = "SELECT * FROM controller_worktree_custody_v1 WHERE workspace_root = ? AND checkout_name = ?";
-    const before = f.database.sqlite.query<Record<string, unknown>, [string, string]>(rowSql).get(f.workspaceRoot, name);
+    const before = f.database.sqlite
+      .query<Record<string, unknown>, [string, string]>(rowSql)
+      .get(f.workspaceRoot, name);
     database.close();
     database = undefined;
     const migrated = new ParangDatabase(f.path);
