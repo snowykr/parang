@@ -8,7 +8,9 @@ function renderTypedCard(item, openNotices) {
   const el = document.createElement('article');
   el.className = 'card';
   const head = document.createElement('div');
-  head.className = 'card-head';
+  head.className = 'overview-card-head';
+  const cardSummary = document.createElement('div');
+  cardSummary.className = 'overview-card-summary';
   const identityWrap = document.createElement('div');
   identityWrap.className = 'card-identity';
   const link = document.createElement('a');
@@ -21,7 +23,7 @@ function renderTypedCard(item, openNotices) {
   link.dataset.boardFocus = focusKey + ':pr';
   link.append(iconSvg('external', 13));
   identityWrap.append(link);
-  head.append(identityWrap);
+  cardSummary.append(identityWrap);
   const topActions = document.createElement('div');
   topActions.className = 'card-top-actions';
   const addAction = (key, icon, label, onClick, variant) => {
@@ -67,22 +69,26 @@ function renderTypedCard(item, openNotices) {
       jobId: item.jobId, stopToken: item.stopToken,
     }));
   }
-  if (topActions.childElementCount) head.append(topActions);
-  el.append(head);
-
   const cardState = document.createElement('div');
   cardState.className = 'card-state';
   const [label, tone] = overviewCardBadge(item);
   cardState.append(badge(label, tone));
-  el.append(cardState);
+  if (item.kind === 'RUNNING' && typeof item.environmentLabel === 'string' && item.environmentLabel.trim()) {
+    const placement = document.createElement('span');
+    placement.className = 'card-environment';
+    placement.textContent = item.environmentLabel;
+    cardState.append(placement);
+  }
+  cardSummary.append(cardState);
+  head.append(cardSummary);
+  if (topActions.childElementCount) head.append(topActions);
+  el.append(head);
+
   const inactive = item.kind === 'INACTIVE';
   const reason = inactive ? item.reason
     : item.kind === 'OWNER_CONFIRMATION' ? 'No formal verdict was published.'
-    : item.kind === 'CONFLICTING' || item.kind === 'CI_BLOCKED' ? null
-    : item.copy || item.gate?.copy || item.reason;
-  if (reason && reason.trim() && reason !== item.tag && reason.replace(/\.$/, '') !== label &&
-      !(item.kind === 'COMPLETED' && reason === 'Review completed.') &&
-      !(item.kind === 'RUNNING' && reason === 'Review is running.')) {
+    : null;
+  if (reason && reason.trim() && reason !== item.tag && reason.replace(/\.$/, '') !== label) {
     const detail = document.createElement('p');
     detail.className = inactive ? 'reason-box' + (item.tag === 'FAILED' ? ' error' : '') : 'card-reason';
     detail.textContent = reason;

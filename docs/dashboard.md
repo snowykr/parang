@@ -4,6 +4,8 @@
 
 Details behind step 5 of the [README](../README.md#5-add-a-repository-and-manage-reviews-in-the-browser).
 
+**Overview cards:** status badges replace the routine explanatory sentences. Retry times, controls, and actionable diagnostics for failed, stopped, cancelled, blocked, or owner-confirmation cards remain available. A running card shows the current worker placement label next to **In progress** when one is known. The label can appear as soon as a worker is reserved, so it does not mean execution has started. No label is inferred when the current attempt has no placement or is only recovering publication.
+
 ## Worker capacity
 
 Open **Manage workers** from Overview, expand **Edit environment**, edit the lane limit, then choose **Save settings**. A saved limit of 10 does not mean 10 lanes are immediately available. Each worker's **Used** disclosure breaks down Running, Reserved, and Unresolved lanes; Overview reports how many lanes are available across workers. The switch next to a worker's status controls new admissions, not reviews already running.

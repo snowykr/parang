@@ -374,6 +374,7 @@ type DashboardCardJobRow = {
   current_review_config_id: string | null;
   current_policy_digest: string | null;
   live_run: number;
+  environment_label: string | null;
   cancellation_attempt: number | null;
   max_attempt: number;
   has_running_run: number;
@@ -2805,6 +2806,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       repositories.review_config_id AS current_review_config_id,
       repositories.policy_digest AS current_policy_digest,
       repositories.require_passed_ci,
+      placement_environment.label AS environment_label,
       EXISTS (SELECT 1 FROM review_runs AS live_run WHERE live_run.id = jobs.claim_token AND live_run.job_id = jobs.id AND live_run.state = 'RUNNING') AS live_run
       FROM relevant_job_rows
       JOIN review_jobs AS jobs ON jobs.rowid = relevant_job_rows.rowid
@@ -2832,6 +2834,15 @@ export class RepositoryWork extends RepositoryLifecycle {
             OR (jobs.state <> 'RUNNING' AND julianday(runs.started_at) >= julianday(jobs.requested_at)))
         ORDER BY runs.attempt DESC LIMIT 1
       )
+      -- For a running job, card_run already matches the claim and both epochs.
+      -- The reservation identifies placement before native execution starts.
+      LEFT JOIN compute_environment_reservations AS placement
+        ON jobs.state = 'RUNNING' AND card_run.state = 'RUNNING'
+        AND card_run.evidence_epoch IS NOT NULL AND card_run.ci_fingerprint IS jobs.ci_fingerprint
+        AND card_run.phase IS NOT 'publication_recovery'
+        AND placement.claim_token = card_run.id AND placement.job_id = jobs.id
+        AND placement.environment_id = card_run.environment_id AND placement.state <> 'RELEASED'
+      LEFT JOIN compute_environments AS placement_environment ON placement_environment.id = placement.environment_id
       ORDER BY CASE
         WHEN jobs.state = 'RUNNING'
           AND jobs.claim_token IS NOT NULL
@@ -3099,6 +3110,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       tag: "IN PROGRESS",
       copy: "Review is running.",
       claimEpoch: job.evidence_epoch ?? "",
+      ...(job.environment_label === null ? {} : { environmentLabel: job.environment_label }),
       ...(job.request_epoch === null ? {} : { requestEpoch: job.request_epoch }),
       ...(job.evidence_epoch === null ? {} : { evidenceEpoch: job.evidence_epoch }),
       ...(job.publication_state === null ? {} : { publicationState: job.publication_state }),
@@ -3323,6 +3335,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           copy: "Review is running.",
           ...identity,
           claimEpoch: publication.evidence_epoch,
+          ...(job.environment_label === null ? {} : { environmentLabel: job.environment_label }),
         };
       if (publication.state === "DEFERRED") {
         const retryNotBefore = publication.retry_not_before ?? job?.retry_not_before;
