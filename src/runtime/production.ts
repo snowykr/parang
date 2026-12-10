@@ -21,7 +21,7 @@ import { isGhPullRequestNotFound } from "../github-user/gh-gateway-repository.js
 import { CoherentPullRequestObservationError, createDescriptionObservationV1 } from "../github-user/pr-intent.js";
 import { type MutationTarget, PublicationFailure, reconcilePublishedVerdict } from "../github-user/publisher.js";
 import { classifyGhError, isTransientGhError, RateLimitGate, rateLimitDeadline } from "../github-user/rate-limit.js";
-import type { CommandRunner, GitHubUserCredential } from "../github-user/types.js";
+import { type CommandRunner, type GitHubUserCredential, isGitHubUserLogin } from "../github-user/types.js";
 import { StructuredLogger } from "../observability/logger.js";
 import type { ControlPlaneMetrics } from "../observability/metrics.js";
 import {
@@ -810,6 +810,10 @@ async function createProductionRoleRuntime(
     pullRequestNumber: number,
     headSha: string,
     current: CoherentPullRequestObservation["pullRequest"],
+    readBatchListing?: (
+      pullRequestNumber: number,
+      current: CoherentPullRequestObservation["pullRequest"],
+    ) => Promise<readonly OpenPullRequest[]>,
   ): Promise<Partial<CiObservation>> => {
     const admitted = options.repositories.getActiveReviewJobForHead(repository.id, pullRequestNumber, headSha);
     if (admitted?.requestAuthority === "manual")
@@ -859,7 +863,10 @@ async function createProductionRoleRuntime(
         ...(projection.requestEpoch === undefined ? {} : { requestEpoch: projection.requestEpoch }),
       };
     if (!readGateway.listOpenPullRequests) return {};
-    const listed = await readGateway.listOpenPullRequests({ owner: repository.owner, repo: repository.name });
+    const listed =
+      readBatchListing === undefined
+        ? await readGateway.listOpenPullRequests({ owner: repository.owner, repo: repository.name })
+        : await readBatchListing(pullRequestNumber, current);
     const decision = await automaticDecision(readGateway, repository, pullRequestNumber, listed, current);
     if (!decision.requested) return {};
     const { requested: _, ...authority } = decision;
@@ -1355,6 +1362,42 @@ async function createProductionRoleRuntime(
       captureQueuedCiRefreshAuthority(repository, entry.pullRequestNumber, entry.headSha),
     );
     const output = new Map<string, CiObservation | undefined>();
+    let firstListing: readonly OpenPullRequest[] | undefined;
+    const readBatchListing = async (
+      pullRequestNumber: number,
+      current: CoherentPullRequestObservation["pullRequest"],
+    ) => {
+      // Reuse only corroborated list metadata, never authority or request history.
+      const rows = firstListing?.filter((row) => row?.number === pullRequestNumber);
+      const row = rows?.[0];
+      const login = viewer.login.toLowerCase();
+      if (
+        rows?.length === 1 &&
+        current.number === pullRequestNumber &&
+        row?.draft === false &&
+        typeof row.headSha === "string" &&
+        row.headSha.toLowerCase() === current.headRefOid.toLowerCase() &&
+        typeof row.baseSha === "string" &&
+        row.baseSha.toLowerCase() === current.baseRefOid.toLowerCase() &&
+        typeof row.authorLogin === "string" &&
+        isGitHubUserLogin(row.authorLogin) &&
+        row.authorLogin.toLowerCase() === current.authorLogin.toLowerCase() &&
+        Array.isArray(row.requestedReviewers) &&
+        row.requestedReviewers.every((reviewer) => typeof reviewer === "string" && isGitHubUserLogin(reviewer)) &&
+        row.requestedReviewers.some((reviewer) => reviewer.toLowerCase() === login) ===
+          current.requestedReviewers.some((reviewer) => reviewer.toLowerCase() === login)
+      ) {
+        // The coherent read may have finished just as another call tripped the gateway's gate.
+        gateway.rateLimitGate?.assertOpen();
+        return rows;
+      }
+
+      // observationAuthority has checked the endpoint is available. A mismatch
+      // must not let stale missing assignment evidence turn into self authority.
+      const fresh = await gateway.listOpenPullRequests!({ owner: repository.owner, repo: repository.name });
+      firstListing ??= fresh;
+      return fresh;
+    };
     // The base each entry's read saw, for the entries a failed batch discards.
     const seenBases = new Map<(typeof captured)[number], string>();
     try {
@@ -1412,6 +1455,7 @@ async function createProductionRoleRuntime(
           entry.pullRequestNumber,
           entry.headSha,
           observed,
+          readBatchListing,
         );
         output.set(key, {
           ...authority,
