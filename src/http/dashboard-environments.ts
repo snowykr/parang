@@ -354,7 +354,12 @@ async function environmentMutation(value,id,feedback,apply){
         throw new Error('Worker action was not confirmed. Reload saved settings before retrying.');
       }
     }catch(error){
-      if(!record?.removed)environmentMessage(feedback,error.message,true);
+      if(!record?.removed){
+        if(error.code==='environment_conflict'&&record){
+          record.markSettingsConflict();
+          environmentMessage(feedback,'');
+        }else environmentMessage(feedback,error.message,true);
+      }
       return;
     }
     if(value.action==='remove'){
@@ -397,6 +402,7 @@ function renderEnvironment(row,hold){
   const stamp=document.createElement('div');stamp.className='worker-stamp';card.append(stamp);
   const runtimeNote=note('worker-meta',stamp),contact=note('worker-meta',stamp),observed=note('worker-meta',stamp);
   const diagnostic=note('worker-diagnostic'),pinned=note('worker-note'),candidate=note('worker-note');
+  const staleSettings=note('inline-message worker-stale');staleSettings.setAttribute('role','status');
   const {details:editor}=environmentDisclosure('Edit environment');
   const form=document.createElement('form');form.className='worker-form';
   const fields=environmentForm(form,row);
@@ -411,8 +417,10 @@ function renderEnvironment(row,hold){
   }
   form.append(actions);editor.append(form);card.append(draft,editor);
   const feedback=environmentFeedback(card);
-  let live=row,approve,remove,confirmCapacity,localConfirmation=false,confirming=false,edits=0,lastContact;
+  let live=row,testConnection,retry,approve,remove,confirmCapacity,localConfirmation=false,confirming=false,edits=0,lastContact;
   const occupied=()=>live.running+live.reserved+live.unresolved;
+  let settingsConflict=false;
+  const hasStaleSettings=()=>live!==null&&(settingsConflict||live.revision!==row.revision);
   function showNote(node,text){
     node.hidden=!text;
     if(node.textContent!==text)node.textContent=text;
@@ -427,7 +435,7 @@ function renderEnvironment(row,hold){
   }
   function syncAdmission(){
     if(live)admission.checked=live.enabled;
-    availability(admission,!live||environmentPending.has(row.id)||environmentDirty.has(row.id));
+    availability(admission,!live||hasStaleSettings()||environmentPending.has(row.id)||environmentDirty.has(row.id));
   }
   function updateStatus(current){
     live=current;
@@ -457,12 +465,17 @@ function renderEnvironment(row,hold){
     showNote(diagnostic,live.diagnostic??'');
     showNote(pinned,live.pinnedHostKey?'Pinned host key: '+live.pinnedHostKey.fingerprint:'');
     showNote(candidate,live.hostKeyCandidate?'Unverified host key: '+live.hostKeyCandidate.fingerprint:'');
+    const stale=hasStaleSettings();
+    environmentMessage(staleSettings,stale?'Saved settings changed. Reload saved settings before taking worker actions.':'');
+    availability(save,stale);
     if(approve){
-      availability(approve,!live.hostKeyCandidate||live.revision!==row.revision,!live.hostKeyCandidate);
-      availability(remove,occupied()>0);
+      availability(testConnection,stale);
+      availability(retry,stale);
+      availability(approve,stale||!live.hostKeyCandidate,!live.hostKeyCandidate);
+      availability(remove,stale||occupied()>0);
     }
     if(confirmCapacity){
-      availability(confirmCapacity,!localConfirmation,!localConfirmation);
+      availability(confirmCapacity,stale||!localConfirmation,!localConfirmation);
       availability(resume,false,!localConfirmation&&!resume.checked,resumeLabel);
     }
     syncAdmission();
@@ -480,7 +493,7 @@ function renderEnvironment(row,hold){
     if(resume&&!localConfirmation)availability(resume,false,!resume.checked,resumeLabel);
   };
   function mutate(action,extra,apply){
-    if(!live)return;
+    if(!live||hasStaleSettings())return;
     return environmentMutation({action,id:row.id,expectedRevision:row.revision,...extra},row.id,feedback,result=>{
       if(!live)return;
       if(result.environment?.id===row.id){
@@ -490,17 +503,19 @@ function renderEnvironment(row,hold){
       apply?.();syncDraft();
     });
   }
-  button('save','Save settings',null,'btn btn-primary');
+  const save=button('save','Save settings',null,'btn btn-primary');
+  // A focused stale Save remains enabled for focus, but must not trigger native validation.
+  save.onclick=event=>{if(!live||hasStaleSettings())event.preventDefault();};
   form.onsubmit=event=>{
     event.preventDefault();
-    if(!live||environmentPending.has(row.id))return;
+    if(!live||hasStaleSettings()||environmentPending.has(row.id))return;
     const patch=environmentPatch(fields,row);
     if(!Object.keys(patch).length){environmentMessage(feedback,'No settings changed.');return;}
     return mutate('update',{patch});
   };
   function changeAdmission(enabled){
     syncAdmission();
-    if(!live||environmentPending.has(row.id)||confirming)return;
+    if(!live||hasStaleSettings()||environmentPending.has(row.id)||confirming)return;
     if(environmentDirty.has(row.id)){environmentMessage(feedback,'Save or reload the draft before changing admission.',true);return;}
     if(enabled===live.enabled)return;
     return mutate('update',{patch:{enabled}});
@@ -530,7 +545,7 @@ function renderEnvironment(row,hold){
   });
   if(resume){
     confirmCapacity=button('confirm','Confirm local capacity',()=>{
-      if(!live||!localConfirmation||!fields.laneLimit.reportValidity()||!fields.priority.reportValidity())return;
+      if(!live||hasStaleSettings()||!localConfirmation||!fields.laneLimit.reportValidity()||!fields.priority.reportValidity())return;
       const {laneLimit,priority}=environmentValues(fields);
       const resumeAdmission=resume.checked;
       return mutate('confirm-local',{laneLimit,priority,resumeAdmission},()=>{
@@ -540,10 +555,10 @@ function renderEnvironment(row,hold){
     });
   }
   if(row.kind==='ssh'){
-    button('test','Test connection',()=>mutate('test'));
-    button('retry','Retry',()=>mutate('retry'));
+    testConnection=button('test','Test connection',()=>mutate('test'));
+    retry=button('retry','Retry',()=>mutate('retry'));
     approve=button('approve','Approve host key',async()=>{
-      if(!live?.hostKeyCandidate||live.revision!==row.revision||environmentPending.has(row.id))return;
+      if(!live?.hostKeyCandidate||hasStaleSettings()||environmentPending.has(row.id))return;
       const {fingerprint}=live.hostKeyCandidate,revision=row.revision;
       if(!await confirmWorkerAction(approve,{
         title:'Approve host key for '+row.label+'?',
@@ -557,7 +572,7 @@ function renderEnvironment(row,hold){
       return mutate('approve-host-key',{fingerprint});
     });
     remove=button('remove','Remove',async()=>{
-      if(!live||occupied()>0||environmentPending.has(row.id))return;
+      if(!live||hasStaleSettings()||occupied()>0||environmentPending.has(row.id))return;
       const revision=row.revision;
       if(!await confirmWorkerAction(remove,{
         title:'Remove '+row.label+'?',copy:'This removes the worker from the registry. Existing or unresolved work and held worktrees prevent removal.',
@@ -568,11 +583,12 @@ function renderEnvironment(row,hold){
         environmentMessage(feedback,'Worker status or saved settings changed. Review the current worker before removing it.',true);
         return;
       }
-      return environmentMutation({action:'remove',id:row.id,expectedRevision:revision},row.id,feedback);
+      return mutate('remove');
     },'btn btn-danger');
   }
   function markRemoved(){
     live=null;environmentReloads.delete(row.id);
+    environmentMessage(staleSettings,'');
     environmentMessage(feedback,'Worker removed. Settings are shown for reference only.');
     capacity.hidden=true;stamp.hidden=true;
     for(const node of [diagnostic,pinned,candidate])showNote(node,'');
@@ -588,7 +604,8 @@ function renderEnvironment(row,hold){
   function update(current,nextHold,load,reloading=false){
     if(current.revision<row.revision||current.revision<live.revision)return;
     localConfirmation=nextHold.reasons.includes('local_confirmation');
-    if(load){
+    if(load&&(!settingsConflict||current.revision>row.revision)){
+      settingsConflict=false;
       row=current;
       for(const key of ['label','laneLimit','priority']){
         if(fields[key].value!==String(row[key]))fields[key].value=row[key];
@@ -604,11 +621,12 @@ function renderEnvironment(row,hold){
       if(reloading&&resume)resume.checked=false;
       syncDraft();
       if(reloading)environmentMessage(feedback,'Saved settings reloaded.');
-    }
+    }else if(reloading)environmentMessage(feedback,'');
     updateStatus(current);
   }
   update(row,hold,false);
-  return {card,update,markRemoved,syncAdmission,get confirming(){return confirming;},get removed(){return !live;}};
+  return {card,update,markRemoved,syncAdmission,markSettingsConflict(){settingsConflict=true;updateStatus(live);},
+    get confirming(){return confirming;},get removed(){return !live;}};
 }
 function renderEnvironments(value,activeId){
   const root=$('environments'),ids=new Set(value.environments.map(row=>row.id));
