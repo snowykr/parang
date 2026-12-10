@@ -726,10 +726,70 @@ for (const remove of [false, true]) {
   });
 }
 
+test.each(["owner", "host"] as const)("late exact PATCH cannot grant custody after a %s change", async (scope) => {
+  const f = webhookFixture(true, ":memory:", "github.com");
+  const writing = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  f.remote.beforeWrite = async () => {
+    writing.resolve();
+    await release.promise;
+  };
+  const pending = f.sweep();
+  try {
+    await Promise.race([
+      writing.promise,
+      pending.then(() => {
+        throw new Error("expected an exact webhook PATCH before reconciliation finished");
+      }),
+    ]);
+    expect(f.methods).toEqual(["GET", "PATCH"]);
+    const original = f.stored();
+    expect(original.webhookId).toBeUndefined();
+    expect(original.webhookUrl).toBeUndefined();
+    const nextScope =
+      scope === "owner"
+        ? { owner: "other", githubHost: "github.com" }
+        : { owner: original.owner, githubHost: "other.example" };
+    if (scope === "owner") {
+      // The upstream slug used by webhook requests changes while the durable upsert key stays the same.
+      f.repositories.upsertRepository({ ...original, owner: nextScope.owner });
+    } else {
+      // Ordinary upsert preserves the bound host; vary that field independently of the slug.
+      f.database.sqlite
+        .query("UPDATE repositories SET github_host = ? WHERE id = ?")
+        .run(nextScope.githubHost, repository.id);
+    }
+    expect(f.stored()).toMatchObject({ ...nextScope, useWebhook: true });
+    release.resolve();
+    await pending;
+    expect(f.remote.secret).toBe(webhookSecret);
+    const { webhookId, webhookUrl: retainedUrl } = f.stored();
+
+    // Always exercise explicit OFF before asserting on the pre-OFF custody snapshot.
+    const outcome = await f.lifecycle.setUseWebhook!(repository.id, false);
+    expect({ webhookId, retainedUrl, outcome, methods: f.methods, oldHookExists: f.remote.exists }).toEqual({
+      webhookId: undefined,
+      retainedUrl: undefined,
+      outcome: "updated",
+      methods: ["GET", "PATCH"],
+      oldHookExists: true,
+    });
+    expect(f.stored()).toMatchObject({ ...nextScope, useWebhook: false, webhookState: "disabled" });
+  } finally {
+    release.resolve();
+    await pending;
+    f.close();
+  }
+});
+
 for (const latestIntent of [false, true]) {
-  test(`late webhook application remains only a cleanup handle after newer ${latestIntent ? "OFF→ON" : "OFF"} intent`, async () => {
+  const intent = latestIntent ? "OFF→ON" : "OFF";
+  test.each([
+    "POST",
+    "PATCH",
+  ] as const)(`late webhook %s retains only a cleanup handle after ${intent}`, async (method) => {
     setSystemTime(startedAt);
-    const f = webhookFixture();
+    const f = webhookFixture(method === "PATCH");
     const writing = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
     f.remote.beforeWrite = async () => {
@@ -744,6 +804,9 @@ for (const latestIntent of [false, true]) {
           throw new Error("expected a webhook write before reconciliation finished");
         }),
       ]);
+      expect(f.methods).toEqual(["GET", method]);
+      expect(f.stored().webhookId).toBeUndefined();
+      expect(f.stored().webhookUrl).toBeUndefined();
       f.repositories.setUseWebhookIntent(repository.id, false);
       if (latestIntent) f.repositories.setUseWebhookIntent(repository.id, true);
       release.resolve();
@@ -751,10 +814,11 @@ for (const latestIntent of [false, true]) {
       expect(f.stored()).toMatchObject({
         useWebhook: latestIntent,
         webhookId: f.remote.id,
+        webhookUrl,
         webhookState: latestIntent ? "enabling" : "cleanup_pending",
       });
       await f.sweep();
-      expect(f.methods).toEqual(latestIntent ? ["GET", "POST", "GET", "PATCH"] : ["GET", "POST", "DELETE"]);
+      expect(f.methods).toEqual(latestIntent ? ["GET", method, "GET", "PATCH"] : ["GET", method, "DELETE"]);
       expect(f.stored().webhookState).toBe(latestIntent ? "enabled" : "disabled");
       expect(f.remote.exists).toBe(latestIntent);
     } finally {
