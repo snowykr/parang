@@ -2447,8 +2447,9 @@ test("dashboard refresh keeps capacity read-only and activity independent of the
   expect(before).toContain("Review lanes");
   expect(app.document.querySelector("#metric-active")?.textContent).toBe("5");
   expect(app.document.querySelector("#metric-queued")?.textContent).toBe("2");
-  const queueLane = [...app.document.querySelectorAll("#board .lane")]
-    .find((lane) => lane.querySelector("h3")?.textContent === "Queued");
+  const queueLane = [...app.document.querySelectorAll("#board .lane")].find(
+    (lane) => lane.querySelector("h3")?.textContent === "Queued",
+  );
   expect(queueLane?.querySelector(".lane-count")?.textContent).toBe("4");
 
   app.preview.state.cards.splice(
@@ -2602,12 +2603,14 @@ test("overview separates six active reviews from five queued retries and clears 
     expect(banner.hidden).toBeTrue();
 
     expect(
-      (await post("/dashboard/api/environments", {
-        action: "update",
-        id: wsl.id,
-        expectedRevision: approved.revision,
-        patch: { enabled: false },
-      })).status,
+      (
+        await post("/dashboard/api/environments", {
+          action: "update",
+          id: wsl.id,
+          expectedRevision: approved.revision,
+          patch: { enabled: false },
+        })
+      ).status,
     ).toBe(200);
     await refresh();
     expect(metric("active")).toBe("2");
@@ -2669,7 +2672,9 @@ test("overview separates six active reviews from five queued retries and clears 
       );
     }
     await app.client.refreshEnvironments(true);
-    expect(app.document.querySelector<HTMLInputElement>('[aria-label="Accept new reviews for WSL"]')?.checked).toBeFalse();
+    expect(
+      app.document.querySelector<HTMLInputElement>('[aria-label="Accept new reviews for WSL"]')?.checked,
+    ).toBeFalse();
 
     const drained = local[0]!;
     expect(environment.releaseReservation(drained.claimToken, "drained")).toBeTrue();

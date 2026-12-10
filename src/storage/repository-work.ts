@@ -4927,7 +4927,10 @@ export class RepositoryWork extends RepositoryLifecycle {
    * a notice is decided from a request's card, and must not depend on which requests fit on
    * that page. The review history each card is built from stays bounded as it is.
    */
-  private readDashboardStatus(includeMergeability: boolean, everyRequest = false): Omit<DashboardStatus, "reviewActivity"> {
+  private readDashboardStatus(
+    includeMergeability: boolean,
+    everyRequest = false,
+  ): Omit<DashboardStatus, "reviewActivity"> {
     // SQLite reads a negative LIMIT as no limit.
     const requestLimit = everyRequest ? -1 : DASHBOARD_JOB_LIMIT;
     const rows = this.database.sqlite
