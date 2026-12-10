@@ -183,6 +183,29 @@ test.each(["admission", "test"])("a focused clean worker blocks stale %s activat
   expect(laneLimit.value).toBe("12");
 });
 
+test("activating focused stale Save cancels native validation and preserves the draft", async () => {
+  const { app, cards } = await workers();
+  const card = workerCard(cards, "WSL");
+  card.querySelector("details.worker-section")!.setAttribute("open", "");
+  const label = card.querySelector<HTMLInputElement>("input[name=label]")!;
+  const save = card.querySelector<HTMLButtonElement>("[data-worker-action=save]")!;
+  label.value = "";
+  label.dispatchEvent(new app.window.Event("input", { bubbles: true }));
+  save.focus();
+  const worker = app.preview.state.environments.find((entry) => entry.id === "wsl")!;
+  Object.assign(worker, { revision: worker.revision + 1 });
+  await app.client.refreshEnvironments(true);
+  expect(app.document.activeElement).toBe(save);
+  expect(save.getAttribute("aria-disabled")).toBe("true");
+
+  const activation = new app.window.Event("click", { bubbles: true, cancelable: true });
+  save.dispatchEvent(activation);
+  expect(activation.defaultPrevented).toBeTrue();
+  expect(label.value).toBe("");
+  expect(app.document.activeElement).toBe(save);
+  expect(app.preview.state.environmentMutations).toEqual([]);
+});
+
 test("a dirty worker draft survives polling, preserves focus and does not rewrite the saved baseline", async () => {
   const { app, cards } = await workers();
   const card = workerCard(cards, "WSL");

@@ -498,6 +498,8 @@ function renderEnvironment(row,hold){
     });
   }
   const save=button('save','Save settings',null,'btn btn-primary');
+  // A focused stale Save remains enabled for focus, but must not trigger native validation.
+  save.onclick=event=>{if(!live||hasStaleSettings())event.preventDefault();};
   form.onsubmit=event=>{
     event.preventDefault();
     if(!live||hasStaleSettings()||environmentPending.has(row.id))return;
