@@ -2924,7 +2924,7 @@ test("production lifecycle adapter uses GitHub USER runner and durable webhook s
           stdout: JSON.stringify({
             id: 7,
             active: true,
-            config: { url: "https://parang.example/webhook" },
+            config: { url: "https://parang.example/webhook", content_type: "json" },
             events: ["pull_request"],
           }),
           stderr: "",
