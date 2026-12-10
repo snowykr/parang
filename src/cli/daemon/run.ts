@@ -120,21 +120,14 @@ export async function runDaemon(configPath: string, runtime?: ControlPlaneRuntim
     await convergeWebhooks();
     if (shutdown.signal.aborted) return;
     // Everything started below is stopped in the finally, also when a later start step throws.
-    let webhookConvergenceTimer: ReturnType<typeof setInterval> | undefined;
-    let webhookConverging = false;
+    let stopWebhookConvergence = async (): Promise<void> => {};
     let stopWorkers = async (): Promise<void> => {};
     let stopLifecycle = async (): Promise<void> => {};
     let server: ReturnType<typeof startWebhookServer> | undefined;
     try {
-      webhookConvergenceTimer = setInterval(() => {
-        if (webhookConverging) return;
-        webhookConverging = true;
-        void convergeWebhooks()
-          .catch((error) => daemonRuntime.diagnose?.({ component: "reconciliation", error }))
-          .finally(() => {
-            webhookConverging = false;
-          });
-      }, pollIntervalMs);
+      stopWebhookConvergence = startRepositoryWebhookConvergence(convergeWebhooks, pollIntervalMs, (error) =>
+        daemonRuntime.diagnose?.({ component: "reconciliation", error }),
+      );
       const diagnose = (component: "outbox", error: unknown): void => daemonRuntime.diagnose?.({ component, error });
       const dispatcher = createOutboxDispatcher(repositories, config, (error) => diagnose("outbox", error));
       if (dispatcher !== undefined) stopWorkers = startOutboxWorker(dispatcher, diagnose);
@@ -193,10 +186,15 @@ export async function runDaemon(configPath: string, runtime?: ControlPlaneRuntim
       });
       await shutdown.wait;
     } finally {
-      clearInterval(webhookConvergenceTimer);
-      server?.stop(true);
-      await stopLifecycle();
-      await stopWorkers();
+      const settlingWebhooks = stopWebhookConvergence();
+      try {
+        server?.stop(true);
+        await stopLifecycle();
+        await stopWorkers();
+      } finally {
+        // Keep the database open for a provider response even if another subsystem fails to stop.
+        await settlingWebhooks;
+      }
       databaseClosed = true;
       database.close();
     }
@@ -767,6 +765,26 @@ export function reconcileRepositoryPolicies(config: ParangConfig, repositories: 
   for (const repository of repositories.listRepositories()) {
     repositories.reconcileRepositoryPolicyAtStartup(repository.id, githubHost);
   }
+}
+
+export function startRepositoryWebhookConvergence(
+  sweep: () => Promise<void>,
+  intervalMs: number,
+  diagnose: (error: unknown) => void,
+): () => Promise<void> {
+  let pending: Promise<void> | undefined;
+  const timer = setInterval(() => {
+    if (pending !== undefined) return;
+    pending = sweep()
+      .catch(diagnose)
+      .finally(() => {
+        pending = undefined;
+      });
+  }, intervalMs);
+  return async () => {
+    clearInterval(timer);
+    await pending;
+  };
 }
 
 export async function provisionRepositoryWebhooks(

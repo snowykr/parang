@@ -1,5 +1,5 @@
 import { expect, setSystemTime, test } from "bun:test";
-import { provisionRepositoryWebhooks } from "../src/cli/daemon/run.js";
+import { provisionRepositoryWebhooks, startRepositoryWebhookConvergence } from "../src/cli/daemon/run.js";
 import {
   interpretGitHubCheckRunEvent,
   interpretGitHubCheckSuiteEvent,
@@ -184,6 +184,42 @@ function webhookFixture(visibleHookExists = false) {
     },
   };
 }
+
+test("stopping periodic webhook convergence waits for the in-flight outcome", async () => {
+  const f = webhookFixture(false);
+  const enteringWrite = Promise.withResolvers<void>();
+  const finishWrite = Promise.withResolvers<void>();
+  const diagnosed: unknown[] = [];
+  let stopped = false;
+  let inFlight: Promise<void> | undefined;
+  f.remote.beforeWrite = async () => {
+    enteringWrite.resolve();
+    await finishWrite.promise;
+  };
+  const stop = startRepositoryWebhookConvergence(
+    () => (inFlight = f.sweep()),
+    1,
+    (error) => diagnosed.push(error),
+  );
+  try {
+    await enteringWrite.promise;
+    const settled = stop().then(() => {
+      stopped = true;
+    });
+    await Promise.resolve();
+    expect(stopped).toBeFalse();
+    finishWrite.resolve();
+    await settled;
+    expect(f.stored()).toMatchObject({ webhookId: f.remote.id, webhookState: "enabled" });
+    expect(f.methods).toEqual(["GET", "POST"]);
+    expect(diagnosed).toEqual([]);
+  } finally {
+    finishWrite.resolve();
+    await stop();
+    await inFlight;
+    f.close();
+  }
+});
 
 test("scheduled webhook convergence skips short polls, probes visible metadata, and reapplies the secret independently", async () => {
   setSystemTime(startedAt);
