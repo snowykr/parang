@@ -4169,23 +4169,25 @@ export class RepositoryWork extends RepositoryLifecycle {
   /**
    * `lifetimeMs` is how long the committed observation stays current, counted from its
    * read (`waitingMergeabilityLifetimeMs` of the caller's reconciliation cadence). The
-   * read itself must still be fresh now, whatever the lifetime: a conflict that is not
-   * is not committed, and a `MERGEABLE` read that is not is committed as a plain clear.
+   * read itself must still be fresh now, whatever the lifetime: an expired conflict is
+   * settled as an inconclusive read of its base, and expired `MERGEABLE` is a plain clear.
    */
   commitWaitingMergeabilityIfCurrent(
     authority: WaitingMergeabilityAuthority,
     observation: WaitingMergeabilityObservation,
     lifetimeMs?: number,
-  ): "applied" | "stale" {
+  ): "applied" | "stale" | "kept" {
     return this.database.transaction(() => {
       if (!this.waitingMergeabilityAuthorityMatches(authority)) return "stale";
       if (
         typeof observation.headSha !== "string" ||
         observation.headSha.toLowerCase() !== authority.headSha ||
-        !validRfc3339Timestamp(observation.observedAt) ||
-        Date.parse(observation.observedAt) > Date.now()
+        !validRfc3339Timestamp(observation.observedAt)
       )
         return "stale";
+      const at = Date.now();
+      const observedAt = Date.parse(observation.observedAt);
+      if (observedAt > at) return "stale";
       const baseSha =
         observation.baseSha === null
           ? null
@@ -4195,13 +4197,13 @@ export class RepositoryWork extends RepositoryLifecycle {
       if (baseSha === undefined || (baseSha !== null && authority.baseSha !== null && baseSha !== authority.baseSha))
         return "stale";
       const conflicting = observation.mergeability === "CONFLICTING" && baseSha !== null;
-      const fresh = mergeabilityDisplayFresh(observation.observedAt, Date.now());
-      if (conflicting && !fresh) return "stale";
+      const fresh = at - observedAt < WAITING_MERGEABILITY_MAX_AGE_MS;
+      if (conflicting && !fresh) return this.settleInconclusiveWaitingMergeability(authority, lifetimeMs, baseSha, at);
       return this.writeWaitingMergeabilityDisplay(
         authority,
         conflicting ? baseSha : null,
         conflicting,
-        new Date(observation.observedAt).toISOString(),
+        new Date(observedAt).toISOString(),
         lifetimeMs,
         observation.mergeability === "MERGEABLE" && fresh,
         conflicting && observation.noChecks === true,
@@ -4256,27 +4258,49 @@ export class RepositoryWork extends RepositoryLifecycle {
   ): "applied" | "stale" | "kept" {
     return this.database.transaction(() => {
       if (!this.waitingMergeabilityAuthorityMatches(authority)) return "stale";
-      const display = this.readMergeabilityDisplay(authority.repositoryId, authority.pullRequestNumber);
       const seenBase =
         read.baseSha !== undefined && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(read.baseSha)
           ? read.baseSha.toLowerCase()
           : undefined;
-      if (
-        display?.mergeability === "CONFLICTING" &&
-        mergeabilityDisplayCurrent(display, Date.now()) &&
-        (seenBase === undefined || display.base_sha === seenBase)
-      ) {
-        this.database.sqlite
-          .query(`UPDATE pull_request_mergeability_display_v1 SET
-            display_cursor = lower(hex(randomblob(16))),
-            no_checks = 0,
-            commit_order = (SELECT COALESCE(MAX(committed.commit_order), 0) + 1 FROM pull_request_mergeability_display_v1 committed)
-            WHERE repository_id = ? AND pull_request_number = ?`)
-          .run(authority.repositoryId, authority.pullRequestNumber);
-        return "kept";
-      }
-      return this.writeWaitingMergeabilityDisplay(authority, null, false, now(), lifetimeMs, false, false);
+      return this.settleInconclusiveWaitingMergeability(authority, lifetimeMs, seenBase, Date.now());
     });
+  }
+
+  /** Called within the transaction that checked the captured authority. */
+  private settleInconclusiveWaitingMergeability(
+    authority: WaitingMergeabilityAuthority,
+    lifetimeMs: number | undefined,
+    seenBase: string | undefined,
+    at: number,
+  ): "applied" | "stale" | "kept" {
+    const display = this.readMergeabilityDisplay(authority.repositoryId, authority.pullRequestNumber);
+    if (
+      display?.mergeability === "CONFLICTING" &&
+      display.authority_digest === authority.authorityDigest &&
+      display.head_sha === authority.headSha &&
+      display.base_sha !== null &&
+      (authority.baseSha === null || display.base_sha === authority.baseSha) &&
+      mergeabilityDisplayCurrent(display, at) &&
+      (seenBase === undefined || display.base_sha === seenBase)
+    ) {
+      const updated = this.database.sqlite
+        .query(`UPDATE pull_request_mergeability_display_v1 SET
+          display_cursor = lower(hex(randomblob(16))),
+          no_checks = 0,
+          commit_order = (SELECT COALESCE(MAX(committed.commit_order), 0) + 1 FROM pull_request_mergeability_display_v1 committed)
+          WHERE repository_id = ? AND pull_request_number = ? AND display_cursor IS ?`)
+        .run(authority.repositoryId, authority.pullRequestNumber, authority.expectedDisplayCursor);
+      return updated.changes === 1 ? "kept" : "stale";
+    }
+    return this.writeWaitingMergeabilityDisplay(
+      authority,
+      null,
+      false,
+      new Date(at).toISOString(),
+      lifetimeMs,
+      false,
+      false,
+    );
   }
 
   private writeWaitingMergeabilityDisplay(
