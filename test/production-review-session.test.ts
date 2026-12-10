@@ -9128,6 +9128,41 @@ test("production pending CI batch reuses only the fallback listing, preserving e
 });
 
 test.each([
+  "assignment",
+  "auto_self",
+] as const)("production pending CI batch uses a fresh list before accepting %s authority", async (authority) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const { configured, runtime, reads, hooks, listRows } = await pendingCiListFixture(database);
+    const target = authority === "assignment" ? 7 : 8;
+    hooks.list = async () => {
+      const rows = listRows();
+      // The first entry's list and the target's closing view still see the
+      // old state. Only a subsequent list sees the independent change.
+      if (reads.current.filter((number) => number === target).length < 2) return rows;
+      return authority === "assignment"
+        ? rows.map((row) => (row.number === target ? { ...row, requestedReviewers: [] } : row))
+        : rows.filter((row) => row.number !== target);
+    };
+    const batch = await runtime.refreshCiBatch!(
+      configured,
+      [9, target].map((pullRequestNumber) => ({
+        pullRequestNumber,
+        headSha,
+      })),
+    );
+    expect(batch.get(`9:${headSha}`)?.requestAuthority).toBe("assignment");
+    expect(batch.get(`${target}:${headSha}`)).toMatchObject({ status: "PENDING" });
+    expect(batch.get(`${target}:${headSha}`)?.requestAuthority).toBeUndefined();
+    expect(reads.listings).toBe(2);
+    expect(reads.timeline).toEqual([9]);
+    expect(reads.reviews).toEqual([9]);
+  } finally {
+    database.close();
+  }
+});
+
+test.each([
   "missing_reviewers",
   "missing_draft",
   "duplicate",
