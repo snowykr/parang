@@ -229,7 +229,9 @@ function drawReviewActivity(activity) {
   if (!Array.isArray(activity?.runningOnDisabled) ||
       ![activity.runningOnEnabled, activity.starting, activity.unresolved,
         activity.finishing, activity.publicationRecovery, activity.unplaced].every(activityCount) ||
-      !activity.runningOnDisabled.every(worker => typeof worker?.label === 'string' && activityCount(worker.count))) {
+      !activity.runningOnDisabled.every(worker => typeof worker?.environmentId === 'string' &&
+        worker.environmentId.length > 0 && typeof worker.label === 'string' &&
+        activityCount(worker.count) && worker.count > 0)) {
     $('metric-active').textContent = '—';
     $('metric-active-note').textContent = 'Worker activity unavailable';
     setDrainNotice('Worker activity unavailable. Current drain status is unknown.');

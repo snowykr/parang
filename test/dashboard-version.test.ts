@@ -50,6 +50,17 @@ test("an unavailable activity projection does not stop cards or version refreshi
   expect(node("metric-active").textContent).toBe("—");
   expect(node("disabled-environment-drain").textContent).toContain("Current drain status is unknown");
 
+  for (const worker of [
+    { environmentId: "wsl", label: "WSL", count: 0 },
+    { environmentId: "", label: "WSL", count: 1 },
+  ]) {
+    status = { ...status, reviewActivity: { ...activity, runningOnDisabled: [worker] } };
+    await app.client.refresh(true);
+    expect(node("metric-active").textContent).toBe("—");
+    expect(node("disabled-environment-drain").textContent).not.toContain("No new reviews will be assigned");
+    expect(node("disabled-environment-drain").textContent).toContain("Current drain status is unknown");
+  }
+
   status = { ...status, reviewActivity: activity };
   await app.client.refresh(true);
   expect(node("metric-active").textContent).toBe("0");
