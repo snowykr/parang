@@ -453,7 +453,17 @@ test.each([
       values.delete(name);
     },
   };
-  const app = await createDashboardApp(storage);
+  let queue = Promise.resolve<unknown>(undefined);
+  const locks = {
+    request(name: string, options: { mode: "exclusive" }, callback: () => unknown) {
+      expect(name).toBe(key);
+      expect(options.mode).toBe("exclusive");
+      const result = queue.then(callback);
+      queue = result.catch(() => {});
+      return result;
+    },
+  };
+  const app = await createDashboardApp(storage, undefined, locks);
   const card = workerCard([...app.document.querySelectorAll<HTMLElement>(".worker-card")], "WSL");
   const discard = card.querySelector<HTMLButtonElement>("[data-worker-action=discard-local-requeue]")!;
   expect(discard.hidden).toBeFalse();
@@ -478,7 +488,11 @@ test.each([
   await app.settle();
   expect(lookups).toBe(1);
   const replacement = JSON.stringify({ ...pending, id: "newer" });
-  if (scenario === "replaced") values.set(key, replacement);
+  if (scenario === "replaced") {
+    void locks.request(key, { mode: "exclusive" }, () => values.set(key, replacement));
+    await app.settle();
+    expect(values.get(key)).toBe(replacement);
+  }
   if (scenario === "failed") lookup.resolve(Response.json({ error: "unavailable" }, { status: 503 }));
   else lookup.resolve(Response.json({ operation: scenario === "present" ? { id: "old-op" } : null }));
   await app.settle();

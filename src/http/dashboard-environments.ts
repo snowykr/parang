@@ -469,15 +469,15 @@ function renderEnvironment(row,hold){
   }
   async function clearMatchingRequeue(request,revision=live?.revision,requireAbsent=false){
     try{
-      return await withRequeueLock(async()=>{
+      if(requireAbsent){
         if(!currentCard(revision))return 'stale';
-        if(requireAbsent){
-          let result;
-          try{result=await call('/dashboard/api/environment-requeue?operationId='+encodeURIComponent(request.id),{method:'GET'});}catch{return 'unavailable';}
-          if(!result||!Object.prototype.hasOwnProperty.call(result,'operation'))return 'unavailable';
-          if(result.operation!==null)return 'exists';
-          if(!currentCard(revision))return 'stale';
-        }
+        let result;
+        try{result=await call('/dashboard/api/environment-requeue?operationId='+encodeURIComponent(request.id),{method:'GET'});}catch{return 'unavailable';}
+        if(!result||!Object.prototype.hasOwnProperty.call(result,'operation'))return 'unavailable';
+        if(result.operation!==null)return 'exists';
+      }
+      return await withRequeueLock(()=>{
+        if(!currentCard(revision))return 'stale';
         const current=readPendingRequeue();
         if(storageProblem)return 'unavailable';
         if(!current||JSON.stringify(current)!==JSON.stringify(request))return 'changed';
