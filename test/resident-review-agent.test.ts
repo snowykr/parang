@@ -901,6 +901,136 @@ for (const ambiguity of ["open execution", "fence write failure"]) {
   );
 }
 
+test("queued fence recovery closes never-admit on the first reconciliation, not legacy or generic drain", async () => {
+  for (const mode of ["never-admit", "legacy", "generic"] as const) {
+    const f = await fixture(
+      async () => {
+        throw new Error("must not execute");
+      },
+      { capabilities: ["ready", "admission-fence-v1"] },
+    );
+    await f.close();
+    const d = descriptor();
+    const identity = { attemptId: d.attemptId, descriptorDigest: reviewAttemptDescriptorDigest(d) };
+    const journal = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
+    const db = new Database(join(f.runtimeRoot, "attempts.sqlite"), { readwrite: true });
+    try {
+      journal.prepare(d, 1, "agent-1");
+      journal.cancel(d.attemptId, identity.descriptorDigest);
+      journal.fenceAdmission(d.attemptId, identity.descriptorDigest, "agent-1");
+      if (mode === "legacy") db.query("DELETE FROM agent_admission_decisions WHERE attempt_id=?").run(d.attemptId);
+      let fenced = 0;
+      const recovered = await restart(f, {
+        capabilities: ["ready", "admission-fence-v1"],
+        recoverNoStartFence: () => null,
+        recoverDrainProof: (attempt) => (mode === "generic" ? drainReceipt(attempt, "not_started") : null),
+        cancelUnknown: (owner) => {
+          fenced++;
+          return { ...owner, evidence: "not_started" };
+        },
+      });
+      try {
+        recovered.peer.send({ version: 1, type: "reconcile", attempts: [identity], admissionFence: true });
+        const entry = (await recovered.peer.next("reconcile_ack")).attempts[0]!;
+        if (mode === "never-admit") {
+          expect(fenced).toBe(1);
+          expect(entry).toMatchObject({
+            state: "drained",
+            resultDigest: null,
+            admissionReceipt: { decision: "never_admit", closedNoResult: true },
+            drainReceipt: { evidence: "not_started" },
+          });
+        } else {
+          expect(entry.admissionReceipt?.closedNoResult).not.toBe(true);
+          if (mode === "legacy") expect(entry.admissionReceipt).toBeUndefined();
+          if (mode === "generic") expect(fenced).toBe(0);
+        }
+      } finally {
+        await recovered.close();
+      }
+    } finally {
+      db.close();
+      journal.close();
+    }
+  }
+});
+
+test.skipIf(process.platform !== "linux")(
+  "restart completes queued native fence after durable never-admit before first reconciliation",
+  async () => {
+    const { createAgentReviewExecutor } = await import("../src/runtime/agent-review-execution.js");
+    const { acquireNativeFileLock } = await import("../src/runtime/native-child-process.js");
+    for (const mode of ["never-admit", "legacy", "wrong-owner"] as const) {
+      const f = await fixture(
+        async () => {
+          throw new Error("must not execute");
+        },
+        {
+          capabilities: ["ready", "admission-fence-v1"],
+        },
+      );
+      await f.close();
+      const lock = await acquireNativeFileLock(join(f.root, "native.lock"), 0);
+      const backend = createAgentReviewExecutor({
+        runtimeRoot: f.runtimeRoot,
+        agentId: "agent-1",
+        agentDir: join(f.root, "provider"),
+        lockFd: lock.fd,
+      });
+      const journal = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
+      const ledger = new Database(join(f.runtimeRoot, "supervisors.sqlite"), { readwrite: true });
+      const db = new Database(join(f.runtimeRoot, "attempts.sqlite"), { readwrite: true });
+      const d = descriptor();
+      const identity = { attemptId: d.attemptId, descriptorDigest: reviewAttemptDescriptorDigest(d) };
+      try {
+        journal.prepare(d, 1, "agent-1");
+        journal.cancel(d.attemptId, identity.descriptorDigest);
+        expect(journal.fenceAdmission(d.attemptId, identity.descriptorDigest, "agent-1")).toBe(true);
+        if (mode === "legacy") db.query("DELETE FROM agent_admission_decisions WHERE attempt_id=?").run(d.attemptId);
+        if (mode === "wrong-owner")
+          db.query("UPDATE agent_queued_preparations SET agent_id='other' WHERE attempt_id=?").run(d.attemptId);
+        expect(backend.recoverNoStartFence(journal.get(d.attemptId)!)).toBeNull();
+        expect(ledger.query("SELECT * FROM agent_execution_no_start_fences").all()).toEqual([]);
+        const recovered = await restart(f, { ...backend, capabilities: ["ready", "admission-fence-v1"] });
+        try {
+          recovered.peer.send({ version: 1, type: "reconcile", attempts: [identity], admissionFence: true });
+          const entry = (await recovered.peer.next("reconcile_ack")).attempts[0]!;
+          if (mode === "never-admit") {
+            expect(entry).toMatchObject({
+              state: "drained",
+              resultDigest: null,
+              admissionReceipt: {
+                decision: "never_admit",
+                closedNoResult: true,
+                agentId: "agent-1",
+                agentIncarnation: "boot-1",
+              },
+              drainReceipt: { evidence: "not_started", agentId: "agent-1", agentIncarnation: "boot-1" },
+            });
+            expect(ledger.query("SELECT * FROM agent_execution_no_start_fences").all()).toHaveLength(1);
+            await expect(backend.sourceInventory(d, new AbortController().signal)).rejects.toThrow(
+              "launch admission is closed",
+            );
+          } else {
+            expect(entry.admissionReceipt?.closedNoResult).not.toBe(true);
+            if (mode === "legacy") expect(entry.admissionReceipt).toBeUndefined();
+            if (mode === "wrong-owner")
+              expect(ledger.query("SELECT * FROM agent_execution_no_start_fences").all()).toEqual([]);
+          }
+        } finally {
+          await recovered.close();
+        }
+      } finally {
+        db.close();
+        ledger.close();
+        journal.close();
+        backend.close();
+        lock();
+      }
+    }
+  },
+);
+
 test.skipIf(process.platform !== "linux")(
   "restart closes only exact durable native fences after never-admit, including drained journal rows",
   async () => {

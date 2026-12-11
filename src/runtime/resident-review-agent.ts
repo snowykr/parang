@@ -192,12 +192,20 @@ export class ResidentReviewAgent {
         }
       }
       if (attempt.state !== "drained") {
-        const proof = this.options.recoverDrainProof?.(attempt) ?? this.fenceQueuedPreparation(attempt);
+        const physicalDrain = this.options.recoverDrainProof?.(attempt);
+        const queuedFence = physicalDrain ? null : this.fenceQueuedPreparation(attempt);
+        const proof = physicalDrain ?? queuedFence;
         if (proof && proof.agentId === this.options.agentId) {
           // Only the journal contains a classified result. The raw terminal
           // checkpoint predates native exit/schema validation and cannot be
           // promoted to success by a drain receipt (which has no exit status).
-          this.recordRecoveredDrain(attempt, proof);
+          this.recordRecoveredDrain(
+            attempt,
+            proof,
+            queuedFence !== null &&
+              entry?.admissionReceipt?.decision === "never_admit" &&
+              entry.admissionReceipt.agentId === this.options.agentId,
+          );
           if (attempt.resultDigest !== null)
             await rm(join(this.options.runtimeRoot, "diagnostics", `${attempt.descriptor.attemptId}.analysis.json`), {
               force: true,
