@@ -129,6 +129,11 @@ export interface ResidentReviewAgentOptions {
   fenceNoStart?: (attempt: ReviewAgentAttempt) => ReviewAgentDrainReceipt | null;
   cancelUnknown?: (identity: ReviewAgentCancelUnknownIdentity) => ReviewAgentDrainReceipt | null;
   operatorCancelUnknown?: (identity: ReviewAgentCancelUnknownIdentity) => ReviewAgentDrainReceipt | null;
+  recoverOperatorUnknown?: (
+    attemptId: string,
+    descriptorDigest: string,
+    environmentId: string,
+  ) => ReviewAgentDrainReceipt | null;
   /** Monotonic test clock; never derived from peer wall clocks. */
   now?: () => number;
 }
@@ -959,6 +964,29 @@ export class ResidentReviewAgent {
           if (attempt.state !== "drained" && !known.has(attempt.descriptor.attemptId))
             identities.push({ attemptId: attempt.descriptor.attemptId, descriptorDigest: attempt.descriptorDigest });
         if (identities.length > 256) throw new Error("Reconciliation snapshot exceeds bound");
+        // Recover only already-tagged native fences for requested identities. The
+        // recovery callback cannot create or relabel an old-incarnation fence.
+        if (message.operatorRequeue && this.options.capabilities.includes("operator-unknown-fence-v1")) {
+          for (const identity of message.attempts) {
+            if (this.journal.get(identity.attemptId)) continue;
+            const receipt = this.options.recoverOperatorUnknown?.(
+              identity.attemptId,
+              identity.descriptorDigest,
+              this.options.environmentId,
+            );
+            if (
+              receipt &&
+              receipt.agentId === this.options.agentId &&
+              receipt.environmentId === this.options.environmentId &&
+              receipt.attemptId === identity.attemptId &&
+              receipt.descriptorDigest === identity.descriptorDigest &&
+              receipt.evidence === "not_started"
+            ) {
+              const { evidence: _evidence, ...owner } = receipt;
+              this.journal.operatorCancelUnknown(owner, () => receipt);
+            }
+          }
+        }
         // A durable negative receipt can settle directly from reconcile_ack,
         // before result replay. Send custody first so the controller can persist it.
         this.publishCustody(socket);

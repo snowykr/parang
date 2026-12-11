@@ -414,6 +414,7 @@ export async function runReviewAgent(args: readonly string[]): Promise<number> {
       fenceNoStart: backend.fenceNoStart,
       cancelUnknown: backend.cancelUnknown,
       operatorCancelUnknown: backend.operatorCancelUnknown,
+      recoverOperatorUnknown: backend.recoverOperatorUnknown,
     });
     await resident.listen();
     try {

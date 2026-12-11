@@ -454,6 +454,11 @@ test("operator unknown closure requires its own durable original-owner provenanc
   const receipt = { ...identity, evidence: "not_started" as const };
   try {
     expect(f.journal.operatorCancelUnknown(identity, () => null)).toBeNull();
+    expect(() =>
+      f.journal.operatorCancelUnknown(identity, () => {
+        throw new Error("crash after native commit");
+      }),
+    ).toThrow();
     expect(
       f.journal.reconcile([{ attemptId: identity.attemptId, descriptorDigest: identity.descriptorDigest }]).attempts[0]
         ?.state,

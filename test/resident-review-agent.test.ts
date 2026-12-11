@@ -135,6 +135,8 @@ async function fixture(
       | "prepareSource"
       | "recoverDrainProof"
       | "cancelUnknown"
+      | "operatorCancelUnknown"
+      | "recoverOperatorUnknown"
     >
   > = {},
 ) {
@@ -193,6 +195,49 @@ async function transfer(peer: Peer, d: ReviewAttemptDescriptor) {
   return identity;
 }
 
+test("resident replays explicit operator unknown closure after restart", async () => {
+  const f = await fixture(
+    async () => {
+      throw new Error("unused");
+    },
+    {
+      capabilities: ["ready", "admission-fence-v1", "operator-requeue-v1", "operator-unknown-fence-v1"],
+      operatorCancelUnknown: (owner) => ({ ...owner, evidence: "not_started" }),
+    },
+  );
+  const d = descriptor();
+  const identity = {
+    attemptId: d.attemptId,
+    descriptorDigest: reviewAttemptDescriptorDigest(d),
+    environmentId: d.environmentId,
+    agentId: "agent-1",
+    agentIncarnation: d.agentIncarnation,
+  };
+  f.peer.send({ version: 1, type: "operator_cancel_unknown", ...identity });
+  expect((await f.peer.next("cancel_unknown_ack")).drainReceipt).toMatchObject({
+    ...identity,
+    evidence: "not_started",
+  });
+  await f.close();
+  const recovered = await restart(f);
+  try {
+    recovered.peer.send({
+      version: 1,
+      type: "reconcile",
+      attempts: [{ attemptId: identity.attemptId, descriptorDigest: identity.descriptorDigest }],
+      admissionFence: true,
+      operatorRequeue: true,
+    });
+    expect((await recovered.peer.next("reconcile_ack")).attempts[0]).toMatchObject({
+      state: "drained",
+      resultDigest: null,
+      admissionReceipt: { ...identity, decision: "never_admit", closedNoResult: true },
+    });
+  } finally {
+    await recovered.close();
+  }
+});
+
 test.skipIf(process.platform !== "linux")(
   "operator unknown native fence cannot promote legacy provenance across restart",
   async () => {
@@ -232,6 +277,188 @@ test.skipIf(process.platform !== "linux")(
       lock();
     }
   },
+);
+
+test("new incarnation rejects recovered unknown fence with a different owner", async () => {
+  const capabilities = ["ready", "admission-fence-v1", "operator-requeue-v1", "operator-unknown-fence-v1"];
+  const f = await fixture(
+    async () => {
+      throw new Error("unused");
+    },
+    { capabilities },
+  );
+  const d = descriptor();
+  const id = { attemptId: d.attemptId, descriptorDigest: reviewAttemptDescriptorDigest(d) };
+  await f.close();
+  const recovered = await restart(f, {
+    capabilities,
+    recoverOperatorUnknown: (attemptId, digest, environmentId) => ({
+      attemptId,
+      descriptorDigest: digest,
+      environmentId,
+      agentId: "replacement",
+      agentIncarnation: "boot-1",
+      evidence: "not_started",
+    }),
+  });
+  try {
+    recovered.peer.send({ version: 1, type: "reconcile", attempts: [id], admissionFence: true, operatorRequeue: true });
+    expect((await recovered.peer.next("reconcile_ack")).attempts[0]).toEqual({
+      ...id,
+      state: "unknown",
+      resultDigest: null,
+    });
+  } finally {
+    await recovered.close();
+  }
+});
+
+test("new incarnation journals only exact recovered operator unknown provenance", async () => {
+  const capabilities = ["ready", "admission-fence-v1", "operator-requeue-v1", "operator-unknown-fence-v1"];
+  const f = await fixture(
+    async () => {
+      throw new Error("unused");
+    },
+    { capabilities },
+  );
+  const d = descriptor();
+  const id = { attemptId: d.attemptId, descriptorDigest: reviewAttemptDescriptorDigest(d) };
+  await f.close();
+  const recovered = await restart(f, {
+    capabilities,
+    recoverOperatorUnknown: (attemptId, digest, environmentId) => ({
+      attemptId,
+      descriptorDigest: digest,
+      environmentId,
+      agentId: "agent-1",
+      agentIncarnation: "boot-1",
+      evidence: "not_started",
+    }),
+  });
+  try {
+    recovered.peer.send({ version: 1, type: "reconcile", attempts: [id], admissionFence: true, operatorRequeue: true });
+    expect((await recovered.peer.next("reconcile_ack")).attempts[0]).toMatchObject({
+      state: "drained",
+      admissionReceipt: {
+        agentId: "agent-1",
+        agentIncarnation: "boot-1",
+        decision: "never_admit",
+        closedNoResult: true,
+      },
+    });
+  } finally {
+    await recovered.close();
+  }
+});
+
+test.skipIf(process.platform !== "linux")(
+  "new resident incarnation recovers tagged native fence after journal commit interruption",
+  async () => {
+    const { acquireNativeFileLock } = await import("../src/runtime/native-child-process.js");
+    const { createAgentReviewExecutor } = await import("../src/runtime/agent-review-execution.js");
+    const capabilities = ["ready", "admission-fence-v1", "operator-requeue-v1", "operator-unknown-fence-v1"];
+    const f = await fixture(
+      async () => {
+        throw new Error("unused");
+      },
+      { capabilities },
+    );
+    const lock = await acquireNativeFileLock(join(f.root, "native.lock"), 0);
+    const options = {
+      runtimeRoot: f.runtimeRoot,
+      agentId: "agent-1",
+      agentDir: join(f.root, "provider"),
+      lockFd: lock.fd,
+    };
+    let backend = createAgentReviewExecutor(options);
+    const d = descriptor();
+    const owner = {
+      attemptId: d.attemptId,
+      descriptorDigest: reviewAttemptDescriptorDigest(d),
+      environmentId: d.environmentId,
+      agentId: "agent-1",
+      agentIncarnation: d.agentIncarnation,
+    };
+    const legacy = { ...owner, attemptId: "legacy" };
+    try {
+      expect(backend.cancelUnknown(legacy)).not.toBeNull();
+      const legacyJournal = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
+      try {
+        expect(legacyJournal.cancelUnknown(legacy, () => backend.cancelUnknown(legacy))).not.toBeNull();
+      } finally {
+        legacyJournal.close();
+      }
+      Object.assign(f.resident.options, {
+        operatorCancelUnknown: (identity: typeof owner) => {
+          expect(backend.operatorCancelUnknown(identity)).not.toBeNull();
+          throw new Error("crash between native and journal commits");
+        },
+      });
+      const closed = new Promise<void>((resolve) => f.peer.socket.once("close", () => resolve()));
+      f.peer.send({ version: 1, type: "operator_cancel_unknown", ...owner });
+      await closed;
+      const before = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
+      try {
+        expect(
+          before.reconcile([{ attemptId: owner.attemptId, descriptorDigest: owner.descriptorDigest }]).attempts[0]
+            ?.state,
+        ).toBe("unknown");
+      } finally {
+        before.close();
+      }
+      await f.close();
+      backend.close();
+      backend = createAgentReviewExecutor(options);
+      expect(backend.recoverOperatorUnknown(owner.attemptId, "f".repeat(64), owner.environmentId)).toBeNull();
+      expect(backend.recoverOperatorUnknown(owner.attemptId, owner.descriptorDigest, "other")).toBeNull();
+      expect(
+        backend.recoverOperatorUnknown(legacy.attemptId, legacy.descriptorDigest, legacy.environmentId),
+      ).toBeNull();
+      const other = createAgentReviewExecutor({ ...options, agentId: "other" });
+      try {
+        expect(other.recoverOperatorUnknown(owner.attemptId, owner.descriptorDigest, owner.environmentId)).toBeNull();
+      } finally {
+        other.close();
+      }
+      const recovered = await restart(f, { ...backend, capabilities });
+      try {
+        expect(recovered.resident.options.agentIncarnation).toBe("boot-2");
+        const identities = [owner, legacy].map(({ attemptId, descriptorDigest }) => ({ attemptId, descriptorDigest }));
+        recovered.peer.send({
+          version: 1,
+          type: "reconcile",
+          attempts: identities,
+          admissionFence: true,
+          operatorRequeue: true,
+        });
+        const entries = (await recovered.peer.next("reconcile_ack")).attempts;
+        expect(entries[0]).toMatchObject({
+          state: "drained",
+          resultDigest: null,
+          drainReceipt: { ...owner, evidence: "not_started" },
+          admissionReceipt: { ...owner, decision: "never_admit", closedNoResult: true },
+        });
+        expect(entries[1]).toMatchObject({
+          state: "drained",
+          resultDigest: null,
+          drainReceipt: { evidence: "not_started" },
+        });
+        expect(entries[1]?.admissionReceipt).toBeUndefined();
+        const missing = { ...owner, attemptId: "never-created" };
+        recovered.peer.send({ version: 1, type: "operator_cancel_unknown", ...missing });
+        await new Promise<void>((resolve) => recovered.peer.socket.once("close", () => resolve()));
+        expect(
+          backend.recoverOperatorUnknown(missing.attemptId, missing.descriptorDigest, missing.environmentId),
+        ).toBeNull();
+      } finally {
+        await recovered.close();
+      }
+    } finally {
+      backend.close();
+      lock();
+    }
+  },
+  15000,
 );
 
 test("operator requeue receipt is emitted only to explicitly opted-in controllers", async () => {

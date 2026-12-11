@@ -167,6 +167,103 @@ test.each([
     expect(newButton.closest(".worker-card")!.textContent).toContain("cannot be verified against server history");
 });
 
+test.each([
+  "removed",
+  "replaced",
+  "same-id-changed",
+])("concurrent tab %s pending request during history read is never overwritten or posted", async (change) => {
+  const values = new Map<string, string>();
+  const key = "parang.environment-requeue.wsl";
+  const storage = {
+    getItem: (name: string) => values.get(name) ?? null,
+    setItem: (name: string, value: string) => {
+      values.set(name, value);
+    },
+    removeItem: (name: string) => {
+      values.delete(name);
+    },
+  };
+  const app = await createDashboardApp(storage);
+  let posts = 0,
+    deferredHistory: ReturnType<typeof Promise.withResolvers<Response>> | undefined;
+  app.hooks.push((path, init) => {
+    if (!path.startsWith("/dashboard/api/environment-requeue")) return;
+    if (init.method === "GET")
+      return (
+        deferredHistory?.promise ??
+        Promise.resolve(
+          Response.json({ targets: [{ jobId: "job", attempt: 1, pullRequestNumber: 7 }], operations: [] }),
+        )
+      );
+    posts++;
+    return Promise.reject(new Error("connection lost"));
+  });
+  const card = workerCard([...app.document.querySelectorAll<HTMLElement>(".worker-card")], "WSL");
+  card.querySelector<HTMLButtonElement>("[data-worker-action=stop-requeue]")!.click();
+  await app.settle();
+  const dialog = app.document.querySelector<HTMLDialogElement>("dialog[open]")!;
+  [...dialog.querySelectorAll("button")].find((b) => b.textContent === "Stop and requeue")!.click();
+  await app.settle();
+  expect(posts).toBe(1);
+  const original = JSON.parse(values.get(key)!);
+  deferredHistory = Promise.withResolvers<Response>();
+  await app.client.refreshEnvironments(true);
+  await app.settle();
+  if (change === "removed") values.delete(key);
+  else
+    values.set(
+      key,
+      JSON.stringify({
+        ...original,
+        id: change === "replaced" ? "other" : original.id,
+        targets: [{ jobId: "other-job", attempt: 2, pullRequestNumber: 9 }],
+      }),
+    );
+  const expected = values.get(key);
+  deferredHistory.resolve(Response.json({ targets: [], operations: [] }));
+  await app.settle();
+  expect(posts).toBe(1);
+  expect(values.get(key)).toBe(expected);
+});
+
+test("acknowledgement does not clear a replacement with the same operation ID", async () => {
+  const values = new Map<string, string>();
+  const key = "parang.environment-requeue.wsl";
+  const storage = {
+    getItem: (name: string) => values.get(name) ?? null,
+    setItem: (name: string, value: string) => {
+      values.set(name, value);
+    },
+    removeItem: (name: string) => {
+      values.delete(name);
+    },
+  };
+  const app = await createDashboardApp(storage);
+  const post = Promise.withResolvers<Response>();
+  app.hooks.push((path, init) => {
+    if (!path.startsWith("/dashboard/api/environment-requeue")) return;
+    if (init.method === "GET")
+      return Promise.resolve(
+        Response.json({ targets: [{ jobId: "job", attempt: 1, pullRequestNumber: 7 }], operations: [] }),
+      );
+    return post.promise;
+  });
+  const card = workerCard([...app.document.querySelectorAll<HTMLElement>(".worker-card")], "WSL");
+  card.querySelector<HTMLButtonElement>("[data-worker-action=stop-requeue]")!.click();
+  await app.settle();
+  const dialog = app.document.querySelector<HTMLDialogElement>("dialog[open]")!;
+  [...dialog.querySelectorAll("button")].find((b) => b.textContent === "Stop and requeue")!.click();
+  await app.settle();
+  const replacement = JSON.stringify({
+    ...JSON.parse(values.get(key)!),
+    targets: [{ jobId: "replacement", attempt: 1, pullRequestNumber: 8 }],
+  });
+  values.set(key, replacement);
+  post.resolve(Response.json({}));
+  await app.settle();
+  expect(values.get(key)).toBe(replacement);
+});
+
 test("persisted operations reconnect with understandable per-attempt outcomes", async () => {
   const { app, cards } = await workers();
   const card = workerCard(cards, "WSL");

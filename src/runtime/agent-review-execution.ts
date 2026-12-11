@@ -11,6 +11,7 @@ import { CheckoutPolicyBlockedError, GjcReviewSessionExitError, runGjcReviewSess
 import { CommandExecutionError, CommandNotStartedError, createSupervisedCommandRunner } from "./production-command.js";
 import { OperatorRequeueAbort, type ReviewAgentAttempt, type ReviewAgentDrainProof } from "./review-agent-journal.js";
 import {
+  parseReviewAgentDrainReceipt,
   parseReviewAgentMessage,
   type ReviewAgentCancelUnknownIdentity,
   type ReviewAgentDrainReceipt,
@@ -56,6 +57,11 @@ export function createAgentReviewExecutor(options: {
   fenceNoStart(attempt: ReviewAgentAttempt): ReviewAgentDrainReceipt | null;
   cancelUnknown(identity: ReviewAgentCancelUnknownIdentity): ReviewAgentDrainReceipt | null;
   operatorCancelUnknown(identity: ReviewAgentCancelUnknownIdentity): ReviewAgentDrainReceipt | null;
+  recoverOperatorUnknown(
+    attemptId: string,
+    descriptorDigest: string,
+    environmentId: string,
+  ): ReviewAgentDrainReceipt | null;
   close(): void;
 } {
   const ledgerPath = join(options.runtimeRoot, "supervisors.sqlite");
@@ -355,6 +361,33 @@ export function createAgentReviewExecutor(options: {
         ledger.exec("ROLLBACK");
         throw error;
       }
+    },
+    recoverOperatorUnknown: (attemptId, descriptorDigest, environmentId) => {
+      const stored = ledger
+        .query<{ receipt_json: string }, [string, string, string, string]>(`
+        SELECT f.receipt_json FROM agent_operator_unknown_fences t
+        JOIN agent_execution_unknown_fences f ON f.attempt_id=t.attempt_id
+        JOIN agent_execution_no_start_fences n ON n.attempt_id=t.attempt_id
+        JOIN agent_execution_owners o ON o.attempt_id=t.attempt_id
+        WHERE t.attempt_id=? AND o.descriptor_digest=? AND o.environment_id=? AND o.agent_id=?
+          AND NOT EXISTS (SELECT 1 FROM controller_worktree_executions_v1 e WHERE e.attempt_id=t.attempt_id)
+      `)
+        .get(attemptId, descriptorDigest, environmentId, options.agentId);
+      if (!stored || live.has(attemptId)) return null;
+      const receipt = parseReviewAgentDrainReceipt(JSON.parse(stored.receipt_json));
+      const owner = ledger
+        .query<{ agent_incarnation: string }, [string]>(
+          "SELECT agent_incarnation FROM agent_execution_owners WHERE attempt_id=?",
+        )
+        .get(attemptId);
+      return receipt.attemptId === attemptId &&
+        receipt.descriptorDigest === descriptorDigest &&
+        receipt.environmentId === environmentId &&
+        receipt.agentId === options.agentId &&
+        receipt.agentIncarnation === owner?.agent_incarnation &&
+        receipt.evidence === "not_started"
+        ? receipt
+        : null;
     },
     operatorCancelUnknown: (identity) => {
       parseReviewAgentMessage({ version: 1, type: "operator_cancel_unknown", ...identity });

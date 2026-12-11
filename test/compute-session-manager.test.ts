@@ -6166,6 +6166,70 @@ test("operator requeue does not settle unknown native drain without journal admi
   expect(registry.reservations[0]?.state).toBe("RUNNING");
 });
 
+for (const upgraded of [false, true]) {
+  test(`never-admit operator closure requires upgraded provenance capability: ${upgraded}`, async () => {
+    const registry = new RegistryFixture();
+    registry.environment = { ...registry.environment, enabled: false };
+    registry.reserve("attempt", "RUNNING", descriptorDigest);
+    const target = {
+      cursor: 1,
+      operationId: "operation",
+      environmentId: "remote",
+      jobId: "job",
+      attempt: 1,
+      claimToken: "attempt",
+    };
+    let proofSeen = false;
+    const f = fixture({
+      registry,
+      hello: {
+        ...hello,
+        capabilities: [
+          ...hello.capabilities,
+          "admission-fence-v1",
+          "operator-requeue-v1",
+          ...(upgraded ? ["operator-unknown-fence-v1"] : []),
+        ],
+      },
+      options: {
+        listCheckingEnvironmentRequeues: () => [target],
+        isCheckingEnvironmentRequeue: () => true,
+        settleEnvironmentRequeue: (_id, _target, proof) => {
+          proofSeen ||= proof !== undefined;
+          return {
+            id: "operation",
+            environmentId: "remote",
+            environmentRevision: 2,
+            items: [{ jobId: "job", attempt: 1, pullRequestNumber: 1, state: "checking", reason: null }],
+          };
+        },
+      },
+      onMessage: (message, transport) => {
+        if (message.type === "reconcile")
+          transport.emit({
+            version: 1,
+            type: "reconcile_ack",
+            attempts: message.attempts.map((identity) => {
+              const owner = { ...identity, environmentId: "remote", agentId: "agent", agentIncarnation: "incarnation" };
+              return {
+                ...identity,
+                state: "drained",
+                resultDigest: null,
+                drainReceipt: { ...owner, evidence: "supervisor_drained" },
+                admissionReceipt: { ...owner, decision: "never_admit", closedNoResult: true },
+              };
+            }),
+          });
+      },
+    });
+    await f.manager.poll();
+    await until(() => f.transports[0]?.messages.some((message) => message.type === "reconcile") === true);
+    if (upgraded) await until(() => proofSeen);
+    else await Bun.sleep(30);
+    expect(proofSeen).toBe(upgraded);
+  });
+}
+
 test("operator requeue explicitly cancels and waits for original closed-no-result journal evidence", async () => {
   const registry = new RegistryFixture();
   registry.environment = { ...registry.environment, enabled: false };
