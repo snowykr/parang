@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { canonicalizeJson } from "../contracts/canonical.js";
 import type { ParangDatabase } from "./database.js";
 import { DEFAULT_LEASE_MS, leaseExpiry, now } from "./lease.js";
@@ -7,6 +7,17 @@ import type { DiscoveryFailureKind, DiscoveryHealthComponent } from "./repositor
 
 const bool = (value: boolean | undefined): number => (value === false ? 0 : 1);
 const webhookBool = (value: boolean | undefined): number => (value === true ? 1 : 0);
+const webhookRepositoryScope = "json_array(provider, external_id, owner, name, github_host)";
+const webhookMutationUnresolved =
+  "EXISTS (SELECT 1 FROM webhook_mutation_attempts WHERE repository_id = repositories.id)";
+interface PendingWebhookPredecessor {
+  readonly token: string;
+  readonly scope: string;
+  readonly hookId: number;
+  readonly owner: string;
+  readonly name: string;
+}
+
 const ciChecks = (value: readonly string[] | undefined): string => canonicalizeJson([...(value ?? [])]);
 function parseCiChecks(value: string): readonly string[] {
   const parsed: unknown = JSON.parse(value);
@@ -450,15 +461,19 @@ export class RepositoryLifecycle {
     if (typeof useWebhook !== "boolean") throw new TypeError("useWebhook must be a boolean");
     return this.database.transaction(() => {
       const row = this.database.sqlite
-        .query<{ webhook_id: number | null; use_webhook: number }, [string]>(
-          "SELECT webhook_id, use_webhook FROM repositories WHERE id = ?",
-        )
+        .query<{ webhook_id: number | null }, [string]>("SELECT webhook_id FROM repositories WHERE id = ?")
         .get(id);
       if (!row) return "not_found";
-      const state = useWebhook ? "enabling" : row.webhook_id === null ? "disabled" : "disabling";
+      const state = useWebhook
+        ? "enabling"
+        : this.hasUnresolvedWebhookMutation(id)
+          ? "cleanup_pending"
+          : row.webhook_id === null
+            ? "disabled"
+            : "disabling";
       const result = this.database.sqlite
         .query(
-          "UPDATE repositories SET use_webhook = ?, webhook_state = ?, webhook_last_error = NULL, webhook_next_attempt_at = NULL, updated_at = ? WHERE id = ?",
+          "UPDATE repositories SET use_webhook = ?, webhook_state = ?, webhook_last_error = NULL, webhook_attempts = 0, webhook_next_attempt_at = NULL, updated_at = ? WHERE id = ?",
         )
         .run(bool(useWebhook), state, now(), id);
       if (result.changes === 1)
@@ -468,16 +483,170 @@ export class RepositoryLifecycle {
       return result.changes === 1 ? "updated" : "not_found";
     });
   }
-  completeWebhookLifecycle(id: string, useWebhook: boolean, hook?: Readonly<{ id: number; url?: string }>): boolean {
+  /** The explicit intent receipt distinguishes ON→OFF→ON even within one timestamp. */
+  webhookIntentVersion(id: string): string | undefined {
+    return this.database.sqlite
+      .query<{ intent: string }, [string]>(
+        `SELECT json_array(${webhookRepositoryScope}, enabled, use_webhook,
+          (SELECT id FROM audit_log WHERE repository_id = repositories.id
+            AND event_type IN ('webhook.enable_requested', 'webhook.disable_requested') ORDER BY rowid DESC LIMIT 1)
+          ) AS intent FROM repositories WHERE id = ?`,
+      )
+      .get(id)?.intent;
+  }
+  hasUnresolvedWebhookMutation(id: string): boolean {
+    return (
+      this.database.sqlite.query("SELECT 1 FROM webhook_mutation_attempts WHERE repository_id = ?").get(id) !== null
+    );
+  }
+  /** An unresolved mutation does not grant cleanup authority beyond its still-tracked predecessor. */
+  readPendingWebhookPredecessor(
+    id: string,
+    intentVersion: string,
+    githubHost: string,
+  ): PendingWebhookPredecessor | undefined {
+    return this.database.transaction(() => {
+      if (this.webhookIntentVersion(id) !== intentVersion) return undefined;
+      return (
+        this.database.sqlite
+          .query<PendingWebhookPredecessor, [string, string]>(`SELECT a.token, a.repository_scope AS scope,
+            a.previous_hook_id AS hookId, r.owner, r.name
+            FROM repositories r JOIN webhook_mutation_attempts a ON a.repository_id = r.id
+            WHERE r.id = ? AND r.provider = 'github' AND r.github_host = ? AND r.use_webhook = 0
+              AND a.repository_scope = ${webhookRepositoryScope}
+              AND a.previous_hook_id BETWEEN 1 AND ${Number.MAX_SAFE_INTEGER}
+              AND a.previous_hook_id IS r.webhook_id AND a.previous_hook_url IS r.webhook_url`)
+          .get(id, githubHost) ?? undefined
+      );
+    });
+  }
+  /** Record exact predecessor absence without erasing the unresolved replacement's ability to retain its own receipt. */
+  retirePendingWebhookPredecessor(id: string, predecessor: PendingWebhookPredecessor): boolean {
+    return this.database.transaction(() => {
+      const cleared = this.database.sqlite
+        .query(`UPDATE repositories SET webhook_id = NULL, webhook_url = NULL, updated_at = ?,
+          webhook_state = CASE WHEN use_webhook = 0 THEN 'cleanup_pending' ELSE webhook_state END
+          WHERE id = ? AND webhook_id = ? AND EXISTS (SELECT 1 FROM webhook_mutation_attempts a
+            WHERE a.repository_id = repositories.id AND a.token = ? AND a.repository_scope = ?
+              AND a.repository_scope = ${webhookRepositoryScope}
+              AND a.previous_hook_id IS webhook_id AND a.previous_hook_url IS webhook_url)
+          RETURNING id`)
+        .get(now(), id, predecessor.hookId, predecessor.token, predecessor.scope);
+      if (cleared === null) return false;
+      const rebased = this.database.sqlite
+        .query(`UPDATE webhook_mutation_attempts SET previous_hook_id = NULL, previous_hook_url = NULL
+          WHERE repository_id = ? AND token = ? RETURNING token`)
+        .get(id, predecessor.token);
+      if (rebased === null) throw new Error("Webhook predecessor retirement lost its mutation attempt");
+      return true;
+    });
+  }
+  canPatchWebhook(id: string, intentVersion: string, githubHost: string, hookId?: number, hookUrl?: string): boolean {
+    return this.database.transaction(
+      () =>
+        this.webhookIntentVersion(id) === intentVersion &&
+        this.database.sqlite
+          .query(`SELECT 1 FROM repositories
+        WHERE id = ? AND github_host = ? AND enabled = 1 AND use_webhook = 1 AND webhook_id IS ? AND webhook_url IS ?
+          AND NOT ${webhookMutationUnresolved}`)
+          .get(id, githubHost, hookId ?? null, hookUrl ?? null) !== null,
+    );
+  }
+  /** Call only on authoritative evidence the exact request had no effect. */
+  rejectWebhookMutation(id: string, token: string): void {
+    this.database.sqlite
+      .query("DELETE FROM webhook_mutation_attempts WHERE repository_id = ? AND token = ?")
+      .run(id, token);
+  }
+  /** A POST or untracked PATCH is possibly effective from this commit onward, even without a receipt. */
+  reserveWebhookMutation(
+    id: string,
+    intentVersion: string,
+    githubHost: string,
+    url: string,
+    targetHookId: number | null,
+    previousHookId?: number,
+    previousHookUrl?: string,
+  ): string | undefined {
+    if (
+      targetHookId !== null &&
+      (!Number.isSafeInteger(targetHookId) || targetHookId < 1 || targetHookId === previousHookId)
+    )
+      return undefined;
+    return this.database.transaction(() => {
+      if (this.webhookIntentVersion(id) !== intentVersion) return undefined;
+      const token = randomUUID();
+      return this.database.sqlite
+        .query(`INSERT INTO webhook_mutation_attempts
+          (repository_id, token, repository_scope, destination_digest, target_hook_id, previous_hook_id, previous_hook_url)
+          SELECT id, ?, ${webhookRepositoryScope}, ?, ?, webhook_id, webhook_url FROM repositories
+          WHERE id = ? AND github_host = ? AND enabled = 1 AND use_webhook = 1 AND webhook_id IS ? AND webhook_url IS ?
+          ON CONFLICT(repository_id) DO NOTHING RETURNING token`)
+        .get(
+          token,
+          createHash("sha256").update(url).digest("hex"),
+          targetHookId,
+          id,
+          githubHost,
+          previousHookId ?? null,
+          previousHookUrl ?? null,
+        ) === null
+        ? undefined
+        : token;
+    });
+  }
+  /** Retain a newly issued POST ID or an adoption PATCH ID from a fully validated receipt. */
+  retainWebhookMutation(id: string, token: string, targetHookId: number | null, hookId: number, url: string): boolean {
+    if (!Number.isSafeInteger(hookId) || hookId < 1 || (targetHookId !== null && hookId !== targetHookId)) return false;
+    return this.database.transaction(() => {
+      const updated = this.database.sqlite
+        .query(`UPDATE repositories SET webhook_id = ?, webhook_url = ?, updated_at = ?,
+          webhook_state = CASE WHEN use_webhook = 0 THEN 'cleanup_pending' ELSE 'enabling' END
+          WHERE id = ? AND EXISTS (SELECT 1 FROM webhook_mutation_attempts a
+            WHERE a.repository_id = repositories.id AND a.token = ? AND a.destination_digest = ?
+              AND a.target_hook_id IS ? AND a.repository_scope = ${webhookRepositoryScope}
+              AND a.previous_hook_id IS webhook_id AND a.previous_hook_url IS webhook_url)
+          RETURNING id`)
+        .get(hookId, url, now(), id, token, createHash("sha256").update(url).digest("hex"), targetHookId);
+      if (updated === null) return false;
+      const consumed = this.database.sqlite
+        .query("DELETE FROM webhook_mutation_attempts WHERE repository_id = ? AND token = ? RETURNING token")
+        .get(id, token);
+      if (consumed === null) throw new Error("Webhook receipt settlement lost its mutation attempt");
+      return true;
+    });
+  }
+  completeWebhookLifecycle(
+    id: string,
+    useWebhook: boolean,
+    hook?: Readonly<{ id: number; url?: string }>,
+    attempted?: Readonly<{ intentVersion: string; hookId: number | undefined; hookUrl: string | undefined }>,
+  ): boolean {
     if (hook !== undefined && (!Number.isSafeInteger(hook.id) || hook.id < 1))
       throw new TypeError("webhook id must be a positive safe integer");
     return this.database.transaction(() => {
       const current = this.database.sqlite
-        .query<{ use_webhook: number; webhook_id: number | null }, [string]>(
-          "SELECT use_webhook, webhook_id FROM repositories WHERE id = ?",
+        .query<{ use_webhook: number; webhook_id: number | null; webhook_url: string | null }, [string]>(
+          "SELECT use_webhook, webhook_id, webhook_url FROM repositories WHERE id = ?",
         )
         .get(id);
-      if (current === null) return false;
+      if (current === null || this.hasUnresolvedWebhookMutation(id)) return false;
+      if (useWebhook && attempted !== undefined) {
+        const sameTrackedHook =
+          current.webhook_id === (attempted.hookId ?? null) && current.webhook_url === (attempted.hookUrl ?? null);
+        if (!sameTrackedHook || this.webhookIntentVersion(id) !== attempted.intentVersion) {
+          // A late receipt can supply a cleanup handle only in its original repository
+          // scope and while the predecessor still matches. It does not confirm newer intent.
+          if (sameTrackedHook && hook !== undefined && hook.id !== current.webhook_id)
+            this.database.sqlite
+              .query(`UPDATE repositories SET webhook_id = ?, webhook_url = ?, updated_at = ?,
+                webhook_state = CASE WHEN use_webhook = 0 THEN 'cleanup_pending' ELSE webhook_state END
+                WHERE id = ? AND ${webhookRepositoryScope} =
+                  CASE WHEN json_valid(?5) THEN json_extract(?5, '$[0]') END`)
+              .run(hook.id, hook.url ?? null, now(), id, attempted.intentVersion);
+          return false;
+        }
+      }
       const knownHookId = hook?.id ?? current.webhook_id;
       const state =
         current.use_webhook === 1
@@ -505,7 +674,7 @@ export class RepositoryLifecycle {
       return result.changes === 1;
     });
   }
-  failWebhookLifecycle(id: string, error: string, useWebhook: boolean): boolean {
+  failWebhookLifecycle(id: string, error: string, useWebhook: boolean, intentVersion?: string): boolean {
     const bounded =
       error
         .replace(/[\u0000-\u001F\u007F]/g, " ")
@@ -513,15 +682,23 @@ export class RepositoryLifecycle {
         .slice(0, 1_000) || "webhook lifecycle failed";
     return this.database.transaction(() => {
       const current = this.database.sqlite
-        .query<{ use_webhook: number }, [string]>("SELECT use_webhook FROM repositories WHERE id = ?")
+        .query<{ use_webhook: number; webhook_attempts: number }, [string]>(
+          "SELECT use_webhook, webhook_attempts FROM repositories WHERE id = ?",
+        )
         .get(id);
-      if (current === null || current.use_webhook !== webhookBool(useWebhook)) return false;
+      if (
+        current === null ||
+        current.use_webhook !== webhookBool(useWebhook) ||
+        (intentVersion !== undefined && this.webhookIntentVersion(id) !== intentVersion)
+      )
+        return false;
       const state = current.use_webhook === 1 ? "enable_retry" : "cleanup_pending";
+      const retryDelayMs = Math.min(30 * 60_000, 60_000 * 2 ** current.webhook_attempts);
       const result = this.database.sqlite
         .query(
           "UPDATE repositories SET webhook_state = ?, webhook_last_error = ?, webhook_attempts = MIN(webhook_attempts + 1, 20), webhook_next_attempt_at = ?, updated_at = ? WHERE id = ?",
         )
-        .run(state, bounded, new Date(Date.now() + 60_000).toISOString(), now(), id);
+        .run(state, bounded, new Date(Date.now() + retryDelayMs).toISOString(), now(), id);
       if (result.changes === 1)
         this.appendWebhookAudit(id, "webhook.lifecycle_failed", {
           attemptedUseWebhook: useWebhook,
@@ -697,7 +874,10 @@ export class RepositoryLifecycle {
     return (
       this.database.sqlite
         .query(
-          "UPDATE repositories SET listed = 0, enabled = 0, use_webhook = 0, webhook_state = CASE WHEN webhook_id IS NULL THEN 'disabled' ELSE 'cleanup_pending' END, updated_at = ? WHERE id = ? AND listed = 1 RETURNING id",
+          `UPDATE repositories SET listed = 0, enabled = 0, use_webhook = 0,
+            webhook_state = CASE WHEN webhook_id IS NULL AND NOT ${webhookMutationUnresolved} THEN 'disabled' ELSE 'cleanup_pending' END,
+            webhook_last_error = NULL, webhook_attempts = 0, webhook_next_attempt_at = NULL,
+            updated_at = ? WHERE id = ? AND listed = 1 RETURNING id`,
         )
         .all(now(), id).length === 1
     );

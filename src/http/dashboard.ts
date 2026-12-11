@@ -11,6 +11,7 @@ import { GitHubPullRequestNotAccessibleError, GitHubReviewTargetError } from "..
 import { errorLocation, StructuredLogger } from "../observability/logger.js";
 import {
   type DashboardCard,
+  type DashboardReviewActivity,
   type DashboardReviewExecution,
   type RetryReviewOutcome,
   UnresolvedPostSettleError,
@@ -96,6 +97,7 @@ export interface DashboardStatus {
     readonly ciDisposition?: "awaiting_ci" | "awaiting_admission";
     readonly ciStatus?: "PENDING" | "PASSED" | "FAILED" | "CANCELLED";
   }[];
+  readonly reviewActivity: DashboardReviewActivity;
   readonly queueDepth: number;
   /** An unfinished update prevents new starts without rewriting environment limits. */
   readonly updateHold?: {
@@ -501,6 +503,9 @@ function projectDashboardExecution(session: DashboardReviewExecution): Dashboard
     cancellable: session.cancellable,
     summary: session.summary,
     ...(session.outcomeCode === undefined ? {} : { outcomeCode: session.outcomeCode }),
+    ...(session.firstFailure === undefined
+      ? {}
+      : { firstFailure: { stage: session.firstFailure.stage, reason: session.firstFailure.reason } }),
     ...(session.result === undefined
       ? {}
       : {
@@ -532,6 +537,7 @@ function renderDashboard(): string {
 </nav>
 </div></header>
 <main>
+<div class="notice" id="disabled-environment-drain" role="status" hidden><span class="notice-icon" aria-hidden="true">!</span><p></p></div>
 <section class="tab-panel active" id="panel-overview" data-panel="overview" role="tabpanel" aria-labelledby="tab-overview">
 <div class="page-head"><div><h1>Review overview</h1></div><span class="updated" id="updated-at"></span></div>
 <div class="metrics">

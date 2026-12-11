@@ -122,6 +122,8 @@ export interface ResidentReviewAgentOptions {
   ) => Promise<void>;
   supervisorAlive?: (attemptId: string, descriptorDigest: string, agentIncarnation: string) => boolean;
   recoverDrainProof?: (attempt: ReviewAgentAttempt) => ReviewAgentDrainReceipt | null;
+  /** Replays an exact durable native launch fence, not merely physical drain. */
+  recoverNoStartFence?: (attempt: ReviewAgentAttempt) => ReviewAgentDrainReceipt | null;
   /** Original live executor only: durably and irrevocably close native launch admission. */
   fenceNoStart?: (attempt: ReviewAgentAttempt) => ReviewAgentDrainReceipt | null;
   cancelUnknown?: (identity: ReviewAgentCancelUnknownIdentity) => ReviewAgentDrainReceipt | null;
@@ -175,20 +177,42 @@ export class ResidentReviewAgent {
       environmentId: this.options.environmentId,
       agentIncarnation: this.options.agentIncarnation,
     });
-    for (const attempt of this.journal.list())
+    for (const attempt of this.journal.list()) {
+      const { attemptId } = attempt.descriptor;
+      const entry = this.journal.reconcile([{ attemptId, descriptorDigest: attempt.descriptorDigest }]).attempts[0];
+      if (entry?.admissionReceipt?.decision === "never_admit" && !entry.admissionReceipt.closedNoResult) {
+        try {
+          const fence = this.options.recoverNoStartFence?.(attempt);
+          if (fence && fence.agentId === this.options.agentId) {
+            this.recordRecoveredDrain(attempt, fence, true);
+            continue;
+          }
+        } catch {
+          // Conflicting or inaccessible native evidence cannot settle no-result.
+        }
+      }
       if (attempt.state !== "drained") {
-        const proof = this.options.recoverDrainProof?.(attempt) ?? this.fenceQueuedPreparation(attempt);
+        const physicalDrain = this.options.recoverDrainProof?.(attempt);
+        const queuedFence = physicalDrain ? null : this.fenceQueuedPreparation(attempt);
+        const proof = physicalDrain ?? queuedFence;
         if (proof && proof.agentId === this.options.agentId) {
           // Only the journal contains a classified result. The raw terminal
           // checkpoint predates native exit/schema validation and cannot be
           // promoted to success by a drain receipt (which has no exit status).
-          this.recordRecoveredDrain(attempt, proof);
+          this.recordRecoveredDrain(
+            attempt,
+            proof,
+            queuedFence !== null &&
+              entry?.admissionReceipt?.decision === "never_admit" &&
+              entry.admissionReceipt.agentId === this.options.agentId,
+          );
           if (attempt.resultDigest !== null)
             await rm(join(this.options.runtimeRoot, "diagnostics", `${attempt.descriptor.attemptId}.analysis.json`), {
               force: true,
             });
         } else this.journal.markUnresolved(attempt.descriptor.attemptId, attempt.descriptorDigest);
       }
+    }
     for (const name of await readdir(join(this.options.runtimeRoot, "transfers"))) {
       const metadata = await lstat(join(this.options.runtimeRoot, "transfers", name));
       if (
@@ -336,12 +360,17 @@ export class ResidentReviewAgent {
     }
     return null;
   }
-  private recordRecoveredDrain(attempt: ReviewAgentAttempt, receipt: ReviewAgentDrainReceipt): void {
+  private recordRecoveredDrain(
+    attempt: ReviewAgentAttempt,
+    receipt: ReviewAgentDrainReceipt,
+    closeNoResult = false,
+  ): void {
     this.journal.markDrained(
       attempt.descriptor.attemptId,
       attempt.descriptorDigest,
       receipt.evidence === "not_started" ? { notStarted: true } : { waitpidEchild: true, outputEof: true },
       receipt,
+      closeNoResult,
     );
   }
   private markDrained(attemptId: string, descriptorDigest: string, proof: ReviewAgentDrainProof): void {
@@ -552,8 +581,12 @@ export class ResidentReviewAgent {
         }
         if (this.sourceSpool.has(message.attemptId)) throw new Error("Source retained pending drain and cleanup");
         const bytes = [...this.sourceSpool.values()].reduce((n, size) => n + size, 0);
-        if (this.sourceSpool.size >= 32 || bytes + message.bytes > REVIEW_AGENT_MAX_SOURCE_BYTES)
-          throw new Error("Source spool full");
+        if (this.sourceSpool.size >= 32 || bytes + message.bytes > REVIEW_AGENT_MAX_SOURCE_BYTES) {
+          if (!run || !attempt) throw new Error("Source spool full");
+          this.failPreparation(run, message.attemptId, message.descriptorDigest);
+          this.sendPreparationFailure(socket, message.attemptId, message.descriptorDigest);
+          return;
+        }
         // Reserve before yielding so concurrent attachments cannot overcommit the spool.
         this.sourceSpool.set(message.attemptId, message.bytes);
         try {
@@ -576,6 +609,8 @@ export class ResidentReviewAgent {
             stage: "source_transfer",
             category: "io_failed",
           });
+          // A failed exclusive open may indicate an unowned existing path. Do
+          // not treat that ambiguity as an isolated, safely reclaimed spool.
           throw error;
         }
         return;
@@ -586,7 +621,7 @@ export class ResidentReviewAgent {
         if (
           this.options.prepareSource &&
           attempt?.descriptorDigest === message.descriptorDigest &&
-          attempt.state !== "preparing"
+          (attempt.state === "cancelling" || attempt.state === "drained")
         )
           return;
         const transfer = this.transfers.get(message.attemptId);
@@ -607,7 +642,11 @@ export class ResidentReviewAgent {
             stage: "source_transfer",
             category: "io_failed",
           });
-          throw error;
+          const run = this.running.get(message.attemptId);
+          if (!run || !attempt) throw error;
+          this.failPreparation(run, message.attemptId, message.descriptorDigest);
+          this.sendPreparationFailure(socket, message.attemptId, message.descriptorDigest);
+          return;
         }
         transfer.hash.update(bytes);
         transfer.offset += bytes.length;
@@ -617,6 +656,7 @@ export class ResidentReviewAgent {
         const { attemptId, descriptorDigest } = message;
         const prepare = this.options.prepareSource;
         const attempt = prepare ? this.exact(attemptId, descriptorDigest) : undefined;
+        if (attempt?.state === "cancelling" || attempt?.state === "drained") return;
         const run = this.running.get(attemptId);
         if (prepare && (!run || run.abort.signal.aborted)) {
           this.sendPreparationFailure(socket, attemptId, descriptorDigest);
@@ -739,7 +779,7 @@ export class ResidentReviewAgent {
           this.sendPreparationFailure(socket, descriptor.attemptId, message.descriptorDigest);
           return;
         }
-        if (this.journal.start(descriptor, this.options.laneLimit).replayed)
+        if (this.journal.start(descriptor, this.options.laneLimit, Date.now(), this.options.agentId).replayed)
           throw new Error("Attempt execution admission is closed");
         // This ACK records execution admission, not the start of a model child.
         // Git heartbeats during preparation must never substitute for it.
@@ -872,7 +912,16 @@ export class ResidentReviewAgent {
         // A durable negative receipt can settle directly from reconcile_ack,
         // before result replay. Send custody first so the controller can persist it.
         this.publishCustody(socket);
-        this.send(socket, this.journal.reconcile(identities));
+        const snapshot = this.journal.reconcile(identities);
+        this.send(
+          socket,
+          message.admissionFence === true && this.options.capabilities.includes("admission-fence-v1")
+            ? snapshot
+            : {
+                ...snapshot,
+                attempts: snapshot.attempts.map(({ admissionReceipt: _receipt, ...entry }) => entry),
+              },
+        );
         for (const result of this.journal.pendingResults(this.options.environmentId)) this.send(socket, result);
         return;
       }
@@ -1000,11 +1049,19 @@ export class ResidentReviewAgent {
     const attempt = this.journal.get(attemptId)!;
     let proof: ReviewAgentDrainReceipt | null | undefined;
     try {
-      if (!run.enteredPreparation && this.options.cancelUnknown) proof = this.fenceQueuedPreparation(attempt);
-      else if (this.options.fenceNoStart) proof = this.options.fenceNoStart(attempt);
-      else proof = this.options.recoverDrainProof?.(attempt);
+      // The journal decision and native launch fence are separate durable commits.
+      // Never turn a generic recovered drain into no-start authority.
+      const fenced = this.journal.fenceAdmission(attemptId, attempt.descriptorDigest, this.options.agentId);
+      let nativeFenced = false;
+      if (!run.enteredPreparation && this.options.cancelUnknown) {
+        proof = this.fenceQueuedPreparation(attempt);
+        nativeFenced = true;
+      } else if (this.options.fenceNoStart) {
+        proof = this.options.fenceNoStart(attempt);
+        nativeFenced = true;
+      } else proof = this.options.recoverDrainProof?.(attempt);
       if (!proof || proof.agentId !== this.options.agentId) return;
-      this.recordRecoveredDrain(attempt, proof);
+      this.recordRecoveredDrain(attempt, proof, fenced && nativeFenced);
     } catch {
       // Failure to persist the fence or drain receipt leaves the reservation in custody.
       return;

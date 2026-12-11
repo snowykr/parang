@@ -59,6 +59,7 @@ import { Repositories, type RepositoryInput, type ReviewJob } from "../src/stora
 import {
   assertReviewCompletion,
   CHECKOUT_POLICY_DIGEST,
+  makeAutoSelfReviewEpoch,
   makeDescriptionSnapshotKey,
   publicationMarkerV2,
 } from "../src/storage/repository-types.js";
@@ -8981,6 +8982,314 @@ test.each([
   } finally {
     releaseFinalView.resolve();
     await stop?.();
+    database.close();
+  }
+});
+
+async function pendingCiListFixture(database: ParangDatabase) {
+  const repositories = new Repositories(database);
+  markLocalReady(repositories);
+  const configured = { ...repository, githubHost: "github.com", autoSelfReview: true, requirePassedCi: true };
+  repositories.upsertRepository(configured);
+  const numbers = [7, 8, 9];
+  const views = new Map(numbers.map((number) => [number, { ...pullRequest, number }]));
+  views.set(8, { ...views.get(8)!, authorLogin: "Reviewer", requestedReviewers: ["other-user"] });
+  const listRows = () =>
+    [...views.values()].map((pr) => ({
+      number: pr.number,
+      headSha: pr.headRefOid.toUpperCase(),
+      baseSha: pr.baseRefOid.toUpperCase(),
+      authorLogin: pr.authorLogin.toLowerCase(),
+      draft: pr.isDraft,
+      requestedReviewers: pr.requestedReviewers.map((reviewer) => reviewer.toUpperCase()),
+    }));
+  const hooks: {
+    beforePullRequest?: (number: number) => Promise<void>;
+    list: NonNullable<GhGateway["listOpenPullRequests"]>;
+  } = { list: async () => listRows() };
+  const reads = {
+    listings: 0,
+    current: [] as number[],
+    ci: [] as number[],
+    timeline: [] as number[],
+    reviews: [] as number[],
+  };
+  const requestAt = (number: number) => `2026-11-01T00:00:${String(number).padStart(2, "0")}.000Z`;
+  const registry = new PrometheusMetrics();
+  const gate = new RateLimitGate();
+  const gateway: GhGateway = {
+    run: async () => {
+      throw new Error("unexpected GitHub command");
+    },
+    rateLimitGate: gate,
+    verifyUser: async () => ({ id: "101", login: "reviewer" }),
+    listOpenPullRequests: async (ref) => {
+      gate.assertOpen();
+      expect(ref).toEqual({ owner: configured.owner, repo: configured.name });
+      reads.listings += 1;
+      return hooks.list(ref);
+    },
+    getPullRequest: async ({ number }) => {
+      reads.current.push(number);
+      gate.assertOpen();
+      await hooks.beforePullRequest?.(number);
+      return views.get(number)!;
+    },
+    getPullRequestChecks: async ({ number }, expectedHeadSha) => {
+      expect(expectedHeadSha?.toLowerCase()).toBe(views.get(number)!.headRefOid.toLowerCase());
+      reads.ci.push(number);
+      return [{ name: "CI", state: "in_progress", bucket: "pending", running: true, link: null, workflow: null }];
+    },
+    getPullRequestReviewRequests: async ({ number }) => {
+      reads.timeline.push(number);
+      return [{ login: "reviewer", requestedAt: requestAt(number) }];
+    },
+    getPullRequestReviews: async ({ number }) => {
+      reads.reviews.push(number);
+      return [];
+    },
+  };
+  const runtime = await createProductionControlRuntime({
+    config: { providers: { github: {} } },
+    repositories,
+    environment: { PARANG_GITHUB_USER_TOKEN: "fixture-token" },
+    metrics: new ControlPlaneMetrics(registry),
+    seams: { gateway },
+  });
+  const selfEpoch = (number: number, head = headSha) =>
+    makeAutoSelfReviewEpoch({
+      host: "github.com",
+      userId: "101",
+      repositoryId: configured.id,
+      pullRequestNumber: number,
+      headSha: head,
+    });
+  return { configured, repositories, runtime, reads, views, listRows, hooks, requestAt, selfEpoch, registry, gate };
+}
+
+test("production pending CI batch skips only the ineligible fallback list and matches single-PR refresh", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const { configured, runtime, reads, views, hooks, listRows, requestAt, selfEpoch } =
+      await pendingCiListFixture(database);
+    views.set(9, { ...views.get(9)!, requestedReviewers: ["other-user"] });
+    const listedAfter: number[] = [];
+    hooks.list = async () => {
+      listedAfter.push(reads.current.at(-1)!);
+      // The list can still mention an assignment that the closing exact view rules out.
+      return listRows().map((row) => (row.number === 9 ? { ...row, requestedReviewers: ["REVIEWER"] } : row));
+    };
+    const pending = [9, 8, 7].map((pullRequestNumber) => ({ pullRequestNumber, headSha }));
+    const key = (number: number) => `${number}:${headSha}`;
+    const baseline = new Map<string, CiObservation | undefined>();
+    for (const entry of pending) {
+      baseline.set(key(entry.pullRequestNumber), await runtime.refreshCi(configured, entry.pullRequestNumber, headSha));
+    }
+    expect(reads).toEqual({
+      listings: 3,
+      current: [9, 9, 9, 8, 8, 8, 7, 7, 7],
+      ci: [9, 8, 7],
+      timeline: [7],
+      reviews: [8, 7],
+    });
+    const batch = await runtime.refreshCiBatch!(configured, pending);
+    expect([...batch]).toEqual([...baseline]);
+    expect(batch.get(key(9))).toMatchObject({ status: "PENDING" });
+    expect(batch.get(key(9))?.requestAuthority).toBeUndefined();
+    expect(batch.get(key(8))).toMatchObject({
+      requestAuthority: "auto_self",
+      requestEpoch: selfEpoch(8),
+      autoSelfReviewUserId: "101",
+      autoSelfReviewHost: "github.com",
+    });
+    expect(batch.get(key(7))).toMatchObject({ requestAuthority: "assignment", requestEpoch: requestAt(7) });
+    expect(listedAfter).toEqual([9, 8, 7, 8, 7]);
+    expect(reads).toEqual({
+      listings: 5,
+      current: [9, 9, 9, 8, 8, 8, 7, 7, 7, 9, 9, 8, 8, 7, 7],
+      ci: [9, 8, 7, 9, 8, 7],
+      timeline: [7, 7],
+      reviews: [8, 7, 8, 7],
+    });
+
+    expect(await runtime.refreshCi(configured, 7, headSha)).toEqual(batch.get(key(7)));
+    expect(reads.listings).toBe(6);
+    expect(await runtime.automaticReviewEligibility!(configured, 7, headSha)).toEqual({
+      requested: true,
+      requestAuthority: "assignment",
+      requestEpoch: requestAt(7),
+    });
+    expect(reads.listings).toBe(7);
+    expect(await runtime.automaticReviewEligibility!(configured, 8, headSha)).toEqual({
+      requested: true,
+      requestAuthority: "auto_self",
+      requestEpoch: selfEpoch(8),
+      autoSelfReviewUserId: "101",
+      autoSelfReviewHost: "github.com",
+    });
+    expect(reads.listings).toBe(8);
+  } finally {
+    database.close();
+  }
+});
+
+test.each([
+  "assignment",
+  "auto_self",
+] as const)("production pending CI batch uses a fresh list before accepting %s authority", async (authority) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const { configured, runtime, reads, hooks, listRows } = await pendingCiListFixture(database);
+    const target = authority === "assignment" ? 7 : 8;
+    hooks.list = async () => {
+      const rows = listRows();
+      // The first entry's list and the target's closing view still see the
+      // old state. Only a subsequent list sees the independent change.
+      if (reads.current.filter((number) => number === target).length < 2) return rows;
+      return authority === "assignment"
+        ? rows.map((row) => (row.number === target ? { ...row, requestedReviewers: [] } : row))
+        : rows.filter((row) => row.number !== target);
+    };
+    const batch = await runtime.refreshCiBatch!(
+      configured,
+      [9, target].map((pullRequestNumber) => ({
+        pullRequestNumber,
+        headSha,
+      })),
+    );
+    expect(batch.get(`9:${headSha}`)?.requestAuthority).toBe("assignment");
+    expect(batch.get(`${target}:${headSha}`)).toMatchObject({ status: "PENDING" });
+    expect(batch.get(`${target}:${headSha}`)?.requestAuthority).toBeUndefined();
+    expect(reads.listings).toBe(2);
+    expect(reads.timeline).toEqual([9]);
+    expect(reads.reviews).toEqual([9]);
+  } finally {
+    database.close();
+  }
+});
+
+test("production pending CI batch freshly verifies a new assignment and honors a later list omission", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const { configured, runtime, reads, views, listRows, hooks, requestAt } = await pendingCiListFixture(database);
+    views.set(8, { ...views.get(8)!, authorLogin: "contributor" });
+    hooks.beforePullRequest = async (number) => {
+      if (number !== 8 || reads.current.at(-2) !== 8) return;
+      expect(reads.listings).toBe(1);
+      views.set(8, { ...views.get(8)!, requestedReviewers: ["Reviewer"] });
+    };
+    hooks.list = async () => {
+      const rows = listRows();
+      return reads.listings === 3 ? rows.filter((row) => row.number !== 9) : rows;
+    };
+    const batch = await runtime.refreshCiBatch!(
+      configured,
+      [7, 8, 9].map((pullRequestNumber) => ({ pullRequestNumber, headSha })),
+    );
+    expect(batch.get(`8:${headSha}`)).toMatchObject({ requestAuthority: "assignment", requestEpoch: requestAt(8) });
+    expect(batch.get(`8:${headSha}`)?.autoSelfReviewUserId).toBeUndefined();
+    expect(batch.get(`9:${headSha}`)).toMatchObject({ status: "PENDING" });
+    expect(batch.get(`9:${headSha}`)?.requestAuthority).toBeUndefined();
+    expect(reads).toEqual({
+      listings: 3,
+      current: [7, 7, 8, 8, 9, 9],
+      ci: [7, 8, 9],
+      timeline: [7, 8],
+      reviews: [7, 8],
+    });
+  } finally {
+    database.close();
+  }
+});
+
+test.each([
+  "failure",
+  "rate_limited",
+] as const)("production pending CI list fallback discards a failed batch and reads fresh on retry: %s", async (outcome) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const { configured, runtime, reads, listRows, hooks, registry } = await pendingCiListFixture(database);
+    const error =
+      outcome === "rate_limited" ? new GhRateLimitedError("rest_primary") : new Error("listing unavailable");
+    hooks.list = async () => {
+      if (reads.listings === 2) throw error;
+      return listRows();
+    };
+    const pending = [7, 8, 9].map((pullRequestNumber) => ({ pullRequestNumber, headSha }));
+    await expect(runtime.refreshCiBatch!(configured, pending)).rejects.toBe(error);
+    expect(reads.listings).toBe(2);
+    expect(reads.ci).toEqual([7, 8]);
+    expect(reads.reviews).toEqual([7]);
+    expect(registry.render()).toContain(`operation="refresh_ci_batch",outcome="${outcome}"} 1`);
+    expect(registry.render()).not.toContain('operation="refresh_ci_batch",outcome="success"');
+    expect(database.sqlite.query("SELECT COUNT(*) AS count FROM ci_snapshots").get()).toEqual({ count: 0 });
+
+    const next = await runtime.refreshCiBatch!(configured, pending);
+    expect(reads.listings).toBe(5);
+    expect([...next.values()].map((observation) => observation?.requestAuthority)).toEqual([
+      "assignment",
+      "auto_self",
+      "assignment",
+    ]);
+  } finally {
+    database.close();
+  }
+});
+
+test("production pending CI batch does not bypass a rate limit opened during the coherent read", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const { configured, runtime, reads, views, hooks, gate, registry } = await pendingCiListFixture(database);
+    // The closing view rules out list fallback, but the shortcut must still honor the gate.
+    views.set(8, { ...views.get(8)!, authorLogin: "contributor" });
+    hooks.beforePullRequest = async (number) => {
+      if (number === 8 && reads.current.at(-2) === 8) gate.recordBlocked("secondary");
+    };
+    await expect(
+      runtime.refreshCiBatch!(configured, [
+        { pullRequestNumber: 7, headSha },
+        { pullRequestNumber: 8, headSha },
+        { pullRequestNumber: 9, headSha },
+      ]),
+    ).rejects.toThrow("GitHub rate-limit gate is open");
+    expect(reads.listings).toBe(1);
+    expect(reads.current).toEqual([7, 7, 8, 8]);
+    expect(reads.ci).toEqual([7, 8]);
+    expect(registry.render()).toContain('operation="refresh_ci_batch",outcome="rate_limited"} 1');
+    expect(registry.render()).not.toContain('operation="refresh_ci_batch",outcome="success"');
+  } finally {
+    database.close();
+  }
+});
+
+test("production pending CI batch keeps admitted manual and durable assignment authority off the fallback list", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const { configured, repositories, runtime, reads, views, hooks, requestAt } = await pendingCiListFixture(database);
+    const manual = admitNativeJob(repositories, configured, requestAt(7), false);
+    for (const number of [7, 8]) {
+      views.set(number, { ...views.get(number)!, authorLogin: "contributor", requestedReviewers: [] });
+    }
+    repositories.upsertReviewRequest({
+      repositoryId: configured.id,
+      pullRequestNumber: 8,
+      headSha,
+      source: "poll",
+      requestAuthority: "assignment",
+      requestEpoch: requestAt(8),
+    });
+    expect(repositories.getActiveReviewJobForHead(configured.id, 8, headSha)).toBeUndefined();
+    hooks.list = async () => {
+      throw new Error("admitted and projected authority must not read the fallback listing");
+    };
+    const batch = await runtime.refreshCiBatch!(configured, [
+      { pullRequestNumber: 7, headSha },
+      { pullRequestNumber: 8, headSha },
+    ]);
+    expect(batch.get(`7:${headSha}`)).toMatchObject({ requestAuthority: "manual", requestEpoch: manual.requestEpoch });
+    expect(batch.get(`8:${headSha}`)).toMatchObject({ requestAuthority: "assignment", requestEpoch: requestAt(8) });
+    expect(reads).toEqual({ listings: 0, current: [7, 7, 8, 8], ci: [7, 8], timeline: [], reviews: [] });
+  } finally {
     database.close();
   }
 });

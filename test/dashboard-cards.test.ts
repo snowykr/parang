@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { policyReviewConfigId } from "../src/cli/policy-identity.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { createDashboardHandler } from "../src/http/dashboard.js";
@@ -17,7 +18,7 @@ import {
 import { runOneReview } from "../src/workers/scheduler.js";
 import { markLocalReady, setLocalLaneLimit } from "./fixtures/compute-environment.js";
 import { createDashboardApp } from "./fixtures/dashboard-app.js";
-import { createDashboardPreview } from "./fixtures/dashboard-ui.js";
+import { createDashboardPreview, emptyDashboardStatus } from "./fixtures/dashboard-ui.js";
 import { recordCurrentCiSnapshot } from "./fixtures/repositories.js";
 
 const head = (digit: string): string => digit.repeat(40);
@@ -52,6 +53,11 @@ function fixture(requirePassedCi = true): { database: ParangDatabase; repositori
 function cards(repositories: Repositories): readonly DashboardCard[] {
   return repositories.dashboardStatus().cards ?? [];
 }
+function overviewCard(document: Document, pullRequestUrl: string): Element {
+  const card = document.querySelector(`#board a.pr-link[href="${pullRequestUrl}"]`)?.closest(".card");
+  if (!card) throw new Error(`Missing Overview card for ${pullRequestUrl}`);
+  return card;
+}
 function occupiedLocalLanes(repositories: Repositories): number {
   const local = repositories.computeEnvironments.get("local");
   if (local === null) throw new Error("Expected local compute environment");
@@ -76,7 +82,7 @@ test("confirmed checkout-policy notices keep a same-PR receipt under a disclosur
   if (!item) throw new Error("Missing checkout-policy block fixture");
   const url = `${item.pullRequestUrl}#pullrequestreview-42`;
   const draw = (state: string, reviewUrl: string) =>
-    app.client.drawCards({ cards: [{ ...item, checkoutPolicyNotice: { state, reviewUrl } }] });
+    app.client.drawCards({ ...emptyDashboardStatus, cards: [{ ...item, checkoutPolicyNotice: { state, reviewUrl } }] });
   draw("CONFIRMED", url);
   const receipt = app.document.querySelector("details.checkout-policy-notice a");
   expect(receipt?.getAttribute("href")).toBe(url);
@@ -93,6 +99,80 @@ test("confirmed checkout-policy notices keep a same-PR receipt under a disclosur
     draw(state!, invalid!);
     expect(app.document.querySelector(".checkout-policy-notice a")).toBeNull();
   }
+});
+
+test("Overview renders the observed author for each lane through filtering and refresh", async () => {
+  const app = await createDashboardApp();
+  const lanes = ["Queued", "In progress", "Completed", "Inactive"] as const;
+  const logins = ["a", "@@a-very-long-author-handle-for-wrapping", "<img src=x onerror=alert(1)>", "octocat"];
+  const selected = lanes.map((lane, index) => {
+    const card = app.preview.state.cards.find((item) => item.lane === lane);
+    if (!card) throw new Error(`Missing ${lane} fixture`);
+    return {
+      ...card,
+      authorLogin: logins[index]!,
+      repositoryId: "author-test",
+      repositoryLabel: "owner/a-very-long-repository-name-for-wrapping",
+      ...(card.kind === "RUNNING" ? { environmentLabel: "worker-with-a-long-placement-label" } : {}),
+    };
+  });
+  const { authorLogin: _knownAuthor, ...withoutAuthor } = selected[0]!;
+  const missing = [undefined, "", "  ", "@@"].map((authorLogin, index) => ({
+    ...withoutAuthor,
+    pullRequestNumber: 996 + index,
+    pullRequestUrl: `https://github.com/owner/repo/pull/${996 + index}`,
+    ...(authorLogin === undefined ? {} : { authorLogin }),
+  }));
+  app.preview.state.cards.splice(0, app.preview.state.cards.length, ...selected, ...missing);
+  app.client.state.showAllCards = true;
+  app.requests.length = 0;
+  await app.client.refresh(true);
+  expect(app.requests).toEqual(["GET /dashboard/api/status"]);
+  const check = () => {
+    for (const [index, item] of selected.entries()) {
+      const lane = [...app.document.querySelectorAll(".lane")].find(
+        (node) => node.querySelector("h3")?.textContent === item.lane,
+      );
+      const card = [...(lane?.querySelectorAll(".card") ?? [])].find(
+        (node) => node.querySelector(".pr-link")?.getAttribute("href") === item.pullRequestUrl,
+      );
+      expect(card?.querySelector(".author")?.textContent).toBe("@" + logins[index]!.replace(/^@+/, ""));
+      expect(card?.querySelector(".author")?.children.length).toBe(0);
+      expect(card?.querySelector(".pr-link")?.textContent).toContain(`#${item.pullRequestNumber}`);
+      const summary = card?.querySelector(".overview-card-summary");
+      expect(summary?.children[0]?.className).toBe("card-identity");
+      expect(summary?.children[1]?.className).toBe("card-state");
+      expect(summary?.querySelector(".card-identity .author")?.textContent).toBe(
+        "@" + logins[index]!.replace(/^@+/, ""),
+      );
+      if (item.kind === "RUNNING") {
+        expect(summary?.querySelector(".card-environment")?.textContent).toBe("worker-with-a-long-placement-label");
+        expect(
+          card?.querySelector('.overview-card-head > .card-top-actions [aria-label^="Stop review"]'),
+        ).not.toBeNull();
+      }
+    }
+    for (const item of missing) {
+      const noAuthor = [...app.document.querySelectorAll(".card")].find(
+        (node) => node.querySelector(".pr-link")?.getAttribute("href") === item.pullRequestUrl,
+      );
+      expect(noAuthor).toBeDefined();
+      expect(noAuthor?.querySelector(".author")).toBeNull();
+      expect(noAuthor?.querySelector(".card-identity")?.children.length).toBe(1);
+    }
+  };
+  check();
+  app.document.querySelector<HTMLButtonElement>("#board-repository-trigger")!.click();
+  const option = [...app.document.querySelectorAll<HTMLElement>('[role="option"]')].find((node) =>
+    node.textContent?.includes("owner/a-very-long-repository-name-for-wrapping"),
+  );
+  if (!option) throw new Error("Missing repository filter option");
+  option.click();
+  check();
+  app.requests.length = 0;
+  await app.client.refresh(true);
+  expect(app.requests).toEqual(["GET /dashboard/api/status"]);
+  check();
 });
 
 test("dashboard preview mutations do not leak to another fixture", () => {
@@ -469,6 +549,153 @@ function queueAutomaticClaim(
   if (!claimed?.claimToken) throw new Error("expected an exact-head automatic claim");
   return { queued, claimed };
 }
+
+test("Overview shows only the exact current reserved placement across a Local to SSH retry", async () => {
+  const app = await createDashboardApp();
+  const { database, repositories } = fixture();
+  try {
+    const number = 624;
+    const pullRequestUrl = `https://github.com/acme/cards/pull/${number}`;
+    const rendered = () => overviewCard(app.document, pullRequestUrl);
+    const { claimed } = queueAutomaticClaim(database, repositories, number, head("a"));
+    if (!claimed.claimToken) throw new Error("expected Local claim");
+    const store = repositories.computeEnvironments;
+    const card = () => cards(repositories).find((candidate) => candidate.pullRequestNumber === number);
+    expect(store.listReservations("local")).toMatchObject([
+      { claimToken: claimed.claimToken, state: "RESERVED", startedAt: null },
+    ]);
+    expect(card()).toMatchObject({
+      kind: "RUNNING",
+      jobId: claimed.id,
+      environmentLabel: "Local",
+      cancellation: { kind: "execution", attempt: 1 },
+    });
+    app.client.drawCards(repositories.dashboardStatus());
+    expect(rendered().querySelector(".card-state .card-environment")?.textContent).toBe("Local");
+
+    // A controller retry can leave the old physical slot unresolved while it owns no current claim.
+    const dispatchDigest = "a".repeat(64);
+    expect(
+      store.transitionReservation(claimed.claimToken, "RESERVED", "DISPATCHING", { descriptorDigest: dispatchDigest }),
+    ).toBeTrue();
+    expect(store.transitionReservation(claimed.claimToken, "DISPATCHING", "UNRESOLVED")).toBeTrue();
+    expect(
+      repositories.requeueInterruptedReviewJob(claimed.id, claimed.claimToken, { code: "interrupted" }),
+    ).toBeTrue();
+    expect(card()).toMatchObject({ kind: "QUEUED", jobId: claimed.id });
+    expect(card()).not.toHaveProperty("environmentLabel");
+
+    const host = "private-ssh-placement.test";
+    const ssh = store.add({ label: "snowin-wsl", priority: 1, connection: { host } });
+    const encoded = Buffer.concat([Buffer.from("0000000b7373682d6564323535313900000020", "hex"), Buffer.alloc(32, 1)]);
+    const key = {
+      publicKey: `ssh-ed25519 ${encoded.toString("base64")}`,
+      fingerprint: `SHA256:${createHash("sha256").update(encoded).digest("base64").replace(/=+$/, "")}`,
+    };
+    expect(store.recordHostKeyCandidate(ssh.id, ssh.revision, key)).toBeTrue();
+    const approved = store.approveHostKey(ssh.id, ssh.revision, key.fingerprint);
+    const agentId = "private-ssh-agent";
+    expect(
+      store.recordObservation(ssh.id, {
+        configurationRevision: approved.revision,
+        agentId,
+        agentIncarnation: "test-ssh-incarnation",
+        status: "ready",
+        ready: true,
+        compatible: true,
+        reconciled: true,
+        heartbeatAt: new Date().toISOString(),
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      }),
+    ).toBeTrue();
+
+    const replacement = repositories.claimNextReviewJob();
+    if (!replacement?.claimToken) throw new Error("expected SSH replacement claim");
+    expect(replacement).toMatchObject({ id: claimed.id, environmentId: ssh.id });
+    expect(replacement.claimToken).not.toBe(claimed.claimToken);
+    expect(store.listReservations("local")[0]).toMatchObject({ state: "UNRESOLVED" });
+    expect(store.listReservations(ssh.id)).toMatchObject([
+      { claimToken: replacement.claimToken, state: "RESERVED", startedAt: null },
+    ]);
+    const current = { kind: "RUNNING", jobId: claimed.id, cancellation: { kind: "execution", attempt: 2 } };
+    expect(card()).toMatchObject({ ...current, environmentLabel: "snowin-wsl" });
+
+    // A detached higher attempt and an offline new registry revision cannot change the exact placement ID.
+    database.sqlite.query("UPDATE review_runs SET attempt = 99 WHERE id = ?").run(claimed.claimToken);
+    const label = `snowin-wsl-${"x".repeat(180)}`;
+    expect(store.update(ssh.id, approved.revision, { label, enabled: false }).onlineLanes).toBe(0);
+    const handler = createDashboardHandler({
+      controls: {
+        status: () => repositories.dashboardStatus(),
+        setPriority: () => "updated",
+        cancel: async () => "cancelled",
+        dismissMerged: () => "dismissed",
+      },
+    });
+    const response = await handler(new Request("http://localhost/dashboard/api/status"));
+    expect(response.status).toBe(200);
+    const body = await response.text();
+    const status = JSON.parse(body) as ReturnType<Repositories["dashboardStatus"]>;
+    const publicCard = status.cards.find((candidate) => candidate.pullRequestNumber === number);
+    expect(publicCard).toMatchObject({ ...current, environmentLabel: label });
+    for (const field of ["environmentId", "claimToken", "configuration", "descriptorDigest", "connection", "agentId"]) {
+      expect(publicCard).not.toHaveProperty(field);
+    }
+    for (const secret of [ssh.id, host, agentId, claimed.claimToken, replacement.claimToken, dispatchDigest]) {
+      expect(body).not.toContain(secret);
+    }
+    app.client.drawCards(status);
+    expect(rendered().querySelector(".card-state .badge")?.textContent).toBe("In progress");
+    expect(rendered().querySelector(".card-state .card-environment")?.textContent).toBe(label);
+
+    // A released or absent current reservation must not borrow the older unresolved Local slot.
+    expect(store.releaseReservation(replacement.claimToken, "not_dispatched")).toBeTrue();
+    expect(card()).toMatchObject(current);
+    expect(card()).not.toHaveProperty("environmentLabel");
+    database.sqlite
+      .query("DELETE FROM compute_environment_reservations WHERE claim_token = ?")
+      .run(replacement.claimToken);
+    expect(card()).toMatchObject(current);
+    expect(card()).not.toHaveProperty("environmentLabel");
+    app.client.drawCards(repositories.dashboardStatus());
+    expect(rendered().querySelector(".card-environment")).toBeNull();
+  } finally {
+    database.close();
+  }
+});
+
+test.each([
+  ["evidence epoch", "UPDATE review_runs SET evidence_epoch = 'different' WHERE id = ?"],
+  ["request epoch", "UPDATE review_runs SET request_epoch = 'different' WHERE id = ?"],
+  ["CI fingerprint", "UPDATE review_runs SET ci_fingerprint = 'different' WHERE id = ?"],
+  ["legacy run without an environment", "UPDATE review_runs SET environment_id = NULL WHERE id = ?"],
+  [
+    "physical environment mismatch",
+    "UPDATE compute_environment_reservations SET environment_id = ?1 WHERE claim_token = ?2",
+  ],
+  ["physical job mismatch", "UPDATE compute_environment_reservations SET job_id = ?1 WHERE claim_token = ?2"],
+] as const)("a Running card omits placement for %s", (scenario, change) => {
+  const { database, repositories } = fixture();
+  try {
+    const number = 625;
+    const { claimed } = queueAutomaticClaim(database, repositories, number, head("a"));
+    if (!claimed.claimToken) throw new Error("expected current claim");
+    const card = () => cards(repositories).find((candidate) => candidate.pullRequestNumber === number);
+    expect(card()).toMatchObject({ kind: "RUNNING", jobId: claimed.id, environmentLabel: "Local" });
+    const parameters =
+      scenario === "physical environment mismatch"
+        ? [repositories.computeEnvironments.add({ label: "Other", connection: { host: "other.test" } }).id]
+        : scenario === "physical job mismatch"
+          ? [queueAutomaticJob(database, repositories, 626, head("c")).id]
+          : [];
+    expect(database.sqlite.query(change).run(...parameters, claimed.claimToken).changes).toBe(1);
+    expect(card()).toMatchObject({ kind: "RUNNING", jobId: claimed.id });
+    expect(card()).not.toHaveProperty("environmentLabel");
+  } finally {
+    database.close();
+  }
+});
+
 function publicationIdentity(
   pullRequestNumber: number,
   headSha: string,
@@ -2862,20 +3089,32 @@ test("a live claimed job keeps its pending publication card In progress", () => 
     const queued = repositories.recordCiAndEnqueue(repository.id, 34, sha, "PASSED", undefined, identity);
     const claimed = repositories.claimNextReviewJob();
     expect(queued).not.toBeNull();
-    expect(claimed?.claimToken).toBeTruthy();
+    if (!claimed?.claimToken || !claimed.evidenceEpoch) throw new Error("expected current claim");
     const pendingIdentity = {
       ...publicationIdentity(34, sha, "4"),
-      evidenceEpoch: claimed!.evidenceEpoch!,
-      ...(claimed!.requestEpoch === undefined ? {} : { requestEpoch: claimed!.requestEpoch }),
-      ...(claimed!.ciFingerprint === undefined ? {} : { ciFingerprint: claimed!.ciFingerprint }),
+      evidenceEpoch: claimed.evidenceEpoch,
+      ...(claimed.requestEpoch === undefined ? {} : { requestEpoch: claimed.requestEpoch }),
+      ...(claimed.ciFingerprint === undefined ? {} : { ciFingerprint: claimed.ciFingerprint }),
     };
     const pending = materialize(repositories, pendingIdentity, "pending 34");
     database.sqlite
       .query("UPDATE action_reservations SET owner_job_id = ?, owner_job_epoch = ? WHERE id = ?")
-      .run(claimed!.id, claimed!.evidenceEpoch!, pending.action.actionId);
-    expect(cards(repositories).filter((card) => card.pullRequestNumber === 34)).toMatchObject([
-      { kind: "RUNNING", lane: "In progress", publicationState: "PENDING", jobId: claimed!.id, headSha: sha },
-    ]);
+      .run(claimed.id, claimed.evidenceEpoch, pending.action.actionId);
+    const card = () => cards(repositories).filter((candidate) => candidate.pullRequestNumber === 34);
+    const current = {
+      kind: "RUNNING",
+      lane: "In progress",
+      publicationState: "PENDING",
+      jobId: claimed.id,
+      headSha: sha,
+    };
+    expect(card()).toMatchObject([{ ...current, environmentLabel: "Local" }]);
+
+    // Publication recovery never selects a worker, even if a legacy record still names one.
+    database.sqlite.query("UPDATE review_runs SET phase = 'publication_recovery' WHERE id = ?").run(claimed.claimToken);
+    const recovery = card();
+    expect(recovery).toMatchObject([current]);
+    expect(recovery[0]).not.toHaveProperty("environmentLabel");
   } finally {
     database.close();
   }
@@ -2909,6 +3148,7 @@ test("deferred publication projects an explicit retry gate and retry time", () =
         retryNotBefore,
       },
     ]);
+    expect(cards(repositories).find((card) => card.pullRequestNumber === 35)).not.toHaveProperty("environmentLabel");
   } finally {
     database.close();
   }
@@ -2959,6 +3199,7 @@ test("terminal ABSENT does not keep stale reconciliation and a new epoch is inde
         copy: "Publication requires reconciliation.",
       },
     ]);
+    expect(cards(repositories).find((card) => card.pullRequestNumber === 29)).not.toHaveProperty("environmentLabel");
     const workA = repositories.claimPublicationReconciliationWork(1)[0];
     if (!workA) throw new Error("expected epoch A reconciliation work");
     expect(repositories.applyPublicationReconciliationObservation({ ...workA, observation: "NOT_OBSERVED" })).toBe(
@@ -3653,9 +3894,10 @@ test.each([false, true])("Overview renders queued CI badges from stored running=
   try {
     const sha = head("b");
     const drawCard = () => {
-      const card = cards(repositories).find((candidate) => candidate.pullRequestNumber === 623);
+      const status = repositories.dashboardStatus();
+      const card = status.cards.find((candidate) => candidate.pullRequestNumber === 623);
       if (!card) throw new Error("expected projected review card");
-      app.client.drawCards({ cards: [card] });
+      app.client.drawCards({ ...status, cards: [card] });
       return card;
     };
     repositories.upsertReviewRequest({
@@ -3680,8 +3922,10 @@ test.each([false, true])("Overview renders queued CI badges from stored running=
     });
     const queued = repositories.recordCiAndEnqueue(repository.id, 623, sha, "PASSED", undefined, currentIdentity);
     if (!queued) throw new Error("expected queued review");
-    drawCard();
-    expect(app.document.querySelector("#board .card-state .badge.tone-ok")?.textContent).toBe("Ready");
+    const pullRequestUrl = drawCard().pullRequestUrl;
+    const rendered = () => overviewCard(app.document, pullRequestUrl);
+    expect(rendered().querySelector(".card-state .badge.tone-ok")?.textContent).toBe("Ready");
+    expect(rendered().querySelector(".card-reason")).toBeNull();
 
     repositories.recordCiSnapshot(repository.id, 623, sha, "PENDING", undefined, running, undefined, identity);
     expect(drawCard()).toMatchObject({
@@ -3693,12 +3937,11 @@ test.each([false, true])("Overview renders queued CI badges from stored running=
       ciObservation: { status: "PENDING", running, requirePassedCi: true, policyCurrent: true },
     });
     const tone = running ? "warn" : "neutral";
-    expect(app.document.querySelector(`#board .card-state .badge.tone-${tone}`)?.textContent).toBe(
+    expect(rendered().querySelector(`.card-state .badge.tone-${tone}`)?.textContent).toBe(
       running ? "CI in progress" : "Review requested",
     );
-    expect(app.document.querySelector("#board .card-reason")?.textContent).toBe(
-      running ? "Waiting for CI checks to finish." : "Queued for review.",
-    );
+    expect(rendered().textContent).not.toContain(running ? "Waiting for CI checks to finish." : "Queued for review.");
+    expect(rendered().querySelector(".card-reason")).toBeNull();
     expect(repositories.claimNextReviewJob()).toBeNull();
 
     repositories.recordCiSnapshot(repository.id, 623, sha, "PENDING", undefined, running, undefined, identity, true);
@@ -3707,9 +3950,8 @@ test.each([false, true])("Overview renders queued CI badges from stored running=
       jobId: queued.id,
       ciObservation: { status: "PENDING", running, policyCurrent: true, ciApprovalWaiting: true },
     });
-    expect(app.document.querySelector("#board .card-state .badge.tone-neutral")?.textContent).toBe(
-      "CI APPROVAL WAITING",
-    );
+    expect(rendered().querySelector(".card-state .badge.tone-neutral")?.textContent).toBe("CI APPROVAL WAITING");
+    expect(rendered().querySelector(".card-reason")).toBeNull();
   } finally {
     database.close();
   }

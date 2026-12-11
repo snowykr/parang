@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import type { DashboardCard } from "../src/storage/repository-types.js";
 import { createDashboardApp } from "./fixtures/dashboard-app.js";
+import { emptyDashboardStatus } from "./fixtures/dashboard-ui.js";
 
 function card(number: number, updatedAt: string | undefined, repositoryId = "repo"): DashboardCard {
   return {
@@ -44,11 +45,12 @@ test("card timestamps sort numerically, keep ties stable and unknown times last 
 
 test("sort choice works before the initial request completes and survives empty data", async () => {
   const app = await createDashboardApp();
-  app.client.drawCards({ cards: [] });
+  app.client.drawCards(emptyDashboardStatus);
   await app.click("#board-sort .ui-select-trigger");
   await app.click("#board-sort .ui-select-option[data-value='asc']");
   expect(app.client.state.cardSortDirection).toBe("asc");
   app.client.drawCards({
+    ...emptyDashboardStatus,
     cards: [card(2, "2026-08-20T00:00:02.000Z"), card(1, "2026-08-20T00:00:01.000Z")],
   });
   const heading = app.document.querySelector("#board .lane .card .pr-link")?.textContent;

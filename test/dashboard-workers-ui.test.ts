@@ -91,6 +91,175 @@ test("the single admission switch sends a revision-fenced patch and rolls back o
   );
 });
 
+test("acknowledged worker admission changes refresh the drain banner", async () => {
+  const { app, cards } = await workers();
+  const banner = app.document.querySelector<HTMLElement>("#disabled-environment-drain")!;
+  const admission = workerCard(cards, "WSL").querySelector<HTMLInputElement>("[data-worker-action=admission]")!;
+  expect(banner.hidden).toBeFalse();
+  expect(banner.textContent).toContain("WSL disabled");
+
+  admission.checked = true;
+  admission.dispatchEvent(new app.window.Event("change", { bubbles: true }));
+  await app.settle();
+  expect(admission.checked).toBeTrue();
+  expect(banner.hidden).toBeTrue();
+
+  admission.checked = false;
+  admission.dispatchEvent(new app.window.Event("change", { bubbles: true }));
+  await app.settle();
+  expect(admission.checked).toBeFalse();
+  expect(banner.hidden).toBeFalse();
+  expect(banner.textContent).toContain("WSL disabled");
+});
+
+test("an acknowledged admission change does not leave old drain claims after status failure", async () => {
+  const { app, cards } = await workers();
+  const banner = app.document.querySelector<HTMLElement>("#disabled-environment-drain")!;
+  const admission = workerCard(cards, "WSL").querySelector<HTMLInputElement>("[data-worker-action=admission]")!;
+  const statusRead = Promise.withResolvers<Response>();
+  let interceptStatus = true;
+  app.hooks.push((path, init) => {
+    if (interceptStatus && path === "/dashboard/api/status" && init.method === "GET") return statusRead.promise;
+  });
+  expect(banner.textContent).toContain("No new reviews will be assigned");
+  admission.focus();
+  admission.checked = true;
+  admission.dispatchEvent(new app.window.Event("change", { bubbles: true }));
+  await app.settle();
+
+  expect(admission.checked).toBeTrue();
+  expect(app.document.activeElement).toBe(admission);
+  expect(banner.hidden).toBeFalse();
+  expect(banner.textContent).toContain("Refreshing worker activity");
+  expect(banner.textContent).not.toContain("No new reviews will be assigned");
+  statusRead.resolve(Response.json({ error: "Status unavailable" }, { status: 503 }));
+  await app.settle();
+  expect(banner.textContent).toContain("Could not refresh worker activity");
+  expect(banner.textContent).not.toContain("No new reviews will be assigned");
+
+  interceptStatus = false;
+  await app.client.refresh(true);
+  expect(admission.checked).toBeTrue();
+  expect(app.document.activeElement).toBe(admission);
+  expect(banner.hidden).toBeTrue();
+  expect(app.preview.state.environmentMutations).toHaveLength(1);
+});
+
+test.each(["admission", "test"])("a focused clean worker blocks stale %s activation until reload", async (action) => {
+  const { app, cards } = await workers();
+  const card = workerCard(cards, "WSL");
+  card.querySelector("details.worker-section")!.setAttribute("open", "");
+  const admission = card.querySelector<HTMLInputElement>("[data-worker-action=admission]")!;
+  const button = (key: string) => card.querySelector<HTMLButtonElement>(`[data-worker-action=${key}]`)!;
+  const focused = action === "admission" ? admission : button(action);
+  const label = card.querySelector<HTMLInputElement>("input[name=label]")!;
+  const laneLimit = card.querySelector<HTMLInputElement>("input[name=laneLimit]")!;
+  const reload = button("reload");
+  focused.focus();
+
+  const otherOperator = await app.preview.handler(
+    new Request("http://localhost/dashboard/api/environments", {
+      method: "POST",
+      headers: { authorization: app.preview.auth, "content-type": "application/json" },
+      body: JSON.stringify({
+        action: "update",
+        id: "wsl",
+        expectedRevision: 7,
+        patch: { label: "Renamed worker", enabled: true, laneLimit: 14 },
+      }),
+    }),
+  );
+  expect(otherOperator.status).toBe(200);
+  Object.assign(app.preview.state.environments.find((worker) => worker.id === "wsl")!, {
+    status: "ready",
+    running: 0,
+    reserved: 0,
+  });
+  await app.client.refreshEnvironments(true);
+
+  expect(app.document.activeElement).toBe(focused);
+  expect(workerCard([...app.document.querySelectorAll<HTMLElement>(".worker-card")], "Renamed worker")).toBe(card);
+  expect(card.querySelector(".worker-state .badge")?.textContent).toBe("Ready");
+  expect(card.querySelector(".capacity-trigger strong")?.textContent).toBe("0/14");
+  expect(admission.checked).toBeTrue();
+  expect(label.value).toBe("WSL");
+  expect(laneLimit.value).toBe("20");
+  expect(card.querySelector<HTMLElement>(".worker-draft")?.hidden).toBeTrue();
+  if (action === "admission") {
+    admission.checked = false;
+    admission.dispatchEvent(new app.window.Event("change", { bubbles: true }));
+    expect(admission.checked).toBeTrue();
+  } else {
+    focused.click();
+  }
+  await app.settle();
+  expect(app.preview.state.environmentMutations).toHaveLength(1);
+  expect(app.document.activeElement).toBe(focused);
+  expect(focused.getAttribute("aria-disabled")).toBe("true");
+  expect(focused.disabled).toBeFalse();
+  for (const key of ["admission", "save", "test", "retry", "approve", "remove"]) {
+    if (key !== action) expect((key === "admission" ? admission : button(key)).disabled).toBeTrue();
+  }
+  expect(reload.disabled).toBeFalse();
+  const stale = card.querySelector<HTMLElement>(".worker-stale")!;
+  expect(stale.hidden).toBeFalse();
+  expect(stale.getAttribute("role")).toBe("status");
+  expect(stale.closest("details")).toBeNull();
+  expect(stale.textContent).toContain("Saved settings changed. Reload saved settings");
+  focused.blur();
+  expect(focused.disabled).toBeTrue();
+  reload.focus();
+  reload.click();
+  await app.settle();
+
+  expect(app.document.activeElement).toBe(reload);
+  expect(stale.hidden).toBeTrue();
+  expect(card.querySelector(".worker-feedback")?.textContent).toBe("Saved settings reloaded.");
+  expect(label.value).toBe("Renamed worker");
+  expect(laneLimit.value).toBe("14");
+  expect(focused.getAttribute("aria-disabled")).toBeNull();
+  expect(focused.disabled).toBeFalse();
+  expect(button("save").disabled).toBeFalse();
+  expect(app.preview.state.environmentMutations).toHaveLength(1);
+
+  laneLimit.focus();
+  laneLimit.value = "12";
+  laneLimit.dispatchEvent(new app.window.Event("input", { bubbles: true }));
+  card.querySelector("form")!.dispatchEvent(new app.window.Event("submit", { bubbles: true, cancelable: true }));
+  await app.settle();
+  expect(app.preview.state.environmentMutations).toHaveLength(2);
+  expect(app.preview.state.environmentMutations.at(-1)).toEqual({
+    action: "update",
+    id: "wsl",
+    expectedRevision: 8,
+    patch: { laneLimit: 12 },
+  });
+  expect(laneLimit.value).toBe("12");
+});
+
+test("activating focused stale Save cancels native validation and preserves the draft", async () => {
+  const { app, cards } = await workers();
+  const card = workerCard(cards, "WSL");
+  card.querySelector("details.worker-section")!.setAttribute("open", "");
+  const label = card.querySelector<HTMLInputElement>("input[name=label]")!;
+  const save = card.querySelector<HTMLButtonElement>("[data-worker-action=save]")!;
+  label.value = "";
+  label.dispatchEvent(new app.window.Event("input", { bubbles: true }));
+  save.focus();
+  const worker = app.preview.state.environments.find((entry) => entry.id === "wsl")!;
+  Object.assign(worker, { revision: worker.revision + 1 });
+  await app.client.refreshEnvironments(true);
+  expect(app.document.activeElement).toBe(save);
+  expect(save.getAttribute("aria-disabled")).toBe("true");
+
+  const activation = new app.window.Event("click", { bubbles: true, cancelable: true });
+  save.dispatchEvent(activation);
+  expect(activation.defaultPrevented).toBeTrue();
+  expect(label.value).toBe("");
+  expect(app.document.activeElement).toBe(save);
+  expect(app.preview.state.environmentMutations).toEqual([]);
+});
+
 test("a dirty worker draft survives polling, preserves focus and does not rewrite the saved baseline", async () => {
   const { app, cards } = await workers();
   const card = workerCard(cards, "WSL");
@@ -101,12 +270,37 @@ test("a dirty worker draft survives polling, preserves focus and does not rewrit
   laneLimit.value = "12";
   laneLimit.dispatchEvent(new app.window.Event("input", { bubbles: true }));
   laneLimit.focus();
+  Object.assign(app.preview.state.environments.find((worker) => worker.id === "wsl")!, {
+    revision: 8,
+    laneLimit: 16,
+    configuredLanes: 16,
+  });
   await app.client.refreshEnvironments(true);
   await app.settle();
   const refreshed = workerCard([...app.document.querySelectorAll<HTMLElement>(".worker-card")], "WSL");
   expect(refreshed).toBe(card);
   expect(refreshed.querySelector<HTMLInputElement>("input[name='laneLimit']")?.value).toBe("12");
   expect(app.document.activeElement).toBe(laneLimit);
+  expect(refreshed.querySelector(".capacity-trigger strong")?.textContent).toBe("2/16");
+  expect(refreshed.querySelector<HTMLElement>(".worker-stale")?.hidden).toBeFalse();
+  expect(refreshed.querySelector<HTMLButtonElement>("[data-worker-action=save]")?.disabled).toBeTrue();
+  card.querySelector("form")!.dispatchEvent(new app.window.Event("submit", { bubbles: true, cancelable: true }));
+  await app.settle();
+  expect(app.preview.state.environmentMutations).toEqual([]);
+
+  const reload = refreshed.querySelector<HTMLButtonElement>("[data-worker-action=reload]")!;
+  reload.focus();
+  reload.click();
+  await app.settle();
+  const keepEditing = [...app.document.querySelectorAll<HTMLButtonElement>("dialog[open] button")].find(
+    (button) => button.textContent === "Keep editing",
+  )!;
+  keepEditing.click();
+  await app.settle();
+  expect(app.document.activeElement).toBe(reload);
+  expect(laneLimit.value).toBe("12");
+  expect(refreshed.querySelector<HTMLElement>(".worker-stale")?.hidden).toBeFalse();
+
   editor.removeAttribute("open");
   const draft = refreshed.querySelector<HTMLElement>(".worker-draft");
   expect(draft?.hidden).toBe(false);
@@ -233,11 +427,15 @@ test("test connection keeps focus while a poll updates observed status", async (
   testConnection.click();
   await app.settle();
   expect(app.preview.state.environmentMutations.at(-1)).toMatchObject({ action: "test", id: "remote-gpu" });
+  Object.assign(app.preview.state.environments.find((worker) => worker.id === "remote-gpu")!, { status: "ready" });
   await app.client.refreshEnvironments(true);
   await app.settle();
   const refreshed = workerCard([...app.document.querySelectorAll<HTMLElement>(".worker-card")], "Remote GPU");
   expect(app.document.activeElement?.getAttribute("data-worker-action")).toBe("test");
-  expect(refreshed.querySelector("[data-worker-action='test']")).not.toBeNull();
+  expect(refreshed.querySelector("[data-worker-action='test']")).toBe(testConnection);
+  expect(testConnection.disabled).toBeFalse();
+  expect(refreshed.querySelector(".worker-state .badge")?.textContent).toBe("Ready");
+  expect(refreshed.querySelector<HTMLElement>(".worker-stale")?.hidden).toBeTrue();
 });
 
 test("adding an SSH worker omits blank optional placeholders", async () => {
@@ -259,6 +457,62 @@ test("adding an SSH worker omits blank optional placeholders", async () => {
   expect(mutation.input.connection).toEqual({ host: "builder.example.com" });
   for (const key of ["user", "port", "wslDistribution", "runtimePath", "workspaceRoot", "cacheRoot", "entrypoint"])
     expect(mutation.input.connection).not.toHaveProperty(key);
+});
+
+test("a revision-conflict response blocks worker actions before the next poll", async () => {
+  const { app, cards } = await workers();
+  const card = workerCard(cards, "WSL");
+  card.querySelector("details.worker-section")!.setAttribute("open", "");
+  const label = card.querySelector<HTMLInputElement>("input[name=label]")!;
+  const save = card.querySelector<HTMLButtonElement>("[data-worker-action=save]")!;
+  const conflict = "Worker settings changed. Reload saved settings before editing.";
+  let writes = 0;
+  app.hooks.push((path, init) => {
+    if (path !== "/dashboard/api/environments" || init.method !== "POST") return;
+    writes++;
+    return Promise.resolve(Response.json({ error: conflict, code: "environment_conflict" }, { status: 409 }));
+  });
+  label.value = "Unsaved worker label";
+  label.dispatchEvent(new app.window.Event("input", { bubbles: true }));
+  save.focus();
+  const form = card.querySelector("form")!;
+  form.dispatchEvent(new app.window.Event("submit", { bubbles: true, cancelable: true }));
+  await app.settle();
+  expect(writes).toBe(1);
+  expect(app.document.activeElement).toBe(save);
+  expect(save.getAttribute("aria-disabled")).toBe("true");
+  expect(card.querySelector<HTMLElement>(".worker-stale")?.hidden).toBeFalse();
+  expect(label.value).toBe("Unsaved worker label");
+  expect(card.querySelector<HTMLElement>(".worker-feedback")?.hidden).toBeTrue();
+  form.dispatchEvent(new app.window.Event("submit", { bubbles: true, cancelable: true }));
+  await app.settle();
+  expect(writes).toBe(1);
+
+  const reload = card.querySelector<HTMLButtonElement>("[data-worker-action=reload]")!;
+  const discardAndReload = async () => {
+    reload.focus();
+    reload.click();
+    await app.settle();
+    const discard = [...app.document.querySelectorAll<HTMLButtonElement>("dialog[open] button")].find(
+      (button) => button.textContent === "Discard edits",
+    )!;
+    discard.click();
+    await app.settle();
+  };
+  await discardAndReload();
+  expect(label.value).toBe("Unsaved worker label");
+  expect(save.disabled).toBeTrue();
+  expect(card.querySelector<HTMLElement>(".worker-stale")?.hidden).toBeFalse();
+  expect(card.querySelector<HTMLElement>(".worker-feedback")?.hidden).toBeTrue();
+
+  const worker = app.preview.state.environments.find((entry) => entry.id === "wsl")!;
+  Object.assign(worker, { label: "New saved label", revision: worker.revision + 1 });
+  await discardAndReload();
+  expect(app.document.activeElement).toBe(reload);
+  expect(label.value).toBe("New saved label");
+  expect(save.disabled).toBeFalse();
+  expect(card.querySelector<HTMLElement>(".worker-stale")?.hidden).toBeTrue();
+  expect(writes).toBe(1);
 });
 
 test("a stale worker revision reports a conflict and preserves the draft", async () => {

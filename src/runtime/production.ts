@@ -48,7 +48,12 @@ import {
   deliverCheckoutPolicyNotice,
   reconcileCheckoutPolicyNotice,
 } from "../workers/checkout-policy-notice.js";
-import { type CiObservation, captureWaitingMergeability, processCiObservation } from "../workers/ci-gate.js";
+import {
+  type CiObservation,
+  captureWaitingMergeability,
+  persistWaitingMergeability,
+  processCiObservation,
+} from "../workers/ci-gate.js";
 import { type PublicationOutcome, publishReview } from "../workers/publication.js";
 import {
   conflictNoticesAwaitingRead,
@@ -107,7 +112,8 @@ export { makeAutoSelfReviewEpoch } from "../storage/repository-types.js";
 export { bunCommandRunner, MAX_COMMAND_STDIN_BYTES } from "./production-command.js";
 
 /** Active analysis sessions observe PR closure, never remote publication success. */
-export const REMOTE_REVIEW_OBSERVATION_INTERVAL_MS = 60_000;
+export const REMOTE_REVIEW_OBSERVATION_INTERVAL_MS = 120_000;
+const LOCAL_REVIEW_OBSERVATION_INTERVAL_MS = 60_000;
 
 /** Wall-clock deadline of one review session (`PARANG_REVIEW_DEADLINE_MINUTES`). */
 export const DEFAULT_REVIEW_DEADLINE_MINUTES = 60;
@@ -805,6 +811,7 @@ async function createProductionRoleRuntime(
     pullRequestNumber: number,
     headSha: string,
     current: CoherentPullRequestObservation["pullRequest"],
+    skipListWhenIneligible = false,
   ): Promise<Partial<CiObservation>> => {
     const admitted = options.repositories.getActiveReviewJobForHead(repository.id, pullRequestNumber, headSha);
     if (admitted?.requestAuthority === "manual")
@@ -854,6 +861,17 @@ async function createProductionRoleRuntime(
         ...(projection.requestEpoch === undefined ? {} : { requestEpoch: projection.requestEpoch }),
       };
     if (!readGateway.listOpenPullRequests) return {};
+    if (skipListWhenIneligible) {
+      const login = viewer.login.toLowerCase();
+      // The closing view rules out both fallbacks regardless of what the list says.
+      if (
+        current.authorLogin.toLowerCase() !== login &&
+        !current.requestedReviewers.some((reviewer) => reviewer.toLowerCase() === login)
+      ) {
+        readGateway.rateLimitGate?.assertOpen();
+        return {};
+      }
+    }
     const listed = await readGateway.listOpenPullRequests({ owner: repository.owner, repo: repository.name });
     const decision = await automaticDecision(readGateway, repository, pullRequestNumber, listed, current);
     if (!decision.requested) return {};
@@ -973,12 +991,15 @@ async function createProductionRoleRuntime(
     for (const candidate of terminalCandidates.filter((terminal) => terminal.inactiveCard).slice(0, 100))
       candidates.set(candidate.pullRequestNumber, candidate.headSha);
     const repositorySnapshots = storedSnapshots.filter((snapshot) => snapshot.repositoryId === repository.id);
+    const repo = { owner: repository.owner, repo: repository.name };
+    // Reuse candidate metadata only in this sweep. The exact PR read below still establishes closure and head.
+    const openPullRequests = scope === "all" ? await gateway.listOpenPullRequests?.(repo) : undefined;
     // Then every candidate that is no longer open, newest first: one listing of the
     // open pull requests shows which merged or closed, so a fresh merge leaves the
     // dashboard on the next pass however long the backlog behind it is.
     if (gateway.listOpenPullRequestNumbers) {
       const open = new Set(
-        await gateway.listOpenPullRequestNumbers({ owner: repository.owner, repo: repository.name }),
+        openPullRequests?.map((pullRequest) => pullRequest.number) ?? (await gateway.listOpenPullRequestNumbers(repo)),
       );
       const ended = [
         ...terminalCandidates.map((candidate) => ({
@@ -1003,9 +1024,9 @@ async function createProductionRoleRuntime(
       }
     }
     const candidateClasses: Array<Array<readonly [number, string]>> = [];
-    if (scope === "all" && gateway.listOpenPullRequests) {
+    if (openPullRequests !== undefined) {
       candidateClasses.push(
-        (await gateway.listOpenPullRequests({ owner: repository.owner, repo: repository.name }))
+        openPullRequests
           .filter((pr) => relevantCandidate(repository, pr))
           .map((pullRequest) => [pullRequest.number, pullRequest.headSha] as const),
       );
@@ -1024,7 +1045,7 @@ async function createProductionRoleRuntime(
       );
     if (scope === "all" && gateway.listReviewedByMePullRequests) {
       candidateClasses.push(
-        (await gateway.listReviewedByMePullRequests({ owner: repository.owner, repo: repository.name })).map(
+        (await gateway.listReviewedByMePullRequests(repo)).map(
           (pullRequest) => [pullRequest.number, pullRequest.headSha] as const,
         ),
       );
@@ -1321,17 +1342,7 @@ async function createProductionRoleRuntime(
       });
       const mergeabilityObservedAt = new Date().toISOString();
       const display = waitingDisplayObservation(authority, { pullRequest: pr, mergeabilityObservedAt }, lifetimeMs);
-      if (display.waitingMergeability) {
-        try {
-          options.repositories.commitWaitingMergeabilityIfCurrent(
-            authority,
-            display.waitingMergeability.observation,
-            lifetimeMs,
-          );
-        } catch (error) {
-          new StructuredLogger().error("unable to persist waiting mergeability display", { error });
-        }
-      }
+      persistWaitingMergeability(options.repositories, display);
     } catch (error) {
       releaseWaitingDisplay(authority, lifetimeMs);
       throw error;
@@ -1417,6 +1428,7 @@ async function createProductionRoleRuntime(
           entry.pullRequestNumber,
           entry.headSha,
           observed,
+          true,
         );
         output.set(key, {
           ...authority,
@@ -1672,9 +1684,8 @@ async function createProductionRoleRuntime(
         );
       if (job.policyDigest !== undefined && job.policyDigest !== policyDigest)
         return detailFailure("controller_policy_changed", "Review policy changed after admission.", "stale_policy");
-      // The review signal is wired before the first review-path read, and every
-      // read below - admission, remote poll, post-race confirmation, publication
-      // preflight - is issued through this one gateway.
+      // Bind review-path reads to the claim before admission. The remote closure
+      // monitor also stops when compute settles; it uses the same host rate gate.
       const jobSignal = job.claimToken === undefined ? undefined : activeJobAborters.get(job.claimToken)?.signal;
       const reviewAborter = new AbortController();
       const abortReview = (): void =>
@@ -2203,29 +2214,43 @@ async function createProductionRoleRuntime(
         }
         const pullRequestUrl = `https://${identityHost}/${repository.owner}/${repository.name}/pull/${job.pullRequestNumber}`;
         const pollingAborter = new AbortController();
-        const waitForRemoteTerminalState = async (): Promise<
-          | { readonly kind: "closed"; readonly pullRequest: { readonly state: string; readonly headRefOid: string } }
-          | undefined
-        > => {
-          while (!pollingAborter.signal.aborted) {
-            const current = await gateway.getPullRequest(reviewRef).catch(() => undefined);
-            if (pollingAborter.signal.aborted) return undefined;
-            if (current !== undefined && current.state !== "OPEN") return { kind: "closed", pullRequest: current };
-            await new Promise<void>((resolveDelay) => {
-              const finish = (): void => {
-                clearTimeout(timer);
-                pollingAborter.signal.removeEventListener("abort", finish);
-                resolveDelay();
-              };
-              const timer = setTimeout(
-                finish,
-                options.seams?.remoteObservationIntervalMs ?? REMOTE_REVIEW_OBSERVATION_INTERVAL_MS,
-              );
-              if (pollingAborter.signal.aborted) finish();
-              else pollingAborter.signal.addEventListener("abort", finish, { once: true });
-            });
-          }
-          return undefined;
+        const pollingSignal = remote
+          ? AbortSignal.any([pollingAborter.signal, reviewAborter.signal])
+          : pollingAborter.signal;
+        const observedClosure = Promise.withResolvers<{
+          readonly kind: "closed";
+          readonly pullRequest: { readonly state: string; readonly headRefOid: string };
+        }>();
+        const startClosureMonitor = (): void => {
+          const intervalMs =
+            options.seams?.remoteObservationIntervalMs ??
+            (remote ? REMOTE_REVIEW_OBSERVATION_INTERVAL_MS : LOCAL_REVIEW_OBSERVATION_INTERVAL_MS);
+          const observe = async (): Promise<void> => {
+            let monitorGateway = remote ? undefined : gateway;
+            // Admission already checked the remote PR. Preserve the Local monitor's eager first read.
+            for (let waitForInterval = remote; !pollingSignal.aborted; waitForInterval = true) {
+              if (waitForInterval) {
+                await new Promise<void>((resolveDelay) => {
+                  const finish = (): void => {
+                    clearTimeout(timer);
+                    pollingSignal.removeEventListener("abort", finish);
+                    resolveDelay();
+                  };
+                  const timer = setTimeout(finish, intervalMs);
+                  pollingSignal.addEventListener("abort", finish, { once: true });
+                });
+              }
+              if (pollingSignal.aborted) return;
+              monitorGateway ??= boundGateway(pollingSignal);
+              const current = await monitorGateway.getPullRequest(reviewRef).catch(() => undefined);
+              if (pollingSignal.aborted) return;
+              if (current !== undefined && current.state !== "OPEN") {
+                observedClosure.resolve({ kind: "closed", pullRequest: current });
+                return;
+              }
+            }
+          };
+          void observe().catch(observedClosure.reject);
         };
         const executionTimeoutMs = options.seams?.reviewSessionTimeoutMs ?? reviewDeadlineMinutes * 60_000;
         let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
@@ -2274,8 +2299,8 @@ async function createProductionRoleRuntime(
               ...boundedReviewCheckContext(coherent.checks),
             });
             const runRemote = async (): Promise<{ readonly stdout: string }> => {
-              const result = await untilAborted(reviewAborter.signal, () =>
-                options.remoteReviewCompute!.execute({
+              const result = await untilAborted(reviewAborter.signal, () => {
+                const execution = options.remoteReviewCompute!.execute({
                   jobId: job.id,
                   attemptId,
                   environmentId: job.environmentId!,
@@ -2297,10 +2322,12 @@ async function createProductionRoleRuntime(
                   onPreparationDispatched: (deadlineMs) => {
                     onPreparationDispatched();
                     startExecutionClock(deadlineMs);
+                    startClosureMonitor();
                   },
                   signal: reviewAborter.signal,
-                }),
-              ).catch((error: unknown) => {
+                });
+                return execution.finally(() => pollingAborter.abort());
+              }).catch((error: unknown) => {
                 reviewAborter.signal.throwIfAborted();
                 if (error instanceof RemoteReviewPreparationError) {
                   logRemotePreparationFailure("descriptor", error.reason);
@@ -2385,13 +2412,8 @@ async function createProductionRoleRuntime(
               },
               (error: unknown) => ({ kind: "failed" as const, error }),
             );
-            const first = await Promise.race([
-              session,
-              timeout.promise,
-              waitForRemoteTerminalState().then((observation) =>
-                observation === undefined ? { kind: "monitor_stopped" as const } : observation,
-              ),
-            ]);
+            if (!remote) startClosureMonitor();
+            const first = await Promise.race([session, timeout.promise, observedClosure.promise]);
             if (first.kind === "closed" || first.kind === "timeout") {
               diagnosticOutcome = first.kind;
               pollingAborter.abort();

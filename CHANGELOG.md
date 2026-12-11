@@ -9,6 +9,25 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 
 ## [Unreleased]
 
+## [0.5.3] - 2026-12-11
+
+### Fixed
+
+- A local source bundle or owned spool write failure no longer disconnects unrelated reviews on the same SSH connection. Actual transport loss still affects the connection (#259).
+- Parang can automatically retry a remote pre-start infrastructure failure when the original worker proves that execution was never admitted and cannot start later. A missing start acknowledgment alone is not sufficient. The dashboard shows the first observed failure separately from the final outcome; a heartbeat after confirmed publication is no longer reported as lease expiry (#260).
+- Overview restores PR author handles and improves placement of running reviews. Worker settings reject stale actions and distinguish active work from queued work on disabled workers (#265, #271, #247, #249).
+- Interrupted operator-held checkout releases remain retryable. CI discovery finds approval-held check suites beyond the first page. Late merge-conflict observations are treated as inconclusive (#210, #213, #236).
+
+### Changed
+
+- Reduced repeated GitHub reads during PR discovery and remote analysis, and unnecessary writes during webhook reconciliation. Webhook mutations refuse missing or mismatched repository host bindings and leave ambiguous disable operations pending (#198, #285).
+
+### Upgrade notes
+
+- Upgrading from 0.5.2 advances the database from schema 109 to 113. Migration 110 records operator-held checkout release provenance; 111 tracks unresolved webhook mutations; 112 and 113 add immutable pre-start retry receipts and first-failure records, respectively.
+- Before changing webhooks on a repository without a recorded GitHub host, verify the repository’s actual host and use the documented offline `parang repo bind-host` recovery procedure. For a mismatch, use the already-bound host rather than rebinding blindly. See [host-binding recovery procedure](https://github.com/snowykr/parang/blob/v0.5.3/docs/rollout-runbook.md#ingress).
+- For coordinated SSH upgrades, record each enabled environment’s lane limit and set its lanes to zero, including Local. Let admitted reviews drain; `parang update` also holds new admissions during the controller update. Preserve the controller backup and resident private state. Verify matching controller and SSH resident versions and successful reconciliation before restoring the recorded lane limits. Do not start 0.5.2 against the upgraded database; rollback requires the matching pre-upgrade backup. Expired leases and unreclaimed worktrees prevent automatic retry. An open or legacy admission decision also prevents automatic retry: the worker must have durably recorded that this attempt was never admitted and cannot start later. Operator Retry remains available for eligible failed reviews under the existing publication and ownership safeguards. See the [rollout runbook](https://github.com/snowykr/parang/blob/v0.5.3/docs/rollout-runbook.md).
+
 ## [0.5.2] - 2026-12-09
 
 ### Changed

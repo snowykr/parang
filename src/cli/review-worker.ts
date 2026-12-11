@@ -249,6 +249,12 @@ export async function runReviewWorker(configPath: string, runtime?: ReviewWorker
       );
       computeSessions = new ComputeSessionManager({
         logAttemptEvent: (event, fields) => {
+          if (
+            event === "compute_attempt_first_failure" &&
+            typeof fields.jobId === "string" &&
+            typeof fields.attemptId === "string"
+          )
+            repositories.recordRemoteAttemptFirstFailure(fields.jobId, fields.attemptId, fields.phase, fields.reason);
           const lease =
             event.startsWith("compute_attempt_first_") && typeof fields.attemptId === "string"
               ? { leaseExpiresAt: claimLease.get(fields.attemptId)?.lease_expires_at ?? null }
@@ -266,7 +272,7 @@ export async function runReviewWorker(configPath: string, runtime?: ReviewWorker
         readNegativeResult: (claimToken) => repositories.readNegativeComputeResult(claimToken),
         recordNegativeResult: (receipt) => repositories.recordNegativeComputeResult(receipt),
         cancelUnrestoredAttempt: (jobId, claimToken) => repositories.cancelUnrestoredComputeAttempt(jobId, claimToken),
-        convergeRemoteReviewDrain: (proof) => repositories.convergeRemoteReviewDrain(proof),
+        convergeRemoteReviewDrain: (proof, phase) => repositories.convergeRemoteReviewDrain(proof, phase),
         readOrphanResult: (claimToken) => repositories.readOrphanComputeResult(claimToken),
         recordOrphanResult: (receipt) => repositories.recordOrphanComputeResult(receipt),
         sourceGit: async (gitDir, args, signal) => {

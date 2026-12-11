@@ -8,7 +8,9 @@ function renderTypedCard(item, openNotices) {
   const el = document.createElement('article');
   el.className = 'card';
   const head = document.createElement('div');
-  head.className = 'card-head';
+  head.className = 'overview-card-head';
+  const cardSummary = document.createElement('div');
+  cardSummary.className = 'overview-card-summary';
   const identityWrap = document.createElement('div');
   identityWrap.className = 'card-identity';
   const link = document.createElement('a');
@@ -21,7 +23,14 @@ function renderTypedCard(item, openNotices) {
   link.dataset.boardFocus = focusKey + ':pr';
   link.append(iconSvg('external', 13));
   identityWrap.append(link);
-  head.append(identityWrap);
+  const authorLogin = typeof item.authorLogin === 'string' ? item.authorLogin.trim().replace(/^@+/, '').trim() : '';
+  if (authorLogin) {
+    const author = document.createElement('div');
+    author.className = 'author';
+    author.textContent = '@' + authorLogin;
+    identityWrap.append(author);
+  }
+  cardSummary.append(identityWrap);
   const topActions = document.createElement('div');
   topActions.className = 'card-top-actions';
   const addAction = (key, icon, label, onClick, variant) => {
@@ -67,26 +76,37 @@ function renderTypedCard(item, openNotices) {
       jobId: item.jobId, stopToken: item.stopToken,
     }));
   }
-  if (topActions.childElementCount) head.append(topActions);
-  el.append(head);
-
   const cardState = document.createElement('div');
   cardState.className = 'card-state';
   const [label, tone] = overviewCardBadge(item);
   cardState.append(badge(label, tone));
-  el.append(cardState);
+  if (item.kind === 'RUNNING' && typeof item.environmentLabel === 'string' && item.environmentLabel.trim()) {
+    const placement = document.createElement('span');
+    placement.className = 'card-environment';
+    placement.textContent = item.environmentLabel;
+    cardState.append(placement);
+  }
+  cardSummary.append(cardState);
+  head.append(cardSummary);
+  if (topActions.childElementCount) head.append(topActions);
+  el.append(head);
+
   const inactive = item.kind === 'INACTIVE';
   const reason = inactive ? item.reason
     : item.kind === 'OWNER_CONFIRMATION' ? 'No formal verdict was published.'
-    : item.kind === 'CONFLICTING' || item.kind === 'CI_BLOCKED' ? null
-    : item.copy || item.gate?.copy || item.reason;
-  if (reason && reason.trim() && reason !== item.tag && reason.replace(/\.$/, '') !== label &&
-      !(item.kind === 'COMPLETED' && reason === 'Review completed.') &&
-      !(item.kind === 'RUNNING' && reason === 'Review is running.')) {
+    : null;
+  if (reason && reason.trim() && reason !== item.tag && reason.replace(/\.$/, '') !== label) {
     const detail = document.createElement('p');
     detail.className = inactive ? 'reason-box' + (item.tag === 'FAILED' ? ' error' : '') : 'card-reason';
     detail.textContent = reason;
     el.append(detail);
+  }
+
+  if ((item.kind === 'QUEUED' || inactive) && item.firstFailure) {
+    const firstFailure = document.createElement('p');
+    firstFailure.className = 'card-reason';
+    firstFailure.textContent = 'First failure: ' + item.firstFailure.stage + ' · ' + item.firstFailure.reason;
+    el.append(firstFailure);
   }
 
   const updated = uiTime(item.updatedAt, { relative: true });
@@ -222,14 +242,48 @@ async function mutateBoardCard(path, body) {
   }
 }
 
+function activityCount(value) {
+  return Number.isSafeInteger(value) && value >= 0;
+}
+function drawReviewActivity(activity) {
+  if (!Array.isArray(activity?.runningOnDisabled) ||
+      ![activity.runningOnEnabled, activity.starting, activity.unresolved,
+        activity.finishing, activity.publicationRecovery, activity.unplaced].every(activityCount) ||
+      !activity.runningOnDisabled.every(worker => typeof worker?.environmentId === 'string' &&
+        worker.environmentId.length > 0 && typeof worker.label === 'string' &&
+        activityCount(worker.count) && worker.count > 0)) {
+    $('metric-active').textContent = '—';
+    $('metric-active-note').textContent = 'Worker activity unavailable';
+    setDrainNotice('Worker activity unavailable. Current drain status is unknown.');
+    return;
+  }
+  const disabledRunning = activity.runningOnDisabled.reduce((total, worker) => total + worker.count, 0);
+  $('metric-active').textContent = String(activity.runningOnEnabled + disabledRunning);
+  const other = [
+    [activity.starting, 'starting'],
+    [activity.unresolved, 'stop or state unconfirmed'],
+    [activity.finishing, 'finishing after execution'],
+    [activity.publicationRecovery, 'recovering publication'],
+    [activity.unplaced, 'without confirmed placement'],
+  ].filter(([count]) => count > 0).map(([count, label]) => count + ' ' + label);
+  $('metric-active-note').textContent = activity.runningOnEnabled + ' on enabled workers + ' +
+    disabledRunning + ' continuing on disabled workers' + (other.length ? ' · Not counted: ' + other.join(', ') : '');
+  setDrainNotice(activity.runningOnDisabled.map(({ label, count }) =>
+    label + ' disabled · No new reviews will be assigned. ' +
+    (count === 1 ? '1 existing review is still running.' : count + ' existing reviews are still running.')
+  ).join(' '));
+}
+
 function drawCards(status) {
-  if (!Array.isArray(status?.cards)) throw new Error('Invalid dashboard status response.');
+  if (!Array.isArray(status?.cards) || !Number.isSafeInteger(status.queueDepth))
+    throw new Error('Invalid dashboard status response.');
   const cards = status.cards;
   updateBoardRepositoryOptions(cards);
   renderCardBoard(cards);
   state.lastStatus = status;
-  $('metric-active').textContent = String(cards.filter((item) => item.kind === 'RUNNING').length);
-  $('metric-queued').textContent = String(cards.filter((item) => item.lane === 'Queued').length);
+  drawReviewActivity(status.reviewActivity);
+  $('metric-queued').textContent = String(status.queueDepth);
+  $('metric-queued-note').textContent = 'Not yet claimed';
   $('metric-completed').textContent = String(cards.filter((item) => item.lane === 'Completed').length);
   $('metric-inactive').textContent = String(cards.filter((item) => item.lane === 'Inactive').length);
   const hold = status.updateHold;
@@ -369,6 +423,16 @@ function overviewRefreshBlocked() {
 function resumeBoardRefresh() {
   if (state.refreshPending && !overviewRefreshBlocked()) void refresh();
 }
+function setDrainNotice(copy) {
+  const banner = $('disabled-environment-drain');
+  const notice = banner.querySelector('p');
+  if (notice.textContent !== copy) notice.textContent = copy;
+  banner.hidden = copy === '';
+}
+function refreshWorkerActivity() {
+  setDrainNotice('Refreshing worker activity…');
+  return refresh(true);
+}
 async function refresh(force = false) {
   if (!force && overviewRefreshBlocked()) { state.refreshPending = true; return; }
   if (!force && state.refreshInFlight !== 0) return;
@@ -382,6 +446,8 @@ async function refresh(force = false) {
     drawCards(status);
   } catch (error) {
     if (requestSequence === state.refreshSequence) {
+      if ($('disabled-environment-drain')?.hidden === false)
+        setDrainNotice('Could not refresh worker activity. Current drain status is unknown.');
       say(message, error.message + (state.lastStatus ? ' Displayed reviews may be out of date.' : ''), true);
     }
   } finally {

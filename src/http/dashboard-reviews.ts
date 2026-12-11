@@ -90,6 +90,12 @@ function renderExecutionTable(sessions, retainedKeys = new Set(), expandedKeys =
     reason.className = 'reason execution-summary';
     reason.textContent = session.summary;
     status.append(reason);
+    if (session.firstFailure) {
+      const firstFailure = document.createElement('div');
+      firstFailure.className = 'reason';
+      firstFailure.textContent = 'First failure: ' + session.firstFailure.stage + ' · ' + session.firstFailure.reason;
+      status.append(firstFailure);
+    }
     if (session.outcomeCode || result?.reviewUrl || (result && result.headSha !== session.headSha)) {
       const details = document.createElement('details');
       details.dataset.executionKey = key;

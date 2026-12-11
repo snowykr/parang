@@ -1,4 +1,39 @@
-export const SCHEMA_VERSION = 109;
+export const SCHEMA_VERSION = 113;
+
+export const REMOTE_FAILURE_STAGES = ["unknown", "inventory", "bundle", "source_ack", "start_ack", "running"] as const;
+export const REMOTE_FAILURE_REASONS = [
+  "coordinator_stop",
+  "attempt_deadline",
+  "reconnect_grace_expired",
+  "attempt_signal_aborted",
+  "remote_not_started",
+  "remote_no_result",
+  "heartbeat_lease_expired",
+  "heartbeat_revoked",
+  "descriptor_failed",
+  "descriptor_fence_lost",
+  "assignment_unavailable",
+  "assignment_incompatible",
+  "claim_lost",
+  "source_native_drain_unresolved",
+  "source_response_timeout",
+  "dispatch_failed",
+  "attachment_removed",
+  "operator_probe",
+  "attachment_liveness_timeout",
+  "attachment_setup_failed",
+  "journal_reconcile_failed",
+  "host_key_rejected",
+  "agent_incompatible",
+  "custody_release_failed",
+  "authorization_write_failed",
+  "attachment_eof",
+  "attachment_write_failed",
+  "attachment_protocol_failed",
+  "attachment_disconnected",
+  "manager_detach",
+  "other_failure",
+] as const;
 export const COMPUTE_ENVIRONMENT_SCHEMA_VERSION = 106;
 
 // NEW is a notice row. Attachment is permitted only while its new receipt's
@@ -4205,6 +4240,76 @@ CREATE TRIGGER compute_orphan_result_receipts_immutable BEFORE UPDATE ON compute
 BEGIN SELECT RAISE(ABORT, 'orphan result receipts are immutable'); END;
 CREATE TRIGGER compute_orphan_result_receipts_retained BEFORE DELETE ON compute_orphan_result_receipts
 BEGIN SELECT RAISE(ABORT, 'orphan result receipts must be retained'); END;
+`,
+  },
+  {
+    version: 110,
+    sql: `
+-- Historical REAPING grants have no recorded operator provenance.
+ALTER TABLE controller_worktree_custody_v1 ADD COLUMN operator_release_quarantine_name TEXT
+  CHECK (operator_release_quarantine_name IS NULL OR
+    (state = 'REAPING' AND operator_release_quarantine_name IS quarantine_name));
+`,
+  },
+  {
+    version: 111,
+    sql: `
+CREATE TABLE webhook_mutation_attempts (
+  repository_id TEXT PRIMARY KEY NOT NULL REFERENCES repositories(id) ON DELETE RESTRICT,
+  token TEXT NOT NULL UNIQUE,
+  repository_scope TEXT NOT NULL,
+  destination_digest TEXT NOT NULL CHECK (length(destination_digest) = 64),
+  previous_hook_id INTEGER,
+  previous_hook_url TEXT,
+  -- NULL is POST; an exact untracked hook ID is an adoption PATCH.
+  target_hook_id INTEGER CHECK (target_hook_id IS NULL OR
+    (typeof(target_hook_id) = 'integer' AND target_hook_id BETWEEN 1 AND 9007199254740991
+      AND target_hook_id IS NOT previous_hook_id))
+);
+`,
+  },
+  {
+    version: 112,
+    sql: `
+CREATE TABLE remote_prestart_admission_receipts (
+  claim_token TEXT PRIMARY KEY REFERENCES compute_environment_reservations(claim_token) ON DELETE RESTRICT,
+  receipt_json TEXT NOT NULL CHECK (json_valid(receipt_json)),
+  recorded_at TEXT NOT NULL CHECK (julianday(recorded_at) IS NOT NULL)
+);
+CREATE TRIGGER remote_prestart_admission_receipts_no_replace BEFORE INSERT ON remote_prestart_admission_receipts
+WHEN EXISTS (SELECT 1 FROM remote_prestart_admission_receipts receipt WHERE receipt.claim_token=NEW.claim_token)
+BEGIN SELECT RAISE(ABORT, 'prestart admission receipt is immutable'); END;
+CREATE TRIGGER remote_prestart_admission_receipts_no_update BEFORE UPDATE ON remote_prestart_admission_receipts
+BEGIN SELECT RAISE(ABORT, 'prestart admission receipt is immutable'); END;
+CREATE TRIGGER remote_prestart_admission_receipts_no_delete BEFORE DELETE ON remote_prestart_admission_receipts
+BEGIN SELECT RAISE(ABORT, 'prestart admission receipt is immutable'); END;
+`,
+  },
+  {
+    version: 113,
+    sql: `
+CREATE TABLE remote_attempt_first_failures (
+  run_id TEXT PRIMARY KEY REFERENCES review_runs(id) ON DELETE RESTRICT,
+  stage TEXT NOT NULL CHECK (stage IN ('unknown','inventory','bundle','source_ack','start_ack','running')),
+  reason TEXT NOT NULL CHECK (reason IN (
+    'coordinator_stop','attempt_deadline','reconnect_grace_expired','attempt_signal_aborted',
+    'remote_not_started','remote_no_result','heartbeat_lease_expired','heartbeat_revoked',
+    'descriptor_failed','descriptor_fence_lost','assignment_unavailable','assignment_incompatible','claim_lost',
+    'source_native_drain_unresolved','source_response_timeout','dispatch_failed','attachment_removed',
+    'operator_probe','attachment_liveness_timeout','attachment_setup_failed','journal_reconcile_failed',
+    'host_key_rejected','agent_incompatible','custody_release_failed','authorization_write_failed',
+    'attachment_eof','attachment_write_failed','attachment_protocol_failed','attachment_disconnected',
+    'manager_detach','other_failure'
+  )),
+  recorded_at TEXT NOT NULL CHECK (julianday(recorded_at) IS NOT NULL)
+);
+CREATE TRIGGER remote_attempt_first_failures_no_replace BEFORE INSERT ON remote_attempt_first_failures
+WHEN EXISTS (SELECT 1 FROM remote_attempt_first_failures WHERE run_id=NEW.run_id)
+BEGIN SELECT RAISE(ABORT, 'first failure is immutable'); END;
+CREATE TRIGGER remote_attempt_first_failures_no_update BEFORE UPDATE ON remote_attempt_first_failures
+BEGIN SELECT RAISE(ABORT, 'first failure is immutable'); END;
+CREATE TRIGGER remote_attempt_first_failures_no_delete BEFORE DELETE ON remote_attempt_first_failures
+BEGIN SELECT RAISE(ABORT, 'first failure is immutable'); END;
 `,
   },
 ];

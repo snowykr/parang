@@ -1776,18 +1776,16 @@ for (const scheduling of ["disabled", "removed"] as const) {
           projection_digest: description.projection.projectionDigest,
           request_authority: "auto_self",
         });
-        if (scheduling === "disabled") {
-          // Model the v96 public update: scheduling never rotated its old canonical identity.
-          expect(
-            repositories.applyRepositoryPolicy(settings.id, (current) => ({
-              input: { ...current, enabled: false },
-              nextReviewConfigId: oldReviewConfigId,
-              webhookIntent: false,
-            })),
-          ).toEqual({ reviewsRequeued: false });
-        } else {
-          expect(repositories.removeRepository(settings.id)).toBeTrue();
-        }
+        // Model the v96 writer on the historical database. The current writer requires
+        // the migrated schema; v96 scheduling changes did not rotate the canonical identity.
+        expect(
+          database.sqlite
+            .query(`UPDATE repositories SET listed = ?, enabled = 0, use_webhook = 0,
+          webhook_state = CASE WHEN webhook_id IS NULL THEN 'disabled' ELSE 'cleanup_pending' END,
+          webhook_last_error = NULL, webhook_attempts = 0, webhook_next_attempt_at = NULL, updated_at = ?
+          WHERE id = ?`)
+            .run(scheduling === "removed" ? 0 : 1, timestamp, settings.id).changes,
+        ).toBe(1);
         expect(repositories.getRepository(settings.id)).toMatchObject({
           enabled: false,
           listed: scheduling !== "removed",
@@ -1829,7 +1827,7 @@ for (const scheduling of ["disabled", "removed"] as const) {
 
         database = new ParangDatabase(path);
         repositories = new Repositories(database);
-        expect(SCHEMA_VERSION).toBe(109);
+        expect(SCHEMA_VERSION).toBe(113);
         expect(repositories.computeEnvironments.admissionHold().reasons).toContain("local_confirmation");
         const local = repositories.computeEnvironments.get("local")!;
         repositories.computeEnvironments.confirmLocal(local.revision, { laneLimit: 3 });

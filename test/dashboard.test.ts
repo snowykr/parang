@@ -1,5 +1,9 @@
-import { expect, test } from "bun:test";
+import type { SQLQueryBindings } from "bun:sqlite";
+import { expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createDashboardControls, createReviewIngress } from "../src/cli/daemon/run.js";
 import { policyReviewConfigId } from "../src/cli/policy-identity.js";
 import { createProductionRepositoryCliApi } from "../src/cli/repository-api.js";
@@ -16,15 +20,17 @@ import { ComputeEnvironmentStore } from "../src/storage/compute-environments.js"
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import {
+  type DashboardCard,
+  type DashboardQueuedGate,
   makeDescriptionSnapshotKey,
   publicationActionKeyV2,
   publicationBodyDigestV2,
   publicationMarkerV2,
   UnresolvedPostSettleError,
 } from "../src/storage/repository-types.js";
-import { markLocalReady } from "./fixtures/compute-environment.js";
+import { markLocalReady, setLocalLaneLimit } from "./fixtures/compute-environment.js";
 import { createDashboardApp } from "./fixtures/dashboard-app.js";
-import { createDashboardPreview } from "./fixtures/dashboard-ui.js";
+import { createDashboardPreview, emptyDashboardStatus } from "./fixtures/dashboard-ui.js";
 import { deferClaimedReview, recordCurrentCiSnapshot, seedRepositories } from "./fixtures/repositories.js";
 
 const auth = `Basic ${Buffer.from("operator:secret").toString("base64")}`;
@@ -68,6 +74,7 @@ function handler(overrides: Partial<DashboardControl> = {}, repositoryHost = "gi
       ],
       completedReviews: [],
       queueDepth: 0,
+      reviewActivity: emptyDashboardStatus.reviewActivity,
     }),
     setPriority: () => "updated",
     cancel: async () => "cancelled",
@@ -511,6 +518,7 @@ test("trusted-network dashboard omits Basic authentication", async () => {
       waitingForCi: [],
       completedReviews: [],
       queueDepth: 0,
+      reviewActivity: emptyDashboardStatus.reviewActivity,
     }),
     setPriority: () => "updated",
     cancel: async () => "cancelled",
@@ -551,6 +559,7 @@ test("dashboard renders a request-awaiting-admission card in Queued", async () =
         },
       ],
       queueDepth: 0,
+      reviewActivity: emptyDashboardStatus.reviewActivity,
     }),
   });
   const response = await dashboard(
@@ -644,7 +653,28 @@ test("dashboard accepts the external HTTPS origin forwarded by the trusted proxy
   expect(await response.json()).toEqual({ status: "updated" });
 });
 
-test("dashboard restores ordered circular card controls before the PR link", async () => {
+function overviewPrLink(repository: string, number: number): string {
+  return `#board .card a.pr-link[href="https://github.com/${repository}/pull/${number}"]`;
+}
+
+function overviewCard(document: Document, repository: string, number: number): HTMLElement {
+  const card = document.querySelector(overviewPrLink(repository, number))?.closest<HTMLElement>(".card");
+  if (!card) throw new Error(`Missing Overview card for ${repository} #${number}`);
+  return card;
+}
+
+function overviewTestIdentity(number: number) {
+  return {
+    repositoryId: "overview",
+    repositoryLabel: "acme/overview",
+    pullRequestNumber: number,
+    pullRequestUrl: `https://github.com/acme/overview/pull/${number}`,
+    headSha: "a".repeat(40),
+    cancellable: false as const,
+  };
+}
+
+test("dashboard keeps the external PR link and card actions accessible", async () => {
   const app = await createDashboardApp();
   const cards = [...app.document.querySelectorAll("#board .card")];
   expect(cards.length).toBeGreaterThan(0);
@@ -653,24 +683,33 @@ test("dashboard restores ordered circular card controls before the PR link", asy
     expect(card.querySelectorAll(".card-identity a")).toHaveLength(1);
     expect(card.querySelector(".card-identity a")?.textContent).toContain("#");
   }
-  const running = cards.find((card) => card.textContent?.includes("In progress"))!;
+  const running = overviewCard(app.document, "acme/api", 128);
+  expect(running.querySelector(".card-state .badge")?.textContent).toBe("In progress");
+  const link = running.querySelector("a.pr-link");
+  expect(link?.getAttribute("target")).toBe("_blank");
+  expect(link?.getAttribute("rel")).toBe("noopener noreferrer");
+  expect(link?.getAttribute("aria-label")).toBe("Open pull request acme/api #128 in a new tab");
   const stop = running.querySelector<HTMLButtonElement>(".card-top-actions .icon-btn");
-  expect(stop?.getAttribute("aria-label")).toContain("Stop review for acme/api #128");
+  expect(stop?.getAttribute("aria-label")).toBe("Stop review for acme/api #128");
   expect(stop?.title).toBe("Stop review");
-  const confirmed = cards.find((card) => card.textContent?.includes("Approved"))!;
+  const confirmed = overviewCard(app.document, "acme/api", 308);
+  expect(confirmed.querySelector(".card-state .badge")?.textContent).toBe("Approved");
+  expect(confirmed.textContent).not.toContain("Review completed.");
+  expect(confirmed.querySelector(".card-reason")).toBeNull();
   const hide = confirmed.querySelector<HTMLButtonElement>(".card-top-actions .icon-btn");
   expect(hide?.getAttribute("aria-label")).toContain("Hide completed card");
   expect(confirmed.querySelector(".card-top-actions .danger")).toBeNull();
 });
 test("dashboard stopped hide requires an observed stop token and waits for durable dismissal before refreshing", async () => {
   const app = await createDashboardApp();
-  const cards = [...app.document.querySelectorAll("#board .card")];
-  const stopped = cards.find((card) => card.textContent?.includes("STOPPED"))!;
+  const stopped = overviewCard(app.document, "acme/cli", 119);
+  expect(stopped.querySelector(".card-state .badge")?.textContent).toBe("STOPPED");
   const hide = stopped.querySelector<HTMLButtonElement>(".card-top-actions .icon-btn");
   expect(hide?.getAttribute("aria-label")).toContain("Hide stopped card for acme/cli #119");
   expect(hide?.getAttribute("aria-label")).not.toContain("undefined");
-  await app.click("#board .card [aria-label^='Hide stopped card']");
+  await app.click('#board .card [aria-label="Hide stopped card for acme/cli #119"]');
   expect(app.preview.state.writes).toContain("hide-stopped:job-stopped-cli-119:stop-token-119");
+  expect(app.document.querySelector(overviewPrLink("acme/cli", 119))).toBeNull();
   expect([...app.document.querySelectorAll("#board .card")].some((card) => card.textContent?.includes("STOPPED"))).toBe(
     false,
   );
@@ -679,7 +718,7 @@ test("dashboard stopped hide requires an observed stop token and waits for durab
     (card) => card.kind === "INACTIVE" && card.tag === "STOPPED",
   )!;
   delete (stoppedCard as { stopToken?: string }).stopToken;
-  app.client.drawCards({ cards: [stoppedCard] });
+  app.client.drawCards({ ...emptyDashboardStatus, cards: [stoppedCard] });
   await app.settle();
   expect(app.document.querySelector("[aria-label^='Hide stopped card']")).toBeNull();
 });
@@ -689,7 +728,8 @@ test("dashboard conflicting cards keep only the accessible red status tag and qu
     card.textContent?.includes("CONFLICTING"),
   );
   expect(conflicts).toHaveLength(1);
-  const card = conflicts[0]!;
+  const card = overviewCard(app.document, "acme/api", 80);
+  expect(card.closest(".lane")?.querySelector("h3")?.textContent).toBe("Queued");
   expect(card.querySelector(".badge.tone-danger")?.textContent).toBe("CONFLICTING");
   expect(card.querySelector(".badge.tone-danger")?.className).not.toContain("verdict-");
   expect(card.textContent).not.toContain("Changes requested");
@@ -697,6 +737,7 @@ test("dashboard conflicting cards keep only the accessible red status tag and qu
   const actions = [...card.querySelectorAll(".card-top-actions .icon-btn")];
   expect(actions).toHaveLength(0);
   expect(card.textContent).not.toContain("Pull request has merge conflicts.");
+  expect(card.querySelector(".card-reason, .reason-box")).toBeNull();
   expect(dashboardStyles).toContain(".chip.verdict-changes");
   expect(dashboardStyles).toContain("--danger");
   expect(dashboardStyles).not.toContain("#4a1f2a");
@@ -712,12 +753,260 @@ test("dashboard PR cards render four static queued status badges", async () => {
   expect(badges).toContain("Approved");
   expect(badges).toContain("Changes requested");
   expect(badges).toContain("Merged without a fix");
-  const queued = [...app.document.querySelectorAll("#board .card")].find((card) =>
-    card.textContent?.includes("Queued for review."),
-  )!;
-  expect(queued.querySelector(".badge")?.className).toContain("tone-ok");
+  const queued = overviewCard(app.document, "acme/cli", 319);
+  expect(queued.querySelector(".badge.tone-ok")?.textContent).toBe("Ready");
   expect(queued.querySelector(".card-actions .ui-select")).not.toBeNull();
 });
+
+test("Overview omits routine queue and publication descriptions, keeping badges and retry times", async () => {
+  const app = await createDashboardApp();
+  const queueRetryAt = "2026-12-10T13:35:00.000Z";
+  const publicationRetryAt = "2026-12-10T14:06:00.000Z";
+  const gates: DashboardQueuedGate[] = [
+    { kind: "NONE", tag: "QUEUED", copy: "Queued for review." },
+    { kind: "CI_RUNNING", tag: "CI RUNNING", copy: "Waiting for CI checks to finish." },
+    {
+      kind: "RATE_LIMITED",
+      tag: "RATE LIMITED",
+      copy: "Retry deferred by the controller.",
+      retryNotBefore: queueRetryAt,
+    },
+    { kind: "RETRYING", tag: "RETRYING", copy: "Runs again after its retry time.", retryNotBefore: queueRetryAt },
+  ];
+  const cases: { item: Exclude<DashboardCard, { kind: "INACTIVE" }>; badge: string; retryAt?: string }[] = [
+    ...gates.map((gate, index) => ({
+      item: {
+        ...overviewTestIdentity(index + 1),
+        kind: "QUEUED" as const,
+        lane: "Queued" as const,
+        gate,
+        tag: gate.tag,
+        copy: gate.copy,
+        ciBypass: true as const,
+      },
+      badge: gate.kind === "CI_RUNNING" ? "CI in progress" : "Ready",
+      ...(gate.retryNotBefore === undefined ? {} : { retryAt: gate.retryNotBefore }),
+    })),
+    {
+      item: {
+        ...overviewTestIdentity(5),
+        kind: "REQUESTED_AWAITING_CI",
+        lane: "Queued",
+        tag: "REVIEW REQUESTED",
+        copy: "Review requested · awaiting CI observation.",
+        ciRunning: false,
+      },
+      badge: "Review requested",
+    },
+    {
+      item: {
+        ...overviewTestIdentity(6),
+        kind: "REQUESTED_AWAITING_ADMISSION",
+        lane: "Queued",
+        tag: "CI OBSERVED",
+        copy: "CI observed · awaiting admission.",
+        ciRunning: false,
+        ciStatus: "PASSED",
+      },
+      badge: "Ready",
+    },
+    {
+      item: {
+        ...overviewTestIdentity(7),
+        kind: "PUBLICATION_RETRYING",
+        lane: "In progress",
+        tag: "PUBLICATION RETRY",
+        copy: "Publication retry is deferred.",
+        retryNotBefore: publicationRetryAt,
+      },
+      badge: "PUBLICATION RETRY",
+      retryAt: publicationRetryAt,
+    },
+    {
+      item: {
+        ...overviewTestIdentity(8),
+        kind: "PUBLICATION_RECONCILING",
+        lane: "In progress",
+        tag: "PUBLICATION RECONCILIATION",
+        copy: "Publication requires reconciliation.",
+        jobId: "job-reconciling",
+        unresolvedPost: true,
+      },
+      badge: "PUBLICATION RECONCILIATION",
+    },
+    {
+      item: {
+        ...overviewTestIdentity(9),
+        kind: "CI_BLOCKED",
+        lane: "Queued",
+        tag: "CI BLOCKED",
+        copy: "CI checks are not authorized for review.",
+        ciStatus: "FAILED",
+      },
+      badge: "CI failed",
+    },
+  ];
+  const items = cases.map(({ item }) =>
+    item.kind === "PUBLICATION_RECONCILING" ? { ...item, environmentLabel: "stale placement" } : item,
+  );
+  app.preview.state.cards.splice(0, app.preview.state.cards.length, ...items);
+  await app.client.refresh(true);
+  await app.click('#board button[aria-label="Show 2 more in Queued"]');
+
+  for (const { item, badge, retryAt } of cases) {
+    const card = overviewCard(app.document, "acme/overview", item.pullRequestNumber);
+    expect(card.closest(".lane")?.querySelector("h3")?.textContent).toBe(item.lane);
+    expect(card.querySelector(".card-state .badge")?.textContent).toBe(badge);
+    expect(card.textContent).not.toContain(item.copy);
+    expect(card.querySelector(".card-reason, .reason-box, .card-environment")).toBeNull();
+    const retry = card.querySelector<HTMLTimeElement>(".metric-note time");
+    if (retryAt) {
+      expect(retry?.dateTime).toBe(retryAt);
+      expect(retry?.parentElement?.textContent).toMatch(/^Retry after \S/);
+    } else {
+      expect(retry).toBeNull();
+    }
+  }
+
+  const retry = overviewCard(app.document, "acme/overview", 8).querySelector<HTMLButtonElement>(
+    '[aria-label="Retry review for acme/overview #8"]',
+  )!;
+  const confirmation = 'dialog[aria-labelledby="confirm-dialog-title"]';
+  retry.click();
+  await app.settle();
+  const dialog = app.document.querySelector(confirmation);
+  expect(dialog?.hasAttribute("open")).toBeTrue();
+  expect(dialog?.querySelector(".dialog-copy")?.textContent).toContain("Retrying may post a second review.");
+  expect(app.preview.state.writes).toEqual([]);
+  await app.click(`${confirmation} .dialog-actions button:first-child`);
+  expect(app.document.activeElement).toBe(retry);
+  expect(app.preview.state.writes).toEqual([]);
+
+  retry.click();
+  await app.settle();
+  await app.click(`${confirmation} .btn-danger`);
+  expect(app.preview.state.writes).toEqual([`retry:job-reconciling:${overviewTestIdentity(8).headSha}`]);
+});
+
+test("Overview keeps running placement beside the badge and omits it when unassigned", async () => {
+  const app = await createDashboardApp();
+  const local = app.preview.state.cards.find((item) => item.kind === "RUNNING" && item.pullRequestNumber === 128);
+  const remote = app.preview.state.cards.find((item) => item.kind === "RUNNING" && item.pullRequestNumber === 76);
+  if (local?.kind !== "RUNNING" || remote?.kind !== "RUNNING" || remote.updatedAt === undefined) {
+    throw new Error("Missing running review fixtures");
+  }
+  const longRepository = "snowykr/kadai-calendar-with-an-unusually-long-repository-name";
+  const longPlacement = "ssh-remoteexecutionworkerwithanintentionallylongunbrokenplacementlabel";
+  const items: DashboardCard[] = [
+    { ...local, environmentLabel: "Local" },
+    {
+      ...remote,
+      repositoryId: longRepository,
+      repositoryLabel: longRepository,
+      pullRequestUrl: `https://github.com/${longRepository}/pull/76`,
+      environmentLabel: longPlacement,
+    },
+    {
+      ...overviewTestIdentity(77),
+      kind: "RUNNING",
+      lane: "In progress",
+      tag: "IN PROGRESS",
+      copy: "Review is running.",
+      claimEpoch: "epoch-overview-77",
+      updatedAt: remote.updatedAt,
+    },
+  ];
+  app.client.drawCards({ ...emptyDashboardStatus, cards: items });
+  for (const [repository, number, placement] of [
+    ["acme/api", 128, "Local"],
+    [longRepository, 76, longPlacement],
+    ["acme/overview", 77, null],
+  ] as const) {
+    const card = overviewCard(app.document, repository, number);
+    const header = card.querySelector(".overview-card-head")!;
+    expect(header.querySelector(".overview-card-summary a.pr-link")?.textContent).toBe(`${repository} #${number}`);
+    const badge = header.querySelector(".overview-card-summary .card-state .badge");
+    expect(badge?.textContent).toBe("In progress");
+    if (placement === null) {
+      expect(header.querySelector(".card-environment, .card-top-actions")).toBeNull();
+    } else {
+      expect(badge?.nextElementSibling?.className).toBe("card-environment");
+      expect(badge?.nextElementSibling?.textContent).toBe(placement);
+      expect(header.querySelector(".card-top-actions button")?.getAttribute("aria-label")).toBe(
+        `Stop review for ${repository} #${number}`,
+      );
+    }
+    expect(header.querySelector(".card-meta")).toBeNull();
+    expect(card.querySelector(".card-meta time")).not.toBeNull();
+    expect(card.querySelector(".card-reason")).toBeNull();
+    expect(card.textContent).not.toContain("Review is running.");
+  }
+
+  app.client.drawCards({ ...emptyDashboardStatus, cards: [{ ...local, environmentLabel: "SSH <east>" }] });
+  const label = overviewCard(app.document, "acme/api", 128).querySelector(".card-environment");
+  expect(label?.textContent).toBe("SSH <east>");
+  expect(label?.childElementCount).toBe(0);
+});
+
+test("Overview retains Inactive diagnostics and keeps multiple header actions out of the body", async () => {
+  const app = await createDashboardApp();
+  const failed = overviewCard(app.document, "snowykr/kadai-calendar-with-an-unusually-long-repository-name", 74);
+  expect(failed.querySelector(".card-state .badge")?.textContent).toBe("FAILED");
+  expect(failed.querySelector(".reason-box.error")?.textContent).toContain("Review execution timed out after 30m");
+  expect(failed.querySelector('[aria-label^="Retry review for "]')).not.toBeNull();
+
+  const blocked = overviewCard(app.document, "acme/api", 305);
+  expect(blocked.querySelector(".card-state .badge")?.textContent).toBe("BLOCKED");
+  expect(blocked.querySelector(".reason-box")?.textContent).toContain("Checkout policy blocked analysis");
+  expect(blocked.querySelector(".checkout-policy-notice summary")?.textContent).toBe("Notice reported.");
+  expect(blocked.querySelector(".checkout-policy-notice a")?.getAttribute("href")).toBe(
+    "https://github.com/acme/api/pull/305#pullrequestreview-12345",
+  );
+
+  const stopped = app.preview.state.cards.find((item) => item.kind === "INACTIVE" && item.tag === "STOPPED");
+  if (stopped?.kind !== "INACTIVE") throw new Error("Missing stopped review fixture");
+  const cards: DashboardCard[] = [
+    { ...stopped, retryable: true },
+    {
+      ...overviewTestIdentity(10),
+      kind: "INACTIVE",
+      lane: "Inactive",
+      tag: "CANCELLED",
+      reason: "Superseded by a newer PR head.",
+    },
+    {
+      ...overviewTestIdentity(11),
+      kind: "OWNER_CONFIRMATION",
+      lane: "Inactive",
+      tag: "OWNER CONFIRMATION REQUIRED",
+      copy: "Owner confirmation required; no formal verdict was published.",
+      reasonCode: "findings_unconfirmed",
+      treeId: "tree-unconfirmed",
+      findingCount: 1,
+      createdAt: "2026-12-09T07:00:00.000Z",
+      retryable: false,
+    },
+  ];
+  app.client.drawCards({ ...emptyDashboardStatus, cards });
+  const stoppedCard = overviewCard(app.document, "acme/cli", 119);
+  expect(stoppedCard.querySelector(".card-state .badge")?.textContent).toBe("STOPPED");
+  expect(
+    [...stoppedCard.querySelectorAll(".overview-card-head > .card-top-actions button")].map((button) =>
+      button.getAttribute("aria-label"),
+    ),
+  ).toEqual(["Retry review for acme/cli #119", "Hide stopped card for acme/cli #119"]);
+  const stoppedReason = stoppedCard.querySelector(".reason-box");
+  expect(stoppedReason?.parentElement).toBe(stoppedCard);
+  expect(stoppedReason?.textContent).toBe("Stopped by operator.");
+
+  const cancelled = overviewCard(app.document, "acme/overview", 10);
+  expect(cancelled.querySelector(".card-state .badge")?.textContent).toBe("CANCELLED");
+  expect(cancelled.querySelector(".reason-box")?.textContent).toBe("Superseded by a newer PR head.");
+  const owner = overviewCard(app.document, "acme/overview", 11);
+  expect(owner.querySelector(".card-state .badge")?.textContent).toBe("OWNER CONFIRMATION REQUIRED");
+  expect(owner.querySelector(".card-reason")?.textContent).toBe("No formal verdict was published.");
+});
+
 test("dashboard rejects cross-origin and malformed mutation bodies", async () => {
   const dashboard = handler();
   const crossOrigin = new Request("http://localhost/dashboard/api/cancel", {
@@ -1536,7 +1825,7 @@ test("dashboard exposes strict administration controls and renders the PR card U
   expect(page.indexOf('id="metric-active"')).toBeLessThan(page.indexOf('id="metric-queued"'));
   expect(page.indexOf('id="metric-queued"')).toBeLessThan(page.indexOf('id="metric-completed"'));
   expect(page.indexOf('id="metric-completed"')).toBeLessThan(page.indexOf('id="metric-inactive"'));
-  expect(page).toContain("lane === 'Queued'");
+  expect(page).toContain('id="disabled-environment-drain" role="status" hidden');
   expect(page).toContain("lane === 'Inactive'");
   expect(page).toContain("state.refreshPending");
   expect(page).toContain("renderTypedCard");
@@ -2433,7 +2722,7 @@ test("worker patches distinguish blank capacity, explicit zero, and cleared SSH 
   expect(patch(sshFields, { ...sshRow, connection: { host: "worker", executionMode: "auto" } })).toEqual({});
 });
 
-test("dashboard refresh keeps capacity read-only while updating active cards", async () => {
+test("dashboard refresh keeps capacity read-only and activity independent of the displayed cards", async () => {
   const app = await createDashboardApp();
   expect(app.document.querySelector("#board .board-controls input")).toBeNull();
   expect(app.document.querySelector("#concurrency-status")).toBeNull();
@@ -2442,7 +2731,12 @@ test("dashboard refresh keeps capacity read-only while updating active cards", a
   const summary = app.document.querySelector("#environment-summary")!;
   const before = summary.textContent;
   expect(before).toContain("Review lanes");
-  expect(app.document.querySelector("#metric-active")?.textContent).toBe("2");
+  expect(app.document.querySelector("#metric-active")?.textContent).toBe("5");
+  expect(app.document.querySelector("#metric-queued")?.textContent).toBe("2");
+  const queueLane = [...app.document.querySelectorAll("#board .lane")].find(
+    (lane) => lane.querySelector("h3")?.textContent === "Queued",
+  );
+  expect(queueLane?.querySelector(".lane-count")?.textContent).toBe("4");
 
   app.preview.state.cards.splice(
     0,
@@ -2451,15 +2745,370 @@ test("dashboard refresh keeps capacity read-only while updating active cards", a
   );
   await app.client.refresh(true);
   await app.settle();
-  expect(app.document.querySelector("#metric-active")?.textContent).toBe("0");
+  expect(app.document.querySelector("#metric-active")?.textContent).toBe("5");
   expect(summary.textContent).toBe(before);
 
   app.preview.state.cards.splice(0, app.preview.state.cards.length);
   await app.client.refresh(true);
   await app.settle();
-  expect(app.document.querySelector("#metric-active")?.textContent).toBe("0");
+  expect(app.document.querySelector("#metric-active")?.textContent).toBe("5");
+  expect(app.document.querySelector("#metric-queued")?.textContent).toBe("0");
   expect(app.document.querySelector("#message")?.textContent).toBe("");
 });
+test("overview separates six active reviews from five queued retries and clears WSL's drain banner", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const repository: RepositoryConfig = {
+      id: "activity-repo",
+      provider: "github",
+      externalId: "acme/widget",
+      owner: "acme",
+      name: "widget",
+      defaultBranch: "main",
+      enabled: true,
+      requirePassedCi: false,
+    };
+    seedRepositories(repositories, [repository]);
+    const environment = repositories.computeEnvironments;
+    setLocalLaneLimit(repositories, 4);
+    const wsl = environment.add({
+      label: "WSL",
+      laneLimit: 20,
+      priority: 10,
+      connection: { host: "fixture-worker", executionMode: "wsl", wslDistribution: "Ubuntu" },
+    });
+    const keyBytes = Buffer.concat([
+      Buffer.from([0, 0, 0, 11]),
+      Buffer.from("ssh-ed25519"),
+      Buffer.from([0, 0, 0, 32]),
+      Buffer.alloc(32, 7),
+    ]);
+    const fingerprint = `SHA256:${createHash("sha256").update(keyBytes).digest("base64").replace(/=+$/, "")}`;
+    expect(
+      environment.recordHostKeyCandidate(wsl.id, wsl.revision, {
+        publicKey: `ssh-ed25519 ${keyBytes.toString("base64")}`,
+        fingerprint,
+      }),
+    ).toBeTrue();
+    const approved = environment.approveHostKey(wsl.id, wsl.revision, fingerprint);
+    const agentId = "fixture-agent";
+    const agentIncarnation = "fixture-incarnation";
+    expect(
+      environment.recordObservation(wsl.id, {
+        configurationRevision: approved.revision,
+        agentId,
+        agentIncarnation,
+        status: "ready",
+        ready: true,
+        compatible: true,
+        reconciled: true,
+        effectiveExecutionMode: "wsl",
+        effectiveWslDistribution: "Ubuntu",
+        heartbeatAt: new Date().toISOString(),
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      }),
+    ).toBeTrue();
+    const head = (number: number) => number.toString(16).padStart(40, "a");
+    const baseSha = "b".repeat(40);
+    const enqueue = (number: number) => {
+      const job = repositories.recordCiAndEnqueue(
+        repository.id,
+        number,
+        head(number),
+        "PASSED",
+        undefined,
+        reviewJobIdentity(baseSha, repository),
+      );
+      if (!job) throw new Error(`Expected queued review for PR ${number}`);
+      return job.id;
+    };
+    const claim = (number: number, environmentId: string) => {
+      const job = repositories.claimNextReviewJob();
+      expect(job).toMatchObject({ pullRequestNumber: number, environmentId });
+      if (!job?.claimToken) throw new Error(`Expected a claim for PR ${number}`);
+      return { id: job.id, claimToken: job.claimToken };
+    };
+    const descriptorDigest = "f".repeat(64);
+    const start = ({ claimToken }: ReturnType<typeof claim>) => {
+      expect(environment.transitionReservation(claimToken, "RESERVED", "DISPATCHING", { descriptorDigest })).toBeTrue();
+      expect(environment.transitionReservation(claimToken, "DISPATCHING", "RUNNING")).toBeTrue();
+    };
+    const existing = [1, 2].map((number) => {
+      enqueue(number);
+      const job = claim(number, wsl.id);
+      start(job);
+      return job;
+    });
+    const gateway = {
+      getPullRequest: async ({ number }: { number: number }) => ({
+        number,
+        headRefOid: head(number),
+        baseRefOid: baseSha,
+        baseRefName: "main",
+        title: "Test pull request",
+        body: "Fixture description",
+        authorLogin: "author",
+        requestedReviewers: [],
+        state: "OPEN",
+        isDraft: false,
+        mergeable: "MERGEABLE",
+      }),
+      getPullRequestChecks: async () => [],
+    } as unknown as GhGateway;
+    const api = createProductionRepositoryCliApi({
+      config: { providers: {} },
+      repositories,
+      gateway,
+      webhookUrl: "",
+      webhookSecret: "",
+    });
+    const dashboard = handler(
+      createDashboardControls(repositories, api, {} as Parameters<typeof createDashboardControls>[2]),
+    );
+    const request = (path: string, init: RequestInit = {}) => {
+      const headers = new Headers(init.headers);
+      headers.set("authorization", auth);
+      return dashboard(new Request(`http://localhost${path}`, { ...init, headers }));
+    };
+    const post = (path: string, body: unknown) =>
+      request(path, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+    const app = await createDashboardApp();
+    app.hooks.push((path, init) =>
+      path === "/dashboard/api/status" || path === "/dashboard/api/environments" ? request(path, init) : undefined,
+    );
+    const metric = (id: string) => app.document.querySelector(`#metric-${id}`)?.textContent;
+    const banner = app.document.querySelector<HTMLElement>("#disabled-environment-drain")!;
+    const refresh = () => app.client.refresh(true);
+    await refresh();
+    expect(metric("active")).toBe("2");
+    expect(banner.hidden).toBeTrue();
+
+    expect(
+      (
+        await post("/dashboard/api/environments", {
+          action: "update",
+          id: wsl.id,
+          expectedRevision: approved.revision,
+          patch: { enabled: false },
+        })
+      ).status,
+    ).toBe(200);
+    await refresh();
+    expect(metric("active")).toBe("2");
+    expect(banner.hidden).toBeFalse();
+    expect(banner.querySelector("p")?.textContent).toBe(
+      "WSL disabled · No new reviews will be assigned. 2 existing reviews are still running.",
+    );
+    const local = [3, 4, 5, 6].map((number) => {
+      enqueue(number);
+      const job = claim(number, "local");
+      start(job);
+      return job;
+    });
+    for (const number of [7, 8, 9, 10, 11]) {
+      const jobId = enqueue(number);
+      expect(repositories.cancelDashboardJob(jobId, "cancelled_by_dashboard").outcome).toBe("cancelled");
+      expect((await post("/dashboard/api/retry", { jobId })).status).toBe(202);
+    }
+    const retry = repositories.getActiveReviewJobForHead(repository.id, 7, head(7));
+    if (!retry) throw new Error("Expected queued retry");
+    expect(repositories.setReviewPriority(retry.id, 100)).toBe("updated");
+    expect(repositories.claimNextReviewJob()).toBeNull();
+    const status = await (await request("/dashboard/api/status")).json();
+    expect(status.reviewActivity).toEqual({
+      ...emptyDashboardStatus.reviewActivity,
+      runningOnEnabled: 4,
+      runningOnDisabled: [{ environmentId: wsl.id, label: "WSL", count: 2 }],
+    });
+    expect(status.queueDepth).toBe(5);
+    expect(status.cards.find((card: { jobId?: string }) => card.jobId === retry.id)?.kind).toBe("QUEUED");
+    await refresh();
+    expect(metric("active")).toBe("6");
+    expect(metric("active-note")).toBe("4 on enabled workers + 2 continuing on disabled workers");
+    expect(metric("queued")).toBe("5");
+
+    for (const [index, job] of existing.entries()) {
+      if (index === 0) {
+        expect(environment.transitionReservation(job.claimToken, "RUNNING", "RESULT_ACCEPTED")).toBeTrue();
+        await refresh();
+        expect(metric("active")).toBe("5");
+        expect(metric("active-note")).toContain("Not counted: 1 finishing after execution");
+      }
+      expect(
+        environment.recordReservationDrain(job.claimToken, {
+          environmentId: wsl.id,
+          agentId,
+          agentIncarnation,
+          descriptorDigest,
+          evidence: "supervisor_drained",
+        }),
+      ).toBeTrue();
+      repositories.completeReviewJob(job.id, job.claimToken, "APPROVED", {});
+      await refresh();
+      expect(metric("active")).toBe(String(5 - index));
+      expect(metric("queued")).toBe("5");
+      expect(banner.hidden).toBe(index === 1);
+      expect(banner.querySelector("p")?.textContent).toBe(
+        index === 0 ? "WSL disabled · No new reviews will be assigned. 1 existing review is still running." : "",
+      );
+    }
+    await app.client.refreshEnvironments(true);
+    expect(
+      app.document.querySelector<HTMLInputElement>('[aria-label="Accept new reviews for WSL"]')?.checked,
+    ).toBeFalse();
+
+    const drained = local[0]!;
+    expect(environment.releaseReservation(drained.claimToken, "drained")).toBeTrue();
+    repositories.completeReviewJob(drained.id, drained.claimToken, "APPROVED", {});
+    const claimedRetry = claim(7, "local");
+    expect(claimedRetry.id).toBe(retry.id);
+    await refresh();
+    expect(metric("active")).toBe("3");
+    expect(metric("active-note")).toContain("Not counted: 1 starting");
+    expect(metric("queued")).toBe("4");
+    start(claimedRetry);
+    await refresh();
+    expect(metric("active")).toBe("4");
+    expect(metric("queued")).toBe("4");
+  } finally {
+    database.close();
+  }
+});
+
+test("dashboard queue and activity share a snapshot across a concurrent claim", () => {
+  const directory = mkdtempSync(join(tmpdir(), "parang-dashboard-snapshot-"));
+  const path = join(directory, "state.sqlite");
+  const reader = new ParangDatabase(path);
+  const writer = ParangDatabase.openExisting(path);
+  try {
+    expect(reader.sqlite.query("PRAGMA journal_mode").get()).toEqual({ journal_mode: "wal" });
+    writer.sqlite.exec("PRAGMA busy_timeout = 0");
+    const dashboard = new Repositories(reader);
+    const worker = new Repositories(writer);
+    const repository: RepositoryConfig = {
+      id: "repo",
+      provider: "github",
+      externalId: "acme/widget",
+      owner: "acme",
+      name: "widget",
+      defaultBranch: "main",
+      enabled: true,
+    };
+    seedRepositories(worker, [repository]);
+    markLocalReady(worker);
+    const queued = worker.recordCiAndEnqueue(
+      repository.id,
+      1,
+      "a".repeat(40),
+      "PASSED",
+      undefined,
+      reviewJobIdentity("b".repeat(40), repository),
+    );
+    if (!queued) throw new Error("Expected a queued review");
+
+    const query = reader.sqlite.query.bind(reader.sqlite);
+    let writerFinished = false;
+    const activityBoundary = spyOn(reader.sqlite, "query").mockImplementation(
+      <Row, Params extends SQLQueryBindings | SQLQueryBindings[]>(sql: string) => {
+        if (sql.startsWith("WITH live_claims AS (")) {
+          // The queue has already been read; commit the claim before the real activity query runs.
+          expect(worker.claimNextReviewJob()).toMatchObject({ id: queued.id, state: "RUNNING" });
+          expect(writer.sqlite.inTransaction).toBeFalse();
+          writerFinished = true;
+        }
+        return query<Row, Params>(sql);
+      },
+    );
+    try {
+      const first = dashboard.dashboardStatus();
+      expect(writerFinished).toBeTrue();
+      expect(first.queueDepth).toBe(1);
+      expect(first.jobs).toMatchObject([{ id: queued.id, state: "QUEUED" }]);
+      expect(first.reviewActivity).toEqual(emptyDashboardStatus.reviewActivity);
+    } finally {
+      activityBoundary.mockRestore();
+    }
+
+    expect(reader.sqlite.inTransaction).toBeFalse();
+    const next = dashboard.dashboardStatus();
+    expect(next.queueDepth).toBe(0);
+    expect(next.jobs).toMatchObject([{ id: queued.id, state: "RUNNING" }]);
+    expect(next.reviewActivity).toEqual({ ...emptyDashboardStatus.reviewActivity, starting: 1 });
+  } finally {
+    writer.close();
+    reader.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+}, 15_000);
+
+test("dashboard activity excludes preparation, uncertain stop, drained and unplaced claims", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const repository: RepositoryConfig = {
+      id: "repo",
+      provider: "github",
+      externalId: "acme/widget",
+      owner: "acme",
+      name: "widget",
+      defaultBranch: "main",
+      enabled: true,
+    };
+    seedRepositories(repositories, [repository]);
+    markLocalReady(repositories);
+    const environment = repositories.computeEnvironments;
+    const activity = () => repositories.dashboardStatus().reviewActivity;
+    const empty = emptyDashboardStatus.reviewActivity;
+    expect(
+      repositories.recordCiAndEnqueue(
+        repository.id,
+        1,
+        "a".repeat(40),
+        "PASSED",
+        undefined,
+        reviewJobIdentity("b".repeat(40), repository),
+      ),
+    ).not.toBeNull();
+    const claimed = repositories.claimNextReviewJob();
+    if (!claimed?.claimToken) throw new Error("Expected a current claim");
+    const token = claimed.claimToken;
+    const descriptorDigest = "e".repeat(64);
+    expect(activity()).toEqual({ ...empty, starting: 1 });
+    expect(environment.transitionReservation(token, "RESERVED", "DISPATCHING", { descriptorDigest })).toBeTrue();
+    expect(activity()).toEqual({ ...empty, starting: 1 });
+    expect(environment.transitionReservation(token, "DISPATCHING", "UNRESOLVED")).toBeTrue();
+    expect(activity()).toEqual({ ...empty, unresolved: 1 });
+    expect(environment.transitionReservation(token, "UNRESOLVED", "RUNNING")).toBeTrue();
+    expect(activity()).toEqual({ ...empty, runningOnEnabled: 1 });
+
+    const { lease_expires_at: lease } = database.sqlite
+      .query<{ lease_expires_at: string }, [string]>("SELECT lease_expires_at FROM review_jobs WHERE id = ?")
+      .get(claimed.id)!;
+    const setLease = database.sqlite.query("UPDATE review_jobs SET lease_expires_at = ? WHERE id = ?");
+    setLease.run("2000-01-01T00:00:00.000Z", claimed.id);
+    expect(activity()).toEqual({ ...empty, unresolved: 1 });
+    setLease.run(lease, claimed.id);
+    expect(environment.transitionReservation(token, "RUNNING", "CANCELLING")).toBeTrue();
+    expect(activity()).toEqual({ ...empty, unresolved: 1 });
+    expect(environment.releaseReservation(token, "drained")).toBeTrue();
+    expect(activity()).toEqual({ ...empty, finishing: 1 });
+
+    // Model an old unplaced claim, then a publication-only claim; neither owns a compute slot.
+    database.sqlite.query("DELETE FROM compute_environment_reservations WHERE claim_token = ?").run(token);
+    database.sqlite.query("UPDATE review_runs SET environment_id = NULL WHERE id = ?").run(token);
+    expect(activity()).toEqual({ ...empty, unplaced: 1 });
+    database.sqlite.query("UPDATE review_runs SET phase = 'publication_recovery' WHERE id = ?").run(token);
+    expect(activity()).toEqual({ ...empty, publicationRecovery: 1 });
+  } finally {
+    database.close();
+  }
+});
+
 test("dashboard DOM refresh forces mutation updates while passive polling stays deferred", async () => {
   const page = await (
     await handler()(new Request("http://localhost/dashboard", { headers: { authorization: auth } }))
@@ -2537,7 +3186,9 @@ test("dashboard client script remains syntactically valid", async () => {
 });
 test("dashboard DOM stop dialog restores the initiating control focus", async () => {
   const app = await createDashboardApp();
-  const stop = app.document.querySelector<HTMLButtonElement>(".card-top-actions .icon-btn[aria-label^='Stop review']")!;
+  const stop = overviewCard(app.document, "acme/api", 128).querySelector<HTMLButtonElement>(
+    'button[aria-label="Stop review for acme/api #128"]',
+  )!;
   stop.focus();
   stop.click();
   await app.settle();
@@ -2545,6 +3196,7 @@ test("dashboard DOM stop dialog restores the initiating control focus", async ()
   expect(dialog.open).toBeTrue();
   expect(app.document.activeElement?.id).toBe("stop-close");
   expect(dialog.textContent).toContain("Stop review acme/api #128?");
+  expect(dialog.textContent).toContain("Only the displayed execution attempt will be stopped.");
   dialog.dispatchEvent(new app.window.Event("cancel", { cancelable: true }));
   await app.settle();
   expect(dialog.open).toBeFalse();
@@ -2699,12 +3351,13 @@ test("dashboard execution API allowlists results and timestamps without exposing
 
 test("dashboard renders the merged-without-fix exception in Inactive", async () => {
   const app = await createDashboardApp();
-  const inactive = [...app.document.querySelectorAll("#board .lane")].find((lane) =>
-    lane.textContent?.includes("Inactive"),
-  )!;
-  const merged = [...inactive.querySelectorAll(".card")].find((card) =>
-    card.textContent?.includes("Merged without a fix"),
-  )!;
+  const inactive = [...app.document.querySelectorAll("#board .lane")].find(
+    (lane) => lane.querySelector("h3")?.textContent === "Inactive",
+  );
+  if (!inactive) throw new Error("missing Inactive lane");
+  const merged = overviewCard(app.document, "acme/cli", 305);
+  expect(merged.closest(".lane")).toBe(inactive);
+  expect(merged.querySelector(".card-reason")).toBeNull();
   expect(merged.querySelector(".badge.tone-merged")?.textContent).toBe("Merged without a fix");
   expect(merged.querySelector(".badge.tone-ok")).toBeNull();
   expect(merged.textContent).toContain("Submitted");
@@ -2855,6 +3508,7 @@ test("dashboard distinguishes observed terminal CI from an unobserved request", 
         },
       ],
       queueDepth: 0,
+      reviewActivity: emptyDashboardStatus.reviewActivity,
     }),
   });
   const response = await dashboard(

@@ -1025,8 +1025,11 @@ test("worker preserves interrupted materialization on restart and reclaims live 
     await writeFile(
       materializerFixturePath,
       `
-import { writeFileSync } from "node:fs";
-writeFileSync(process.env.READY!, process.cwd());
+import { renameSync, writeFileSync } from "node:fs";
+const ready = process.env.READY!;
+const staged = ready + ".tmp";
+writeFileSync(staged, process.cwd());
+renameSync(staged, ready);
 setInterval(() => {}, 1_000);
 `,
     );
@@ -2449,6 +2452,98 @@ function sealReview(repositories: Repositories, job: ReviewJob) {
   });
   return { publication, action, body };
 }
+
+test.each([
+  ["local", "confirmed"],
+  ["local", "expired"],
+  ["remote", "confirmed"],
+  ["remote", "expired"],
+] as const)("%s final heartbeat classifies %s claim", async (environment, scenario) => {
+  const f = fixture();
+  if (environment === "remote") {
+    setLocalLaneLimit(f.control, 0);
+    readyRemote(f.control);
+  }
+  const queued = enqueue(f.control);
+  const started = Promise.withResolvers<ReviewJob>();
+  const execution = Promise.withResolvers<ReviewExecution>();
+  const aborted = Promise.withResolvers<string>();
+  const diagnostics: unknown[] = [];
+  let executions = 0;
+  const stop = startReviewWorkerLifecycle(f.worker, {
+    executeReview: async (job) => {
+      executions += 1;
+      started.resolve(job);
+      return execution.promise;
+    },
+    abortReviewJob: (_token, reason) => aborted.resolve(reason),
+    diagnose: ({ error }) => diagnostics.push(error),
+    reviewHeartbeatIntervalMs: 2,
+    reviewPollIntervalMs: 60_000,
+    leaseReconciliationIntervalMs: 60_000,
+  });
+  try {
+    const job = await barrier(started.promise);
+    expect(job.environmentId === "local").toBe(environment === "local");
+    if (scenario === "confirmed") {
+      const { action, publication, body } = sealReview(f.control, job);
+      const reservation = f.control.reservePublicationIntentV2(action.intentId, action.actionId, {
+        jobId: job.id,
+        jobEpoch: job.evidenceEpoch!,
+        jobClaimToken: job.claimToken!,
+      });
+      expect(reservation).not.toBeNull();
+      expect(
+        f.control.fencePublicationV2({
+          ...action,
+          actionKey: publicationActionKeyV2(publication),
+          bodyDigest: publicationBodyDigestV2(body),
+          publisherUserId: "101",
+          publisherHost: "github.com",
+          claimToken: reservation!.claimToken,
+          target: "formal_review",
+        }),
+      ).toBeTrue();
+      expect(
+        f.control.confirmPublicationPostV2({
+          ...action,
+          publicationTarget: "formal_review",
+          review: {
+            reviewId: 555,
+            reviewHeadSha: job.headSha,
+            reviewState: "APPROVED",
+            submittedAt: new Date().toISOString(),
+          },
+        }),
+      ).toBeTrue();
+    } else {
+      f.controlDb.sqlite
+        .query("UPDATE review_jobs SET lease_expires_at = ? WHERE id = ?")
+        .run("2000-01-01T00:00:00.000Z", job.id);
+    }
+    expect(await barrier(aborted.promise)).toBe(
+      scenario === "confirmed" ? "review claim revoked" : "review lease expired",
+    );
+    expect(diagnostics.map(String)).toEqual(
+      scenario === "confirmed" ? [] : [`Error: Review job ${job.id} lease expired`],
+    );
+    execution.resolve({ verdict: "APPROVED", detail: {} });
+    await stop();
+    expect(executions).toBe(1);
+    if (scenario === "confirmed") {
+      expect(
+        f.controlDb.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(queued.id),
+      ).toEqual({ state: "COMPLETED", completion_code: "completed_publication" });
+      expect(f.control.claimNextReviewJob()).toBeNull();
+    }
+  } finally {
+    execution.resolve({ verdict: "APPROVED", detail: {} });
+    await stop();
+    f.controlDb.close();
+    f.workerDb.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
 
 test("environment placement keeps job priority and skips offline hosts and occupied physical reservations", () => {
   const f = fixture();

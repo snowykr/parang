@@ -397,6 +397,15 @@ export interface RemoteReviewDrainConvergence {
   readonly agentIncarnation: string;
   readonly descriptorDigest: string;
   readonly evidence: "supervisor_drained" | "not_started";
+  readonly admissionReceipt?: {
+    readonly attemptId: string;
+    readonly descriptorDigest: string;
+    readonly environmentId: string;
+    readonly agentId: string;
+    readonly agentIncarnation: string;
+    readonly decision: "admitted" | "never_admit";
+    readonly closedNoResult: boolean;
+  };
   /** Explicit retained-result absence from drained inventory or a durable unknown-attempt fence. */
   readonly noResult: boolean;
 }
@@ -901,6 +910,11 @@ export interface DashboardWaitingCi {
 }
 export type CompletedReviewStatus = "RESOLVED" | "STALE" | "MERGED";
 export type CompletedReviewState = "APPROVED" | "CHANGES_REQUESTED" | "COMMENTED";
+/** Allowlisted first failure for one execution, independent of its eventual disposition. */
+export interface DashboardFirstFailure {
+  readonly stage: string;
+  readonly reason: string;
+}
 /** Public per-attempt execution history; no claim or controller-session authority. */
 export interface DashboardReviewExecution {
   readonly jobId: string;
@@ -918,6 +932,7 @@ export interface DashboardReviewExecution {
   readonly finishedAt?: string;
   readonly cancellable: boolean;
   readonly outcomeCode?: string;
+  readonly firstFailure?: DashboardFirstFailure;
   readonly summary: string;
   readonly result?: {
     readonly reviewState: CompletedReviewState;
@@ -972,6 +987,8 @@ export interface DashboardCardBase {
   readonly unresolvedPost?: boolean;
   /** Durable publication boundary state, when publication rather than request admission owns the card. */
   readonly publicationState?: PublicationIntentState;
+  /** First failure of the displayed attempt, absent when not recorded. */
+  readonly firstFailure?: DashboardFirstFailure;
 }
 
 /** A PR notice shows at most this many failing check names, each at most this many characters. */
@@ -1281,6 +1298,8 @@ export interface DashboardRunningCard extends DashboardCardBase {
   readonly tag: "IN PROGRESS";
   readonly copy: "Review is running.";
   readonly claimEpoch: string;
+  /** Display label for the current placement, not proof that execution started. */
+  readonly environmentLabel?: string;
 }
 
 export interface DashboardPublicationReconcilingCard extends DashboardCardBase {
@@ -1447,6 +1466,21 @@ export interface CompletedReviewObservation {
   readonly submittedAt?: string;
   readonly observedAt?: string;
 }
+export interface DashboardReviewActivity {
+  /** Only current executions with a confirmed start, excluding preparation and settlement. */
+  readonly runningOnEnabled: number;
+  readonly runningOnDisabled: readonly {
+    readonly environmentId: string;
+    readonly label: string;
+    readonly count: number;
+  }[];
+  readonly starting: number;
+  readonly unresolved: number;
+  readonly finishing: number;
+  readonly publicationRecovery: number;
+  readonly unplaced: number;
+}
+
 export interface DashboardStatus {
   /** Exactly one typed card per projected repository/pull-request identity. */
   readonly cards: readonly DashboardCard[];
@@ -1456,6 +1490,7 @@ export interface DashboardStatus {
   readonly completedReviews: readonly DashboardCompletedReview[];
   /** Current verified review requests with no higher-precedence evidence yet. */
   readonly requested: readonly DashboardRequestedReview[];
+  readonly reviewActivity: DashboardReviewActivity;
   readonly queueDepth: number;
 }
 
