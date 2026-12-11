@@ -42,8 +42,11 @@ interface Remote {
   remoteHead?: string;
   /** Head of every PR read after the first one: drift inside the coherent read. */
   headAfterFirstRead?: string;
+  /** Head returned from the third PR GET onward, after inner CI confirmation. */
+  headAfterSecondRead?: string;
   /** Exact head returned by CI independently of a subsequent PR read. */
   checksHead?: string;
+  checksError?: boolean;
   readonly failing: boolean;
   /** Every PR read is rate-limited, once this other PR has been read twice. */
   limited?: { readonly after?: number };
@@ -74,9 +77,11 @@ async function world(pulls: Record<number, Remote>) {
   const headOf = (number: number) => {
     const pull = pulls[number]!;
     const count = reads.get(number) ?? 0;
-    return count > 0 && pull.headAfterFirstRead !== undefined
-      ? pull.headAfterFirstRead
-      : (pull.remoteHead ?? pull.listedHead);
+    return count > 1 && pull.headAfterSecondRead !== undefined
+      ? pull.headAfterSecondRead
+      : count > 0 && pull.headAfterFirstRead !== undefined
+        ? pull.headAfterFirstRead
+        : (pull.remoteHead ?? pull.listedHead);
   };
   const runner: CommandRunner = async ({ command, args }) => {
     if (command !== "gh") throw new Error(`unexpected command ${command}`);
@@ -132,6 +137,7 @@ async function world(pulls: Record<number, Remote>) {
     if (args[0] === "api" && args[1] === "graphql") {
       const number = Number(args.find((arg) => arg.startsWith("number="))!.slice("number=".length));
       calls.push({ kind: "graphql", number });
+      if (pulls[number]!.checksError) throw new Error("unrelated check read failure");
       const sha = pulls[number]!.checksHead ?? headOf(number);
       return ok({
         data: {
@@ -779,7 +785,8 @@ test("a comment that bumps a PR's updated_at costs a light pass no read and neve
 
 test.each([
   "expected_head_mismatch",
-  "head_drift",
+  "inner_head_drift",
+  "outer_head_drift",
 ] as const)("real batch %s keeps authenticated head while rejecting incoherent CI", async (scenario) => {
   const pull: Remote = { author: "contributor", requested: true, listedHead: head(4), failing: true };
   const w = await world({ 4: pull });
@@ -798,11 +805,13 @@ test.each([
     const before = w.database.sqlite.query("SELECT count(*) AS n FROM ci_snapshots").get();
     if (scenario === "expected_head_mismatch") pull.remoteHead = head(5);
     else {
-      pull.headAfterFirstRead = head(5);
+      if (scenario === "inner_head_drift") pull.headAfterFirstRead = head(5);
+      else pull.headAfterSecondRead = head(5);
       pull.checksHead = head(4);
     }
     const result = await w.runtime.refreshCiBatch!(configured, [{ pullRequestNumber: 4, headSha: head(4) }]);
     expect(result.get(`4:${head(4)}`)).toBeUndefined();
+    expect(w.tally().pr_view).toBe(scenario === "expected_head_mismatch" ? 1 : scenario === "inner_head_drift" ? 2 : 3);
     expect(w.database.sqlite.query("SELECT count(*) AS n FROM ci_snapshots").get()).toEqual(before);
     expect(
       w.database.sqlite
@@ -815,6 +824,19 @@ test.each([
       headSha: head(4),
     });
     expect(w.repositories.claimNextReviewJob()).toBeNull();
+  } finally {
+    w.database.close();
+  }
+});
+
+test("ordinary CI errors are not treated as head drift", async () => {
+  const w = await world({
+    4: { author: "contributor", requested: true, listedHead: head(4), failing: true, checksError: true },
+  });
+  try {
+    await expect(w.runtime.refreshCiBatch!(configured, [{ pullRequestNumber: 4, headSha: head(4) }])).rejects.toThrow(
+      "unrelated check read failure",
+    );
   } finally {
     w.database.close();
   }

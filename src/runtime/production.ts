@@ -380,15 +380,20 @@ async function createProductionRoleRuntime(
     pr: { readonly owner: string; readonly repo: string; readonly number: number },
     expectedHeadSha?: string,
     reuseNegativeCheckDiagnostics = false,
+    onHeadRead?: (headSha: string) => void,
   ): Promise<PullRequestChecksObservation> => {
     const explicitGraphQl = repository.ciSource === "graphql_status_check_rollup";
     if (explicitGraphQl && readGateway.getPullRequestGraphQlChecks === undefined)
       throw new Error("Explicit GraphQL CI source is unavailable");
     try {
       const checks = explicitGraphQl
-        ? await readGateway.getPullRequestGraphQlChecks!(pr, expectedHeadSha)
-        : await (readGateway.getPullRequestRestChecks?.(pr, expectedHeadSha, reuseNegativeCheckDiagnostics) ??
-            readGateway.getPullRequestChecks(pr, expectedHeadSha));
+        ? await readGateway.getPullRequestGraphQlChecks!(pr, expectedHeadSha, onHeadRead)
+        : await (readGateway.getPullRequestRestChecks?.(
+            pr,
+            expectedHeadSha,
+            reuseNegativeCheckDiagnostics,
+            onHeadRead,
+          ) ?? readGateway.getPullRequestChecks(pr, expectedHeadSha, onHeadRead));
       options.metrics?.api("pr_check_observation", "success");
       return checks;
     } catch (error) {
@@ -495,13 +500,15 @@ async function createProductionRoleRuntime(
   ): Promise<CoherentPullRequestObservation & { readonly mergeabilityObservedAt?: string }> => {
     const authority = captureQueuedCiRefreshAuthority(repository, pullRequestNumber, expectedHeadSha);
     const pr = { owner: repository.owner, repo: repository.name, number: pullRequestNumber };
+    let observedHead: string | undefined;
     const observe = async (target: typeof pr, expected: string | undefined): Promise<PullRequestChecksObservation> =>
       checks === "skip"
         ? Object.freeze([])
-        : observeChecks(readGateway, repository, target, expected, checks === "reuse_negative");
+        : observeChecks(readGateway, repository, target, expected, checks === "reuse_negative", (sha) => {
+            observedHead = sha;
+          });
     try {
       if (readGateway.getCoherentPullRequestObservation !== undefined) {
-        let observedHead: string | undefined;
         return await dashboardHeadRead(
           repository.id,
           pullRequestNumber,
@@ -516,48 +523,49 @@ async function createProductionRoleRuntime(
       // Hermetic gateway seams may not expose the concrete helper. Preserve its
       // authenticated read contract locally rather than falling back to a
       // head/base-only observation.
-      const before = await dashboardHeadRead(
+      return await dashboardHeadRead(
         repository.id,
         pullRequestNumber,
-        () => readGateway.getPullRequest(pr),
-        (result) => result.headRefOid,
+        async () => {
+          const before = await readGateway.getPullRequest(pr);
+          observedHead = before.headRefOid;
+          onBaseRead?.(before.baseRefOid);
+          if (before.headRefOid.toLowerCase() !== expectedHeadSha.toLowerCase())
+            throw new CoherentPullRequestObservationError("expected_head_mismatch");
+          if (typeof before.title !== "string" || typeof before.body !== "string")
+            throw new Error("Pull request title and body are required for coherent observation");
+          const description = createDescriptionObservationV1({ title: before.title, body: before.body });
+          const checks = await observe(pr, expectedHeadSha);
+          const after = await readGateway.getPullRequest(pr);
+          observedHead = after.headRefOid;
+          onBaseRead?.(after.baseRefOid);
+          const mergeabilityObservedAt = new Date().toISOString();
+          if (after.headRefOid.toLowerCase() !== before.headRefOid.toLowerCase())
+            throw new CoherentPullRequestObservationError("head_drift");
+          if (
+            after.baseRefOid.toLowerCase() !== before.baseRefOid.toLowerCase() ||
+            after.state !== before.state ||
+            after.isDraft !== before.isDraft ||
+            after.authorLogin.toLowerCase() !== before.authorLogin.toLowerCase() ||
+            typeof after.title !== "string" ||
+            typeof after.body !== "string"
+          ) {
+            throw new Error("Pull request changed while observing CI");
+          }
+          const confirmedDescription = createDescriptionObservationV1({ title: after.title, body: after.body });
+          if (confirmedDescription.observedDescriptionDigest !== description.observedDescriptionDigest)
+            throw new Error("Pull request description changed while observing CI");
+          return {
+            pullRequest: after,
+            checks,
+            description,
+            mergeabilityObservedAt,
+            ...(checks.ciApprovalWaiting === true ? { ciApprovalWaiting: true as const } : {}),
+          };
+        },
+        (result) => result.pullRequest.headRefOid,
+        () => observedHead,
       );
-      onBaseRead?.(before.baseRefOid);
-      if (before.headRefOid.toLowerCase() !== expectedHeadSha.toLowerCase())
-        throw new Error("Pull request head does not match the expected exact SHA");
-      if (typeof before.title !== "string" || typeof before.body !== "string")
-        throw new Error("Pull request title and body are required for coherent observation");
-      const description = createDescriptionObservationV1({ title: before.title, body: before.body });
-      const checks = await observe(pr, expectedHeadSha);
-      const after = await dashboardHeadRead(
-        repository.id,
-        pullRequestNumber,
-        () => readGateway.getPullRequest(pr),
-        (result) => result.headRefOid,
-      );
-      onBaseRead?.(after.baseRefOid);
-      const mergeabilityObservedAt = new Date().toISOString();
-      if (
-        after.headRefOid.toLowerCase() !== before.headRefOid.toLowerCase() ||
-        after.baseRefOid.toLowerCase() !== before.baseRefOid.toLowerCase() ||
-        after.state !== before.state ||
-        after.isDraft !== before.isDraft ||
-        after.authorLogin.toLowerCase() !== before.authorLogin.toLowerCase() ||
-        typeof after.title !== "string" ||
-        typeof after.body !== "string"
-      ) {
-        throw new Error("Pull request changed while observing CI");
-      }
-      const confirmedDescription = createDescriptionObservationV1({ title: after.title, body: after.body });
-      if (confirmedDescription.observedDescriptionDigest !== description.observedDescriptionDigest)
-        throw new Error("Pull request description changed while observing CI");
-      return {
-        pullRequest: after,
-        checks,
-        description,
-        mergeabilityObservedAt,
-        ...(checks.ciApprovalWaiting === true ? { ciApprovalWaiting: true as const } : {}),
-      };
     } catch (error) {
       fenceUnresolvedQueuedCiRefresh(authority, error);
       throw error;
