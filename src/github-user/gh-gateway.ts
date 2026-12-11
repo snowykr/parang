@@ -111,7 +111,6 @@ export interface GhGateway {
     pr: PullRequestRef,
     expectedHeadSha?: string,
     onHeadRead?: (headSha: string) => void,
-    typedConfirmationDrift?: boolean,
   ): Promise<PullRequestChecksObservation>;
   getCoherentPullRequestObservation?(
     pr: PullRequestRef,
@@ -132,14 +131,12 @@ export interface GhGateway {
     expectedHeadSha?: string,
     reuseNegativeDiagnostics?: boolean,
     onHeadRead?: (headSha: string) => void,
-    typedConfirmationDrift?: boolean,
   ): Promise<PullRequestChecksObservation>;
   /** Explicit exception path; never used by routine polling. */
   getPullRequestGraphQlChecks?(
     pr: PullRequestRef,
     expectedHeadSha?: string,
     onHeadRead?: (headSha: string) => void,
-    typedConfirmationDrift?: boolean,
   ): Promise<PullRequestChecksObservation>;
   getPullRequestHeads?(
     repository: RepositoryRef,
@@ -316,22 +313,9 @@ export function createGhGateway(
         throw error;
       }
     },
-    async getPullRequestChecks(
-      pr,
-      expectedHeadSha,
-      onHeadRead,
-      typedConfirmationDrift,
-    ): Promise<PullRequestChecksObservation> {
+    async getPullRequestChecks(pr, expectedHeadSha, onHeadRead): Promise<PullRequestChecksObservation> {
       try {
-        return await getPullRequestRestChecks(
-          run,
-          pr,
-          expectedHeadSha,
-          undefined,
-          false,
-          onHeadRead,
-          typedConfirmationDrift,
-        );
+        return await getPullRequestRestChecks(run, pr, expectedHeadSha, undefined, false, onHeadRead);
       } catch (error) {
         const blocked = await tripGate(error);
         if (blocked) throw blocked;
@@ -343,7 +327,6 @@ export function createGhGateway(
       expectedHeadSha,
       reuseNegativeDiagnostics = false,
       onHeadRead,
-      typedConfirmationDrift,
     ): Promise<PullRequestChecksObservation> {
       try {
         return await getPullRequestRestChecks(
@@ -353,7 +336,6 @@ export function createGhGateway(
           negativeCheckDiagnostics,
           reuseNegativeDiagnostics,
           onHeadRead,
-          typedConfirmationDrift,
         );
       } catch (error) {
         const blocked = await tripGate(error);
@@ -361,14 +343,9 @@ export function createGhGateway(
         throw error;
       }
     },
-    async getPullRequestGraphQlChecks(
-      pr,
-      expectedHeadSha,
-      onHeadRead,
-      typedConfirmationDrift,
-    ): Promise<PullRequestChecksObservation> {
+    async getPullRequestGraphQlChecks(pr, expectedHeadSha, onHeadRead): Promise<PullRequestChecksObservation> {
       try {
-        return await getPullRequestGraphQlChecks(run, pr, expectedHeadSha, onHeadRead, typedConfirmationDrift);
+        return await getPullRequestGraphQlChecks(run, pr, expectedHeadSha, onHeadRead);
       } catch (error) {
         const blocked = await tripGate(error);
         if (blocked) throw blocked;

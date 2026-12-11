@@ -809,8 +809,9 @@ test.each([
       else pull.headAfterSecondRead = head(5);
       pull.checksHead = head(4);
     }
-    const result = await w.runtime.refreshCiBatch!(configured, [{ pullRequestNumber: 4, headSha: head(4) }]);
-    expect(result.get(`4:${head(4)}`)).toBeUndefined();
+    const refresh = w.runtime.refreshCiBatch!(configured, [{ pullRequestNumber: 4, headSha: head(4) }]);
+    if (scenario === "inner_head_drift") await expect(refresh).rejects.toThrow("head or base changed");
+    else expect((await refresh).get(`4:${head(4)}`)).toBeUndefined();
     expect(w.tally().pr_view).toBe(scenario === "expected_head_mismatch" ? 1 : scenario === "inner_head_drift" ? 2 : 3);
     expect(w.database.sqlite.query("SELECT count(*) AS n FROM ci_snapshots").get()).toEqual(before);
     expect(
@@ -823,6 +824,60 @@ test.each([
       lane: "Queued",
       headSha: head(4),
     });
+    expect(w.repositories.claimNextReviewJob()).toBeNull();
+  } finally {
+    w.database.close();
+  }
+});
+
+test("inner drift rejects the whole batch without applying a sibling pass, while updating Overview", async () => {
+  const first: Remote = { author: "contributor", requested: true, listedHead: head(3), failing: false };
+  const second: Remote = {
+    author: "contributor",
+    requested: true,
+    listedHead: head(4),
+    failing: true,
+    headAfterFirstRead: head(5),
+    checksHead: head(4),
+  };
+  const w = await world({ 3: first, 4: second });
+  try {
+    for (const number of [3, 4])
+      w.repositories.upsertReviewRequest({
+        repositoryId: configured.id,
+        pullRequestNumber: number,
+        headSha: head(number),
+        source: "poll",
+        requestAuthority: "assignment",
+      });
+    w.repositories.recordCiSnapshot(configured.id, 4, head(4), "FAILED", undefined, false, undefined, configured);
+    expect(w.repositories.dashboardStatus().cards.find((card) => card.pullRequestNumber === 4)).toMatchObject({
+      kind: "CI_BLOCKED",
+      lane: "Inactive",
+    });
+    await expect(
+      w.runtime.refreshCiBatch!(configured, [
+        { pullRequestNumber: 3, headSha: head(3) },
+        { pullRequestNumber: 4, headSha: head(4) },
+      ]),
+    ).rejects.toThrow("head or base changed");
+    expect(w.tally().pr_view).toBe(5);
+    expect(
+      w.database.sqlite.query("SELECT count(*) AS n FROM ci_snapshots WHERE pull_request_number = 3").get(),
+    ).toEqual({ n: 0 });
+    expect(
+      w.database.sqlite.query("SELECT count(*) AS n FROM review_jobs WHERE pull_request_number = 3").get(),
+    ).toEqual({ n: 0 });
+    expect(w.repositories.dashboardStatus().cards.find((card) => card.pullRequestNumber === 4)).toMatchObject({
+      kind: "REQUESTED_AWAITING_CI",
+      lane: "Queued",
+      headSha: head(4),
+    });
+    expect(
+      w.database.sqlite
+        .query("SELECT head_sha FROM dashboard_current_heads WHERE repository_id = ? AND pull_request_number = 4")
+        .get(configured.id),
+    ).toEqual({ head_sha: head(5) });
     expect(w.repositories.claimNextReviewJob()).toBeNull();
   } finally {
     w.database.close();
