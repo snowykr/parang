@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { policyReviewConfigId } from "../src/cli/policy-identity.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { createDashboardHandler } from "../src/http/dashboard.js";
+import { dashboardStyles } from "../src/http/dashboard-styles.js";
 import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { ciAuthorizationFingerprint } from "../src/runtime/production-command.js";
 import { ParangDatabase } from "../src/storage/database.js";
@@ -173,6 +174,33 @@ test("Overview renders the observed author for each lane through filtering and r
   await app.client.refresh(true);
   expect(app.requests).toEqual(["GET /dashboard/api/status"]);
   check();
+});
+
+test("Overview mobile controls align independently of desktop and other toolbars", async () => {
+  const mobileRules = dashboardStyles.split("@media (max-width:767px){")[1]!.split("@media")[0]!;
+  expect(mobileRules).toContain("#manage-workers{margin-left:auto}");
+  expect(mobileRules).toContain(".board-controls{width:100%;margin-left:0;flex-direction:column;align-items:flex-end}");
+  expect(mobileRules).toContain(".board-controls .field-group{width:100%;justify-content:flex-end}");
+  expect(mobileRules).toContain(".board-controls .field-group > div{flex:0 1 200px;min-width:0}");
+  expect(mobileRules).toContain(".board-controls .btn{max-width:100%}");
+
+  const app = await createDashboardApp();
+  await app.client.refresh(true);
+  const controls = app.document.querySelector(".board-controls")!;
+  const triggers = [...controls.querySelectorAll<HTMLButtonElement>(".ui-select-trigger")];
+  expect(triggers.map((trigger) => trigger.getAttribute("aria-label"))).toEqual([
+    "Repository", "Sort pull requests", "Show cards per lane",
+  ]);
+  const clear = controls.querySelector<HTMLButtonElement>(".btn")!;
+  expect(clear.hidden).toBeTrue();
+  triggers[0]!.click();
+  const option = controls.querySelector<HTMLButtonElement>('.ui-select-option[data-value]:not([data-value=""])');
+  expect(option).not.toBeNull();
+  option!.click();
+  expect(clear.hidden).toBeFalse();
+  clear.click();
+  expect(clear.hidden).toBeTrue();
+  expect(app.document.activeElement).toBe(triggers[0]);
 });
 
 test("dashboard preview mutations do not leak to another fixture", () => {
