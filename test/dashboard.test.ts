@@ -20,6 +20,8 @@ import { ComputeEnvironmentStore } from "../src/storage/compute-environments.js"
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import {
+  type DashboardCard,
+  type DashboardQueuedGate,
   makeDescriptionSnapshotKey,
   publicationActionKeyV2,
   publicationBodyDigestV2,
@@ -651,7 +653,28 @@ test("dashboard accepts the external HTTPS origin forwarded by the trusted proxy
   expect(await response.json()).toEqual({ status: "updated" });
 });
 
-test("dashboard restores ordered circular card controls before the PR link", async () => {
+function overviewPrLink(repository: string, number: number): string {
+  return `#board .card a.pr-link[href="https://github.com/${repository}/pull/${number}"]`;
+}
+
+function overviewCard(document: Document, repository: string, number: number): HTMLElement {
+  const card = document.querySelector(overviewPrLink(repository, number))?.closest<HTMLElement>(".card");
+  if (!card) throw new Error(`Missing Overview card for ${repository} #${number}`);
+  return card;
+}
+
+function overviewTestIdentity(number: number) {
+  return {
+    repositoryId: "overview",
+    repositoryLabel: "acme/overview",
+    pullRequestNumber: number,
+    pullRequestUrl: `https://github.com/acme/overview/pull/${number}`,
+    headSha: "a".repeat(40),
+    cancellable: false as const,
+  };
+}
+
+test("dashboard keeps the external PR link and card actions accessible", async () => {
   const app = await createDashboardApp();
   const cards = [...app.document.querySelectorAll("#board .card")];
   expect(cards.length).toBeGreaterThan(0);
@@ -660,24 +683,33 @@ test("dashboard restores ordered circular card controls before the PR link", asy
     expect(card.querySelectorAll(".card-identity a")).toHaveLength(1);
     expect(card.querySelector(".card-identity a")?.textContent).toContain("#");
   }
-  const running = cards.find((card) => card.textContent?.includes("In progress"))!;
+  const running = overviewCard(app.document, "acme/api", 128);
+  expect(running.querySelector(".card-state .badge")?.textContent).toBe("In progress");
+  const link = running.querySelector("a.pr-link");
+  expect(link?.getAttribute("target")).toBe("_blank");
+  expect(link?.getAttribute("rel")).toBe("noopener noreferrer");
+  expect(link?.getAttribute("aria-label")).toBe("Open pull request acme/api #128 in a new tab");
   const stop = running.querySelector<HTMLButtonElement>(".card-top-actions .icon-btn");
-  expect(stop?.getAttribute("aria-label")).toContain("Stop review for acme/api #128");
+  expect(stop?.getAttribute("aria-label")).toBe("Stop review for acme/api #128");
   expect(stop?.title).toBe("Stop review");
-  const confirmed = cards.find((card) => card.textContent?.includes("Approved"))!;
+  const confirmed = overviewCard(app.document, "acme/api", 308);
+  expect(confirmed.querySelector(".card-state .badge")?.textContent).toBe("Approved");
+  expect(confirmed.textContent).not.toContain("Review completed.");
+  expect(confirmed.querySelector(".card-reason")).toBeNull();
   const hide = confirmed.querySelector<HTMLButtonElement>(".card-top-actions .icon-btn");
   expect(hide?.getAttribute("aria-label")).toContain("Hide completed card");
   expect(confirmed.querySelector(".card-top-actions .danger")).toBeNull();
 });
 test("dashboard stopped hide requires an observed stop token and waits for durable dismissal before refreshing", async () => {
   const app = await createDashboardApp();
-  const cards = [...app.document.querySelectorAll("#board .card")];
-  const stopped = cards.find((card) => card.textContent?.includes("STOPPED"))!;
+  const stopped = overviewCard(app.document, "acme/cli", 119);
+  expect(stopped.querySelector(".card-state .badge")?.textContent).toBe("STOPPED");
   const hide = stopped.querySelector<HTMLButtonElement>(".card-top-actions .icon-btn");
   expect(hide?.getAttribute("aria-label")).toContain("Hide stopped card for acme/cli #119");
   expect(hide?.getAttribute("aria-label")).not.toContain("undefined");
-  await app.click("#board .card [aria-label^='Hide stopped card']");
+  await app.click('#board .card [aria-label="Hide stopped card for acme/cli #119"]');
   expect(app.preview.state.writes).toContain("hide-stopped:job-stopped-cli-119:stop-token-119");
+  expect(app.document.querySelector(overviewPrLink("acme/cli", 119))).toBeNull();
   expect([...app.document.querySelectorAll("#board .card")].some((card) => card.textContent?.includes("STOPPED"))).toBe(
     false,
   );
@@ -696,7 +728,8 @@ test("dashboard conflicting cards keep only the accessible red status tag and qu
     card.textContent?.includes("CONFLICTING"),
   );
   expect(conflicts).toHaveLength(1);
-  const card = conflicts[0]!;
+  const card = overviewCard(app.document, "acme/api", 80);
+  expect(card.closest(".lane")?.querySelector("h3")?.textContent).toBe("Queued");
   expect(card.querySelector(".badge.tone-danger")?.textContent).toBe("CONFLICTING");
   expect(card.querySelector(".badge.tone-danger")?.className).not.toContain("verdict-");
   expect(card.textContent).not.toContain("Changes requested");
@@ -704,6 +737,7 @@ test("dashboard conflicting cards keep only the accessible red status tag and qu
   const actions = [...card.querySelectorAll(".card-top-actions .icon-btn")];
   expect(actions).toHaveLength(0);
   expect(card.textContent).not.toContain("Pull request has merge conflicts.");
+  expect(card.querySelector(".card-reason, .reason-box")).toBeNull();
   expect(dashboardStyles).toContain(".chip.verdict-changes");
   expect(dashboardStyles).toContain("--danger");
   expect(dashboardStyles).not.toContain("#4a1f2a");
@@ -719,12 +753,260 @@ test("dashboard PR cards render four static queued status badges", async () => {
   expect(badges).toContain("Approved");
   expect(badges).toContain("Changes requested");
   expect(badges).toContain("Merged without a fix");
-  const queued = [...app.document.querySelectorAll("#board .card")].find((card) =>
-    card.textContent?.includes("Queued for review."),
-  )!;
-  expect(queued.querySelector(".badge")?.className).toContain("tone-ok");
+  const queued = overviewCard(app.document, "acme/cli", 319);
+  expect(queued.querySelector(".badge.tone-ok")?.textContent).toBe("Ready");
   expect(queued.querySelector(".card-actions .ui-select")).not.toBeNull();
 });
+
+test("Overview omits routine queue and publication descriptions, keeping badges and retry times", async () => {
+  const app = await createDashboardApp();
+  const queueRetryAt = "2026-12-10T13:35:00.000Z";
+  const publicationRetryAt = "2026-12-10T14:06:00.000Z";
+  const gates: DashboardQueuedGate[] = [
+    { kind: "NONE", tag: "QUEUED", copy: "Queued for review." },
+    { kind: "CI_RUNNING", tag: "CI RUNNING", copy: "Waiting for CI checks to finish." },
+    {
+      kind: "RATE_LIMITED",
+      tag: "RATE LIMITED",
+      copy: "Retry deferred by the controller.",
+      retryNotBefore: queueRetryAt,
+    },
+    { kind: "RETRYING", tag: "RETRYING", copy: "Runs again after its retry time.", retryNotBefore: queueRetryAt },
+  ];
+  const cases: { item: Exclude<DashboardCard, { kind: "INACTIVE" }>; badge: string; retryAt?: string }[] = [
+    ...gates.map((gate, index) => ({
+      item: {
+        ...overviewTestIdentity(index + 1),
+        kind: "QUEUED" as const,
+        lane: "Queued" as const,
+        gate,
+        tag: gate.tag,
+        copy: gate.copy,
+        ciBypass: true as const,
+      },
+      badge: gate.kind === "CI_RUNNING" ? "CI in progress" : "Ready",
+      ...(gate.retryNotBefore === undefined ? {} : { retryAt: gate.retryNotBefore }),
+    })),
+    {
+      item: {
+        ...overviewTestIdentity(5),
+        kind: "REQUESTED_AWAITING_CI",
+        lane: "Queued",
+        tag: "REVIEW REQUESTED",
+        copy: "Review requested · awaiting CI observation.",
+        ciRunning: false,
+      },
+      badge: "Review requested",
+    },
+    {
+      item: {
+        ...overviewTestIdentity(6),
+        kind: "REQUESTED_AWAITING_ADMISSION",
+        lane: "Queued",
+        tag: "CI OBSERVED",
+        copy: "CI observed · awaiting admission.",
+        ciRunning: false,
+        ciStatus: "PASSED",
+      },
+      badge: "Ready",
+    },
+    {
+      item: {
+        ...overviewTestIdentity(7),
+        kind: "PUBLICATION_RETRYING",
+        lane: "In progress",
+        tag: "PUBLICATION RETRY",
+        copy: "Publication retry is deferred.",
+        retryNotBefore: publicationRetryAt,
+      },
+      badge: "PUBLICATION RETRY",
+      retryAt: publicationRetryAt,
+    },
+    {
+      item: {
+        ...overviewTestIdentity(8),
+        kind: "PUBLICATION_RECONCILING",
+        lane: "In progress",
+        tag: "PUBLICATION RECONCILIATION",
+        copy: "Publication requires reconciliation.",
+        jobId: "job-reconciling",
+        unresolvedPost: true,
+      },
+      badge: "PUBLICATION RECONCILIATION",
+    },
+    {
+      item: {
+        ...overviewTestIdentity(9),
+        kind: "CI_BLOCKED",
+        lane: "Queued",
+        tag: "CI BLOCKED",
+        copy: "CI checks are not authorized for review.",
+        ciStatus: "FAILED",
+      },
+      badge: "CI failed",
+    },
+  ];
+  const items = cases.map(({ item }) =>
+    item.kind === "PUBLICATION_RECONCILING" ? { ...item, environmentLabel: "stale placement" } : item,
+  );
+  app.preview.state.cards.splice(0, app.preview.state.cards.length, ...items);
+  await app.client.refresh(true);
+  await app.click('#board button[aria-label="Show 2 more in Queued"]');
+
+  for (const { item, badge, retryAt } of cases) {
+    const card = overviewCard(app.document, "acme/overview", item.pullRequestNumber);
+    expect(card.closest(".lane")?.querySelector("h3")?.textContent).toBe(item.lane);
+    expect(card.querySelector(".card-state .badge")?.textContent).toBe(badge);
+    expect(card.textContent).not.toContain(item.copy);
+    expect(card.querySelector(".card-reason, .reason-box, .card-environment")).toBeNull();
+    const retry = card.querySelector<HTMLTimeElement>(".metric-note time");
+    if (retryAt) {
+      expect(retry?.dateTime).toBe(retryAt);
+      expect(retry?.parentElement?.textContent).toMatch(/^Retry after \S/);
+    } else {
+      expect(retry).toBeNull();
+    }
+  }
+
+  const retry = overviewCard(app.document, "acme/overview", 8).querySelector<HTMLButtonElement>(
+    '[aria-label="Retry review for acme/overview #8"]',
+  )!;
+  const confirmation = 'dialog[aria-labelledby="confirm-dialog-title"]';
+  retry.click();
+  await app.settle();
+  const dialog = app.document.querySelector(confirmation);
+  expect(dialog?.hasAttribute("open")).toBeTrue();
+  expect(dialog?.querySelector(".dialog-copy")?.textContent).toContain("Retrying may post a second review.");
+  expect(app.preview.state.writes).toEqual([]);
+  await app.click(`${confirmation} .dialog-actions button:first-child`);
+  expect(app.document.activeElement).toBe(retry);
+  expect(app.preview.state.writes).toEqual([]);
+
+  retry.click();
+  await app.settle();
+  await app.click(`${confirmation} .btn-danger`);
+  expect(app.preview.state.writes).toEqual([`retry:job-reconciling:${overviewTestIdentity(8).headSha}`]);
+});
+
+test("Overview keeps running placement beside the badge and omits it when unassigned", async () => {
+  const app = await createDashboardApp();
+  const local = app.preview.state.cards.find((item) => item.kind === "RUNNING" && item.pullRequestNumber === 128);
+  const remote = app.preview.state.cards.find((item) => item.kind === "RUNNING" && item.pullRequestNumber === 76);
+  if (local?.kind !== "RUNNING" || remote?.kind !== "RUNNING" || remote.updatedAt === undefined) {
+    throw new Error("Missing running review fixtures");
+  }
+  const longRepository = "snowykr/kadai-calendar-with-an-unusually-long-repository-name";
+  const longPlacement = "ssh-remoteexecutionworkerwithanintentionallylongunbrokenplacementlabel";
+  const items: DashboardCard[] = [
+    { ...local, environmentLabel: "Local" },
+    {
+      ...remote,
+      repositoryId: longRepository,
+      repositoryLabel: longRepository,
+      pullRequestUrl: `https://github.com/${longRepository}/pull/76`,
+      environmentLabel: longPlacement,
+    },
+    {
+      ...overviewTestIdentity(77),
+      kind: "RUNNING",
+      lane: "In progress",
+      tag: "IN PROGRESS",
+      copy: "Review is running.",
+      claimEpoch: "epoch-overview-77",
+      updatedAt: remote.updatedAt,
+    },
+  ];
+  app.client.drawCards({ ...emptyDashboardStatus, cards: items });
+  for (const [repository, number, placement] of [
+    ["acme/api", 128, "Local"],
+    [longRepository, 76, longPlacement],
+    ["acme/overview", 77, null],
+  ] as const) {
+    const card = overviewCard(app.document, repository, number);
+    const header = card.querySelector(".overview-card-head")!;
+    expect(header.querySelector(".overview-card-summary a.pr-link")?.textContent).toBe(`${repository} #${number}`);
+    const badge = header.querySelector(".overview-card-summary .card-state .badge");
+    expect(badge?.textContent).toBe("In progress");
+    if (placement === null) {
+      expect(header.querySelector(".card-environment, .card-top-actions")).toBeNull();
+    } else {
+      expect(badge?.nextElementSibling?.className).toBe("card-environment");
+      expect(badge?.nextElementSibling?.textContent).toBe(placement);
+      expect(header.querySelector(".card-top-actions button")?.getAttribute("aria-label")).toBe(
+        `Stop review for ${repository} #${number}`,
+      );
+    }
+    expect(header.querySelector(".card-meta")).toBeNull();
+    expect(card.querySelector(".card-meta time")).not.toBeNull();
+    expect(card.querySelector(".card-reason")).toBeNull();
+    expect(card.textContent).not.toContain("Review is running.");
+  }
+
+  app.client.drawCards({ ...emptyDashboardStatus, cards: [{ ...local, environmentLabel: "SSH <east>" }] });
+  const label = overviewCard(app.document, "acme/api", 128).querySelector(".card-environment");
+  expect(label?.textContent).toBe("SSH <east>");
+  expect(label?.childElementCount).toBe(0);
+});
+
+test("Overview retains Inactive diagnostics and keeps multiple header actions out of the body", async () => {
+  const app = await createDashboardApp();
+  const failed = overviewCard(app.document, "snowykr/kadai-calendar-with-an-unusually-long-repository-name", 74);
+  expect(failed.querySelector(".card-state .badge")?.textContent).toBe("FAILED");
+  expect(failed.querySelector(".reason-box.error")?.textContent).toContain("Review execution timed out after 30m");
+  expect(failed.querySelector('[aria-label^="Retry review for "]')).not.toBeNull();
+
+  const blocked = overviewCard(app.document, "acme/api", 305);
+  expect(blocked.querySelector(".card-state .badge")?.textContent).toBe("BLOCKED");
+  expect(blocked.querySelector(".reason-box")?.textContent).toContain("Checkout policy blocked analysis");
+  expect(blocked.querySelector(".checkout-policy-notice summary")?.textContent).toBe("Notice reported.");
+  expect(blocked.querySelector(".checkout-policy-notice a")?.getAttribute("href")).toBe(
+    "https://github.com/acme/api/pull/305#pullrequestreview-12345",
+  );
+
+  const stopped = app.preview.state.cards.find((item) => item.kind === "INACTIVE" && item.tag === "STOPPED");
+  if (stopped?.kind !== "INACTIVE") throw new Error("Missing stopped review fixture");
+  const cards: DashboardCard[] = [
+    { ...stopped, retryable: true },
+    {
+      ...overviewTestIdentity(10),
+      kind: "INACTIVE",
+      lane: "Inactive",
+      tag: "CANCELLED",
+      reason: "Superseded by a newer PR head.",
+    },
+    {
+      ...overviewTestIdentity(11),
+      kind: "OWNER_CONFIRMATION",
+      lane: "Inactive",
+      tag: "OWNER CONFIRMATION REQUIRED",
+      copy: "Owner confirmation required; no formal verdict was published.",
+      reasonCode: "findings_unconfirmed",
+      treeId: "tree-unconfirmed",
+      findingCount: 1,
+      createdAt: "2026-12-09T07:00:00.000Z",
+      retryable: false,
+    },
+  ];
+  app.client.drawCards({ ...emptyDashboardStatus, cards });
+  const stoppedCard = overviewCard(app.document, "acme/cli", 119);
+  expect(stoppedCard.querySelector(".card-state .badge")?.textContent).toBe("STOPPED");
+  expect(
+    [...stoppedCard.querySelectorAll(".overview-card-head > .card-top-actions button")].map((button) =>
+      button.getAttribute("aria-label"),
+    ),
+  ).toEqual(["Retry review for acme/cli #119", "Hide stopped card for acme/cli #119"]);
+  const stoppedReason = stoppedCard.querySelector(".reason-box");
+  expect(stoppedReason?.parentElement).toBe(stoppedCard);
+  expect(stoppedReason?.textContent).toBe("Stopped by operator.");
+
+  const cancelled = overviewCard(app.document, "acme/overview", 10);
+  expect(cancelled.querySelector(".card-state .badge")?.textContent).toBe("CANCELLED");
+  expect(cancelled.querySelector(".reason-box")?.textContent).toBe("Superseded by a newer PR head.");
+  const owner = overviewCard(app.document, "acme/overview", 11);
+  expect(owner.querySelector(".card-state .badge")?.textContent).toBe("OWNER CONFIRMATION REQUIRED");
+  expect(owner.querySelector(".card-reason")?.textContent).toBe("No formal verdict was published.");
+});
+
 test("dashboard rejects cross-origin and malformed mutation bodies", async () => {
   const dashboard = handler();
   const crossOrigin = new Request("http://localhost/dashboard/api/cancel", {
@@ -2904,7 +3186,9 @@ test("dashboard client script remains syntactically valid", async () => {
 });
 test("dashboard DOM stop dialog restores the initiating control focus", async () => {
   const app = await createDashboardApp();
-  const stop = app.document.querySelector<HTMLButtonElement>(".card-top-actions .icon-btn[aria-label^='Stop review']")!;
+  const stop = overviewCard(app.document, "acme/api", 128).querySelector<HTMLButtonElement>(
+    'button[aria-label="Stop review for acme/api #128"]',
+  )!;
   stop.focus();
   stop.click();
   await app.settle();
@@ -2912,6 +3196,7 @@ test("dashboard DOM stop dialog restores the initiating control focus", async ()
   expect(dialog.open).toBeTrue();
   expect(app.document.activeElement?.id).toBe("stop-close");
   expect(dialog.textContent).toContain("Stop review acme/api #128?");
+  expect(dialog.textContent).toContain("Only the displayed execution attempt will be stopped.");
   dialog.dispatchEvent(new app.window.Event("cancel", { cancelable: true }));
   await app.settle();
   expect(dialog.open).toBeFalse();
@@ -3066,12 +3351,13 @@ test("dashboard execution API allowlists results and timestamps without exposing
 
 test("dashboard renders the merged-without-fix exception in Inactive", async () => {
   const app = await createDashboardApp();
-  const inactive = [...app.document.querySelectorAll("#board .lane")].find((lane) =>
-    lane.textContent?.includes("Inactive"),
-  )!;
-  const merged = [...inactive.querySelectorAll(".card")].find((card) =>
-    card.textContent?.includes("Merged without a fix"),
-  )!;
+  const inactive = [...app.document.querySelectorAll("#board .lane")].find(
+    (lane) => lane.querySelector("h3")?.textContent === "Inactive",
+  );
+  if (!inactive) throw new Error("missing Inactive lane");
+  const merged = overviewCard(app.document, "acme/cli", 305);
+  expect(merged.closest(".lane")).toBe(inactive);
+  expect(merged.querySelector(".card-reason")).toBeNull();
   expect(merged.querySelector(".badge.tone-merged")?.textContent).toBe("Merged without a fix");
   expect(merged.querySelector(".badge.tone-ok")).toBeNull();
   expect(merged.textContent).toContain("Submitted");

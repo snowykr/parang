@@ -1281,6 +1281,8 @@ export interface DashboardRunningCard extends DashboardCardBase {
   readonly tag: "IN PROGRESS";
   readonly copy: "Review is running.";
   readonly claimEpoch: string;
+  /** Display label for the current placement, not proof that execution started. */
+  readonly environmentLabel?: string;
 }
 
 export interface DashboardPublicationReconcilingCard extends DashboardCardBase {

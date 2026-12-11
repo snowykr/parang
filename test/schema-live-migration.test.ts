@@ -2615,19 +2615,24 @@ test("v104 leaves existing display rows without an expiry and makes only the com
       });
       expect(sqlite.query("SELECT COUNT(*) AS rows FROM completed_review_snapshots").get()).toEqual({ rows: 2 });
       expect(display(sqlite)).toEqual(committed);
-      // A commit of today's daemon stamps the row.
-      const authority = repositories.captureWaitingMergeabilityAuthority(repositoryId, 7, headSha);
-      if (!authority) throw new Error("expected the migrated request to be a waiting display candidate");
-      expect(
-        repositories.commitWaitingMergeabilityIfCurrent(
-          authority,
-          { headSha, baseSha, mergeability: "CONFLICTING", observedAt },
-          480_000,
-        ),
-      ).toBe("applied");
-      expect(display(sqlite)).toMatchObject([
-        { mergeability: "CONFLICTING", expires_at: new Date(Date.parse(observedAt) + 480_000).toISOString() },
-      ]);
+      // Today's writer consults the current dashboard schema. Keep the historical
+      // fixture available for the exact trigger and undo checks below.
+      withCurrentReaderSchema(migrated, (current) => {
+        const currentRepositories = new Repositories(current);
+        const authority = currentRepositories.captureWaitingMergeabilityAuthority(repositoryId, 7, headSha);
+        if (!authority) throw new Error("expected the migrated request to be a waiting display candidate");
+        expect(
+          currentRepositories.commitWaitingMergeabilityIfCurrent(
+            authority,
+            { headSha, baseSha, mergeability: "CONFLICTING", observedAt },
+            480_000,
+          ),
+        ).toBe("applied");
+        expect(display(current.sqlite)).toMatchObject([
+          { mergeability: "CONFLICTING", expires_at: new Date(Date.parse(observedAt) + 480_000).toISOString() },
+        ]);
+      });
+      expect(display(sqlite)).toEqual(committed);
       notReviewed(sqlite, "v104-differing", "dismissed");
       expect(display(sqlite)).toMatchObject([{ mergeability: null, committed_at: null }]);
       // The expiry is a time or nothing; every write of the row still needs a new cursor.
