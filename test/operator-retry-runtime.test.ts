@@ -4187,6 +4187,58 @@ async function until(condition: () => boolean, ms = 10_000): Promise<void> {
   }
 }
 
+test(
+  "local requeue unwinds an exact attempt held before worktree admission",
+  async () => {
+    const { w, jobId } = await assigned();
+    let entered = false;
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    w.onPullRequestRead = async () => {
+      entered = true;
+      await held;
+    };
+    let aborted = false;
+    const stop = startReviewWorkerLifecycle(w.repositories, {
+      ...w.worker,
+      abortReviewJob: (claim, reason) => {
+        w.worker.abortReviewJob?.(claim, reason);
+        if (reason === "environment requeue requested") aborted = true;
+      },
+      reviewHeartbeatIntervalMs: 20,
+      reviewPollIntervalMs: 5,
+    });
+    try {
+      await stop.startupReady;
+      await until(() => entered);
+      w.database.sqlite.query("UPDATE compute_environments SET enabled=0,revision=revision+1 WHERE id='local'").run();
+      const revision = w.repositories.computeEnvironments.get("local")!.revision;
+      const targets = w.repositories.listEnvironmentRequeueTargets("local");
+      expect(targets).toEqual([{ jobId, attempt: 1, pullRequestNumber: 7 }]);
+      expect(w.repositories.beginEnvironmentRequeue("held-local", "local", revision, targets).items[0]?.state).toBe(
+        "checking",
+      );
+      await until(() => aborted);
+      expect(w.repositories.getEnvironmentRequeue("held-local")?.items[0]?.state).toBe("checking");
+      release();
+      await until(() => w.repositories.getEnvironmentRequeue("held-local")?.items[0]?.state === "requeued");
+      expect(w.counts.launches).toBe(0);
+      expect(w.repositories.computeEnvironments.get("local")).toMatchObject({ running: 0, reserved: 0 });
+      w.database.sqlite.query("UPDATE compute_environments SET enabled=1,revision=revision+1 WHERE id='local'").run();
+      await until(() => w.job(jobId)?.state === "COMPLETED");
+      expect(w.counts.launches).toBe(1);
+      expect(w.posts).toEqual(["APPROVE"]);
+    } finally {
+      release();
+      await stop();
+      w.close();
+    }
+  },
+  T,
+);
+
 for (const sequence of ["Stop then Retry", "a setting changed and changed back"] as const)
   test(
     `${sequence} within one heartbeat: the earlier run is aborted, the new run of the same job publishes once`,

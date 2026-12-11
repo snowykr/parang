@@ -28,6 +28,7 @@ function isCancellation(error: unknown): boolean {
 export async function runOneReview(
   repositories: Repositories,
   execute: (job: ReviewJob) => Promise<ReviewExecution>,
+  afterSettlement?: (job: ReviewJob) => void,
 ): Promise<boolean> {
   const job = repositories.claimNextReviewJob();
   if (!job) return false;
@@ -128,6 +129,8 @@ export async function runOneReview(
       ...(job.ciFingerprint === undefined ? {} : { ciFingerprint: job.ciFingerprint }),
     });
     throw error;
+  } finally {
+    afterSettlement?.(job);
   }
   return true;
 }

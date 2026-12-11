@@ -173,7 +173,12 @@ export type ReviewAgentMessage =
   | Versioned<
       AttemptIdentity & { type: "cancel_ack"; state: ReviewAgentAttemptState; drainReceipt?: ReviewAgentDrainReceipt }
     >
-  | Versioned<AttemptIdentity & { type: "cancel"; reason: "stop" | "deadline" | "claim_revoked" | "reconcile" }>
+  | Versioned<
+      AttemptIdentity & {
+        type: "cancel";
+        reason: "stop" | "deadline" | "claim_revoked" | "reconcile" | "operator_requeue";
+      }
+    >
   | Versioned<ReviewAgentCancelUnknownIdentity & { type: "cancel_unknown" }>
   | Versioned<
       ReviewAgentCancelUnknownIdentity & {
@@ -200,7 +205,12 @@ export type ReviewAgentMessage =
       }
     >
   | Versioned<AttemptIdentity & { type: "result_ack"; resultDigest: string }>
-  | Versioned<{ type: "reconcile"; attempts: readonly AttemptIdentity[]; admissionFence?: true }>
+  | Versioned<{
+      type: "reconcile";
+      attempts: readonly AttemptIdentity[];
+      admissionFence?: true;
+      operatorRequeue?: true;
+    }>
   | Versioned<{
       type: "reconcile_ack";
       attempts: readonly (AttemptIdentity & {
@@ -529,7 +539,7 @@ export function parseReviewAgentMessage(value: unknown): ReviewAgentMessage {
     }
     case "cancel":
       scoped(["reason"]);
-      member(record.reason, ["stop", "deadline", "claim_revoked", "reconcile"]);
+      member(record.reason, ["stop", "deadline", "claim_revoked", "reconcile", "operator_requeue"]);
       break;
     case "heartbeat":
       scoped(["agentIncarnation", "supervisorSequence", "authorizationRemainingMs"]);
@@ -563,9 +573,15 @@ export function parseReviewAgentMessage(value: unknown): ReviewAgentMessage {
         ...base,
         "attempts",
         ...(record.type === "reconcile" && Object.hasOwn(record, "admissionFence") ? ["admissionFence"] : []),
+        ...(record.type === "reconcile" && Object.hasOwn(record, "operatorRequeue") ? ["operatorRequeue"] : []),
       ]);
       if (Object.hasOwn(record, "admissionFence") && record.admissionFence !== true)
         fail("Invalid admission fence opt-in");
+      if (
+        Object.hasOwn(record, "operatorRequeue") &&
+        (record.operatorRequeue !== true || record.admissionFence !== true)
+      )
+        fail("Invalid operator requeue opt-in");
       if (!Array.isArray(record.attempts) || record.attempts.length > REVIEW_AGENT_MAX_RECONCILE_ATTEMPTS)
         fail("Oversized reconciliation page");
       const seen = new Set<string>();

@@ -86,10 +86,23 @@ test("reconcile admission opt-in is explicit and strictly validated", () => {
   expect(() =>
     parseReviewAgentMessage({ version: 1, type: "reconcile", attempts: [], admissionFence: true }),
   ).not.toThrow();
-  for (const value of [false, null, "true", 1])
+  for (const value of [false, null, "true", 1]) {
     expect(() =>
       parseReviewAgentMessage({ version: 1, type: "reconcile", attempts: [], admissionFence: value }),
     ).toThrow();
+    expect(() =>
+      parseReviewAgentMessage({
+        version: 1,
+        type: "reconcile",
+        attempts: [],
+        admissionFence: true,
+        operatorRequeue: value,
+      }),
+    ).toThrow();
+  }
+  expect(() =>
+    parseReviewAgentMessage({ version: 1, type: "reconcile", attempts: [], operatorRequeue: true }),
+  ).toThrow();
 });
 
 test("closed admission receipts require exact matching drain and no retained result", () => {
@@ -129,18 +142,20 @@ test("admitted no-result closure requires original drain and survives restart", 
   const identity = { attemptId: d.attemptId, descriptorDigest: digest };
   try {
     f.journal.start(d, 1, Date.now(), "agent-1");
-    f.journal.closeDrainedNoResult(d.attemptId, digest, "agent-1");
     expect(f.journal.reconcile([identity]).attempts[0]?.admissionReceipt?.closedNoResult).toBe(false);
-    f.journal.markDrained(d.attemptId, digest, drain, {
-      ...identity,
-      environmentId: d.environmentId,
-      agentId: "agent-1",
-      agentIncarnation: d.agentIncarnation,
-      evidence: "supervisor_drained",
-    });
-    f.journal.closeDrainedNoResult(d.attemptId, digest, "other");
-    expect(f.journal.reconcile([identity]).attempts[0]?.admissionReceipt?.closedNoResult).toBe(false);
-    f.journal.closeDrainedNoResult(d.attemptId, digest, "agent-1");
+    f.journal.markDrained(
+      d.attemptId,
+      digest,
+      drain,
+      {
+        ...identity,
+        environmentId: d.environmentId,
+        agentId: "agent-1",
+        agentIncarnation: d.agentIncarnation,
+        evidence: "supervisor_drained",
+      },
+      true,
+    );
     const reopened = new ReviewAgentJournal(f.path);
     try {
       const snapshot = reopened.reconcile([identity]);
@@ -178,7 +193,22 @@ test("admitted no-result closure requires original drain and survives restart", 
       agentIncarnation: completed.agentIncarnation,
       evidence: "supervisor_drained",
     });
-    f.journal.closeDrainedNoResult(completed.attemptId, completedDigest, "agent-1");
+    expect(() =>
+      f.journal.markDrained(
+        completed.attemptId,
+        completedDigest,
+        drain,
+        {
+          attemptId: completed.attemptId,
+          descriptorDigest: completedDigest,
+          environmentId: completed.environmentId,
+          agentId: "agent-1",
+          agentIncarnation: completed.agentIncarnation,
+          evidence: "supervisor_drained",
+        },
+        true,
+      ),
+    ).toThrow();
     expect(
       f.journal.reconcile([{ attemptId: completed.attemptId, descriptorDigest: completedDigest }]).attempts[0]
         ?.admissionReceipt?.closedNoResult,

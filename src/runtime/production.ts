@@ -1646,6 +1646,7 @@ async function createProductionRoleRuntime(
     );
   const createWorker = (): ReviewWorkerRuntime => {
     const activeJobAborters = new Map<string, AbortController>();
+    const pendingLocalSettlements = new Map<string, () => void>();
     const activeWorktreeNames = new Set<string>();
     const workspaceRoot = resolve(required(options.environment ?? process.env, "PARANG_WORKSPACE_ROOT"));
     const executeGjcReview = async (
@@ -1653,6 +1654,7 @@ async function createProductionRoleRuntime(
       viewer: { readonly id?: string; readonly login: string },
       onPreparationStage: (stage: string) => void,
       onPreparationDispatched: () => void,
+      onLocalExecutionStarted: () => void,
     ): Promise<import("../workers/scheduler.js").ReviewExecution> => {
       const executionConfig =
         options.configPath === undefined ? options.config : await loadConfigFile(options.configPath);
@@ -1876,6 +1878,7 @@ async function createProductionRoleRuntime(
           publisherLogin: authenticated.login,
         };
         pr = await gateway.getPullRequest(reviewRef);
+        reviewAborter.signal.throwIfAborted();
       } catch (error) {
         logRemotePreparationFailure("github_identity_or_pr", reviewAborter.signal.aborted ? "aborted" : "read_failed");
         reviewAborter.signal.throwIfAborted();
@@ -1927,8 +1930,10 @@ async function createProductionRoleRuntime(
             return observe();
           throw error;
         });
+        reviewAborter.signal.throwIfAborted();
       } catch (error) {
         logRemotePreparationFailure("github_snapshot", reviewAborter.signal.aborted ? "aborted" : "read_failed");
+        reviewAborter.signal.throwIfAborted();
         if (!(error instanceof CoherentPullRequestObservationError)) {
           const deferred = deferredGitHubRead(error);
           if (deferred !== undefined) return deferred;
@@ -2049,6 +2054,7 @@ async function createProductionRoleRuntime(
         !isSupervisedCommandRunner(runner)
       )
         throw new Error("controller worktree execution requires a supervisor-capable command runner");
+      if (!remote && sealed === null && options.seams?.createWorktree !== undefined) onLocalExecutionStarted();
       if (!remote && sealed === null && options.seams?.createWorktree === undefined)
         options.repositories.controllerWorktrees.reserve(custody);
       const worktreeRunner: CommandRunner =
@@ -2058,10 +2064,12 @@ async function createProductionRoleRuntime(
               request.signal?.throwIfAborted();
               const executionId = options.repositories.controllerWorktrees.beginExecution(custody);
               try {
-                return await runner({
+                const result = await runner({
                   ...request,
                   executionCustody: { databasePath: options.executionDatabasePath!, executionId },
                 });
+                onLocalExecutionStarted();
+                return result;
               } catch (error) {
                 if (error instanceof CommandNotStartedError) {
                   if (!options.repositories.controllerWorktrees.recordExecutionNotStarted(custody, executionId))
@@ -2070,6 +2078,7 @@ async function createProductionRoleRuntime(
                     });
                   throw error.cause;
                 }
+                onLocalExecutionStarted();
                 throw error;
               }
             };
@@ -2374,6 +2383,7 @@ async function createProductionRoleRuntime(
               remoteResult = result.result;
               return { stdout: result.stdout };
             };
+            if (!remote && options.seams?.runReviewSession !== undefined) onLocalExecutionStarted();
             const session = (
               remote
                 ? runRemote()
@@ -3077,12 +3087,50 @@ async function createProductionRoleRuntime(
       abortReviewJob(claimToken, reason): void {
         activeJobAborters.get(claimToken)?.abort(new DOMException(reason, "AbortError"));
       },
+      afterReviewSettlement(job): void {
+        if (!job.claimToken) return;
+        const settle = pendingLocalSettlements.get(job.claimToken);
+        pendingLocalSettlements.delete(job.claimToken);
+        settle?.();
+      },
       executeReview: async (job) => {
         // Keyed by the claim, not the job: the same job claimed again while
         // its previous run drains is a different run with its own abort.
         if (!job.claimToken) throw new Error(`Review job ${job.id} is missing a claim token`);
         const claimToken = job.claimToken;
         const reviewAborter = new AbortController();
+        let localExecutionStarted = false;
+        let executionFailed = false;
+        const settleLocal = (resultObserved: boolean) => {
+          if (job.environmentId !== "local") return;
+          const item = options.repositories.getCheckingEnvironmentRequeue(claimToken);
+          if (!item) return;
+          const repository = options.repositories.getRepository(job.repositoryId);
+          if (!repository) return;
+          const identity = {
+            jobId: job.id,
+            claimToken,
+            resultObserved,
+            workspaceRoot,
+            checkoutName: controllerWorktreeName({
+              repository: { owner: repository.owner, name: repository.name },
+              pullRequestNumber: job.pullRequestNumber,
+              attemptId: claimToken,
+            }),
+          };
+          if (!localExecutionStarted) {
+            options.repositories.settleEnvironmentRequeue(item.operationId, item, {
+              kind: "local_not_started",
+              ...identity,
+            });
+            return;
+          }
+          if (options.seams?.createWorktree !== undefined || options.seams?.runReviewSession !== undefined) return;
+          options.repositories.settleEnvironmentRequeue(item.operationId, item, {
+            kind: "local_supervisor_drained",
+            ...identity,
+          });
+        };
         activeJobAborters.set(claimToken, reviewAborter);
         const deadline = job.preparationDeadline === undefined ? undefined : Date.parse(job.preparationDeadline);
         const stage = (stage: string): void => {
@@ -3164,37 +3212,24 @@ async function createProductionRoleRuntime(
               return deferred();
             }
           }
-          return await executeGjcReview(job, { ...viewer }, stage, endPreparation);
+          return await executeGjcReview(job, { ...viewer }, stage, endPreparation, () => {
+            localExecutionStarted = true;
+          });
         } catch (error) {
-          // This is a live exact-claim unwind, not a timeout, lease expiry, or
-          // restart inference. Storage additionally verifies durable supervisor
-          // drain for every worktree command before it can requeue anything.
+          executionFailed = true;
+          // Only the exact live abort can attest an interrupted attempt. A
+          // missing row, lost claim, timeout, or restart is not drain proof.
           if (
-            job.environmentId === "local" &&
-            options.seams?.createWorktree === undefined &&
-            options.seams?.runReviewSession === undefined &&
             reviewAborter.signal.aborted &&
             error === reviewAborter.signal.reason &&
             error instanceof DOMException &&
             error.message === "environment requeue requested"
-          ) {
-            const item = options.repositories.getCheckingEnvironmentRequeue(claimToken);
-            const repository = options.repositories.getRepository(job.repositoryId);
-            if (item && repository)
-              options.repositories.settleEnvironmentRequeue(item.operationId, item, {
-                kind: "local_supervisor_drained",
-                jobId: job.id,
-                claimToken,
-                workspaceRoot,
-                checkoutName: controllerWorktreeName({
-                  repository: { owner: repository.owner, name: repository.name },
-                  pullRequestNumber: job.pullRequestNumber,
-                  attemptId: claimToken,
-                }),
-              });
-          }
+          )
+            settleLocal(false);
           throw error;
         } finally {
+          if (!executionFailed && job.environmentId === "local")
+            pendingLocalSettlements.set(claimToken, () => settleLocal(true));
           endPreparation();
           activeJobAborters.delete(claimToken);
         }

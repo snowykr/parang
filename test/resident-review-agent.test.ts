@@ -193,6 +193,79 @@ async function transfer(peer: Peer, d: ReviewAttemptDescriptor) {
   return identity;
 }
 
+test("operator requeue receipt is emitted only to explicitly opted-in controllers", async () => {
+  const f = await fixture(
+    async () => {
+      throw new Error("must not execute");
+    },
+    { capabilities: ["ready", "admission-fence-v1", "operator-requeue-v1"] },
+  );
+  const d = descriptor();
+  const identity = { attemptId: d.attemptId, descriptorDigest: reviewAttemptDescriptorDigest(d) };
+  const journal = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
+  try {
+    journal.start(d, 1, Date.now(), "agent-1");
+    journal.markDrained(
+      d.attemptId,
+      identity.descriptorDigest,
+      { waitpidEchild: true, outputEof: true },
+      {
+        ...identity,
+        environmentId: d.environmentId,
+        agentId: "agent-1",
+        agentIncarnation: d.agentIncarnation,
+        evidence: "supervisor_drained",
+      },
+      true,
+    );
+    f.peer.send({ version: 1, type: "reconcile", attempts: [identity], admissionFence: true });
+    expect((await f.peer.next("reconcile_ack")).attempts[0]?.admissionReceipt?.closedNoResult).toBe(false);
+    f.peer.send({ version: 1, type: "reconcile", attempts: [identity], admissionFence: true, operatorRequeue: true });
+    expect((await f.peer.next("reconcile_ack")).attempts[0]?.admissionReceipt?.closedNoResult).toBe(true);
+  } finally {
+    journal.close();
+  }
+});
+
+test("resident without operator capability rejects unnegotiated requeue opt-in", async () => {
+  const f = await fixture(
+    async () => {
+      throw new Error("must not execute");
+    },
+    { capabilities: ["ready", "admission-fence-v1"] },
+  );
+  const closed = new Promise<void>((resolve) => f.peer.socket.once("close", () => resolve()));
+  f.peer.send({ version: 1, type: "reconcile", attempts: [], admissionFence: true, operatorRequeue: true });
+  await closed;
+  expect(f.peer.received.some((message) => message.type === "reconcile_ack")).toBe(false);
+});
+
+test("a completed result wins over an operator requeue cancellation", async () => {
+  let finish!: () => void;
+  const completed = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  const f = await fixture(
+    async () => {
+      await completed;
+      return { result: failedResult, drainProof: { waitpidEchild: true, outputEof: true } };
+    },
+    { capabilities: ["ready", "admission-fence-v1", "operator-requeue-v1"] },
+  );
+  const d = descriptor();
+  const identity = await transfer(f.peer, d);
+  f.peer.send({ version: 1, type: "start", descriptor: d, descriptorDigest: identity.descriptorDigest });
+  await f.peer.next("start_ack");
+  f.peer.send({ version: 1, type: "cancel", ...identity, reason: "operator_requeue" });
+  await f.peer.next("cancel_ack");
+  finish();
+  expect((await f.peer.next("result")).result).toEqual(failedResult);
+  f.peer.send({ version: 1, type: "reconcile", attempts: [identity], admissionFence: true, operatorRequeue: true });
+  const snapshot = await f.peer.next("reconcile_ack");
+  expect(snapshot.attempts[0]?.resultDigest).toBe(reviewAgentResultDigest(failedResult));
+  expect(snapshot.attempts[0]?.admissionReceipt?.closedNoResult).toBe(false);
+});
+
 for (const notStarted of [false, true]) {
   test(`live drain receipt survives completion and exact start/cancel ACK replay, not started=${notStarted}`, async () => {
     let finish!: () => void;
@@ -3103,6 +3176,224 @@ test.skipIf(process.platform !== "linux")(
   },
 );
 
+for (const scenario of ["operator-stop", "failure-races-stop"] as const) {
+  test.skipIf(process.platform !== "linux")(
+    `real analysis supervisor preserves ${scenario} disposition`,
+    async () => {
+      const { createComputeSourceBundle } = await import("../src/runtime/compute-source-cache.js");
+      const f = await fixture(async () => {
+        throw new Error("not used");
+      });
+      await f.close();
+      const source = join(f.root, "source");
+      await mkdir(source);
+      const git = async (...args: string[]) => {
+        const child = Bun.spawn(["git", ...args], { cwd: source, stdout: "pipe", stderr: "pipe" });
+        const [out, err, code] = await Promise.all([
+          new Response(child.stdout).text(),
+          new Response(child.stderr).text(),
+          child.exited,
+        ]);
+        if (code !== 0) throw new Error(err);
+        return out.trim();
+      };
+      await git("init", "--quiet");
+      await writeFile(join(source, "file"), "base\n");
+      await git("add", "file");
+      await git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--quiet", "-m", "base");
+      const baseSha = await git("rev-parse", "HEAD");
+      await writeFile(join(source, "file"), "head\n");
+      await git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--quiet", "-am", "head");
+      const headSha = await git("rev-parse", "HEAD");
+      const gitDir = join(f.root, "source.git");
+      await git("clone", "--bare", "--quiet", source, gitDir);
+      const bundle = await createComputeSourceBundle({
+        gitDir,
+        headSha,
+        baseSha,
+        transferRoot: join(f.root, "outgoing"),
+        transferId: "full",
+      });
+      const marker = join(f.root, "analysis-barrier");
+      const analysis =
+        scenario === "operator-stop"
+          ? `import { writeFileSync } from 'node:fs'; writeFileSync(${JSON.stringify(marker)}, 'running'); setInterval(() => {}, 1000);`
+          : `process.stdout.write('x'.repeat(200000)); setInterval(() => {}, 1000);`;
+      const script = `
+      import { mock } from 'bun:test';
+      import { join } from 'node:path';
+      import { writeFile, access } from 'node:fs/promises';
+      const options = JSON.parse(process.env.RESIDENT_OPTIONS);
+      mock.module(${JSON.stringify(fileURLToPath(new URL("../src/runtime/gjc-review-sandbox.ts", import.meta.url)))}, () => ({
+        buildGjcReviewSandbox: async ({ cwd }) => ({ command: process.execPath,
+          args: ['--eval', process.env.ANALYSIS_CHILD], environment: {}, checkout: cwd,
+          provider: { credentials: '', directory: join(options.runtimeRoot, 'provider'), cleanup: async () => {
+            if (process.env.RACE_FAILURE === '1') {
+              await writeFile(process.env.BARRIER_PATH, 'failure already observed');
+              for (;;) { try { await access(process.env.RELEASE_PATH); break; } catch { await Bun.sleep(10); } }
+            }
+          } } })
+      }));
+      const { acquireNativeFileLock } = await import(${JSON.stringify(fileURLToPath(new URL("../src/runtime/native-child-process.ts", import.meta.url)))});
+      const { createAgentReviewExecutor } = await import(${JSON.stringify(fileURLToPath(new URL("../src/runtime/agent-review-execution.ts", import.meta.url)))});
+      const { ResidentReviewAgent } = await import(${JSON.stringify(fileURLToPath(new URL("../src/runtime/resident-review-agent.ts", import.meta.url)))});
+      const lock = await acquireNativeFileLock(join(options.runtimeRoot, 'native.lock'), 0);
+      const backend = createAgentReviewExecutor({ runtimeRoot: options.runtimeRoot, agentId: options.agentId,
+        agentDir: join(options.runtimeRoot, 'provider'), lockFd: lock.fd });
+      const resident = new ResidentReviewAgent({ ...options, ...backend });
+      await resident.listen(); console.log('ready');
+    `;
+      const child = Bun.spawn([process.execPath, "--eval", script], {
+        stdout: "pipe",
+        stderr: "inherit",
+        env: {
+          ...process.env,
+          RESIDENT_OPTIONS: JSON.stringify({
+            ...f.resident.options,
+            capabilities: ["ready", "admission-fence-v1", "operator-requeue-v1"],
+          }),
+          ANALYSIS_CHILD: analysis,
+          RACE_FAILURE: scenario === "failure-races-stop" ? "1" : "0",
+          BARRIER_PATH: marker,
+          RELEASE_PATH: join(f.root, "release"),
+        },
+      });
+      cleanups.push(async () => {
+        child.kill("SIGKILL");
+        await child.exited;
+      });
+      const reader = child.stdout.getReader();
+      expect(new TextDecoder().decode((await reader.read()).value)).toContain("ready");
+      reader.releaseLock();
+      const peer = new Peer(f.resident.socketPath);
+      await peer.next("hello");
+      const d = { ...descriptor(), headSha, baseSha, limits: { ...descriptor().limits, authorizationMs: 60_000 } };
+      const identity = sendInventory(peer, d);
+      await peer.next("source_inventory_ack");
+      sendBundle(peer, d, await readFile(bundle.bundlePath));
+      await peer.next("source_ack", 15_000);
+      peer.send({ version: 1, type: "start", descriptor: d, descriptorDigest: identity.descriptorDigest });
+      expect((await peer.next("start_ack")).state).toBe("running");
+      const barrierDeadline = performance.now() + 15_000;
+      while (!(await Bun.file(marker).exists())) {
+        if (performance.now() >= barrierDeadline) throw new Error(`Analysis barrier not reached: ${scenario}`);
+        await Bun.sleep(10);
+      }
+      peer.send({ version: 1, type: "cancel", ...identity, reason: "operator_requeue" });
+      await peer.next("cancel_ack");
+      if (scenario === "failure-races-stop") {
+        await writeFile(join(f.root, "release"), "continue");
+        expect((await peer.next("result")).result.category).not.toBe("analysis_completed");
+      }
+      await peer.next("cancel_ack");
+      peer.send({ version: 1, type: "reconcile", attempts: [identity], admissionFence: true, operatorRequeue: true });
+      const entry = (await peer.next("reconcile_ack")).attempts[0]!;
+      expect(entry.drainReceipt).toMatchObject({
+        agentId: "agent-1",
+        agentIncarnation: "boot-1",
+        evidence: "supervisor_drained",
+      });
+      if (scenario === "operator-stop") {
+        expect(entry.resultDigest).toBeNull();
+        expect(entry.admissionReceipt).toMatchObject({ decision: "admitted", closedNoResult: true });
+      } else {
+        expect(entry.resultDigest).not.toBeNull();
+        expect(entry.admissionReceipt?.closedNoResult).toBe(false);
+      }
+      const ledger = new Database(join(f.runtimeRoot, "supervisors.sqlite"), { readonly: true });
+      try {
+        expect(
+          ledger
+            .query(
+              "SELECT count(*) AS count FROM controller_worktree_executions_v1 WHERE attempt_id=? AND state='OPEN'",
+            )
+            .get(d.attemptId),
+        ).toEqual({ count: 0 });
+      } finally {
+        ledger.close();
+      }
+    },
+    30_000,
+  );
+}
+
+test.skipIf(process.platform !== "linux")(
+  "real executor drains operator cancellation without manufacturing a result",
+  async () => {
+    const inheritedRoot = process.env.PARANG_REQUEUE_EXECUTOR_TEST_ROOT;
+    if (!inheritedRoot) {
+      const root = await realpath(await mkdtemp(join(tmpdir(), "parang-requeue-executor-")));
+      cleanups.push(() => rm(root, { recursive: true, force: true }));
+      await mkdir(join(root, "bin"));
+      await writeFile(
+        join(root, "bin", "git"),
+        `#!/bin/sh\nprintf started > '${join(root, "started")}'\nexec /bin/sleep 30\n`,
+        { mode: 0o700 },
+      );
+      // posix_spawnp uses the native inherited PATH, established before Bun starts.
+      const child = Bun.spawn(
+        [process.execPath, "test", fileURLToPath(import.meta.url), "-t", "real executor drains operator cancellation"],
+        {
+          env: { ...process.env, PARANG_REQUEUE_EXECUTOR_TEST_ROOT: root, PATH: `${join(root, "bin")}:/usr/bin:/bin` },
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      );
+      const [stdout, stderr, code] = await Promise.all([
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+        child.exited,
+      ]);
+      expect({ code, stdout, stderr }).toMatchObject({ code: 0 });
+      return;
+    }
+    const { acquireNativeFileLock } = await import("../src/runtime/native-child-process.js");
+    const { createAgentReviewExecutor } = await import("../src/runtime/agent-review-execution.js");
+    const { OperatorRequeueAbort } = await import("../src/runtime/review-agent-journal.js");
+    const root = inheritedRoot;
+    await ensurePrivateAgentRoot(join(root, "agent"));
+    const marker = join(root, "started");
+    const lock = await acquireNativeFileLock(join(root, "lock"), 0);
+    const backend = createAgentReviewExecutor({
+      runtimeRoot: join(root, "agent"),
+      agentId: "agent-1",
+      agentDir: join(root, "provider"),
+      lockFd: lock.fd,
+      environment: { ...process.env, PATH: `${join(root, "bin")}:/usr/bin:/bin` },
+    });
+    const aborter = new AbortController();
+    const retained: unknown[] = [];
+    await writeFile(join(root, "bundle"), "fixture");
+    try {
+      const execution = backend.execute({
+        descriptor: descriptor(),
+        bundlePath: join(root, "bundle"),
+        signal: aborter.signal,
+        retainResult: (result) => retained.push(result),
+      });
+      const deadline = Date.now() + 5000;
+      while (true) {
+        try {
+          await lstat(marker);
+          break;
+        } catch {
+          if (Date.now() > deadline) throw new Error("supervised process did not start");
+          await Bun.sleep(20);
+        }
+      }
+      aborter.abort(new OperatorRequeueAbort("operator requeue"));
+      const output = await execution;
+      expect(output.result).toBeNull();
+      expect(output.drainProof).toEqual({ waitpidEchild: true, outputEof: true });
+      expect(retained).toEqual([]);
+    } finally {
+      aborter.abort();
+      backend.close();
+      lock();
+    }
+  },
+);
+
 test.skipIf(process.platform !== "linux")(
   "real backend verifies evidence under native supervision and distinguishes never-started cancellation",
   async () => {
@@ -3126,7 +3417,7 @@ test.skipIf(process.platform !== "linux")(
         bundlePath,
         signal: new AbortController().signal,
       });
-      expect(output.result.category).toBe("environment_fault");
+      expect(output.result?.category).toBe("environment_fault");
       expect(output.drainProof).toEqual({ waitpidEchild: true, outputEof: true });
       const aborter = new AbortController();
       aborter.abort();
@@ -3136,6 +3427,7 @@ test.skipIf(process.platform !== "linux")(
         signal: aborter.signal,
       });
       expect(cancelled.drainProof).toEqual({ notStarted: true });
+      expect(cancelled.result?.category).toBe("environment_fault");
       expect(backend.supervisorAlive("claim-1", reviewAttemptDescriptorDigest(descriptor()), "boot-1")).toBe(false);
     } finally {
       backend.close();

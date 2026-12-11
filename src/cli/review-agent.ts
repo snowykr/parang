@@ -357,7 +357,7 @@ export async function runReviewAgent(args: readonly string[]): Promise<number> {
     const settings = await prepare(roots, release.fd);
     const agentId = await identity(runtimeRoot);
     const runtimeVersion = parangVersion();
-    const capabilities = [...COMPUTE_REQUIRED_CAPABILITIES, "admission-fence-v1"];
+    const capabilities = [...COMPUTE_REQUIRED_CAPABILITIES, "admission-fence-v1", "operator-requeue-v1"];
     if (command !== "serve") {
       process.stdout.write(
         `${JSON.stringify({

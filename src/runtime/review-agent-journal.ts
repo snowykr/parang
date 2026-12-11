@@ -22,6 +22,8 @@ export const REVIEW_AGENT_RESULT_RETENTION_MS = 7 * 24 * 60 * 60_000;
 const applicationId = 0x50524147; // PRAG: never open a controller database as an agent journal.
 const schemaVersion = 1;
 
+export class OperatorRequeueAbort extends Error {}
+
 export class ReviewAgentJournalError extends Error {
   constructor(
     readonly code:
@@ -605,45 +607,20 @@ export class ReviewAgentJournal {
         if (
           !receipt ||
           !decision ||
-          decision.decision !== "never_admit" ||
+          (decision.decision !== "never_admit" &&
+            !(decision.decision === "admitted" && receipt.evidence === "supervisor_drained")) ||
           decision.agent_id !== receipt.agentId ||
           row.result_digest !== null
         )
           throw new ReviewAgentJournalError(
             "state",
-            "No-result closure requires an exact never-admit decision and native fence",
+            "No-result closure requires exact admission ownership and matching native drain",
           );
         this.sqlite.query("UPDATE agent_admission_decisions SET closed_no_result=1 WHERE attempt_id=?").run(attemptId);
       }
       this.sqlite.query("DELETE FROM agent_queued_preparations WHERE attempt_id=?").run(attemptId);
       this.sqlite.query("UPDATE agent_attempts SET state = 'drained' WHERE attempt_id = ?").run(attemptId);
       return this.snapshot(this.require(attemptId, descriptorDigest));
-    });
-  }
-
-  /** Close an admitted attempt only after its original typed drain and result journal are durable. */
-  closeDrainedNoResult(attemptId: string, descriptorDigest: string, agentId: string): void {
-    this.transaction(() => {
-      const row = this.require(attemptId, descriptorDigest);
-      const decision = this.sqlite
-        .query<{ agent_id: string; decision: string }, [string]>(
-          "SELECT agent_id,decision FROM agent_admission_decisions WHERE attempt_id=?",
-        )
-        .get(attemptId);
-      const stored = this.sqlite
-        .query<{ receipt_json: string }, [string]>("SELECT receipt_json FROM agent_drain_receipts WHERE attempt_id=?")
-        .get(attemptId);
-      if (
-        row.state !== "drained" ||
-        row.result_digest !== null ||
-        !stored ||
-        decision?.decision !== "admitted" ||
-        decision.agent_id !== agentId
-      )
-        return;
-      const receipt = parseReviewAgentDrainReceipt(JSON.parse(stored.receipt_json));
-      if (receipt.agentId !== agentId || receipt.evidence !== "supervisor_drained") return;
-      this.sqlite.query("UPDATE agent_admission_decisions SET closed_no_result=1 WHERE attempt_id=?").run(attemptId);
     });
   }
 

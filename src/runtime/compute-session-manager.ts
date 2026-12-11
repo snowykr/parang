@@ -136,6 +136,10 @@ export interface ComputeSessionManagerOptions {
     claimToken: string;
   }[];
   readonly isCheckingEnvironmentRequeue?: (claimToken: string) => boolean;
+  readonly getCheckingEnvironmentRequeue?: (
+    claimToken: string,
+  ) => { operationId: string; jobId: string; attempt: number } | null;
+  readonly recordEnvironmentRequeueResult?: (receipt: OrphanReceipt) => boolean;
   readonly settleEnvironmentRequeue?: (
     id: string,
     target: EnvironmentRequeueTarget,
@@ -532,14 +536,19 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         );
         if (!reservation?.descriptorDigest) continue;
         const session = this.findSession(item.environmentId, item.claimToken);
-        if (!session?.channel || session.hello?.agentId !== reservation.agentId) continue;
+        if (
+          !session?.channel ||
+          session.hello?.agentId !== reservation.agentId ||
+          !session.hello.capabilities.includes("operator-requeue-v1")
+        )
+          continue;
         await session.channel
           .send({
             version: 1,
             type: "cancel",
             attemptId: item.claimToken,
             descriptorDigest: reservation.descriptorDigest,
-            reason: "stop",
+            reason: "operator_requeue",
           })
           .catch(() => {});
       }
@@ -1027,7 +1036,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     );
   }
   private isCheckingRequeue(claimToken: string): boolean {
-    return this.checkingRequeues.has(claimToken) || this.options.isCheckingEnvironmentRequeue?.(claimToken) === true;
+    return this.options.isCheckingEnvironmentRequeue?.(claimToken) ?? this.checkingRequeues.has(claimToken);
   }
   private async reconcile(
     session: Session,
@@ -1073,11 +1082,22 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         version: 1,
         type: "reconcile",
         ...(session.hello.capabilities.includes("admission-fence-v1") ? { admissionFence: true as const } : {}),
+        ...(session.hello.capabilities.includes("admission-fence-v1") &&
+        session.hello.capabilities.includes("operator-requeue-v1")
+          ? { operatorRequeue: true as const }
+          : {}),
         attempts: inventory.map((row) => ({ attemptId: row.claimToken, descriptorDigest: row.descriptorDigest! })),
       }),
       response,
     ]);
     if (message.type !== "reconcile_ack") throw new Error("Missing journal reconciliation");
+    if (
+      !session.hello.capabilities.includes("operator-requeue-v1") &&
+      message.attempts.some(
+        (entry) => entry.admissionReceipt?.decision === "admitted" && entry.admissionReceipt.closedNoResult,
+      )
+    )
+      throw new Error("Unnegotiated operator requeue receipt");
     let reconciled = true;
     const seen = new Set<string>();
     for (const remote of message.attempts) {
@@ -1106,6 +1126,45 @@ export class ComputeSessionManager implements RemoteReviewCompute {
                   row.claimToken === remote.drainReceipt.attemptId &&
                   row.descriptorDigest === remote.drainReceipt.descriptorDigest)),
           );
+      if (
+        remote.resultDigest !== null &&
+        original &&
+        original.agentId !== null &&
+        original.agentId === session.hello.agentId &&
+        original.agentIncarnation !== null &&
+        original.descriptorDigest === remote.descriptorDigest &&
+        this.isCheckingRequeue(original.claimToken)
+      ) {
+        const recorded = this.options.recordEnvironmentRequeueResult?.({
+          claimToken: original.claimToken,
+          jobId: original.jobId,
+          environmentId: original.environmentId,
+          agentId: original.agentId,
+          agentIncarnation: original.agentIncarnation,
+          descriptorDigest: remote.descriptorDigest,
+          resultDigest: remote.resultDigest,
+        });
+        const item =
+          this.options.getCheckingEnvironmentRequeue?.(original.claimToken) ??
+          this.checkingRequeues.get(original.claimToken);
+        if (
+          recorded &&
+          item &&
+          remote.state === "drained" &&
+          remote.drainReceipt &&
+          remote.drainReceipt.agentId === original.agentId &&
+          remote.drainReceipt.agentIncarnation === original.agentIncarnation &&
+          remote.drainReceipt.environmentId === original.environmentId &&
+          remote.drainReceipt.attemptId === original.claimToken &&
+          remote.drainReceipt.descriptorDigest === original.descriptorDigest
+        )
+          this.options.settleEnvironmentRequeue?.(item.operationId, item, {
+            ...remote.drainReceipt,
+            claimToken: original.claimToken,
+            jobId: original.jobId,
+            noResult: false,
+          });
+      }
       const canAcknowledge =
         !this.sourceHeld(session.environment.id) ||
         rows.some(
@@ -1222,13 +1281,13 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       if (this.isCheckingRequeue(reservation.claimToken)) {
         reconciled = false;
         if (remote.state === "unknown") await this.cancelUnknown(session, reservation);
-        else
+        else if (session.hello.capabilities.includes("operator-requeue-v1"))
           await channel.send({
             version: 1,
             type: "cancel",
             attemptId: reservation.claimToken,
             descriptorDigest: reservation.descriptorDigest!,
-            reason: "stop",
+            reason: "operator_requeue",
           });
         continue;
       }
@@ -1394,12 +1453,15 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     const task = this.validationTask(reservation);
     const delivery = this.attempts.get(reservation.claimToken)?.completedDelivery;
     if (this.isCheckingRequeue(reservation.claimToken)) {
-      const item = this.checkingRequeues.get(reservation.claimToken);
+      const item =
+        this.options.getCheckingEnvironmentRequeue?.(reservation.claimToken) ??
+        this.checkingRequeues.get(reservation.claimToken);
       if (
         !item ||
         !receipt ||
         !noResult ||
         !admissionReceipt?.closedNoResult ||
+        (admissionReceipt.decision === "admitted" && !hello.capabilities.includes("operator-requeue-v1")) ||
         delivery ||
         session.pendingOrphanResults.has(reservation.claimToken)
       )
@@ -1498,6 +1560,8 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     if (!reservation || !session.hello) return;
     if (
       message.type === "worktree_custody" &&
+      reservation.agentId !== null &&
+      reservation.agentId === session.hello.agentId &&
       message.environmentId === session.environment.id &&
       message.agentIncarnation === session.hello.agentIncarnation
     ) {
@@ -1602,13 +1666,14 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     }
     if (message.type === "heartbeat" && message.agentIncarnation === session.hello.agentIncarnation) {
       if (this.isCheckingRequeue(reservation.claimToken)) {
+        if (!session.hello.capabilities.includes("operator-requeue-v1")) return;
         void channel
           .send({
             version: 1,
             type: "cancel",
             attemptId: reservation.claimToken,
             descriptorDigest: reservation.descriptorDigest!,
-            reason: "stop",
+            reason: "operator_requeue",
           })
           .catch(() => {});
         return;
@@ -2157,7 +2222,8 @@ export class ComputeSessionManager implements RemoteReviewCompute {
               task.input.signal.aborted ||
               session.channel !== channel ||
               this.sourceHeld(session.environment.id) ||
-              this.awaitingDrainInventory.has(task.input.attemptId)
+              this.awaitingDrainInventory.has(task.input.attemptId) ||
+              this.isCheckingRequeue(task.input.attemptId)
             )
               return;
             await channel.send({
@@ -2230,6 +2296,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       session.channel !== channel ||
       this.sourceHeld(session.environment.id) ||
       task.settled ||
+      this.isCheckingRequeue(task.input.attemptId) ||
       !this.options.hasLiveClaim(task.input.jobId, task.input.attemptId)
     )
       return false;

@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { dispatchDaemonWebhook, startDaemonLifecycle } from "../src/cli/daemon/lifecycle.js";
+import { startReviewWorkerLifecycle } from "../src/cli/daemon/review-worker.js";
 import { createProductionPassedReviewDispatcher, reconcileRepositoryPolicies } from "../src/cli/daemon/run.js";
 import { policyReviewConfigId } from "../src/cli/policy-identity.js";
 import { createProductionRepositoryCliApi, policyRepository } from "../src/cli/repository-api.js";
@@ -9832,6 +9833,246 @@ test("a 403 through the review-path gateway blocks the worker startup gate", asy
     database.close();
   }
 }, 15_000);
+
+// #250: the local worker must retire a publication winner only after its real
+// checkout supervisor has drained. The model is a deterministic child, but it
+// uses the production terminal handoff and the real execution custody runner.
+for (const outcome of ["success", "lost-response"] as const) {
+  test.skipIf(process.platform !== "linux")(
+    `local stop-and-requeue settles a supervised publication winner: ${outcome}`,
+    async () => {
+      const root = await mkdtemp(join(tmpdir(), "parang-requeue-publication-"));
+      const databasePath = join(root, "parang.sqlite");
+      const database = new ParangDatabase(databasePath);
+      const lock = await acquireNativeFileLock(databasePath, 0);
+      let releasePreflight = () => {};
+      let releasePost = () => {};
+      let stop: ReturnType<typeof startReviewWorkerLifecycle> | undefined;
+      try {
+        const repositories = new Repositories(database);
+        setLocalLaneLimit(repositories, 1);
+        repositories.upsertRepository({ ...repository, githubHost: "github.com" });
+        const source = join(root, "source");
+        const remote = join(root, "remote.git");
+        const agentDir = join(root, "agent");
+        await mkdir(source);
+        await mkdir(agentDir);
+        await runGit(["init", "--quiet"], source);
+        await runGit(["config", "user.email", "test@example.invalid"], source);
+        await runGit(["config", "user.name", "Test"], source);
+        await writeFile(join(source, "review.txt"), "first\n");
+        await runGit(["add", "."], source);
+        await runGit(["commit", "--quiet", "-m", "first"], source);
+        const firstHead = await runGit(["rev-parse", "HEAD"], source);
+        await writeFile(join(source, "review.txt"), "second\n");
+        await runGit(["commit", "--quiet", "-am", "second"], source);
+        const secondHead = await runGit(["rev-parse", "HEAD"], source);
+        await runGit(["clone", "--bare", "--quiet", source, remote], root);
+        let liveHead = firstHead;
+        const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
+        const enqueue = (head: string) => {
+          repositories.insertOrGetReviewDescriptionSnapshot({
+            repositoryId: repository.id,
+            pullRequestNumber: 7,
+            headSha: head,
+            baseSha: firstHead,
+            observedDescriptionDigest: description.observedDescriptionDigest,
+            projectionDigest: description.projection.projectionDigest,
+            projection: description.projection,
+          });
+          repositories.recordCiSnapshot(repository.id, 7, head, "PASSED");
+          const job = repositories.enqueueReviewForPassedHead(
+            repository.id,
+            7,
+            head,
+            { ...reviewJob(description), baseSha: firstHead, requestEpoch: new Date().toISOString() },
+            undefined,
+            true,
+            0,
+            "manual",
+          );
+          if (!job) throw new Error("fixture job was not enqueued");
+          return job;
+        };
+        const original = enqueue(firstHead);
+        let sessionStarts = 0;
+        let heldPreflight = false;
+        let postEntered = false;
+        let firstBody = "";
+        const posts: string[] = [];
+        const preflightGate = new Promise<void>((resolve) => {
+          releasePreflight = resolve;
+        });
+        const postGate = new Promise<void>((resolve) => {
+          releasePost = resolve;
+        });
+        const live = () => ({ ...pullRequest, headRefOid: liveHead, baseRefOid: firstHead });
+        const gateway = nativeGateway({
+          verifyUser: async () => {
+            if (sessionStarts === 1 && !heldPreflight) {
+              heldPreflight = true;
+              await preflightGate;
+            }
+            return { login: "reviewer", id: "101" };
+          },
+          getPullRequest: async () => live(),
+          getCoherentPullRequestObservation: async () => ({ pullRequest: live(), checks: [], description }),
+          getPullRequestReviews: async () => [],
+          run: async (args: readonly string[], stdin?: string | Uint8Array) => {
+            if (args.includes("POST")) {
+              const payload = JSON.parse(String(stdin));
+              posts.push(payload.commit_id);
+              if (posts.length === 1) {
+                firstBody = payload.body;
+                postEntered = true;
+                await postGate;
+                if (outcome === "lost-response") throw new Error("fixture lost POST response");
+              }
+              return { exitCode: 0, stdout: JSON.stringify({ submitted_at: new Date().toISOString() }), stderr: "" };
+            }
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify([
+                [
+                  {
+                    id: 456,
+                    body: firstBody,
+                    user: { id: 101, login: "reviewer" },
+                    state: "APPROVED",
+                    commit_id: firstHead,
+                    submitted_at: new Date().toISOString(),
+                  },
+                ],
+              ]),
+              stderr: "",
+            };
+          },
+        } as unknown as GhGateway);
+        const runner = createSupervisedCommandRunner(lock.fd, (request) => {
+          if (request.command === "git" && request.args[0] === "remote" && request.args[1] === "add")
+            return { ...request, args: [...request.args.slice(0, 3), remote] };
+          if (request.command.endsWith("bwrap")) {
+            sessionStarts += 1;
+            const output = analysisOutput({ headSha: liveHead, baseSha: firstHead });
+            return {
+              ...request,
+              command: process.execPath,
+              args: [
+                "-e",
+                `await Bun.stdin.text(); const { sendReviewTerminalAnalysis } = await import(${JSON.stringify(new URL("../src/runtime/review-terminal-handoff.ts", import.meta.url).href)}); await sendReviewTerminalAnalysis(process.env.PARANG_REVIEW_TERMINAL_SOCKET, ${JSON.stringify(output)}); process.stdout.write(${JSON.stringify(output)});`,
+              ],
+            };
+          }
+          return request;
+        });
+        const options = {
+          config: { providers: { github: {} } },
+          repositories,
+          runner,
+          executionDatabasePath: databasePath,
+          environment: {
+            PARANG_GITHUB_USER_TOKEN: "token",
+            PARANG_WORKSPACE_ROOT: join(root, "workspaces"),
+            PARANG_GJC_AGENT_DIR: agentDir,
+            PATH: process.env.PATH,
+          },
+          seams: { gateway, remoteObservationIntervalMs: 60_000 },
+        };
+        const runtime = await createProductionReviewWorkerRuntime(options);
+        const control = await createProductionControlRuntime(options);
+        const { probeLocalReadiness: _probeLocalReadiness, ...workerRuntime } = runtime;
+        stop = startReviewWorkerLifecycle(repositories, {
+          ...workerRuntime,
+          reviewPollIntervalMs: 10,
+          reviewHeartbeatIntervalMs: 10_000,
+        });
+        const until = async (condition: () => boolean) => {
+          const deadline = Date.now() + 30_000;
+          while (!condition()) {
+            if (Date.now() > deadline) throw new Error("fixture condition timed out");
+            await Bun.sleep(5);
+          }
+        };
+        await stop.startupReady;
+        await until(() => heldPreflight);
+        expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(original.id)).toEqual({
+          state: "RUNNING",
+        });
+        const local = repositories.computeEnvironments.get("local")!;
+        repositories.computeEnvironments.update("local", local.revision, { enabled: false });
+        const revision = repositories.computeEnvironments.get("local")!.revision;
+        const targets = repositories.listEnvironmentRequeueTargets("local");
+        expect(targets).toEqual([{ jobId: original.id, attempt: 1, pullRequestNumber: 7 }]);
+        expect(
+          repositories.beginEnvironmentRequeue("publication-winner", "local", revision, targets).items[0]?.state,
+        ).toBe("checking");
+        releasePreflight();
+        await until(() => postEntered);
+        expect(posts).toEqual([firstHead]);
+        expect(repositories.getEnvironmentRequeue("publication-winner")?.items[0]?.state).toBe("checking");
+        expect(repositories.computeEnvironments.get("local")).toMatchObject({ running: 1 });
+        // The POST fence already owns the old head, so admitting a newer head
+        // cannot revoke it. Re-enable admission while the old reservation is held.
+        liveHead = secondHead;
+        const successor = enqueue(secondHead);
+        const disabled = repositories.computeEnvironments.get("local")!;
+        repositories.computeEnvironments.update("local", disabled.revision, { enabled: true });
+        markLocalReady(repositories);
+        expect(repositories.claimNextReviewJob()).toBeNull();
+        expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(successor.id)).toEqual({
+          state: "QUEUED",
+        });
+        expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(successor.id)).toEqual([]);
+        const enabled = repositories.computeEnvironments.get("local")!;
+        repositories.computeEnvironments.update("local", enabled.revision, { enabled: false });
+        releasePost();
+        await until(() => repositories.getEnvironmentRequeue("publication-winner")?.items[0]?.state !== "checking");
+        expect(repositories.getEnvironmentRequeue("publication-winner")?.items[0]?.state).toBe("excluded");
+        expect(
+          database.sqlite
+            .query("SELECT state FROM controller_worktree_executions_v1 WHERE state NOT IN ('DRAINED','NOT_STARTED')")
+            .all(),
+        ).toEqual([]);
+        expect(
+          database.sqlite.query("SELECT state FROM controller_worktree_executions_v1 WHERE state='DRAINED'").all()
+            .length,
+        ).toBeGreaterThan(0);
+        expect(repositories.computeEnvironments.get("local")).toMatchObject({ running: 0, reserved: 0 });
+        if (outcome === "lost-response") await control.reconcilePublications!();
+        expect(
+          database.sqlite.query("SELECT state FROM action_reservations WHERE owner_job_id=?").get(original.id),
+        ).toEqual({ state: "CONFIRMED" });
+        expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(original.id)).toEqual({
+          state: "COMPLETED",
+        });
+        expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(original.id)).toEqual([
+          { attempt: 1 },
+        ]);
+        const stoppedLocal = repositories.computeEnvironments.get("local")!;
+        repositories.computeEnvironments.update("local", stoppedLocal.revision, { enabled: true });
+        markLocalReady(repositories);
+        await until(
+          () =>
+            database.sqlite
+              .query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id=?")
+              .get(successor.id)?.state === "COMPLETED",
+        );
+        expect(posts).toEqual([firstHead, secondHead]);
+        expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(successor.id)).toEqual([
+          { attempt: 1 },
+        ]);
+      } finally {
+        releasePreflight();
+        releasePost();
+        await stop?.();
+        lock();
+        database.close();
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+    90_000,
+  );
+}
 
 // #73 head-first: the admitted head is the content identity; live assignment
 // only decides whether that same analysis is published formally or commented.

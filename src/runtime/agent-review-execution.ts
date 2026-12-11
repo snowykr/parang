@@ -9,7 +9,7 @@ import { nativeAnalysisDigest, parseNativeReviewAnalysis, ReviewResultError } fr
 import { acceptComputeSourceBundle, readComputeSourceInventory } from "./compute-source-cache.js";
 import { CheckoutPolicyBlockedError, GjcReviewSessionExitError, runGjcReviewSession } from "./gjc-review-session.js";
 import { CommandExecutionError, CommandNotStartedError, createSupervisedCommandRunner } from "./production-command.js";
-import type { ReviewAgentAttempt, ReviewAgentDrainProof } from "./review-agent-journal.js";
+import { OperatorRequeueAbort, type ReviewAgentAttempt, type ReviewAgentDrainProof } from "./review-agent-journal.js";
 import {
   parseReviewAgentMessage,
   type ReviewAgentCancelUnknownIdentity,
@@ -29,7 +29,7 @@ export interface AgentReviewExecutionInput {
   readonly retainResult?: (result: ReviewAgentResult) => void;
 }
 export interface AgentReviewExecutionOutput {
-  readonly result: ReviewAgentResult;
+  readonly result: ReviewAgentResult | null;
   readonly drainProof: ReviewAgentDrainProof;
 }
 export type AgentReviewExecutor = (input: AgentReviewExecutionInput) => Promise<AgentReviewExecutionOutput>;
@@ -482,7 +482,7 @@ export function createAgentReviewExecutor(options: {
     execute: async ({ descriptor, bundlePath, signal, retainResult }) => {
       const descriptorDigest = reviewAttemptDescriptorDigest(descriptor);
       const { runner, git: evidenceGit } = context(descriptor, signal);
-      let result: ReviewAgentResult;
+      let result: ReviewAgentResult | null;
       let analysisStarted = false;
       let diagnostics: ReturnType<typeof createReviewDiagnosticStore> | undefined;
       try {
@@ -621,37 +621,44 @@ export function createAgentReviewExecutor(options: {
           synthesisDigest: nativeAnalysisDigest(parsed),
         };
       } catch (error) {
-        let processObserved = false;
-        if (diagnostics) {
-          try {
-            processObserved = lstatSync(diagnostics.executionPath).size > 0;
-          } catch {}
-        }
-        const category =
-          error instanceof CheckoutPolicyBlockedError
-            ? "checkout_policy_blocked"
-            : error instanceof ReviewResultError ||
-                (processObserved &&
-                  (error instanceof GjcReviewSessionExitError ||
-                    (analysisStarted && error instanceof CommandExecutionError)))
-              ? "analysis_process_failed"
-              : error instanceof Error &&
-                  /untrusted GJC runtime customization|already defines a critic|must not be symlinks|real directory/.test(
-                    error.message,
-                  )
-                ? "pr_checkout_rejected"
-                : "environment_fault";
-        // Never return raw host exceptions, paths or provider diagnostics over the wire.
-        result = {
-          category,
-          analysis: null,
-          diagnostic:
+        if (
+          signal.reason instanceof OperatorRequeueAbort &&
+          (error === signal.reason || (error instanceof CommandNotStartedError && error.cause === signal.reason))
+        ) {
+          result = null;
+        } else {
+          let processObserved = false;
+          if (diagnostics) {
+            try {
+              processObserved = lstatSync(diagnostics.executionPath).size > 0;
+            } catch {}
+          }
+          const category =
             error instanceof CheckoutPolicyBlockedError
-              ? JSON.stringify(error.checkoutPolicyBlock)
-              : `Review execution ${category}`,
-          sourceDigest: null,
-          synthesisDigest: null,
-        };
+              ? "checkout_policy_blocked"
+              : error instanceof ReviewResultError ||
+                  (processObserved &&
+                    (error instanceof GjcReviewSessionExitError ||
+                      (analysisStarted && error instanceof CommandExecutionError)))
+                ? "analysis_process_failed"
+                : error instanceof Error &&
+                    /untrusted GJC runtime customization|already defines a critic|must not be symlinks|real directory/.test(
+                      error.message,
+                    )
+                  ? "pr_checkout_rejected"
+                  : "environment_fault";
+          // Never return raw host exceptions, paths or provider diagnostics over the wire.
+          result = {
+            category,
+            analysis: null,
+            diagnostic:
+              error instanceof CheckoutPolicyBlockedError
+                ? JSON.stringify(error.checkoutPolicyBlock)
+                : `Review execution ${category}`,
+            sourceDigest: null,
+            synthesisDigest: null,
+          };
+        }
       }
       const open = ledger
         .query<{ count: number }, [string]>(
@@ -663,13 +670,13 @@ export function createAgentReviewExecutor(options: {
       // above can still reject it. Once classified, the existing bounded journal
       // must own the complete envelope before any post-execution crash/cleanup.
       // Persistence failure propagates; it must not become a different result.
-      retainResult?.(result);
+      if (result !== null) retainResult?.(result);
       live.delete(descriptor.attemptId);
       prepared.delete(descriptor.attemptId);
       diagnostics?.finish(
-        result.category === "analysis_completed"
+        result?.category === "analysis_completed"
           ? "completed"
-          : result.category === "checkout_policy_blocked"
+          : result?.category === "checkout_policy_blocked"
             ? "blocked"
             : signal.aborted
               ? "cancelled"

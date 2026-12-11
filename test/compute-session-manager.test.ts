@@ -5999,7 +5999,7 @@ test("operator requeue explicitly cancels and waits for original closed-no-resul
   });
   const f = fixture({
     registry,
-    hello: { ...hello, capabilities: [...hello.capabilities, "admission-fence-v1"] },
+    hello: { ...hello, capabilities: [...hello.capabilities, "admission-fence-v1", "operator-requeue-v1"] },
     options: {
       listCheckingEnvironmentRequeues: () => (settled ? [] : [target]),
       isCheckingEnvironmentRequeue: () => !settled,
@@ -6053,6 +6053,113 @@ test("operator requeue explicitly cancels and waits for original closed-no-resul
   await until(() => settled);
 });
 
+for (const agentId of ["agent", "replacement"] as const) {
+  test(`requeue result replay trusts only original stable agent: ${agentId}`, async () => {
+    const registry = new RegistryFixture();
+    registry.environment = { ...registry.environment, enabled: false };
+    registry.reserve("attempt", "RUNNING", descriptorDigest);
+    let results = 0;
+    let proof = false;
+    const f = fixture({
+      registry,
+      hello: {
+        ...hello,
+        agentId,
+        agentIncarnation: "restarted",
+        capabilities: [...hello.capabilities, "admission-fence-v1", "operator-requeue-v1"],
+      },
+      options: {
+        listCheckingEnvironmentRequeues: () => [],
+        isCheckingEnvironmentRequeue: () => true,
+        getCheckingEnvironmentRequeue: () => ({ operationId: "op", jobId: "job", attempt: 1 }),
+        recordEnvironmentRequeueResult: () => {
+          results++;
+          return true;
+        },
+        settleEnvironmentRequeue: (_id, _target, evidence) => {
+          proof ||= evidence?.noResult === false;
+          return null;
+        },
+      },
+      onMessage: (message, transport) => {
+        if (message.type === "reconcile")
+          transport.emit({
+            version: 1,
+            type: "reconcile_ack",
+            attempts: message.attempts.map((item) => ({
+              ...item,
+              state: "drained",
+              resultDigest: reviewAgentResultDigest(result),
+              drainReceipt: {
+                ...item,
+                environmentId: "remote",
+                agentId: "agent",
+                agentIncarnation: "incarnation",
+                evidence: "supervisor_drained",
+              },
+            })),
+          });
+      },
+    });
+    await f.manager.poll();
+    await until(() =>
+      f.registry.observations.some((entry) => entry.status === "ready" || entry.status === "reconciling"),
+    );
+    await Bun.sleep(20);
+    expect(results > 0).toBe(agentId === "agent");
+    expect(proof).toBe(agentId === "agent");
+  });
+}
+
+test("new controller leaves legacy resident checking without sending new requeue frames", async () => {
+  const registry = new RegistryFixture();
+  registry.environment = { ...registry.environment, enabled: false };
+  registry.reserve("attempt", "RUNNING", descriptorDigest);
+  const target = {
+    cursor: 1,
+    operationId: "operation",
+    environmentId: "remote",
+    jobId: "job",
+    attempt: 1,
+    claimToken: "attempt",
+  };
+  let proof = false;
+  const f = fixture({
+    registry,
+    hello: { ...hello, capabilities: [...hello.capabilities, "admission-fence-v1"] },
+    options: {
+      listCheckingEnvironmentRequeues: () => [target],
+      isCheckingEnvironmentRequeue: () => true,
+      settleEnvironmentRequeue: (_id, _target, evidence) => {
+        proof ||= evidence !== undefined;
+        return {
+          id: "operation",
+          environmentId: "remote",
+          environmentRevision: 2,
+          items: [{ jobId: "job", attempt: 1, pullRequestNumber: 1, state: "checking", reason: null }],
+        };
+      },
+    },
+    onMessage: (message, transport) => {
+      if (message.type === "reconcile") {
+        expect(message.operatorRequeue).toBeUndefined();
+        transport.emit({
+          version: 1,
+          type: "reconcile_ack",
+          attempts: message.attempts.map((item) => ({ ...item, state: "running", resultDigest: null })),
+        });
+      }
+    },
+  });
+  await f.manager.poll();
+  await until(() => f.transports[0]?.messages.some((message) => message.type === "reconcile") === true);
+  await f.manager.poll();
+  expect(
+    f.transports[0]!.messages.some((message) => message.type === "cancel" && message.reason === "operator_requeue"),
+  ).toBe(false);
+  expect(proof).toBe(false);
+});
+
 test("admitted no-result closure requires exact durable original drain and fences late results", async () => {
   const f = await runningAttempt();
   const start = f.transports[0]!.messages.find((message) => message.type === "start");
@@ -6065,7 +6172,6 @@ test("admitted no-result closure requires exact durable original drain and fence
   const digest = start.descriptorDigest;
   try {
     journal.start(start.descriptor, 3, Date.now(), "agent");
-    journal.closeDrainedNoResult(id, digest, "agent");
     expect(
       journal.reconcile([{ attemptId: id, descriptorDigest: digest }]).attempts[0]?.admissionReceipt?.closedNoResult,
     ).toBe(false);
@@ -6081,12 +6187,8 @@ test("admitted no-result closure requires exact durable original drain and fence
         agentIncarnation: "incarnation",
         evidence: "supervisor_drained",
       },
+      true,
     );
-    journal.closeDrainedNoResult(id, digest, "other-agent");
-    expect(
-      journal.reconcile([{ attemptId: id, descriptorDigest: digest }]).attempts[0]?.admissionReceipt?.closedNoResult,
-    ).toBe(false);
-    journal.closeDrainedNoResult(id, digest, "agent");
     const snapshot = journal.reconcile([{ attemptId: id, descriptorDigest: digest }]);
     expect(snapshot.attempts[0]?.admissionReceipt?.closedNoResult).toBe(true);
     expect(() => encodeReviewAgentFrame(snapshot)).not.toThrow();

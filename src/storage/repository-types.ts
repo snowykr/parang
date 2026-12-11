@@ -14,6 +14,16 @@ export interface EnvironmentRequeueConfirmationTarget extends EnvironmentRequeue
 
 export interface LocalReviewDrainConvergence {
   readonly kind: "local_supervisor_drained";
+  readonly resultObserved: boolean;
+  readonly jobId: string;
+  readonly claimToken: string;
+  readonly workspaceRoot: string;
+  readonly checkoutName: string;
+}
+
+export interface LocalReviewNotStarted {
+  readonly kind: "local_not_started";
+  readonly resultObserved: boolean;
   readonly jobId: string;
   readonly claimToken: string;
   readonly workspaceRoot: string;

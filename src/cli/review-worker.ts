@@ -275,6 +275,8 @@ export async function runReviewWorker(configPath: string, runtime?: ReviewWorker
         convergeRemoteReviewDrain: (proof, phase) => repositories.convergeRemoteReviewDrain(proof, phase),
         listCheckingEnvironmentRequeues: (limit, after) => repositories.listCheckingEnvironmentRequeues(limit, after),
         isCheckingEnvironmentRequeue: (claimToken) => repositories.isCheckingEnvironmentRequeue(claimToken),
+        getCheckingEnvironmentRequeue: (claimToken) => repositories.getCheckingEnvironmentRequeue(claimToken),
+        recordEnvironmentRequeueResult: (input) => repositories.recordEnvironmentRequeueResult(input),
         settleEnvironmentRequeue: (operationId, target, proof) =>
           repositories.settleEnvironmentRequeue(operationId, target, proof),
         readOrphanResult: (claimToken) => repositories.readOrphanComputeResult(claimToken),

@@ -4333,6 +4333,11 @@ CREATE TABLE environment_requeue_items (
   evidence_json TEXT CHECK (evidence_json IS NULL OR json_valid(evidence_json)),
   PRIMARY KEY (operation_id, job_id, attempt)
 );
+CREATE TABLE environment_requeue_remote_results (
+  claim_token TEXT PRIMARY KEY REFERENCES compute_environment_reservations(claim_token),
+  result_digest TEXT NOT NULL CHECK (length(result_digest)=64 AND result_digest NOT GLOB '*[^0-9a-f]*'),
+  observed_at TEXT NOT NULL
+);
 CREATE UNIQUE INDEX environment_requeue_pending_attempt ON environment_requeue_items(claim_token)
   WHERE state = 'checking';
 CREATE INDEX environment_requeue_pending_job ON environment_requeue_items(job_id) WHERE state = 'checking';
