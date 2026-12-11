@@ -1,4 +1,7 @@
 import { expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { dispatchDaemonWebhook, startDaemonLifecycle } from "../src/cli/daemon/lifecycle.js";
 import { createReviewIngress, startDaemonReviewPaths } from "../src/cli/daemon/run.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
@@ -423,18 +426,89 @@ test("expired and superseded webhook claims cannot acknowledge revoked work", ()
   repositories.createRepository(repository);
   try {
     const token = repositories.claimWebhookDelivery("github", "delivery", "hash")!;
-    expect(repositories.markWebhookProcessedIfManagementRevoked("delivery", token, "repo", 0)).toBe(false);
-    expect(repositories.markWebhookProcessedIfManagementRevoked("delivery", token, "missing", 0)).toBe(false);
     repositories.setRepositoryManaged("repo", false, 0);
     database.sqlite
       .query("UPDATE webhook_deliveries SET claim_expires_at = ? WHERE delivery_id = ?")
       .run("2000-01-01T00:00:00.000Z", "delivery");
-    expect(repositories.markWebhookProcessedIfManagementRevoked("delivery", token, "repo", 0)).toBe(false);
+    expect(repositories.settleFailedWebhookDelivery("delivery", token, { id: "repo", revision: 0 })).toBe("lost");
     const successor = repositories.claimWebhookDelivery("github", "delivery", "hash")!;
-    expect(repositories.markWebhookProcessedIfManagementRevoked("delivery", token, "repo", 0)).toBe(false);
-    expect(repositories.markWebhookProcessedIfManagementRevoked("delivery", successor, "repo", 0)).toBe(true);
+    expect(repositories.settleFailedWebhookDelivery("delivery", token, { id: "repo", revision: 0 })).toBe("lost");
+    expect(repositories.settleFailedWebhookDelivery("delivery", successor, { id: "repo", revision: 0 })).toBe(
+      "processed",
+    );
   } finally {
     database.close();
+  }
+});
+
+test("failure settlement serializes management and delivery claim across connections", () => {
+  const directory = mkdtempSync(join(tmpdir(), "parang-webhook-settlement-"));
+  const path = join(directory, "test.sqlite");
+  const first = new ParangDatabase(path);
+  const second = new ParangDatabase(path);
+  const owner = new Repositories(first);
+  const other = new Repositories(second);
+  owner.createRepository(repository);
+  try {
+    const a = owner.claimWebhookDelivery("github", "a", "hash")!;
+    expect(owner.settleFailedWebhookDelivery("a", a, { id: "repo", revision: 0 })).toBe("released");
+    expect(other.setRepositoryManaged("repo", false, 0).kind).toBe("updated");
+    const a2 = other.claimWebhookDelivery("github", "a", "hash")!;
+    expect(a2).not.toBe(a);
+    expect(owner.settleFailedWebhookDelivery("a", a, { id: "repo", revision: 0 })).toBe("lost");
+    expect(
+      second.sqlite.query("SELECT state, claim_token FROM webhook_deliveries WHERE delivery_id = 'a'").get(),
+    ).toEqual({ state: "CLAIMED", claim_token: a2 });
+    expect(other.settleFailedWebhookDelivery("a", a2, { id: "repo", revision: 0 })).toBe("processed");
+    expect(other.claimWebhookDelivery("github", "a", "hash")).toBeNull();
+    expect(other.setRepositoryManaged("repo", true, 1).kind).toBe("updated");
+    const b = owner.claimWebhookDelivery("github", "b", "hash")!;
+    expect(other.setRepositoryManaged("repo", false, 2).kind).toBe("updated");
+    expect(other.setRepositoryManaged("repo", true, 3).kind).toBe("updated");
+    expect(owner.settleFailedWebhookDelivery("b", b, { id: "repo", revision: 2 })).toBe("processed");
+  } finally {
+    second.close();
+    first.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("failure settlement samples lease expiry after waiting for the writer lock", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "parang-webhook-lock-"));
+  const path = join(directory, "test.sqlite");
+  const database = new ParangDatabase(path);
+  const repositories = new Repositories(database);
+  repositories.createRepository(repository);
+  const token = repositories.claimWebhookDelivery("github", "locked", "hash", 500)!;
+  repositories.setRepositoryManaged("repo", false, 0);
+  const child = Bun.spawn(
+    [
+      process.execPath,
+      "-e",
+      `
+    const { Database } = require("bun:sqlite");
+    const db = new Database(process.argv[1]);
+    db.exec("BEGIN IMMEDIATE");
+    console.log("locked");
+    setTimeout(() => { db.exec("COMMIT"); db.close(); }, 900);
+  `,
+      path,
+    ],
+    { stdout: "pipe", stderr: "pipe" },
+  );
+  try {
+    const reader = child.stdout.getReader();
+    const ready = await reader.read();
+    expect(new TextDecoder().decode(ready.value)).toContain("locked");
+    expect(repositories.settleFailedWebhookDelivery("locked", token, { id: "repo", revision: 0 })).toBe("lost");
+    expect(
+      database.sqlite.query("SELECT state, claim_token FROM webhook_deliveries WHERE delivery_id = 'locked'").get(),
+    ).toEqual({ state: "CLAIMED", claim_token: token });
+    expect(await child.exited).toBe(0);
+  } finally {
+    child.kill();
+    database.close();
+    rmSync(directory, { recursive: true, force: true });
   }
 });
 

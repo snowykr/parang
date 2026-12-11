@@ -502,7 +502,14 @@ export function createReviewIngress(
       const freshAuthority =
         intent.headSha === undefined || !observation
           ? undefined
-          : await runtime.automaticReviewEligibility?.(policyRepositoryConfig, intent.pullRequestNumber, headSha);
+          : observation.baseSha === undefined
+            ? undefined
+            : await runtime.automaticReviewEligibility?.(
+                policyRepositoryConfig,
+                intent.pullRequestNumber,
+                headSha,
+                observation.baseSha,
+              );
       assertManagement();
       const observedDescriptionDigest =
         observation?.observedDescriptionDigest ??

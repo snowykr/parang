@@ -995,22 +995,39 @@ export class RepositoryLifecycle {
       .run(leaseExpiry(leaseMs), deliveryId, claimToken);
     if (result.changes !== 1) throw new Error(`Webhook delivery ${deliveryId} cannot be heartbeated`);
   }
-  /** Acknowledge failed stale-generation work only while this exact lease is still live. */
-  markWebhookProcessedIfManagementRevoked(
+  /** Settle a failed delivery atomically against its management generation and live claim. */
+  settleFailedWebhookDelivery(
     deliveryId: string,
     claimToken: string,
-    repositoryId: string,
-    revision: number,
-  ): boolean {
-    const timestamp = now();
-    const result = this.database.sqlite
-      .query(
-        `UPDATE webhook_deliveries SET state = 'PROCESSED', processed_at = ?, claim_expires_at = NULL, claim_token = NULL
-       WHERE delivery_id = ? AND state = 'CLAIMED' AND claim_token = ? AND claim_expires_at > ?
-         AND EXISTS (SELECT 1 FROM repositories WHERE id = ? AND (managed = 0 OR management_revision != ?))`,
-      )
-      .run(timestamp, deliveryId, claimToken, timestamp, repositoryId, revision);
-    return result.changes === 1;
+    authority?: { readonly id: string; readonly revision: number },
+  ): "processed" | "released" | "lost" {
+    return this.database.transaction(() => {
+      const timestamp = now();
+      const claimed = this.database.sqlite
+        .query<{ state: string }, [string, string, string]>(
+          "SELECT state FROM webhook_deliveries WHERE delivery_id = ? AND state = 'CLAIMED' AND claim_token = ? AND claim_expires_at > ?",
+        )
+        .get(deliveryId, claimToken, timestamp);
+      if (!claimed) return "lost";
+      const repository = authority === undefined ? undefined : this.getRepository(authority.id);
+      const revoked =
+        repository !== undefined &&
+        (repository.managed === false || repository.managementRevision !== authority!.revision);
+      if (revoked) {
+        this.database.sqlite
+          .query(
+            "UPDATE webhook_deliveries SET state = 'PROCESSED', processed_at = ?, claim_expires_at = NULL, claim_token = NULL WHERE delivery_id = ? AND state = 'CLAIMED' AND claim_token = ?",
+          )
+          .run(timestamp, deliveryId, claimToken);
+        return "processed";
+      }
+      this.database.sqlite
+        .query(
+          "UPDATE webhook_deliveries SET state = 'RECORDED', claimed_at = NULL, claim_expires_at = NULL, claim_token = NULL WHERE delivery_id = ? AND state = 'CLAIMED' AND claim_token = ?",
+        )
+        .run(deliveryId, claimToken);
+      return "released";
+    });
   }
   markWebhookProcessed(deliveryId: string, claimToken: string): void {
     const result = this.database.sqlite

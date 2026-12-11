@@ -229,6 +229,7 @@ export interface ControlPlaneRuntime {
     repository: RepositoryConfig,
     pullRequestNumber: number,
     headSha: string,
+    baseSha?: string,
   ) => Promise<AutomaticReviewEligibility>;
   /** Reconciles controller work and worktrees after GitHub reports a closed PR. */
   readonly reconcileClosedPullRequest?: (
@@ -1830,19 +1831,17 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
       },
     );
   } catch (error) {
-    if (
-      !(error instanceof WebhookClaimLostError) &&
-      webhookAuthority?.revision !== undefined &&
-      repositories.markWebhookProcessedIfManagementRevoked(
+    if (!(error instanceof WebhookClaimLostError)) {
+      const outcome = repositories.settleFailedWebhookDelivery(
         webhook.deliveryId,
         claimToken,
-        webhookAuthority.id,
-        webhookAuthority.revision,
-      )
-    )
-      return;
-    if (!(error instanceof WebhookClaimLostError))
-      repositories.releaseWebhookDeliveryClaim(webhook.deliveryId, claimToken);
+        webhookAuthority?.revision === undefined
+          ? undefined
+          : { id: webhookAuthority.id, revision: webhookAuthority.revision },
+      );
+      if (outcome === "processed") return;
+      if (outcome === "lost") throw new WebhookClaimLostError(webhook.deliveryId, { cause: error });
+    }
     const classified = classifyGhError(error);
     if (classified) {
       runtime.metrics?.githubRateLimit(classified.kind);

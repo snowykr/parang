@@ -62,6 +62,7 @@ interface Live {
   authorLogin?: string;
   listedAuthorLogin?: string;
   listedBaseSha?: string;
+  baseSha?: string;
   headSha?: string;
   draft?: boolean;
   pullRequestState?: string;
@@ -87,7 +88,7 @@ async function makeWorld(names: readonly string[], options: { useWebhook?: boole
   const pullRequest = (repo: string) => ({
     number: 7,
     headRefOid: state(repo).headSha ?? HEAD,
-    baseRefOid: BASE,
+    baseRefOid: state(repo).baseSha ?? BASE,
     baseRefName: "main",
     title: "Fixture",
     body: state(repo).body ?? "Fixture body",
@@ -543,6 +544,10 @@ test.each([
   "withdrawn",
   "new-projection",
   "fresh-new-epoch",
+  "base-moved",
+  "draft",
+  "final-get-base-moved",
+  "final-get-draft",
 ] as const)("webhook fallback checks fresh assignment and projection CAS: %s", async (mode) => {
   const w = await makeWorld(["widget"], { useWebhook: true });
   try {
@@ -568,6 +573,20 @@ test.each([
         if (mode === "withdrawn") w.live.get("widget")!.requested = false;
         const result = await refresh(...args);
         if (mode === "new-projection") project(e2);
+        if (mode === "base-moved") {
+          w.live.get("widget")!.baseSha = "c".repeat(40);
+          w.live.get("widget")!.listedBaseSha = "c".repeat(40);
+        }
+        if (mode === "draft") w.live.get("widget")!.draft = true;
+        if (mode === "final-get-base-moved" || mode === "final-get-draft") {
+          const original = w.gateway.getPullRequestReviewRequests!.bind(w.gateway);
+          spyOn(w.gateway, "getPullRequestReviewRequests").mockImplementation(async (pr) => {
+            const reviews = await original(pr);
+            if (mode === "final-get-base-moved") w.live.get("widget")!.baseSha = "c".repeat(40);
+            else w.live.get("widget")!.draft = true;
+            return reviews;
+          });
+        }
         return result;
       },
     };
@@ -582,7 +601,7 @@ test.each([
     });
     expect(result).toBe(mode === "fresh-new-epoch" ? "accepted" : "stale");
     const projection = w.repositories.listOpenReviewRequests("repo-0")[0];
-    expect(projection?.requestEpoch).toBe(mode === "withdrawn" ? e1 : e2);
+    expect(projection?.requestEpoch).toBe(mode === "new-projection" || mode === "fresh-new-epoch" ? e2 : e1);
     const jobs = w.database.sqlite.query<{ request_epoch: string }, []>("SELECT request_epoch FROM review_jobs").all();
     expect(jobs).toEqual(mode === "fresh-new-epoch" ? [{ request_epoch: e2 }] : []);
   } finally {

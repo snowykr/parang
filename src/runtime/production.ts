@@ -802,6 +802,7 @@ async function createProductionRoleRuntime(
     pullRequestNumber: number,
     headSha?: string,
     managementCurrent: () => boolean = captureManagement(repository.id),
+    baseSha?: string,
   ): Promise<AutomaticEligibility> => {
     if (!managementCurrent()) return notRequested;
     if (!readGateway.listOpenPullRequests)
@@ -811,7 +812,8 @@ async function createProductionRoleRuntime(
     const candidate = listed.find(
       (pr) =>
         pr.number === pullRequestNumber &&
-        (headSha === undefined || pr.headSha.toLowerCase() === headSha.toLowerCase()),
+        (headSha === undefined || pr.headSha.toLowerCase() === headSha.toLowerCase()) &&
+        (baseSha === undefined || pr.baseSha.toLowerCase() === baseSha.toLowerCase()),
     );
     if (!candidate) return notRequested;
     const admitted = options.repositories.getActiveReviewJobForHead(
@@ -836,9 +838,23 @@ async function createProductionRoleRuntime(
         listed,
         candidate.headSha,
       );
-      return decision.kind === "requested"
-        ? { requested: true, requestEpoch: decision.requestEpoch, requestAuthority: "assignment" }
-        : notRequested;
+      if (!managementCurrent() || decision.kind !== "requested") return notRequested;
+      const current = await readGateway.getPullRequest({
+        owner: repository.owner,
+        repo: repository.name,
+        number: pullRequestNumber,
+      });
+      if (
+        !managementCurrent() ||
+        current.state !== "OPEN" ||
+        current.isDraft ||
+        current.headRefOid.toLowerCase() !== candidate.headSha.toLowerCase() ||
+        current.baseRefOid.toLowerCase() !== candidate.baseSha.toLowerCase() ||
+        (baseSha !== undefined && current.baseRefOid.toLowerCase() !== baseSha.toLowerCase()) ||
+        !current.requestedReviewers.some((login) => login.toLowerCase() === viewer.login.toLowerCase())
+      )
+        return notRequested;
+      return { requested: true, requestEpoch: decision.requestEpoch, requestAuthority: "assignment" };
     }
     const coherent = await observeCoherentPullRequest(
       readGateway,
@@ -849,6 +865,8 @@ async function createProductionRoleRuntime(
       undefined,
       managementCurrent,
     );
+    if (baseSha !== undefined && coherent.pullRequest.baseRefOid.toLowerCase() !== baseSha.toLowerCase())
+      return notRequested;
     return automaticDecision(
       readGateway,
       repository,
@@ -858,8 +876,12 @@ async function createProductionRoleRuntime(
       managementCurrent,
     );
   };
-  const reviewRequestAuthority = (repository: RepositoryConfig, pullRequestNumber: number, headSha?: string) =>
-    freshReviewRequestAuthority(gateway, repository, pullRequestNumber, headSha);
+  const reviewRequestAuthority = (
+    repository: RepositoryConfig,
+    pullRequestNumber: number,
+    headSha?: string,
+    baseSha?: string,
+  ) => freshReviewRequestAuthority(gateway, repository, pullRequestNumber, headSha, undefined, baseSha);
   const observationAuthority = async (
     readGateway: GhGateway,
     repository: RepositoryConfig,
