@@ -189,7 +189,9 @@ test("Overview mobile controls align independently of desktop and other toolbars
   const controls = app.document.querySelector(".board-controls")!;
   const triggers = [...controls.querySelectorAll<HTMLButtonElement>(".ui-select-trigger")];
   expect(triggers.map((trigger) => trigger.getAttribute("aria-label"))).toEqual([
-    "Repository", "Sort pull requests", "Show cards per lane",
+    "Repository",
+    "Sort pull requests",
+    "Show cards per lane",
   ]);
   const clear = controls.querySelector<HTMLButtonElement>(".btn")!;
   expect(clear.hidden).toBeTrue();
@@ -200,7 +202,7 @@ test("Overview mobile controls align independently of desktop and other toolbars
   expect(clear.hidden).toBeFalse();
   clear.click();
   expect(clear.hidden).toBeTrue();
-  expect(app.document.activeElement).toBe(triggers[0]);
+  expect(app.document.activeElement).toBe(triggers[0]!);
 });
 
 test("mobile Overview repository values and options retain distinguishable long names", async () => {
@@ -212,7 +214,9 @@ test("mobile Overview repository values and options retain distinguishable long 
   const card = app.preview.state.cards[0]!;
   const prefix = "owner/" + "unbroken-common-prefix".repeat(4);
   const labels = [prefix + "-alpha", prefix + "-beta"];
-  app.preview.state.cards.splice(0, app.preview.state.cards.length,
+  app.preview.state.cards.splice(
+    0,
+    app.preview.state.cards.length,
     ...labels.map((repositoryLabel, index) => ({ ...card, repositoryId: `long-${index}`, repositoryLabel })),
   );
   await app.client.refresh(true);
