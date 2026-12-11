@@ -93,14 +93,46 @@ function closeOtherSelects(root) {
   if (openSelect && openSelect.root !== root) openSelect.close();
 }
 let selectOutsideInstalled = false;
+let selectPointer;
+let selectPointerTimer;
+function clearSelectPointer() {
+  clearTimeout(selectPointerTimer);
+  selectPointerTimer = undefined;
+  selectPointer = undefined;
+}
 function installSelectOutside() {
   if (selectOutsideInstalled) return;
   selectOutsideInstalled = true;
   const dismiss = (event) => {
     if (openSelect && (!openSelect.root.isConnected || !openSelect.root.contains(event.target))) openSelect.close();
   };
-  document.addEventListener("pointerdown", dismiss);
-  document.addEventListener("focusin", dismiss);
+  document.addEventListener('pointerdown', (event) => {
+    if (event.button === 0 && event.target.closest('[role=option]') && openSelect?.menu.contains(event.target) && (!selectPointer || selectPointer.released)) {
+      clearSelectPointer();
+      selectPointer = { root: openSelect.root, pointerId: event.pointerId, released: false };
+    }
+    dismiss(event);
+  });
+  document.addEventListener('pointerup', (event) => {
+    if (selectPointer && selectPointer.pointerId === event.pointerId) {
+      selectPointer.released = true;
+      clearTimeout(selectPointerTimer);
+      // Allow delayed compatibility clicks (traditionally up to 300–350ms) after touch release.
+      selectPointerTimer = setTimeout(clearSelectPointer, 500);
+    }
+  });
+  document.addEventListener('pointercancel', (event) => {
+    if (selectPointer && selectPointer.pointerId === event.pointerId) clearSelectPointer();
+  });
+  document.addEventListener('click', (event) => {
+    if (selectPointer && (event.pointerId === undefined || event.pointerId === selectPointer.pointerId)) clearSelectPointer();
+  });
+  document.addEventListener('keydown', clearSelectPointer, true);
+  // WebKit may focus an ancestor during pointer activation, before the option click.
+  document.addEventListener('focusin', (event) => {
+    if (selectPointer && selectPointer.root === openSelect?.root && event.target.contains(selectPointer.root)) return;
+    dismiss(event);
+  });
 }
 function uiSelect({ label, value, options, onChange, id }) {
   const root = document.createElement('div');
@@ -128,6 +160,7 @@ function uiSelect({ label, value, options, onChange, id }) {
   let items = Array.isArray(options) ? options : [];
   let viewport;
   const close = (focus = false) => {
+    if (selectPointer?.root === root) clearSelectPointer();
     if (openSelect?.root === root) openSelect = null;
     window.removeEventListener('resize', positionMenu);
     window.removeEventListener('scroll', positionMenu);
@@ -225,7 +258,7 @@ function uiSelect({ label, value, options, onChange, id }) {
   const open = () => {
     if (!menu.hidden) return;
     closeOtherSelects(root);
-    openSelect = { root, close, positionMenu };
+    openSelect = { root, menu, close, positionMenu };
     render();
     menu.hidden = false;
     viewport = window.visualViewport;

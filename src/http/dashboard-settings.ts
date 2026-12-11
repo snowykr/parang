@@ -1,5 +1,8 @@
 /** Frontend-only dashboard asset; assembled into the single page script. */
 export const dashboardSettingsScript = String.raw`
+for(const summary of document.querySelectorAll('.add-card > summary')){
+  const chevron=iconSvg('chevronRight');chevron.classList.add('chev');summary.prepend(chevron);
+}
 function rows(value){
   if(Array.isArray(value))return value;
   if(value&&Array.isArray(value.repositories))return value.repositories;
