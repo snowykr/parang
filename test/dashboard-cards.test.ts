@@ -3063,6 +3063,25 @@ test("completed-card dismissal targets the exact locally verified projection", (
   }
 });
 
+test("pending publication preserves its card but hides CI from a superseded head", () => {
+  const { database, repositories } = fixture();
+  try {
+    const a = head("9"),
+      b = head("8"),
+      number = 40;
+    materialize(repositories, publicationIdentity(number, a, "4"), "pending 40");
+    repositories.recordCiSnapshot(repository.id, number, a, "FAILED", undefined, false, undefined, identity);
+    const card = () => cards(repositories).find((item) => item.pullRequestNumber === number)!;
+    expect(card()).toMatchObject({ kind: "QUEUED", lane: "Inactive", publicationState: "PENDING" });
+    const read = repositories.captureDashboardHeadRead(repository.id, number);
+    expect(repositories.commitDashboardHeadRead(repository.id, number, read, b)).toBeTrue();
+    expect(card()).toMatchObject({ kind: "QUEUED", lane: "Queued", publicationState: "PENDING", headSha: a });
+    expect(card()).not.toHaveProperty("ciObservation");
+  } finally {
+    database.close();
+  }
+});
+
 test("matching remote resolved evidence replaces an orphaned pending publication card", () => {
   const { database, repositories } = fixture(false);
   try {

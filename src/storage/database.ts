@@ -277,6 +277,17 @@ export class ParangDatabase {
     }
   }
 
+  /** Run a synchronous optional write without waiting for another SQLite writer. */
+  withoutBusyWait<T>(operation: () => T): T {
+    const timeout = this.sqlite.query<{ timeout: number }, []>("PRAGMA busy_timeout").get()!.timeout;
+    this.sqlite.exec("PRAGMA busy_timeout = 0");
+    try {
+      return operation();
+    } finally {
+      this.sqlite.exec(`PRAGMA busy_timeout = ${timeout}`);
+    }
+  }
+
   transaction<T>(operation: () => T): T {
     const savepoint = `parang_tx_${this.transactionDepth}`;
     const nested = this.transactionDepth > 0;

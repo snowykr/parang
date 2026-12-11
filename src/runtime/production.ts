@@ -428,6 +428,52 @@ async function createProductionRoleRuntime(
       });
     }
   };
+  // All current-PR reads use the same persisted read-start ordering fence.
+  // A locally newer read also supersedes in-flight reads when its optional
+  // capture cannot acquire the writer lock.
+  const activeDashboardReads = new Map<string, object>();
+  const dashboardHeadRead = async <T>(
+    repositoryId: string,
+    pullRequestNumber: number,
+    read: () => Promise<T>,
+    head: (value: T) => string,
+  ): Promise<T> => {
+    const optionalWrite = <R>(operation: () => R): R | undefined => {
+      try {
+        return operation();
+      } catch (error) {
+        const code = error instanceof Error ? String((error as Error & { code?: string }).code) : "";
+        if (
+          !/^SQLITE_(BUSY|LOCKED)(?:_\w+)?$/.test(code) &&
+          !(error instanceof Error && /database (?:table )?is locked/i.test(error.message))
+        )
+          throw error;
+        new StructuredLogger().warn("dashboard current-head persistence contended", {
+          component: "completed-review-discovery",
+          repositoryId,
+          pullRequestNumber,
+          error,
+        });
+        return undefined;
+      }
+    };
+    const key = `${repositoryId}:${pullRequestNumber}`;
+    const token = {};
+    activeDashboardReads.set(key, token);
+    try {
+      const generation = optionalWrite(() =>
+        options.repositories.captureDashboardHeadRead(repositoryId, pullRequestNumber),
+      );
+      const result = await read();
+      if (generation !== undefined && activeDashboardReads.get(key) === token)
+        optionalWrite(() =>
+          options.repositories.commitDashboardHeadRead(repositoryId, pullRequestNumber, generation, head(result)),
+        );
+      return result;
+    } finally {
+      if (activeDashboardReads.get(key) === token) activeDashboardReads.delete(key);
+    }
+  };
   const observeCoherentPullRequest = async (
     readGateway: GhGateway,
     repository: Pick<RepositoryConfig, "id" | "owner" | "name" | "ciSource" | "reviewConfigId">,
@@ -446,12 +492,22 @@ async function createProductionRoleRuntime(
         : observeChecks(readGateway, repository, target, expected, checks === "reuse_negative");
     try {
       if (readGateway.getCoherentPullRequestObservation !== undefined) {
-        return await readGateway.getCoherentPullRequestObservation(pr, expectedHeadSha, observe, onBaseRead);
+        return await dashboardHeadRead(
+          repository.id,
+          pullRequestNumber,
+          () => readGateway.getCoherentPullRequestObservation!(pr, expectedHeadSha, observe, onBaseRead),
+          (result) => result.pullRequest.headRefOid,
+        );
       }
       // Hermetic gateway seams may not expose the concrete helper. Preserve its
       // authenticated read contract locally rather than falling back to a
       // head/base-only observation.
-      const before = await readGateway.getPullRequest(pr);
+      const before = await dashboardHeadRead(
+        repository.id,
+        pullRequestNumber,
+        () => readGateway.getPullRequest(pr),
+        (result) => result.headRefOid,
+      );
       onBaseRead?.(before.baseRefOid);
       if (before.headRefOid.toLowerCase() !== expectedHeadSha.toLowerCase())
         throw new Error("Pull request head does not match the expected exact SHA");
@@ -459,7 +515,12 @@ async function createProductionRoleRuntime(
         throw new Error("Pull request title and body are required for coherent observation");
       const description = createDescriptionObservationV1({ title: before.title, body: before.body });
       const checks = await observe(pr, expectedHeadSha);
-      const after = await readGateway.getPullRequest(pr);
+      const after = await dashboardHeadRead(
+        repository.id,
+        pullRequestNumber,
+        () => readGateway.getPullRequest(pr),
+        (result) => result.headRefOid,
+      );
       onBaseRead?.(after.baseRefOid);
       const mergeabilityObservedAt = new Date().toISOString();
       if (
@@ -1078,38 +1139,12 @@ async function createProductionRoleRuntime(
     > => {
       try {
         const pr = { owner: repository.owner, repo: repository.name, number: pullRequestNumber };
-        const optionalHeadWrite = <T>(operation: () => T): T | undefined => {
-          try {
-            return operation();
-          } catch (error) {
-            const code = error instanceof Error ? String((error as Error & { code?: string }).code) : "";
-            if (
-              !/^SQLITE_(BUSY|LOCKED)(?:_\w+)?$/.test(code) &&
-              !(error instanceof Error && /database (?:table )?is locked/i.test(error.message))
-            )
-              throw error;
-            new StructuredLogger().warn("dashboard current-head persistence contended", {
-              component: "completed-review-discovery",
-              repositoryId: repository.id,
-              pullRequestNumber,
-              error,
-            });
-            return undefined;
-          }
-        };
-        const headRead = optionalHeadWrite(() =>
-          options.repositories.captureDashboardHeadRead(repository.id, pullRequestNumber),
+        const current = await dashboardHeadRead(
+          repository.id,
+          pullRequestNumber,
+          () => gateway.getPullRequest(pr),
+          (result) => result.headRefOid,
         );
-        const current = await gateway.getPullRequest(pr);
-        if (headRead !== undefined)
-          optionalHeadWrite(() =>
-            options.repositories.commitDashboardHeadRead(
-              repository.id,
-              pullRequestNumber,
-              headRead,
-              current.headRefOid,
-            ),
-          );
         options.repositories.recordPullRequestAuthor(repository.id, pullRequestNumber, current.authorLogin);
         const headSha = current.headRefOid;
         if (current.state.toUpperCase() !== "OPEN")
@@ -1531,11 +1566,17 @@ async function createProductionRoleRuntime(
     try {
       if (repository.provider !== "github")
         throw new TypeError(`Unsupported production provider ${repository.provider}`);
-      const pr = await readGateway.getPullRequest({
-        owner: repository.owner,
-        repo: repository.name,
-        number: pullRequestNumber,
-      });
+      const pr = await dashboardHeadRead(
+        repository.id,
+        pullRequestNumber,
+        () =>
+          readGateway.getPullRequest({
+            owner: repository.owner,
+            repo: repository.name,
+            number: pullRequestNumber,
+          }),
+        (result) => result.headRefOid,
+      );
       readBase = pr.baseRefOid;
       options.repositories.recordPullRequestAuthor(repository.id, pullRequestNumber, pr.authorLogin);
       if (pr.headRefOid.toLowerCase() !== headSha.toLowerCase()) {
@@ -3590,11 +3631,17 @@ async function createProductionRoleRuntime(
             : undefined;
           const current =
             coherent?.pullRequest ??
-            (await gateway.getPullRequest({
-              owner: repository.owner,
-              repo: repository.name,
-              number: pr.number,
-            }));
+            (await dashboardHeadRead(
+              repository.id,
+              pr.number,
+              () =>
+                gateway.getPullRequest({
+                  owner: repository.owner,
+                  repo: repository.name,
+                  number: pr.number,
+                }),
+              (result) => result.headRefOid,
+            ));
           options.repositories.recordPullRequestAuthor(repository.id, pr.number, current.authorLogin);
           const open = current.state.toUpperCase() === "OPEN" && !current.isDraft;
           const exactOpen =

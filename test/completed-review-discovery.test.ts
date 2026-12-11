@@ -1,4 +1,8 @@
+import { Database } from "bun:sqlite";
 import { expect, spyOn, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { startDaemonLifecycle } from "../src/cli/daemon/lifecycle.js";
 import { createProductionPassedReviewDispatcher } from "../src/cli/daemon/run.js";
 import type { GhGateway, PullRequestData, PullRequestReview } from "../src/github-user/gh-gateway.js";
@@ -225,6 +229,125 @@ test.each(["capture", "commit"] as const)("completed discovery survives dashboar
     );
   } finally {
     warn.mockRestore();
+    database.close();
+  }
+});
+
+test.each(["capture", "commit"] as const)("dashboard %s never waits for an actual SQLite writer", async (phase) => {
+  const root = mkdtempSync(join(tmpdir(), "dashboard-head-contention-"));
+  const path = join(root, "db.sqlite");
+  const database = new ParangDatabase(path);
+  const locker = new Database(path);
+  let locked = false;
+  let started = 0;
+  let delay = 0;
+  const unlock = () => {
+    if (locked) {
+      locker.exec("ROLLBACK");
+      locked = false;
+    }
+  };
+  const warn = spyOn(StructuredLogger.prototype, "warn").mockImplementation(() => {
+    delay = performance.now() - started;
+    unlock();
+  });
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const pr = pullRequest(1, "OPEN", head("a"));
+    const base = gatewayFor(new Map([[1, pr]]), new Map([[1, [review("APPROVED", pr.headRefOid)]]]));
+    const gateway = {
+      ...base,
+      getPullRequest: async (ref: Parameters<GhGateway["getPullRequest"]>[0]) => {
+        if (phase === "commit") {
+          locker.exec("BEGIN IMMEDIATE");
+          locked = true;
+          started = performance.now();
+        }
+        return base.getPullRequest(ref);
+      },
+    };
+    const runtime = await createProductionControlRuntime({
+      config,
+      repositories,
+      environment: { PARANG_GITHUB_USER_TOKEN: "token" },
+      seams: { gateway },
+    });
+    if (phase === "capture") {
+      locker.exec("BEGIN IMMEDIATE");
+      locked = true;
+      started = performance.now();
+    }
+    expect(await runtime.discoverCompletedReviews!(repository)).toContainEqual(
+      expect.objectContaining({
+        pullRequestNumber: 1,
+        status: "RESOLVED",
+        reviewState: "APPROVED",
+      }),
+    );
+    expect(warn).toHaveBeenCalled();
+    expect(delay).toBeLessThan(1000);
+    expect(database.sqlite.query("PRAGMA busy_timeout").get()).toEqual({ timeout: 5000 });
+  } finally {
+    unlock();
+    warn.mockRestore();
+    locker.close();
+    database.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a delayed completed sweep GET cannot overwrite a later ordinary CI current GET", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const a = pullRequest(1, "OPEN", head("a")),
+      b = pullRequest(1, "OPEN", head("b"));
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: 1,
+      headSha: b.headRefOid,
+      source: "poll",
+      requestAuthority: "assignment",
+    });
+    const base = gatewayFor(new Map([[1, b]]), new Map());
+    let release!: () => void, started!: () => void;
+    const blocked = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const began = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    let reads = 0;
+    const gateway = {
+      ...base,
+      getPullRequest: async () => {
+        if (++reads === 1) {
+          started();
+          await blocked;
+          return a;
+        }
+        return b;
+      },
+    };
+    const runtime = await createProductionControlRuntime({
+      config,
+      repositories,
+      environment: { PARANG_GITHUB_USER_TOKEN: "token" },
+      seams: { gateway },
+    });
+    const old = runtime.discoverCompletedReviews!(repository);
+    await began;
+    expect(await runtime.refreshCi(repository, 1, b.headRefOid)).toMatchObject({ headSha: b.headRefOid });
+    release();
+    await old;
+    expect(
+      database.sqlite
+        .query("SELECT head_sha FROM dashboard_current_heads WHERE repository_id = ? AND pull_request_number = 1")
+        .get(repository.id),
+    ).toEqual({ head_sha: b.headRefOid });
+  } finally {
     database.close();
   }
 });

@@ -781,7 +781,11 @@ test.each([
 ] as const)("a real %s read stores the failing check names a CI-failed notice reports", async (read) => {
   const w = await world({ 4: { author: "contributor", requested: true, listedHead: head(4), failing: true } });
   try {
+    const initial = w.repositories.captureDashboardHeadRead(configured.id, 4);
+    expect(w.repositories.commitDashboardHeadRead(configured.id, 4, initial, head(3))).toBeTrue();
+    const delayedOld = w.repositories.captureDashboardHeadRead(configured.id, 4);
     const [request] = await w.runtime.discoverOpenPullRequests!(configured);
+    expect(w.repositories.commitDashboardHeadRead(configured.id, 4, delayedOld, head(3))).toBeFalse();
     w.repositories.upsertReviewRequest({
       repositoryId: configured.id,
       pullRequestNumber: 4,
@@ -790,6 +794,8 @@ test.each([
       requestAuthority: "assignment",
       requestEpoch: request!.requestEpoch!,
     });
+    const priorSweep = w.repositories.captureDashboardHeadRead(configured.id, 4);
+    expect(w.repositories.commitDashboardHeadRead(configured.id, 4, priorSweep, head(3))).toBeTrue();
     const observation =
       read === "refreshCi"
         ? await w.runtime.refreshCi(configured, 4, head(4))
@@ -798,6 +804,11 @@ test.each([
           );
     expect(observation).toMatchObject({ status: "FAILED", failedChecks: [{ name: "CI" }] });
     processCiObservation(w.repositories, observation!);
+    expect(w.repositories.dashboardStatus().cards.find((card) => card.pullRequestNumber === 4)).toMatchObject({
+      headSha: head(4),
+      lane: "Inactive",
+      kind: "CI_BLOCKED",
+    });
     expect(
       w.database.sqlite.query("SELECT failed_checks_json FROM ci_snapshots ORDER BY rowid DESC LIMIT 1").get(),
     ).toEqual({ failed_checks_json: JSON.stringify({ names: ["CI"], total: 1 }) });

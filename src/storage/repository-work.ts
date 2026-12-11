@@ -1139,21 +1139,15 @@ export class RepositoryWork extends RepositoryLifecycle {
 
   /** Fence a display-only authenticated current-PR read before it starts. */
   captureDashboardHeadRead(repositoryId: string, pullRequestNumber: number): number {
-    return this.database.transaction(() => {
-      this.database.sqlite
-        .query(`INSERT INTO dashboard_current_heads (repository_id, pull_request_number)
-        VALUES (?, ?) ON CONFLICT DO NOTHING`)
-        .run(repositoryId, pullRequestNumber);
-      this.database.sqlite
-        .query(`UPDATE dashboard_current_heads SET generation = generation + 1
-        WHERE repository_id = ? AND pull_request_number = ?`)
-        .run(repositoryId, pullRequestNumber);
-      return this.database.sqlite
-        .query<{ generation: number }, [string, number]>(
-          "SELECT generation FROM dashboard_current_heads WHERE repository_id = ? AND pull_request_number = ?",
-        )
-        .get(repositoryId, pullRequestNumber)!.generation;
-    });
+    return this.database.withoutBusyWait(
+      () =>
+        this.database.sqlite
+          .query<{ generation: number }, [string, number]>(`INSERT INTO dashboard_current_heads
+        (repository_id, pull_request_number, generation) VALUES (?, ?, 1)
+        ON CONFLICT (repository_id, pull_request_number) DO UPDATE SET generation = generation + 1
+        RETURNING generation`)
+          .get(repositoryId, pullRequestNumber)!.generation,
+    );
   }
 
   /** Commit only while no later read or CI/request authority has intervened. */
@@ -1164,11 +1158,12 @@ export class RepositoryWork extends RepositoryLifecycle {
     headSha: string,
   ): boolean {
     if (!/^[0-9a-f]{40}$/i.test(headSha)) return false;
-    return (
-      this.database.sqlite
-        .query(`UPDATE dashboard_current_heads SET head_sha = ?, committed_generation = generation
+    return this.database.withoutBusyWait(
+      () =>
+        this.database.sqlite
+          .query(`UPDATE dashboard_current_heads SET head_sha = ?, committed_generation = generation
       WHERE repository_id = ? AND pull_request_number = ? AND generation = ? AND committed_generation <> generation`)
-        .run(headSha.toLowerCase(), repositoryId, pullRequestNumber, generation).changes === 1
+          .run(headSha.toLowerCase(), repositoryId, pullRequestNumber, generation).changes === 1,
     );
   }
 
@@ -3427,7 +3422,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       const ciObservation =
         job?.request_authority === "manual"
           ? undefined
-          : currentCiObservationForJob(job, ci, {
+          : currentCiObservationForJob(job, displayCi(publication.repository_id, publication.pull_request_number, ci), {
               headSha: publication.head_sha,
               requirePassedCi: publication.current_require_passed_ci === 1,
               reviewConfigId: publication.current_review_config_id,
