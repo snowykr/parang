@@ -2251,16 +2251,11 @@ test("v101 keeps only the first and last row of each run of identical completed-
       const repositories = new Repositories(seeded);
       repositories.upsertRepository(repository);
       const finishedJob = (number: number, head: string, requestedAt: string) => {
-        const job = repositories.recordCiAndEnqueue(repository.id, number, head, "PASSED", undefined, {
-          baseSha,
-          reviewConfigId,
-        });
-        if (!job) throw new Error(`expected a review job for ${number}`);
         seeded.sqlite
-          .query(
-            "UPDATE review_jobs SET state = 'COMPLETED', completion_code = 'completed_publication', requested_at = ?, finished_at = ? WHERE id = ?",
-          )
-          .run(requestedAt, requestedAt, job.id);
+          .query(`INSERT INTO review_jobs (id, repository_id, pull_request_number, head_sha, base_sha,
+            review_config_id, state, completion_code, requested_at, finished_at)
+            VALUES (?, ?, ?, ?, ?, ?, 'COMPLETED', 'completed_publication', ?, ?)`)
+          .run(`v101-job-${number}`, repository.id, number, head, baseSha, reviewConfigId, requestedAt, requestedAt);
       };
       finishedJob(12, sha("2"), "2026-10-31T12:00:00.000Z");
       // Requested between the first and the last closed observation: the latest row still covers it.
