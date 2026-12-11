@@ -358,6 +358,120 @@ test("owned source write failure drains, removes its spool, and releases its cap
   expect(f.peer.socket.destroyed).toBeFalse();
 });
 
+for (const failure of ["write", "spool full"] as const) {
+  test(`late source frames after ${failure} stay isolated and a peer completes`, async () => {
+    const f = await fixture(async () => ({ result: failedResult, drainProof: { notStarted: true } }), {
+      laneLimit: 3,
+      sourceInventory: async () => [],
+      prepareSource: async () => {},
+      recoverDrainProof: (attempt) => drainReceipt(attempt, "not_started"),
+    });
+    const broken = descriptor();
+    const healthy = { ...descriptor(), attemptId: "healthy", jobId: "healthy-job" };
+    const holder = { ...descriptor(), attemptId: "holder", jobId: "holder-job" };
+    const transfers = f.resident["transfers"];
+    if (failure === "spool full") {
+      const holderId = sendInventory(f.peer, holder);
+      await f.peer.next("source_inventory_ack");
+      f.peer.send({
+        version: 1,
+        type: "source_begin",
+        ...holderId,
+        bytes: REVIEW_AGENT_MAX_SOURCE_BYTES,
+        sha256: "a".repeat(64),
+      });
+      for (let i = 0; i < 100 && !transfers.has(holder.attemptId); i++) await Bun.sleep(10);
+      expect(transfers.has(holder.attemptId)).toBeTrue();
+    }
+    const identity = sendInventory(f.peer, broken);
+    await f.peer.next("source_inventory_ack");
+    f.peer.send({ version: 1, type: "source_begin", ...identity, bytes: 6, sha256: sha256Hex("abcdef") });
+    if (failure === "write") {
+      for (let i = 0; i < 100 && !transfers.has(broken.attemptId); i++) await Bun.sleep(10);
+      expect(transfers.has(broken.attemptId)).toBeTrue();
+      spyOn(transfers.get(broken.attemptId)!.file, "writeFile").mockRejectedValueOnce(
+        new Error("private write failure"),
+      );
+    }
+    for (const [offset, data] of [
+      [0, "ab"],
+      [2, "cd"],
+      [4, "ef"],
+    ] as const)
+      f.peer.send({
+        version: 1,
+        type: "source_chunk",
+        ...identity,
+        offset,
+        dataBase64: Buffer.from(data).toString("base64"),
+      });
+    f.peer.send({ version: 1, type: "source_end", ...identity });
+    let ack = await f.peer.next("cancel_ack");
+    expect(ack).toMatchObject({ ...identity, state: "cancelling" });
+    ack = await f.peer.next("cancel_ack");
+    expect(ack).toMatchObject({ ...identity, state: "drained" });
+    // Also exercise frames arriving after the drain and cleanup have completed.
+    f.peer.send({
+      version: 1,
+      type: "source_chunk",
+      ...identity,
+      offset: 4,
+      dataBase64: Buffer.from("ef").toString("base64"),
+    });
+    f.peer.send({ version: 1, type: "source_end", ...identity });
+    if (failure === "spool full") {
+      const holderId = { attemptId: holder.attemptId, descriptorDigest: reviewAttemptDescriptorDigest(holder) };
+      f.peer.send({ version: 1, type: "cancel", ...holderId, reason: "reconcile" });
+      let holderAck = await f.peer.next("cancel_ack");
+      while (holderAck.state !== "drained") holderAck = await f.peer.next("cancel_ack");
+      for (let i = 0; i < 100 && f.resident["sourceSpool"].has(holder.attemptId); i++) await Bun.sleep(10);
+      expect(f.resident["sourceSpool"].has(holder.attemptId)).toBeFalse();
+    }
+    const healthyId = sendInventory(f.peer, healthy);
+    await f.peer.next("source_inventory_ack");
+    await transfer(f.peer, healthy);
+    f.peer.send({ version: 1, type: "start", descriptor: healthy, descriptorDigest: healthyId.descriptorDigest });
+    expect(await f.peer.next("start_ack")).toMatchObject({ ...healthyId, state: "running" });
+    expect(await f.peer.next("result")).toMatchObject(healthyId);
+    expect(f.peer.socket.destroyed).toBeFalse();
+    expect(
+      f.peer.received.flatMap((message) =>
+        message.type === "cancel_ack" && message.attemptId === broken.attemptId ? [message.state] : [],
+      ),
+    ).toEqual(["cancelling", "drained"]);
+    expect(
+      f.peer.received.some((message) => message.type === "source_ack" && message.attemptId === broken.attemptId),
+    ).toBeFalse();
+  });
+}
+
+for (const type of ["source_chunk", "source_end"] as const) {
+  for (const identityKind of ["conflicting", "unknown"] as const) {
+    test(`late ${type} with ${identityKind} identity remains a protocol failure`, async () => {
+      const f = await fixture(async () => ({ result: failedResult, drainProof: { notStarted: true } }), {
+        sourceInventory: async () => [],
+        prepareSource: async () => {},
+        recoverDrainProof: (attempt) => drainReceipt(attempt, "not_started"),
+      });
+      const d = descriptor();
+      const identity = sendInventory(f.peer, d);
+      await f.peer.next("source_inventory_ack");
+      f.peer.send({ version: 1, type: "cancel", ...identity, reason: "reconcile" });
+      let ack = await f.peer.next("cancel_ack");
+      while (ack.state !== "drained") ack = await f.peer.next("cancel_ack");
+      const invalid =
+        identityKind === "unknown"
+          ? { ...identity, attemptId: "unknown" }
+          : { ...identity, descriptorDigest: "0".repeat(64) };
+      const closed = new Promise<void>((resolve) => f.peer.socket.once("close", resolve));
+      if (type === "source_chunk") f.peer.send({ version: 1, type, ...invalid, offset: 0, dataBase64: "YQ==" });
+      else f.peer.send({ version: 1, type, ...invalid });
+      await closed;
+      expect(f.peer.socket.destroyed).toBeTrue();
+    });
+  }
+}
+
 test("preparing reserves once and only its first exact start launches", async () => {
   const { runtimeRoot } = await fixture(async () => ({ result: failedResult, drainProof: { notStarted: true } }));
   const journal = new ReviewAgentJournal(join(runtimeRoot, "attempts.sqlite"));

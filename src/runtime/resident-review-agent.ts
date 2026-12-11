@@ -592,7 +592,7 @@ export class ResidentReviewAgent {
         if (
           this.options.prepareSource &&
           attempt?.descriptorDigest === message.descriptorDigest &&
-          attempt.state !== "preparing"
+          (attempt.state === "cancelling" || attempt.state === "drained")
         )
           return;
         const transfer = this.transfers.get(message.attemptId);
@@ -627,6 +627,7 @@ export class ResidentReviewAgent {
         const { attemptId, descriptorDigest } = message;
         const prepare = this.options.prepareSource;
         const attempt = prepare ? this.exact(attemptId, descriptorDigest) : undefined;
+        if (attempt?.state === "cancelling" || attempt?.state === "drained") return;
         const run = this.running.get(attemptId);
         if (prepare && (!run || run.abort.signal.aborted)) {
           this.sendPreparationFailure(socket, attemptId, descriptorDigest);
