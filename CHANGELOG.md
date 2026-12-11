@@ -9,6 +9,21 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 
 ## [Unreleased]
 
+### Fixed
+
+- A local source bundle or owned spool write failure no longer disconnects unrelated reviews on the same SSH connection. Actual transport loss still affects the connection (#259).
+- Remote reviews can retry a pre-start infrastructure failure when the original worker proves that execution was never admitted and cannot start later. A missing start acknowledgment alone is not sufficient. The dashboard shows the first observed failure separately from the final outcome; a heartbeat after confirmed publication is no longer reported as lease expiry (#260).
+- Overview restores PR author handles and shows where running reviews are assigned. Worker settings reject stale actions and distinguish active work from queued work on disabled workers (#265, #271, #247, #249).
+- Interrupted checkout releases remain retryable. CI discovery finds approval-held check suites beyond the first page and treats late merge-conflict observations as inconclusive (#210, #213, #236).
+
+### Changed
+
+- Reduced repeated GitHub reads during PR discovery and remote analysis, and unnecessary writes during webhook reconciliation (#198, #285).
+
+### Upgrade notes
+
+- This release adds immutable retry and failure records (schema 113). Drain admitted work, preserve the controller backup and resident private state, and verify matching controller and SSH resident versions before restoring remote admission. Expired leases, unreclaimed worktrees and attempts without durable admission evidence do not qualify for automatic retry. See the [rollout runbook](https://github.com/snowykr/parang/blob/v0.5.3/docs/rollout-runbook.md).
+
 ## [0.5.2] - 2026-12-09
 
 ### Changed
