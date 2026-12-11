@@ -317,6 +317,8 @@ test("a waiting request whose head conflicts, and for which CI has not run, gets
     w.conflict(7, head("a"));
     // The pass runs a few minutes after the read: the entry is dated by the read.
     w.at("05:50");
+    const currentHead = w.repositories.captureDashboardHeadRead(repository.id, 7);
+    expect(w.repositories.commitDashboardHeadRead(repository.id, 7, currentHead, head("a"))).toBe(true);
     expect(w.cardKind(7)).toBe("CONFLICTING");
     expect(w.repositories.pullRequestNoticeSubjects()).toEqual([
       {
@@ -395,6 +397,13 @@ test("a conflict stored by a read of the pull request alone gets no comment unti
     w.observe(8, head("1"), "PENDING");
     w.at("05:48");
     w.tag(8, head("1"));
+    for (const [number, sha] of [
+      [7, head("a")],
+      [8, head("1")],
+    ] as const) {
+      const currentHead = w.repositories.captureDashboardHeadRead(repository.id, number);
+      expect(w.repositories.commitDashboardHeadRead(repository.id, number, currentHead, sha)).toBe(true);
+    }
     expect([7, 8].map(w.cardKind)).toEqual(["CONFLICTING", "CONFLICTING"]);
     expect(w.repositories.pullRequestNoticeSubjects()).toEqual([]);
     await w.pass();
@@ -480,6 +489,16 @@ test("a head that carries any check, or whose latest snapshot says otherwise, ge
     w.request(5, head("7"));
     w.manualReviewOnly(5, head("7"), "PENDING");
     w.conflict(5, head("7"));
+    for (const [number, sha] of [
+      [1, head("1")],
+      [2, head("2")],
+      [3, head("3")],
+      [4, head("4")],
+      [5, head("7")],
+    ] as const) {
+      const currentHead = w.repositories.captureDashboardHeadRead(repository.id, number);
+      expect(w.repositories.commitDashboardHeadRead(repository.id, number, currentHead, sha)).toBe(true);
+    }
     expect([1, 2, 3, 4, 5].map(w.cardKind)).toEqual([
       "CONFLICTING",
       "CONFLICTING",
@@ -574,6 +593,8 @@ test("a head whose 51st suite waits for a maintainer's approval gets no conflict
     };
     await held(true);
     w.tag(7, sha, baseSha, true);
+    const currentHead = w.repositories.captureDashboardHeadRead(repository.id, 7);
+    expect(w.repositories.commitDashboardHeadRead(repository.id, 7, currentHead, sha)).toBe(true);
     expect(w.cardKind(7)).toBe("CONFLICTING");
     expect(w.repositories.pullRequestNoticeSubjects()).toEqual([]);
     await w.pass();
@@ -596,6 +617,8 @@ test("a review asked for by hand and queued for the request's head does not wait
     w.request(7, head("a"));
     w.queueManualReview(7, head("a"), "PENDING");
     w.conflict(7, head("a"));
+    const currentHead = w.repositories.captureDashboardHeadRead(repository.id, 7);
+    expect(w.repositories.commitDashboardHeadRead(repository.id, 7, currentHead, head("a"))).toBe(true);
     expect(w.repositories.dashboardStatus().cards.find((card) => card.pullRequestNumber === 7)).toMatchObject({
       kind: "CONFLICTING",
       headSha: head("a"),
@@ -629,6 +652,8 @@ test("a review asked for by hand before the reviewer was asked again gets no con
     expect(w.cardKind(7)).toBe("REQUESTED_AWAITING_CI");
     // A read finds the conflict and no checks. The CI state it finds is the one already stored.
     w.tag(7, head("a"), baseSha, true);
+    const currentHead = w.repositories.captureDashboardHeadRead(repository.id, 7);
+    expect(w.repositories.commitDashboardHeadRead(repository.id, 7, currentHead, head("a"))).toBe(true);
     // The tag is on the request's card, not on the queued review's.
     const card = w.repositories.dashboardStatus().cards.find(({ pullRequestNumber }) => pullRequestNumber === 7);
     expect(card).toMatchObject({ kind: "CONFLICTING", ciStatus: "PENDING" });
@@ -651,6 +676,8 @@ test.each([
     w.repositories.upsertRepository({ ...repository, ...change });
     w.request(7, head("a"));
     w.conflict(7, head("a"));
+    const currentHead = w.repositories.captureDashboardHeadRead(repository.id, 7);
+    expect(w.repositories.commitDashboardHeadRead(repository.id, 7, currentHead, head("a"))).toBe(true);
     expect(w.cardKind(7)).toBe("CONFLICTING");
     expect(w.repositories.pullRequestNoticeSubjects()).toEqual([]);
     await w.pass();
@@ -668,6 +695,8 @@ test("settled FAILED CI and a conflict on the same head get the CI-failed commen
     w.request(7, head("a"));
     w.observe(7, head("a"), "FAILED", ["Test"]);
     w.tag(7, head("a"));
+    const currentHead = w.repositories.captureDashboardHeadRead(repository.id, 7);
+    expect(w.repositories.commitDashboardHeadRead(repository.id, 7, currentHead, head("a"))).toBe(true);
     expect(w.cardKind(7)).toBe("CONFLICTING");
     expect(w.repositories.pullRequestNoticeSubjects()).toMatchObject([
       { pullRequestNumber: 7, kind: "ci_failed", failing: { kind: "ci_failed", headSha: head("a") } },
@@ -1248,6 +1277,10 @@ test("a conflict comment that is not on GitHub yet is dropped when the pull requ
     const waiting = w.notices().find(({ state }) => state === "PENDING")!.pull_request_number;
     // The pull request's latest CI observation, of an earlier head, says it is closed.
     w.observe(waiting, head("f"), "CANCELLED");
+    const currentHead = w.repositories.captureDashboardHeadRead(repository.id, waiting);
+    expect(w.repositories.commitDashboardHeadRead(repository.id, waiting, currentHead, head(String(waiting)))).toBe(
+      true,
+    );
     expect(w.cardKind(waiting)).toBe("CONFLICTING");
     w.reset();
     await w.pass();
@@ -2643,6 +2676,8 @@ test("the dashboard card and the display polling order do not read the flags", (
         ),
       ).toBe("applied");
       expect(w.display(2)).toMatchObject({ mergeable: explicit ? 1 : 0, observed_at: "2026-12-06T05:48:00.000Z" });
+      const currentHead = w.repositories.captureDashboardHeadRead(repository.id, 1);
+      expect(w.repositories.commitDashboardHeadRead(repository.id, 1, currentHead, head("1"))).toBe(true);
       const view = () => ({
         cards: w.repositories.dashboardStatus().cards,
         order: w.repositories.listWaitingMergeabilityCandidates().map(({ pullRequestNumber }) => pullRequestNumber),
