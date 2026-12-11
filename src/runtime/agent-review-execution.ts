@@ -27,6 +27,8 @@ export interface AgentReviewExecutionInput {
   readonly signal: AbortSignal;
   /** Synchronously journal the classified result before return or diagnostic cleanup. */
   readonly retainResult?: (result: ReviewAgentResult) => void;
+  /** Commit attributable operator cancellation after native custody has drained. */
+  readonly retainOperatorStopped?: (proof: ReviewAgentDrainProof) => void;
 }
 export interface AgentReviewExecutionOutput {
   readonly result: ReviewAgentResult | null;
@@ -479,7 +481,7 @@ export function createAgentReviewExecutor(options: {
         [...owner.checks].some((alive) => alive())
       );
     },
-    execute: async ({ descriptor, bundlePath, signal, retainResult }) => {
+    execute: async ({ descriptor, bundlePath, signal, retainResult, retainOperatorStopped }) => {
       const descriptorDigest = reviewAttemptDescriptorDigest(descriptor);
       const { runner, git: evidenceGit } = context(descriptor, signal);
       let result: ReviewAgentResult | null;
@@ -671,6 +673,14 @@ export function createAgentReviewExecutor(options: {
       // must own the complete envelope before any post-execution crash/cleanup.
       // Persistence failure propagates; it must not become a different result.
       if (result !== null) retainResult?.(result);
+      else {
+        const launched = ledger
+          .query<{ count: number }, [string]>(
+            "SELECT count(*) AS count FROM controller_worktree_executions_v1 WHERE attempt_id=? AND state='DRAINED'",
+          )
+          .get(descriptor.attemptId)!.count;
+        retainOperatorStopped?.(launched === 0 ? { notStarted: true } : { waitpidEchild: true, outputEof: true });
+      }
       live.delete(descriptor.attemptId);
       prepared.delete(descriptor.attemptId);
       diagnostics?.finish(

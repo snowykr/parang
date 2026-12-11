@@ -205,6 +205,7 @@ test("operator requeue receipt is emitted only to explicitly opted-in controller
   const journal = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
   try {
     journal.start(d, 1, Date.now(), "agent-1");
+    journal.requestOperatorRequeue(d.attemptId, identity.descriptorDigest, "agent-1");
     journal.markDrained(
       d.attemptId,
       identity.descriptorDigest,
@@ -224,6 +225,93 @@ test("operator requeue receipt is emitted only to explicitly opted-in controller
     expect((await f.peer.next("reconcile_ack")).attempts[0]?.admissionReceipt?.closedNoResult).toBe(true);
   } finally {
     journal.close();
+  }
+});
+
+for (const committed of [false, true]) {
+  test(`restart after physical drain replays only committed operator disposition: ${committed}`, async () => {
+    let finished!: () => void;
+    const done = new Promise<void>((resolve) => {
+      finished = resolve;
+    });
+    const f = await fixture(
+      async ({ signal, retainOperatorStopped }) => {
+        await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+        if (committed) retainOperatorStopped!({ waitpidEchild: true, outputEof: true });
+        finished();
+        throw new Error("Simulated producer interruption after native drain");
+      },
+      { capabilities: ["ready", "admission-fence-v1", "operator-requeue-v1"] },
+    );
+    const d = descriptor();
+    const identity = await transfer(f.peer, d);
+    f.peer.send({ version: 1, type: "start", descriptor: d, descriptorDigest: identity.descriptorDigest });
+    await f.peer.next("start_ack");
+    f.peer.send({ version: 1, type: "cancel", ...identity, reason: "operator_requeue" });
+    await f.peer.next("cancel_ack");
+    await done;
+    await f.close();
+    const recovered = await restart(f, { recoverDrainProof: (attempt) => drainReceipt(attempt) });
+    try {
+      recovered.peer.send({
+        version: 1,
+        type: "reconcile",
+        attempts: [identity],
+        admissionFence: true,
+        operatorRequeue: true,
+      });
+      const entry = (await recovered.peer.next("reconcile_ack")).attempts[0]!;
+      expect(entry.state).toBe("drained");
+      expect(entry.resultDigest).toBeNull();
+      expect(entry.admissionReceipt?.closedNoResult).toBe(committed);
+      expect(entry.drainReceipt?.agentIncarnation).toBe("boot-1");
+    } finally {
+      await recovered.close();
+    }
+  });
+}
+
+test("conflicting operator cancellation cannot poison another descriptor's active lane", async () => {
+  let release!: () => void;
+  let entered!: () => void;
+  const blocked = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const started = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  const f = await fixture(
+    async () => {
+      throw new Error("not used");
+    },
+    {
+      capabilities: ["ready", "admission-fence-v1", "operator-requeue-v1"],
+      sourceInventory: async () => {
+        entered();
+        await blocked;
+        return [];
+      },
+      prepareSource: async () => {},
+    },
+  );
+  try {
+    const d = descriptor();
+    const identity = sendInventory(f.peer, d);
+    await started;
+    const closed = new Promise<void>((resolve) => f.peer.socket.once("close", () => resolve()));
+    f.peer.send({
+      version: 1,
+      type: "cancel",
+      ...identity,
+      descriptorDigest: "f".repeat(64),
+      reason: "operator_requeue",
+    });
+    await closed;
+    expect((f.resident as unknown as { stoppedPendingLanes: Set<string> }).stoppedPendingLanes.has(d.attemptId)).toBe(
+      false,
+    );
+  } finally {
+    release();
   }
 });
 

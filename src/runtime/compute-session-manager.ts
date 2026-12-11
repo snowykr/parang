@@ -144,6 +144,7 @@ export interface ComputeSessionManagerOptions {
     id: string,
     target: EnvironmentRequeueTarget,
     proof?: RemoteReviewDrainConvergence,
+    options?: { recoverWithoutValidator: boolean },
   ) => EnvironmentRequeueOperation | null;
   readonly convergeRemoteReviewDrain: (
     proof: RemoteReviewDrainConvergence,
@@ -1054,12 +1055,12 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     // The resident appends unrequested occupied attempts to the same bounded reply.
     // Leave room for all of them when adding optional RELEASED follow-ups.
     const remaining = physicalHeadroom - MAX_RESIDENT_ORPHANS;
-    if (remaining > 0 && (this.awaitingDrainInventory.size > 0 || this.checkingRequeues.size > 0)) {
+    if (remaining > 0) {
       const followups = rows.filter(
         (row) =>
           row.state === "RELEASED" &&
           row.descriptorDigest !== null &&
-          (this.checkingRequeues.has(row.claimToken) ||
+          (this.isCheckingRequeue(row.claimToken) ||
             (this.awaitingDrainInventory.has(row.claimToken) && this.needsDrainInventory(row))) &&
           this.key(row.environmentId, row.configuration) === session.key,
       );
@@ -1158,12 +1159,17 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           remote.drainReceipt.attemptId === original.claimToken &&
           remote.drainReceipt.descriptorDigest === original.descriptorDigest
         )
-          this.options.settleEnvironmentRequeue?.(item.operationId, item, {
-            ...remote.drainReceipt,
-            claimToken: original.claimToken,
-            jobId: original.jobId,
-            noResult: false,
-          });
+          this.options.settleEnvironmentRequeue?.(
+            item.operationId,
+            item,
+            {
+              ...remote.drainReceipt,
+              claimToken: original.claimToken,
+              jobId: original.jobId,
+              noResult: false,
+            },
+            { recoverWithoutValidator: this.validationTask(original) === undefined },
+          );
       }
       const canAcknowledge =
         !this.sourceHeld(session.environment.id) ||
@@ -1665,8 +1671,10 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       delete task.disconnectedAt;
     }
     if (message.type === "heartbeat" && message.agentIncarnation === session.hello.agentIncarnation) {
-      if (this.isCheckingRequeue(reservation.claimToken)) {
-        if (!session.hello.capabilities.includes("operator-requeue-v1")) return;
+      if (
+        this.isCheckingRequeue(reservation.claimToken) &&
+        session.hello.capabilities.includes("operator-requeue-v1")
+      ) {
         void channel
           .send({
             version: 1,

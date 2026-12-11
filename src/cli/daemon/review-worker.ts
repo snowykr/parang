@@ -4,6 +4,7 @@ import type { RateLimitGate } from "../../github-user/rate-limit.js";
 import { StructuredLogger } from "../../observability/logger.js";
 import type { ControlPlaneMetrics } from "../../observability/metrics.js";
 import type { LocalReviewReadiness } from "../../runtime/local-review-readiness.js";
+import { UndrainedCommandError } from "../../runtime/native-child-process.js";
 import { RemoteReviewEnvironmentError } from "../../runtime/remote-review-compute.js";
 import type { Repositories, ReviewJob } from "../../storage/repositories.js";
 import { reconcileExpiredLeases } from "../../workers/reconciler.js";
@@ -14,6 +15,8 @@ export interface ReviewWorkerRuntime {
   readonly executeReview: (job: ReviewJob) => Promise<ReviewExecution>;
   /** Completes exact local attempt settlement after its durable job disposition. */
   readonly afterReviewSettlement?: (job: ReviewJob) => void;
+  readonly isLocalExecutionDrained?: (job: ReviewJob) => boolean;
+  readonly settleNeverStartedReview?: (job: ReviewJob) => void;
   /** Aborts the run of one claim; a later claim of the same job is another run. */
   readonly abortReviewJob?: (claimToken: string, reason: string) => void;
   readonly stopReviewRuntime?: () => Promise<void>;
@@ -161,8 +164,14 @@ export function startReviewWorkerLifecycle(
                             "RUNNING",
                           )
                         ) {
-                          // No native executor was invoked on this path.
-                          repositories.computeEnvironments.releaseReservation(job.claimToken, "drained");
+                          // A checking RESERVED attempt must be retired by the
+                          // transactional never-dispatch CAS, before release.
+                          const item = repositories.getCheckingEnvironmentRequeue(job.claimToken);
+                          if (item) {
+                            repositories.settleEnvironmentRequeue(item.operationId, item);
+                            if (repositories.isCheckingEnvironmentRequeue(job.claimToken))
+                              runtime.settleNeverStartedReview?.(job);
+                          } else repositories.computeEnvironments.releaseReservation(job.claimToken, "drained");
                           throw new Error(`Review job ${job.id} lost its local compute reservation`);
                         }
                       }
@@ -175,8 +184,11 @@ export function startReviewWorkerLifecycle(
                               ? "expired"
                               : "revoked";
                       if (renew() !== "renewed") {
-                        if (local && !job.publicationOnly)
-                          repositories.computeEnvironments.releaseReservation(job.claimToken, "drained");
+                        if (local && !job.publicationOnly) {
+                          if (repositories.isCheckingEnvironmentRequeue(job.claimToken))
+                            runtime.settleNeverStartedReview?.(job);
+                          else repositories.computeEnvironments.releaseReservation(job.claimToken, "drained");
+                        }
                         runtime.abortReviewJob?.(job.claimToken, "review claim revoked");
                         throw new Error(`Review job ${job.id} could not start with a live claim`);
                       }
@@ -201,9 +213,11 @@ export function startReviewWorkerLifecycle(
                           diagnose("review-worker", error);
                         }
                       }, heartbeatIntervalMs);
+                      let undrained = false;
                       try {
                         return await runtime.executeReview(job);
                       } catch (error) {
+                        undrained = error instanceof UndrainedCommandError;
                         if (error instanceof RemoteReviewEnvironmentError)
                           repositories.retryReviewEnvironmentFailure(job.id, job.claimToken);
                         throw error;
@@ -211,7 +225,13 @@ export function startReviewWorkerLifecycle(
                         clearInterval(heartbeat);
                         // Local execution resolves/rejects only after supervised
                         // drain; remote settlement is not physical exit evidence.
-                        if (local && !job.publicationOnly && !repositories.isCheckingEnvironmentRequeue(job.claimToken))
+                        if (
+                          local &&
+                          !job.publicationOnly &&
+                          !undrained &&
+                          (runtime.isLocalExecutionDrained?.(job) ?? true) &&
+                          !repositories.isCheckingEnvironmentRequeue(job.claimToken)
+                        )
                           repositories.computeEnvironments.releaseReservation(job.claimToken, "drained");
                       }
                     },

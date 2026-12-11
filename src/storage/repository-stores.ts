@@ -2134,6 +2134,7 @@ export class Repositories extends RepositoryWork {
         });
         this.settleRequestProjectionAnsweredAtFence(input.actionId, input.intentId, timestamp);
       }
+      this.settleRecoveredLocalPublicationRequeues();
       return true;
     });
   }
@@ -2666,6 +2667,7 @@ export class Repositories extends RepositoryWork {
           });
           this.settleRequestProjectionAnsweredAtFence(input.actionId, input.intentId, timestamp);
         }
+        this.settleRecoveredLocalPublicationRequeues();
       }
       return input.observation === "MATCH"
         ? "confirmed"

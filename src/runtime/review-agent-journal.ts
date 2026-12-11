@@ -203,6 +203,12 @@ export class ReviewAgentJournal {
         decision TEXT NOT NULL CHECK(decision IN ('open','admitted','never_admit')),
         closed_no_result INTEGER NOT NULL DEFAULT 0 CHECK(closed_no_result IN (0,1))
       ) STRICT;`);
+      this.sqlite.exec(`CREATE TABLE IF NOT EXISTS agent_operator_requeue_intents (
+        attempt_id TEXT PRIMARY KEY REFERENCES agent_attempts(attempt_id),
+        descriptor_digest TEXT NOT NULL,
+        agent_id TEXT NOT NULL,
+        agent_incarnation TEXT NOT NULL
+      ) STRICT;`);
       this.sqlite.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;");
     } catch (error) {
       this.sqlite.close();
@@ -551,6 +557,34 @@ export class ReviewAgentJournal {
       return this.snapshot(this.require(attemptId, descriptorDigest));
     });
   }
+  requestOperatorRequeue(attemptId: string, descriptorDigest: string, agentId: string): ReviewAgentAttempt {
+    return this.transaction(() => {
+      const row = this.require(attemptId, descriptorDigest);
+      const descriptor = parseReviewAttemptDescriptor(JSON.parse(row.descriptor_json));
+      const decision = this.sqlite
+        .query<{ agent_id: string }, [string]>("SELECT agent_id FROM agent_admission_decisions WHERE attempt_id=?")
+        .get(attemptId);
+      if (!decision || decision.agent_id !== agentId)
+        throw new ReviewAgentJournalError("identity_conflict", "Operator stop conflicts with original owner");
+      this.sqlite
+        .query("INSERT INTO agent_operator_requeue_intents VALUES (?,?,?,?) ON CONFLICT DO NOTHING")
+        .run(attemptId, descriptorDigest, agentId, descriptor.agentIncarnation);
+      const intent = this.sqlite
+        .query<{ descriptor_digest: string; agent_id: string; agent_incarnation: string }, [string]>(
+          "SELECT descriptor_digest,agent_id,agent_incarnation FROM agent_operator_requeue_intents WHERE attempt_id=?",
+        )
+        .get(attemptId)!;
+      if (
+        intent.descriptor_digest !== descriptorDigest ||
+        intent.agent_id !== agentId ||
+        intent.agent_incarnation !== descriptor.agentIncarnation
+      )
+        throw new ReviewAgentJournalError("identity_conflict", "Operator stop conflicts with durable intent");
+      if (row.state !== "drained")
+        this.sqlite.query("UPDATE agent_attempts SET state='cancelling' WHERE attempt_id=?").run(attemptId);
+      return this.snapshot(this.require(attemptId, descriptorDigest));
+    });
+  }
   cancel(attemptId: string, descriptorDigest: string): ReviewAgentAttempt {
     return this.changeState(attemptId, descriptorDigest, "cancelling");
   }
@@ -610,6 +644,11 @@ export class ReviewAgentJournal {
           (decision.decision !== "never_admit" &&
             !(decision.decision === "admitted" && receipt.evidence === "supervisor_drained")) ||
           decision.agent_id !== receipt.agentId ||
+          (decision.decision === "admitted" &&
+            !this.sqlite
+              .query(`SELECT 1 FROM agent_operator_requeue_intents
+            WHERE attempt_id=? AND descriptor_digest=? AND agent_id=? AND agent_incarnation=?`)
+              .get(attemptId, descriptorDigest, receipt.agentId, receipt.agentIncarnation)) ||
           row.result_digest !== null
         )
           throw new ReviewAgentJournalError(

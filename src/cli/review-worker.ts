@@ -128,6 +128,9 @@ export async function runReviewWorker(configPath: string, runtime?: ReviewWorker
     const repositories = new Repositories(database, {
       notifyReviewFailures: notificationTargetsConfigured(process.env),
     });
+    // Prior owners cannot start more commands while this lock is held. Storage
+    // also requires durable per-command drain evidence before releasing custody.
+    repositories.recoverLocalPublicationRequeues();
     reconcileRepositoryPolicies(config, repositories);
     const workspaceMetadata = await lstatOrAbsent(workspaceRoot);
     const workspaceRootIsSafe =
@@ -277,8 +280,8 @@ export async function runReviewWorker(configPath: string, runtime?: ReviewWorker
         isCheckingEnvironmentRequeue: (claimToken) => repositories.isCheckingEnvironmentRequeue(claimToken),
         getCheckingEnvironmentRequeue: (claimToken) => repositories.getCheckingEnvironmentRequeue(claimToken),
         recordEnvironmentRequeueResult: (input) => repositories.recordEnvironmentRequeueResult(input),
-        settleEnvironmentRequeue: (operationId, target, proof) =>
-          repositories.settleEnvironmentRequeue(operationId, target, proof),
+        settleEnvironmentRequeue: (operationId, target, proof, options) =>
+          repositories.settleEnvironmentRequeue(operationId, target, proof, options),
         readOrphanResult: (claimToken) => repositories.readOrphanComputeResult(claimToken),
         recordOrphanResult: (receipt) => repositories.recordOrphanComputeResult(receipt),
         sourceGit: async (gitDir, args, signal) => {

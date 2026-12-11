@@ -4346,6 +4346,18 @@ WHEN NEW.state = 'QUEUED' AND EXISTS (
   SELECT 1 FROM environment_requeue_items i WHERE i.job_id=OLD.id AND i.state='checking'
 )
 BEGIN SELECT RAISE(ABORT, 'environment requeue attempt is awaiting termination proof'); END;
+CREATE TABLE local_command_attempts_v1 (
+  claim_token TEXT PRIMARY KEY REFERENCES review_runs(id) ON DELETE RESTRICT,
+  job_id TEXT NOT NULL REFERENCES review_jobs(id) ON DELETE RESTRICT,
+  state TEXT NOT NULL CHECK (state IN ('OPEN','CLOSED'))
+);
+CREATE TABLE local_command_executions_v1 (
+  id TEXT PRIMARY KEY,
+  job_id TEXT NOT NULL REFERENCES review_jobs(id) ON DELETE RESTRICT,
+  claim_token TEXT NOT NULL REFERENCES local_command_attempts_v1(claim_token) ON DELETE RESTRICT,
+  state TEXT NOT NULL CHECK (state IN ('OPEN','DRAINED','NOT_STARTED'))
+);
+CREATE INDEX local_command_executions_v1_attempt ON local_command_executions_v1(claim_token,state);
 `,
   },
 ];

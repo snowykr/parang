@@ -822,7 +822,17 @@ export class ResidentReviewAgent {
         };
         run.promise = Promise.resolve()
           .then(() =>
-            this.options.execute({ descriptor, bundlePath: source.path, signal: run.abort.signal, retainResult }),
+            this.options.execute({
+              descriptor,
+              bundlePath: source.path,
+              signal: run.abort.signal,
+              retainResult,
+              retainOperatorStopped: (proof) => {
+                if (!(run.abort.signal.reason instanceof OperatorRequeueAbort))
+                  throw new Error("No-result completion lacks operator stop authority");
+                this.markDrained(descriptor.attemptId, message.descriptorDigest, proof, true);
+              },
+            }),
           )
           .then(async ({ result, drainProof }) => {
             // Also covers injected executors; an early executor commit is an
@@ -892,8 +902,6 @@ export class ResidentReviewAgent {
       case "cancel": {
         if (message.reason === "operator_requeue" && !this.options.capabilities.includes("operator-requeue-v1"))
           throw new Error("Operator requeue is not supported");
-        if (message.reason === "operator_requeue" && this.lanes.has(message.attemptId))
-          this.stoppedPendingLanes.add(message.attemptId);
         if (!this.journal.get(message.attemptId)) {
           // A generic cancel cannot prove that an unknown attempt never started.
           this.send(socket, {
@@ -906,7 +914,12 @@ export class ResidentReviewAgent {
           return;
         }
         this.exact(message.attemptId, message.descriptorDigest);
-        const attempt = this.journal.cancel(message.attemptId, message.descriptorDigest);
+        if (message.reason === "operator_requeue" && this.lanes.has(message.attemptId))
+          this.stoppedPendingLanes.add(message.attemptId);
+        const attempt =
+          message.reason === "operator_requeue"
+            ? this.journal.requestOperatorRequeue(message.attemptId, message.descriptorDigest, this.options.agentId)
+            : this.journal.cancel(message.attemptId, message.descriptorDigest);
         this.running
           .get(message.attemptId)
           ?.abort.abort(

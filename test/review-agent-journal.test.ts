@@ -135,6 +135,37 @@ test("closed admission receipts require exact matching drain and no retained res
   expect(() => parseReviewAgentMessage(frame({ ...entry, state: "unknown" }))).toThrow();
 });
 
+test("operator stop intent binds original identity and never substitutes for producer disposition", () => {
+  const f = fixture();
+  const d = descriptor();
+  const digest = reviewAttemptDescriptorDigest(d);
+  const identity = { attemptId: d.attemptId, descriptorDigest: digest };
+  const receipt = {
+    ...identity,
+    environmentId: d.environmentId,
+    agentId: "agent-1",
+    agentIncarnation: d.agentIncarnation,
+    evidence: "supervisor_drained" as const,
+  };
+  try {
+    f.journal.start(d, 1, Date.now(), "agent-1");
+    expect(() => f.journal.requestOperatorRequeue(d.attemptId, digest, "other")).toThrow();
+    expect(() => f.journal.markDrained(d.attemptId, digest, drain, receipt, true)).toThrow();
+    f.journal.requestOperatorRequeue(d.attemptId, digest, "agent-1");
+    const reopened = new ReviewAgentJournal(f.path);
+    try {
+      expect(reopened.reconcile([identity]).attempts[0]?.admissionReceipt?.closedNoResult).toBe(false);
+      expect(() => reopened.requestOperatorRequeue(d.attemptId, "f".repeat(64), "agent-1")).toThrow();
+      reopened.markDrained(d.attemptId, digest, drain, receipt, true);
+      expect(reopened.reconcile([identity]).attempts[0]?.admissionReceipt?.closedNoResult).toBe(true);
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    f.cleanup();
+  }
+});
+
 test("admitted no-result closure requires original drain and survives restart", () => {
   const f = fixture();
   const d = descriptor();
@@ -142,6 +173,7 @@ test("admitted no-result closure requires original drain and survives restart", 
   const identity = { attemptId: d.attemptId, descriptorDigest: digest };
   try {
     f.journal.start(d, 1, Date.now(), "agent-1");
+    f.journal.requestOperatorRequeue(d.attemptId, digest, "agent-1");
     expect(f.journal.reconcile([identity]).attempts[0]?.admissionReceipt?.closedNoResult).toBe(false);
     f.journal.markDrained(
       d.attemptId,

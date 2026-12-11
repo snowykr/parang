@@ -271,6 +271,9 @@ function snapshotCommandRequest(
           executionCustody: {
             databasePath: executionCustody.databasePath,
             executionId: executionCustody.executionId,
+            ...(executionCustody.gatewayClaimToken === undefined
+              ? {}
+              : { gatewayClaimToken: executionCustody.gatewayClaimToken }),
           },
         }),
   };
@@ -289,12 +292,11 @@ export function createSupervisedCommandRunner(
       readonly env: Readonly<Record<string, string | undefined>>;
       readonly lockFd: number;
       readonly cwd?: string;
-      readonly executionCustody?: { readonly databasePath: string; readonly executionId: string };
+      readonly executionCustody?: NonNullable<CommandRequest["executionCustody"]>;
     };
     try {
       const custody = request.executionCustody;
-      const boundCustody =
-        custody === undefined ? undefined : { databasePath: custody.databasePath, executionId: custody.executionId };
+      const boundCustody = custody === undefined ? undefined : { ...custody };
       prepared = snapshotCommandRequest(prepareRequest === undefined ? request : prepareRequest(request), boundCustody);
       spawnInput = {
         argv: [prepared.command, ...prepared.args],

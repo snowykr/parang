@@ -57,7 +57,11 @@ interface SupervisedCommandConfig {
   readonly argv: readonly string[];
   readonly env: Readonly<Record<string, string | undefined>>;
   readonly cwd?: string;
-  readonly executionCustody?: { readonly databasePath: string; readonly executionId: string };
+  readonly executionCustody?: {
+    readonly databasePath: string;
+    readonly executionId: string;
+    readonly gatewayClaimToken?: string;
+  };
 }
 
 class CommandSpawnError extends Error {
@@ -431,9 +435,16 @@ function persistDrained(custody: NonNullable<SupervisedCommandConfig["executionC
     database.exec("PRAGMA busy_timeout = 5000;");
     database.exec("BEGIN IMMEDIATE;");
     try {
-      const result = database
-        .query("UPDATE controller_worktree_executions_v1 SET state = 'DRAINED' WHERE id = ? AND state = 'OPEN'")
-        .run(custody.executionId);
+      const result =
+        custody.gatewayClaimToken === undefined
+          ? database
+              .query("UPDATE controller_worktree_executions_v1 SET state = 'DRAINED' WHERE id = ? AND state = 'OPEN'")
+              .run(custody.executionId)
+          : database
+              .query(
+                "UPDATE local_command_executions_v1 SET state = 'DRAINED' WHERE id = ? AND claim_token = ? AND state = 'OPEN'",
+              )
+              .run(custody.executionId, custody.gatewayClaimToken);
       if (result.changes !== 1) throw new Error("supervisor custody proof row was not OPEN");
       database.exec("COMMIT;");
     } catch (error) {

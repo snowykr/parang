@@ -36,9 +36,9 @@ function historicalDatabase(path: string, version: number): ParangDatabase {
     sqlite.exec("PRAGMA journal_mode = WAL; BEGIN IMMEDIATE;");
     sqlite.exec("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);");
     for (const migration of migrations.filter((candidate) => candidate.version <= version)) {
-      if (migration.version === 72) sqlite.exec("PRAGMA legacy_alter_table = ON");
+      if (migration.version === 72 || migration.version === 108) sqlite.exec("PRAGMA legacy_alter_table = ON");
       sqlite.exec(migration.sql);
-      if (migration.version === 72) sqlite.exec("PRAGMA legacy_alter_table = OFF");
+      if (migration.version === 72 || migration.version === 108) sqlite.exec("PRAGMA legacy_alter_table = OFF");
       sqlite.query("INSERT INTO schema_migrations VALUES (?, ?)").run(migration.version, timestamp);
     }
     sqlite.exec("COMMIT; PRAGMA foreign_keys = ON;");
@@ -69,6 +69,27 @@ function withCurrentReaderSchema<T>(database: ParangDatabase, read: (current: Pa
     rmSync(root, { recursive: true, force: true });
   }
 }
+
+test("released v113 upgrade installs local command custody with the requeue schema", () => {
+  const old = historicalDatabase(":memory:", 113);
+  try {
+    withCurrentReaderSchema(old, (current) => {
+      expect(current.sqlite.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
+        version: 114,
+      });
+      expect(
+        current.sqlite
+          .query(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('local_command_attempts_v1','local_command_executions_v1') ORDER BY name",
+          )
+          .all(),
+      ).toEqual([{ name: "local_command_attempts_v1" }, { name: "local_command_executions_v1" }]);
+      expect(current.sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    });
+  } finally {
+    old.close();
+  }
+});
 
 for (const failure of ["none", "migration", "reader"] as const) {
   test(`current reader schema preserves fixture data, pragmas and caller savepoints after ${failure === "none" ? "success" : `${failure} failure`}`, () => {

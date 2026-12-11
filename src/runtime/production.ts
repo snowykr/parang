@@ -77,7 +77,7 @@ import {
   isCommentReviewCompletion,
   runGjcReviewSession,
 } from "./gjc-review-session.js";
-import { CommandNotStartedError } from "./native-child-process.js";
+import { CommandNotStartedError, UndrainedCommandError } from "./native-child-process.js";
 import {
   bunCommandRunner,
   CommandExecutionError,
@@ -1629,14 +1629,19 @@ async function createProductionRoleRuntime(
   const pullRequestNoticeGate = new RateLimitGate();
   // Both analysis and notice reads share the authenticated gateway, rate gate
   // and caller's shutdown signal; notices never start a review subprocess.
-  const boundGateway = (signal: AbortSignal): GhGateway =>
+  const boundGateway = (
+    signal: AbortSignal,
+    onUndrained?: (error: UndrainedCommandError) => void,
+    commandRunner: CommandRunner = runner,
+  ): GhGateway =>
     options.seams?.gateway ??
     createGhGateway(
       credential,
       async (request) => {
         try {
-          return await runner({ ...request, signal });
+          return await commandRunner({ ...request, signal });
         } catch (error) {
+          if (error instanceof UndrainedCommandError) onUndrained?.(error);
           if (error instanceof CommandNotStartedError) throw error.cause;
           throw error;
         }
@@ -1655,6 +1660,8 @@ async function createProductionRoleRuntime(
       onPreparationStage: (stage: string) => void,
       onPreparationDispatched: () => void,
       onLocalExecutionStarted: () => void,
+      onUndrained: (error: UndrainedCommandError) => void,
+      gatewayRunner: CommandRunner,
     ): Promise<import("../workers/scheduler.js").ReviewExecution> => {
       const executionConfig =
         options.configPath === undefined ? options.config : await loadConfigFile(options.configPath);
@@ -1700,7 +1707,7 @@ async function createProductionRoleRuntime(
       // here: the scheduler recognises a shutdown cancellation only as the
       // abort itself, and a CommandNotStartedError would end the job as a
       // runtime failure instead of a requeueable claim cancellation.
-      const gateway: GhGateway = boundGateway(reviewAborter.signal);
+      const gateway: GhGateway = boundGateway(reviewAborter.signal, onUndrained, gatewayRunner);
       // These failures precede the session manager's descriptor and attachment events.
       // Raw Git/GitHub exceptions can contain URLs, credentials or repository data.
       const remote = job.environmentId !== undefined && job.environmentId !== "local";
@@ -2071,6 +2078,7 @@ async function createProductionRoleRuntime(
                 onLocalExecutionStarted();
                 return result;
               } catch (error) {
+                if (error instanceof UndrainedCommandError) onUndrained(error);
                 if (error instanceof CommandNotStartedError) {
                   if (!options.repositories.controllerWorktrees.recordExecutionNotStarted(custody, executionId))
                     throw new Error("controller worktree pre-launch proof lost its exact execution fence", {
@@ -2250,7 +2258,7 @@ async function createProductionRoleRuntime(
                 });
               }
               if (pollingSignal.aborted) return;
-              monitorGateway ??= boundGateway(pollingSignal);
+              monitorGateway ??= boundGateway(pollingSignal, onUndrained, gatewayRunner);
               const current = await monitorGateway.getPullRequest(reviewRef).catch(() => undefined);
               if (pollingSignal.aborted) return;
               if (current !== undefined && current.state !== "OPEN") {
@@ -2443,6 +2451,8 @@ async function createProductionRoleRuntime(
                   ...(jobSignal === undefined ? [] : [jobSignal]),
                   AbortSignal.timeout(TERMINAL_CLOSURE_PROBE_MS),
                 ]),
+                onUndrained,
+                gatewayRunner,
               );
               if (first.kind === "closed") {
                 await recordEndedPullRequest(terminalProbe, repository, job.pullRequestNumber, first.pullRequest);
@@ -3087,6 +3097,34 @@ async function createProductionRoleRuntime(
       abortReviewJob(claimToken, reason): void {
         activeJobAborters.get(claimToken)?.abort(new DOMException(reason, "AbortError"));
       },
+      settleNeverStartedReview(job): void {
+        if (job.environmentId !== "local" || !job.claimToken) return;
+        const item = options.repositories.getCheckingEnvironmentRequeue(job.claimToken);
+        const repository = options.repositories.getRepository(job.repositoryId);
+        if (!item || !repository) return;
+        if (
+          !options.repositories.registerLocalCommandCustody(job.id, job.claimToken) ||
+          !options.repositories.closeLocalCommandCustody(job.id, job.claimToken)
+        )
+          return;
+        options.repositories.settleEnvironmentRequeue(item.operationId, item, {
+          kind: "local_not_started",
+          jobId: job.id,
+          claimToken: job.claimToken,
+          resultObserved: false,
+          workspaceRoot,
+          checkoutName: controllerWorktreeName({
+            repository: { owner: repository.owner, name: repository.name },
+            pullRequestNumber: job.pullRequestNumber,
+            attemptId: job.claimToken,
+          }),
+        });
+      },
+      isLocalExecutionDrained(job): boolean {
+        return (
+          job.claimToken !== undefined && options.repositories.isLocalCommandCustodyDrained(job.id, job.claimToken)
+        );
+      },
       afterReviewSettlement(job): void {
         if (!job.claimToken) return;
         const settle = pendingLocalSettlements.get(job.claimToken);
@@ -3101,6 +3139,59 @@ async function createProductionRoleRuntime(
         const reviewAborter = new AbortController();
         let localExecutionStarted = false;
         let executionFailed = false;
+        let undrained: UndrainedCommandError | undefined;
+        const recordUndrained = (error: UndrainedCommandError) => {
+          undrained ??= error;
+        };
+        const trackGateway =
+          job.environmentId === "local" &&
+          options.seams?.gateway === undefined &&
+          options.executionDatabasePath !== undefined &&
+          isSupervisedCommandRunner(runner);
+        const registerGateway = trackGateway || (job.environmentId === "local" && options.seams?.gateway !== undefined);
+        if (registerGateway && !options.repositories.registerLocalCommandCustody(job.id, claimToken))
+          throw new Error("Could not register exact local command custody");
+        let gatewayClosed = false;
+        const closeGateway = () => {
+          if (registerGateway && !gatewayClosed) {
+            if (!options.repositories.closeLocalCommandCustody(job.id, claimToken))
+              throw new Error("Could not close exact local command custody");
+            gatewayClosed = true;
+          }
+        };
+        const gatewayOperations = new Set<Promise<unknown>>();
+        const gatewayRunner: CommandRunner = !trackGateway
+          ? runner
+          : (request) => {
+              const operation = (async () => {
+                const executionId = options.repositories.beginLocalCommandCustody(job.id, claimToken);
+                try {
+                  return await runner({
+                    ...request,
+                    executionCustody: {
+                      databasePath: options.executionDatabasePath!,
+                      executionId,
+                      gatewayClaimToken: claimToken,
+                    },
+                  });
+                } catch (error) {
+                  if (error instanceof UndrainedCommandError) recordUndrained(error);
+                  if (
+                    error instanceof CommandNotStartedError &&
+                    !options.repositories.drainLocalCommandCustody(executionId)
+                  )
+                    throw new Error("Local command pre-launch proof lost its exact execution fence", { cause: error });
+                  throw error;
+                }
+              })();
+              gatewayOperations.add(operation);
+              void operation.finally(() => gatewayOperations.delete(operation)).catch(() => {});
+              return operation;
+            };
+        const finishGateway = async () => {
+          closeGateway();
+          await Promise.allSettled([...gatewayOperations]);
+        };
         const settleLocal = (resultObserved: boolean) => {
           if (job.environmentId !== "local") return;
           const item = options.repositories.getCheckingEnvironmentRequeue(claimToken);
@@ -3187,7 +3278,9 @@ async function createProductionRoleRuntime(
             try {
               // Recovery is part of the review path: share the job signal so a
               // shutdown terminates this read instead of awaiting the child.
-              const authenticated = await boundGateway(reviewAborter.signal).verifyUser(credential.login);
+              const authenticated = await boundGateway(reviewAborter.signal, recordUndrained, gatewayRunner).verifyUser(
+                credential.login,
+              );
               reviewAborter.signal.throwIfAborted();
               if (authenticated.id === undefined || !/^[1-9][0-9]*$/.test(authenticated.id)) return deferred();
               // Another claim may have completed recovery while this read was pending.
@@ -3212,11 +3305,24 @@ async function createProductionRoleRuntime(
               return deferred();
             }
           }
-          return await executeGjcReview(job, { ...viewer }, stage, endPreparation, () => {
-            localExecutionStarted = true;
-          });
+          const result = await executeGjcReview(
+            job,
+            { ...viewer },
+            stage,
+            endPreparation,
+            () => {
+              localExecutionStarted = true;
+            },
+            recordUndrained,
+            gatewayRunner,
+          );
+          await finishGateway();
+          if (undrained) throw undrained;
+          return result;
         } catch (error) {
           executionFailed = true;
+          await finishGateway();
+          if (undrained) throw undrained;
           // Only the exact live abort can attest an interrupted attempt. A
           // missing row, lost claim, timeout, or restart is not drain proof.
           if (
@@ -3228,6 +3334,7 @@ async function createProductionRoleRuntime(
             settleLocal(false);
           throw error;
         } finally {
+          closeGateway();
           if (!executionFailed && job.environmentId === "local")
             pendingLocalSettlements.set(claimToken, () => settleLocal(true));
           endPreparation();

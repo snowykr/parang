@@ -10074,6 +10074,400 @@ for (const outcome of ["success", "lost-response"] as const) {
   );
 }
 
+// A separate process is essential here: a stopped lifecycle or a dropped
+// callback does not prove recovery after the original worker actually dies.
+for (const outcome of [
+  "success",
+  "lost-response",
+  "fenced-worker-death",
+  "orphaned-gateway",
+  "orphaned-admission",
+] as const) {
+  test.skipIf(process.platform !== "linux")(
+    `local publication recovery after worker SIGKILL: ${outcome}`,
+    async () => {
+      const root = await mkdtemp(join(tmpdir(), "parang-requeue-restart-"));
+      const databasePath = join(root, "parang.sqlite");
+      const database = new ParangDatabase(databasePath);
+      let child: ReturnType<typeof Bun.spawn> | undefined;
+      let stop: ReturnType<typeof startReviewWorkerLifecycle> | undefined;
+      let lock: Awaited<ReturnType<typeof acquireNativeFileLock>> | undefined;
+      let orphanPid: number | undefined;
+      try {
+        const repositories = new Repositories(database);
+        setLocalLaneLimit(repositories, 1);
+        repositories.upsertRepository({ ...repository, githubHost: "github.com" });
+        const source = join(root, "source");
+        const remote = join(root, "remote.git");
+        const agentDir = join(root, "agent");
+        await mkdir(source);
+        await mkdir(agentDir);
+        await runGit(["init", "--quiet"], source);
+        await runGit(["config", "user.email", "test@example.invalid"], source);
+        await runGit(["config", "user.name", "Test"], source);
+        await writeFile(join(source, "review.txt"), "first\n");
+        await runGit(["add", "."], source);
+        await runGit(["commit", "--quiet", "-m", "first"], source);
+        const firstHead = await runGit(["rev-parse", "HEAD"], source);
+        await writeFile(join(source, "review.txt"), "second\n");
+        await runGit(["commit", "--quiet", "-am", "second"], source);
+        const secondHead = await runGit(["rev-parse", "HEAD"], source);
+        await runGit(["clone", "--bare", "--quiet", source, remote], root);
+        const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
+        const enqueue = (head: string) => {
+          repositories.insertOrGetReviewDescriptionSnapshot({
+            repositoryId: repository.id,
+            pullRequestNumber: 7,
+            headSha: head,
+            baseSha: firstHead,
+            observedDescriptionDigest: description.observedDescriptionDigest,
+            projectionDigest: description.projection.projectionDigest,
+            projection: description.projection,
+          });
+          repositories.recordCiSnapshot(repository.id, 7, head, "PASSED");
+          const job = repositories.enqueueReviewForPassedHead(
+            repository.id,
+            7,
+            head,
+            { ...reviewJob(description), baseSha: firstHead, requestEpoch: new Date().toISOString() },
+            undefined,
+            true,
+            0,
+            "manual",
+          );
+          if (!job) throw new Error("fixture job was not enqueued");
+          return job;
+        };
+        const original = enqueue(firstHead);
+        const moduleUrl = (path: string) => new URL(path, import.meta.url).href;
+        const exactPullRequest = { ...pullRequest, headRefOid: firstHead, baseRefOid: firstHead };
+        const prView = heldReviewPullRequestJson({ headRefOid: firstHead, baseRefOid: firstHead });
+        const config = {
+          root,
+          databasePath,
+          remote,
+          agentDir,
+          firstHead,
+          prView,
+          rollup: emptyPullRequestRollup(prView),
+          outcome,
+        };
+        const script = join(root, "worker.ts");
+        await writeFile(
+          script,
+          `
+import { writeFile, appendFile, access } from "node:fs/promises";
+import { join } from "node:path";
+import { ParangDatabase } from ${JSON.stringify(moduleUrl("../src/storage/database.ts"))};
+import { Repositories } from ${JSON.stringify(moduleUrl("../src/storage/repositories.ts"))};
+import { acquireNativeFileLock } from ${JSON.stringify(moduleUrl("../src/runtime/native-child-process.ts"))};
+import { createSupervisedCommandRunner } from ${JSON.stringify(moduleUrl("../src/runtime/production-command.ts"))};
+import { createProductionReviewWorkerRuntime } from ${JSON.stringify(moduleUrl("../src/runtime/production.ts"))};
+import { startReviewWorkerLifecycle } from ${JSON.stringify(moduleUrl("../src/cli/daemon/review-worker.ts"))};
+const c = ${JSON.stringify(config)};
+const db = new ParangDatabase(c.databasePath);
+const repositories = new Repositories(db);
+const lock = await acquireNativeFileLock(c.databasePath, 0);
+let launched = false, held = false;
+const runner = createSupervisedCommandRunner(lock.fd, request => {
+  if (request.command === "gh") {
+    const args = request.args;
+    const preflight = !held && (c.outcome === "orphaned-admission"
+      ? args[0] === "pr" && args[1] === "view" && request.executionCustody !== undefined
+      : launched && args[0] === "api" && args[1] === "user");
+    if (preflight) held = true;
+    const post = args.includes("POST");
+    const response = args[0] === "api" && args[1] === "user" ? JSON.stringify({ login: "reviewer", id: 101 })
+      : args[0] === "pr" && args[1] === "view" ? c.prView
+      : args[0] === "api" && args[1] === "graphql" ? c.rollup
+      : args.some(arg => arg.includes("/reviews?") || arg.includes("/timeline?")) ? "[]" : undefined;
+    if (!post && response === undefined) throw new Error("unexpected gh command: " + args.join(" "));
+    const program = \`
+      const fs = require("node:fs");
+      const root = process.env.FIXTURE_ROOT;
+      const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+      if (process.env.PREFLIGHT === "1") {
+        fs.writeFileSync(root + "/preflight", "ready");
+        while (!fs.existsSync(root + "/release")) await sleep(5);
+        if (process.env.OUTCOME === "orphaned-admission") {
+          fs.writeFileSync(root + "/orphan.json.tmp", JSON.stringify({ pid: process.pid, supervisor: process.ppid }));
+          fs.renameSync(root + "/orphan.json.tmp", root + "/orphan.json");
+          await new Promise(() => { setInterval(() => {}, 1000); });
+        }
+      }
+      if (process.env.POST === "1") {
+        const payload = JSON.parse(await Bun.stdin.text());
+        fs.appendFileSync(root + "/post-count", "post;");
+        fs.writeFileSync(root + "/post.json", JSON.stringify(payload));
+        if (process.env.OUTCOME === "orphaned-gateway" || process.env.OUTCOME === "fenced-worker-death") {
+          fs.writeFileSync(root + "/orphan.json.tmp", JSON.stringify({ pid: process.pid, supervisor: process.ppid }));
+          fs.renameSync(root + "/orphan.json.tmp", root + "/orphan.json");
+          await new Promise(() => { setInterval(() => {}, 1000); });
+        }
+        if (process.env.OUTCOME === "lost-response") process.exit(1);
+        process.stdout.write(JSON.stringify({ id: 123, commit_id: payload.commit_id, state: "APPROVED", submitted_at: new Date().toISOString() }));
+      } else process.stdout.write(process.env.RESPONSE);
+    \`;
+    return { ...request, command: process.execPath, args: ["-e", program], env: { ...request.env,
+      FIXTURE_ROOT: c.root, PREFLIGHT: preflight ? "1" : "0", POST: post ? "1" : "0", OUTCOME: c.outcome, RESPONSE: response ?? "" } };
+  }
+  if (request.command === "git" && request.args[0] === "remote" && request.args[1] === "add")
+    return { ...request, args: [...request.args.slice(0, 3), c.remote] };
+  if (request.command.endsWith("bwrap")) {
+    launched = true;
+    return { ...request, command: process.execPath, args: ["-e", ${JSON.stringify(`await Bun.stdin.text(); const { sendReviewTerminalAnalysis } = await import(${JSON.stringify(moduleUrl("../src/runtime/review-terminal-handoff.ts"))}); await sendReviewTerminalAnalysis(process.env.PARANG_REVIEW_TERMINAL_SOCKET, ${JSON.stringify(analysisOutput({ headSha: firstHead, baseSha: firstHead }))}); process.stdout.write(${JSON.stringify(analysisOutput({ headSha: firstHead, baseSha: firstHead }))});`)}] };
+  }
+  return request;
+});
+const runtime = await createProductionReviewWorkerRuntime({ config: { providers: { github: {} } }, repositories, runner,
+  executionDatabasePath: c.databasePath, environment: { PARANG_GITHUB_USER_TOKEN: "token", PARANG_WORKSPACE_ROOT: join(c.root, "workspaces"), PARANG_GJC_AGENT_DIR: c.agentDir, PATH: process.env.PATH },
+  seams: { remoteObservationIntervalMs: 60000 } });
+const { probeLocalReadiness, ...worker } = runtime;
+startReviewWorkerLifecycle(repositories, { ...worker, reviewPollIntervalMs: 10, reviewHeartbeatIntervalMs: 10000,
+  afterReviewSettlement: () => process.kill(process.pid, "SIGKILL") });
+await new Promise(() => {});
+`,
+        );
+        child = Bun.spawn([process.execPath, script], { stdout: "inherit", stderr: "inherit" });
+        const until = async (condition: () => boolean) => {
+          const deadline = Date.now() + 30_000;
+          while (!condition()) {
+            if (Date.now() > deadline) throw new Error("fixture condition timed out");
+            await Bun.sleep(5);
+          }
+        };
+        await until(() => fs.existsSync(join(root, "preflight")));
+        // The real admission identity read has already drained; the held read is
+        // independently OPEN in the production-managed per-claim ledger.
+        expect(
+          database.sqlite.query("SELECT state FROM local_command_executions_v1 WHERE state='DRAINED'").all().length,
+        ).toBeGreaterThan(0);
+        expect(
+          database.sqlite.query("SELECT state FROM local_command_executions_v1 WHERE state='OPEN'").all().length,
+        ).toBeGreaterThan(0);
+        const local = repositories.computeEnvironments.get("local")!;
+        repositories.computeEnvironments.update("local", local.revision, { enabled: false });
+        const targets = repositories.listEnvironmentRequeueTargets("local");
+        expect(targets).toEqual([{ jobId: original.id, attempt: 1, pullRequestNumber: 7 }]);
+        const revision = repositories.computeEnvironments.get("local")!.revision;
+        expect(repositories.beginEnvironmentRequeue("restart-winner", "local", revision, targets).items[0]?.state).toBe(
+          "checking",
+        );
+        await writeFile(join(root, "release"), "release");
+        if (outcome === "orphaned-gateway" || outcome === "orphaned-admission") {
+          await until(() => fs.existsSync(join(root, "orphan.json")));
+          const orphan = JSON.parse(await Bun.file(join(root, "orphan.json")).text());
+          orphanPid = orphan.pid;
+          // Freeze the worker before killing the supervisor so it cannot observe
+          // the failed status pipe and settle before the simulated crash.
+          process.kill(child.pid, "SIGSTOP");
+          await until(() => {
+            const status = readFileSync(`/proc/${child!.pid}/status`, "utf8");
+            return /^State:\s+T/m.test(status);
+          });
+          process.kill(orphan.supervisor, "SIGKILL");
+          process.kill(child.pid, "SIGKILL");
+          await child.exited;
+          expect(child.signalCode).toBe("SIGKILL");
+          lock = await acquireNativeFileLock(databasePath, 0);
+          expect(fs.existsSync(`/proc/${orphan.pid}`)).toBeTrue();
+          expect(
+            database.sqlite.query("SELECT state FROM local_command_executions_v1 WHERE state='OPEN'").all(),
+          ).toHaveLength(1);
+          expect(
+            database.sqlite.query("SELECT state FROM local_command_executions_v1 WHERE state='DRAINED'").all().length,
+          ).toBeGreaterThan(0);
+          expect(
+            database.sqlite.query("SELECT state FROM action_reservations WHERE owner_job_id=?").get(original.id),
+          ).toEqual(outcome === "orphaned-gateway" ? { state: "POST_FENCED" } : null);
+          expect(repositories.recoverLocalPublicationRequeues()).toBe(0);
+          expect(repositories.getEnvironmentRequeue("restart-winner")?.items[0]?.state).toBe("checking");
+          expect(repositories.computeEnvironments.get("local")).toMatchObject({ running: 1 });
+          const successor = enqueue(secondHead);
+          const disabled = repositories.computeEnvironments.get("local")!;
+          repositories.computeEnvironments.update("local", disabled.revision, { enabled: true });
+          markLocalReady(repositories);
+          expect(repositories.claimNextReviewJob()).toBeNull();
+          expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(successor.id)).toEqual({
+            state: "QUEUED",
+          });
+          expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(successor.id)).toEqual([]);
+          return;
+        }
+        if (outcome === "fenced-worker-death") {
+          await until(() => fs.existsSync(join(root, "orphan.json")));
+          process.kill(child.pid, "SIGKILL");
+        }
+        await child.exited;
+        expect(child.signalCode).toBe("SIGKILL");
+        if (outcome === "fenced-worker-death") lock = await acquireNativeFileLock(databasePath, 10_000);
+        expect(repositories.getEnvironmentRequeue("restart-winner")?.items[0]?.state).toBe("checking");
+        expect(repositories.computeEnvironments.get("local")).toMatchObject({ running: 1 });
+        expect(
+          database.sqlite
+            .query("SELECT state FROM controller_worktree_executions_v1 WHERE state NOT IN ('DRAINED','NOT_STARTED')")
+            .all(),
+        ).toEqual([]);
+        expect(
+          database.sqlite.query("SELECT state FROM controller_worktree_executions_v1 WHERE state='DRAINED'").all()
+            .length,
+        ).toBeGreaterThan(0);
+        const firstPost = JSON.parse(await Bun.file(join(root, "post.json")).text());
+        expect(await Bun.file(join(root, "post-count")).text()).toBe("post;");
+        expect(firstPost.commit_id).toBe(firstHead);
+        expect(
+          database.sqlite.query("SELECT state FROM action_reservations WHERE owner_job_id=?").get(original.id),
+        ).toEqual({
+          state: outcome === "success" ? "CONFIRMED" : outcome === "fenced-worker-death" ? "POST_FENCED" : "AMBIGUOUS",
+        });
+        const successor = enqueue(secondHead);
+        const disabled = repositories.computeEnvironments.get("local")!;
+        repositories.computeEnvironments.update("local", disabled.revision, { enabled: true });
+        markLocalReady(repositories);
+        expect(repositories.claimNextReviewJob()).toBeNull();
+        expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(successor.id)).toEqual({
+          state: "QUEUED",
+        });
+        expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(successor.id)).toEqual([]);
+        const posts: string[] = [];
+        const live = { ...pullRequest, headRefOid: secondHead, baseRefOid: firstHead };
+        const gateway = nativeGateway({
+          verifyUser: async () => ({ login: "reviewer", id: "101" }),
+          getPullRequest: async () => live,
+          getCoherentPullRequestObservation: async () => ({ pullRequest: live, checks: [], description }),
+          getPullRequestReviews: async () => [],
+          run: async (args: readonly string[], stdin?: string | Uint8Array) => {
+            if (args.includes("POST")) {
+              const payload = JSON.parse(String(stdin));
+              posts.push(payload.commit_id);
+              return { exitCode: 0, stdout: JSON.stringify({ submitted_at: new Date().toISOString() }), stderr: "" };
+            }
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify([
+                [
+                  {
+                    id: 456,
+                    body: firstPost.body,
+                    user: { id: 101, login: "reviewer" },
+                    state: "APPROVED",
+                    commit_id: firstHead,
+                    submitted_at: new Date().toISOString(),
+                  },
+                ],
+              ]),
+              stderr: "",
+            };
+          },
+        } as unknown as GhGateway);
+        lock ??= await acquireNativeFileLock(databasePath, 0);
+        const runner = createSupervisedCommandRunner(lock.fd, (request) => {
+          if (request.command === "git" && request.args[0] === "remote" && request.args[1] === "add")
+            return { ...request, args: [...request.args.slice(0, 3), remote] };
+          if (request.command.endsWith("bwrap")) {
+            const output = analysisOutput({ headSha: secondHead, baseSha: firstHead });
+            return {
+              ...request,
+              command: process.execPath,
+              args: [
+                "-e",
+                `await Bun.stdin.text(); const { sendReviewTerminalAnalysis } = await import(${JSON.stringify(moduleUrl("../src/runtime/review-terminal-handoff.ts"))}); await sendReviewTerminalAnalysis(process.env.PARANG_REVIEW_TERMINAL_SOCKET, ${JSON.stringify(output)}); process.stdout.write(${JSON.stringify(output)});`,
+              ],
+            };
+          }
+          return request;
+        });
+        const options = {
+          config: { providers: { github: {} } },
+          repositories,
+          runner,
+          executionDatabasePath: databasePath,
+          environment: {
+            PARANG_GITHUB_USER_TOKEN: "token",
+            PARANG_WORKSPACE_ROOT: join(root, "workspaces"),
+            PARANG_GJC_AGENT_DIR: agentDir,
+            PATH: process.env.PATH,
+          },
+          seams: { gateway, remoteObservationIntervalMs: 60_000 },
+        };
+        // Lock ownership authorizes recovery, but terminal gateway and worktree
+        // ledger entries independently prove physical drain.
+        expect(
+          database.sqlite.query("SELECT state FROM local_command_executions_v1 WHERE state='DRAINED'").all().length,
+        ).toBeGreaterThan(0);
+        expect(
+          database.sqlite
+            .query("SELECT state FROM local_command_executions_v1 WHERE state NOT IN ('DRAINED','NOT_STARTED')")
+            .all(),
+        ).toEqual([]);
+        expect(repositories.recoverLocalPublicationRequeues()).toBe(1);
+        expect(repositories.getEnvironmentRequeue("restart-winner")?.items[0]).toMatchObject({
+          state: "excluded",
+          ...(outcome !== "success" ? { reason: "publication_pending" } : {}),
+        });
+        expect(repositories.computeEnvironments.get("local")).toMatchObject({ running: 0, reserved: 0 });
+        if (outcome === "fenced-worker-death") {
+          expect(
+            database.sqlite.query("SELECT state FROM action_reservations WHERE owner_job_id=?").get(original.id),
+          ).toEqual({ state: "POST_FENCED" });
+          expect(await Bun.file(join(root, "post-count")).text()).toBe("post;");
+          expect(posts).toEqual([]);
+          return;
+        }
+        if (outcome === "lost-response") {
+          expect(
+            database.sqlite.query("SELECT state FROM action_reservations WHERE owner_job_id=?").get(original.id),
+          ).toEqual({ state: "AMBIGUOUS" });
+          const control = await createProductionControlRuntime(options);
+          await control.reconcilePublications!();
+        }
+        expect(
+          database.sqlite.query("SELECT state FROM action_reservations WHERE owner_job_id=?").get(original.id),
+        ).toEqual({ state: "CONFIRMED" });
+        expect(repositories.getEnvironmentRequeue("restart-winner")?.items[0]?.state).toBe("excluded");
+        expect(repositories.computeEnvironments.get("local")).toMatchObject({ running: 0, reserved: 0 });
+        const runtime = await createProductionReviewWorkerRuntime(options);
+        const { probeLocalReadiness: _probeLocalReadiness, ...workerRuntime } = runtime;
+        stop = startReviewWorkerLifecycle(repositories, {
+          ...workerRuntime,
+          reviewPollIntervalMs: 10,
+          reviewHeartbeatIntervalMs: 10_000,
+        });
+        await stop.startupReady;
+        expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(original.id)).toEqual({
+          state: "COMPLETED",
+        });
+        expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(original.id)).toEqual([
+          { attempt: 1 },
+        ]);
+        await until(
+          () =>
+            database.sqlite
+              .query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id=?")
+              .get(successor.id)?.state === "COMPLETED",
+        );
+        expect(posts).toEqual([secondHead]);
+        expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(successor.id)).toEqual([
+          { attempt: 1 },
+        ]);
+      } finally {
+        if (orphanPid !== undefined) {
+          try {
+            process.kill(orphanPid, "SIGKILL");
+          } catch {}
+        }
+        if (child && child.exitCode === null && child.signalCode === null) child.kill();
+        await child?.exited;
+        await stop?.();
+        lock?.();
+        database.close();
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+    90_000,
+  );
+}
+
 // #73 head-first: the admitted head is the content identity; live assignment
 // only decides whether that same analysis is published formally or commented.
 interface HeadFirstAuthority {

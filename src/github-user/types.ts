@@ -45,8 +45,12 @@ export interface CommandRequest {
   readonly maxStdoutBytes?: number;
   /** Maximum captured stderr bytes. */
   readonly maxStderrBytes?: number;
-  /** Durable worktree execution identity used by the detached worker supervisor. */
-  readonly executionCustody?: { readonly databasePath: string; readonly executionId: string };
+  /** Durable execution identity used by the detached worker supervisor. */
+  readonly executionCustody?: {
+    readonly databasePath: string;
+    readonly executionId: string;
+    readonly gatewayClaimToken?: string;
+  };
 }
 
 export interface CommandResult {

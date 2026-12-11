@@ -6160,6 +6160,29 @@ test("new controller leaves legacy resident checking without sending new requeue
   expect(proof).toBe(false);
 });
 
+test("legacy agent with a live validator continues claim and authorization heartbeats during requeue", async () => {
+  let checking = false;
+  const f = await runningAttempt({ isCheckingEnvironmentRequeue: () => checking });
+  checking = true;
+  const reservation = f.registry.reservations[0]!;
+  f.transports[0]!.emit({
+    version: 1,
+    type: "heartbeat",
+    attemptId: reservation.claimToken,
+    descriptorDigest: reservation.descriptorDigest!,
+    agentIncarnation: "incarnation",
+    supervisorSequence: 1,
+    authorizationRemainingMs: 1000,
+  });
+  await until(() => f.transports[0]!.messages.some((message) => message.type === "authorize"));
+  expect(f.heartbeats).toContain(reservation.claimToken);
+  expect(
+    f.transports[0]!.messages.some((message) => message.type === "cancel" && message.reason === "operator_requeue"),
+  ).toBe(false);
+  f.abort.abort();
+  await f.completion.catch(() => {});
+});
+
 test("admitted no-result closure requires exact durable original drain and fences late results", async () => {
   const f = await runningAttempt();
   const start = f.transports[0]!.messages.find((message) => message.type === "start");
@@ -6172,6 +6195,7 @@ test("admitted no-result closure requires exact durable original drain and fence
   const digest = start.descriptorDigest;
   try {
     journal.start(start.descriptor, 3, Date.now(), "agent");
+    journal.requestOperatorRequeue(id, digest, "agent");
     expect(
       journal.reconcile([{ attemptId: id, descriptorDigest: digest }]).attempts[0]?.admissionReceipt?.closedNoResult,
     ).toBe(false);
