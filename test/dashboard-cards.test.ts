@@ -1176,6 +1176,7 @@ test("ownerless pending automatic publications retain only fresh exact-head CI a
     readonly policyDigest?: string;
     readonly wrongHead?: boolean;
     readonly nearbyManual?: boolean;
+    readonly lane?: "Queued" | "Inactive";
     readonly expected?: {
       readonly status: "PASSED" | "FAILED" | "CANCELLED" | "PENDING";
       readonly running: boolean;
@@ -1193,6 +1194,7 @@ test("ownerless pending automatic publications retain only fresh exact-head CI a
       name: "required failed CI",
       status: "FAILED",
       running: false,
+      lane: "Inactive",
       expected: { status: "FAILED", running: false, requirePassedCi: true, policyCurrent: true },
     },
     {
@@ -1209,6 +1211,7 @@ test("ownerless pending automatic publications retain only fresh exact-head CI a
       status: "FAILED",
       running: false,
       nearbyManual: true,
+      lane: "Inactive",
       expected: { status: "FAILED", running: false, requirePassedCi: true, policyCurrent: true },
     },
     { name: "latest CI is for another head", status: "PASSED", wrongHead: true },
@@ -1307,7 +1310,7 @@ test("ownerless pending automatic publications retain only fresh exact-head CI a
       const card = projected[0];
       expect(card).toMatchObject({
         kind: "QUEUED",
-        lane: "Queued",
+        lane: scenario.lane ?? "Queued",
         gate: { kind: "NONE" },
         publicationState: "PENDING",
         headSha: sha,
