@@ -5968,6 +5968,62 @@ test("bounded channel reserves control priority over queued source bytes", async
   await channel.close();
 });
 
+test("operator requeue does not settle unknown native drain without journal admission proof", async () => {
+  const registry = new RegistryFixture();
+  registry.environment = { ...registry.environment, enabled: false };
+  registry.reserve("attempt", "RUNNING", descriptorDigest);
+  const target = {
+    cursor: 1,
+    operationId: "operation",
+    environmentId: "remote",
+    jobId: "job",
+    attempt: 1,
+    claimToken: "attempt",
+  };
+  let physicalProofCalls = 0;
+  const f = fixture({
+    registry,
+    hello: { ...hello, capabilities: [...hello.capabilities, "admission-fence-v1", "operator-requeue-v1"] },
+    options: {
+      listCheckingEnvironmentRequeues: () => [target],
+      isCheckingEnvironmentRequeue: () => true,
+      settleEnvironmentRequeue: (_id, _target, proof) => {
+        if (proof) physicalProofCalls++;
+        return {
+          id: "operation",
+          environmentId: "remote",
+          environmentRevision: 2,
+          items: [{ jobId: "job", attempt: 1, pullRequestNumber: 1, state: "checking", reason: null }],
+        };
+      },
+    },
+    onMessage: (message, transport) => {
+      if (message.type === "reconcile")
+        transport.emit({
+          version: 1,
+          type: "reconcile_ack",
+          attempts: message.attempts.map((identity) => ({
+            ...identity,
+            state: "drained",
+            resultDigest: null,
+            drainReceipt: {
+              ...identity,
+              environmentId: "remote",
+              agentId: "agent",
+              agentIncarnation: "incarnation",
+              evidence: "not_started",
+            },
+          })),
+        });
+    },
+  });
+  await f.manager.poll();
+  await until(() => f.transports[0]?.messages.some((message) => message.type === "reconcile") === true);
+  await Bun.sleep(20);
+  expect(physicalProofCalls).toBe(0);
+  expect(registry.reservations[0]?.state).toBe("RUNNING");
+});
+
 test("operator requeue explicitly cancels and waits for original closed-no-result journal evidence", async () => {
   const registry = new RegistryFixture();
   registry.environment = { ...registry.environment, enabled: false };

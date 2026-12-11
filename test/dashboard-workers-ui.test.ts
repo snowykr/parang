@@ -230,6 +230,67 @@ test.each([
   expect(button.disabled).toBe(pending);
 });
 
+test.each([
+  "getter",
+  "getItem",
+  "setItem",
+  "ignored-set",
+  "mismatched-set",
+  "corrupt",
+  "wrong-environment",
+])("requeue storage %s keeps worker cards and server history safe", async (failure) => {
+  const values = new Map<string, string>();
+  const key = "parang.environment-requeue.wsl";
+  if (failure === "corrupt") values.set(key, "{broken");
+  if (failure === "wrong-environment")
+    values.set(key, JSON.stringify({ id: "old", environmentId: "other", revision: 7, targets: [] }));
+  const storage = {
+    get getItem() {
+      if (failure === "getter") throw new Error("denied");
+      return (name: string) => {
+        if (failure === "getItem") throw new Error("denied");
+        return values.get(name) ?? null;
+      };
+    },
+    setItem(name: string, value: string) {
+      if (failure === "setItem") throw new Error("denied");
+      if (failure === "ignored-set") return;
+      if (failure === "mismatched-set") {
+        values.set(name, JSON.stringify({ ...JSON.parse(value), id: "different" }));
+        return;
+      }
+      values.set(name, value);
+    },
+    removeItem(name: string) {
+      values.delete(name);
+    },
+  };
+  const app = await createDashboardApp(storage);
+  app.preview.state.requeueOperations.push({
+    id: "persisted",
+    environmentId: "wsl",
+    environmentRevision: 7,
+    items: [{ jobId: "old-job", attempt: 1, pullRequestNumber: 8, state: "checking", reason: null }],
+  });
+  await app.client.refreshEnvironments(true);
+  await app.settle();
+  const card = workerCard([...app.document.querySelectorAll<HTMLElement>(".worker-card")], "WSL");
+  const button = card.querySelector<HTMLButtonElement>("[data-worker-action=stop-requeue]")!;
+  expect(card.textContent).toContain("PR #8 · old-job");
+  if (["setItem", "ignored-set", "mismatched-set"].includes(failure)) {
+    expect(button.disabled).toBeFalse();
+    button.click();
+    await app.settle();
+    const dialog = app.document.querySelector<HTMLDialogElement>("dialog[open]")!;
+    [...dialog.querySelectorAll("button")].find((b) => b.textContent === "Stop and requeue")!.click();
+    await app.settle();
+  }
+  expect(button.disabled).toBeTrue();
+  expect(card.textContent).toMatch(/(?:storage (?:is unavailable|cannot (?:safely )?save)|request is invalid)/i);
+  expect(app.requests.filter((request) => request === "POST /dashboard/api/environment-requeue")).toEqual([]);
+  expect(app.preview.state.requeueOperations).toHaveLength(1);
+});
+
 test("requeue confirmation rejects a changed worker revision without posting", async () => {
   const { app, cards } = await workers();
   const button = workerCard(cards, "WSL").querySelector<HTMLButtonElement>("[data-worker-action=stop-requeue]")!;

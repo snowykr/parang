@@ -500,15 +500,6 @@ export class ReviewAgentJournal {
                 state: "drained" as const,
                 resultDigest: null,
                 drainReceipt: receipt,
-                admissionReceipt: {
-                  attemptId,
-                  descriptorDigest,
-                  environmentId: receipt.environmentId,
-                  agentId: receipt.agentId,
-                  agentIncarnation: receipt.agentIncarnation,
-                  decision: "never_admit" as const,
-                  closedNoResult: true,
-                },
               }
             : { attemptId, descriptorDigest, state: "unknown" as const, resultDigest: null };
         }

@@ -480,10 +480,11 @@ test("cancel-unknown never replaces known journal work or admits a fenced identi
     expect(() => f.journal.start(d, 1)).toThrow("permanently closed");
     const reopened = new ReviewAgentJournal(f.path);
     try {
-      expect(
-        reopened.reconcile([{ attemptId: identity.attemptId, descriptorDigest: identity.descriptorDigest }])
-          .attempts[0],
-      ).toMatchObject({ state: "drained", drainReceipt: receipt });
+      const recovered = reopened.reconcile([
+        { attemptId: identity.attemptId, descriptorDigest: identity.descriptorDigest },
+      ]).attempts[0];
+      expect(recovered).toMatchObject({ state: "drained", drainReceipt: receipt });
+      expect(recovered?.admissionReceipt).toBeUndefined();
       expect(() => reopened.start(d, 1)).toThrow("permanently closed");
     } finally {
       reopened.close();

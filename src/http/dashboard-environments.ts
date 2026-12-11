@@ -429,9 +429,30 @@ function renderEnvironment(row,hold){
   let requeueBusy=false,requeueRefreshing=false;
   const requeueKey='parang.environment-requeue.'+row.id;
   const requeueUrl='/dashboard/api/environment-requeue?environmentId='+encodeURIComponent(row.id);
+  let storageProblem='',storageWriteFailed=false;
+  function readPendingRequeue(){
+    try{
+      const raw=localStorage.getItem(requeueKey);
+      if(raw===null){storageProblem=storageWriteFailed?'Browser storage cannot save requeue requests. Stop and requeue is disabled.':'';return null;}
+      let value;
+      try{value=JSON.parse(raw);}catch{value=null;}
+      const valid=value&&typeof value==='object'&&!Array.isArray(value)&&Object.keys(value).sort().join(',')==='environmentId,id,revision,targets'&&
+        typeof value.id==='string'&&value.id.length>0&&value.id.length<=255&&value.environmentId===row.id&&
+        Number.isSafeInteger(value.revision)&&value.revision>0&&Array.isArray(value.targets)&&value.targets.length<=1000&&
+        value.targets.every(target=>target&&typeof target==='object'&&!Array.isArray(target)&&Object.keys(target).sort().join(',')==='attempt,jobId,pullRequestNumber'&&
+          typeof target.jobId==='string'&&target.jobId.length>0&&target.jobId.length<=255&&Number.isSafeInteger(target.attempt)&&target.attempt>0&&
+          Number.isSafeInteger(target.pullRequestNumber)&&target.pullRequestNumber>0);
+      if(!valid||new Set(value.targets.map(target=>JSON.stringify([target.jobId,target.attempt]))).size!==value.targets.length){storageProblem='Stored requeue request is invalid or belongs to another worker. Submission is disabled; review browser storage before proceeding.';return null;}
+      if(storageWriteFailed){storageProblem='Browser storage cannot safely save requeue requests. Stop and requeue is disabled.';return null;}
+      storageProblem='';return value;
+    }catch{
+      storageProblem='Browser storage is unavailable. Stop and requeue is disabled because the request cannot be safely recovered.';return null;
+    }
+  }
   function clearMatchingRequeue(id){
-    const current=localStorage.getItem(requeueKey);
-    if(current&&JSON.parse(current).id===id)localStorage.removeItem(requeueKey);
+    const current=readPendingRequeue();
+    if(current?.id!==id)return;
+    try{localStorage.removeItem(requeueKey);}catch{storageProblem='Browser storage is unavailable. Stop and requeue is disabled because the request cannot be safely recovered.';}
   }
   async function submitRequeue(request){
     try{
@@ -467,14 +488,15 @@ function renderEnvironment(row,hold){
     if(requeueRefreshing||requeueBusy)return;
     requeueRefreshing=true;
     try{
-      const pending=localStorage.getItem(requeueKey);
-      if(pending)await submitRequeue(JSON.parse(pending));
-      const data=await call(requeueUrl,{method:'GET'});showRequeueOperations(data.operations);
-    }catch(error){environmentMessage(requeueMessage,'Requeue status unavailable: '+error.message,true);}
-    finally{requeueRefreshing=false;if(live)updateStatus(live);}
+      const pending=readPendingRequeue();
+      if(pending)try{await submitRequeue(pending);}catch(error){environmentMessage(requeueMessage,'Requeue request: '+error.message,true);}
+      try{const data=await call(requeueUrl,{method:'GET'});showRequeueOperations(data.operations);}
+      catch(error){environmentMessage(requeueMessage,'Requeue status unavailable: '+error.message,true);}
+    }finally{requeueRefreshing=false;if(live)updateStatus(live);}
   }
   requeueButton.onclick=async()=>{
-    if(!live||live.enabled||hasStaleSettings()||requeueBusy||requeueRefreshing||localStorage.getItem(requeueKey)||confirming)return;
+    const pending=readPendingRequeue();
+    if(!live||live.enabled||hasStaleSettings()||requeueBusy||requeueRefreshing||pending||storageProblem||confirming){if(live)updateStatus(live);return;}
     requeueBusy=true;requeueButton.disabled=true;environmentMessage(requeueMessage,'');
     try{
       const revision=live.revision,label=live.label;
@@ -486,10 +508,13 @@ function renderEnvironment(row,hold){
       if(!await confirmWorkerAction(requeueButton,{title:'Stop and requeue reviews on '+label+'?',copy:'Progress will be lost. Only these exact attempts are included:\\n'+descriptions,confirmLabel:'Stop and requeue'}))return;
       if(!live||live.enabled||live.revision!==revision||hasStaleSettings())throw new Error('Worker settings changed. Reload before confirming.');
       const request={id:crypto.randomUUID(),environmentId:row.id,revision,targets};
-      localStorage.setItem(requeueKey,JSON.stringify(request));
+      if(readPendingRequeue()||storageProblem)throw new Error('Browser storage is unavailable or already contains a pending request.');
+      try{localStorage.setItem(requeueKey,JSON.stringify(request));}catch{storageWriteFailed=true;storageProblem='Browser storage cannot save requeue requests. Stop and requeue is disabled.';throw new Error(storageProblem);}
+      const saved=readPendingRequeue();
+      if(!saved||JSON.stringify(saved)!==JSON.stringify(request)){storageWriteFailed=true;throw new Error('The exact requeue request could not be saved.');}
       await submitRequeue(request);
     }catch(error){environmentMessage(requeueMessage,'Requeue request: '+error.message,true);}
-    finally{requeueBusy=false;if(live)updateStatus(live);if(!localStorage.getItem(requeueKey))void refreshRequeues();}
+    finally{requeueBusy=false;if(live)updateStatus(live);if(!readPendingRequeue())void refreshRequeues();}
   };
   const occupied=()=>live.running+live.reserved+live.unresolved;
   let settingsConflict=false;
@@ -551,7 +576,9 @@ function renderEnvironment(row,hold){
       availability(confirmCapacity,stale||!localConfirmation,!localConfirmation);
       availability(resume,false,!localConfirmation&&!resume.checked,resumeLabel);
     }
-    availability(requeueButton,stale||requeueBusy||requeueRefreshing||!!localStorage.getItem(requeueKey)||environmentPending.has(row.id),live.enabled);
+    const pending=readPendingRequeue();
+    if(storageProblem)environmentMessage(requeueMessage,storageProblem,true);
+    availability(requeueButton,stale||requeueBusy||requeueRefreshing||!!pending||!!storageProblem||environmentPending.has(row.id),live.enabled);
     syncAdmission();
   }
   function syncDraft(){

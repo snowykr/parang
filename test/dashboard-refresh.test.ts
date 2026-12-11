@@ -296,6 +296,7 @@ async function makeWorkerHarness() {
     createElement: (name: string) => new WorkerElement(name, document),
   };
   const confirmations: string[] = [];
+  const storage = new Map<string, string>();
   let workerActivityRefreshes = 0;
   const nodes = new Map<string, WorkerElement>();
   const node = (id: string) => {
@@ -369,11 +370,14 @@ async function makeWorkerHarness() {
     "uiSwitch",
     "confirmDialog",
     "refreshWorkerActivity",
+    "localStorage",
     `${script.slice(say, call)}${script.slice(json, busy)}${script.slice(start, end)};return refreshEnvironments;`,
   )(
     document,
     {},
     (path: string, options: { method: string; body?: string }) => {
+      if (path.startsWith("/dashboard/api/environment-requeue?"))
+        return Promise.resolve({ targets: [], operations: [] });
       expect(path).toBe("/dashboard/api/environments");
       const request = deferred<unknown>();
       requests.push({ ...request, method: options.method, body: options.body && JSON.parse(options.body) });
@@ -387,6 +391,11 @@ async function makeWorkerHarness() {
     confirmDialog,
     () => {
       workerActivityRefreshes++;
+    },
+    {
+      getItem: (key: string) => storage.get(key) ?? null,
+      setItem: (key: string, value: string) => storage.set(key, value),
+      removeItem: (key: string) => storage.delete(key),
     },
   ) as Refresh;
   return {

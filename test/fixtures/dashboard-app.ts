@@ -63,7 +63,9 @@ class FormDataStub {
   }
 }
 
-export async function createDashboardApp(): Promise<DashboardApp> {
+export async function createDashboardApp(
+  storageOverride?: Pick<Storage, "getItem" | "setItem" | "removeItem">,
+): Promise<DashboardApp> {
   const preview = createDashboardPreview();
   const response = await preview.handler(
     new Request("http://localhost/dashboard", { headers: { authorization: preview.auth } }),
@@ -239,7 +241,7 @@ return {refresh,drawCards,renderExecutionHistory,refreshSessions,refreshReposito
     fetchStub,
     location,
     history,
-    localStorage,
+    storageOverride ?? localStorage,
     window.matchMedia,
     () => 0,
     () => {},
