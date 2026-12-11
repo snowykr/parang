@@ -116,11 +116,12 @@ test("Overview renders the observed author for each lane through filtering and r
       ...(card.kind === "RUNNING" ? { environmentLabel: "worker-with-a-long-placement-label" } : {}),
     };
   });
+  const { authorLogin: _knownAuthor, ...withoutAuthor } = selected[0]!;
   const missing = [undefined, "", "  ", "@@"].map((authorLogin, index) => ({
-    ...selected[0]!,
+    ...withoutAuthor,
     pullRequestNumber: 996 + index,
     pullRequestUrl: `https://github.com/owner/repo/pull/${996 + index}`,
-    authorLogin,
+    ...(authorLogin === undefined ? {} : { authorLogin }),
   }));
   app.preview.state.cards.splice(0, app.preview.state.cards.length, ...selected, ...missing);
   app.client.state.showAllCards = true;
