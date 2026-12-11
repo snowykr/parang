@@ -68,6 +68,8 @@ interface Live {
   pullRequestState?: string;
   body?: string;
   checks: Check[];
+  ciApprovalWaiting?: boolean;
+  mergeable?: "CONFLICTING" | "MERGEABLE";
   fail?: Error | undefined;
   /** Makes only CI reads of the repository throw. */
   ciFail?: Error | undefined;
@@ -96,7 +98,7 @@ async function makeWorld(names: readonly string[], options: { useWebhook?: boole
     requestedReviewers: state(repo).requested ? ["reviewer"] : [],
     state: state(repo).pullRequestState ?? "OPEN",
     isDraft: state(repo).draft ?? false,
-    mergeable: "MERGEABLE" as const,
+    mergeable: state(repo).mergeable ?? ("MERGEABLE" as const),
   });
   const gateway = {
     verifyUser: async () => ({ login: "reviewer", id: "101" }),
@@ -110,6 +112,8 @@ async function makeWorld(names: readonly string[], options: { useWebhook?: boole
           return [...state(repo).checks];
         })(),
         description: createDescriptionObservationV1({ title: "Fixture", body: state(repo).body ?? "Fixture body" }),
+        ...(state(repo).ciApprovalWaiting ? { ciApprovalWaiting: true as const } : {}),
+        mergeabilityObservedAt: new Date().toISOString(),
       };
     },
     listOpenPullRequests: async ({ repo }: { repo: string }) => {
@@ -644,6 +648,176 @@ test.each([
     });
     await daemon.dispatchWebhook(webhook);
     expect(w.jobs()).toHaveLength(1);
+  } finally {
+    await daemon.stop();
+    w.close();
+  }
+});
+
+test("expired webhook heartbeat cannot revive its unreplaced claim", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const token = repositories.claimWebhookDelivery("github", "expired-heartbeat", "hash")!;
+    database.sqlite
+      .query("UPDATE webhook_deliveries SET claim_expires_at = ? WHERE delivery_id = ?")
+      .run("2000-01-01T00:00:00.000Z", "expired-heartbeat");
+    expect(() => repositories.heartbeatWebhookDeliveryClaim("expired-heartbeat", token)).toThrow();
+    expect(
+      database.sqlite
+        .query("SELECT claim_token, claim_expires_at FROM webhook_deliveries WHERE delivery_id = ?")
+        .get("expired-heartbeat"),
+    ).toEqual({ claim_token: token, claim_expires_at: "2000-01-01T00:00:00.000Z" });
+  } finally {
+    database.close();
+  }
+});
+
+test.each(
+  (["eligibility", "refresh"] as const).flatMap((stage) =>
+    (["live", "replaced"] as const).map((owner) => [stage, owner] as const),
+  ),
+)("review webhook %s failure fences queued CI only for %s claim", async (stage, owner) => {
+  const w = await makeWorld(["widget"], { useWebhook: true });
+  const daemon = w.startDaemon();
+  try {
+    await daemon.stop.startupReady;
+    expect(w.jobs()).toHaveLength(1);
+    w.live.get("widget")!.requested = false;
+    w.live.get("widget")!.authorLogin = "reviewer";
+    const original = w.gateway.getCoherentPullRequestObservation!.bind(w.gateway);
+    let calls = 0;
+    spyOn(w.gateway, "getCoherentPullRequestObservation").mockImplementation(async (...args) => {
+      calls++;
+      if (calls === (stage === "eligibility" ? 1 : 2)) {
+        if (owner === "replaced")
+          w.database.sqlite
+            .query("UPDATE webhook_deliveries SET claim_token = ? WHERE delivery_id = ?")
+            .run("replacement", `failure-${stage}`);
+        throw new Error("coherent read failed");
+      }
+      return original(...args);
+    });
+    const before = {
+      jobs: w.database.sqlite.query("SELECT * FROM review_jobs").all(),
+      ci: w.database.sqlite.query("SELECT * FROM ci_snapshots").all(),
+      requests: w.database.sqlite.query("SELECT * FROM review_requests").all(),
+      coverage: w.database.sqlite.query("SELECT * FROM completed_review_snapshots").all(),
+      metadata: w.database.sqlite.query("SELECT * FROM pull_request_metadata").all(),
+    };
+    await expect(
+      daemon.dispatchWebhook({
+        deliveryId: `failure-${stage}`,
+        event: "pull_request_review",
+        payload: {
+          action: "submitted",
+          number: 7,
+          repository: { full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
+          sender: { login: "other" },
+          review: { commit_id: HEAD },
+          pull_request: {
+            number: 7,
+            head: { sha: HEAD },
+            base: { sha: BASE },
+            html_url: "https://github.com/acme/widget/pull/7",
+          },
+        },
+      }),
+    ).rejects.toThrow();
+    expect(calls).toBe(stage === "eligibility" ? 1 : 2);
+    expect(w.database.sqlite.query("SELECT * FROM review_jobs").all()).toEqual(before.jobs);
+    if (owner === "replaced") expect(w.database.sqlite.query("SELECT * FROM ci_snapshots").all()).toEqual(before.ci);
+    else expect(w.database.sqlite.query("SELECT * FROM ci_snapshots").all()).not.toEqual(before.ci);
+    expect(w.database.sqlite.query("SELECT * FROM review_requests").all()).toEqual(before.requests);
+    expect(w.database.sqlite.query("SELECT * FROM completed_review_snapshots").all()).toEqual(before.coverage);
+    expect(w.database.sqlite.query("SELECT * FROM pull_request_metadata").all()).toEqual(before.metadata);
+  } finally {
+    await daemon.stop();
+    w.close();
+  }
+});
+
+test.each([
+  "approval",
+  "failure",
+] as const)("review webhook retains ordinary %s CI metadata and author", async (mode) => {
+  const w = await makeWorld(["widget"], { useWebhook: true });
+  w.live.get("widget")!.requested = false;
+  const daemon = w.startDaemon();
+  try {
+    await daemon.stop.startupReady;
+    const live = w.live.get("widget")!;
+    live.authorLogin = "reviewer";
+    live.ciApprovalWaiting = mode === "approval";
+    live.checks =
+      mode === "approval"
+        ? []
+        : [{ name: "broken build", state: "failure", bucket: "fail", link: null, workflow: null, running: false }];
+    await daemon.dispatchWebhook({
+      deliveryId: `metadata-${mode}`,
+      event: "pull_request_review",
+      payload: {
+        action: "submitted",
+        number: 7,
+        repository: { full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
+        sender: { login: "other" },
+        review: { commit_id: HEAD },
+        pull_request: {
+          number: 7,
+          head: { sha: HEAD },
+          base: { sha: BASE },
+          html_url: "https://github.com/acme/widget/pull/7",
+        },
+      },
+    });
+    const row = w.database.sqlite
+      .query<{ ci_approval_waiting: number; failed_checks_json: string | null }, []>(
+        "SELECT ci_approval_waiting, failed_checks_json FROM ci_snapshots ORDER BY rowid DESC LIMIT 1",
+      )
+      .get()!;
+    expect(row.ci_approval_waiting).toBe(mode === "approval" ? 1 : 0);
+    expect(row.failed_checks_json === null ? null : JSON.parse(row.failed_checks_json)).toEqual(
+      mode === "failure" ? { names: ["broken build"], total: 1 } : null,
+    );
+    expect(
+      w.database.sqlite
+        .query("SELECT author_login FROM pull_request_metadata WHERE repository_id = ? AND pull_request_number = ?")
+        .get("repo-0", 7),
+    ).toEqual({ author_login: "reviewer" });
+  } finally {
+    await daemon.stop();
+    w.close();
+  }
+});
+
+test("review webhook retains ordinary waiting mergeability display", async () => {
+  const w = await makeWorld(["widget"], { useWebhook: true });
+  w.live.get("widget")!.checks = [...RUNNING];
+  const daemon = w.startDaemon();
+  try {
+    await daemon.stop.startupReady;
+    expect(w.repositories.captureWaitingMergeabilityAuthority("repo-0", 7, HEAD)).toBeDefined();
+    w.live.get("widget")!.mergeable = "CONFLICTING";
+    await daemon.dispatchWebhook({
+      deliveryId: "review-display",
+      event: "pull_request_review",
+      payload: {
+        action: "submitted",
+        number: 7,
+        repository: { full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
+        sender: { login: "other" },
+        review: { commit_id: HEAD },
+        pull_request: {
+          number: 7,
+          head: { sha: HEAD },
+          base: { sha: BASE },
+          html_url: "https://github.com/acme/widget/pull/7",
+        },
+      },
+    });
+    expect(w.repositories.dashboardStatus().cards.find((card) => card.pullRequestNumber === 7)?.kind).toBe(
+      "CONFLICTING",
+    );
   } finally {
     await daemon.stop();
     w.close();

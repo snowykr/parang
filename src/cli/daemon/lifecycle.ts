@@ -138,6 +138,8 @@ export interface CiReadOptions {
   readonly waitingMergeabilityLifetimeMs?: number;
   /** Buffer webhook observations until its original delivery claim is fenced. */
   readonly readOnly?: boolean;
+  /** Buffer effects until the caller's delivery authority is transactionally verified. */
+  readonly deferEffect?: (effect: () => void) => void;
 }
 
 /** What the control-plane lifecycle uses; review execution has its own `ReviewWorkerRuntime`. */
@@ -233,7 +235,7 @@ export interface ControlPlaneRuntime {
     pullRequestNumber: number,
     headSha: string,
     baseSha?: string,
-    options?: { readonly deferCoverage?: boolean },
+    options?: { readonly deferCoverage?: boolean; readonly deferEffect?: (effect: () => void) => void },
   ) => Promise<AutomaticReviewEligibility>;
   /** Reconciles controller work and worktrees after GitHub reports a closed PR. */
   readonly reconcileClosedPullRequest?: (
@@ -1824,165 +1826,190 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
             repository.id,
             ingressIntent.pullRequestNumber,
           );
-          const first = await runtime.automaticReviewEligibility?.(
-            policyRepository(repository),
-            ingressIntent.pullRequestNumber,
-            ingressIntent.headSha!,
-            ingressIntent.baseSha,
-            { deferCoverage: true },
-          );
-          const observation = first?.requested
-            ? await runtime.refreshCi(
-                policyRepository(repository),
-                ingressIntent.pullRequestNumber,
-                ingressIntent.headSha!,
-                false,
-                {
-                  waitingMergeabilityLifetimeMs: waitingMergeabilityLifetimeMs(runtime.reconciliationIntervalMs),
-                  readOnly: true,
-                },
-              )
-            : undefined;
-          const fresh =
-            observation?.baseSha === undefined
-              ? undefined
-              : await runtime.automaticReviewEligibility?.(
+          const effects: Array<() => void> = [];
+          const deferEffect = (effect: () => void) => {
+            effects.push(effect);
+          };
+          try {
+            const first = await runtime.automaticReviewEligibility?.(
+              policyRepository(repository),
+              ingressIntent.pullRequestNumber,
+              ingressIntent.headSha!,
+              ingressIntent.baseSha,
+              { deferCoverage: true, deferEffect },
+            );
+            const observation = first?.requested
+              ? await runtime.refreshCi(
                   policyRepository(repository),
                   ingressIntent.pullRequestNumber,
                   ingressIntent.headSha!,
-                  observation.baseSha,
-                  { deferCoverage: true },
-                );
-          const guarded = repositories.withLiveWebhookClaim(
-            webhook.deliveryId,
-            claimToken,
-            repository.id,
-            repository.managementRevision,
-            () => {
-              const current = repositories.getEnabledRepository(repository.id);
-              const admitted = repositories.getActiveReviewJobForHead(
-                repository.id,
-                ingressIntent.pullRequestNumber,
-                ingressIntent.headSha!,
-              );
-              if (
-                current &&
-                current.reviewConfigId === repository.reviewConfigId &&
-                current.policyDigest === repository.policyDigest &&
-                current.githubHost === repository.githubHost &&
-                repositories.captureReviewRequestAuthority(repository.id, ingressIntent.pullRequestNumber) ===
-                  authoritySnapshot
-              ) {
-                const coverage = fresh?.deferredCoverage ?? first?.deferredCoverage;
-                if (
-                  coverage &&
-                  coverage.repositoryId === repository.id &&
-                  coverage.pullRequestNumber === ingressIntent.pullRequestNumber &&
-                  coverage.headSha.toLowerCase() === ingressIntent.headSha?.toLowerCase()
+                  false,
+                  {
+                    waitingMergeabilityLifetimeMs: waitingMergeabilityLifetimeMs(runtime.reconciliationIntervalMs),
+                    readOnly: true,
+                    deferEffect,
+                  },
                 )
-                  repositories.recordCompletedReviewSnapshot(coverage);
+              : undefined;
+            const fresh =
+              observation?.baseSha === undefined
+                ? undefined
+                : await runtime.automaticReviewEligibility?.(
+                    policyRepository(repository),
+                    ingressIntent.pullRequestNumber,
+                    ingressIntent.headSha!,
+                    observation.baseSha,
+                    { deferCoverage: true, deferEffect },
+                  );
+            const guarded = repositories.withLiveWebhookClaim(
+              webhook.deliveryId,
+              claimToken,
+              repository.id,
+              repository.managementRevision,
+              () => {
+                const current = repositories.getEnabledRepository(repository.id);
+                const admitted = repositories.getActiveReviewJobForHead(
+                  repository.id,
+                  ingressIntent.pullRequestNumber,
+                  ingressIntent.headSha!,
+                );
                 if (
-                  reviewSnapshot &&
-                  reviewSnapshot.repositoryId === repository.id &&
-                  reviewSnapshot.pullRequestNumber === ingressIntent.pullRequestNumber &&
-                  reviewSnapshot.headSha.toLowerCase() === ingressIntent.headSha?.toLowerCase()
+                  current &&
+                  current.reviewConfigId === repository.reviewConfigId &&
+                  current.policyDigest === repository.policyDigest &&
+                  current.githubHost === repository.githubHost &&
+                  repositories.captureReviewRequestAuthority(repository.id, ingressIntent.pullRequestNumber) ===
+                    authoritySnapshot
                 ) {
-                  repositories.recordCompletedReviewSnapshot(reviewSnapshot);
-                  repositories.recordDiscoveryHealth(repository.id, "completed_reviews", "success");
+                  const coverage = fresh?.deferredCoverage ?? first?.deferredCoverage;
+                  if (
+                    coverage &&
+                    coverage.repositoryId === repository.id &&
+                    coverage.pullRequestNumber === ingressIntent.pullRequestNumber &&
+                    coverage.headSha.toLowerCase() === ingressIntent.headSha?.toLowerCase()
+                  )
+                    repositories.recordCompletedReviewSnapshot(coverage);
+                  if (
+                    reviewSnapshot &&
+                    reviewSnapshot.repositoryId === repository.id &&
+                    reviewSnapshot.pullRequestNumber === ingressIntent.pullRequestNumber &&
+                    reviewSnapshot.headSha.toLowerCase() === ingressIntent.headSha?.toLowerCase()
+                  ) {
+                    repositories.recordCompletedReviewSnapshot(reviewSnapshot);
+                    repositories.recordDiscoveryHealth(repository.id, "completed_reviews", "success");
+                  }
+                  if (!observation) for (const effect of effects) effect();
                 }
-              }
-              if (
-                !current ||
-                current.reviewConfigId !== repository.reviewConfigId ||
-                current.policyDigest !== repository.policyDigest ||
-                current.githubHost !== repository.githubHost ||
-                (fresh?.requestAuthority === "auto_self" &&
-                  current.autoSelfReview !== true &&
-                  admitted?.requestAuthority !== "auto_self") ||
-                !webhookMatchesRepositoryHost(webhook, repository.githubHost) ||
-                !first?.requested ||
-                !fresh?.requested ||
-                (fresh.requestAuthority !== "assignment" && fresh.requestAuthority !== "auto_self") ||
-                first.requestAuthority !== fresh.requestAuthority ||
-                first.requestEpoch !== fresh.requestEpoch ||
-                first.autoSelfReviewUserId !== fresh.autoSelfReviewUserId ||
-                first.autoSelfReviewHost !== fresh.autoSelfReviewHost ||
-                !fresh.requestEpoch ||
-                !observation ||
-                observation.repositoryId !== repository.id ||
-                observation.pullRequestNumber !== ingressIntent.pullRequestNumber ||
-                observation.headSha.toLowerCase() !== ingressIntent.headSha?.toLowerCase() ||
-                observation.baseSha?.toLowerCase() !== ingressIntent.baseSha?.toLowerCase() ||
-                observation.reviewConfigId !== repository.reviewConfigId ||
-                !observation.observedDescriptionDigest ||
-                !observation.projectionDigest ||
-                !observation.intentProjection ||
-                repositories.captureReviewRequestAuthority(repository.id, ingressIntent.pullRequestNumber) !==
-                  authoritySnapshot
-              )
-                return;
-              repositories.upsertReviewRequest({
-                repositoryId: repository.id,
-                pullRequestNumber: ingressIntent.pullRequestNumber,
-                headSha: observation.headSha,
-                requestAuthority: fresh.requestAuthority,
-                requestEpoch: fresh.requestEpoch,
-                ...(fresh.requestAuthority === "assignment" ? { requestedAt: fresh.requestEpoch } : {}),
-                ...(fresh.autoSelfReviewUserId === undefined
-                  ? {}
-                  : { autoSelfReviewUserId: fresh.autoSelfReviewUserId }),
-                ...(fresh.autoSelfReviewHost === undefined ? {} : { autoSelfReviewHost: fresh.autoSelfReviewHost }),
-                source: "webhook",
-              });
-              const recorded = repositories.recordCiObservationWithAuthority({
-                repositoryId: repository.id,
-                pullRequestNumber: ingressIntent.pullRequestNumber,
-                headSha: observation.headSha,
-                status: observation.status,
-                ...(observation.ciSnapshotCursor === undefined
-                  ? {}
-                  : { ciSnapshotCursor: observation.ciSnapshotCursor }),
-                requestAuthority: fresh.requestAuthority,
-                running: observation.running === true,
-                ...(observation.sourceUrl === undefined ? {} : { sourceUrl: observation.sourceUrl }),
-                identity: {
-                  baseSha: observation.baseSha!,
-                  reviewConfigId: repository.reviewConfigId!,
-                  ...(observation.policyDigest === undefined ? {} : { policyDigest: observation.policyDigest }),
+                if (
+                  !current ||
+                  current.reviewConfigId !== repository.reviewConfigId ||
+                  current.policyDigest !== repository.policyDigest ||
+                  current.githubHost !== repository.githubHost ||
+                  (fresh?.requestAuthority === "auto_self" &&
+                    current.autoSelfReview !== true &&
+                    admitted?.requestAuthority !== "auto_self") ||
+                  !webhookMatchesRepositoryHost(webhook, repository.githubHost) ||
+                  !first?.requested ||
+                  !fresh?.requested ||
+                  (fresh.requestAuthority !== "assignment" && fresh.requestAuthority !== "auto_self") ||
+                  first.requestAuthority !== fresh.requestAuthority ||
+                  first.requestEpoch !== fresh.requestEpoch ||
+                  first.autoSelfReviewUserId !== fresh.autoSelfReviewUserId ||
+                  first.autoSelfReviewHost !== fresh.autoSelfReviewHost ||
+                  !fresh.requestEpoch ||
+                  !observation ||
+                  observation.repositoryId !== repository.id ||
+                  observation.pullRequestNumber !== ingressIntent.pullRequestNumber ||
+                  observation.headSha.toLowerCase() !== ingressIntent.headSha?.toLowerCase() ||
+                  observation.baseSha?.toLowerCase() !== ingressIntent.baseSha?.toLowerCase() ||
+                  observation.reviewConfigId !== repository.reviewConfigId ||
+                  !observation.observedDescriptionDigest ||
+                  !observation.projectionDigest ||
+                  !observation.intentProjection ||
+                  repositories.captureReviewRequestAuthority(repository.id, ingressIntent.pullRequestNumber) !==
+                    authoritySnapshot
+                )
+                  return;
+                repositories.upsertReviewRequest({
+                  repositoryId: repository.id,
+                  pullRequestNumber: ingressIntent.pullRequestNumber,
+                  headSha: observation.headSha,
+                  requestAuthority: fresh.requestAuthority,
                   requestEpoch: fresh.requestEpoch,
+                  ...(fresh.requestAuthority === "assignment" ? { requestedAt: fresh.requestEpoch } : {}),
                   ...(fresh.autoSelfReviewUserId === undefined
                     ? {}
                     : { autoSelfReviewUserId: fresh.autoSelfReviewUserId }),
                   ...(fresh.autoSelfReviewHost === undefined ? {} : { autoSelfReviewHost: fresh.autoSelfReviewHost }),
-                  ...(observation.ciFingerprint === undefined ? {} : { ciFingerprint: observation.ciFingerprint }),
-                  observedDescriptionDigest: observation.observedDescriptionDigest,
-                  projectionDigest: observation.projectionDigest,
-                },
-                force: true,
-                observationPolicy: observation,
-                descriptionSnapshot: {
+                  source: "webhook",
+                });
+                const recorded = repositories.recordCiObservationWithAuthority({
                   repositoryId: repository.id,
                   pullRequestNumber: ingressIntent.pullRequestNumber,
                   headSha: observation.headSha,
-                  baseSha: observation.baseSha!,
-                  observedDescriptionDigest: observation.observedDescriptionDigest,
-                  projectionDigest: observation.projectionDigest,
-                  projection: observation.intentProjection,
-                },
-              });
-              if (!recorded.stale && !recorded.paused) persistWaitingMergeability(repositories, observation);
-            },
-          );
-          if (!guarded.applied) {
-            const settled = repositories.settleFailedWebhookDelivery(
+                  status: observation.status,
+                  ...(observation.ciSnapshotCursor === undefined
+                    ? {}
+                    : { ciSnapshotCursor: observation.ciSnapshotCursor }),
+                  requestAuthority: fresh.requestAuthority,
+                  running: observation.running === true,
+                  ciApprovalWaiting: observation.ciApprovalWaiting === true,
+                  ...failedCheckNames(observation),
+                  ...(observation.sourceUrl === undefined ? {} : { sourceUrl: observation.sourceUrl }),
+                  identity: {
+                    baseSha: observation.baseSha!,
+                    reviewConfigId: repository.reviewConfigId!,
+                    ...(observation.policyDigest === undefined ? {} : { policyDigest: observation.policyDigest }),
+                    requestEpoch: fresh.requestEpoch,
+                    ...(fresh.autoSelfReviewUserId === undefined
+                      ? {}
+                      : { autoSelfReviewUserId: fresh.autoSelfReviewUserId }),
+                    ...(fresh.autoSelfReviewHost === undefined ? {} : { autoSelfReviewHost: fresh.autoSelfReviewHost }),
+                    ...(observation.ciFingerprint === undefined ? {} : { ciFingerprint: observation.ciFingerprint }),
+                    observedDescriptionDigest: observation.observedDescriptionDigest,
+                    projectionDigest: observation.projectionDigest,
+                  },
+                  force: true,
+                  observationPolicy: observation,
+                  descriptionSnapshot: {
+                    repositoryId: repository.id,
+                    pullRequestNumber: ingressIntent.pullRequestNumber,
+                    headSha: observation.headSha,
+                    baseSha: observation.baseSha!,
+                    observedDescriptionDigest: observation.observedDescriptionDigest,
+                    projectionDigest: observation.projectionDigest,
+                    projection: observation.intentProjection,
+                  },
+                });
+                if (!recorded.stale && !recorded.paused) {
+                  for (const effect of effects) effect();
+                  persistWaitingMergeability(repositories, observation);
+                }
+              },
+            );
+            if (!guarded.applied) {
+              const settled = repositories.settleFailedWebhookDelivery(
+                webhook.deliveryId,
+                claimToken,
+                repository.managementRevision === undefined
+                  ? undefined
+                  : { id: repository.id, revision: repository.managementRevision },
+              );
+              if (settled === "processed") return;
+              throw new WebhookClaimLostError(webhook.deliveryId);
+            }
+          } catch (error) {
+            const guardedFailure = repositories.withLiveWebhookClaim(
               webhook.deliveryId,
               claimToken,
-              repository.managementRevision === undefined
-                ? undefined
-                : { id: repository.id, revision: repository.managementRevision },
+              repository.id,
+              repository.managementRevision,
+              () => {
+                for (const effect of effects) effect();
+              },
             );
-            if (settled === "processed") return;
-            throw new WebhookClaimLostError(webhook.deliveryId);
+            if (!guardedFailure.applied) throw new WebhookClaimLostError(webhook.deliveryId, { cause: error });
+            throw error;
           }
         }
         if (ingressIntent && ingressRepository && ingress && webhook.event !== "pull_request_review") {

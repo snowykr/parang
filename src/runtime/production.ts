@@ -439,6 +439,7 @@ async function createProductionRoleRuntime(
     /** Told the base of each read of the pull request as it returns, also when the observation then fails. */
     onBaseRead?: (baseSha: string) => void,
     managementCurrent?: () => boolean,
+    deferEffect?: (effect: () => void) => void,
   ): Promise<CoherentPullRequestObservation & { readonly mergeabilityObservedAt?: string }> => {
     const assertManagement = () => {
       if (managementCurrent && !managementCurrent()) throw new RepositoryPausedError(repository.id);
@@ -499,11 +500,15 @@ async function createProductionRoleRuntime(
         ...(checks.ciApprovalWaiting === true ? { ciApprovalWaiting: true as const } : {}),
       };
     } catch (error) {
-      if (managementCurrent)
-        writeWhileManagementCurrent(repository.id, managementCurrent, () =>
-          fenceUnresolvedQueuedCiRefresh(authority, error),
-        );
-      else fenceUnresolvedQueuedCiRefresh(authority, error);
+      const fence = () => {
+        if (managementCurrent)
+          writeWhileManagementCurrent(repository.id, managementCurrent, () =>
+            fenceUnresolvedQueuedCiRefresh(authority, error),
+          );
+        else fenceUnresolvedQueuedCiRefresh(authority, error);
+      };
+      if (deferEffect) deferEffect(fence);
+      else fence();
       throw error;
     }
   };
@@ -601,13 +606,18 @@ async function createProductionRoleRuntime(
   const notRequested: AutomaticEligibility = { requested: false, requestEpoch: "" };
   // A cached login is useful for assignment discovery, but never authorizes self
   // scheduling. Recover the stable identity once the shared rate gate opens.
-  const ensureSelfIdentity = async (readGateway: GhGateway): Promise<void> => {
+  const ensureSelfIdentity = async (
+    readGateway: GhGateway,
+    deferEffect?: (effect: () => void) => void,
+  ): Promise<void> => {
     if (viewer.id !== undefined || startupGate.isBlocked()) return;
     const authenticated = await readGateway.verifyUser(credential.login);
     if (authenticated.login.toLowerCase() !== viewer.login.toLowerCase())
       throw new Error("Authenticated GitHub identity changed after cached startup");
     viewer = authenticated;
-    options.repositories.recordGitHubIdentity(identityHost, viewer.login);
+    const record = () => options.repositories.recordGitHubIdentity(identityHost, authenticated.login);
+    if (deferEffect) deferEffect(record);
+    else record();
   };
   const relevantCandidate = (repository: RepositoryConfig, pr: OpenPullRequest): boolean => {
     const login = viewer.login.toLowerCase();
@@ -722,6 +732,7 @@ async function createProductionRoleRuntime(
     current: CoherentPullRequestObservation["pullRequest"],
     managementCurrent: () => boolean,
     deferCoverage = false,
+    deferEffect?: (effect: () => void) => void,
   ): Promise<AutomaticEligibility> => {
     if (!managementCurrent()) return notRequested;
     const candidate = listed.find(
@@ -739,7 +750,7 @@ async function createProductionRoleRuntime(
       current.headRefOid,
     );
     if (admitted?.requestAuthority === "auto_self") {
-      await ensureSelfIdentity(readGateway);
+      await ensureSelfIdentity(readGateway, deferEffect);
       if (
         !self ||
         viewer.id === undefined ||
@@ -779,7 +790,7 @@ async function createProductionRoleRuntime(
     }
     if (!self || !relevantCandidate(repository, candidate) || candidate.authorLogin?.toLowerCase() !== login)
       return notRequested;
-    await ensureSelfIdentity(readGateway);
+    await ensureSelfIdentity(readGateway, deferEffect);
     if (!managementCurrent()) return notRequested;
     if (viewer.id === undefined || !/^[1-9][0-9]*$/.test(viewer.id)) {
       options.metrics?.reviewRequestAuthority("auto_self_identity_unverified");
@@ -828,6 +839,7 @@ async function createProductionRoleRuntime(
     managementCurrent: () => boolean = captureManagement(repository.id),
     baseSha?: string,
     deferCoverage = false,
+    deferEffect?: (effect: () => void) => void,
   ): Promise<AutomaticEligibility> => {
     if (!managementCurrent()) return notRequested;
     if (!readGateway.listOpenPullRequests)
@@ -889,6 +901,7 @@ async function createProductionRoleRuntime(
       "fresh",
       undefined,
       managementCurrent,
+      deferEffect,
     );
     if (baseSha !== undefined && coherent.pullRequest.baseRefOid.toLowerCase() !== baseSha.toLowerCase())
       return notRequested;
@@ -900,6 +913,7 @@ async function createProductionRoleRuntime(
       coherent.pullRequest,
       managementCurrent,
       deferCoverage,
+      deferEffect,
     );
   };
   const reviewRequestAuthority = (
@@ -907,7 +921,7 @@ async function createProductionRoleRuntime(
     pullRequestNumber: number,
     headSha?: string,
     baseSha?: string,
-    options?: { readonly deferCoverage?: boolean },
+    options?: { readonly deferCoverage?: boolean; readonly deferEffect?: (effect: () => void) => void },
   ) =>
     freshReviewRequestAuthority(
       gateway,
@@ -917,6 +931,7 @@ async function createProductionRoleRuntime(
       undefined,
       baseSha,
       options?.deferCoverage,
+      options?.deferEffect,
     );
   const observationAuthority = async (
     readGateway: GhGateway,
@@ -1667,6 +1682,7 @@ async function createProductionRoleRuntime(
       reuseNegativeCheckDiagnostics = false,
       waitingMergeabilityLifetimeMs: lifetimeMs,
       readOnly = false,
+      deferEffect,
       managementCurrent = captureManagement(repository.id),
     }: CiReadOptions & { readGateway?: GhGateway; managementCurrent?: () => boolean } = {},
   ): Promise<CiObservation | undefined> => {
@@ -1733,12 +1749,24 @@ async function createProductionRoleRuntime(
           readBase = baseSha;
         },
         managementCurrent,
+        deferEffect,
       );
       if (!managementCurrent()) return undefined;
       const checks = coherent.checks.filter((check) => !isNeedsHuman(check));
       const observed = coherent.pullRequest;
       readBase = observed.baseRefOid;
       // Counted before any check is left out of the CI state.
+      if (readOnly && deferEffect)
+        deferEffect(() => {
+          const display = waitingDisplayObservation(
+            displayAuthority,
+            coherent,
+            lifetimeMs,
+            coherent.checks.length === 0,
+          );
+          options.repositories.recordPullRequestAuthor(repository.id, pullRequestNumber, observed.authorLogin);
+          persistWaitingMergeability(options.repositories, display);
+        });
       const display = readOnly
         ? {}
         : (writeWhileManagementCurrent(repository.id, managementCurrent, () => {
@@ -1824,13 +1852,15 @@ async function createProductionRoleRuntime(
     } catch (error) {
       options.metrics?.api("refresh_ci", classifyGhError(error) ? "rate_limited" : "failure");
       if (!managementCurrent()) throw error;
-      if (!readOnly)
+      const settle = () =>
         writeWhileManagementCurrent(repository.id, managementCurrent, () => {
           fenceUnresolvedQueuedCiRefresh(authority, error);
           if (error instanceof CoherentPullRequestObservationError)
             settleChangedDuringRead(displayAuthority, lifetimeMs, error);
           else releaseWaitingDisplay(displayAuthority, lifetimeMs, seenBase(readBase));
         });
+      if (readOnly) deferEffect?.(settle);
+      else settle();
       throw error;
     }
   };
