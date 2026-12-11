@@ -9917,7 +9917,14 @@ for (const output of ["", "partial"] as const) {
 // #250: the local worker must retire a publication winner only after its real
 // checkout supervisor has drained. The model is a deterministic child, but it
 // uses the production terminal handoff and the real execution custody runner.
-for (const outcome of ["success", "lost-response", "abort-empty", "abort-partial", "abort-result"] as const) {
+for (const outcome of [
+  "success",
+  "lost-response",
+  "abort-empty",
+  "abort-partial",
+  "abort-result",
+  "abort-distinct-error",
+] as const) {
   test.skipIf(process.platform !== "linux")(
     `local stop-and-requeue settles a supervised publication winner: ${outcome}`,
     async () => {
@@ -10042,7 +10049,7 @@ for (const outcome of ["success", "lost-response", "abort-empty", "abort-partial
               args: [
                 "-e",
                 abortModel
-                  ? `await Bun.stdin.text(); ${outcome === "abort-result" ? `const { sendReviewTerminalAnalysis } = await import(${JSON.stringify(new URL("../src/runtime/review-terminal-handoff.ts", import.meta.url).href)}); await sendReviewTerminalAnalysis(process.env.PARANG_REVIEW_TERMINAL_SOCKET, ${JSON.stringify(output)});` : ""} ${outcome === "abort-partial" ? 'process.stdout.write("partial");' : ""} require("node:fs").writeFileSync(${JSON.stringify(modelReady)}, "ready"); setInterval(() => {}, 1000);`
+                  ? `await Bun.stdin.text(); ${outcome === "abort-result" ? `const { sendReviewTerminalAnalysis } = await import(${JSON.stringify(new URL("../src/runtime/review-terminal-handoff.ts", import.meta.url).href)}); await sendReviewTerminalAnalysis(process.env.PARANG_REVIEW_TERMINAL_SOCKET, ${JSON.stringify(output)});` : ""} ${outcome === "abort-partial" ? 'process.stdout.write("partial");' : ""} const fs = require("node:fs"); fs.writeFileSync(${JSON.stringify(modelReady)}, "ready"); ${outcome === "abort-distinct-error" ? `while (!fs.existsSync(${JSON.stringify(join(root, "model-release"))})) await Bun.sleep(5);` : "setInterval(() => {}, 1000);"}`
                   : `await Bun.stdin.text(); const { sendReviewTerminalAnalysis } = await import(${JSON.stringify(new URL("../src/runtime/review-terminal-handoff.ts", import.meta.url).href)}); await sendReviewTerminalAnalysis(process.env.PARANG_REVIEW_TERMINAL_SOCKET, ${JSON.stringify(output)}); process.stdout.write(${JSON.stringify(output)});`,
               ],
             };
@@ -10068,7 +10075,7 @@ for (const outcome of ["success", "lost-response", "abort-empty", "abort-partial
         stop = startReviewWorkerLifecycle(repositories, {
           ...workerRuntime,
           reviewPollIntervalMs: 10,
-          reviewHeartbeatIntervalMs: abortModel ? 20 : 10_000,
+          reviewHeartbeatIntervalMs: abortModel && outcome !== "abort-distinct-error" ? 20 : 10_000,
         });
         const until = async (condition: () => boolean) => {
           const deadline = Date.now() + 30_000;
@@ -10091,6 +10098,9 @@ for (const outcome of ["success", "lost-response", "abort-empty", "abort-partial
           repositories.beginEnvironmentRequeue("publication-winner", "local", revision, targets).items[0]?.state,
         ).toBe("checking");
         if (abortModel) {
+          // Exit zero without a handoff makes the session reject with its own
+          // error after confirmation but before the next heartbeat abort.
+          if (outcome === "abort-distinct-error") await writeFile(join(root, "model-release"), "release");
           await until(
             () =>
               database.sqlite
@@ -10416,6 +10426,7 @@ for (const outcome of [
   "orphaned-gateway",
   "orphaned-admission",
   "drained-admission",
+  "live-admission",
   "drained-worktree",
   "superseded-worktree",
 ] as const) {
@@ -10511,7 +10522,7 @@ let launched = false, held = false;
 const runner = createSupervisedCommandRunner(lock.fd, request => {
   if (request.command === "gh") {
     const args = request.args;
-    const preflight = !held && ((c.outcome === "orphaned-admission" || c.outcome === "drained-admission")
+    const preflight = !held && ((c.outcome === "orphaned-admission" || c.outcome === "drained-admission" || c.outcome === "live-admission")
       ? args[0] === "pr" && args[1] === "view" && request.executionCustody !== undefined
       : launched && args[0] === "api" && args[1] === "user");
     if (preflight) held = true;
@@ -10562,7 +10573,7 @@ const runtime = await createProductionReviewWorkerRuntime({ config: { providers:
   executionDatabasePath: c.databasePath, environment: { PARANG_GITHUB_USER_TOKEN: "token", PARANG_WORKSPACE_ROOT: join(c.root, "workspaces"), PARANG_GJC_AGENT_DIR: c.agentDir, PATH: process.env.PATH },
   seams: { remoteObservationIntervalMs: 60000 } });
 const { probeLocalReadiness, ...worker } = runtime;
-startReviewWorkerLifecycle(repositories, { ...worker, reviewPollIntervalMs: 10, reviewHeartbeatIntervalMs: 10000,
+startReviewWorkerLifecycle(repositories, { ...worker, reviewPollIntervalMs: 10, reviewHeartbeatIntervalMs: c.outcome === "live-admission" ? 20 : 10000,
   afterReviewSettlement: () => process.kill(process.pid, "SIGKILL") });
 await new Promise(() => {});
 `,
@@ -10592,6 +10603,33 @@ await new Promise(() => {});
         expect(repositories.beginEnvironmentRequeue("restart-winner", "local", revision, targets).items[0]?.state).toBe(
           "checking",
         );
+        if (outcome === "live-admission") {
+          await child.exited;
+          expect(child.signalCode).toBe("SIGKILL");
+          expect(repositories.getEnvironmentRequeue("restart-winner")?.items[0]?.state).toBe("requeued");
+          expect(
+            database.sqlite.query("SELECT state FROM local_result_handoffs_v1 WHERE job_id=?").get(original.id),
+          ).toEqual({ state: "CLOSED_NO_RESULT" });
+          expect(
+            database.sqlite.query("SELECT state FROM local_command_executions_v1 WHERE state='OPEN'").all(),
+          ).toEqual([]);
+          expect(
+            database.sqlite.query("SELECT state FROM local_command_executions_v1 WHERE state='DRAINED'").all().length,
+          ).toBeGreaterThan(1);
+          expect(database.sqlite.query("SELECT * FROM controller_worktree_custody_v1").all()).toEqual([]);
+          expect(database.sqlite.query("SELECT * FROM action_reservations").all()).toEqual([]);
+          expect(repositories.computeEnvironments.get("local")).toMatchObject({ running: 0, reserved: 0 });
+          const disabled = repositories.computeEnvironments.get("local")!;
+          repositories.computeEnvironments.update("local", disabled.revision, { enabled: true });
+          markLocalReady(repositories);
+          expect(repositories.claimNextReviewJob()).toMatchObject({ id: original.id });
+          expect(repositories.claimNextReviewJob()).toBeNull();
+          expect(
+            database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=? ORDER BY attempt").all(original.id),
+          ).toEqual([{ attempt: 1 }, { attempt: 2 }]);
+          expect(fs.existsSync(join(root, "post-count"))).toBeFalse();
+          return;
+        }
         if (outcome === "drained-admission" || outcome === "drained-worktree" || outcome === "superseded-worktree") {
           const originalClaim = database.sqlite
             .query<{ claim_token: string }, [string]>("SELECT claim_token FROM review_jobs WHERE id=?")
@@ -10662,18 +10700,19 @@ await new Promise(() => {});
           expect(repositories.getEnvironmentRequeue("restart-winner")?.items[0]?.state).toBe("checking");
           lock();
           lock = undefined;
+          // Supervisor drain alone cannot close the dead worker's result
+          // handoff authority. Recovery must preserve the checking fence.
+          expect(
+            database.sqlite.query("SELECT state FROM local_result_handoffs_v1 WHERE job_id=?").get(original.id),
+          ).toEqual({ state: "OPEN" });
           await runRestartRecoveryStartup(root, databasePath);
-          expect(repositories.getEnvironmentRequeue("restart-winner")?.items[0]?.state).toBe(
-            outcome === "superseded-worktree" ? "excluded" : "requeued",
-          );
-          expect(repositories.computeEnvironments.get("local")).toMatchObject({ running: 0, reserved: 0 });
+          expect(repositories.getEnvironmentRequeue("restart-winner")?.items[0]?.state).toBe("checking");
+          expect(repositories.computeEnvironments.get("local")).toMatchObject({ running: 1 });
           expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(original.id)).toEqual({
-            state: outcome === "superseded-worktree" ? "CANCELLED" : "QUEUED",
+            state: outcome === "superseded-worktree" ? "CANCELLED" : "RUNNING",
           });
           await runRestartRecoveryStartup(root, databasePath);
-          expect(repositories.getEnvironmentRequeue("restart-winner")?.items[0]?.state).toBe(
-            outcome === "superseded-worktree" ? "excluded" : "requeued",
-          );
+          expect(repositories.getEnvironmentRequeue("restart-winner")?.items[0]?.state).toBe("checking");
           expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(original.id)).toEqual([
             { attempt: 1 },
           ]);
@@ -10681,15 +10720,14 @@ await new Promise(() => {});
           const disabled = repositories.computeEnvironments.get("local")!;
           repositories.computeEnvironments.update("local", disabled.revision, { enabled: true });
           markLocalReady(repositories);
-          expect(repositories.claimNextReviewJob()).toMatchObject({ id: successor?.id ?? original.id });
           expect(repositories.claimNextReviewJob()).toBeNull();
-          expect(
-            database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=? ORDER BY attempt").all(original.id),
-          ).toEqual(successor ? [{ attempt: 1 }] : [{ attempt: 1 }, { attempt: 2 }]);
+          expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(original.id)).toEqual([
+            { attempt: 1 },
+          ]);
           if (successor)
-            expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(successor.id)).toEqual([
-              { attempt: 1 },
-            ]);
+            expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(successor.id)).toEqual(
+              [],
+            );
           return;
         }
         await writeFile(join(root, "release"), "release");

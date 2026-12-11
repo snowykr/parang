@@ -4188,7 +4188,7 @@ async function until(condition: () => boolean, ms = 10_000): Promise<void> {
 }
 
 test(
-  "local requeue unwinds an exact attempt held before worktree admission",
+  "local requeue keeps unproven fake admission checking after unwind",
   async () => {
     const { w, jobId } = await assigned();
     let entered = false;
@@ -4223,13 +4223,22 @@ test(
       await until(() => aborted);
       expect(w.repositories.getEnvironmentRequeue("held-local")?.items[0]?.state).toBe("checking");
       release();
-      await until(() => w.repositories.getEnvironmentRequeue("held-local")?.items[0]?.state === "requeued");
+      await until(
+        () =>
+          w.database.sqlite
+            .query<{ state: string }, [string]>("SELECT state FROM local_command_attempts_v1 WHERE job_id=?")
+            .get(jobId)?.state === "CLOSED",
+      );
+      await stop();
+      // The injected gateway and session cannot attest that all result
+      // producers closed without handoff, even though the seam has returned.
+      expect(w.repositories.getEnvironmentRequeue("held-local")?.items[0]?.state).toBe("checking");
       expect(w.counts.launches).toBe(0);
-      expect(w.repositories.computeEnvironments.get("local")).toMatchObject({ running: 0, reserved: 0 });
-      w.database.sqlite.query("UPDATE compute_environments SET enabled=1,revision=revision+1 WHERE id='local'").run();
-      await until(() => w.job(jobId)?.state === "COMPLETED");
-      expect(w.counts.launches).toBe(1);
-      expect(w.posts).toEqual(["APPROVE"]);
+      expect(w.repositories.computeEnvironments.get("local")).toMatchObject({ running: 1, reserved: 0 });
+      expect(w.database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(jobId)).toEqual([
+        { attempt: 1 },
+      ]);
+      expect(w.posts).toEqual([]);
     } finally {
       release();
       await stop();

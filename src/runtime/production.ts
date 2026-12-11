@@ -1660,6 +1660,7 @@ async function createProductionRoleRuntime(
       onPreparationStage: (stage: string) => void,
       onPreparationDispatched: () => void,
       onLocalExecutionStarted: () => void,
+      onLocalProducerStarted: () => void,
       onLocalResult: () => void,
       onLocalNoResult: () => void,
       onUndrained: (error: UndrainedCommandError) => void,
@@ -2393,6 +2394,7 @@ async function createProductionRoleRuntime(
               remoteResult = result.result;
               return { stdout: result.stdout };
             };
+            if (!remote) onLocalProducerStarted();
             if (!remote && options.seams?.runReviewSession !== undefined) onLocalExecutionStarted();
             const session = (
               remote
@@ -3148,6 +3150,7 @@ async function createProductionRoleRuntime(
         const claimToken = job.claimToken;
         const reviewAborter = new AbortController();
         let localExecutionStarted = false;
+        let localProducerStarted = false;
         let localNoResult = false;
         let localResultRecorded = false;
         let executionFailed = false;
@@ -3337,6 +3340,9 @@ async function createProductionRoleRuntime(
               localExecutionStarted = true;
             },
             () => {
+              localProducerStarted = true;
+            },
+            () => {
               if (trackResult) {
                 if (!options.repositories.recordLocalResult(job.id, claimToken))
                   throw new Error("Local result handoff lost its exact attempt fence");
@@ -3360,7 +3366,11 @@ async function createProductionRoleRuntime(
           // producer/listener no-result closure may compete with result handoff;
           // storage independently verifies this attempt's physical drain.
           if (trackResult && localResultRecorded) settleLocal(true);
-          else if (trackResult && localNoResult && options.repositories.closeLocalResultNoResult(job.id, claimToken))
+          else if (
+            trackResult &&
+            (!localProducerStarted || localNoResult) &&
+            options.repositories.closeLocalResultNoResult(job.id, claimToken)
+          )
             settleLocal(false);
           throw error;
         } finally {
