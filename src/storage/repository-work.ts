@@ -3989,7 +3989,20 @@ export class RepositoryWork extends RepositoryLifecycle {
           ...(authorLogin === undefined ? {} : { authorLogin }),
           ...(repositoryLabel === undefined ? {} : { repositoryLabel }),
         };
-        return includeMergeability ? this.mergeabilityDisplayCard(decorated) : decorated;
+        if (!includeMergeability) return decorated;
+        const shown = this.mergeabilityDisplayCard(decorated);
+        if (shown.kind === "CI_BLOCKED") return { ...shown, lane: "Inactive" as const };
+        if (shown.kind === "QUEUED" && shown.gate.kind !== "CI_RUNNING") {
+          const ci = shown.ciObservation;
+          if (
+            ci?.policyCurrent === true &&
+            !ci.running &&
+            ci.requirePassedCi &&
+            (ci.status === "FAILED" || ci.status === "CANCELLED")
+          )
+            return { ...shown, lane: "Inactive" as const };
+        }
+        return shown;
       });
   }
 
@@ -4402,7 +4415,7 @@ export class RepositoryWork extends RepositoryLifecycle {
     const conflict: DashboardConflictingCard = {
       ...card,
       kind: "CONFLICTING",
-      lane: "Queued",
+      lane: "Inactive",
       tag: "CONFLICTING",
       copy: "Pull request has merge conflicts.",
       baseSha: display.base_sha,

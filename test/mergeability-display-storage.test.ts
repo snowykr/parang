@@ -337,7 +337,7 @@ describe("waiting mergeability immutable migration and read-only capture", () =>
     expect(f.observe(first)).toBe("applied");
     expect(f.conflicting()).toMatchObject({
       kind: "CONFLICTING",
-      lane: "Queued",
+      lane: "Inactive",
       tag: "CONFLICTING",
       baseSha,
       mergeabilityObservedAt: expect.any(String),
@@ -1605,5 +1605,5 @@ test("CONFLICTING keeps precedence over a CI APPROVAL WAITING request", () => {
   );
   expect(f.card()).toMatchObject({ kind: "REQUESTED_AWAITING_CI", tag: "CI APPROVAL WAITING" });
   expect(f.observe(f.capture())).toBe("applied");
-  expect(f.conflicting()).toMatchObject({ lane: "Queued", tag: "CONFLICTING" });
+  expect(f.conflicting()).toMatchObject({ lane: "Inactive", tag: "CONFLICTING" });
 });

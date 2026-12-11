@@ -7816,7 +7816,7 @@ test("waiting mergeability production carries a fresh authenticated conflict thr
     expect(fixture.display()).toMatchObject({ mergeability: "CONFLICTING", head_sha: headSha, base_sha: baseSha });
     expect(fixture.database.sqlite.query("SELECT status FROM ci_snapshots").all()).toEqual([{ status: "PENDING" }]);
     expect(fixture.database.sqlite.query("SELECT COUNT(*) AS count FROM review_jobs").get()).toEqual({ count: 0 });
-    expect(fixture.repositories.dashboardStatus().cards[0]).toMatchObject({ kind: "CONFLICTING", lane: "Queued" });
+    expect(fixture.repositories.dashboardStatus().cards[0]).toMatchObject({ kind: "CONFLICTING", lane: "Inactive" });
   } finally {
     fixture.database.close();
   }

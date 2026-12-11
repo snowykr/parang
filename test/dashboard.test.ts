@@ -729,7 +729,7 @@ test("dashboard conflicting cards keep only the accessible red status tag and qu
   );
   expect(conflicts).toHaveLength(1);
   const card = overviewCard(app.document, "acme/api", 80);
-  expect(card.closest(".lane")?.querySelector("h3")?.textContent).toBe("Queued");
+  expect(card.closest(".lane")?.querySelector("h3")?.textContent).toBe("Inactive");
   expect(card.querySelector(".badge.tone-danger")?.textContent).toBe("CONFLICTING");
   expect(card.querySelector(".badge.tone-danger")?.className).not.toContain("verdict-");
   expect(card.textContent).not.toContain("Changes requested");

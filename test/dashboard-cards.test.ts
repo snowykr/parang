@@ -814,6 +814,7 @@ test("fresh queued CI overrides historical-free gates, while optional and manual
     });
     expect(cards(repositories).find((card) => card.pullRequestNumber === 610)).toMatchObject({
       kind: "QUEUED",
+      lane: "Inactive",
       jobId: queued.id,
       gate: { kind: "NONE" },
       ciObservation: { status: "FAILED", running: false, requirePassedCi: true, policyCurrent: true },
@@ -828,6 +829,7 @@ test("fresh queued CI overrides historical-free gates, while optional and manual
     });
     expect(cards(repositories).find((card) => card.pullRequestNumber === 611)).toMatchObject({
       kind: "QUEUED",
+      lane: "Queued",
       jobId: optionalJob.id,
       ciObservation: { status: "CANCELLED", running: false, requirePassedCi: false, policyCurrent: true },
     });
@@ -850,6 +852,12 @@ test("fresh queued CI overrides historical-free gates, while optional and manual
     expect(cards(repositories).find((card) => card.pullRequestNumber === 612)).toMatchObject({
       kind: "QUEUED",
       gate: { kind: "NONE" },
+      ciBypass: true,
+    });
+    recordCurrentCiSnapshot(repositories, repository.id, 612, manualSha, "FAILED");
+    expect(cards(repositories).find((card) => card.pullRequestNumber === 612)).toMatchObject({
+      kind: "QUEUED",
+      lane: "Queued",
       ciBypass: true,
     });
     expect(cards(repositories).find((card) => card.pullRequestNumber === 612)).not.toHaveProperty("ciObservation");
@@ -2327,6 +2335,10 @@ test("a live local reservation consumes lane capacity after CI changes until com
     const claimed = repositories.claimNextReviewJob();
     if (!first || !claimed?.claimToken || claimed.id !== first.id) throw new Error("expected first live claim");
     recordCurrentCiSnapshot(repositories, repository.id, 85, head("5"), "FAILED");
+    expect(cards(repositories).find((card) => card.pullRequestNumber === 85)).toMatchObject({
+      kind: "RUNNING",
+      lane: "In progress",
+    });
 
     const second = repositories.recordCiAndEnqueue(repository.id, 86, head("6"), "PASSED", undefined, identity);
     expect(repositories.hasLiveReviewClaim(claimed.id, claimed.claimToken)).toBeTrue();
@@ -3887,6 +3899,77 @@ test("long unchanged CI histories resolve the current change boundary without qu
     database.close();
   }
 }, 5000);
+
+test("current CI moves request and queued cards between lanes without changing their jobs or actions", async () => {
+  const app = await createDashboardApp();
+  const { database, repositories } = fixture();
+  try {
+    const sha = head("b");
+    const queued = queueAutomaticJob(database, repositories, 623, sha);
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: 624,
+      headSha: sha,
+      source: "poll",
+      requestAuthority: "assignment",
+    });
+    const record = (status: "PASSED" | "FAILED" | "PENDING", running = false, current = true) => {
+      for (const number of [623, 624])
+        repositories.recordCiSnapshot(
+          repository.id,
+          number,
+          sha,
+          status,
+          undefined,
+          running,
+          undefined,
+          current ? identity : { ...identity, reviewConfigId: "1".repeat(64) },
+        );
+    };
+    const check = (lane: string, queuedKind: string, requestedKind: string, badge: string) => {
+      const status = repositories.dashboardStatus();
+      const selected = status.cards.filter((card) => card.pullRequestNumber === 623 || card.pullRequestNumber === 624);
+      expect(selected).toHaveLength(2);
+      expect(selected.find((card) => card.pullRequestNumber === 623)).toMatchObject({
+        kind: queuedKind,
+        lane,
+        jobId: queued.id,
+        cancellable: true,
+      });
+      expect(selected.find((card) => card.pullRequestNumber === 624)).toMatchObject({ kind: requestedKind, lane });
+      app.client.drawCards({ ...status, cards: selected });
+      const renderedLane = [...app.document.querySelectorAll("#board .lane")].find(
+        (node) => node.querySelector("h3")?.textContent === lane,
+      )!;
+      expect(renderedLane.querySelector(".lane-count")?.textContent).toBe("2");
+      expect(renderedLane.querySelectorAll(".card")).toHaveLength(2);
+      expect(
+        overviewCard(app.document, `https://github.com/acme/cards/pull/623`).querySelector(".badge")?.textContent,
+      ).toBe(badge);
+      expect(
+        overviewCard(app.document, `https://github.com/acme/cards/pull/623`).querySelector(
+          '[aria-label^="Stop review"]',
+        ),
+      ).not.toBeNull();
+      expect(
+        database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(queued.id)
+          ?.state,
+      ).toBe("QUEUED");
+    };
+    record("PASSED");
+    check("Queued", "QUEUED", "REQUESTED_AWAITING_ADMISSION", "Ready");
+    record("FAILED");
+    check("Inactive", "QUEUED", "CI_BLOCKED", "CI failed");
+    record("PENDING", true);
+    check("Queued", "QUEUED", "QUEUED", "CI in progress");
+    record("PASSED");
+    check("Queued", "QUEUED", "REQUESTED_AWAITING_ADMISSION", "Ready");
+    record("FAILED", false, false);
+    check("Queued", "QUEUED", "REQUESTED_AWAITING_CI", "Review requested");
+  } finally {
+    database.close();
+  }
+});
 
 test.each([false, true])("Overview renders queued CI badges from stored running=%s", async (running) => {
   const app = await createDashboardApp();

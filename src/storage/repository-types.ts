@@ -1186,7 +1186,7 @@ export interface WaitingMergeabilityObservation {
 
 export interface DashboardConflictingCard extends DashboardCardBase {
   readonly kind: "CONFLICTING";
-  readonly lane: "Queued";
+  readonly lane: "Inactive";
   readonly tag: "CONFLICTING";
   readonly copy: "Pull request has merge conflicts.";
   readonly baseSha: string;
@@ -1223,7 +1223,7 @@ export interface DashboardRequestedAwaitingAdmissionCard extends DashboardCardBa
 
 export interface DashboardCiBlockedCard extends DashboardCardBase {
   readonly kind: "CI_BLOCKED";
-  readonly lane: "Queued";
+  readonly lane: "Queued" | "Inactive";
   readonly tag: "CI BLOCKED";
   readonly copy: "CI checks are not authorized for review.";
   readonly ciStatus: Exclude<CiStatus, "PASSED" | "PENDING">;
@@ -1271,7 +1271,7 @@ export type DashboardQueuedGate =
 
 export interface DashboardQueuedCard extends DashboardCardBase {
   readonly kind: "QUEUED";
-  readonly lane: "Queued";
+  readonly lane: "Queued" | "Inactive";
   readonly gate: DashboardQueuedGate;
   /** Explicit admission bypass for a known manual queue, never inferred from missing CI evidence. */
   readonly ciBypass?: true;
