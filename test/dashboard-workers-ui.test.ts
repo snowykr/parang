@@ -430,6 +430,114 @@ test("acknowledgement does not clear a replacement with the same operation ID", 
   expect(values.get(key)).toBe(replacement);
 });
 
+test.each([
+  "absent",
+  "present",
+  "failed",
+  "replaced",
+])("discard local pending request is safe when exact lookup is %s", async (scenario) => {
+  const key = "parang.environment-requeue.wsl";
+  const pending = {
+    id: "old-op",
+    environmentId: "wsl",
+    revision: 7,
+    targets: [{ jobId: "job", attempt: 1, pullRequestNumber: 7 }],
+  };
+  const values = new Map<string, string>([[key, JSON.stringify(pending)]]);
+  const storage = {
+    getItem: (name: string) => values.get(name) ?? null,
+    setItem: (name: string, value: string) => {
+      values.set(name, value);
+    },
+    removeItem: (name: string) => {
+      values.delete(name);
+    },
+  };
+  const app = await createDashboardApp(storage);
+  const card = workerCard([...app.document.querySelectorAll<HTMLElement>(".worker-card")], "WSL");
+  const discard = card.querySelector<HTMLButtonElement>("[data-worker-action=discard-local-requeue]")!;
+  expect(discard.hidden).toBeFalse();
+  const lookup = Promise.withResolvers<Response>();
+  let posts = 0,
+    lookups = 0;
+  app.hooks.push((path, init) => {
+    if (path === "/dashboard/api/environment-requeue?operationId=old-op") {
+      lookups++;
+      return lookup.promise;
+    }
+    if (path === "/dashboard/api/environment-requeue" && init.method === "POST") {
+      posts++;
+      return Promise.resolve(Response.json({}));
+    }
+  });
+  discard.click();
+  await app.settle();
+  const dialog = app.document.querySelector<HTMLDialogElement>("dialog[open]")!;
+  expect(dialog.textContent).toContain("does not cancel a server operation");
+  [...dialog.querySelectorAll("button")].find((button) => button.textContent === "Discard local request")!.click();
+  await app.settle();
+  expect(lookups).toBe(1);
+  const replacement = JSON.stringify({ ...pending, id: "newer" });
+  if (scenario === "replaced") values.set(key, replacement);
+  if (scenario === "failed") lookup.resolve(Response.json({ error: "unavailable" }, { status: 503 }));
+  else lookup.resolve(Response.json({ operation: scenario === "present" ? { id: "old-op" } : null }));
+  await app.settle();
+  expect(values.get(key)).toBe(
+    scenario === "absent" ? undefined : scenario === "replaced" ? replacement : JSON.stringify(pending),
+  );
+  expect(posts).toBe(0);
+  if (scenario === "absent") {
+    expect(card.textContent).toContain("No server operation was cancelled");
+    const begin = card.querySelector<HTMLButtonElement>("[data-worker-action=stop-requeue]")!;
+    expect(begin.disabled).toBeFalse();
+    const previousGets = app.requests.filter((request) => request === "GET /dashboard/api/environment-requeue").length;
+    begin.click();
+    await app.settle();
+    expect(
+      app.requests.filter((request) => request === "GET /dashboard/api/environment-requeue").length,
+    ).toBeGreaterThan(previousGets);
+    const newDialog = app.document.querySelector<HTMLDialogElement>("dialog[open]")!;
+    expect(newDialog.textContent).toContain("PR #128");
+    [...newDialog.querySelectorAll("button")].find((button) => button.textContent === "Cancel")!.click();
+    await app.settle();
+    expect(posts).toBe(0);
+  }
+});
+
+test("discard confirmation cancellation and revision change preserve local intent", async () => {
+  const key = "parang.environment-requeue.wsl";
+  const pending = JSON.stringify({ id: "old-op", environmentId: "wsl", revision: 7, targets: [] });
+  const values = new Map<string, string>([[key, pending]]);
+  const storage = {
+    getItem: (name: string) => values.get(name) ?? null,
+    setItem: (name: string, value: string) => {
+      values.set(name, value);
+    },
+    removeItem: (name: string) => {
+      values.delete(name);
+    },
+  };
+  const app = await createDashboardApp(storage);
+  const card = workerCard([...app.document.querySelectorAll<HTMLElement>(".worker-card")], "WSL");
+  const discard = card.querySelector<HTMLButtonElement>("[data-worker-action=discard-local-requeue]")!;
+  discard.click();
+  await app.settle();
+  let dialog = app.document.querySelector<HTMLDialogElement>("dialog[open]")!;
+  [...dialog.querySelectorAll("button")].find((button) => button.textContent === "Keep local request")!.click();
+  await app.settle();
+  expect(values.get(key)).toBe(pending);
+  discard.click();
+  await app.settle();
+  dialog = app.document.querySelector<HTMLDialogElement>("dialog[open]")!;
+  Object.assign(app.preview.state.environments.find((worker) => worker.id === "wsl")!, { revision: 8 });
+  await app.client.refreshEnvironments(true);
+  await app.settle();
+  [...dialog.querySelectorAll("button")].find((button) => button.textContent === "Discard local request")!.click();
+  await app.settle();
+  expect(values.get(key)).toBe(pending);
+  expect(app.requests.filter((request) => request === "POST /dashboard/api/environment-requeue")).toEqual([]);
+});
+
 test("persisted operations reconnect with understandable per-attempt outcomes", async () => {
   const { app, cards } = await workers();
   const card = workerCard(cards, "WSL");

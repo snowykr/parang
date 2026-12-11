@@ -568,6 +568,7 @@ export function createDashboardPreview(): DashboardPreview {
             { jobId: "preview-review-129", attempt: 2, pullRequestNumber: 129 },
           ]
         : [],
+    getEnvironmentRequeue: (id) => state.requeueOperations.find((operation) => operation.id === id) ?? null,
     listEnvironmentRequeues: (environmentId) =>
       state.requeueOperations.filter((operation) => operation.environmentId === environmentId),
     beginEnvironmentRequeue: (id, environmentId, revision, targets) => {

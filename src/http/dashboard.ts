@@ -180,6 +180,9 @@ export interface DashboardControl {
   readonly listEnvironmentRequeueTargets?: (
     environmentId: string,
   ) => readonly { jobId: string; attempt: number; pullRequestNumber: number }[];
+  readonly getEnvironmentRequeue?: (
+    id: string,
+  ) => import("../storage/repository-types.js").EnvironmentRequeueOperation | null;
   readonly listEnvironmentRequeues?: (
     environmentId: string,
   ) => readonly import("../storage/repository-types.js").EnvironmentRequeueOperation[];
@@ -711,6 +714,19 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
       if (request.method !== "GET" && request.method !== "POST") return apiMethodNotAllowed("GET, POST");
       if (!sameOrigin(request)) return json({ error: "Origin is not allowed" }, 403);
       const controls = options.controls;
+      if (request.method === "GET" && url.searchParams.has("operationId")) {
+        const ids = url.searchParams.getAll("operationId");
+        const id = ids[0];
+        if (ids.length !== 1 || !id || id.length > 255 || url.searchParams.has("environmentId"))
+          return json({ error: "Invalid operation lookup" }, 400);
+        if (!controls.getEnvironmentRequeue) return json({ error: "environment_adapter_unavailable" }, 503);
+        try {
+          const operation = controls.getEnvironmentRequeue(id);
+          return json({ operation: operation === null ? null : projectEnvironmentRequeue(operation) });
+        } catch {
+          return json({ error: "Unable to read requeue operation" }, 503);
+        }
+      }
       if (
         !controls.listEnvironmentRequeueTargets ||
         !controls.listEnvironmentRequeues ||

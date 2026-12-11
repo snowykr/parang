@@ -422,9 +422,11 @@ function renderEnvironment(row,hold){
   const requeueSection=document.createElement('section');requeueSection.className='worker-requeue';
   const requeueButton=document.createElement('button');requeueButton.type='button';requeueButton.className='btn btn-danger';
   requeueButton.dataset.workerAction='stop-requeue';requeueButton.textContent='Stop and requeue reviews';
+  const discardPending=document.createElement('button');discardPending.type='button';discardPending.className='btn';
+  discardPending.dataset.workerAction='discard-local-requeue';discardPending.textContent='Discard local pending request';discardPending.hidden=true;
   const requeueResults=document.createElement('div');requeueResults.setAttribute('role','status');
   const requeueMessage=document.createElement('p');requeueMessage.className='inline-message';requeueMessage.setAttribute('role','status');requeueMessage.hidden=true;
-  requeueSection.append(requeueButton,requeueMessage,requeueResults);card.append(requeueSection);
+  requeueSection.append(requeueButton,discardPending,requeueMessage,requeueResults);card.append(requeueSection);
   let live=row,testConnection,retry,approve,remove,confirmCapacity,localConfirmation=false,confirming=false,edits=0,lastContact;
   let requeueBusy=false,requeueRefreshing=false;
   function showRequeueCount(targets){
@@ -544,6 +546,32 @@ function renderEnvironment(row,hold){
       }catch(error){environmentMessage(requeueMessage,'Requeue status unavailable: '+error.message,true);}
     }finally{requeueRefreshing=false;if(live)updateStatus(live);}
   }
+  discardPending.onclick=async()=>{
+    const pending=readPendingRequeue();
+    if(!live||!pending||storageProblem||requeueBusy||requeueRefreshing||confirming||trustedRequest===JSON.stringify(pending))return;
+    const revision=live.revision,identity=JSON.stringify(pending);
+    if(!await confirmWorkerAction(discardPending,{
+      title:'Discard local pending request?',
+      copy:'This removes only this browser’s saved request for operation '+pending.id+'. It does not cancel a server operation. A request still in flight could be accepted later. Verify its outcome before starting another operation.',
+      confirmLabel:'Discard local request',cancelLabel:'Keep local request',
+    }))return;
+    if(!live||live.revision!==revision||requeueBusy||requeueRefreshing)return;
+    const current=readPendingRequeue();
+    if(!current||JSON.stringify(current)!==identity)return;
+    requeueBusy=true;updateStatus(live);
+    try{
+      const result=await call('/dashboard/api/environment-requeue?operationId='+encodeURIComponent(pending.id),{method:'GET'});
+      if(!live||live.revision!==revision)throw new Error('Worker settings changed; local request retained.');
+      const latest=readPendingRequeue();
+      if(!latest||JSON.stringify(latest)!==identity)throw new Error('Local request changed; it was not discarded.');
+      if(!result||!Object.prototype.hasOwnProperty.call(result,'operation'))throw new Error('Operation lookup was not authoritative; local request retained.');
+      if(result.operation!==null)throw new Error('A server operation with this ID exists; local request retained.');
+      clearMatchingRequeue(pending);
+      if(readPendingRequeue()||storageProblem)throw new Error('Local request could not be removed.');
+      environmentMessage(requeueMessage,'Local pending request discarded. No server operation was cancelled.');
+    }catch(error){environmentMessage(requeueMessage,'Local request retained: '+error.message,true);}
+    finally{requeueBusy=false;if(live)updateStatus(live);}
+  };
   requeueButton.onclick=async()=>{
     const pending=readPendingRequeue();
     if(!live||live.enabled||hasStaleSettings()||requeueBusy||requeueRefreshing||pending||storageProblem||confirming){if(live)updateStatus(live);return;}
@@ -633,6 +661,7 @@ function renderEnvironment(row,hold){
     const pending=readPendingRequeue();
     if(storageProblem)environmentMessage(requeueMessage,storageProblem,true);
     availability(requeueButton,stale||requeueBusy||requeueRefreshing||!!pending||!!storageProblem||environmentPending.has(row.id),live.enabled);
+    availability(discardPending,requeueBusy||requeueRefreshing||confirming||!!storageProblem,!pending||trustedRequest===JSON.stringify(pending));
     syncAdmission();
   }
   function syncDraft(){
@@ -745,7 +774,7 @@ function renderEnvironment(row,hold){
     live=null;environmentReloads.delete(row.id);
     environmentMessage(staleSettings,'');
     environmentMessage(feedback,'Worker removed. Settings are shown for reference only.');
-    capacity.hidden=true;stamp.hidden=true;requeueButton.hidden=true;requeueButton.disabled=true;
+    capacity.hidden=true;stamp.hidden=true;requeueButton.hidden=true;requeueButton.disabled=true;discardPending.hidden=true;discardPending.disabled=true;
     for(const node of [diagnostic,pinned,candidate])showNote(node,'');
     status.textContent='Removed';status.className='badge tone-neutral';
     if(!draft.hidden)draft.textContent='Unsaved draft retained. This worker no longer exists.';

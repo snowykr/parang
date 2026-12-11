@@ -269,6 +269,7 @@ export function createDashboardControls(
     dismissStopped: (jobId, stopToken) => repositories.dismissStoppedCard(jobId, stopToken),
     ...createEnvironmentControls(repositories.computeEnvironments),
     listEnvironmentRequeueTargets: (environmentId) => repositories.listEnvironmentRequeueTargets(environmentId),
+    getEnvironmentRequeue: (id) => repositories.getEnvironmentRequeue(id),
     listEnvironmentRequeues: (environmentId) => repositories.listEnvironmentRequeues(environmentId),
     beginEnvironmentRequeue: (id, environmentId, revision, targets) =>
       repositories.beginEnvironmentRequeue(id, environmentId, revision, targets),
