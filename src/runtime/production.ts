@@ -3279,87 +3279,97 @@ async function createProductionRoleRuntime(
         stage("claim");
         stage("admission");
         try {
-          if (viewer.id === undefined) {
-            const detail = {
-              phase: "controller",
-              code: "github_identity_unavailable",
-              reason: "A fresh authenticated GitHub account ID is required after rate-limited startup.",
-            } as const;
-            const deferred = () => {
-              const retryAt = startupGate.blockedUntil() ?? Date.now() + 60_000;
-              return {
-                detail,
-                completion: executionCompletion(
-                  job,
-                  "runtime_failure",
-                  detail.code,
-                  detail,
-                  "defer",
-                  "controller",
-                  new Date(retryAt).toISOString(),
-                ),
-              };
-            };
-            if (startupGate.isBlocked()) return deferred();
-            try {
-              // Recovery is part of the review path: share the job signal so a
-              // shutdown terminates this read instead of awaiting the child.
-              const authenticated = await boundGateway(reviewAborter.signal, recordUndrained, gatewayRunner).verifyUser(
-                credential.login,
-              );
-              reviewAborter.signal.throwIfAborted();
-              if (authenticated.id === undefined || !/^[1-9][0-9]*$/.test(authenticated.id)) return deferred();
-              // Another claim may have completed recovery while this read was pending.
-              if (viewer.id !== undefined && authenticated.id !== viewer.id) {
-                const detail = {
-                  phase: "controller",
-                  code: "request_not_active",
-                  reason: "Authenticated publishing account changed.",
-                } as const;
+          const result = await (async () => {
+            if (viewer.id === undefined) {
+              const detail = {
+                phase: "controller",
+                code: "github_identity_unavailable",
+                reason: "A fresh authenticated GitHub account ID is required after rate-limited startup.",
+              } as const;
+              const deferred = () => {
+                const retryAt = startupGate.blockedUntil() ?? Date.now() + 60_000;
                 return {
                   detail,
-                  completion: executionCompletion(job, "stale_request", detail.code, detail, "none", "controller"),
+                  completion: executionCompletion(
+                    job,
+                    "runtime_failure",
+                    detail.code,
+                    detail,
+                    "defer",
+                    "controller",
+                    new Date(retryAt).toISOString(),
+                  ),
                 };
+              };
+              if (startupGate.isBlocked()) return deferred();
+              try {
+                // Recovery is part of the review path: share the job signal so a
+                // shutdown terminates this read instead of awaiting the child.
+                const authenticated = await boundGateway(
+                  reviewAborter.signal,
+                  recordUndrained,
+                  gatewayRunner,
+                ).verifyUser(credential.login);
+                reviewAborter.signal.throwIfAborted();
+                if (authenticated.id === undefined || !/^[1-9][0-9]*$/.test(authenticated.id)) return deferred();
+                // Another claim may have completed recovery while this read was pending.
+                if (viewer.id !== undefined && authenticated.id !== viewer.id) {
+                  const detail = {
+                    phase: "controller",
+                    code: "request_not_active",
+                    reason: "Authenticated publishing account changed.",
+                  } as const;
+                  return {
+                    detail,
+                    completion: executionCompletion(job, "stale_request", detail.code, detail, "none", "controller"),
+                  };
+                }
+                viewer = { id: authenticated.id, login: authenticated.login };
+                options.repositories.recordGitHubIdentity(identityHost, viewer.login);
+              } catch (error) {
+                reviewAborter.signal.throwIfAborted();
+                const classified = classifyGhError(error);
+                if (!classified) throw error;
+                if (!startupGate.isBlocked()) startupGate.recordBlocked(classified.kind, rateLimitDeadline(classified));
+                return deferred();
               }
-              viewer = { id: authenticated.id, login: authenticated.login };
-              options.repositories.recordGitHubIdentity(identityHost, viewer.login);
-            } catch (error) {
-              reviewAborter.signal.throwIfAborted();
-              const classified = classifyGhError(error);
-              if (!classified) throw error;
-              if (!startupGate.isBlocked()) startupGate.recordBlocked(classified.kind, rateLimitDeadline(classified));
-              return deferred();
             }
-          }
-          const result = await executeGjcReview(
-            job,
-            { ...viewer },
-            stage,
-            endPreparation,
-            () => {
-              localExecutionStarted = true;
-            },
-            () => {
-              localProducerStarted = true;
-            },
-            () => {
-              if (trackResult) {
-                if (!options.repositories.recordLocalResult(job.id, claimToken))
-                  throw new Error("Local result handoff lost its exact attempt fence");
-                localResultRecorded = true;
-              }
-            },
-            () => {
-              localNoResult = true;
-            },
-            recordUndrained,
-            gatewayRunner,
-          );
+            return await executeGjcReview(
+              job,
+              { ...viewer },
+              stage,
+              endPreparation,
+              () => {
+                localExecutionStarted = true;
+              },
+              () => {
+                localProducerStarted = true;
+              },
+              () => {
+                if (trackResult) {
+                  if (!options.repositories.recordLocalResult(job.id, claimToken))
+                    throw new Error("Local result handoff lost its exact attempt fence");
+                  localResultRecorded = true;
+                }
+              },
+              () => {
+                localNoResult = true;
+              },
+              recordUndrained,
+              gatewayRunner,
+            );
+          })();
           await finishGateway();
           if (undrained) throw undrained;
           // A normal disposition before model admission is also positive
           // no-result evidence once the exact gateway operations have drained.
-          if (trackResult && !localProducerStarted) options.repositories.closeLocalResultNoResult(job.id, claimToken);
+          if (trackResult && !localProducerStarted) {
+            const closed = options.repositories.closeLocalResultNoResult(job.id, claimToken);
+            // A checking item prevents the scheduler's deferral transaction.
+            // Settle the proven no-result operator request first in that case;
+            // otherwise scheduler keeps its ordinary deferred retry schedule.
+            if (closed && result.completion?.retry === "defer") settleLocal(false);
+          }
           return result;
         } catch (error) {
           executionFailed = true;

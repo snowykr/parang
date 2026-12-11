@@ -720,7 +720,9 @@ export function createAgentReviewExecutor(options: {
           signal.reason instanceof OperatorRequeueAbort &&
           ((!analysisStarted &&
             (error === signal.reason || (error instanceof CommandNotStartedError && error.cause === signal.reason))) ||
-            (error instanceof DrainedReviewAbortError && error.cause === signal.reason && analysisClosedWithoutResult))
+            ((error instanceof DrainedReviewAbortError || error instanceof CommandNotStartedError) &&
+              error.cause === signal.reason &&
+              analysisClosedWithoutResult))
         ) {
           result = null;
         } else {

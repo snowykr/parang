@@ -10451,6 +10451,8 @@ for (const outcome of [
   "live-admission",
   "changed-base-admission",
   "changed-base-crash-before-callback",
+  "cached-identity-rate-limit",
+  "cached-identity-rate-limit-no-operation",
   "drained-worktree",
   "superseded-worktree",
 ] as const) {
@@ -10545,11 +10547,15 @@ const c = ${JSON.stringify(config)};
 const db = new ParangDatabase(c.databasePath);
 const repositories = new Repositories(db);
 const lock = await acquireNativeFileLock(c.databasePath, 0);
-let launched = false, held = false;
+if (c.outcome.startsWith("cached-identity-rate-limit")) repositories.recordGitHubIdentity("github.com", "reviewer");
+let launched = false, held = false, startupIdentity = false;
 const runner = createSupervisedCommandRunner(lock.fd, request => {
   if (request.command === "gh") {
     const args = request.args;
-    const preflight = !held && ((c.outcome === "orphaned-admission" || c.outcome === "drained-admission" || c.outcome === "live-admission" || c.outcome === "changed-base-admission" || c.outcome === "changed-base-crash-before-callback")
+    const cachedIdentity = c.outcome.startsWith("cached-identity-rate-limit") && args[0] === "api" && args[1] === "user";
+    const startupFailure = cachedIdentity && !startupIdentity;
+    if (startupFailure) startupIdentity = true;
+    const preflight = cachedIdentity && !startupFailure && !held ? true : !held && ((c.outcome === "orphaned-admission" || c.outcome === "drained-admission" || c.outcome === "live-admission" || c.outcome === "changed-base-admission" || c.outcome === "changed-base-crash-before-callback")
       ? args[0] === "pr" && args[1] === "view" && request.executionCustody !== undefined
       : launched && args[0] === "api" && args[1] === "user");
     if (preflight) held = true;
@@ -10563,6 +10569,7 @@ const runner = createSupervisedCommandRunner(lock.fd, request => {
       const fs = require("node:fs");
       const root = process.env.FIXTURE_ROOT;
       const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+      if (process.env.STARTUP_FAILURE === "1") { process.stderr.write("HTTP 403: API rate limit exceeded"); process.exit(1); }
       if (process.env.PREFLIGHT === "1") {
         fs.writeFileSync(root + "/preflight", "ready");
         while (!fs.existsSync(root + "/release")) await sleep(5);
@@ -10572,6 +10579,7 @@ const runner = createSupervisedCommandRunner(lock.fd, request => {
           await new Promise(() => { setInterval(() => {}, 1000); });
         }
       }
+      if (process.env.PREFLIGHT === "1" && process.env.OUTCOME.startsWith("cached-identity-rate-limit")) { process.stderr.write("HTTP 403: API rate limit exceeded"); process.exit(1); }
       if (process.env.POST === "1") {
         const payload = JSON.parse(await Bun.stdin.text());
         fs.appendFileSync(root + "/post-count", "post;");
@@ -10586,7 +10594,7 @@ const runner = createSupervisedCommandRunner(lock.fd, request => {
       } else process.stdout.write(process.env.RESPONSE);
     \`;
     return { ...request, command: process.execPath, args: ["-e", program], env: { ...request.env,
-      FIXTURE_ROOT: c.root, PREFLIGHT: preflight ? "1" : "0", POST: post ? "1" : "0", OUTCOME: c.outcome, RESPONSE: response ?? "" } };
+      FIXTURE_ROOT: c.root, PREFLIGHT: preflight ? "1" : "0", POST: post ? "1" : "0", STARTUP_FAILURE: startupFailure ? "1" : "0", OUTCOME: c.outcome, RESPONSE: response ?? "" } };
   }
   if (request.command === "git" && request.args[0] === "remote" && request.args[1] === "add")
     return { ...request, args: [...request.args.slice(0, 3), c.remote] };
@@ -10599,10 +10607,11 @@ const runner = createSupervisedCommandRunner(lock.fd, request => {
 const runtime = await createProductionReviewWorkerRuntime({ config: { providers: { github: {} } }, repositories, runner,
   executionDatabasePath: c.databasePath, environment: { PARANG_GITHUB_USER_TOKEN: "token", PARANG_WORKSPACE_ROOT: join(c.root, "workspaces"), PARANG_GJC_AGENT_DIR: c.agentDir, PATH: process.env.PATH },
   seams: { remoteObservationIntervalMs: 60000 } });
+if (c.outcome.startsWith("cached-identity-rate-limit")) runtime.rateLimitGate.recordSuccess(runtime.rateLimitGate.generation());
 const { probeLocalReadiness, ...worker } = runtime;
 startReviewWorkerLifecycle(repositories, { ...worker, reviewPollIntervalMs: 10, reviewHeartbeatIntervalMs: c.outcome === "live-admission" ? 20 : 10000,
   afterReviewSettlement: job => {
-    if (c.outcome === "changed-base-admission") worker.afterReviewSettlement?.(job);
+    if (c.outcome === "changed-base-admission" || c.outcome.startsWith("cached-identity-rate-limit")) worker.afterReviewSettlement?.(job);
     process.kill(process.pid, "SIGKILL");
   } });
 await new Promise(() => {});
@@ -10617,11 +10626,12 @@ await new Promise(() => {});
           }
         };
         await until(() => fs.existsSync(join(root, "preflight")));
-        // The real admission identity read has already drained; the held read is
-        // independently OPEN in the production-managed per-claim ledger.
-        expect(
-          database.sqlite.query("SELECT state FROM local_command_executions_v1 WHERE state='DRAINED'").all().length,
-        ).toBeGreaterThan(0);
+        // Cached identity recovery holds the first tracked read; other paths
+        // have already drained an earlier tracked identity read.
+        if (!outcome.startsWith("cached-identity-rate-limit"))
+          expect(
+            database.sqlite.query("SELECT state FROM local_command_executions_v1 WHERE state='DRAINED'").all().length,
+          ).toBeGreaterThan(0);
         expect(
           database.sqlite.query("SELECT state FROM local_command_executions_v1 WHERE state='OPEN'").all().length,
         ).toBeGreaterThan(0);
@@ -10630,9 +10640,47 @@ await new Promise(() => {});
         const targets = repositories.listEnvironmentRequeueTargets("local");
         expect(targets).toEqual([{ jobId: original.id, attempt: 1, pullRequestNumber: 7 }]);
         const revision = repositories.computeEnvironments.get("local")!.revision;
-        expect(repositories.beginEnvironmentRequeue("restart-winner", "local", revision, targets).items[0]?.state).toBe(
-          "checking",
-        );
+        if (outcome !== "cached-identity-rate-limit-no-operation")
+          expect(
+            repositories.beginEnvironmentRequeue("restart-winner", "local", revision, targets).items[0]?.state,
+          ).toBe("checking");
+        if (outcome.startsWith("cached-identity-rate-limit")) {
+          await writeFile(join(root, "release"), "release");
+          await child.exited;
+          expect(child.signalCode).toBe("SIGKILL");
+          expect(
+            database.sqlite.query("SELECT state FROM local_command_attempts_v1 WHERE job_id=?").get(original.id),
+          ).toEqual({ state: "CLOSED" });
+          expect(
+            database.sqlite
+              .query("SELECT state FROM local_command_executions_v1 WHERE state NOT IN ('DRAINED','NOT_STARTED')")
+              .all(),
+          ).toEqual([]);
+          expect(
+            database.sqlite.query("SELECT state FROM local_command_executions_v1 WHERE state='DRAINED'").all().length,
+          ).toBeGreaterThan(0);
+          expect(
+            database.sqlite.query("SELECT state FROM local_result_handoffs_v1 WHERE job_id=?").get(original.id),
+          ).toEqual({ state: "CLOSED_NO_RESULT" });
+          expect(
+            database.sqlite.query("SELECT state,completion_code FROM review_jobs WHERE id=?").get(original.id),
+          ).toEqual({
+            state: "QUEUED",
+            completion_code:
+              outcome === "cached-identity-rate-limit-no-operation" ? "github_identity_unavailable" : null,
+          });
+          if (outcome !== "cached-identity-rate-limit-no-operation")
+            expect(repositories.getEnvironmentRequeue("restart-winner")?.items[0]?.state).toBe("requeued");
+          else expect(repositories.getEnvironmentRequeue("restart-winner")).toBeNull();
+          expect(repositories.computeEnvironments.get("local")).toMatchObject({ running: 0, reserved: 0 });
+          expect(database.sqlite.query("SELECT * FROM controller_worktree_custody_v1").all()).toEqual([]);
+          expect(database.sqlite.query("SELECT * FROM action_reservations").all()).toEqual([]);
+          expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(original.id)).toEqual([
+            { attempt: 1 },
+          ]);
+          expect(fs.existsSync(join(root, "post-count"))).toBeFalse();
+          return;
+        }
         if (outcome === "changed-base-admission" || outcome === "changed-base-crash-before-callback") {
           await writeFile(join(root, "release"), "release");
           await child.exited;

@@ -3551,6 +3551,9 @@ test.skipIf(process.platform !== "linux")(
 
 for (const scenario of [
   "operator-stop",
+  "sandbox-stop",
+  "sandbox-partial-socket",
+  "sandbox-independent-error",
   "ordinary-stop",
   "partial-stdout",
   "partial-socket",
@@ -3604,16 +3607,28 @@ for (const scenario of [
       import { mock } from 'bun:test';
       import { join } from 'node:path';
       import { writeFile, access } from 'node:fs/promises';
+      import { createConnection } from 'node:net';
       const options = JSON.parse(process.env.RESIDENT_OPTIONS);
       mock.module(${JSON.stringify(fileURLToPath(new URL("../src/runtime/gjc-review-sandbox.ts", import.meta.url)))}, () => ({
-        buildGjcReviewSandbox: async ({ cwd }) => ({ command: process.execPath,
+        buildGjcReviewSandbox: async ({ cwd, terminalSocket }) => {
+          if (process.env.SANDBOX_BARRIER === '1') {
+            if (process.env.SANDBOX_PARTIAL === '1') await new Promise((resolve, reject) => {
+              const s = createConnection(terminalSocket); s.on('error', reject);
+              s.on('connect', () => s.end(Buffer.from([0, 0]))); s.on('close', resolve);
+            });
+            await writeFile(process.env.BARRIER_PATH, 'sandbox setup waiting');
+            for (;;) { try { await access(process.env.RELEASE_PATH); break; } catch { await Bun.sleep(10); } }
+            if (process.env.SANDBOX_ERROR === '1') throw new Error('independent setup failure');
+          }
+          return { command: process.execPath,
           args: ['--eval', process.env.ANALYSIS_CHILD], environment: {}, checkout: cwd,
           provider: { credentials: '', directory: join(options.runtimeRoot, 'provider'), cleanup: async () => {
             if (process.env.RACE_FAILURE === '1') {
               await writeFile(process.env.BARRIER_PATH, 'failure already observed');
               for (;;) { try { await access(process.env.RELEASE_PATH); break; } catch { await Bun.sleep(10); } }
             }
-          } } })
+          } } };
+        }
       }));
       const { acquireNativeFileLock } = await import(${JSON.stringify(fileURLToPath(new URL("../src/runtime/native-child-process.ts", import.meta.url)))});
       const { createAgentReviewExecutor } = await import(${JSON.stringify(fileURLToPath(new URL("../src/runtime/agent-review-execution.ts", import.meta.url)))});
@@ -3635,6 +3650,9 @@ for (const scenario of [
           }),
           ANALYSIS_CHILD: analysis,
           RACE_FAILURE: scenario === "failure-races-stop" ? "1" : "0",
+          SANDBOX_BARRIER: scenario.startsWith("sandbox-") ? "1" : "0",
+          SANDBOX_PARTIAL: scenario === "sandbox-partial-socket" ? "1" : "0",
+          SANDBOX_ERROR: scenario === "sandbox-independent-error" ? "1" : "0",
           BARRIER_PATH: marker,
           RELEASE_PATH: join(f.root, "release"),
         },
@@ -3667,8 +3685,9 @@ for (const scenario of [
         reason: scenario === "ordinary-stop" ? "stop" : "operator_requeue",
       });
       await peer.next("cancel_ack");
-      if (scenario === "failure-races-stop") await writeFile(join(f.root, "release"), "continue");
-      if (scenario !== "operator-stop")
+      if (scenario === "failure-races-stop" || scenario.startsWith("sandbox-"))
+        await writeFile(join(f.root, "release"), "continue");
+      if (scenario !== "operator-stop" && scenario !== "sandbox-stop")
         expect((await peer.next("result")).result.category).not.toBe("analysis_completed");
       await peer.next("cancel_ack");
       peer.send({ version: 1, type: "reconcile", attempts: [identity], admissionFence: true, operatorRequeue: true });
@@ -3678,7 +3697,7 @@ for (const scenario of [
         agentIncarnation: "boot-1",
         evidence: "supervisor_drained",
       });
-      if (scenario === "operator-stop") {
+      if (scenario === "operator-stop" || scenario === "sandbox-stop") {
         expect(entry.resultDigest).toBeNull();
         expect(entry.admissionReceipt).toMatchObject({ decision: "admitted", closedNoResult: true });
       } else {
@@ -3694,6 +3713,14 @@ for (const scenario of [
             )
             .get(d.attemptId),
         ).toEqual({ count: 0 });
+        if (scenario === "sandbox-stop" || scenario === "sandbox-partial-socket")
+          expect(
+            ledger
+              .query(
+                "SELECT count(*) AS count FROM controller_worktree_executions_v1 WHERE attempt_id=? AND state='NOT_STARTED'",
+              )
+              .get(d.attemptId),
+          ).toEqual({ count: 1 });
       } finally {
         ledger.close();
       }
