@@ -552,8 +552,12 @@ export class ResidentReviewAgent {
         }
         if (this.sourceSpool.has(message.attemptId)) throw new Error("Source retained pending drain and cleanup");
         const bytes = [...this.sourceSpool.values()].reduce((n, size) => n + size, 0);
-        if (this.sourceSpool.size >= 32 || bytes + message.bytes > REVIEW_AGENT_MAX_SOURCE_BYTES)
-          throw new Error("Source spool full");
+        if (this.sourceSpool.size >= 32 || bytes + message.bytes > REVIEW_AGENT_MAX_SOURCE_BYTES) {
+          if (!run || !attempt) throw new Error("Source spool full");
+          this.failPreparation(run, message.attemptId, message.descriptorDigest);
+          this.sendPreparationFailure(socket, message.attemptId, message.descriptorDigest);
+          return;
+        }
         // Reserve before yielding so concurrent attachments cannot overcommit the spool.
         this.sourceSpool.set(message.attemptId, message.bytes);
         try {
@@ -576,6 +580,8 @@ export class ResidentReviewAgent {
             stage: "source_transfer",
             category: "io_failed",
           });
+          // A failed exclusive open may indicate an unowned existing path. Do
+          // not treat that ambiguity as an isolated, safely reclaimed spool.
           throw error;
         }
         return;
@@ -586,7 +592,7 @@ export class ResidentReviewAgent {
         if (
           this.options.prepareSource &&
           attempt?.descriptorDigest === message.descriptorDigest &&
-          attempt.state !== "preparing"
+          (attempt.state === "cancelling" || attempt.state === "drained")
         )
           return;
         const transfer = this.transfers.get(message.attemptId);
@@ -607,7 +613,11 @@ export class ResidentReviewAgent {
             stage: "source_transfer",
             category: "io_failed",
           });
-          throw error;
+          const run = this.running.get(message.attemptId);
+          if (!run || !attempt) throw error;
+          this.failPreparation(run, message.attemptId, message.descriptorDigest);
+          this.sendPreparationFailure(socket, message.attemptId, message.descriptorDigest);
+          return;
         }
         transfer.hash.update(bytes);
         transfer.offset += bytes.length;
@@ -617,6 +627,7 @@ export class ResidentReviewAgent {
         const { attemptId, descriptorDigest } = message;
         const prepare = this.options.prepareSource;
         const attempt = prepare ? this.exact(attemptId, descriptorDigest) : undefined;
+        if (attempt?.state === "cancelling" || attempt?.state === "drained") return;
         const run = this.running.get(attemptId);
         if (prepare && (!run || run.abort.signal.aborted)) {
           this.sendPreparationFailure(socket, attemptId, descriptorDigest);
