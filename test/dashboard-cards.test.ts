@@ -415,7 +415,8 @@ test("a fresh policy-bound observation updates readiness and the CI change times
   }
 });
 
-test("late old-policy CI keeps queued controls and deferral history without claiming readiness", () => {
+test("late old-policy CI keeps queued controls and deferral history without claiming readiness", async () => {
+  const app = await createDashboardApp();
   const { database, repositories } = fixture();
   try {
     const sha = head("d");
@@ -447,11 +448,35 @@ test("late old-policy CI keeps queued controls and deferral history without clai
       gate: { kind: "RETRYING", tag: "RETRYING", copy: "Runs again after its retry time.", retryNotBefore },
       ciObservation: { status: "PASSED", running: false, requirePassedCi: true, policyCurrent: true },
     });
+    recordCurrentCiSnapshot(repositories, repository.id, 623, sha, "FAILED", undefined, false, undefined, {
+      reviewConfigId,
+      policyDigest: gjcReviewPolicyDigest(),
+    });
+    const status = repositories.dashboardStatus();
+    expect(status.cards.find((card) => card.pullRequestNumber === 623)).toMatchObject({
+      kind: "QUEUED",
+      lane: "Inactive",
+      jobId: queued.id,
+      cancellable: true,
+      retryNotBefore,
+      gate: { kind: "RETRYING", retryNotBefore },
+      ciObservation: { status: "FAILED", running: false, requirePassedCi: true, policyCurrent: true },
+    });
+    app.client.drawCards(status);
+    const rendered = overviewCard(app.document, "https://github.com/acme/cards/pull/623");
+    expect(rendered.closest(".lane")?.querySelector("h3")?.textContent).toBe("Inactive");
+    expect(rendered.querySelector(".badge")?.textContent).toBe("CI failed");
+    expect(rendered.textContent).toContain("Retry after");
+    expect(rendered.querySelector('[aria-label^="Stop review"]')).not.toBeNull();
+    expect(rendered.querySelector('[aria-label^="Retry review"]')).toBeNull();
+    expect(rendered.querySelector('[aria-label^="Dismiss"], [aria-label^="Hide"]')).toBeNull();
     expect(
       database.sqlite
-        .query<{ completion_code: string }, [string]>("SELECT completion_code FROM review_jobs WHERE id = ?")
-        .get(queued.id)?.completion_code,
-    ).toBe("review_session_stale");
+        .query<{ completion_code: string; state: string }, [string]>(
+          "SELECT completion_code, state FROM review_jobs WHERE id = ?",
+        )
+        .get(queued.id),
+    ).toEqual({ completion_code: "review_session_stale", state: "QUEUED" });
   } finally {
     database.close();
   }
@@ -1167,7 +1192,8 @@ test("deferred automatic publication cannot borrow a same-ID manual replacement 
   }
 });
 
-test("ownerless pending automatic publications retain only fresh exact-head CI and current-policy evidence", () => {
+test("ownerless pending automatic publications retain only fresh exact-head CI and current-policy evidence", async () => {
+  const app = await createDashboardApp();
   const cases: readonly {
     readonly name: string;
     readonly status?: "PASSED" | "FAILED" | "CANCELLED" | "PENDING";
@@ -1318,6 +1344,15 @@ test("ownerless pending automatic publications retain only fresh exact-head CI a
       expect(card).not.toHaveProperty("ciBypass");
       if (scenario.expected) expect(card).toMatchObject({ ciObservation: scenario.expected });
       else expect(card).not.toHaveProperty("ciObservation");
+      if (scenario.lane === "Inactive") {
+        app.client.drawCards({ ...repositories.dashboardStatus(), cards: projected });
+        const rendered = overviewCard(app.document, `https://github.com/acme/cards/pull/${pullRequestNumber}`);
+        expect(rendered.closest(".lane")?.querySelector("h3")?.textContent).toBe("Inactive");
+        expect(rendered.querySelector(".badge")?.textContent).toBe("CI failed");
+        expect(rendered.querySelector('[aria-label^="Stop review"]')).toBeNull();
+        expect(rendered.querySelector('[aria-label^="Retry review"]')).toBeNull();
+        expect(rendered.querySelector('[aria-label^="Dismiss"], [aria-label^="Hide"]')).toBeNull();
+      }
     } finally {
       database.close();
     }
