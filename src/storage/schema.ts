@@ -4241,6 +4241,9 @@ CREATE TABLE remote_prestart_admission_receipts (
   receipt_json TEXT NOT NULL CHECK (json_valid(receipt_json)),
   recorded_at TEXT NOT NULL CHECK (julianday(recorded_at) IS NOT NULL)
 );
+CREATE TRIGGER remote_prestart_admission_receipts_no_replace BEFORE INSERT ON remote_prestart_admission_receipts
+WHEN EXISTS (SELECT 1 FROM remote_prestart_admission_receipts receipt WHERE receipt.claim_token=NEW.claim_token)
+BEGIN SELECT RAISE(ABORT, 'prestart admission receipt is immutable'); END;
 CREATE TRIGGER remote_prestart_admission_receipts_no_update BEFORE UPDATE ON remote_prestart_admission_receipts
 BEGIN SELECT RAISE(ABORT, 'prestart admission receipt is immutable'); END;
 CREATE TRIGGER remote_prestart_admission_receipts_no_delete BEFORE DELETE ON remote_prestart_admission_receipts

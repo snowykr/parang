@@ -8563,6 +8563,107 @@ test.each([
   }
 });
 
+test("equivalent CI rediscovery preserves prestart backoff and immutable receipt", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const { repositories, job, proof } = claimRemoteDrainFixture(database);
+    const admissionReceipt = {
+      attemptId: proof.attemptId,
+      descriptorDigest: proof.descriptorDigest,
+      environmentId: proof.environmentId,
+      agentId: proof.agentId,
+      agentIncarnation: proof.agentIncarnation,
+      decision: "never_admit" as const,
+      closedNoResult: true,
+    };
+    expect(repositories.convergeRemoteReviewDrain({ ...proof, admissionReceipt })).toBeTrue();
+    const before = database.sqlite
+      .query<{ retry_not_before: string }, [string]>("SELECT retry_not_before FROM review_jobs WHERE id=?")
+      .get(job.id)!;
+    for (let i = 0; i < 2; i++) {
+      expect(
+        repositories.recordCiAndEnqueue(repository.id, 7, "a".repeat(40), "PASSED", undefined, reviewIdentity)?.id,
+      ).toBe(job.id);
+      expect(database.sqlite.query("SELECT retry_not_before FROM review_jobs WHERE id=?").get(job.id)).toEqual(before);
+    }
+    expect(repositories.claimNextReviewJob()).toBeNull();
+    expect(() =>
+      database.sqlite
+        .query("INSERT OR REPLACE INTO remote_prestart_admission_receipts VALUES (?,?,?)")
+        .run(job.claimToken, "{}", new Date().toISOString()),
+    ).toThrow("prestart admission receipt is immutable");
+    expect(
+      database.sqlite
+        .query<{ receipt_json: string }, [string]>(
+          "SELECT receipt_json FROM remote_prestart_admission_receipts WHERE claim_token=?",
+        )
+        .get(job.claimToken)?.receipt_json,
+    ).toBe(canonicalizeJson(admissionReceipt));
+  } finally {
+    database.close();
+  }
+});
+
+test("prestart admission never bypasses a fenced publication", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const { repositories, job, proof } = claimRemoteDrainFixture(database);
+    if (!job.evidenceEpoch) throw new Error("Missing publication epoch");
+    const identity: PublicationIntentV2Identity = {
+      channel: "ci_failure",
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha: job.headSha,
+      baseSha: reviewIdentity.baseSha,
+      verdict: "APPROVED",
+      evidenceEpoch: job.evidenceEpoch,
+      reviewConfigId: reviewIdentity.reviewConfigId,
+      policyDigest: reviewIdentity.policyDigest,
+      observedDescriptionDigest: reviewIdentity.observedDescriptionDigest,
+      projectionDigest: reviewIdentity.projectionDigest,
+      descriptionSnapshotKey: makeDescriptionSnapshotKey({
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha: job.headSha,
+        baseSha: reviewIdentity.baseSha,
+        observedDescriptionDigest: reviewIdentity.observedDescriptionDigest,
+      }),
+    };
+    const action = insertV91PublicationFixture(database, {
+      ...identity,
+      body: `fenced\n${publicationMarkerV2(identity)}`,
+    });
+    database.sqlite.query("UPDATE review_publication_intents SET state='ACTIVE' WHERE id=?").run(action.intentId);
+    database.sqlite
+      .query(
+        "UPDATE action_reservations SET owner_job_id=?,owner_job_epoch=?,owner_claim_token=?,state='RESERVED' WHERE id=?",
+      )
+      .run(job.id, job.evidenceEpoch, job.claimToken, action.actionId);
+    withV91PublisherRules(database, () =>
+      database.sqlite
+        .query(`UPDATE action_reservations SET state='POST_FENCED',
+      publication_target='formal_review',publication_protocol='github_review_v1',post_fenced_at=? WHERE id=?`)
+        .run(new Date().toISOString(), action.actionId),
+    );
+    const admissionReceipt = {
+      attemptId: proof.attemptId,
+      descriptorDigest: proof.descriptorDigest,
+      environmentId: proof.environmentId,
+      agentId: proof.agentId,
+      agentIncarnation: proof.agentIncarnation,
+      decision: "never_admit" as const,
+      closedNoResult: true,
+    };
+    expect(repositories.convergeRemoteReviewDrain({ ...proof, admissionReceipt })).toBeFalse();
+    expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(job.id)).toEqual({ state: "RUNNING" });
+    expect(database.sqlite.query("SELECT count(*) AS count FROM compute_reservation_drains").get()).toEqual({
+      count: 0,
+    });
+  } finally {
+    database.close();
+  }
+});
+
 test("prestart retry rolls back its receipt and physical drain when job transition fails", () => {
   const database = new ParangDatabase(":memory:");
   try {
@@ -8597,6 +8698,12 @@ test.each([
   "policy",
   "epoch",
   "no result",
+  "ci fingerprint",
+  "ci failure",
+  "request authority",
+  "expired lease",
+  "base",
+  "description",
 ] as const)("prestart retry refuses contradictory %s evidence", (scenario) => {
   const database = new ParangDatabase(":memory:");
   try {
@@ -8618,12 +8725,41 @@ test.each([
       database.sqlite.query("UPDATE repositories SET policy_digest=? WHERE id=?").run("f".repeat(64), repository.id);
     if (scenario === "epoch")
       database.sqlite.query("UPDATE review_jobs SET request_epoch='new-epoch' WHERE id=?").run(job.id);
+    if (scenario === "ci fingerprint")
+      database.sqlite
+        .query("UPDATE ci_snapshots SET authorization_fingerprint=? WHERE id=(SELECT max(id) FROM ci_snapshots)")
+        .run("f".repeat(64));
+    if (scenario === "ci failure")
+      database.sqlite
+        .query("UPDATE ci_snapshots SET status='FAILED' WHERE rowid=(SELECT max(rowid) FROM ci_snapshots)")
+        .run();
+    if (scenario === "expired lease")
+      database.sqlite
+        .query("UPDATE review_jobs SET lease_expires_at='2000-01-01T00:00:00.000Z' WHERE id=?")
+        .run(job.id);
+    if (scenario === "request authority")
+      database.sqlite
+        .query(`INSERT INTO review_requests
+      (repository_id,pull_request_number,head_sha,requested_at,source,observed_at,request_epoch,request_authority)
+      SELECT repository_id,pull_request_number,head_sha,requested_at,'poll',requested_at,request_epoch,'auto_self' FROM review_jobs WHERE id=?`)
+        .run(job.id);
+    if (scenario === "base" || scenario === "description")
+      database.sqlite
+        .query(`INSERT INTO review_description_snapshots
+      (repository_id,pull_request_number,head_sha,base_sha,observed_description_digest,projection_digest,projection_json,observed_at)
+      SELECT repository_id,pull_request_number,head_sha,?, ?,projection_digest,'{}',? FROM review_jobs WHERE id=?`)
+        .run(
+          scenario === "base" ? "c".repeat(40) : reviewIdentity.baseSha,
+          scenario === "description" ? "f".repeat(64) : reviewIdentity.observedDescriptionDigest,
+          new Date().toISOString(),
+          job.id,
+        );
     const converged = repositories.convergeRemoteReviewDrain({
       ...proof,
       admissionReceipt,
       noResult: scenario !== "no result",
     });
-    expect(converged).toBe(scenario === "started" || scenario === "policy");
+    expect(converged).toBe(scenario !== "epoch" && scenario !== "no result");
     expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(job.id)).toEqual({
       state: converged ? "FAILED" : "RUNNING",
     });
@@ -8682,6 +8818,25 @@ test("prestart infra retries use a separate bounded exponential budget", () => {
     });
     expect(database.sqlite.query("SELECT count(*) AS count FROM outbox WHERE topic='review.failed'").get()).toEqual({
       count: 1,
+    });
+    const snapshotId = recordCurrentCiSnapshot(repositories, repository.id, 7, "a".repeat(40), "PASSED");
+    expect(
+      repositories.retryOperatorReview(job.id, undefined, "a".repeat(40), () =>
+        repositories.enqueueReviewForPassedHead(
+          repository.id,
+          7,
+          "a".repeat(40),
+          { ...reviewIdentity, requestEpoch: new Date().toISOString() },
+          snapshotId,
+          true,
+          100,
+          "manual",
+        ),
+      ),
+    ).toBe("requeued");
+    expect(database.sqlite.query("SELECT state,request_authority FROM review_jobs WHERE id=?").get(job.id)).toEqual({
+      state: "QUEUED",
+      request_authority: "manual",
     });
   } finally {
     database.close();

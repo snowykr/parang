@@ -1256,13 +1256,10 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       message.drainReceipt.evidence !== "not_started"
     )
       return false;
-    const needsAdmission = hello.capabilities.includes("admission-fence-v1");
-    if (!this.recordDrain(session, reservation, message.drainReceipt, !needsAdmission)) return false;
-    if (needsAdmission && this.options.hasCurrentClaim(reservation.jobId, reservation.claimToken)) {
-      this.awaitingDrainInventory.add(reservation.claimToken);
-      session.lastReconcile = -Infinity;
-    }
-    return true;
+    // Keep the physical reservation until inventory supplies the paired admission
+    // decision. An in-memory follow-up after release would disappear on restart.
+    if (hello.capabilities.includes("admission-fence-v1")) return false;
+    return this.recordDrain(session, reservation, message.drainReceipt, true);
   }
   private recordDrain(
     session: Session,
@@ -1418,6 +1415,18 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     )
       return;
     if ((message.type === "cancel_ack" || message.type === "start_ack") && message.state === "drained") {
+      if (
+        session.hello.capabilities.includes("admission-fence-v1") &&
+        message.drainReceipt &&
+        this.needsDrainInventory(reservation) &&
+        reservation.state !== "RELEASED"
+      ) {
+        // Keep custody durable across a controller restart until reconciliation
+        // pairs the drain with the journal's result and admission disposition.
+        this.awaitingDrainInventory.add(message.attemptId);
+        session.lastReconcile = -Infinity;
+        return;
+      }
       if (
         this.recordDrain(session, reservation, message.drainReceipt) &&
         message.drainReceipt !== undefined &&

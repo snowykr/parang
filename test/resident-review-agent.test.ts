@@ -905,6 +905,7 @@ test.skipIf(process.platform !== "linux")(
   "restart closes only exact durable native fences after never-admit, including drained journal rows",
   async () => {
     const { createAgentReviewExecutor } = await import("../src/runtime/agent-review-execution.js");
+    const { acquireNativeFileLock } = await import("../src/runtime/native-child-process.js");
     for (const mode of [
       "native-committed",
       "already-drained",
@@ -920,11 +921,12 @@ test.skipIf(process.platform !== "linux")(
         { capabilities: ["ready", "admission-fence-v1"] },
       );
       await f.close();
+      const lock = await acquireNativeFileLock(join(f.root, "native.lock"), 0);
       const options = {
         runtimeRoot: f.runtimeRoot,
         agentId: "agent-1",
         agentDir: join(f.root, "provider"),
-        lockFd: -1,
+        lockFd: lock.fd,
       };
       let backend = createAgentReviewExecutor(options);
       const journal = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
@@ -982,6 +984,7 @@ test.skipIf(process.platform !== "linux")(
         db.close();
         ledger.close();
         backend.close();
+        lock();
       }
     }
   },

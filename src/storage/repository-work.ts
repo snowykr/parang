@@ -7368,7 +7368,12 @@ export class RepositoryWork extends RepositoryLifecycle {
         if (existing.state === "QUEUED") {
           this.database.sqlite
             .query(
-              "UPDATE review_jobs SET ci_snapshot_id = ?, ci_fingerprint = ?, retry_not_before = NULL WHERE id = ? AND state = 'QUEUED'",
+              `UPDATE review_jobs SET ci_snapshot_id = ?, ci_fingerprint = ?, retry_not_before = CASE
+                WHEN completion_code IN ('remote_not_started','remote_drained_without_result') AND EXISTS (
+                  SELECT 1 FROM remote_prestart_admission_receipts receipt JOIN review_runs run ON run.id=receipt.claim_token
+                  WHERE run.job_id=review_jobs.id AND run.evidence_epoch IS review_jobs.evidence_epoch
+                    AND run.request_epoch IS review_jobs.request_epoch
+                ) THEN retry_not_before ELSE NULL END WHERE id = ? AND state = 'QUEUED'`,
             )
             .run(snapshotId ?? current.id, fingerprint, existing.id);
         }
@@ -7936,24 +7941,36 @@ export class RepositoryWork extends RepositoryLifecycle {
           .query(`SELECT 1 FROM review_jobs j
         JOIN repositories repo ON repo.id=j.repository_id
         JOIN compute_environment_reservations r ON r.claim_token=j.claim_token
-        WHERE j.id=? AND r.started_at IS NULL
+        JOIN review_runs run ON run.id=r.claim_token
+        JOIN ci_snapshots ci ON ci.rowid=(SELECT max(latest.rowid) FROM ci_snapshots latest
+          WHERE latest.repository_id=j.repository_id AND latest.pull_request_number=j.pull_request_number)
+        WHERE j.id=? AND r.started_at IS NULL AND j.lease_expires_at>?
+          AND lower(ci.head_sha)=lower(j.head_sha) AND ci.authorization_fingerprint IS NOT NULL
+          AND ci.authorization_fingerprint IS j.ci_fingerprint
+          AND (j.request_authority='manual' OR (ci.running=0 AND (repo.require_passed_ci=0 OR ci.status='PASSED')))
+          AND (j.request_authority='manual' OR repo.require_passed_ci=0 OR
+            (ci.review_config_id IS repo.review_config_id AND ci.policy_digest IS repo.policy_digest))
           AND NOT EXISTS (SELECT 1 FROM remote_worktree_custody custody WHERE custody.claim_token=r.claim_token
             AND custody.state<>'RECLAIMED')
-          AND (repo.review_config_id IS NULL OR repo.review_config_id=j.review_config_id)
-          AND (repo.policy_digest IS NULL OR j.policy_digest IS NULL OR repo.policy_digest=j.policy_digest)
+          AND repo.review_config_id IS NOT NULL AND repo.review_config_id=j.review_config_id
+          AND repo.policy_digest IS NOT NULL AND repo.policy_digest=j.policy_digest
           AND NOT EXISTS (SELECT 1 FROM review_requests req WHERE req.repository_id=j.repository_id
             AND req.pull_request_number=j.pull_request_number AND j.request_authority<>'manual'
             AND (req.cleared_at IS NOT NULL OR req.request_epoch IS NOT j.request_epoch
+              OR req.request_authority IS NOT j.request_authority OR lower(req.head_sha)<>lower(j.head_sha)))
+          AND NOT EXISTS (SELECT 1 FROM review_requests req WHERE req.repository_id=j.repository_id
+            AND req.pull_request_number=j.pull_request_number AND j.request_authority='manual'
+            AND req.observed_at>run.started_at AND (req.request_epoch IS NOT j.request_epoch
+              OR req.request_authority IS NOT j.request_authority OR req.cleared_at IS NOT NULL
               OR lower(req.head_sha)<>lower(j.head_sha)))
-          AND NOT EXISTS (SELECT 1 FROM review_description_snapshots d JOIN review_runs run ON run.id=r.claim_token
-            WHERE d.repository_id=j.repository_id AND d.pull_request_number=j.pull_request_number
-              AND d.observed_at>run.started_at
-              AND (lower(d.head_sha)<>lower(j.head_sha) OR lower(d.base_sha)<>lower(j.base_sha)))
-          AND NOT EXISTS (SELECT 1 FROM ci_snapshots ci WHERE ci.repository_id=j.repository_id
-            AND ci.pull_request_number=j.pull_request_number AND ci.rowid=(SELECT max(newer.rowid) FROM ci_snapshots newer
-              WHERE newer.repository_id=j.repository_id AND newer.pull_request_number=j.pull_request_number)
-            AND lower(ci.head_sha)<>lower(j.head_sha))`)
-          .get(jobId) !== null;
+          AND NOT EXISTS (SELECT 1 FROM review_description_snapshots d
+            WHERE d.rowid=(SELECT latest.rowid FROM review_description_snapshots latest
+              WHERE latest.repository_id=j.repository_id AND latest.pull_request_number=j.pull_request_number
+              ORDER BY latest.observed_at DESC,latest.rowid DESC LIMIT 1)
+              AND (lower(d.head_sha)<>lower(j.head_sha) OR lower(d.base_sha)<>lower(j.base_sha)
+                OR d.observed_description_digest IS NOT j.observed_description_digest
+                OR d.projection_digest IS NOT j.projection_digest))`)
+          .get(jobId, now()) !== null;
       if (!this.computeEnvironments.recordReservationDrain(claimToken, input)) return false;
       const timestamp = now();
       if (eligible && admissionReceipt) {
