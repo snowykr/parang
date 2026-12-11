@@ -839,7 +839,8 @@ test("dashboard emits one queued CI-running card for a deferred row", async () =
   }
 });
 
-test("fresh queued CI overrides historical-free gates, while optional and manual reviews retain admission", () => {
+test("fresh queued CI overrides historical-free gates, while optional and manual reviews retain admission", async () => {
+  const app = await createDashboardApp();
   const { database, repositories } = fixture();
   try {
     const sha = head("c");
@@ -890,13 +891,33 @@ test("fresh queued CI overrides historical-free gates, while optional and manual
       gate: { kind: "NONE" },
       ciBypass: true,
     });
-    recordCurrentCiSnapshot(repositories, repository.id, 612, manualSha, "FAILED");
-    expect(cards(repositories).find((card) => card.pullRequestNumber === 612)).toMatchObject({
-      kind: "QUEUED",
-      lane: "Queued",
-      ciBypass: true,
+    const beforeFailure = repositories.dashboardStatus().cards.find((card) => card.pullRequestNumber === 612)!;
+    expect(beforeFailure).toMatchObject({ kind: "QUEUED", lane: "Queued", jobId: manualJob!.id, ciBypass: true });
+    const actions = (card: DashboardCard) => ({
+      jobId: card.jobId,
+      cancellable: card.cancellable,
+      cancellation: card.cancellation,
+      retryable: card.retryable,
+      unresolvedPost: card.unresolvedPost,
     });
-    expect(cards(repositories).find((card) => card.pullRequestNumber === 612)).not.toHaveProperty("ciObservation");
+    const retryBefore = repositories.operatorRetryDisposition(manualJob!.id);
+    recordCurrentCiSnapshot(repositories, repository.id, 612, manualSha, "FAILED");
+    const status = repositories.dashboardStatus();
+    const manualCard = status.cards.find((card) => card.pullRequestNumber === 612)!;
+    expect(manualCard).toMatchObject({ kind: "QUEUED", lane: "Queued", ciBypass: true });
+    expect(manualCard).not.toHaveProperty("ciObservation");
+    expect(actions(manualCard)).toEqual(actions(beforeFailure));
+    expect(repositories.operatorRetryDisposition(manualJob!.id)).toEqual(retryBefore);
+    app.client.drawCards({ ...status, cards: [manualCard] });
+    const rendered = overviewCard(app.document, "https://github.com/acme/cards/pull/612");
+    expect(rendered.closest(".lane")?.querySelector("h3")?.textContent).toBe("Queued");
+    expect(rendered.querySelector(".badge")?.textContent).toBe("Ready");
+    expect(rendered.querySelector('[aria-label^="Stop review"]')).not.toBeNull();
+    expect(
+      database.sqlite
+        .query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?")
+        .get(manualJob!.id)?.state,
+    ).toBe("QUEUED");
   } finally {
     database.close();
   }
@@ -4099,7 +4120,8 @@ test.each([false, true])("historical completion rows cannot establish a newer he
   }
 });
 
-test.each([false, true])("confirmed current PR reads fence historical CI for queued job=%s", (hasJob) => {
+test.each([false, true])("confirmed current PR reads fence historical CI for queued job=%s", async (hasJob) => {
+  const app = await createDashboardApp();
   const { database, repositories } = fixture();
   try {
     const number = 623;
@@ -4117,10 +4139,37 @@ test.each([false, true])("confirmed current PR reads fence historical CI for que
     repositories.recordCiSnapshot(repository.id, number, a, "FAILED", undefined, false, undefined, identity);
     const card = () => cards(repositories).find((item) => item.pullRequestNumber === number)!;
     expect(card().lane).toBe("Inactive");
+    const beforeCard = card();
+    const retryBefore = job === undefined ? undefined : repositories.operatorRetryDisposition(job.id);
+    const actions = (item: DashboardCard) => ({
+      jobId: item.jobId,
+      cancellable: item.cancellable,
+      cancellation: item.cancellation,
+      retryable: item.retryable,
+      unresolvedPost: item.unresolvedPost,
+    });
+    const render = () => {
+      const status = repositories.dashboardStatus();
+      app.client.drawCards({ ...status, cards: status.cards.filter((item) => item.pullRequestNumber === number) });
+      return overviewCard(app.document, `https://github.com/acme/cards/pull/${number}`);
+    };
+    const beforeRendered = render();
+    expect(beforeRendered.closest(".lane")?.querySelector("h3")?.textContent).toBe("Inactive");
+    expect(beforeRendered.querySelector(".badge")?.textContent).toBe("CI failed");
     const ciCursor = repositories.captureCiObservationCursor(repository.id, number);
     const readB = repositories.captureDashboardHeadRead(repository.id, number);
     expect(repositories.commitDashboardHeadRead(repository.id, number, readB, b)).toBe(true);
     expect(card()).toMatchObject({ lane: "Queued", kind: hasJob ? "QUEUED" : "REQUESTED_AWAITING_CI" });
+    expect(actions(card())).toEqual(actions(beforeCard));
+    expect(job === undefined ? undefined : repositories.operatorRetryDisposition(job.id)).toEqual(retryBefore);
+    const movedRendered = render();
+    expect(movedRendered.closest(".lane")?.querySelector("h3")?.textContent).toBe("Queued");
+    expect(movedRendered.querySelector(".badge")?.textContent).toBe("Review requested");
+    for (const label of ["Stop review", "Retry review", "Dismiss", "Hide"]) {
+      expect(Boolean(movedRendered.querySelector(`[aria-label^="${label}"]`))).toBe(
+        Boolean(beforeRendered.querySelector(`[aria-label^="${label}"]`)),
+      );
+    }
     repositories.recordCompletedReviewSnapshot({
       repositoryId: repository.id,
       pullRequestNumber: number,
