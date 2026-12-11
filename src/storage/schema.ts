@@ -4382,7 +4382,7 @@ CREATE TRIGGER local_unknown_result_no_insert BEFORE INSERT ON review_jobs
 WHEN NEW.state IN ('QUEUED','RUNNING') AND EXISTS (SELECT 1 FROM local_unknown_result_holds_v1 h
   WHERE h.repository_id=NEW.repository_id AND h.pull_request_number=NEW.pull_request_number AND lower(h.head_sha)=lower(NEW.head_sha))
 BEGIN SELECT RAISE(ABORT, 'unknown result prevents same-head replay'); END;
-CREATE TRIGGER local_unknown_result_no_requeue BEFORE UPDATE ON review_jobs
+CREATE TRIGGER local_unknown_result_no_requeue BEFORE UPDATE OF state, repository_id, pull_request_number, head_sha ON review_jobs
 WHEN NEW.state IN ('QUEUED','RUNNING') AND EXISTS (SELECT 1 FROM local_unknown_result_holds_v1 h
   WHERE h.repository_id=NEW.repository_id AND h.pull_request_number=NEW.pull_request_number AND lower(h.head_sha)=lower(NEW.head_sha))
 BEGIN SELECT RAISE(ABORT, 'unknown result prevents same-head replay'); END;

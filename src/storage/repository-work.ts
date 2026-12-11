@@ -1729,6 +1729,8 @@ export class RepositoryWork extends RepositoryLifecycle {
           AND NOT EXISTS (SELECT 1 FROM compute_negative_result_receipts n WHERE n.claim_token=r.claim_token)
           AND NOT EXISTS (SELECT 1 FROM compute_orphan_result_receipts n WHERE n.claim_token=r.claim_token)
           AND NOT EXISTS (SELECT 1 FROM remote_worktree_custody c WHERE c.claim_token=r.claim_token AND c.result_digest IS NOT NULL)
+          AND NOT EXISTS (SELECT 1 FROM local_unknown_result_holds_v1 h WHERE h.repository_id=j.repository_id
+            AND h.pull_request_number=j.pull_request_number AND lower(h.head_sha)=lower(j.head_sha))
           AND NOT EXISTS (SELECT 1 FROM environment_requeue_remote_results x WHERE x.claim_token=r.claim_token)
           AND NOT EXISTS (SELECT 1 FROM review_jobs newer WHERE newer.repository_id=j.repository_id
             AND newer.pull_request_number=j.pull_request_number AND newer.rowid>j.rowid)`)
@@ -2524,6 +2526,13 @@ export class RepositoryWork extends RepositoryLifecycle {
         // A stop recorded or released since the caller looked is a newer
         // operator decision; this retry no longer speaks for it.
         if (disposition.stopToken !== stopToken) return "blocked_stale";
+        if (
+          this.database.sqlite
+            .query(`SELECT 1 FROM local_unknown_result_holds_v1
+          WHERE repository_id=? AND pull_request_number=? AND lower(head_sha)=lower(?)`)
+            .get(disposition.repositoryId, disposition.pullRequestNumber, headSha)
+        )
+          return "blocked_stale";
         const stop = stops.find((candidate) => candidate.stopToken === stopToken);
 
         // The release event is intentionally written before the callback. The
@@ -2940,6 +2949,13 @@ export class RepositoryWork extends RepositoryLifecycle {
           )
             throw rollback;
         }
+        if (
+          this.database.sqlite
+            .query(`SELECT 1 FROM local_unknown_result_holds_v1
+          WHERE repository_id=? AND pull_request_number=? AND lower(head_sha)=lower(?)`)
+            .get(job.repository_id, job.pull_request_number, job.head_sha)
+        )
+          throw rollback;
         if (!this.cancelLiveReviewJob(job.id, "superseded_evidence_epoch")) throw rollback;
         // A run that still reaches its POST is refused at the fence; a row
         // that returns to this head and epoch reserves afresh.
@@ -7047,6 +7063,14 @@ export class RepositoryWork extends RepositoryLifecycle {
         });
 
       if (
+        this.database.sqlite
+          .query(`SELECT 1 FROM local_unknown_result_holds_v1
+        WHERE repository_id=? AND pull_request_number=? AND lower(head_sha)=lower(?)`)
+          .get(input.repositoryId, input.pullRequestNumber, input.headSha)
+      )
+        return { outcome: "not_admitted" };
+
+      if (
         current?.state === "QUEUED" &&
         (current.request_authority === "manual" || current.request_authority !== input.requestAuthority)
       )
@@ -8916,6 +8940,8 @@ export class RepositoryWork extends RepositoryLifecycle {
             AND custody.state<>'RECLAIMED')
           AND repo.review_config_id IS NOT NULL AND repo.review_config_id=j.review_config_id
           AND repo.policy_digest IS NOT NULL AND repo.policy_digest=j.policy_digest
+          AND NOT EXISTS (SELECT 1 FROM local_unknown_result_holds_v1 h WHERE h.repository_id=j.repository_id
+            AND h.pull_request_number=j.pull_request_number AND lower(h.head_sha)=lower(j.head_sha))
           AND NOT EXISTS (SELECT 1 FROM review_requests req WHERE req.repository_id=j.repository_id
             AND req.pull_request_number=j.pull_request_number AND j.request_authority<>'manual'
             AND (req.cleared_at IS NOT NULL OR req.request_epoch IS NOT j.request_epoch
@@ -10084,7 +10110,7 @@ export class RepositoryWork extends RepositoryLifecycle {
   ): boolean {
     const updated = this.database.sqlite
       .query(
-        "UPDATE review_jobs SET state = 'QUEUED', started_at = NULL, finished_at = NULL, error = ?, completion_code = ?, retry_not_before = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE id = ? AND state = 'RUNNING' AND claim_token = ? AND lease_expires_at > ? AND NOT EXISTS (SELECT 1 FROM environment_requeue_items pending WHERE pending.job_id=review_jobs.id AND pending.state='checking') RETURNING id",
+        "UPDATE review_jobs SET state = 'QUEUED', started_at = NULL, finished_at = NULL, error = ?, completion_code = ?, retry_not_before = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL WHERE id = ? AND state = 'RUNNING' AND claim_token = ? AND lease_expires_at > ? AND NOT EXISTS (SELECT 1 FROM environment_requeue_items pending WHERE pending.job_id=review_jobs.id AND pending.state='checking') AND NOT EXISTS (SELECT 1 FROM local_unknown_result_holds_v1 h WHERE h.repository_id=review_jobs.repository_id AND h.pull_request_number=review_jobs.pull_request_number AND lower(h.head_sha)=lower(review_jobs.head_sha)) RETURNING id",
       )
       .all(job.error, job.completionCode, job.retryNotBefore, jobId, claimToken, timestamp);
     if (updated.length !== 1) return false;
@@ -10175,6 +10201,8 @@ export class RepositoryWork extends RepositoryLifecycle {
         FROM review_jobs job JOIN review_runs run ON run.id=job.claim_token AND run.job_id=job.id
         JOIN compute_environment_reservations r ON r.claim_token=job.claim_token AND r.job_id=job.id
         WHERE job.id=? AND job.claim_token=? AND job.state='RUNNING' AND run.state='RUNNING'
+          AND NOT EXISTS (SELECT 1 FROM local_unknown_result_holds_v1 h WHERE h.repository_id=job.repository_id
+            AND h.pull_request_number=job.pull_request_number AND lower(h.head_sha)=lower(job.head_sha))
           AND ${undispatchedRemoteReservationSql("r")}`)
       .get(jobId, claimToken);
     if (current === null) return false;

@@ -904,6 +904,47 @@ test("unknown-result hold skips an already queued same-head changed-base job wit
       checkoutName: custody.checkoutName,
     };
     expect(repositories.settleEnvironmentRequeue("hold-race", target, proof)?.items[0]?.reason).toBe("result_unknown");
+    expect(repositories.setReviewPriority(successor.id, 42)).toBe("updated");
+    expect(database.sqlite.query("SELECT state,priority FROM review_jobs WHERE id=?").get(successor.id)).toEqual({
+      state: "QUEUED",
+      priority: 42,
+    });
+    const epoch = "2026-12-03T00:00:00.000Z";
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha: head,
+      source: "poll",
+      requestAuthority: "assignment",
+      requestEpoch: epoch,
+    });
+    const description = createDescriptionObservationV1({ title: "Updated description", body: "Changed content" });
+    const before = database.sqlite.query("SELECT * FROM review_jobs WHERE id=?").get(successor.id);
+    expect(
+      repositories.reconcileAutomaticDescriptionEdit({
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha: head,
+        baseSha: successor.baseSha,
+        reviewConfigId: repository.reviewConfigId,
+        policyDigest: repository.policyDigest,
+        requestAuthority: "assignment",
+        requestEpoch: epoch,
+        status: "PASSED",
+        observedDescriptionDigest: description.observedDescriptionDigest,
+        projectionDigest: description.projection.projectionDigest,
+        projection: description.projection,
+      }),
+    ).toEqual({ outcome: "not_admitted" });
+    expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id=?").get(successor.id)).toEqual(before);
+    expect(
+      database.sqlite
+        .query(
+          "SELECT count(*) AS count FROM review_description_snapshots WHERE repository_id=? AND observed_description_digest=?",
+        )
+        .get(repository.id, description.observedDescriptionDigest),
+    ).toEqual({ count: 1 });
+    expect(() => database.sqlite.query("UPDATE review_jobs SET state='QUEUED' WHERE id=?").run(successor.id)).toThrow();
     expect(
       repositories.enqueueReviewForPassedHead(repository.id, 7, head, { ...reviewIdentity, baseSha: "e".repeat(40) }),
     ).toBeNull();
