@@ -18,7 +18,7 @@ import { CoherentPullRequestObservationError, createDescriptionObservationV1 } f
 import { createDashboardHandler } from "../src/http/dashboard.js";
 import { manualGitHubReviewIntent } from "../src/ingress/github.js";
 import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
-import { createProductionControlRuntime } from "../src/runtime/production.js";
+import { createProductionControlRuntime, makeAutoSelfReviewEpoch } from "../src/runtime/production.js";
 import { createControlReviewReader } from "../src/storage/control-reviews.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
@@ -639,6 +639,9 @@ test.each([
     };
     await daemon.dispatchWebhook(webhook);
     expect(w.jobs()).toEqual([{ repository_id: "repo-0", state: "QUEUED" }]);
+    expect(w.repositories.getActiveReviewJobForHead("repo-0", 7, HEAD)).toMatchObject({
+      requestAuthority: "assignment",
+    });
     await daemon.dispatchWebhook(webhook);
     expect(w.jobs()).toHaveLength(1);
   } finally {
@@ -646,6 +649,224 @@ test.each([
     w.close();
   }
 });
+
+test.each([
+  "submitted",
+  "dismissed",
+] as const)("review %s wakes authenticated self-review without an assignment", async (action) => {
+  const w = await makeWorld(["widget"], { useWebhook: true });
+  w.live.get("widget")!.requested = false;
+  const daemon = w.startDaemon();
+  try {
+    await daemon.stop.startupReady;
+    w.live.get("widget")!.authorLogin = "reviewer";
+    const webhook = {
+      deliveryId: `self-review-${action}`,
+      event: "pull_request_review",
+      payload: {
+        action,
+        number: 7,
+        repository: { full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
+        sender: { login: "other" },
+        review: { commit_id: HEAD },
+        pull_request: {
+          number: 7,
+          head: { sha: HEAD },
+          base: { sha: BASE },
+          html_url: "https://github.com/acme/widget/pull/7",
+        },
+      },
+    };
+    await daemon.dispatchWebhook(webhook);
+    const job = w.repositories.getActiveReviewJobForHead("repo-0", 7, HEAD);
+    const projection = w.repositories.listOpenReviewRequests("repo-0")[0];
+    expect(job).toMatchObject({
+      requestAuthority: "auto_self",
+      requestEpoch: makeAutoSelfReviewEpoch({
+        host: "github.com",
+        userId: "101",
+        repositoryId: "repo-0",
+        pullRequestNumber: 7,
+        headSha: HEAD,
+      }),
+      state: "QUEUED",
+    });
+    expect(projection?.requestEpoch).toBe(job?.requestEpoch);
+    expect(projection).toMatchObject({
+      requestAuthority: "auto_self",
+      autoSelfReviewUserId: "101",
+      autoSelfReviewHost: "github.com",
+    });
+    await daemon.dispatchWebhook(webhook);
+    expect(w.jobs()).toHaveLength(1);
+  } finally {
+    await daemon.stop();
+    w.close();
+  }
+});
+
+test.each([
+  "paused",
+  "revoked",
+  "author-changed",
+  "pause-resume",
+  "head-moved",
+  "base-moved",
+  "claim-expired",
+  "claim-replaced",
+] as const)(
+  "review webhook does not admit self authority when %s",
+  async (mode) => {
+    const w = await makeWorld(["widget"], { useWebhook: true });
+    w.live.get("widget")!.requested = false;
+    const originalRefresh = w.control.refreshCi.bind(w.control);
+    let armed = false;
+    spyOn(w.control, "refreshCi").mockImplementation(async (...args) => {
+      const observation = await originalRefresh(...args);
+      if (armed) {
+        armed = false;
+        if (mode === "revoked")
+          w.repositories.upsertRepository({ ...w.repositories.getRepository("repo-0")!, autoSelfReview: false });
+        if (mode === "pause-resume") {
+          w.repositories.setRepositoryManaged("repo-0", false, 0);
+          w.repositories.setRepositoryManaged("repo-0", true, 1);
+        }
+        if (mode === "author-changed") w.live.get("widget")!.authorLogin = "someone-else";
+        if (mode === "head-moved") w.live.get("widget")!.headSha = "c".repeat(40);
+        if (mode === "base-moved") {
+          w.live.get("widget")!.baseSha = "c".repeat(40);
+          w.live.get("widget")!.listedBaseSha = "c".repeat(40);
+        }
+        if (mode === "claim-expired")
+          w.database.sqlite
+            .query("UPDATE webhook_deliveries SET claim_expires_at = ? WHERE delivery_id = ?")
+            .run("2000-01-01T00:00:00.000Z", `self-${mode}`);
+        if (mode === "claim-replaced")
+          w.database.sqlite
+            .query("UPDATE webhook_deliveries SET claim_token = ? WHERE delivery_id = ?")
+            .run("replacement", `self-${mode}`);
+      }
+      return observation;
+    });
+    const daemon = w.startDaemon();
+    try {
+      await daemon.stop.startupReady;
+      w.live.get("widget")!.authorLogin = "reviewer";
+      if (mode === "paused") w.repositories.setRepositoryManaged("repo-0", false, 0);
+      armed = true;
+      const cursor = w.repositories.captureCiObservationCursor("repo-0", 7);
+      const webhook = {
+        deliveryId: `self-${mode}`,
+        event: "pull_request_review",
+        payload: {
+          action: "submitted",
+          number: 7,
+          repository: { full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
+          sender: { login: "other" },
+          review: { commit_id: HEAD },
+          pull_request: {
+            number: 7,
+            head: { sha: HEAD },
+            base: { sha: BASE },
+            html_url: "https://github.com/acme/widget/pull/7",
+          },
+        },
+      };
+      if (mode === "claim-expired" || mode === "claim-replaced")
+        await expect(daemon.dispatchWebhook(webhook)).rejects.toThrow();
+      else await daemon.dispatchWebhook(webhook);
+      expect(w.jobs()).toEqual([]);
+      expect(w.repositories.listOpenReviewRequests("repo-0")).toEqual([]);
+      expect(w.repositories.captureCiObservationCursor("repo-0", 7)).toBe(cursor);
+      if (mode === "claim-expired" || mode === "claim-replaced") {
+        const delivery = w.database.sqlite
+          .query<{ state: string; claim_token: string }, [string]>(
+            "SELECT state, claim_token FROM webhook_deliveries WHERE delivery_id = ?",
+          )
+          .get(`self-${mode}`);
+        expect(delivery?.state).toBe("CLAIMED");
+        if (mode === "claim-replaced") expect(delivery?.claim_token).toBe("replacement");
+      }
+    } finally {
+      await daemon.stop();
+      w.close();
+    }
+  },
+  T,
+);
+
+test.each(["live", "claim-expired", "claim-replaced", "pause-resume"] as const)(
+  "review webhook retains authenticated self coverage only with %s authority",
+  async (mode) => {
+    const w = await makeWorld(["widget"], { useWebhook: true });
+    w.live.get("widget")!.requested = false;
+    let armed = false;
+    spyOn(w.gateway, "getPullRequestReviews").mockImplementation(async () => {
+      if (!armed) return [];
+      armed = false;
+      if (mode === "claim-replaced")
+        w.database.sqlite
+          .query("UPDATE webhook_deliveries SET claim_token = ? WHERE delivery_id = ?")
+          .run("replacement", `coverage-${mode}`);
+      if (mode === "claim-expired")
+        w.database.sqlite
+          .query("UPDATE webhook_deliveries SET claim_expires_at = ? WHERE delivery_id = ?")
+          .run("2000-01-01T00:00:00.000Z", `coverage-${mode}`);
+      if (mode === "pause-resume") {
+        w.repositories.setRepositoryManaged("repo-0", false, 0);
+        w.repositories.setRepositoryManaged("repo-0", true, 1);
+      }
+      return [
+        {
+          id: 301,
+          login: "reviewer",
+          commitId: HEAD,
+          state: "COMMENTED",
+          submittedAt: "2026-09-03T00:00:00Z",
+          body: `Reviewed the exact remote head: \`${HEAD}\`\n<!-- parang:pub.v2:${"a".repeat(64)} -->`,
+        },
+      ];
+    });
+    const daemon = w.startDaemon();
+    try {
+      await daemon.stop.startupReady;
+      w.live.get("widget")!.authorLogin = "reviewer";
+      armed = true;
+      const cursor = w.repositories.captureCiObservationCursor("repo-0", 7);
+      const webhook = {
+        deliveryId: `coverage-${mode}`,
+        event: "pull_request_review",
+        payload: {
+          action: "submitted",
+          number: 7,
+          repository: { full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
+          sender: { login: "other" },
+          review: { commit_id: HEAD },
+          pull_request: {
+            number: 7,
+            head: { sha: HEAD },
+            base: { sha: BASE },
+            html_url: "https://github.com/acme/widget/pull/7",
+          },
+        },
+      };
+      if (mode === "claim-replaced" || mode === "claim-expired")
+        await expect(daemon.dispatchWebhook(webhook)).rejects.toThrow();
+      else await daemon.dispatchWebhook(webhook);
+      expect(w.repositories.hasAutoSelfReviewCoverage("repo-0", 7, HEAD, { host: "github.com", userId: "101" })).toBe(
+        mode === "live",
+      );
+      expect(w.repositories.listOpenCompletedReviewSnapshots()).toHaveLength(mode === "live" ? 1 : 0);
+      expect(w.repositories.captureCiObservationCursor("repo-0", 7)).toBe(cursor);
+      expect(w.repositories.listOpenReviewRequests("repo-0")).toEqual([]);
+      expect(w.jobs()).toEqual([]);
+    } finally {
+      await daemon.stop();
+      w.close();
+    }
+  },
+  T,
+);
 
 test.each([false, true])("self-review coverage respects discovery management revision (pause=%s)", async (pause) => {
   const w = await makeWorld(["widget"]);

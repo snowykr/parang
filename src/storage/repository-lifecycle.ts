@@ -995,6 +995,32 @@ export class RepositoryLifecycle {
       .run(leaseExpiry(leaseMs), deliveryId, claimToken);
     if (result.changes !== 1) throw new Error(`Webhook delivery ${deliveryId} cannot be heartbeated`);
   }
+  /** Apply synchronous webhook effects only while the original delivery and management generation remain live. */
+  withLiveWebhookClaim<T>(
+    deliveryId: string,
+    claimToken: string,
+    repositoryId: string,
+    revision: number | undefined,
+    apply: () => T,
+  ): { readonly applied: true; readonly value: T } | { readonly applied: false } {
+    return this.database.transaction(() => {
+      const claimed = this.database.sqlite
+        .query<{ state: string }, [string, string, string]>(
+          "SELECT state FROM webhook_deliveries WHERE delivery_id = ? AND state = 'CLAIMED' AND claim_token = ? AND claim_expires_at > ?",
+        )
+        .get(deliveryId, claimToken, now());
+      const repository = this.getEnabledRepository(repositoryId);
+      if (
+        !claimed ||
+        !repository ||
+        repository.managed === false ||
+        repository.useWebhook !== true ||
+        repository.managementRevision !== revision
+      )
+        return { applied: false };
+      return { applied: true, value: apply() };
+    });
+  }
   /** Settle a failed delivery atomically against its management generation and live claim. */
   settleFailedWebhookDelivery(
     deliveryId: string,

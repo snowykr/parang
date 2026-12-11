@@ -596,6 +596,7 @@ async function createProductionRoleRuntime(
     readonly requestAuthority?: "assignment" | "auto_self";
     readonly autoSelfReviewUserId?: string;
     readonly autoSelfReviewHost?: string;
+    readonly deferredCoverage?: Parameters<Repositories["recordCompletedReviewSnapshot"]>[0];
   };
   const notRequested: AutomaticEligibility = { requested: false, requestEpoch: "" };
   // A cached login is useful for assignment discovery, but never authorizes self
@@ -642,18 +643,18 @@ async function createProductionRoleRuntime(
   // Retain exact-head positive history independently of the newest review or
   // dashboard snapshot. Only authenticated principal/host evidence feeds the
   // existing admission and atomic publication coverage predicate.
-  const retainHeadCommentCompletion = (
+  const headCommentCompletion = (
     repository: Pick<RepositoryConfig, "id">,
     pullRequestNumber: number,
     headSha: string,
     reviews: readonly PullRequestReview[],
-  ): boolean => {
+  ): Parameters<Repositories["recordCompletedReviewSnapshot"]>[0] | undefined => {
     if (
       viewer.id === undefined ||
       !/^[1-9][0-9]*$/.test(viewer.id) ||
       options.repositories.getRepository(repository.id)?.githubHost !== identityHost
     )
-      return false;
+      return undefined;
     const completion = newestReviewOccurrence(
       reviews.filter(
         (review) =>
@@ -662,8 +663,8 @@ async function createProductionRoleRuntime(
           isCommentReviewCompletion(review),
       ),
     );
-    if (completion === undefined) return false;
-    options.repositories.recordCompletedReviewSnapshot({
+    if (completion === undefined) return undefined;
+    return {
       repositoryId: repository.id,
       pullRequestNumber,
       headSha,
@@ -673,7 +674,17 @@ async function createProductionRoleRuntime(
       publisherUserId: viewer.id,
       githubHost: identityHost,
       submittedAt: completion.submittedAt,
-    });
+    };
+  };
+  const retainHeadCommentCompletion = (
+    repository: Pick<RepositoryConfig, "id">,
+    pullRequestNumber: number,
+    headSha: string,
+    reviews: readonly PullRequestReview[],
+  ): boolean => {
+    const completion = headCommentCompletion(repository, pullRequestNumber, headSha, reviews);
+    if (!completion) return false;
+    options.repositories.recordCompletedReviewSnapshot(completion);
     return true;
   };
   const verifyHeadCommentCompletion = async (
@@ -682,6 +693,7 @@ async function createProductionRoleRuntime(
     pullRequestNumber: number,
     headSha: string,
     managementCurrent?: () => boolean,
+    deferCoverage?: (snapshot: Parameters<Repositories["recordCompletedReviewSnapshot"]>[0]) => void,
   ): Promise<boolean> => {
     if (managementCurrent && !managementCurrent()) return false;
     if (!readGateway.getPullRequestReviews)
@@ -691,6 +703,11 @@ async function createProductionRoleRuntime(
       repo: repository.name,
       number: pullRequestNumber,
     });
+    if (deferCoverage) {
+      const completion = headCommentCompletion(repository, pullRequestNumber, headSha, reviews);
+      if (completion && (!managementCurrent || managementCurrent())) deferCoverage(completion);
+      return completion !== undefined;
+    }
     return managementCurrent
       ? writeWhileManagementCurrent(repository.id, managementCurrent, () =>
           retainHeadCommentCompletion(repository, pullRequestNumber, headSha, reviews),
@@ -704,6 +721,7 @@ async function createProductionRoleRuntime(
     listed: readonly OpenPullRequest[],
     current: CoherentPullRequestObservation["pullRequest"],
     managementCurrent: () => boolean,
+    deferCoverage = false,
   ): Promise<AutomaticEligibility> => {
     if (!managementCurrent()) return notRequested;
     const candidate = listed.find(
@@ -768,6 +786,7 @@ async function createProductionRoleRuntime(
       return notRequested;
     }
     const principal = { host: identityHost, userId: viewer.id };
+    let deferredCoverage: Parameters<Repositories["recordCompletedReviewSnapshot"]>[0] | undefined;
     if (
       options.repositories.hasAutoSelfReviewCoverage(repository.id, pullRequestNumber, current.headRefOid, principal) ||
       (await verifyHeadCommentCompletion(
@@ -776,10 +795,15 @@ async function createProductionRoleRuntime(
         pullRequestNumber,
         current.headRefOid,
         managementCurrent,
+        deferCoverage
+          ? (snapshot) => {
+              deferredCoverage = snapshot;
+            }
+          : undefined,
       ))
     ) {
       options.metrics?.reviewRequestAuthority("auto_self_completed");
-      return notRequested;
+      return deferredCoverage === undefined ? notRequested : { ...notRequested, deferredCoverage };
     }
     options.metrics?.reviewRequestAuthority("auto_self_eligible");
     return {
@@ -803,6 +827,7 @@ async function createProductionRoleRuntime(
     headSha?: string,
     managementCurrent: () => boolean = captureManagement(repository.id),
     baseSha?: string,
+    deferCoverage = false,
   ): Promise<AutomaticEligibility> => {
     if (!managementCurrent()) return notRequested;
     if (!readGateway.listOpenPullRequests)
@@ -874,6 +899,7 @@ async function createProductionRoleRuntime(
       listed,
       coherent.pullRequest,
       managementCurrent,
+      deferCoverage,
     );
   };
   const reviewRequestAuthority = (
@@ -881,7 +907,17 @@ async function createProductionRoleRuntime(
     pullRequestNumber: number,
     headSha?: string,
     baseSha?: string,
-  ) => freshReviewRequestAuthority(gateway, repository, pullRequestNumber, headSha, undefined, baseSha);
+    options?: { readonly deferCoverage?: boolean },
+  ) =>
+    freshReviewRequestAuthority(
+      gateway,
+      repository,
+      pullRequestNumber,
+      headSha,
+      undefined,
+      baseSha,
+      options?.deferCoverage,
+    );
   const observationAuthority = async (
     readGateway: GhGateway,
     repository: RepositoryConfig,
@@ -1630,6 +1666,7 @@ async function createProductionRoleRuntime(
       readGateway = gateway,
       reuseNegativeCheckDiagnostics = false,
       waitingMergeabilityLifetimeMs: lifetimeMs,
+      readOnly = false,
       managementCurrent = captureManagement(repository.id),
     }: CiReadOptions & { readGateway?: GhGateway; managementCurrent?: () => boolean } = {},
   ): Promise<CiObservation | undefined> => {
@@ -1654,19 +1691,22 @@ async function createProductionRoleRuntime(
       });
       if (!managementCurrent()) return undefined;
       readBase = pr.baseRefOid;
-      writeWhileManagementCurrent(repository.id, managementCurrent, () =>
-        options.repositories.recordPullRequestAuthor(repository.id, pullRequestNumber, pr.authorLogin),
-      );
-      if (pr.headRefOid.toLowerCase() !== headSha.toLowerCase()) {
+      if (!readOnly)
         writeWhileManagementCurrent(repository.id, managementCurrent, () =>
-          clearWaitingDisplay(displayAuthority, lifetimeMs),
+          options.repositories.recordPullRequestAuthor(repository.id, pullRequestNumber, pr.authorLogin),
         );
+      if (pr.headRefOid.toLowerCase() !== headSha.toLowerCase()) {
+        if (!readOnly)
+          writeWhileManagementCurrent(repository.id, managementCurrent, () =>
+            clearWaitingDisplay(displayAuthority, lifetimeMs),
+          );
         return undefined;
       }
       if (pr.state === "CLOSED" || pr.state === "MERGED") {
-        writeWhileManagementCurrent(repository.id, managementCurrent, () =>
-          clearWaitingDisplay(displayAuthority, lifetimeMs),
-        );
+        if (!readOnly)
+          writeWhileManagementCurrent(repository.id, managementCurrent, () =>
+            clearWaitingDisplay(displayAuthority, lifetimeMs),
+          );
         return {
           repositoryId: repository.id,
           pullRequestNumber,
@@ -1677,9 +1717,10 @@ async function createProductionRoleRuntime(
         };
       }
       if (pr.state !== "OPEN" || (pr.isDraft && !allowDraft)) {
-        writeWhileManagementCurrent(repository.id, managementCurrent, () =>
-          clearWaitingDisplay(displayAuthority, lifetimeMs),
-        );
+        if (!readOnly)
+          writeWhileManagementCurrent(repository.id, managementCurrent, () =>
+            clearWaitingDisplay(displayAuthority, lifetimeMs),
+          );
         return undefined;
       }
       const coherent = await observeCoherentPullRequest(
@@ -1698,17 +1739,18 @@ async function createProductionRoleRuntime(
       const observed = coherent.pullRequest;
       readBase = observed.baseRefOid;
       // Counted before any check is left out of the CI state.
-      const display =
-        writeWhileManagementCurrent(repository.id, managementCurrent, () => {
-          const result = waitingDisplayObservation(
-            displayAuthority,
-            coherent,
-            lifetimeMs,
-            coherent.checks.length === 0,
-          );
-          options.repositories.recordPullRequestAuthor(repository.id, pullRequestNumber, observed.authorLogin);
-          return result;
-        }) ?? {};
+      const display = readOnly
+        ? {}
+        : (writeWhileManagementCurrent(repository.id, managementCurrent, () => {
+            const result = waitingDisplayObservation(
+              displayAuthority,
+              coherent,
+              lifetimeMs,
+              coherent.checks.length === 0,
+            );
+            options.repositories.recordPullRequestAuthor(repository.id, pullRequestNumber, observed.authorLogin);
+            return result;
+          }) ?? {});
       if (observed.headRefOid.toLowerCase() !== headSha.toLowerCase()) return undefined;
       if (observed.state === "CLOSED" || observed.state === "MERGED")
         return {
@@ -1725,25 +1767,27 @@ async function createProductionRoleRuntime(
       const admittedManual = allowDraft
         ? options.repositories.getActiveReviewJobForHead(repository.id, pullRequestNumber, headSha)
         : undefined;
-      const authority = allowDraft
-        ? {
-            requestAuthority: "manual" as const,
-            ...(admittedManual?.requestEpoch === undefined
-              ? {}
-              : {
-                  requestEpoch: admittedManual.requestEpoch,
-                  reviewRequestAt: admittedManual.requestEpoch,
-                }),
-          }
-        : await observationAuthority(
-            readGateway,
-            repository,
-            pullRequestNumber,
-            headSha,
-            observed,
-            false,
-            managementCurrent,
-          );
+      const authority = readOnly
+        ? {}
+        : allowDraft
+          ? {
+              requestAuthority: "manual" as const,
+              ...(admittedManual?.requestEpoch === undefined
+                ? {}
+                : {
+                    requestEpoch: admittedManual.requestEpoch,
+                    reviewRequestAt: admittedManual.requestEpoch,
+                  }),
+            }
+          : await observationAuthority(
+              readGateway,
+              repository,
+              pullRequestNumber,
+              headSha,
+              observed,
+              false,
+              managementCurrent,
+            );
       return {
         ...authority,
         ...display,
@@ -1780,12 +1824,13 @@ async function createProductionRoleRuntime(
     } catch (error) {
       options.metrics?.api("refresh_ci", classifyGhError(error) ? "rate_limited" : "failure");
       if (!managementCurrent()) throw error;
-      writeWhileManagementCurrent(repository.id, managementCurrent, () => {
-        fenceUnresolvedQueuedCiRefresh(authority, error);
-        if (error instanceof CoherentPullRequestObservationError)
-          settleChangedDuringRead(displayAuthority, lifetimeMs, error);
-        else releaseWaitingDisplay(displayAuthority, lifetimeMs, seenBase(readBase));
-      });
+      if (!readOnly)
+        writeWhileManagementCurrent(repository.id, managementCurrent, () => {
+          fenceUnresolvedQueuedCiRefresh(authority, error);
+          if (error instanceof CoherentPullRequestObservationError)
+            settleChangedDuringRead(displayAuthority, lifetimeMs, error);
+          else releaseWaitingDisplay(displayAuthority, lifetimeMs, seenBase(readBase));
+        });
       throw error;
     }
   };

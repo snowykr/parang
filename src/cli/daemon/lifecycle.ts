@@ -48,6 +48,7 @@ export interface AutomaticReviewEligibility {
   readonly requestAuthority?: "assignment" | "auto_self";
   readonly autoSelfReviewUserId?: string;
   readonly autoSelfReviewHost?: string;
+  readonly deferredCoverage?: Parameters<Repositories["recordCompletedReviewSnapshot"]>[0];
 }
 
 /** An admitted head retains its authority even when scheduling visibility changes. */
@@ -135,6 +136,8 @@ export interface CiReadOptions {
    * without it leaves the fixed ceiling.
    */
   readonly waitingMergeabilityLifetimeMs?: number;
+  /** Buffer webhook observations until its original delivery claim is fenced. */
+  readonly readOnly?: boolean;
 }
 
 /** What the control-plane lifecycle uses; review execution has its own `ReviewWorkerRuntime`. */
@@ -230,6 +233,7 @@ export interface ControlPlaneRuntime {
     pullRequestNumber: number,
     headSha: string,
     baseSha?: string,
+    options?: { readonly deferCoverage?: boolean },
   ) => Promise<AutomaticReviewEligibility>;
   /** Reconciles controller work and worktrees after GitHub reports a closed PR. */
   readonly reconcileClosedPullRequest?: (
@@ -1686,6 +1690,7 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
         const reviewRepository =
           reviewSnapshot === undefined ? undefined : repositories.getEnabledRepository(reviewSnapshot.repositoryId);
         if (
+          (webhook.event !== "pull_request_review" || ingressIntent === undefined) &&
           reviewSnapshot &&
           reviewRepository &&
           reviewRepository.managed !== false &&
@@ -1804,7 +1809,183 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
             }
           }
         }
-        if (ingressIntent && ingressRepository && ingress) {
+        if (
+          ingressIntent &&
+          ingressRepository &&
+          ingress &&
+          webhook.event === "pull_request_review" &&
+          ingressRepository.managed !== false &&
+          ingressRepository.useWebhook === true &&
+          webhookMatchesRepositoryHost(webhook, ingressRepository.githubHost)
+        ) {
+          const repository = ingressRepository;
+          webhookAuthority = { id: repository.id, revision: repository.managementRevision };
+          const authoritySnapshot = repositories.captureReviewRequestAuthority(
+            repository.id,
+            ingressIntent.pullRequestNumber,
+          );
+          const first = await runtime.automaticReviewEligibility?.(
+            policyRepository(repository),
+            ingressIntent.pullRequestNumber,
+            ingressIntent.headSha!,
+            ingressIntent.baseSha,
+            { deferCoverage: true },
+          );
+          const observation = first?.requested
+            ? await runtime.refreshCi(
+                policyRepository(repository),
+                ingressIntent.pullRequestNumber,
+                ingressIntent.headSha!,
+                false,
+                {
+                  waitingMergeabilityLifetimeMs: waitingMergeabilityLifetimeMs(runtime.reconciliationIntervalMs),
+                  readOnly: true,
+                },
+              )
+            : undefined;
+          const fresh =
+            observation?.baseSha === undefined
+              ? undefined
+              : await runtime.automaticReviewEligibility?.(
+                  policyRepository(repository),
+                  ingressIntent.pullRequestNumber,
+                  ingressIntent.headSha!,
+                  observation.baseSha,
+                  { deferCoverage: true },
+                );
+          const guarded = repositories.withLiveWebhookClaim(
+            webhook.deliveryId,
+            claimToken,
+            repository.id,
+            repository.managementRevision,
+            () => {
+              const current = repositories.getEnabledRepository(repository.id);
+              const admitted = repositories.getActiveReviewJobForHead(
+                repository.id,
+                ingressIntent.pullRequestNumber,
+                ingressIntent.headSha!,
+              );
+              if (
+                current &&
+                current.reviewConfigId === repository.reviewConfigId &&
+                current.policyDigest === repository.policyDigest &&
+                current.githubHost === repository.githubHost &&
+                repositories.captureReviewRequestAuthority(repository.id, ingressIntent.pullRequestNumber) ===
+                  authoritySnapshot
+              ) {
+                const coverage = fresh?.deferredCoverage ?? first?.deferredCoverage;
+                if (
+                  coverage &&
+                  coverage.repositoryId === repository.id &&
+                  coverage.pullRequestNumber === ingressIntent.pullRequestNumber &&
+                  coverage.headSha.toLowerCase() === ingressIntent.headSha?.toLowerCase()
+                )
+                  repositories.recordCompletedReviewSnapshot(coverage);
+                if (
+                  reviewSnapshot &&
+                  reviewSnapshot.repositoryId === repository.id &&
+                  reviewSnapshot.pullRequestNumber === ingressIntent.pullRequestNumber &&
+                  reviewSnapshot.headSha.toLowerCase() === ingressIntent.headSha?.toLowerCase()
+                ) {
+                  repositories.recordCompletedReviewSnapshot(reviewSnapshot);
+                  repositories.recordDiscoveryHealth(repository.id, "completed_reviews", "success");
+                }
+              }
+              if (
+                !current ||
+                current.reviewConfigId !== repository.reviewConfigId ||
+                current.policyDigest !== repository.policyDigest ||
+                current.githubHost !== repository.githubHost ||
+                (fresh?.requestAuthority === "auto_self" &&
+                  current.autoSelfReview !== true &&
+                  admitted?.requestAuthority !== "auto_self") ||
+                !webhookMatchesRepositoryHost(webhook, repository.githubHost) ||
+                !first?.requested ||
+                !fresh?.requested ||
+                (fresh.requestAuthority !== "assignment" && fresh.requestAuthority !== "auto_self") ||
+                first.requestAuthority !== fresh.requestAuthority ||
+                first.requestEpoch !== fresh.requestEpoch ||
+                first.autoSelfReviewUserId !== fresh.autoSelfReviewUserId ||
+                first.autoSelfReviewHost !== fresh.autoSelfReviewHost ||
+                !fresh.requestEpoch ||
+                !observation ||
+                observation.repositoryId !== repository.id ||
+                observation.pullRequestNumber !== ingressIntent.pullRequestNumber ||
+                observation.headSha.toLowerCase() !== ingressIntent.headSha?.toLowerCase() ||
+                observation.baseSha?.toLowerCase() !== ingressIntent.baseSha?.toLowerCase() ||
+                observation.reviewConfigId !== repository.reviewConfigId ||
+                !observation.observedDescriptionDigest ||
+                !observation.projectionDigest ||
+                !observation.intentProjection ||
+                repositories.captureReviewRequestAuthority(repository.id, ingressIntent.pullRequestNumber) !==
+                  authoritySnapshot
+              )
+                return;
+              repositories.upsertReviewRequest({
+                repositoryId: repository.id,
+                pullRequestNumber: ingressIntent.pullRequestNumber,
+                headSha: observation.headSha,
+                requestAuthority: fresh.requestAuthority,
+                requestEpoch: fresh.requestEpoch,
+                ...(fresh.requestAuthority === "assignment" ? { requestedAt: fresh.requestEpoch } : {}),
+                ...(fresh.autoSelfReviewUserId === undefined
+                  ? {}
+                  : { autoSelfReviewUserId: fresh.autoSelfReviewUserId }),
+                ...(fresh.autoSelfReviewHost === undefined ? {} : { autoSelfReviewHost: fresh.autoSelfReviewHost }),
+                source: "webhook",
+              });
+              const recorded = repositories.recordCiObservationWithAuthority({
+                repositoryId: repository.id,
+                pullRequestNumber: ingressIntent.pullRequestNumber,
+                headSha: observation.headSha,
+                status: observation.status,
+                ...(observation.ciSnapshotCursor === undefined
+                  ? {}
+                  : { ciSnapshotCursor: observation.ciSnapshotCursor }),
+                requestAuthority: fresh.requestAuthority,
+                running: observation.running === true,
+                ...(observation.sourceUrl === undefined ? {} : { sourceUrl: observation.sourceUrl }),
+                identity: {
+                  baseSha: observation.baseSha!,
+                  reviewConfigId: repository.reviewConfigId!,
+                  ...(observation.policyDigest === undefined ? {} : { policyDigest: observation.policyDigest }),
+                  requestEpoch: fresh.requestEpoch,
+                  ...(fresh.autoSelfReviewUserId === undefined
+                    ? {}
+                    : { autoSelfReviewUserId: fresh.autoSelfReviewUserId }),
+                  ...(fresh.autoSelfReviewHost === undefined ? {} : { autoSelfReviewHost: fresh.autoSelfReviewHost }),
+                  ...(observation.ciFingerprint === undefined ? {} : { ciFingerprint: observation.ciFingerprint }),
+                  observedDescriptionDigest: observation.observedDescriptionDigest,
+                  projectionDigest: observation.projectionDigest,
+                },
+                force: true,
+                observationPolicy: observation,
+                descriptionSnapshot: {
+                  repositoryId: repository.id,
+                  pullRequestNumber: ingressIntent.pullRequestNumber,
+                  headSha: observation.headSha,
+                  baseSha: observation.baseSha!,
+                  observedDescriptionDigest: observation.observedDescriptionDigest,
+                  projectionDigest: observation.projectionDigest,
+                  projection: observation.intentProjection,
+                },
+              });
+              if (!recorded.stale && !recorded.paused) persistWaitingMergeability(repositories, observation);
+            },
+          );
+          if (!guarded.applied) {
+            const settled = repositories.settleFailedWebhookDelivery(
+              webhook.deliveryId,
+              claimToken,
+              repository.managementRevision === undefined
+                ? undefined
+                : { id: repository.id, revision: repository.managementRevision },
+            );
+            if (settled === "processed") return;
+            throw new WebhookClaimLostError(webhook.deliveryId);
+          }
+        }
+        if (ingressIntent && ingressRepository && ingress && webhook.event !== "pull_request_review") {
           const current = repositories.getEnabledRepository(ingressRepository.id);
           if (
             current &&
