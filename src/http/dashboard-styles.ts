@@ -172,7 +172,7 @@ textarea.field{min-height:88px;padding:9px 10px;resize:vertical}
 .card-identity .pr-link svg{width:13px;height:13px;fill:currentColor;color:var(--faint);flex:none}
 .card-identity .repo{color:var(--muted);font-size:12px;margin-top:2px;overflow-wrap:anywhere}
 .card-identity .author{color:var(--faint);font-size:12px;overflow-wrap:anywhere}
-.overview-card-head .pr-link{display:flex;width:fit-content;max-width:100%}
+.overview-card-head .pr-link{display:block;width:fit-content;max-width:100%}
 .card-state{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:9px}
 .card-state .badge{white-space:normal}
 .card-environment{min-width:0;max-width:100%;color:var(--muted);font-size:12px;overflow-wrap:anywhere}
