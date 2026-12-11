@@ -778,10 +778,11 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
             if (stopped || !managementCurrent()) break;
             const key = `${request.pullRequestNumber}:${request.headSha.toLowerCase()}`;
             if (moved.has(request.pullRequestNumber)) continue;
+            const assignmentMutationGeneration = assignmentGenerations.get(request.pullRequestNumber) ?? 0;
             if (
               request.requestAuthority === "assignment" &&
               repositories.captureAssignmentMutationGeneration(repository.id, request.pullRequestNumber) !==
-                (assignmentGenerations.get(request.pullRequestNumber) ?? 0)
+                assignmentMutationGeneration
             ) {
               moved.add(request.pullRequestNumber);
               continue;
@@ -789,10 +790,6 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
             if (refreshedExactHeads.has(`${request.repositoryId}:${key}`)) continue;
             bootstrapped.add(key);
             refreshedExactHeads.add(`${request.repositoryId}:${key}`);
-            const assignmentMutationGeneration = repositories.captureAssignmentMutationGeneration(
-              repository.id,
-              request.pullRequestNumber,
-            );
             const observation = await runtime.refreshCi(repository, request.pullRequestNumber, request.headSha, false, {
               reuseNegativeCheckDiagnostics: !fresh,
               waitingMergeabilityLifetimeMs: displayLifetimeMs,

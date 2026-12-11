@@ -80,8 +80,11 @@ interface Live {
   coherentFail?: Error | undefined;
 }
 
-async function makeWorld(names: readonly string[], options: { useWebhook?: boolean; reviewConfigId?: string } = {}) {
-  const database = new ParangDatabase(":memory:");
+async function makeWorld(
+  names: readonly string[],
+  options: { useWebhook?: boolean; reviewConfigId?: string; databasePath?: string } = {},
+) {
+  const database = new ParangDatabase(options.databasePath ?? ":memory:");
   const repositories = new Repositories(database);
   const live = new Map<string, Live>(names.map((name) => [name, { requested: true, checks: [...PASSED] }]));
   const listed: string[] = [];
@@ -811,6 +814,52 @@ test.each(["listing", "ci"] as const)("poll %s ignores assignment withdrawn afte
       await daemon.stop();
       w.close();
     }
+  }
+});
+
+test.each([
+  false,
+  true,
+])("bootstrap keeps its pre-list assignment generation across a competing write (%s)", async (advance) => {
+  const directory = mkdtempSync(join(tmpdir(), "parang-bootstrap-generation-"));
+  const path = join(directory, "state.sqlite");
+  const w = await makeWorld(["widget"], { databasePath: path });
+  const otherDatabase = new ParangDatabase(path);
+  const other = new Repositories(otherDatabase);
+  const capture = w.repositories.captureAssignmentMutationGeneration.bind(w.repositories);
+  let calls = 0;
+  let oldGeneration = -1;
+  const spy = spyOn(w.repositories, "captureAssignmentMutationGeneration").mockImplementation(
+    (repositoryId, number) => {
+      const value = capture(repositoryId, number);
+      if (++calls === 2) {
+        oldGeneration = value;
+        if (advance) other.advanceAssignmentMutationGeneration(repositoryId, number);
+      }
+      return value;
+    },
+  );
+  const refresh = spyOn(w.control, "refreshCi");
+  try {
+    await w.controlPass();
+    expect(oldGeneration).toBe(0);
+    expect(calls).toBeGreaterThanOrEqual(3);
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(other.captureAssignmentMutationGeneration("repo-0", 7)).toBe(advance ? 1 : 0);
+    expect(
+      w.database.sqlite.query<{ count: number }, []>("SELECT count(*) AS count FROM ci_snapshots").get()?.count,
+    ).toBe(advance ? 0 : 1);
+    expect(
+      w.database.sqlite.query<{ count: number }, []>("SELECT count(*) AS count FROM review_description_snapshots").get()
+        ?.count,
+    ).toBe(advance ? 0 : 1);
+    expect(w.jobs()).toHaveLength(advance ? 0 : 1);
+  } finally {
+    spy.mockRestore();
+    refresh.mockRestore();
+    otherDatabase.close();
+    w.close();
+    rmSync(directory, { recursive: true, force: true });
   }
 });
 
