@@ -10451,6 +10451,7 @@ await new Promise(() => { setInterval(() => {}, 1000); });
 for (const outcome of [
   "success",
   "lost-response",
+  "lost-response-independent-lane",
   "fenced-worker-death",
   "orphaned-gateway",
   "orphaned-admission",
@@ -10537,7 +10538,7 @@ for (const outcome of [
           firstHead,
           prView,
           rollup: emptyPullRequestRollup(prView),
-          outcome,
+          outcome: outcome === "lost-response-independent-lane" ? "lost-response" : outcome,
         };
         const script = join(root, "worker.ts");
         await writeFile(
@@ -10949,8 +10950,11 @@ await new Promise(() => {});
         });
         // A POST_FENCED owner is still RUNNING and blocks new admission;
         // completed/ambiguous scheduler outcomes can admit a queued successor.
-        const successor = outcome === "fenced-worker-death" ? null : enqueue(secondHead);
-        if (successor === null) {
+        const successor =
+          outcome === "fenced-worker-death" || outcome === "lost-response-independent-lane"
+            ? null
+            : enqueue(secondHead);
+        if (outcome === "fenced-worker-death") {
           expect(() => enqueue(secondHead)).toThrow("fixture job was not enqueued");
           expect(
             database.sqlite.query("SELECT COUNT(*) AS count FROM review_jobs WHERE head_sha=?").get(secondHead),
@@ -11037,19 +11041,58 @@ await new Promise(() => {});
             .query("SELECT state FROM local_command_executions_v1 WHERE state NOT IN ('DRAINED','NOT_STARTED')")
             .all(),
         ).toEqual([]);
+        const claim = database.sqlite
+          .query<{ claim_token: string }, [string]>("SELECT claim_token FROM environment_requeue_items WHERE job_id=?")
+          .get(original.id)!.claim_token;
+        expect(
+          database.sqlite
+            .query("SELECT state FROM local_result_handoffs_v1 WHERE job_id=? AND claim_token=?")
+            .get(original.id, claim),
+        ).toEqual({ state: "RESULT" });
+        if (outcome === "fenced-worker-death") {
+          // The supervisor drained its child, but its dead owner never closed
+          // command admission. Lock reacquisition cannot prove no other child
+          // survived a lost supervisor; OPEN is intentionally not repaired.
+          expect(
+            database.sqlite
+              .query("SELECT state FROM local_command_attempts_v1 WHERE job_id=? AND claim_token=?")
+              .get(original.id, claim),
+          ).toEqual({ state: "OPEN" });
+          expect(repositories.recoverLocalPublicationRequeues()).toBe(0);
+          expect(repositories.getEnvironmentRequeue("restart-winner")?.items[0]?.state).toBe("checking");
+          expect(repositories.computeEnvironments.get("local")).toMatchObject({ running: 1 });
+          expect(
+            database.sqlite
+              .query("SELECT state FROM action_reservations WHERE owner_job_id=? AND owner_claim_token=?")
+              .get(original.id, claim),
+          ).toEqual({ state: "POST_FENCED" });
+          expect(
+            database.sqlite.query("SELECT state FROM review_jobs WHERE id=? AND claim_token=?").get(original.id, claim),
+          ).toEqual({ state: "RUNNING" });
+          expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(original.id)).toEqual([
+            { attempt: 1 },
+          ]);
+          expect(await Bun.file(join(root, "post-count")).text()).toBe("post;");
+          expect(posts).toEqual([]);
+          return;
+        }
+        expect(
+          database.sqlite
+            .query("SELECT state FROM local_command_attempts_v1 WHERE job_id=? AND claim_token=?")
+            .get(original.id, claim),
+        ).toEqual({ state: "CLOSED" });
         expect(repositories.recoverLocalPublicationRequeues()).toBe(1);
         expect(repositories.getEnvironmentRequeue("restart-winner")?.items[0]).toMatchObject({
           state: "excluded",
           ...(outcome !== "success" ? { reason: "publication_pending" } : {}),
         });
         expect(repositories.computeEnvironments.get("local")).toMatchObject({ running: 0, reserved: 0 });
-        if (outcome === "fenced-worker-death") {
+        if (outcome === "lost-response-independent-lane") {
           expect(
-            database.sqlite.query("SELECT state FROM action_reservations WHERE owner_job_id=?").get(original.id),
-          ).toEqual({ state: "POST_FENCED" });
-          expect(await Bun.file(join(root, "post-count")).text()).toBe("post;");
-          // The publication still owns PR 7, but its released physical lane
-          // must serve independent work rather than remaining occupied.
+            database.sqlite
+              .query("SELECT state FROM action_reservations WHERE owner_job_id=? AND owner_claim_token=?")
+              .get(original.id, claim),
+          ).toEqual({ state: "AMBIGUOUS" });
           repositories.insertOrGetReviewDescriptionSnapshot({
             repositoryId: repository.id,
             pullRequestNumber: 8,
@@ -11072,12 +11115,17 @@ await new Promise(() => {});
           );
           expect(unrelated).not.toBeNull();
           expect(repositories.claimNextReviewJob()).toMatchObject({ id: unrelated!.id, pullRequestNumber: 8 });
+          expect(repositories.claimNextReviewJob()).toBeNull();
           expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(unrelated!.id)).toEqual([
             { attempt: 1 },
           ]);
           expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(original.id)).toEqual([
             { attempt: 1 },
           ]);
+          expect(
+            database.sqlite.query("SELECT state FROM action_reservations WHERE owner_job_id=?").get(original.id),
+          ).toEqual({ state: "AMBIGUOUS" });
+          expect(await Bun.file(join(root, "post-count")).text()).toBe("post;");
           expect(posts).toEqual([]);
           return;
         }
