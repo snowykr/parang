@@ -23,6 +23,7 @@ import {
 import { migrations, SCHEMA_VERSION } from "../src/storage/schema.js";
 import { persistCiObservationSnapshot, processCiObservation } from "../src/workers/ci-gate.js";
 import { markLocalReady } from "./fixtures/compute-environment.js";
+import { createDashboardApp } from "./fixtures/dashboard-app.js";
 
 const databases: ParangDatabase[] = [];
 const clock = Date.now();
@@ -964,6 +965,42 @@ describe("canonical waiting selection and stronger states", () => {
     expect(f.domain()).toEqual(before);
     markLocalReady(f.repositories);
     expect(f.repositories.claimNextReviewJob()).toBeNull();
+  });
+
+  test.each([
+    false,
+    true,
+  ])("conflict precedes persistent failed CI and resolves to CI failure with queued job=%s", async (hasJob) => {
+    const app = await createDashboardApp();
+    const f = fixture();
+    const badge = (expected: string) => {
+      app.client.drawCards(f.repositories.dashboardStatus());
+      const card = app.document
+        .querySelector('#board a.pr-link[href="https://github.com/acme/widget/pull/7"]')
+        ?.closest(".card");
+      expect(card?.closest(".lane")?.querySelector("h3")?.textContent).toBe("Inactive");
+      expect(card?.querySelector(".badge")?.textContent).toBe(expected);
+    };
+    const job = hasJob ? f.queue() : undefined;
+    if (!hasJob) f.request();
+    f.repositories.recordCiSnapshot(f.repositoryId, 7, headSha, "FAILED", undefined, false, sha256Hex("failed"), {
+      reviewConfigId: configId,
+      policyDigest,
+    });
+    expect(f.card()).toMatchObject({ kind: hasJob ? "QUEUED" : "CI_BLOCKED", lane: "Inactive" });
+    badge("CI failed");
+    expect(f.observe(f.capture())).toBe("applied");
+    expect(f.card()).toMatchObject({ kind: "CONFLICTING", lane: "Inactive", tag: "CONFLICTING" });
+    badge("CONFLICTING");
+    expect(f.repositories.dashboardStatus().cards.filter((card) => card.pullRequestNumber === 7)).toHaveLength(1);
+    expect(f.observe(f.capture(), "MERGEABLE")).toBe("applied");
+    expect(f.card()).toMatchObject({ kind: hasJob ? "QUEUED" : "CI_BLOCKED", lane: "Inactive" });
+    badge("CI failed");
+    if (job)
+      expect(
+        f.database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(job.id)
+          ?.state,
+      ).toBe("QUEUED");
   });
 
   test("current running CI remains visible as detail beneath a single primary conflict", () => {

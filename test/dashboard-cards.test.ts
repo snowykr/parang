@@ -3943,9 +3943,11 @@ test("current CI moves request and queued cards between lanes without changing t
       )!;
       expect(renderedLane.querySelector(".lane-count")?.textContent).toBe("2");
       expect(renderedLane.querySelectorAll(".card")).toHaveLength(2);
-      expect(
-        overviewCard(app.document, `https://github.com/acme/cards/pull/623`).querySelector(".badge")?.textContent,
-      ).toBe(badge);
+      for (const number of [623, 624]) {
+        const rendered = overviewCard(app.document, `https://github.com/acme/cards/pull/${number}`);
+        expect(rendered.closest(".lane")?.querySelector("h3")?.textContent).toBe(lane);
+        expect(rendered.querySelector(".badge")?.textContent).toBe(badge);
+      }
       expect(
         overviewCard(app.document, `https://github.com/acme/cards/pull/623`).querySelector(
           '[aria-label^="Stop review"]',
@@ -3966,6 +3968,54 @@ test("current CI moves request and queued cards between lanes without changing t
     check("Queued", "QUEUED", "REQUESTED_AWAITING_ADMISSION", "Ready");
     record("FAILED", false, false);
     check("Queued", "QUEUED", "REQUESTED_AWAITING_CI", "Review requested");
+  } finally {
+    database.close();
+  }
+});
+
+test.each([false, true])("a newer observed head invalidates old-head CI failure for queued job=%s", (hasJob) => {
+  const { database, repositories } = fixture();
+  try {
+    const sha = head("a");
+    const job = hasJob ? queueAutomaticJob(database, repositories, 623, sha) : undefined;
+    if (!hasJob)
+      repositories.upsertReviewRequest({
+        repositoryId: repository.id,
+        pullRequestNumber: 623,
+        headSha: sha,
+        source: "poll",
+        requestAuthority: "assignment",
+      });
+    repositories.recordCiSnapshot(repository.id, 623, sha, "FAILED", undefined, false, undefined, identity);
+    database.sqlite
+      .query("UPDATE review_requests SET observed_at = ? WHERE pull_request_number = 623")
+      .run("2026-01-01T00:00:00.000Z");
+    database.sqlite
+      .query("UPDATE ci_snapshots SET observed_at = ? WHERE pull_request_number = 623")
+      .run("2026-01-01T00:00:00.000Z");
+    expect(cards(repositories).filter((card) => card.pullRequestNumber === 623)).toMatchObject([{ lane: "Inactive" }]);
+    repositories.recordCompletedReviewSnapshot({
+      repositoryId: repository.id,
+      pullRequestNumber: 623,
+      headSha: head("c"),
+      status: "STALE",
+      staleReason: "not_resolved",
+      observedAt: "2026-01-02T00:00:00.000Z",
+    });
+    const projected = cards(repositories).filter((card) => card.pullRequestNumber === 623);
+    expect(projected).toMatchObject([
+      { kind: hasJob ? "QUEUED" : "REQUESTED_AWAITING_CI", lane: "Queued", headSha: sha },
+    ]);
+    expect(projected[0]).not.toHaveProperty("ciObservation");
+    if (job)
+      expect(
+        database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(job.id)
+          ?.state,
+      ).toBe("QUEUED");
+    database.sqlite
+      .query("UPDATE review_requests SET observed_at = ? WHERE pull_request_number = 623")
+      .run("2026-01-03T00:00:00.000Z");
+    expect(cards(repositories).filter((card) => card.pullRequestNumber === 623)).toMatchObject([{ lane: "Inactive" }]);
   } finally {
     database.close();
   }

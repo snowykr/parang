@@ -459,6 +459,7 @@ type DashboardCurrentCiRow = {
   status: CiStatus;
   running: number;
   ci_approval_waiting: number;
+  observed_at: string;
   changed_at: string | null;
   authorization_fingerprint: string | null;
   review_config_id: string | null;
@@ -2703,6 +2704,9 @@ export class RepositoryWork extends RepositoryLifecycle {
          WHERE rowid IN (SELECT MAX(rowid) FROM completed_review_snapshots GROUP BY repository_id, pull_request_number)`,
       )
       .all();
+    const snapshotByKey = new Map(
+      currentSnapshots.map((row) => [`${row.repository_id}:${row.pull_request_number}`, row]),
+    );
     const observedHeads = new Map<string, string>(
       currentSnapshots.map((row) => [`${row.repository_id}:${row.pull_request_number}`, row.head_sha] as const),
     );
@@ -2883,7 +2887,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       )
       SELECT current.id, current.snapshot_rowid AS rowid, current.repository_id,
       current.pull_request_number, current.head_sha, current.status, current.running, current.ci_approval_waiting,
-      current.authorization_fingerprint, current.review_config_id, current.policy_digest,
+      current.observed_at, current.authorization_fingerprint, current.review_config_id, current.policy_digest,
       (SELECT first.observed_at FROM ci_snapshots AS first
         WHERE first.repository_id = current.repository_id AND first.pull_request_number = current.pull_request_number
           AND first.rowid > current.boundary_rowid
@@ -2989,6 +2993,24 @@ export class RepositoryWork extends RepositoryLifecycle {
     };
     const sameHead = (left: string | undefined, right: string | undefined): boolean =>
       left !== undefined && right !== undefined && left.toLowerCase() === right.toLowerCase();
+    const ciHeadSuperseded = (
+      repositoryId: string,
+      pullRequestNumber: number,
+      headSha: string,
+      ci: DashboardCurrentCiRow,
+    ): boolean => {
+      if (!includeMergeability) return false;
+      const key = keyOf(repositoryId, pullRequestNumber);
+      const snapshot = snapshotByKey.get(key);
+      if (snapshot === undefined || sameHead(snapshot.head_sha, headSha)) return false;
+      const request = requestByKey.get(key);
+      const observedAt = Date.parse(snapshot.observed_at);
+      return (
+        Number.isFinite(observedAt) &&
+        observedAt >= Date.parse(ci.observed_at) &&
+        (request === undefined || observedAt >= Date.parse(request.observed_at))
+      );
+    };
     const changedAt = (...events: readonly (string | null | undefined)[]): Pick<DashboardCard, "updatedAt"> => {
       let latest: number | undefined;
       for (const event of events) {
@@ -3056,7 +3078,13 @@ export class RepositoryWork extends RepositoryLifecycle {
     ): DashboardQueuedCard["ciObservation"] => {
       if (fallback !== undefined && job !== undefined && !sameHead(job.head_sha, fallback.headSha)) return undefined;
       const headSha = job?.head_sha ?? fallback?.headSha;
-      if (headSha === undefined || ci === undefined || !sameHead(ci.head_sha, headSha)) return undefined;
+      if (
+        headSha === undefined ||
+        ci === undefined ||
+        !sameHead(ci.head_sha, headSha) ||
+        ciHeadSuperseded(ci.repository_id, ci.pull_request_number, headSha, ci)
+      )
+        return undefined;
       const manualBypass = manualPolicyIsCurrent(job);
       const reviewConfigId = job === undefined ? (fallback?.reviewConfigId ?? null) : job.current_review_config_id;
       const policyDigest = job === undefined ? (fallback?.policyDigest ?? null) : job.current_policy_digest;
@@ -3427,6 +3455,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       const currentPolicyCi =
         ci !== undefined &&
         sameHead(ci.head_sha, request.head_sha) &&
+        !ciHeadSuperseded(request.repository_id, request.pull_request_number, request.head_sha, ci) &&
         ciPolicyMatchesCurrent(ci, request.review_config_id, request.policy_digest);
       const base = {
         repositoryId: request.repository_id,

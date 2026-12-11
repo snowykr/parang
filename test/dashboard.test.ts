@@ -838,7 +838,7 @@ test("Overview omits routine queue and publication descriptions, keeping badges 
       item: {
         ...overviewTestIdentity(9),
         kind: "CI_BLOCKED",
-        lane: "Queued",
+        lane: "Inactive",
         tag: "CI BLOCKED",
         copy: "CI checks are not authorized for review.",
         ciStatus: "FAILED",
@@ -851,7 +851,7 @@ test("Overview omits routine queue and publication descriptions, keeping badges 
   );
   app.preview.state.cards.splice(0, app.preview.state.cards.length, ...items);
   await app.client.refresh(true);
-  await app.click('#board button[aria-label="Show 2 more in Queued"]');
+  await app.click('#board button[aria-label="Show 1 more in Queued"]');
 
   for (const { item, badge, retryAt } of cases) {
     const card = overviewCard(app.document, "acme/overview", item.pullRequestNumber);
@@ -3482,7 +3482,7 @@ test("dashboard distinguishes observed terminal CI from an unobserved request", 
       cards: [
         {
           kind: "CI_BLOCKED",
-          lane: "Queued",
+          lane: "Inactive",
           tag: "CI BLOCKED",
           copy: "CI checks are not authorized for review.",
           ciStatus: "FAILED",
