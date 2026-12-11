@@ -115,7 +115,8 @@ function installSelectOutside() {
   document.addEventListener('pointerup', (event) => {
     if (selectTouch?.pointerId === event.pointerId) {
       clearTimeout(selectTouchTimer);
-      selectTouchTimer = setTimeout(clearSelectTouch, 0);
+      // Allow delayed compatibility clicks (traditionally up to 300–350ms) after touch release.
+      selectTouchTimer = setTimeout(clearSelectTouch, 500);
     }
   });
   document.addEventListener('pointercancel', (event) => {

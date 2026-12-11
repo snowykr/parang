@@ -255,6 +255,7 @@ test("touch focus changes cannot dismiss a select before its option click", asyn
   const option = menu.querySelector<HTMLButtonElement>('[data-value="asc"]')!;
   pointer(option, "pointerdown");
   pointer(option, "pointerup");
+  await new Promise((resolve) => setTimeout(resolve, 30));
   ancestor.dispatchEvent(new app.window.Event("focusin", { bubbles: true }));
   expect(menu.hidden).toBe(false);
   option.click();
@@ -274,13 +275,13 @@ test("touch focus changes cannot dismiss a select before its option click", asyn
   ancestor.dispatchEvent(new app.window.Event("focusin", { bubbles: true }));
   expect(menu.hidden).toBe(false);
   pointer(menu, "pointercancel");
-  focusOutside();
+  ancestor.dispatchEvent(new app.window.Event("focusin", { bubbles: true }));
   expect(menu.hidden).toBe(true);
 
   trigger.click();
   pointer(menu.querySelector('[data-value="desc"]')!, "pointerdown");
   pointer(menu, "pointerup");
-  await new Promise((resolve) => setTimeout(resolve, 10));
+  await new Promise((resolve) => setTimeout(resolve, 550));
   ancestor.dispatchEvent(new app.window.Event("focusin", { bubbles: true }));
   expect(menu.hidden).toBe(true);
 
