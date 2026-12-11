@@ -92,7 +92,7 @@ import {
   UnresolvedPostSettleError,
   WAITING_MERGEABILITY_MAX_AGE_MS,
 } from "./repository-types.js";
-import { checkoutPolicyBlockCustodySql } from "./schema.js";
+import { checkoutPolicyBlockCustodySql, REMOTE_FAILURE_REASONS, REMOTE_FAILURE_STAGES } from "./schema.js";
 
 export type NegativeComputeOutcome =
   | { readonly kind: "checkout_policy_blocked"; readonly checkoutPolicyBlock: CheckoutPolicyBlock }
@@ -306,6 +306,8 @@ type DashboardJobRow = {
   publication_state: PublicationIntentState | null;
 };
 type DashboardReviewExecutionRow = {
+  first_failure_stage: string | null;
+  first_failure_reason: string | null;
   job_id: string;
   environment_id: string | null;
   environment_label: string | null;
@@ -331,6 +333,8 @@ type DashboardReviewExecutionRow = {
  */
 const RATE_LIMIT_DEFERRAL_CODES: readonly string[] = ["github_rate_limited", "github_identity_unavailable"];
 type DashboardCardJobRow = {
+  first_failure_stage: string | null;
+  first_failure_reason: string | null;
   checkout_policy_blocked: number;
   blocked_checkout_policy_digest: string | null;
   blocked_notice_state: CheckoutPolicyNoticeState | null;
@@ -2772,6 +2776,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       jobs.head_sha, jobs.base_sha, jobs.review_config_id, jobs.state, jobs.priority,
       jobs.requested_at, jobs.started_at, jobs.finished_at, jobs.error,
       card_run.started_at AS run_started_at, card_run.finished_at AS run_finished_at,
+      first_failure.stage AS first_failure_stage, first_failure.reason AS first_failure_reason,
       jobs.completion_code, jobs.retry_not_before, jobs.evidence_epoch,
       jobs.request_epoch, jobs.ci_fingerprint, jobs.policy_digest, jobs.observed_description_digest, jobs.projection_digest, jobs.ci_snapshot_id, jobs.request_authority,
       jobs.claim_token, jobs.lease_expires_at,
@@ -2835,6 +2840,7 @@ export class RepositoryWork extends RepositoryLifecycle {
             OR (jobs.state <> 'RUNNING' AND julianday(runs.started_at) >= julianday(jobs.requested_at)))
         ORDER BY runs.attempt DESC LIMIT 1
       )
+      LEFT JOIN remote_attempt_first_failures AS first_failure ON first_failure.run_id = card_run.id
       -- For a running job, card_run already matches the claim and both epochs.
       -- The reservation identifies placement before native execution starts.
       LEFT JOIN compute_environment_reservations AS placement
@@ -3179,6 +3185,9 @@ export class RepositoryWork extends RepositoryLifecycle {
         ...(job.evidence_epoch === null ? {} : { evidenceEpoch: job.evidence_epoch }),
         ...actionFields(job),
         ...(job.publication_state === null ? {} : { publicationState: job.publication_state }),
+        ...(job.first_failure_stage === null || job.first_failure_reason === null
+          ? {}
+          : { firstFailure: { stage: job.first_failure_stage, reason: job.first_failure_reason } }),
         ...(job.error === null ? {} : { error: job.error }),
       };
     };
@@ -3234,6 +3243,9 @@ export class RepositoryWork extends RepositoryLifecycle {
         ...(job.request_epoch === null ? {} : { requestEpoch: job.request_epoch }),
         ...(job.evidence_epoch === null ? {} : { evidenceEpoch: job.evidence_epoch }),
         ...actionFields(job),
+        ...(job.first_failure_stage === null || job.first_failure_reason === null
+          ? {}
+          : { firstFailure: { stage: job.first_failure_stage, reason: job.first_failure_reason } }),
         ...(job.checkout_policy_blocked === 1 || job.error === null ? {} : { error: job.error }),
         ...(job.publication_state === null ? {} : { publicationState: job.publication_state }),
       };
@@ -4832,6 +4844,25 @@ export class RepositoryWork extends RepositoryLifecycle {
       .run(reason, timestamp, timestamp, id);
   }
 
+  /** Record only fixed controller-authored codes against the exact run, once. */
+  recordRemoteAttemptFirstFailure(jobId: string, runId: string, phase: unknown, reason: unknown): boolean {
+    const stage =
+      typeof phase === "string" && (REMOTE_FAILURE_STAGES as readonly string[]).includes(phase) ? phase : "unknown";
+    const safeReason =
+      typeof reason === "string" && (REMOTE_FAILURE_REASONS as readonly string[]).includes(reason)
+        ? reason
+        : "other_failure";
+    return (
+      this.database.sqlite
+        .query(`INSERT INTO remote_attempt_first_failures (run_id, stage, reason, recorded_at)
+      SELECT runs.id, ?, ?, ? FROM review_runs runs
+      JOIN compute_environment_reservations reservation ON reservation.claim_token = runs.id AND reservation.job_id = runs.job_id
+      WHERE runs.id = ? AND runs.job_id = ?
+        AND NOT EXISTS (SELECT 1 FROM remote_attempt_first_failures WHERE run_id = runs.id)`)
+        .run(stage, safeReason, now(), runId, jobId).changes === 1
+    );
+  }
+
   /** Actual durable attempts, independent of controller sessions and mutable review snapshots. */
   dashboardReviewExecutions(): readonly DashboardReviewExecution[] {
     const rows = this.database.sqlite
@@ -4845,6 +4876,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         runs.attempt, CASE WHEN ${publicCheckoutPolicyBlockedRunSql("runs")} THEN 'BLOCKED' ELSE runs.state END AS state,
         runs.started_at, runs.finished_at,
         runs.outcome_kind, runs.outcome_code, runs.error, runs.detail_json,
+        first_failure.stage AS first_failure_stage, first_failure.reason AS first_failure_reason,
         CASE WHEN runs.state = 'RUNNING' AND jobs.state = 'RUNNING'
           AND runs.id = jobs.claim_token AND runs.evidence_epoch = jobs.evidence_epoch
           AND runs.request_epoch IS jobs.request_epoch AND runs.ci_fingerprint IS jobs.ci_fingerprint
@@ -4854,6 +4886,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       JOIN repositories ON repositories.id = jobs.repository_id
       LEFT JOIN review_checkout_policy_blocks_v1 AS blocked_history ON blocked_history.run_id = runs.id
       LEFT JOIN compute_environments AS environments ON environments.id = runs.environment_id
+      LEFT JOIN remote_attempt_first_failures AS first_failure ON first_failure.run_id = runs.id
       ORDER BY CASE runs.state WHEN 'RUNNING' THEN 0 ELSE 1 END,
         runs.started_at DESC, runs.job_id, runs.attempt DESC
       LIMIT ${DASHBOARD_JOB_LIMIT}`)
@@ -4883,6 +4916,9 @@ export class RepositoryWork extends RepositoryLifecycle {
         startedAt: row.started_at,
         ...(row.finished_at === null ? {} : { finishedAt: row.finished_at }),
         cancellable: row.cancellable === 1,
+        ...(row.first_failure_stage === null || row.first_failure_reason === null
+          ? {}
+          : { firstFailure: { stage: row.first_failure_stage, reason: row.first_failure_reason } }),
         ...dashboardExecutionDiagnosis(row),
         ...(result === undefined ? {} : { result, summary: "Review submitted to GitHub." }),
       };

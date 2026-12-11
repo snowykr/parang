@@ -910,6 +910,11 @@ export interface DashboardWaitingCi {
 }
 export type CompletedReviewStatus = "RESOLVED" | "STALE" | "MERGED";
 export type CompletedReviewState = "APPROVED" | "CHANGES_REQUESTED" | "COMMENTED";
+/** Allowlisted first failure for one execution, independent of its eventual disposition. */
+export interface DashboardFirstFailure {
+  readonly stage: string;
+  readonly reason: string;
+}
 /** Public per-attempt execution history; no claim or controller-session authority. */
 export interface DashboardReviewExecution {
   readonly jobId: string;
@@ -927,6 +932,7 @@ export interface DashboardReviewExecution {
   readonly finishedAt?: string;
   readonly cancellable: boolean;
   readonly outcomeCode?: string;
+  readonly firstFailure?: DashboardFirstFailure;
   readonly summary: string;
   readonly result?: {
     readonly reviewState: CompletedReviewState;
@@ -981,6 +987,8 @@ export interface DashboardCardBase {
   readonly unresolvedPost?: boolean;
   /** Durable publication boundary state, when publication rather than request admission owns the card. */
   readonly publicationState?: PublicationIntentState;
+  /** First failure of the displayed attempt, absent when not recorded. */
+  readonly firstFailure?: DashboardFirstFailure;
 }
 
 /** A PR notice shows at most this many failing check names, each at most this many characters. */

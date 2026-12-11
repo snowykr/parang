@@ -1325,9 +1325,14 @@ for (const ackType of ["cancel_ack", "start_ack"] as const) {
   }
 }
 
-test.skipIf(process.platform !== "linux").each([true, false])(
-  "real resident prestart drain converges safely with admission capability=%s",
-  async (capable) => {
+test.skipIf(process.platform !== "linux").each([
+  [true, "live"],
+  [false, "live"],
+  [true, "held custody"],
+  [true, "expired lease"],
+] as const)(
+  "real resident prestart drain converges safely with admission capability=%s and %s",
+  async (capable, authority) => {
     const { acquireNativeFileLock } = await import("../src/runtime/native-child-process.js");
     const { createAgentReviewExecutor } = await import("../src/runtime/agent-review-execution.js");
     const original = await runningAttempt({}, false);
@@ -1404,6 +1409,30 @@ test.skipIf(process.platform !== "linux").each([true, false])(
     database.sqlite
       .query("UPDATE review_runs SET ci_fingerprint=? WHERE id='attempt'")
       .run(ci.authorization_fingerprint);
+    const custody = new RemoteWorktreeCustody(database);
+    if (authority === "held custody") {
+      expect(
+        custody.recordHeld(
+          {
+            version: 1,
+            type: "worktree_custody",
+            environmentId: "remote",
+            agentIncarnation: "incarnation",
+            attemptId: "attempt",
+            descriptorDigest: start.descriptorDigest,
+            markerDigest: "c".repeat(64),
+            workspaceRoot: "/authenticated/workspaces",
+            checkoutName: "attempt",
+            drained: false,
+          },
+          "attempt",
+          "incarnation",
+        ),
+      ).toBeTrue();
+    }
+    if (authority === "expired lease")
+      database.sqlite.query("UPDATE review_jobs SET lease_expires_at=? WHERE id='job'").run("2000-01-01T00:00:00.000Z");
+    const retryEligible = capable && authority === "live";
     const identity = { attemptId: "attempt", descriptorDigest: start.descriptorDigest };
     const controller = fixture({
       // Keep the claim current to model an attached owner; no validator task is restored by this fixture.
@@ -1447,20 +1476,21 @@ test.skipIf(process.platform !== "linux").each([true, false])(
       if (inventory?.type !== "reconcile_ack") throw new Error("Missing resident inventory");
       expect(inventory.attempts[0]?.admissionReceipt?.decision).toBe(capable ? "never_admit" : undefined);
       expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id='job'").get()).toEqual({
-        state: capable ? "QUEUED" : "FAILED",
+        state: retryEligible ? "QUEUED" : "FAILED",
       });
       expect(database.sqlite.query("SELECT * FROM remote_prestart_admission_receipts").all()).toHaveLength(
-        capable ? 1 : 0,
+        retryEligible ? 1 : 0,
       );
+      if (authority === "held custody") expect(custody.listHeld()).toMatchObject([{ state: "HELD" }]);
       expect(database.sqlite.query("SELECT * FROM compute_reservation_drains").all()).toHaveLength(1);
       expect(executions).toBe(0);
       transport!.emit(inventory);
       await Bun.sleep(20);
       expect(database.sqlite.query("SELECT * FROM remote_prestart_admission_receipts").all()).toHaveLength(
-        capable ? 1 : 0,
+        retryEligible ? 1 : 0,
       );
       expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id='job'").get()).toEqual({
-        state: capable ? "QUEUED" : "FAILED",
+        state: retryEligible ? "QUEUED" : "FAILED",
       });
     } finally {
       await controller.manager.stop();

@@ -1,4 +1,38 @@
-export const SCHEMA_VERSION = 112;
+export const SCHEMA_VERSION = 113;
+
+export const REMOTE_FAILURE_STAGES = ["unknown", "inventory", "bundle", "source_ack", "start_ack", "running"] as const;
+export const REMOTE_FAILURE_REASONS = [
+  "coordinator_stop",
+  "attempt_deadline",
+  "reconnect_grace_expired",
+  "attempt_signal_aborted",
+  "remote_not_started",
+  "remote_no_result",
+  "heartbeat_lease_expired",
+  "heartbeat_revoked",
+  "descriptor_failed",
+  "descriptor_fence_lost",
+  "assignment_unavailable",
+  "claim_lost",
+  "source_native_drain_unresolved",
+  "source_response_timeout",
+  "dispatch_failed",
+  "attachment_removed",
+  "operator_probe",
+  "attachment_liveness_timeout",
+  "attachment_setup_failed",
+  "journal_reconcile_failed",
+  "host_key_rejected",
+  "agent_incompatible",
+  "custody_release_failed",
+  "authorization_write_failed",
+  "attachment_eof",
+  "attachment_write_failed",
+  "attachment_protocol_failed",
+  "attachment_disconnected",
+  "manager_detach",
+  "other_failure",
+] as const;
 export const COMPUTE_ENVIRONMENT_SCHEMA_VERSION = 106;
 
 // NEW is a notice row. Attachment is permitted only while its new receipt's
@@ -4248,6 +4282,24 @@ CREATE TRIGGER remote_prestart_admission_receipts_no_update BEFORE UPDATE ON rem
 BEGIN SELECT RAISE(ABORT, 'prestart admission receipt is immutable'); END;
 CREATE TRIGGER remote_prestart_admission_receipts_no_delete BEFORE DELETE ON remote_prestart_admission_receipts
 BEGIN SELECT RAISE(ABORT, 'prestart admission receipt is immutable'); END;
+`,
+  },
+  {
+    version: 113,
+    sql: `
+CREATE TABLE remote_attempt_first_failures (
+  run_id TEXT PRIMARY KEY REFERENCES review_runs(id) ON DELETE RESTRICT,
+  stage TEXT NOT NULL CHECK (stage IN (${REMOTE_FAILURE_STAGES.map((stage) => `'${stage}'`).join(",")})),
+  reason TEXT NOT NULL CHECK (reason IN (${REMOTE_FAILURE_REASONS.map((reason) => `'${reason}'`).join(",")})),
+  recorded_at TEXT NOT NULL CHECK (julianday(recorded_at) IS NOT NULL)
+);
+CREATE TRIGGER remote_attempt_first_failures_no_replace BEFORE INSERT ON remote_attempt_first_failures
+WHEN EXISTS (SELECT 1 FROM remote_attempt_first_failures WHERE run_id=NEW.run_id)
+BEGIN SELECT RAISE(ABORT, 'first failure is immutable'); END;
+CREATE TRIGGER remote_attempt_first_failures_no_update BEFORE UPDATE ON remote_attempt_first_failures
+BEGIN SELECT RAISE(ABORT, 'first failure is immutable'); END;
+CREATE TRIGGER remote_attempt_first_failures_no_delete BEFORE DELETE ON remote_attempt_first_failures
+BEGIN SELECT RAISE(ABORT, 'first failure is immutable'); END;
 `,
   },
 ];

@@ -12,7 +12,7 @@ Overview에서 **Manage workers**를 열고 원하는 워커의 **Edit environme
 
 ## 원격 시작 전 재시도
 
-안전하게 확인된 원격 시도가 재시도를 기다리는 동안 `parang review show`와 `parang review status`는 고정 완료 코드 `remote_not_started` 또는 `remote_drained_without_result`를, 재시도 한도를 소진하면 `remote_prestart_retry_exhausted`를 표시할 수 있습니다. 재시도는 리뷰 실행이나 게시의 증거가 아닙니다. 이 코드는 기록된 결과만 나타내며 원래 전송 단계와 진단 내용은 이 경로에서 제공되지 않습니다. 제어 화면은 허용된 코드만 노출하고 임의의 워커 오류나 진단 내용을 노출하지 않습니다. 결과가 없다는 것만으로 실행 여부가 불확실한 시도가 안전해지는 것은 아닙니다.
+안전하게 확인된 원격 시도가 재시도를 기다리는 동안 `parang review show`와 `parang review status`는 고정 완료 코드 `remote_not_started` 또는 `remote_drained_without_result`를, 재시도 한도를 소진하면 `remote_prestart_retry_exhausted`를 표시할 수 있습니다. 재시도는 리뷰 실행이나 게시의 증거가 아닙니다. 이 코드는 기록된 결과만 나타냅니다. Overview의 Ready/Inactive 카드와 Reviews 실행 이력에는 표시된 시도의 최초 장애 단계와 제한된 사유가 최종 결과와 별도로 표시됩니다. 오래된 기록을 포함해 최초 장애 정보가 없으면 unknown으로 표시하며 추정하지 않습니다. 이 정보는 최종 처리 결과나 실행·게시를 증명하지 않습니다. 제어 화면은 허용된 코드만 노출하고 임의의 워커 오류나 인증 정보를 노출하지 않습니다. 결과가 없다는 것만으로 실행 여부가 불확실한 시도가 안전해지는 것은 아닙니다.
 
 ## 체크아웃 정책 차단
 

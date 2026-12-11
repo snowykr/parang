@@ -167,7 +167,9 @@ export function startReviewWorkerLifecycle(
                         ? repositories.heartbeatReviewJob(job.id, job.claimToken!)
                         : repositories.hasLiveReviewClaim(job.id, job.claimToken!)
                           ? "renewed"
-                          : "expired";
+                          : repositories.hasCurrentReviewClaim(job.id, job.claimToken!)
+                            ? "expired"
+                            : "revoked";
                     if (renew() !== "renewed") {
                       if (local && !job.publicationOnly)
                         repositories.computeEnvironments.releaseReservation(job.claimToken, "drained");

@@ -2069,6 +2069,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     task.firstFailure = true;
     const session = this.findSession(task.input.environmentId, task.input.attemptId);
     this.options.logAttemptEvent("compute_attempt_first_failure", {
+      jobId: task.input.jobId,
       attemptId: task.input.attemptId,
       environmentId: task.input.environmentId,
       attachment: session?.attachment,

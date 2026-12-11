@@ -503,6 +503,9 @@ function projectDashboardExecution(session: DashboardReviewExecution): Dashboard
     cancellable: session.cancellable,
     summary: session.summary,
     ...(session.outcomeCode === undefined ? {} : { outcomeCode: session.outcomeCode }),
+    ...(session.firstFailure === undefined
+      ? {}
+      : { firstFailure: { stage: session.firstFailure.stage, reason: session.firstFailure.reason } }),
     ...(session.result === undefined
       ? {}
       : {

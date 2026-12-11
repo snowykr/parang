@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 
 import { dispatchDaemonWebhook } from "../src/cli/main.js";
 import { policyReviewConfigId } from "../src/cli/policy-identity.js";
@@ -15,7 +16,7 @@ import {
   type TypedLimitationV1,
 } from "../src/storage/repository-types.js";
 import type { CiObservation } from "../src/workers/ci-gate.js";
-import { processCiObservation } from "../src/workers/ci-gate.js";
+import { persistCiObservationSnapshot, processCiObservation } from "../src/workers/ci-gate.js";
 import { runOneReview } from "../src/workers/scheduler.js";
 import { markLocalReady, setLocalLaneLimit } from "./fixtures/compute-environment.js";
 import { activeReviewJobs, seedRepositories } from "./fixtures/repositories.js";
@@ -1139,6 +1140,94 @@ test("an operator stop blocks CI rediscovery of the stopped head; a later head i
     const admitted = processCiObservation(repositories, newer).job;
     expect(admitted).toMatchObject({ headSha: newerHead, state: "QUEUED" });
     expect(repositories.claimNextReviewJob()).toMatchObject({ id: admitted!.id, headSha: newerHead });
+    expect(repositories.claimNextReviewJob()).toBeNull();
+  } finally {
+    database.close();
+  }
+});
+
+test("normal CI rediscovery admits a successor after a superseded prestart cancellation", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const store = repositories.computeEnvironments;
+    const remote = store.add({ label: "Remote", connection: { host: "fixture" } });
+    const encoded = Buffer.concat([Buffer.from("0000000b7373682d6564323535313900000020", "hex"), Buffer.alloc(32, 1)]);
+    const key = {
+      publicKey: `ssh-ed25519 ${encoded.toString("base64")}`,
+      fingerprint: `SHA256:${createHash("sha256").update(encoded).digest("base64").replace(/=+$/, "")}`,
+    };
+    expect(store.recordHostKeyCandidate(remote.id, remote.revision, key)).toBeTrue();
+    const ready = store.approveHostKey(remote.id, remote.revision, key.fingerprint);
+    expect(
+      store.recordObservation(ready.id, {
+        configurationRevision: ready.revision,
+        agentId: "agent",
+        agentIncarnation: "boot",
+        status: "ready",
+        ready: true,
+        compatible: true,
+        reconciled: true,
+        heartbeatAt: new Date().toISOString(),
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      }),
+    ).toBeTrue();
+    repositories.upsertRepository({ ...repository, requirePassedCi: true });
+    const requestEpoch = "2026-08-20T00:00:00.000Z";
+    repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha,
+      source: "poll",
+      requestedAt: requestEpoch,
+      requestEpoch,
+    });
+    const original = sealedCiObservation(repositories, "PASSED", { reviewRequestAt: requestEpoch });
+    expect(processCiObservation(repositories, original).job).not.toBeNull();
+    const job = repositories.claimNextReviewJob();
+    if (!job?.claimToken || !job.environmentId) throw new Error("expected claimed review");
+    const descriptorDigest = "d".repeat(64);
+    expect(
+      repositories.computeEnvironments.transitionReservation(job.claimToken, "RESERVED", "DISPATCHING", {
+        descriptorDigest,
+        agentId: "agent",
+        agentIncarnation: "boot",
+      }),
+    ).toBeTrue();
+    const proof = {
+      claimToken: job.claimToken,
+      attemptId: job.claimToken,
+      jobId: job.id,
+      environmentId: job.environmentId,
+      agentId: "agent",
+      agentIncarnation: "boot",
+      descriptorDigest,
+      evidence: "not_started" as const,
+      noResult: true,
+    };
+    expect(
+      repositories.convergeRemoteReviewDrain({
+        ...proof,
+        admissionReceipt: { ...proof, decision: "never_admit", closedNoResult: true },
+      }),
+    ).toBeTrue();
+    expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(job.id)).toEqual({ state: "QUEUED" });
+    const changed = { ...original, ciFingerprint: "f".repeat(64) };
+    expect(persistCiObservationSnapshot(repositories, changed)).toBeDefined();
+    database.sqlite
+      .query("UPDATE review_jobs SET retry_not_before=? WHERE id=?")
+      .run("2000-01-01T00:00:00.000Z", job.id);
+    expect(repositories.claimNextReviewJob()).toBeNull();
+    expect(database.sqlite.query("SELECT state,completion_code FROM review_jobs WHERE id=?").get(job.id)).toEqual({
+      state: "CANCELLED",
+      completion_code: "superseded_evidence_epoch",
+    });
+    const successor = processCiObservation(repositories, changed).job;
+    expect(successor).toMatchObject({ state: "QUEUED" });
+    const claimed = repositories.claimNextReviewJob();
+    expect(claimed?.evidenceEpoch).not.toBe(job.evidenceEpoch);
+    expect(claimed?.id).toBe(successor!.id);
     expect(repositories.claimNextReviewJob()).toBeNull();
   } finally {
     database.close();

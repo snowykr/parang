@@ -593,7 +593,7 @@ describe("checkout-policy notice atomic admission", () => {
   });
 
   test("migration 99 preserves 98 and does not backfill genuine historical blocks or generic failures", () => {
-    expect(SCHEMA_VERSION).toBe(112);
+    expect(SCHEMA_VERSION).toBe(113);
     const migration98 = migrations.find((migration) => migration.version === 98);
     const migration99 = migrations.find((migration) => migration.version === 99);
     expect(migration98?.sql).toContain("CREATE TABLE review_checkout_policy_blocks_v1");

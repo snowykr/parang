@@ -8488,6 +8488,77 @@ function claimRemoteDrainFixture(database: ParangDatabase, beforeClaim?: (reposi
   return { repositories, store, job, proof };
 }
 
+test("remote first failure is immutable, bounded, and projected for its exact run", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const { repositories, job, proof } = claimRemoteDrainFixture(database);
+    expect(
+      repositories.recordRemoteAttemptFirstFailure("wrong-job", job.claimToken, "inventory", "source_response_timeout"),
+    ).toBeFalse();
+    expect(
+      repositories.recordRemoteAttemptFirstFailure(job.id, job.claimToken, "inventory", "source_response_timeout"),
+    ).toBeTrue();
+    expect(
+      repositories.recordRemoteAttemptFirstFailure(job.id, job.claimToken, "running", "remote_no_result"),
+    ).toBeFalse();
+    const firstFailure = { stage: "inventory", reason: "source_response_timeout" };
+    expect(repositories.dashboardReviewExecutions()).toContainEqual(
+      expect.objectContaining({ jobId: job.id, firstFailure }),
+    );
+    const admissionReceipt = {
+      attemptId: proof.attemptId,
+      descriptorDigest: proof.descriptorDigest,
+      environmentId: proof.environmentId,
+      agentId: proof.agentId,
+      agentIncarnation: proof.agentIncarnation,
+      decision: "never_admit" as const,
+      closedNoResult: true,
+    };
+    expect(repositories.convergeRemoteReviewDrain({ ...proof, evidence: "not_started", admissionReceipt })).toBeTrue();
+    expect(repositories.dashboardStatus().cards).toContainEqual(
+      expect.objectContaining({ jobId: job.id, firstFailure }),
+    );
+    expect(repositories.dashboardReviewExecutions()).toContainEqual(
+      expect.objectContaining({ jobId: job.id, firstFailure, outcomeCode: "remote_not_started" }),
+    );
+    expect(() =>
+      database.sqlite.query("UPDATE remote_attempt_first_failures SET reason='remote_no_result'").run(),
+    ).toThrow();
+    expect(() => database.sqlite.query("DELETE FROM remote_attempt_first_failures").run()).toThrow();
+    expect(() =>
+      database.sqlite
+        .query("INSERT OR REPLACE INTO remote_attempt_first_failures VALUES (?, 'inventory', 'remote_no_result', ?)")
+        .run(job.claimToken, new Date().toISOString()),
+    ).toThrow();
+    database.sqlite
+      .query("UPDATE review_jobs SET retry_not_before=? WHERE id=?")
+      .run("2000-01-01T00:00:00.000Z", job.id);
+    const successor = repositories.claimNextReviewJob();
+    if (!successor?.claimToken) throw new Error("Expected a new attempt");
+    const executions = repositories.dashboardReviewExecutions().filter((run) => run.jobId === job.id);
+    expect(executions.find((run) => run.attempt === 1)?.firstFailure).toEqual(firstFailure);
+    expect(executions.find((run) => run.attempt === 2)?.firstFailure).toBeUndefined();
+  } finally {
+    database.close();
+  }
+});
+
+test("remote first failure does not persist arbitrary diagnostics", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const { repositories, job } = claimRemoteDrainFixture(database);
+    expect(
+      repositories.recordRemoteAttemptFirstFailure(job.id, job.claimToken, "secret phase", "private diagnostic"),
+    ).toBeTrue();
+    expect(database.sqlite.query("SELECT stage,reason FROM remote_attempt_first_failures").get()).toEqual({
+      stage: "unknown",
+      reason: "other_failure",
+    });
+  } finally {
+    database.close();
+  }
+});
+
 test.each([
   "not_started",
   "supervisor_drained",
