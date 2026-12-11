@@ -12,6 +12,7 @@ import type { Repositories, ReviewJob } from "../../storage/repositories.js";
 import {
   type CompletedReviewObservation,
   type PendingCiObservation,
+  RepositoryPausedError,
   WAITING_MERGEABILITY_POLL_CYCLE_SIZE,
   WAITING_MERGEABILITY_POLL_INTERVAL_MS,
   type WaitingMergeabilityAuthority,
@@ -1384,6 +1385,7 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
       runtime.metrics?.webhookEvent(webhook.event, "duplicate");
     return;
   }
+  let webhookAuthority: { readonly id: string; readonly revision: number | undefined } | undefined;
   try {
     await withWebhookClaimHeartbeat(
       repositories,
@@ -1485,6 +1487,7 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
             repositories.markWebhookProcessed(webhook.deliveryId, claimToken);
             return;
           }
+          webhookAuthority = { id: repository.id, revision: repository.managementRevision };
           const action = webhookAction;
           const invalidate = action === "closed" || action === "converted_to_draft";
           const check = invalidate
@@ -1724,13 +1727,19 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
             webhookRefreshStates.set(runtime as object, state);
             const key = `${repository.id}:${check.headSha.toLowerCase()}`;
             const existing = state.pending.get(key);
+            if (existing && existing.managementRevision !== repository.managementRevision) {
+              const timer = state.timers.get(key);
+              if (timer !== undefined) clearTimeout(timer);
+              state.timers.delete(key);
+              state.pending.delete(key);
+            }
             const candidate = repositories
               .listPendingCiObservations()
               .find(
                 (entry) =>
                   entry.repositoryId === repository.id && entry.headSha.toLowerCase() === check.headSha.toLowerCase(),
               );
-            if (!existing && candidate) {
+            if (!state.pending.has(key) && candidate) {
               if (state.pending.size >= 256) {
                 const oldest = state.pending.keys().next().value as string | undefined;
                 if (oldest !== undefined) {
@@ -1821,6 +1830,13 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
       },
     );
   } catch (error) {
+    if (error instanceof RepositoryPausedError && webhookAuthority && error.repositoryId === webhookAuthority.id) {
+      const current = repositories.getRepository(webhookAuthority.id);
+      if (!current || current.managed === false || current.managementRevision !== webhookAuthority.revision) {
+        repositories.markWebhookProcessed(webhook.deliveryId, claimToken);
+        return;
+      }
+    }
     if (!(error instanceof WebhookClaimLostError))
       repositories.releaseWebhookDeliveryClaim(webhook.deliveryId, claimToken);
     const classified = classifyGhError(error);

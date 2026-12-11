@@ -481,6 +481,10 @@ export function createReviewIngress(
       assertManagement();
       const headSha = explicit?.headSha ?? discovered?.headSha;
       if (headSha === undefined) return undefined;
+      // Generic exact-head ingress is assignment-only. Self-review has a
+      // separate principal and policy-bound admission path in discovery.
+      if (intent.headSha !== undefined && (discovered?.requestAuthority !== "assignment" || !discovered.requestEpoch))
+        return undefined;
       const observation = await runtime.refreshCi(
         policyRepository(repository),
         intent.pullRequestNumber,
@@ -509,6 +513,8 @@ export function createReviewIngress(
         observation.repositoryId !== repository.id ||
         observation.pullRequestNumber !== intent.pullRequestNumber ||
         observation.headSha.toLowerCase() !== headSha.toLowerCase() ||
+        (intent.headSha !== undefined &&
+          (observation.requestAuthority !== "assignment" || observation.requestEpoch !== discovered?.requestEpoch)) ||
         (intent.headSha !== undefined &&
           requiresPassedCi(repository) &&
           !observation.running &&
@@ -549,6 +555,9 @@ export function createReviewIngress(
         return true;
       });
       if (!retained) return undefined;
+      const requestEpoch =
+        manualRequestAt === undefined ? discovered?.requestEpoch : new Date(manualRequestAt).toISOString();
+      if (!requestEpoch) return undefined;
       return {
         repositoryId: repository.id,
         ...(repository.managementRevision === undefined ? {} : { managementRevision: repository.managementRevision }),
@@ -559,7 +568,7 @@ export function createReviewIngress(
         presetId: repository.reviewConfigId,
         pullRequestUrl: intent.pullRequestUrl,
         requestAuthority: intent.headSha === undefined ? "manual" : "assignment",
-        ...(manualRequestAt === undefined ? {} : { requestEpoch: new Date(manualRequestAt).toISOString() }),
+        requestEpoch,
         observedDescriptionDigest,
         projectionDigest,
         intentProjection,
@@ -575,6 +584,8 @@ export function createReviewIngress(
         const current = repositories.getRepository(request.repositoryId);
         if (!current || current.managed === false || current.managementRevision !== request.managementRevision)
           throw new RepositoryPausedError(request.repositoryId);
+        if (request.requestAuthority === "assignment" && (!current.enabled || current.listed === false))
+          throw new ReviewIngressQueueRefused();
         // An operator's manual request is answered by a review of this head
         // and base that is already queued or running; otherwise it starts a
         // new one (releasing an operator stop, as Retry does) unless a review
@@ -588,6 +599,18 @@ export function createReviewIngress(
             request.baseSha,
           );
           if (disposition.outcome !== "admit") return disposition;
+        }
+        if (request.requestAuthority === "assignment") {
+          if (!request.requestEpoch) throw new ReviewIngressQueueRefused();
+          repositories.upsertReviewRequest({
+            repositoryId: request.repositoryId,
+            pullRequestNumber: request.pullRequestNumber,
+            headSha: request.headSha,
+            requestAuthority: "assignment",
+            requestEpoch: request.requestEpoch,
+            requestedAt: request.requestEpoch,
+            source: "poll",
+          });
         }
         const job = repositories.enqueueReviewForPassedHead(
           request.repositoryId,

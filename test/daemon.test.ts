@@ -2976,6 +2976,86 @@ test.each(
   }
 });
 
+test.each([
+  "self",
+  "self-disabled-during-ci",
+  "assignment",
+  "unassigned",
+] as const)("exact webhook fallback preserves authenticated %s authority", async (mode) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = { ...repository, externalId: "acme/widget", requirePassedCi: false, autoSelfReview: true };
+    repositories.upsertRepository(configured);
+    const epoch = "2026-08-25T00:00:00.000Z";
+    const selfEpoch = makeAutoSelfReviewEpoch({
+      host: "github.com",
+      userId: "123",
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha,
+    });
+    const authority = mode === "assignment" || mode === "self-disabled-during-ci" ? "assignment" : "auto_self";
+    let refreshes = 0;
+    const identity = { headSha, baseSha, ...reviewDescriptionIdentity, intentProjection: reviewDescription.projection };
+    const ingress = createReviewIngress(
+      repositories,
+      {
+        discoverOpenPullRequests: async () =>
+          mode === "unassigned"
+            ? []
+            : [
+                {
+                  ...identity,
+                  repositoryId: repository.id,
+                  pullRequestNumber: 7,
+                  status: "PENDING" as const,
+                  requestAuthority: authority,
+                  requestEpoch: authority === "assignment" ? epoch : selfEpoch,
+                  autoSelfReviewUserId: "123",
+                  autoSelfReviewHost: "github.com",
+                },
+              ],
+        refreshCi: async () => {
+          refreshes++;
+          if (mode === "self-disabled-during-ci")
+            repositories.upsertRepository({ ...configured, autoSelfReview: false });
+          return {
+            ...identity,
+            repositoryId: repository.id,
+            pullRequestNumber: 7,
+            reviewConfigId: repository.reviewConfigId,
+            policyDigest: repository.policyDigest,
+            status: "PASSED" as const,
+            requestAuthority: mode === "self-disabled-during-ci" ? "auto_self" : authority,
+            requestEpoch:
+              mode === "self-disabled-during-ci" ? selfEpoch : authority === "assignment" ? epoch : selfEpoch,
+          };
+        },
+      } as never,
+      repository.policyDigest,
+    );
+    const manual = manualGitHubReviewIntent("https://github.com/acme/widget/pull/7", "sender", ingress.targets);
+    const result = await ingress.reviews.dispatch({
+      ...manual,
+      source: "github_webhook",
+      dedupeKey: `webhook-${mode}`,
+      headSha,
+      baseSha,
+    });
+    expect(result).toBe(mode === "assignment" ? "accepted" : "stale");
+    const jobs = database.sqlite
+      .query<{ request_authority: string; request_epoch: string }, []>(
+        "SELECT request_authority, request_epoch FROM review_jobs",
+      )
+      .all();
+    expect(jobs).toEqual(mode === "assignment" ? [{ request_authority: "assignment", request_epoch: epoch }] : []);
+    expect(refreshes).toBe(mode === "assignment" || mode === "self-disabled-during-ci" ? 1 : 0);
+  } finally {
+    database.close();
+  }
+});
+
 test.each(
   (["assignment", "slack"] as const).flatMap((source) =>
     (
@@ -3011,12 +3091,21 @@ test.each(
     const runtime = {
       resolvePullRequest: async () => identity(),
       discoverOpenPullRequests: async () => [
-        { ...identity(), repositoryId: repository.id, pullRequestNumber: 7, status: "PASSED" as const },
+        {
+          ...identity(),
+          repositoryId: repository.id,
+          pullRequestNumber: 7,
+          status: "PASSED" as const,
+          requestAuthority: "assignment" as const,
+          requestEpoch: "2026-08-25T00:00:00.000Z",
+        },
       ],
       refreshCi: async () => ({
         ...identity(),
         repositoryId: repository.id,
         pullRequestNumber: 7,
+        requestAuthority: "assignment" as const,
+        requestEpoch: "2026-08-25T00:00:00.000Z",
         reviewConfigId: repository.reviewConfigId,
         policyDigest: repository.policyDigest,
         status: "PASSED" as const,

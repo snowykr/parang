@@ -39,6 +39,7 @@ import {
   type PublicationIntentV2Identity,
   publicationBodyDigestV2,
   publicationMarkerV2,
+  RepositoryPausedError,
   type ReviewCompletion,
   WAITING_MERGEABILITY_MAX_AGE_MS,
   type WaitingMergeabilityAuthority,
@@ -440,7 +441,7 @@ async function createProductionRoleRuntime(
     managementCurrent?: () => boolean,
   ): Promise<CoherentPullRequestObservation & { readonly mergeabilityObservedAt?: string }> => {
     const assertManagement = () => {
-      if (managementCurrent && !managementCurrent()) throw new Error("Repository management changed during discovery");
+      if (managementCurrent && !managementCurrent()) throw new RepositoryPausedError(repository.id);
     };
     const authority = captureQueuedCiRefreshAuthority(repository, pullRequestNumber, expectedHeadSha);
     const pr = { owner: repository.owner, repo: repository.name, number: pullRequestNumber };
@@ -3623,6 +3624,8 @@ async function createProductionRoleRuntime(
     refreshWaitingMergeability,
     discoverCompletedReviews,
     async resolvePullRequest(repository, pullRequestNumber) {
+      const managementCurrent = captureManagement(repository.id);
+      if (!managementCurrent()) throw new RepositoryPausedError(repository.id);
       if (repository.provider !== "github")
         throw new TypeError(`Unsupported production provider ${repository.provider}`);
       const durableRepository = options.repositories
@@ -3635,11 +3638,24 @@ async function createProductionRoleRuntime(
         repo: repository.name,
         number: pullRequestNumber,
       });
+      if (!managementCurrent()) throw new RepositoryPausedError(repository.id);
       if (initial.state !== "OPEN") return { closed: true } as const;
-      const coherent = await observeCoherentPullRequest(gateway, repository, pullRequestNumber, initial.headRefOid);
+      const coherent = await observeCoherentPullRequest(
+        gateway,
+        repository,
+        pullRequestNumber,
+        initial.headRefOid,
+        "fresh",
+        undefined,
+        managementCurrent,
+      );
+      if (!managementCurrent()) throw new RepositoryPausedError(repository.id);
       const pullRequest = coherent.pullRequest;
       if (pullRequest.state !== "OPEN") return { closed: true } as const;
-      options.repositories.recordPullRequestAuthor(repository.id, pullRequestNumber, pullRequest.authorLogin);
+      writeWhileManagementCurrent(repository.id, managementCurrent, () =>
+        options.repositories.recordPullRequestAuthor(repository.id, pullRequestNumber, pullRequest.authorLogin),
+      );
+      if (!managementCurrent()) throw new RepositoryPausedError(repository.id);
       return {
         headSha: pullRequest.headRefOid,
         baseSha: pullRequest.baseRefOid,

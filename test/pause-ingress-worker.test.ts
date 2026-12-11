@@ -260,6 +260,84 @@ test("a debounced check delivery cannot start work after pause and resume", asyn
   }
 });
 
+test("a post-resume check replaces only the stale debounce generation", async () => {
+  const database = new ParangDatabase(":memory:");
+  const repositories = new Repositories(database);
+  repositories.createRepository(repository);
+  let refreshes = 0;
+  const runtime = {
+    webhookDebounceMs: 50,
+    refreshCi: async () => {
+      refreshes++;
+      return undefined;
+    },
+  };
+  const webhook = (deliveryId: string) => ({
+    deliveryId,
+    event: "check_run",
+    payload: {
+      action: "completed",
+      repository: { full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
+      check_run: { head_sha: headSha },
+    },
+  });
+  try {
+    repositories.upsertReviewRequest({
+      repositoryId: "repo",
+      pullRequestNumber: 7,
+      headSha,
+      requestAuthority: "assignment",
+      source: "poll",
+    });
+    repositories.recordCiSnapshot("repo", 7, headSha, "PENDING");
+    await dispatchDaemonWebhook(repositories, runtime, webhook("old"));
+    repositories.setRepositoryManaged("repo", false, 0);
+    repositories.setRepositoryManaged("repo", true, 1);
+    await dispatchDaemonWebhook(repositories, runtime, webhook("new"));
+    await dispatchDaemonWebhook(repositories, runtime, webhook("coalesced"));
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    expect(refreshes).toBe(1);
+  } finally {
+    database.close();
+  }
+});
+
+test("ordinary webhook read failures release the claim for retry", async () => {
+  const database = new ParangDatabase(":memory:");
+  const repositories = new Repositories(database);
+  repositories.createRepository(repository);
+  try {
+    const webhook = {
+      deliveryId: "read-failure",
+      event: "pull_request",
+      payload: {
+        action: "review_requested",
+        repository: { full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
+        requested_reviewer: { login: "reviewer" },
+        pull_request: { number: 7, head: { sha: headSha } },
+      },
+    };
+    await expect(
+      dispatchDaemonWebhook(
+        repositories,
+        {
+          githubLogin: "reviewer",
+          refreshCi: async () => undefined,
+          automaticReviewEligibility: async () => {
+            throw new Error("network failure");
+          },
+        },
+        webhook,
+      ),
+    ).rejects.toThrow("network failure");
+    expect(
+      database.sqlite.query("SELECT state FROM webhook_deliveries WHERE delivery_id = 'read-failure'").get(),
+    ).toEqual({ state: "RECORDED" });
+  } finally {
+    database.close();
+  }
+});
+
 test("the production webhook wrapper never redispatches paused or stale deliveries", async () => {
   const database = new ParangDatabase(":memory:");
   const repositories = new Repositories(database);

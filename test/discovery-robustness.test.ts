@@ -211,6 +211,38 @@ async function makeWorld(names: readonly string[], options: { useWebhook?: boole
   };
 }
 
+test.each(["normal", "paused", "aba"] as const)("manual production resolver fences first read (%s)", async (mode) => {
+  const w = await makeWorld(["widget"]);
+  try {
+    const original = w.gateway.getPullRequest.bind(w.gateway);
+    const coherent = spyOn(w.gateway, "getCoherentPullRequestObservation");
+    spyOn(w.gateway, "getPullRequest").mockImplementation(async (pr) => {
+      const result = await original(pr);
+      if (mode !== "normal") {
+        w.repositories.setRepositoryManaged("repo-0", false, 0);
+        if (mode === "aba") w.repositories.setRepositoryManaged("repo-0", true, 1);
+      }
+      return result;
+    });
+    const repo = policyRepository(w.repositories.getRepository("repo-0")!);
+    if (mode === "normal") {
+      expect(await w.control.resolvePullRequest!(repo, 7)).toMatchObject({ headSha: HEAD });
+      expect(coherent).toHaveBeenCalledTimes(1);
+      expect(w.database.sqlite.query("SELECT COUNT(*) AS count FROM pull_request_metadata").get()).toEqual({
+        count: 1,
+      });
+    } else {
+      await expect(w.control.resolvePullRequest!(repo, 7)).rejects.toThrow("paused");
+      expect(coherent).not.toHaveBeenCalled();
+      expect(w.database.sqlite.query("SELECT COUNT(*) AS count FROM pull_request_metadata").get()).toEqual({
+        count: 0,
+      });
+    }
+  } finally {
+    w.close();
+  }
+});
+
 test("production single CI read crossing management ABA leaves author and CI untouched", async () => {
   const w = await makeWorld(["widget"]);
   try {
@@ -459,6 +491,52 @@ test(
   },
   T,
 );
+
+test("webhook revocation thrown by coherent base callback is acknowledged and cannot be replayed", async () => {
+  const w = await makeWorld(["widget"], { useWebhook: true });
+  w.live.get("widget")!.requested = false;
+  const daemon = w.startDaemon();
+  try {
+    await daemon.stop.startupReady;
+    w.live.get("widget")!.requested = true;
+    const coherent = spyOn(w.gateway, "getCoherentPullRequestObservation").mockImplementation(
+      async (_pr, _head, _checks, onBaseRead) => {
+        w.repositories.setRepositoryManaged("repo-0", false, 0);
+        w.repositories.setRepositoryManaged("repo-0", true, 1);
+        onBaseRead?.(BASE);
+        throw new Error("callback should revoke before this point");
+      },
+    );
+    const webhook = {
+      deliveryId: "callback-revoked",
+      event: "pull_request",
+      payload: {
+        action: "review_requested",
+        number: 7,
+        repository: { full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
+        sender: { login: "contributor" },
+        requested_reviewer: { login: "reviewer" },
+        pull_request: {
+          number: 7,
+          head: { sha: HEAD },
+          base: { sha: BASE },
+          html_url: "https://github.com/acme/widget/pull/7",
+        },
+      },
+    };
+    await daemon.dispatchWebhook(webhook);
+    expect(
+      w.database.sqlite.query("SELECT state FROM webhook_deliveries WHERE delivery_id = 'callback-revoked'").get(),
+    ).toEqual({ state: "PROCESSED" });
+    expect(coherent).toHaveBeenCalledTimes(1);
+    await daemon.dispatchWebhook(webhook);
+    expect(coherent).toHaveBeenCalledTimes(1);
+    expect(w.jobs()).toEqual([]);
+  } finally {
+    await daemon.stop();
+    w.close();
+  }
+});
 
 test.each([
   "submitted",
