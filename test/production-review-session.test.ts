@@ -9925,9 +9925,21 @@ async function headFirstReviewHarness(
     getPullRequestReviews: async () => authority.reviews ?? [],
     run: async (args: readonly string[], stdin?: string | Uint8Array) => {
       if (!args.includes("POST")) throw new Error(`unexpected gateway invocation: ${args.join(" ")}`);
-      const post = JSON.parse(String(stdin)) as HeadFirstPost;
-      posts.push(post);
-      authority.onPost?.(post);
+      const post: unknown = JSON.parse(String(stdin));
+      if (
+        typeof post !== "object" ||
+        post === null ||
+        !("event" in post) ||
+        typeof post.event !== "string" ||
+        !("commit_id" in post) ||
+        typeof post.commit_id !== "string" ||
+        !("body" in post) ||
+        typeof post.body !== "string"
+      )
+        throw new Error("review POST payload is missing event, commit_id, or body");
+      const payload = { event: post.event, commit_id: post.commit_id, body: post.body };
+      posts.push(payload);
+      authority.onPost?.(payload);
       return {
         exitCode: 0,
         stdout: JSON.stringify({ submitted_at: "2026-09-03T00:30:00.000Z" }),
@@ -10004,7 +10016,10 @@ test.each([
         const epoch = "2026-09-03T00:00:00.000Z";
         const authority: HeadFirstAuthority = { headSha, requested: true, requestedAt: epoch };
         const harness = await headFirstReviewHarness(repositories, authority, () => {
-          if (event === "COMMENT") authority.requested = false;
+          if (event === "COMMENT") {
+            authority.requested = false;
+            repositories.clearReviewRequest(repository.id, 7, "reviewer removed", headSha);
+          }
           if (paused && pausePoint === "during execution") {
             expect(repositories.setRepositoryManaged(repository.id, false, 0)).toMatchObject({ kind: "updated" });
           }
@@ -10029,20 +10044,30 @@ test.each([
           completion_code: "completed_publication",
         });
         const intent = database.sqlite
-          .query("SELECT identity_digest, action_key, marker, state FROM review_publication_intents")
+          .query<{ identity_digest: string; action_key: string; marker: string; state: string }, []>(
+            "SELECT identity_digest, action_key, marker, state FROM review_publication_intents",
+          )
           .get();
-        expect(intent).toMatchObject({ state: "CONFIRMED", marker: expect.any(String) });
-        expect(harness.posts[0]!.body).toContain((intent as { marker: string }).marker);
+        expect(intent).not.toBeNull();
+        expect(intent!.state).toBe("CONFIRMED");
+        expect(harness.posts[0]!.body).toContain(intent!.marker);
         expect(
           database.sqlite
             .query("SELECT identity_digest, action_key, publication_target, state FROM action_reservations")
             .get(),
         ).toMatchObject({
-          ...(intent as { identity_digest: string; action_key: string }),
+          identity_digest: intent!.identity_digest,
+          action_key: intent!.action_key,
           publication_target: event === "APPROVE" ? "formal_review" : "pr_comment",
           state: "CONFIRMED",
         });
-        results.push({ intent, post: harness.posts[0] });
+        results.push({
+          identityDigest: intent!.identity_digest,
+          actionKey: intent!.action_key,
+          marker: intent!.marker,
+          event: harness.posts[0]!.event,
+          commitId: harness.posts[0]!.commit_id,
+        });
       } finally {
         database.close();
       }

@@ -5135,6 +5135,20 @@ test("repository identity conflicts preserve the original row and its foreign-ke
   }
 });
 
+test("repository metadata updates preserve an explicitly disabled self-review policy", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    expect(repositories.createRepository({ ...repository, autoSelfReview: false })).toBe(true);
+    repositories.upsertRepository({ ...repository, defaultBranch: "release" });
+    expect(repositories.listRepositories()).toMatchObject([
+      { id: repository.id, defaultBranch: "release", autoSelfReview: false },
+    ]);
+  } finally {
+    database.close();
+  }
+});
+
 test("repository creation leaves an existing row, listed or not, exactly as it is", () => {
   const database = new ParangDatabase(":memory:");
   try {
