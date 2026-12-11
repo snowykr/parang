@@ -140,6 +140,7 @@ export interface CiReadOptions {
   readonly readOnly?: boolean;
   /** Buffer effects until the caller's delivery authority is transactionally verified. */
   readonly deferEffect?: (effect: () => void) => void;
+  readonly deferFailureEffect?: (effect: () => void) => void;
 }
 
 /** What the control-plane lifecycle uses; review execution has its own `ReviewWorkerRuntime`. */
@@ -236,7 +237,11 @@ export interface ControlPlaneRuntime {
     pullRequestNumber: number,
     headSha: string,
     baseSha?: string,
-    options?: { readonly deferCoverage?: boolean; readonly deferEffect?: (effect: () => void) => void },
+    options?: {
+      readonly deferCoverage?: boolean;
+      readonly deferEffect?: (effect: () => void) => void;
+      readonly deferFailureEffect?: (effect: () => void) => void;
+    },
   ) => Promise<AutomaticReviewEligibility>;
   /** Reconciles controller work and worktrees after GitHub reports a closed PR. */
   readonly reconcileClosedPullRequest?: (
@@ -1541,6 +1546,10 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
             return same;
           };
           const pendingEffects: Array<() => void> = [];
+          const pendingFailureEffects: Array<() => void> = [];
+          const deferPendingFailureEffect = (effect: () => void) => {
+            pendingFailureEffects.push(effect);
+          };
           const deferPendingEffect = (effect: () => void) => {
             pendingEffects.push(effect);
           };
@@ -1554,7 +1563,11 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                   pending.pullRequestNumber,
                   pending.headSha,
                   undefined,
-                  { deferCoverage: true, deferEffect: deferPendingEffect },
+                  {
+                    deferCoverage: true,
+                    deferEffect: deferPendingEffect,
+                    deferFailureEffect: deferPendingFailureEffect,
+                  },
                 );
             if (check?.deferredCoverage)
               deferPendingEffect(() => repositories.recordCompletedReviewSnapshot(check.deferredCoverage!));
@@ -1609,6 +1622,7 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                   waitingMergeabilityLifetimeMs: waitingMergeabilityLifetimeMs(runtime.reconciliationIntervalMs),
                   readOnly: true,
                   deferEffect: deferPendingEffect,
+                  deferFailureEffect: deferPendingFailureEffect,
                 },
               );
               const afterRefresh = repositories.getEnabledRepository(repository.id);
@@ -1643,7 +1657,11 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                           pending.pullRequestNumber,
                           pending.headSha,
                           undefined,
-                          { deferCoverage: true, deferEffect: deferPendingEffect },
+                          {
+                            deferCoverage: true,
+                            deferEffect: deferPendingEffect,
+                            deferFailureEffect: deferPendingFailureEffect,
+                          },
                         );
                   if (revalidated?.deferredCoverage)
                     deferPendingEffect(() => repositories.recordCompletedReviewSnapshot(revalidated.deferredCoverage!));
@@ -1799,7 +1817,7 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
               repository.id,
               repository.managementRevision,
               () => {
-                for (const effect of pendingEffects.splice(0)) effect();
+                for (const effect of pendingFailureEffects.splice(0)) effect();
               },
             );
             throw error;

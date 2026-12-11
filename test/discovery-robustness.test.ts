@@ -676,7 +676,71 @@ test("expired webhook heartbeat cannot revive its unreplaced claim", () => {
   }
 });
 
-test.each(["unchanged", "withdrawn", "new-epoch", "ci-replaced"] as const)(
+test("edited webhook final eligibility failure cannot overwrite newer CI author or display", async () => {
+  const w = await makeWorld(["widget"], { useWebhook: true });
+  w.live.get("widget")!.checks = [...RUNNING];
+  const original = w.control.automaticReviewEligibility!.bind(w.control);
+  let armed = false;
+  let calls = 0;
+  let expected!: { ci: unknown[]; author: unknown[]; display: unknown[] };
+  spyOn(w.control, "automaticReviewEligibility").mockImplementation(async (...args) => {
+    if (armed && ++calls === 2) {
+      w.repositories.recordCiSnapshot("repo-0", 7, HEAD, "FAILED");
+      w.repositories.recordPullRequestAuthor("repo-0", 7, "newer-author");
+      const authority = w.repositories.captureWaitingMergeabilityAuthority("repo-0", 7, HEAD);
+      if (!authority) throw new Error("expected display authority");
+      expect(
+        w.repositories.commitWaitingMergeabilityIfCurrent(authority, {
+          headSha: HEAD,
+          baseSha: BASE,
+          mergeability: "CONFLICTING",
+          observedAt: new Date().toISOString(),
+        }),
+      ).toBe("applied");
+      expected = {
+        ci: w.database.sqlite.query("SELECT * FROM ci_snapshots").all(),
+        author: w.database.sqlite.query("SELECT * FROM pull_request_metadata").all(),
+        display: w.database.sqlite.query("SELECT * FROM pull_request_mergeability_display_v1").all(),
+      };
+      throw new Error("final eligibility failed");
+    }
+    return original(...args);
+  });
+  const daemon = w.startDaemon();
+  try {
+    await daemon.stop.startupReady;
+    armed = true;
+    await expect(
+      daemon.dispatchWebhook({
+        deliveryId: "edited-failed-final",
+        event: "pull_request",
+        payload: {
+          action: "edited",
+          number: 7,
+          repository: { full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
+          sender: { login: "other" },
+          pull_request: {
+            number: 7,
+            head: { sha: HEAD },
+            base: { sha: BASE },
+            html_url: "https://github.com/acme/widget/pull/7",
+          },
+        },
+      }),
+    ).rejects.toThrow("final eligibility failed");
+    expect(calls).toBe(2);
+    expect(w.database.sqlite.query("SELECT * FROM ci_snapshots").all()).toEqual(expected.ci);
+    expect(w.database.sqlite.query("SELECT * FROM pull_request_metadata").all()).toEqual(expected.author);
+    expect(w.database.sqlite.query("SELECT * FROM pull_request_mergeability_display_v1").all()).toEqual(
+      expected.display,
+    );
+  } finally {
+    await daemon.stop();
+    w.close();
+  }
+});
+
+test.each(["unchanged", "withdrawn", "unseeded-withdrawn", "new-epoch", "ci-replaced"] as const)(
   "pending request retains only current projection and CI (%s)",
   async (mode) => {
     const w = await makeWorld(["widget"], { useWebhook: true });
@@ -705,15 +769,16 @@ test.each(["unchanged", "withdrawn", "new-epoch", "ci-replaced"] as const)(
       await daemon.stop.startupReady;
       const e1 = "2026-09-03T00:00:00.000Z";
       const e2 = "2026-09-04T00:00:00.000Z";
-      w.repositories.upsertReviewRequest({
-        repositoryId: "repo-0",
-        pullRequestNumber: 7,
-        headSha: HEAD,
-        requestAuthority: "assignment",
-        requestEpoch: e1,
-        requestedAt: e1,
-        source: "poll",
-      });
+      if (mode !== "unseeded-withdrawn")
+        w.repositories.upsertReviewRequest({
+          repositoryId: "repo-0",
+          pullRequestNumber: 7,
+          headSha: HEAD,
+          requestAuthority: "assignment",
+          requestEpoch: e1,
+          requestedAt: e1,
+          source: "poll",
+        });
       w.live.get("widget")!.requested = true;
       armed = true;
       const pending = daemon.dispatchWebhook({
@@ -734,7 +799,7 @@ test.each(["unchanged", "withdrawn", "new-epoch", "ci-replaced"] as const)(
         },
       });
       await ready;
-      if (mode === "withdrawn") {
+      if (mode === "withdrawn" || mode === "unseeded-withdrawn") {
         w.live.get("widget")!.requested = false;
         await daemon.dispatchWebhook({
           deliveryId: "withdraw-concurrent",
@@ -776,6 +841,27 @@ test.each(["unchanged", "withdrawn", "new-epoch", "ci-replaced"] as const)(
         expect(w.database.sqlite.query("SELECT * FROM ci_snapshots").all()).toEqual(ci);
         expect(w.database.sqlite.query("SELECT * FROM pull_request_metadata").all()).toEqual(metadata);
         expect(w.jobs()).toEqual([]);
+      }
+      if (mode === "unseeded-withdrawn") {
+        w.live.get("widget")!.requested = true;
+        await daemon.dispatchWebhook({
+          deliveryId: "fresh-after-withdrawal",
+          event: "pull_request",
+          payload: {
+            action: "review_requested",
+            number: 7,
+            requested_reviewer: { login: "reviewer" },
+            repository: { full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
+            sender: { login: "other" },
+            pull_request: {
+              number: 7,
+              head: { sha: HEAD },
+              base: { sha: BASE },
+              html_url: "https://github.com/acme/widget/pull/7",
+            },
+          },
+        });
+        expect(w.jobs()).toHaveLength(1);
       }
     } finally {
       release();

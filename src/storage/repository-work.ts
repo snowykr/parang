@@ -2439,6 +2439,16 @@ export class RepositoryWork extends RepositoryLifecycle {
     const boundedReason = terminalError(reason);
     this.database.transaction(() => {
       const timestamp = now();
+      // An absent assignment still needs durable withdrawal evidence so a read
+      // begun before this event cannot later introduce its stale request.
+      if (headSha !== undefined && requestAuthority === "assignment") {
+        this.database.sqlite
+          .query(`INSERT INTO review_requests
+          (repository_id, pull_request_number, head_sha, source, observed_at, cleared_at, cleared_reason, request_authority, request_epoch)
+          VALUES (?, ?, ?, 'webhook', ?, ?, ?, 'assignment', ?)
+          ON CONFLICT(repository_id, pull_request_number) DO NOTHING`)
+          .run(repositoryId, pullRequestNumber, headSha, timestamp, timestamp, boundedReason, randomUUID());
+      }
       // Projection-only clear: lifecycle closure/draft handling owns job
       // cancellation. An already admitted exact-head analysis must survive a
       // request removal while the final publication boundary revalidates live

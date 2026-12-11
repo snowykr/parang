@@ -842,6 +842,7 @@ async function createProductionRoleRuntime(
     baseSha?: string,
     deferCoverage = false,
     deferEffect?: (effect: () => void) => void,
+    deferFailureEffect?: (effect: () => void) => void,
   ): Promise<AutomaticEligibility> => {
     if (!managementCurrent()) return notRequested;
     if (!readGateway.listOpenPullRequests)
@@ -903,7 +904,7 @@ async function createProductionRoleRuntime(
       "fresh",
       undefined,
       managementCurrent,
-      deferEffect,
+      deferFailureEffect ?? deferEffect,
     );
     if (baseSha !== undefined && coherent.pullRequest.baseRefOid.toLowerCase() !== baseSha.toLowerCase())
       return notRequested;
@@ -923,7 +924,11 @@ async function createProductionRoleRuntime(
     pullRequestNumber: number,
     headSha?: string,
     baseSha?: string,
-    options?: { readonly deferCoverage?: boolean; readonly deferEffect?: (effect: () => void) => void },
+    options?: {
+      readonly deferCoverage?: boolean;
+      readonly deferEffect?: (effect: () => void) => void;
+      readonly deferFailureEffect?: (effect: () => void) => void;
+    },
   ) =>
     freshReviewRequestAuthority(
       gateway,
@@ -934,6 +939,7 @@ async function createProductionRoleRuntime(
       baseSha,
       options?.deferCoverage,
       options?.deferEffect,
+      options?.deferFailureEffect,
     );
   const observationAuthority = async (
     readGateway: GhGateway,
@@ -1685,6 +1691,7 @@ async function createProductionRoleRuntime(
       waitingMergeabilityLifetimeMs: lifetimeMs,
       readOnly = false,
       deferEffect,
+      deferFailureEffect,
       managementCurrent = captureManagement(repository.id),
     }: CiReadOptions & { readGateway?: GhGateway; managementCurrent?: () => boolean } = {},
   ): Promise<CiObservation | undefined> => {
@@ -1751,7 +1758,7 @@ async function createProductionRoleRuntime(
           readBase = baseSha;
         },
         managementCurrent,
-        deferEffect,
+        deferFailureEffect ?? deferEffect,
       );
       if (!managementCurrent()) return undefined;
       const checks = coherent.checks.filter((check) => !isNeedsHuman(check));
@@ -1861,7 +1868,7 @@ async function createProductionRoleRuntime(
             settleChangedDuringRead(displayAuthority, lifetimeMs, error);
           else releaseWaitingDisplay(displayAuthority, lifetimeMs, seenBase(readBase));
         });
-      if (readOnly) deferEffect?.(settle);
+      if (readOnly) (deferFailureEffect ?? deferEffect)?.(settle);
       else settle();
       throw error;
     }
