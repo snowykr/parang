@@ -43,7 +43,7 @@ import {
   publicationMarkerV2,
 } from "../src/storage/repository-types.js";
 import { markLocalReady, setLocalLaneLimit } from "./fixtures/compute-environment.js";
-import { seedRepositories } from "./fixtures/repositories.js";
+import { recordCurrentCiSnapshot, seedRepositories } from "./fixtures/repositories.js";
 
 function fakeIo(): { io: CliIo; stdout: string[]; stderr: string[] } {
   const stdout: string[] = [];
@@ -2327,6 +2327,8 @@ test("paused repository policy edits preserve preferences and requeue only its a
             baseSha: "b".repeat(40),
             reviewConfigId: stored.reviewConfigId!,
             policyDigest: stored.policyDigest!,
+            observedDescriptionDigest: "d".repeat(64),
+            projectionDigest: "e".repeat(64),
           },
           false,
           false,
@@ -2361,6 +2363,9 @@ test("paused repository policy edits preserve preferences and requeue only its a
       expect(repositories.claimNextReviewJob()?.id).toBe(other.id);
       expect(repositories.claimNextReviewJob()).toBeNull();
       expect(repositories.setRepositoryManaged(first.id, true, 1).kind).toBe("updated");
+      // Claim requires a current-identity CI observation even for manual work;
+      // the manual authority bypasses its status, not its existence.
+      for (const number of [1, 2]) recordCurrentCiSnapshot(repositories, first.id, number, "a".repeat(40), "FAILED");
       const claims = [repositories.claimNextReviewJob(), repositories.claimNextReviewJob()];
       expect(claims.map((job) => job?.pullRequestNumber).sort()).toEqual([1, 2]);
       expect(new Set(claims.map((job) => job?.id)).size).toBe(2);
