@@ -99,8 +99,16 @@ function installSelectOutside() {
   const dismiss = (event) => {
     if (openSelect && (!openSelect.root.isConnected || !openSelect.root.contains(event.target))) openSelect.close();
   };
-  document.addEventListener("pointerdown", dismiss);
-  document.addEventListener("focusin", dismiss);
+  let touchInside = false;
+  document.addEventListener('pointerdown', (event) => {
+    touchInside = event.pointerType === 'touch' && !!openSelect?.menu.contains(event.target);
+    dismiss(event);
+  });
+  document.addEventListener('pointercancel', () => { touchInside = false; });
+  document.addEventListener('click', () => { touchInside = false; });
+  document.addEventListener('keydown', () => { touchInside = false; }, true);
+  // WebKit may focus an ancestor between touchend and click, before activating an option.
+  document.addEventListener('focusin', (event) => { if (!touchInside) dismiss(event); });
 }
 function uiSelect({ label, value, options, onChange, id }) {
   const root = document.createElement('div');
@@ -225,7 +233,7 @@ function uiSelect({ label, value, options, onChange, id }) {
   const open = () => {
     if (!menu.hidden) return;
     closeOtherSelects(root);
-    openSelect = { root, close, positionMenu };
+    openSelect = { root, menu, close, positionMenu };
     render();
     menu.hidden = false;
     viewport = window.visualViewport;

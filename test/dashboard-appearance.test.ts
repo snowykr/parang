@@ -1,5 +1,10 @@
 import { expect, test } from "bun:test";
-import { dashboardAppearanceMarkup, dashboardThemeBootScript } from "../src/http/dashboard-appearance.js";
+import {
+  dashboardAppearanceMarkup,
+  dashboardAppearanceScript,
+  dashboardThemeBootScript,
+} from "../src/http/dashboard-appearance.js";
+import { dashboardPrimitivesScript } from "../src/http/dashboard-primitives.js";
 import { dashboardStyles } from "../src/http/dashboard-styles.js";
 import {
   DASHBOARD_PALETTES,
@@ -194,6 +199,112 @@ test("collapsed dashboard selects expose their selected labels without changing 
   expect(sort.getAttribute("aria-expanded")).toBe("false");
   expect(sort.getAttribute("aria-label")).toBe("Sort pull requests");
   expect(description(sort)?.textContent).toBe("Least recently updated");
+});
+
+test("palette tap survives WebKit's ancestor focus before click", async () => {
+  const app = await createDashboardApp();
+  const storage = new Map<string, string>();
+  const localStorage = {
+    getItem: (key: string) => storage.get(key) ?? null,
+    setItem: (key: string, value: string) => {
+      storage.set(key, value);
+    },
+  };
+  new Function("window", "document", "localStorage", dashboardThemeBootScript)(app.window, app.document, localStorage);
+  class ResizeObserverStub {
+    observe() {}
+  }
+  new Function(
+    "window",
+    "document",
+    "ResizeObserver",
+    `${dashboardPrimitivesScript}\nconst $ = id => document.getElementById(id);\n${dashboardAppearanceScript}`,
+  )(app.window, app.document, ResizeObserverStub);
+  app.document.querySelector<HTMLButtonElement>('[data-appearance-mode="dark"]')!.click();
+  const trigger = app.document.querySelector<HTMLButtonElement>("#appearance-dark .ui-select-trigger")!;
+  trigger.click();
+  const option = app.document.querySelector<HTMLButtonElement>('#appearance-dark [data-value="nord-dark"]')!;
+  const down = new app.window.Event("pointerdown", { bubbles: true });
+  Object.defineProperty(down, "pointerType", { value: "touch" });
+  option.dispatchEvent(down);
+  option.dispatchEvent(new app.window.Event("pointerup", { bubbles: true }));
+  app.document.querySelector("#appearance")!.dispatchEvent(new app.window.Event("focusin", { bubbles: true }));
+  expect(trigger.getAttribute("aria-expanded")).toBe("true");
+  option.click();
+  expect(trigger.getAttribute("aria-expanded")).toBe("false");
+  expect(app.document.documentElement.dataset.theme).toBe("nord-dark");
+  expect(app.document.querySelector("#appearance-dark .ui-select-label")?.textContent).toBe("Nord Dark");
+  expect(JSON.parse(storage.get("parang.appearance.v1")!).dark).toBe("nord-dark");
+});
+
+test("touch focus changes cannot dismiss a select before its option click", async () => {
+  const app = await createDashboardApp();
+  const trigger = app.document.querySelector<HTMLButtonElement>("#board-sort-trigger")!;
+  const root = trigger.closest<HTMLElement>(".ui-select")!;
+  const menu = root.querySelector<HTMLElement>(".ui-select-menu")!;
+  const outside = app.document.querySelector<HTMLElement>("#appearance")!;
+  const pointer = (target: Element, type: string, pointerType = "touch") => {
+    const event = new app.window.Event(type, { bubbles: true });
+    Object.defineProperty(event, "pointerType", { value: pointerType });
+    target.dispatchEvent(event);
+  };
+  const focusOutside = () => outside.dispatchEvent(new app.window.Event("focusin", { bubbles: true }));
+
+  trigger.click();
+  const option = menu.querySelector<HTMLButtonElement>('[data-value="asc"]')!;
+  pointer(option, "pointerdown");
+  pointer(option, "pointerup");
+  focusOutside();
+  expect(menu.hidden).toBe(false);
+  option.click();
+  expect(menu.hidden).toBe(true);
+  expect(root.querySelector(".ui-select-label")?.textContent).toBe("Least recently updated");
+
+  trigger.click();
+  pointer(menu.querySelector('[data-value="desc"]')!, "pointerdown");
+  pointer(menu, "pointercancel");
+  focusOutside();
+  expect(menu.hidden).toBe(true);
+
+  trigger.click();
+  pointer(outside, "pointerdown");
+  expect(menu.hidden).toBe(true);
+
+  trigger.click();
+  pointer(menu.querySelector('[data-value="desc"]')!, "pointerdown", "mouse");
+  focusOutside();
+  expect(menu.hidden).toBe(true);
+
+  trigger.click();
+  pointer(menu.querySelector('[data-value="desc"]')!, "pointerdown");
+  const escapeKey = new app.window.Event("keydown", { bubbles: true, cancelable: true });
+  Object.defineProperty(escapeKey, "key", { value: "Escape" });
+  menu.dispatchEvent(escapeKey);
+  expect(menu.hidden).toBe(true);
+  expect(app.document.activeElement).toBe(trigger);
+
+  trigger.click();
+  pointer(menu.querySelector('[data-value="desc"]')!, "pointerdown");
+  const tab = new app.window.Event("keydown", { bubbles: true, cancelable: true });
+  Object.defineProperty(tab, "key", { value: "Tab" });
+  menu.dispatchEvent(tab);
+  expect(menu.hidden).toBe(true);
+
+  for (const key of ["Tab", "Escape"]) {
+    trigger.click();
+    pointer(menu.querySelector('[data-value="desc"]')!, "pointerdown");
+    pointer(menu, "pointercancel");
+    const event = new app.window.Event("keydown", { bubbles: true, cancelable: true });
+    Object.defineProperty(event, "key", { value: key });
+    menu.dispatchEvent(event);
+    expect(menu.hidden).toBe(true);
+  }
+  trigger.click();
+  const mouseOption = menu.querySelector<HTMLButtonElement>('[data-value="desc"]')!;
+  pointer(mouseOption, "pointerdown", "mouse");
+  mouseOption.click();
+  expect(root.querySelector(".ui-select-label")?.textContent).toBe("Recently updated");
+  expect(menu.hidden).toBe(true);
 });
 
 test("dashboard select fits the sticky header and a panned, shrinking visual viewport", async () => {
