@@ -286,6 +286,19 @@ test("touch focus changes cannot dismiss a select before its option click", asyn
   expect(menu.hidden).toBe(true);
 
   trigger.click();
+  const nextOption = menu.querySelector<HTMLButtonElement>('[data-value="desc"]')!;
+  pointer(nextOption, "pointerdown", "touch", 7);
+  pointer(nextOption, "pointerup", "touch", 7);
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  pointer(nextOption, "pointerdown", "touch", 8);
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  pointer(nextOption, "pointerup", "touch", 8);
+  ancestor.dispatchEvent(new app.window.Event("focusin", { bubbles: true }));
+  expect(menu.hidden).toBe(false);
+  nextOption.click();
+  expect(root.querySelector(".ui-select-label")?.textContent).toBe("Recently updated");
+
+  trigger.click();
   pointer(outside, "pointerdown");
   expect(menu.hidden).toBe(true);
 

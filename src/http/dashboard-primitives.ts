@@ -107,20 +107,22 @@ function installSelectOutside() {
     if (openSelect && (!openSelect.root.isConnected || !openSelect.root.contains(event.target))) openSelect.close();
   };
   document.addEventListener('pointerdown', (event) => {
-    if (event.pointerType === 'touch' && openSelect?.menu.contains(event.target) && !selectTouch) {
-      selectTouch = { root: openSelect.root, pointerId: event.pointerId };
+    if (event.pointerType === 'touch' && openSelect?.menu.contains(event.target) && (!selectTouch || selectTouch.released)) {
+      clearSelectTouch();
+      selectTouch = { root: openSelect.root, pointerId: event.pointerId, released: false };
     }
     dismiss(event);
   });
   document.addEventListener('pointerup', (event) => {
-    if (selectTouch?.pointerId === event.pointerId) {
+    if (selectTouch && selectTouch.pointerId === event.pointerId) {
+      selectTouch.released = true;
       clearTimeout(selectTouchTimer);
       // Allow delayed compatibility clicks (traditionally up to 300–350ms) after touch release.
       selectTouchTimer = setTimeout(clearSelectTouch, 500);
     }
   });
   document.addEventListener('pointercancel', (event) => {
-    if (selectTouch?.pointerId === event.pointerId) clearSelectTouch();
+    if (selectTouch && selectTouch.pointerId === event.pointerId) clearSelectTouch();
   });
   document.addEventListener('click', (event) => {
     if (selectTouch && (event.pointerId === undefined || event.pointerId === selectTouch.pointerId)) clearSelectTouch();
