@@ -448,6 +448,15 @@ test("late old-policy CI keeps queued controls and deferral history without clai
       gate: { kind: "RETRYING", tag: "RETRYING", copy: "Runs again after its retry time.", retryNotBefore },
       ciObservation: { status: "PASSED", running: false, requirePassedCi: true, policyCurrent: true },
     });
+    const before = repositories.dashboardStatus();
+    const beforeCard = before.cards.find((card) => card.pullRequestNumber === 623);
+    expect(beforeCard).toMatchObject({ kind: "QUEUED", lane: "Queued", jobId: queued.id, retryable: true });
+    expect(repositories.operatorRetryDisposition(queued.id).outcome).toBe("retryable");
+    app.client.drawCards(before);
+    const beforeRendered = overviewCard(app.document, "https://github.com/acme/cards/pull/623");
+    expect(beforeRendered.querySelector('[aria-label^="Stop review"]')).not.toBeNull();
+    expect(beforeRendered.querySelector('[aria-label^="Retry review"]')).not.toBeNull();
+    expect(beforeRendered.querySelector('[aria-label^="Dismiss"], [aria-label^="Hide"]')).toBeNull();
     recordCurrentCiSnapshot(repositories, repository.id, 623, sha, "FAILED", undefined, false, undefined, {
       reviewConfigId,
       policyDigest: gjcReviewPolicyDigest(),
@@ -458,6 +467,7 @@ test("late old-policy CI keeps queued controls and deferral history without clai
       lane: "Inactive",
       jobId: queued.id,
       cancellable: true,
+      retryable: true,
       retryNotBefore,
       gate: { kind: "RETRYING", retryNotBefore },
       ciObservation: { status: "FAILED", running: false, requirePassedCi: true, policyCurrent: true },
@@ -468,8 +478,9 @@ test("late old-policy CI keeps queued controls and deferral history without clai
     expect(rendered.querySelector(".badge")?.textContent).toBe("CI failed");
     expect(rendered.textContent).toContain("Retry after");
     expect(rendered.querySelector('[aria-label^="Stop review"]')).not.toBeNull();
-    expect(rendered.querySelector('[aria-label^="Retry review"]')).toBeNull();
+    expect(rendered.querySelector('[aria-label^="Retry review"]')).not.toBeNull();
     expect(rendered.querySelector('[aria-label^="Dismiss"], [aria-label^="Hide"]')).toBeNull();
+    expect(repositories.operatorRetryDisposition(queued.id).outcome).toBe("retryable");
     expect(
       database.sqlite
         .query<{ completion_code: string; state: string }, [string]>(
@@ -1345,6 +1356,9 @@ test("ownerless pending automatic publications retain only fresh exact-head CI a
       if (scenario.expected) expect(card).toMatchObject({ ciObservation: scenario.expected });
       else expect(card).not.toHaveProperty("ciObservation");
       if (scenario.lane === "Inactive") {
+        expect(card).not.toHaveProperty("jobId");
+        expect(card).not.toHaveProperty("retryable");
+        expect(card).not.toHaveProperty("unresolvedPost");
         app.client.drawCards({ ...repositories.dashboardStatus(), cards: projected });
         const rendered = overviewCard(app.document, `https://github.com/acme/cards/pull/${pullRequestNumber}`);
         expect(rendered.closest(".lane")?.querySelector("h3")?.textContent).toBe("Inactive");
@@ -3994,6 +4008,8 @@ test("current CI moves request and queued cards between lanes without changing t
         cancellable: true,
       });
       expect(selected.find((card) => card.pullRequestNumber === 624)).toMatchObject({ kind: requestedKind, lane });
+      expect(selected.find((card) => card.pullRequestNumber === 624)).not.toHaveProperty("retryable");
+      expect(selected.find((card) => card.pullRequestNumber === 624)).not.toHaveProperty("unresolvedPost");
       app.client.drawCards({ ...status, cards: selected });
       const renderedLane = [...app.document.querySelectorAll("#board .lane")].find(
         (node) => node.querySelector("h3")?.textContent === lane,
@@ -4010,6 +4026,9 @@ test("current CI moves request and queued cards between lanes without changing t
           '[aria-label^="Stop review"]',
         ),
       ).not.toBeNull();
+      const requestCard = overviewCard(app.document, `https://github.com/acme/cards/pull/624`);
+      expect(requestCard.querySelector('[aria-label^="Retry review"]')).toBeNull();
+      expect(requestCard.querySelector('[aria-label^="Dismiss"], [aria-label^="Hide"]')).toBeNull();
       expect(
         database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(queued.id)
           ?.state,
