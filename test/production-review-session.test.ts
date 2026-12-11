@@ -10140,7 +10140,6 @@ for (const outcome of [
         };
         const original = enqueue(firstHead);
         const moduleUrl = (path: string) => new URL(path, import.meta.url).href;
-        const exactPullRequest = { ...pullRequest, headRefOid: firstHead, baseRefOid: firstHead };
         const prView = heldReviewPullRequestJson({ headRefOid: firstHead, baseRefOid: firstHead });
         const config = {
           root,
