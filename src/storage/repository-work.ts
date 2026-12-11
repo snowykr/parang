@@ -2552,22 +2552,32 @@ export class RepositoryWork extends RepositoryLifecycle {
         // it must gain evidence below or the entire transition rolls back.
         this.database.sqlite
           .query(
-            "UPDATE review_jobs SET state = 'QUEUED' WHERE id = ? AND state = 'CANCELLED' AND evidence_epoch IS NULL",
+            `UPDATE review_jobs SET state = 'QUEUED' WHERE id = ? AND state = 'CANCELLED' AND evidence_epoch IS NULL
+              AND lower(head_sha)=lower(?) AND NOT EXISTS (SELECT 1 FROM local_unknown_result_holds_v1 h
+                WHERE h.repository_id=review_jobs.repository_id AND h.pull_request_number=review_jobs.pull_request_number
+                  AND lower(h.head_sha)=lower(review_jobs.head_sha))`,
           )
-          .run(jobId);
+          .run(jobId, headSha);
         const queued = enqueue();
         if (
           queued === null ||
           queued.state !== "QUEUED" ||
           queued.repositoryId !== disposition.repositoryId ||
-          queued.pullRequestNumber !== disposition.pullRequestNumber
+          queued.pullRequestNumber !== disposition.pullRequestNumber ||
+          queued.headSha.toLowerCase() !== headSha.toLowerCase()
         )
           throw rollback;
         const persisted = this.database.sqlite
           .query<
-            { state: JobState; repository_id: string; pull_request_number: number; evidence_epoch: string | null },
+            {
+              state: JobState;
+              repository_id: string;
+              pull_request_number: number;
+              head_sha: string;
+              evidence_epoch: string | null;
+            },
             [string]
-          >("SELECT state, repository_id, pull_request_number, evidence_epoch FROM review_jobs WHERE id = ?")
+          >("SELECT state, repository_id, pull_request_number, head_sha, evidence_epoch FROM review_jobs WHERE id = ?")
           .get(queued.id);
         if (
           persisted === null ||
@@ -2575,7 +2585,8 @@ export class RepositoryWork extends RepositoryLifecycle {
           persisted.state !== "QUEUED" ||
           !persisted.evidence_epoch ||
           persisted.repository_id !== disposition.repositoryId ||
-          persisted.pull_request_number !== disposition.pullRequestNumber
+          persisted.pull_request_number !== disposition.pullRequestNumber ||
+          persisted.head_sha.toLowerCase() !== headSha.toLowerCase()
         )
           throw rollback;
         return "requeued";

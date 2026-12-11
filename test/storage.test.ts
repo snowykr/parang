@@ -830,6 +830,38 @@ test("unknown local result requires closed producer and exact physical drain and
         .run(repository.id, job.headSha.toUpperCase(), job.baseSha, job.reviewConfigId, new Date().toISOString()),
     ).toThrow();
     expect(repositories.settleEnvironmentRequeue("unknown", target, proof)?.items[0]?.reason).toBe("result_unknown");
+    // Reproduce the historical unsealed placeholder without changing the hold.
+    database.sqlite.query("UPDATE review_jobs SET state='CANCELLED',evidence_epoch=NULL WHERE id=?").run(job.id);
+    const oldJob = database.sqlite.query("SELECT * FROM review_jobs WHERE id=?").get(job.id);
+    const newHead = "c".repeat(40);
+    const snapshot = recordCurrentCiSnapshot(repositories, repository.id, 7, newHead, "PASSED");
+    expect(
+      repositories.retryOperatorReview(job.id, undefined, newHead, () =>
+        repositories.enqueueReviewForPassedHead(
+          repository.id,
+          7,
+          newHead,
+          { ...reviewIdentity, requestEpoch: new Date().toISOString() },
+          snapshot,
+          true,
+          100,
+          "manual",
+        ),
+      ),
+    ).toBe("requeued");
+    expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id=?").get(job.id)).toEqual(oldJob);
+    expect(
+      database.sqlite
+        .query(
+          "SELECT head_sha,state FROM review_jobs WHERE repository_id=? AND pull_request_number=7 AND lower(head_sha)=lower(?)",
+        )
+        .get(repository.id, newHead),
+    ).toEqual({ head_sha: newHead, state: "QUEUED" });
+    expect(
+      database.sqlite
+        .query("SELECT head_sha FROM local_unknown_result_holds_v1 WHERE claim_token=?")
+        .get(job.claimToken),
+    ).toEqual({ head_sha: job.headSha });
   } finally {
     database.close();
   }
