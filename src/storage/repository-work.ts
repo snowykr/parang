@@ -459,7 +459,6 @@ type DashboardCurrentCiRow = {
   status: CiStatus;
   running: number;
   ci_approval_waiting: number;
-  observed_at: string;
   changed_at: string | null;
   authorization_fingerprint: string | null;
   review_config_id: string | null;
@@ -1137,6 +1136,41 @@ export function autoSelfReviewCoverageSql(identity: {
 
 export class RepositoryWork extends RepositoryLifecycle {
   readonly computeEnvironments = new ComputeEnvironmentStore(this.database);
+
+  /** Fence a display-only authenticated current-PR read before it starts. */
+  captureDashboardHeadRead(repositoryId: string, pullRequestNumber: number): number {
+    return this.database.transaction(() => {
+      this.database.sqlite
+        .query(`INSERT INTO dashboard_current_heads (repository_id, pull_request_number)
+        VALUES (?, ?) ON CONFLICT DO NOTHING`)
+        .run(repositoryId, pullRequestNumber);
+      this.database.sqlite
+        .query(`UPDATE dashboard_current_heads SET generation = generation + 1
+        WHERE repository_id = ? AND pull_request_number = ?`)
+        .run(repositoryId, pullRequestNumber);
+      return this.database.sqlite
+        .query<{ generation: number }, [string, number]>(
+          "SELECT generation FROM dashboard_current_heads WHERE repository_id = ? AND pull_request_number = ?",
+        )
+        .get(repositoryId, pullRequestNumber)!.generation;
+    });
+  }
+
+  /** Commit only while no later read or CI/request authority has intervened. */
+  commitDashboardHeadRead(
+    repositoryId: string,
+    pullRequestNumber: number,
+    generation: number,
+    headSha: string,
+  ): boolean {
+    if (!/^[0-9a-f]{40}$/i.test(headSha)) return false;
+    return (
+      this.database.sqlite
+        .query(`UPDATE dashboard_current_heads SET head_sha = ?, committed_generation = generation
+      WHERE repository_id = ? AND pull_request_number = ? AND generation = ? AND committed_generation <> generation`)
+        .run(headSha.toLowerCase(), repositoryId, pullRequestNumber, generation).changes === 1
+    );
+  }
 
   protected override cancelLiveReviewJob(jobId: string, reason: string, completionCode = reason): boolean {
     const cancelled = super.cancelLiveReviewJob(jobId, reason, completionCode);
@@ -2704,9 +2738,6 @@ export class RepositoryWork extends RepositoryLifecycle {
          WHERE rowid IN (SELECT MAX(rowid) FROM completed_review_snapshots GROUP BY repository_id, pull_request_number)`,
       )
       .all();
-    const snapshotByKey = new Map(
-      currentSnapshots.map((row) => [`${row.repository_id}:${row.pull_request_number}`, row]),
-    );
     const observedHeads = new Map<string, string>(
       currentSnapshots.map((row) => [`${row.repository_id}:${row.pull_request_number}`, row.head_sha] as const),
     );
@@ -2887,7 +2918,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       )
       SELECT current.id, current.snapshot_rowid AS rowid, current.repository_id,
       current.pull_request_number, current.head_sha, current.status, current.running, current.ci_approval_waiting,
-      current.observed_at, current.authorization_fingerprint, current.review_config_id, current.policy_digest,
+      current.authorization_fingerprint, current.review_config_id, current.policy_digest,
       (SELECT first.observed_at FROM ci_snapshots AS first
         WHERE first.repository_id = current.repository_id AND first.pull_request_number = current.pull_request_number
           AND first.rowid > current.boundary_rowid
@@ -2895,6 +2926,24 @@ export class RepositoryWork extends RepositoryLifecycle {
       FROM current_boundaries AS current`)
       .all();
     const ciByKey = new Map(currentCi.map((row) => [`${row.repository_id}:${row.pull_request_number}`, row]));
+    // Only the browser projection uses this evidence; notice and mergeability
+    // candidates must continue to use their own authority contracts.
+    const confirmedHeads = new Map<string, string>(
+      includeMergeability
+        ? this.database.sqlite
+            .query<{ repository_id: string; pull_request_number: number; head_sha: string }, []>(
+              "SELECT repository_id, pull_request_number, head_sha FROM dashboard_current_heads WHERE head_sha IS NOT NULL",
+            )
+            .all()
+            .map((row) => [`${row.repository_id}:${row.pull_request_number}`, row.head_sha])
+        : [],
+    );
+    const displayCi = (repositoryId: string, pullRequestNumber: number, ci: DashboardCurrentCiRow | undefined) => {
+      const head = confirmedHeads.get(`${repositoryId}:${pullRequestNumber}`);
+      return ci !== undefined && head !== undefined && head.toLowerCase() !== ci.head_sha.toLowerCase()
+        ? undefined
+        : ci;
+    };
     const currentDescriptions = this.database.sqlite
       .query<DashboardDescriptionSnapshotRow, []>(`WITH current_description_snapshots AS (
         SELECT repository_id, pull_request_number, head_sha, base_sha, MAX(rowid) AS rowid
@@ -2993,24 +3042,6 @@ export class RepositoryWork extends RepositoryLifecycle {
     };
     const sameHead = (left: string | undefined, right: string | undefined): boolean =>
       left !== undefined && right !== undefined && left.toLowerCase() === right.toLowerCase();
-    const ciHeadSuperseded = (
-      repositoryId: string,
-      pullRequestNumber: number,
-      headSha: string,
-      ci: DashboardCurrentCiRow,
-    ): boolean => {
-      if (!includeMergeability) return false;
-      const key = keyOf(repositoryId, pullRequestNumber);
-      const snapshot = snapshotByKey.get(key);
-      if (snapshot === undefined || sameHead(snapshot.head_sha, headSha)) return false;
-      const request = requestByKey.get(key);
-      const observedAt = Date.parse(snapshot.observed_at);
-      return (
-        Number.isFinite(observedAt) &&
-        observedAt >= Date.parse(ci.observed_at) &&
-        (request === undefined || observedAt >= Date.parse(request.observed_at))
-      );
-    };
     const changedAt = (...events: readonly (string | null | undefined)[]): Pick<DashboardCard, "updatedAt"> => {
       let latest: number | undefined;
       for (const event of events) {
@@ -3078,13 +3109,7 @@ export class RepositoryWork extends RepositoryLifecycle {
     ): DashboardQueuedCard["ciObservation"] => {
       if (fallback !== undefined && job !== undefined && !sameHead(job.head_sha, fallback.headSha)) return undefined;
       const headSha = job?.head_sha ?? fallback?.headSha;
-      if (
-        headSha === undefined ||
-        ci === undefined ||
-        !sameHead(ci.head_sha, headSha) ||
-        ciHeadSuperseded(ci.repository_id, ci.pull_request_number, headSha, ci)
-      )
-        return undefined;
+      if (headSha === undefined || ci === undefined || !sameHead(ci.head_sha, headSha)) return undefined;
       const manualBypass = manualPolicyIsCurrent(job);
       const reviewConfigId = job === undefined ? (fallback?.reviewConfigId ?? null) : job.current_review_config_id;
       const policyDigest = job === undefined ? (fallback?.policyDigest ?? null) : job.current_policy_digest;
@@ -3162,6 +3187,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       ci: DashboardCurrentCiRow | undefined,
       requestedAt?: string,
     ): DashboardCard => {
+      ci = displayCi(job.repository_id, job.pull_request_number, ci);
       const gate: DashboardQueuedCard["gate"] =
         job.request_authority !== "manual" &&
         ci !== undefined &&
@@ -3452,10 +3478,10 @@ export class RepositoryWork extends RepositoryLifecycle {
       );
     };
     const requestedCard = (request: DashboardRequestRow, ci: DashboardCurrentCiRow | undefined): DashboardCard => {
+      ci = displayCi(request.repository_id, request.pull_request_number, ci);
       const currentPolicyCi =
         ci !== undefined &&
         sameHead(ci.head_sha, request.head_sha) &&
-        !ciHeadSuperseded(request.repository_id, request.pull_request_number, request.head_sha, ci) &&
         ciPolicyMatchesCurrent(ci, request.review_config_id, request.policy_digest);
       const base = {
         repositoryId: request.repository_id,
@@ -3646,7 +3672,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       const key = keyOf(request.repository_id, request.pull_request_number);
       if (cards.has(key)) continue;
       if (terminalExactHeadKeys.has(`${key}:${request.head_sha.toLowerCase()}`)) continue;
-      const ci = ciByKey.get(key);
+      const ci = displayCi(request.repository_id, request.pull_request_number, ciByKey.get(key));
       const exactJobs = jobs.filter(
         (job) =>
           job.repository_id === request.repository_id &&

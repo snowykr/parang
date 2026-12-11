@@ -1078,7 +1078,9 @@ async function createProductionRoleRuntime(
     > => {
       try {
         const pr = { owner: repository.owner, repo: repository.name, number: pullRequestNumber };
+        const headRead = options.repositories.captureDashboardHeadRead(repository.id, pullRequestNumber);
         const current = await gateway.getPullRequest(pr);
+        options.repositories.commitDashboardHeadRead(repository.id, pullRequestNumber, headRead, current.headRefOid);
         options.repositories.recordPullRequestAuthor(repository.id, pullRequestNumber, current.authorLogin);
         const headSha = current.headRefOid;
         if (current.state.toUpperCase() !== "OPEN")

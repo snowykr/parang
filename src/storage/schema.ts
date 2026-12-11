@@ -4312,6 +4312,47 @@ CREATE TRIGGER remote_attempt_first_failures_no_delete BEFORE DELETE ON remote_a
 BEGIN SELECT RAISE(ABORT, 'first failure is immutable'); END;
 `,
   },
+  {
+    version: 114,
+    sql: `
+-- Display-only current-head reads. Generation fences both overlapping reads and
+-- intervening CI/request mutations, including a return to an earlier head.
+CREATE TABLE dashboard_current_heads (
+  repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
+  pull_request_number INTEGER NOT NULL CHECK (pull_request_number > 0),
+  generation INTEGER NOT NULL DEFAULT 0,
+  committed_generation INTEGER NOT NULL DEFAULT 0,
+  head_sha TEXT,
+  PRIMARY KEY (repository_id, pull_request_number)
+);
+CREATE TRIGGER dashboard_head_ci_insert AFTER INSERT ON ci_snapshots BEGIN
+  UPDATE dashboard_current_heads SET generation = generation + 1, head_sha = NULL
+  WHERE repository_id = NEW.repository_id AND pull_request_number = NEW.pull_request_number;
+END;
+CREATE TRIGGER dashboard_head_ci_update AFTER UPDATE ON ci_snapshots BEGIN
+  UPDATE dashboard_current_heads SET generation = generation + 1, head_sha = NULL
+  WHERE (repository_id = OLD.repository_id AND pull_request_number = OLD.pull_request_number)
+     OR (repository_id = NEW.repository_id AND pull_request_number = NEW.pull_request_number);
+END;
+CREATE TRIGGER dashboard_head_ci_delete AFTER DELETE ON ci_snapshots BEGIN
+  UPDATE dashboard_current_heads SET generation = generation + 1, head_sha = NULL
+  WHERE repository_id = OLD.repository_id AND pull_request_number = OLD.pull_request_number;
+END;
+CREATE TRIGGER dashboard_head_request_insert AFTER INSERT ON review_requests BEGIN
+  UPDATE dashboard_current_heads SET generation = generation + 1, head_sha = NULL
+  WHERE repository_id = NEW.repository_id AND pull_request_number = NEW.pull_request_number;
+END;
+CREATE TRIGGER dashboard_head_request_update AFTER UPDATE ON review_requests BEGIN
+  UPDATE dashboard_current_heads SET generation = generation + 1, head_sha = NULL
+  WHERE (repository_id = OLD.repository_id AND pull_request_number = OLD.pull_request_number)
+     OR (repository_id = NEW.repository_id AND pull_request_number = NEW.pull_request_number);
+END;
+CREATE TRIGGER dashboard_head_request_delete AFTER DELETE ON review_requests BEGIN
+  UPDATE dashboard_current_heads SET generation = generation + 1, head_sha = NULL
+  WHERE repository_id = OLD.repository_id AND pull_request_number = OLD.pull_request_number;
+END;
+`,
+  },
 ];
 /*
 -- Content-addressed canonical snapshot bytes are independent of launch JSON
