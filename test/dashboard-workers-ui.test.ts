@@ -116,6 +116,60 @@ test("disabled worker confirmation preserves exact attempts across cancellation,
 test.each([
   "accepted",
   "rejected",
+])("transient storage read denial after %s never replays the definitive request", async (result) => {
+  const values = new Map<string, string>();
+  let denyRead = false,
+    posts = 0;
+  const storage = {
+    getItem: (key: string) => {
+      if (denyRead && key === "parang.environment-requeue.wsl") {
+        denyRead = false;
+        throw new Error("denied");
+      }
+      return values.get(key) ?? null;
+    },
+    setItem: (key: string, value: string) => {
+      values.set(key, value);
+    },
+    removeItem: (key: string) => {
+      values.delete(key);
+    },
+  };
+  const app = await createDashboardApp(storage);
+  app.hooks.push((path, init) => {
+    if (!path.startsWith("/dashboard/api/environment-requeue")) return;
+    if (init.method === "GET")
+      return Promise.resolve(
+        Response.json({ targets: [{ jobId: "job", attempt: 1, pullRequestNumber: 7 }], operations: [] }),
+      );
+    posts++;
+    denyRead = true;
+    return Promise.resolve(
+      result === "accepted"
+        ? Response.json({})
+        : Response.json({ error: "stale", code: "environment_requeue_rejected" }, { status: 409 }),
+    );
+  });
+  const card = workerCard([...app.document.querySelectorAll<HTMLElement>(".worker-card")], "WSL");
+  const button = card.querySelector<HTMLButtonElement>("[data-worker-action=stop-requeue]")!;
+  button.click();
+  await app.settle();
+  const dialog = app.document.querySelector<HTMLDialogElement>("dialog[open]")!;
+  [...dialog.querySelectorAll("button")].find((b) => b.textContent === "Stop and requeue")!.click();
+  await app.settle();
+  await app.client.refreshEnvironments(true);
+  await app.settle();
+  await app.client.refreshEnvironments(true);
+  await app.settle();
+  expect(posts).toBe(1);
+  expect(values.has("parang.environment-requeue.wsl")).toBeTrue();
+  expect(button.disabled).toBeTrue();
+  expect(card.textContent).toContain("cannot be verified against server history");
+});
+
+test.each([
+  "accepted",
+  "rejected",
 ])("failed cleanup after %s never causes replay, including after reload", async (result) => {
   const values = new Map<string, string>();
   const storage = {
