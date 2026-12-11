@@ -2623,9 +2623,14 @@ test("v104 leaves existing display rows without an expiry and makes only the com
       // The row a v103 daemon committed has no expiry: it stays current for the commit freshness.
       const repositories = new Repositories(migrated);
       const kind = () =>
-        withCurrentReaderSchema(migrated, (current) =>
-          new Repositories(current).dashboardStatus().cards.map((card) => card.kind),
-        );
+        withCurrentReaderSchema(migrated, (current) => {
+          const reader = new Repositories(current);
+          // The historical conflict alone does not confirm the PR's current head.
+          expect(reader.dashboardStatus().cards.map((card) => card.kind)).toEqual(["REQUESTED_AWAITING_CI"]);
+          const read = reader.captureDashboardHeadRead(repositoryId, 7);
+          expect(reader.commitDashboardHeadRead(repositoryId, 7, read, headSha)).toBeTrue();
+          return reader.dashboardStatus().cards.map((card) => card.kind);
+        });
       expect(kind()).toEqual(["CONFLICTING"]);
       setSystemTime(new Date(Date.parse(observedAt) + 120_000 - 1));
       expect(kind()).toEqual(["CONFLICTING"]);
