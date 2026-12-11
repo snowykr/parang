@@ -10,6 +10,10 @@ Details behind step 5 of the [README](../README.md#5-add-a-repository-and-manage
 
 Open **Manage workers** from Overview, expand **Edit environment**, edit the lane limit, then choose **Save settings**. A saved limit of 10 does not mean 10 lanes are immediately available. Each worker's **Used** disclosure breaks down Running, Reserved, and Unresolved lanes; Overview reports how many lanes are available across workers. The switch next to a worker's status controls new admissions, not reviews already running.
 
+## Remote pre-start retries
+
+`parang review show` and `parang review status` can report the fixed completion codes `remote_not_started` or `remote_drained_without_result` while a safely reconciled remote attempt is queued for retry, and `remote_prestart_retry_exhausted` when that retry budget is exhausted. A retry is not proof that a review ran or was published. These codes describe the recorded outcome only; the original transport stage and diagnostic are not available on this path. The control views expose only allowlisted codes, not arbitrary worker errors or diagnostics. Uncertain execution is not made safe merely by a missing result.
+
 ## Checkout-policy blocks
 
 Known forbidden direct entries in the checkout's `.gjc` directory produce public **BLOCKED**, not a runtime failure or cancellation. The direct-entry policy permits only `agents`; it is not an allowlist-bypass option. The reviewer is blocked before analysis, without launching the review SDK or producing analysis or a verdict. Overview keeps one primary card in **Inactive**, tagged **BLOCKED**, with the summary **Review blocked by checkout policy; no analysis or verdict was produced.** This is distinct from a CI-blocked card.

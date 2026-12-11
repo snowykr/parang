@@ -778,6 +778,7 @@ const DASHBOARD_EXECUTION_DIAGNOSES = new Map<string, string>([
     "controller_repository_cache_held",
     "Another attempt left the repository cache held by an unresolved native writer. This review waits for the review worker to restart.",
   ],
+  ["remote_prestart_retry_exhausted", "Remote infrastructure failed repeatedly before review execution was admitted."],
   ["remote_not_started", "The remote attempt ended without starting a supervised process or producing a result."],
   ["remote_drained_without_result", "The remote supervisor drained without a review result."],
   ["lease_expired", "Worker lease expired before review execution completed."],
@@ -7889,7 +7890,18 @@ export class RepositoryWork extends RepositoryLifecycle {
       (input.evidence !== "not_started" && input.evidence !== "supervisor_drained")
     )
       return false;
-    const { jobId, claimToken, evidence } = input;
+    const { jobId, claimToken, evidence, admissionReceipt } = input;
+    if (
+      admissionReceipt &&
+      (admissionReceipt.attemptId !== claimToken ||
+        admissionReceipt.descriptorDigest !== input.descriptorDigest ||
+        admissionReceipt.environmentId !== input.environmentId ||
+        admissionReceipt.agentId !== input.agentId ||
+        admissionReceipt.agentIncarnation !== input.agentIncarnation ||
+        (admissionReceipt.decision !== "admitted" && admissionReceipt.decision !== "never_admit") ||
+        typeof admissionReceipt.closedNoResult !== "boolean")
+    )
+      return false;
     const code = evidence === "not_started" ? "remote_not_started" : "remote_drained_without_result";
     return this.database.transaction(() => {
       const exact = this.database.sqlite
@@ -7914,10 +7926,76 @@ export class RepositoryWork extends RepositoryLifecycle {
         return this.computeEnvironments.recordReservationDrain(claimToken, input);
       if (exact.job_state !== "RUNNING" || exact.job_claim !== claimToken || exact.run_state !== "RUNNING")
         return false;
-      // Expiry does not prevent revoking an otherwise-current claim: this transition
-      // cannot renew it, reuse its seal, queue a retry, or give authority to a successor.
+      const prestart = admissionReceipt?.decision === "never_admit" && admissionReceipt.closedNoResult;
+      if (prestart && this.hasRecoverableSealedReview(jobId)) return false;
+      // A positive admission receipt is independent of physical drain. Contradictory
+      // controller start evidence must never be promoted into a retry.
+      const eligible =
+        prestart &&
+        this.database.sqlite
+          .query(`SELECT 1 FROM review_jobs j
+        JOIN repositories repo ON repo.id=j.repository_id
+        JOIN compute_environment_reservations r ON r.claim_token=j.claim_token
+        WHERE j.id=? AND r.started_at IS NULL
+          AND NOT EXISTS (SELECT 1 FROM remote_worktree_custody custody WHERE custody.claim_token=r.claim_token
+            AND custody.state<>'RECLAIMED')
+          AND (repo.review_config_id IS NULL OR repo.review_config_id=j.review_config_id)
+          AND (repo.policy_digest IS NULL OR j.policy_digest IS NULL OR repo.policy_digest=j.policy_digest)
+          AND NOT EXISTS (SELECT 1 FROM review_requests req WHERE req.repository_id=j.repository_id
+            AND req.pull_request_number=j.pull_request_number AND j.request_authority<>'manual'
+            AND (req.cleared_at IS NOT NULL OR req.request_epoch IS NOT j.request_epoch
+              OR lower(req.head_sha)<>lower(j.head_sha)))
+          AND NOT EXISTS (SELECT 1 FROM review_description_snapshots d JOIN review_runs run ON run.id=r.claim_token
+            WHERE d.repository_id=j.repository_id AND d.pull_request_number=j.pull_request_number
+              AND d.observed_at>run.started_at
+              AND (lower(d.head_sha)<>lower(j.head_sha) OR lower(d.base_sha)<>lower(j.base_sha)))
+          AND NOT EXISTS (SELECT 1 FROM ci_snapshots ci WHERE ci.repository_id=j.repository_id
+            AND ci.pull_request_number=j.pull_request_number AND ci.rowid=(SELECT max(newer.rowid) FROM ci_snapshots newer
+              WHERE newer.repository_id=j.repository_id AND newer.pull_request_number=j.pull_request_number)
+            AND lower(ci.head_sha)<>lower(j.head_sha))`)
+          .get(jobId) !== null;
       if (!this.computeEnvironments.recordReservationDrain(claimToken, input)) return false;
       const timestamp = now();
+      if (eligible && admissionReceipt) {
+        const prior = this.database.sqlite
+          .query<{ count: number }, [string, string]>(`SELECT count(*) AS count
+          FROM remote_prestart_admission_receipts p JOIN review_runs prior ON prior.id=p.claim_token
+          JOIN review_runs current ON current.id=? AND current.job_id=prior.job_id
+          WHERE prior.job_id=? AND prior.evidence_epoch IS current.evidence_epoch
+            AND prior.request_epoch IS current.request_epoch AND prior.ci_fingerprint IS current.ci_fingerprint`)
+          .get(claimToken, jobId)!.count;
+        this.database.sqlite
+          .query("INSERT INTO remote_prestart_admission_receipts VALUES (?,?,?)")
+          .run(claimToken, canonicalizeJson(admissionReceipt), timestamp);
+        const delay = REMOTE_PREPARATION_RETRY_DELAYS_MS[prior];
+        const terminal = delay === undefined;
+        const disposition = terminal ? "remote_prestart_retry_exhausted" : code;
+        const updated = this.database.sqlite
+          .query(`UPDATE review_jobs SET state=?,started_at=CASE WHEN ? THEN started_at ELSE NULL END,
+          finished_at=?,error=?,completion_code=?,retry_not_before=?,heartbeat_at=NULL,lease_expires_at=NULL,claim_token=NULL
+          WHERE id=? AND state='RUNNING' AND claim_token=? RETURNING id`)
+          .get(
+            terminal ? "FAILED" : "QUEUED",
+            terminal ? 1 : 0,
+            terminal ? timestamp : null,
+            disposition,
+            disposition,
+            terminal ? null : leaseExpiry(delay, Date.parse(timestamp)),
+            jobId,
+            claimToken,
+          );
+        if (!updated) throw new Error("Remote prestart retry lost its exact job transition");
+        const run = this.database.sqlite
+          .query(`UPDATE review_runs SET state=?,finished_at=?,error=?,outcome_kind='runtime_failure',
+          outcome_code=?,phase='reconciliation' WHERE id=? AND job_id=? AND state='RUNNING' RETURNING id`)
+          .get(terminal ? "FAILED" : "CANCELLED", timestamp, code, code, claimToken, jobId);
+        if (!run) throw new Error("Remote prestart retry lost its exact run transition");
+        if (terminal) this.notifyReviewFailed(jobId, disposition, timestamp);
+        return true;
+      }
+      // Expiry permits terminalizing the exact claim, but without admission proof
+      // never grants a successor execution.
+
       const job = this.database.sqlite
         .query(`UPDATE review_jobs SET state='FAILED',finished_at=?,error=?,completion_code=?,retry_not_before=NULL,
         heartbeat_at=NULL,lease_expires_at=NULL,claim_token=NULL

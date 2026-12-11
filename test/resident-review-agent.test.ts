@@ -128,6 +128,7 @@ async function fixture(
     Pick<
       ResidentReviewAgentOptions,
       | "laneLimit"
+      | "capabilities"
       | "now"
       | "supervisorAlive"
       | "sourceInventory"
@@ -900,6 +901,199 @@ for (const ambiguity of ["open execution", "fence write failure"]) {
   );
 }
 
+test.skipIf(process.platform !== "linux")(
+  "restart closes only exact durable native fences after never-admit, including drained journal rows",
+  async () => {
+    const { createAgentReviewExecutor } = await import("../src/runtime/agent-review-execution.js");
+    for (const mode of [
+      "native-committed",
+      "already-drained",
+      "physical-only",
+      "legacy",
+      "wrong-owner",
+      "native-open",
+    ] as const) {
+      const f = await fixture(
+        async () => {
+          throw new Error("must not execute");
+        },
+        { capabilities: ["ready", "admission-fence-v1"] },
+      );
+      await f.close();
+      const options = {
+        runtimeRoot: f.runtimeRoot,
+        agentId: "agent-1",
+        agentDir: join(f.root, "provider"),
+        lockFd: -1,
+      };
+      let backend = createAgentReviewExecutor(options);
+      const journal = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
+      const ledger = new Database(join(f.runtimeRoot, "supervisors.sqlite"), { readwrite: true });
+      const db = new Database(join(f.runtimeRoot, "attempts.sqlite"), { readwrite: true });
+      const d = descriptor();
+      const digest = reviewAttemptDescriptorDigest(d);
+      const identity = { attemptId: d.attemptId, descriptorDigest: digest };
+      try {
+        journal.prepare(d, 1, "agent-1");
+        journal.enterPreparation(d.attemptId, digest, "agent-1");
+        expect(await backend.sourceInventory(d, new AbortController().signal)).toEqual([]);
+        const attempt = journal.cancel(d.attemptId, digest);
+        expect(journal.fenceAdmission(d.attemptId, digest, "agent-1")).toBe(true);
+        if (mode === "physical-only") {
+          ledger
+            .query("INSERT INTO controller_worktree_executions_v1 VALUES ('physical',?,'DRAINED')")
+            .run(d.attemptId);
+        } else {
+          expect(backend.fenceNoStart(attempt)).toEqual(drainReceipt(attempt, "not_started"));
+        }
+        if (mode === "already-drained")
+          journal.markDrained(d.attemptId, digest, { notStarted: true }, drainReceipt(attempt, "not_started"));
+        if (mode === "legacy") db.query("DELETE FROM agent_admission_decisions WHERE attempt_id=?").run(d.attemptId);
+        if (mode === "wrong-owner")
+          ledger.query("UPDATE agent_execution_owners SET agent_id='other' WHERE attempt_id=?").run(d.attemptId);
+        if (mode === "native-open")
+          ledger.query("INSERT INTO controller_worktree_executions_v1 VALUES ('open',?,'OPEN')").run(d.attemptId);
+        backend.close();
+        backend = createAgentReviewExecutor(options);
+        if (mode === "physical-only") {
+          expect(backend.recoverDrainProof(attempt)).toEqual(drainReceipt(attempt));
+          expect(backend.recoverNoStartFence(attempt)).toBeNull();
+        }
+        const recovered = await restart(f, { ...backend, capabilities: ["ready", "admission-fence-v1"] });
+        try {
+          recovered.peer.send({ version: 1, type: "reconcile", attempts: [identity], admissionFence: true });
+          const entry = (await recovered.peer.next("reconcile_ack")).attempts[0]!;
+          if (mode === "native-committed" || mode === "already-drained") {
+            expect(entry).toMatchObject({
+              state: "drained",
+              resultDigest: null,
+              admissionReceipt: { decision: "never_admit", closedNoResult: true, agentIncarnation: "boot-1" },
+              drainReceipt: { agentId: "agent-1", agentIncarnation: "boot-1" },
+            });
+          } else {
+            expect(entry.admissionReceipt?.closedNoResult).not.toBe(true);
+            if (mode === "legacy") expect(entry.admissionReceipt).toBeUndefined();
+          }
+        } finally {
+          await recovered.close();
+        }
+      } finally {
+        journal.close();
+        db.close();
+        ledger.close();
+        backend.close();
+      }
+    }
+  },
+);
+
+test("restart handoff requires a separate native fence even for an already-drained row", async () => {
+  for (const mode of ["fence", "already-drained", "physical-only", "legacy", "wrong-owner"] as const) {
+    const f = await fixture(
+      async () => {
+        throw new Error("must not execute");
+      },
+      { capabilities: ["ready", "admission-fence-v1"] },
+    );
+    await f.close();
+    const d = descriptor();
+    const identity = { attemptId: d.attemptId, descriptorDigest: reviewAttemptDescriptorDigest(d) };
+    const journal = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
+    const db = new Database(join(f.runtimeRoot, "attempts.sqlite"), { readwrite: true });
+    try {
+      journal.prepare(d, 1, "agent-1");
+      const attempt = journal.cancel(d.attemptId, identity.descriptorDigest);
+      journal.fenceAdmission(d.attemptId, identity.descriptorDigest, "agent-1");
+      if (mode === "already-drained")
+        journal.markDrained(
+          d.attemptId,
+          identity.descriptorDigest,
+          { notStarted: true },
+          drainReceipt(attempt, "not_started"),
+        );
+      if (mode === "legacy") db.query("DELETE FROM agent_admission_decisions WHERE attempt_id=?").run(d.attemptId);
+      const recovered = await restart(f, {
+        capabilities: ["ready", "admission-fence-v1"],
+        recoverDrainProof: (value) => drainReceipt(value, "not_started"),
+        recoverNoStartFence: (value) =>
+          mode === "physical-only"
+            ? null
+            : {
+                ...drainReceipt(value, "not_started"),
+                ...(mode === "wrong-owner" ? { agentId: "other" } : {}),
+              },
+      });
+      try {
+        recovered.peer.send({ version: 1, type: "reconcile", attempts: [identity], admissionFence: true });
+        const entry = (await recovered.peer.next("reconcile_ack")).attempts[0]!;
+        if (mode === "fence" || mode === "already-drained")
+          expect(entry.admissionReceipt).toMatchObject({
+            decision: "never_admit",
+            closedNoResult: true,
+            agentIncarnation: "boot-1",
+          });
+        else expect(entry.admissionReceipt?.closedNoResult).not.toBe(true);
+        if (mode === "legacy") expect(entry.admissionReceipt).toBeUndefined();
+      } finally {
+        await recovered.close();
+      }
+      if (mode === "physical-only") {
+        const later = await restart(f, {
+          capabilities: ["ready", "admission-fence-v1"],
+          recoverNoStartFence: (value) => drainReceipt(value, "not_started"),
+        });
+        try {
+          later.peer.send({ version: 1, type: "reconcile", attempts: [identity], admissionFence: true });
+          expect((await later.peer.next("reconcile_ack")).attempts[0]?.admissionReceipt).toMatchObject({
+            decision: "never_admit",
+            closedNoResult: true,
+          });
+        } finally {
+          await later.close();
+        }
+      }
+    } finally {
+      db.close();
+      journal.close();
+    }
+  }
+});
+
+test("matched resident replays exact closed prestart admission alongside native drain", async () => {
+  const f = await fixture(
+    async () => {
+      throw new Error("must not execute");
+    },
+    {
+      capabilities: ["ready", "admission-fence-v1"],
+      sourceInventory: async () => [],
+      prepareSource: async () => {},
+    },
+  );
+  f.resident.options.fenceNoStart = (attempt) => drainReceipt(attempt, "supervisor_drained");
+  const d = descriptor();
+  const identity = sendInventory(f.peer, d);
+  await f.peer.next("source_inventory_ack");
+  f.peer.send({ version: 1, type: "cancel", ...identity, reason: "stop" });
+  await f.peer.next("cancel_ack");
+  f.resident.tick();
+  const drained = await f.peer.next("cancel_ack");
+  expect(drained.state).toBe("drained");
+  f.peer.send({ version: 1, type: "reconcile", attempts: [identity] });
+  expect((await f.peer.next("reconcile_ack")).attempts[0]?.admissionReceipt).toBeUndefined();
+  f.peer.send({ version: 1, type: "reconcile", attempts: [identity], admissionFence: true });
+  const entry = (await f.peer.next("reconcile_ack")).attempts[0]!;
+  expect(entry).toMatchObject({
+    state: "drained",
+    resultDigest: null,
+    drainReceipt: { evidence: "supervisor_drained", agentId: "agent-1" },
+    admissionReceipt: { decision: "never_admit", closedNoResult: true, agentId: "agent-1", agentIncarnation: "boot-1" },
+  });
+  f.resident.options.capabilities = ["ready"];
+  f.peer.send({ version: 1, type: "reconcile", attempts: [identity], admissionFence: true });
+  expect((await f.peer.next("reconcile_ack")).attempts[0]?.admissionReceipt).toBeUndefined();
+});
+
 test("explicit shutdown awaits active execution and never substitutes a no-start fence", async () => {
   let entered!: () => void;
   const active = new Promise<void>((resolve) => {
@@ -949,6 +1143,7 @@ test("explicit shutdown awaits active execution and never substitutes a no-start
     expect(journal.reconcile([identity]).attempts[0]).toMatchObject({
       state: "drained",
       drainReceipt: { evidence: "supervisor_drained" },
+      admissionReceipt: { decision: "admitted", closedNoResult: false },
     });
   } finally {
     journal.close();
@@ -1025,6 +1220,12 @@ test("explicit shutdown awaits preparation scope and rejects queued admissions b
   const journal = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
   try {
     expect(journal.get(d.attemptId)?.state).toBe("drained");
+    expect(
+      journal.reconcile([{ attemptId: d.attemptId, descriptorDigest: reviewAttemptDescriptorDigest(d) }]).attempts[0],
+    ).toMatchObject({
+      admissionReceipt: { decision: "never_admit", closedNoResult: true },
+      drainReceipt: { evidence: "not_started" },
+    });
     expect(journal.get("queued")).toBeNull();
   } finally {
     journal.close();

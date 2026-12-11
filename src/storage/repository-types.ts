@@ -397,6 +397,15 @@ export interface RemoteReviewDrainConvergence {
   readonly agentIncarnation: string;
   readonly descriptorDigest: string;
   readonly evidence: "supervisor_drained" | "not_started";
+  readonly admissionReceipt?: {
+    readonly attemptId: string;
+    readonly descriptorDigest: string;
+    readonly environmentId: string;
+    readonly agentId: string;
+    readonly agentIncarnation: string;
+    readonly decision: "admitted" | "never_admit";
+    readonly closedNoResult: boolean;
+  };
   /** Explicit retained-result absence from drained inventory or a durable unknown-attempt fence. */
   readonly noResult: boolean;
 }

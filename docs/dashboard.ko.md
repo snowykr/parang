@@ -10,6 +10,10 @@
 
 Overview에서 **Manage workers**를 열고 원하는 워커의 **Edit environment**를 펼친 뒤 슬롯 수를 바꾸고 **Save settings**를 누르세요. 10개로 저장해도 즉시 쓸 수 있는 슬롯이 10개라는 뜻은 아닙니다. 워커 카드의 **Used**는 실행 중·예약됨·확인 대기 슬롯을 구분하며, 전체 가용 슬롯은 Overview에 표시됩니다. 워커 상태 옆 스위치는 새 리뷰 배정만 제어하고 이미 실행 중인 리뷰는 중단하지 않습니다.
 
+## 원격 시작 전 재시도
+
+안전하게 확인된 원격 시도가 재시도를 기다리는 동안 `parang review show`와 `parang review status`는 고정 완료 코드 `remote_not_started` 또는 `remote_drained_without_result`를, 재시도 한도를 소진하면 `remote_prestart_retry_exhausted`를 표시할 수 있습니다. 재시도는 리뷰 실행이나 게시의 증거가 아닙니다. 이 코드는 기록된 결과만 나타내며 원래 전송 단계와 진단 내용은 이 경로에서 제공되지 않습니다. 제어 화면은 허용된 코드만 노출하고 임의의 워커 오류나 진단 내용을 노출하지 않습니다. 결과가 없다는 것만으로 실행 여부가 불확실한 시도가 안전해지는 것은 아닙니다.
+
 ## 체크아웃 정책 차단
 
 체크아웃의 `.gjc` 디렉터리 바로 아래에 알려진 금지 항목이 있으면 공개 상태는 런타임 실패나 취소가 아닌 **BLOCKED**입니다. 직접 항목 정책은 `agents`만 허용하며, 허용 목록을 우회하는 옵션이 아닙니다. 리뷰 SDK를 시작하지 않고 분석 전에 차단하므로 분석이나 판정 결과를 만들지 않습니다. Overview에는 **Inactive** 열의 **BLOCKED** 기본 카드 하나를 유지하며, 요약은 **Review blocked by checkout policy; no analysis or verdict was produced.**입니다. CI 때문에 대기하는 카드와는 다릅니다.

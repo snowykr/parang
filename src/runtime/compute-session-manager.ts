@@ -13,7 +13,7 @@ import {
   computeEnvironmentConfigurationIdentity,
 } from "../storage/compute-environments.js";
 import type { RemoteWorktreeCustody } from "../storage/remote-worktree-custody.js";
-import { assertCheckoutPolicyBlock } from "../storage/repository-types.js";
+import { assertCheckoutPolicyBlock, type RemoteReviewDrainConvergence } from "../storage/repository-types.js";
 import { parangVersion } from "../version.js";
 import {
   COMPUTE_REQUIRED_CAPABILITIES,
@@ -108,14 +108,7 @@ export interface ComputeSessionManagerOptions {
   readonly readNegativeResult: (claimToken: string) => NegativeReceipt | null;
   readonly recordNegativeResult: (receipt: NegativeReceipt) => boolean;
   readonly cancelUnrestoredAttempt: (jobId: string, claimToken: string) => boolean;
-  readonly convergeRemoteReviewDrain: (
-    proof: Omit<ReviewAgentDrainReceipt, "evidence"> & {
-      readonly claimToken: string;
-      readonly jobId: string;
-      readonly evidence: "supervisor_drained" | "not_started";
-      readonly noResult: boolean;
-    },
-  ) => boolean;
+  readonly convergeRemoteReviewDrain: (proof: RemoteReviewDrainConvergence) => boolean;
   readonly logAttemptEvent?: (event: string, fields: Readonly<Record<string, unknown>>) => void;
   readonly readOrphanResult: (claimToken: string) => OrphanReceipt | null;
   readonly recordOrphanResult: (receipt: OrphanReceipt) => boolean;
@@ -986,6 +979,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       channel.send({
         version: 1,
         type: "reconcile",
+        ...(session.hello.capabilities.includes("admission-fence-v1") ? { admissionFence: true as const } : {}),
         attempts: inventory.map((row) => ({ attemptId: row.claimToken, descriptorDigest: row.descriptorDigest! })),
       }),
       response,
@@ -1107,7 +1101,15 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       if (remote.state === "drained") {
         // An exact typed receipt plus the matching durable journal snapshot
         // can settle no-result. A physical ACK alone cannot.
-        if (!this.recordDrain(session, reservation, remote.drainReceipt, remote.resultDigest === null)) {
+        if (
+          !this.recordDrain(
+            session,
+            reservation,
+            remote.drainReceipt,
+            remote.resultDigest === null,
+            session.hello.capabilities.includes("admission-fence-v1") ? remote.admissionReceipt : undefined,
+          )
+        ) {
           if (reservation.state !== "RELEASED") reconciled = false;
           continue;
         }
@@ -1247,19 +1249,27 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       channel.send({ version: 1, type: "cancel_unknown", ...identity }),
       response,
     ]);
-    return (
-      session.channel === channel &&
-      message.type === "cancel_unknown_ack" &&
-      message.drainReceipt !== null &&
-      message.drainReceipt.evidence === "not_started" &&
-      this.recordDrain(session, reservation, message.drainReceipt, true)
-    );
+    if (
+      session.channel !== channel ||
+      message.type !== "cancel_unknown_ack" ||
+      message.drainReceipt === null ||
+      message.drainReceipt.evidence !== "not_started"
+    )
+      return false;
+    const needsAdmission = hello.capabilities.includes("admission-fence-v1");
+    if (!this.recordDrain(session, reservation, message.drainReceipt, !needsAdmission)) return false;
+    if (needsAdmission && this.options.hasCurrentClaim(reservation.jobId, reservation.claimToken)) {
+      this.awaitingDrainInventory.add(reservation.claimToken);
+      session.lastReconcile = -Infinity;
+    }
+    return true;
   }
   private recordDrain(
     session: Session,
     reservation: ComputeReservation,
     receipt?: ReviewAgentDrainReceipt,
     noResult = false,
+    admissionReceipt?: RemoteReviewDrainConvergence["admissionReceipt"],
   ): boolean {
     const hello = session.hello;
     if (!hello || reservation.agentId !== hello.agentId || !reservation.descriptorDigest) return false;
@@ -1297,6 +1307,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         jobId: reservation.jobId,
         evidence: receipt.evidence,
         noResult: true,
+        ...(admissionReceipt === undefined ? {} : { admissionReceipt }),
       });
     if (converged) {
       this.options.logAttemptEvent?.("compute_attempt_drain_settled", {

@@ -50,6 +50,7 @@ export function createAgentReviewExecutor(options: {
   prepareSource(descriptor: ReviewAttemptDescriptor, bundlePath: string, signal: AbortSignal): Promise<void>;
   supervisorAlive(attemptId: string, descriptorDigest: string, agentIncarnation: string): boolean;
   recoverDrainProof(attempt: ReviewAgentAttempt): ReviewAgentDrainReceipt | null;
+  recoverNoStartFence(attempt: ReviewAgentAttempt): ReviewAgentDrainReceipt | null;
   fenceNoStart(attempt: ReviewAgentAttempt): ReviewAgentDrainReceipt | null;
   cancelUnknown(identity: ReviewAgentCancelUnknownIdentity): ReviewAgentDrainReceipt | null;
   close(): void;
@@ -388,6 +389,46 @@ export function createAgentReviewExecutor(options: {
           agentIncarnation: owner.agent_incarnation,
           // Source preparation may already have run Git. Closing future launch
           // admission does not turn those drained children into no-start proof.
+          evidence: rows.some((row) => row.state === "DRAINED") ? "supervisor_drained" : "not_started",
+        };
+      } catch (error) {
+        ledger.exec("ROLLBACK");
+        throw error;
+      }
+    },
+    recoverNoStartFence: (attempt) => {
+      const { descriptor, descriptorDigest } = attempt;
+      if (live.has(descriptor.attemptId) || descriptorDigest !== reviewAttemptDescriptorDigest(descriptor)) return null;
+      ledger.exec("BEGIN IMMEDIATE");
+      try {
+        const owner = ledger
+          .query<
+            { environment_id: string; agent_id: string; agent_incarnation: string; descriptor_digest: string },
+            [string]
+          >("SELECT * FROM agent_execution_owners WHERE attempt_id=?")
+          .get(descriptor.attemptId);
+        const fenced = ledger
+          .query("SELECT 1 FROM agent_execution_no_start_fences WHERE attempt_id=?")
+          .get(descriptor.attemptId);
+        const rows = ledger
+          .query<{ state: string }, [string]>("SELECT state FROM controller_worktree_executions_v1 WHERE attempt_id=?")
+          .all(descriptor.attemptId);
+        const valid =
+          owner &&
+          fenced &&
+          owner.environment_id === descriptor.environmentId &&
+          owner.agent_id === options.agentId &&
+          owner.agent_incarnation === descriptor.agentIncarnation &&
+          owner.descriptor_digest === descriptorDigest &&
+          rows.every((row) => row.state === "DRAINED" || row.state === "NOT_STARTED");
+        ledger.exec("COMMIT");
+        if (!valid) return null;
+        return {
+          attemptId: descriptor.attemptId,
+          descriptorDigest,
+          environmentId: descriptor.environmentId,
+          agentId: options.agentId,
+          agentIncarnation: descriptor.agentIncarnation,
           evidence: rows.some((row) => row.state === "DRAINED") ? "supervisor_drained" : "not_started",
         };
       } catch (error) {

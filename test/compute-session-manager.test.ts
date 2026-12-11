@@ -1039,7 +1039,7 @@ for (const ackType of ["cancel_ack", "start_ack"] as const) {
         policyDigest,
         runtimeDigest: start.descriptor.runtimeDigest,
         presets: ["review-luna"],
-        capabilities: [...COMPUTE_REQUIRED_CAPABILITIES],
+        capabilities: [...COMPUTE_REQUIRED_CAPABILITIES, "admission-fence-v1"],
         laneLimit: 3,
         execute: async () => {
           executions++;
@@ -1069,6 +1069,7 @@ for (const ackType of ["cancel_ack", "start_ack"] as const) {
       const database = new ParangDatabase(":memory:");
       const repositories = seedControllerAttempt(database, start.descriptorDigest, false);
       const controller = fixture({
+        hello: { ...hello, capabilities: [...COMPUTE_REQUIRED_CAPABILITIES, "admission-fence-v1"] },
         options: controllerCallbacks(repositories),
         onMessage: (message, connection) => {
           transport = connection;
@@ -1093,6 +1094,12 @@ for (const ackType of ["cancel_ack", "start_ack"] as const) {
         // The real start ACK is lost. Reattach while still executing, with no local task.
         await controller.manager.poll();
         await until(() => emitted.some((message) => message.type === "cancel_ack" && message.state === "cancelling"));
+        const admittedInventory = emitted.find((message) => message.type === "reconcile_ack");
+        if (admittedInventory?.type !== "reconcile_ack") throw new Error("Missing admitted inventory");
+        expect(admittedInventory.attempts[0]?.admissionReceipt).toMatchObject({
+          decision: "admitted",
+          closedNoResult: false,
+        });
         await until(() => repositories.computeEnvironments.get("remote")?.status === "reconciling");
         expect(repositories.computeEnvironments.listReservations()[0]?.state).toBe("CANCELLING");
         expect(database.sqlite.query("SELECT * FROM compute_reservation_drains").all()).toEqual([]);
@@ -1169,6 +1176,10 @@ for (const ackType of ["cancel_ack", "start_ack"] as const) {
           started_at: null,
         });
         expect(database.sqlite.query("SELECT * FROM review_jobs").all()).toEqual(jobs);
+        expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id='job'").get()).not.toEqual({
+          state: "QUEUED",
+        });
+        expect(database.sqlite.query("SELECT * FROM remote_prestart_admission_receipts").all()).toEqual([]);
         expect(repositories.readAcceptedComputeResult("attempt")).toBeNull();
         expect(repositories.readNegativeComputeResult("attempt")).toBeNull();
         expect(database.sqlite.query("SELECT * FROM review_publication_intents").all()).toEqual([]);
@@ -1186,6 +1197,135 @@ for (const ackType of ["cancel_ack", "start_ack"] as const) {
     });
   }
 }
+
+test.skipIf(process.platform !== "linux").each([true, false])(
+  "real resident prestart drain converges safely with admission capability=%s",
+  async (capable) => {
+    const { acquireNativeFileLock } = await import("../src/runtime/native-child-process.js");
+    const { createAgentReviewExecutor } = await import("../src/runtime/agent-review-execution.js");
+    const original = await runningAttempt({}, false);
+    const start = original.transports[0]!.messages.find((message) => message.type === "start");
+    if (start?.type !== "start") throw new Error("Missing actual descriptor");
+    await original.manager.stop();
+    const root = await mkdtemp(join(tmpdir(), "parang-prestart-inventory-"));
+    roots.push(root);
+    const capabilities = [...COMPUTE_REQUIRED_CAPABILITIES, ...(capable ? ["admission-fence-v1"] : [])];
+    let executions = 0;
+    const resident = new ResidentReviewAgent({
+      runtimeRoot: join(root, "agent"),
+      environmentId: "remote",
+      agentId: "agent",
+      agentIncarnation: "incarnation",
+      runtimeVersion: hello.runtimeVersion,
+      sdkVersion: hello.sdkVersion,
+      policyDigest,
+      runtimeDigest: start.descriptor.runtimeDigest,
+      presets: ["review-luna"],
+      capabilities,
+      laneLimit: 3,
+      execute: async () => {
+        executions++;
+        throw new Error("Must not execute");
+      },
+    });
+    await resident.listen();
+    const lock = await acquireNativeFileLock(join(root, "native.lock"), 0);
+    const backend = createAgentReviewExecutor({
+      runtimeRoot: resident.options.runtimeRoot,
+      agentId: "agent",
+      agentDir: join(root, "provider"),
+      lockFd: lock.fd,
+    });
+    Object.assign(resident.options, backend, {
+      sourceInventory: async () => [],
+      execute: async () => {
+        executions++;
+        throw new Error("Must not execute");
+      },
+    });
+    const socket = connect(resident.socketPath);
+    socket.on("error", () => {});
+    const decoder = new ReviewAgentFrameDecoder();
+    const emitted: ReviewAgentMessage[] = [];
+    let transport: TransportFixture | undefined;
+    let forward = false;
+    socket.on("data", (bytes) => {
+      for (const message of decoder.push(typeof bytes === "string" ? Buffer.from(bytes) : bytes)) {
+        emitted.push(message);
+        if (forward && transport && message.type !== "hello") transport.emit(message);
+      }
+    });
+    const send = (message: ReviewAgentMessage) => socket.write(encodeReviewAgentFrame(message));
+    const database = new ParangDatabase(":memory:");
+    const repositories = seedControllerAttempt(database, start.descriptorDigest, false);
+    const identity = { attemptId: "attempt", descriptorDigest: start.descriptorDigest };
+    const controller = fixture({
+      // Keep the claim current to model an attached owner; no validator task is restored by this fixture.
+      hello: { ...hello, capabilities },
+      options: { ...controllerCallbacks(repositories), cancelUnrestoredAttempt: () => false },
+      onMessage: (message, connection) => {
+        transport = connection;
+        if (message.type === "reconcile") {
+          const ack = emitted.find((item) => item.type === "cancel_ack" && item.state === "drained");
+          if (!ack) throw new Error("Missing native drain ACK");
+          // Deliver the older live ACK before the matching inventory response, including a duplicate.
+          connection.emit(ack);
+          connection.emit(ack);
+          forward = true;
+        }
+        send(message);
+      },
+    });
+    try {
+      await until(() => emitted.some((message) => message.type === "hello"));
+      send({
+        version: 1,
+        type: "source_inventory",
+        descriptor: start.descriptor,
+        descriptorDigest: start.descriptorDigest,
+      });
+      await until(() => emitted.some((message) => message.type === "source_inventory_ack"));
+      send({ version: 1, type: "cancel", ...identity, reason: "reconcile" });
+      await until(() => emitted.some((message) => message.type === "cancel_ack"));
+      resident.tick();
+      await until(() => emitted.some((message) => message.type === "cancel_ack" && message.state === "drained"));
+      await controller.manager.poll();
+      await until(
+        () =>
+          database.sqlite.query<{ state: string }, []>("SELECT state FROM review_jobs WHERE id='job'").get()?.state !==
+          "RUNNING",
+      );
+      const reconcile = controller.transports[0]!.messages.find((message) => message.type === "reconcile");
+      expect(reconcile?.type === "reconcile" && reconcile.admissionFence === true).toBe(capable);
+      const inventory = emitted.find((message) => message.type === "reconcile_ack");
+      if (inventory?.type !== "reconcile_ack") throw new Error("Missing resident inventory");
+      expect(inventory.attempts[0]?.admissionReceipt?.decision).toBe(capable ? "never_admit" : undefined);
+      expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id='job'").get()).toEqual({
+        state: capable ? "QUEUED" : "FAILED",
+      });
+      expect(database.sqlite.query("SELECT * FROM remote_prestart_admission_receipts").all()).toHaveLength(
+        capable ? 1 : 0,
+      );
+      expect(database.sqlite.query("SELECT * FROM compute_reservation_drains").all()).toHaveLength(1);
+      expect(executions).toBe(0);
+      transport!.emit(inventory);
+      await Bun.sleep(20);
+      expect(database.sqlite.query("SELECT * FROM remote_prestart_admission_receipts").all()).toHaveLength(
+        capable ? 1 : 0,
+      );
+      expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id='job'").get()).toEqual({
+        state: capable ? "QUEUED" : "FAILED",
+      });
+    } finally {
+      await controller.manager.stop();
+      socket.destroy();
+      await resident.close();
+      backend.close();
+      lock();
+      database.close();
+    }
+  },
+);
 
 for (const failure of ["rejected", "throws"] as const) {
   test(`orphan retirement sends no ACK when persistence ${failure}`, async () => {

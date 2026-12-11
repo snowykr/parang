@@ -10,6 +10,7 @@ import {
   ReviewAgentJournalError,
 } from "../src/runtime/review-agent-journal.js";
 import {
+  parseReviewAgentMessage,
   type ReviewAgentMessage,
   type ReviewAgentResult,
   type ReviewAttemptDescriptor,
@@ -80,6 +81,110 @@ function expectCode(operation: () => unknown, code: ReviewAgentJournalError["cod
   expect((caught as ReviewAgentJournalError).code).toBe(code);
 }
 const drain = { waitpidEchild: true, outputEof: true } as const;
+
+test("reconcile admission opt-in is explicit and strictly validated", () => {
+  expect(() =>
+    parseReviewAgentMessage({ version: 1, type: "reconcile", attempts: [], admissionFence: true }),
+  ).not.toThrow();
+  for (const value of [false, null, "true", 1])
+    expect(() =>
+      parseReviewAgentMessage({ version: 1, type: "reconcile", attempts: [], admissionFence: value }),
+    ).toThrow();
+});
+
+test("closed admission receipts require exact matching drain and no retained result", () => {
+  const d = descriptor();
+  const identity = { attemptId: d.attemptId, descriptorDigest: reviewAttemptDescriptorDigest(d) };
+  const owner = {
+    ...identity,
+    environmentId: d.environmentId,
+    agentId: "agent-1",
+    agentIncarnation: d.agentIncarnation,
+  };
+  const entry = {
+    ...identity,
+    state: "drained",
+    resultDigest: null,
+    drainReceipt: { ...owner, evidence: "supervisor_drained" },
+    admissionReceipt: { ...owner, decision: "never_admit", closedNoResult: true },
+  };
+  const frame = (attempt: unknown) => ({ version: 1, type: "reconcile_ack", attempts: [attempt] });
+  expect(() => parseReviewAgentMessage(frame(entry))).not.toThrow();
+  expect(() =>
+    parseReviewAgentMessage(frame({ ...entry, drainReceipt: { ...entry.drainReceipt, agentId: "other" } })),
+  ).toThrow();
+  expect(() => parseReviewAgentMessage(frame({ ...entry, resultDigest: "a".repeat(64) }))).toThrow();
+  expect(() =>
+    parseReviewAgentMessage(frame({ ...entry, admissionReceipt: { ...entry.admissionReceipt, decision: "admitted" } })),
+  ).toThrow();
+  expect(() => parseReviewAgentMessage(frame({ ...entry, state: "unknown" }))).toThrow();
+});
+
+test("admission and never-admit decisions are durable and mutually exclusive", () => {
+  const f = fixture();
+  const d = descriptor();
+  const digest = reviewAttemptDescriptorDigest(d);
+  const receipt = {
+    attemptId: d.attemptId,
+    descriptorDigest: digest,
+    environmentId: d.environmentId,
+    agentId: "agent-1",
+    agentIncarnation: d.agentIncarnation,
+    evidence: "supervisor_drained" as const,
+  };
+  try {
+    f.journal.prepare(d, 2, "agent-1");
+    expect(f.journal.fenceAdmission(d.attemptId, digest, "other")).toBe(false);
+    expect(f.journal.fenceAdmission(d.attemptId, digest, "agent-1")).toBe(true);
+    expectCode(() => f.journal.start(d, 2, Date.now(), "agent-1"), "state");
+    expectCode(() => f.journal.recordResult(resultMessage(d)), "state");
+    expect(
+      f.journal.reconcile([{ attemptId: d.attemptId, descriptorDigest: digest }]).attempts[0]?.admissionReceipt,
+    ).toMatchObject({ decision: "never_admit", closedNoResult: false });
+    f.journal.markDrained(d.attemptId, digest, drain, receipt, true);
+    const reopened = new ReviewAgentJournal(f.path);
+    try {
+      const entry = reopened.reconcile([{ attemptId: d.attemptId, descriptorDigest: digest }]).attempts[0]!;
+      expect(entry.admissionReceipt).toEqual({
+        attemptId: d.attemptId,
+        descriptorDigest: digest,
+        environmentId: d.environmentId,
+        agentId: "agent-1",
+        agentIncarnation: d.agentIncarnation,
+        decision: "never_admit",
+        closedNoResult: true,
+      });
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("admitted and legacy attempts never acquire negative proof", () => {
+  const f = fixture();
+  try {
+    const d = descriptor();
+    const digest = f.journal.prepare(d, 2, "agent-1").attempt.descriptorDigest;
+    f.journal.start(d, 2, Date.now(), "agent-1");
+    f.journal.cancel(d.attemptId, digest);
+    expect(f.journal.fenceAdmission(d.attemptId, digest, "agent-1")).toBe(false);
+    expect(
+      f.journal.reconcile([{ attemptId: d.attemptId, descriptorDigest: digest }]).attempts[0]?.admissionReceipt,
+    ).toMatchObject({ decision: "admitted", closedNoResult: false });
+    const legacy = descriptor("legacy");
+    const legacyDigest = f.journal.start(legacy, 2).attempt.descriptorDigest;
+    f.journal.cancel(legacy.attemptId, legacyDigest);
+    expect(f.journal.fenceAdmission(legacy.attemptId, legacyDigest, "agent-1")).toBe(false);
+    expect(
+      f.journal.reconcile([{ attemptId: legacy.attemptId, descriptorDigest: legacyDigest }]).attempts[0]
+        ?.admissionReceipt,
+    ).toBeUndefined();
+  } finally {
+    f.cleanup();
+  }
+});
 
 test("queued preparation evidence is exact and ends before native admission", () => {
   const f = fixture();

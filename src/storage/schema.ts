@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 111;
+export const SCHEMA_VERSION = 112;
 export const COMPUTE_ENVIRONMENT_SCHEMA_VERSION = 106;
 
 // NEW is a notice row. Attachment is permitted only while its new receipt's
@@ -4231,6 +4231,20 @@ CREATE TABLE webhook_mutation_attempts (
     (typeof(target_hook_id) = 'integer' AND target_hook_id BETWEEN 1 AND 9007199254740991
       AND target_hook_id IS NOT previous_hook_id))
 );
+`,
+  },
+  {
+    version: 112,
+    sql: `
+CREATE TABLE remote_prestart_admission_receipts (
+  claim_token TEXT PRIMARY KEY REFERENCES compute_environment_reservations(claim_token) ON DELETE RESTRICT,
+  receipt_json TEXT NOT NULL CHECK (json_valid(receipt_json)),
+  recorded_at TEXT NOT NULL CHECK (julianday(recorded_at) IS NOT NULL)
+);
+CREATE TRIGGER remote_prestart_admission_receipts_no_update BEFORE UPDATE ON remote_prestart_admission_receipts
+BEGIN SELECT RAISE(ABORT, 'prestart admission receipt is immutable'); END;
+CREATE TRIGGER remote_prestart_admission_receipts_no_delete BEFORE DELETE ON remote_prestart_admission_receipts
+BEGIN SELECT RAISE(ABORT, 'prestart admission receipt is immutable'); END;
 `,
   },
 ];

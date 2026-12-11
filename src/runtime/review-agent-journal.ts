@@ -194,6 +194,13 @@ export class ReviewAgentJournal {
         attempt_id TEXT PRIMARY KEY REFERENCES agent_attempts(attempt_id),
         agent_id TEXT NOT NULL
       ) STRICT;`);
+      // Rows are created only for new attempts; historical attempts remain unproven.
+      this.sqlite.exec(`CREATE TABLE IF NOT EXISTS agent_admission_decisions (
+        attempt_id TEXT PRIMARY KEY REFERENCES agent_attempts(attempt_id),
+        agent_id TEXT NOT NULL,
+        decision TEXT NOT NULL CHECK(decision IN ('open','admitted','never_admit')),
+        closed_no_result INTEGER NOT NULL DEFAULT 0 CHECK(closed_no_result IN (0,1))
+      ) STRICT;`);
       this.sqlite.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;");
     } catch (error) {
       this.sqlite.close();
@@ -286,14 +293,16 @@ export class ReviewAgentJournal {
     descriptor: ReviewAttemptDescriptor,
     limit: number,
     now = Date.now(),
+    agentId?: string,
   ): { replayed: boolean; attempt: ReviewAgentAttempt } {
-    return this.admit(descriptor, limit, now);
+    return this.admit(descriptor, limit, now, undefined, agentId);
   }
   private admit(
     descriptor: ReviewAttemptDescriptor,
     limit: number,
     now: number,
     queuedAgentId?: string,
+    startAgentId?: string,
   ): { replayed: boolean; attempt: ReviewAgentAttempt } {
     const state = queuedAgentId === undefined ? "running" : "preparing";
     const descriptorDigest = reviewAttemptDescriptorDigest(descriptor);
@@ -306,6 +315,20 @@ export class ReviewAgentJournal {
       if (existing) {
         this.require(descriptor.attemptId, descriptorDigest);
         if (state === "running" && existing.state === "preparing") {
+          const decision = this.sqlite
+            .query<{ agent_id: string; decision: string }, [string]>(
+              "SELECT agent_id, decision FROM agent_admission_decisions WHERE attempt_id=?",
+            )
+            .get(descriptor.attemptId);
+          if (
+            decision &&
+            (decision.decision !== "open" || (startAgentId !== undefined && decision.agent_id !== startAgentId))
+          )
+            throw new ReviewAgentJournalError("state", "Execution admission is closed or has a different owner");
+          if (decision)
+            this.sqlite
+              .query("UPDATE agent_admission_decisions SET decision='admitted' WHERE attempt_id=?")
+              .run(descriptor.attemptId);
           this.sqlite.query("DELETE FROM agent_queued_preparations WHERE attempt_id=?").run(descriptor.attemptId);
           this.sqlite.query("UPDATE agent_attempts SET state='running' WHERE attempt_id=?").run(descriptor.attemptId);
           return { replayed: false, attempt: this.snapshot(this.require(descriptor.attemptId, descriptorDigest)) };
@@ -356,11 +379,41 @@ export class ReviewAgentJournal {
           descriptorDigest,
           state,
         );
+      const owner = queuedAgentId ?? startAgentId;
+      if (owner !== undefined)
+        this.sqlite
+          .query("INSERT INTO agent_admission_decisions(attempt_id,agent_id,decision) VALUES (?,?,?)")
+          .run(descriptor.attemptId, owner, state === "running" ? "admitted" : "open");
       if (queuedAgentId !== undefined)
         this.sqlite
           .query("INSERT INTO agent_queued_preparations VALUES (?,?)")
           .run(descriptor.attemptId, queuedAgentId);
       return { replayed: false, attempt: this.snapshot(this.require(descriptor.attemptId, descriptorDigest)) };
+    });
+  }
+
+  /** Close logical admission before asking native custody to close and drain. */
+  fenceAdmission(attemptId: string, descriptorDigest: string, agentId: string): boolean {
+    return this.transaction(() => {
+      const row = this.require(attemptId, descriptorDigest);
+      const decision = this.sqlite
+        .query<{ agent_id: string; decision: string }, [string]>(
+          "SELECT agent_id,decision FROM agent_admission_decisions WHERE attempt_id=?",
+        )
+        .get(attemptId);
+      if (
+        !decision ||
+        decision.agent_id !== agentId ||
+        decision.decision === "admitted" ||
+        row.result_digest !== null ||
+        row.state === "running"
+      )
+        return false;
+      if (decision.decision === "open")
+        this.sqlite
+          .query("UPDATE agent_admission_decisions SET decision='never_admit' WHERE attempt_id=?")
+          .run(attemptId);
+      return true;
     });
   }
 
@@ -440,9 +493,28 @@ export class ReviewAgentJournal {
         const receipt = this.sqlite
           .query<{ receipt_json: string }, [string]>("SELECT receipt_json FROM agent_drain_receipts WHERE attempt_id=?")
           .get(attemptId);
+        const decision = this.sqlite
+          .query<{ agent_id: string; decision: string; closed_no_result: number }, [string]>(
+            "SELECT agent_id,decision,closed_no_result FROM agent_admission_decisions WHERE attempt_id=?",
+          )
+          .get(attemptId);
+        const descriptor = parseReviewAttemptDescriptor(JSON.parse(row.descriptor_json));
         return {
           attemptId,
           descriptorDigest,
+          ...(decision && decision.decision !== "open"
+            ? {
+                admissionReceipt: {
+                  attemptId,
+                  descriptorDigest,
+                  environmentId: descriptor.environmentId,
+                  agentId: decision.agent_id,
+                  agentIncarnation: descriptor.agentIncarnation,
+                  decision: decision.decision as "admitted" | "never_admit",
+                  closedNoResult: decision.closed_no_result === 1,
+                },
+              }
+            : {}),
           state: row.state,
           resultDigest: row.result_digest,
           ...(receipt ? { drainReceipt: parseReviewAgentDrainReceipt(JSON.parse(receipt.receipt_json)) } : {}),
@@ -473,6 +545,7 @@ export class ReviewAgentJournal {
     descriptorDigest: string,
     proof: ReviewAgentDrainProof,
     receipt?: ReviewAgentDrainReceipt,
+    closeNoResult = false,
   ): ReviewAgentAttempt {
     if (
       !proof ||
@@ -507,6 +580,25 @@ export class ReviewAgentJournal {
         if (existing && existing.receipt_json !== json)
           throw new ReviewAgentJournalError("identity_conflict", "Drain receipt conflicts with durable proof");
         this.sqlite.query("INSERT INTO agent_drain_receipts VALUES (?,?) ON CONFLICT DO NOTHING").run(attemptId, json);
+      }
+      if (closeNoResult) {
+        const decision = this.sqlite
+          .query<{ agent_id: string; decision: string }, [string]>(
+            "SELECT agent_id,decision FROM agent_admission_decisions WHERE attempt_id=?",
+          )
+          .get(attemptId);
+        if (
+          !receipt ||
+          !decision ||
+          decision.decision !== "never_admit" ||
+          decision.agent_id !== receipt.agentId ||
+          row.result_digest !== null
+        )
+          throw new ReviewAgentJournalError(
+            "state",
+            "No-result closure requires an exact never-admit decision and native fence",
+          );
+        this.sqlite.query("UPDATE agent_admission_decisions SET closed_no_result=1 WHERE attempt_id=?").run(attemptId);
       }
       this.sqlite.query("DELETE FROM agent_queued_preparations WHERE attempt_id=?").run(attemptId);
       this.sqlite.query("UPDATE agent_attempts SET state = 'drained' WHERE attempt_id = ?").run(attemptId);
@@ -550,6 +642,11 @@ export class ReviewAgentJournal {
         Buffer.byteLength(message.result.analysis) > descriptor.limits.outputBytes
       )
         throw new ReviewAgentJournalError("state", "Result exceeds the attempt's admitted output budget");
+      const decision = this.sqlite
+        .query<{ decision: string }, [string]>("SELECT decision FROM agent_admission_decisions WHERE attempt_id=?")
+        .get(message.attemptId);
+      if (decision?.decision === "never_admit")
+        throw new ReviewAgentJournalError("state", "Result cannot be retained after never-admit fence");
       if (row.result_digest !== null) {
         if (row.result_digest !== message.resultDigest)
           throw new ReviewAgentJournalError("result_conflict", "Attempt result conflicts with durable result");
