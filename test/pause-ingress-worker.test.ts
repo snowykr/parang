@@ -305,7 +305,11 @@ test("a post-resume check replaces only the stale debounce generation", async ()
   }
 });
 
-test.each(["lifecycle", "generic"] as const)("%s failure acknowledges only a revoked generation", async (route) => {
+test.each([
+  "lifecycle",
+  "generic",
+  "review",
+] as const)("%s failure acknowledges only a revoked generation", async (route) => {
   for (const revoked of [false, true]) {
     const database = new ParangDatabase(":memory:");
     const repositories = new Repositories(database);
@@ -322,14 +326,14 @@ test.each(["lifecycle", "generic"] as const)("%s failure acknowledges only a rev
     const runtime = {
       githubLogin: "reviewer",
       refreshCi: async () => undefined,
-      ...(route === "lifecycle" ? { automaticReviewEligibility: fail } : {}),
+      ...(route !== "generic" ? { automaticReviewEligibility: fail } : {}),
     };
     const ingress = { dispatch: fail } as never;
     const webhook = {
       deliveryId: `failure-${route}`,
-      event: route === "lifecycle" ? "pull_request" : "pull_request_review",
+      event: route === "review" ? "pull_request_review" : "pull_request",
       payload: {
-        action: route === "lifecycle" ? "review_requested" : "dismissed",
+        action: route === "lifecycle" ? "review_requested" : route === "review" ? "dismissed" : "opened",
         number: 7,
         repository: { full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
         sender: { login: "other" },
@@ -387,9 +391,9 @@ test("real generic ingress retains ordinary retries but acknowledges a failed st
     );
     const webhook = {
       deliveryId: "generic-real",
-      event: "pull_request_review",
+      event: "pull_request",
       payload: {
-        action: "dismissed",
+        action: "opened",
         number: 7,
         repository: { full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
         sender: { login: "other" },
