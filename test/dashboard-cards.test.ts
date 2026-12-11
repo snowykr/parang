@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { policyReviewConfigId } from "../src/cli/policy-identity.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { createDashboardHandler } from "../src/http/dashboard.js";
+import { dashboardStyles } from "../src/http/dashboard-styles.js";
 import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { ciAuthorizationFingerprint } from "../src/runtime/production-command.js";
 import { ParangDatabase } from "../src/storage/database.js";
@@ -181,6 +182,58 @@ test("Overview renders the observed author for each lane through filtering and r
   await app.client.refresh(true);
   expect(app.requests).toEqual(["GET /dashboard/api/status"]);
   check();
+});
+
+test("Overview mobile controls align independently of desktop and other toolbars", async () => {
+  const mobileRules = dashboardStyles.split("@media (max-width:767px){")[1]!.split("@media")[0]!;
+  expect(mobileRules).toContain("#manage-workers{margin-left:auto}");
+  expect(mobileRules).toContain(".board-controls{width:100%;margin-left:0;flex-direction:column;align-items:flex-end}");
+  expect(mobileRules).toContain(".board-controls .field-group{width:100%;justify-content:flex-end}");
+  expect(mobileRules).toContain(".board-controls .field-group > div{flex:0 1 200px;min-width:0}");
+  expect(mobileRules).toContain(".board-controls .btn{max-width:100%}");
+
+  const app = await createDashboardApp();
+  await app.client.refresh(true);
+  const controls = app.document.querySelector(".board-controls")!;
+  const triggers = [...controls.querySelectorAll<HTMLButtonElement>(".ui-select-trigger")];
+  expect(triggers.map((trigger) => trigger.getAttribute("aria-label"))).toEqual([
+    "Repository",
+    "Sort pull requests",
+    "Show cards per lane",
+  ]);
+  const clear = controls.querySelector<HTMLButtonElement>(".btn")!;
+  expect(clear.hidden).toBeTrue();
+  triggers[0]!.click();
+  const option = controls.querySelector<HTMLButtonElement>('.ui-select-option[data-value]:not([data-value=""])');
+  expect(option).not.toBeNull();
+  option!.click();
+  expect(clear.hidden).toBeFalse();
+  clear.click();
+  expect(clear.hidden).toBeTrue();
+  expect(app.document.activeElement).toBe(triggers[0]!);
+});
+
+test("mobile Overview repository values and options retain distinguishable long names", async () => {
+  const mobileRules = dashboardStyles.split("@media (max-width:767px){")[1]!.split("@media")[0]!;
+  expect(mobileRules).toContain(
+    "#board-repository-filter .ui-select-label,#board-repository-filter .option-label{min-width:0;overflow:visible;white-space:normal;overflow-wrap:anywhere}",
+  );
+  const app = await createDashboardApp();
+  const card = app.preview.state.cards[0]!;
+  const prefix = "owner/" + "unbroken-common-prefix".repeat(4);
+  const labels = [prefix + "-alpha", prefix + "-beta"];
+  app.preview.state.cards.splice(
+    0,
+    app.preview.state.cards.length,
+    ...labels.map((repositoryLabel, index) => ({ ...card, repositoryId: `long-${index}`, repositoryLabel })),
+  );
+  await app.client.refresh(true);
+  const filter = app.document.querySelector("#board-repository-filter")!;
+  filter.querySelector<HTMLButtonElement>(".ui-select-trigger")!.click();
+  const options = [...filter.querySelectorAll<HTMLElement>(".ui-select-option .option-label")];
+  expect(options.map((option) => option.textContent)).toEqual(["All repositories", ...labels]);
+  options[1]!.closest<HTMLButtonElement>(".ui-select-option")!.click();
+  expect(filter.querySelector(".ui-select-label")?.textContent).toBe(labels[0]!);
 });
 
 test("dashboard preview mutations do not leak to another fixture", () => {

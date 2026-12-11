@@ -337,9 +337,12 @@ dialog::backdrop{background:var(--backdrop);backdrop-filter:blur(3px)}
 .section-head{align-items:flex-start}
 .toolbar .field-group{width:100%}
 .toolbar .ui-select{flex:1;min-width:0}
-.board-controls{width:100%;margin-left:0}
-.board-controls .field-group{width:100%}
-.board-controls .ui-select,.board-controls .btn{flex:1;min-width:0}
+#manage-workers{margin-left:auto}
+.board-controls{width:100%;margin-left:0;flex-direction:column;align-items:flex-end}
+.board-controls .field-group{width:100%;justify-content:flex-end}
+.board-controls .field-group > div{flex:0 1 200px;min-width:0}
+#board-repository-filter .ui-select-label,#board-repository-filter .option-label{min-width:0;overflow:visible;white-space:normal;overflow-wrap:anywhere}
+.board-controls .btn{max-width:100%}
 .history-toolbar .field-group{flex:1 1 140px;min-width:0}
 .history-toolbar .ui-select{min-width:0}
 .history-toolbar .clear{margin-left:0;width:100%}
