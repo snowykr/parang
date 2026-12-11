@@ -680,7 +680,9 @@ async function createProductionRoleRuntime(
     repository: Pick<RepositoryConfig, "id" | "owner" | "name">,
     pullRequestNumber: number,
     headSha: string,
+    managementCurrent?: () => boolean,
   ): Promise<boolean> => {
+    if (managementCurrent && !managementCurrent()) return false;
     if (!readGateway.getPullRequestReviews)
       throw new Error("Authenticated GitHub exact-head completed-review evidence is unavailable");
     const reviews = await readGateway.getPullRequestReviews({
@@ -688,7 +690,11 @@ async function createProductionRoleRuntime(
       repo: repository.name,
       number: pullRequestNumber,
     });
-    return retainHeadCommentCompletion(repository, pullRequestNumber, headSha, reviews);
+    return managementCurrent
+      ? writeWhileManagementCurrent(repository.id, managementCurrent, () =>
+          retainHeadCommentCompletion(repository, pullRequestNumber, headSha, reviews),
+        ) === true
+      : retainHeadCommentCompletion(repository, pullRequestNumber, headSha, reviews);
   };
   const automaticDecision = async (
     readGateway: GhGateway,
@@ -696,7 +702,9 @@ async function createProductionRoleRuntime(
     pullRequestNumber: number,
     listed: readonly OpenPullRequest[],
     current: CoherentPullRequestObservation["pullRequest"],
+    managementCurrent: () => boolean,
   ): Promise<AutomaticEligibility> => {
+    if (!managementCurrent()) return notRequested;
     const candidate = listed.find(
       (pr) =>
         pr.number === pullRequestNumber &&
@@ -753,6 +761,7 @@ async function createProductionRoleRuntime(
     if (!self || !relevantCandidate(repository, candidate) || candidate.authorLogin?.toLowerCase() !== login)
       return notRequested;
     await ensureSelfIdentity(readGateway);
+    if (!managementCurrent()) return notRequested;
     if (viewer.id === undefined || !/^[1-9][0-9]*$/.test(viewer.id)) {
       options.metrics?.reviewRequestAuthority("auto_self_identity_unverified");
       return notRequested;
@@ -760,7 +769,13 @@ async function createProductionRoleRuntime(
     const principal = { host: identityHost, userId: viewer.id };
     if (
       options.repositories.hasAutoSelfReviewCoverage(repository.id, pullRequestNumber, current.headRefOid, principal) ||
-      (await verifyHeadCommentCompletion(readGateway, repository, pullRequestNumber, current.headRefOid))
+      (await verifyHeadCommentCompletion(
+        readGateway,
+        repository,
+        pullRequestNumber,
+        current.headRefOid,
+        managementCurrent,
+      ))
     ) {
       options.metrics?.reviewRequestAuthority("auto_self_completed");
       return notRequested;
@@ -785,10 +800,13 @@ async function createProductionRoleRuntime(
     repository: RepositoryConfig,
     pullRequestNumber: number,
     headSha?: string,
+    managementCurrent: () => boolean = captureManagement(repository.id),
   ): Promise<AutomaticEligibility> => {
+    if (!managementCurrent()) return notRequested;
     if (!readGateway.listOpenPullRequests)
       throw new Error("Authenticated GitHub automatic review discovery is unavailable");
     const listed = await readGateway.listOpenPullRequests({ owner: repository.owner, repo: repository.name });
+    if (!managementCurrent()) return notRequested;
     const candidate = listed.find(
       (pr) =>
         pr.number === pullRequestNumber &&
@@ -821,8 +839,23 @@ async function createProductionRoleRuntime(
         ? { requested: true, requestEpoch: decision.requestEpoch, requestAuthority: "assignment" }
         : notRequested;
     }
-    const coherent = await observeCoherentPullRequest(readGateway, repository, pullRequestNumber, candidate.headSha);
-    return automaticDecision(readGateway, repository, pullRequestNumber, listed, coherent.pullRequest);
+    const coherent = await observeCoherentPullRequest(
+      readGateway,
+      repository,
+      pullRequestNumber,
+      candidate.headSha,
+      "fresh",
+      undefined,
+      managementCurrent,
+    );
+    return automaticDecision(
+      readGateway,
+      repository,
+      pullRequestNumber,
+      listed,
+      coherent.pullRequest,
+      managementCurrent,
+    );
   };
   const reviewRequestAuthority = (repository: RepositoryConfig, pullRequestNumber: number, headSha?: string) =>
     freshReviewRequestAuthority(gateway, repository, pullRequestNumber, headSha);
@@ -833,6 +866,7 @@ async function createProductionRoleRuntime(
     headSha: string,
     current: CoherentPullRequestObservation["pullRequest"],
     skipListWhenIneligible = false,
+    managementCurrent: () => boolean = captureManagement(repository.id),
   ): Promise<Partial<CiObservation>> => {
     const admitted = options.repositories.getActiveReviewJobForHead(repository.id, pullRequestNumber, headSha);
     if (admitted?.requestAuthority === "manual")
@@ -894,7 +928,14 @@ async function createProductionRoleRuntime(
       }
     }
     const listed = await readGateway.listOpenPullRequests({ owner: repository.owner, repo: repository.name });
-    const decision = await automaticDecision(readGateway, repository, pullRequestNumber, listed, current);
+    const decision = await automaticDecision(
+      readGateway,
+      repository,
+      pullRequestNumber,
+      listed,
+      current,
+      managementCurrent,
+    );
     if (!decision.requested) return {};
     const { requested: _, ...authority } = decision;
     return authority;
@@ -1506,6 +1547,7 @@ async function createProductionRoleRuntime(
           entry.headSha,
           observed,
           true,
+          managementCurrent,
         );
         output.set(key, {
           ...authority,
@@ -1565,9 +1607,9 @@ async function createProductionRoleRuntime(
       readGateway = gateway,
       reuseNegativeCheckDiagnostics = false,
       waitingMergeabilityLifetimeMs: lifetimeMs,
-    }: CiReadOptions & { readGateway?: GhGateway } = {},
+      managementCurrent = captureManagement(repository.id),
+    }: CiReadOptions & { readGateway?: GhGateway; managementCurrent?: () => boolean } = {},
   ): Promise<CiObservation | undefined> => {
-    const managementCurrent = captureManagement(repository.id);
     if (!managementCurrent()) return undefined;
     const ciSnapshotCursor = options.repositories.captureCiObservationCursor(repository.id, pullRequestNumber);
     const displayAuthority = captureWaitingMergeability(
@@ -1670,7 +1712,15 @@ async function createProductionRoleRuntime(
                   reviewRequestAt: admittedManual.requestEpoch,
                 }),
           }
-        : await observationAuthority(readGateway, repository, pullRequestNumber, headSha, observed);
+        : await observationAuthority(
+            readGateway,
+            repository,
+            pullRequestNumber,
+            headSha,
+            observed,
+            false,
+            managementCurrent,
+          );
       return {
         ...authority,
         ...display,
@@ -1879,27 +1929,35 @@ async function createProductionRoleRuntime(
         try {
           const management = options.repositories.getEnabledRepository(repository.id);
           if (!management || management.managed === false || management.managementRevision === undefined) return;
+          const managementCurrent = () => {
+            const current = options.repositories.getEnabledRepository(repository.id);
+            return current?.managed !== false && current?.managementRevision === management.managementRevision;
+          };
           const signal = reviewAborter.signal;
           const authenticated = await gateway.verifyUser(credential.login);
-          if (viewer.id === undefined || authenticated.id !== viewer.id) return;
+          if (!managementCurrent() || viewer.id === undefined || authenticated.id !== viewer.id) return;
           const current = await gateway.getPullRequest(reviewRef);
+          if (!managementCurrent()) return;
           const headSha = current.headRefOid.toLowerCase();
           const login = authenticated.login.toLowerCase();
           if (headSha === job.headSha.toLowerCase() || current.state !== "OPEN" || current.isDraft) return;
           const admissionRepository: RepositoryConfig = { ...repository, enabled: repository.enabled === true };
           const observation = await refreshCi(admissionRepository, job.pullRequestNumber, headSha, false, {
             readGateway: gateway,
+            managementCurrent,
           });
-          if (!observation || observation.status === "CANCELLED") return;
+          if (!managementCurrent() || !observation || observation.status === "CANCELLED") return;
           const request = await freshReviewRequestAuthority(
             gateway,
             admissionRepository,
             job.pullRequestNumber,
             headSha,
+            managementCurrent,
           );
-          if (!request.requested || request.requestAuthority === undefined) return;
+          if (!managementCurrent() || !request.requested || request.requestAuthority === undefined) return;
           const latest = await gateway.getPullRequest(reviewRef);
           signal.throwIfAborted();
+          if (!managementCurrent()) return;
           if (
             latest.headRefOid.toLowerCase() !== headSha ||
             latest.baseRefOid.toLowerCase() !== observation.baseSha?.toLowerCase() ||
@@ -3711,7 +3769,7 @@ async function createProductionRoleRuntime(
               ? createDescriptionObservationV1({ title: current.title, body: current.body })
               : undefined;
           const authority = exactOpen
-            ? await automaticDecision(gateway, repository, pr.number, pullRequests, current)
+            ? await automaticDecision(gateway, repository, pr.number, pullRequests, current, managementCurrent)
             : notRequested;
           if (!managementCurrent()) return;
           requested.push({

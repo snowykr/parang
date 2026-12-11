@@ -211,7 +211,7 @@ export async function runDaemon(configPath: string, runtime?: ControlPlaneRuntim
 export function startDaemonReviewPaths(
   repositories: Repositories,
   runtime: ControlPlaneRuntime,
-  _ingress: ReviewIngress,
+  ingress: ReviewIngress,
   reviewPolicyDigest: string,
 ): {
   readonly stop: ReturnType<typeof startDaemonLifecycle>;
@@ -222,9 +222,8 @@ export function startDaemonReviewPaths(
   return {
     stop,
     dispatchWebhook: async (webhook) => {
-      // Lifecycle owns the delivery claim and automatic admission. A second
-      // generic dispatch would bypass its duplicate and pause/revision decisions.
-      await dispatchDaemonWebhook(repositories, runtime, webhook, dispatchPassedReview);
+      // Both webhook routes run under the same delivery claim and pause fence.
+      await dispatchDaemonWebhook(repositories, runtime, webhook, dispatchPassedReview, ingress.reviews);
     },
   };
 }

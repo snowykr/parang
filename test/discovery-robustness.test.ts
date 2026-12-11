@@ -460,6 +460,89 @@ test(
   T,
 );
 
+test.each([
+  "submitted",
+  "dismissed",
+] as const)("review %s webhook wakes authenticated assignment discovery", async (action) => {
+  const w = await makeWorld(["widget"], { useWebhook: true });
+  w.live.get("widget")!.requested = false;
+  const daemon = w.startDaemon();
+  try {
+    await daemon.stop.startupReady;
+    expect(w.jobs()).toEqual([]);
+    w.live.get("widget")!.requested = true;
+    const webhook = {
+      deliveryId: `review-${action}`,
+      event: "pull_request_review",
+      payload: {
+        action,
+        number: 7,
+        repository: { full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
+        sender: { login: "other" },
+        review: { commit_id: HEAD, user: { login: "other" }, state: "APPROVED", submitted_at: "2026-09-03T00:00:00Z" },
+        pull_request: {
+          number: 7,
+          head: { sha: HEAD },
+          base: { sha: BASE },
+          html_url: "https://github.com/acme/widget/pull/7",
+        },
+      },
+    };
+    await daemon.dispatchWebhook(webhook);
+    expect(w.jobs()).toEqual([{ repository_id: "repo-0", state: "QUEUED" }]);
+    await daemon.dispatchWebhook(webhook);
+    expect(w.jobs()).toHaveLength(1);
+  } finally {
+    await daemon.stop();
+    w.close();
+  }
+});
+
+test.each([false, true])("self-review coverage respects discovery management revision (pause=%s)", async (pause) => {
+  const w = await makeWorld(["widget"]);
+  w.live.get("widget")!.requested = false;
+  w.live.get("widget")!.authorLogin = "reviewer";
+  let start!: () => void;
+  let release!: () => void;
+  const entered = new Promise<void>((resolve) => {
+    start = resolve;
+  });
+  const wait = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  spyOn(w.gateway, "getPullRequestReviews").mockImplementation(async () => {
+    start();
+    await wait;
+    return [
+      {
+        id: 301,
+        login: "reviewer",
+        commitId: HEAD,
+        state: "COMMENTED",
+        submittedAt: "2026-09-03T00:00:00Z",
+        body: `Reviewed the exact remote head: \`${HEAD}\`\n<!-- parang:pub.v2:${"a".repeat(64)} -->`,
+      },
+    ];
+  });
+  try {
+    const repo = policyRepository(w.repositories.getRepository("repo-0")!);
+    const discovery = w.control.discoverOpenPullRequests!(repo);
+    await entered;
+    if (pause) {
+      w.repositories.setRepositoryManaged("repo-0", false, 0);
+      w.repositories.setRepositoryManaged("repo-0", true, 1);
+    }
+    release();
+    await discovery;
+    expect(w.repositories.hasAutoSelfReviewCoverage("repo-0", 7, HEAD, { host: "github.com", userId: "101" })).toBe(
+      !pause,
+    );
+    expect(w.repositories.listOpenCompletedReviewSnapshots()).toHaveLength(pause ? 0 : 1);
+  } finally {
+    w.close();
+  }
+});
+
 test(
   "a review_requested webhook with passed CI admits exactly one review without waiting for a poll",
   async () => {

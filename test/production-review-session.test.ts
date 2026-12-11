@@ -9846,6 +9846,7 @@ interface HeadFirstAuthority {
   afterCoherentRead?: () => void;
   /** Runs after each plain live PR read has been answered. */
   afterPullRequestRead?: () => void;
+  afterVerifyUser?: () => Promise<void>;
   /** Live PR description body; the fixture body when absent. */
   body?: string;
   /** Reviews GitHub lists for the PR; none when absent. */
@@ -9889,6 +9890,7 @@ async function headFirstReviewHarness(
   const gateway = nativeGateway({
     verifyUser: async () => {
       if (authority.failLiveAuthority === true) publicationPreflight = true;
+      await authority.afterVerifyUser?.();
       return { login: "reviewer" };
     },
     getPullRequest: async () => {
@@ -10460,6 +10462,7 @@ test.each([
     const authority: HeadFirstAuthority = { headSha, requested: true, requestedAt: sealedEpoch };
     const harness = await headFirstReviewHarness(repositories, authority);
     await admitHeadFirstAssignedJob(repositories, harness.control, sealedEpoch);
+    let staleCoherentReads = 0;
     authority.afterCoherentRead = () => {
       delete authority.afterCoherentRead;
       authority.headSha = advancedHead;
@@ -10469,15 +10472,50 @@ test.each([
           delete authority.afterPullRequestRead;
           repositories.setRepositoryManaged(repository.id, false, 0);
           repositories.setRepositoryManaged(repository.id, true, 1);
+          authority.afterCoherentRead = () => {
+            staleCoherentReads += 1;
+          };
         };
       throw new CoherentPullRequestObservationError("head_drift");
     };
     expect(await runOneReview(repositories, harness.runtime.executeReview)).toBeTrue();
     expect(harness.posts).toEqual([]);
+    expect(staleCoherentReads).toBe(0);
     expect(repositories.listOpenReviewRequests().some((request) => request.headSha === advancedHead)).toBeFalse();
     expect(
       database.sqlite.query("SELECT COUNT(*) AS count FROM review_jobs WHERE head_sha = ?").get(advancedHead),
     ).toEqual({ count: 0 });
+  } finally {
+    database.close();
+  }
+});
+
+test.each([false, true])("head-drift identity read revoked by pause%s starts no later PR read", async (resume) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    markLocalReady(repositories);
+    const epoch = "2026-09-03T00:00:00.000Z";
+    const authority: HeadFirstAuthority = { headSha, requested: true, requestedAt: epoch };
+    const harness = await headFirstReviewHarness(repositories, authority);
+    await admitHeadFirstAssignedJob(repositories, harness.control, epoch);
+    let subsequentPullReads = 0;
+    authority.afterCoherentRead = () => {
+      delete authority.afterCoherentRead;
+      authority.headSha = "f".repeat(40);
+      authority.afterPullRequestRead = () => {
+        subsequentPullReads += 1;
+      };
+      authority.afterVerifyUser = async () => {
+        delete authority.afterVerifyUser;
+        repositories.setRepositoryManaged(repository.id, false, 0);
+        if (resume) repositories.setRepositoryManaged(repository.id, true, 1);
+      };
+      throw new CoherentPullRequestObservationError("head_drift");
+    };
+    expect(await runOneReview(repositories, harness.runtime.executeReview)).toBeTrue();
+    expect(subsequentPullReads).toBe(0);
+    expect(repositories.listOpenReviewRequests().some((request) => request.headSha === authority.headSha)).toBeFalse();
   } finally {
     database.close();
   }

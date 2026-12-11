@@ -4,6 +4,8 @@ import { isGhNotFound } from "../../github-user/gh-gateway-repository.js";
 import type { PullRequestIntentProjectionV1 } from "../../github-user/pr-intent.js";
 import { classifyGhError, isTransientGhError, type RateLimitGate } from "../../github-user/rate-limit.js";
 import type { VerifiedGitHubWebhook } from "../../github-user/webhooks.js";
+import type { ReviewIngressDispatcher } from "../../ingress/dispatch.js";
+import { durableGitHubTargets, githubWebhookReviewIntent } from "../../ingress/github.js";
 import { StructuredLogger } from "../../observability/logger.js";
 import type { ControlPlaneMetrics } from "../../observability/metrics.js";
 import type { Repositories, ReviewJob } from "../../storage/repositories.js";
@@ -1363,6 +1365,7 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
   runtime: Runtime,
   webhook: VerifiedGitHubWebhook,
   dispatchPassedReview?: (observation: CiObservation) => Promise<void>,
+  ingress?: ReviewIngressDispatcher,
 ): Promise<void> {
   const payloadHash = sha256Hex(JSON.stringify(webhook.payload));
   const claimToken = repositories.claimWebhookDelivery(
@@ -1394,6 +1397,10 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
           .filter((repository) => repository.useWebhook === true && repository.managed !== false)
           .map(policyRepository);
         const pending = interpretGitHubPullRequestEvent(configured, webhook, undefined, runtime.githubLogin);
+        const ingressIntent =
+          ingress === undefined ? undefined : githubWebhookReviewIntent(webhook, durableGitHubTargets(repositories));
+        const ingressRepository =
+          ingressIntent === undefined ? undefined : repositories.getEnabledRepository(ingressIntent.repositoryId);
         const webhookAction =
           webhook.payload !== null && typeof webhook.payload === "object" && !Array.isArray(webhook.payload)
             ? (webhook.payload as Record<string, unknown>).action
@@ -1786,6 +1793,19 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
               }, runtime.webhookDebounceMs ?? 10_000);
               state.timers.set(key, timer);
             }
+          }
+        }
+        if (ingressIntent && ingressRepository && ingress) {
+          const current = repositories.getEnabledRepository(ingressRepository.id);
+          if (
+            current &&
+            current.managed !== false &&
+            current.useWebhook === true &&
+            current.managementRevision === ingressRepository.managementRevision &&
+            webhookMatchesRepositoryHost(webhook, current.githubHost)
+          ) {
+            assertClaim();
+            await ingress.dispatch(ingressIntent);
           }
         }
         if (
