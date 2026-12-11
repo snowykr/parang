@@ -26,6 +26,8 @@ export interface ExactHeadReviewRequest {
   readonly pullRequestUrl: string;
   /** Management revision captured before authenticated reads, fenced again in admission. */
   readonly managementRevision?: number;
+  /** Pre-read request projection used to fence automatic assignment admission. */
+  readonly requestAuthoritySnapshot?: string | null;
   /** Authenticated, bounded PR-description identity captured with this exact head. */
   readonly observedDescriptionDigest: string;
   readonly projectionDigest: string;

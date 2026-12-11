@@ -302,6 +302,142 @@ test("a post-resume check replaces only the stale debounce generation", async ()
   }
 });
 
+test.each(["lifecycle", "generic"] as const)("%s failure acknowledges only a revoked generation", async (route) => {
+  for (const revoked of [false, true]) {
+    const database = new ParangDatabase(":memory:");
+    const repositories = new Repositories(database);
+    repositories.createRepository(repository);
+    let calls = 0;
+    const fail = async () => {
+      calls++;
+      if (revoked) {
+        repositories.setRepositoryManaged("repo", false, 0);
+        repositories.setRepositoryManaged("repo", true, 1);
+      }
+      throw new Error("network failure");
+    };
+    const runtime = {
+      githubLogin: "reviewer",
+      refreshCi: async () => undefined,
+      ...(route === "lifecycle" ? { automaticReviewEligibility: fail } : {}),
+    };
+    const ingress = { dispatch: fail } as never;
+    const webhook = {
+      deliveryId: `failure-${route}`,
+      event: route === "lifecycle" ? "pull_request" : "pull_request_review",
+      payload: {
+        action: route === "lifecycle" ? "review_requested" : "dismissed",
+        number: 7,
+        repository: { full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
+        sender: { login: "other" },
+        requested_reviewer: { login: "reviewer" },
+        review: { commit_id: headSha },
+        pull_request: {
+          number: 7,
+          head: { sha: headSha },
+          base: { sha: baseSha },
+          html_url: "https://github.com/acme/widget/pull/7",
+        },
+      },
+    };
+    try {
+      const dispatch = () => dispatchDaemonWebhook(repositories, runtime, webhook, undefined, ingress);
+      if (revoked) await dispatch();
+      else await expect(dispatch()).rejects.toThrow("network failure");
+      expect(database.sqlite.query<{ state: string }, []>("SELECT state FROM webhook_deliveries").get()?.state).toBe(
+        revoked ? "PROCESSED" : "RECORDED",
+      );
+      if (revoked) await dispatch();
+      else await expect(dispatch()).rejects.toThrow("network failure");
+      expect(calls).toBe(revoked ? 1 : 2);
+    } finally {
+      database.close();
+    }
+  }
+});
+
+test("real generic ingress retains ordinary retries but acknowledges a failed stale read", async () => {
+  for (const revoked of [false, true]) {
+    const database = new ParangDatabase(":memory:");
+    const repositories = new Repositories(database);
+    repositories.createRepository({ ...repository, reviewConfigId: "c".repeat(64) });
+    let failing = false;
+    let calls = 0;
+    const runtime = {
+      reconciliationIntervalMs: 600_000,
+      refreshCi: async () => undefined,
+      discoverOpenPullRequests: async () => {
+        if (!failing) return [];
+        calls++;
+        if (revoked) {
+          repositories.setRepositoryManaged("repo", false, 0);
+          repositories.setRepositoryManaged("repo", true, 1);
+        }
+        throw new Error("network failure");
+      },
+    };
+    const paths = startDaemonReviewPaths(
+      repositories,
+      runtime,
+      createReviewIngress(repositories, runtime),
+      "d".repeat(64),
+    );
+    const webhook = {
+      deliveryId: "generic-real",
+      event: "pull_request_review",
+      payload: {
+        action: "dismissed",
+        number: 7,
+        repository: { full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
+        sender: { login: "other" },
+        review: { commit_id: headSha },
+        pull_request: {
+          number: 7,
+          head: { sha: headSha },
+          base: { sha: baseSha },
+          html_url: "https://github.com/acme/widget/pull/7",
+        },
+      },
+    };
+    try {
+      await paths.stop.startupReady;
+      failing = true;
+      if (revoked) await paths.dispatchWebhook(webhook);
+      else await expect(paths.dispatchWebhook(webhook)).rejects.toThrow("network failure");
+      expect(database.sqlite.query<{ state: string }, []>("SELECT state FROM webhook_deliveries").get()?.state).toBe(
+        revoked ? "PROCESSED" : "RECORDED",
+      );
+      if (revoked) await paths.dispatchWebhook(webhook);
+      else await expect(paths.dispatchWebhook(webhook)).rejects.toThrow("network failure");
+      expect(calls).toBe(revoked ? 1 : 2);
+    } finally {
+      await paths.stop();
+      database.close();
+    }
+  }
+});
+
+test("expired and superseded webhook claims cannot acknowledge revoked work", () => {
+  const database = new ParangDatabase(":memory:");
+  const repositories = new Repositories(database);
+  repositories.createRepository(repository);
+  try {
+    const token = repositories.claimWebhookDelivery("github", "delivery", "hash")!;
+    expect(repositories.markWebhookProcessedIfManagementRevoked("delivery", token, "repo", 0)).toBe(false);
+    expect(repositories.markWebhookProcessedIfManagementRevoked("delivery", token, "missing", 0)).toBe(false);
+    repositories.setRepositoryManaged("repo", false, 0);
+    database.sqlite
+      .query("UPDATE webhook_deliveries SET claim_expires_at = ? WHERE delivery_id = ?")
+      .run("2000-01-01T00:00:00.000Z", "delivery");
+    expect(repositories.markWebhookProcessedIfManagementRevoked("delivery", token, "repo", 0)).toBe(false);
+    const successor = repositories.claimWebhookDelivery("github", "delivery", "hash")!;
+    expect(repositories.markWebhookProcessedIfManagementRevoked("delivery", token, "repo", 0)).toBe(false);
+    expect(repositories.markWebhookProcessedIfManagementRevoked("delivery", successor, "repo", 0)).toBe(true);
+  } finally {
+    database.close();
+  }
+});
+
 test("ordinary webhook read failures release the claim for retry", async () => {
   const database = new ParangDatabase(":memory:");
   const repositories = new Repositories(database);

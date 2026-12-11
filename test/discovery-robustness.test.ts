@@ -16,6 +16,7 @@ import type { GhGateway } from "../src/github-user/gh-gateway.js";
 import { GhApiError, isGhNotFound } from "../src/github-user/gh-gateway-repository.js";
 import { CoherentPullRequestObservationError, createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { createDashboardHandler } from "../src/http/dashboard.js";
+import { manualGitHubReviewIntent } from "../src/ingress/github.js";
 import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { createProductionControlRuntime } from "../src/runtime/production.js";
 import { createControlReviewReader } from "../src/storage/control-reviews.js";
@@ -534,6 +535,57 @@ test("webhook revocation thrown by coherent base callback is acknowledged and ca
     expect(w.jobs()).toEqual([]);
   } finally {
     await daemon.stop();
+    w.close();
+  }
+});
+
+test.each([
+  "withdrawn",
+  "new-projection",
+  "fresh-new-epoch",
+] as const)("webhook fallback checks fresh assignment and projection CAS: %s", async (mode) => {
+  const w = await makeWorld(["widget"], { useWebhook: true });
+  try {
+    const e1 = "2026-09-03T00:00:00.000Z";
+    const e2 = "2026-09-04T00:00:00.000Z";
+    const project = (epoch: string) =>
+      w.repositories.upsertReviewRequest({
+        repositoryId: "repo-0",
+        pullRequestNumber: 7,
+        headSha: HEAD,
+        requestAuthority: "assignment",
+        requestEpoch: epoch,
+        requestedAt: epoch,
+        source: "poll",
+      });
+    project(e1);
+    if (mode === "fresh-new-epoch")
+      spyOn(w.gateway, "getPullRequestReviewRequests").mockResolvedValue([{ login: "reviewer", requestedAt: e2 }]);
+    const refresh = w.control.refreshCi.bind(w.control);
+    const runtime = {
+      ...w.control,
+      refreshCi: async (...args: Parameters<typeof w.control.refreshCi>) => {
+        if (mode === "withdrawn") w.live.get("widget")!.requested = false;
+        const result = await refresh(...args);
+        if (mode === "new-projection") project(e2);
+        return result;
+      },
+    };
+    const ingress = createReviewIngress(w.repositories, runtime, gjcReviewPolicyDigest());
+    const intent = manualGitHubReviewIntent("https://github.com/acme/widget/pull/7", "other", ingress.targets);
+    const result = await ingress.reviews.dispatch({
+      ...intent,
+      source: "github_webhook",
+      dedupeKey: `authority-${mode}`,
+      headSha: HEAD,
+      baseSha: BASE,
+    });
+    expect(result).toBe(mode === "fresh-new-epoch" ? "accepted" : "stale");
+    const projection = w.repositories.listOpenReviewRequests("repo-0")[0];
+    expect(projection?.requestEpoch).toBe(mode === "withdrawn" ? e1 : e2);
+    const jobs = w.database.sqlite.query<{ request_epoch: string }, []>("SELECT request_epoch FROM review_jobs").all();
+    expect(jobs).toEqual(mode === "fresh-new-epoch" ? [{ request_epoch: e2 }] : []);
+  } finally {
     w.close();
   }
 });

@@ -3016,6 +3016,10 @@ test.each([
                   autoSelfReviewHost: "github.com",
                 },
               ],
+        automaticReviewEligibility: async () =>
+          mode === "self-disabled-during-ci"
+            ? { requested: true, requestAuthority: "auto_self" as const, requestEpoch: selfEpoch }
+            : { requested: true, requestAuthority: "assignment" as const, requestEpoch: epoch },
         refreshCi: async () => {
           refreshes++;
           if (mode === "self-disabled-during-ci")
@@ -3090,6 +3094,11 @@ test.each(
     });
     const runtime = {
       resolvePullRequest: async () => identity(),
+      automaticReviewEligibility: async () => ({
+        requested: true,
+        requestAuthority: "assignment" as const,
+        requestEpoch: "2026-08-25T00:00:00.000Z",
+      }),
       discoverOpenPullRequests: async () => [
         {
           ...identity(),

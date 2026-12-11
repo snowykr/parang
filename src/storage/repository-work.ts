@@ -2460,6 +2460,16 @@ export class RepositoryWork extends RepositoryLifecycle {
     });
   }
 
+  /** Snapshot all durable request authority, including cleared projections, for admission CAS. */
+  captureReviewRequestAuthority(repositoryId: string, pullRequestNumber: number): string | null {
+    const row = this.database.sqlite
+      .query<Record<string, unknown>, [string, number]>(
+        "SELECT * FROM review_requests WHERE repository_id = ? AND pull_request_number = ?",
+      )
+      .get(repositoryId, pullRequestNumber);
+    return row === null ? null : JSON.stringify(row);
+  }
+
   listOpenReviewRequests(repositoryId?: string): readonly ReviewRequestProjection[] {
     const rows =
       repositoryId === undefined

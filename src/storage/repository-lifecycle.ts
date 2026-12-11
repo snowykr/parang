@@ -995,6 +995,23 @@ export class RepositoryLifecycle {
       .run(leaseExpiry(leaseMs), deliveryId, claimToken);
     if (result.changes !== 1) throw new Error(`Webhook delivery ${deliveryId} cannot be heartbeated`);
   }
+  /** Acknowledge failed stale-generation work only while this exact lease is still live. */
+  markWebhookProcessedIfManagementRevoked(
+    deliveryId: string,
+    claimToken: string,
+    repositoryId: string,
+    revision: number,
+  ): boolean {
+    const timestamp = now();
+    const result = this.database.sqlite
+      .query(
+        `UPDATE webhook_deliveries SET state = 'PROCESSED', processed_at = ?, claim_expires_at = NULL, claim_token = NULL
+       WHERE delivery_id = ? AND state = 'CLAIMED' AND claim_token = ? AND claim_expires_at > ?
+         AND EXISTS (SELECT 1 FROM repositories WHERE id = ? AND (managed = 0 OR management_revision != ?))`,
+      )
+      .run(timestamp, deliveryId, claimToken, timestamp, repositoryId, revision);
+    return result.changes === 1;
+  }
   markWebhookProcessed(deliveryId: string, claimToken: string): void {
     const result = this.database.sqlite
       .query(

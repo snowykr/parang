@@ -12,7 +12,6 @@ import type { Repositories, ReviewJob } from "../../storage/repositories.js";
 import {
   type CompletedReviewObservation,
   type PendingCiObservation,
-  RepositoryPausedError,
   WAITING_MERGEABILITY_POLL_CYCLE_SIZE,
   WAITING_MERGEABILITY_POLL_INTERVAL_MS,
   type WaitingMergeabilityAuthority,
@@ -1814,6 +1813,7 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
             webhookMatchesRepositoryHost(webhook, current.githubHost)
           ) {
             assertClaim();
+            webhookAuthority = { id: ingressRepository.id, revision: ingressRepository.managementRevision };
             await ingress.dispatch(ingressIntent);
           }
         }
@@ -1830,13 +1830,17 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
       },
     );
   } catch (error) {
-    if (error instanceof RepositoryPausedError && webhookAuthority && error.repositoryId === webhookAuthority.id) {
-      const current = repositories.getRepository(webhookAuthority.id);
-      if (!current || current.managed === false || current.managementRevision !== webhookAuthority.revision) {
-        repositories.markWebhookProcessed(webhook.deliveryId, claimToken);
-        return;
-      }
-    }
+    if (
+      !(error instanceof WebhookClaimLostError) &&
+      webhookAuthority?.revision !== undefined &&
+      repositories.markWebhookProcessedIfManagementRevoked(
+        webhook.deliveryId,
+        claimToken,
+        webhookAuthority.id,
+        webhookAuthority.revision,
+      )
+    )
+      return;
     if (!(error instanceof WebhookClaimLostError))
       repositories.releaseWebhookDeliveryClaim(webhook.deliveryId, claimToken);
     const classified = classifyGhError(error);

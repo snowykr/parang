@@ -464,6 +464,10 @@ export function createReviewIngress(
         if (!current || current.managed === false || current.managementRevision !== repository.managementRevision)
           throw new RepositoryPausedError(repository.id);
       };
+      const requestAuthoritySnapshot =
+        intent.headSha === undefined
+          ? undefined
+          : repositories.captureReviewRequestAuthority(repository.id, intent.pullRequestNumber);
       const policyRepositoryConfig = policyRepository(repository);
       const resolvedPullRequest =
         intent.headSha === undefined
@@ -493,6 +497,13 @@ export function createReviewIngress(
         { waitingMergeabilityLifetimeMs: waitingMergeabilityLifetimeMs(runtime.reconciliationIntervalMs) },
       );
       assertManagement();
+      // Cached projection/job authority in CI observations is not evidence of
+      // a current assignment. Re-read exact-head assignment after the CI read.
+      const freshAuthority =
+        intent.headSha === undefined || !observation
+          ? undefined
+          : await runtime.automaticReviewEligibility?.(policyRepositoryConfig, intent.pullRequestNumber, headSha);
+      assertManagement();
       const observedDescriptionDigest =
         observation?.observedDescriptionDigest ??
         explicit?.observedDescriptionDigest ??
@@ -514,7 +525,9 @@ export function createReviewIngress(
         observation.pullRequestNumber !== intent.pullRequestNumber ||
         observation.headSha.toLowerCase() !== headSha.toLowerCase() ||
         (intent.headSha !== undefined &&
-          (observation.requestAuthority !== "assignment" || observation.requestEpoch !== discovered?.requestEpoch)) ||
+          (!freshAuthority?.requested ||
+            freshAuthority.requestAuthority !== "assignment" ||
+            freshAuthority.requestEpoch !== discovered?.requestEpoch)) ||
         (intent.headSha !== undefined &&
           requiresPassedCi(repository) &&
           !observation.running &&
@@ -568,6 +581,7 @@ export function createReviewIngress(
         presetId: repository.reviewConfigId,
         pullRequestUrl: intent.pullRequestUrl,
         requestAuthority: intent.headSha === undefined ? "manual" : "assignment",
+        ...(requestAuthoritySnapshot === undefined ? {} : { requestAuthoritySnapshot }),
         requestEpoch,
         observedDescriptionDigest,
         projectionDigest,
@@ -601,7 +615,13 @@ export function createReviewIngress(
           if (disposition.outcome !== "admit") return disposition;
         }
         if (request.requestAuthority === "assignment") {
-          if (!request.requestEpoch) throw new ReviewIngressQueueRefused();
+          if (
+            !request.requestEpoch ||
+            request.requestAuthoritySnapshot === undefined ||
+            repositories.captureReviewRequestAuthority(request.repositoryId, request.pullRequestNumber) !==
+              request.requestAuthoritySnapshot
+          )
+            throw new ReviewIngressQueueRefused();
           repositories.upsertReviewRequest({
             repositoryId: request.repositoryId,
             pullRequestNumber: request.pullRequestNumber,
