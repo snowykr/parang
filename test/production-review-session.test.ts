@@ -2063,6 +2063,41 @@ const descriptionEditOutcomes = (database: ParangDatabase) =>
 const elapseAutoSelfRetry = (database: ParangDatabase) =>
   database.sqlite.exec("UPDATE review_jobs SET retry_not_before = '2000-01-01T00:00:00.000Z' WHERE state = 'QUEUED'");
 
+test.each(["replaced", "expired"] as const)("#160 stale edit writes no audit after its claim is %s", async (mode) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    markLocalReady(repositories);
+    const harness = await autoSelfDescriptionEditHarness(database, repositories);
+    await admitAutoSelfD0(repositories, harness);
+    const older = await harness.startPausedEdited();
+    harness.live.body = "D1 description";
+    await harness.dispatchEdited();
+    await deferD1AndSwitchOff(repositories, harness, "hidden");
+    const before = autoSelfEditState(database);
+    const audit = descriptionEditOutcomes(database);
+    if (mode === "replaced")
+      database.sqlite
+        .query("UPDATE webhook_deliveries SET claim_token = ? WHERE delivery_id = ?")
+        .run("successor", "edited-1");
+    else
+      database.sqlite
+        .query("UPDATE webhook_deliveries SET claim_expires_at = ? WHERE delivery_id = ?")
+        .run("2000-01-01T00:00:00.000Z", "edited-1");
+    older.release();
+    await expect(older.handler).rejects.toThrow();
+    expect(autoSelfEditState(database)).toEqual(before);
+    expect(descriptionEditOutcomes(database)).toEqual(audit);
+    expect(
+      database.sqlite
+        .query<{ state: string }, [string]>("SELECT state FROM webhook_deliveries WHERE delivery_id = ?")
+        .get("edited-1")?.state,
+    ).toBe("CLAIMED");
+  } finally {
+    database.close();
+  }
+});
+
 for (const visibility of ["visible", "hidden"] as const) {
   test(`#160: an in-flight older description observation cannot cancel a newer deferred auto-self job after OFF (${visibility} request)`, async () => {
     const database = new ParangDatabase(":memory:");

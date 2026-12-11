@@ -1766,7 +1766,15 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                     return;
                   }
                   guardPending(() => {
-                    if (!requestStillCurrent()) return;
+                    if (!requestStillCurrent()) {
+                      repositories.appendAudit(
+                        refreshed.repositoryId,
+                        "review.description_edit_admission",
+                        `${refreshed.pullRequestNumber}:${refreshed.headSha}`,
+                        { outcome: "stale" },
+                      );
+                      return;
+                    }
                     if (
                       revalidated === undefined ||
                       admitted?.requestAuthority === "manual" ||
