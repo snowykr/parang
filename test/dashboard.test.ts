@@ -481,7 +481,29 @@ test("Settings renders repository controls and discovery errors without queue co
     "Remove",
   ])
     expect(first.textContent).toContain(label);
-  expect(first.querySelectorAll('input[type="checkbox"][role="switch"]')).toHaveLength(5);
+  const switches = [...first.querySelectorAll<HTMLInputElement>('input[type="checkbox"][role="switch"]')];
+  expect(switches.map((input) => input.getAttribute("aria-label"))).toEqual([
+    "Managed for acme/api",
+    "Automatic reviews for acme/api",
+    "Require passed CI for acme/api",
+    "Webhook for acme/api",
+    "Auto self-review for acme/api",
+    "PR notices for acme/api",
+  ]);
+  const managed = switches[0]!;
+  const automatic = switches[1]!;
+  expect(managed.getAttribute("aria-disabled")).toBe("false");
+  expect(managed.checked).toBe(true);
+  expect(automatic.checked).toBe(true);
+  managed.checked = false;
+  managed.dispatchEvent(new app.window.Event("change", { bubbles: true }));
+  await app.settle();
+  expect(managed.checked).toBe(false);
+  expect(automatic.checked).toBe(true);
+  const repository = app.preview.state.repositories.find((item) => item.id === "repo-acme-api")!;
+  expect(repository.managed).toBe(false);
+  expect(repository.enabled).toBe(true);
+  expect(app.requests).toContain("POST /dashboard/api/repositories/management");
   expect(first.querySelectorAll("select")).toHaveLength(1);
   expect(first.querySelectorAll("textarea")).toHaveLength(1);
 });
@@ -589,7 +611,7 @@ test("dashboard retires global concurrency and retains priority validation", asy
 });
 
 test("dashboard retry enforces auth, origin, exact body, and blocked outcomes", async () => {
-  let outcome: "requeued" | "not_found" | "blocked_stale" = "requeued";
+  let outcome: "requeued" | "not_found" | "blocked_stale" | "paused" = "requeued";
   const dashboard = handler({ retry: async () => outcome });
   const request = (body: unknown, origin?: string) =>
     new Request("http://localhost/dashboard/api/retry", {
@@ -615,6 +637,14 @@ test("dashboard retry enforces auth, origin, exact body, and blocked outcomes", 
   expect((await dashboard(request({ jobId: "job" }))).status).toBe(404);
   outcome = "blocked_stale";
   expect((await dashboard(request({ jobId: "job" }))).status).toBe(409);
+  outcome = "paused";
+  const paused = await dashboard(request({ jobId: "job" }));
+  expect(paused.status).toBe(409);
+  expect(await paused.json()).toEqual({
+    code: "paused",
+    error:
+      "Repository management is paused; no review was queued for job job. Resume management in Settings, then retry.",
+  });
   // A failure to record the confirmed unresolved POST as absent is reported with its own cause.
   const settleFails = handler({
     retry: async () => {
@@ -2342,6 +2372,48 @@ test("dashboard auto self-review control saves only scheduling, reloads OFF, and
     expect(control("autoSelfReview").checked).toBe(false);
   }
 });
+test("dashboard management route validates CAS and reports stale revisions explicitly", async () => {
+  const calls: unknown[] = [];
+  const dashboard = handler({
+    repositories: {
+      list: () => [],
+      status: () => [],
+      add: () => undefined,
+      remove: () => false,
+      setManaged: (id, managed, revision) => {
+        calls.push({ id, managed, revision });
+        if (id === "missing") return { kind: "not_found" };
+        if (revision !== 3) return { kind: "conflict", managed: true, revision: 3 };
+        return { kind: "updated", managed, revision: 4 };
+      },
+    },
+  });
+  const request = (body: unknown, method = "POST") =>
+    dashboard(
+      new Request("http://localhost/dashboard/api/repositories/management", {
+        method,
+        headers: { authorization: auth, "content-type": "application/json" },
+        ...(method === "POST" ? { body: JSON.stringify(body) } : {}),
+      }),
+    );
+  expect((await request({}, "GET")).status).toBe(405);
+  for (const body of [
+    {},
+    { repositoryId: "repo", managed: false, expectedRevision: -1 },
+    { repositoryId: "repo", managed: false, expectedRevision: 1.5 },
+    { repositoryId: "repo", managed: false, expectedRevision: 3, extra: true },
+  ])
+    expect((await request(body)).status).toBe(400);
+  expect(calls).toEqual([]);
+  expect((await request({ repositoryId: "missing", managed: false, expectedRevision: 3 })).status).toBe(404);
+  const stale = await request({ repositoryId: "repo", managed: false, expectedRevision: 2 });
+  expect(stale.status).toBe(409);
+  expect(await stale.json()).toMatchObject({ code: "management_conflict", managed: true, revision: 3 });
+  const updated = await request({ repositoryId: "repo", managed: false, expectedRevision: 3 });
+  expect(updated.status).toBe(200);
+  expect(await updated.json()).toEqual({ status: "updated", managed: false, revision: 4 });
+});
+
 test("dashboard settings route saves the PR notice switch", async () => {
   const patches: unknown[] = [];
   const dashboard = handler({
@@ -3367,6 +3439,36 @@ test("dashboard renders the merged-without-fix exception in Inactive", async () 
   expect(dashboardStyles).toContain("--merged:");
   expect(app.document.querySelector("#stop-dialog")).not.toBeNull();
 });
+test("dashboard Queue review reports paused admission as a 409", async () => {
+  const message = "The repository is paused; no review was queued.";
+  const dashboard = handler({
+    submitReview: () => ({
+      status: "paused",
+      message,
+      repositoryId: "repo",
+      repositoryHost: "github.com",
+      pullRequestNumber: 7,
+    }),
+  });
+  const response = await dashboard(
+    new Request("http://localhost/dashboard/api/reviews", {
+      method: "POST",
+      headers: { authorization: auth, "content-type": "application/json" },
+      body: JSON.stringify({ pullRequestUrl: "https://github.com/acme/widget/pull/7" }),
+    }),
+  );
+  expect(response.status).toBe(409);
+  expect(await response.json()).toEqual({
+    status: "paused",
+    code: "paused",
+    message,
+    error: message,
+    repositoryId: "repo",
+    repositoryHost: "github.com",
+    pullRequestNumber: 7,
+  });
+});
+
 test("dashboard separates invalid review requests from upstream failures", async () => {
   const request = (body: unknown) =>
     new Request("http://localhost/dashboard/api/reviews", {

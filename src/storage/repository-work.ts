@@ -87,6 +87,7 @@ import {
   parseFailedCheckNames,
   REVIEW_ANALYSIS_RETRY_CODES,
   REVIEW_DEADLINE_MAX_ATTEMPTS,
+  RepositoryPausedError,
   ReviewDescriptionSnapshotConflictError,
   renderCheckoutPolicyNotice,
   UnresolvedPostSettleError,
@@ -469,6 +470,7 @@ type DashboardCurrentCiRow = {
 type RemotePreparationFailureCode = "controller_preparation_timeout" | "controller_preparation_failed";
 const unresolvedPreparationDrainCode = "controller_preparation_drain_unresolved";
 type ClaimJobRow = JobRow & {
+  managed: number;
   authorization_id: string;
   authorization_fingerprint: string | null;
   authorization_rowid: number;
@@ -608,6 +610,7 @@ export interface AutomaticDescriptionEditAdmission {
 }
 
 export type AutomaticDescriptionEditAdmissionOutcome =
+  | { readonly outcome: "paused" }
   | { readonly outcome: "unchanged" }
   | { readonly outcome: "requeued"; readonly job: ReviewJob }
   | { readonly outcome: "not_admitted" }
@@ -642,6 +645,8 @@ export interface CiObservationAdmissionOutcome {
   readonly job: ReviewJob | null;
   /** The observation's CI cursor was no longer current, so nothing of it was stored. */
   readonly stale?: true;
+  /** Repository management was paused; nothing of the observation was stored. */
+  readonly paused?: true;
 }
 
 /** The least wait before a review deferred by a failure before its publication intent runs again. */
@@ -1136,6 +1141,34 @@ export function autoSelfReviewCoverageSql(identity: {
 
 export class RepositoryWork extends RepositoryLifecycle {
   readonly computeEnvironments = new ComputeEnvironmentStore(this.database);
+
+  /** Local preflight only; retryOperatorReview rechecks under its write transaction. */
+  reviewJobRepositoryPaused(jobId: string): boolean {
+    return (
+      this.database.sqlite
+        .query<{ managed: number }, [string]>(
+          "SELECT repositories.managed FROM review_jobs JOIN repositories ON repositories.id = review_jobs.repository_id WHERE review_jobs.id = ?",
+        )
+        .get(jobId)?.managed === 0
+    );
+  }
+
+  /** Serialize observation writes with management pause. Nested writes share this transaction. */
+  withManagedRepository<T>(repositoryId: string, write: () => T): T {
+    return this.database.transaction(() => {
+      if (this.getRepository(repositoryId)?.managed === false) throw new RepositoryPausedError(repositoryId);
+      return write();
+    });
+  }
+
+  /** Commit asynchronous discovery only under the management generation that authorized its reads. */
+  withManagedRepositoryRevision<T>(repositoryId: string, revision: number, write: () => T): T | undefined {
+    return this.database.transaction(() => {
+      const repository = this.getRepository(repositoryId);
+      if (!repository || repository.managed === false || repository.managementRevision !== revision) return undefined;
+      return write();
+    });
+  }
 
   protected override cancelLiveReviewJob(jobId: string, reason: string, completionCode = reason): boolean {
     const cancelled = super.cancelLiveReviewJob(jobId, reason, completionCode);
@@ -1641,10 +1674,16 @@ export class RepositoryWork extends RepositoryLifecycle {
   ): RetryReviewOutcome {
     const rollback = Symbol("operator_retry_rollback");
     const unresolvedPost = unresolvedPostHead !== undefined;
-    // The operator confirmed the POST of the head they looked at; GitHub has moved on since.
-    if (unresolvedPost && headSha.toLowerCase() !== unresolvedPostHead.toLowerCase()) return "blocked_head_changed";
     try {
       return this.database.transaction(() => {
+        const owner = this.database.sqlite
+          .query<{ managed: number }, [string]>(
+            "SELECT repositories.managed FROM review_jobs JOIN repositories ON repositories.id = review_jobs.repository_id WHERE review_jobs.id = ?",
+          )
+          .get(jobId);
+        if (owner?.managed === 0) return "paused";
+        // The operator confirmed the POST of the head they looked at; GitHub has moved on since.
+        if (unresolvedPost && headSha.toLowerCase() !== unresolvedPostHead.toLowerCase()) return "blocked_head_changed";
         const stops = this.activeOperatorStops();
         const disposition = this.operatorRetryDisposition(jobId, stops, headSha, unresolvedPost);
         if (disposition.outcome !== "retryable") return disposition.outcome;
@@ -2419,6 +2458,45 @@ export class RepositoryWork extends RepositoryLifecycle {
           requestAuthority ?? (reason === "review_request_removed" ? "assignment" : null),
         );
     });
+  }
+
+  /** Monotonic per-PR assignment mutation generation, independent of request visibility. */
+  captureAssignmentMutationGeneration(repositoryId: string, pullRequestNumber: number): number {
+    return (
+      this.database.sqlite
+        .query<{ generation: number }, [string, number]>(
+          "SELECT generation FROM assignment_mutation_generations WHERE repository_id = ? AND pull_request_number = ?",
+        )
+        .get(repositoryId, pullRequestNumber)?.generation ?? 0
+    );
+  }
+
+  captureAssignmentMutationGenerations(repositoryId: string): ReadonlyMap<number, number> {
+    return new Map(
+      this.database.sqlite
+        .query<{ pull_request_number: number; generation: number }, [string]>(
+          "SELECT pull_request_number, generation FROM assignment_mutation_generations WHERE repository_id = ?",
+        )
+        .all(repositoryId)
+        .map((row) => [row.pull_request_number, row.generation]),
+    );
+  }
+
+  advanceAssignmentMutationGeneration(repositoryId: string, pullRequestNumber: number): void {
+    this.database.sqlite
+      .query(`INSERT INTO assignment_mutation_generations (repository_id, pull_request_number, generation)
+      VALUES (?, ?, 1) ON CONFLICT(repository_id, pull_request_number) DO UPDATE SET generation = generation + 1`)
+      .run(repositoryId, pullRequestNumber);
+  }
+
+  /** Snapshot all durable request authority, including cleared projections, for admission CAS. */
+  captureReviewRequestAuthority(repositoryId: string, pullRequestNumber: number): string | null {
+    const row = this.database.sqlite
+      .query<Record<string, unknown>, [string, number]>(
+        "SELECT * FROM review_requests WHERE repository_id = ? AND pull_request_number = ?",
+      )
+      .get(repositoryId, pullRequestNumber);
+    return row === null ? null : JSON.stringify(row);
   }
 
   listOpenReviewRequests(repositoryId?: string): readonly ReviewRequestProjection[] {
@@ -4154,7 +4232,13 @@ export class RepositoryWork extends RepositoryLifecycle {
   listWaitingMergeabilityCandidates(limit = 25): readonly WaitingMergeabilityAuthority[] {
     if (!Number.isSafeInteger(limit) || limit < 1) throw new TypeError("mergeability candidate limit must be positive");
     const at = Date.now();
+    const managed = new Set(
+      this.listRepositories()
+        .filter((repository) => repository.managed !== false)
+        .map((repository) => repository.id),
+    );
     const candidates = this.readDashboardStatus(false, true).cards.flatMap((card) => {
+      if (!managed.has(card.repositoryId)) return [];
       const authority = this.waitingMergeabilityAuthorityForCard(card);
       if (!authority) return [];
       const display = this.readMergeabilityDisplay(authority.repositoryId, authority.pullRequestNumber)!;
@@ -4502,6 +4586,9 @@ export class RepositoryWork extends RepositoryLifecycle {
         )
         .get(subject.repositoryId);
       if (!repository) continue;
+      // A possibly-posted notice remains visible for marker reconciliation;
+      // all other paused subjects are held without treating pause as an ending.
+      if (this.getRepository(subject.repositoryId)?.managed === false && subject.notice?.state !== "POSTING") continue;
       const cursor = this.captureCiObservationCursor(subject.repositoryId, subject.pullRequestNumber);
       const latest =
         cursor === null
@@ -4744,6 +4831,7 @@ export class RepositoryWork extends RepositoryLifecycle {
     entry: Extract<PullRequestNoticeEntry, { kind: PullRequestNoticeKind }>,
   ): PullRequestNotice | undefined {
     return this.database.transaction(() => {
+      if (this.getRepository(repositoryId)?.managed === false) return undefined;
       const id = randomUUID();
       const timestamp = now();
       const inserted = this.database.sqlite
@@ -4770,6 +4858,7 @@ export class RepositoryWork extends RepositoryLifecycle {
     return this.database.transaction(() => {
       const notice = this.pullRequestNotice(id);
       if (!notice || (notice.state !== "PENDING" && notice.state !== "POSTING")) return undefined;
+      if (this.getRepository(notice.repositoryId)?.managed === false) return undefined;
       const entries = this.decidePullRequestNoticeEntries(notice, decide, conflictReadSince);
       if (entries === undefined) return undefined;
       this.database.sqlite
@@ -4801,6 +4890,7 @@ export class RepositoryWork extends RepositoryLifecycle {
     return this.database.transaction(() => {
       const notice = this.pullRequestNotice(id);
       if (!notice || notice.state !== "ACTIVE") return undefined;
+      if (this.getRepository(notice.repositoryId)?.managed === false) return undefined;
       const entries = this.decidePullRequestNoticeEntries(notice, decide, conflictReadSince);
       if (entries === undefined) return undefined;
       this.database.sqlite
@@ -4839,7 +4929,7 @@ export class RepositoryWork extends RepositoryLifecycle {
     const timestamp = now();
     this.database.sqlite
       .query(
-        "UPDATE pull_request_notices_v1 SET state = 'ABANDONED', closed_reason = ?, closed_at = ?, updated_at = ? WHERE id = ? AND state IN ('PENDING','POSTING','ACTIVE')",
+        "UPDATE pull_request_notices_v1 SET state = 'ABANDONED', closed_reason = ?, closed_at = ?, updated_at = ? WHERE id = ? AND state IN ('PENDING','POSTING','ACTIVE') AND EXISTS (SELECT 1 FROM repositories WHERE repositories.id = pull_request_notices_v1.repository_id AND repositories.managed = 1)",
       )
       .run(reason, timestamp, timestamp, id);
   }
@@ -6074,6 +6164,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       boundedReviewDescriptionProjection(input.projection, input.projectionDigest);
     }
     return this.database.transaction((): AutomaticDescriptionEditAdmissionOutcome => {
+      if (this.getRepository(input.repositoryId)?.managed === false) return { outcome: "paused" };
       if (
         input.ciSnapshotCursor !== undefined &&
         this.captureCiObservationCursor(input.repositoryId, input.pullRequestNumber) !== input.ciSnapshotCursor
@@ -6412,6 +6503,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       throw new TypeError("current base SHA and review policy identity are required");
 
     return this.database.transaction((): CiObservationAdmissionOutcome => {
+      if (this.getRepository(input.repositoryId)?.managed === false) return { job: null, paused: true };
       if (
         input.ciSnapshotCursor !== undefined &&
         this.captureCiObservationCursor(input.repositoryId, input.pullRequestNumber) !== input.ciSnapshotCursor
@@ -6541,6 +6633,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       throw new TypeError("current base SHA and review policy identity are required");
     }
     return this.database.transaction(() => {
+      if (this.getRepository(repositoryId)?.managed === false) throw new RepositoryPausedError(repositoryId);
       const snapshotId = this.recordCiSnapshot(
         repositoryId,
         pullRequestNumber,
@@ -6734,6 +6827,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       JOIN latest_ci_by_head AS latest ON latest.rowid = current.rowid
       JOIN repositories ON repositories.id = current.repository_id
     WHERE current.status IN ('PENDING','FAILED','PASSED')
+      AND repositories.managed = 1
       -- A switched-off or removed repository keeps refreshing CI only for a head
       -- with a queued or running review; its other rows would hold the window.
       AND ((repositories.enabled = 1 AND repositories.listed = 1) OR EXISTS (
@@ -6817,6 +6911,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           AND requests.pull_request_number = jobs.pull_request_number AND requests.request_epoch = jobs.request_epoch) AS auto_self_review_host
       FROM review_jobs AS jobs JOIN repositories ON repositories.id = jobs.repository_id
       WHERE jobs.state = 'QUEUED'
+        AND repositories.managed = 1
         AND (repositories.review_config_id IS NULL OR jobs.review_config_id = repositories.review_config_id)
         AND (repositories.policy_digest IS NULL OR jobs.policy_digest IS NULL OR jobs.policy_digest = repositories.policy_digest)
         -- The latest compatible observation does not bind this head to the current identity...
@@ -7067,6 +7162,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       // itself rechecks new auto-self authority; manual requests need only the durable row.
       const repository = this.getRepository(repositoryId);
       if (!repository) return null;
+      if (repository.managed === false && continuingJob === undefined) throw new RepositoryPausedError(repositoryId);
       if (this.activeOperatorStopForHead(repositoryId, pullRequestNumber, headSha) !== undefined) return null;
       // Private identity migration carries sealed job metadata, not a fresh
       // description observation. Read admission state only after retirement.
@@ -7615,6 +7711,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         review_jobs.ci_fingerprint, review_jobs.policy_digest,
         review_jobs.observed_description_digest, review_jobs.projection_digest,
         review_jobs.completion_code, review_jobs.retry_not_before, review_jobs.request_authority,
+        repositories.managed AS managed,
         latest_ci.id AS authorization_id,
         latest_ci.authorization_fingerprint,
         latest_ci.rowid AS authorization_rowid
@@ -7767,6 +7864,10 @@ export class RepositoryWork extends RepositoryLifecycle {
           },
           job.authorization_id,
         );
+        // Only exact sealed publication recovery may cross a management pause.
+        // The candidate scan continues so a paused repository cannot starve others.
+        const publicationOnly = job.evidence_epoch === epoch.digest && this.hasRecoverableSealedReview(job.id);
+        if (job.managed === 0 && !publicationOnly) continue;
         // A no-start retry belongs to the exact authority that earned its
         // infra budget. A newer CI snapshot is not permission to rewrite that
         // authority at claim time; ordinary rediscovery may admit it separately.
@@ -7794,7 +7895,6 @@ export class RepositoryWork extends RepositoryLifecycle {
           // while iterating would otherwise skip the next candidate.
           return null;
         }
-        const publicationOnly = job.evidence_epoch === epoch.digest && this.hasRecoverableSealedReview(job.id);
         const environments = preparingRepositories.has(job.repository_id)
           ? eligible.filter((environment) => environment.id === "local")
           : eligible;

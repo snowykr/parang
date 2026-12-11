@@ -48,15 +48,17 @@ const names = {
   reapingPreserved: "acme-widget-pr43-a00000000-0000-4000-8000-000000000043",
 } as const;
 
-function fixture(openDatabase = (path: string) => new ParangDatabase(path)) {
+function fixture(openDatabase = (path: string) => new ParangDatabase(path), historical = false) {
   const directory = mkdtempSync(join(tmpdir(), "parang-held-"));
   const path = join(directory, "parang.sqlite");
   const workspaceRoot = join(directory, "workspaces");
   mkdirSync(workspaceRoot);
   const database = openDatabase(path);
   const repositories = new Repositories(database);
-  markLocalReady(repositories);
-  repositories.upsertRepository(repository);
+  if (!historical) {
+    markLocalReady(repositories);
+    repositories.upsertRepository(repository);
+  }
   return { directory, path, workspaceRoot, database, repositories };
 }
 type Fixture = ReturnType<typeof fixture>;
@@ -646,16 +648,74 @@ test("migration 110 does not give a v109 REAPING grant or a new automatic grant 
       legacy.close();
       throw error;
     }
-  });
+  }, true);
   let database: ParangDatabase | undefined = f.database;
   try {
-    const local = f.repositories.computeEnvironments.get("local")!;
-    f.repositories.computeEnvironments.confirmLocal(local.revision, { laneLimit: 3 });
-    markLocalReady(f.repositories);
+    // Seed v109 rows directly: today's admission and custody readers require
+    // columns introduced after this historical schema.
     const name = names.materialized;
-    const { checkout } = await seed(f, name, 41, "materialized", { protocol: 1, notStartedExecution: true });
-    const old = f.repositories.controllerWorktrees.claimTerminalCleanup(f.workspaceRoot, name);
-    if (!old) throw new Error("expected a v109 REAPING grant");
+    const headSha = (41).toString(16).padStart(40, "a");
+    const baseSha = "b".repeat(40);
+    const jobId = "v109-job";
+    const claimToken = "v109-claim";
+    const timestamp = "2026-01-01T00:00:00.000Z";
+    f.database.sqlite
+      .query(`INSERT INTO repositories
+      (id, provider, external_id, owner, name, default_branch, enabled, review_config_id, policy_digest, github_host, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)`)
+      .run(
+        repository.id,
+        repository.provider,
+        repository.externalId,
+        repository.owner,
+        repository.name,
+        repository.defaultBranch,
+        repository.reviewConfigId,
+        repository.policyDigest,
+        repository.githubHost,
+        timestamp,
+        timestamp,
+      );
+    const marker = controllerWorktreeMarker({ workspaceRoot: f.workspaceRoot, checkoutName: name, headSha, baseSha });
+    const checkout = join(f.workspaceRoot, name);
+    mkdirSync(join(checkout, ".git", "objects"), { recursive: true });
+    await writeFile(join(checkout, controllerWorktreeMarkerName), marker.text);
+    await writeFile(join(checkout, "README.md"), "checked out");
+    f.database.sqlite
+      .query(`INSERT INTO review_jobs
+      (id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, state, priority, requested_at)
+      VALUES (?, ?, 41, ?, ?, ?, 'CANCELLED', 0, ?)`)
+      .run(jobId, repository.id, headSha, baseSha, repository.reviewConfigId, timestamp);
+    const old = {
+      workspaceRoot: f.workspaceRoot,
+      checkoutName: name,
+      quarantineName: `.reaping-${name}-v109`,
+      headSha,
+      baseSha,
+      markerDigest: marker.digest,
+    };
+    f.database.sqlite
+      .query(`INSERT INTO controller_worktree_custody_v1
+      (workspace_root, checkout_name, job_id, repository_id, pull_request_number, head_sha, base_sha,
+       state, quarantine_name, created_at, updated_at, marker_digest, claim_token, execution_protocol)
+      VALUES (?, ?, ?, ?, 41, ?, ?, 'REAPING', ?, ?, ?, ?, ?, 1)`)
+      .run(
+        f.workspaceRoot,
+        name,
+        jobId,
+        repository.id,
+        headSha,
+        baseSha,
+        old.quarantineName,
+        timestamp,
+        timestamp,
+        marker.digest,
+        claimToken,
+      );
+    f.database.sqlite
+      .query(`INSERT INTO controller_worktree_executions_v1
+      (id, workspace_root, checkout_name, claim_token, state) VALUES (?, ?, ?, ?, 'NOT_STARTED')`)
+      .run("v109-execution", f.workspaceRoot, name, claimToken);
     const rowSql = "SELECT * FROM controller_worktree_custody_v1 WHERE workspace_root = ? AND checkout_name = ?";
     const before = f.database.sqlite
       .query<Record<string, unknown>, [string, string]>(rowSql)
@@ -665,6 +725,9 @@ test("migration 110 does not give a v109 REAPING grant or a new automatic grant 
     const migrated = new ParangDatabase(f.path);
     database = migrated;
     const current = { ...f, database: migrated, repositories: new Repositories(migrated) };
+    const local = current.repositories.computeEnvironments.get("local")!;
+    current.repositories.computeEnvironments.confirmLocal(local.revision, { laneLimit: 3 });
+    markLocalReady(current.repositories);
     const custody = current.repositories.controllerWorktrees;
     expect(migrated.sqlite.query("SELECT version FROM schema_migrations WHERE version = 110").get()).toEqual({
       version: 110,

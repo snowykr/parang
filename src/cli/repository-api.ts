@@ -34,6 +34,7 @@ import type {
   LegacyRepositoryHostBindingV1,
   RetryReviewOutcome,
 } from "../storage/repository-types.js";
+import { RepositoryPausedError } from "../storage/repository-types.js";
 import { persistCiObservationSnapshot } from "../workers/ci-gate.js";
 import { policyReviewConfigId } from "./policy-identity.js";
 
@@ -195,6 +196,11 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
     reviewConfigId: policyReviewConfigId(repository, githubHost),
     policyDigest: gjcReviewPolicyDigest(),
   });
+  const storedPolicy = (repository: RepositoryInput) => ({
+    ...policy(repository),
+    managed: repository.managed,
+    managementRevision: repository.managementRevision,
+  });
   // Configuration is fixed for this API instance. A restart or rotation cannot reuse its proof.
   const { webhookUrl, webhookSecret } = options;
   const mutationWebhook = (): { readonly url: string; readonly secret: string } => {
@@ -251,12 +257,19 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
         async resolve(request) {
           const repository = options.repositories.getRepository(request.repositoryId);
           if (!repository || repository.reviewConfigId !== request.presetId) return undefined;
+          if (repository.managed === false) throw new RepositoryPausedError(repository.id);
+          const assertManagement = () => {
+            const current = options.repositories.getRepository(repository.id);
+            if (!current || current.managed === false || current.managementRevision !== repository.managementRevision)
+              throw new RepositoryPausedError(repository.id);
+          };
           const pr = { owner: repository.owner, repo: repository.name, number: request.pullRequestNumber };
           const ciSnapshotCursor = options.repositories.captureCiObservationCursor(
             repository.id,
             request.pullRequestNumber,
           );
           const initial = await options.gateway.getPullRequest(pr);
+          assertManagement();
           if (initial.state !== "OPEN") {
             closed = true;
             return undefined;
@@ -266,11 +279,16 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
             options.gateway.getPullRequestGraphQlChecks === undefined
           )
             throw new Error("Explicit GraphQL CI source is unavailable");
-          const observeChecks = async (target: typeof pr, expectedHeadSha: string) =>
-            repository.ciSource === "graphql_status_check_rollup"
-              ? await options.gateway.getPullRequestGraphQlChecks!(target, expectedHeadSha)
-              : await (options.gateway.getPullRequestRestChecks?.(target, expectedHeadSha) ??
-                  options.gateway.getPullRequestChecks(target, expectedHeadSha));
+          const observeChecks = async (target: typeof pr, expectedHeadSha: string) => {
+            assertManagement();
+            const checks =
+              repository.ciSource === "graphql_status_check_rollup"
+                ? await options.gateway.getPullRequestGraphQlChecks!(target, expectedHeadSha)
+                : await (options.gateway.getPullRequestRestChecks?.(target, expectedHeadSha) ??
+                    options.gateway.getPullRequestChecks(target, expectedHeadSha));
+            assertManagement();
+            return checks;
+          };
           const coherent =
             options.gateway.getCoherentPullRequestObservation === undefined
               ? await (async () => {
@@ -301,7 +319,13 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
                     ...(checks.ciApprovalWaiting === true ? { ciApprovalWaiting: true as const } : {}),
                   };
                 })()
-              : await options.gateway.getCoherentPullRequestObservation(pr, initial.headRefOid, observeChecks);
+              : await options.gateway.getCoherentPullRequestObservation(
+                  pr,
+                  initial.headRefOid,
+                  observeChecks,
+                  assertManagement,
+                );
+          assertManagement();
           const pullRequest = coherent.pullRequest;
           const checks = coherent.checks;
           if (pullRequest.state !== "OPEN") {
@@ -333,29 +357,37 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
             projectionDigest: coherent.description.projection.projectionDigest,
             intentProjection: coherent.description.projection,
           };
-          if (persistCiObservationSnapshot(options.repositories, observation) === undefined) {
-            // A newer CI snapshot must remain untouched, but CI does not authorize
-            // this explicit manual retry. Still refuse competing work before
-            // recording description evidence; admission rechecks atomically below.
-            const disposition = options.repositories.operatorRetryDisposition(
-              retry.jobId,
-              undefined,
-              pullRequest.headRefOid,
-              retry.unresolvedPostHead !== undefined,
-            );
-            if (disposition.outcome !== "retryable") return undefined;
-          }
-          options.repositories.insertOrGetReviewDescriptionSnapshot({
-            repositoryId: observation.repositoryId,
-            pullRequestNumber: observation.pullRequestNumber,
-            headSha: observation.headSha,
-            baseSha: observation.baseSha,
-            observedDescriptionDigest: observation.observedDescriptionDigest,
-            projectionDigest: observation.projectionDigest,
-            projection: observation.intentProjection,
+          const retained = options.repositories.withManagedRepository(repository.id, () => {
+            assertManagement();
+            if (persistCiObservationSnapshot(options.repositories, observation) === undefined) {
+              // A newer CI snapshot must remain untouched, but CI does not authorize
+              // this explicit manual retry. Still refuse competing work before
+              // recording description evidence; admission rechecks atomically below.
+              const disposition = options.repositories.operatorRetryDisposition(
+                retry.jobId,
+                undefined,
+                pullRequest.headRefOid,
+                retry.unresolvedPostHead !== undefined,
+              );
+              if (disposition.outcome !== "retryable") return false;
+            }
+            options.repositories.insertOrGetReviewDescriptionSnapshot({
+              repositoryId: observation.repositoryId,
+              pullRequestNumber: observation.pullRequestNumber,
+              headSha: observation.headSha,
+              baseSha: observation.baseSha,
+              observedDescriptionDigest: observation.observedDescriptionDigest,
+              projectionDigest: observation.projectionDigest,
+              projection: observation.intentProjection,
+            });
+            return true;
           });
+          if (!retained) return undefined;
           return {
             repositoryId: repository.id,
+            ...(repository.managementRevision === undefined
+              ? {}
+              : { managementRevision: repository.managementRevision }),
             pullRequestNumber: request.pullRequestNumber,
             actor: request.actor,
             headSha: pullRequest.headRefOid,
@@ -371,6 +403,9 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
         },
       },
       queue: (request) => {
+        const current = options.repositories.getRepository(request.repositoryId);
+        if (!current || current.managed === false || current.managementRevision !== request.managementRevision)
+          throw new RepositoryPausedError(request.repositoryId);
         const enqueue = () =>
           options.repositories.enqueueReviewForPassedHead(
             request.repositoryId,
@@ -402,9 +437,13 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
         return { outcome: "accepted" };
       },
     });
-    await dispatcher.dispatch(intent);
+    const outcome = await dispatcher.dispatch(intent);
     return {
-      ...(retryOutcome === undefined ? {} : { retryOutcome }),
+      ...(outcome === "paused"
+        ? { retryOutcome: "paused" as const }
+        : retryOutcome === undefined
+          ? {}
+          : { retryOutcome }),
       ...(closed ? { closed } : {}),
     };
   };
@@ -417,8 +456,10 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
    * posted, and the retry is refused if GitHub's head is another one.
    */
   const retryReview = async (jobId: string, unresolvedPostHead?: string): Promise<RetryReviewOutcome> => {
+    if (options.repositories.reviewJobRepositoryPaused(jobId)) return "paused";
     const review = options.repositories.operatorRetryDisposition(jobId, undefined, null);
     if (review.outcome !== "retryable") return review.outcome;
+    if (options.repositories.getRepository(review.repositoryId)?.managed === false) return "paused";
     const result = await admitRetry(review.pullRequestUrl, {
       ...review,
       ...(unresolvedPostHead === undefined ? {} : { unresolvedPostHead }),
@@ -746,7 +787,7 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
         )
           throw new ControlError("CONFLICT", `Repository ${parsed.externalId} or id ${id} is already configured`);
         options.repositories.relistRepository(existingRepository.id, true);
-        return { repository: policy(repositoryById(existingRepository.id)!), outcome: "added" };
+        return { repository: storedPolicy(repositoryById(existingRepository.id)!), outcome: "added" };
       }
       const normalized = {
         ...parsed,
@@ -760,7 +801,7 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
       if (stored === undefined || stored.externalId.toLowerCase() !== parsed.externalId.toLowerCase())
         throw new ControlError("CONFLICT", `Repository ${parsed.externalId} could not be added with id ${id}`);
       return {
-        repository: policy(stored),
+        repository: storedPolicy(stored),
         outcome: webhookIsPending(stored) ? "pending" : "added",
       };
     },
@@ -800,7 +841,7 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
       const updated = repositoryById(id);
       if (updated === undefined) throw new ControlError("NOT_FOUND", `Repository ${id} was not found`);
       return {
-        repository: policy(updated),
+        repository: storedPolicy(updated),
         outcome: webhookIsPending(updated) ? "pending" : "updated",
         reviewsRequeued: applied.reviewsRequeued,
       };
@@ -822,7 +863,7 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
         // identity and history, including autoSelfReview OFF. Only enabled is
         // taken from the request; repo update changes the rest.
         options.repositories.relistRepository(existing.id, repository.enabled);
-        return policy(repositoryById(existing.id)!);
+        return storedPolicy(repositoryById(existing.id)!);
       }
       const normalized = policy(repository);
       if (
@@ -836,7 +877,7 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
           "CONFLICT",
           `Repository ${repository.externalId} or id ${repository.id} is already configured`,
         );
-      if (!normalized.enabled || normalized.useWebhook !== true) return policy(repositoryById(normalized.id)!);
+      if (!normalized.enabled || normalized.useWebhook !== true) return storedPolicy(repositoryById(normalized.id)!);
       const intentVersion = options.repositories.webhookIntentVersion(normalized.id);
       try {
         if (preflightRepository === undefined)
@@ -844,10 +885,10 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
         await preflightRepository(normalized, options.expectedLogin);
       } catch (error) {
         if (intentVersion !== undefined) recordWebhookFailure(normalized.id, error, "preflight", intentVersion);
-        return policy(repositoryById(normalized.id)!);
+        return storedPolicy(repositoryById(normalized.id)!);
       }
       await enqueueWebhookOperation(normalized.id, () => performSetUseWebhook(normalized.id));
-      return policy(repositoryById(normalized.id)!);
+      return storedPolicy(repositoryById(normalized.id)!);
     },
     async remove(id): Promise<boolean> {
       // Leaves queued and running reviews alone; only automatic reviews and the webhook stop.
@@ -859,7 +900,7 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
       return options.repositories
         .listRepositories()
         .filter((repository) => repository.listed !== false)
-        .map(policy);
+        .map(storedPolicy);
     },
     status(id?: string): unknown {
       return { repositories: options.repositories.repositoryStatus(id) };

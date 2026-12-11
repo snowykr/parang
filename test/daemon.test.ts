@@ -20,7 +20,7 @@ import { policyReviewConfigId } from "../src/cli/policy-identity.js";
 import { createRepositoryHostBindingCliApi } from "../src/cli/repository-api.js";
 import { parseConfig } from "../src/config/load.js";
 import type { ParangConfig, RepositoryConfig } from "../src/config/types.js";
-import { canonicalJsonSha256 } from "../src/contracts/canonical.js";
+import { canonicalizeJson, canonicalJsonSha256, type JsonValue } from "../src/contracts/canonical.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { RateLimitGate } from "../src/github-user/rate-limit.js";
 import { createDashboardHandler } from "../src/http/dashboard.js";
@@ -119,6 +119,83 @@ const reviewObservationIdentity = (
   ...reviewDescriptionIdentity,
   intentProjection: reviewDescription.projection,
   ciFingerprint: "f".repeat(64),
+});
+
+test.each([
+  ["PASSED", true, false, true, "current"],
+  ["PASSED", true, false, false, "missing"],
+  ["PASSED", true, false, false, "stale"],
+  ["FAILED", true, false, false, "current"],
+  ["FAILED", false, false, true, "current"],
+  ["PENDING", true, true, false, "current"],
+] as const)("review webhook admission honors %s CI (required=%s, running=%s, expected=%s, policy=%s)", async (status, required, running, expected, policy) => {
+  const database = new ParangDatabase(":memory:");
+  const repositories = new Repositories(database);
+  const baseSha = "b".repeat(40);
+  const stored = { ...repository, externalId: "acme/widget", useWebhook: true, requirePassedCi: required };
+  try {
+    repositories.upsertRepository(stored);
+    markLocalReady(repositories);
+    const { policyDigest, ...identity } = reviewObservationIdentity(
+      stored.id,
+      7,
+      headSha,
+      baseSha,
+      stored.reviewConfigId,
+    );
+    const runtime = {
+      githubLogin: "reviewer",
+      refreshCi: async () => ({
+        repositoryId: stored.id,
+        pullRequestNumber: 7,
+        headSha,
+        status,
+        running,
+        ...identity,
+        ...(policy === "missing" ? {} : { policyDigest: policy === "stale" ? "e".repeat(64) : policyDigest }),
+      }),
+      automaticReviewEligibility: async () => ({
+        requested: true,
+        requestEpoch: "2026-09-03T00:00:00.000Z",
+        requestAuthority: "assignment" as const,
+      }),
+    };
+    const webhook = {
+      deliveryId: `review-${status}-${required}-${running}`,
+      event: "pull_request_review",
+      payload: {
+        action: "submitted",
+        number: 7,
+        repository: { full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
+        sender: { login: "other" },
+        review: { commit_id: headSha },
+        pull_request: {
+          number: 7,
+          head: { sha: headSha },
+          base: { sha: baseSha },
+          html_url: "https://github.com/acme/widget/pull/7",
+        },
+      },
+    };
+    await dispatchDaemonWebhook(repositories, runtime, webhook, undefined, { dispatch: async () => "stale" } as never);
+    const jobs = database.sqlite.query<{ id: string; state: string }, []>("SELECT id, state FROM review_jobs").all();
+    expect(jobs).toHaveLength(expected ? 1 : 0);
+    const snapshot = database.sqlite
+      .query<{ policy_digest: string | null; authorization_fingerprint: string | null }, []>(
+        "SELECT policy_digest, authorization_fingerprint FROM ci_snapshots ORDER BY rowid DESC LIMIT 1",
+      )
+      .get();
+    expect(snapshot).toEqual({
+      policy_digest: policy === "missing" ? null : policy === "stale" ? "e".repeat(64) : stored.policyDigest,
+      authorization_fingerprint: identity.ciFingerprint,
+    });
+    const claimed = repositories.claimNextReviewJob();
+    if (expected) {
+      expect(claimed).toMatchObject({ id: jobs[0]!.id, state: "RUNNING", ciFingerprint: identity.ciFingerprint });
+    } else expect(claimed).toBeNull();
+  } finally {
+    database.close();
+  }
 });
 
 test("control lifecycle reconciles fenced publications at startup and periodically after a read failure", async () => {
@@ -1592,9 +1669,6 @@ for (const scheduling of ["disabled", "removed"] as const) {
         legacy.exec("COMMIT; PRAGMA foreign_keys = ON");
         database = new ParangDatabase(path, legacy);
         legacy = undefined;
-        // Today's repository code also reads v103's switch; it is dropped again before the upgrade.
-        database.sqlite.exec("ALTER TABLE repositories ADD COLUMN pr_notices INTEGER NOT NULL DEFAULT 1");
-        let repositories = new Repositories(database);
         const settings = {
           ...repository,
           id: `v96-auto-self-${scheduling}-${historicalPermission}`,
@@ -1630,10 +1704,28 @@ for (const scheduling of ["disabled", "removed"] as const) {
         });
         const newReviewConfigId = policyReviewConfigId(settings, settings.githubHost);
         expect(oldReviewConfigId).not.toBe(newReviewConfigId);
-        repositories.upsertRepository({ ...settings, reviewConfigId: oldReviewConfigId, policyDigest });
         database.sqlite
-          .query("UPDATE repositories SET comment_on_self_review = ? WHERE id = ?")
-          .run(historicalPermission ? 1 : 0, settings.id);
+          .query(`INSERT INTO repositories
+          (id, provider, external_id, owner, name, default_branch, enabled, use_webhook,
+           ci_source, require_passed_ci, required_ci_checks, auto_self_review, review_config_id,
+           policy_digest, github_host, comment_on_self_review, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, 1, 0, ?, 1, ?, 1, ?, ?, ?, ?, ?, ?)`)
+          .run(
+            settings.id,
+            settings.provider,
+            settings.externalId,
+            settings.owner,
+            settings.name,
+            settings.defaultBranch,
+            settings.ciSource,
+            JSON.stringify(settings.requiredCiChecks),
+            oldReviewConfigId,
+            policyDigest,
+            settings.githubHost,
+            historicalPermission ? 1 : 0,
+            timestamp,
+            timestamp,
+          );
         const principal = { host: settings.githubHost, userId: "12345" };
         const requestEpoch = makeAutoSelfReviewEpoch({
           ...principal,
@@ -1641,30 +1733,30 @@ for (const scheduling of ["disabled", "removed"] as const) {
           pullRequestNumber: 7,
           headSha,
         });
-        repositories.upsertReviewRequest({
-          repositoryId: settings.id,
-          pullRequestNumber: 7,
-          headSha,
-          source: "poll",
-          requestAuthority: "auto_self",
-          requestEpoch,
-          autoSelfReviewUserId: principal.userId,
-          autoSelfReviewHost: principal.host,
-        });
+        database.sqlite
+          .query(`INSERT INTO review_requests
+          (repository_id, pull_request_number, head_sha, source, observed_at, request_authority,
+           request_epoch, auto_self_review_user_id, auto_self_review_host)
+          VALUES (?, 7, ?, 'poll', ?, 'auto_self', ?, ?, ?)`)
+          .run(settings.id, headSha, timestamp, requestEpoch, principal.userId, principal.host);
         const descriptionInput = {
           title: "Drain exact admitted self-review across the schema upgrade",
           body: "Disabling or removing scheduling does not retract this admitted request.",
         };
         const description = createDescriptionObservationV1(descriptionInput);
-        repositories.insertOrGetReviewDescriptionSnapshot({
-          repositoryId: settings.id,
-          pullRequestNumber: 7,
-          headSha,
-          baseSha,
-          observedDescriptionDigest: description.observedDescriptionDigest,
-          projectionDigest: description.projection.projectionDigest,
-          projection: description.projection,
-        });
+        database.sqlite
+          .query(`INSERT INTO review_description_snapshots
+          (repository_id, pull_request_number, head_sha, base_sha, observed_description_digest,
+           projection_digest, projection_json, observed_at) VALUES (?, 7, ?, ?, ?, ?, ?, ?)`)
+          .run(
+            settings.id,
+            headSha,
+            baseSha,
+            description.observedDescriptionDigest,
+            description.projection.projectionDigest,
+            canonicalizeJson(description.projection as unknown as JsonValue),
+            timestamp,
+          );
         const checks = [{ name: "Build", state: "success", bucket: "pass", running: false }];
         const ciFingerprint = ciAuthorizationFingerprint(settings, headSha, baseSha, checks);
         const identity = {
@@ -1786,10 +1878,14 @@ for (const scheduling of ["disabled", "removed"] as const) {
           WHERE id = ?`)
             .run(scheduling === "removed" ? 0 : 1, timestamp, settings.id).changes,
         ).toBe(1);
-        expect(repositories.getRepository(settings.id)).toMatchObject({
-          enabled: false,
-          listed: scheduling !== "removed",
-          reviewConfigId: oldReviewConfigId,
+        expect(
+          database.sqlite
+            .query("SELECT enabled, listed, review_config_id FROM repositories WHERE id = ?")
+            .get(settings.id),
+        ).toEqual({
+          enabled: 0,
+          listed: scheduling === "removed" ? 0 : 1,
+          review_config_id: oldReviewConfigId,
         });
         expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(admitted.id)).toEqual(
           admittedBefore,
@@ -1821,13 +1917,12 @@ for (const scheduling of ["disabled", "removed"] as const) {
             .all(),
         ).toEqual([]);
         expect(database.sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
-        database.sqlite.exec("ALTER TABLE repositories DROP COLUMN pr_notices");
         database.close();
         database = undefined;
 
         database = new ParangDatabase(path);
-        repositories = new Repositories(database);
-        expect(SCHEMA_VERSION).toBe(113);
+        const repositories = new Repositories(database);
+        expect(SCHEMA_VERSION).toBe(114);
         expect(repositories.computeEnvironments.admissionHold().reasons).toContain("local_confirmation");
         const local = repositories.computeEnvironments.get("local")!;
         repositories.computeEnvironments.confirmLocal(local.revision, { laneLimit: 3 });
@@ -2976,6 +3071,90 @@ test.each(
   }
 });
 
+test.each([
+  "self",
+  "self-disabled-during-ci",
+  "assignment",
+  "unassigned",
+] as const)("exact webhook fallback preserves authenticated %s authority", async (mode) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = { ...repository, externalId: "acme/widget", requirePassedCi: false, autoSelfReview: true };
+    repositories.upsertRepository(configured);
+    const epoch = "2026-08-25T00:00:00.000Z";
+    const selfEpoch = makeAutoSelfReviewEpoch({
+      host: "github.com",
+      userId: "123",
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha,
+    });
+    const authority = mode === "assignment" || mode === "self-disabled-during-ci" ? "assignment" : "auto_self";
+    let refreshes = 0;
+    const identity = { headSha, baseSha, ...reviewDescriptionIdentity, intentProjection: reviewDescription.projection };
+    const ingress = createReviewIngress(
+      repositories,
+      {
+        discoverOpenPullRequests: async () =>
+          mode === "unassigned"
+            ? []
+            : [
+                {
+                  ...identity,
+                  repositoryId: repository.id,
+                  pullRequestNumber: 7,
+                  status: "PENDING" as const,
+                  requestAuthority: authority,
+                  requestEpoch: authority === "assignment" ? epoch : selfEpoch,
+                  autoSelfReviewUserId: "123",
+                  autoSelfReviewHost: "github.com",
+                },
+              ],
+        automaticReviewEligibility: async () =>
+          mode === "self-disabled-during-ci"
+            ? { requested: true, requestAuthority: "auto_self" as const, requestEpoch: selfEpoch }
+            : { requested: true, requestAuthority: "assignment" as const, requestEpoch: epoch },
+        refreshCi: async () => {
+          refreshes++;
+          if (mode === "self-disabled-during-ci")
+            repositories.upsertRepository({ ...configured, autoSelfReview: false });
+          return {
+            ...identity,
+            repositoryId: repository.id,
+            pullRequestNumber: 7,
+            reviewConfigId: repository.reviewConfigId,
+            policyDigest: repository.policyDigest,
+            status: "PASSED" as const,
+            requestAuthority: mode === "self-disabled-during-ci" ? "auto_self" : authority,
+            requestEpoch:
+              mode === "self-disabled-during-ci" ? selfEpoch : authority === "assignment" ? epoch : selfEpoch,
+          };
+        },
+      } as never,
+      repository.policyDigest,
+    );
+    const manual = manualGitHubReviewIntent("https://github.com/acme/widget/pull/7", "sender", ingress.targets);
+    const result = await ingress.reviews.dispatch({
+      ...manual,
+      source: "github_webhook",
+      dedupeKey: `webhook-${mode}`,
+      headSha,
+      baseSha,
+    });
+    expect(result).toBe(mode === "assignment" ? "accepted" : "stale");
+    const jobs = database.sqlite
+      .query<{ request_authority: string; request_epoch: string }, []>(
+        "SELECT request_authority, request_epoch FROM review_jobs",
+      )
+      .all();
+    expect(jobs).toEqual(mode === "assignment" ? [{ request_authority: "assignment", request_epoch: epoch }] : []);
+    expect(refreshes).toBe(mode === "assignment" || mode === "self-disabled-during-ci" ? 1 : 0);
+  } finally {
+    database.close();
+  }
+});
+
 test.each(
   (["assignment", "slack"] as const).flatMap((source) =>
     (
@@ -3010,13 +3189,27 @@ test.each(
     });
     const runtime = {
       resolvePullRequest: async () => identity(),
+      automaticReviewEligibility: async () => ({
+        requested: true,
+        requestAuthority: "assignment" as const,
+        requestEpoch: "2026-08-25T00:00:00.000Z",
+      }),
       discoverOpenPullRequests: async () => [
-        { ...identity(), repositoryId: repository.id, pullRequestNumber: 7, status: "PASSED" as const },
+        {
+          ...identity(),
+          repositoryId: repository.id,
+          pullRequestNumber: 7,
+          status: "PASSED" as const,
+          requestAuthority: "assignment" as const,
+          requestEpoch: "2026-08-25T00:00:00.000Z",
+        },
       ],
       refreshCi: async () => ({
         ...identity(),
         repositoryId: repository.id,
         pullRequestNumber: 7,
+        requestAuthority: "assignment" as const,
+        requestEpoch: "2026-08-25T00:00:00.000Z",
         reviewConfigId: repository.reviewConfigId,
         policyDigest: repository.policyDigest,
         status: "PASSED" as const,

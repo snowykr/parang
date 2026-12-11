@@ -70,6 +70,58 @@ function withCurrentReaderSchema<T>(database: ParangDatabase, read: (current: Pa
   }
 }
 
+test("v113 management migration preserves repository preferences and defaults managed", () => {
+  const root = mkdtempSync(join(tmpdir(), "parang-management-v113-"));
+  const path = join(root, "db.sqlite");
+  const sqlite = new Database(path, { create: true, strict: true });
+  sqlite.exec(
+    "PRAGMA foreign_keys = OFF; CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)",
+  );
+  for (const migration of migrations.filter(({ version }) => version <= 113)) {
+    if (migration.version === 72 || migration.version === 108) sqlite.exec("PRAGMA legacy_alter_table = ON");
+    sqlite.exec(migration.sql);
+    if (migration.version === 72 || migration.version === 108) sqlite.exec("PRAGMA legacy_alter_table = OFF");
+    sqlite.query("INSERT INTO schema_migrations VALUES (?, ?)").run(migration.version, timestamp);
+  }
+  const legacy = new ParangDatabase(path, sqlite);
+  try {
+    legacy.sqlite
+      .query(`INSERT INTO repositories (id, provider, external_id, owner, name, default_branch, enabled, use_webhook, created_at, updated_at)
+      VALUES (?, 'github', ?, 'acme', 'widget', 'main', ?, ?, ?, ?)`)
+      .run("enabled", "one", 1, 1, timestamp, timestamp);
+    legacy.sqlite
+      .query(`INSERT INTO repositories (id, provider, external_id, owner, name, default_branch, enabled, use_webhook, created_at, updated_at)
+      VALUES (?, 'github', ?, 'acme', 'other', 'main', ?, ?, ?, ?)`)
+      .run("disabled", "two", 0, 0, timestamp, timestamp);
+    legacy.close();
+    const migrated = new ParangDatabase(path);
+    try {
+      const repositories = new Repositories(migrated);
+      expect(repositories.getRepository("enabled")).toMatchObject({
+        managed: true,
+        managementRevision: 0,
+        enabled: true,
+        useWebhook: true,
+      });
+      expect(repositories.getRepository("disabled")).toMatchObject({
+        managed: true,
+        managementRevision: 0,
+        enabled: false,
+        useWebhook: false,
+      });
+      expect(repositories.setRepositoryManaged("enabled", false, 0)).toEqual({
+        kind: "updated",
+        managed: false,
+        revision: 1,
+      });
+    } finally {
+      migrated.close();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 for (const failure of ["none", "migration", "reader"] as const) {
   test(`current reader schema preserves fixture data, pragmas and caller savepoints after ${failure === "none" ? "success" : `${failure} failure`}`, () => {
     for (const foreignKeys of [0, 1]) {
@@ -485,27 +537,24 @@ test("v94-v96 enable existing rows without admission and preserve native jobs an
         migrated.sqlite.exec("UPDATE review_jobs SET request_authority='invalid' WHERE id='manual'"),
       ).toThrow();
       expect(() => migrated.sqlite.exec("UPDATE repositories SET auto_self_review=2 WHERE id='listed'")).toThrow();
-      // Today's repository code also reads v103's switch; it is dropped again before the upgrade below.
-      migrated.sqlite.exec("ALTER TABLE repositories ADD COLUMN pr_notices INTEGER NOT NULL DEFAULT 1");
-      const repositories = new Repositories(migrated);
-      const listed = repositories.getRepository("listed")!;
-      repositories.upsertRepository({ ...listed, autoSelfReview: false });
-      expect(repositories.getRepository("listed")?.autoSelfReview).toBe(false);
-      const { autoSelfReview: _storedAuto, ...metadataOnly } = repositories.getRepository("listed")!;
-      repositories.upsertRepository({ ...metadataOnly, defaultBranch: "trunk" });
-      expect(repositories.getRepository("listed")).toMatchObject({ autoSelfReview: false, defaultBranch: "trunk" });
+      // Apply v96 scheduling and metadata writes without current-schema APIs.
+      migrated.sqlite.query("UPDATE repositories SET auto_self_review = 0 WHERE id = 'listed'").run();
+      expect(migrated.sqlite.query("SELECT auto_self_review FROM repositories WHERE id = 'listed'").get()).toEqual({
+        auto_self_review: 0,
+      });
+      migrated.sqlite.query("UPDATE repositories SET default_branch = 'trunk' WHERE id = 'listed'").run();
       expect(
-        repositories.createRepository({
-          id: "new",
-          provider: "github",
-          externalId: "new",
-          owner: "acme",
-          name: "new",
-          defaultBranch: "main",
-        }),
-      ).toBe(true);
-      expect(repositories.getRepository("new")?.autoSelfReview).toBe(true);
-      migrated.sqlite.exec("ALTER TABLE repositories DROP COLUMN pr_notices");
+        migrated.sqlite.query("SELECT auto_self_review, default_branch FROM repositories WHERE id = 'listed'").get(),
+      ).toEqual({ auto_self_review: 0, default_branch: "trunk" });
+      expect(
+        migrated.sqlite
+          .query(`INSERT INTO repositories (id,provider,external_id,owner,name,default_branch,created_at,updated_at)
+        VALUES ('new','github','new','acme','new','main',?,?)`)
+          .run(timestamp, timestamp).changes,
+      ).toBe(1);
+      expect(migrated.sqlite.query("SELECT auto_self_review FROM repositories WHERE id = 'new'").get()).toEqual({
+        auto_self_review: 1,
+      });
       jobsBeforeLatest = migrated.sqlite.query("SELECT rowid, * FROM review_jobs ORDER BY id").all();
     } finally {
       migrated.close();
@@ -2227,19 +2276,24 @@ test("v101 keeps only the first and last row of each run of identical completed-
     let expected: unknown[] = [];
     const seeded = historicalDatabase(path, 105);
     try {
-      const repositories = new Repositories(seeded);
-      repositories.upsertRepository(repository);
-      const finishedJob = (number: number, head: string, requestedAt: string) => {
-        const job = repositories.recordCiAndEnqueue(repository.id, number, head, "PASSED", undefined, {
-          baseSha,
+      seeded.sqlite
+        .query(`INSERT INTO repositories (id,provider,external_id,owner,name,default_branch,enabled,require_passed_ci,review_config_id,created_at,updated_at)
+        VALUES (?, 'github', ?, ?, ?, ?, 1, 0, ?, ?, ?)`)
+        .run(
+          repository.id,
+          repository.externalId,
+          repository.owner,
+          repository.name,
+          repository.defaultBranch,
           reviewConfigId,
-        });
-        if (!job) throw new Error(`expected a review job for ${number}`);
+          timestamp,
+          timestamp,
+        );
+      const finishedJob = (number: number, head: string, requestedAt: string) => {
         seeded.sqlite
-          .query(
-            "UPDATE review_jobs SET state = 'COMPLETED', completion_code = 'completed_publication', requested_at = ?, finished_at = ? WHERE id = ?",
-          )
-          .run(requestedAt, requestedAt, job.id);
+          .query(`INSERT INTO review_jobs (id,repository_id,pull_request_number,head_sha,base_sha,review_config_id,state,priority,requested_at,finished_at,completion_code)
+          VALUES (?,?,?, ?,?,?,'COMPLETED',0,?,?,'completed_publication')`)
+          .run(`v101-job-${number}`, repository.id, number, head, baseSha, reviewConfigId, requestedAt, requestedAt);
       };
       finishedJob(12, sha("2"), "2026-10-31T12:00:00.000Z");
       // Requested between the first and the last closed observation: the latest row still covers it.
@@ -2366,7 +2420,19 @@ test("v101 keeps an observation that differs in one field from its neighbours an
   try {
     const seeded = historicalDatabase(path, 105);
     try {
-      new Repositories(seeded).upsertRepository(repository);
+      seeded.sqlite
+        .query(`INSERT INTO repositories (id,provider,external_id,owner,name,default_branch,enabled,review_config_id,created_at,updated_at)
+        VALUES (?, 'github', ?, ?, ?, ?, 1, ?, ?, ?)`)
+        .run(
+          repository.id,
+          repository.externalId,
+          repository.owner,
+          repository.name,
+          repository.defaultBranch,
+          reviewConfigId,
+          timestamp,
+          timestamp,
+        );
       const insert = seeded.sqlite.query(
         `INSERT INTO completed_review_snapshots (id, repository_id, pull_request_number, observed_at, head_sha, status,
           review_state, stale_reason, submitted_at, verified_comment_review, request_epoch, publisher_user_id, github_host)

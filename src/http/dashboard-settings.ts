@@ -31,20 +31,27 @@ function repositorySaveMessage(key,value,result){
 function renderRepository(repository,status){
   const id=String(repository.id),saved=repositoryPolicyValues(repository),pending=new Set();
   let present=true,removing=false,label='',shownChecks=saved.requiredCiChecks;
+  let managed=repository.managed===true,managementRevision=repository.managementRevision;
   let diagnosticsSignature;
   const card=document.createElement('details');card.className='repo-card';
   const summary=document.createElement('summary'),chevron=iconSvg('chevronRight');
   chevron.classList.add('chev');
   const name=document.createElement('span');name.className='repo-title repo-name';
+  const managementState=document.createElement('span');managementState.className='repo-management-state';
   const policy=document.createElement('span');policy.className='repo-summary';
-  summary.append(chevron,name,policy);
+  summary.append(chevron,name,managementState,policy);
   const body=document.createElement('div');body.className='repo-body';
+  const management=document.createElement('div');management.className='repo-management';
+  const managementControl=uiSwitch({label:'Managed',checked:managed,visibleLabel:true,onChange:changeManagement});
+  const managementInput=managementControl.querySelector('input');managementInput.dataset.managed='true';managementInput.dataset.repositoryId=id;
+  const managementHelp=document.createElement('p');managementHelp.textContent='Pause management to stop new work and claims. Work already running and publication may continue to drain. Saved review preferences are unchanged.';
+  management.append(managementControl,managementHelp);
   const grid=document.createElement('div');grid.className='policy-grid';
   const fields=document.createElement('div');fields.className='form-grid';
   const diagnostics=document.createElement('div');diagnostics.hidden=true;
   const actions=document.createElement('div');actions.className='repo-actions';
   const remove=document.createElement('button');remove.type='button';remove.className='btn btn-danger btn-compact';remove.textContent='Remove';
-  actions.append(remove);body.append(diagnostics,grid,fields,actions);card.append(summary,body);
+  actions.append(remove);body.append(diagnostics,management,grid,fields,actions);card.append(summary,body);
   const switches={};
   for(const [key,text] of Object.entries(repositoryPolicyLabels)){
     const control=uiSwitch({label:text,checked:saved[key],visibleLabel:true,onChange:(value,input)=>save(key,value,input)});
@@ -61,6 +68,25 @@ function renderRepository(repository,status){
   checks.onchange=()=>save('requiredCiChecks',checks.value.split('\n').map(check=>check.trim()).filter(Boolean),checks);
   for(const [caption,control] of [['CI source',ci],['Required checks',checks]]){
     const field=document.createElement('label');field.className='form-label';field.append(caption,control);fields.append(field);
+  }
+  function showManagementState(){
+    card.dataset.paused=String(!managed);
+    managementState.textContent=managed?'Managed':'Paused';
+  }
+  async function changeManagement(value,input){
+    input.checked=managed;
+    if(!present||removing||pending.has('managed')||!Number.isSafeInteger(managementRevision))return;
+    pending.add('managed');input.setAttribute('aria-disabled','true');input.setAttribute('aria-busy','true');
+    ++repositoryRefreshSequence;
+    try{
+      const result=await call('/dashboard/api/repositories/management',jsonOptions({repositoryId:id,managed:value,expectedRevision:managementRevision}));
+      managed=result.managed;managementRevision=result.revision;input.checked=managed;showManagementState();
+      say($('repository-message'),managed?'Management resumed.':'Management paused. Running work and publication may continue to drain.');
+    }catch(error){
+      if(error.code==='management_conflict')managementRevision=undefined;
+      say($('repository-message'),error.message,true);
+    }finally{pending.delete('managed');input.setAttribute('aria-disabled',String(!Number.isSafeInteger(managementRevision)));input.removeAttribute('aria-busy');}
+    await refreshRepositories();
   }
   function setControl(key,input){
     if(key in switches)input.checked=saved[key];
@@ -105,6 +131,11 @@ function renderRepository(repository,status){
       ci.setAttribute('aria-label','CI source for '+label);
       checks.setAttribute('aria-label','Required checks for '+label+', one per line');
       remove.setAttribute('aria-label','Remove '+label);
+      managementInput.setAttribute('aria-label','Managed for '+label);
+    }
+    if(!pending.has('managed')){
+      managed=repo.managed===true;managementRevision=repo.managementRevision;
+      managementInput.checked=managed;managementInput.setAttribute('aria-disabled',String(!Number.isSafeInteger(managementRevision)));showManagementState();
     }
     for(const [key,value] of Object.entries(repositoryPolicyValues(repo)))if(!pending.has(key))saved[key]=value;
     for(const [key,input] of Object.entries(switches))if(!pending.has(key))setControl(key,input);

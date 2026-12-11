@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 113;
+export const SCHEMA_VERSION = 114;
 
 export const REMOTE_FAILURE_STAGES = ["unknown", "inventory", "bundle", "source_ack", "start_ack", "running"] as const;
 export const REMOTE_FAILURE_REASONS = [
@@ -4310,6 +4310,53 @@ CREATE TRIGGER remote_attempt_first_failures_no_update BEFORE UPDATE ON remote_a
 BEGIN SELECT RAISE(ABORT, 'first failure is immutable'); END;
 CREATE TRIGGER remote_attempt_first_failures_no_delete BEFORE DELETE ON remote_attempt_first_failures
 BEGIN SELECT RAISE(ABORT, 'first failure is immutable'); END;
+`,
+  },
+  {
+    version: 114,
+    sql: `
+ALTER TABLE repositories ADD COLUMN managed INTEGER NOT NULL DEFAULT 1 CHECK (managed IN (0, 1));
+ALTER TABLE repositories ADD COLUMN management_revision INTEGER NOT NULL DEFAULT 0 CHECK (management_revision >= 0);
+CREATE TABLE assignment_mutation_generations (
+  repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
+  pull_request_number INTEGER NOT NULL CHECK (pull_request_number > 0),
+  generation INTEGER NOT NULL CHECK (generation > 0),
+  PRIMARY KEY (repository_id, pull_request_number)
+);
+DROP TRIGGER review_checkout_policy_notices_v1_monotonic;
+CREATE TRIGGER review_checkout_policy_notices_v1_monotonic BEFORE UPDATE ON review_checkout_policy_notices_v1
+WHEN NOT (
+  (NEW.authorizing_block_receipt_id IS NOT OLD.authorizing_block_receipt_id AND OLD.state IN ('PENDING','DEFERRED','RESERVED') AND NEW.state = 'PENDING')
+  OR (NEW.authorizing_block_receipt_id IS OLD.authorizing_block_receipt_id AND (
+    (OLD.state IN ('PENDING','DEFERRED') AND NEW.state IN ('RESERVED','STOPPED'))
+    OR (OLD.state = 'RESERVED' AND NEW.state = 'PENDING' AND OLD.post_fenced_at IS NULL
+      AND NEW.claim_token IS NULL AND NEW.lease_expires_at IS NULL AND NEW.retry_count = OLD.retry_count
+      AND EXISTS (SELECT 1 FROM repositories WHERE id = OLD.repository_id AND managed = 0))
+    OR (OLD.state = 'RESERVED' AND NEW.state IN ('DEFERRED','POST_FENCED','CONFIRMED') AND julianday(OLD.lease_expires_at) > julianday('now'))
+    OR (OLD.state = 'RESERVED' AND NEW.state = 'STOPPED')
+    OR (OLD.state = 'RESERVED' AND NEW.state = 'RESERVED' AND julianday(OLD.lease_expires_at) <= julianday('now') AND NEW.claim_token <> OLD.claim_token)
+    OR (OLD.state = 'POST_FENCED' AND NEW.state IN ('AMBIGUOUS','CONFIRMED') AND julianday(OLD.lease_expires_at) > julianday('now'))
+    OR (OLD.state = 'POST_FENCED' AND NEW.state = 'RECONCILING' AND julianday(OLD.lease_expires_at) <= julianday('now') AND NEW.claim_token <> OLD.claim_token)
+    OR (OLD.state = 'AMBIGUOUS' AND NEW.state = 'RECONCILING')
+    OR (OLD.state = 'RECONCILING' AND NEW.state IN ('AMBIGUOUS','CONFIRMED','ABSENT') AND julianday(OLD.lease_expires_at) > julianday('now'))
+    OR (OLD.state = 'RECONCILING' AND NEW.state = 'RECONCILING' AND julianday(OLD.lease_expires_at) <= julianday('now') AND NEW.claim_token <> OLD.claim_token)
+  ))
+) OR (NEW.state = 'CONFIRMED' AND (
+  (OLD.state = 'RESERVED' AND NEW.confirmation_provenance <> 'remote_recovered')
+  OR (OLD.state = 'RECONCILING' AND NEW.confirmation_provenance <> 'remote_recovered')))
+  OR (OLD.post_fenced_at IS NULL AND NEW.post_fenced_at IS NOT NULL AND NOT (OLD.state = 'RESERVED' AND NEW.state = 'POST_FENCED'))
+  OR (NEW.first_absence_token IS NOT OLD.first_absence_token AND NOT (OLD.state = 'RECONCILING' AND NEW.state = 'AMBIGUOUS'
+    AND OLD.first_absence_token IS NULL AND NEW.first_absence_token = OLD.claim_token))
+  OR (NEW.state = 'ABSENT' AND (OLD.first_absence_token IS NULL OR OLD.first_absence_token = OLD.claim_token))
+  OR (NEW.retry_count <> OLD.retry_count AND NOT (OLD.state = 'RESERVED' AND NEW.state IN ('RESERVED','DEFERRED','STOPPED')))
+  OR (NEW.state = 'DEFERRED' AND NEW.retry_count <> OLD.retry_count + 1)
+  OR (NEW.state = 'RESERVED' AND (julianday(NEW.lease_expires_at) <= julianday('now') OR NEW.retry_count >= NEW.retry_limit
+    OR (OLD.state = 'DEFERRED' AND julianday(OLD.retry_not_before) > julianday('now'))
+    OR (OLD.state = 'RESERVED' AND NEW.retry_count <> OLD.retry_count + 1)))
+  OR (NEW.state = 'POST_FENCED' AND (NEW.claim_token IS NOT OLD.claim_token OR NEW.lease_expires_at IS NOT OLD.lease_expires_at))
+  OR (NEW.state = 'RECONCILING' AND (julianday(NEW.lease_expires_at) <= julianday('now')
+    OR NEW.claim_token IS NEW.first_absence_token))
+BEGIN SELECT RAISE(ABORT, 'checkout notice delivery is irreversible'); END;
 `,
   },
 ];
