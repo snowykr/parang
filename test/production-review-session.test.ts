@@ -9942,6 +9942,8 @@ interface HeadFirstAuthority {
   /** Runs after each plain live PR read has been answered. */
   afterPullRequestRead?: () => void;
   afterVerifyUser?: () => Promise<void>;
+  afterReviewsRead?: () => void;
+  authorLogin?: string;
   /** Live PR description body; the fixture body when absent. */
   body?: string;
   /** Reviews GitHub lists for the PR; none when absent. */
@@ -9979,6 +9981,7 @@ async function headFirstReviewHarness(
   const livePullRequest = () => ({
     ...pullRequest,
     body: authority.body ?? pullRequest.body,
+    authorLogin: authority.authorLogin ?? pullRequest.authorLogin,
     headRefOid: authority.headSha,
     requestedReviewers: authority.requested ? ["reviewer"] : [],
     state: authority.state ?? pullRequest.state,
@@ -10006,19 +10009,24 @@ async function headFirstReviewHarness(
       return observation;
     },
     listOpenPullRequests: async () =>
-      authority.requested
+      authority.requested || authority.authorLogin === "reviewer"
         ? [
             {
               number: pullRequest.number,
               headSha: authority.headSha,
               baseSha,
-              requestedReviewers: ["reviewer"],
+              authorLogin: authority.authorLogin,
+              requestedReviewers: authority.requested ? ["reviewer"] : [],
             },
           ]
         : [],
     getPullRequestReviewRequests: async () =>
       authority.requested ? [{ login: "reviewer", requestedAt: authority.requestedAt }] : [],
-    getPullRequestReviews: async () => authority.reviews ?? [],
+    getPullRequestReviews: async () => {
+      const reviews = authority.reviews ?? [];
+      authority.afterReviewsRead?.();
+      return reviews;
+    },
     run: async (args: readonly string[], stdin?: string | Uint8Array) => {
       if (!args.includes("POST")) throw new Error(`unexpected gateway invocation: ${args.join(" ")}`);
       const post: unknown = JSON.parse(String(stdin));
@@ -10765,6 +10773,166 @@ test.each([
     expect(
       database.sqlite.query("SELECT COUNT(*) AS count FROM review_jobs WHERE head_sha = ?").get(advancedHead),
     ).toEqual({ count: 0 });
+  } finally {
+    database.close();
+  }
+});
+
+test.each([
+  "current",
+  "pause-resume",
+  "withdraw",
+  "request-replaced",
+] as const)("replacement self-review completion retains only current negative evidence (%s)", async (mode) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    markLocalReady(repositories);
+    const epoch = "2026-09-03T00:00:00.000Z";
+    const advanced = "f".repeat(40);
+    const configured = { ...repository, autoSelfReview: true };
+    const authority: HeadFirstAuthority = { headSha, requested: true, requestedAt: epoch };
+    const harness = await headFirstReviewHarness(repositories, authority);
+    await admitHeadFirstAssignedJob(repositories, harness.control, epoch, configured);
+    authority.afterCoherentRead = () => {
+      delete authority.afterCoherentRead;
+      authority.headSha = advanced;
+      authority.requested = false;
+      authority.authorLogin = "reviewer";
+      authority.reviews = [
+        {
+          id: 999,
+          login: "reviewer",
+          state: "COMMENTED",
+          commitId: advanced,
+          submittedAt: "2026-09-03T00:05:00.000Z",
+          body: `Reviewed the exact remote head: \`${advanced}\`\n<!-- parang:pub.v2:${"d".repeat(64)} -->`,
+        },
+      ];
+      authority.afterReviewsRead = () => {
+        delete authority.afterReviewsRead;
+        if (mode === "pause-resume") {
+          repositories.setRepositoryManaged(repository.id, false, 0);
+          repositories.setRepositoryManaged(repository.id, true, 1);
+        } else if (mode === "withdraw") repositories.advanceAssignmentMutationGeneration(repository.id, 7);
+        else if (mode === "request-replaced")
+          repositories.upsertReviewRequest({
+            repositoryId: repository.id,
+            pullRequestNumber: 7,
+            headSha,
+            source: "poll",
+            requestAuthority: "assignment",
+            requestedAt: "2026-09-03T00:10:00.000Z",
+          });
+      };
+      throw new CoherentPullRequestObservationError("head_drift");
+    };
+    expect(await runOneReview(repositories, harness.runtime.executeReview)).toBeTrue();
+    expect(harness.posts).toEqual([]);
+    expect(
+      repositories.hasAutoSelfReviewCoverage(repository.id, 7, advanced, { host: "github.com", userId: "101" }),
+    ).toBe(mode === "current");
+    expect(activeReviewJobs(database, repositories, repository.id).some((job) => job.headSha === advanced)).toBeFalse();
+    expect(repositories.listOpenReviewRequests().some((request) => request.headSha === advanced)).toBeFalse();
+    expect(
+      database.sqlite
+        .query("SELECT author_login FROM pull_request_metadata WHERE repository_id = ? AND pull_request_number = 7")
+        .get(repository.id),
+    ).toEqual({ author_login: "contributor" });
+  } finally {
+    database.close();
+  }
+});
+
+test.each([
+  "current",
+  "pause-resume",
+  "withdraw",
+  "request-replaced",
+] as const)("replacement coherent failure fences only current queued CI authority (%s)", async (mode) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    markLocalReady(repositories);
+    const epoch = "2026-09-03T00:00:00.000Z";
+    const advanced = "f".repeat(40);
+    const configured = { ...repository, requirePassedCi: true, requiredCiChecks: ["CI"] };
+    const authority: HeadFirstAuthority = {
+      headSha,
+      requested: true,
+      requestedAt: epoch,
+      checks: [{ name: "CI", state: "success", bucket: "pass", link: null, running: false }],
+    };
+    let replacementReadFailed = false;
+    const advancedJobs = () =>
+      database.sqlite
+        .query<{ id: string; state: string }, [string, string]>(
+          "SELECT id,state FROM review_jobs WHERE repository_id=? AND head_sha=? ORDER BY id",
+        )
+        .all(repository.id, advanced);
+    let beforeFailedRead: ReturnType<typeof advancedJobs> = [];
+    const harness = await headFirstReviewHarness(repositories, authority);
+    await admitHeadFirstAssignedJob(repositories, harness.control, epoch, configured);
+    authority.headSha = advanced;
+    const observation = await harness.control.refreshCi(configured, 7, advanced);
+    authority.headSha = headSha;
+    authority.afterCoherentRead = () => {
+      delete authority.afterCoherentRead;
+      repositories.upsertReviewRequest({
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha: advanced,
+        source: "poll",
+        requestAuthority: "assignment",
+        requestedAt: epoch,
+      });
+      expect(processCiObservation(repositories, observation!).job).toMatchObject({
+        headSha: advanced,
+        state: "QUEUED",
+      });
+      expect(
+        repositories.captureQueuedCiRefreshAuthority({
+          repositoryId: repository.id,
+          pullRequestNumber: 7,
+          headSha: advanced,
+          reviewConfigId,
+          policyDigest: gjcReviewPolicyDigest(),
+        }),
+      ).toBeDefined();
+      authority.headSha = advanced;
+      authority.afterCoherentRead = () => {
+        delete authority.afterCoherentRead;
+        if (mode === "pause-resume") {
+          repositories.setRepositoryManaged(repository.id, false, 0);
+          repositories.setRepositoryManaged(repository.id, true, 1);
+        } else if (mode === "withdraw") repositories.advanceAssignmentMutationGeneration(repository.id, 7);
+        else if (mode === "request-replaced")
+          repositories.upsertReviewRequest({
+            repositoryId: repository.id,
+            pullRequestNumber: 7,
+            headSha,
+            source: "poll",
+            requestAuthority: "assignment",
+            requestedAt: "2026-09-03T00:10:00.000Z",
+          });
+        beforeFailedRead = advancedJobs();
+        replacementReadFailed = true;
+        throw new Error("replacement CI unavailable");
+      };
+      throw new CoherentPullRequestObservationError("head_drift");
+    };
+    expect(await runOneReview(repositories, harness.runtime.executeReview)).toBeTrue();
+    expect(harness.posts).toEqual([]);
+    expect(replacementReadFailed).toBeTrue();
+    const latest = database.sqlite
+      .query<{ status: string }, [string]>(
+        "SELECT status FROM ci_snapshots WHERE repository_id = ? AND pull_request_number = 7 ORDER BY rowid DESC LIMIT 1",
+      )
+      .get(repository.id);
+    expect(latest?.status).toBe(mode === "current" ? "PENDING" : "PASSED");
+    expect(beforeFailedRead).toHaveLength(1);
+    expect(advancedJobs()).toEqual(beforeFailedRead);
+    if (mode !== "request-replaced") expect(beforeFailedRead[0]?.state).toBe("QUEUED");
   } finally {
     database.close();
   }

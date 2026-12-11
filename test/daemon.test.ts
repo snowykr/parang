@@ -650,6 +650,123 @@ test("waiting mergeability lifecycle fairly polls request-only candidates withou
   }
 });
 
+test.each([
+  "current",
+  "superseded",
+  "paused",
+  "pause-resume",
+] as const)("waiting mergeability lifecycle fences a rejected read by management revision (%s)", async (mode) => {
+  const database = new ParangDatabase(":memory:");
+  let stop: ReturnType<typeof startControlPlaneLifecycle> | undefined;
+  const entered = Promise.withResolvers<void>();
+  const rejectedRead = Promise.withResolvers<void>();
+  try {
+    const repositories = new Repositories(database);
+    markLocalReady(repositories);
+    seedRepositories(repositories, [{ ...repository, enabled: true }]);
+    for (const number of [1, 2]) {
+      repositories.upsertReviewRequest({
+        repositoryId: repository.id,
+        pullRequestNumber: number,
+        headSha,
+        source: "poll",
+        requestedAt: "2026-12-01T00:00:00.000Z",
+        requestEpoch: "2026-12-01T00:00:00.000Z",
+        requestAuthority: "assignment",
+      });
+      const authority = repositories.captureWaitingMergeabilityAuthority(repository.id, number, headSha);
+      if (!authority) throw new Error("expected waiting display authority");
+      expect(
+        repositories.commitWaitingMergeabilityIfCurrent(authority, {
+          headSha,
+          baseSha: "b".repeat(40),
+          mergeability: "CONFLICTING",
+          noChecks: true,
+          observedAt: new Date().toISOString(),
+        }),
+      ).toBe("applied");
+    }
+    // Isolate the independent display poll from the earlier CI polling stage.
+    spyOn(repositories, "listPendingCiObservations").mockReturnValue([]);
+    const seen: number[] = [];
+    stop = startControlPlaneLifecycle(repositories, {
+      reconciliationIntervalMs: 120_000,
+      refreshCi: async () => undefined,
+      refreshWaitingMergeability: async (_repository, authority) => {
+        seen.push(authority.pullRequestNumber);
+        if (authority.pullRequestNumber === 1) {
+          entered.resolve();
+          await rejectedRead.promise;
+        } else {
+          expect(
+            repositories.commitWaitingMergeabilityIfCurrent(authority, {
+              headSha,
+              baseSha: "b".repeat(40),
+              mergeability: "MERGEABLE",
+              observedAt: new Date().toISOString(),
+            }),
+          ).toBe("applied");
+        }
+      },
+    });
+    await entered.promise;
+    if (mode === "superseded") {
+      const newer = repositories.captureWaitingMergeabilityAuthority(repository.id, 1, headSha);
+      if (!newer) throw new Error("expected current waiting display authority");
+      expect(
+        repositories.commitWaitingMergeabilityIfCurrent(newer, {
+          headSha,
+          baseSha: "b".repeat(40),
+          mergeability: "CONFLICTING",
+          noChecks: true,
+          observedAt: new Date().toISOString(),
+        }),
+      ).toBe("applied");
+    }
+    if (mode === "paused" || mode === "pause-resume") {
+      expect(repositories.setRepositoryManaged(repository.id, false, 0).kind).toBe("updated");
+      if (mode === "pause-resume")
+        expect(repositories.setRepositoryManaged(repository.id, true, 1).kind).toBe("updated");
+    }
+    const display = () =>
+      database.sqlite
+        .query("SELECT * FROM pull_request_mergeability_display_v1 WHERE repository_id = ? AND pull_request_number = 1")
+        .get(repository.id);
+    const health = () =>
+      database.sqlite
+        .query("SELECT * FROM discovery_health WHERE repository_id = ? AND component = 'ci'")
+        .get(repository.id);
+    const beforeDisplay = display();
+    const beforeHealth = health();
+    expect(beforeDisplay).toMatchObject({ no_checks: 1 });
+    rejectedRead.reject(new Error("waiting read failed"));
+    await stop.startupReady;
+    if (mode === "current") {
+      expect(display()).not.toEqual(beforeDisplay);
+      expect(display()).toMatchObject({ no_checks: 0 });
+      expect(health()).toMatchObject({ last_error_kind: "error" });
+    } else {
+      expect(display()).toEqual(beforeDisplay);
+      if (mode === "superseded") expect(health()).toMatchObject({ last_error_kind: "error" });
+      else expect(health()).toEqual(beforeHealth);
+    }
+    if (mode !== "paused") {
+      expect(seen).toEqual([1, 2]);
+      expect(
+        database.sqlite
+          .query(
+            "SELECT mergeable FROM pull_request_mergeability_display_v1 WHERE repository_id = ? AND pull_request_number = 2",
+          )
+          .get(repository.id),
+      ).toEqual({ mergeable: 1 });
+    }
+  } finally {
+    rejectedRead.resolve();
+    await stop?.();
+    database.close();
+  }
+});
+
 for (const siblingBase of ["the same base", "another base"] as const)
   test(`waiting mergeability lifecycle commits nothing from siblings a manual refresh group failure discarded, and leaves their current conflicts unless the sibling saw another base: ${siblingBase}`, async () => {
     const database = new ParangDatabase(":memory:");

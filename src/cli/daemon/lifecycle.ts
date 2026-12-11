@@ -1235,6 +1235,9 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
       try {
         await runtime.refreshWaitingMergeability(policyRepository(repository), authority, displayLifetimeMs);
       } catch (error) {
+        const current = repositories.getRepository(repository.id);
+        if (!current || current.managed === false || current.managementRevision !== repository.managementRevision)
+          continue;
         clearCapturedDisplay(authority);
         repositoryFailed(authority.repositoryId, "ci", error);
       }

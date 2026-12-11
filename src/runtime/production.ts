@@ -2180,6 +2180,24 @@ async function createProductionRoleRuntime(
             repository.id,
             job.pullRequestNumber,
           );
+          const capturedRequestAuthority = options.repositories.captureReviewRequestAuthority(
+            repository.id,
+            job.pullRequestNumber,
+          );
+          const applyNegativeEffect = (effect: () => void) => {
+            options.repositories.withManagedRepositoryRevision(repository.id, management.managementRevision!, () => {
+              const enabled = options.repositories.getEnabledRepository(repository.id);
+              if (enabled?.reviewConfigId !== job.reviewConfigId || enabled?.policyDigest !== job.policyDigest) return;
+              if (
+                options.repositories.captureAssignmentMutationGeneration(repository.id, job.pullRequestNumber) !==
+                  assignmentGeneration ||
+                options.repositories.captureReviewRequestAuthority(repository.id, job.pullRequestNumber) !==
+                  capturedRequestAuthority
+              )
+                return;
+              effect();
+            });
+          };
           const signal = reviewAborter.signal;
           const authenticated = await gateway.verifyUser(credential.login);
           if (!managementCurrent() || viewer.id === undefined || authenticated.id !== viewer.id) return;
@@ -2197,6 +2215,7 @@ async function createProductionRoleRuntime(
             deferEffect: (effect) => {
               effects.push(effect);
             },
+            deferFailureEffect: applyNegativeEffect,
           });
           if (!managementCurrent() || !observation || observation.status === "CANCELLED") return;
           const request = await freshReviewRequestAuthority(
@@ -2208,7 +2227,10 @@ async function createProductionRoleRuntime(
             undefined,
             true,
             (effect) => effects.push(effect),
+            applyNegativeEffect,
           );
+          if (!request.requested && request.deferredCoverage)
+            applyNegativeEffect(() => options.repositories.recordCompletedReviewSnapshot(request.deferredCoverage!));
           if (!managementCurrent() || !request.requested || request.requestAuthority === undefined) return;
           const latest = await gateway.getPullRequest(reviewRef);
           signal.throwIfAborted();
