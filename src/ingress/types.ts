@@ -37,9 +37,16 @@ export interface ExactHeadReviewRequest {
   readonly requestAuthority?: "assignment" | "manual";
 }
 
+export interface ReviewResolutionContext {
+  readonly deferEffect: (effect: () => void) => void;
+}
+
 export interface ReviewIntentResolver {
   /** `"closed"` when the pull request is closed or merged; `undefined` when no exact head could be resolved. */
-  resolve(intent: ReviewRequestIntent): Promise<ExactHeadReviewRequest | "closed" | undefined>;
+  resolve(
+    intent: ReviewRequestIntent,
+    context?: ReviewResolutionContext,
+  ): Promise<ExactHeadReviewRequest | "closed" | undefined>;
 }
 
 /**

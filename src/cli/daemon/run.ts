@@ -348,92 +348,98 @@ async function requestManualReview(
 export function createProductionPassedReviewDispatcher(
   repositories: Repositories,
   policyDigest: string,
-): (observation: CiObservation) => Promise<void> {
-  return async (captured) => {
-    const observation = withReviewAdmissionAuthority(repositories, captured);
-    const repository = repositories.getEnabledRepository(observation.repositoryId);
-    if (!repository) {
-      // A repository that is off or removed admits nothing; the CI evidence of
-      // its already admitted heads is still recorded so those reviews can run.
-      persistCiObservationSnapshot(repositories, observation);
-      return;
-    }
-    if (observation.baseSha === undefined || observation.reviewConfigId !== repository.reviewConfigId) {
-      if (observation.baseSha === undefined || observation.reviewConfigId === undefined)
+): (observation: CiObservation, guard?: (apply: () => void) => void) => Promise<void> {
+  return async (captured, guard) => {
+    const apply = () => {
+      const observation = withReviewAdmissionAuthority(repositories, captured);
+      const repository = repositories.getEnabledRepository(observation.repositoryId);
+      if (!repository) {
+        // A repository that is off or removed admits nothing; the CI evidence of
+        // its already admitted heads is still recorded so those reviews can run.
         persistCiObservationSnapshot(repositories, observation);
-      else processCiObservation(repositories, observation);
-      return;
-    }
-    const presetId = repository.reviewConfigId;
-    if (
-      presetId === undefined ||
-      observation.observedDescriptionDigest === undefined ||
-      observation.projectionDigest === undefined
-    )
-      return;
-    // Passed CI authorizes a review; it never requests one. Automatic
-    // admission needs request evidence for this exact head: the request epoch
-    // the caller captured, a durable open projection, or work that is already
-    // admitted (manual included). CI alone only refreshes the snapshot.
-    const requested =
-      observation.requestEpoch !== undefined ||
-      observation.reviewRequestAt !== undefined ||
-      repositories
-        .listOpenReviewRequests(repository.id)
-        .some(
-          (request) =>
-            request.pullRequestNumber === observation.pullRequestNumber &&
-            request.headSha.toLowerCase() === observation.headSha.toLowerCase(),
-        ) ||
-      repositories.getActiveReviewJobForHead(repository.id, observation.pullRequestNumber, observation.headSha) !==
-        undefined;
-    if (!requested) {
-      persistCiObservationSnapshot(repositories, observation);
-      return;
-    }
-    const recorded = repositories.recordCiObservationWithAuthority({
-      repositoryId: observation.repositoryId,
-      pullRequestNumber: observation.pullRequestNumber,
-      headSha: observation.headSha,
-      status: "PASSED",
-      ...(observation.ciSnapshotCursor === undefined ? {} : { ciSnapshotCursor: observation.ciSnapshotCursor }),
-      ...(observation.requestAuthority === undefined ? {} : { requestAuthority: observation.requestAuthority }),
-      running: observation.running === true,
-      ...(observation.sourceUrl === undefined ? {} : { sourceUrl: observation.sourceUrl }),
-      identity: {
-        baseSha: observation.baseSha,
-        reviewConfigId: presetId,
-        policyDigest,
-        ...(observation.requestEpoch === undefined ? {} : { requestEpoch: observation.requestEpoch }),
-        ...(observation.autoSelfReviewUserId === undefined
+        return;
+      }
+      if (observation.baseSha === undefined || observation.reviewConfigId !== repository.reviewConfigId) {
+        if (observation.baseSha === undefined || observation.reviewConfigId === undefined)
+          persistCiObservationSnapshot(repositories, observation);
+        else processCiObservation(repositories, observation);
+        return;
+      }
+      const presetId = repository.reviewConfigId;
+      if (
+        presetId === undefined ||
+        observation.observedDescriptionDigest === undefined ||
+        observation.projectionDigest === undefined
+      )
+        return;
+      // Passed CI authorizes a review; it never requests one. Automatic
+      // admission needs request evidence for this exact head: the request epoch
+      // the caller captured, a durable open projection, or work that is already
+      // admitted (manual included). CI alone only refreshes the snapshot.
+      const requested =
+        observation.requestEpoch !== undefined ||
+        observation.reviewRequestAt !== undefined ||
+        repositories
+          .listOpenReviewRequests(repository.id)
+          .some(
+            (request) =>
+              request.pullRequestNumber === observation.pullRequestNumber &&
+              request.headSha.toLowerCase() === observation.headSha.toLowerCase(),
+          ) ||
+        repositories.getActiveReviewJobForHead(repository.id, observation.pullRequestNumber, observation.headSha) !==
+          undefined;
+      if (!requested) {
+        persistCiObservationSnapshot(repositories, observation);
+        return;
+      }
+      const recorded = repositories.recordCiObservationWithAuthority({
+        repositoryId: observation.repositoryId,
+        pullRequestNumber: observation.pullRequestNumber,
+        headSha: observation.headSha,
+        status: "PASSED",
+        ...(observation.ciSnapshotCursor === undefined ? {} : { ciSnapshotCursor: observation.ciSnapshotCursor }),
+        ...(observation.requestAuthority === undefined ? {} : { requestAuthority: observation.requestAuthority }),
+        running: observation.running === true,
+        ...(observation.sourceUrl === undefined ? {} : { sourceUrl: observation.sourceUrl }),
+        identity: {
+          baseSha: observation.baseSha,
+          reviewConfigId: presetId,
+          policyDigest,
+          ...(observation.requestEpoch === undefined ? {} : { requestEpoch: observation.requestEpoch }),
+          ...(observation.autoSelfReviewUserId === undefined
+            ? {}
+            : { autoSelfReviewUserId: observation.autoSelfReviewUserId }),
+          ...(observation.autoSelfReviewHost === undefined
+            ? {}
+            : { autoSelfReviewHost: observation.autoSelfReviewHost }),
+          ...(observation.ciFingerprint === undefined ? {} : { ciFingerprint: observation.ciFingerprint }),
+          observedDescriptionDigest: observation.observedDescriptionDigest,
+          projectionDigest: observation.projectionDigest,
+        },
+        force: true,
+        ...(observation.ciFingerprint === undefined ? {} : { authorizationFingerprint: observation.ciFingerprint }),
+        observationPolicy: observation,
+        ...(observation.intentProjection === undefined
           ? {}
-          : { autoSelfReviewUserId: observation.autoSelfReviewUserId }),
-        ...(observation.autoSelfReviewHost === undefined ? {} : { autoSelfReviewHost: observation.autoSelfReviewHost }),
-        ...(observation.ciFingerprint === undefined ? {} : { ciFingerprint: observation.ciFingerprint }),
-        observedDescriptionDigest: observation.observedDescriptionDigest,
-        projectionDigest: observation.projectionDigest,
-      },
-      force: true,
-      ...(observation.ciFingerprint === undefined ? {} : { authorizationFingerprint: observation.ciFingerprint }),
-      observationPolicy: observation,
-      ...(observation.intentProjection === undefined
-        ? {}
-        : {
-            descriptionSnapshot: {
-              repositoryId: observation.repositoryId,
-              pullRequestNumber: observation.pullRequestNumber,
-              headSha: observation.headSha,
-              baseSha: observation.baseSha,
-              observedDescriptionDigest: observation.observedDescriptionDigest,
-              projectionDigest: observation.projectionDigest,
-              projection: observation.intentProjection,
-            },
-          }),
-    });
-    // The other ways a pass stores an observation commit the conflict its read found; so
-    // does this one, or a queued review whose CI passed would never show it. As there, a
-    // read whose CI state was dropped as stale does not keep its conflict.
-    if (!recorded.stale && !recorded.paused) persistWaitingMergeability(repositories, observation);
+          : {
+              descriptionSnapshot: {
+                repositoryId: observation.repositoryId,
+                pullRequestNumber: observation.pullRequestNumber,
+                headSha: observation.headSha,
+                baseSha: observation.baseSha,
+                observedDescriptionDigest: observation.observedDescriptionDigest,
+                projectionDigest: observation.projectionDigest,
+                projection: observation.intentProjection,
+              },
+            }),
+      });
+      // The other ways a pass stores an observation commit the conflict its read found; so
+      // does this one, or a queued review whose CI passed would never show it. As there, a
+      // read whose CI state was dropped as stale does not keep its conflict.
+      if (!recorded.stale && !recorded.paused) persistWaitingMergeability(repositories, observation);
+    };
+    if (guard) guard(apply);
+    else apply();
   };
 }
 
@@ -445,7 +451,7 @@ export function createReviewIngress(
   const targets = durableGitHubTargets(repositories);
   let lastManualRequestAt = 0;
   const resolver: ReviewIntentResolver = {
-    async resolve(intent: ReviewRequestIntent): Promise<ExactHeadReviewRequest | "closed" | undefined> {
+    async resolve(intent: ReviewRequestIntent, context): Promise<ExactHeadReviewRequest | "closed" | undefined> {
       // A new explicit request can reopen a cancelled epoch. Keep this out of
       // the ingress dedupe key so concurrent clicks still admit only one job.
       const manualRequestAt = intent.headSha === undefined ? Math.max(Date.now(), lastManualRequestAt + 1) : undefined;
@@ -478,9 +484,9 @@ export function createReviewIngress(
       const explicit = resolvedPullRequest;
       const discovered =
         explicit === undefined
-          ? ((await runtime.discoverOpenPullRequests?.(policyRepositoryConfig)) ?? []).find(
-              (candidate) => candidate.pullRequestNumber === intent.pullRequestNumber,
-            )
+          ? (
+              (await runtime.discoverOpenPullRequests?.(policyRepositoryConfig, undefined, context?.deferEffect)) ?? []
+            ).find((candidate) => candidate.pullRequestNumber === intent.pullRequestNumber)
           : undefined;
       assertManagement();
       const headSha = explicit?.headSha ?? discovered?.headSha;
@@ -494,7 +500,10 @@ export function createReviewIngress(
         intent.pullRequestNumber,
         headSha,
         intent.headSha === undefined,
-        { waitingMergeabilityLifetimeMs: waitingMergeabilityLifetimeMs(runtime.reconciliationIntervalMs) },
+        {
+          waitingMergeabilityLifetimeMs: waitingMergeabilityLifetimeMs(runtime.reconciliationIntervalMs),
+          ...(context ? { readOnly: true, deferEffect: context.deferEffect } : {}),
+        },
       );
       assertManagement();
       // Cached projection/job authority in CI observations is not evidence of
@@ -509,6 +518,7 @@ export function createReviewIngress(
                 intent.pullRequestNumber,
                 headSha,
                 observation.baseSha,
+                context ? { deferCoverage: true, deferEffect: context.deferEffect } : undefined,
               );
       assertManagement();
       const observedDescriptionDigest =
@@ -558,23 +568,28 @@ export function createReviewIngress(
       )
         return undefined;
       const baseSha = observation.baseSha;
-      const retained = repositories.withManagedRepository(repository.id, () => {
-        assertManagement();
-        const ciSnapshotId = persistCiObservationSnapshot(repositories, observation);
-        // Manual admission is CI-exempt, but automatic admission requires current CI.
-        if (ciSnapshotId === undefined && intent.headSha !== undefined) return false;
-        repositories.insertOrGetReviewDescriptionSnapshot({
-          repositoryId: observation.repositoryId,
-          pullRequestNumber: observation.pullRequestNumber,
-          headSha: observation.headSha,
-          baseSha,
-          observedDescriptionDigest,
-          projectionDigest,
-          projection: intentProjection,
+      const retain = () =>
+        repositories.withManagedRepository(repository.id, () => {
+          assertManagement();
+          const ciSnapshotId = persistCiObservationSnapshot(repositories, observation);
+          // Manual admission is CI-exempt, but automatic admission requires current CI.
+          if (ciSnapshotId === undefined && intent.headSha !== undefined) return false;
+          repositories.insertOrGetReviewDescriptionSnapshot({
+            repositoryId: observation.repositoryId,
+            pullRequestNumber: observation.pullRequestNumber,
+            headSha: observation.headSha,
+            baseSha,
+            observedDescriptionDigest,
+            projectionDigest,
+            projection: intentProjection,
+          });
+          return true;
         });
-        return true;
-      });
-      if (!retained) return undefined;
+      if (context)
+        context.deferEffect(() => {
+          if (!retain()) throw new ReviewIngressQueueRefused();
+        });
+      else if (!retain()) return undefined;
       const requestEpoch =
         manualRequestAt === undefined ? discovered?.requestEpoch : new Date(manualRequestAt).toISOString();
       if (!requestEpoch) return undefined;

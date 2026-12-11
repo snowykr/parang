@@ -522,6 +522,7 @@ async function createProductionRoleRuntime(
     pullRequestNumber: number,
     expectedHeadSha: string,
     managementCurrent: () => boolean,
+    deferEffect?: (effect: () => void) => void,
   ): Promise<Pick<CoherentPullRequestObservation, "pullRequest">> => {
     const { pullRequest } = await observeCoherentPullRequest(
       readGateway,
@@ -531,6 +532,7 @@ async function createProductionRoleRuntime(
       "skip",
       undefined,
       managementCurrent,
+      deferEffect,
     );
     return { pullRequest };
   };
@@ -3768,7 +3770,7 @@ async function createProductionRoleRuntime(
         intentProjection: coherent.description.projection,
       };
     },
-    async discoverOpenPullRequests(repository, pass): Promise<readonly CiObservation[]> {
+    async discoverOpenPullRequests(repository, pass, deferEffect): Promise<readonly CiObservation[]> {
       const management = options.repositories.getRepository(repository.id);
       const managementCurrent = () => {
         const current = options.repositories.getRepository(repository.id);
@@ -3786,8 +3788,12 @@ async function createProductionRoleRuntime(
         repo: repository.name,
       });
       if (!managementCurrent()) return [];
-      await ensureSelfIdentity(gateway);
+      await ensureSelfIdentity(gateway, deferEffect);
       if (!managementCurrent()) return [];
+      const apply = (effect: () => void) => {
+        if (deferEffect) deferEffect(effect);
+        else effect();
+      };
       const viewerLogin = viewer.login.toLowerCase();
       const durable = options.repositories.getRepository(repository.id);
       // A light pass re-reads only listed entries whose head, base, draft state or viewer
@@ -3838,8 +3844,10 @@ async function createProductionRoleRuntime(
               userId: viewer.id,
             })
           ) {
-            writeWhileManagementCurrent(repository.id, managementCurrent, () =>
-              options.repositories.recordPullRequestAuthor(repository.id, pr.number, pr.authorLogin!),
+            apply(() =>
+              writeWhileManagementCurrent(repository.id, managementCurrent, () =>
+                options.repositories.recordPullRequestAuthor(repository.id, pr.number, pr.authorLogin!),
+              ),
             );
             options.metrics?.reviewRequestAuthority("auto_self_completed");
             requested.push({ pr, authority: notRequested });
@@ -3851,7 +3859,14 @@ async function createProductionRoleRuntime(
           // Discovery decides from the pull request alone; the CI of every
           // request it returns is read by the refresh that follows.
           const coherent = autoCandidate
-            ? await observeCoherentPullRequestWithoutCi(gateway, repository, pr.number, pr.headSha, managementCurrent)
+            ? await observeCoherentPullRequestWithoutCi(
+                gateway,
+                repository,
+                pr.number,
+                pr.headSha,
+                managementCurrent,
+                deferEffect,
+              )
             : undefined;
           if (!managementCurrent()) return;
           const current =
@@ -3862,8 +3877,10 @@ async function createProductionRoleRuntime(
               number: pr.number,
             }));
           if (!managementCurrent()) return;
-          writeWhileManagementCurrent(repository.id, managementCurrent, () =>
-            options.repositories.recordPullRequestAuthor(repository.id, pr.number, current.authorLogin),
+          apply(() =>
+            writeWhileManagementCurrent(repository.id, managementCurrent, () =>
+              options.repositories.recordPullRequestAuthor(repository.id, pr.number, current.authorLogin),
+            ),
           );
           const open = current.state.toUpperCase() === "OPEN" && !current.isDraft;
           const exactOpen =
@@ -3882,8 +3899,19 @@ async function createProductionRoleRuntime(
               ? createDescriptionObservationV1({ title: current.title, body: current.body })
               : undefined;
           const authority = exactOpen
-            ? await automaticDecision(gateway, repository, pr.number, pullRequests, current, managementCurrent)
+            ? await automaticDecision(
+                gateway,
+                repository,
+                pr.number,
+                pullRequests,
+                current,
+                managementCurrent,
+                !!deferEffect,
+                deferEffect,
+              )
             : notRequested;
+          if (authority.deferredCoverage)
+            apply(() => options.repositories.recordCompletedReviewSnapshot(authority.deferredCoverage!));
           if (!managementCurrent()) return;
           requested.push({
             pr,
@@ -3899,9 +3927,11 @@ async function createProductionRoleRuntime(
         if (!managementCurrent()) return [];
         // A rejected listing discards every buffered candidate, including one
         // already read before another worker's read failed.
-        writeWhileManagementCurrent(repository.id, managementCurrent, () => {
-          for (const authority of authorities) fenceUnresolvedQueuedCiRefresh(authority, error);
-        });
+        apply(() =>
+          writeWhileManagementCurrent(repository.id, managementCurrent, () => {
+            for (const authority of authorities) fenceUnresolvedQueuedCiRefresh(authority, error);
+          }),
+        );
         throw error;
       }
       for (const pr of pullRequests)

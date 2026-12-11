@@ -3439,6 +3439,36 @@ test("dashboard renders the merged-without-fix exception in Inactive", async () 
   expect(dashboardStyles).toContain("--merged:");
   expect(app.document.querySelector("#stop-dialog")).not.toBeNull();
 });
+test("dashboard Queue review reports paused admission as a 409", async () => {
+  const message = "The repository is paused; no review was queued.";
+  const dashboard = handler({
+    submitReview: () => ({
+      status: "paused",
+      message,
+      repositoryId: "repo",
+      repositoryHost: "github.com",
+      pullRequestNumber: 7,
+    }),
+  });
+  const response = await dashboard(
+    new Request("http://localhost/dashboard/api/reviews", {
+      method: "POST",
+      headers: { authorization: auth, "content-type": "application/json" },
+      body: JSON.stringify({ pullRequestUrl: "https://github.com/acme/widget/pull/7" }),
+    }),
+  );
+  expect(response.status).toBe(409);
+  expect(await response.json()).toEqual({
+    status: "paused",
+    code: "paused",
+    message,
+    error: message,
+    repositoryId: "repo",
+    repositoryHost: "github.com",
+    pullRequestNumber: 7,
+  });
+});
+
 test("dashboard separates invalid review requests from upstream failures", async () => {
   const request = (body: unknown) =>
     new Request("http://localhost/dashboard/api/reviews", {

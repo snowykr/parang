@@ -83,20 +83,36 @@ export function manualReviewOutcomeMessage(result: ReviewIngressResult): string 
 export class ReviewIngressDispatcher {
   constructor(private readonly options: ReviewIngressDispatcherOptions) {}
 
-  async dispatch(intent: ReviewRequestIntent): Promise<ReviewIngressOutcome> {
-    return (await this.dispatchDetailed(intent)).outcome;
+  async dispatch(intent: ReviewRequestIntent, guard?: (apply: () => void) => void): Promise<ReviewIngressOutcome> {
+    return (await this.dispatchDetailed(intent, guard)).outcome;
   }
 
-  async dispatchDetailed(intent: ReviewRequestIntent): Promise<ReviewIngressResult> {
+  async dispatchDetailed(
+    intent: ReviewRequestIntent,
+    guard?: (apply: () => void) => void,
+  ): Promise<ReviewIngressResult> {
+    const effects: Array<() => void> = [];
+    const deferEffect = (effect: () => void) => {
+      effects.push(effect);
+    };
     let resolved: Awaited<ReturnType<ReviewIntentResolver["resolve"]>>;
     try {
-      resolved = await this.options.resolver.resolve(intent);
+      resolved = await this.options.resolver.resolve(intent, guard ? { deferEffect } : undefined);
     } catch (error) {
+      if (guard)
+        guard(() => {
+          for (const effect of effects) effect();
+        });
       if (error instanceof RepositoryPausedError) return this.measured({ outcome: "paused" });
       throw error;
     }
-    if (resolved === "closed") return this.measured({ outcome: "closed" });
-    if (!resolved) return this.measured({ outcome: "stale" });
+    if (resolved === "closed" || !resolved) {
+      if (guard)
+        guard(() => {
+          for (const effect of effects) effect();
+        });
+      return this.measured({ outcome: resolved === "closed" ? "closed" : "stale" });
+    }
     if (
       resolved.repositoryId !== intent.repositoryId ||
       resolved.pullRequestNumber !== intent.pullRequestNumber ||
@@ -139,12 +155,17 @@ export class ReviewIngressDispatcher {
     });
     let queued: ReviewQueueResult | undefined;
     try {
-      queued = this.options.repositories.admitReviewIngress(intent.source, exactDedupeKey, payloadHash, () => {
-        const result = this.options.queue(resolved);
-        // A receipt records an admitted request only; any other answer rolls it back.
-        if (result.outcome !== "accepted") throw new ReviewIngressNotAdmitted(result);
-        return result;
-      });
+      const admit = () => {
+        queued = this.options.repositories.admitReviewIngress(intent.source, exactDedupeKey, payloadHash, () => {
+          for (const effect of effects) effect();
+          const result = this.options.queue(resolved);
+          // A receipt records an admitted request only; any other answer rolls it back.
+          if (result.outcome !== "accepted") throw new ReviewIngressNotAdmitted(result);
+          return result;
+        });
+      };
+      if (guard) guard(admit);
+      else admit();
     } catch (error) {
       if (error instanceof RepositoryPausedError) return this.measured({ outcome: "paused" });
       if (error instanceof ReviewIngressNotAdmitted) queued = error.result;

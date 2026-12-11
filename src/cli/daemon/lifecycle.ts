@@ -182,6 +182,7 @@ export interface ControlPlaneRuntime {
   readonly discoverOpenPullRequests?: (
     repository: RepositoryConfig,
     pass?: DiscoveryPass,
+    deferEffect?: (effect: () => void) => void,
   ) => Promise<readonly CiObservation[]>;
   /**
    * Resolves an explicitly requested PR from one authenticated coherent PR/CI/description observation;
@@ -531,7 +532,7 @@ function completedReviewWebhookSnapshot(
 export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
   repositories: Repositories,
   runtime: Runtime,
-  dispatchPassedReview?: (observation: CiObservation) => Promise<void>,
+  dispatchPassedReview?: (observation: CiObservation, guard?: (apply: () => void) => void) => Promise<void>,
 ): DaemonLifecycleStop & { readonly refresh: () => Promise<void> } {
   const retainedWebhookState = webhookRefreshStates.get(runtime as object);
   if (retainedWebhookState !== undefined) retainedWebhookState.stopped = false;
@@ -1371,7 +1372,7 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
   repositories: Repositories,
   runtime: Runtime,
   webhook: VerifiedGitHubWebhook,
-  dispatchPassedReview?: (observation: CiObservation) => Promise<void>,
+  dispatchPassedReview?: (observation: CiObservation, guard?: (apply: () => void) => void) => Promise<void>,
   ingress?: ReviewIngressDispatcher,
 ): Promise<void> {
   const payloadHash = sha256Hex(JSON.stringify(webhook.payload));
@@ -1428,14 +1429,22 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
           // Withdrawal removes only assignment visibility for this exact
           // head. It cannot cancel admitted work or erase self authority;
           // any subsequent admission requires fresh authenticated eligibility.
-          assertClaim();
-          repositories.clearReviewRequest(
-            pending.repositoryId,
-            pending.pullRequestNumber,
-            "Review request is no longer active",
-            pending.headSha,
-            "assignment",
+          webhookAuthority = { id: repository.id, revision: repository.managementRevision };
+          const guarded = repositories.withLiveWebhookClaim(
+            webhook.deliveryId,
+            claimToken,
+            repository.id,
+            repository.managementRevision,
+            () =>
+              repositories.clearReviewRequest(
+                pending.repositoryId,
+                pending.pullRequestNumber,
+                "Review request is no longer active",
+                pending.headSha,
+                "assignment",
+              ),
           );
+          if (!guarded.applied) throw new Error("Webhook admission authority is no longer current");
           // Continue only through fresh authenticated eligibility below: an
           // assignment withdrawal is not a withdrawal of independent self authority.
         }
@@ -1454,24 +1463,39 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
             repositories.markWebhookProcessed(webhook.deliveryId, claimToken);
             return;
           }
-          repositories.clearReviewRequest(
-            pending.repositoryId,
-            pending.pullRequestNumber,
-            webhookAction === "closed" ? "Pull request is closed" : "Pull request is a draft",
-            webhookAction === "closed" ? undefined : pending.headSha,
+          webhookAuthority = { id: repository.id, revision: repository.managementRevision };
+          const guarded = repositories.withLiveWebhookClaim(
+            webhook.deliveryId,
+            claimToken,
+            repository.id,
+            repository.managementRevision,
+            () => {
+              repositories.clearReviewRequest(
+                pending.repositoryId,
+                pending.pullRequestNumber,
+                webhookAction === "closed" ? "Pull request is closed" : "Pull request is a draft",
+                webhookAction === "closed" ? undefined : pending.headSha,
+              );
+              const draftJob =
+                webhookAction === "converted_to_draft"
+                  ? activeAdmittedReviewJob(
+                      repositories,
+                      pending.repositoryId,
+                      pending.pullRequestNumber,
+                      pending.headSha,
+                    )
+                  : undefined;
+              const jobIds =
+                webhookAction === "closed"
+                  ? repositories.reviewJobIdsForPullRequest(pending.repositoryId, pending.pullRequestNumber)
+                  : draftJob !== undefined && draftJob.requestAuthority !== "manual"
+                    ? [draftJob.id]
+                    : [];
+              const reason = webhookAction === "closed" ? "pull_request_closed" : "pull_request_draft";
+              for (const jobId of jobIds) repositories.cancelReviewJobById(jobId, reason);
+            },
           );
-          const draftJob =
-            webhookAction === "converted_to_draft"
-              ? activeAdmittedReviewJob(repositories, pending.repositoryId, pending.pullRequestNumber, pending.headSha)
-              : undefined;
-          const jobIds =
-            webhookAction === "closed"
-              ? repositories.reviewJobIdsForPullRequest(pending.repositoryId, pending.pullRequestNumber)
-              : draftJob !== undefined && draftJob.requestAuthority !== "manual"
-                ? [draftJob.id]
-                : [];
-          const reason = webhookAction === "closed" ? "pull_request_closed" : "pull_request_draft";
-          for (const jobId of jobIds) repositories.cancelReviewJobById(jobId, reason);
+          if (!guarded.applied) throw new Error("Webhook admission authority is no longer current");
         }
         if (runtime.rateLimitGate?.isBlocked()) {
           runtime.metrics?.githubBlockedSeconds(
@@ -1494,198 +1518,257 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
             return;
           }
           webhookAuthority = { id: repository.id, revision: repository.managementRevision };
-          const action = webhookAction;
-          const invalidate = action === "closed" || action === "converted_to_draft";
-          const check = invalidate
-            ? undefined
-            : await runtime.automaticReviewEligibility?.(
-                policyRepository(repository),
-                pending.pullRequestNumber,
-                pending.headSha,
-              );
-          const current = repositories.getEnabledRepository(repository.id);
-          if (!current || current.managed === false || current.managementRevision !== repository.managementRevision) {
-            assertClaim();
-            repositories.markWebhookProcessed(webhook.deliveryId, claimToken);
-            return;
-          }
-          const admitted = activeAdmittedReviewJob(
-            repositories,
-            pending.repositoryId,
-            pending.pullRequestNumber,
-            pending.headSha,
-          );
-          const projected = repositories
-            .listOpenReviewRequests(repository.id)
-            .find(
-              (request) =>
-                request.pullRequestNumber === pending.pullRequestNumber &&
-                request.headSha.toLowerCase() === pending.headSha.toLowerCase(),
+          const guardPending = (apply: () => void) => {
+            const result = repositories.withLiveWebhookClaim(
+              webhook.deliveryId,
+              claimToken,
+              repository.id,
+              repository.managementRevision,
+              apply,
             );
-          if (invalidate || check?.requested || admitted !== undefined || projected !== undefined) {
-            if (
-              !invalidate &&
-              action !== "edited" &&
-              check?.requested &&
-              (check.requestAuthority === "assignment" || check.requestAuthority === "auto_self")
-            ) {
-              repositories.upsertReviewRequest({
-                repositoryId: pending.repositoryId,
-                pullRequestNumber: pending.pullRequestNumber,
-                headSha: pending.headSha,
-                requestEpoch: check.requestEpoch,
-                ...(check.requestAuthority === "assignment" ? { requestedAt: check.requestEpoch } : {}),
-                requestAuthority: check.requestAuthority,
-                ...(check.autoSelfReviewUserId === undefined
-                  ? {}
-                  : { autoSelfReviewUserId: check.autoSelfReviewUserId }),
-                ...(check.autoSelfReviewHost === undefined ? {} : { autoSelfReviewHost: check.autoSelfReviewHost }),
-                source: "webhook",
-              });
-            }
-            const refreshed = await runtime.refreshCi(
-              policyRepository(repository),
-              pending.pullRequestNumber,
-              pending.headSha,
-              false,
-              { waitingMergeabilityLifetimeMs: waitingMergeabilityLifetimeMs(runtime.reconciliationIntervalMs) },
-            );
-            const afterRefresh = repositories.getEnabledRepository(repository.id);
-            if (
-              !afterRefresh ||
-              afterRefresh.managed === false ||
-              afterRefresh.managementRevision !== repository.managementRevision
-            ) {
+            if (!result.applied) throw new Error("Webhook admission authority is no longer current");
+          };
+          const pendingEffects: Array<() => void> = [];
+          const deferPendingEffect = (effect: () => void) => {
+            pendingEffects.push(effect);
+          };
+          try {
+            const action = webhookAction;
+            const invalidate = action === "closed" || action === "converted_to_draft";
+            const check = invalidate
+              ? undefined
+              : await runtime.automaticReviewEligibility?.(
+                  policyRepository(repository),
+                  pending.pullRequestNumber,
+                  pending.headSha,
+                  undefined,
+                  { deferCoverage: true, deferEffect: deferPendingEffect },
+                );
+            if (check?.deferredCoverage)
+              deferPendingEffect(() => repositories.recordCompletedReviewSnapshot(check.deferredCoverage!));
+            const current = repositories.getEnabledRepository(repository.id);
+            if (!current || current.managed === false || current.managementRevision !== repository.managementRevision) {
               assertClaim();
               repositories.markWebhookProcessed(webhook.deliveryId, claimToken);
               return;
             }
-            if (action === "edited") {
-              if (refreshed) {
+            const admitted = activeAdmittedReviewJob(
+              repositories,
+              pending.repositoryId,
+              pending.pullRequestNumber,
+              pending.headSha,
+            );
+            const projected = repositories
+              .listOpenReviewRequests(repository.id)
+              .find(
+                (request) =>
+                  request.pullRequestNumber === pending.pullRequestNumber &&
+                  request.headSha.toLowerCase() === pending.headSha.toLowerCase(),
+              );
+            if (invalidate || check?.requested || admitted !== undefined || projected !== undefined) {
+              const retainRequest = () => {
                 if (
-                  refreshed.repositoryId !== pending.repositoryId ||
-                  refreshed.pullRequestNumber !== pending.pullRequestNumber ||
-                  refreshed.headSha.toLowerCase() !== pending.headSha.toLowerCase()
-                )
-                  throw new Error("CI refresh did not return the webhook pull request's exact head");
-                const revalidated =
-                  runtime.automaticReviewEligibility === undefined
-                    ? undefined
-                    : await runtime.automaticReviewEligibility(
-                        policyRepository(repository),
-                        pending.pullRequestNumber,
-                        pending.headSha,
-                      );
-                const afterRevalidation = repositories.getEnabledRepository(repository.id);
-                if (
-                  !afterRevalidation ||
-                  afterRevalidation.managed === false ||
-                  afterRevalidation.managementRevision !== repository.managementRevision
+                  !invalidate &&
+                  action !== "edited" &&
+                  check?.requested &&
+                  (check.requestAuthority === "assignment" || check.requestAuthority === "auto_self")
                 ) {
-                  assertClaim();
-                  repositories.markWebhookProcessed(webhook.deliveryId, claimToken);
-                  return;
-                }
-                if (
-                  revalidated === undefined ||
-                  admitted?.requestAuthority === "manual" ||
-                  !revalidated.requested ||
-                  (revalidated.requestAuthority !== "assignment" && revalidated.requestAuthority !== "auto_self") ||
-                  typeof revalidated.requestEpoch !== "string" ||
-                  revalidated.requestEpoch.length === 0
-                ) {
-                  repositories.appendAudit(
-                    refreshed.repositoryId,
-                    "review.description_edit_admission",
-                    `${refreshed.pullRequestNumber}:${refreshed.headSha}`,
-                    { outcome: "not_admitted", reason: "request_not_active" },
-                  );
-                } else {
-                  const authority = withReviewAdmissionAuthority(repositories, refreshed, revalidated);
-                  const ciCursorBefore = repositories.captureCiObservationCursor(
-                    refreshed.repositoryId,
-                    refreshed.pullRequestNumber,
-                  );
-                  const outcome = repositories.reconcileAutomaticDescriptionEdit({
-                    repositoryId: refreshed.repositoryId,
-                    pullRequestNumber: refreshed.pullRequestNumber,
-                    headSha: refreshed.headSha,
-                    baseSha: refreshed.baseSha ?? "",
-                    ...(refreshed.reviewConfigId === undefined ? {} : { reviewConfigId: refreshed.reviewConfigId }),
-                    ...(refreshed.policyDigest === undefined ? {} : { policyDigest: refreshed.policyDigest }),
-                    requestAuthority: (admitted?.requestAuthority ?? revalidated.requestAuthority) as
-                      | "assignment"
-                      | "auto_self",
-                    requestEpoch: admitted?.requestEpoch ?? revalidated.requestEpoch,
-                    ...(authority.autoSelfReviewUserId === undefined
+                  repositories.upsertReviewRequest({
+                    repositoryId: pending.repositoryId,
+                    pullRequestNumber: pending.pullRequestNumber,
+                    headSha: pending.headSha,
+                    requestEpoch: check.requestEpoch,
+                    ...(check.requestAuthority === "assignment" ? { requestedAt: check.requestEpoch } : {}),
+                    requestAuthority: check.requestAuthority,
+                    ...(check.autoSelfReviewUserId === undefined
                       ? {}
-                      : { autoSelfReviewUserId: authority.autoSelfReviewUserId }),
-                    ...(authority.autoSelfReviewHost === undefined
-                      ? {}
-                      : { autoSelfReviewHost: authority.autoSelfReviewHost }),
-                    ...(refreshed.ciFingerprint === undefined ? {} : { ciFingerprint: refreshed.ciFingerprint }),
-                    status: refreshed.status,
-                    ...(refreshed.ciSnapshotCursor === undefined
-                      ? {}
-                      : { ciSnapshotCursor: refreshed.ciSnapshotCursor }),
-                    ...(refreshed.running === undefined ? {} : { running: refreshed.running }),
-                    ...(refreshed.sourceUrl === undefined ? {} : { sourceUrl: refreshed.sourceUrl }),
-                    ...(refreshed.ciApprovalWaiting === true ? { ciApprovalWaiting: true } : {}),
-                    ...failedCheckNames(refreshed),
-                    observedDescriptionDigest: refreshed.observedDescriptionDigest ?? "",
-                    projectionDigest: refreshed.projectionDigest ?? "",
-                    ...(refreshed.intentProjection === undefined ? {} : { projection: refreshed.intentProjection }),
+                      : { autoSelfReviewUserId: check.autoSelfReviewUserId }),
+                    ...(check.autoSelfReviewHost === undefined ? {} : { autoSelfReviewHost: check.autoSelfReviewHost }),
+                    source: "webhook",
                   });
-                  // Keep the pre-read payload: a changed description/job makes
-                  // this CAS stale rather than transferring old evidence. A read
-                  // whose CI state was not stored does not keep its conflict.
+                }
+              };
+              const refreshed = await runtime.refreshCi(
+                policyRepository(repository),
+                pending.pullRequestNumber,
+                pending.headSha,
+                false,
+                {
+                  waitingMergeabilityLifetimeMs: waitingMergeabilityLifetimeMs(runtime.reconciliationIntervalMs),
+                  readOnly: true,
+                  deferEffect: deferPendingEffect,
+                },
+              );
+              const afterRefresh = repositories.getEnabledRepository(repository.id);
+              if (
+                !afterRefresh ||
+                afterRefresh.managed === false ||
+                afterRefresh.managementRevision !== repository.managementRevision
+              ) {
+                assertClaim();
+                repositories.markWebhookProcessed(webhook.deliveryId, claimToken);
+                return;
+              }
+              if (!refreshed && !invalidate)
+                guardPending(() => {
+                  retainRequest();
+                  for (const effect of pendingEffects.splice(0)) effect();
+                });
+              if (action === "edited") {
+                if (refreshed) {
                   if (
-                    repositories.captureCiObservationCursor(refreshed.repositoryId, refreshed.pullRequestNumber) !==
-                    ciCursorBefore
+                    refreshed.repositoryId !== pending.repositoryId ||
+                    refreshed.pullRequestNumber !== pending.pullRequestNumber ||
+                    refreshed.headSha.toLowerCase() !== pending.headSha.toLowerCase()
                   )
-                    persistWaitingMergeability(repositories, refreshed);
-                  repositories.appendAudit(
-                    refreshed.repositoryId,
-                    "review.description_edit_admission",
-                    `${refreshed.pullRequestNumber}:${refreshed.headSha}`,
-                    { outcome: outcome.outcome },
-                  );
+                    throw new Error("CI refresh did not return the webhook pull request's exact head");
+                  const revalidated =
+                    runtime.automaticReviewEligibility === undefined
+                      ? undefined
+                      : await runtime.automaticReviewEligibility(
+                          policyRepository(repository),
+                          pending.pullRequestNumber,
+                          pending.headSha,
+                          undefined,
+                          { deferCoverage: true, deferEffect: deferPendingEffect },
+                        );
+                  if (revalidated?.deferredCoverage)
+                    deferPendingEffect(() => repositories.recordCompletedReviewSnapshot(revalidated.deferredCoverage!));
+                  const afterRevalidation = repositories.getEnabledRepository(repository.id);
+                  if (
+                    !afterRevalidation ||
+                    afterRevalidation.managed === false ||
+                    afterRevalidation.managementRevision !== repository.managementRevision
+                  ) {
+                    assertClaim();
+                    repositories.markWebhookProcessed(webhook.deliveryId, claimToken);
+                    return;
+                  }
+                  guardPending(() => {
+                    for (const effect of pendingEffects.splice(0)) effect();
+                    if (
+                      revalidated === undefined ||
+                      admitted?.requestAuthority === "manual" ||
+                      !revalidated.requested ||
+                      (revalidated.requestAuthority !== "assignment" && revalidated.requestAuthority !== "auto_self") ||
+                      typeof revalidated.requestEpoch !== "string" ||
+                      revalidated.requestEpoch.length === 0
+                    ) {
+                      repositories.appendAudit(
+                        refreshed.repositoryId,
+                        "review.description_edit_admission",
+                        `${refreshed.pullRequestNumber}:${refreshed.headSha}`,
+                        { outcome: "not_admitted", reason: "request_not_active" },
+                      );
+                    } else {
+                      const authority = withReviewAdmissionAuthority(repositories, refreshed, revalidated);
+                      const ciCursorBefore = repositories.captureCiObservationCursor(
+                        refreshed.repositoryId,
+                        refreshed.pullRequestNumber,
+                      );
+                      const outcome = repositories.reconcileAutomaticDescriptionEdit({
+                        repositoryId: refreshed.repositoryId,
+                        pullRequestNumber: refreshed.pullRequestNumber,
+                        headSha: refreshed.headSha,
+                        baseSha: refreshed.baseSha ?? "",
+                        ...(refreshed.reviewConfigId === undefined ? {} : { reviewConfigId: refreshed.reviewConfigId }),
+                        ...(refreshed.policyDigest === undefined ? {} : { policyDigest: refreshed.policyDigest }),
+                        requestAuthority: (admitted?.requestAuthority ?? revalidated.requestAuthority) as
+                          | "assignment"
+                          | "auto_self",
+                        requestEpoch: admitted?.requestEpoch ?? revalidated.requestEpoch,
+                        ...(authority.autoSelfReviewUserId === undefined
+                          ? {}
+                          : { autoSelfReviewUserId: authority.autoSelfReviewUserId }),
+                        ...(authority.autoSelfReviewHost === undefined
+                          ? {}
+                          : { autoSelfReviewHost: authority.autoSelfReviewHost }),
+                        ...(refreshed.ciFingerprint === undefined ? {} : { ciFingerprint: refreshed.ciFingerprint }),
+                        status: refreshed.status,
+                        ...(refreshed.ciSnapshotCursor === undefined
+                          ? {}
+                          : { ciSnapshotCursor: refreshed.ciSnapshotCursor }),
+                        ...(refreshed.running === undefined ? {} : { running: refreshed.running }),
+                        ...(refreshed.sourceUrl === undefined ? {} : { sourceUrl: refreshed.sourceUrl }),
+                        ...(refreshed.ciApprovalWaiting === true ? { ciApprovalWaiting: true } : {}),
+                        ...failedCheckNames(refreshed),
+                        observedDescriptionDigest: refreshed.observedDescriptionDigest ?? "",
+                        projectionDigest: refreshed.projectionDigest ?? "",
+                        ...(refreshed.intentProjection === undefined ? {} : { projection: refreshed.intentProjection }),
+                      });
+                      // Keep the pre-read payload: a changed description/job makes
+                      // this CAS stale rather than transferring old evidence. A read
+                      // whose CI state was not stored does not keep its conflict.
+                      if (
+                        repositories.captureCiObservationCursor(refreshed.repositoryId, refreshed.pullRequestNumber) !==
+                        ciCursorBefore
+                      )
+                        persistWaitingMergeability(repositories, refreshed);
+                      repositories.appendAudit(
+                        refreshed.repositoryId,
+                        "review.description_edit_admission",
+                        `${refreshed.pullRequestNumber}:${refreshed.headSha}`,
+                        { outcome: outcome.outcome },
+                      );
+                    }
+                  });
+                }
+              } else {
+                const observation =
+                  invalidate && refreshed === undefined
+                    ? { ...pending, status: "CANCELLED" as const }
+                    : invalidate && refreshed !== undefined
+                      ? { ...refreshed, status: "CANCELLED" as const }
+                      : refreshed;
+                if (observation) {
+                  if (
+                    observation.repositoryId !== pending.repositoryId ||
+                    observation.pullRequestNumber !== pending.pullRequestNumber ||
+                    observation.headSha !== pending.headSha
+                  )
+                    throw new Error("CI refresh did not return the webhook pull request's exact head");
+                  let effective!: CiObservation;
+                  guardPending(() => {
+                    retainRequest();
+                    for (const effect of pendingEffects.splice(0)) effect();
+                    effective = withReviewAdmissionAuthority(repositories, observation, {
+                      ...pending,
+                      ...(check?.requested ? check : {}),
+                    });
+                    if (effective.status === "CANCELLED") {
+                      if (requiresPassedCi(repository)) processCiObservation(repositories, effective);
+                      else persistCiObservationSnapshot(repositories, effective);
+                    } else if (effective.status === "PASSED" && !effective.running) {
+                      if (!dispatchPassedReview) persistCiObservationSnapshot(repositories, effective);
+                    } else processCiObservation(repositories, effective);
+                    repositories.appendAudit(
+                      effective.repositoryId,
+                      "ci.refreshed",
+                      `${effective.pullRequestNumber}:${effective.headSha}`,
+                      { status: effective.status },
+                    );
+                  });
+                  if (effective.status === "PASSED" && !effective.running && dispatchPassedReview)
+                    await dispatchPassedReview(effective, guardPending);
                 }
               }
+              await new Promise<void>((resolve) => setImmediate(resolve));
             } else {
-              const observation =
-                invalidate && refreshed === undefined
-                  ? { ...pending, status: "CANCELLED" as const }
-                  : invalidate && refreshed !== undefined
-                    ? { ...refreshed, status: "CANCELLED" as const }
-                    : refreshed;
-              if (observation) {
-                if (
-                  observation.repositoryId !== pending.repositoryId ||
-                  observation.pullRequestNumber !== pending.pullRequestNumber ||
-                  observation.headSha !== pending.headSha
-                )
-                  throw new Error("CI refresh did not return the webhook pull request's exact head");
-                const effective = withReviewAdmissionAuthority(repositories, observation, {
-                  ...pending,
-                  ...(check?.requested ? check : {}),
-                });
-                if (effective.status === "CANCELLED") {
-                  if (requiresPassedCi(repository)) processCiObservation(repositories, effective);
-                  else persistCiObservationSnapshot(repositories, effective);
-                } else if (effective.status === "PASSED" && !effective.running) {
-                  if (dispatchPassedReview) await dispatchPassedReview(effective);
-                  else persistCiObservationSnapshot(repositories, effective);
-                } else processCiObservation(repositories, effective);
-                repositories.appendAudit(
-                  effective.repositoryId,
-                  "ci.refreshed",
-                  `${effective.pullRequestNumber}:${effective.headSha}`,
-                  { status: effective.status },
-                );
-              }
+              guardPending(() => {
+                for (const effect of pendingEffects.splice(0)) effect();
+              });
             }
-            await new Promise<void>((resolve) => setImmediate(resolve));
+          } catch (error) {
+            repositories.withLiveWebhookClaim(
+              webhook.deliveryId,
+              claimToken,
+              repository.id,
+              repository.managementRevision,
+              () => {
+                for (const effect of pendingEffects.splice(0)) effect();
+              },
+            );
+            throw error;
           }
         }
         const reviewSnapshot = completedReviewWebhookSnapshot(configured, webhook, undefined, runtime.githubLogin);
@@ -2024,7 +2107,16 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
           ) {
             assertClaim();
             webhookAuthority = { id: ingressRepository.id, revision: ingressRepository.managementRevision };
-            await ingress.dispatch(ingressIntent);
+            await ingress.dispatch(ingressIntent, (apply) => {
+              const guarded = repositories.withLiveWebhookClaim(
+                webhook.deliveryId,
+                claimToken,
+                ingressRepository.id,
+                ingressRepository.managementRevision,
+                apply,
+              );
+              if (!guarded.applied) throw new Error("Webhook admission authority is no longer current");
+            });
           }
         }
         if (
