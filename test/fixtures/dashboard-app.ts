@@ -116,6 +116,15 @@ export async function createDashboardApp(): Promise<DashboardApp> {
   proto.getBoundingClientRect = () => ({ width: 100, height: 20, top: 0, left: 0, right: 100, bottom: 20, x: 0, y: 0 });
   proto.scrollIntoView = () => {};
   (document.documentElement as HTMLElement).scrollIntoView = () => {};
+  Object.defineProperty(window.HTMLInputElement.prototype, "required", {
+    configurable: true,
+    get(this: HTMLInputElement) {
+      return this.hasAttribute("required");
+    },
+    set(this: HTMLInputElement, value: boolean) {
+      this.toggleAttribute("required", value);
+    },
+  });
   Object.defineProperty(window.HTMLInputElement.prototype, "valueAsNumber", {
     configurable: true,
     get(this: HTMLInputElement) {

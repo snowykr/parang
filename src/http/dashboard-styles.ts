@@ -256,11 +256,11 @@ details[open] > summary .chev{transform:rotate(90deg)}
 .repo-list:has(> .repo-card) + .add-card,.worker-list:has(> .worker-card) + .add-card{margin-top:var(--space-3)}
 .add-card summary{color:var(--text);font-weight:550}
 .add-card .form-grid{padding-top:var(--space-4)}
-.worker-head{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
-.worker-title{display:flex;align-items:center;gap:8px;min-width:0;flex:1 1 180px;font-weight:600;overflow-wrap:anywhere}
+.worker-head{display:flex;align-items:flex-start;gap:10px;flex-wrap:wrap}
+.worker-title{display:flex;align-items:center;gap:8px;min-width:0;min-height:32px;flex:1 1 min-content;font-weight:600;overflow-wrap:anywhere}
 .worker-title > span:first-child{min-width:0}
 .worker-title .kind{color:var(--faint);font-weight:400;font-size:12px;flex:none}
-.worker-state{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.worker-state{display:flex;align-items:center;gap:10px;min-height:32px;max-width:100%;flex-wrap:wrap}
 .worker-status{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--muted)}
 .worker-capacity{display:flex;align-items:center;gap:8px;min-width:0;max-width:100%;font-size:12px;color:var(--muted)}
 .worker-capacity > details{min-width:0;max-width:100%}
@@ -370,7 +370,7 @@ dialog::backdrop{background:var(--backdrop);backdrop-filter:blur(3px)}
 @media (pointer:coarse){
 .btn,.field,.select,.ui-select-trigger,.icon-btn,.icon-button,.tab{min-height:44px}
 .icon-btn,.icon-button,.icon-btn.compact,.card-top-actions .icon-button{width:44px;height:44px;min-width:44px;min-height:44px}
-.segmented button,.capacity-trigger,.worker-capacity .capacity-trigger,.repo-card summary,.worker-card summary,.add-card summary,.settings-rail a{min-height:44px}
+.segmented button,.capacity-trigger,.worker-capacity .capacity-trigger,.repo-card summary,.worker-card summary,.add-card summary,.settings-rail a,.worker-title,.worker-state{min-height:44px}
 details > summary{min-height:44px}
 .ui-switch,.policy-grid .ui-switch{min-height:44px}
 .ui-switch input{width:44px;height:26px}
