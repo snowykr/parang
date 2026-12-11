@@ -657,6 +657,242 @@ test.each([
   }
 });
 
+test.each(
+  (["submitted", "dismissed"] as const).flatMap((action) =>
+    (["unchanged", "withdrawn", "self-withdrawn"] as const).map((mode) => [action, mode] as const),
+  ),
+)("review %s final eligibility respects assignment generation (%s)", async (action, mode) => {
+  const w = await makeWorld(["widget"], { useWebhook: true });
+  w.live.get("widget")!.requested = false;
+  let entered!: () => void;
+  let release!: () => void;
+  const ready = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  const wait = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const eligibility = w.control.automaticReviewEligibility!.bind(w.control);
+  let calls = 0;
+  let armed = false;
+  spyOn(w.control, "automaticReviewEligibility").mockImplementation(async (...args) => {
+    const result = await eligibility(...args);
+    if (armed && ++calls === 2) {
+      entered();
+      await wait;
+    }
+    return result;
+  });
+  const daemon = w.startDaemon();
+  try {
+    await daemon.stop.startupReady;
+    const live = w.live.get("widget")!;
+    live.requested = mode !== "self-withdrawn";
+    if (mode === "self-withdrawn") live.authorLogin = "reviewer";
+    armed = true;
+    const event = daemon.dispatchWebhook({
+      deliveryId: `review-race-${action}-${mode}`,
+      event: "pull_request_review",
+      payload: {
+        action,
+        number: 7,
+        repository: { full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
+        sender: { login: "other" },
+        review: { commit_id: HEAD },
+        pull_request: {
+          number: 7,
+          head: { sha: HEAD },
+          base: { sha: BASE },
+          html_url: "https://github.com/acme/widget/pull/7",
+        },
+      },
+    });
+    await ready;
+    if (mode !== "unchanged") {
+      live.requested = false;
+      // Suppress the withdrawal's independent self refresh so this isolates
+      // the older review event's authority after the generation advances.
+      if (mode === "self-withdrawn") live.authorLogin = "other";
+      await daemon.dispatchWebhook({
+        deliveryId: `review-withdraw-${action}-${mode}`,
+        event: "pull_request",
+        payload: {
+          action: "review_request_removed",
+          number: 7,
+          requested_reviewer: { login: "reviewer" },
+          repository: { full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
+          sender: { login: "other" },
+          pull_request: {
+            number: 7,
+            head: { sha: HEAD },
+            base: { sha: BASE },
+            html_url: "https://github.com/acme/widget/pull/7",
+          },
+        },
+      });
+      if (mode === "self-withdrawn") live.authorLogin = "reviewer";
+    }
+    const before = w.jobs();
+    release();
+    await event;
+    if (mode === "withdrawn") expect(w.jobs()).toEqual(before);
+    else
+      expect(w.repositories.getActiveReviewJobForHead("repo-0", 7, HEAD)).toMatchObject({
+        requestAuthority: mode === "unchanged" ? "assignment" : "auto_self",
+      });
+  } finally {
+    release();
+    await daemon.stop();
+    w.close();
+  }
+});
+
+test.each(["listing", "ci"] as const)("poll %s ignores assignment withdrawn after its read begins", async (stage) => {
+  for (const withdraw of [false, true]) {
+    const w = await makeWorld(["widget"], { useWebhook: true });
+    let entered!: () => void;
+    let release!: () => void;
+    const ready = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const wait = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const list = w.gateway.listOpenPullRequests!.bind(w.gateway);
+    const refresh = w.control.refreshCi.bind(w.control);
+    let held = false;
+    spyOn(w.gateway, "listOpenPullRequests").mockImplementation(async (...args) => {
+      const result = await list(...args);
+      if (stage === "listing" && !held) {
+        held = true;
+        entered();
+        await wait;
+      }
+      return result;
+    });
+    spyOn(w.control, "refreshCi").mockImplementation(async (...args) => {
+      const result = await refresh(...args);
+      if (stage === "ci" && !held) {
+        held = true;
+        entered();
+        await wait;
+      }
+      return result;
+    });
+    const daemon = w.startDaemon();
+    try {
+      await ready;
+      if (withdraw) {
+        w.live.get("widget")!.requested = false;
+        await daemon.dispatchWebhook({
+          deliveryId: `poll-withdraw-${stage}`,
+          event: "pull_request",
+          payload: {
+            action: "review_request_removed",
+            number: 7,
+            requested_reviewer: { login: "reviewer" },
+            repository: { full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
+            sender: { login: "other" },
+            pull_request: {
+              number: 7,
+              head: { sha: HEAD },
+              base: { sha: BASE },
+              html_url: "https://github.com/acme/widget/pull/7",
+            },
+          },
+        });
+      }
+      release();
+      await daemon.stop.startupReady;
+      expect(w.jobs()).toHaveLength(withdraw ? 0 : 1);
+      if (withdraw) expect(w.repositories.listOpenReviewRequests("repo-0")).toEqual([]);
+    } finally {
+      release();
+      await daemon.stop();
+      w.close();
+    }
+  }
+});
+
+test.each([false, true])("debounced check does not admit withdrawn assignment (%s)", async (withdraw) => {
+  const w = await makeWorld(["widget"], { useWebhook: true });
+  w.live.get("widget")!.checks = [...RUNNING];
+  let armed = false;
+  let entered!: () => void;
+  let release!: () => void;
+  const ready = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  const wait = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const refresh = w.control.refreshCi.bind(w.control);
+  spyOn(w.control, "refreshCi").mockImplementation(async (...args) => {
+    const result = await refresh(...args);
+    if (armed) {
+      armed = false;
+      entered();
+      await wait;
+    }
+    return result;
+  });
+  const daemon = w.startDaemon();
+  try {
+    await daemon.stop.startupReady;
+    w.live.get("widget")!.checks = [...PASSED];
+    armed = true;
+    await daemon.dispatchWebhook({
+      deliveryId: `check-race-${withdraw}`,
+      event: "check_run",
+      payload: {
+        action: "completed",
+        repository: { full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
+        check_run: { head_sha: HEAD },
+      },
+    });
+    await ready;
+    if (withdraw) {
+      w.live.get("widget")!.requested = false;
+      await daemon.dispatchWebhook({
+        deliveryId: "check-withdraw",
+        event: "pull_request",
+        payload: {
+          action: "review_request_removed",
+          number: 7,
+          requested_reviewer: { login: "reviewer" },
+          repository: { full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
+          sender: { login: "other" },
+          pull_request: {
+            number: 7,
+            head: { sha: HEAD },
+            base: { sha: BASE },
+            html_url: "https://github.com/acme/widget/pull/7",
+          },
+        },
+      });
+    }
+    let settled!: () => void;
+    const finished = new Promise<void>((resolve) => {
+      settled = resolve;
+    });
+    const capture = w.repositories.withManagedRepositoryRevision.bind(w.repositories);
+    spyOn(w.repositories, "withManagedRepositoryRevision").mockImplementation((...args) => {
+      try {
+        return capture(...args);
+      } finally {
+        settled();
+      }
+    });
+    release();
+    await finished;
+    expect(w.jobs()).toHaveLength(withdraw ? 0 : 1);
+  } finally {
+    release();
+    await daemon.stop();
+    w.close();
+  }
+});
+
 test("expired webhook heartbeat cannot revive its unreplaced claim", () => {
   const database = new ParangDatabase(":memory:");
   try {

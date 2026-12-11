@@ -10535,6 +10535,36 @@ test("#73 head-first: typed coherent admission drift queues the latest head with
   }
 });
 
+test.each([false, true])("head-drift replacement admission respects withdrawal generation (%s)", async (withdraw) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    markLocalReady(repositories);
+    const epoch = "2026-09-03T00:00:00.000Z";
+    const advancedHead = "f".repeat(40);
+    const authority: HeadFirstAuthority = { headSha, requested: true, requestedAt: epoch };
+    const harness = await headFirstReviewHarness(repositories, authority);
+    await admitHeadFirstAssignedJob(repositories, harness.control, epoch);
+    authority.afterCoherentRead = () => {
+      delete authority.afterCoherentRead;
+      authority.headSha = advancedHead;
+      authority.afterPullRequestRead = () => {
+        delete authority.afterPullRequestRead;
+        if (withdraw) repositories.advanceAssignmentMutationGeneration(repository.id, 7);
+      };
+      throw new CoherentPullRequestObservationError("head_drift");
+    };
+    expect(await runOneReview(repositories, harness.runtime.executeReview)).toBeTrue();
+    expect(harness.posts).toEqual([]);
+    expect(activeReviewJobs(database, repositories, repository.id).some((job) => job.headSha === advancedHead)).toBe(
+      !withdraw,
+    );
+    expect(repositories.listOpenReviewRequests().some((request) => request.headSha === advancedHead)).toBe(!withdraw);
+  } finally {
+    database.close();
+  }
+});
+
 test.each([
   "paused",
   "pause-resume-during-read",

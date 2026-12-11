@@ -2471,6 +2471,17 @@ export class RepositoryWork extends RepositoryLifecycle {
     );
   }
 
+  captureAssignmentMutationGenerations(repositoryId: string): ReadonlyMap<number, number> {
+    return new Map(
+      this.database.sqlite
+        .query<{ pull_request_number: number; generation: number }, [string]>(
+          "SELECT pull_request_number, generation FROM assignment_mutation_generations WHERE repository_id = ?",
+        )
+        .all(repositoryId)
+        .map((row) => [row.pull_request_number, row.generation]),
+    );
+  }
+
   advanceAssignmentMutationGeneration(repositoryId: string, pullRequestNumber: number): void {
     this.database.sqlite
       .query(`INSERT INTO assignment_mutation_generations (repository_id, pull_request_number, generation)

@@ -2040,6 +2040,10 @@ async function createProductionRoleRuntime(
             const current = options.repositories.getEnabledRepository(repository.id);
             return current?.managed !== false && current?.managementRevision === management.managementRevision;
           };
+          const assignmentGeneration = options.repositories.captureAssignmentMutationGeneration(
+            repository.id,
+            job.pullRequestNumber,
+          );
           const signal = reviewAborter.signal;
           const authenticated = await gateway.verifyUser(credential.login);
           if (!managementCurrent() || viewer.id === undefined || authenticated.id !== viewer.id) return;
@@ -2049,9 +2053,14 @@ async function createProductionRoleRuntime(
           const login = authenticated.login.toLowerCase();
           if (headSha === job.headSha.toLowerCase() || current.state !== "OPEN" || current.isDraft) return;
           const admissionRepository: RepositoryConfig = { ...repository, enabled: repository.enabled === true };
+          const effects: Array<() => void> = [];
           const observation = await refreshCi(admissionRepository, job.pullRequestNumber, headSha, false, {
             readGateway: gateway,
             managementCurrent,
+            readOnly: true,
+            deferEffect: (effect) => {
+              effects.push(effect);
+            },
           });
           if (!managementCurrent() || !observation || observation.status === "CANCELLED") return;
           const request = await freshReviewRequestAuthority(
@@ -2084,6 +2093,12 @@ async function createProductionRoleRuntime(
           options.repositories.withManagedRepositoryRevision(repository.id, management.managementRevision, () => {
             const enabled = options.repositories.getEnabledRepository(repository.id);
             if (enabled?.reviewConfigId !== job.reviewConfigId || enabled?.policyDigest !== job.policyDigest) return;
+            if (
+              requestAuthority === "assignment" &&
+              options.repositories.captureAssignmentMutationGeneration(repository.id, job.pullRequestNumber) !==
+                assignmentGeneration
+            )
+              return;
             options.repositories.upsertReviewRequest({
               repositoryId: repository.id,
               pullRequestNumber: job.pullRequestNumber,
@@ -2098,7 +2113,10 @@ async function createProductionRoleRuntime(
               source: "poll",
             });
             const { requested: _, ...authority } = request;
+            const before = options.repositories.captureCiObservationCursor(repository.id, job.pullRequestNumber);
             processCiObservation(options.repositories, { ...observation, ...authority });
+            if (options.repositories.captureCiObservationCursor(repository.id, job.pullRequestNumber) !== before)
+              for (const effect of effects) effect();
           });
         } catch (error) {
           if (!reviewAborter.signal.aborted)

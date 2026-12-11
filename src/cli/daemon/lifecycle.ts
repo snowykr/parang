@@ -685,6 +685,9 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
           const unchanged = new Set<string>();
           const listing = new Map<number, string>();
           const moved = new Set<number>();
+          // The listing may name a PR not yet projected; snapshot all generations
+          // before the remote listing rather than sampling after its response.
+          const assignmentGenerations = repositories.captureAssignmentMutationGenerations(repository.id);
           // A pass that fails before the end leaves no memory, so the next one reads every listed request.
           const applied = appliedListings.get(repository.id);
           const previous = applied?.revision === stored.managementRevision ? applied?.listing : undefined;
@@ -719,18 +722,28 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
           // Only mutate the durable projection after the complete discovery list
           // has passed validation; transient/partial failures leave rows intact.
           for (const pending of discovered) {
-            repositories.upsertReviewRequest({
-              repositoryId: pending.repositoryId,
-              pullRequestNumber: pending.pullRequestNumber,
-              headSha: pending.headSha,
-              ...(pending.reviewRequestAt === undefined ? {} : { requestedAt: pending.reviewRequestAt }),
-              ...(pending.requestEpoch === undefined ? {} : { requestEpoch: pending.requestEpoch }),
-              requestAuthority: pending.requestAuthority as "assignment" | "auto_self",
-              ...(pending.autoSelfReviewUserId === undefined
-                ? {}
-                : { autoSelfReviewUserId: pending.autoSelfReviewUserId }),
-              ...(pending.autoSelfReviewHost === undefined ? {} : { autoSelfReviewHost: pending.autoSelfReviewHost }),
-              source: "poll",
+            repositories.withManagedRepositoryRevision(repository.id, stored.managementRevision!, () => {
+              if (
+                pending.requestAuthority === "assignment" &&
+                repositories.captureAssignmentMutationGeneration(repository.id, pending.pullRequestNumber) !==
+                  (assignmentGenerations.get(pending.pullRequestNumber) ?? 0)
+              ) {
+                moved.add(pending.pullRequestNumber);
+                return;
+              }
+              repositories.upsertReviewRequest({
+                repositoryId: pending.repositoryId,
+                pullRequestNumber: pending.pullRequestNumber,
+                headSha: pending.headSha,
+                ...(pending.reviewRequestAt === undefined ? {} : { requestedAt: pending.reviewRequestAt }),
+                ...(pending.requestEpoch === undefined ? {} : { requestEpoch: pending.requestEpoch }),
+                requestAuthority: pending.requestAuthority as "assignment" | "auto_self",
+                ...(pending.autoSelfReviewUserId === undefined
+                  ? {}
+                  : { autoSelfReviewUserId: pending.autoSelfReviewUserId }),
+                ...(pending.autoSelfReviewHost === undefined ? {} : { autoSelfReviewHost: pending.autoSelfReviewHost }),
+                source: "poll",
+              });
             });
           }
           for (const current of repositories.listOpenReviewRequests(repository.id)) {
@@ -764,9 +777,22 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
             : []) {
             if (stopped || !managementCurrent()) break;
             const key = `${request.pullRequestNumber}:${request.headSha.toLowerCase()}`;
+            if (moved.has(request.pullRequestNumber)) continue;
+            if (
+              request.requestAuthority === "assignment" &&
+              repositories.captureAssignmentMutationGeneration(repository.id, request.pullRequestNumber) !==
+                (assignmentGenerations.get(request.pullRequestNumber) ?? 0)
+            ) {
+              moved.add(request.pullRequestNumber);
+              continue;
+            }
             if (refreshedExactHeads.has(`${request.repositoryId}:${key}`)) continue;
             bootstrapped.add(key);
             refreshedExactHeads.add(`${request.repositoryId}:${key}`);
+            const assignmentMutationGeneration = repositories.captureAssignmentMutationGeneration(
+              repository.id,
+              request.pullRequestNumber,
+            );
             const observation = await runtime.refreshCi(repository, request.pullRequestNumber, request.headSha, false, {
               reuseNegativeCheckDiagnostics: !fresh,
               waitingMergeabilityLifetimeMs: displayLifetimeMs,
@@ -780,7 +806,12 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
             )
               throw new Error("CI bootstrap refresh did not return the requested exact head");
             ciBootstrapSucceeded = true;
-            await applyCiObservation(repository, request, observation, stored.managementRevision);
+            await applyCiObservation(
+              repository,
+              { ...request, assignmentMutationGeneration },
+              observation,
+              stored.managementRevision,
+            );
           }
           if (ciBootstrapSucceeded) {
             discoveryCiFailures.delete(repository.id);
@@ -788,10 +819,20 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
           }
           for (const pending of discovered) {
             if (stopped || !managementCurrent()) break;
+            if (moved.has(pending.pullRequestNumber)) continue;
             if (bootstrapped.has(`${pending.pullRequestNumber}:${pending.headSha.toLowerCase()}`)) continue;
             const key = `${pending.repositoryId}:${pending.pullRequestNumber}:${pending.headSha.toLowerCase()}`;
             if (refreshedExactHeads.has(key)) continue;
             refreshedExactHeads.add(key);
+            const assignmentMutationGeneration = assignmentGenerations.get(pending.pullRequestNumber) ?? 0;
+            if (
+              pending.requestAuthority === "assignment" &&
+              repositories.captureAssignmentMutationGeneration(repository.id, pending.pullRequestNumber) !==
+                assignmentMutationGeneration
+            ) {
+              moved.add(pending.pullRequestNumber);
+              continue;
+            }
             const observation = await runtime.refreshCi(repository, pending.pullRequestNumber, pending.headSha, false, {
               reuseNegativeCheckDiagnostics: !fresh,
               waitingMergeabilityLifetimeMs: displayLifetimeMs,
@@ -804,7 +845,12 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
               observation.headSha.toLowerCase() !== pending.headSha.toLowerCase()
             )
               throw new Error("CI refresh did not return the discovered pull request's exact head");
-            await applyCiObservation(repository, pending, observation, stored.managementRevision);
+            await applyCiObservation(
+              repository,
+              { ...pending, assignmentMutationGeneration },
+              observation,
+              stored.managementRevision,
+            );
           }
           if (!managementCurrent()) continue;
           appliedListings.set(repository.id, { revision: stored.managementRevision, listing });
@@ -847,6 +893,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
       readonly requestAuthority?: "assignment" | "auto_self" | "manual";
       readonly autoSelfReviewUserId?: string;
       readonly autoSelfReviewHost?: string;
+      readonly assignmentMutationGeneration?: number;
     },
     observation: CiObservation,
     managementRevision?: number,
@@ -865,15 +912,31 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
     )
       throw new Error("CI refresh did not return the pending pull request's exact head");
     const effective = withReviewAdmissionAuthority(repositories, observation, pending);
-    if (effective.status === "CANCELLED") {
-      if (requiresPassedCi(repository)) processCiObservation(repositories, effective);
-      else persistCiObservationSnapshot(repositories, effective);
-    } else if (effective.status === "PASSED" && !effective.running) {
-      if (dispatchPassedReview) {
-        await dispatchPassedReview(effective);
-        if (stopped) return;
-      } else persistCiObservationSnapshot(repositories, effective);
-    } else processCiObservation(repositories, effective);
+    const guard = (apply: () => void) => {
+      const applyCurrent = () => {
+        if (
+          pending.requestAuthority === "assignment" &&
+          pending.assignmentMutationGeneration !== undefined &&
+          repositories.captureAssignmentMutationGeneration(pending.repositoryId, pending.pullRequestNumber) !==
+            pending.assignmentMutationGeneration
+        )
+          return;
+        apply();
+      };
+      if (managementRevision === undefined) repositories.withManagedRepository(pending.repositoryId, applyCurrent);
+      else repositories.withManagedRepositoryRevision(pending.repositoryId, managementRevision, applyCurrent);
+    };
+    if (effective.status === "PASSED" && !effective.running && dispatchPassedReview) {
+      await dispatchPassedReview(effective, guard);
+      if (stopped) return;
+    } else
+      guard(() => {
+        if (effective.status === "CANCELLED" && !requiresPassedCi(repository))
+          persistCiObservationSnapshot(repositories, effective);
+        else if (effective.status === "PASSED" && !effective.running)
+          persistCiObservationSnapshot(repositories, effective);
+        else processCiObservation(repositories, effective);
+      });
     if (effective.waitingMergeability || effective.waitingMergeabilityObserved)
       displayedThisPass.add(`${pending.repositoryId}:${pending.pullRequestNumber}:${pending.headSha.toLowerCase()}`);
     runtime.metrics?.finalObservation(effective.status.toLowerCase() as "pending" | "passed" | "failed" | "cancelled");
@@ -1015,6 +1078,12 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
               current.managementRevision === management.managementRevision
             );
           };
+          const assignmentGenerations = eligible.map((entry) =>
+            repositories.captureAssignmentMutationGeneration(
+              entry.pending.repositoryId,
+              entry.pending.pullRequestNumber,
+            ),
+          );
           const displayAuthorities = eligible.map((entry) =>
             captureWaitingMergeability(
               repositories,
@@ -1052,7 +1121,12 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
                 `${entry.pending.pullRequestNumber}:${entry.pending.headSha.toLowerCase()}`,
               );
               if (observation)
-                await applyCiObservation(entry.repository, entry.pending, observation, management.managementRevision);
+                await applyCiObservation(
+                  entry.repository,
+                  { ...entry.pending, assignmentMutationGeneration: assignmentGenerations[index]! },
+                  observation,
+                  management.managementRevision,
+                );
               else clearCapturedDisplay(displayAuthorities[index]);
             }
             repositories.recordDiscoveryHealth(eligible[0]!.pending.repositoryId, "ci", "success");
@@ -1091,6 +1165,10 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
           pending.pullRequestNumber,
           pending.headSha,
         );
+        const assignmentMutationGeneration = repositories.captureAssignmentMutationGeneration(
+          pending.repositoryId,
+          pending.pullRequestNumber,
+        );
         // The base the read saw, for an observation that is not stored.
         let observedBase: string | undefined;
         try {
@@ -1115,7 +1193,12 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
           ) {
             throw new Error("CI refresh did not return the pending pull request's exact head");
           }
-          await applyCiObservation(policyRepository(repository), pending, observation, repository.managementRevision);
+          await applyCiObservation(
+            policyRepository(repository),
+            { ...pending, assignmentMutationGeneration },
+            observation,
+            repository.managementRevision,
+          );
         } catch (error) {
           if (!managementCurrent()) continue;
           clearCapturedDisplay(displayAuthority, observedBase);
@@ -1921,6 +2004,10 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                   liveBeforeRefresh.managementRevision !== item.managementRevision
                 )
                   return;
+                const assignmentGeneration = repositories.captureAssignmentMutationGeneration(
+                  item.repository.id,
+                  item.pullRequestNumber,
+                );
                 void runtime
                   .refreshCi(item.repository, item.pullRequestNumber, item.headSha, false, {
                     waitingMergeabilityLifetimeMs: waitingMergeabilityLifetimeMs(runtime.reconciliationIntervalMs),
@@ -1943,10 +2030,26 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                     )
                       throw new Error("CI refresh did not return the webhook check's exact head");
                     const effective = withReviewAdmissionAuthority(repositories, observation);
-                    if (effective.status === "PASSED" && !effective.running) {
-                      if (dispatchPassedReview) await dispatchPassedReview(effective);
-                      else persistCiObservationSnapshot(repositories, effective);
-                    } else processCiObservation(repositories, effective);
+                    const guard = (apply: () => void) =>
+                      repositories.withManagedRepositoryRevision(item.repository.id, item.managementRevision!, () => {
+                        if (
+                          effective.requestAuthority === "assignment" &&
+                          repositories.captureAssignmentMutationGeneration(
+                            item.repository.id,
+                            item.pullRequestNumber,
+                          ) !== assignmentGeneration
+                        )
+                          return;
+                        apply();
+                      });
+                    if (effective.status === "PASSED" && !effective.running && dispatchPassedReview)
+                      await dispatchPassedReview(effective, guard);
+                    else
+                      guard(() => {
+                        if (effective.status === "PASSED" && !effective.running)
+                          persistCiObservationSnapshot(repositories, effective);
+                        else processCiObservation(repositories, effective);
+                      });
                   })
                   .catch((error) => {
                     if (!state.stopped) runtime.diagnose?.({ component: "webhook", error });
@@ -1968,6 +2071,10 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
           const repository = ingressRepository;
           webhookAuthority = { id: repository.id, revision: repository.managementRevision };
           const authoritySnapshot = repositories.captureReviewRequestAuthority(
+            repository.id,
+            ingressIntent.pullRequestNumber,
+          );
+          const assignmentGeneration = repositories.captureAssignmentMutationGeneration(
             repository.id,
             ingressIntent.pullRequestNumber,
           );
@@ -2058,6 +2165,9 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                   !fresh?.requested ||
                   (fresh.requestAuthority !== "assignment" && fresh.requestAuthority !== "auto_self") ||
                   first.requestAuthority !== fresh.requestAuthority ||
+                  (fresh.requestAuthority === "assignment" &&
+                    repositories.captureAssignmentMutationGeneration(repository.id, ingressIntent.pullRequestNumber) !==
+                      assignmentGeneration) ||
                   first.requestEpoch !== fresh.requestEpoch ||
                   first.autoSelfReviewUserId !== fresh.autoSelfReviewUserId ||
                   first.autoSelfReviewHost !== fresh.autoSelfReviewHost ||
