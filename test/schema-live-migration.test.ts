@@ -36,9 +36,14 @@ function historicalDatabase(path: string, version: number): ParangDatabase {
     sqlite.exec("PRAGMA journal_mode = WAL; BEGIN IMMEDIATE;");
     sqlite.exec("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);");
     for (const migration of migrations.filter((candidate) => candidate.version <= version)) {
-      if (migration.version === 72) sqlite.exec("PRAGMA legacy_alter_table = ON");
+      // Production runs both schema rewrites with foreign keys disabled and
+      // legacy rename semantics; this fixture's connection starts with them off.
+      const rewritesSchema = migration.version === 72 || migration.version === 108;
+      if (rewritesSchema) sqlite.exec("PRAGMA legacy_alter_table = ON");
       sqlite.exec(migration.sql);
-      if (migration.version === 72) sqlite.exec("PRAGMA legacy_alter_table = OFF");
+      if (migration.version === 108 && sqlite.query("PRAGMA foreign_key_check").all().length !== 0)
+        throw new Error("Remote checkout block migration violated foreign key integrity");
+      if (rewritesSchema) sqlite.exec("PRAGMA legacy_alter_table = OFF");
       sqlite.query("INSERT INTO schema_migrations VALUES (?, ?)").run(migration.version, timestamp);
     }
     sqlite.exec("COMMIT; PRAGMA foreign_keys = ON;");
