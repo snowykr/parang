@@ -90,7 +90,7 @@ test("management CAS persists across connections and parks claims without changi
       ...repository,
       id: "repo-2",
       externalId: "456",
-      enabled: false,
+      enabled: true,
       requirePassedCi: false,
     });
     expect(other.getRepository(repository.id)).toMatchObject({ managed: true, managementRevision: 0 });
@@ -3773,6 +3773,8 @@ test("repository CI policy persists and permits a failing exact head without rev
         ...repository,
         enabled: true,
         listed: true,
+        managed: true,
+        managementRevision: 0,
         prNotices: true,
         useWebhook: false,
         ciSource: "rest_check_runs",
@@ -3884,9 +3886,11 @@ test("contiguous storage migrations preserve existing repositories", async () =>
     expect(legacy.query("PRAGMA foreign_key_check").all()).toEqual([]);
     legacy.close();
     const migrated = new ParangDatabase(path);
-    expect(migrated.sqlite.query("SELECT * FROM repositories WHERE id = ?").get(repository.id)).toEqual(
-      repositoryBefore,
-    );
+    expect(migrated.sqlite.query("SELECT * FROM repositories WHERE id = ?").get(repository.id)).toEqual({
+      ...(repositoryBefore as Record<string, unknown>),
+      managed: 1,
+      management_revision: 0,
+    });
     expect(migrated.sqlite.query("SELECT * FROM completed_review_snapshots WHERE id = ?").get("snapshot-v26")).toEqual(
       snapshotBefore,
     );

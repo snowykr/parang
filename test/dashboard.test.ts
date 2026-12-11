@@ -481,7 +481,29 @@ test("Settings renders repository controls and discovery errors without queue co
     "Remove",
   ])
     expect(first.textContent).toContain(label);
-  expect(first.querySelectorAll('input[type="checkbox"][role="switch"]')).toHaveLength(5);
+  const switches = [...first.querySelectorAll<HTMLInputElement>('input[type="checkbox"][role="switch"]')];
+  expect(switches.map((input) => input.getAttribute("aria-label"))).toEqual([
+    "Managed for acme/api",
+    "Automatic reviews for acme/api",
+    "Require passed CI for acme/api",
+    "Webhook for acme/api",
+    "Auto self-review for acme/api",
+    "PR notices for acme/api",
+  ]);
+  const managed = switches[0]!;
+  const automatic = switches[1]!;
+  expect(managed.getAttribute("aria-disabled")).toBe("false");
+  expect(managed.checked).toBe(true);
+  expect(automatic.checked).toBe(true);
+  managed.checked = false;
+  managed.dispatchEvent(new app.window.Event("change", { bubbles: true }));
+  await app.settle();
+  expect(managed.checked).toBe(false);
+  expect(automatic.checked).toBe(true);
+  const repository = app.preview.state.repositories.find((item) => item.id === "repo-acme-api")!;
+  expect(repository.managed).toBe(false);
+  expect(repository.enabled).toBe(true);
+  expect(app.requests).toContain("POST /dashboard/api/repositories/management");
   expect(first.querySelectorAll("select")).toHaveLength(1);
   expect(first.querySelectorAll("textarea")).toHaveLength(1);
 });

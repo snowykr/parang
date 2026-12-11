@@ -20,7 +20,7 @@ import { policyReviewConfigId } from "../src/cli/policy-identity.js";
 import { createRepositoryHostBindingCliApi } from "../src/cli/repository-api.js";
 import { parseConfig } from "../src/config/load.js";
 import type { ParangConfig, RepositoryConfig } from "../src/config/types.js";
-import { canonicalJsonSha256 } from "../src/contracts/canonical.js";
+import { canonicalizeJson, canonicalJsonSha256, type JsonValue } from "../src/contracts/canonical.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { RateLimitGate } from "../src/github-user/rate-limit.js";
 import { createDashboardHandler } from "../src/http/dashboard.js";
@@ -1592,9 +1592,6 @@ for (const scheduling of ["disabled", "removed"] as const) {
         legacy.exec("COMMIT; PRAGMA foreign_keys = ON");
         database = new ParangDatabase(path, legacy);
         legacy = undefined;
-        // Today's repository code also reads v103's switch; it is dropped again before the upgrade.
-        database.sqlite.exec("ALTER TABLE repositories ADD COLUMN pr_notices INTEGER NOT NULL DEFAULT 1");
-        let repositories = new Repositories(database);
         const settings = {
           ...repository,
           id: `v96-auto-self-${scheduling}-${historicalPermission}`,
@@ -1630,10 +1627,28 @@ for (const scheduling of ["disabled", "removed"] as const) {
         });
         const newReviewConfigId = policyReviewConfigId(settings, settings.githubHost);
         expect(oldReviewConfigId).not.toBe(newReviewConfigId);
-        repositories.upsertRepository({ ...settings, reviewConfigId: oldReviewConfigId, policyDigest });
         database.sqlite
-          .query("UPDATE repositories SET comment_on_self_review = ? WHERE id = ?")
-          .run(historicalPermission ? 1 : 0, settings.id);
+          .query(`INSERT INTO repositories
+          (id, provider, external_id, owner, name, default_branch, enabled, use_webhook,
+           ci_source, require_passed_ci, required_ci_checks, auto_self_review, review_config_id,
+           policy_digest, github_host, comment_on_self_review, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, 1, 0, ?, 1, ?, 1, ?, ?, ?, ?, ?, ?)`)
+          .run(
+            settings.id,
+            settings.provider,
+            settings.externalId,
+            settings.owner,
+            settings.name,
+            settings.defaultBranch,
+            settings.ciSource,
+            JSON.stringify(settings.requiredCiChecks),
+            oldReviewConfigId,
+            policyDigest,
+            settings.githubHost,
+            historicalPermission ? 1 : 0,
+            timestamp,
+            timestamp,
+          );
         const principal = { host: settings.githubHost, userId: "12345" };
         const requestEpoch = makeAutoSelfReviewEpoch({
           ...principal,
@@ -1641,30 +1656,30 @@ for (const scheduling of ["disabled", "removed"] as const) {
           pullRequestNumber: 7,
           headSha,
         });
-        repositories.upsertReviewRequest({
-          repositoryId: settings.id,
-          pullRequestNumber: 7,
-          headSha,
-          source: "poll",
-          requestAuthority: "auto_self",
-          requestEpoch,
-          autoSelfReviewUserId: principal.userId,
-          autoSelfReviewHost: principal.host,
-        });
+        database.sqlite
+          .query(`INSERT INTO review_requests
+          (repository_id, pull_request_number, head_sha, source, observed_at, request_authority,
+           request_epoch, auto_self_review_user_id, auto_self_review_host)
+          VALUES (?, 7, ?, 'poll', ?, 'auto_self', ?, ?, ?)`)
+          .run(settings.id, headSha, timestamp, requestEpoch, principal.userId, principal.host);
         const descriptionInput = {
           title: "Drain exact admitted self-review across the schema upgrade",
           body: "Disabling or removing scheduling does not retract this admitted request.",
         };
         const description = createDescriptionObservationV1(descriptionInput);
-        repositories.insertOrGetReviewDescriptionSnapshot({
-          repositoryId: settings.id,
-          pullRequestNumber: 7,
-          headSha,
-          baseSha,
-          observedDescriptionDigest: description.observedDescriptionDigest,
-          projectionDigest: description.projection.projectionDigest,
-          projection: description.projection,
-        });
+        database.sqlite
+          .query(`INSERT INTO review_description_snapshots
+          (repository_id, pull_request_number, head_sha, base_sha, observed_description_digest,
+           projection_digest, projection_json, observed_at) VALUES (?, 7, ?, ?, ?, ?, ?, ?)`)
+          .run(
+            settings.id,
+            headSha,
+            baseSha,
+            description.observedDescriptionDigest,
+            description.projection.projectionDigest,
+            canonicalizeJson(description.projection as unknown as JsonValue),
+            timestamp,
+          );
         const checks = [{ name: "Build", state: "success", bucket: "pass", running: false }];
         const ciFingerprint = ciAuthorizationFingerprint(settings, headSha, baseSha, checks);
         const identity = {
@@ -1786,10 +1801,14 @@ for (const scheduling of ["disabled", "removed"] as const) {
           WHERE id = ?`)
             .run(scheduling === "removed" ? 0 : 1, timestamp, settings.id).changes,
         ).toBe(1);
-        expect(repositories.getRepository(settings.id)).toMatchObject({
-          enabled: false,
-          listed: scheduling !== "removed",
-          reviewConfigId: oldReviewConfigId,
+        expect(
+          database.sqlite
+            .query("SELECT enabled, listed, review_config_id FROM repositories WHERE id = ?")
+            .get(settings.id),
+        ).toEqual({
+          enabled: 0,
+          listed: scheduling === "removed" ? 0 : 1,
+          review_config_id: oldReviewConfigId,
         });
         expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(admitted.id)).toEqual(
           admittedBefore,
@@ -1821,13 +1840,12 @@ for (const scheduling of ["disabled", "removed"] as const) {
             .all(),
         ).toEqual([]);
         expect(database.sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
-        database.sqlite.exec("ALTER TABLE repositories DROP COLUMN pr_notices");
         database.close();
         database = undefined;
 
         database = new ParangDatabase(path);
-        repositories = new Repositories(database);
-        expect(SCHEMA_VERSION).toBe(113);
+        const repositories = new Repositories(database);
+        expect(SCHEMA_VERSION).toBe(114);
         expect(repositories.computeEnvironments.admissionHold().reasons).toContain("local_confirmation");
         const local = repositories.computeEnvironments.get("local")!;
         repositories.computeEnvironments.confirmLocal(local.revision, { laneLimit: 3 });

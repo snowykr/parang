@@ -196,6 +196,11 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
     reviewConfigId: policyReviewConfigId(repository, githubHost),
     policyDigest: gjcReviewPolicyDigest(),
   });
+  const storedPolicy = (repository: RepositoryInput) => ({
+    ...policy(repository),
+    managed: repository.managed,
+    managementRevision: repository.managementRevision,
+  });
   // Configuration is fixed for this API instance. A restart or rotation cannot reuse its proof.
   const { webhookUrl, webhookSecret } = options;
   const mutationWebhook = (): { readonly url: string; readonly secret: string } => {
@@ -782,7 +787,7 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
         )
           throw new ControlError("CONFLICT", `Repository ${parsed.externalId} or id ${id} is already configured`);
         options.repositories.relistRepository(existingRepository.id, true);
-        return { repository: policy(repositoryById(existingRepository.id)!), outcome: "added" };
+        return { repository: storedPolicy(repositoryById(existingRepository.id)!), outcome: "added" };
       }
       const normalized = {
         ...parsed,
@@ -796,7 +801,7 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
       if (stored === undefined || stored.externalId.toLowerCase() !== parsed.externalId.toLowerCase())
         throw new ControlError("CONFLICT", `Repository ${parsed.externalId} could not be added with id ${id}`);
       return {
-        repository: policy(stored),
+        repository: storedPolicy(stored),
         outcome: webhookIsPending(stored) ? "pending" : "added",
       };
     },
@@ -836,7 +841,7 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
       const updated = repositoryById(id);
       if (updated === undefined) throw new ControlError("NOT_FOUND", `Repository ${id} was not found`);
       return {
-        repository: policy(updated),
+        repository: storedPolicy(updated),
         outcome: webhookIsPending(updated) ? "pending" : "updated",
         reviewsRequeued: applied.reviewsRequeued,
       };
@@ -858,7 +863,7 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
         // identity and history, including autoSelfReview OFF. Only enabled is
         // taken from the request; repo update changes the rest.
         options.repositories.relistRepository(existing.id, repository.enabled);
-        return policy(repositoryById(existing.id)!);
+        return storedPolicy(repositoryById(existing.id)!);
       }
       const normalized = policy(repository);
       if (
@@ -872,7 +877,7 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
           "CONFLICT",
           `Repository ${repository.externalId} or id ${repository.id} is already configured`,
         );
-      if (!normalized.enabled || normalized.useWebhook !== true) return policy(repositoryById(normalized.id)!);
+      if (!normalized.enabled || normalized.useWebhook !== true) return storedPolicy(repositoryById(normalized.id)!);
       const intentVersion = options.repositories.webhookIntentVersion(normalized.id);
       try {
         if (preflightRepository === undefined)
@@ -880,10 +885,10 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
         await preflightRepository(normalized, options.expectedLogin);
       } catch (error) {
         if (intentVersion !== undefined) recordWebhookFailure(normalized.id, error, "preflight", intentVersion);
-        return policy(repositoryById(normalized.id)!);
+        return storedPolicy(repositoryById(normalized.id)!);
       }
       await enqueueWebhookOperation(normalized.id, () => performSetUseWebhook(normalized.id));
-      return policy(repositoryById(normalized.id)!);
+      return storedPolicy(repositoryById(normalized.id)!);
     },
     async remove(id): Promise<boolean> {
       // Leaves queued and running reviews alone; only automatic reviews and the webhook stop.
@@ -895,11 +900,7 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
       return options.repositories
         .listRepositories()
         .filter((repository) => repository.listed !== false)
-        .map((repository) => ({
-          ...policy(repository),
-          managed: repository.managed,
-          managementRevision: repository.managementRevision,
-        }));
+        .map(storedPolicy);
     },
     status(id?: string): unknown {
       return { repositories: options.repositories.repositoryStatus(id) };

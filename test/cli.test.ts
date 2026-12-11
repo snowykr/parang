@@ -2954,13 +2954,25 @@ test("production lifecycle adapter uses GitHub USER runner and durable webhook s
     const digest = gjcReviewPolicyDigest();
     expect(added).toMatchObject({ policyDigest: digest });
     const listed = await api.list();
-    expect(listed).toMatchObject([{ policyDigest: digest }]);
+    expect(listed).toMatchObject([{ policyDigest: digest, managed: true, managementRevision: 0 }]);
     expect(result).toEqual(listed[0]);
-    await api.ensureWebhookEvents!(listed[0]!);
+    expect(repositories.setRepositoryManaged("widget", false, 0)).toEqual({
+      kind: "updated",
+      managed: false,
+      revision: 1,
+    });
+    const updated = await api.update!("widget", { prNotices: false });
+    const paused = (await api.list())[0]!;
+    expect(paused).toMatchObject({ managed: false, managementRevision: 1, prNotices: false });
+    expect(updated.repository).toEqual(paused);
+    await api.ensureWebhookEvents!(paused);
     expect(repositories.getEnabledRepository("widget")).toMatchObject({ policyDigest: digest });
     // The repository's status only: review jobs are listed by `review list`, not by a removed session view.
     expect(await api.status("widget")).toEqual({ repositories: [expect.objectContaining({ id: "widget" })] });
     expect(await api.remove("widget")).toBeTrue();
+    const relisted = await api.add({ ...repository, useWebhook: true });
+    expect(relisted).toEqual((await api.list())[0]);
+    expect(relisted).toMatchObject({ managed: false, managementRevision: 1, prNotices: false });
     expect(calls.some((args) => args.includes("--input"))).toBeTrue();
     expect(calls.some((args) => args.includes("PATCH"))).toBeTrue();
     expect(calls.some((args) => args.includes("DELETE"))).toBeTrue();
