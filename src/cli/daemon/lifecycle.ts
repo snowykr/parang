@@ -1406,6 +1406,7 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
           .filter((repository) => repository.useWebhook === true && repository.managed !== false)
           .map(policyRepository);
         const pending = interpretGitHubPullRequestEvent(configured, webhook, undefined, runtime.githubLogin);
+        let pendingRequestChanged = false;
         const ingressIntent =
           ingress === undefined ? undefined : githubWebhookReviewIntent(webhook, durableGitHubTargets(repositories));
         const ingressRepository =
@@ -1528,6 +1529,17 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
             );
             if (!result.applied) throw new Error("Webhook admission authority is no longer current");
           };
+          const requestAuthorityBefore = repositories.captureReviewRequestAuthority(
+            repository.id,
+            pending.pullRequestNumber,
+          );
+          const requestStillCurrent = () => {
+            const same =
+              repositories.captureReviewRequestAuthority(repository.id, pending.pullRequestNumber) ===
+              requestAuthorityBefore;
+            if (!same) pendingRequestChanged = true;
+            return same;
+          };
           const pendingEffects: Array<() => void> = [];
           const deferPendingEffect = (effect: () => void) => {
             pendingEffects.push(effect);
@@ -1611,6 +1623,7 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
               }
               if (!refreshed && !invalidate)
                 guardPending(() => {
+                  if (!requestStillCurrent()) return;
                   retainRequest();
                   for (const effect of pendingEffects.splice(0)) effect();
                 });
@@ -1645,7 +1658,7 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                     return;
                   }
                   guardPending(() => {
-                    for (const effect of pendingEffects.splice(0)) effect();
+                    if (!requestStillCurrent()) return;
                     if (
                       revalidated === undefined ||
                       admitted?.requestAuthority === "manual" ||
@@ -1702,8 +1715,10 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                       if (
                         repositories.captureCiObservationCursor(refreshed.repositoryId, refreshed.pullRequestNumber) !==
                         ciCursorBefore
-                      )
+                      ) {
+                        for (const effect of pendingEffects.splice(0)) effect();
                         persistWaitingMergeability(repositories, refreshed);
+                      }
                       repositories.appendAudit(
                         refreshed.repositoryId,
                         "review.description_edit_admission",
@@ -1727,29 +1742,48 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                     observation.headSha !== pending.headSha
                   )
                     throw new Error("CI refresh did not return the webhook pull request's exact head");
-                  let effective!: CiObservation;
-                  guardPending(() => {
-                    retainRequest();
-                    for (const effect of pendingEffects.splice(0)) effect();
-                    effective = withReviewAdmissionAuthority(repositories, observation, {
-                      ...pending,
-                      ...(check?.requested ? check : {}),
-                    });
-                    if (effective.status === "CANCELLED") {
-                      if (requiresPassedCi(repository)) processCiObservation(repositories, effective);
-                      else persistCiObservationSnapshot(repositories, effective);
-                    } else if (effective.status === "PASSED" && !effective.running) {
-                      if (!dispatchPassedReview) persistCiObservationSnapshot(repositories, effective);
-                    } else processCiObservation(repositories, effective);
-                    repositories.appendAudit(
-                      effective.repositoryId,
-                      "ci.refreshed",
-                      `${effective.pullRequestNumber}:${effective.headSha}`,
-                      { status: effective.status },
-                    );
+                  const effective = withReviewAdmissionAuthority(repositories, observation, {
+                    ...pending,
+                    ...(check?.requested ? check : {}),
                   });
+                  const commit = (apply: () => void) =>
+                    guardPending(() => {
+                      if (!invalidate && !requestStillCurrent()) return;
+                      if (
+                        observation.ciSnapshotCursor !== undefined &&
+                        repositories.captureCiObservationCursor(repository.id, pending.pullRequestNumber) !==
+                          observation.ciSnapshotCursor
+                      ) {
+                        pendingRequestChanged = true;
+                        return;
+                      }
+                      retainRequest();
+                      const ciBefore = repositories.captureCiObservationCursor(
+                        repository.id,
+                        pending.pullRequestNumber,
+                      );
+                      apply();
+                      if (
+                        repositories.captureCiObservationCursor(repository.id, pending.pullRequestNumber) !== ciBefore
+                      )
+                        for (const effect of pendingEffects.splice(0)) effect();
+                      repositories.appendAudit(
+                        effective.repositoryId,
+                        "ci.refreshed",
+                        `${effective.pullRequestNumber}:${effective.headSha}`,
+                        { status: effective.status },
+                      );
+                    });
                   if (effective.status === "PASSED" && !effective.running && dispatchPassedReview)
-                    await dispatchPassedReview(effective, guardPending);
+                    await dispatchPassedReview(effective, commit);
+                  else
+                    commit(() => {
+                      if (effective.status === "CANCELLED" && !requiresPassedCi(repository))
+                        persistCiObservationSnapshot(repositories, effective);
+                      else if (effective.status === "PASSED" && !effective.running)
+                        persistCiObservationSnapshot(repositories, effective);
+                      else processCiObservation(repositories, effective);
+                    });
                 }
               }
               await new Promise<void>((resolve) => setImmediate(resolve));
@@ -2096,7 +2130,13 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
             throw error;
           }
         }
-        if (ingressIntent && ingressRepository && ingress && webhook.event !== "pull_request_review") {
+        if (
+          ingressIntent &&
+          ingressRepository &&
+          ingress &&
+          webhook.event !== "pull_request_review" &&
+          !pendingRequestChanged
+        ) {
           const current = repositories.getEnabledRepository(ingressRepository.id);
           if (
             current &&

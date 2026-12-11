@@ -676,6 +676,116 @@ test("expired webhook heartbeat cannot revive its unreplaced claim", () => {
   }
 });
 
+test.each(["unchanged", "withdrawn", "new-epoch", "ci-replaced"] as const)(
+  "pending request retains only current projection and CI (%s)",
+  async (mode) => {
+    const w = await makeWorld(["widget"], { useWebhook: true });
+    w.live.get("widget")!.requested = false;
+    let entered!: () => void;
+    let release!: () => void;
+    const ready = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const wait = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const refresh = w.control.refreshCi.bind(w.control);
+    let armed = false;
+    spyOn(w.control, "refreshCi").mockImplementation(async (...args) => {
+      const result = await refresh(...args);
+      if (armed) {
+        armed = false;
+        entered();
+        await wait;
+      }
+      return result;
+    });
+    const daemon = w.startDaemon();
+    try {
+      await daemon.stop.startupReady;
+      const e1 = "2026-09-03T00:00:00.000Z";
+      const e2 = "2026-09-04T00:00:00.000Z";
+      w.repositories.upsertReviewRequest({
+        repositoryId: "repo-0",
+        pullRequestNumber: 7,
+        headSha: HEAD,
+        requestAuthority: "assignment",
+        requestEpoch: e1,
+        requestedAt: e1,
+        source: "poll",
+      });
+      w.live.get("widget")!.requested = true;
+      armed = true;
+      const pending = daemon.dispatchWebhook({
+        deliveryId: `projection-${mode}`,
+        event: "pull_request",
+        payload: {
+          action: "review_requested",
+          number: 7,
+          requested_reviewer: { login: "reviewer" },
+          repository: { full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
+          sender: { login: "other" },
+          pull_request: {
+            number: 7,
+            head: { sha: HEAD },
+            base: { sha: BASE },
+            html_url: "https://github.com/acme/widget/pull/7",
+          },
+        },
+      });
+      await ready;
+      if (mode === "withdrawn") {
+        w.live.get("widget")!.requested = false;
+        await daemon.dispatchWebhook({
+          deliveryId: "withdraw-concurrent",
+          event: "pull_request",
+          payload: {
+            action: "review_request_removed",
+            number: 7,
+            requested_reviewer: { login: "reviewer" },
+            repository: { full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
+            sender: { login: "other" },
+            pull_request: {
+              number: 7,
+              head: { sha: HEAD },
+              base: { sha: BASE },
+              html_url: "https://github.com/acme/widget/pull/7",
+            },
+          },
+        });
+      }
+      if (mode === "new-epoch")
+        w.repositories.upsertReviewRequest({
+          repositoryId: "repo-0",
+          pullRequestNumber: 7,
+          headSha: HEAD,
+          requestAuthority: "assignment",
+          requestEpoch: e2,
+          requestedAt: e2,
+          source: "poll",
+        });
+      if (mode === "ci-replaced") w.repositories.recordCiSnapshot("repo-0", 7, HEAD, "FAILED");
+      const projection = w.repositories.captureReviewRequestAuthority("repo-0", 7);
+      const ci = w.database.sqlite.query("SELECT * FROM ci_snapshots").all();
+      const metadata = w.database.sqlite.query("SELECT * FROM pull_request_metadata").all();
+      release();
+      await pending;
+      if (mode === "unchanged") expect(w.jobs()).toHaveLength(1);
+      else {
+        expect(w.repositories.captureReviewRequestAuthority("repo-0", 7)).toBe(projection);
+        expect(w.database.sqlite.query("SELECT * FROM ci_snapshots").all()).toEqual(ci);
+        expect(w.database.sqlite.query("SELECT * FROM pull_request_metadata").all()).toEqual(metadata);
+        expect(w.jobs()).toEqual([]);
+      }
+    } finally {
+      release();
+      await daemon.stop();
+      w.close();
+    }
+  },
+  T,
+);
+
 test.each(
   (["eligibility", "refresh"] as const).flatMap((stage) =>
     (["live", "replaced", "expired", "pause-resume"] as const).map((mode) => [stage, mode] as const),
