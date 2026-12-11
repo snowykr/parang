@@ -60,6 +60,17 @@ const SOURCE_DRAIN_DIAGNOSTIC = "Controller source process drain is unresolved; 
 // ReviewAgentJournal allows at most 32 occupied lanes per environment.
 const MAX_RESIDENT_ORPHANS = 32;
 
+class LocalSourcePreparationError extends Error {}
+
+async function localSourceOperation<T>(operation: () => Promise<T>): Promise<T> {
+  try {
+    return await operation();
+  } catch (error) {
+    if (isReviewObjectDrainUnresolved(error)) throw error;
+    throw new LocalSourcePreparationError("Controller source preparation failed", { cause: error });
+  }
+}
+
 type Hello = Extract<ReviewAgentMessage, { type: "hello" }>;
 type AcceptedReceipt = Pick<
   RemoteReviewDelivery,
@@ -1852,6 +1863,12 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           // Reconcile before replay; the resident serializes the same lane.
           delete task.dispatching;
           session.lastReconcile = -Infinity;
+        } else if (error instanceof LocalSourcePreparationError) {
+          this.traceAttemptFailure(task, "source_preparation_failed");
+          this.retireAttempt(task, "source_preparation_failed");
+          task.abort.abort();
+          task.reject(new RemoteReviewEnvironmentError("Controller source preparation failed"));
+          await this.cancel(task.input.attemptId, "claim_revoked", { local: true });
         } else {
           this.traceAttemptFailure(task, "dispatch_failed");
           await this.detach(session, "Compute dispatch interrupted", "offline", "dispatch_failed");
@@ -1924,58 +1941,75 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       for (let transfer = 0; inventory.preparedSha256 === null && transfer < 2; transfer++) {
         if (!this.hasDispatchAuthority(session, channel, task)) return;
         if (root === undefined) {
-          root = await mkdtemp(join(tmpdir(), "parang-source-transfer-"));
-          await writeFile(
-            join(root, "transfer.json"),
-            JSON.stringify({
-              attemptId: task.input.attemptId,
-              environmentId: task.input.environmentId,
-              descriptorDigest: task.digest,
-              sourceGitDir: task.input.source.gitDir,
-              generationId: task.input.source.generationId,
-            }),
-            { mode: 0o600, flag: "wx" },
+          const transferRoot = await localSourceOperation(() => mkdtemp(join(tmpdir(), "parang-source-transfer-")));
+          root = transferRoot;
+          await localSourceOperation(() =>
+            writeFile(
+              join(transferRoot, "transfer.json"),
+              JSON.stringify({
+                attemptId: task.input.attemptId,
+                environmentId: task.input.environmentId,
+                descriptorDigest: task.digest,
+                sourceGitDir: task.input.source.gitDir,
+                generationId: task.input.source.generationId,
+              }),
+              { mode: 0o600, flag: "wx" },
+            ),
           );
           if (!this.hasDispatchAuthority(session, channel, task)) return;
         }
         this.tracePhase(session, task, "bundle");
-        const bundle = await createComputeSourceBundle({
-          gitDir: task.input.source.gitDir,
-          headSha: task.input.headSha,
-          baseSha: task.input.baseSha,
-          transferRoot: root,
-          transferId: `transfer-${transfer}`,
-          prerequisiteShas: transfer === 0 ? inventory.prerequisiteShas : [],
-          ...(this.options.sourceGit === undefined
-            ? {}
-            : { git: (gitDir: string, ...args: string[]) => this.options.sourceGit!(gitDir, args, signal) }),
+        const transferRoot = root;
+        const bundle = await localSourceOperation(() =>
+          createComputeSourceBundle({
+            gitDir: task.input.source.gitDir,
+            headSha: task.input.headSha,
+            baseSha: task.input.baseSha,
+            transferRoot,
+            transferId: `transfer-${transfer}`,
+            prerequisiteShas: transfer === 0 ? inventory.prerequisiteShas : [],
+            ...(this.options.sourceGit === undefined
+              ? {}
+              : { git: (gitDir: string, ...args: string[]) => this.options.sourceGit!(gitDir, args, signal) }),
+          }),
+        );
+        const { size, sha256 } = await localSourceOperation(async () => {
+          const size = (await stat(bundle.bundlePath)).size;
+          if (size > REVIEW_AGENT_MAX_SOURCE_BYTES) throw new Error("Source bundle exceeds transfer limit");
+          const hash = createHash("sha256");
+          for await (const chunk of createReadStream(bundle.bundlePath)) hash.update(chunk);
+          return { size, sha256: hash.digest("hex") };
         });
-        const size = (await stat(bundle.bundlePath)).size;
-        if (size > REVIEW_AGENT_MAX_SOURCE_BYTES) throw new Error("Source bundle exceeds transfer limit");
-        const hash = createHash("sha256");
-        for await (const chunk of createReadStream(bundle.bundlePath)) hash.update(chunk);
-        const sha256 = hash.digest("hex");
         if (!this.hasDispatchAuthority(session, channel, task)) return;
         await channel.send({ ...identity, type: "source_begin", bytes: size, sha256 });
         let offset = 0;
-        for await (const chunk of createReadStream(bundle.bundlePath, {
+        const chunks = createReadStream(bundle.bundlePath, {
           highWaterMark: REVIEW_AGENT_MAX_SOURCE_CHUNK_BYTES,
-        })) {
-          if (
-            task.settled ||
-            task.input.signal.aborted ||
-            session.channel !== channel ||
-            this.sourceHeld(session.environment.id) ||
-            this.awaitingDrainInventory.has(task.input.attemptId)
-          )
-            return;
-          await channel.send({
-            ...identity,
-            type: "source_chunk",
-            offset,
-            dataBase64: Buffer.from(chunk).toString("base64"),
-          });
-          offset += chunk.length;
+        });
+        const iterator = chunks[Symbol.asyncIterator]();
+        try {
+          for (;;) {
+            const next = await localSourceOperation(() => iterator.next());
+            if (next.done) break;
+            const chunk = next.value;
+            if (
+              task.settled ||
+              task.input.signal.aborted ||
+              session.channel !== channel ||
+              this.sourceHeld(session.environment.id) ||
+              this.awaitingDrainInventory.has(task.input.attemptId)
+            )
+              return;
+            await channel.send({
+              ...identity,
+              type: "source_chunk",
+              offset,
+              dataBase64: Buffer.from(chunk).toString("base64"),
+            });
+            offset += chunk.length;
+          }
+        } finally {
+          chunks.destroy();
         }
         if (!this.hasDispatchAuthority(session, channel, task)) return;
         this.tracePhase(session, task, "source_ack");

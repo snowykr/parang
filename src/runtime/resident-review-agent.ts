@@ -552,8 +552,12 @@ export class ResidentReviewAgent {
         }
         if (this.sourceSpool.has(message.attemptId)) throw new Error("Source retained pending drain and cleanup");
         const bytes = [...this.sourceSpool.values()].reduce((n, size) => n + size, 0);
-        if (this.sourceSpool.size >= 32 || bytes + message.bytes > REVIEW_AGENT_MAX_SOURCE_BYTES)
-          throw new Error("Source spool full");
+        if (this.sourceSpool.size >= 32 || bytes + message.bytes > REVIEW_AGENT_MAX_SOURCE_BYTES) {
+          if (!run || !attempt) throw new Error("Source spool full");
+          this.failPreparation(run, message.attemptId, message.descriptorDigest);
+          this.sendPreparationFailure(socket, message.attemptId, message.descriptorDigest);
+          return;
+        }
         // Reserve before yielding so concurrent attachments cannot overcommit the spool.
         this.sourceSpool.set(message.attemptId, message.bytes);
         try {
@@ -576,7 +580,9 @@ export class ResidentReviewAgent {
             stage: "source_transfer",
             category: "io_failed",
           });
-          throw error;
+          if (!run || !attempt) throw error;
+          this.failPreparation(run, message.attemptId, message.descriptorDigest);
+          this.sendPreparationFailure(socket, message.attemptId, message.descriptorDigest);
         }
         return;
       }
@@ -607,7 +613,11 @@ export class ResidentReviewAgent {
             stage: "source_transfer",
             category: "io_failed",
           });
-          throw error;
+          const run = this.running.get(message.attemptId);
+          if (!run || !attempt) throw error;
+          this.failPreparation(run, message.attemptId, message.descriptorDigest);
+          this.sendPreparationFailure(socket, message.attemptId, message.descriptorDigest);
+          return;
         }
         transfer.hash.update(bytes);
         transfer.offset += bytes.length;

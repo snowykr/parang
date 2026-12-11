@@ -296,6 +296,32 @@ for (const rejectDiagnosticWrite of [false, true]) {
   });
 }
 
+test("a source spool open failure cancels only its preparation and preserves a peer", async () => {
+  const f = await fixture(async () => ({ result: failedResult, drainProof: { notStarted: true } }), {
+    laneLimit: 2,
+    sourceInventory: async () => [],
+    prepareSource: async () => {},
+    recoverDrainProof: (attempt) => drainReceipt(attempt, "not_started"),
+  });
+  const broken = descriptor();
+  const healthy = { ...descriptor(), attemptId: "claim-2", jobId: "job-2" };
+  const brokenIdentity = sendInventory(f.peer, broken);
+  await f.peer.next("source_inventory_ack");
+  const healthyIdentity = sendInventory(f.peer, healthy);
+  await f.peer.next("source_inventory_ack");
+  await writeFile(join(f.runtimeRoot, "transfers", `${broken.attemptId}.bundle`), "occupied");
+  sendBundle(f.peer, broken);
+  expect(await f.peer.next("cancel_ack")).toMatchObject({ ...brokenIdentity, state: "cancelling" });
+  let acknowledgement = await f.peer.next("cancel_ack");
+  while (acknowledgement.state === "cancelling") acknowledgement = await f.peer.next("cancel_ack");
+  expect(acknowledgement).toMatchObject({ ...brokenIdentity, state: "drained" });
+  expect(f.peer.socket.destroyed).toBeFalse();
+  await transfer(f.peer, healthy);
+  f.peer.send({ version: 1, type: "start", descriptor: healthy, descriptorDigest: healthyIdentity.descriptorDigest });
+  expect(await f.peer.next("start_ack")).toMatchObject({ ...healthyIdentity, state: "running" });
+  expect(await f.peer.next("result")).toMatchObject(healthyIdentity);
+});
+
 test("preparing reserves once and only its first exact start launches", async () => {
   const { runtimeRoot } = await fixture(async () => ({ result: failedResult, drainProof: { notStarted: true } }));
   const journal = new ReviewAgentJournal(join(runtimeRoot, "attempts.sqlite"));

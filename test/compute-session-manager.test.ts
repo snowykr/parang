@@ -25,6 +25,7 @@ import {
   RemoteReviewPreparationError,
 } from "../src/runtime/remote-review-compute.js";
 import { ResidentReviewAgent } from "../src/runtime/resident-review-agent.js";
+import { runReviewObjectGit } from "../src/runtime/review-object-transfer.js";
 import { REVIEW_AGENT_RESULT_RETENTION_MS, ReviewAgentJournal } from "../src/runtime/review-agent-journal.js";
 import {
   encodeReviewAgentFrame,
@@ -4466,6 +4467,92 @@ test("one lane's source ACK timeout does not detach another lane and replay star
   ]);
   expect(JSON.stringify(events)).not.toContain("private abort text");
 });
+
+for (const fault of ["bundle creation", "source chunk write"] as const) {
+  test(`source isolation distinguishes ${fault} from a healthy sibling`, async () => {
+    const events: { event: string; fields: Readonly<Record<string, unknown>> }[] = [];
+    let injected = 0;
+    let healthyDigest = "";
+    const f = fixture({
+      options: {
+        livenessTimeoutMs: 5_000,
+        logAttemptEvent: (event, fields) => events.push({ event, fields }),
+        sourceGit: async (gitDir, args) => {
+          if (fault === "bundle creation" && args[0] === "bundle" && args[1] === "create") {
+            injected++;
+            throw new Error("private fixture bundle failure");
+          }
+          return runReviewObjectGit(gitDir, ...args);
+        },
+      },
+      onMessage: (message, transport) => {
+        if (message.type === "reconcile") transport.emit({ version: 1, type: "reconcile_ack", attempts: [] });
+        if (message.type === "source_inventory")
+          transport.emit({
+            version: 1,
+            type: "source_inventory_ack",
+            attemptId: message.descriptor.attemptId,
+            descriptorDigest: message.descriptorDigest,
+            prerequisiteShas: [],
+            preparedSha256: message.descriptor.attemptId === "healthy" ? "f".repeat(64) : null,
+          });
+        if (message.type === "start") {
+          healthyDigest = message.descriptorDigest;
+          transport.emit({
+            version: 1,
+            type: "start_ack",
+            attemptId: message.descriptor.attemptId,
+            descriptorDigest: message.descriptorDigest,
+            state: "running",
+          });
+        }
+        if (fault === "source chunk write" && message.type === "source_chunk") {
+          injected++;
+          throw new Error("private fixture transport failure");
+        }
+      },
+    });
+    await f.manager.poll();
+    await until(() => f.registry.environment.status === "ready");
+    const input = computeInput(await evidence());
+    const transport = f.transports[0]!;
+    f.registry.reserve("healthy");
+    const healthy = f.manager.execute({
+      ...input,
+      attemptId: "healthy",
+      source: { ...input.source, attemptId: "healthy" },
+    });
+    void healthy.catch(() => {});
+    const reservation = (id: string) => f.registry.reservations.find((r) => r.claimToken === id)?.state;
+    await until(() => reservation("healthy") === "RUNNING");
+    f.registry.reserve();
+    const failed = f.manager.execute(input);
+    void failed.catch(() => {});
+    if (fault === "bundle creation") {
+      await expect(failed).rejects.toThrow("Controller source preparation failed");
+      await until(() => reservation("attempt") === "CANCELLING");
+      expect(transport.ended).toBeFalse();
+      expect(reservation("healthy")).toBe("RUNNING");
+      expect(transport.messages.some((m) => m.type === "cancel" && m.attemptId === "attempt")).toBeTrue();
+      transport.emit({
+        version: 1,
+        type: "result",
+        attemptId: "healthy",
+        descriptorDigest: healthyDigest,
+        agentIncarnation: "incarnation",
+        result,
+        resultDigest: reviewAgentResultDigest(result),
+      });
+      expect((await healthy).kind).toBe("analysis_completed");
+    } else {
+      await until(() => transport.ended && reservation("healthy") === "UNRESOLVED");
+    }
+    expect(injected).toBe(1);
+    expect(transport.messages.some((m) => m.type === "source_end")).toBeFalse();
+    expect(JSON.stringify(events)).not.toContain("private fixture");
+    await f.manager.stop();
+  });
+}
 
 for (const scenario of ["unknown", "preparing", "unknown_after_heartbeat"] as const) {
   test(`same-owner reconnect distinguishes safe replay: ${scenario}`, async () => {
