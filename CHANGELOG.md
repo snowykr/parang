@@ -9,6 +9,8 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 
 ## [Unreleased]
 
+## [0.5.3] - 2026-12-11
+
 ### Fixed
 
 - A local source bundle or owned spool write failure no longer disconnects unrelated reviews on the same SSH connection. Actual transport loss still affects the connection (#259).
