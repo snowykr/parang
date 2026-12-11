@@ -161,7 +161,7 @@ test.each([
     posts = 0;
   const storage = {
     getItem: (key: string) => {
-      if (denyRead && key === "parang.environment-requeue.wsl") {
+      if (denyRead && key === "parang.v2.environment-requeue.wsl") {
         denyRead = false;
         throw new Error("denied");
       }
@@ -201,7 +201,7 @@ test.each([
   await app.client.refreshEnvironments(true);
   await app.settle();
   expect(posts).toBe(1);
-  expect(values.has("parang.environment-requeue.wsl")).toBeTrue();
+  expect(values.has("parang.v2.environment-requeue.wsl")).toBeTrue();
   expect(button.disabled).toBeTrue();
   expect(card.textContent).toContain("cannot be verified against server history");
 });
@@ -266,7 +266,7 @@ test.each([
   "same-id-changed",
 ])("concurrent tab %s pending request during history read is never overwritten or posted", async (change) => {
   const values = new Map<string, string>();
-  const key = "parang.environment-requeue.wsl";
+  const key = "parang.v2.environment-requeue.wsl";
   const storage = {
     getItem: (name: string) => values.get(name) ?? null,
     setItem: (name: string, value: string) => {
@@ -324,7 +324,7 @@ test.each([
   "replaced",
 ])("matching history revokes retry before %s storage read and later eviction", async (change) => {
   const values = new Map<string, string>();
-  const key = "parang.environment-requeue.wsl";
+  const key = "parang.v2.environment-requeue.wsl";
   let denyRead = false,
     posts = 0;
   const storage = {
@@ -394,7 +394,7 @@ test.each([
 
 test("acknowledgement does not clear a replacement with the same operation ID", async () => {
   const values = new Map<string, string>();
-  const key = "parang.environment-requeue.wsl";
+  const key = "parang.v2.environment-requeue.wsl";
   const storage = {
     getItem: (name: string) => values.get(name) ?? null,
     setItem: (name: string, value: string) => {
@@ -436,7 +436,7 @@ test.each([
   "failed",
   "replaced",
 ])("discard local pending request is safe when exact lookup is %s", async (scenario) => {
-  const key = "parang.environment-requeue.wsl";
+  const key = "parang.v2.environment-requeue.wsl";
   const pending = {
     id: "old-op",
     environmentId: "wsl",
@@ -505,7 +505,7 @@ test.each([
 });
 
 test("discard confirmation cancellation and revision change preserve local intent", async () => {
-  const key = "parang.environment-requeue.wsl";
+  const key = "parang.v2.environment-requeue.wsl";
   const pending = JSON.stringify({ id: "old-op", environmentId: "wsl", revision: 7, targets: [] });
   const values = new Map<string, string>([[key, pending]]);
   const storage = {
@@ -534,6 +534,106 @@ test("discard confirmation cancellation and revision change preserve local inten
   await app.settle();
   [...dialog.querySelectorAll("button")].find((button) => button.textContent === "Discard local request")!.click();
   await app.settle();
+  expect(values.get(key)).toBe(pending);
+  expect(app.requests.filter((request) => request === "POST /dashboard/api/environment-requeue")).toEqual([]);
+});
+
+test("cross-tab writer at cleanup deletion boundary cannot lose its pending request", async () => {
+  const key = "parang.v2.environment-requeue.wsl";
+  const a = {
+    id: "a",
+    environmentId: "wsl",
+    revision: 7,
+    targets: [{ jobId: "job-a", attempt: 1, pullRequestNumber: 1 }],
+  };
+  const b = {
+    id: "b",
+    environmentId: "wsl",
+    revision: 7,
+    targets: [{ jobId: "job-b", attempt: 1, pullRequestNumber: 2 }],
+  };
+  const values = new Map<string, string>([[key, JSON.stringify(a)]]);
+  let queue = Promise.resolve<unknown>(undefined),
+    writer: Promise<unknown> | undefined;
+  const locks = {
+    request: (_name: string, _options: { mode: "exclusive" }, callback: () => unknown) => {
+      const current = queue.then(callback);
+      queue = current.catch(() => {});
+      return current;
+    },
+  };
+  const storage = {
+    getItem: (name: string) => values.get(name) ?? null,
+    setItem: (name: string, value: string) => {
+      values.set(name, value);
+    },
+    removeItem: (name: string) => {
+      if (name === key && !writer)
+        writer = locks.request(key, { mode: "exclusive" }, () => values.set(key, JSON.stringify(b)));
+      values.delete(name);
+    },
+  };
+  const app = await createDashboardApp(storage, undefined, locks);
+  const card = workerCard([...app.document.querySelectorAll<HTMLElement>(".worker-card")], "WSL");
+  card.querySelector<HTMLButtonElement>("[data-worker-action=discard-local-requeue]")!.click();
+  await app.settle();
+  const dialog = app.document.querySelector<HTMLDialogElement>("dialog[open]")!;
+  [...dialog.querySelectorAll("button")].find((button) => button.textContent === "Discard local request")!.click();
+  await app.settle();
+  await writer;
+  expect(values.get(key)).toBe(JSON.stringify(b));
+  expect(app.requests.filter((request) => request === "POST /dashboard/api/environment-requeue")).toEqual([]);
+});
+
+test("legacy pending records remain untouched and block new-namespace writes", async () => {
+  const legacy = "parang.environment-requeue.wsl",
+    current = "parang.v2.environment-requeue.wsl";
+  const values = new Map<string, string>([[legacy, "old intent"]]);
+  const storage = {
+    getItem: (name: string) => values.get(name) ?? null,
+    setItem: (name: string, value: string) => {
+      values.set(name, value);
+    },
+    removeItem: (name: string) => {
+      values.delete(name);
+    },
+  };
+  const app = await createDashboardApp(storage);
+  const card = workerCard([...app.document.querySelectorAll<HTMLElement>(".worker-card")], "WSL");
+  expect(card.textContent).toContain("An older browser request exists");
+  expect(card.querySelector<HTMLButtonElement>("[data-worker-action=stop-requeue]")!.disabled).toBeTrue();
+  expect(values.get(legacy)).toBe("old intent");
+  expect(values.has(current)).toBeFalse();
+  expect(app.requests.filter((request) => request === "POST /dashboard/api/environment-requeue")).toEqual([]);
+});
+
+test("unsupported cross-tab locking leaves history readable and prevents shared storage mutation", async () => {
+  const key = "parang.v2.environment-requeue.wsl";
+  const pending = JSON.stringify({ id: "a", environmentId: "wsl", revision: 7, targets: [] });
+  const values = new Map<string, string>([[key, pending]]);
+  const storage = {
+    getItem: (name: string) => values.get(name) ?? null,
+    setItem: (name: string, value: string) => {
+      values.set(name, value);
+    },
+    removeItem: (name: string) => {
+      values.delete(name);
+    },
+  };
+  const app = await createDashboardApp(storage, undefined, null);
+  app.preview.state.requeueOperations.push({
+    id: "history",
+    environmentId: "wsl",
+    environmentRevision: 7,
+    items: [{ jobId: "history-job", attempt: 1, pullRequestNumber: 8, state: "checking", reason: null }],
+  });
+  await app.client.refreshEnvironments(true);
+  await app.settle();
+  const card = workerCard([...app.document.querySelectorAll<HTMLElement>(".worker-card")], "WSL");
+  expect(card.textContent).toContain("PR #8 · history-job");
+  expect(card.textContent).toContain("Cross-tab browser locking is unavailable");
+  expect(card.querySelector<HTMLButtonElement>("[data-worker-action=stop-requeue]")!.disabled).toBeTrue();
+  expect(card.querySelector<HTMLButtonElement>("[data-worker-action=discard-local-requeue]")!.disabled).toBeTrue();
   expect(values.get(key)).toBe(pending);
   expect(app.requests.filter((request) => request === "POST /dashboard/api/environment-requeue")).toEqual([]);
 });
@@ -668,7 +768,7 @@ test.each([
   "wrong-environment",
 ])("requeue storage %s keeps worker cards and server history safe", async (failure) => {
   const values = new Map<string, string>();
-  const key = "parang.environment-requeue.wsl";
+  const key = "parang.v2.environment-requeue.wsl";
   if (failure === "corrupt") values.set(key, "{broken");
   if (failure === "wrong-environment")
     values.set(key, JSON.stringify({ id: "old", environmentId: "other", revision: 7, targets: [] }));
@@ -772,7 +872,7 @@ test.each(["read", "write"])("storage %s denial after an uncertain POST prevents
 test("server history identity mismatch blocks pending replay", async () => {
   const values = new Map<string, string>([
     [
-      "parang.environment-requeue.wsl",
+      "parang.v2.environment-requeue.wsl",
       JSON.stringify({
         id: "same",
         environmentId: "wsl",
@@ -803,7 +903,7 @@ test("server history identity mismatch blocks pending replay", async () => {
   expect(card.textContent).toContain("does not match server history");
   expect(card.querySelector<HTMLButtonElement>("[data-worker-action=stop-requeue]")!.disabled).toBeTrue();
   expect(app.requests.filter((request) => request === "POST /dashboard/api/environment-requeue")).toEqual([]);
-  expect(values.has("parang.environment-requeue.wsl")).toBeTrue();
+  expect(values.has("parang.v2.environment-requeue.wsl")).toBeTrue();
 });
 
 test("requeue confirmation rejects a changed worker revision without posting", async () => {

@@ -433,11 +433,20 @@ function renderEnvironment(row,hold){
     const count=Array.isArray(targets)?targets.length:null;
     requeueButton.textContent=count===null?'Stop and requeue reviews':'Stop and requeue '+count+' '+(count===1?'review':'reviews');
   }
-  const requeueKey='parang.environment-requeue.'+row.id;
+  const requeueKey='parang.v2.environment-requeue.'+row.id;
+  const legacyRequeueKey='parang.environment-requeue.'+row.id;
   const requeueUrl='/dashboard/api/environment-requeue?environmentId='+encodeURIComponent(row.id);
   let storageProblem='',storageWriteFailed=false,trustedRequest=null;
+  const requeueLocks=window.navigator?.locks;
+  const lockAvailable=typeof requeueLocks?.request==='function';
+  const lockMessage='Cross-tab browser locking is unavailable. Stop and requeue is disabled.';
+  async function withRequeueLock(action){
+    if(!lockAvailable)throw new Error(lockMessage);
+    return requeueLocks.request(requeueKey,{mode:'exclusive'},action);
+  }
   function readPendingRequeue(){
     try{
+      if(localStorage.getItem(legacyRequeueKey)!==null){storageProblem='An older browser request exists. Stop and requeue is disabled; preserve it and ask an administrator to reconcile it.';return null;}
       const raw=localStorage.getItem(requeueKey);
       if(raw===null){storageProblem=storageWriteFailed?'Browser storage cannot save requeue requests. Stop and requeue is disabled.':'';return null;}
       let value;
@@ -455,13 +464,15 @@ function renderEnvironment(row,hold){
       storageProblem='Browser storage is unavailable. Stop and requeue is disabled because the request cannot be safely recovered.';return null;
     }
   }
-  function clearMatchingRequeue(request){
-    const current=readPendingRequeue();
-    if(!current||JSON.stringify(current)!==JSON.stringify(request))return;
+  async function clearMatchingRequeue(request){
     try{
-      localStorage.removeItem(requeueKey);
-      if(localStorage.getItem(requeueKey)!==null)throw new Error('Removal was not persisted');
-    }catch{storageWriteFailed=true;storageProblem='Browser storage cannot safely save requeue requests. Stop and requeue is disabled.';}
+      await withRequeueLock(()=>{
+        const current=readPendingRequeue();
+        if(!current||JSON.stringify(current)!==JSON.stringify(request))return;
+        localStorage.removeItem(requeueKey);
+        if(localStorage.getItem(requeueKey)!==null)throw new Error('Removal was not persisted');
+      });
+    }catch{storageWriteFailed=true;storageProblem=lockAvailable?'Browser storage cannot safely save requeue requests. Stop and requeue is disabled.':lockMessage;}
   }
   function revokeTrustedRequeue(request){
     if(trustedRequest===JSON.stringify(request))trustedRequest=null;
@@ -470,11 +481,11 @@ function renderEnvironment(row,hold){
     try{
       await call('/dashboard/api/environment-requeue',jsonOptions(request));
       revokeTrustedRequeue(request);
-      clearMatchingRequeue(request);
+      await clearMatchingRequeue(request);
     }catch(error){
       if(error.status===409&&error.code==='environment_requeue_rejected'){
         revokeTrustedRequeue(request);
-        clearMatchingRequeue(request);
+        await clearMatchingRequeue(request);
       }
       throw error;
     }
@@ -525,7 +536,7 @@ function renderEnvironment(row,hold){
           if(!current||JSON.stringify(current)!==JSON.stringify(pending))return;
           const operation=data.operations.find(operation=>operation.id===pending.id);
           if(operation){
-            if(operationMatchesRequest(operation,pending))clearMatchingRequeue(pending);
+            if(operationMatchesRequest(operation,pending))await clearMatchingRequeue(pending);
             else{storageWriteFailed=true;storageProblem='Stored requeue request does not match server history. Stop and requeue is disabled.';}
           }else if(trustedRequest===JSON.stringify(pending)){
             try{
@@ -548,7 +559,7 @@ function renderEnvironment(row,hold){
   }
   discardPending.onclick=async()=>{
     const pending=readPendingRequeue();
-    if(!live||!pending||storageProblem||requeueBusy||requeueRefreshing||confirming||trustedRequest===JSON.stringify(pending))return;
+    if(!live||!pending||storageProblem||!lockAvailable||requeueBusy||requeueRefreshing||confirming||trustedRequest===JSON.stringify(pending))return;
     const revision=live.revision,identity=JSON.stringify(pending);
     if(!await confirmWorkerAction(discardPending,{
       title:'Discard local pending request?',
@@ -566,7 +577,7 @@ function renderEnvironment(row,hold){
       if(!latest||JSON.stringify(latest)!==identity)throw new Error('Local request changed; it was not discarded.');
       if(!result||!Object.prototype.hasOwnProperty.call(result,'operation'))throw new Error('Operation lookup was not authoritative; local request retained.');
       if(result.operation!==null)throw new Error('A server operation with this ID exists; local request retained.');
-      clearMatchingRequeue(pending);
+      await clearMatchingRequeue(pending);
       if(readPendingRequeue()||storageProblem)throw new Error('Local request could not be removed.');
       environmentMessage(requeueMessage,'Local pending request discarded. No server operation was cancelled.');
     }catch(error){environmentMessage(requeueMessage,'Local request retained: '+error.message,true);}
@@ -574,7 +585,7 @@ function renderEnvironment(row,hold){
   };
   requeueButton.onclick=async()=>{
     const pending=readPendingRequeue();
-    if(!live||live.enabled||hasStaleSettings()||requeueBusy||requeueRefreshing||pending||storageProblem||confirming){if(live)updateStatus(live);return;}
+    if(!live||live.enabled||hasStaleSettings()||requeueBusy||requeueRefreshing||pending||storageProblem||!lockAvailable||confirming){if(live)updateStatus(live);return;}
     requeueBusy=true;requeueButton.disabled=true;environmentMessage(requeueMessage,'');
     try{
       const revision=live.revision,label=live.label;
@@ -588,10 +599,14 @@ function renderEnvironment(row,hold){
       if(!await confirmWorkerAction(requeueButton,{title:'Stop and requeue reviews on '+label+'?',copy:'Progress will be lost. Only these exact attempts are included:\\n'+descriptions,confirmLabel:'Stop and requeue'}))return;
       if(!live||live.enabled||live.revision!==revision||hasStaleSettings())throw new Error('Worker settings changed. Reload before confirming.');
       const request={id:crypto.randomUUID(),environmentId:row.id,revision,targets};
-      if(readPendingRequeue()||storageProblem)throw new Error('Browser storage is unavailable or already contains a pending request.');
-      try{localStorage.setItem(requeueKey,JSON.stringify(request));}catch{storageWriteFailed=true;storageProblem='Browser storage cannot save requeue requests. Stop and requeue is disabled.';throw new Error(storageProblem);}
-      const saved=readPendingRequeue();
-      if(!saved||JSON.stringify(saved)!==JSON.stringify(request)){storageWriteFailed=true;throw new Error('The exact requeue request could not be saved.');}
+      try{
+        await withRequeueLock(()=>{
+          if(readPendingRequeue()||storageProblem)throw new Error('Browser storage is unavailable or already contains a pending request.');
+          localStorage.setItem(requeueKey,JSON.stringify(request));
+          const saved=readPendingRequeue();
+          if(!saved||JSON.stringify(saved)!==JSON.stringify(request)){storageWriteFailed=true;throw new Error('The exact requeue request could not be saved.');}
+        });
+      }catch(error){storageWriteFailed=true;storageProblem=lockAvailable?'Browser storage cannot safely save requeue requests. Stop and requeue is disabled.':lockMessage;throw error;}
       trustedRequest=JSON.stringify(request);
       await submitRequeue(request);
     }catch(error){environmentMessage(requeueMessage,'Requeue request: '+error.message,true);}
@@ -659,9 +674,9 @@ function renderEnvironment(row,hold){
       availability(resume,false,!localConfirmation&&!resume.checked,resumeLabel);
     }
     const pending=readPendingRequeue();
-    if(storageProblem)environmentMessage(requeueMessage,storageProblem,true);
-    availability(requeueButton,stale||requeueBusy||requeueRefreshing||!!pending||!!storageProblem||environmentPending.has(row.id),live.enabled);
-    availability(discardPending,requeueBusy||requeueRefreshing||confirming||!!storageProblem,!pending||trustedRequest===JSON.stringify(pending));
+    if(storageProblem||!lockAvailable)environmentMessage(requeueMessage,storageProblem||lockMessage,true);
+    availability(requeueButton,stale||requeueBusy||requeueRefreshing||!!pending||!!storageProblem||!lockAvailable||environmentPending.has(row.id),live.enabled);
+    availability(discardPending,requeueBusy||requeueRefreshing||confirming||!!storageProblem||!lockAvailable,!pending||trustedRequest===JSON.stringify(pending));
     syncAdmission();
   }
   function syncDraft(){

@@ -374,7 +374,11 @@ async function makeWorkerHarness() {
     `${script.slice(say, call)}${script.slice(json, busy)}${script.slice(start, end)};return refreshEnvironments;`,
   )(
     document,
-    {},
+    {
+      navigator: {
+        locks: { request: async (_name: string, _options: unknown, callback: () => unknown) => callback() },
+      },
+    },
     (path: string, options: { method: string; body?: string }) => {
       if (path.startsWith("/dashboard/api/environment-requeue?"))
         return Promise.resolve({ targets: [], operations: [] });
