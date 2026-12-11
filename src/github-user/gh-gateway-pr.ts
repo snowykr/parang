@@ -214,8 +214,9 @@ export async function getPullRequestRestChecks(
   negatives?: NegativeCheckDiagnostics,
   reuse = false,
   onHeadRead?: (headSha: string) => void,
+  typedConfirmationDrift = false,
 ): Promise<PullRequestChecksObservation> {
-  return observePullRequestChecks(run, pr, headSha, true, negatives, reuse, onHeadRead);
+  return observePullRequestChecks(run, pr, headSha, true, negatives, reuse, onHeadRead, typedConfirmationDrift);
 }
 
 /** `complete` is false when the budget ran out before every annotation page was read. */
@@ -740,8 +741,18 @@ export async function getPullRequestGraphQlChecks(
   pr: PullRequestRef,
   expectedHeadSha?: string,
   onHeadRead?: (headSha: string) => void,
+  typedConfirmationDrift = false,
 ): Promise<PullRequestChecksObservation> {
-  return observePullRequestChecks(run, pr, expectedHeadSha, false, undefined, false, onHeadRead);
+  return observePullRequestChecks(
+    run,
+    pr,
+    expectedHeadSha,
+    false,
+    undefined,
+    false,
+    onHeadRead,
+    typedConfirmationDrift,
+  );
 }
 
 type MappedRollupContext = Readonly<{
@@ -925,6 +936,7 @@ async function observePullRequestChecks(
   negatives?: NegativeCheckDiagnostics,
   reuse = false,
   onHeadRead?: (headSha: string) => void,
+  typedConfirmationDrift = false,
 ): Promise<PullRequestChecksObservation> {
   const rollup = await collectPullRequestRollup(run, pr, expectedHeadSha);
   const checks: PullRequestCheck[] = [];
@@ -962,8 +974,13 @@ async function observePullRequestChecks(
   }
   const confirmed = await getPullRequest(run, pr);
   onHeadRead?.(confirmed.headRefOid);
-  if (confirmed.headRefOid.toLowerCase() !== rollup.head) throw new CoherentPullRequestObservationError("head_drift");
-  if (confirmed.baseRefOid.toLowerCase() !== rollup.base) throw new CoherentPullRequestObservationError("base_drift");
+  const headChanged = confirmed.headRefOid.toLowerCase() !== rollup.head;
+  const baseChanged = confirmed.baseRefOid.toLowerCase() !== rollup.base;
+  if (headChanged || baseChanged) {
+    if (typedConfirmationDrift)
+      throw new CoherentPullRequestObservationError(headChanged ? "head_drift" : "base_drift");
+    throw new Error("Pull request head or base changed while observing CI");
+  }
   return rollup.ciApprovalWaiting ? Object.assign(checks, { ciApprovalWaiting: true as const }) : checks;
 }
 

@@ -9873,6 +9873,7 @@ async function headFirstReviewHarness(
 ): Promise<{
   readonly runtime: Awaited<ReturnType<typeof createProductionReviewWorkerRuntime>>;
   readonly control: Awaited<ReturnType<typeof createProductionControlRuntime>>;
+  readonly gateway: GhGateway;
   readonly posts: readonly HeadFirstPost[];
   readonly launches: () => number;
 }> {
@@ -9957,7 +9958,7 @@ async function headFirstReviewHarness(
       },
     },
   });
-  return { runtime, control, posts, launches: () => launches };
+  return { runtime, control, gateway, posts, launches: () => launches };
 }
 
 async function admitHeadFirstAssignedJob(
@@ -10416,6 +10417,74 @@ test.each([
       requestEpoch: advancedEpoch,
     });
     expect(harness.posts).toHaveLength(0);
+  } finally {
+    database.close();
+  }
+});
+
+test("inner CI confirmation drift remains a worker read failure without admitting a replacement", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    markLocalReady(repositories);
+    const epoch = "2026-09-03T00:00:00.000Z",
+      advanced = "f".repeat(40);
+    const authority: HeadFirstAuthority = { headSha, requested: true, requestedAt: epoch };
+    const harness = await headFirstReviewHarness(repositories, authority);
+    const job = await admitHeadFirstAssignedJob(repositories, harness.control, epoch);
+    let prReads = 0;
+    const concrete = createGhGateway({ kind: "github_user", token: "token" }, async ({ args }) => {
+      let result: unknown;
+      if (args[0] === "pr" && args[1] === "view") {
+        prReads += 1;
+        result = {
+          ...pullRequest,
+          author: { login: pullRequest.authorLogin },
+          reviewRequests: [],
+          headRefOid: prReads === 1 ? headSha : advanced,
+        };
+      } else if (args[0] === "api" && args[1] === "graphql") {
+        result = {
+          data: {
+            repository: {
+              pullRequest: {
+                headRefOid: headSha,
+                baseRefOid: baseSha,
+                commits: {
+                  nodes: [
+                    {
+                      commit: {
+                        id: "commit",
+                        oid: headSha,
+                        statusCheckRollup: {
+                          contexts: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+                        },
+                      },
+                    },
+                  ],
+                },
+              },
+            },
+          },
+        };
+      } else throw new Error(`unexpected gh invocation: ${args.join(" ")}`);
+      return { exitCode: 0, stdout: JSON.stringify(result), stderr: "" };
+    });
+    Object.assign(harness.gateway, {
+      getCoherentPullRequestObservation: concrete.getCoherentPullRequestObservation,
+      getPullRequestRestChecks: concrete.getPullRequestRestChecks,
+    });
+    await expect(runOneReview(repositories, harness.runtime.executeReview)).rejects.toThrow("head or base changed");
+    expect(prReads).toBe(2);
+    expect(harness.launches()).toBe(0);
+    expect(harness.posts).toEqual([]);
+    expect(
+      database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(job.id),
+    ).toMatchObject({ state: "FAILED", completion_code: "runtime_failure" });
+    expect(database.sqlite.query("SELECT count(*) AS count FROM review_jobs WHERE head_sha = ?").get(advanced)).toEqual(
+      { count: 0 },
+    );
+    expect(repositories.listOpenReviewRequests(repository.id)).toMatchObject([{ headSha }]);
   } finally {
     database.close();
   }

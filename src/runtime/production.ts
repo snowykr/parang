@@ -381,19 +381,21 @@ async function createProductionRoleRuntime(
     expectedHeadSha?: string,
     reuseNegativeCheckDiagnostics = false,
     onHeadRead?: (headSha: string) => void,
+    typedConfirmationDrift = false,
   ): Promise<PullRequestChecksObservation> => {
     const explicitGraphQl = repository.ciSource === "graphql_status_check_rollup";
     if (explicitGraphQl && readGateway.getPullRequestGraphQlChecks === undefined)
       throw new Error("Explicit GraphQL CI source is unavailable");
     try {
       const checks = explicitGraphQl
-        ? await readGateway.getPullRequestGraphQlChecks!(pr, expectedHeadSha, onHeadRead)
+        ? await readGateway.getPullRequestGraphQlChecks!(pr, expectedHeadSha, onHeadRead, typedConfirmationDrift)
         : await (readGateway.getPullRequestRestChecks?.(
             pr,
             expectedHeadSha,
             reuseNegativeCheckDiagnostics,
             onHeadRead,
-          ) ?? readGateway.getPullRequestChecks(pr, expectedHeadSha, onHeadRead));
+            typedConfirmationDrift,
+          ) ?? readGateway.getPullRequestChecks(pr, expectedHeadSha, onHeadRead, typedConfirmationDrift));
       options.metrics?.api("pr_check_observation", "success");
       return checks;
     } catch (error) {
@@ -497,6 +499,9 @@ async function createProductionRoleRuntime(
     checks: "fresh" | "reuse_negative" | "skip" = "fresh",
     /** Told the base of each read of the pull request as it returns, also when the observation then fails. */
     onBaseRead?: (baseSha: string) => void,
+    // Only ordinary batch discovery treats inner confirmation drift as a per-candidate miss.
+    // Worker admission must retain the original untyped read-error settlement.
+    typedConfirmationDrift = false,
   ): Promise<CoherentPullRequestObservation & { readonly mergeabilityObservedAt?: string }> => {
     const authority = captureQueuedCiRefreshAuthority(repository, pullRequestNumber, expectedHeadSha);
     const pr = { owner: repository.owner, repo: repository.name, number: pullRequestNumber };
@@ -504,9 +509,17 @@ async function createProductionRoleRuntime(
     const observe = async (target: typeof pr, expected: string | undefined): Promise<PullRequestChecksObservation> =>
       checks === "skip"
         ? Object.freeze([])
-        : observeChecks(readGateway, repository, target, expected, checks === "reuse_negative", (sha) => {
-            observedHead = sha;
-          });
+        : observeChecks(
+            readGateway,
+            repository,
+            target,
+            expected,
+            checks === "reuse_negative",
+            (sha) => {
+              observedHead = sha;
+            },
+            typedConfirmationDrift,
+          );
     try {
       if (readGateway.getCoherentPullRequestObservation !== undefined) {
         return await dashboardHeadRead(
@@ -1473,6 +1486,7 @@ async function createProductionRoleRuntime(
             entry.headSha,
             read.reuseNegativeCheckDiagnostics === true ? "reuse_negative" : "fresh",
             (baseSha) => seenBases.set(entry, baseSha),
+            true,
           );
         } catch (error) {
           // A force-push or another concurrent PR mutation invalidates only
