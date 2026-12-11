@@ -188,6 +188,57 @@ test("local checking atomically retires a reservation that never dispatched", ()
   }
 });
 
+for (const mode of ["reserved", "drained", "open", "missing"] as const) {
+  test(`local startup recovers only proven pre-worktree attempts: ${mode}`, () => {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      setLocalLaneLimit(repositories, 1);
+      repositories.upsertRepository({ ...repository, enabled: true, githubHost: "github.com", requirePassedCi: false });
+      repositories.recordCiAndEnqueue(repository.id, 7, "a".repeat(40), "PASSED", undefined, reviewIdentity);
+      const job = repositories.claimNextReviewJob();
+      if (!job?.claimToken) throw new Error("expected claim");
+      if (mode !== "reserved") {
+        expect(
+          repositories.computeEnvironments.transitionReservation(job.claimToken, "RESERVED", "DISPATCHING", {
+            descriptorDigest: "a".repeat(64),
+          }),
+        ).toBeTrue();
+        if (mode !== "missing") {
+          expect(repositories.registerLocalCommandCustody(job.id, job.claimToken)).toBeTrue();
+          const execution = repositories.beginLocalCommandCustody(job.id, job.claimToken);
+          if (mode === "drained")
+            database.sqlite.query("UPDATE local_command_executions_v1 SET state='DRAINED' WHERE id=?").run(execution);
+        }
+      }
+      database.sqlite.query("UPDATE compute_environments SET enabled=0,revision=revision+1 WHERE id='local'").run();
+      const target = { jobId: job.id, attempt: 1, pullRequestNumber: 7 };
+      repositories.beginEnvironmentRequeue(
+        "restart-local",
+        "local",
+        repositories.computeEnvironments.get("local")!.revision,
+        [target],
+      );
+      const recoverable = mode === "reserved" || mode === "drained";
+      expect(repositories.recoverLocalPublicationRequeues()).toBe(recoverable ? 1 : 0);
+      expect(repositories.recoverLocalPublicationRequeues()).toBe(0);
+      expect(repositories.getEnvironmentRequeue("restart-local")?.items[0]?.state).toBe(
+        recoverable ? "requeued" : "checking",
+      );
+      expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(job.id)).toEqual({
+        state: recoverable ? "QUEUED" : "RUNNING",
+      });
+      expect(
+        database.sqlite
+          .query("SELECT state FROM compute_environment_reservations WHERE claim_token=?")
+          .get(job.claimToken),
+      ).toEqual({ state: recoverable ? "RELEASED" : "DISPATCHING" });
+    } finally {
+      database.close();
+    }
+  });
+}
+
 test("remote checking atomically prevents dispatch and retires never-dispatched reservations", () => {
   const database = new ParangDatabase(":memory:");
   try {

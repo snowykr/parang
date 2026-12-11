@@ -9,7 +9,11 @@ import type {
   DashboardComputeEnvironment,
   DashboardComputeEnvironmentList,
 } from "../../src/http/dashboard-environments.js";
-import type { DashboardCard, DashboardReviewExecution } from "../../src/storage/repository-types.js";
+import type {
+  DashboardCard,
+  DashboardReviewExecution,
+  EnvironmentRequeueOperation,
+} from "../../src/storage/repository-types.js";
 
 /**
  * Sanitized, deterministic dashboard fixture: mixed lanes, long identifiers,
@@ -389,6 +393,7 @@ export interface DashboardPreview {
     failCancel: boolean;
     failEnvironmentMutation: boolean;
     environmentMutations: unknown[];
+    readonly requeueOperations: EnvironmentRequeueOperation[];
     readonly updateHold: DashboardStatus["updateHold"];
   };
 }
@@ -424,6 +429,7 @@ export function createDashboardPreview(): DashboardPreview {
     failCancel: false,
     failEnvironmentMutation: false,
     environmentMutations: [] as unknown[],
+    requeueOperations: [] as EnvironmentRequeueOperation[],
     updateHold: {
       id: "update-42",
       kind: "update" as const,
@@ -555,6 +561,40 @@ export function createDashboardPreview(): DashboardPreview {
       },
     },
     listComputeEnvironments: environmentList,
+    listEnvironmentRequeueTargets: (environmentId) =>
+      environmentId === "wsl"
+        ? [
+            { jobId: "preview-review-128", attempt: 1, pullRequestNumber: 128 },
+            { jobId: "preview-review-129", attempt: 2, pullRequestNumber: 129 },
+          ]
+        : [],
+    listEnvironmentRequeues: (environmentId) =>
+      state.requeueOperations.filter((operation) => operation.environmentId === environmentId),
+    beginEnvironmentRequeue: (id, environmentId, revision, targets) => {
+      const existing = state.requeueOperations.find((operation) => operation.id === id);
+      if (existing) {
+        if (
+          existing.environmentId !== environmentId ||
+          existing.environmentRevision !== revision ||
+          JSON.stringify(
+            existing.items.map(({ jobId, attempt, pullRequestNumber }) => ({ jobId, attempt, pullRequestNumber })),
+          ) !== JSON.stringify(targets)
+        )
+          throw new TypeError("Conflicting preview operation");
+        return existing;
+      }
+      const environment = state.environments.find((row) => row.id === environmentId);
+      if (!environment || environment.enabled || environment.revision !== revision)
+        throw new TypeError("Stale preview environment");
+      const operation: EnvironmentRequeueOperation = {
+        id,
+        environmentId,
+        environmentRevision: revision,
+        items: targets.map((target) => ({ ...target, state: "checking", reason: null })),
+      };
+      state.requeueOperations.unshift(operation);
+      return operation;
+    },
     mutateComputeEnvironment: (mutation) => {
       state.writes.push(`environment:${mutation.action}:${"id" in mutation ? mutation.id : "add"}`);
       state.environmentMutations.push(structuredClone(mutation));

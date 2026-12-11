@@ -28,7 +28,8 @@ import { controllerWorktreeMarker, controllerWorktreeMarkerName } from "../src/r
 import { validateConfiguredGjcPreset } from "../src/runtime/gjc-profiles.js";
 import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { acquireNativeFileLock } from "../src/runtime/native-child-process.js";
-import { bunCommandRunner } from "../src/runtime/production-command.js";
+import { createProductionReviewWorkerRuntime } from "../src/runtime/production.js";
+import { bunCommandRunner, createSupervisedCommandRunner } from "../src/runtime/production-command.js";
 import { verifyRemoteCheckoutPolicyBlock } from "../src/runtime/remote-review-compute.js";
 import { agentWorktreeMarker } from "../src/runtime/review-agent-protocol.js";
 import { createReviewDiagnosticStore, REVIEW_DIAGNOSTIC_MAX_AGE_MS } from "../src/runtime/review-diagnostic-store.js";
@@ -3628,6 +3629,10 @@ test.each(["zero", "saturated"] as const)("lane-free sealed recovery bypasses co
     });
     expect(recovered.claimToken).not.toBe(token);
     expect(f.worker.computeEnvironments.listReservations()).toEqual(reservationsBefore);
+    expect(f.worker.registerLocalCommandCustody(recovered.id, token)).toBeFalse();
+    expect(f.worker.registerLocalCommandCustody(recovered.id, recovered.claimToken!)).toBeTrue();
+    expect(f.worker.registerLocalCommandCustody(recovered.id, recovered.claimToken!)).toBeFalse();
+    expect(f.worker.closeLocalCommandCustody(recovered.id, recovered.claimToken!)).toBeTrue();
     expect(f.worker.claimNextReviewJob()).toBeNull();
     expect(f.controlDb.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(unrelated.id)).toEqual({
       state: "QUEUED",
@@ -3670,6 +3675,137 @@ test.each(["zero", "saturated"] as const)("lane-free sealed recovery bypasses co
     rmSync(f.directory, { recursive: true, force: true });
   }
 });
+
+test.skipIf(process.platform !== "linux")(
+  "production publishes a lane-free sealed recovery with supervised gateway custody",
+  async () => {
+    const f = fixture();
+    const lock = await acquireNativeFileLock(f.path, 0);
+    try {
+      const remote = readyRemote(f.control);
+      enqueue(f.control);
+      const original = f.worker.claimNextReviewJob()!;
+      const claim = original.claimToken!;
+      expect(
+        f.worker.computeEnvironments.transitionReservation(claim, "RESERVED", "DISPATCHING", {
+          descriptorDigest: "a".repeat(64),
+        }),
+      ).toBeTrue();
+      expect(f.worker.computeEnvironments.transitionReservation(claim, "DISPATCHING", "RUNNING")).toBeTrue();
+      const { action } = sealReview(f.worker, original);
+      expect(
+        f.worker.acceptComputeResult({
+          claimToken: claim,
+          environmentId: remote.id,
+          agentIncarnation: "test-remote-worker",
+          descriptorDigest: "a".repeat(64),
+          resultDigest: "b".repeat(64),
+          sealIdentityDigest: action.identityDigest,
+        }),
+      ).toBeTrue();
+      f.worker.computeEnvironments.releaseReservation(claim, "drained");
+      setLocalLaneLimit(f.control, 0);
+      f.control.computeEnvironments.update(remote.id, remote.revision, { laneLimit: 0 });
+      f.controlDb.sqlite
+        .query("UPDATE review_jobs SET lease_expires_at=? WHERE id=?")
+        .run("2000-01-01T00:00:00.000Z", original.id);
+      expect(f.worker.reconcileExpiredLeases().recoveredReviewJobs).toBe(1);
+      const before = f.worker.computeEnvironments.listReservations();
+      const pr = {
+        number: 7,
+        author: { login: "author" },
+        reviewRequests: [{ __typename: "User", login: "reviewer" }],
+        headRefOid: original.headSha,
+        baseRefOid: original.baseSha,
+        baseRefName: "main",
+        title: "Worker split",
+        body: "Durable execution",
+        state: "OPEN",
+        isDraft: false,
+        mergeable: "MERGEABLE",
+      };
+      const rollup = {
+        data: {
+          repository: {
+            pullRequest: {
+              headRefOid: original.headSha,
+              baseRefOid: original.baseSha,
+              commits: { nodes: [{ commit: { id: "commit-node", oid: original.headSha, statusCheckRollup: null } }] },
+            },
+          },
+        },
+      };
+      let posts = 0;
+      const runner = createSupervisedCommandRunner(lock.fd, (request) => {
+        if (request.command !== "gh") throw new Error(`unexpected command ${request.command}`);
+        const args = request.args;
+        const post = args.includes("POST");
+        if (post) posts += 1;
+        const response = post
+          ? { id: 123, commit_id: original.headSha, state: "APPROVED", submitted_at: new Date().toISOString() }
+          : args[0] === "api" && args[1] === "user"
+            ? { login: "reviewer", id: 101 }
+            : args[0] === "pr" && args[1] === "view"
+              ? pr
+              : args[0] === "api" && args[1] === "graphql"
+                ? rollup
+                : args.some((arg) => arg.includes("/reviews?") || arg.includes("/timeline?"))
+                  ? []
+                  : undefined;
+        if (response === undefined) throw new Error(`unexpected gh command ${args.join(" ")}`);
+        return {
+          ...request,
+          command: process.execPath,
+          args: ["-e", `process.stdout.write(${JSON.stringify(JSON.stringify(response))})`],
+        };
+      });
+      const runtime = await createProductionReviewWorkerRuntime({
+        config: { providers: { github: {} } },
+        repositories: f.worker,
+        runner,
+        executionDatabasePath: f.path,
+        environment: {
+          PARANG_GITHUB_USER_TOKEN: "token",
+          PARANG_WORKSPACE_ROOT: f.directory,
+          PARANG_GJC_AGENT_DIR: f.directory,
+        },
+      });
+      let recovered: ReviewJob | undefined;
+      expect(
+        await runOneReview(
+          f.worker,
+          async (job) => {
+            recovered = job;
+            return runtime.executeReview(job);
+          },
+          runtime.afterReviewSettlement,
+        ),
+      ).toBeTrue();
+      expect(recovered).toMatchObject({ id: original.id, publicationOnly: true, environmentId: "local" });
+      expect(f.worker.computeEnvironments.listReservations()).toEqual(before);
+      expect(f.worker.listEnvironmentRequeueTargets("local")).toEqual([]);
+      expect(posts).toBe(1);
+      expect(f.controlDb.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(original.id)).toEqual({
+        state: "COMPLETED",
+      });
+      expect(
+        f.controlDb.sqlite
+          .query("SELECT state FROM local_command_attempts_v1 WHERE claim_token=?")
+          .get(recovered!.claimToken!),
+      ).toEqual({ state: "CLOSED" });
+      const executions = f.controlDb.sqlite
+        .query<{ state: string }, [string]>("SELECT state FROM local_command_executions_v1 WHERE claim_token=?")
+        .all(recovered!.claimToken!);
+      expect(executions.length).toBeGreaterThan(0);
+      expect(executions.every((row) => row.state === "DRAINED")).toBeTrue();
+    } finally {
+      lock();
+      f.workerDb.close();
+      f.controlDb.close();
+      rmSync(f.directory, { recursive: true, force: true });
+    }
+  },
+);
 
 test("expired dispatched remote retries with a new claim while preserving ambiguous physical occupancy", () => {
   const f = fixture();

@@ -641,6 +641,26 @@ ${dashboardEnvironmentsScript}
 ${dashboardAppearanceScript}
 ${dashboardBootScript}</script></body></html>`;
 }
+type DashboardRequeueReason =
+  | "stale_or_publication_owned"
+  | "completed_or_publication_owned"
+  | "publication_pending"
+  | "superseded_or_result"
+  | "superseded"
+  | "other";
+function projectRequeueReason(reason: string | null): DashboardRequeueReason | null {
+  switch (reason) {
+    case null:
+    case "stale_or_publication_owned":
+    case "completed_or_publication_owned":
+    case "publication_pending":
+    case "superseded_or_result":
+    case "superseded":
+      return reason;
+    default:
+      return "other";
+  }
+}
 function projectEnvironmentRequeue(operation: import("../storage/repository-types.js").EnvironmentRequeueOperation) {
   return {
     id: operation.id,
@@ -651,10 +671,7 @@ function projectEnvironmentRequeue(operation: import("../storage/repository-type
       attempt,
       pullRequestNumber,
       state,
-      reason:
-        reason === null || reason === "stale_or_publication_owned" || reason === "completed_or_publication_owned"
-          ? reason
-          : "other",
+      reason: projectRequeueReason(reason),
     })),
   };
 }

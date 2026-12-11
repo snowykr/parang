@@ -442,12 +442,24 @@ function renderEnvironment(row,hold){
       throw error;
     }
   }
+  function requeueOutcome(item){
+    if(item.state==='checking')return 'Checking physical termination; not yet requeued.';
+    if(item.state==='requeued')return 'Requeued for normal scheduling; dispatch is not confirmed.';
+    switch(item.reason){
+      case 'publication_pending':return 'Excluded: publication is pending reconciliation; do not replay the review.';
+      case 'completed_or_publication_owned':return 'Excluded: review completed or publication already owns this attempt.';
+      case 'stale_or_publication_owned':return 'Excluded: attempt is stale or publication already owns it.';
+      case 'superseded':return 'Excluded: attempt was superseded.';
+      case 'superseded_or_result':return 'Excluded: attempt was superseded or produced a result.';
+      default:return 'Excluded: no requeue was performed.';
+    }
+  }
   function showRequeueOperations(operations){
     requeueResults.replaceChildren();
     for(const operation of operations){
       const group=document.createElement('div'),heading=document.createElement('strong'),list=document.createElement('ul');
       heading.textContent='Operation '+operation.id;group.append(heading,list);
-      for(const item of operation.items){const entry=document.createElement('li');entry.textContent='PR #'+item.pullRequestNumber+' · '+item.jobId+' · attempt '+item.attempt+': '+item.state+(item.reason?' ('+item.reason+')':'');list.append(entry);}
+      for(const item of operation.items){const entry=document.createElement('li');entry.textContent='PR #'+item.pullRequestNumber+' · '+item.jobId+' · attempt '+item.attempt+': '+requeueOutcome(item);list.append(entry);}
       requeueResults.append(group);
     }
   }

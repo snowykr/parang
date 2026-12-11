@@ -106,8 +106,63 @@ test("disabled worker confirmation preserves exact attempts across cancellation,
   await app.settle();
   expect(posts).toHaveLength(2);
   expect(posts[1]).toEqual(posts[0]);
-  expect(card.textContent).toContain("PR #42 · job-a · attempt 3: requeued");
-  expect(card.textContent).toContain("PR #43 · job-b · attempt 2: excluded (stale_or_publication_owned)");
+  expect(card.textContent).toContain(
+    "PR #42 · job-a · attempt 3: Requeued for normal scheduling; dispatch is not confirmed.",
+  );
+  expect(card.textContent).toContain(
+    "PR #43 · job-b · attempt 2: Excluded: attempt is stale or publication already owns it.",
+  );
+});
+
+test("persisted operations reconnect with understandable per-attempt outcomes", async () => {
+  const { app, cards } = await workers();
+  const card = workerCard(cards, "WSL");
+  app.preview.state.requeueOperations.push({
+    id: "persisted",
+    environmentId: "wsl",
+    environmentRevision: 7,
+    items: [
+      { jobId: "pending", attempt: 1, pullRequestNumber: 1, state: "excluded", reason: "publication_pending" },
+      {
+        jobId: "completed",
+        attempt: 1,
+        pullRequestNumber: 2,
+        state: "excluded",
+        reason: "completed_or_publication_owned",
+      },
+      { jobId: "stale", attempt: 1, pullRequestNumber: 3, state: "excluded", reason: "stale_or_publication_owned" },
+      { jobId: "drain", attempt: 1, pullRequestNumber: 4, state: "checking", reason: null },
+      { jobId: "queued", attempt: 1, pullRequestNumber: 5, state: "requeued", reason: null },
+    ],
+  });
+  await app.client.refreshEnvironments(true);
+  await app.settle();
+  expect(card.textContent).toContain(
+    "PR #1 · pending · attempt 1: Excluded: publication is pending reconciliation; do not replay the review.",
+  );
+  expect(card.textContent).toContain(
+    "PR #2 · completed · attempt 1: Excluded: review completed or publication already owns this attempt.",
+  );
+  expect(card.textContent).toContain(
+    "PR #3 · stale · attempt 1: Excluded: attempt is stale or publication already owns it.",
+  );
+  expect(card.textContent).toContain("PR #4 · drain · attempt 1: Checking physical termination; not yet requeued.");
+  expect(card.textContent).toContain(
+    "PR #5 · queued · attempt 1: Requeued for normal scheduling; dispatch is not confirmed.",
+  );
+});
+
+test("preview fixture supports native requeue confirmation without production writes", async () => {
+  const { app, cards } = await workers();
+  const button = workerCard(cards, "WSL").querySelector<HTMLButtonElement>("[data-worker-action=stop-requeue]")!;
+  button.click();
+  await app.settle();
+  const dialog = app.document.querySelector<HTMLDialogElement>("dialog[open]")!;
+  expect(dialog.textContent).toContain("PR #128");
+  [...dialog.querySelectorAll("button")].find((b) => b.textContent === "Stop and requeue")!.click();
+  await app.settle();
+  expect(app.preview.state.requeueOperations[0]?.items).toHaveLength(2);
+  expect(app.preview.state.writes).toEqual([]);
 });
 
 test("definitive stale replay rejection allows a fresh confirmation without changing an uncertain request", async () => {

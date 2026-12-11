@@ -1402,8 +1402,14 @@ export class RepositoryWork extends RepositoryLifecycle {
       this.database.sqlite
         .query(`INSERT INTO local_command_attempts_v1 (claim_token,job_id,state)
       SELECT run.id,run.job_id,'OPEN' FROM review_runs run
-      JOIN compute_environment_reservations r ON r.claim_token=run.id AND r.job_id=run.job_id
-      WHERE run.id=? AND run.job_id=? AND run.state='RUNNING' AND r.environment_id='local'
+      JOIN review_jobs j ON j.id=run.job_id AND j.claim_token=run.id AND j.state='RUNNING'
+      WHERE run.id=? AND run.job_id=? AND run.state='RUNNING' AND (
+        EXISTS (SELECT 1 FROM compute_environment_reservations r
+          WHERE r.claim_token=run.id AND r.job_id=run.job_id AND r.environment_id='local')
+        OR (run.phase='publication_recovery' AND NOT EXISTS (
+          SELECT 1 FROM compute_environment_reservations r WHERE r.claim_token=run.id
+        ))
+      )
       ON CONFLICT(claim_token) DO NOTHING`)
         .run(claimToken, jobId).changes === 1
     );
@@ -1446,8 +1452,8 @@ export class RepositoryWork extends RepositoryLifecycle {
     );
   }
 
-  /** Called only while holding the exclusive native worker lock. A registered
-   * attempt and a drained row for every admitted command are both required. */
+  /** Called only while holding the exclusive native worker lock. Recovery
+   * requires either an atomic never-dispatched CAS or durable command drain. */
   recoverLocalPublicationRequeues(): number {
     return this.database.transaction(() => {
       this.database.sqlite
@@ -1465,8 +1471,89 @@ export class RepositoryWork extends RepositoryLifecycle {
             WHERE c.job_id=environment_requeue_items.job_id AND c.claim_token=environment_requeue_items.claim_token
               AND (c.execution_protocol<>1 OR e.claim_token IS NOT c.claim_token OR e.state NOT IN ('DRAINED','NOT_STARTED')))`)
         .run('{"kind":"local_previous_owner_drained"}');
-      return this.settleRecoveredLocalPublicationRequeues();
+      const publications = this.settleRecoveredLocalPublicationRequeues();
+      return publications + this.recoverLocalPrePublicationRequeues();
     });
+  }
+
+  /** The caller holds the exclusive worker lock and the surrounding writer transaction. */
+  private recoverLocalPrePublicationRequeues(): number {
+    const items = this.database.sqlite
+      .query<
+        {
+          operation_id: string;
+          job_id: string;
+          attempt: number;
+          pull_request_number: number;
+          claim_token: string;
+          reservation_state: string;
+        },
+        []
+      >(`SELECT i.operation_id,i.job_id,i.attempt,i.pull_request_number,i.claim_token,r.state AS reservation_state
+      FROM environment_requeue_items i
+      JOIN environment_requeue_operations o ON o.id=i.operation_id AND o.environment_id='local'
+      JOIN review_jobs j ON j.id=i.job_id AND j.claim_token=i.claim_token AND j.state='RUNNING'
+      JOIN review_runs run ON run.id=i.claim_token AND run.job_id=j.id AND run.attempt=i.attempt AND run.state='RUNNING'
+        AND run.evidence_epoch IS j.evidence_epoch AND run.request_epoch IS j.request_epoch AND run.ci_fingerprint IS j.ci_fingerprint
+      JOIN compute_environment_reservations r ON r.claim_token=run.id AND r.job_id=j.id AND r.environment_id='local'
+      WHERE i.state='checking' AND r.state IN ('RESERVED','DISPATCHING','RUNNING','CANCELLING','UNRESOLVED')
+        AND r.accepted_at IS NULL AND r.result_digest IS NULL AND r.seal_identity_digest IS NULL
+        AND NOT EXISTS (SELECT 1 FROM controller_worktree_custody_v1 c WHERE c.claim_token=i.claim_token)
+        AND NOT EXISTS (SELECT 1 FROM action_reservations a WHERE
+          (a.owner_job_id=j.id AND a.owner_job_epoch IS j.evidence_epoch) OR
+          (a.repository_id=j.repository_id AND a.pull_request_number=j.pull_request_number AND lower(a.head_sha)=lower(j.head_sha)
+            AND a.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED')))
+        AND NOT EXISTS (SELECT 1 FROM compute_negative_result_receipts n WHERE n.claim_token=r.claim_token)
+        AND NOT EXISTS (SELECT 1 FROM compute_orphan_result_receipts n WHERE n.claim_token=r.claim_token)
+        AND NOT EXISTS (SELECT 1 FROM remote_worktree_custody c WHERE c.claim_token=r.claim_token AND c.result_digest IS NOT NULL)
+        AND NOT EXISTS (SELECT 1 FROM environment_requeue_remote_results x WHERE x.claim_token=r.claim_token)
+        AND NOT EXISTS (SELECT 1 FROM review_jobs newer WHERE newer.repository_id=j.repository_id
+          AND newer.pull_request_number=j.pull_request_number AND newer.rowid>j.rowid)`)
+      .all();
+    let recovered = 0;
+    for (const item of items) {
+      if (this.hasFencedReviewPost(item.job_id) || this.hasRecoverableSealedReview(item.job_id, false)) continue;
+      const target = { jobId: item.job_id, attempt: item.attempt, pullRequestNumber: item.pull_request_number };
+      let operation: EnvironmentRequeueOperation | null;
+      if (item.reservation_state === "RESERVED") {
+        if (
+          this.database.sqlite
+            .query("SELECT 1 FROM local_command_attempts_v1 WHERE claim_token=?")
+            .get(item.claim_token)
+        )
+          continue;
+        operation = this.settleEnvironmentRequeue(item.operation_id, target);
+      } else {
+        const drained = this.database.sqlite
+          .query(`SELECT 1 FROM local_command_attempts_v1 a
+          WHERE a.job_id=? AND a.claim_token=?
+            AND EXISTS (SELECT 1 FROM local_command_executions_v1 x WHERE x.claim_token=a.claim_token AND x.state='DRAINED')
+            AND NOT EXISTS (SELECT 1 FROM local_command_executions_v1 x WHERE x.claim_token=a.claim_token AND x.state NOT IN ('DRAINED','NOT_STARTED'))`)
+          .get(item.job_id, item.claim_token);
+        if (!drained) continue;
+        // The exclusive worker lock prevents further launch by the previous owner.
+        this.database.sqlite
+          .query(
+            "UPDATE local_command_attempts_v1 SET state='CLOSED' WHERE job_id=? AND claim_token=? AND state='OPEN'",
+          )
+          .run(item.job_id, item.claim_token);
+        operation = this.settleEnvironmentRequeue(item.operation_id, target, {
+          kind: "local_not_started",
+          jobId: item.job_id,
+          claimToken: item.claim_token,
+          resultObserved: false,
+          workspaceRoot: "",
+          checkoutName: "",
+        });
+      }
+      if (
+        operation?.items.some(
+          (entry) => entry.jobId === item.job_id && entry.attempt === item.attempt && entry.state === "requeued",
+        )
+      )
+        recovered++;
+    }
+    return recovered;
   }
 
   /** Retire only a physically drained exact attempt owned by a fenced publication. */
