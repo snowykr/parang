@@ -172,7 +172,7 @@ textarea.field{min-height:88px;padding:9px 10px;resize:vertical}
 .card-identity .pr-link svg{width:13px;height:13px;fill:currentColor;color:var(--faint);flex:none}
 .card-identity .repo{color:var(--muted);font-size:12px;margin-top:2px;overflow-wrap:anywhere}
 .card-identity .author{color:var(--faint);font-size:12px;overflow-wrap:anywhere}
-.overview-card-head .pr-link{display:flex;width:fit-content;max-width:100%}
+.overview-card-head .pr-link{display:block;width:fit-content;max-width:100%}
 .card-state{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:9px}
 .card-state .badge{white-space:normal}
 .card-environment{min-width:0;max-width:100%;color:var(--muted);font-size:12px;overflow-wrap:anywhere}
@@ -241,9 +241,10 @@ textarea.field{min-height:88px;padding:9px 10px;resize:vertical}
 .repo-list,.worker-list{display:flex;flex-direction:column;gap:var(--space-3)}
 .repo-card,.worker-card{background:var(--surface);border:1px solid var(--line);border-radius:var(--radius-card);padding:var(--space-4);min-width:0;overflow-wrap:anywhere}
 .repo-card[data-paused=true]{background:color-mix(in srgb,var(--surface) 85%,var(--canvas))}
-.repo-card summary,.worker-card summary{display:flex;align-items:center;gap:10px;cursor:pointer;list-style:none;min-height:32px}
-.repo-card summary::-webkit-details-marker,.worker-card summary::-webkit-details-marker{display:none}
-.repo-card summary .chev,.worker-card summary .chev{width:16px;height:16px;fill:currentColor;color:var(--faint);transition:transform .12s ease;flex:none}
+.repo-card summary,.worker-card summary,.add-card summary{display:flex;align-items:center;gap:10px;cursor:pointer;list-style:none;min-height:32px}
+.repo-card summary::-webkit-details-marker,.worker-card summary::-webkit-details-marker,.add-card summary::-webkit-details-marker{display:none}
+.repo-card summary .chev,.worker-card summary .chev,.add-card summary .chev{width:16px;height:16px;fill:currentColor;color:var(--faint);transition:transform .12s ease;flex:none}
+.repo-card summary:hover .chev,.worker-card summary:hover .chev,.add-card summary:hover .chev{color:var(--text)}
 details[open] > summary .chev{transform:rotate(90deg)}
 .repo-title{display:flex;align-items:center;gap:8px;min-width:0;flex:1;font-weight:600}
 .repo-title .name{overflow-wrap:anywhere}
@@ -252,15 +253,18 @@ details[open] > summary .chev{transform:rotate(90deg)}
 .policy-grid .ui-switch{min-height:36px;font-size:13px;color:var(--text)}
 .repo-actions{display:flex;justify-content:flex-end;gap:var(--space-2);align-items:center;padding-top:var(--space-3);border-top:1px solid var(--line)}
 .add-card{background:var(--surface);border:1px solid var(--line);border-radius:var(--radius-card);padding:var(--space-4)}
+.repo-list:has(> .repo-card) + .add-card,.worker-list:has(> .worker-card) + .add-card{margin-top:var(--space-3)}
 .add-card summary{color:var(--text);font-weight:550}
 .add-card .form-grid{padding-top:var(--space-4)}
 .worker-head{display:flex;align-items:flex-start;gap:10px;flex-wrap:wrap}
-.worker-title{display:flex;align-items:center;gap:8px;min-width:0;flex:1;font-weight:600;overflow-wrap:anywhere}
-.worker-title .kind{color:var(--faint);font-weight:400;font-size:12px}
-.worker-state{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.worker-title{display:flex;align-items:center;gap:8px;min-width:0;min-height:32px;flex:1 1 min-content;font-weight:600;overflow-wrap:anywhere}
+.worker-title > span:first-child{min-width:0}
+.worker-title .kind{color:var(--faint);font-weight:400;font-size:12px;flex:none}
+.worker-state{display:flex;align-items:center;gap:10px;min-height:32px;max-width:100%;flex-wrap:wrap}
 .worker-status{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--muted)}
-.worker-capacity{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--muted);margin-top:8px}
-.worker-capacity .capacity-trigger{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line);background:var(--raised);color:var(--text);border-radius:999px;padding:3px 10px;min-height:28px}
+.worker-capacity{display:flex;align-items:center;gap:8px;min-width:0;max-width:100%;font-size:12px;color:var(--muted)}
+.worker-capacity > details{min-width:0;max-width:100%}
+.worker-capacity .capacity-trigger{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line);background:var(--raised);color:var(--text);border-radius:999px;padding:5px 10px;min-height:32px}
 .worker-capacity .capacity-trigger strong{font-size:13px}
 .worker-capacity .capacity-trigger small{font-weight:400;color:var(--faint)}
 .worker-capacity .capacity-breakdown{display:flex;gap:10px;flex-wrap:wrap}
@@ -333,9 +337,12 @@ dialog::backdrop{background:var(--backdrop);backdrop-filter:blur(3px)}
 .section-head{align-items:flex-start}
 .toolbar .field-group{width:100%}
 .toolbar .ui-select{flex:1;min-width:0}
-.board-controls{width:100%;margin-left:0}
-.board-controls .field-group{width:100%}
-.board-controls .ui-select,.board-controls .btn{flex:1;min-width:0}
+#manage-workers{margin-left:auto}
+.board-controls{width:100%;margin-left:0;flex-direction:column;align-items:flex-end}
+.board-controls .field-group{width:100%;justify-content:flex-end}
+.board-controls .field-group > div{flex:0 1 200px;min-width:0}
+#board-repository-filter .ui-select-label,#board-repository-filter .option-label{min-width:0;overflow:visible;white-space:normal;overflow-wrap:anywhere}
+.board-controls .btn{max-width:100%}
 .history-toolbar .field-group{flex:1 1 140px;min-width:0}
 .history-toolbar .ui-select{min-width:0}
 .history-toolbar .clear{margin-left:0;width:100%}
@@ -366,7 +373,7 @@ dialog::backdrop{background:var(--backdrop);backdrop-filter:blur(3px)}
 @media (pointer:coarse){
 .btn,.field,.select,.ui-select-trigger,.icon-btn,.icon-button,.tab{min-height:44px}
 .icon-btn,.icon-button,.icon-btn.compact,.card-top-actions .icon-button{width:44px;height:44px;min-width:44px;min-height:44px}
-.segmented button,.capacity-trigger,.worker-capacity .capacity-trigger,.repo-card summary,.worker-card summary,.add-card summary,.settings-rail a{min-height:44px}
+.segmented button,.capacity-trigger,.worker-capacity .capacity-trigger,.repo-card summary,.worker-card summary,.add-card summary,.settings-rail a,.worker-title,.worker-state{min-height:44px}
 details > summary{min-height:44px}
 .ui-switch,.policy-grid .ui-switch{min-height:44px}
 .ui-switch input{width:44px;height:26px}
