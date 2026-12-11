@@ -48,25 +48,24 @@ test("first failure is independent of disposition on board cards and execution h
       .find((card) => card.textContent?.includes("Ready"))
       ?.querySelector(".card-reason"),
   ).toBeNull();
-  app.client.drawCards({
-    ...emptyDashboardStatus,
-    cards: [
-      { ...ready, hasExecutionAttempt: true },
-      { ...inactive, hasExecutionAttempt: true },
-    ],
-  });
-  for (const card of app.document.querySelectorAll("#board .card"))
-    expect(card.textContent).toContain("First failure: unknown");
-
   const table = app.client.renderExecutionTable([
     row({ state: "FAILED", summary: "Final failure.", firstFailure }),
+    row({ jobId: "recovered", state: "COMPLETED", summary: "Review completed after a failure.", firstFailure }),
     row({ jobId: "older", state: "COMPLETED", summary: "Review completed." }),
+    row({ jobId: "local", environmentId: "local", state: "FAILED", summary: "Local failure." }),
+    row({ jobId: "running", state: "RUNNING", summary: "Review in progress." }),
+    row({ jobId: "blocked", state: "BLOCKED", summary: "Checkout blocked." }),
+    row({ jobId: "cancelled", state: "CANCELLED", summary: "Review cancelled." }),
+    row({ jobId: "bounded", state: "FAILED", firstFailure: { stage: "unknown", reason: "other_failure" } }),
   ]);
   const rows = table.querySelectorAll("tbody tr");
   expect(rows[0]?.textContent).toContain("Final failure.");
   expect(rows[0]?.textContent).toContain("First failure: source_ack · source_response_timeout");
-  expect(rows[1]?.textContent).toContain("Review completed.");
-  expect(rows[1]?.textContent).toContain("First failure: unknown");
+  expect(rows[1]?.textContent).toContain("Review completed after a failure.");
+  expect(rows[1]?.textContent).toContain("Completed");
+  expect(rows[1]?.textContent).toContain("First failure: source_ack · source_response_timeout");
+  for (const row of [...rows].slice(2, 7)) expect(row.textContent).not.toContain("First failure:");
+  expect(rows[7]?.textContent).toContain("First failure: unknown · other_failure");
 });
 
 test("sessions API projects only the first failure stage and reason for each attempt", async () => {

@@ -95,12 +95,10 @@ function renderTypedCard(item, openNotices) {
     el.append(detail);
   }
 
-  if ((item.kind === 'QUEUED' || inactive) && (item.hasExecutionAttempt || item.firstFailure)) {
+  if ((item.kind === 'QUEUED' || inactive) && item.firstFailure) {
     const firstFailure = document.createElement('p');
     firstFailure.className = 'card-reason';
-    firstFailure.textContent = item.firstFailure
-      ? 'First failure: ' + item.firstFailure.stage + ' · ' + item.firstFailure.reason
-      : 'First failure: unknown';
+    firstFailure.textContent = 'First failure: ' + item.firstFailure.stage + ' · ' + item.firstFailure.reason;
     el.append(firstFailure);
   }
 

@@ -7331,8 +7331,6 @@ test("dashboard queued cancellation requires a complete current queue target and
       cancellable: true,
       cancellation: { kind: "queued", queuedAt: job.requestedAt, afterAttempt: 0 },
     });
-    // A queue without a selected run must not imply historical execution.
-    expect(card?.hasExecutionAttempt).toBeUndefined();
     // A manual queue has no assignment timestamp; cancellation binds the job timestamp instead.
     expect(card?.requestedAt).toBeUndefined();
     const before = dashboardCancellationState(database);
@@ -8501,6 +8499,65 @@ function claimRemoteDrainFixture(
   return { repositories, store, job, proof };
 }
 
+test("repository and remote environment removal retain drained attempts and their receipts", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const { repositories, store, job, proof } = claimRemoteDrainFixture(database, undefined, true);
+    expect(
+      repositories.recordRemoteAttemptFirstFailure(job.id, job.claimToken, "inventory", "source_response_timeout"),
+    ).toBeTrue();
+    const admissionReceipt = {
+      attemptId: proof.attemptId,
+      descriptorDigest: proof.descriptorDigest,
+      environmentId: proof.environmentId,
+      agentId: proof.agentId,
+      agentIncarnation: proof.agentIncarnation,
+      decision: "never_admit" as const,
+      closedNoResult: true,
+    };
+    expect(repositories.convergeRemoteReviewDrain({ ...proof, evidence: "not_started", admissionReceipt })).toBeTrue();
+    expect(repositories.removeRepository(repository.id)).toBeTrue();
+    const remote = store.get(proof.environmentId);
+    if (!remote) throw new Error("Expected remote environment");
+    store.remove(remote.id, remote.revision);
+    expect(database.sqlite.query("SELECT listed,enabled FROM repositories WHERE id=?").get(repository.id)).toEqual({
+      listed: 0,
+      enabled: 0,
+    });
+    expect(database.sqlite.query("SELECT removed_at FROM compute_environments WHERE id=?").get(remote.id)).toEqual({
+      removed_at: expect.any(String),
+    });
+    expect(database.sqlite.query("SELECT id FROM review_runs WHERE id=?").get(job.claimToken)).toEqual({
+      id: job.claimToken,
+    });
+    expect(
+      database.sqlite
+        .query("SELECT state FROM compute_environment_reservations WHERE claim_token=?")
+        .get(job.claimToken),
+    ).toEqual({ state: "RELEASED" });
+    expect(
+      database.sqlite
+        .query("SELECT stage,reason FROM remote_attempt_first_failures WHERE run_id=?")
+        .get(job.claimToken),
+    ).toEqual({ stage: "inventory", reason: "source_response_timeout" });
+    expect(
+      database.sqlite
+        .query("SELECT receipt_json FROM remote_prestart_admission_receipts WHERE claim_token=?")
+        .get(job.claimToken),
+    ).toEqual({ receipt_json: canonicalizeJson(admissionReceipt) });
+    expect(
+      database.sqlite.query("SELECT evidence FROM compute_reservation_drains WHERE claim_token=?").get(job.claimToken),
+    ).toEqual({ evidence: "not_started" });
+    expect(() => database.sqlite.query("DELETE FROM review_runs WHERE id=?").run(job.claimToken)).toThrow();
+    expect(() =>
+      database.sqlite.query("DELETE FROM compute_environment_reservations WHERE claim_token=?").run(job.claimToken),
+    ).toThrow();
+    expect(database.sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
+  } finally {
+    database.close();
+  }
+});
+
 test("remote first failure is immutable, bounded, and projected for its exact run", () => {
   const database = new ParangDatabase(":memory:");
   try {
@@ -8529,7 +8586,7 @@ test("remote first failure is immutable, bounded, and projected for its exact ru
     };
     expect(repositories.convergeRemoteReviewDrain({ ...proof, evidence: "not_started", admissionReceipt })).toBeTrue();
     expect(repositories.dashboardStatus().cards).toContainEqual(
-      expect.objectContaining({ jobId: job.id, hasExecutionAttempt: true, firstFailure }),
+      expect.objectContaining({ jobId: job.id, firstFailure }),
     );
     expect(repositories.dashboardReviewExecutions()).toContainEqual(
       expect.objectContaining({ jobId: job.id, firstFailure, outcomeCode: "remote_not_started" }),

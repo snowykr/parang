@@ -335,7 +335,6 @@ const RATE_LIMIT_DEFERRAL_CODES: readonly string[] = ["github_rate_limited", "gi
 type DashboardCardJobRow = {
   first_failure_stage: string | null;
   first_failure_reason: string | null;
-  card_run_id: string | null;
   checkout_policy_blocked: number;
   blocked_checkout_policy_digest: string | null;
   blocked_notice_state: CheckoutPolicyNoticeState | null;
@@ -2776,7 +2775,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       jobs.rowid = ${newestAttemptRowid("jobs.repository_id", "jobs.pull_request_number")} AS newest_attempt,
       jobs.head_sha, jobs.base_sha, jobs.review_config_id, jobs.state, jobs.priority,
       jobs.requested_at, jobs.started_at, jobs.finished_at, jobs.error,
-      card_run.id AS card_run_id, card_run.started_at AS run_started_at, card_run.finished_at AS run_finished_at,
+      card_run.started_at AS run_started_at, card_run.finished_at AS run_finished_at,
       first_failure.stage AS first_failure_stage, first_failure.reason AS first_failure_reason,
       jobs.completion_code, jobs.retry_not_before, jobs.evidence_epoch,
       jobs.request_epoch, jobs.ci_fingerprint, jobs.policy_digest, jobs.observed_description_digest, jobs.projection_digest, jobs.ci_snapshot_id, jobs.request_authority,
@@ -3186,7 +3185,6 @@ export class RepositoryWork extends RepositoryLifecycle {
         ...(job.evidence_epoch === null ? {} : { evidenceEpoch: job.evidence_epoch }),
         ...actionFields(job),
         ...(job.publication_state === null ? {} : { publicationState: job.publication_state }),
-        ...(job.card_run_id === null ? {} : { hasExecutionAttempt: true as const }),
         ...(job.first_failure_stage === null || job.first_failure_reason === null
           ? {}
           : { firstFailure: { stage: job.first_failure_stage, reason: job.first_failure_reason } }),
@@ -3245,7 +3243,6 @@ export class RepositoryWork extends RepositoryLifecycle {
         ...(job.request_epoch === null ? {} : { requestEpoch: job.request_epoch }),
         ...(job.evidence_epoch === null ? {} : { evidenceEpoch: job.evidence_epoch }),
         ...actionFields(job),
-        ...(job.card_run_id === null ? {} : { hasExecutionAttempt: true as const }),
         ...(job.first_failure_stage === null || job.first_failure_reason === null
           ? {}
           : { firstFailure: { stage: job.first_failure_stage, reason: job.first_failure_reason } }),

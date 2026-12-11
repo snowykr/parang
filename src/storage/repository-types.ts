@@ -987,8 +987,6 @@ export interface DashboardCardBase {
   readonly unresolvedPost?: boolean;
   /** Durable publication boundary state, when publication rather than request admission owns the card. */
   readonly publicationState?: PublicationIntentState;
-  /** Whether the selected card has a recorded execution attempt. */
-  readonly hasExecutionAttempt?: true;
   /** First failure of the displayed attempt, absent when not recorded. */
   readonly firstFailure?: DashboardFirstFailure;
 }
