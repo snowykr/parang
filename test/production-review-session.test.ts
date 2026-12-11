@@ -10450,6 +10450,7 @@ for (const outcome of [
   "drained-admission",
   "live-admission",
   "changed-base-admission",
+  "changed-base-crash-before-callback",
   "drained-worktree",
   "superseded-worktree",
 ] as const) {
@@ -10467,7 +10468,10 @@ for (const outcome of [
         const repositories = new Repositories(database);
         setLocalLaneLimit(repositories, 1);
         const configured =
-          outcome === "drained-admission" || outcome === "drained-worktree" || outcome === "superseded-worktree"
+          outcome === "drained-admission" ||
+          outcome === "drained-worktree" ||
+          outcome === "superseded-worktree" ||
+          outcome === "changed-base-crash-before-callback"
             ? { ...repository, reviewConfigId: policyReviewConfigId(repository, "github.com") }
             : repository;
         repositories.upsertRepository({ ...configured, githubHost: "github.com" });
@@ -10545,13 +10549,13 @@ let launched = false, held = false;
 const runner = createSupervisedCommandRunner(lock.fd, request => {
   if (request.command === "gh") {
     const args = request.args;
-    const preflight = !held && ((c.outcome === "orphaned-admission" || c.outcome === "drained-admission" || c.outcome === "live-admission" || c.outcome === "changed-base-admission")
+    const preflight = !held && ((c.outcome === "orphaned-admission" || c.outcome === "drained-admission" || c.outcome === "live-admission" || c.outcome === "changed-base-admission" || c.outcome === "changed-base-crash-before-callback")
       ? args[0] === "pr" && args[1] === "view" && request.executionCustody !== undefined
       : launched && args[0] === "api" && args[1] === "user");
     if (preflight) held = true;
     const post = args.includes("POST");
     const response = args[0] === "api" && args[1] === "user" ? JSON.stringify({ login: "reviewer", id: 101 })
-      : args[0] === "pr" && args[1] === "view" ? (preflight && c.outcome === "changed-base-admission" ? JSON.stringify({ ...JSON.parse(c.prView), baseRefOid: "d".repeat(40) }) : c.prView)
+      : args[0] === "pr" && args[1] === "view" ? (preflight && (c.outcome === "changed-base-admission" || c.outcome === "changed-base-crash-before-callback") ? JSON.stringify({ ...JSON.parse(c.prView), baseRefOid: "d".repeat(40) }) : c.prView)
       : args[0] === "api" && args[1] === "graphql" ? c.rollup
       : args.some(arg => arg.includes("/reviews?") || arg.includes("/timeline?")) ? "[]" : undefined;
     if (!post && response === undefined) throw new Error("unexpected gh command: " + args.join(" "));
@@ -10597,7 +10601,10 @@ const runtime = await createProductionReviewWorkerRuntime({ config: { providers:
   seams: { remoteObservationIntervalMs: 60000 } });
 const { probeLocalReadiness, ...worker } = runtime;
 startReviewWorkerLifecycle(repositories, { ...worker, reviewPollIntervalMs: 10, reviewHeartbeatIntervalMs: c.outcome === "live-admission" ? 20 : 10000,
-  afterReviewSettlement: () => process.kill(process.pid, "SIGKILL") });
+  afterReviewSettlement: job => {
+    if (c.outcome === "changed-base-admission") worker.afterReviewSettlement?.(job);
+    process.kill(process.pid, "SIGKILL");
+  } });
 await new Promise(() => {});
 `,
         );
@@ -10626,7 +10633,7 @@ await new Promise(() => {});
         expect(repositories.beginEnvironmentRequeue("restart-winner", "local", revision, targets).items[0]?.state).toBe(
           "checking",
         );
-        if (outcome === "changed-base-admission") {
+        if (outcome === "changed-base-admission" || outcome === "changed-base-crash-before-callback") {
           await writeFile(join(root, "release"), "release");
           await child.exited;
           expect(child.signalCode).toBe("SIGKILL");
@@ -10649,6 +10656,11 @@ await new Promise(() => {});
           expect(
             database.sqlite.query("SELECT state,completion_code FROM review_jobs WHERE id=?").get(original.id),
           ).toMatchObject({ state: "CANCELLED", completion_code: "head_changed" });
+          if (outcome === "changed-base-crash-before-callback") {
+            expect(repositories.getEnvironmentRequeue("restart-winner")?.items[0]?.state).toBe("checking");
+            expect(repositories.computeEnvironments.get("local")).toMatchObject({ running: 1 });
+            await runRestartRecoveryStartup(root, databasePath);
+          }
           expect(repositories.getEnvironmentRequeue("restart-winner")?.items[0]?.state).toBe("excluded");
           expect(repositories.computeEnvironments.get("local")).toMatchObject({ running: 0, reserved: 0 });
           expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(original.id)).toEqual([
