@@ -141,10 +141,14 @@ test("Overview renders the observed author for each lane through filtering and r
       const summary = card?.querySelector(".overview-card-summary");
       expect(summary?.children[0]?.className).toBe("card-identity");
       expect(summary?.children[1]?.className).toBe("card-state");
-      expect(summary?.querySelector(".card-identity .author")?.textContent).toBe("@" + logins[index]!.replace(/^@+/, ""));
+      expect(summary?.querySelector(".card-identity .author")?.textContent).toBe(
+        "@" + logins[index]!.replace(/^@+/, ""),
+      );
       if (item.kind === "RUNNING") {
         expect(summary?.querySelector(".card-environment")?.textContent).toBe("worker-with-a-long-placement-label");
-        expect(card?.querySelector('.overview-card-head > .card-top-actions [aria-label^="Stop review"]')).not.toBeNull();
+        expect(
+          card?.querySelector('.overview-card-head > .card-top-actions [aria-label^="Stop review"]'),
+        ).not.toBeNull();
       }
     }
     for (const item of missing) {
