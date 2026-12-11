@@ -257,6 +257,43 @@ test("control review reads expose safe scheduler failures without their credenti
   }
 });
 
+test("review show and status expose only fixed remote pre-start codes, not diagnostics", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = repository("remote-retry", "acme", "remote-retry");
+    repositories.upsertRepository(configured);
+    const job = enqueue(repositories, configured.id, 7);
+    const reader = createControlReviewReader(database);
+    const forbidden = () => {
+      throw new Error("Unexpected mutation");
+    };
+    const service = createControlService(
+      new Proxy({} as DashboardControl, { get: forbidden }),
+      { list: () => [configured], add: forbidden, remove: forbidden, status: forbidden },
+      reader,
+    );
+    const secret = "credential=private-token";
+    for (const code of ["remote_not_started", "remote_drained_without_result", "remote_prestart_retry_exhausted"]) {
+      database.sqlite
+        .query("UPDATE review_jobs SET completion_code = ?, error = ? WHERE id = ?")
+        .run(code, secret, job.id);
+      const show = await service.execute("review.show", { jobId: job.id });
+      const status = await service.execute("review.status", { url: "https://github.com/acme/remote-retry/pull/7" });
+      expect(show).toMatchObject({ id: job.id, completionCode: code });
+      expect(status).toMatchObject({ currentJob: { id: job.id, completionCode: code } });
+      expect(JSON.stringify({ show, status })).not.toContain(secret);
+    }
+    database.sqlite.query("UPDATE review_jobs SET completion_code = ? WHERE id = ?").run(secret, job.id);
+    const show = await service.execute("review.show", { jobId: job.id });
+    const status = await service.execute("review.status", { url: "https://github.com/acme/remote-retry/pull/7" });
+    expect(show).not.toHaveProperty("completionCode");
+    expect(JSON.stringify({ show, status })).not.toContain(secret);
+  } finally {
+    database.close();
+  }
+});
+
 test("publication projections report release and omit observed absence without lifting its cancellation fence", () => {
   const database = new ParangDatabase(":memory:");
   try {

@@ -665,6 +665,133 @@ test.skipIf(process.platform !== "linux")(
   },
 );
 
+test.skipIf(process.platform !== "linux")(
+  "capable unknown drain ACK remains discoverable across manager restart without journal admission proof",
+  async () => {
+    const { acquireNativeFileLock } = await import("../src/runtime/native-child-process.js");
+    const { createAgentReviewExecutor } = await import("../src/runtime/agent-review-execution.js");
+    const root = await mkdtemp(join(tmpdir(), "parang-unknown-restart-"));
+    roots.push(root);
+    const path = join(root, "controller.sqlite");
+    let database = new ParangDatabase(path);
+    let repositories = seedControllerAttempt(database, descriptorDigest, false);
+    const capabilities = [...COMPUTE_REQUIRED_CAPABILITIES, "admission-fence-v1"];
+    const resident = new ResidentReviewAgent({
+      runtimeRoot: join(root, "agent"),
+      environmentId: "remote",
+      agentId: "agent",
+      agentIncarnation: "incarnation",
+      runtimeVersion: hello.runtimeVersion,
+      sdkVersion: hello.sdkVersion,
+      policyDigest,
+      runtimeDigest: "e".repeat(64),
+      presets: ["review-luna"],
+      capabilities,
+      laneLimit: 3,
+      execute: async () => {
+        throw new Error("Must never execute");
+      },
+    });
+    await resident.listen();
+    const lock = await acquireNativeFileLock(join(root, "native.lock"), 0);
+    const backend = createAgentReviewExecutor({
+      runtimeRoot: resident.options.runtimeRoot,
+      agentId: "agent",
+      agentDir: join(root, "provider"),
+      lockFd: lock.fd,
+    });
+    Object.assign(resident.options, backend);
+    const socket = connect(resident.socketPath);
+    socket.on("error", () => {});
+    const decoder = new ReviewAgentFrameDecoder();
+    const emitted: ReviewAgentMessage[] = [];
+    let transport: TransportFixture | undefined;
+    socket.on("data", (bytes) => {
+      for (const message of decoder.push(typeof bytes === "string" ? Buffer.from(bytes) : bytes)) {
+        emitted.push(message);
+        if (message.type !== "hello" && transport && !transport.ended) transport.emit(message);
+      }
+    });
+    const create = () =>
+      fixture({
+        hello: { ...hello, capabilities },
+        options: controllerCallbacks(repositories),
+        onMessage: (message, connection) => {
+          transport = connection;
+          socket.write(encodeReviewAgentFrame(message));
+        },
+      });
+    let controller: ReturnType<typeof create> | undefined;
+    try {
+      await until(() => emitted.some((message) => message.type === "hello"));
+      controller = create();
+      await controller.manager.poll();
+      await until(() =>
+        emitted.some((message) => message.type === "cancel_unknown_ack" && message.drainReceipt !== null),
+      );
+      // This observation is written after cancelUnknown has processed the ACK.
+      await until(
+        () =>
+          repositories.computeEnvironments.get("remote")?.diagnostic === "Waiting for unresolved executions to drain",
+      );
+      const reservation = repositories.computeEnvironments.listReservations()[0];
+      expect(reservation).toMatchObject({
+        claimToken: "attempt",
+        environmentId: "remote",
+        agentId: "agent",
+        agentIncarnation: "incarnation",
+        descriptorDigest,
+        state: "CANCELLING",
+        startedAt: null,
+      });
+      expect(database.sqlite.query("SELECT * FROM compute_reservation_drains").all()).toEqual([]);
+      expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id='job'").get()).toEqual({
+        state: "CANCELLED",
+      });
+      expect(database.sqlite.query("SELECT * FROM review_publication_intents").all()).toEqual([]);
+      await controller.manager.stop();
+      database.close();
+      database = new ParangDatabase(path);
+      repositories = new Repositories(database);
+      expect(repositories.computeEnvironments.listReservations()[0]).toMatchObject({
+        claimToken: "attempt",
+        state: "CANCELLING",
+        agentId: "agent",
+        agentIncarnation: "incarnation",
+        descriptorDigest,
+      });
+      const prior = emitted.length;
+      controller = create();
+      await controller.manager.poll();
+      await until(() => emitted.slice(prior).some((message) => message.type === "reconcile_ack"));
+      await until(() => repositories.computeEnvironments.listReservations()[0]?.state === "RELEASED");
+      const inventory = emitted.slice(prior).find((message) => message.type === "reconcile_ack");
+      if (inventory?.type !== "reconcile_ack") throw new Error("Missing reconciliation inventory");
+      expect(inventory.attempts).toMatchObject([
+        { attemptId: "attempt", descriptorDigest, state: "drained", drainReceipt: { evidence: "not_started" } },
+      ]);
+      expect(inventory.attempts[0]?.admissionReceipt).toBeUndefined();
+      expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id='job'").get()).toEqual({
+        state: "CANCELLED",
+      });
+      expect(database.sqlite.query("SELECT * FROM remote_prestart_admission_receipts").all()).toEqual([]);
+      expect(database.sqlite.query("SELECT * FROM review_publication_intents").all()).toEqual([]);
+      expect(
+        controller.transports
+          .flatMap((item) => item.messages)
+          .some((message) => ["start", "authorize", "result_ack"].includes(message.type)),
+      ).toBeFalse();
+    } finally {
+      await controller?.manager.stop();
+      socket.destroy();
+      await resident.close();
+      backend.close();
+      lock();
+      database.close();
+    }
+  },
+);
+
 test.each([
   "proof",
   "absent-proof",
@@ -1040,7 +1167,7 @@ for (const ackType of ["cancel_ack", "start_ack"] as const) {
         policyDigest,
         runtimeDigest: start.descriptor.runtimeDigest,
         presets: ["review-luna"],
-        capabilities: [...COMPUTE_REQUIRED_CAPABILITIES],
+        capabilities: [...COMPUTE_REQUIRED_CAPABILITIES, "admission-fence-v1"],
         laneLimit: 3,
         execute: async () => {
           executions++;
@@ -1070,6 +1197,7 @@ for (const ackType of ["cancel_ack", "start_ack"] as const) {
       const database = new ParangDatabase(":memory:");
       const repositories = seedControllerAttempt(database, start.descriptorDigest, false);
       const controller = fixture({
+        hello: { ...hello, capabilities: [...COMPUTE_REQUIRED_CAPABILITIES, "admission-fence-v1"] },
         options: controllerCallbacks(repositories),
         onMessage: (message, connection) => {
           transport = connection;
@@ -1094,6 +1222,12 @@ for (const ackType of ["cancel_ack", "start_ack"] as const) {
         // The real start ACK is lost. Reattach while still executing, with no local task.
         await controller.manager.poll();
         await until(() => emitted.some((message) => message.type === "cancel_ack" && message.state === "cancelling"));
+        const admittedInventory = emitted.find((message) => message.type === "reconcile_ack");
+        if (admittedInventory?.type !== "reconcile_ack") throw new Error("Missing admitted inventory");
+        expect(admittedInventory.attempts[0]?.admissionReceipt).toMatchObject({
+          decision: "admitted",
+          closedNoResult: false,
+        });
         await until(() => repositories.computeEnvironments.get("remote")?.status === "reconciling");
         expect(repositories.computeEnvironments.listReservations()[0]?.state).toBe("CANCELLING");
         expect(database.sqlite.query("SELECT * FROM compute_reservation_drains").all()).toEqual([]);
@@ -1170,6 +1304,10 @@ for (const ackType of ["cancel_ack", "start_ack"] as const) {
           started_at: null,
         });
         expect(database.sqlite.query("SELECT * FROM review_jobs").all()).toEqual(jobs);
+        expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id='job'").get()).not.toEqual({
+          state: "QUEUED",
+        });
+        expect(database.sqlite.query("SELECT * FROM remote_prestart_admission_receipts").all()).toEqual([]);
         expect(repositories.readAcceptedComputeResult("attempt")).toBeNull();
         expect(repositories.readNegativeComputeResult("attempt")).toBeNull();
         expect(database.sqlite.query("SELECT * FROM review_publication_intents").all()).toEqual([]);
@@ -1187,6 +1325,196 @@ for (const ackType of ["cancel_ack", "start_ack"] as const) {
     });
   }
 }
+
+test.skipIf(process.platform !== "linux").each([
+  [true, "live"],
+  [false, "live"],
+  [true, "held custody"],
+  [true, "expired lease"],
+] as const)(
+  "real resident prestart drain converges safely with admission capability=%s and %s",
+  async (capable, authority) => {
+    const { acquireNativeFileLock } = await import("../src/runtime/native-child-process.js");
+    const { createAgentReviewExecutor } = await import("../src/runtime/agent-review-execution.js");
+    const original = await runningAttempt({}, false);
+    const start = original.transports[0]!.messages.find((message) => message.type === "start");
+    if (start?.type !== "start") throw new Error("Missing actual descriptor");
+    await original.manager.stop();
+    const root = await mkdtemp(join(tmpdir(), "parang-prestart-inventory-"));
+    roots.push(root);
+    const capabilities = [...COMPUTE_REQUIRED_CAPABILITIES, ...(capable ? ["admission-fence-v1"] : [])];
+    let executions = 0;
+    const resident = new ResidentReviewAgent({
+      runtimeRoot: join(root, "agent"),
+      environmentId: "remote",
+      agentId: "agent",
+      agentIncarnation: "incarnation",
+      runtimeVersion: hello.runtimeVersion,
+      sdkVersion: hello.sdkVersion,
+      policyDigest,
+      runtimeDigest: start.descriptor.runtimeDigest,
+      presets: ["review-luna"],
+      capabilities,
+      laneLimit: 3,
+      execute: async () => {
+        executions++;
+        throw new Error("Must not execute");
+      },
+    });
+    await resident.listen();
+    const lock = await acquireNativeFileLock(join(root, "native.lock"), 0);
+    const backend = createAgentReviewExecutor({
+      runtimeRoot: resident.options.runtimeRoot,
+      agentId: "agent",
+      agentDir: join(root, "provider"),
+      lockFd: lock.fd,
+    });
+    Object.assign(resident.options, backend, {
+      execute: async () => {
+        executions++;
+        throw new Error("Must not execute");
+      },
+    });
+    const socket = connect(resident.socketPath);
+    socket.on("error", () => {});
+    const decoder = new ReviewAgentFrameDecoder();
+    const emitted: ReviewAgentMessage[] = [];
+    let transport: TransportFixture | undefined;
+    let forward = false;
+    socket.on("data", (bytes) => {
+      for (const message of decoder.push(typeof bytes === "string" ? Buffer.from(bytes) : bytes)) {
+        emitted.push(message);
+        if (forward && transport && message.type !== "hello") transport.emit(message);
+      }
+    });
+    const send = (message: ReviewAgentMessage) => socket.write(encodeReviewAgentFrame(message));
+    const database = new ParangDatabase(":memory:");
+    const repositories = seedControllerAttempt(database, start.descriptorDigest, false);
+    // Bind the seeded claim to the repository's current policy and a real CI observation.
+    const reviewConfigId = "c".repeat(64);
+    database.sqlite
+      .query("UPDATE repositories SET review_config_id=?,policy_digest=? WHERE id='repo'")
+      .run(reviewConfigId, policyDigest);
+    const ciId = repositories.recordCiSnapshot("repo", 1, "1".repeat(40), "PASSED", undefined, false, undefined, {
+      reviewConfigId,
+      policyDigest,
+    });
+    const ci = database.sqlite
+      .query<{ authorization_fingerprint: string }, [string]>(
+        "SELECT authorization_fingerprint FROM ci_snapshots WHERE id=?",
+      )
+      .get(ciId)!;
+    database.sqlite
+      .query("UPDATE review_jobs SET policy_digest=?,ci_fingerprint=?,ci_snapshot_id=? WHERE id='job'")
+      .run(policyDigest, ci.authorization_fingerprint, ciId);
+    database.sqlite
+      .query("UPDATE review_runs SET ci_fingerprint=? WHERE id='attempt'")
+      .run(ci.authorization_fingerprint);
+    const custody = new RemoteWorktreeCustody(database);
+    if (authority === "held custody") {
+      expect(
+        custody.recordHeld(
+          {
+            version: 1,
+            type: "worktree_custody",
+            environmentId: "remote",
+            agentIncarnation: "incarnation",
+            attemptId: "attempt",
+            descriptorDigest: start.descriptorDigest,
+            markerDigest: "c".repeat(64),
+            workspaceRoot: "/authenticated/workspaces",
+            checkoutName: "attempt",
+            drained: false,
+          },
+          "attempt",
+          "incarnation",
+        ),
+      ).toBeTrue();
+    }
+    if (authority === "expired lease")
+      database.sqlite.query("UPDATE review_jobs SET lease_expires_at=? WHERE id='job'").run("2000-01-01T00:00:00.000Z");
+    const retryEligible = capable && authority === "live";
+    const identity = { attemptId: "attempt", descriptorDigest: start.descriptorDigest };
+    const controller = fixture({
+      // Keep the claim current to model an attached owner; no validator task is restored by this fixture.
+      hello: { ...hello, capabilities },
+      options: { ...controllerCallbacks(repositories), cancelUnrestoredAttempt: () => false },
+      onMessage: (message, connection) => {
+        transport = connection;
+        if (message.type === "reconcile") {
+          const ack = emitted.find((item) => item.type === "cancel_ack" && item.state === "drained");
+          if (!ack) throw new Error("Missing native drain ACK");
+          // Deliver the older live ACK before the matching inventory response, including a duplicate.
+          connection.emit(ack);
+          connection.emit(ack);
+          forward = true;
+        }
+        send(message);
+      },
+    });
+    try {
+      await until(() => emitted.some((message) => message.type === "hello"));
+      send({
+        version: 1,
+        type: "source_inventory",
+        descriptor: start.descriptor,
+        descriptorDigest: start.descriptorDigest,
+      });
+      await until(() => emitted.some((message) => message.type === "source_inventory_ack"));
+      send({ version: 1, type: "cancel", ...identity, reason: "reconcile" });
+      await until(() => emitted.some((message) => message.type === "cancel_ack"));
+      resident.tick();
+      await until(() => emitted.some((message) => message.type === "cancel_ack" && message.state === "drained"));
+      await controller.manager.poll();
+      await until(
+        () =>
+          database.sqlite.query<{ state: string }, []>("SELECT state FROM review_jobs WHERE id='job'").get()?.state !==
+          "RUNNING",
+      );
+      const reconcile = controller.transports[0]!.messages.find((message) => message.type === "reconcile");
+      expect(reconcile?.type === "reconcile" && reconcile.admissionFence === true).toBe(capable);
+      const inventory = emitted.find((message) => message.type === "reconcile_ack");
+      if (inventory?.type !== "reconcile_ack") throw new Error("Missing resident inventory");
+      expect(inventory.attempts[0]?.admissionReceipt?.decision).toBe(capable ? "never_admit" : undefined);
+      expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id='job'").get()).toEqual({
+        state: retryEligible ? "QUEUED" : "FAILED",
+      });
+      expect(database.sqlite.query("SELECT * FROM remote_prestart_admission_receipts").all()).toHaveLength(
+        retryEligible ? 1 : 0,
+      );
+      if (authority === "held custody") expect(custody.listHeld()).toMatchObject([{ state: "HELD" }]);
+      if (!retryEligible) {
+        expect(
+          database.sqlite.query("SELECT completion_code,retry_not_before FROM review_jobs WHERE id='job'").get(),
+        ).toEqual({ completion_code: "remote_not_started", retry_not_before: null });
+        expect(repositories.claimNextReviewJob()).toBeNull();
+        expect(
+          controller.transports[0]!.messages.some(
+            (message) =>
+              message.type === "authorize" || message.type === "worktree_release" || message.type === "start",
+          ),
+        ).toBeFalse();
+      }
+      expect(database.sqlite.query("SELECT * FROM compute_reservation_drains").all()).toHaveLength(1);
+      expect(executions).toBe(0);
+      transport!.emit(inventory);
+      await Bun.sleep(20);
+      expect(database.sqlite.query("SELECT * FROM remote_prestart_admission_receipts").all()).toHaveLength(
+        retryEligible ? 1 : 0,
+      );
+      expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id='job'").get()).toEqual({
+        state: retryEligible ? "QUEUED" : "FAILED",
+      });
+    } finally {
+      await controller.manager.stop();
+      socket.destroy();
+      await resident.close();
+      backend.close();
+      lock();
+      database.close();
+    }
+  },
+);
 
 for (const failure of ["rejected", "throws"] as const) {
   test(`orphan retirement sends no ACK when persistence ${failure}`, async () => {
@@ -3024,6 +3352,134 @@ function computeInput(
     signal,
   };
 }
+
+for (const scenario of ["missing_session", "incompatible", "invalid_descriptor"] as const) {
+  test(`early execute failure persists bounded first failure for exact claim: ${scenario}`, async () => {
+    const database = new ParangDatabase(":memory:");
+    const repositories = seedControllerAttempt(database, descriptorDigest, false);
+    database.sqlite
+      .query(
+        "UPDATE compute_environment_reservations SET state='RESERVED',descriptor_digest=NULL WHERE claim_token='attempt'",
+      )
+      .run();
+    const events: Readonly<Record<string, unknown>>[] = [];
+    const controller = fixture({
+      options: {
+        ...controllerCallbacks(repositories),
+        logAttemptEvent: (event, fields) => {
+          if (event !== "compute_attempt_first_failure") return;
+          events.push(fields);
+          repositories.recordRemoteAttemptFirstFailure(
+            fields.jobId as string,
+            fields.attemptId as string,
+            fields.phase,
+            fields.reason,
+          );
+        },
+      },
+    });
+    const source: RemoteReviewComputeInput["source"] = {
+      attemptId: "attempt",
+      generationId: "generation",
+      gitDir: "/not-used",
+      graph: { headSha: "1".repeat(40), baseSha: "2".repeat(40), mergeBaseSha: "1".repeat(40) },
+    };
+    const input = computeInput(source);
+    const reason =
+      scenario === "missing_session"
+        ? "assignment_unavailable"
+        : scenario === "incompatible"
+          ? "assignment_incompatible"
+          : "descriptor_failed";
+    const rows = () => database.sqlite.query("SELECT run_id,stage,reason FROM remote_attempt_first_failures").all();
+    try {
+      if (scenario !== "missing_session") {
+        await controller.manager.poll();
+        await until(
+          () =>
+            repositories.computeEnvironments.get("remote")?.diagnostic ===
+            "Draining executions from the previous configuration",
+        );
+      }
+      const failing =
+        scenario === "incompatible"
+          ? { ...input, preset: "private arbitrary preset" }
+          : scenario === "invalid_descriptor"
+            ? { ...input, headSha: "private arbitrary descriptor" }
+            : input;
+      const promise = controller.manager.execute(failing);
+      // The durable first failure is written synchronously before execute rejects.
+      expect(rows()).toEqual([{ run_id: "attempt", stage: "unknown", reason }]);
+      await expect(promise).rejects.toBeInstanceOf(RemoteReviewPreparationError);
+      expect(events).toHaveLength(1);
+      expect(JSON.stringify(rows())).not.toContain("private arbitrary");
+      expect(database.sqlite.query("SELECT state,claim_token FROM review_jobs WHERE id='job'").get()).toEqual({
+        state: "RUNNING",
+        claim_token: "attempt",
+      });
+      expect(
+        database.sqlite.query("SELECT state FROM compute_environment_reservations WHERE claim_token='attempt'").get(),
+      ).toEqual({ state: "RESERVED" });
+      await expect(
+        controller.manager.execute({ ...input, signal: AbortSignal.abort("private stale diagnostic") }),
+      ).rejects.toBeInstanceOf(RemoteReviewPreparationError);
+      expect(rows()).toEqual([{ run_id: "attempt", stage: "unknown", reason }]);
+      expect(JSON.stringify(rows())).not.toContain("private stale diagnostic");
+      // The storage callback cannot attach a late failure to a replaced claim.
+      database.sqlite.query("UPDATE review_jobs SET claim_token='replacement' WHERE id='job'").run();
+      expect(repositories.recordRemoteAttemptFirstFailure("job", "attempt", "inventory", "claim_lost")).toBeFalse();
+      expect(rows()).toEqual([{ run_id: "attempt", stage: "unknown", reason }]);
+    } finally {
+      await controller.manager.stop();
+      database.close();
+    }
+  });
+}
+
+test("early execute failure cannot persist against a replaced claim", async () => {
+  const database = new ParangDatabase(":memory:");
+  const repositories = seedControllerAttempt(database, descriptorDigest, false);
+  database.sqlite
+    .query(
+      "UPDATE compute_environment_reservations SET state='RESERVED',descriptor_digest=NULL WHERE claim_token='attempt'",
+    )
+    .run();
+  database.sqlite.query("UPDATE review_jobs SET claim_token='replacement' WHERE id='job'").run();
+  const recorded: boolean[] = [];
+  const controller = fixture({
+    options: {
+      ...controllerCallbacks(repositories),
+      logAttemptEvent: (event, fields) => {
+        if (event === "compute_attempt_first_failure")
+          recorded.push(
+            repositories.recordRemoteAttemptFirstFailure(
+              fields.jobId as string,
+              fields.attemptId as string,
+              fields.phase,
+              fields.reason,
+            ),
+          );
+      },
+    },
+  });
+  const source: RemoteReviewComputeInput["source"] = {
+    attemptId: "attempt",
+    generationId: "generation",
+    gitDir: "/not-used",
+    graph: { headSha: "1".repeat(40), baseSha: "2".repeat(40), mergeBaseSha: "1".repeat(40) },
+  };
+  try {
+    await expect(controller.manager.execute(computeInput(source))).rejects.toBeInstanceOf(RemoteReviewPreparationError);
+    expect(recorded).toEqual([false]);
+    expect(database.sqlite.query("SELECT * FROM remote_attempt_first_failures").all()).toEqual([]);
+    expect(database.sqlite.query("SELECT claim_token FROM review_jobs WHERE id='job'").get()).toEqual({
+      claim_token: "replacement",
+    });
+  } finally {
+    await controller.manager.stop();
+    database.close();
+  }
+});
 
 const checkoutBlock = {
   schemaVersion: 1 as const,

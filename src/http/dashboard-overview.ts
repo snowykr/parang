@@ -102,6 +102,13 @@ function renderTypedCard(item, openNotices) {
     el.append(detail);
   }
 
+  if ((item.kind === 'QUEUED' || inactive) && item.firstFailure) {
+    const firstFailure = document.createElement('p');
+    firstFailure.className = 'card-reason';
+    firstFailure.textContent = 'First failure: ' + item.firstFailure.stage + ' · ' + item.firstFailure.reason;
+    el.append(firstFailure);
+  }
+
   const updated = uiTime(item.updatedAt, { relative: true });
   const submitted = item.kind === 'COMPLETED' ? uiTime(item.submittedAt) : null;
   if (updated || submitted) {

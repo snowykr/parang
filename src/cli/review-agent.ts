@@ -357,6 +357,7 @@ export async function runReviewAgent(args: readonly string[]): Promise<number> {
     const settings = await prepare(roots, release.fd);
     const agentId = await identity(runtimeRoot);
     const runtimeVersion = parangVersion();
+    const capabilities = [...COMPUTE_REQUIRED_CAPABILITIES, "admission-fence-v1"];
     if (command !== "serve") {
       process.stdout.write(
         `${JSON.stringify({
@@ -369,7 +370,7 @@ export async function runReviewAgent(args: readonly string[]): Promise<number> {
           sdkVersion: COMPUTE_SDK_VERSION,
           policyDigest: gjcReviewPolicyDigest(),
           presets: [settings.preset],
-          capabilities: COMPUTE_REQUIRED_CAPABILITIES,
+          capabilities,
         })}\n`,
       );
       return 0;
@@ -399,11 +400,12 @@ export async function runReviewAgent(args: readonly string[]): Promise<number> {
       policyDigest: gjcReviewPolicyDigest(),
       runtimeDigest: computeRuntimeDigest(runtimeVersion, COMPUTE_SDK_VERSION),
       presets: [settings.preset],
-      capabilities: COMPUTE_REQUIRED_CAPABILITIES,
+      capabilities,
       laneLimit: 32,
       execute: backend.execute,
       supervisorAlive: backend.supervisorAlive,
       recoverDrainProof: backend.recoverDrainProof,
+      recoverNoStartFence: backend.recoverNoStartFence,
       fenceNoStart: backend.fenceNoStart,
       cancelUnknown: backend.cancelUnknown,
     });

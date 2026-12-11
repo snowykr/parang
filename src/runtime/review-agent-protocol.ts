@@ -80,6 +80,30 @@ export function parseReviewAgentDrainReceipt(value: unknown): ReviewAgentDrainRe
   member(receipt.evidence, ["supervisor_drained", "not_started"]);
   return value as ReviewAgentDrainReceipt;
 }
+export interface ReviewAgentAdmissionReceipt extends AttemptIdentity {
+  readonly environmentId: string;
+  readonly agentId: string;
+  readonly agentIncarnation: string;
+  readonly decision: "admitted" | "never_admit";
+  readonly closedNoResult: boolean;
+}
+export function parseReviewAgentAdmissionReceipt(value: unknown): ReviewAgentAdmissionReceipt {
+  const receipt = object(value, [
+    "attemptId",
+    "descriptorDigest",
+    "environmentId",
+    "agentId",
+    "agentIncarnation",
+    "decision",
+    "closedNoResult",
+  ]);
+  for (const key of ["attemptId", "environmentId", "agentId", "agentIncarnation"]) identity(receipt[key]);
+  digest(receipt.descriptorDigest);
+  member(receipt.decision, ["admitted", "never_admit"]);
+  if (typeof receipt.closedNoResult !== "boolean" || (receipt.closedNoResult && receipt.decision !== "never_admit"))
+    fail("Invalid admission closure");
+  return value as ReviewAgentAdmissionReceipt;
+}
 export type ReviewAgentCancelUnknownIdentity = Omit<ReviewAgentDrainReceipt, "evidence">;
 type Versioned<T> = Readonly<T & { version: 1 }>;
 export interface ReviewWorktreeIdentity extends AttemptIdentity {
@@ -177,13 +201,14 @@ export type ReviewAgentMessage =
       }
     >
   | Versioned<AttemptIdentity & { type: "result_ack"; resultDigest: string }>
-  | Versioned<{ type: "reconcile"; attempts: readonly AttemptIdentity[] }>
+  | Versioned<{ type: "reconcile"; attempts: readonly AttemptIdentity[]; admissionFence?: true }>
   | Versioned<{
       type: "reconcile_ack";
       attempts: readonly (AttemptIdentity & {
         state: ReviewAgentAttemptState | "unknown";
         resultDigest: string | null;
         drainReceipt?: ReviewAgentDrainReceipt;
+        admissionReceipt?: ReviewAgentAdmissionReceipt;
       })[];
     }>;
 
@@ -535,7 +560,13 @@ export function parseReviewAgentMessage(value: unknown): ReviewAgentMessage {
       break;
     case "reconcile":
     case "reconcile_ack": {
-      object(record, [...base, "attempts"]);
+      object(record, [
+        ...base,
+        "attempts",
+        ...(record.type === "reconcile" && Object.hasOwn(record, "admissionFence") ? ["admissionFence"] : []),
+      ]);
+      if (Object.hasOwn(record, "admissionFence") && record.admissionFence !== true)
+        fail("Invalid admission fence opt-in");
       if (!Array.isArray(record.attempts) || record.attempts.length > REVIEW_AGENT_MAX_RECONCILE_ATTEMPTS)
         fail("Oversized reconciliation page");
       const seen = new Set<string>();
@@ -552,6 +583,9 @@ export function parseReviewAgentMessage(value: unknown): ReviewAgentMessage {
                 ...(item !== null && typeof item === "object" && Object.hasOwn(item, "drainReceipt")
                   ? ["drainReceipt"]
                   : []),
+                ...(item !== null && typeof item === "object" && Object.hasOwn(item, "admissionReceipt")
+                  ? ["admissionReceipt"]
+                  : []),
               ],
         );
         identity(entry.attemptId);
@@ -562,6 +596,27 @@ export function parseReviewAgentMessage(value: unknown): ReviewAgentMessage {
           member(entry.state, [...states, "unknown"]);
           if (entry.resultDigest !== null) digest(entry.resultDigest);
           if (entry.state === "unknown" && entry.resultDigest !== null) fail("Unknown attempt cannot have a result");
+          if (Object.hasOwn(entry, "admissionReceipt")) {
+            const receipt = parseReviewAgentAdmissionReceipt(entry.admissionReceipt);
+            if (
+              receipt.attemptId !== entry.attemptId ||
+              receipt.descriptorDigest !== entry.descriptorDigest ||
+              entry.state === "unknown"
+            )
+              fail("Admission receipt conflicts with attempt");
+            if (receipt.closedNoResult) {
+              if (entry.state !== "drained" || entry.resultDigest !== null || !Object.hasOwn(entry, "drainReceipt"))
+                fail("Closed no-result requires drain and no result");
+              const drain = parseReviewAgentDrainReceipt(entry.drainReceipt);
+              if (
+                ["attemptId", "descriptorDigest", "environmentId", "agentId", "agentIncarnation"].some(
+                  (key) =>
+                    receipt[key as keyof ReviewAgentAdmissionReceipt] !== drain[key as keyof ReviewAgentDrainReceipt],
+                )
+              )
+                fail("Admission and drain owners conflict");
+            }
+          }
           if (Object.hasOwn(entry, "drainReceipt")) {
             const receipt = parseReviewAgentDrainReceipt(entry.drainReceipt);
             if (

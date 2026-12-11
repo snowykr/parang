@@ -22,6 +22,69 @@ function row(overrides: Partial<DashboardReviewExecution>): DashboardReviewExecu
   return { ...execution, ...overrides };
 }
 
+test("first failure is independent of disposition on board cards and execution history", async () => {
+  const app = await createDashboardApp();
+  const ready = app.preview.state.cards.find((card) => card.kind === "QUEUED" && card.gate.kind === "NONE");
+  const inactive = app.preview.state.cards.find((card) => card.kind === "INACTIVE" && card.tag === "FAILED");
+  if (!ready || !inactive) throw new Error("Missing board fixtures");
+  const firstFailure = { stage: "source_ack", reason: "source_response_timeout" };
+  app.client.drawCards({
+    ...emptyDashboardStatus,
+    cards: [
+      { ...ready, firstFailure },
+      { ...inactive, firstFailure },
+    ],
+  });
+  const cards = [...app.document.querySelectorAll("#board .card")];
+  expect(cards).toHaveLength(2);
+  for (const card of cards) expect(card.textContent).toContain("First failure: source_ack · source_response_timeout");
+  expect(cards.some((card) => card.textContent?.includes("Ready"))).toBeTrue();
+  expect(cards.some((card) => card.textContent?.includes("FAILED"))).toBeTrue();
+  app.client.drawCards({ ...emptyDashboardStatus, cards: [ready, inactive] });
+  for (const card of app.document.querySelectorAll("#board .card"))
+    expect(card.textContent).not.toContain("First failure:");
+  expect(
+    [...app.document.querySelectorAll("#board .card")]
+      .find((card) => card.textContent?.includes("Ready"))
+      ?.querySelector(".card-reason"),
+  ).toBeNull();
+  const table = app.client.renderExecutionTable([
+    row({ state: "FAILED", summary: "Final failure.", firstFailure }),
+    row({ jobId: "recovered", state: "COMPLETED", summary: "Review completed after a failure.", firstFailure }),
+    row({ jobId: "older", state: "COMPLETED", summary: "Review completed." }),
+    row({ jobId: "local", environmentId: "local", state: "FAILED", summary: "Local failure." }),
+    row({ jobId: "running", state: "RUNNING", summary: "Review in progress." }),
+    row({ jobId: "blocked", state: "BLOCKED", summary: "Checkout blocked." }),
+    row({ jobId: "cancelled", state: "CANCELLED", summary: "Review cancelled." }),
+    row({ jobId: "bounded", state: "FAILED", firstFailure: { stage: "unknown", reason: "other_failure" } }),
+  ]);
+  const rows = table.querySelectorAll("tbody tr");
+  expect(rows[0]?.textContent).toContain("Final failure.");
+  expect(rows[0]?.textContent).toContain("First failure: source_ack · source_response_timeout");
+  expect(rows[1]?.textContent).toContain("Review completed after a failure.");
+  expect(rows[1]?.textContent).toContain("Completed");
+  expect(rows[1]?.textContent).toContain("First failure: source_ack · source_response_timeout");
+  for (const row of [...rows].slice(2, 7)) expect(row.textContent).not.toContain("First failure:");
+  expect(rows[7]?.textContent).toContain("First failure: unknown · other_failure");
+});
+
+test("sessions API projects only the first failure stage and reason for each attempt", async () => {
+  const firstFailure = { stage: "source_ack", reason: "source_response_timeout", secret: "private" };
+  const controls: DashboardControl = {
+    status: () => emptyDashboardStatus,
+    setPriority: () => "updated",
+    cancel: async () => "cancelled",
+    dismissMerged: () => "dismissed",
+    sessions: { list: () => [row({ firstFailure }), row({ jobId: "older" })] },
+  };
+  const response = await createDashboardHandler({ controls })(new Request("http://localhost/dashboard/api/sessions"));
+  expect(response.status).toBe(200);
+  const sessions = await response.json();
+  expect(sessions[0].firstFailure).toEqual({ stage: "source_ack", reason: "source_response_timeout" });
+  expect(sessions[1].firstFailure).toBeUndefined();
+  expect(JSON.stringify(sessions)).not.toContain("private");
+});
+
 test("checkout BLOCKED execution is neither failed nor cancelled and never displays a verdict", async () => {
   const app = await createDashboardApp();
   const table = app.client.renderExecutionTable([

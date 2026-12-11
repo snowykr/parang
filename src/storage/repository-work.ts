@@ -92,7 +92,7 @@ import {
   UnresolvedPostSettleError,
   WAITING_MERGEABILITY_MAX_AGE_MS,
 } from "./repository-types.js";
-import { checkoutPolicyBlockCustodySql } from "./schema.js";
+import { checkoutPolicyBlockCustodySql, REMOTE_FAILURE_REASONS, REMOTE_FAILURE_STAGES } from "./schema.js";
 
 export type NegativeComputeOutcome =
   | { readonly kind: "checkout_policy_blocked"; readonly checkoutPolicyBlock: CheckoutPolicyBlock }
@@ -306,6 +306,8 @@ type DashboardJobRow = {
   publication_state: PublicationIntentState | null;
 };
 type DashboardReviewExecutionRow = {
+  first_failure_stage: string | null;
+  first_failure_reason: string | null;
   job_id: string;
   environment_id: string | null;
   environment_label: string | null;
@@ -331,6 +333,8 @@ type DashboardReviewExecutionRow = {
  */
 const RATE_LIMIT_DEFERRAL_CODES: readonly string[] = ["github_rate_limited", "github_identity_unavailable"];
 type DashboardCardJobRow = {
+  first_failure_stage: string | null;
+  first_failure_reason: string | null;
   checkout_policy_blocked: number;
   blocked_checkout_policy_digest: string | null;
   blocked_notice_state: CheckoutPolicyNoticeState | null;
@@ -778,6 +782,7 @@ const DASHBOARD_EXECUTION_DIAGNOSES = new Map<string, string>([
     "controller_repository_cache_held",
     "Another attempt left the repository cache held by an unresolved native writer. This review waits for the review worker to restart.",
   ],
+  ["remote_prestart_retry_exhausted", "Remote infrastructure failed repeatedly before review execution was admitted."],
   ["remote_not_started", "The remote attempt ended without starting a supervised process or producing a result."],
   ["remote_drained_without_result", "The remote supervisor drained without a review result."],
   ["lease_expired", "Worker lease expired before review execution completed."],
@@ -2771,6 +2776,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       jobs.head_sha, jobs.base_sha, jobs.review_config_id, jobs.state, jobs.priority,
       jobs.requested_at, jobs.started_at, jobs.finished_at, jobs.error,
       card_run.started_at AS run_started_at, card_run.finished_at AS run_finished_at,
+      first_failure.stage AS first_failure_stage, first_failure.reason AS first_failure_reason,
       jobs.completion_code, jobs.retry_not_before, jobs.evidence_epoch,
       jobs.request_epoch, jobs.ci_fingerprint, jobs.policy_digest, jobs.observed_description_digest, jobs.projection_digest, jobs.ci_snapshot_id, jobs.request_authority,
       jobs.claim_token, jobs.lease_expires_at,
@@ -2834,6 +2840,7 @@ export class RepositoryWork extends RepositoryLifecycle {
             OR (jobs.state <> 'RUNNING' AND julianday(runs.started_at) >= julianday(jobs.requested_at)))
         ORDER BY runs.attempt DESC LIMIT 1
       )
+      LEFT JOIN remote_attempt_first_failures AS first_failure ON first_failure.run_id = card_run.id
       -- For a running job, card_run already matches the claim and both epochs.
       -- The reservation identifies placement before native execution starts.
       LEFT JOIN compute_environment_reservations AS placement
@@ -3178,6 +3185,9 @@ export class RepositoryWork extends RepositoryLifecycle {
         ...(job.evidence_epoch === null ? {} : { evidenceEpoch: job.evidence_epoch }),
         ...actionFields(job),
         ...(job.publication_state === null ? {} : { publicationState: job.publication_state }),
+        ...(job.first_failure_stage === null || job.first_failure_reason === null
+          ? {}
+          : { firstFailure: { stage: job.first_failure_stage, reason: job.first_failure_reason } }),
         ...(job.error === null ? {} : { error: job.error }),
       };
     };
@@ -3233,6 +3243,9 @@ export class RepositoryWork extends RepositoryLifecycle {
         ...(job.request_epoch === null ? {} : { requestEpoch: job.request_epoch }),
         ...(job.evidence_epoch === null ? {} : { evidenceEpoch: job.evidence_epoch }),
         ...actionFields(job),
+        ...(job.first_failure_stage === null || job.first_failure_reason === null
+          ? {}
+          : { firstFailure: { stage: job.first_failure_stage, reason: job.first_failure_reason } }),
         ...(job.checkout_policy_blocked === 1 || job.error === null ? {} : { error: job.error }),
         ...(job.publication_state === null ? {} : { publicationState: job.publication_state }),
       };
@@ -4831,6 +4844,29 @@ export class RepositoryWork extends RepositoryLifecycle {
       .run(reason, timestamp, timestamp, id);
   }
 
+  /** Record only fixed controller-authored codes against the exact run, once. */
+  recordRemoteAttemptFirstFailure(jobId: string, runId: string, phase: unknown, reason: unknown): boolean {
+    const stage =
+      typeof phase === "string" && (REMOTE_FAILURE_STAGES as readonly string[]).includes(phase) ? phase : "unknown";
+    const safeReason =
+      typeof reason === "string" && (REMOTE_FAILURE_REASONS as readonly string[]).includes(reason)
+        ? reason
+        : "other_failure";
+    return (
+      this.database.sqlite
+        .query(`INSERT INTO remote_attempt_first_failures (run_id, stage, reason, recorded_at)
+      SELECT runs.id, ?, ?, ? FROM review_runs runs
+      JOIN compute_environment_reservations reservation ON reservation.claim_token = runs.id AND reservation.job_id = runs.job_id
+      JOIN review_jobs job ON job.id = runs.job_id AND job.claim_token = runs.id
+        AND job.state = 'RUNNING' AND runs.state = 'RUNNING'
+        AND job.evidence_epoch IS runs.evidence_epoch AND job.request_epoch IS runs.request_epoch
+        AND job.ci_fingerprint IS runs.ci_fingerprint
+      WHERE runs.id = ? AND runs.job_id = ? AND reservation.environment_id <> 'local'
+        AND NOT EXISTS (SELECT 1 FROM remote_attempt_first_failures WHERE run_id = runs.id)`)
+        .run(stage, safeReason, now(), runId, jobId).changes === 1
+    );
+  }
+
   /** Actual durable attempts, independent of controller sessions and mutable review snapshots. */
   dashboardReviewExecutions(): readonly DashboardReviewExecution[] {
     const rows = this.database.sqlite
@@ -4844,6 +4880,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         runs.attempt, CASE WHEN ${publicCheckoutPolicyBlockedRunSql("runs")} THEN 'BLOCKED' ELSE runs.state END AS state,
         runs.started_at, runs.finished_at,
         runs.outcome_kind, runs.outcome_code, runs.error, runs.detail_json,
+        first_failure.stage AS first_failure_stage, first_failure.reason AS first_failure_reason,
         CASE WHEN runs.state = 'RUNNING' AND jobs.state = 'RUNNING'
           AND runs.id = jobs.claim_token AND runs.evidence_epoch = jobs.evidence_epoch
           AND runs.request_epoch IS jobs.request_epoch AND runs.ci_fingerprint IS jobs.ci_fingerprint
@@ -4853,6 +4890,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       JOIN repositories ON repositories.id = jobs.repository_id
       LEFT JOIN review_checkout_policy_blocks_v1 AS blocked_history ON blocked_history.run_id = runs.id
       LEFT JOIN compute_environments AS environments ON environments.id = runs.environment_id
+      LEFT JOIN remote_attempt_first_failures AS first_failure ON first_failure.run_id = runs.id
       ORDER BY CASE runs.state WHEN 'RUNNING' THEN 0 ELSE 1 END,
         runs.started_at DESC, runs.job_id, runs.attempt DESC
       LIMIT ${DASHBOARD_JOB_LIMIT}`)
@@ -4882,6 +4920,9 @@ export class RepositoryWork extends RepositoryLifecycle {
         startedAt: row.started_at,
         ...(row.finished_at === null ? {} : { finishedAt: row.finished_at }),
         cancellable: row.cancellable === 1,
+        ...(row.first_failure_stage === null || row.first_failure_reason === null
+          ? {}
+          : { firstFailure: { stage: row.first_failure_stage, reason: row.first_failure_reason } }),
         ...dashboardExecutionDiagnosis(row),
         ...(result === undefined ? {} : { result, summary: "Review submitted to GitHub." }),
       };
@@ -7367,7 +7408,12 @@ export class RepositoryWork extends RepositoryLifecycle {
         if (existing.state === "QUEUED") {
           this.database.sqlite
             .query(
-              "UPDATE review_jobs SET ci_snapshot_id = ?, ci_fingerprint = ?, retry_not_before = NULL WHERE id = ? AND state = 'QUEUED'",
+              `UPDATE review_jobs SET ci_snapshot_id = ?, ci_fingerprint = ?, retry_not_before = CASE
+                WHEN completion_code IN ('remote_not_started','remote_drained_without_result') AND EXISTS (
+                  SELECT 1 FROM remote_prestart_admission_receipts receipt JOIN review_runs run ON run.id=receipt.claim_token
+                  WHERE run.job_id=review_jobs.id AND run.evidence_epoch IS review_jobs.evidence_epoch
+                    AND run.request_epoch IS review_jobs.request_epoch
+                ) THEN retry_not_before ELSE NULL END WHERE id = ? AND state = 'QUEUED'`,
             )
             .run(snapshotId ?? current.id, fingerprint, existing.id);
         }
@@ -7721,6 +7767,33 @@ export class RepositoryWork extends RepositoryLifecycle {
           },
           job.authorization_id,
         );
+        // A no-start retry belongs to the exact authority that earned its
+        // infra budget. A newer CI snapshot is not permission to rewrite that
+        // authority at claim time; ordinary rediscovery may admit it separately.
+        const pendingPrestart =
+          job.completion_code === "remote_not_started" || job.completion_code === "remote_drained_without_result"
+            ? this.database.sqlite
+                .query<{ ci_fingerprint: string | null }, [string, string | null, string | null]>(
+                  `SELECT run.ci_fingerprint FROM remote_prestart_admission_receipts receipt
+                 JOIN review_runs run ON run.id=receipt.claim_token
+                 WHERE run.job_id=? AND run.evidence_epoch IS ? AND run.request_epoch IS ?
+                 ORDER BY run.attempt DESC LIMIT 1`,
+                )
+                .get(job.id, job.evidence_epoch ?? null, job.request_epoch ?? null)
+            : null;
+        if (
+          pendingPrestart &&
+          (job.evidence_epoch !== epoch.digest || pendingPrestart.ci_fingerprint !== job.authorization_fingerprint)
+        ) {
+          this.database.sqlite
+            .query(`UPDATE review_jobs SET state='CANCELLED',finished_at=?,
+            error='superseded_evidence_epoch',completion_code='superseded_evidence_epoch',retry_not_before=NULL
+            WHERE id=? AND state='QUEUED'`)
+            .run(timestamp, job.id);
+          // Restart the scan on the next poll: deleting from a paginated result
+          // while iterating would otherwise skip the next candidate.
+          return null;
+        }
         const publicationOnly = job.evidence_epoch === epoch.digest && this.hasRecoverableSealedReview(job.id);
         const environments = preparingRepositories.has(job.repository_id)
           ? eligible.filter((environment) => environment.id === "local")
@@ -7881,7 +7954,7 @@ export class RepositoryWork extends RepositoryLifecycle {
   }
 
   /** Terminalize the exact current claim only on positive physical termination and no-result evidence. */
-  convergeRemoteReviewDrain(input: RemoteReviewDrainConvergence): boolean {
+  convergeRemoteReviewDrain(input: RemoteReviewDrainConvergence, observedPhase?: string): boolean {
     if (
       input.attemptId !== input.claimToken ||
       input.environmentId === "local" ||
@@ -7889,7 +7962,18 @@ export class RepositoryWork extends RepositoryLifecycle {
       (input.evidence !== "not_started" && input.evidence !== "supervisor_drained")
     )
       return false;
-    const { jobId, claimToken, evidence } = input;
+    const { jobId, claimToken, evidence, admissionReceipt } = input;
+    if (
+      admissionReceipt &&
+      (admissionReceipt.attemptId !== claimToken ||
+        admissionReceipt.descriptorDigest !== input.descriptorDigest ||
+        admissionReceipt.environmentId !== input.environmentId ||
+        admissionReceipt.agentId !== input.agentId ||
+        admissionReceipt.agentIncarnation !== input.agentIncarnation ||
+        (admissionReceipt.decision !== "admitted" && admissionReceipt.decision !== "never_admit") ||
+        typeof admissionReceipt.closedNoResult !== "boolean")
+    )
+      return false;
     const code = evidence === "not_started" ? "remote_not_started" : "remote_drained_without_result";
     return this.database.transaction(() => {
       const exact = this.database.sqlite
@@ -7914,10 +7998,96 @@ export class RepositoryWork extends RepositoryLifecycle {
         return this.computeEnvironments.recordReservationDrain(claimToken, input);
       if (exact.job_state !== "RUNNING" || exact.job_claim !== claimToken || exact.run_state !== "RUNNING")
         return false;
-      // Expiry does not prevent revoking an otherwise-current claim: this transition
-      // cannot renew it, reuse its seal, queue a retry, or give authority to a successor.
+      const prestart = admissionReceipt?.decision === "never_admit" && admissionReceipt.closedNoResult;
+      if (prestart && this.hasRecoverableSealedReview(jobId)) return false;
+      // A positive admission receipt is independent of physical drain. Contradictory
+      // controller start evidence must never be promoted into a retry.
+      const eligible =
+        prestart &&
+        this.database.sqlite
+          .query(`SELECT 1 FROM review_jobs j
+        JOIN repositories repo ON repo.id=j.repository_id
+        JOIN compute_environment_reservations r ON r.claim_token=j.claim_token
+        JOIN review_runs run ON run.id=r.claim_token
+        JOIN ci_snapshots ci ON ci.rowid=(SELECT max(latest.rowid) FROM ci_snapshots latest
+          WHERE latest.repository_id=j.repository_id AND latest.pull_request_number=j.pull_request_number)
+        WHERE j.id=? AND r.started_at IS NULL AND j.lease_expires_at>?
+          AND lower(ci.head_sha)=lower(j.head_sha) AND ci.authorization_fingerprint IS NOT NULL
+          AND ci.authorization_fingerprint IS j.ci_fingerprint
+          AND (j.request_authority='manual' OR (ci.running=0 AND (repo.require_passed_ci=0 OR ci.status='PASSED')))
+          AND (j.request_authority='manual' OR repo.require_passed_ci=0 OR
+            (ci.review_config_id IS repo.review_config_id AND ci.policy_digest IS repo.policy_digest))
+          AND NOT EXISTS (SELECT 1 FROM remote_worktree_custody custody WHERE custody.claim_token=r.claim_token
+            AND custody.state<>'RECLAIMED')
+          AND repo.review_config_id IS NOT NULL AND repo.review_config_id=j.review_config_id
+          AND repo.policy_digest IS NOT NULL AND repo.policy_digest=j.policy_digest
+          AND NOT EXISTS (SELECT 1 FROM review_requests req WHERE req.repository_id=j.repository_id
+            AND req.pull_request_number=j.pull_request_number AND j.request_authority<>'manual'
+            AND (req.cleared_at IS NOT NULL OR req.request_epoch IS NOT j.request_epoch
+              OR req.request_authority IS NOT j.request_authority OR lower(req.head_sha)<>lower(j.head_sha)))
+          AND NOT EXISTS (SELECT 1 FROM review_requests req WHERE req.repository_id=j.repository_id
+            AND req.pull_request_number=j.pull_request_number AND j.request_authority='manual'
+            AND req.observed_at>run.started_at AND (req.request_epoch IS NOT j.request_epoch
+              OR req.request_authority IS NOT j.request_authority OR req.cleared_at IS NOT NULL
+              OR lower(req.head_sha)<>lower(j.head_sha)))
+          AND NOT EXISTS (SELECT 1 FROM review_description_snapshots d
+            WHERE d.rowid=(SELECT latest.rowid FROM review_description_snapshots latest
+              WHERE latest.repository_id=j.repository_id AND latest.pull_request_number=j.pull_request_number
+              ORDER BY latest.observed_at DESC,latest.rowid DESC LIMIT 1)
+              AND (lower(d.head_sha)<>lower(j.head_sha) OR lower(d.base_sha)<>lower(j.base_sha)
+                OR d.observed_description_digest IS NOT j.observed_description_digest
+                OR d.projection_digest IS NOT j.projection_digest))`)
+          .get(jobId, now()) !== null;
       if (!this.computeEnvironments.recordReservationDrain(claimToken, input)) return false;
+      // The receipt establishes this failure even when the in-memory task is gone.
+      // Commit it with the exact transition, preserving any earlier observation.
+      this.recordRemoteAttemptFirstFailure(
+        jobId,
+        claimToken,
+        observedPhase,
+        evidence === "not_started" ? "remote_not_started" : "remote_no_result",
+      );
       const timestamp = now();
+      if (eligible && admissionReceipt) {
+        const prior = this.database.sqlite
+          .query<{ count: number }, [string, string]>(`SELECT count(*) AS count
+          FROM remote_prestart_admission_receipts p JOIN review_runs prior ON prior.id=p.claim_token
+          JOIN review_runs current ON current.id=? AND current.job_id=prior.job_id
+          WHERE prior.job_id=? AND prior.evidence_epoch IS current.evidence_epoch
+            AND prior.request_epoch IS current.request_epoch AND prior.ci_fingerprint IS current.ci_fingerprint`)
+          .get(claimToken, jobId)!.count;
+        this.database.sqlite
+          .query("INSERT INTO remote_prestart_admission_receipts VALUES (?,?,?)")
+          .run(claimToken, canonicalizeJson(admissionReceipt), timestamp);
+        const delay = REMOTE_PREPARATION_RETRY_DELAYS_MS[prior];
+        const terminal = delay === undefined;
+        const disposition = terminal ? "remote_prestart_retry_exhausted" : code;
+        const updated = this.database.sqlite
+          .query(`UPDATE review_jobs SET state=?,started_at=CASE WHEN ? THEN started_at ELSE NULL END,
+          finished_at=?,error=?,completion_code=?,retry_not_before=?,heartbeat_at=NULL,lease_expires_at=NULL,claim_token=NULL
+          WHERE id=? AND state='RUNNING' AND claim_token=? RETURNING id`)
+          .get(
+            terminal ? "FAILED" : "QUEUED",
+            terminal ? 1 : 0,
+            terminal ? timestamp : null,
+            disposition,
+            disposition,
+            terminal ? null : leaseExpiry(delay, Date.parse(timestamp)),
+            jobId,
+            claimToken,
+          );
+        if (!updated) throw new Error("Remote prestart retry lost its exact job transition");
+        const run = this.database.sqlite
+          .query(`UPDATE review_runs SET state=?,finished_at=?,error=?,outcome_kind='runtime_failure',
+          outcome_code=?,phase='reconciliation' WHERE id=? AND job_id=? AND state='RUNNING' RETURNING id`)
+          .get(terminal ? "FAILED" : "CANCELLED", timestamp, code, code, claimToken, jobId);
+        if (!run) throw new Error("Remote prestart retry lost its exact run transition");
+        if (terminal) this.notifyReviewFailed(jobId, disposition, timestamp);
+        return true;
+      }
+      // Expiry permits terminalizing the exact claim, but without admission proof
+      // never grants a successor execution.
+
       const job = this.database.sqlite
         .query(`UPDATE review_jobs SET state='FAILED',finished_at=?,error=?,completion_code=?,retry_not_before=NULL,
         heartbeat_at=NULL,lease_expires_at=NULL,claim_token=NULL
