@@ -2032,7 +2032,19 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       if (held && root !== undefined) this.retainSourceHold(session, root);
       throw error;
     } finally {
-      if (!held && root !== undefined) await rm(root, { recursive: true, force: true });
+      if (!held && root !== undefined) {
+        try {
+          await rm(root, { recursive: true, force: true });
+        } catch {
+          this.options.logAttemptEvent?.("compute_source_cleanup_failed", {
+            attemptId: task.input.attemptId,
+            environmentId: task.input.environmentId,
+            attachment: session.attachment,
+            phase: task.phase,
+            stagingRoot: root,
+          });
+        }
+      }
     }
   }
   private retainSourceHold(session: Session, root: string): void {

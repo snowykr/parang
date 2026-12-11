@@ -580,9 +580,9 @@ export class ResidentReviewAgent {
             stage: "source_transfer",
             category: "io_failed",
           });
-          if (!run || !attempt) throw error;
-          this.failPreparation(run, message.attemptId, message.descriptorDigest);
-          this.sendPreparationFailure(socket, message.attemptId, message.descriptorDigest);
+          // A failed exclusive open may indicate an unowned existing path. Do
+          // not treat that ambiguity as an isolated, safely reclaimed spool.
+          throw error;
         }
         return;
       }

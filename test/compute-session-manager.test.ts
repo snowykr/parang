@@ -2,7 +2,7 @@ import { afterEach, expect, spyOn, test } from "bun:test";
 import { chmod, lstat, mkdtemp, readdir, rm } from "node:fs/promises";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { sha256Hex } from "../src/contracts/canonical.js";
 import {
   nativeAnalysisDigest,
@@ -25,7 +25,6 @@ import {
   RemoteReviewPreparationError,
 } from "../src/runtime/remote-review-compute.js";
 import { ResidentReviewAgent } from "../src/runtime/resident-review-agent.js";
-import { runReviewObjectGit } from "../src/runtime/review-object-transfer.js";
 import { REVIEW_AGENT_RESULT_RETENTION_MS, ReviewAgentJournal } from "../src/runtime/review-agent-journal.js";
 import {
   encodeReviewAgentFrame,
@@ -37,6 +36,7 @@ import {
   reviewAgentResultDigest,
   reviewAttemptDescriptorDigest,
 } from "../src/runtime/review-agent-protocol.js";
+import { runReviewObjectGit } from "../src/runtime/review-object-transfer.js";
 import type {
   ComputeEnvironment,
   ComputeEnvironmentObservation,
@@ -4468,18 +4468,23 @@ test("one lane's source ACK timeout does not detach another lane and replay star
   expect(JSON.stringify(events)).not.toContain("private abort text");
 });
 
-for (const fault of ["bundle creation", "source chunk write"] as const) {
+for (const fault of ["bundle creation", "bundle cleanup", "source chunk write"] as const) {
   test(`source isolation distinguishes ${fault} from a healthy sibling`, async () => {
     const events: { event: string; fields: Readonly<Record<string, unknown>> }[] = [];
     let injected = 0;
     let healthyDigest = "";
+    let retainedRoot: string | undefined;
     const f = fixture({
       options: {
         livenessTimeoutMs: 5_000,
         logAttemptEvent: (event, fields) => events.push({ event, fields }),
         sourceGit: async (gitDir, args) => {
-          if (fault === "bundle creation" && args[0] === "bundle" && args[1] === "create") {
+          if (fault !== "source chunk write" && args[0] === "bundle" && args[1] === "create") {
             injected++;
+            if (fault === "bundle cleanup") {
+              retainedRoot = dirname(dirname(args[2]!));
+              await chmod(retainedRoot, 0o500);
+            }
             throw new Error("private fixture bundle failure");
           }
           return runReviewObjectGit(gitDir, ...args);
@@ -4528,7 +4533,7 @@ for (const fault of ["bundle creation", "source chunk write"] as const) {
     f.registry.reserve();
     const failed = f.manager.execute(input);
     void failed.catch(() => {});
-    if (fault === "bundle creation") {
+    if (fault !== "source chunk write") {
       await expect(failed).rejects.toThrow("Controller source preparation failed");
       await until(() => reservation("attempt") === "CANCELLING");
       expect(transport.ended).toBeFalse();
@@ -4550,9 +4555,97 @@ for (const fault of ["bundle creation", "source chunk write"] as const) {
     expect(injected).toBe(1);
     expect(transport.messages.some((m) => m.type === "source_end")).toBeFalse();
     expect(JSON.stringify(events)).not.toContain("private fixture");
+    if (fault === "bundle cleanup") {
+      expect(events).toContainEqual(
+        expect.objectContaining({
+          event: "compute_source_cleanup_failed",
+          fields: expect.objectContaining({ attemptId: "attempt", stagingRoot: retainedRoot }),
+        }),
+      );
+      expect(await lstat(retainedRoot!)).toBeDefined();
+      await chmod(retainedRoot!, 0o700);
+      await rm(retainedRoot!, { recursive: true, force: true });
+    }
     await f.manager.stop();
   });
 }
+
+test("staging cleanup failure after start retains the running review and reports the root", async () => {
+  const events: { event: string; fields: Readonly<Record<string, unknown>> }[] = [];
+  let root = "";
+  let hash = "";
+  let digest = "";
+  const f = fixture({
+    options: {
+      logAttemptEvent: (event, fields) => events.push({ event, fields }),
+      sourceGit: async (gitDir, args) => {
+        const output = await runReviewObjectGit(gitDir, ...args);
+        if (args[0] === "bundle" && args[1] === "create") {
+          root = dirname(dirname(args[2]!));
+          await chmod(root, 0o500);
+        }
+        return output;
+      },
+    },
+    onMessage: (message, transport) => {
+      if (message.type === "reconcile") transport.emit({ version: 1, type: "reconcile_ack", attempts: [] });
+      if (message.type === "source_inventory")
+        transport.emit({
+          version: 1,
+          type: "source_inventory_ack",
+          attemptId: message.descriptor.attemptId,
+          descriptorDigest: message.descriptorDigest,
+          prerequisiteShas: [],
+          preparedSha256: null,
+        });
+      if (message.type === "source_begin") hash = message.sha256;
+      if (message.type === "source_end") transport.emit({ ...message, type: "source_ack", sha256: hash });
+      if (message.type === "start") {
+        digest = message.descriptorDigest;
+        transport.emit({
+          version: 1,
+          type: "start_ack",
+          attemptId: message.descriptor.attemptId,
+          descriptorDigest: digest,
+          state: "running",
+        });
+      }
+    },
+  });
+  try {
+    await f.manager.poll();
+    await until(() => f.registry.environment.status === "ready");
+    f.registry.reserve();
+    const completion = f.manager.execute(computeInput(await evidence()));
+    void completion.catch(() => {});
+    await until(() => events.some(({ event }) => event === "compute_source_cleanup_failed"));
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        event: "compute_source_cleanup_failed",
+        fields: expect.objectContaining({ stagingRoot: root }),
+      }),
+    );
+    expect(f.registry.reservations[0]!.state).toBe("RUNNING");
+    expect(f.transports[0]!.ended).toBeFalse();
+    expect(f.transports[0]!.messages.some((message) => message.type === "cancel")).toBeFalse();
+    f.transports[0]!.emit({
+      version: 1,
+      type: "result",
+      attemptId: "attempt",
+      descriptorDigest: digest,
+      agentIncarnation: "incarnation",
+      result,
+      resultDigest: reviewAgentResultDigest(result),
+    });
+    expect((await completion).kind).toBe("analysis_completed");
+  } finally {
+    if (root) {
+      await chmod(root, 0o700);
+      await rm(root, { recursive: true, force: true });
+    }
+    await f.manager.stop();
+  }
+});
 
 for (const scenario of ["unknown", "preparing", "unknown_after_heartbeat"] as const) {
   test(`same-owner reconnect distinguishes safe replay: ${scenario}`, async () => {

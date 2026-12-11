@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 import {
   chmod,
@@ -296,7 +296,7 @@ for (const rejectDiagnosticWrite of [false, true]) {
   });
 }
 
-test("a source spool open failure cancels only its preparation and preserves a peer", async () => {
+test("an ambiguous source spool collision closes the attachment without deleting the existing file", async () => {
   const f = await fixture(async () => ({ result: failedResult, drainProof: { notStarted: true } }), {
     laneLimit: 2,
     sourceInventory: async () => [],
@@ -304,22 +304,58 @@ test("a source spool open failure cancels only its preparation and preserves a p
     recoverDrainProof: (attempt) => drainReceipt(attempt, "not_started"),
   });
   const broken = descriptor();
-  const healthy = { ...descriptor(), attemptId: "claim-2", jobId: "job-2" };
-  const brokenIdentity = sendInventory(f.peer, broken);
+  sendInventory(f.peer, broken);
   await f.peer.next("source_inventory_ack");
-  const healthyIdentity = sendInventory(f.peer, healthy);
-  await f.peer.next("source_inventory_ack");
-  await writeFile(join(f.runtimeRoot, "transfers", `${broken.attemptId}.bundle`), "occupied");
+  const path = join(f.runtimeRoot, "transfers", `${broken.attemptId}.bundle`);
+  await writeFile(path, "occupied");
+  const closed = new Promise<void>((resolve) => f.peer.socket.once("close", resolve));
   sendBundle(f.peer, broken);
-  expect(await f.peer.next("cancel_ack")).toMatchObject({ ...brokenIdentity, state: "cancelling" });
+  await closed;
+  expect(await readFile(path, "utf8")).toBe("occupied");
+});
+
+test("owned source write failure drains, removes its spool, and releases its capacity", async () => {
+  const f = await fixture(async () => ({ result: failedResult, drainProof: { notStarted: true } }), {
+    laneLimit: 2,
+    sourceInventory: async () => [],
+    prepareSource: async () => {},
+    recoverDrainProof: (attempt) => drainReceipt(attempt, "not_started"),
+  });
+  const broken = descriptor();
+  const identity = sendInventory(f.peer, broken);
+  await f.peer.next("source_inventory_ack");
+  f.peer.send({ version: 1, type: "source_begin", ...identity, bytes: 3, sha256: sha256Hex("abc") });
+  const transfers = f.resident["transfers"];
+  for (let i = 0; i < 100 && !transfers.has(broken.attemptId); i++) await Bun.sleep(10);
+  const transfer = transfers.get(broken.attemptId);
+  expect(transfer).toBeDefined();
+  spyOn(transfer!.file, "writeFile").mockRejectedValueOnce(new Error("private write failure"));
+  f.peer.send({
+    version: 1,
+    type: "source_chunk",
+    ...identity,
+    offset: 0,
+    dataBase64: Buffer.from("abc").toString("base64"),
+  });
   let acknowledgement = await f.peer.next("cancel_ack");
   while (acknowledgement.state === "cancelling") acknowledgement = await f.peer.next("cancel_ack");
-  expect(acknowledgement).toMatchObject({ ...brokenIdentity, state: "drained" });
+  expect(acknowledgement).toMatchObject({ ...identity, state: "drained" });
+  const path = join(f.runtimeRoot, "transfers", `${broken.attemptId}.bundle`);
+  for (let i = 0; i < 100 && (await Bun.file(path).exists()); i++) await Bun.sleep(10);
+  expect(await Bun.file(path).exists()).toBeFalse();
+  const healthy = { ...descriptor(), attemptId: "claim-2", jobId: "job-2" };
+  const healthyIdentity = sendInventory(f.peer, healthy);
+  await f.peer.next("source_inventory_ack");
+  f.peer.send({
+    version: 1,
+    type: "source_begin",
+    ...healthyIdentity,
+    bytes: REVIEW_AGENT_MAX_SOURCE_BYTES,
+    sha256: "a".repeat(64),
+  });
+  for (let i = 0; i < 100 && !transfers.has(healthy.attemptId); i++) await Bun.sleep(10);
+  expect(transfers.has(healthy.attemptId)).toBeTrue();
   expect(f.peer.socket.destroyed).toBeFalse();
-  await transfer(f.peer, healthy);
-  f.peer.send({ version: 1, type: "start", descriptor: healthy, descriptorDigest: healthyIdentity.descriptorDigest });
-  expect(await f.peer.next("start_ack")).toMatchObject({ ...healthyIdentity, state: "running" });
-  expect(await f.peer.next("result")).toMatchObject(healthyIdentity);
 });
 
 test("preparing reserves once and only its first exact start launches", async () => {
