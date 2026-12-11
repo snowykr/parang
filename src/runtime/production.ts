@@ -13,6 +13,7 @@ import {
   type GhGateway,
   type OpenPullRequest,
   type PullRequestCheck,
+  type PullRequestData,
   type PullRequestReview,
   type PullRequestReviewRequest,
 } from "../github-user/gh-gateway.js";
@@ -1500,14 +1501,43 @@ async function createProductionRoleRuntime(
     try {
       if (repository.provider !== "github")
         throw new TypeError(`Unsupported production provider ${repository.provider}`);
-      const pr = await readGateway.getPullRequest({
-        owner: repository.owner,
-        repo: repository.name,
-        number: pullRequestNumber,
-      });
-      readBase = pr.baseRefOid;
-      options.repositories.recordPullRequestAuthor(repository.id, pullRequestNumber, pr.authorLogin);
-      if (pr.headRefOid.toLowerCase() !== headSha.toLowerCase()) {
+      const ref = { owner: repository.owner, repo: repository.name, number: pullRequestNumber };
+      const onBaseRead = (baseSha: string) => {
+        readBase = baseSha;
+      };
+      const recordAuthor = (initial: PullRequestData) =>
+        options.repositories.recordPullRequestAuthor(repository.id, pullRequestNumber, initial.authorLogin);
+      const matchesHead = (initial: PullRequestData) => initial.headRefOid.toLowerCase() === headSha.toLowerCase();
+      const isEligible = (initial: PullRequestData) => initial.state === "OPEN" && (!initial.isDraft || allowDraft);
+      // Keep the worker's admission recheck and injected gateway seams on their existing reads.
+      const readBracket = async () => {
+        let coherentAuthority: ReturnType<typeof captureQueuedCiRefreshAuthority>;
+        try {
+          return await readGateway.getPullRequestCiRefreshObservation?.(ref, headSha, {
+            enrichWithRestDiagnostics: repository.ciSource !== "graphql_status_check_rollup",
+            reuseNegativeDiagnostics: reuseNegativeCheckDiagnostics,
+            shouldObserveChecks: (initial) => {
+              recordAuthor(initial);
+              if (!matchesHead(initial) || !isEligible(initial)) return false;
+              // As in the separate coherent read, capture again after the initial await.
+              coherentAuthority = captureQueuedCiRefreshAuthority(repository, pullRequestNumber, headSha);
+              return true;
+            },
+            onBaseRead,
+            onCheckOutcome: (outcome) => options.metrics?.api("pr_check_observation", outcome),
+          });
+        } catch (error) {
+          fenceUnresolvedQueuedCiRefresh(coherentAuthority, error);
+          throw error;
+        }
+      };
+      const bracket = role === "control" && options.seams?.gateway === undefined ? await readBracket() : undefined;
+      const pr = bracket?.initial ?? (await readGateway.getPullRequest(ref));
+      if (bracket === undefined) {
+        onBaseRead(pr.baseRefOid);
+        recordAuthor(pr);
+      }
+      if (!matchesHead(pr)) {
         clearWaitingDisplay(displayAuthority, lifetimeMs);
         return undefined;
       }
@@ -1522,20 +1552,22 @@ async function createProductionRoleRuntime(
           endedPullRequest: await endedPullRequestObservation(readGateway, repository, pullRequestNumber, pr),
         };
       }
-      if (pr.state !== "OPEN" || (pr.isDraft && !allowDraft)) {
+      if (!isEligible(pr)) {
         clearWaitingDisplay(displayAuthority, lifetimeMs);
         return undefined;
       }
-      const coherent = await observeCoherentPullRequest(
-        readGateway,
-        repository,
-        pullRequestNumber,
-        headSha,
-        reuseNegativeCheckDiagnostics ? "reuse_negative" : "fresh",
-        (baseSha) => {
-          readBase = baseSha;
-        },
-      );
+      const coherent =
+        bracket === undefined
+          ? await observeCoherentPullRequest(
+              readGateway,
+              repository,
+              pullRequestNumber,
+              headSha,
+              reuseNegativeCheckDiagnostics ? "reuse_negative" : "fresh",
+              onBaseRead,
+            )
+          : bracket.coherent;
+      if (coherent === undefined) throw new Error("Eligible pull request is missing its coherent CI observation");
       const checks = coherent.checks.filter((check) => !isNeedsHuman(check));
       const observed = coherent.pullRequest;
       readBase = observed.baseRefOid;

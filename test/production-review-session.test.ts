@@ -8293,6 +8293,327 @@ test.each(
   }
 });
 
+async function ciRefreshBracketFixture(
+  database: ParangDatabase,
+  ciSource: NonNullable<RepositoryInput["ciSource"]> = "rest_check_runs",
+) {
+  const repositories = new Repositories(database);
+  markLocalReady(repositories);
+  const settings = { ...repository, ciSource, requirePassedCi: true, githubHost: "github.com" };
+  const configured = { ...settings, reviewConfigId: policyReviewConfigId(settings, "github.com") };
+  const requestedAt = "2026-12-01T00:00:00.000Z";
+  repositories.upsertRepository(configured);
+  repositories.upsertReviewRequest({
+    repositoryId: configured.id,
+    pullRequestNumber: 7,
+    headSha,
+    requestedAt,
+    requestEpoch: requestedAt,
+    source: "poll",
+    requestAuthority: "assignment",
+  });
+
+  const calls: string[] = [];
+  const remote = {
+    before: {} as Record<string, unknown>,
+    after: {} as Record<string, unknown>,
+    rollupHead: headSha,
+    rollupBase: baseSha,
+    failed: false,
+    awaitingApproval: false,
+    hasNextPage: false,
+    diagnosticRateLimited: false,
+    diagnosticSummary: null as string | null,
+    afterError: undefined as Error | undefined,
+    onInitialRead: undefined as (() => void) | undefined,
+  };
+  const result = (value: unknown) => ({ exitCode: 0, stdout: JSON.stringify(value), stderr: "" });
+  const runner: CommandRunner = async ({ args }) => {
+    const afterRollup = calls.includes("api graphql");
+    const command = args.slice(0, 2).join(" ");
+    calls.push(command);
+    switch (command) {
+      case "api user":
+        return result({ id: 101, login: "reviewer" });
+      case "pr view":
+        if (calls.length === 1) remote.onInitialRead?.();
+        if (afterRollup && remote.afterError) throw remote.afterError;
+        expect(args[2]).toBe("7");
+        return result({
+          ...pullRequest,
+          author: { login: pullRequest.authorLogin },
+          reviewRequests: [{ __typename: "User", login: "reviewer" }],
+          ...(afterRollup ? remote.after : remote.before),
+        });
+      case "api graphql": {
+        expect(args).toContain("number=7");
+        const build = { __typename: "StatusContext", context: "build", state: "SUCCESS", targetUrl: null };
+        const failedTest = {
+          __typename: "CheckRun",
+          databaseId: 1,
+          name: "test",
+          status: "COMPLETED",
+          conclusion: "FAILURE",
+          completedAt: requestedAt,
+          detailsUrl: null,
+          checkSuite: { workflowRun: null },
+        };
+        const commit = {
+          id: "commit-node-7",
+          oid: remote.rollupHead,
+          checkSuites: {
+            nodes: [{ status: "COMPLETED", conclusion: "ACTION_REQUIRED", checkRuns: { totalCount: 0 } }],
+          },
+          statusCheckRollup: {
+            contexts: {
+              pageInfo: { hasNextPage: remote.hasNextPage, endCursor: null },
+              nodes: remote.awaitingApproval ? [] : remote.failed ? [build, failedTest] : [build],
+            },
+          },
+        };
+        return result({
+          data: {
+            repository: {
+              pullRequest: {
+                headRefOid: remote.rollupHead,
+                baseRefOid: remote.rollupBase,
+                commits: { nodes: [{ commit }] },
+              },
+            },
+          },
+        });
+      }
+      case "api repos/acme/widget/check-runs/1":
+        if (remote.diagnosticRateLimited)
+          return { exitCode: 1, stdout: "", stderr: "HTTP 403: API rate limit exceeded; retry after 60" };
+        return result({
+          id: 1,
+          head_sha: headSha,
+          output: { summary: remote.diagnosticSummary, annotations_count: 0 },
+        });
+      case "api repos/acme/widget/pulls/7/reviews?per_page=100":
+        return result([
+          [
+            {
+              id: 1,
+              commit_id: headSha,
+              state: "CHANGES_REQUESTED",
+              user: { login: "reviewer" },
+              submitted_at: requestedAt,
+            },
+          ],
+        ]);
+      case "api repos/acme/widget/pulls/7":
+        return result({ commits: 1 });
+      case "api repos/acme/widget/pulls/7/commits?per_page=100":
+        return result([[{ sha: headSha }]]);
+      default:
+        throw new Error(`unexpected CI refresh command: ${args.join(" ")}`);
+    }
+  };
+  const runtime = await createProductionControlRuntime({
+    config: { providers: { github: {} } },
+    repositories,
+    runner,
+    environment: { PARANG_GITHUB_USER_TOKEN: "fixture-token" },
+  });
+  expect(calls).toEqual(["api user"]);
+  const refresh = (reuseNegativeCheckDiagnostics = false) => {
+    calls.length = 0;
+    return runtime.refreshCi(configured, 7, headSha, false, { reuseNegativeCheckDiagnostics });
+  };
+  return { calls, refresh, remote, repositories, requestedAt };
+}
+
+const ciRefreshBracketCalls = ["pr view", "api graphql", "pr view"];
+
+test.each([
+  "rest_check_runs",
+  "graphql_status_check_rollup",
+] as const)("exact refreshCi uses three GraphQL-related round trips in %s and preserves configured diagnostics", async (ciSource) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const { calls, refresh, remote, requestedAt } = await ciRefreshBracketFixture(database, ciSource);
+    await expect(refresh()).resolves.toMatchObject({
+      status: "PASSED",
+      headSha,
+      baseSha,
+      requestAuthority: "assignment",
+      requestEpoch: requestedAt,
+    });
+    expect(calls).toEqual(ciRefreshBracketCalls);
+
+    remote.failed = true;
+    remote.diagnosticSummary = "requires needs-human";
+    const rest = ciSource === "rest_check_runs";
+    await expect(refresh()).resolves.toMatchObject({
+      status: rest ? "PASSED" : "FAILED",
+      failedChecks: rest ? [] : [{ name: "test" }],
+    });
+    expect(calls).toEqual(
+      rest ? ["pr view", "api graphql", "api repos/acme/widget/check-runs/1", "pr view"] : ciRefreshBracketCalls,
+    );
+  } finally {
+    database.close();
+  }
+});
+
+test("exact refreshCi preserves negative diagnostic reuse and approval waiting", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const { calls, refresh, remote } = await ciRefreshBracketFixture(database);
+    remote.failed = true;
+    await expect(refresh()).resolves.toMatchObject({ status: "FAILED" });
+    expect(calls).toEqual(["pr view", "api graphql", "api repos/acme/widget/check-runs/1", "pr view"]);
+    await expect(refresh(true)).resolves.toMatchObject({ status: "FAILED" });
+    expect(calls).toEqual(ciRefreshBracketCalls);
+    remote.awaitingApproval = true;
+    await expect(refresh()).resolves.toMatchObject({ status: "PENDING", ciApprovalWaiting: true });
+    expect(calls).toEqual(ciRefreshBracketCalls);
+  } finally {
+    database.close();
+  }
+});
+
+test("exact refreshCi rejects an incomplete page and keeps the shared gate on a diagnostic rate limit", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const { calls, refresh, remote } = await ciRefreshBracketFixture(database);
+    remote.hasNextPage = true;
+    await expect(refresh()).rejects.toThrow("pagination cursor is missing");
+    expect(calls).toEqual(["pr view", "api graphql"]);
+    remote.hasNextPage = false;
+    remote.failed = true;
+    remote.diagnosticRateLimited = true;
+    await expect(refresh()).rejects.toBeInstanceOf(GhRateLimitedError);
+    expect(calls).toEqual(["pr view", "api graphql", "api repos/acme/widget/check-runs/1"]);
+    await expect(refresh()).rejects.toBeInstanceOf(GhRateLimitedError);
+    expect(calls).toEqual([]);
+  } finally {
+    database.close();
+  }
+});
+
+test.each([
+  false,
+  true,
+])("exact refreshCi clears an obsolete conflict without erasing a newer commit: %s", async (refreshDisplayDuringRead) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const { refresh, remote, repositories } = await ciRefreshBracketFixture(database);
+    const replacementBase = "d".repeat(40);
+    const commitConflict = (base: string) => {
+      const authority = repositories.captureWaitingMergeabilityAuthority(repository.id, 7, headSha);
+      if (!authority) throw new Error("expected waiting display authority");
+      expect(
+        repositories.commitWaitingMergeabilityIfCurrent(authority, {
+          headSha,
+          baseSha: base,
+          mergeability: "CONFLICTING",
+          observedAt: new Date().toISOString(),
+        }),
+      ).toBe("applied");
+    };
+    commitConflict(baseSha);
+    const readDisplay = () =>
+      database.sqlite.query("SELECT mergeability, base_sha FROM pull_request_mergeability_display_v1").get();
+    expect(readDisplay()).toEqual({ mergeability: "CONFLICTING", base_sha: baseSha });
+    remote.rollupBase = replacementBase;
+    remote.after = { baseRefOid: replacementBase };
+    if (refreshDisplayDuringRead) remote.onInitialRead = () => commitConflict(replacementBase);
+    await expect(refresh()).rejects.toMatchObject({ kind: "base_drift" });
+    expect(readDisplay()).toMatchObject(
+      refreshDisplayDuringRead ? { mergeability: "CONFLICTING", base_sha: replacementBase } : { mergeability: null },
+    );
+  } finally {
+    database.close();
+  }
+});
+
+test.each(["rollupHead", "rollupBase"] as const)("exact refreshCi refuses A→B→A drift at %s", async (field) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const { calls, refresh, remote } = await ciRefreshBracketFixture(database);
+    remote[field] = "d".repeat(40);
+    await expect(refresh()).rejects.toThrow(field === "rollupHead" ? "requested exact SHA" : "head or base changed");
+    expect(calls).toEqual(field === "rollupHead" ? ["pr view", "api graphql"] : ciRefreshBracketCalls);
+    remote[field] = field === "rollupHead" ? headSha : baseSha;
+    await expect(refresh()).resolves.toMatchObject({ status: "PASSED", baseSha });
+    expect(calls).toEqual(ciRefreshBracketCalls);
+  } finally {
+    database.close();
+  }
+});
+
+test.each([
+  [{ body: "edited body" }, "description_drift"],
+  [{ state: "CLOSED" }, "state_drift"],
+  [{ isDraft: true }, "draft_drift"],
+  [{ author: { login: "different-author" } }, "state_drift"],
+  [{ headRefOid: "d".repeat(40) }, "head_drift"],
+  [{ baseRefOid: "d".repeat(40) }, "base_drift"],
+] as const)("exact refreshCi rejects drift between initial and final PR views: %j", async (after, kind) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const { calls, refresh, remote } = await ciRefreshBracketFixture(database);
+    remote.after = after;
+    await expect(refresh()).rejects.toMatchObject({ kind });
+    expect(calls).toEqual(ciRefreshBracketCalls);
+  } finally {
+    database.close();
+  }
+});
+
+test.each([
+  [{ state: "CLOSED" }, { status: "STALE", staleReason: "closed" }],
+  [{ state: "MERGED" }, { status: "MERGED", reviewState: "CHANGES_REQUESTED" }],
+  [{ headRefOid: "d".repeat(40) }, undefined],
+  [{ isDraft: true }, undefined],
+] as const)("exact refreshCi omits CI but preserves terminal history on first view: %j", async (before, ended) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const { calls, refresh, remote } = await ciRefreshBracketFixture(database);
+    remote.before = before;
+    const observation = await refresh();
+    if (ended === undefined) expect(observation).toBeUndefined();
+    else expect(observation).toMatchObject({ status: "CANCELLED", endedPullRequest: ended });
+    expect(calls).toEqual(
+      ended?.status === "MERGED"
+        ? [
+            "pr view",
+            "api repos/acme/widget/pulls/7/reviews?per_page=100",
+            "api repos/acme/widget/pulls/7",
+            "api repos/acme/widget/pulls/7/commits?per_page=100",
+          ]
+        : ["pr view"],
+    );
+  } finally {
+    database.close();
+  }
+});
+
+test("exact refreshCi fences an eligible job admitted while the initial read was in flight when its after read fails", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const { calls, refresh, remote, repositories } = await ciRefreshBracketFixture(database);
+    const passed = await refresh();
+    if (passed === undefined) throw new Error("expected a passing CI observation to admit during the next read");
+    remote.onInitialRead = () => {
+      expect(processCiObservation(repositories, passed).job).toMatchObject({ state: "QUEUED" });
+    };
+    const failure = new Error("final PR read unavailable");
+    remote.afterError = failure;
+    await expect(refresh()).rejects.toBe(failure);
+    expect(calls).toEqual(ciRefreshBracketCalls);
+    expect(repositories.claimNextReviewJob()).toBeNull();
+    expect(database.sqlite.query("SELECT status FROM ci_snapshots ORDER BY rowid DESC LIMIT 1").get()).toEqual({
+      status: "PENDING",
+    });
+  } finally {
+    database.close();
+  }
+});
+
 test.each([
   ["detail_error", "single"],
   ["annotation_error", "single"],
