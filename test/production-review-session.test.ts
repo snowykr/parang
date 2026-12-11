@@ -9990,6 +9990,67 @@ async function admitHeadFirstAssignedJob(
   return admitted.job;
 }
 
+test.each([
+  "after claim",
+  "during execution",
+] as const)("paused repository preserves claimed publication identity and event %s", async (pausePoint) => {
+  for (const event of ["APPROVE", "COMMENT"] as const) {
+    const results = [];
+    for (const paused of [false, true]) {
+      const database = new ParangDatabase(":memory:");
+      try {
+        const repositories = new Repositories(database);
+        markLocalReady(repositories);
+        const epoch = "2026-09-03T00:00:00.000Z";
+        const authority: HeadFirstAuthority = { headSha, requested: true, requestedAt: epoch };
+        const harness = await headFirstReviewHarness(repositories, authority, () => {
+          if (event === "COMMENT") authority.requested = false;
+          if (paused && pausePoint === "during execution") {
+            expect(repositories.setRepositoryManaged(repository.id, false, 0)).toMatchObject({ kind: "updated" });
+          }
+        });
+        const job = await admitHeadFirstAssignedJob(repositories, harness.control, epoch);
+        expect(
+          await runOneReview(repositories, async (claimed) => {
+            expect(claimed.id).toBe(job.id);
+            if (paused && pausePoint === "after claim") {
+              expect(repositories.setRepositoryManaged(repository.id, false, 0)).toMatchObject({ kind: "updated" });
+            }
+            return harness.runtime.executeReview(claimed);
+          }),
+        ).toBeTrue();
+        expect(harness.launches()).toBe(1);
+        expect(harness.posts).toHaveLength(1);
+        expect(harness.posts[0]).toMatchObject({ event, commit_id: headSha });
+        expect(
+          database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(job.id),
+        ).toEqual({
+          state: "COMPLETED",
+          completion_code: "completed_publication",
+        });
+        const intent = database.sqlite
+          .query("SELECT identity_digest, action_key, marker, state FROM review_publication_intents")
+          .get();
+        expect(intent).toMatchObject({ state: "CONFIRMED", marker: expect.any(String) });
+        expect(harness.posts[0]!.body).toContain((intent as { marker: string }).marker);
+        expect(
+          database.sqlite
+            .query("SELECT identity_digest, action_key, publication_target, state FROM action_reservations")
+            .get(),
+        ).toMatchObject({
+          ...(intent as { identity_digest: string; action_key: string }),
+          publication_target: event === "APPROVE" ? "formal_review" : "pr_comment",
+          state: "CONFIRMED",
+        });
+        results.push({ intent, post: harness.posts[0] });
+      } finally {
+        database.close();
+      }
+    }
+    expect(results[1]).toEqual(results[0]);
+  }
+});
+
 test("#73 head-first: a manual attempt admitted without a request publishes the same analysis formally once the reviewer is assigned", async () => {
   const database = new ParangDatabase(":memory:");
   try {
@@ -10999,6 +11060,55 @@ const elapseReconciliationQuiescence = (database: ParangDatabase): void => {
     "UPDATE action_reservations SET updated_at = '2000-01-01T00:00:00.000Z' WHERE state IN ('AMBIGUOUS','RECONCILING')",
   );
 };
+
+test("paused repository reconciles an ambiguous landed publication without another POST", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    markLocalReady(repositories);
+    const requestedAt = "2026-09-03T00:00:00.000Z";
+    const harness = await unresolvedPostHarness(repositories, requestedAt);
+    await admitHeadFirstAssignedJob(repositories, harness.control, requestedAt);
+    expect(await harness.workerPass()).toBeTrue();
+    const ambiguous = unresolvedPostState(database);
+    expect(ambiguous.actions).toEqual(["AMBIGUOUS"]);
+    const identity = database.sqlite
+      .query("SELECT identity_digest, action_key, marker FROM review_publication_intents")
+      .get();
+    expect(repositories.setRepositoryManaged(repository.id, false, 0)).toMatchObject({ kind: "updated" });
+    harness.live.remoteReviews = [
+      {
+        id: 456,
+        body: harness.postedBodies[0],
+        user: { id: 101, login: "reviewer" },
+        state: "APPROVED",
+        commit_id: headSha,
+        submitted_at: "2026-09-03T00:20:00.000Z",
+      },
+    ];
+    elapseReconciliationQuiescence(database);
+    await harness.controlPass();
+    expect(harness.counts).toMatchObject({ launches: 1, posts: 1, reconciliationReads: 1 });
+    expect(unresolvedPostState(database)).toEqual({
+      jobs: [
+        {
+          state: "COMPLETED",
+          completion_code: "completed_publication",
+          evidence_epoch: ambiguous.jobs[0]!.evidence_epoch,
+        },
+      ],
+      actions: ["CONFIRMED"],
+    });
+    expect(
+      database.sqlite.query("SELECT identity_digest, action_key, marker FROM review_publication_intents").get(),
+    ).toEqual(identity);
+    await harness.controlPass();
+    expect(await harness.workerPass()).toBeFalse();
+    expect(harness.counts).toMatchObject({ launches: 1, posts: 1 });
+  } finally {
+    database.close();
+  }
+});
 
 test.each([
   "MATCH",
