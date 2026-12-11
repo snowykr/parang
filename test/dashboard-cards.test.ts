@@ -96,16 +96,24 @@ test("Overview active reviews shows only actionable activity details", async () 
   expect(note.hidden).toBeTrue();
   expect(drain.hidden).toBeTrue();
 
-  draw({ ...base, runningOnEnabled: 2, runningOnDisabled: [{ environmentId: "worker-1", label: "Worker one", count: 1 }] });
+  draw({
+    ...base,
+    runningOnEnabled: 2,
+    runningOnDisabled: [{ environmentId: "worker-1", label: "Worker one", count: 1 }],
+  });
   expect(active.textContent).toBe("3");
   expect(note.hidden).toBeTrue();
   expect(drain.hidden).toBeFalse();
-  expect(drain.textContent).toContain("Worker one disabled · No new reviews will be assigned. 1 existing review is still running.");
+  expect(drain.textContent).toContain(
+    "Worker one disabled · No new reviews will be assigned. 1 existing review is still running.",
+  );
 
   draw({ ...base, starting: 1, unresolved: 2, finishing: 3, publicationRecovery: 4, unplaced: 5 });
   expect(active.textContent).toBe("0");
   expect(note.hidden).toBeFalse();
-  expect(note.textContent).toBe("Not counted: 1 starting, 2 stop or state unconfirmed, 3 finishing after execution, 4 recovering publication, 5 without confirmed placement");
+  expect(note.textContent).toBe(
+    "Not counted: 1 starting, 2 stop or state unconfirmed, 3 finishing after execution, 4 recovering publication, 5 without confirmed placement",
+  );
   expect(drain.hidden).toBeTrue();
 
   draw({ ...base, runningOnEnabled: -1 });
