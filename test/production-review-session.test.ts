@@ -9926,6 +9926,8 @@ for (const outcome of [
   "shutdown-result",
   "abort-distinct-error",
   "abort-nonzero-empty",
+  "post-analysis-rate-limit",
+  "post-analysis-rate-limit-no-operation",
 ] as const) {
   test.skipIf(process.platform !== "linux")(
     `local stop-and-requeue settles a supervised publication winner: ${outcome}`,
@@ -10003,6 +10005,8 @@ for (const outcome of [
             if (sessionStarts === 1 && !heldPreflight) {
               heldPreflight = true;
               await preflightGate;
+              if (outcome.startsWith("post-analysis-rate-limit"))
+                throw new GhRateLimitedError("rest_primary", Date.now() + 60_000);
             }
             return { login: "reviewer", id: "101" };
           },
@@ -10102,9 +10106,54 @@ for (const outcome of [
         const revision = repositories.computeEnvironments.get("local")!.revision;
         const targets = repositories.listEnvironmentRequeueTargets("local");
         expect(targets).toEqual([{ jobId: original.id, attempt: 1, pullRequestNumber: 7 }]);
-        expect(
-          repositories.beginEnvironmentRequeue("publication-winner", "local", revision, targets).items[0]?.state,
-        ).toBe("checking");
+        if (outcome !== "post-analysis-rate-limit-no-operation")
+          expect(
+            repositories.beginEnvironmentRequeue("publication-winner", "local", revision, targets).items[0]?.state,
+          ).toBe("checking");
+        if (outcome.startsWith("post-analysis-rate-limit")) {
+          releasePreflight();
+          await until(
+            () =>
+              database.sqlite
+                .query<{ state: string }, [string]>("SELECT state FROM review_runs WHERE job_id=?")
+                .get(original.id)?.state !== "RUNNING",
+          );
+          await stop();
+          expect(
+            database.sqlite.query("SELECT state FROM local_result_handoffs_v1 WHERE job_id=?").get(original.id),
+          ).toEqual({ state: "RESULT" });
+          expect(
+            database.sqlite.query("SELECT state FROM local_command_attempts_v1 WHERE job_id=?").get(original.id),
+          ).toEqual({ state: "CLOSED" });
+          expect(
+            database.sqlite
+              .query("SELECT state FROM controller_worktree_executions_v1 WHERE state NOT IN ('DRAINED','NOT_STARTED')")
+              .all(),
+          ).toEqual([]);
+          expect(
+            database.sqlite.query("SELECT state FROM controller_worktree_executions_v1 WHERE state='DRAINED'").all()
+              .length,
+          ).toBeGreaterThan(0);
+          expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(original.id)).toEqual({
+            state: outcome === "post-analysis-rate-limit" ? "CANCELLED" : "QUEUED",
+          });
+          expect(
+            database.sqlite.query("SELECT state,outcome_code FROM review_runs WHERE job_id=?").get(original.id),
+          ).toEqual({
+            state: "CANCELLED",
+            outcome_code:
+              outcome === "post-analysis-rate-limit" ? "operator_result_not_replayed" : "github_rate_limited",
+          });
+          if (outcome === "post-analysis-rate-limit")
+            expect(repositories.getEnvironmentRequeue("publication-winner")?.items[0]?.state).toBe("excluded");
+          expect(repositories.computeEnvironments.get("local")).toMatchObject({ running: 0, reserved: 0 });
+          expect(database.sqlite.query("SELECT * FROM action_reservations").all()).toEqual([]);
+          expect(posts).toEqual([]);
+          expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(original.id)).toEqual([
+            { attempt: 1 },
+          ]);
+          return;
+        }
         if (abortModel) {
           if (outcome === "shutdown-result") {
             expect(

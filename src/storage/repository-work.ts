@@ -9814,8 +9814,29 @@ export class RepositoryWork extends RepositoryLifecycle {
         JOIN local_result_handoffs_v1 h ON h.claim_token=run.id AND h.job_id=run.job_id AND h.attempt=run.attempt
         WHERE i.job_id=? AND i.claim_token=? AND i.state='excluded' AND h.state='RESULT'`)
           .get(jobId, claimToken)
-      )
-        return false;
+      ) {
+        // A sealed result remains owned by publication recovery; an unsealed
+        // result has no executor after exclusion and must not replay or linger.
+        if (this.hasFencedReviewPost(jobId) || this.hasRecoverableSealedReview(jobId, false)) return true;
+        const timestamp = now();
+        const job = this.database.sqlite
+          .query(`UPDATE review_jobs SET state='CANCELLED',finished_at=?,
+          error='operator_result_not_replayed',completion_code='operator_result_not_replayed',retry_not_before=NULL,
+          heartbeat_at=NULL,lease_expires_at=NULL,claim_token=NULL
+          WHERE id=? AND state='RUNNING' AND claim_token=? AND EXISTS (
+            SELECT 1 FROM review_runs run WHERE run.id=? AND run.job_id=review_jobs.id AND run.state='RUNNING'
+              AND run.evidence_epoch IS review_jobs.evidence_epoch AND run.request_epoch IS review_jobs.request_epoch
+              AND run.ci_fingerprint IS review_jobs.ci_fingerprint) RETURNING id`)
+          .get(timestamp, jobId, claimToken, claimToken);
+        if (!job) throw new Error("Excluded result lost its exact job claim");
+        const run = this.database.sqlite
+          .query(`UPDATE review_runs SET state='CANCELLED',finished_at=?,
+          error='operator_result_not_replayed',outcome_kind='claim_cancelled',outcome_code='operator_result_not_replayed',phase='operator'
+          WHERE id=? AND job_id=? AND state='RUNNING' RETURNING id`)
+          .get(timestamp, claimToken, jobId);
+        if (!run) throw new Error("Excluded result lost its exact run");
+        return true;
+      }
       // The publication intent this run deferred, whose own retry budget then
       // applies. An intent an earlier run deferred does not own this deferral:
       // a later failure before the intent is a pre-intent failure, bounded below.

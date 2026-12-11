@@ -58,7 +58,12 @@ export async function runOneReview(
         // A confirmed operator attempt competes atomically with ordinary
         // deferral; storage decides from the original durable result fence.
         beforeDefer?.(job);
-        repositories.deferReviewJob(job.id, claimToken, result.completion, result.completion.retryNotBefore);
+        if (
+          !repositories.deferReviewJob(job.id, claimToken, result.completion, result.completion.retryNotBefore) &&
+          repositories.hasLiveReviewClaim(job.id, claimToken) &&
+          !repositories.isCheckingEnvironmentRequeue(claimToken)
+        )
+          throw new Error("Review deferral did not settle its exact claim");
       } else {
         repositories.cancelReviewJob(job.id, claimToken, result.completion.code, durableDetail, result.completion);
       }
