@@ -285,6 +285,8 @@ export async function processPullRequestNotices(options: PullRequestNoticeOption
         notice = { ...notice, state: "ACTIVE", commentId: posted.id, appliedBodyDigest: sha256Hex(posted.body) };
       }
     }
+    // An ambiguous POST can be reconciled while paused, but no new notice work starts.
+    if (repositories.getRepository(subject.repositoryId)?.managed === false) return;
     if (notice.state !== "ACTIVE") {
       // Nothing is on GitHub yet: post only what is still true.
       const first = firstNoticeEntries(subject);
@@ -350,8 +352,9 @@ export async function processPullRequestNotices(options: PullRequestNoticeOption
   for (const subject of repositories.pullRequestNoticeSubjects(conflictReadSince)) {
     if (signal.aborted) return;
     if (
-      options.undecided?.repositories.has(subject.repositoryId) ||
-      options.undecided?.pullRequests.has(`${subject.repositoryId}:${subject.pullRequestNumber}`)
+      !(subject.notice?.state === "POSTING" && repositories.getRepository(subject.repositoryId)?.managed === false) &&
+      (options.undecided?.repositories.has(subject.repositoryId) ||
+        options.undecided?.pullRequests.has(`${subject.repositoryId}:${subject.pullRequestNumber}`))
     )
       continue;
     try {

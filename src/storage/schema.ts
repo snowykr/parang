@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 113;
+export const SCHEMA_VERSION = 114;
 
 export const REMOTE_FAILURE_STAGES = ["unknown", "inventory", "bundle", "source_ack", "start_ack", "running"] as const;
 export const REMOTE_FAILURE_REASONS = [
@@ -4310,6 +4310,13 @@ CREATE TRIGGER remote_attempt_first_failures_no_update BEFORE UPDATE ON remote_a
 BEGIN SELECT RAISE(ABORT, 'first failure is immutable'); END;
 CREATE TRIGGER remote_attempt_first_failures_no_delete BEFORE DELETE ON remote_attempt_first_failures
 BEGIN SELECT RAISE(ABORT, 'first failure is immutable'); END;
+`,
+  },
+  {
+    version: 114,
+    sql: `
+ALTER TABLE repositories ADD COLUMN managed INTEGER NOT NULL DEFAULT 1 CHECK (managed IN (0, 1));
+ALTER TABLE repositories ADD COLUMN management_revision INTEGER NOT NULL DEFAULT 0 CHECK (management_revision >= 0);
 `,
   },
 ];

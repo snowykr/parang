@@ -34,6 +34,7 @@ import type {
   LegacyRepositoryHostBindingV1,
   RetryReviewOutcome,
 } from "../storage/repository-types.js";
+import { RepositoryPausedError } from "../storage/repository-types.js";
 import { persistCiObservationSnapshot } from "../workers/ci-gate.js";
 import { policyReviewConfigId } from "./policy-identity.js";
 
@@ -251,6 +252,7 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
         async resolve(request) {
           const repository = options.repositories.getRepository(request.repositoryId);
           if (!repository || repository.reviewConfigId !== request.presetId) return undefined;
+          if (repository.managed === false) throw new RepositoryPausedError(repository.id);
           const pr = { owner: repository.owner, repo: repository.name, number: request.pullRequestNumber };
           const ciSnapshotCursor = options.repositories.captureCiObservationCursor(
             repository.id,
@@ -333,27 +335,31 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
             projectionDigest: coherent.description.projection.projectionDigest,
             intentProjection: coherent.description.projection,
           };
-          if (persistCiObservationSnapshot(options.repositories, observation) === undefined) {
-            // A newer CI snapshot must remain untouched, but CI does not authorize
-            // this explicit manual retry. Still refuse competing work before
-            // recording description evidence; admission rechecks atomically below.
-            const disposition = options.repositories.operatorRetryDisposition(
-              retry.jobId,
-              undefined,
-              pullRequest.headRefOid,
-              retry.unresolvedPostHead !== undefined,
-            );
-            if (disposition.outcome !== "retryable") return undefined;
-          }
-          options.repositories.insertOrGetReviewDescriptionSnapshot({
-            repositoryId: observation.repositoryId,
-            pullRequestNumber: observation.pullRequestNumber,
-            headSha: observation.headSha,
-            baseSha: observation.baseSha,
-            observedDescriptionDigest: observation.observedDescriptionDigest,
-            projectionDigest: observation.projectionDigest,
-            projection: observation.intentProjection,
+          const retained = options.repositories.withManagedRepository(repository.id, () => {
+            if (persistCiObservationSnapshot(options.repositories, observation) === undefined) {
+              // A newer CI snapshot must remain untouched, but CI does not authorize
+              // this explicit manual retry. Still refuse competing work before
+              // recording description evidence; admission rechecks atomically below.
+              const disposition = options.repositories.operatorRetryDisposition(
+                retry.jobId,
+                undefined,
+                pullRequest.headRefOid,
+                retry.unresolvedPostHead !== undefined,
+              );
+              if (disposition.outcome !== "retryable") return false;
+            }
+            options.repositories.insertOrGetReviewDescriptionSnapshot({
+              repositoryId: observation.repositoryId,
+              pullRequestNumber: observation.pullRequestNumber,
+              headSha: observation.headSha,
+              baseSha: observation.baseSha,
+              observedDescriptionDigest: observation.observedDescriptionDigest,
+              projectionDigest: observation.projectionDigest,
+              projection: observation.intentProjection,
+            });
+            return true;
           });
+          if (!retained) return undefined;
           return {
             repositoryId: repository.id,
             pullRequestNumber: request.pullRequestNumber,
@@ -402,9 +408,13 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
         return { outcome: "accepted" };
       },
     });
-    await dispatcher.dispatch(intent);
+    const outcome = await dispatcher.dispatch(intent);
     return {
-      ...(retryOutcome === undefined ? {} : { retryOutcome }),
+      ...(outcome === "paused"
+        ? { retryOutcome: "paused" as const }
+        : retryOutcome === undefined
+          ? {}
+          : { retryOutcome }),
       ...(closed ? { closed } : {}),
     };
   };
@@ -417,8 +427,10 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
    * posted, and the retry is refused if GitHub's head is another one.
    */
   const retryReview = async (jobId: string, unresolvedPostHead?: string): Promise<RetryReviewOutcome> => {
+    if (options.repositories.reviewJobRepositoryPaused(jobId)) return "paused";
     const review = options.repositories.operatorRetryDisposition(jobId, undefined, null);
     if (review.outcome !== "retryable") return review.outcome;
+    if (options.repositories.getRepository(review.repositoryId)?.managed === false) return "paused";
     const result = await admitRetry(review.pullRequestUrl, {
       ...review,
       ...(unresolvedPostHead === undefined ? {} : { unresolvedPostHead }),
@@ -859,7 +871,11 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
       return options.repositories
         .listRepositories()
         .filter((repository) => repository.listed !== false)
-        .map(policy);
+        .map((repository) => ({
+          ...policy(repository),
+          managed: repository.managed,
+          managementRevision: repository.managementRevision,
+        }));
     },
     status(id?: string): unknown {
       return { repositories: options.repositories.repositoryStatus(id) };

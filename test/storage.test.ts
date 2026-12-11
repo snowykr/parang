@@ -23,6 +23,7 @@ import {
   publicationDescriptionIdentityIsCurrent,
   publicationIdentityDigestV2,
   publicationMarkerV2,
+  RepositoryPausedError,
   ReviewIngressPayloadConflictError,
 } from "../src/storage/repository-types.js";
 import { migrations, SCHEMA_VERSION } from "../src/storage/schema.js";
@@ -74,6 +75,141 @@ class DisplayTriggerRepositories extends Repositories {
     return this.cancelLiveReviewJob(jobId, "fixture_superseded");
   }
 }
+
+test("management CAS persists across connections and parks claims without changing policy", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "parang-management-"));
+  const path = join(directory, "state.sqlite");
+  const database = new ParangDatabase(path);
+  const second = new ParangDatabase(path);
+  try {
+    const repositories = new Repositories(database);
+    const other = new Repositories(second);
+    setLocalLaneLimit(repositories, 2);
+    repositories.upsertRepository({ ...repository, enabled: true, useWebhook: true, requirePassedCi: false });
+    repositories.upsertRepository({
+      ...repository,
+      id: "repo-2",
+      externalId: "456",
+      enabled: false,
+      requirePassedCi: false,
+    });
+    expect(other.getRepository(repository.id)).toMatchObject({ managed: true, managementRevision: 0 });
+    const enqueue = (id: string, number: number, priority: number) =>
+      repositories.recordCiAndEnqueue(
+        id,
+        number,
+        "a".repeat(40),
+        "PASSED",
+        undefined,
+        reviewIdentity,
+        false,
+        false,
+        priority,
+        undefined,
+        undefined,
+        "manual",
+      );
+    expect(enqueue(repository.id, 1, 10)).not.toBeNull();
+    expect(enqueue("repo-2", 2, 0)).not.toBeNull();
+    expect(repositories.setRepositoryManaged(repository.id, false, 0)).toEqual({
+      kind: "updated",
+      managed: false,
+      revision: 1,
+    });
+    expect(other.setRepositoryManaged(repository.id, true, 0)).toEqual({
+      kind: "conflict",
+      managed: false,
+      revision: 1,
+    });
+    expect(other.setRepositoryManaged("missing", true, 0)).toEqual({ kind: "not_found" });
+    expect(other.getRepository(repository.id)).toMatchObject({
+      enabled: true,
+      useWebhook: true,
+      managed: false,
+      managementRevision: 1,
+    });
+    expect(other.claimNextReviewJob()?.repositoryId).toBe("repo-2");
+    expect(other.claimNextReviewJob()).toBeNull();
+    expect(other.setRepositoryManaged(repository.id, true, 1)).toEqual({ kind: "updated", managed: true, revision: 2 });
+    expect(repositories.claimNextReviewJob()?.repositoryId).toBe(repository.id);
+  } finally {
+    second.close();
+    database.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("paused admission and notice authorization refuse before writes", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({ ...repository, enabled: true });
+    const queued = repositories.recordCiAndEnqueue(
+      repository.id,
+      7,
+      "a".repeat(40),
+      "PASSED",
+      undefined,
+      reviewIdentity,
+    );
+    if (!queued) throw new Error("expected queued review");
+    const entry = {
+      kind: "merge_conflict" as const,
+      headSha: "a".repeat(40),
+      baseSha: "b".repeat(40),
+      observedAt: new Date().toISOString(),
+    };
+    const notice = repositories.createPullRequestNotice(repository.id, 7, entry);
+    if (!notice) throw new Error("expected pending notice");
+    expect(repositories.setRepositoryManaged(repository.id, false, 0).kind).toBe("updated");
+    const snapshots = database.sqlite.query("SELECT COUNT(*) AS count FROM ci_snapshots").get();
+    expect(() =>
+      repositories.recordCiAndEnqueue(repository.id, 8, "a".repeat(40), "PASSED", undefined, reviewIdentity),
+    ).toThrow(RepositoryPausedError);
+    expect(() => repositories.enqueueReviewForPassedHead(repository.id, 8, "a".repeat(40), reviewIdentity)).toThrow(
+      RepositoryPausedError,
+    );
+    expect(
+      repositories.recordCiObservationWithAuthority({
+        repositoryId: repository.id,
+        pullRequestNumber: 8,
+        headSha: "a".repeat(40),
+        status: "PASSED",
+        identity: reviewIdentity,
+      }),
+    ).toEqual({ job: null, paused: true });
+    expect(database.sqlite.query("SELECT COUNT(*) AS count FROM ci_snapshots").get()).toEqual(snapshots);
+    let called = false;
+    expect(
+      repositories.retryOperatorReview(queued.id, undefined, "a".repeat(40), () => {
+        called = true;
+        return null;
+      }),
+    ).toBe("paused");
+    expect(called).toBeFalse();
+    expect(repositories.createPullRequestNotice(repository.id, 8, entry)).toBeUndefined();
+    expect(repositories.beginPullRequestNoticePost(notice.id, "1", () => [entry])).toBeUndefined();
+    repositories.abandonPullRequestNotice(notice.id, "not_due");
+    expect(database.sqlite.query("SELECT state FROM pull_request_notices_v1 WHERE id = ?").get(notice.id)).toEqual({
+      state: "PENDING",
+    });
+    expect(
+      repositories.reconcileAutomaticDescriptionEdit({
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha: "a".repeat(40),
+        baseSha: reviewIdentity.baseSha,
+        requestAuthority: "assignment",
+        requestEpoch: "epoch",
+        status: "PASSED",
+        observedDescriptionDigest: "d".repeat(64),
+        projectionDigest: "e".repeat(64),
+      }),
+    ).toEqual({ outcome: "paused" });
+  } finally {
+    database.close();
+  }
+});
 
 for (const count of [0, 1, 3]) {
   test(`schema100 recovery counts exactly ${count} expired jobs and reservations despite display invalidation`, () => {

@@ -1,7 +1,62 @@
 import { expect, test } from "bun:test";
 import { createDashboardHandler, type DashboardControl, type DashboardStatus } from "../src/http/dashboard.js";
 import type { DashboardComputeEnvironment } from "../src/http/dashboard-environments.js";
+import { createDashboardApp } from "./fixtures/dashboard-app.js";
 import { emptyDashboardStatus } from "./fixtures/dashboard-ui.js";
+
+test("repository management waits for acknowledgement and reloads after a stale CAS", async () => {
+  const app = await createDashboardApp();
+  const repo = app.preview.state.repositories.find(
+    (item) => item.id === "repo-acme-api",
+  )! as (typeof app.preview.state.repositories)[number] & { managed: boolean; managementRevision: number };
+  repo.managed = true;
+  repo.managementRevision = 1;
+  await app.click("[data-tab=repositories]");
+  const input = app.document.querySelector<HTMLInputElement>(
+    'input[data-managed][data-repository-id="repo-acme-api"]',
+  )!;
+  const card = input.closest("details")!;
+  card.open = true;
+  const auto = card.querySelector<HTMLInputElement>("input[data-enabled]")!;
+  const originalAuto = auto.checked;
+  const pending = deferred<Response>();
+  const requests: unknown[] = [];
+  app.hooks.push((path, init) => {
+    if (path !== "/dashboard/api/repositories/management") return undefined;
+    requests.push(JSON.parse(String(init.body)));
+    return pending.promise;
+  });
+  input.focus();
+  input.checked = false;
+  input.dispatchEvent(new app.window.Event("change", { bubbles: true }));
+  expect(input.checked).toBe(true);
+  expect(input.getAttribute("aria-busy")).toBe("true");
+  expect(requests).toEqual([{ repositoryId: repo.id, managed: false, expectedRevision: 1 }]);
+  repo.managed = false;
+  repo.managementRevision = 2;
+  pending.resolve(Response.json({ status: "updated", managed: false, revision: 2 }));
+  await app.settle();
+  expect(input.checked).toBe(false);
+  expect(auto.checked).toBe(originalAuto);
+  expect(app.document.activeElement).toBe(input);
+  expect(card.textContent).toContain("publication may continue to drain");
+  app.hooks.length = 0;
+  app.hooks.push((path) =>
+    path === "/dashboard/api/repositories/management"
+      ? Promise.resolve(
+          Response.json({ error: "Repository management changed.", code: "management_conflict" }, { status: 409 }),
+        )
+      : undefined,
+  );
+  repo.managed = true;
+  repo.managementRevision = 3;
+  input.checked = true;
+  input.dispatchEvent(new app.window.Event("change", { bubbles: true }));
+  await app.settle();
+  expect(input.checked).toBe(true);
+  expect(app.document.querySelector("#repository-message")?.textContent).toContain("Repository management changed.");
+  expect(auto.checked).toBe(originalAuto);
+});
 
 type Deferred<T> = {
   promise: Promise<T>;

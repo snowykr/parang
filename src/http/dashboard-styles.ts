@@ -249,6 +249,9 @@ details[open] > summary .chev{transform:rotate(90deg)}
 .repo-title .name{overflow-wrap:anywhere}
 .repo-summary{color:var(--faint);font-size:12px}
 .repo-body{padding-top:var(--space-4);margin-top:var(--space-3);border-top:1px solid var(--line);display:flex;flex-direction:column;gap:var(--space-3)}
+.repo-management{padding-bottom:var(--space-3);border-bottom:1px solid var(--line)}
+.repo-management p{margin:var(--space-2) 0 0;color:var(--muted);font-size:13px}
+.repo-management input[aria-disabled=true]{opacity:.6}
 .policy-grid .ui-switch{min-height:36px;font-size:13px;color:var(--text)}
 .repo-actions{display:flex;justify-content:flex-end;gap:var(--space-2);align-items:center;padding-top:var(--space-3);border-top:1px solid var(--line)}
 .add-card{background:var(--surface);border:1px solid var(--line);border-radius:var(--radius-card);padding:var(--space-4)}

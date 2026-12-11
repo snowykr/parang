@@ -1,7 +1,7 @@
 import { canonicalJsonSha256 } from "../contracts/canonical.js";
 import type { ControlPlaneMetrics } from "../observability/metrics.js";
 import type { Repositories } from "../storage/repositories.js";
-import { descriptionIdentityIsCurrent } from "../storage/repository-types.js";
+import { descriptionIdentityIsCurrent, RepositoryPausedError } from "../storage/repository-types.js";
 import type {
   ReviewIntentQueue,
   ReviewIntentResolver,
@@ -41,7 +41,14 @@ class ReviewIngressNotAdmitted extends Error {
  * POST of the requested head is unresolved, so a second review could be
  * posted twice; `stale` means no exact head could be resolved and admitted.
  */
-export type ReviewIngressOutcome = "accepted" | "live" | "duplicate" | "stale" | "closed" | "publication_unresolved";
+export type ReviewIngressOutcome =
+  | "accepted"
+  | "live"
+  | "duplicate"
+  | "stale"
+  | "closed"
+  | "publication_unresolved"
+  | "paused";
 
 export interface ReviewIngressResult {
   readonly outcome: ReviewIngressOutcome;
@@ -63,6 +70,8 @@ export function manualReviewOutcomeMessage(result: ReviewIngressResult): string 
       return "This request was already received.";
     case "closed":
       return "The pull request is closed or merged; no review was queued.";
+    case "paused":
+      return "The repository is paused; no review was queued.";
     case "publication_unresolved":
       return "A review POST for the pull request's current head is unresolved; no review was queued. Request again after it is reconciled.";
     case "stale":
@@ -79,7 +88,13 @@ export class ReviewIngressDispatcher {
   }
 
   async dispatchDetailed(intent: ReviewRequestIntent): Promise<ReviewIngressResult> {
-    const resolved = await this.options.resolver.resolve(intent);
+    let resolved: Awaited<ReturnType<ReviewIntentResolver["resolve"]>>;
+    try {
+      resolved = await this.options.resolver.resolve(intent);
+    } catch (error) {
+      if (error instanceof RepositoryPausedError) return this.measured({ outcome: "paused" });
+      throw error;
+    }
     if (resolved === "closed") return this.measured({ outcome: "closed" });
     if (!resolved) return this.measured({ outcome: "stale" });
     if (
@@ -131,6 +146,7 @@ export class ReviewIngressDispatcher {
         return result;
       });
     } catch (error) {
+      if (error instanceof RepositoryPausedError) return this.measured({ outcome: "paused" });
       if (error instanceof ReviewIngressNotAdmitted) queued = error.result;
       else if (error instanceof ReviewIngressQueueRefused) return this.measured({ outcome: "stale" });
       else throw error;

@@ -277,6 +277,6 @@ export function processCiObservation(
       ? { endedPullRequest: observation.endedPullRequest }
       : {}),
   });
-  if (!result.stale) persistWaitingMergeability(repositories, observation);
+  if (!result.stale && !result.paused) persistWaitingMergeability(repositories, observation);
   return { job: result.job };
 }

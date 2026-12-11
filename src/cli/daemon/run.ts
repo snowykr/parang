@@ -45,7 +45,7 @@ import { createProductionControlRuntime } from "../../runtime/production.js";
 import { createControlReviewReader } from "../../storage/control-reviews.js";
 import { ParangDatabase } from "../../storage/database.js";
 import { Repositories } from "../../storage/repositories.js";
-import { waitingMergeabilityLifetimeMs } from "../../storage/repository-types.js";
+import { RepositoryPausedError, waitingMergeabilityLifetimeMs } from "../../storage/repository-types.js";
 import { parangRevision, parangVersion } from "../../version.js";
 import {
   type CiObservation,
@@ -283,6 +283,7 @@ export function createDashboardControls(
     repositories: {
       ...(refreshRepositories === undefined ? {} : { refresh: refreshRepositories }),
       list: () => repositoryLifecycle.list(),
+      setManaged: (id, managed, expectedRevision) => repositories.setRepositoryManaged(id, managed, expectedRevision),
       status: (id?: string) => ({ repositories: repositories.repositoryStatus(id) }),
       add: async (input: RepositoryConfig) => await repositoryLifecycle.add(parseRepository(input)),
       ...(repositoryLifecycle.update === undefined
@@ -433,7 +434,7 @@ export function createProductionPassedReviewDispatcher(
     // The other ways a pass stores an observation commit the conflict its read found; so
     // does this one, or a queued review whose CI passed would never show it. As there, a
     // read whose CI state was dropped as stale does not keep its conflict.
-    if (!recorded.stale) persistWaitingMergeability(repositories, observation);
+    if (!recorded.stale && !recorded.paused) persistWaitingMergeability(repositories, observation);
   };
 }
 
@@ -458,6 +459,7 @@ export function createReviewIngress(
           ? repositories.getRepository(intent.repositoryId)
           : repositories.getEnabledRepository(intent.repositoryId);
       if (!repository || repository.reviewConfigId !== intent.presetId) return undefined;
+      if (repository.managed === false) throw new RepositoryPausedError(repository.id);
       const policyRepositoryConfig = policyRepository(repository);
       const resolvedPullRequest =
         intent.headSha === undefined
@@ -522,19 +524,23 @@ export function createReviewIngress(
           (resolvedIdentity.projectionDigest !== undefined && resolvedIdentity.projectionDigest !== projectionDigest))
       )
         return undefined;
-      const ciSnapshotId = persistCiObservationSnapshot(repositories, observation);
-      // Stale CI cannot authorize an automatic request. An explicit manual
-      // request remains CI-exempt, without publishing its discarded CI read.
-      if (ciSnapshotId === undefined && intent.headSha !== undefined) return undefined;
-      repositories.insertOrGetReviewDescriptionSnapshot({
-        repositoryId: observation.repositoryId,
-        pullRequestNumber: observation.pullRequestNumber,
-        headSha: observation.headSha,
-        baseSha: observation.baseSha,
-        observedDescriptionDigest,
-        projectionDigest,
-        projection: intentProjection,
+      const baseSha = observation.baseSha;
+      const retained = repositories.withManagedRepository(repository.id, () => {
+        const ciSnapshotId = persistCiObservationSnapshot(repositories, observation);
+        // Manual admission is CI-exempt, but automatic admission requires current CI.
+        if (ciSnapshotId === undefined && intent.headSha !== undefined) return false;
+        repositories.insertOrGetReviewDescriptionSnapshot({
+          repositoryId: observation.repositoryId,
+          pullRequestNumber: observation.pullRequestNumber,
+          headSha: observation.headSha,
+          baseSha,
+          observedDescriptionDigest,
+          projectionDigest,
+          projection: intentProjection,
+        });
+        return true;
       });
+      if (!retained) return undefined;
       return {
         repositoryId: repository.id,
         pullRequestNumber: observation.pullRequestNumber,
@@ -557,6 +563,8 @@ export function createReviewIngress(
       repositories,
       resolver,
       queue: (request) => {
+        if (repositories.getRepository(request.repositoryId)?.managed === false)
+          throw new RepositoryPausedError(request.repositoryId);
         // An operator's manual request is answered by a review of this head
         // and base that is already queued or running; otherwise it starts a
         // new one (releasing an operator stop, as Retry does) unless a review

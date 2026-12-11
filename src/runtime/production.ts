@@ -975,6 +975,16 @@ async function createProductionRoleRuntime(
     repository: RepositoryConfig,
     scope: "all" | "terminal_candidates" = "all",
   ): Promise<readonly CompletedReviewObservation[]> => {
+    const management = options.repositories.getRepository(repository.id);
+    const managementCurrent = () => {
+      const current = options.repositories.getRepository(repository.id);
+      return (
+        current !== undefined &&
+        current.managed !== false &&
+        current.managementRevision === management?.managementRevision
+      );
+    };
+    if (!managementCurrent()) return [];
     if (
       repository.provider !== "github" ||
       !gateway.getPullRequestReviews ||
@@ -984,6 +994,7 @@ async function createProductionRoleRuntime(
       throw new Error("Authenticated GitHub completed-review evidence is unavailable");
     }
     await ensureSelfIdentity(gateway);
+    if (!managementCurrent()) return [];
     const storedSnapshots = options.repositories.listOpenCompletedReviewSnapshots();
     const terminalCandidates = options.repositories.listTerminalReviewCandidates(repository.id);
     const candidates = new Map<number, string>();
@@ -997,6 +1008,7 @@ async function createProductionRoleRuntime(
     // Then every candidate that is no longer open, newest first: one listing of the
     // open pull requests shows which merged or closed, so a fresh merge leaves the
     // dashboard on the next pass however long the backlog behind it is.
+    if (!managementCurrent()) return [];
     if (gateway.listOpenPullRequestNumbers) {
       const open = new Set(
         openPullRequests?.map((pullRequest) => pullRequest.number) ?? (await gateway.listOpenPullRequestNumbers(repo)),
@@ -1043,6 +1055,7 @@ async function createProductionRoleRuntime(
       candidateClasses.push(
         [...repositorySnapshots].reverse().map((snapshot) => [snapshot.pullRequestNumber, snapshot.headSha] as const),
       );
+    if (!managementCurrent()) return [];
     if (scope === "all" && gateway.listReviewedByMePullRequests) {
       candidateClasses.push(
         (await gateway.listReviewedByMePullRequests(repo)).map(
@@ -1077,8 +1090,10 @@ async function createProductionRoleRuntime(
       CompletedReviewObservation | undefined
     > => {
       try {
+        if (!managementCurrent()) return undefined;
         const pr = { owner: repository.owner, repo: repository.name, number: pullRequestNumber };
         const current = await gateway.getPullRequest(pr);
+        if (!managementCurrent()) return undefined;
         options.repositories.recordPullRequestAuthor(repository.id, pullRequestNumber, current.authorLogin);
         const headSha = current.headRefOid;
         if (current.state.toUpperCase() !== "OPEN")
@@ -1087,6 +1102,7 @@ async function createProductionRoleRuntime(
           gateway.getPullRequestReviews!(pr),
           gateway.getPullRequestReviewRequests!(pr),
         ]);
+        if (!managementCurrent()) return undefined;
         const selfReview = current.authorLogin.toLowerCase() === viewerLogin;
         const commentReviewAllowed =
           selfReview || !current.requestedReviewers.some((login) => login.toLowerCase() === viewerLogin);
@@ -3488,13 +3504,25 @@ async function createProductionRoleRuntime(
       };
     },
     async discoverOpenPullRequests(repository, pass): Promise<readonly CiObservation[]> {
+      const management = options.repositories.getRepository(repository.id);
+      const managementCurrent = () => {
+        const current = options.repositories.getRepository(repository.id);
+        return (
+          current !== undefined &&
+          current.managed !== false &&
+          current.managementRevision === management?.managementRevision
+        );
+      };
+      if (!managementCurrent()) return [];
       if (repository.provider !== "github" || !gateway.listOpenPullRequests)
         throw new Error("Authenticated GitHub review-request discovery is unavailable");
       const pullRequests = await gateway.listOpenPullRequests({
         owner: repository.owner,
         repo: repository.name,
       });
+      if (!managementCurrent()) return [];
       await ensureSelfIdentity(gateway);
+      if (!managementCurrent()) return [];
       const viewerLogin = viewer.login.toLowerCase();
       const durable = options.repositories.getRepository(repository.id);
       // A light pass re-reads only listed entries whose head, base, draft state or viewer
@@ -3520,6 +3548,7 @@ async function createProductionRoleRuntime(
       let next = 0;
       const worker = async (): Promise<void> => {
         while (true) {
+          if (!managementCurrent()) return;
           const index = next++;
           const pr = toRead[index];
           if (pr === undefined) return;
@@ -3557,6 +3586,7 @@ async function createProductionRoleRuntime(
           const coherent = autoCandidate
             ? await observeCoherentPullRequestWithoutCi(gateway, repository, pr.number, pr.headSha)
             : undefined;
+          if (!managementCurrent()) return;
           const current =
             coherent?.pullRequest ??
             (await gateway.getPullRequest({
@@ -3564,6 +3594,7 @@ async function createProductionRoleRuntime(
               repo: repository.name,
               number: pr.number,
             }));
+          if (!managementCurrent()) return;
           options.repositories.recordPullRequestAuthor(repository.id, pr.number, current.authorLogin);
           const open = current.state.toUpperCase() === "OPEN" && !current.isDraft;
           const exactOpen =
@@ -3584,6 +3615,7 @@ async function createProductionRoleRuntime(
           const authority = exactOpen
             ? await automaticDecision(gateway, repository, pr.number, pullRequests, current)
             : notRequested;
+          if (!managementCurrent()) return;
           requested.push({
             pr,
             authority,

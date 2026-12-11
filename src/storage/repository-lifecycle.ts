@@ -2,7 +2,12 @@ import { createHash, randomUUID } from "node:crypto";
 import { canonicalizeJson } from "../contracts/canonical.js";
 import type { ParangDatabase } from "./database.js";
 import { DEFAULT_LEASE_MS, leaseExpiry, now } from "./lease.js";
-import { DeliverySecurityError, type Provider, type RepositoryInput } from "./repository-types.js";
+import {
+  DeliverySecurityError,
+  type Provider,
+  type RepositoryInput,
+  type RepositoryManagementUpdate,
+} from "./repository-types.js";
 import type { DiscoveryFailureKind, DiscoveryHealthComponent } from "./repository-work.js";
 
 const bool = (value: boolean | undefined): number => (value === false ? 0 : 1);
@@ -735,6 +740,8 @@ export class RepositoryLifecycle {
           default_branch: string;
           enabled: number;
           listed: number;
+          managed: number;
+          management_revision: number;
           use_webhook: number;
           ci_source: "rest_check_runs" | "graphql_status_check_rollup";
           require_passed_ci: number;
@@ -753,7 +760,7 @@ export class RepositoryLifecycle {
         },
         []
       >(
-        "SELECT id, provider, external_id, owner, name, default_branch, enabled, listed, use_webhook, ci_source, require_passed_ci, required_ci_checks, auto_self_review, pr_notices, review_config_id, policy_digest, github_host, webhook_url, webhook_id, webhook_state, webhook_last_error, webhook_attempts, webhook_next_attempt_at FROM repositories ORDER BY id",
+        "SELECT id, provider, external_id, owner, name, default_branch, enabled, listed, managed, management_revision, use_webhook, ci_source, require_passed_ci, required_ci_checks, auto_self_review, pr_notices, review_config_id, policy_digest, github_host, webhook_url, webhook_id, webhook_state, webhook_last_error, webhook_attempts, webhook_next_attempt_at FROM repositories ORDER BY id",
       )
       .all();
     return rows.map((row) => ({
@@ -765,6 +772,8 @@ export class RepositoryLifecycle {
       defaultBranch: row.default_branch,
       enabled: row.enabled === 1,
       listed: row.listed === 1,
+      managed: row.managed === 1,
+      managementRevision: row.management_revision,
       requirePassedCi: row.require_passed_ci === 1,
       requiredCiChecks: parseCiChecks(row.required_ci_checks),
       autoSelfReview: row.auto_self_review === 1,
@@ -781,6 +790,35 @@ export class RepositoryLifecycle {
       webhookAttempts: row.webhook_attempts,
       ...(row.webhook_next_attempt_at === null ? {} : { webhookNextAttemptAt: row.webhook_next_attempt_at }),
     }));
+  }
+  /** Compare-and-set independent management state without changing saved policy. */
+  setRepositoryManaged(id: string, managed: boolean, expectedRevision: number): RepositoryManagementUpdate {
+    if (typeof managed !== "boolean" || !Number.isSafeInteger(expectedRevision) || expectedRevision < 0)
+      throw new TypeError("Invalid repository management state or revision");
+    return this.database.transaction(() => {
+      const current = this.database.sqlite
+        .query<{ managed: number; management_revision: number }, [string]>(
+          "SELECT managed, management_revision FROM repositories WHERE id = ?",
+        )
+        .get(id);
+      if (!current) return { kind: "not_found" };
+      if (current.management_revision !== expectedRevision)
+        return { kind: "conflict", managed: current.managed === 1, revision: current.management_revision };
+      if (current.managed === Number(managed))
+        return { kind: "updated", managed, revision: current.management_revision };
+      if (current.management_revision >= Number.MAX_SAFE_INTEGER)
+        throw new Error("Repository management revision exhausted");
+      this.database.sqlite
+        .query(
+          "UPDATE repositories SET managed = ?, management_revision = management_revision + 1, updated_at = ? WHERE id = ?",
+        )
+        .run(Number(managed), now(), id);
+      this.appendWebhookAudit(id, "repository.management_changed", {
+        managed,
+        revision: current.management_revision + 1,
+      });
+      return { kind: "updated", managed, revision: current.management_revision + 1 };
+    });
   }
   /** Repositories in the list with automatic reviews on; only automatic paths filter by this. */
   listEnabledRepositories(): readonly RepositoryInput[] {

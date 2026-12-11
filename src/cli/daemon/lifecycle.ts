@@ -530,7 +530,10 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
   // Every pass lists review requests; every 4th pass re-validates all of them.
   let discoveryPass = 0;
   // The review-request listing of each repository as last applied by discovery.
-  const appliedListings = new Map<string, ReadonlyMap<number, string>>();
+  const appliedListings = new Map<
+    string,
+    { readonly revision: number | undefined; readonly listing: ReadonlyMap<number, string> }
+  >();
   // Repositories whose CI read failed in their last discovery: the pending-CI pass does not clear that error.
   const discoveryCiFailures = new Set<string>();
   let lastCompletedRefreshAt = 0;
@@ -646,6 +649,15 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
     try {
       for (const stored of repositories.listEnabledRepositories()) {
         if (stopped || runtime.rateLimitGate?.isBlocked()) break;
+        if (stored.managed === false) continue;
+        const managementCurrent = () => {
+          const current = repositories.getRepository(stored.id);
+          return (
+            current !== undefined &&
+            current.managed !== false &&
+            current.managementRevision === stored.managementRevision
+          );
+        };
         // Which read a failure belongs to: the request listing, then the CI of its heads.
         let reading: DiscoveryHealthComponent = "open_prs";
         try {
@@ -654,7 +666,8 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
           const listing = new Map<number, string>();
           const moved = new Set<number>();
           // A pass that fails before the end leaves no memory, so the next one reads every listed request.
-          const previous = appliedListings.get(repository.id);
+          const applied = appliedListings.get(repository.id);
+          const previous = applied?.revision === stored.managementRevision ? applied?.listing : undefined;
           appliedListings.delete(repository.id);
           const discovered = await runtime.discoverOpenPullRequests(repository, {
             full,
@@ -664,6 +677,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
             moved,
           });
           if (stopped) break;
+          if (!managementCurrent()) continue;
           const unique = new Set<string>();
           const uniquePullRequests = new Set<number>();
           for (const pending of discovered) {
@@ -728,7 +742,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
           for (const request of full
             ? repositories.listReviewRequestsNeedingCi(repository.id, REVIEW_REQUEST_RECONCILIATION_LIMIT)
             : []) {
-            if (stopped) break;
+            if (stopped || !managementCurrent()) break;
             const key = `${request.pullRequestNumber}:${request.headSha.toLowerCase()}`;
             if (refreshedExactHeads.has(`${request.repositoryId}:${key}`)) continue;
             bootstrapped.add(key);
@@ -737,7 +751,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
               reuseNegativeCheckDiagnostics: !fresh,
               waitingMergeabilityLifetimeMs: displayLifetimeMs,
             });
-            if (stopped) break;
+            if (stopped || !managementCurrent()) break;
             if (!observation) continue;
             if (
               observation.repositoryId !== request.repositoryId ||
@@ -746,13 +760,14 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
             )
               throw new Error("CI bootstrap refresh did not return the requested exact head");
             ciBootstrapSucceeded = true;
-            await applyCiObservation(repository, request, observation);
+            await applyCiObservation(repository, request, observation, stored.managementRevision);
           }
           if (ciBootstrapSucceeded) {
             discoveryCiFailures.delete(repository.id);
             repositories.recordDiscoveryHealth(repository.id, "ci", "success");
           }
           for (const pending of discovered) {
+            if (stopped || !managementCurrent()) break;
             if (bootstrapped.has(`${pending.pullRequestNumber}:${pending.headSha.toLowerCase()}`)) continue;
             const key = `${pending.repositoryId}:${pending.pullRequestNumber}:${pending.headSha.toLowerCase()}`;
             if (refreshedExactHeads.has(key)) continue;
@@ -761,7 +776,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
               reuseNegativeCheckDiagnostics: !fresh,
               waitingMergeabilityLifetimeMs: displayLifetimeMs,
             });
-            if (stopped) break;
+            if (stopped || !managementCurrent()) break;
             if (!observation) continue;
             if (
               observation.repositoryId !== pending.repositoryId ||
@@ -769,9 +784,10 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
               observation.headSha.toLowerCase() !== pending.headSha.toLowerCase()
             )
               throw new Error("CI refresh did not return the discovered pull request's exact head");
-            await applyCiObservation(repository, pending, observation);
+            await applyCiObservation(repository, pending, observation, stored.managementRevision);
           }
-          appliedListings.set(repository.id, listing);
+          if (!managementCurrent()) continue;
+          appliedListings.set(repository.id, { revision: stored.managementRevision, listing });
           discoveryCiFailures.delete(repository.id);
           runtime.metrics?.api("discover_open", "success");
         } catch (error) {
@@ -813,7 +829,15 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
       readonly autoSelfReviewHost?: string;
     },
     observation: CiObservation,
+    managementRevision?: number,
   ): Promise<void> => {
+    const current = repositories.getRepository(pending.repositoryId);
+    if (
+      !current ||
+      current.managed === false ||
+      (managementRevision !== undefined && current.managementRevision !== managementRevision)
+    )
+      return;
     if (
       observation.repositoryId !== pending.repositoryId ||
       observation.pullRequestNumber !== pending.pullRequestNumber ||
@@ -839,7 +863,10 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
   // recorded, so the claim decides on it as for a repository that is on. The
   // pending list already holds only such heads for those repositories.
   // Admission itself still requires the repository to be listed and on.
-  const pendingCiRepository = (pending: PendingCiObservation) => repositories.getRepository(pending.repositoryId);
+  const pendingCiRepository = (pending: PendingCiObservation) => {
+    const repository = repositories.getRepository(pending.repositoryId);
+    return repository?.managed === false ? undefined : repository;
+  };
   // A queued review whose head has no CI observation under the current
   // review identity (a deploy with another review policy, or a setting change,
   // queued it again) is claimed only after one: it is read first, outside the
@@ -958,6 +985,8 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
         }
         for (const eligible of groups.values()) {
           if (stopped || runtime.rateLimitGate?.isBlocked()) break;
+          const management = repositories.getRepository(eligible[0]!.repository.id);
+          if (!management || management.managed === false) continue;
           const displayAuthorities = eligible.map((entry) =>
             captureWaitingMergeability(
               repositories,
@@ -993,7 +1022,8 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
               const observation = refreshed.get(
                 `${entry.pending.pullRequestNumber}:${entry.pending.headSha.toLowerCase()}`,
               );
-              if (observation) await applyCiObservation(entry.repository, entry.pending, observation);
+              if (observation)
+                await applyCiObservation(entry.repository, entry.pending, observation, management.managementRevision);
               else clearCapturedDisplay(displayAuthorities[index]);
             }
             repositories.recordDiscoveryHealth(eligible[0]!.pending.repositoryId, "ci", "success");
@@ -1046,7 +1076,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
           ) {
             throw new Error("CI refresh did not return the pending pull request's exact head");
           }
-          await applyCiObservation(policyRepository(repository), pending, observation);
+          await applyCiObservation(policyRepository(repository), pending, observation, repository.managementRevision);
         } catch (error) {
           clearCapturedDisplay(displayAuthority, observedBase);
           repositoryFailed(pending.repositoryId, "ci", error);
@@ -1080,7 +1110,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
       // display observation avoids a redundant read during this pass.
       if (displayedThisPass.has(key)) continue;
       const repository = repositories.getRepository(authority.repositoryId);
-      if (!repository) continue;
+      if (!repository || repository.managed === false) continue;
       read++;
       try {
         await runtime.refreshWaitingMergeability(policyRepository(repository), authority, displayLifetimeMs);
@@ -1116,10 +1146,14 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
       ];
       for (const { stored, scope } of searched) {
         if (stopped || runtime.rateLimitGate?.isBlocked()) break;
+        if (stored.managed === false) continue;
         try {
           const repository = policyRepository(stored);
           const discovered = await runtime.discoverCompletedReviews(repository, scope);
           if (stopped) break;
+          const current = repositories.getRepository(stored.id);
+          if (!current || current.managed === false || current.managementRevision !== stored.managementRevision)
+            continue;
           const unique = new Set<string>();
           for (const observation of discovered) {
             const key = `${observation.repositoryId}:${observation.pullRequestNumber}`;
@@ -1330,7 +1364,7 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
         repositories.appendAudit(null, "webhook.received", webhook.deliveryId, { event: webhook.event, payloadHash });
         const configured = repositories
           .listEnabledRepositories()
-          .filter((repository) => repository.useWebhook === true)
+          .filter((repository) => repository.useWebhook === true && repository.managed !== false)
           .map(policyRepository);
         const pending = interpretGitHubPullRequestEvent(configured, webhook, undefined, runtime.githubLogin);
         const webhookAction =
@@ -1341,6 +1375,7 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
           const repository = repositories.getEnabledRepository(pending.repositoryId);
           if (
             !repository ||
+            repository.managed === false ||
             repository.useWebhook !== true ||
             !webhookMatchesRepositoryHost(webhook, repository.githubHost)
           ) {
@@ -1369,6 +1404,7 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
           const repository = repositories.getEnabledRepository(pending.repositoryId);
           if (
             !repository ||
+            repository.managed === false ||
             repository.useWebhook !== true ||
             !webhookMatchesRepositoryHost(webhook, repository.githubHost)
           ) {
@@ -1407,6 +1443,7 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
           const repository = repositories.getEnabledRepository(pending.repositoryId);
           if (
             !repository ||
+            repository.managed === false ||
             repository.useWebhook !== true ||
             !webhookMatchesRepositoryHost(webhook, repository.githubHost)
           ) {
@@ -1423,6 +1460,12 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                 pending.pullRequestNumber,
                 pending.headSha,
               );
+          const current = repositories.getEnabledRepository(repository.id);
+          if (!current || current.managed === false || current.managementRevision !== repository.managementRevision) {
+            assertClaim();
+            repositories.markWebhookProcessed(webhook.deliveryId, claimToken);
+            return;
+          }
           const admitted = activeAdmittedReviewJob(
             repositories,
             pending.repositoryId,
@@ -1464,6 +1507,16 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
               false,
               { waitingMergeabilityLifetimeMs: waitingMergeabilityLifetimeMs(runtime.reconciliationIntervalMs) },
             );
+            const afterRefresh = repositories.getEnabledRepository(repository.id);
+            if (
+              !afterRefresh ||
+              afterRefresh.managed === false ||
+              afterRefresh.managementRevision !== repository.managementRevision
+            ) {
+              assertClaim();
+              repositories.markWebhookProcessed(webhook.deliveryId, claimToken);
+              return;
+            }
             if (action === "edited") {
               if (refreshed) {
                 if (
@@ -1480,6 +1533,16 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                         pending.pullRequestNumber,
                         pending.headSha,
                       );
+                const afterRevalidation = repositories.getEnabledRepository(repository.id);
+                if (
+                  !afterRevalidation ||
+                  afterRevalidation.managed === false ||
+                  afterRevalidation.managementRevision !== repository.managementRevision
+                ) {
+                  assertClaim();
+                  repositories.markWebhookProcessed(webhook.deliveryId, claimToken);
+                  return;
+                }
                 if (
                   revalidated === undefined ||
                   admitted?.requestAuthority === "manual" ||
@@ -1588,6 +1651,7 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
         if (
           reviewSnapshot &&
           reviewRepository &&
+          reviewRepository.managed !== false &&
           reviewRepository.useWebhook === true &&
           webhookMatchesRepositoryHost(webhook, reviewRepository.githubHost)
         ) {
@@ -1617,7 +1681,7 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                 candidate.repositoryId === check.repositoryId &&
                 candidate.headSha.toLowerCase() === check.headSha.toLowerCase(),
             );
-          if (repository?.useWebhook === true && known) {
+          if (repository?.managed !== false && repository?.useWebhook === true && known) {
             const state = webhookRefreshStates.get(runtime as object) ?? {
               pending: new Map(),
               timers: new Map(),
@@ -1654,7 +1718,8 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                 state.pending.delete(key);
                 if (!item) return;
                 const liveBeforeRefresh = repositories.getEnabledRepository(item.repository.id);
-                if (!liveBeforeRefresh || liveBeforeRefresh.useWebhook !== true) return;
+                if (!liveBeforeRefresh || liveBeforeRefresh.managed === false || liveBeforeRefresh.useWebhook !== true)
+                  return;
                 void runtime
                   .refreshCi(item.repository, item.pullRequestNumber, item.headSha, false, {
                     waitingMergeabilityLifetimeMs: waitingMergeabilityLifetimeMs(runtime.reconciliationIntervalMs),
@@ -1662,7 +1727,13 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                   .then(async (observation) => {
                     if (state.stopped) return;
                     const liveAfterRefresh = repositories.getEnabledRepository(item.repository.id);
-                    if (!liveAfterRefresh || liveAfterRefresh.useWebhook !== true) return;
+                    if (
+                      !liveAfterRefresh ||
+                      liveAfterRefresh.managed === false ||
+                      liveAfterRefresh.useWebhook !== true ||
+                      liveAfterRefresh.managementRevision !== liveBeforeRefresh.managementRevision
+                    )
+                      return;
                     if (!observation) return;
                     if (
                       observation.repositoryId !== item.repository.id ||
