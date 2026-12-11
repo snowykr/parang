@@ -1529,12 +1529,25 @@ export class RepositoryWork extends RepositoryLifecycle {
           .all(item.job_id, item.claim_token);
         if (custody.length > 1) continue;
         const checkout = custody[0];
+        let worktreeProof: "local_not_started" | "local_supervisor_drained" = "local_not_started";
+        if (checkout) {
+          const states = this.database.sqlite
+            .query<{ total: number; invalid: number; drained: number }, [string, string, string]>(
+              `SELECT count(*) AS total,
+              count(*) FILTER (WHERE claim_token<>? OR state NOT IN ('DRAINED','NOT_STARTED')) AS invalid,
+              count(*) FILTER (WHERE state='DRAINED') AS drained
+             FROM controller_worktree_executions_v1 WHERE workspace_root=? AND checkout_name=?`,
+            )
+            .get(item.claim_token, checkout.workspace_root, checkout.checkout_name)!;
+          if (states.total === 0 || states.invalid !== 0) continue;
+          if (states.drained > 0) worktreeProof = "local_supervisor_drained";
+        }
         operation = this.settleEnvironmentRequeue(
           item.operation_id,
           target,
           checkout
             ? {
-                kind: "local_supervisor_drained",
+                kind: worktreeProof,
                 jobId: item.job_id,
                 claimToken: item.claim_token,
                 resultObserved: false,

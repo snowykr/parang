@@ -188,7 +188,19 @@ test("local checking atomically retires a reservation that never dispatched", ()
   }
 });
 
-for (const mode of ["reserved", "superseded", "drained", "worktree", "worktree-open", "open", "missing"] as const) {
+for (const mode of [
+  "reserved",
+  "superseded",
+  "drained",
+  "worktree",
+  "worktree-not-started",
+  "superseded-not-started",
+  "worktree-mixed",
+  "worktree-empty",
+  "worktree-open",
+  "open",
+  "missing",
+] as const) {
   test(`local startup recovers only proven pre-worktree attempts: ${mode}`, () => {
     const database = new ParangDatabase(":memory:");
     try {
@@ -207,9 +219,9 @@ for (const mode of ["reserved", "superseded", "drained", "worktree", "worktree-o
         if (mode !== "missing") {
           expect(repositories.registerLocalCommandCustody(job.id, job.claimToken)).toBeTrue();
           const execution = repositories.beginLocalCommandCustody(job.id, job.claimToken);
-          if (mode === "drained" || mode === "worktree" || mode === "worktree-open")
+          if (mode === "drained" || mode.startsWith("worktree") || mode === "superseded-not-started")
             database.sqlite.query("UPDATE local_command_executions_v1 SET state='DRAINED' WHERE id=?").run(execution);
-          if (mode === "worktree" || mode === "worktree-open") {
+          if (mode.startsWith("worktree") || mode === "superseded-not-started") {
             if (!job.evidenceEpoch) throw new Error("missing epoch");
             const custody = {
               workspaceRoot: "/tmp/local-restart",
@@ -224,11 +236,19 @@ for (const mode of ["reserved", "superseded", "drained", "worktree", "worktree-o
               evidenceEpoch: job.evidenceEpoch,
             };
             repositories.controllerWorktrees.reserve(custody);
-            const worktree = repositories.controllerWorktrees.beginExecution(custody);
-            if (mode === "worktree")
-              database.sqlite
-                .query("UPDATE controller_worktree_executions_v1 SET state='DRAINED' WHERE id=?")
-                .run(worktree);
+            if (mode !== "worktree-empty") {
+              const worktree = repositories.controllerWorktrees.beginExecution(custody);
+              if (mode === "worktree" || mode === "worktree-mixed")
+                database.sqlite
+                  .query("UPDATE controller_worktree_executions_v1 SET state='DRAINED' WHERE id=?")
+                  .run(worktree);
+              else if (mode !== "worktree-open")
+                expect(repositories.controllerWorktrees.recordExecutionNotStarted(custody, worktree)).toBeTrue();
+              if (mode === "worktree-mixed") {
+                const notStarted = repositories.controllerWorktrees.beginExecution(custody);
+                expect(repositories.controllerWorktrees.recordExecutionNotStarted(custody, notStarted)).toBeTrue();
+              }
+            }
           }
         }
       }
@@ -240,16 +260,23 @@ for (const mode of ["reserved", "superseded", "drained", "worktree", "worktree-o
         repositories.computeEnvironments.get("local")!.revision,
         [target],
       );
-      if (mode === "superseded")
+      if (mode === "superseded" || mode === "superseded-not-started")
         database.sqlite.query("UPDATE review_jobs SET state='CANCELLED',claim_token=NULL WHERE id=?").run(job.id);
-      const recoverable = mode === "reserved" || mode === "drained" || mode === "worktree" || mode === "superseded";
+      const superseded = mode === "superseded" || mode === "superseded-not-started";
+      const recoverable =
+        mode === "reserved" ||
+        mode === "drained" ||
+        mode === "worktree" ||
+        mode === "worktree-not-started" ||
+        mode === "worktree-mixed" ||
+        superseded;
       expect(repositories.recoverLocalPublicationRequeues()).toBe(recoverable ? 1 : 0);
       expect(repositories.recoverLocalPublicationRequeues()).toBe(0);
       expect(repositories.getEnvironmentRequeue("restart-local")?.items[0]?.state).toBe(
-        mode === "superseded" ? "excluded" : recoverable ? "requeued" : "checking",
+        superseded ? "excluded" : recoverable ? "requeued" : "checking",
       );
       expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(job.id)).toEqual({
-        state: mode === "superseded" ? "CANCELLED" : recoverable ? "QUEUED" : "RUNNING",
+        state: superseded ? "CANCELLED" : recoverable ? "QUEUED" : "RUNNING",
       });
       expect(
         database.sqlite
