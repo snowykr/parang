@@ -93,22 +93,43 @@ function closeOtherSelects(root) {
   if (openSelect && openSelect.root !== root) openSelect.close();
 }
 let selectOutsideInstalled = false;
+let selectTouch;
+let selectTouchTimer;
+function clearSelectTouch() {
+  clearTimeout(selectTouchTimer);
+  selectTouchTimer = undefined;
+  selectTouch = undefined;
+}
 function installSelectOutside() {
   if (selectOutsideInstalled) return;
   selectOutsideInstalled = true;
   const dismiss = (event) => {
     if (openSelect && (!openSelect.root.isConnected || !openSelect.root.contains(event.target))) openSelect.close();
   };
-  let touchInside = false;
   document.addEventListener('pointerdown', (event) => {
-    touchInside = event.pointerType === 'touch' && !!openSelect?.menu.contains(event.target);
+    if (event.pointerType === 'touch' && openSelect?.menu.contains(event.target) && !selectTouch) {
+      selectTouch = { root: openSelect.root, pointerId: event.pointerId };
+    }
     dismiss(event);
   });
-  document.addEventListener('pointercancel', () => { touchInside = false; });
-  document.addEventListener('click', () => { touchInside = false; });
-  document.addEventListener('keydown', () => { touchInside = false; }, true);
+  document.addEventListener('pointerup', (event) => {
+    if (selectTouch?.pointerId === event.pointerId) {
+      clearTimeout(selectTouchTimer);
+      selectTouchTimer = setTimeout(clearSelectTouch, 0);
+    }
+  });
+  document.addEventListener('pointercancel', (event) => {
+    if (selectTouch?.pointerId === event.pointerId) clearSelectTouch();
+  });
+  document.addEventListener('click', (event) => {
+    if (selectTouch && (event.pointerId === undefined || event.pointerId === selectTouch.pointerId)) clearSelectTouch();
+  });
+  document.addEventListener('keydown', clearSelectTouch, true);
   // WebKit may focus an ancestor between touchend and click, before activating an option.
-  document.addEventListener('focusin', (event) => { if (!touchInside) dismiss(event); });
+  document.addEventListener('focusin', (event) => {
+    if (selectTouch && selectTouch.root === openSelect?.root && event.target.contains(selectTouch.root)) return;
+    dismiss(event);
+  });
 }
 function uiSelect({ label, value, options, onChange, id }) {
   const root = document.createElement('div');
@@ -136,6 +157,7 @@ function uiSelect({ label, value, options, onChange, id }) {
   let items = Array.isArray(options) ? options : [];
   let viewport;
   const close = (focus = false) => {
+    if (selectTouch?.root === root) clearSelectTouch();
     if (openSelect?.root === root) openSelect = null;
     window.removeEventListener('resize', positionMenu);
     window.removeEventListener('scroll', positionMenu);

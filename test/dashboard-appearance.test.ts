@@ -243,9 +243,10 @@ test("touch focus changes cannot dismiss a select before its option click", asyn
   const root = trigger.closest<HTMLElement>(".ui-select")!;
   const menu = root.querySelector<HTMLElement>(".ui-select-menu")!;
   const outside = app.document.querySelector<HTMLElement>("#appearance")!;
-  const pointer = (target: Element, type: string, pointerType = "touch") => {
+  const ancestor = root.parentElement!;
+  const pointer = (target: Element, type: string, pointerType = "touch", pointerId = 7) => {
     const event = new app.window.Event(type, { bubbles: true });
-    Object.defineProperty(event, "pointerType", { value: pointerType });
+    Object.defineProperties(event, { pointerType: { value: pointerType }, pointerId: { value: pointerId } });
     target.dispatchEvent(event);
   };
   const focusOutside = () => outside.dispatchEvent(new app.window.Event("focusin", { bubbles: true }));
@@ -254,7 +255,7 @@ test("touch focus changes cannot dismiss a select before its option click", asyn
   const option = menu.querySelector<HTMLButtonElement>('[data-value="asc"]')!;
   pointer(option, "pointerdown");
   pointer(option, "pointerup");
-  focusOutside();
+  ancestor.dispatchEvent(new app.window.Event("focusin", { bubbles: true }));
   expect(menu.hidden).toBe(false);
   option.click();
   expect(menu.hidden).toBe(true);
@@ -262,8 +263,25 @@ test("touch focus changes cannot dismiss a select before its option click", asyn
 
   trigger.click();
   pointer(menu.querySelector('[data-value="desc"]')!, "pointerdown");
+  focusOutside();
+  expect(menu.hidden).toBe(true);
+
+  trigger.click();
+  pointer(menu.querySelector('[data-value="desc"]')!, "pointerdown");
+  pointer(menu, "pointerup", "touch", 8);
+  pointer(menu, "pointercancel", "touch", 8);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  ancestor.dispatchEvent(new app.window.Event("focusin", { bubbles: true }));
+  expect(menu.hidden).toBe(false);
   pointer(menu, "pointercancel");
   focusOutside();
+  expect(menu.hidden).toBe(true);
+
+  trigger.click();
+  pointer(menu.querySelector('[data-value="desc"]')!, "pointerdown");
+  pointer(menu, "pointerup");
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  ancestor.dispatchEvent(new app.window.Event("focusin", { bubbles: true }));
   expect(menu.hidden).toBe(true);
 
   trigger.click();
