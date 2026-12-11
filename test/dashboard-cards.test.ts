@@ -138,7 +138,14 @@ test("Overview renders the observed author for each lane through filtering and r
       );
       expect(card?.querySelector(".author")?.textContent).toBe("@" + logins[index]!.replace(/^@+/, ""));
       expect(card?.querySelector(".author")?.children.length).toBe(0);
-      expect(card?.querySelector(".pr-link")?.textContent).toContain(`#${item.pullRequestNumber}`);
+      const link = card?.querySelector("a.pr-link");
+      const identity = `${item.repositoryLabel} #${item.pullRequestNumber}`;
+      expect(link?.textContent).toBe(identity);
+      expect(link?.children.length).toBe(0);
+      expect(link?.getAttribute("href")).toBe(item.pullRequestUrl);
+      expect(link?.getAttribute("target")).toBe("_blank");
+      expect(link?.getAttribute("rel")).toBe("noopener noreferrer");
+      expect(link?.getAttribute("aria-label")).toBe(`Open pull request ${identity} in a new tab`);
       const summary = card?.querySelector(".overview-card-summary");
       expect(summary?.children[0]?.className).toBe("card-identity");
       expect(summary?.children[1]?.className).toBe("card-state");
@@ -159,6 +166,7 @@ test("Overview renders the observed author for each lane through filtering and r
       expect(noAuthor).toBeDefined();
       expect(noAuthor?.querySelector(".author")).toBeNull();
       expect(noAuthor?.querySelector(".card-identity")?.children.length).toBe(1);
+      expect(noAuthor?.querySelector("a.pr-link")?.children.length).toBe(0);
     }
   };
   check();
