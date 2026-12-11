@@ -554,10 +554,20 @@ test("cross-tab writer at cleanup deletion boundary cannot lose its pending requ
   };
   const values = new Map<string, string>([[key, JSON.stringify(a)]]);
   let queue = Promise.resolve<unknown>(undefined),
+    held = false,
     writer: Promise<unknown> | undefined;
   const locks = {
-    request: (_name: string, _options: { mode: "exclusive" }, callback: () => unknown) => {
-      const current = queue.then(callback);
+    request: (name: string, options: { mode: "exclusive" }, callback: () => unknown) => {
+      expect(name).toBe(key);
+      expect(options.mode).toBe("exclusive");
+      const current = queue.then(async () => {
+        held = true;
+        try {
+          return await callback();
+        } finally {
+          held = false;
+        }
+      });
       queue = current.catch(() => {});
       return current;
     },
@@ -568,6 +578,7 @@ test("cross-tab writer at cleanup deletion boundary cannot lose its pending requ
       values.set(name, value);
     },
     removeItem: (name: string) => {
+      if (name === key) expect(held).toBeTrue();
       if (name === key && !writer)
         writer = locks.request(key, { mode: "exclusive" }, () => values.set(key, JSON.stringify(b)));
       values.delete(name);
@@ -583,6 +594,78 @@ test("cross-tab writer at cleanup deletion boundary cannot lose its pending requ
   await writer;
   expect(values.get(key)).toBe(JSON.stringify(b));
   expect(app.requests.filter((request) => request === "POST /dashboard/api/environment-requeue")).toEqual([]);
+});
+
+test.each([
+  "discard-revision",
+  "discard-removed",
+  "save-revision",
+  "save-replaced",
+])("queued lock preserves intent when %s changes", async (scenario) => {
+  const key = "parang.v2.environment-requeue.wsl";
+  const a = JSON.stringify({
+    id: "a",
+    environmentId: "wsl",
+    revision: 7,
+    targets: [{ jobId: "job", attempt: 1, pullRequestNumber: 7 }],
+  });
+  const b = JSON.stringify({
+    id: "b",
+    environmentId: "wsl",
+    revision: 7,
+    targets: [{ jobId: "other", attempt: 1, pullRequestNumber: 8 }],
+  });
+  const saving = scenario.startsWith("save");
+  const values = new Map<string, string>(saving ? [] : [[key, a]]);
+  const storage = {
+    getItem: (name: string) => values.get(name) ?? null,
+    setItem: (name: string, value: string) => {
+      values.set(name, value);
+    },
+    removeItem: (name: string) => {
+      values.delete(name);
+    },
+  };
+  const gate = Promise.withResolvers<void>();
+  let waiting = false;
+  const locks = {
+    request: async (name: string, options: { mode: "exclusive" }, callback: () => unknown) => {
+      expect(name).toBe(key);
+      expect(options.mode).toBe("exclusive");
+      waiting = true;
+      await gate.promise;
+      return callback();
+    },
+  };
+  const app = await createDashboardApp(storage, undefined, locks);
+  const card = workerCard([...app.document.querySelectorAll<HTMLElement>(".worker-card")], "WSL");
+  card
+    .querySelector<HTMLButtonElement>(
+      saving ? "[data-worker-action=stop-requeue]" : "[data-worker-action=discard-local-requeue]",
+    )!
+    .click();
+  await app.settle();
+  const dialog = app.document.querySelector<HTMLDialogElement>("dialog[open]")!;
+  [...dialog.querySelectorAll("button")]
+    .find((button) => button.textContent === (saving ? "Stop and requeue" : "Discard local request"))!
+    .click();
+  await app.settle();
+  expect(waiting).toBeTrue();
+  if (scenario.endsWith("revision"))
+    Object.assign(app.preview.state.environments.find((worker) => worker.id === "wsl")!, { revision: 8 });
+  else if (scenario === "discard-removed")
+    app.preview.state.environments.splice(
+      app.preview.state.environments.findIndex((worker) => worker.id === "wsl"),
+      1,
+    );
+  else values.set(key, b);
+  await app.client.refreshEnvironments(true);
+  await app.settle();
+  gate.resolve();
+  await app.settle();
+  expect(values.get(key)).toBe(scenario === "save-replaced" ? b : saving ? undefined : a);
+  expect(app.requests.filter((request) => request === "POST /dashboard/api/environment-requeue")).toEqual([]);
+  if (scenario === "save-replaced") expect(card.textContent).toContain("Local request changed");
 });
 
 test("legacy pending records remain untouched and block new-namespace writes", async () => {

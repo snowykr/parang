@@ -464,15 +464,28 @@ function renderEnvironment(row,hold){
       storageProblem='Browser storage is unavailable. Stop and requeue is disabled because the request cannot be safely recovered.';return null;
     }
   }
-  async function clearMatchingRequeue(request){
+  function currentCard(revision){
+    return live!==null&&environmentCards.get(row.id)?.card===card&&card.isConnected&&live.revision===revision;
+  }
+  async function clearMatchingRequeue(request,revision=live?.revision,requireAbsent=false){
     try{
-      await withRequeueLock(()=>{
+      return await withRequeueLock(async()=>{
+        if(!currentCard(revision))return 'stale';
+        if(requireAbsent){
+          let result;
+          try{result=await call('/dashboard/api/environment-requeue?operationId='+encodeURIComponent(request.id),{method:'GET'});}catch{return 'unavailable';}
+          if(!result||!Object.prototype.hasOwnProperty.call(result,'operation'))return 'unavailable';
+          if(result.operation!==null)return 'exists';
+          if(!currentCard(revision))return 'stale';
+        }
         const current=readPendingRequeue();
-        if(!current||JSON.stringify(current)!==JSON.stringify(request))return;
+        if(storageProblem)return 'unavailable';
+        if(!current||JSON.stringify(current)!==JSON.stringify(request))return 'changed';
         localStorage.removeItem(requeueKey);
         if(localStorage.getItem(requeueKey)!==null)throw new Error('Removal was not persisted');
+        return 'removed';
       });
-    }catch{storageWriteFailed=true;storageProblem=lockAvailable?'Browser storage cannot safely save requeue requests. Stop and requeue is disabled.':lockMessage;}
+    }catch{storageWriteFailed=true;storageProblem=lockAvailable?'Browser storage cannot safely save requeue requests. Stop and requeue is disabled.':lockMessage;return 'unavailable';}
   }
   function revokeTrustedRequeue(request){
     if(trustedRequest===JSON.stringify(request))trustedRequest=null;
@@ -571,14 +584,11 @@ function renderEnvironment(row,hold){
     if(!current||JSON.stringify(current)!==identity)return;
     requeueBusy=true;updateStatus(live);
     try{
-      const result=await call('/dashboard/api/environment-requeue?operationId='+encodeURIComponent(pending.id),{method:'GET'});
-      if(!live||live.revision!==revision)throw new Error('Worker settings changed; local request retained.');
-      const latest=readPendingRequeue();
-      if(!latest||JSON.stringify(latest)!==identity)throw new Error('Local request changed; it was not discarded.');
-      if(!result||!Object.prototype.hasOwnProperty.call(result,'operation'))throw new Error('Operation lookup was not authoritative; local request retained.');
-      if(result.operation!==null)throw new Error('A server operation with this ID exists; local request retained.');
-      await clearMatchingRequeue(pending);
-      if(readPendingRequeue()||storageProblem)throw new Error('Local request could not be removed.');
+      const outcome=await clearMatchingRequeue(pending,revision,true);
+      if(outcome==='stale')throw new Error('Worker settings changed; local request retained.');
+      if(outcome==='changed')throw new Error('Local request changed; it was not discarded.');
+      if(outcome==='exists')throw new Error('A server operation with this ID exists; local request retained.');
+      if(outcome!=='removed')throw new Error('Operation lookup or browser storage is unavailable; local request retained.');
       environmentMessage(requeueMessage,'Local pending request discarded. No server operation was cancelled.');
     }catch(error){environmentMessage(requeueMessage,'Local request retained: '+error.message,true);}
     finally{requeueBusy=false;if(live)updateStatus(live);}
@@ -599,16 +609,25 @@ function renderEnvironment(row,hold){
       if(!await confirmWorkerAction(requeueButton,{title:'Stop and requeue reviews on '+label+'?',copy:'Progress will be lost. Only these exact attempts are included:\\n'+descriptions,confirmLabel:'Stop and requeue'}))return;
       if(!live||live.enabled||live.revision!==revision||hasStaleSettings())throw new Error('Worker settings changed. Reload before confirming.');
       const request={id:crypto.randomUUID(),environmentId:row.id,revision,targets};
+      let submission;
       try{
-        await withRequeueLock(()=>{
-          if(readPendingRequeue()||storageProblem)throw new Error('Browser storage is unavailable or already contains a pending request.');
-          localStorage.setItem(requeueKey,JSON.stringify(request));
+        const outcome=await withRequeueLock(()=>{
+          if(!currentCard(revision)||live.enabled||hasStaleSettings())return 'stale';
+          if(readPendingRequeue())return 'changed';
+          if(storageProblem)throw new Error(storageProblem);
+          try{localStorage.setItem(requeueKey,JSON.stringify(request));}catch(error){storageWriteFailed=true;throw error;}
           const saved=readPendingRequeue();
           if(!saved||JSON.stringify(saved)!==JSON.stringify(request)){storageWriteFailed=true;throw new Error('The exact requeue request could not be saved.');}
+          if(!currentCard(revision)||live.enabled||hasStaleSettings())return 'saved-stale';
+          trustedRequest=JSON.stringify(request);
+          submission=submitRequeue(request);
+          return 'saved';
         });
-      }catch(error){storageWriteFailed=true;storageProblem=lockAvailable?'Browser storage cannot safely save requeue requests. Stop and requeue is disabled.':lockMessage;throw error;}
-      trustedRequest=JSON.stringify(request);
-      await submitRequeue(request);
+        if(outcome==='stale')throw new Error('Worker settings changed; no request was saved.');
+        if(outcome==='changed')throw new Error('Local request changed; no request was saved.');
+        if(outcome==='saved-stale')throw new Error('Worker settings changed; saved request retained without submission.');
+      }catch(error){if(storageWriteFailed||!lockAvailable){storageProblem=lockAvailable?'Browser storage cannot safely save requeue requests. Stop and requeue is disabled.':lockMessage;}throw error;}
+      await submission;
     }catch(error){environmentMessage(requeueMessage,'Requeue request: '+error.message,true);}
     finally{requeueBusy=false;if(live)updateStatus(live);if(!readPendingRequeue())void refreshRequeues();}
   };
