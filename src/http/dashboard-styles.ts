@@ -240,7 +240,7 @@ textarea.field{min-height:88px;padding:9px 10px;resize:vertical}
 .settings-section h2:focus-visible,.settings-section:focus-visible{outline:2px solid var(--focus);outline-offset:4px;border-radius:4px}
 .repo-list,.worker-list{display:flex;flex-direction:column;gap:var(--space-3)}
 .repo-card,.worker-card{background:var(--surface);border:1px solid var(--line);border-radius:var(--radius-card);padding:var(--space-4);min-width:0;overflow-wrap:anywhere}
-.repo-card[data-paused=true]{background:color-mix(in srgb,var(--surface) 85%,var(--canvas))}
+.repo-card[data-paused=true]{background:var(--canvas)}
 .repo-card summary,.worker-card summary{display:flex;align-items:center;gap:10px;cursor:pointer;list-style:none;min-height:32px}
 .repo-card summary::-webkit-details-marker,.worker-card summary::-webkit-details-marker{display:none}
 .repo-card summary .chev,.worker-card summary .chev{width:16px;height:16px;fill:currentColor;color:var(--faint);transition:transform .12s ease;flex:none}

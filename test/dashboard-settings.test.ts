@@ -46,6 +46,13 @@ test("collapsed repository management state follows acknowledgements and refresh
   expect(card.dataset.paused).toBe("true");
   expect(auto.disabled).toBe(false);
   expect(checks.disabled).toBe(false);
+  card.open = true;
+  checks.value = "lint\ntest";
+  checks.dispatchEvent(new app.window.Event("change", { bubbles: true }));
+  await app.settle();
+  expect(repo.requiredCiChecks).toEqual(["lint", "test"]);
+  expect(card.dataset.paused).toBe("true");
+  card.open = false;
 
   let resolveRefresh!: (response: Response) => void;
   const refresh = new Promise<Response>((resolve) => {
