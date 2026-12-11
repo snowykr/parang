@@ -280,6 +280,79 @@ test.each([
   expect(values.get(key)).toBe(expected);
 });
 
+test.each([
+  "read-denied",
+  "replaced",
+])("matching history revokes retry before %s storage read and later eviction", async (change) => {
+  const values = new Map<string, string>();
+  const key = "parang.environment-requeue.wsl";
+  let denyRead = false,
+    posts = 0;
+  const storage = {
+    getItem: (name: string) => {
+      if (denyRead && name === key) {
+        denyRead = false;
+        throw new Error("denied");
+      }
+      return values.get(name) ?? null;
+    },
+    setItem: (name: string, value: string) => {
+      values.set(name, value);
+    },
+    removeItem: (name: string) => {
+      values.delete(name);
+    },
+  };
+  const app = await createDashboardApp(storage);
+  let deferredHistory: ReturnType<typeof Promise.withResolvers<Response>> | undefined;
+  app.hooks.push((path, init) => {
+    if (!path.startsWith("/dashboard/api/environment-requeue")) return;
+    if (init.method === "GET")
+      return deferredHistory
+        ? deferredHistory.promise.then((response) => response.clone())
+        : Promise.resolve(
+            Response.json({ targets: [{ jobId: "job", attempt: 1, pullRequestNumber: 7 }], operations: [] }),
+          );
+    posts++;
+    return Promise.reject(new Error("connection lost"));
+  });
+  const card = workerCard([...app.document.querySelectorAll<HTMLElement>(".worker-card")], "WSL");
+  card.querySelector<HTMLButtonElement>("[data-worker-action=stop-requeue]")!.click();
+  await app.settle();
+  const dialog = app.document.querySelector<HTMLDialogElement>("dialog[open]")!;
+  [...dialog.querySelectorAll("button")].find((b) => b.textContent === "Stop and requeue")!.click();
+  await app.settle();
+  expect(posts).toBe(1);
+  const original = values.get(key)!;
+  const request = JSON.parse(original);
+  deferredHistory = Promise.withResolvers<Response>();
+  await app.client.refreshEnvironments(true);
+  await app.settle();
+  if (change === "read-denied") denyRead = true;
+  else values.set(key, JSON.stringify({ ...request, id: "other" }));
+  deferredHistory.resolve(
+    Response.json({
+      targets: [],
+      operations: [
+        {
+          id: request.id,
+          environmentId: request.environmentId,
+          environmentRevision: request.revision,
+          items: request.targets.map((target: object) => ({ ...target, state: "checking", reason: null })),
+        },
+      ],
+    }),
+  );
+  await app.settle();
+  if (change === "replaced") expect(JSON.parse(values.get(key)!).id).toBe("other");
+  values.set(key, original);
+  deferredHistory = undefined;
+  await app.client.refreshEnvironments(true);
+  await app.settle();
+  expect(posts).toBe(1);
+  expect(values.get(key)).toBe(original);
+});
+
 test("acknowledgement does not clear a replacement with the same operation ID", async () => {
   const values = new Map<string, string>();
   const key = "parang.environment-requeue.wsl";

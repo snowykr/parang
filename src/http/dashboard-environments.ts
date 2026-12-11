@@ -494,21 +494,29 @@ function renderEnvironment(row,hold){
       requeueResults.append(group);
     }
   }
+  function operationMatchesRequest(operation,request){
+    const identities=items=>items.map(({jobId,attempt,pullRequestNumber})=>JSON.stringify([jobId,attempt,pullRequestNumber])).sort();
+    return operation.id===request.id&&operation.environmentId===request.environmentId&&operation.environmentRevision===request.revision&&
+      JSON.stringify(identities(operation.items))===JSON.stringify(identities(request.targets));
+  }
   async function refreshRequeues(){
     if(requeueRefreshing||requeueBusy)return;
     requeueRefreshing=true;
     try{
       const pending=readPendingRequeue();
       try{
-        const data=await call(requeueUrl,{method:'GET'});showRequeueOperations(data.operations);
+        const data=await call(requeueUrl,{method:'GET'});
+        if(trustedRequest){
+          const trusted=JSON.parse(trustedRequest);
+          if(data.operations.some(operation=>operationMatchesRequest(operation,trusted)))revokeTrustedRequeue(trusted);
+        }
+        showRequeueOperations(data.operations);
         if(pending){
           const current=readPendingRequeue();
           if(!current||JSON.stringify(current)!==JSON.stringify(pending))return;
           const operation=data.operations.find(operation=>operation.id===pending.id);
           if(operation){
-            const identities=items=>items.map(({jobId,attempt,pullRequestNumber})=>JSON.stringify([jobId,attempt,pullRequestNumber])).sort();
-            if(operation.environmentId===pending.environmentId&&operation.environmentRevision===pending.revision&&
-               JSON.stringify(identities(operation.items))===JSON.stringify(identities(pending.targets))){revokeTrustedRequeue(pending);clearMatchingRequeue(pending);}
+            if(operationMatchesRequest(operation,pending))clearMatchingRequeue(pending);
             else{storageWriteFailed=true;storageProblem='Stored requeue request does not match server history. Stop and requeue is disabled.';}
           }else if(trustedRequest===JSON.stringify(pending)){
             try{
