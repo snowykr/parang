@@ -988,12 +988,15 @@ export class RepositoryLifecycle {
     if (result.changes !== 1) throw new Error(`Webhook delivery ${deliveryId} claim is no longer current`);
   }
   heartbeatWebhookDeliveryClaim(deliveryId: string, claimToken: string, leaseMs = DEFAULT_LEASE_MS): void {
-    const result = this.database.sqlite
-      .query(
-        "UPDATE webhook_deliveries SET claim_expires_at = ? WHERE delivery_id = ? AND state = 'CLAIMED' AND claim_token = ? AND claim_expires_at > ?",
-      )
-      .run(leaseExpiry(leaseMs), deliveryId, claimToken, now());
-    if (result.changes !== 1) throw new Error(`Webhook delivery ${deliveryId} cannot be heartbeated`);
+    this.database.transaction(() => {
+      const timestamp = now();
+      const result = this.database.sqlite
+        .query(
+          "UPDATE webhook_deliveries SET claim_expires_at = ? WHERE delivery_id = ? AND state = 'CLAIMED' AND claim_token = ? AND claim_expires_at > ?",
+        )
+        .run(leaseExpiry(leaseMs, Date.parse(timestamp)), deliveryId, claimToken, timestamp);
+      if (result.changes !== 1) throw new Error(`Webhook delivery ${deliveryId} cannot be heartbeated`);
+    });
   }
   /** Apply synchronous webhook effects only while the original delivery and management generation remain live. */
   withLiveWebhookClaim<T>(
@@ -1056,11 +1059,14 @@ export class RepositoryLifecycle {
     });
   }
   markWebhookProcessed(deliveryId: string, claimToken: string): void {
-    const result = this.database.sqlite
-      .query(
-        "UPDATE webhook_deliveries SET state = 'PROCESSED', processed_at = ?, claim_expires_at = NULL, claim_token = NULL WHERE delivery_id = ? AND state = 'CLAIMED' AND claim_token = ? AND claim_expires_at > ?",
-      )
-      .run(now(), deliveryId, claimToken, now());
-    if (result.changes !== 1) throw new Error(`Webhook delivery ${deliveryId} cannot transition to PROCESSED`);
+    this.database.transaction(() => {
+      const timestamp = now();
+      const result = this.database.sqlite
+        .query(
+          "UPDATE webhook_deliveries SET state = 'PROCESSED', processed_at = ?, claim_expires_at = NULL, claim_token = NULL WHERE delivery_id = ? AND state = 'CLAIMED' AND claim_token = ? AND claim_expires_at > ?",
+        )
+        .run(timestamp, deliveryId, claimToken, timestamp);
+      if (result.changes !== 1) throw new Error(`Webhook delivery ${deliveryId} cannot transition to PROCESSED`);
+    });
   }
 }

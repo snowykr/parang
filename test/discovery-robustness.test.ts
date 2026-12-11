@@ -1,6 +1,9 @@
 // Request discovery, CI refresh and webhooks across several repositories, through the real control runtime,
 // the daemon lifecycle, the dashboard handler and the CLI. The GitHub gateway is the only fake.
 import { expect, spyOn, test } from "bun:test";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { startDaemonLifecycle } from "../src/cli/daemon/lifecycle.js";
 import {
   createDashboardControls,
@@ -673,6 +676,65 @@ test("expired webhook heartbeat cannot revive its unreplaced claim", () => {
   }
 });
 
+test.each([
+  "heartbeat",
+  "ack",
+] as const)("webhook %s cannot use a lease that expires while blocked on the writer", async (operation) => {
+  const directory = mkdtempSync(join(tmpdir(), "parang-webhook-lease-"));
+  const path = join(directory, "state.sqlite");
+  const ready = join(directory, "ready");
+  const release = join(directory, "release");
+  const database = new ParangDatabase(path);
+  const repositories = new Repositories(database);
+  const token = repositories.claimWebhookDelivery("github", `blocked-${operation}`, "hash", 60_000)!;
+  const expiry = new Date(Date.now() + 1500).toISOString();
+  database.sqlite
+    .query("UPDATE webhook_deliveries SET claim_expires_at = ? WHERE delivery_id = ?")
+    .run(expiry, `blocked-${operation}`);
+  const writer = Bun.spawn(
+    [
+      process.execPath,
+      "-e",
+      `
+    import { Database } from "bun:sqlite";
+    import { existsSync, writeFileSync } from "node:fs";
+    const db = new Database(process.env.DB);
+    db.exec("BEGIN IMMEDIATE");
+    writeFileSync(process.env.READY, "ready");
+    while (!existsSync(process.env.RELEASE)) await Bun.sleep(5);
+    while (Date.now() <= Date.parse(process.env.EXPIRY) + 50) await Bun.sleep(5);
+    db.exec("COMMIT"); db.close();
+  `,
+    ],
+    {
+      env: { ...process.env, DB: path, READY: ready, RELEASE: release, EXPIRY: expiry },
+      stdout: "ignore",
+      stderr: "inherit",
+    },
+  );
+  try {
+    expect(await until(() => existsSync(ready))).toBeTrue();
+    expect(Date.now()).toBeLessThan(Date.parse(expiry));
+    writeFileSync(release, "release");
+    expect(() =>
+      operation === "heartbeat"
+        ? repositories.heartbeatWebhookDeliveryClaim(`blocked-${operation}`, token)
+        : repositories.markWebhookProcessed(`blocked-${operation}`, token),
+    ).toThrow();
+    expect(await writer.exited).toBe(0);
+    expect(
+      database.sqlite
+        .query("SELECT state, claim_token, claim_expires_at FROM webhook_deliveries WHERE delivery_id = ?")
+        .get(`blocked-${operation}`),
+    ).toEqual({ state: "CLAIMED", claim_token: token, claim_expires_at: expiry });
+  } finally {
+    writer.kill();
+    await writer.exited;
+    database.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test.each(
   (["eligibility", "refresh"] as const).flatMap((stage) =>
     (["live", "replaced"] as const).map((owner) => [stage, owner] as const),
@@ -731,6 +793,63 @@ test.each(
     expect(w.database.sqlite.query("SELECT * FROM review_requests").all()).toEqual(before.requests);
     expect(w.database.sqlite.query("SELECT * FROM completed_review_snapshots").all()).toEqual(before.coverage);
     expect(w.database.sqlite.query("SELECT * FROM pull_request_metadata").all()).toEqual(before.metadata);
+  } finally {
+    await daemon.stop();
+    w.close();
+  }
+});
+
+test.each([
+  "eligibility",
+  "refresh",
+] as const)("review webhook %s failure across pause-resume settles its original delivery", async (stage) => {
+  const w = await makeWorld(["widget"], { useWebhook: true });
+  const daemon = w.startDaemon();
+  try {
+    await daemon.stop.startupReady;
+    w.live.get("widget")!.requested = false;
+    w.live.get("widget")!.authorLogin = "reviewer";
+    const original = w.gateway.getCoherentPullRequestObservation!.bind(w.gateway);
+    let calls = 0;
+    spyOn(w.gateway, "getCoherentPullRequestObservation").mockImplementation(async (...args) => {
+      if (++calls === (stage === "eligibility" ? 1 : 2)) {
+        w.repositories.setRepositoryManaged("repo-0", false, 0);
+        w.repositories.setRepositoryManaged("repo-0", true, 1);
+        throw new Error("read failed across management change");
+      }
+      return original(...args);
+    });
+    const webhook = {
+      deliveryId: `aba-failure-${stage}`,
+      event: "pull_request_review",
+      payload: {
+        action: "submitted",
+        number: 7,
+        repository: { full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
+        sender: { login: "other" },
+        review: { commit_id: HEAD },
+        pull_request: {
+          number: 7,
+          head: { sha: HEAD },
+          base: { sha: BASE },
+          html_url: "https://github.com/acme/widget/pull/7",
+        },
+      },
+    };
+    const ci = w.database.sqlite.query("SELECT * FROM ci_snapshots").all();
+    await daemon.dispatchWebhook(webhook);
+    expect(
+      w.database.sqlite
+        .query("SELECT state, claim_token FROM webhook_deliveries WHERE delivery_id = ?")
+        .get(webhook.deliveryId),
+    ).toEqual({ state: "PROCESSED", claim_token: null });
+    expect(w.database.sqlite.query("SELECT * FROM ci_snapshots").all()).toEqual(ci);
+    w.database.sqlite
+      .query("UPDATE webhook_deliveries SET claim_expires_at = ? WHERE delivery_id = ?")
+      .run("2000-01-01T00:00:00.000Z", webhook.deliveryId);
+    await daemon.dispatchWebhook(webhook);
+    expect(calls).toBe(stage === "eligibility" ? 1 : 2);
+    expect(w.database.sqlite.query("SELECT * FROM ci_snapshots").all()).toEqual(ci);
   } finally {
     await daemon.stop();
     w.close();

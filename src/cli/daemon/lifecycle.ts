@@ -1999,7 +1999,7 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
               throw new WebhookClaimLostError(webhook.deliveryId);
             }
           } catch (error) {
-            const guardedFailure = repositories.withLiveWebhookClaim(
+            repositories.withLiveWebhookClaim(
               webhook.deliveryId,
               claimToken,
               repository.id,
@@ -2008,7 +2008,8 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                 for (const effect of effects) effect();
               },
             );
-            if (!guardedFailure.applied) throw new WebhookClaimLostError(webhook.deliveryId, { cause: error });
+            // A failed combined guard can mean either claim loss or a revoked
+            // management generation. The outer settlement distinguishes them atomically.
             throw error;
           }
         }
