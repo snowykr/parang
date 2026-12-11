@@ -7730,15 +7730,20 @@ export class RepositoryWork extends RepositoryLifecycle {
         // A no-start retry belongs to the exact authority that earned its
         // infra budget. A newer CI snapshot is not permission to rewrite that
         // authority at claim time; ordinary rediscovery may admit it separately.
+        const pendingPrestart =
+          job.completion_code === "remote_not_started" || job.completion_code === "remote_drained_without_result"
+            ? this.database.sqlite
+                .query<{ ci_fingerprint: string | null }, [string, string | null, string | null]>(
+                  `SELECT run.ci_fingerprint FROM remote_prestart_admission_receipts receipt
+                 JOIN review_runs run ON run.id=receipt.claim_token
+                 WHERE run.job_id=? AND run.evidence_epoch IS ? AND run.request_epoch IS ?
+                 ORDER BY run.attempt DESC LIMIT 1`,
+                )
+                .get(job.id, job.evidence_epoch ?? null, job.request_epoch ?? null)
+            : null;
         if (
-          (job.completion_code === "remote_not_started" || job.completion_code === "remote_drained_without_result") &&
-          (job.evidence_epoch !== epoch.digest || job.ci_fingerprint !== job.authorization_fingerprint) &&
-          this.database.sqlite
-            .query(`SELECT 1 FROM remote_prestart_admission_receipts receipt
-            JOIN review_runs run ON run.id=receipt.claim_token
-            WHERE run.job_id=? AND run.evidence_epoch IS ? AND run.request_epoch IS ?
-              AND run.ci_fingerprint IS ? LIMIT 1`)
-            .get(job.id, job.evidence_epoch ?? null, job.request_epoch ?? null, job.ci_fingerprint ?? null) !== null
+          pendingPrestart &&
+          (job.evidence_epoch !== epoch.digest || pendingPrestart.ci_fingerprint !== job.authorization_fingerprint)
         ) {
           this.database.sqlite
             .query(`UPDATE review_jobs SET state='CANCELLED',finished_at=?,

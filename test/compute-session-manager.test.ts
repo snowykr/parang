@@ -1384,6 +1384,26 @@ test.skipIf(process.platform !== "linux").each([true, false])(
     const send = (message: ReviewAgentMessage) => socket.write(encodeReviewAgentFrame(message));
     const database = new ParangDatabase(":memory:");
     const repositories = seedControllerAttempt(database, start.descriptorDigest, false);
+    // Bind the seeded claim to the repository's current policy and a real CI observation.
+    const reviewConfigId = "c".repeat(64);
+    database.sqlite
+      .query("UPDATE repositories SET review_config_id=?,policy_digest=? WHERE id='repo'")
+      .run(reviewConfigId, policyDigest);
+    const ciId = repositories.recordCiSnapshot("repo", 1, "1".repeat(40), "PASSED", undefined, false, undefined, {
+      reviewConfigId,
+      policyDigest,
+    });
+    const ci = database.sqlite
+      .query<{ authorization_fingerprint: string }, [string]>(
+        "SELECT authorization_fingerprint FROM ci_snapshots WHERE id=?",
+      )
+      .get(ciId)!;
+    database.sqlite
+      .query("UPDATE review_jobs SET policy_digest=?,ci_fingerprint=?,ci_snapshot_id=? WHERE id='job'")
+      .run(policyDigest, ci.authorization_fingerprint, ciId);
+    database.sqlite
+      .query("UPDATE review_runs SET ci_fingerprint=? WHERE id='attempt'")
+      .run(ci.authorization_fingerprint);
     const identity = { attemptId: "attempt", descriptorDigest: start.descriptorDigest };
     const controller = fixture({
       // Keep the claim current to model an attached owner; no validator task is restored by this fixture.

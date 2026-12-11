@@ -8442,7 +8442,7 @@ test("logical cancellation cannot free a dispatched local lane before verified p
   }
 });
 
-function claimRemoteDrainFixture(database: ParangDatabase) {
+function claimRemoteDrainFixture(database: ParangDatabase, beforeClaim?: (repositories: Repositories) => void) {
   const repositories = new Repositories(database, { notifyReviewFailures: true });
   repositories.upsertRepository(repository);
   const store = repositories.computeEnvironments;
@@ -8469,6 +8469,7 @@ function claimRemoteDrainFixture(database: ParangDatabase) {
       expiresAt: new Date(Date.now() + 60_000).toISOString(),
     }),
   ).toBeTrue();
+  beforeClaim?.(repositories);
   const job = claimDashboardExecution(repositories);
   expect(job.environmentId).toBe(ready.id);
   const descriptorDigest = "d".repeat(64);
@@ -8675,6 +8676,134 @@ test.each([
     expect(successor?.evidenceEpoch).not.toBe(original.evidence_epoch);
     expect(database.sqlite.query("SELECT count(*) AS count FROM remote_prestart_admission_receipts").get()).toEqual({
       count: 1,
+    });
+  } finally {
+    database.close();
+  }
+});
+
+test.each([
+  "fresh",
+  "manual",
+] as const)("revocation-bound rediscovery cannot erase pending retry provenance: %s", (recovery) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const { repositories, job, proof } = claimRemoteDrainFixture(database, (repo) => {
+      repo.recordCiAndEnqueue(repository.id, 7, "a".repeat(40), "PASSED", undefined, reviewIdentity);
+      repo.recordCiAndEnqueue(repository.id, 7, "a".repeat(40), "FAILED", undefined, reviewIdentity);
+    });
+    const admissionReceipt = {
+      attemptId: proof.attemptId,
+      descriptorDigest: proof.descriptorDigest,
+      environmentId: proof.environmentId,
+      agentId: proof.agentId,
+      agentIncarnation: proof.agentIncarnation,
+      decision: "never_admit" as const,
+      closedNoResult: true,
+    };
+    expect(repositories.convergeRemoteReviewDrain({ ...proof, admissionReceipt })).toBeTrue();
+    const original = database.sqlite
+      .query<{ evidence_epoch: string; ci_fingerprint: string }, [string]>(
+        "SELECT evidence_epoch,ci_fingerprint FROM review_runs WHERE id=?",
+      )
+      .get(job.claimToken)!;
+    expect(
+      repositories.recordCiAndEnqueue(repository.id, 7, job.headSha, "PASSED", undefined, reviewIdentity)?.id,
+    ).toBe(job.id);
+    const rediscovered = database.sqlite
+      .query<{ evidence_epoch: string; ci_fingerprint: string }, [string]>(
+        "SELECT evidence_epoch,ci_fingerprint FROM review_jobs WHERE id=?",
+      )
+      .get(job.id)!;
+    expect(rediscovered.evidence_epoch).toBe(original.evidence_epoch);
+    expect(rediscovered.ci_fingerprint).not.toBe(original.ci_fingerprint);
+    const snapshot = recordCurrentCiSnapshot(
+      repositories,
+      repository.id,
+      7,
+      job.headSha,
+      "PASSED",
+      undefined,
+      false,
+      "f".repeat(64),
+    );
+    database.sqlite
+      .query("UPDATE review_jobs SET retry_not_before=? WHERE id=?")
+      .run("2000-01-01T00:00:00.000Z", job.id);
+    expect(repositories.claimNextReviewJob()).toBeNull();
+    expect(database.sqlite.query("SELECT state,completion_code FROM review_jobs WHERE id=?").get(job.id)).toEqual({
+      state: "CANCELLED",
+      completion_code: "superseded_evidence_epoch",
+    });
+    if (recovery === "fresh") {
+      expect(
+        repositories.enqueueReviewForPassedHead(repository.id, 7, job.headSha, reviewIdentity, snapshot),
+      ).not.toBeNull();
+    } else {
+      expect(
+        repositories.retryOperatorReview(job.id, undefined, job.headSha, () =>
+          repositories.enqueueReviewForPassedHead(
+            repository.id,
+            7,
+            job.headSha,
+            { ...reviewIdentity, requestEpoch: new Date().toISOString() },
+            snapshot,
+            true,
+            100,
+            "manual",
+          ),
+        ),
+      ).toBe("requeued");
+    }
+    expect(repositories.claimNextReviewJob()?.id).toBe(job.id);
+  } finally {
+    database.close();
+  }
+});
+
+test("revocation-bound equivalent rediscovery retains the original infra budget", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const { repositories, store, job, proof } = claimRemoteDrainFixture(database, (repo) => {
+      repo.recordCiAndEnqueue(repository.id, 7, "a".repeat(40), "PASSED", undefined, reviewIdentity);
+      repo.recordCiAndEnqueue(repository.id, 7, "a".repeat(40), "FAILED", undefined, reviewIdentity);
+    });
+    const receipt = {
+      attemptId: proof.attemptId,
+      descriptorDigest: proof.descriptorDigest,
+      environmentId: proof.environmentId,
+      agentId: proof.agentId,
+      agentIncarnation: proof.agentIncarnation,
+      decision: "never_admit" as const,
+      closedNoResult: true,
+    };
+    expect(repositories.convergeRemoteReviewDrain({ ...proof, admissionReceipt: receipt })).toBeTrue();
+    repositories.recordCiAndEnqueue(repository.id, 7, job.headSha, "PASSED", undefined, reviewIdentity);
+    database.sqlite
+      .query("UPDATE review_jobs SET retry_not_before=? WHERE id=?")
+      .run("2000-01-01T00:00:00.000Z", job.id);
+    const successor = repositories.claimNextReviewJob();
+    expect(successor?.evidenceEpoch).toBe(job.evidenceEpoch);
+    if (!successor?.claimToken) throw new Error("Expected same-epoch successor");
+    expect(
+      store.transitionReservation(successor.claimToken, "RESERVED", "DISPATCHING", {
+        descriptorDigest: proof.descriptorDigest,
+      }),
+    ).toBeTrue();
+    expect(
+      repositories.convergeRemoteReviewDrain({
+        ...proof,
+        claimToken: successor.claimToken,
+        attemptId: successor.claimToken,
+        admissionReceipt: { ...receipt, attemptId: successor.claimToken },
+      }),
+    ).toBeTrue();
+    const row = database.sqlite
+      .query<{ retry_not_before: string }, [string]>("SELECT retry_not_before FROM review_jobs WHERE id=?")
+      .get(job.id)!;
+    expect(Date.parse(row.retry_not_before) - Date.now()).toBeGreaterThan(55_000);
+    expect(database.sqlite.query("SELECT count(*) AS count FROM remote_prestart_admission_receipts").get()).toEqual({
+      count: 2,
     });
   } finally {
     database.close();
