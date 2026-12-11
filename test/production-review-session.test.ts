@@ -9925,6 +9925,7 @@ for (const outcome of [
   "abort-result",
   "shutdown-result",
   "abort-distinct-error",
+  "abort-nonzero-empty",
 ] as const) {
   test.skipIf(process.platform !== "linux")(
     `local stop-and-requeue settles a supervised publication winner: ${outcome}`,
@@ -10050,7 +10051,7 @@ for (const outcome of [
               args: [
                 "-e",
                 abortModel
-                  ? `await Bun.stdin.text(); ${outcome === "abort-result" || outcome === "shutdown-result" ? `const { sendReviewTerminalAnalysis } = await import(${JSON.stringify(new URL("../src/runtime/review-terminal-handoff.ts", import.meta.url).href)}); await sendReviewTerminalAnalysis(process.env.PARANG_REVIEW_TERMINAL_SOCKET, ${JSON.stringify(output)});` : ""} ${outcome === "abort-partial" ? 'process.stdout.write("partial");' : ""} const fs = require("node:fs"); fs.writeFileSync(${JSON.stringify(modelReady)}, "ready"); ${outcome === "abort-distinct-error" ? `while (!fs.existsSync(${JSON.stringify(join(root, "model-release"))})) await Bun.sleep(5);` : "setInterval(() => {}, 1000);"}`
+                  ? `await Bun.stdin.text(); ${outcome === "abort-result" || outcome === "shutdown-result" ? `const { sendReviewTerminalAnalysis } = await import(${JSON.stringify(new URL("../src/runtime/review-terminal-handoff.ts", import.meta.url).href)}); await sendReviewTerminalAnalysis(process.env.PARANG_REVIEW_TERMINAL_SOCKET, ${JSON.stringify(output)});` : ""} ${outcome === "abort-partial" ? 'process.stdout.write("partial");' : ""} const fs = require("node:fs"); fs.writeFileSync(${JSON.stringify(modelReady)}, "ready"); ${outcome === "abort-distinct-error" || outcome === "abort-nonzero-empty" ? `while (!fs.existsSync(${JSON.stringify(join(root, "model-release"))})) await Bun.sleep(5); ${outcome === "abort-nonzero-empty" ? "process.exit(1);" : ""}` : "setInterval(() => {}, 1000);"}`
                   : `await Bun.stdin.text(); const { sendReviewTerminalAnalysis } = await import(${JSON.stringify(new URL("../src/runtime/review-terminal-handoff.ts", import.meta.url).href)}); await sendReviewTerminalAnalysis(process.env.PARANG_REVIEW_TERMINAL_SOCKET, ${JSON.stringify(output)}); process.stdout.write(${JSON.stringify(output)});`,
               ],
             };
@@ -10077,7 +10078,12 @@ for (const outcome of [
           ...workerRuntime,
           reviewPollIntervalMs: 10,
           reviewHeartbeatIntervalMs:
-            abortModel && outcome !== "abort-distinct-error" && outcome !== "shutdown-result" ? 20 : 10_000,
+            abortModel &&
+            outcome !== "abort-distinct-error" &&
+            outcome !== "abort-nonzero-empty" &&
+            outcome !== "shutdown-result"
+              ? 20
+              : 10_000,
         });
         const until = async (condition: () => boolean) => {
           const deadline = Date.now() + 30_000;
@@ -10122,7 +10128,8 @@ for (const outcome of [
           }
           // Exit zero without a handoff makes the session reject with its own
           // error after confirmation but before the next heartbeat abort.
-          if (outcome === "abort-distinct-error") await writeFile(join(root, "model-release"), "release");
+          if (outcome === "abort-distinct-error" || outcome === "abort-nonzero-empty")
+            await writeFile(join(root, "model-release"), "release");
           await until(
             () =>
               database.sqlite
@@ -10137,7 +10144,7 @@ for (const outcome of [
                 )
                 .get()!.count === 0,
           );
-          if (outcome === "abort-empty") {
+          if (outcome === "abort-empty" || outcome === "abort-nonzero-empty") {
             await until(() => repositories.getEnvironmentRequeue("publication-winner")?.items[0]?.state === "requeued");
             expect(repositories.computeEnvironments.get("local")).toMatchObject({ running: 0, reserved: 0 });
           } else {
@@ -10453,6 +10460,7 @@ for (const outcome of [
   "changed-base-crash-before-callback",
   "cached-identity-rate-limit",
   "cached-identity-rate-limit-no-operation",
+  "cached-identity-rate-limit-late-confirmation",
   "drained-worktree",
   "superseded-worktree",
 ] as const) {
@@ -10610,6 +10618,16 @@ const runtime = await createProductionReviewWorkerRuntime({ config: { providers:
 if (c.outcome.startsWith("cached-identity-rate-limit")) runtime.rateLimitGate.recordSuccess(runtime.rateLimitGate.generation());
 const { probeLocalReadiness, ...worker } = runtime;
 startReviewWorkerLifecycle(repositories, { ...worker, reviewPollIntervalMs: 10, reviewHeartbeatIntervalMs: c.outcome === "live-admission" ? 20 : 10000,
+  executeReview: async (job, registered) => {
+    const result = await worker.executeReview(job, registered);
+    if (c.outcome === "cached-identity-rate-limit-late-confirmation") {
+      const env = repositories.computeEnvironments.get("local");
+      const targets = repositories.listEnvironmentRequeueTargets("local");
+      if (targets.length !== 1 || targets[0].jobId !== job.id) throw new Error("wrong late confirmation target");
+      repositories.beginEnvironmentRequeue("restart-winner", "local", env.revision, targets);
+    }
+    return result;
+  },
   afterReviewSettlement: job => {
     if (c.outcome === "changed-base-admission" || c.outcome.startsWith("cached-identity-rate-limit")) worker.afterReviewSettlement?.(job);
     process.kill(process.pid, "SIGKILL");
@@ -10640,7 +10658,10 @@ await new Promise(() => {});
         const targets = repositories.listEnvironmentRequeueTargets("local");
         expect(targets).toEqual([{ jobId: original.id, attempt: 1, pullRequestNumber: 7 }]);
         const revision = repositories.computeEnvironments.get("local")!.revision;
-        if (outcome !== "cached-identity-rate-limit-no-operation")
+        if (
+          outcome !== "cached-identity-rate-limit-no-operation" &&
+          outcome !== "cached-identity-rate-limit-late-confirmation"
+        )
           expect(
             repositories.beginEnvironmentRequeue("restart-winner", "local", revision, targets).items[0]?.state,
           ).toBe("checking");

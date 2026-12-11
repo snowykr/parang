@@ -1788,7 +1788,8 @@ export class RepositoryWork extends RepositoryLifecycle {
             .get(target.jobId, item.claim_token!);
           if (!handoff || handoff.state === "OPEN") return this.getEnvironmentRequeue(id);
           if (handoff.state === "RESULT") proof = { ...proof, resultObserved: true };
-          else if (handoff.state !== "CLOSED_NO_RESULT") return this.getEnvironmentRequeue(id);
+          else if (handoff.state === "CLOSED_NO_RESULT") proof = { ...proof, resultObserved: false };
+          else return this.getEnvironmentRequeue(id);
         }
         if (
           proof.jobId !== target.jobId ||
@@ -9794,9 +9795,27 @@ export class RepositoryWork extends RepositoryLifecycle {
    * their gate instead, and a deferred publication intent carries its own
    * retry budget.
    */
+  /** Serialize scheduler disposition and an exact operator settlement with confirmation. */
+  settleReviewExecution(jobId: string, claimToken: string, settle: () => void): void {
+    this.database.transaction(() => {
+      if (this.hasLiveReviewClaim(jobId, claimToken)) settle();
+    });
+  }
+
   deferReviewJob(jobId: string, claimToken: string, completion: ReviewCompletion, retryNotBefore?: string): boolean {
     assertReviewCompletion(completion);
     return this.database.transaction(() => {
+      // An acknowledged result excluded by the operator cannot be replayed
+      // through a subsequent scheduler deferral of the same attempt.
+      if (
+        this.database.sqlite
+          .query(`SELECT 1 FROM environment_requeue_items i
+        JOIN review_runs run ON run.id=i.claim_token AND run.job_id=i.job_id AND run.attempt=i.attempt
+        JOIN local_result_handoffs_v1 h ON h.claim_token=run.id AND h.job_id=run.job_id AND h.attempt=run.attempt
+        WHERE i.job_id=? AND i.claim_token=? AND i.state='excluded' AND h.state='RESULT'`)
+          .get(jobId, claimToken)
+      )
+        return false;
       // The publication intent this run deferred, whose own retry budget then
       // applies. An intent an earlier run deferred does not own this deferral:
       // a later failure before the intent is a pre-intent failure, bounded below.

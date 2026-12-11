@@ -15,6 +15,7 @@ export interface ReviewWorkerRuntime {
   readonly executeReview: (job: ReviewJob, localExecutionRegistered?: boolean) => Promise<ReviewExecution>;
   /** Completes exact local attempt settlement after its durable job disposition. */
   readonly afterReviewSettlement?: (job: ReviewJob) => void;
+  readonly beforeReviewDefer?: (job: ReviewJob) => void;
   readonly isLocalExecutionDrained?: (job: ReviewJob) => boolean;
   readonly settleNeverStartedReview?: (job: ReviewJob, localExecutionRegistered: boolean) => void;
   /** Aborts the run of one claim; a later claim of the same job is another run. */
@@ -227,6 +228,7 @@ export function startReviewWorkerLifecycle(
                       }
                     },
                     runtime.afterReviewSettlement,
+                    runtime.beforeReviewDefer,
                   );
                   reportClaim(worked);
                 } catch (error) {

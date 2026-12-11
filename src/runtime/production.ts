@@ -3137,6 +3137,9 @@ async function createProductionRoleRuntime(
           job.claimToken !== undefined && options.repositories.isLocalCommandCustodyDrained(job.id, job.claimToken)
         );
       },
+      beforeReviewDefer(job): void {
+        if (job.claimToken) pendingLocalSettlements.get(job.claimToken)?.();
+      },
       afterReviewSettlement(job): void {
         if (!job.claimToken) return;
         const settle = pendingLocalSettlements.get(job.claimToken);
@@ -3363,13 +3366,8 @@ async function createProductionRoleRuntime(
           if (undrained) throw undrained;
           // A normal disposition before model admission is also positive
           // no-result evidence once the exact gateway operations have drained.
-          if (trackResult && !localProducerStarted) {
-            const closed = options.repositories.closeLocalResultNoResult(job.id, claimToken);
-            // A checking item prevents the scheduler's deferral transaction.
-            // Settle the proven no-result operator request first in that case;
-            // otherwise scheduler keeps its ordinary deferred retry schedule.
-            if (closed && result.completion?.retry === "defer") settleLocal(false);
-          }
+          if (trackResult && (!localProducerStarted || localNoResult))
+            options.repositories.closeLocalResultNoResult(job.id, claimToken);
           return result;
         } catch (error) {
           executionFailed = true;
@@ -3389,7 +3387,7 @@ async function createProductionRoleRuntime(
         } finally {
           closeGateway();
           if (!executionFailed && job.environmentId === "local")
-            pendingLocalSettlements.set(claimToken, () => settleLocal(true));
+            pendingLocalSettlements.set(claimToken, () => settleLocal(false));
           endPreparation();
           activeJobAborters.delete(claimToken);
         }
