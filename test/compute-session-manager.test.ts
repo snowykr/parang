@@ -1482,6 +1482,18 @@ test.skipIf(process.platform !== "linux").each([
         retryEligible ? 1 : 0,
       );
       if (authority === "held custody") expect(custody.listHeld()).toMatchObject([{ state: "HELD" }]);
+      if (!retryEligible) {
+        expect(
+          database.sqlite.query("SELECT completion_code,retry_not_before FROM review_jobs WHERE id='job'").get(),
+        ).toEqual({ completion_code: "remote_not_started", retry_not_before: null });
+        expect(repositories.claimNextReviewJob()).toBeNull();
+        expect(
+          controller.transports[0]!.messages.some(
+            (message) =>
+              message.type === "authorize" || message.type === "worktree_release" || message.type === "start",
+          ),
+        ).toBeFalse();
+      }
       expect(database.sqlite.query("SELECT * FROM compute_reservation_drains").all()).toHaveLength(1);
       expect(executions).toBe(0);
       transport!.emit(inventory);
@@ -3339,6 +3351,134 @@ function computeInput(
     signal,
   };
 }
+
+for (const scenario of ["missing_session", "incompatible", "invalid_descriptor"] as const) {
+  test(`early execute failure persists bounded first failure for exact claim: ${scenario}`, async () => {
+    const database = new ParangDatabase(":memory:");
+    const repositories = seedControllerAttempt(database, descriptorDigest, false);
+    database.sqlite
+      .query(
+        "UPDATE compute_environment_reservations SET state='RESERVED',descriptor_digest=NULL WHERE claim_token='attempt'",
+      )
+      .run();
+    const events: Readonly<Record<string, unknown>>[] = [];
+    const controller = fixture({
+      options: {
+        ...controllerCallbacks(repositories),
+        logAttemptEvent: (event, fields) => {
+          if (event !== "compute_attempt_first_failure") return;
+          events.push(fields);
+          repositories.recordRemoteAttemptFirstFailure(
+            fields.jobId as string,
+            fields.attemptId as string,
+            fields.phase,
+            fields.reason,
+          );
+        },
+      },
+    });
+    const source: RemoteReviewComputeInput["source"] = {
+      attemptId: "attempt",
+      generationId: "generation",
+      gitDir: "/not-used",
+      graph: { headSha: "1".repeat(40), baseSha: "2".repeat(40), mergeBaseSha: "1".repeat(40) },
+    };
+    const input = computeInput(source);
+    const reason =
+      scenario === "missing_session"
+        ? "assignment_unavailable"
+        : scenario === "incompatible"
+          ? "assignment_incompatible"
+          : "descriptor_failed";
+    const rows = () => database.sqlite.query("SELECT run_id,stage,reason FROM remote_attempt_first_failures").all();
+    try {
+      if (scenario !== "missing_session") {
+        await controller.manager.poll();
+        await until(
+          () =>
+            repositories.computeEnvironments.get("remote")?.diagnostic ===
+            "Draining executions from the previous configuration",
+        );
+      }
+      const failing =
+        scenario === "incompatible"
+          ? { ...input, preset: "private arbitrary preset" }
+          : scenario === "invalid_descriptor"
+            ? { ...input, headSha: "private arbitrary descriptor" }
+            : input;
+      const promise = controller.manager.execute(failing);
+      // The durable first failure is written synchronously before execute rejects.
+      expect(rows()).toEqual([{ run_id: "attempt", stage: "unknown", reason }]);
+      await expect(promise).rejects.toBeInstanceOf(RemoteReviewPreparationError);
+      expect(events).toHaveLength(1);
+      expect(JSON.stringify(rows())).not.toContain("private arbitrary");
+      expect(database.sqlite.query("SELECT state,claim_token FROM review_jobs WHERE id='job'").get()).toEqual({
+        state: "RUNNING",
+        claim_token: "attempt",
+      });
+      expect(
+        database.sqlite.query("SELECT state FROM compute_environment_reservations WHERE claim_token='attempt'").get(),
+      ).toEqual({ state: "RESERVED" });
+      await expect(
+        controller.manager.execute({ ...input, signal: AbortSignal.abort("private stale diagnostic") }),
+      ).rejects.toBeInstanceOf(RemoteReviewPreparationError);
+      expect(rows()).toEqual([{ run_id: "attempt", stage: "unknown", reason }]);
+      expect(JSON.stringify(rows())).not.toContain("private stale diagnostic");
+      // The storage callback cannot attach a late failure to a replaced claim.
+      database.sqlite.query("UPDATE review_jobs SET claim_token='replacement' WHERE id='job'").run();
+      expect(repositories.recordRemoteAttemptFirstFailure("job", "attempt", "inventory", "claim_lost")).toBeFalse();
+      expect(rows()).toEqual([{ run_id: "attempt", stage: "unknown", reason }]);
+    } finally {
+      await controller.manager.stop();
+      database.close();
+    }
+  });
+}
+
+test("early execute failure cannot persist against a replaced claim", async () => {
+  const database = new ParangDatabase(":memory:");
+  const repositories = seedControllerAttempt(database, descriptorDigest, false);
+  database.sqlite
+    .query(
+      "UPDATE compute_environment_reservations SET state='RESERVED',descriptor_digest=NULL WHERE claim_token='attempt'",
+    )
+    .run();
+  database.sqlite.query("UPDATE review_jobs SET claim_token='replacement' WHERE id='job'").run();
+  const recorded: boolean[] = [];
+  const controller = fixture({
+    options: {
+      ...controllerCallbacks(repositories),
+      logAttemptEvent: (event, fields) => {
+        if (event === "compute_attempt_first_failure")
+          recorded.push(
+            repositories.recordRemoteAttemptFirstFailure(
+              fields.jobId as string,
+              fields.attemptId as string,
+              fields.phase,
+              fields.reason,
+            ),
+          );
+      },
+    },
+  });
+  const source: RemoteReviewComputeInput["source"] = {
+    attemptId: "attempt",
+    generationId: "generation",
+    gitDir: "/not-used",
+    graph: { headSha: "1".repeat(40), baseSha: "2".repeat(40), mergeBaseSha: "1".repeat(40) },
+  };
+  try {
+    await expect(controller.manager.execute(computeInput(source))).rejects.toBeInstanceOf(RemoteReviewPreparationError);
+    expect(recorded).toEqual([false]);
+    expect(database.sqlite.query("SELECT * FROM remote_attempt_first_failures").all()).toEqual([]);
+    expect(database.sqlite.query("SELECT claim_token FROM review_jobs WHERE id='job'").get()).toEqual({
+      claim_token: "replacement",
+    });
+  } finally {
+    await controller.manager.stop();
+    database.close();
+  }
+});
 
 const checkoutBlock = {
   schemaVersion: 1 as const,

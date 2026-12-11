@@ -42,6 +42,20 @@ test("first failure is independent of disposition on board cards and execution h
   expect(cards.some((card) => card.textContent?.includes("FAILED"))).toBeTrue();
   app.client.drawCards({ ...emptyDashboardStatus, cards: [ready, inactive] });
   for (const card of app.document.querySelectorAll("#board .card"))
+    expect(card.textContent).not.toContain("First failure:");
+  expect(
+    [...app.document.querySelectorAll("#board .card")]
+      .find((card) => card.textContent?.includes("Ready"))
+      ?.querySelector(".card-reason"),
+  ).toBeNull();
+  app.client.drawCards({
+    ...emptyDashboardStatus,
+    cards: [
+      { ...ready, hasExecutionAttempt: true },
+      { ...inactive, hasExecutionAttempt: true },
+    ],
+  });
+  for (const card of app.document.querySelectorAll("#board .card"))
     expect(card.textContent).toContain("First failure: unknown");
 
   const table = app.client.renderExecutionTable([

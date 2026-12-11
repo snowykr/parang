@@ -272,7 +272,7 @@ export async function runReviewWorker(configPath: string, runtime?: ReviewWorker
         readNegativeResult: (claimToken) => repositories.readNegativeComputeResult(claimToken),
         recordNegativeResult: (receipt) => repositories.recordNegativeComputeResult(receipt),
         cancelUnrestoredAttempt: (jobId, claimToken) => repositories.cancelUnrestoredComputeAttempt(jobId, claimToken),
-        convergeRemoteReviewDrain: (proof) => repositories.convergeRemoteReviewDrain(proof),
+        convergeRemoteReviewDrain: (proof, phase) => repositories.convergeRemoteReviewDrain(proof, phase),
         readOrphanResult: (claimToken) => repositories.readOrphanComputeResult(claimToken),
         recordOrphanResult: (receipt) => repositories.recordOrphanComputeResult(receipt),
         sourceGit: async (gitDir, args, signal) => {

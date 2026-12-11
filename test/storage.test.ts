@@ -7331,6 +7331,8 @@ test("dashboard queued cancellation requires a complete current queue target and
       cancellable: true,
       cancellation: { kind: "queued", queuedAt: job.requestedAt, afterAttempt: 0 },
     });
+    // A queue without a selected run must not imply historical execution.
+    expect(card?.hasExecutionAttempt).toBeUndefined();
     // A manual queue has no assignment timestamp; cancellation binds the job timestamp instead.
     expect(card?.requestedAt).toBeUndefined();
     const before = dashboardCancellationState(database);
@@ -8442,7 +8444,11 @@ test("logical cancellation cannot free a dispatched local lane before verified p
   }
 });
 
-function claimRemoteDrainFixture(database: ParangDatabase, beforeClaim?: (repositories: Repositories) => void) {
+function claimRemoteDrainFixture(
+  database: ParangDatabase,
+  beforeClaim?: (repositories: Repositories) => void,
+  manual = false,
+) {
   const repositories = new Repositories(database, { notifyReviewFailures: true });
   repositories.upsertRepository(repository);
   const store = repositories.computeEnvironments;
@@ -8470,7 +8476,14 @@ function claimRemoteDrainFixture(database: ParangDatabase, beforeClaim?: (reposi
     }),
   ).toBeTrue();
   beforeClaim?.(repositories);
-  const job = claimDashboardExecution(repositories);
+  const job = manual
+    ? (() => {
+        const queued = queueDashboardJob(repositories);
+        const claimed = repositories.claimNextReviewJob();
+        if (!claimed?.claimToken || claimed.id !== queued.id) throw new Error("Expected claimed manual review");
+        return { ...claimed, claimToken: claimed.claimToken };
+      })()
+    : claimDashboardExecution(repositories);
   expect(job.environmentId).toBe(ready.id);
   const descriptorDigest = "d".repeat(64);
   expect(store.transitionReservation(job.claimToken, "RESERVED", "DISPATCHING", { descriptorDigest })).toBeTrue();
@@ -8491,7 +8504,7 @@ function claimRemoteDrainFixture(database: ParangDatabase, beforeClaim?: (reposi
 test("remote first failure is immutable, bounded, and projected for its exact run", () => {
   const database = new ParangDatabase(":memory:");
   try {
-    const { repositories, job, proof } = claimRemoteDrainFixture(database);
+    const { repositories, job, proof } = claimRemoteDrainFixture(database, undefined, true);
     expect(
       repositories.recordRemoteAttemptFirstFailure("wrong-job", job.claimToken, "inventory", "source_response_timeout"),
     ).toBeFalse();
@@ -8516,7 +8529,7 @@ test("remote first failure is immutable, bounded, and projected for its exact ru
     };
     expect(repositories.convergeRemoteReviewDrain({ ...proof, evidence: "not_started", admissionReceipt })).toBeTrue();
     expect(repositories.dashboardStatus().cards).toContainEqual(
-      expect.objectContaining({ jobId: job.id, firstFailure }),
+      expect.objectContaining({ jobId: job.id, hasExecutionAttempt: true, firstFailure }),
     );
     expect(repositories.dashboardReviewExecutions()).toContainEqual(
       expect.objectContaining({ jobId: job.id, firstFailure, outcomeCode: "remote_not_started" }),
@@ -8538,6 +8551,58 @@ test("remote first failure is immutable, bounded, and projected for its exact ru
     const executions = repositories.dashboardReviewExecutions().filter((run) => run.jobId === job.id);
     expect(executions.find((run) => run.attempt === 1)?.firstFailure).toEqual(firstFailure);
     expect(executions.find((run) => run.attempt === 2)?.firstFailure).toBeUndefined();
+  } finally {
+    database.close();
+  }
+});
+
+test.each([
+  "not_started",
+  "supervisor_drained",
+] as const)("no-task %s convergence persists its observed receipt atomically", (evidence) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const { repositories, job, proof } = claimRemoteDrainFixture(database);
+    expect(repositories.convergeRemoteReviewDrain({ ...proof, evidence })).toBeTrue();
+    expect(
+      database.sqlite
+        .query("SELECT stage,reason FROM remote_attempt_first_failures WHERE run_id=?")
+        .get(job.claimToken),
+    ).toEqual({
+      stage: "unknown",
+      reason: evidence === "not_started" ? "remote_not_started" : "remote_no_result",
+    });
+    expect(
+      repositories.recordRemoteAttemptFirstFailure(job.id, job.claimToken, "bundle", "dispatch_failed"),
+    ).toBeFalse();
+  } finally {
+    database.close();
+  }
+});
+
+test("first failure rejects local and superseded runs", () => {
+  const localDb = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(localDb);
+    repositories.upsertRepository(repository);
+    setLocalLaneLimit(repositories, 1);
+    const job = claimDashboardExecution(repositories);
+    expect(
+      repositories.recordRemoteAttemptFirstFailure(job.id, job.claimToken, "bundle", "dispatch_failed"),
+    ).toBeFalse();
+  } finally {
+    localDb.close();
+  }
+  const database = new ParangDatabase(":memory:");
+  try {
+    const { repositories, job } = claimRemoteDrainFixture(database);
+    database.sqlite.query("UPDATE review_jobs SET evidence_epoch='superseded' WHERE id=?").run(job.id);
+    expect(
+      repositories.recordRemoteAttemptFirstFailure(job.id, job.claimToken, "bundle", "dispatch_failed"),
+    ).toBeFalse();
+    expect(database.sqlite.query("SELECT count(*) AS count FROM remote_attempt_first_failures").get()).toEqual({
+      count: 0,
+    });
   } finally {
     database.close();
   }
@@ -9003,6 +9068,9 @@ test("prestart retry rolls back its receipt and physical drain when job transiti
       count: 0,
     });
     expect(database.sqlite.query("SELECT count(*) AS count FROM compute_reservation_drains").get()).toEqual({
+      count: 0,
+    });
+    expect(database.sqlite.query("SELECT count(*) AS count FROM remote_attempt_first_failures").get()).toEqual({
       count: 0,
     });
     expect(store.listReservations()).toMatchObject([{ state: "DISPATCHING" }]);

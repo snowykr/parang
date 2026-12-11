@@ -335,6 +335,7 @@ const RATE_LIMIT_DEFERRAL_CODES: readonly string[] = ["github_rate_limited", "gi
 type DashboardCardJobRow = {
   first_failure_stage: string | null;
   first_failure_reason: string | null;
+  card_run_id: string | null;
   checkout_policy_blocked: number;
   blocked_checkout_policy_digest: string | null;
   blocked_notice_state: CheckoutPolicyNoticeState | null;
@@ -2775,7 +2776,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       jobs.rowid = ${newestAttemptRowid("jobs.repository_id", "jobs.pull_request_number")} AS newest_attempt,
       jobs.head_sha, jobs.base_sha, jobs.review_config_id, jobs.state, jobs.priority,
       jobs.requested_at, jobs.started_at, jobs.finished_at, jobs.error,
-      card_run.started_at AS run_started_at, card_run.finished_at AS run_finished_at,
+      card_run.id AS card_run_id, card_run.started_at AS run_started_at, card_run.finished_at AS run_finished_at,
       first_failure.stage AS first_failure_stage, first_failure.reason AS first_failure_reason,
       jobs.completion_code, jobs.retry_not_before, jobs.evidence_epoch,
       jobs.request_epoch, jobs.ci_fingerprint, jobs.policy_digest, jobs.observed_description_digest, jobs.projection_digest, jobs.ci_snapshot_id, jobs.request_authority,
@@ -3185,6 +3186,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         ...(job.evidence_epoch === null ? {} : { evidenceEpoch: job.evidence_epoch }),
         ...actionFields(job),
         ...(job.publication_state === null ? {} : { publicationState: job.publication_state }),
+        ...(job.card_run_id === null ? {} : { hasExecutionAttempt: true as const }),
         ...(job.first_failure_stage === null || job.first_failure_reason === null
           ? {}
           : { firstFailure: { stage: job.first_failure_stage, reason: job.first_failure_reason } }),
@@ -3243,6 +3245,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         ...(job.request_epoch === null ? {} : { requestEpoch: job.request_epoch }),
         ...(job.evidence_epoch === null ? {} : { evidenceEpoch: job.evidence_epoch }),
         ...actionFields(job),
+        ...(job.card_run_id === null ? {} : { hasExecutionAttempt: true as const }),
         ...(job.first_failure_stage === null || job.first_failure_reason === null
           ? {}
           : { firstFailure: { stage: job.first_failure_stage, reason: job.first_failure_reason } }),
@@ -4857,7 +4860,11 @@ export class RepositoryWork extends RepositoryLifecycle {
         .query(`INSERT INTO remote_attempt_first_failures (run_id, stage, reason, recorded_at)
       SELECT runs.id, ?, ?, ? FROM review_runs runs
       JOIN compute_environment_reservations reservation ON reservation.claim_token = runs.id AND reservation.job_id = runs.job_id
-      WHERE runs.id = ? AND runs.job_id = ?
+      JOIN review_jobs job ON job.id = runs.job_id AND job.claim_token = runs.id
+        AND job.state = 'RUNNING' AND runs.state = 'RUNNING'
+        AND job.evidence_epoch IS runs.evidence_epoch AND job.request_epoch IS runs.request_epoch
+        AND job.ci_fingerprint IS runs.ci_fingerprint
+      WHERE runs.id = ? AND runs.job_id = ? AND reservation.environment_id <> 'local'
         AND NOT EXISTS (SELECT 1 FROM remote_attempt_first_failures WHERE run_id = runs.id)`)
         .run(stage, safeReason, now(), runId, jobId).changes === 1
     );
@@ -7950,7 +7957,7 @@ export class RepositoryWork extends RepositoryLifecycle {
   }
 
   /** Terminalize the exact current claim only on positive physical termination and no-result evidence. */
-  convergeRemoteReviewDrain(input: RemoteReviewDrainConvergence): boolean {
+  convergeRemoteReviewDrain(input: RemoteReviewDrainConvergence, observedPhase?: string): boolean {
     if (
       input.attemptId !== input.claimToken ||
       input.environmentId === "local" ||
@@ -8035,6 +8042,14 @@ export class RepositoryWork extends RepositoryLifecycle {
                 OR d.projection_digest IS NOT j.projection_digest))`)
           .get(jobId, now()) !== null;
       if (!this.computeEnvironments.recordReservationDrain(claimToken, input)) return false;
+      // The receipt establishes this failure even when the in-memory task is gone.
+      // Commit it with the exact transition, preserving any earlier observation.
+      this.recordRemoteAttemptFirstFailure(
+        jobId,
+        claimToken,
+        observedPhase,
+        evidence === "not_started" ? "remote_not_started" : "remote_no_result",
+      );
       const timestamp = now();
       if (eligible && admissionReceipt) {
         const prior = this.database.sqlite

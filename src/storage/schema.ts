@@ -13,6 +13,7 @@ export const REMOTE_FAILURE_REASONS = [
   "descriptor_failed",
   "descriptor_fence_lost",
   "assignment_unavailable",
+  "assignment_incompatible",
   "claim_lost",
   "source_native_drain_unresolved",
   "source_response_timeout",
@@ -4289,8 +4290,17 @@ BEGIN SELECT RAISE(ABORT, 'prestart admission receipt is immutable'); END;
     sql: `
 CREATE TABLE remote_attempt_first_failures (
   run_id TEXT PRIMARY KEY REFERENCES review_runs(id) ON DELETE RESTRICT,
-  stage TEXT NOT NULL CHECK (stage IN (${REMOTE_FAILURE_STAGES.map((stage) => `'${stage}'`).join(",")})),
-  reason TEXT NOT NULL CHECK (reason IN (${REMOTE_FAILURE_REASONS.map((reason) => `'${reason}'`).join(",")})),
+  stage TEXT NOT NULL CHECK (stage IN ('unknown','inventory','bundle','source_ack','start_ack','running')),
+  reason TEXT NOT NULL CHECK (reason IN (
+    'coordinator_stop','attempt_deadline','reconnect_grace_expired','attempt_signal_aborted',
+    'remote_not_started','remote_no_result','heartbeat_lease_expired','heartbeat_revoked',
+    'descriptor_failed','descriptor_fence_lost','assignment_unavailable','assignment_incompatible','claim_lost',
+    'source_native_drain_unresolved','source_response_timeout','dispatch_failed','attachment_removed',
+    'operator_probe','attachment_liveness_timeout','attachment_setup_failed','journal_reconcile_failed',
+    'host_key_rejected','agent_incompatible','custody_release_failed','authorization_write_failed',
+    'attachment_eof','attachment_write_failed','attachment_protocol_failed','attachment_disconnected',
+    'manager_detach','other_failure'
+  )),
   recorded_at TEXT NOT NULL CHECK (julianday(recorded_at) IS NOT NULL)
 );
 CREATE TRIGGER remote_attempt_first_failures_no_replace BEFORE INSERT ON remote_attempt_first_failures

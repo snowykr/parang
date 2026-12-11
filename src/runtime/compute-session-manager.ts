@@ -108,7 +108,10 @@ export interface ComputeSessionManagerOptions {
   readonly readNegativeResult: (claimToken: string) => NegativeReceipt | null;
   readonly recordNegativeResult: (receipt: NegativeReceipt) => boolean;
   readonly cancelUnrestoredAttempt: (jobId: string, claimToken: string) => boolean;
-  readonly convergeRemoteReviewDrain: (proof: RemoteReviewDrainConvergence) => boolean;
+  readonly convergeRemoteReviewDrain: (
+    proof: RemoteReviewDrainConvergence,
+    observedPhase?: Attempt["phase"],
+  ) => boolean;
   readonly logAttemptEvent?: (event: string, fields: Readonly<Record<string, unknown>>) => void;
   readonly readOrphanResult: (claimToken: string) => OrphanReceipt | null;
   readonly recordOrphanResult: (receipt: OrphanReceipt) => boolean;
@@ -499,8 +502,22 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       .listReservations(input.environmentId)
       .find((row) => row.claimToken === input.attemptId && row.jobId === input.jobId);
     const dispatched = reservation !== undefined && reservation.descriptorDigest !== null;
-    const failure = (reason: RemoteReviewPreparationError["reason"], message: string): Error =>
-      dispatched ? new RemoteReviewEnvironmentError(message) : new RemoteReviewPreparationError(reason, { message });
+    const traceEarlyFailure = (reason: RemoteReviewPreparationError["reason"]): void => {
+      // Do not attribute a second caller's rejection to an already attached task.
+      if (!reservation || this.attempts.has(input.attemptId)) return;
+      this.options.logAttemptEvent?.("compute_attempt_first_failure", {
+        jobId: input.jobId,
+        attemptId: input.attemptId,
+        environmentId: input.environmentId,
+        reason,
+      });
+    };
+    const failure = (reason: RemoteReviewPreparationError["reason"], message: string): Error => {
+      traceEarlyFailure(reason);
+      return dispatched
+        ? new RemoteReviewEnvironmentError(message)
+        : new RemoteReviewPreparationError(reason, { message });
+    };
     if (this.stopped) throw failure("assignment_unavailable", "Compute request was stopped");
     if (
       input.signal.aborted ||
@@ -562,6 +579,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     try {
       digest = reviewAttemptDescriptorDigest(descriptor);
     } catch (error) {
+      traceEarlyFailure("descriptor_failed");
       if (dispatched) throw error;
       throw new RemoteReviewPreparationError("descriptor_failed", { cause: error });
     }
@@ -1298,14 +1316,17 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       !session.pendingOrphanResults.has(reservation.claimToken) &&
       receipt !== undefined &&
       noResult &&
-      this.options.convergeRemoteReviewDrain({
-        ...receipt,
-        claimToken: reservation.claimToken,
-        jobId: reservation.jobId,
-        evidence: receipt.evidence,
-        noResult: true,
-        ...(admissionReceipt === undefined ? {} : { admissionReceipt }),
-      });
+      this.options.convergeRemoteReviewDrain(
+        {
+          ...receipt,
+          claimToken: reservation.claimToken,
+          jobId: reservation.jobId,
+          evidence: receipt.evidence,
+          noResult: true,
+          ...(admissionReceipt === undefined ? {} : { admissionReceipt }),
+        },
+        task?.phase,
+      );
     if (converged) {
       this.options.logAttemptEvent?.("compute_attempt_drain_settled", {
         attemptId: reservation.claimToken,

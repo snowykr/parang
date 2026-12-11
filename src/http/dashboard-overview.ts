@@ -95,7 +95,7 @@ function renderTypedCard(item, openNotices) {
     el.append(detail);
   }
 
-  if (item.kind === 'QUEUED' || inactive) {
+  if ((item.kind === 'QUEUED' || inactive) && (item.hasExecutionAttempt || item.firstFailure)) {
     const firstFailure = document.createElement('p');
     firstFailure.className = 'card-reason';
     firstFailure.textContent = item.firstFailure
