@@ -1,6 +1,9 @@
 // Request discovery, CI refresh and webhooks across several repositories, through the real control runtime,
 // the daemon lifecycle, the dashboard handler and the CLI. The GitHub gateway is the only fake.
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { startDaemonLifecycle } from "../src/cli/daemon/lifecycle.js";
 import {
   createDashboardControls,
@@ -16,8 +19,9 @@ import type { GhGateway } from "../src/github-user/gh-gateway.js";
 import { GhApiError, isGhNotFound } from "../src/github-user/gh-gateway-repository.js";
 import { CoherentPullRequestObservationError, createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { createDashboardHandler } from "../src/http/dashboard.js";
+import { manualGitHubReviewIntent } from "../src/ingress/github.js";
 import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
-import { createProductionControlRuntime } from "../src/runtime/production.js";
+import { createProductionControlRuntime, makeAutoSelfReviewEpoch } from "../src/runtime/production.js";
 import { createControlReviewReader } from "../src/storage/control-reviews.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
@@ -61,11 +65,14 @@ interface Live {
   authorLogin?: string;
   listedAuthorLogin?: string;
   listedBaseSha?: string;
+  baseSha?: string;
   headSha?: string;
   draft?: boolean;
   pullRequestState?: string;
   body?: string;
   checks: Check[];
+  ciApprovalWaiting?: boolean;
+  mergeable?: "CONFLICTING" | "MERGEABLE";
   fail?: Error | undefined;
   /** Makes only CI reads of the repository throw. */
   ciFail?: Error | undefined;
@@ -73,8 +80,11 @@ interface Live {
   coherentFail?: Error | undefined;
 }
 
-async function makeWorld(names: readonly string[], options: { useWebhook?: boolean; reviewConfigId?: string } = {}) {
-  const database = new ParangDatabase(":memory:");
+async function makeWorld(
+  names: readonly string[],
+  options: { useWebhook?: boolean; reviewConfigId?: string; databasePath?: string } = {},
+) {
+  const database = new ParangDatabase(options.databasePath ?? ":memory:");
   const repositories = new Repositories(database);
   const live = new Map<string, Live>(names.map((name) => [name, { requested: true, checks: [...PASSED] }]));
   const listed: string[] = [];
@@ -86,7 +96,7 @@ async function makeWorld(names: readonly string[], options: { useWebhook?: boole
   const pullRequest = (repo: string) => ({
     number: 7,
     headRefOid: state(repo).headSha ?? HEAD,
-    baseRefOid: BASE,
+    baseRefOid: state(repo).baseSha ?? BASE,
     baseRefName: "main",
     title: "Fixture",
     body: state(repo).body ?? "Fixture body",
@@ -94,7 +104,7 @@ async function makeWorld(names: readonly string[], options: { useWebhook?: boole
     requestedReviewers: state(repo).requested ? ["reviewer"] : [],
     state: state(repo).pullRequestState ?? "OPEN",
     isDraft: state(repo).draft ?? false,
-    mergeable: "MERGEABLE" as const,
+    mergeable: state(repo).mergeable ?? ("MERGEABLE" as const),
   });
   const gateway = {
     verifyUser: async () => ({ login: "reviewer", id: "101" }),
@@ -108,6 +118,8 @@ async function makeWorld(names: readonly string[], options: { useWebhook?: boole
           return [...state(repo).checks];
         })(),
         description: createDescriptionObservationV1({ title: "Fixture", body: state(repo).body ?? "Fixture body" }),
+        ...(state(repo).ciApprovalWaiting ? { ciApprovalWaiting: true as const } : {}),
+        mergeabilityObservedAt: new Date().toISOString(),
       };
     },
     listOpenPullRequests: async ({ repo }: { repo: string }) => {
@@ -156,6 +168,7 @@ async function makeWorld(names: readonly string[], options: { useWebhook?: boole
     database,
     repositories,
     control,
+    gateway,
     live,
     listed,
     diagnostics,
@@ -209,6 +222,165 @@ async function makeWorld(names: readonly string[], options: { useWebhook?: boole
     close: () => database.close(),
   };
 }
+
+test.each(["normal", "paused", "aba"] as const)("manual production resolver fences first read (%s)", async (mode) => {
+  const w = await makeWorld(["widget"]);
+  try {
+    const original = w.gateway.getPullRequest.bind(w.gateway);
+    const coherent = spyOn(w.gateway, "getCoherentPullRequestObservation");
+    spyOn(w.gateway, "getPullRequest").mockImplementation(async (pr) => {
+      const result = await original(pr);
+      if (mode !== "normal") {
+        w.repositories.setRepositoryManaged("repo-0", false, 0);
+        if (mode === "aba") w.repositories.setRepositoryManaged("repo-0", true, 1);
+      }
+      return result;
+    });
+    const repo = policyRepository(w.repositories.getRepository("repo-0")!);
+    if (mode === "normal") {
+      expect(await w.control.resolvePullRequest!(repo, 7)).toMatchObject({ headSha: HEAD });
+      expect(coherent).toHaveBeenCalledTimes(1);
+      expect(w.database.sqlite.query("SELECT COUNT(*) AS count FROM pull_request_metadata").get()).toEqual({
+        count: 1,
+      });
+    } else {
+      await expect(w.control.resolvePullRequest!(repo, 7)).rejects.toThrow("paused");
+      expect(coherent).not.toHaveBeenCalled();
+      expect(w.database.sqlite.query("SELECT COUNT(*) AS count FROM pull_request_metadata").get()).toEqual({
+        count: 0,
+      });
+    }
+  } finally {
+    w.close();
+  }
+});
+
+test.each([
+  "ordinary",
+  "pause-resume",
+] as const)("waiting display authenticated read respects management revision (%s)", async (mode) => {
+  const w = await makeWorld(["widget"]);
+  try {
+    w.live.get("widget")!.checks = [...RUNNING];
+    await w.controlPass();
+    const authority = w.repositories.captureWaitingMergeabilityAuthority("repo-0", 7, HEAD);
+    expect(authority).toBeDefined();
+    const generation = w.repositories.captureDashboardHeadRead("repo-0", 7);
+    expect(w.repositories.commitDashboardHeadRead("repo-0", 7, generation, HEAD)).toBeTrue();
+    const heads = () => w.database.sqlite.query("SELECT * FROM dashboard_current_heads").all();
+    const display = () => w.database.sqlite.query("SELECT * FROM pull_request_mergeability_display_v1").all();
+    const oldHead = heads();
+    expect(oldHead).toHaveLength(1);
+    const newHead = "c".repeat(40);
+    w.live.get("widget")!.headSha = newHead;
+    const original = w.gateway.getPullRequest.bind(w.gateway);
+    let afterRejection: ReturnType<typeof heads> = [];
+    let displayAfterRejection: ReturnType<typeof display> = [];
+    const read = spyOn(w.gateway, "getPullRequest").mockImplementation(async (input) => {
+      const pr = await original(input);
+      if (mode === "pause-resume") {
+        w.repositories.setRepositoryManaged("repo-0", false, 0);
+        w.repositories.setRepositoryManaged("repo-0", true, 1);
+        afterRejection = heads();
+        displayAfterRejection = display();
+      }
+      return pr;
+    });
+    const repository = policyRepository(w.repositories.getRepository("repo-0")!);
+    await w.control.refreshWaitingMergeability!(repository, authority!);
+    expect(read).toHaveBeenCalledTimes(1);
+    if (mode === "pause-resume") {
+      expect(heads()).toEqual(afterRejection);
+      expect(display()).toEqual(displayAfterRejection);
+      expect((heads()[0] as { head_sha: string }).head_sha).toBe(HEAD);
+    } else {
+      expect((heads()[0] as { head_sha: string }).head_sha).toBe(newHead);
+      expect(heads()).not.toEqual(oldHead);
+    }
+  } finally {
+    w.close();
+  }
+});
+
+test.each([
+  "absent",
+  "existing",
+] as const)("read-only deferred CI admission does not capture dashboard head (%s)", async (initial) => {
+  const w = await makeWorld(["widget"]);
+  try {
+    if (initial === "existing") {
+      const generation = w.repositories.captureDashboardHeadRead("repo-0", 7);
+      expect(w.repositories.commitDashboardHeadRead("repo-0", 7, generation, "c".repeat(40))).toBeTrue();
+    }
+    const heads = () => w.database.sqlite.query("SELECT * FROM dashboard_current_heads").all();
+    const before = heads();
+    expect(before).toHaveLength(initial === "existing" ? 1 : 0);
+    const capture = spyOn(w.repositories, "captureDashboardHeadRead");
+    const commit = spyOn(w.repositories, "commitDashboardHeadRead");
+    const single = spyOn(w.gateway, "getPullRequest");
+    const coherent = spyOn(w.gateway, "getCoherentPullRequestObservation");
+    const effects: (() => void)[] = [];
+    const repository = policyRepository(w.repositories.getRepository("repo-0")!);
+    const observation = await w.control.refreshCi(repository, 7, HEAD, false, {
+      readOnly: true,
+      deferEffect: (effect) => effects.push(effect),
+    });
+    expect(observation).toBeDefined();
+    expect(single).toHaveBeenCalledTimes(1);
+    expect(coherent).toHaveBeenCalledTimes(1);
+    expect(effects.length).toBeGreaterThan(0);
+    // Simulate rejected admission: deferred effects are discarded, not run.
+    expect(capture).not.toHaveBeenCalled();
+    expect(commit).not.toHaveBeenCalled();
+    expect(heads()).toEqual(before);
+    expect(w.database.sqlite.query("SELECT * FROM pull_request_metadata").all()).toEqual([]);
+  } finally {
+    w.close();
+  }
+});
+
+test("production single CI read crossing management ABA leaves author and CI untouched", async () => {
+  const w = await makeWorld(["widget"]);
+  try {
+    const original = w.gateway.getPullRequest.bind(w.gateway);
+    spyOn(w.gateway, "getPullRequest").mockImplementation(async (pr) => {
+      const result = await original(pr);
+      w.repositories.setRepositoryManaged("repo-0", false, 0);
+      w.repositories.setRepositoryManaged("repo-0", true, 1);
+      return result;
+    });
+    const repository = policyRepository(w.repositories.getRepository("repo-0")!);
+    expect(await w.control.refreshCi(repository, 7, HEAD)).toBeUndefined();
+    expect(w.database.sqlite.query("SELECT COUNT(*) AS count FROM ci_snapshots").get()).toEqual({ count: 0 });
+    expect(w.database.sqlite.query("SELECT COUNT(*) AS count FROM pull_request_metadata").get()).toEqual({ count: 0 });
+  } finally {
+    w.close();
+  }
+});
+
+test("production CI batch stops after management ABA and discards failed-read side effects", async () => {
+  const w = await makeWorld(["widget"]);
+  try {
+    let reads = 0;
+    spyOn(w.gateway, "getCoherentPullRequestObservation").mockImplementation(async () => {
+      reads++;
+      w.repositories.setRepositoryManaged("repo-0", false, 0);
+      w.repositories.setRepositoryManaged("repo-0", true, 1);
+      throw new Error("read failed after pause");
+    });
+    const repository = policyRepository(w.repositories.getRepository("repo-0")!);
+    await expect(
+      w.control.refreshCiBatch!(repository, [
+        { pullRequestNumber: 7, headSha: HEAD },
+        { pullRequestNumber: 8, headSha: HEAD },
+      ]),
+    ).resolves.toEqual(new Map());
+    expect(reads).toBe(1);
+    expect(w.database.sqlite.query("SELECT COUNT(*) AS count FROM ci_snapshots").get()).toEqual({ count: 0 });
+  } finally {
+    w.close();
+  }
+});
 
 test(
   "a repository whose discovery fails does not stop discovery of the repositories after it, and shows its error",
@@ -415,6 +587,1460 @@ test(
   },
   T,
 );
+
+test("webhook revocation thrown by coherent base callback is acknowledged and cannot be replayed", async () => {
+  const w = await makeWorld(["widget"], { useWebhook: true });
+  w.live.get("widget")!.requested = false;
+  const daemon = w.startDaemon();
+  try {
+    await daemon.stop.startupReady;
+    w.live.get("widget")!.requested = true;
+    const coherent = spyOn(w.gateway, "getCoherentPullRequestObservation").mockImplementation(
+      async (_pr, _head, _checks, onBaseRead) => {
+        w.repositories.setRepositoryManaged("repo-0", false, 0);
+        w.repositories.setRepositoryManaged("repo-0", true, 1);
+        onBaseRead?.(BASE);
+        throw new Error("callback should revoke before this point");
+      },
+    );
+    const webhook = {
+      deliveryId: "callback-revoked",
+      event: "pull_request",
+      payload: {
+        action: "review_requested",
+        number: 7,
+        repository: { full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
+        sender: { login: "contributor" },
+        requested_reviewer: { login: "reviewer" },
+        pull_request: {
+          number: 7,
+          head: { sha: HEAD },
+          base: { sha: BASE },
+          html_url: "https://github.com/acme/widget/pull/7",
+        },
+      },
+    };
+    await daemon.dispatchWebhook(webhook);
+    expect(
+      w.database.sqlite.query("SELECT state FROM webhook_deliveries WHERE delivery_id = 'callback-revoked'").get(),
+    ).toEqual({ state: "PROCESSED" });
+    expect(coherent).toHaveBeenCalledTimes(1);
+    await daemon.dispatchWebhook(webhook);
+    expect(coherent).toHaveBeenCalledTimes(1);
+    expect(w.jobs()).toEqual([]);
+  } finally {
+    await daemon.stop();
+    w.close();
+  }
+});
+
+test.each([
+  "withdrawn",
+  "new-projection",
+  "fresh-new-epoch",
+  "base-moved",
+  "draft",
+  "final-get-base-moved",
+  "final-get-draft",
+] as const)("webhook fallback checks fresh assignment and projection CAS: %s", async (mode) => {
+  const w = await makeWorld(["widget"], { useWebhook: true });
+  try {
+    const e1 = "2026-09-03T00:00:00.000Z";
+    const e2 = "2026-09-04T00:00:00.000Z";
+    const project = (epoch: string) =>
+      w.repositories.upsertReviewRequest({
+        repositoryId: "repo-0",
+        pullRequestNumber: 7,
+        headSha: HEAD,
+        requestAuthority: "assignment",
+        requestEpoch: epoch,
+        requestedAt: epoch,
+        source: "poll",
+      });
+    project(e1);
+    if (mode === "fresh-new-epoch")
+      spyOn(w.gateway, "getPullRequestReviewRequests").mockResolvedValue([{ login: "reviewer", requestedAt: e2 }]);
+    const refresh = w.control.refreshCi.bind(w.control);
+    const runtime = {
+      ...w.control,
+      refreshCi: async (...args: Parameters<typeof w.control.refreshCi>) => {
+        if (mode === "withdrawn") w.live.get("widget")!.requested = false;
+        const result = await refresh(...args);
+        if (mode === "new-projection") project(e2);
+        if (mode === "base-moved") {
+          w.live.get("widget")!.baseSha = "c".repeat(40);
+          w.live.get("widget")!.listedBaseSha = "c".repeat(40);
+        }
+        if (mode === "draft") w.live.get("widget")!.draft = true;
+        if (mode === "final-get-base-moved" || mode === "final-get-draft") {
+          const original = w.gateway.getPullRequestReviewRequests!.bind(w.gateway);
+          spyOn(w.gateway, "getPullRequestReviewRequests").mockImplementation(async (pr) => {
+            const reviews = await original(pr);
+            if (mode === "final-get-base-moved") w.live.get("widget")!.baseSha = "c".repeat(40);
+            else w.live.get("widget")!.draft = true;
+            return reviews;
+          });
+        }
+        return result;
+      },
+    };
+    const ingress = createReviewIngress(w.repositories, runtime, gjcReviewPolicyDigest());
+    const intent = manualGitHubReviewIntent("https://github.com/acme/widget/pull/7", "other", ingress.targets);
+    const result = await ingress.reviews.dispatch({
+      ...intent,
+      source: "github_webhook",
+      dedupeKey: `authority-${mode}`,
+      headSha: HEAD,
+      baseSha: BASE,
+    });
+    expect(result).toBe(mode === "fresh-new-epoch" ? "accepted" : "stale");
+    const projection = w.repositories.listOpenReviewRequests("repo-0")[0];
+    expect(projection?.requestEpoch).toBe(mode === "new-projection" || mode === "fresh-new-epoch" ? e2 : e1);
+    const jobs = w.database.sqlite.query<{ request_epoch: string }, []>("SELECT request_epoch FROM review_jobs").all();
+    expect(jobs).toEqual(mode === "fresh-new-epoch" ? [{ request_epoch: e2 }] : []);
+  } finally {
+    w.close();
+  }
+});
+
+test.each([
+  "submitted",
+  "dismissed",
+] as const)("review %s webhook wakes authenticated assignment discovery", async (action) => {
+  const w = await makeWorld(["widget"], { useWebhook: true });
+  w.live.get("widget")!.requested = false;
+  const daemon = w.startDaemon();
+  try {
+    await daemon.stop.startupReady;
+    expect(w.jobs()).toEqual([]);
+    w.live.get("widget")!.requested = true;
+    const webhook = {
+      deliveryId: `review-${action}`,
+      event: "pull_request_review",
+      payload: {
+        action,
+        number: 7,
+        repository: { full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
+        sender: { login: "other" },
+        review: { commit_id: HEAD, user: { login: "other" }, state: "APPROVED", submitted_at: "2026-09-03T00:00:00Z" },
+        pull_request: {
+          number: 7,
+          head: { sha: HEAD },
+          base: { sha: BASE },
+          html_url: "https://github.com/acme/widget/pull/7",
+        },
+      },
+    };
+    await daemon.dispatchWebhook(webhook);
+    expect(w.jobs()).toEqual([{ repository_id: "repo-0", state: "QUEUED" }]);
+    expect(w.repositories.getActiveReviewJobForHead("repo-0", 7, HEAD)).toMatchObject({
+      requestAuthority: "assignment",
+    });
+    await daemon.dispatchWebhook(webhook);
+    expect(w.jobs()).toHaveLength(1);
+  } finally {
+    await daemon.stop();
+    w.close();
+  }
+});
+
+test.each(
+  (["submitted", "dismissed"] as const).flatMap((action) =>
+    (["unchanged", "withdrawn", "self-withdrawn"] as const).map((mode) => [action, mode] as const),
+  ),
+)("review %s final eligibility respects assignment generation (%s)", async (action, mode) => {
+  const w = await makeWorld(["widget"], { useWebhook: true });
+  w.live.get("widget")!.requested = false;
+  let entered!: () => void;
+  let release!: () => void;
+  const ready = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  const wait = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const eligibility = w.control.automaticReviewEligibility!.bind(w.control);
+  let calls = 0;
+  let armed = false;
+  spyOn(w.control, "automaticReviewEligibility").mockImplementation(async (...args) => {
+    const result = await eligibility(...args);
+    if (armed && ++calls === 2) {
+      entered();
+      await wait;
+    }
+    return result;
+  });
+  const daemon = w.startDaemon();
+  try {
+    await daemon.stop.startupReady;
+    const live = w.live.get("widget")!;
+    live.requested = mode !== "self-withdrawn";
+    if (mode === "self-withdrawn") live.authorLogin = "reviewer";
+    armed = true;
+    const event = daemon.dispatchWebhook({
+      deliveryId: `review-race-${action}-${mode}`,
+      event: "pull_request_review",
+      payload: {
+        action,
+        number: 7,
+        repository: { full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
+        sender: { login: "other" },
+        review: { commit_id: HEAD },
+        pull_request: {
+          number: 7,
+          head: { sha: HEAD },
+          base: { sha: BASE },
+          html_url: "https://github.com/acme/widget/pull/7",
+        },
+      },
+    });
+    await ready;
+    if (mode !== "unchanged") {
+      live.requested = false;
+      // Suppress the withdrawal's independent self refresh so this isolates
+      // the older review event's authority after the generation advances.
+      if (mode === "self-withdrawn") live.authorLogin = "other";
+      await daemon.dispatchWebhook({
+        deliveryId: `review-withdraw-${action}-${mode}`,
+        event: "pull_request",
+        payload: {
+          action: "review_request_removed",
+          number: 7,
+          requested_reviewer: { login: "reviewer" },
+          repository: { full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
+          sender: { login: "other" },
+          pull_request: {
+            number: 7,
+            head: { sha: HEAD },
+            base: { sha: BASE },
+            html_url: "https://github.com/acme/widget/pull/7",
+          },
+        },
+      });
+      if (mode === "self-withdrawn") live.authorLogin = "reviewer";
+    }
+    const before = w.jobs();
+    release();
+    await event;
+    if (mode === "withdrawn") expect(w.jobs()).toEqual(before);
+    else
+      expect(w.repositories.getActiveReviewJobForHead("repo-0", 7, HEAD)).toMatchObject({
+        requestAuthority: mode === "unchanged" ? "assignment" : "auto_self",
+      });
+  } finally {
+    release();
+    await daemon.stop();
+    w.close();
+  }
+});
+
+test.each(["listing", "ci"] as const)("poll %s ignores assignment withdrawn after its read begins", async (stage) => {
+  for (const withdraw of [false, true]) {
+    const w = await makeWorld(["widget"], { useWebhook: true });
+    let entered!: () => void;
+    let release!: () => void;
+    const ready = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const wait = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const list = w.gateway.listOpenPullRequests!.bind(w.gateway);
+    const refresh = w.control.refreshCi.bind(w.control);
+    let held = false;
+    spyOn(w.gateway, "listOpenPullRequests").mockImplementation(async (...args) => {
+      const result = await list(...args);
+      if (stage === "listing" && !held) {
+        held = true;
+        entered();
+        await wait;
+      }
+      return result;
+    });
+    spyOn(w.control, "refreshCi").mockImplementation(async (...args) => {
+      const result = await refresh(...args);
+      if (stage === "ci" && !held) {
+        held = true;
+        entered();
+        await wait;
+      }
+      return result;
+    });
+    const daemon = w.startDaemon();
+    try {
+      await ready;
+      if (withdraw) {
+        w.live.get("widget")!.requested = false;
+        await daemon.dispatchWebhook({
+          deliveryId: `poll-withdraw-${stage}`,
+          event: "pull_request",
+          payload: {
+            action: "review_request_removed",
+            number: 7,
+            requested_reviewer: { login: "reviewer" },
+            repository: { full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
+            sender: { login: "other" },
+            pull_request: {
+              number: 7,
+              head: { sha: HEAD },
+              base: { sha: BASE },
+              html_url: "https://github.com/acme/widget/pull/7",
+            },
+          },
+        });
+      }
+      release();
+      await daemon.stop.startupReady;
+      expect(w.jobs()).toHaveLength(withdraw ? 0 : 1);
+      if (withdraw) expect(w.repositories.listOpenReviewRequests("repo-0")).toEqual([]);
+    } finally {
+      release();
+      await daemon.stop();
+      w.close();
+    }
+  }
+});
+
+test.each([
+  false,
+  true,
+])("bootstrap keeps its pre-list assignment generation across a competing write (%s)", async (advance) => {
+  const directory = mkdtempSync(join(tmpdir(), "parang-bootstrap-generation-"));
+  const path = join(directory, "state.sqlite");
+  const w = await makeWorld(["widget"], { databasePath: path });
+  const otherDatabase = new ParangDatabase(path);
+  const other = new Repositories(otherDatabase);
+  const capture = w.repositories.captureAssignmentMutationGeneration.bind(w.repositories);
+  let calls = 0;
+  let oldGeneration = -1;
+  const spy = spyOn(w.repositories, "captureAssignmentMutationGeneration").mockImplementation(
+    (repositoryId, number) => {
+      const value = capture(repositoryId, number);
+      if (++calls === 2) {
+        oldGeneration = value;
+        if (advance) other.advanceAssignmentMutationGeneration(repositoryId, number);
+      }
+      return value;
+    },
+  );
+  const refresh = spyOn(w.control, "refreshCi");
+  try {
+    await w.controlPass();
+    expect(oldGeneration).toBe(0);
+    expect(calls).toBeGreaterThanOrEqual(3);
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(other.captureAssignmentMutationGeneration("repo-0", 7)).toBe(advance ? 1 : 0);
+    expect(
+      w.database.sqlite.query<{ count: number }, []>("SELECT count(*) AS count FROM ci_snapshots").get()?.count,
+    ).toBe(advance ? 0 : 1);
+    expect(
+      w.database.sqlite.query<{ count: number }, []>("SELECT count(*) AS count FROM review_description_snapshots").get()
+        ?.count,
+    ).toBe(advance ? 0 : 1);
+    expect(w.jobs()).toHaveLength(advance ? 0 : 1);
+  } finally {
+    spy.mockRestore();
+    refresh.mockRestore();
+    otherDatabase.close();
+    w.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test.each([false, true])("debounced check does not admit withdrawn assignment (%s)", async (withdraw) => {
+  const w = await makeWorld(["widget"], { useWebhook: true });
+  w.live.get("widget")!.checks = [...RUNNING];
+  let armed = false;
+  let entered!: () => void;
+  let release!: () => void;
+  const ready = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  const wait = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const refresh = w.control.refreshCi.bind(w.control);
+  spyOn(w.control, "refreshCi").mockImplementation(async (...args) => {
+    const result = await refresh(...args);
+    if (armed) {
+      armed = false;
+      entered();
+      await wait;
+    }
+    return result;
+  });
+  const daemon = w.startDaemon();
+  try {
+    await daemon.stop.startupReady;
+    w.live.get("widget")!.checks = [...PASSED];
+    armed = true;
+    await daemon.dispatchWebhook({
+      deliveryId: `check-race-${withdraw}`,
+      event: "check_run",
+      payload: {
+        action: "completed",
+        repository: { full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
+        check_run: { head_sha: HEAD },
+      },
+    });
+    await ready;
+    if (withdraw) {
+      w.live.get("widget")!.requested = false;
+      await daemon.dispatchWebhook({
+        deliveryId: "check-withdraw",
+        event: "pull_request",
+        payload: {
+          action: "review_request_removed",
+          number: 7,
+          requested_reviewer: { login: "reviewer" },
+          repository: { full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
+          sender: { login: "other" },
+          pull_request: {
+            number: 7,
+            head: { sha: HEAD },
+            base: { sha: BASE },
+            html_url: "https://github.com/acme/widget/pull/7",
+          },
+        },
+      });
+    }
+    let settled!: () => void;
+    const finished = new Promise<void>((resolve) => {
+      settled = resolve;
+    });
+    const capture = w.repositories.withManagedRepositoryRevision.bind(w.repositories);
+    spyOn(w.repositories, "withManagedRepositoryRevision").mockImplementation((...args) => {
+      try {
+        return capture(...args);
+      } finally {
+        settled();
+      }
+    });
+    release();
+    await finished;
+    expect(w.jobs()).toHaveLength(withdraw ? 0 : 1);
+  } finally {
+    release();
+    await daemon.stop();
+    w.close();
+  }
+});
+
+test("expired webhook heartbeat cannot revive its unreplaced claim", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const token = repositories.claimWebhookDelivery("github", "expired-heartbeat", "hash")!;
+    database.sqlite
+      .query("UPDATE webhook_deliveries SET claim_expires_at = ? WHERE delivery_id = ?")
+      .run("2000-01-01T00:00:00.000Z", "expired-heartbeat");
+    expect(() => repositories.heartbeatWebhookDeliveryClaim("expired-heartbeat", token)).toThrow();
+    expect(
+      database.sqlite
+        .query("SELECT claim_token, claim_expires_at FROM webhook_deliveries WHERE delivery_id = ?")
+        .get("expired-heartbeat"),
+    ).toEqual({ claim_token: token, claim_expires_at: "2000-01-01T00:00:00.000Z" });
+  } finally {
+    database.close();
+  }
+});
+
+test("edited webhook final eligibility failure cannot overwrite newer CI author or display", async () => {
+  const w = await makeWorld(["widget"], { useWebhook: true });
+  w.live.get("widget")!.checks = [...RUNNING];
+  const original = w.control.automaticReviewEligibility!.bind(w.control);
+  let armed = false;
+  let calls = 0;
+  let expected!: { ci: unknown[]; author: unknown[]; display: unknown[] };
+  spyOn(w.control, "automaticReviewEligibility").mockImplementation(async (...args) => {
+    if (armed && ++calls === 2) {
+      w.repositories.recordCiSnapshot("repo-0", 7, HEAD, "FAILED");
+      w.repositories.recordPullRequestAuthor("repo-0", 7, "newer-author");
+      const authority = w.repositories.captureWaitingMergeabilityAuthority("repo-0", 7, HEAD);
+      if (!authority) throw new Error("expected display authority");
+      expect(
+        w.repositories.commitWaitingMergeabilityIfCurrent(authority, {
+          headSha: HEAD,
+          baseSha: BASE,
+          mergeability: "CONFLICTING",
+          observedAt: new Date().toISOString(),
+        }),
+      ).toBe("applied");
+      expected = {
+        ci: w.database.sqlite.query("SELECT * FROM ci_snapshots").all(),
+        author: w.database.sqlite.query("SELECT * FROM pull_request_metadata").all(),
+        display: w.database.sqlite.query("SELECT * FROM pull_request_mergeability_display_v1").all(),
+      };
+      throw new Error("final eligibility failed");
+    }
+    return original(...args);
+  });
+  const daemon = w.startDaemon();
+  try {
+    await daemon.stop.startupReady;
+    armed = true;
+    await expect(
+      daemon.dispatchWebhook({
+        deliveryId: "edited-failed-final",
+        event: "pull_request",
+        payload: {
+          action: "edited",
+          number: 7,
+          repository: { full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
+          sender: { login: "other" },
+          pull_request: {
+            number: 7,
+            head: { sha: HEAD },
+            base: { sha: BASE },
+            html_url: "https://github.com/acme/widget/pull/7",
+          },
+        },
+      }),
+    ).rejects.toThrow("final eligibility failed");
+    expect(calls).toBe(2);
+    expect(w.database.sqlite.query("SELECT * FROM ci_snapshots").all()).toEqual(expected.ci);
+    expect(w.database.sqlite.query("SELECT * FROM pull_request_metadata").all()).toEqual(expected.author);
+    expect(w.database.sqlite.query("SELECT * FROM pull_request_mergeability_display_v1").all()).toEqual(
+      expected.display,
+    );
+  } finally {
+    await daemon.stop();
+    w.close();
+  }
+});
+
+test.each([
+  "unchanged",
+  "withdrawn",
+  "unseeded-withdrawn",
+  "repeated-withdrawal",
+  "different-head",
+  "auto-self",
+  "new-epoch",
+  "ci-replaced",
+] as const)(
+  "pending request retains only current projection and CI (%s)",
+  async (mode) => {
+    const w = await makeWorld(["widget"], { useWebhook: true });
+    w.live.get("widget")!.requested = false;
+    let entered!: () => void;
+    let release!: () => void;
+    const ready = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const wait = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const refresh = w.control.refreshCi.bind(w.control);
+    let armed = false;
+    spyOn(w.control, "refreshCi").mockImplementation(async (...args) => {
+      const result = await refresh(...args);
+      if (armed) {
+        armed = false;
+        entered();
+        await wait;
+      }
+      return result;
+    });
+    const daemon = w.startDaemon();
+    try {
+      await daemon.stop.startupReady;
+      const e1 = "2026-09-03T00:00:00.000Z";
+      const e2 = "2026-09-04T00:00:00.000Z";
+      if (mode !== "unseeded-withdrawn" && mode !== "auto-self")
+        w.repositories.upsertReviewRequest({
+          repositoryId: "repo-0",
+          pullRequestNumber: 7,
+          headSha: mode === "different-head" ? "c".repeat(40) : HEAD,
+          requestAuthority: "assignment",
+          requestEpoch: e1,
+          requestedAt: e1,
+          source: "poll",
+        });
+      if (mode === "repeated-withdrawal")
+        w.repositories.clearReviewRequest("repo-0", 7, "Review request is no longer active", HEAD, "assignment");
+      if (mode === "auto-self")
+        w.repositories.upsertReviewRequest({
+          repositoryId: "repo-0",
+          pullRequestNumber: 7,
+          headSha: HEAD,
+          requestAuthority: "auto_self",
+          requestEpoch: makeAutoSelfReviewEpoch({
+            host: "github.com",
+            userId: "101",
+            repositoryId: "repo-0",
+            pullRequestNumber: 7,
+            headSha: HEAD,
+          }),
+          autoSelfReviewUserId: "101",
+          autoSelfReviewHost: "github.com",
+          source: "poll",
+        });
+      w.live.get("widget")!.requested = true;
+      armed = true;
+      const generationBefore = w.repositories.captureAssignmentMutationGeneration("repo-0", 7);
+      const pending = daemon.dispatchWebhook({
+        deliveryId: `projection-${mode}`,
+        event: "pull_request",
+        payload: {
+          action: "review_requested",
+          number: 7,
+          requested_reviewer: { login: "reviewer" },
+          repository: { full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
+          sender: { login: "other" },
+          pull_request: {
+            number: 7,
+            head: { sha: HEAD },
+            base: { sha: BASE },
+            html_url: "https://github.com/acme/widget/pull/7",
+          },
+        },
+      });
+      await ready;
+      if (["withdrawn", "unseeded-withdrawn", "repeated-withdrawal", "different-head", "auto-self"].includes(mode)) {
+        w.live.get("widget")!.requested = false;
+        if (mode === "auto-self") w.live.get("widget")!.checks = [...RUNNING];
+        await daemon.dispatchWebhook({
+          deliveryId: "withdraw-concurrent",
+          event: "pull_request",
+          payload: {
+            action: "review_request_removed",
+            number: 7,
+            requested_reviewer: { login: "reviewer" },
+            repository: { full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
+            sender: { login: "other" },
+            pull_request: {
+              number: 7,
+              head: { sha: HEAD },
+              base: { sha: BASE },
+              html_url: "https://github.com/acme/widget/pull/7",
+            },
+          },
+        });
+      }
+      if (mode === "new-epoch")
+        w.repositories.upsertReviewRequest({
+          repositoryId: "repo-0",
+          pullRequestNumber: 7,
+          headSha: HEAD,
+          requestAuthority: "assignment",
+          requestEpoch: e2,
+          requestedAt: e2,
+          source: "poll",
+        });
+      if (mode === "ci-replaced") w.repositories.recordCiSnapshot("repo-0", 7, HEAD, "FAILED");
+      if (["withdrawn", "unseeded-withdrawn", "repeated-withdrawal", "different-head", "auto-self"].includes(mode))
+        expect(w.repositories.captureAssignmentMutationGeneration("repo-0", 7)).toBe(generationBefore + 1);
+      const projection = w.repositories.captureReviewRequestAuthority("repo-0", 7);
+      if (mode === "unseeded-withdrawn") expect(projection).toBeNull();
+      const ci = w.database.sqlite.query("SELECT * FROM ci_snapshots").all();
+      const metadata = w.database.sqlite.query("SELECT * FROM pull_request_metadata").all();
+      release();
+      await pending;
+      if (mode === "unchanged") expect(w.jobs()).toHaveLength(1);
+      else {
+        expect(w.repositories.captureReviewRequestAuthority("repo-0", 7)).toBe(projection);
+        expect(w.database.sqlite.query("SELECT * FROM ci_snapshots").all()).toEqual(ci);
+        expect(w.database.sqlite.query("SELECT * FROM pull_request_metadata").all()).toEqual(metadata);
+        expect(w.jobs()).toEqual([]);
+      }
+      if (mode === "unseeded-withdrawn") {
+        w.live.get("widget")!.requested = true;
+        await daemon.dispatchWebhook({
+          deliveryId: "fresh-after-withdrawal",
+          event: "pull_request",
+          payload: {
+            action: "review_requested",
+            number: 7,
+            requested_reviewer: { login: "reviewer" },
+            repository: { full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
+            sender: { login: "other" },
+            pull_request: {
+              number: 7,
+              head: { sha: HEAD },
+              base: { sha: BASE },
+              html_url: "https://github.com/acme/widget/pull/7",
+            },
+          },
+        });
+        expect(w.jobs()).toHaveLength(1);
+      }
+    } finally {
+      release();
+      await daemon.stop();
+      w.close();
+    }
+  },
+  T,
+);
+
+test.each(
+  (["eligibility", "refresh"] as const).flatMap((stage) =>
+    (["live", "replaced", "expired", "pause-resume"] as const).map((mode) => [stage, mode] as const),
+  ),
+)("pending webhook delayed %s is fenced for %s delivery", async (stage, mode) => {
+  const w = await makeWorld(["widget"], { useWebhook: true });
+  w.live.get("widget")!.requested = false;
+  let entered!: () => void;
+  let release!: () => void;
+  const ready = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  const wait = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const eligibility = w.control.automaticReviewEligibility!.bind(w.control);
+  const refresh = w.control.refreshCi.bind(w.control);
+  let held = false;
+  let armed = false;
+  spyOn(w.control, "automaticReviewEligibility").mockImplementation(async (...args) => {
+    const result = await eligibility(...args);
+    if (armed && stage === "eligibility" && !held) {
+      held = true;
+      entered();
+      await wait;
+    }
+    return result;
+  });
+  spyOn(w.control, "refreshCi").mockImplementation(async (...args) => {
+    const result = await refresh(...args);
+    if (armed && stage === "refresh" && !held) {
+      held = true;
+      entered();
+      await wait;
+    }
+    return result;
+  });
+  const daemon = w.startDaemon();
+  try {
+    await daemon.stop.startupReady;
+    w.live.get("widget")!.requested = true;
+    armed = true;
+    const before = {
+      ci: w.database.sqlite.query("SELECT * FROM ci_snapshots").all(),
+      requests: w.database.sqlite.query("SELECT * FROM review_requests").all(),
+      jobs: w.database.sqlite.query("SELECT * FROM review_jobs").all(),
+      metadata: w.database.sqlite.query("SELECT * FROM pull_request_metadata").all(),
+    };
+    const webhook = {
+      deliveryId: `pending-${stage}-${mode}`,
+      event: "pull_request",
+      payload: {
+        action: "review_requested",
+        number: 7,
+        requested_reviewer: { login: "reviewer" },
+        repository: { full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
+        sender: { login: "other" },
+        pull_request: {
+          number: 7,
+          head: { sha: HEAD },
+          base: { sha: BASE },
+          html_url: "https://github.com/acme/widget/pull/7",
+        },
+      },
+    };
+    const pending = daemon.dispatchWebhook(webhook);
+    await ready;
+    if (mode === "replaced") {
+      const receipt = w.database.sqlite
+        .query<{ payload_hash: string }, [string]>("SELECT payload_hash FROM webhook_deliveries WHERE delivery_id = ?")
+        .get(webhook.deliveryId)!;
+      w.database.sqlite
+        .query("UPDATE webhook_deliveries SET claim_expires_at = ? WHERE delivery_id = ?")
+        .run("2000-01-01T00:00:00.000Z", webhook.deliveryId);
+      expect(w.repositories.claimWebhookDelivery("github", webhook.deliveryId, receipt.payload_hash)).not.toBeNull();
+    }
+    if (mode === "expired")
+      w.database.sqlite
+        .query("UPDATE webhook_deliveries SET claim_expires_at = ? WHERE delivery_id = ?")
+        .run("2000-01-01T00:00:00.000Z", webhook.deliveryId);
+    if (mode === "pause-resume") {
+      w.repositories.setRepositoryManaged("repo-0", false, 0);
+      w.repositories.setRepositoryManaged("repo-0", true, 1);
+    }
+    release();
+    if (mode === "replaced" || mode === "expired") {
+      await expect(pending).rejects.toThrow();
+      expect(
+        w.database.sqlite
+          .query<{ state: string }, [string]>("SELECT state FROM webhook_deliveries WHERE delivery_id = ?")
+          .get(webhook.deliveryId)?.state,
+      ).toBe("CLAIMED");
+    } else await pending;
+    if (mode === "live") expect(w.jobs()).toHaveLength(1);
+    else {
+      expect(w.database.sqlite.query("SELECT * FROM ci_snapshots").all()).toEqual(before.ci);
+      expect(w.database.sqlite.query("SELECT * FROM review_requests").all()).toEqual(before.requests);
+      expect(w.database.sqlite.query("SELECT * FROM review_jobs").all()).toEqual(before.jobs);
+      expect(w.database.sqlite.query("SELECT * FROM pull_request_metadata").all()).toEqual(before.metadata);
+    }
+  } finally {
+    release();
+    await daemon.stop();
+    w.close();
+  }
+});
+
+test.each(
+  (["discovery", "refresh"] as const).flatMap((stage) =>
+    (["live", "replaced", "expired", "pause-resume"] as const).map((mode) => [stage, mode] as const),
+  ),
+)("generic webhook delayed %s is fenced for %s delivery", async (stage, mode) => {
+  const w = await makeWorld(["widget"], { useWebhook: true });
+  w.live.get("widget")!.requested = false;
+  let first = true;
+  const runtime = {
+    ...w.control,
+    reconciliationIntervalMs: 600_000,
+    automaticReviewEligibility: async (
+      ...args: Parameters<NonNullable<typeof w.control.automaticReviewEligibility>>
+    ) => {
+      if (first) {
+        first = false;
+        return { requested: false, requestEpoch: "" };
+      }
+      return w.control.automaticReviewEligibility!(...args);
+    },
+  };
+  const daemon = startDaemonReviewPaths(
+    w.repositories,
+    runtime,
+    createReviewIngress(w.repositories, runtime, gjcReviewPolicyDigest()),
+    gjcReviewPolicyDigest(),
+  );
+  let entered!: () => void;
+  let release!: () => void;
+  const ready = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  const wait = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  try {
+    await daemon.stop.startupReady;
+    w.live.get("widget")!.requested = true;
+    const original = w.gateway.getPullRequest.bind(w.gateway);
+    const refresh = runtime.refreshCi.bind(runtime);
+    const headCapture = spyOn(w.repositories, "captureDashboardHeadRead");
+    const headCommit = spyOn(w.repositories, "commitDashboardHeadRead");
+    const heads = () => w.database.sqlite.query("SELECT * FROM dashboard_current_heads").all();
+    const headsBefore = heads();
+    let held = false;
+    spyOn(w.gateway, "getPullRequest").mockImplementation(async (...args) => {
+      if (stage === "discovery" && !held) {
+        held = true;
+        entered();
+        await wait;
+      }
+      return original(...args);
+    });
+    spyOn(runtime, "refreshCi").mockImplementation(async (...args) => {
+      const result = await refresh(...args);
+      if (stage === "refresh" && !held) {
+        held = true;
+        entered();
+        await wait;
+      }
+      return result;
+    });
+    const before = {
+      ci: w.database.sqlite.query("SELECT * FROM ci_snapshots").all(),
+      requests: w.database.sqlite.query("SELECT * FROM review_requests").all(),
+      jobs: w.database.sqlite.query("SELECT * FROM review_jobs").all(),
+      metadata: w.database.sqlite.query("SELECT * FROM pull_request_metadata").all(),
+      descriptions: w.database.sqlite.query("SELECT * FROM review_description_snapshots").all(),
+    };
+    const webhook = {
+      deliveryId: `generic-${mode}`,
+      event: "pull_request",
+      payload: {
+        action: "opened",
+        number: 7,
+        repository: { full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
+        sender: { login: "other" },
+        pull_request: {
+          number: 7,
+          head: { sha: HEAD },
+          base: { sha: BASE },
+          html_url: "https://github.com/acme/widget/pull/7",
+        },
+      },
+    };
+    const pending = daemon.dispatchWebhook(webhook);
+    await ready;
+    if (mode === "replaced") {
+      const receipt = w.database.sqlite
+        .query<{ payload_hash: string }, [string]>("SELECT payload_hash FROM webhook_deliveries WHERE delivery_id = ?")
+        .get(webhook.deliveryId)!;
+      w.database.sqlite
+        .query("UPDATE webhook_deliveries SET claim_expires_at = ? WHERE delivery_id = ?")
+        .run("2000-01-01T00:00:00.000Z", webhook.deliveryId);
+      expect(w.repositories.claimWebhookDelivery("github", webhook.deliveryId, receipt.payload_hash)).not.toBeNull();
+    }
+    if (mode === "expired")
+      w.database.sqlite
+        .query("UPDATE webhook_deliveries SET claim_expires_at = ? WHERE delivery_id = ?")
+        .run("2000-01-01T00:00:00.000Z", webhook.deliveryId);
+    if (mode === "pause-resume") {
+      w.repositories.setRepositoryManaged("repo-0", false, 0);
+      w.repositories.setRepositoryManaged("repo-0", true, 1);
+    }
+    release();
+    if (mode === "replaced" || mode === "expired") {
+      await expect(pending).rejects.toThrow();
+      expect(
+        w.database.sqlite
+          .query<{ state: string }, [string]>("SELECT state FROM webhook_deliveries WHERE delivery_id = ?")
+          .get(webhook.deliveryId)?.state,
+      ).toBe("CLAIMED");
+    } else await pending;
+    if (mode === "live") expect(w.jobs()).toHaveLength(1);
+    else {
+      expect(w.database.sqlite.query("SELECT * FROM ci_snapshots").all()).toEqual(before.ci);
+      expect(w.database.sqlite.query("SELECT * FROM review_requests").all()).toEqual(before.requests);
+      expect(w.database.sqlite.query("SELECT * FROM review_jobs").all()).toEqual(before.jobs);
+      expect(w.database.sqlite.query("SELECT * FROM pull_request_metadata").all()).toEqual(before.metadata);
+      expect(w.database.sqlite.query("SELECT * FROM review_description_snapshots").all()).toEqual(before.descriptions);
+      expect(headCapture).not.toHaveBeenCalled();
+      expect(headCommit).not.toHaveBeenCalled();
+      expect(heads()).toEqual(headsBefore);
+    }
+  } finally {
+    release();
+    await daemon.stop();
+    w.close();
+  }
+});
+
+test.each([
+  "heartbeat",
+  "ack",
+] as const)("webhook %s cannot use a lease that expires while blocked on the writer", async (operation) => {
+  const directory = mkdtempSync(join(tmpdir(), "parang-webhook-lease-"));
+  const path = join(directory, "state.sqlite");
+  const ready = join(directory, "ready");
+  const release = join(directory, "release");
+  const database = new ParangDatabase(path);
+  const repositories = new Repositories(database);
+  const token = repositories.claimWebhookDelivery("github", `blocked-${operation}`, "hash", 60_000)!;
+  const expiry = new Date(Date.now() + 1500).toISOString();
+  database.sqlite
+    .query("UPDATE webhook_deliveries SET claim_expires_at = ? WHERE delivery_id = ?")
+    .run(expiry, `blocked-${operation}`);
+  const writer = Bun.spawn(
+    [
+      process.execPath,
+      "-e",
+      `
+    import { Database } from "bun:sqlite";
+    import { existsSync, writeFileSync } from "node:fs";
+    const db = new Database(process.env.DB);
+    db.exec("BEGIN IMMEDIATE");
+    writeFileSync(process.env.READY, "ready");
+    while (!existsSync(process.env.RELEASE)) await Bun.sleep(5);
+    while (Date.now() <= Date.parse(process.env.EXPIRY) + 50) await Bun.sleep(5);
+    db.exec("COMMIT"); db.close();
+  `,
+    ],
+    {
+      env: { ...process.env, DB: path, READY: ready, RELEASE: release, EXPIRY: expiry },
+      stdout: "ignore",
+      stderr: "inherit",
+    },
+  );
+  try {
+    expect(await until(() => existsSync(ready))).toBeTrue();
+    expect(Date.now()).toBeLessThan(Date.parse(expiry));
+    writeFileSync(release, "release");
+    expect(() =>
+      operation === "heartbeat"
+        ? repositories.heartbeatWebhookDeliveryClaim(`blocked-${operation}`, token)
+        : repositories.markWebhookProcessed(`blocked-${operation}`, token),
+    ).toThrow();
+    expect(await writer.exited).toBe(0);
+    expect(
+      database.sqlite
+        .query("SELECT state, claim_token, claim_expires_at FROM webhook_deliveries WHERE delivery_id = ?")
+        .get(`blocked-${operation}`),
+    ).toEqual({ state: "CLAIMED", claim_token: token, claim_expires_at: expiry });
+  } finally {
+    writer.kill();
+    await writer.exited;
+    database.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test.each(
+  (["eligibility", "refresh"] as const).flatMap((stage) =>
+    (["live", "replaced"] as const).map((owner) => [stage, owner] as const),
+  ),
+)("review webhook %s failure fences queued CI only for %s claim", async (stage, owner) => {
+  const w = await makeWorld(["widget"], { useWebhook: true });
+  const daemon = w.startDaemon();
+  try {
+    await daemon.stop.startupReady;
+    expect(w.jobs()).toHaveLength(1);
+    w.live.get("widget")!.requested = false;
+    w.live.get("widget")!.authorLogin = "reviewer";
+    const original = w.gateway.getCoherentPullRequestObservation!.bind(w.gateway);
+    let calls = 0;
+    spyOn(w.gateway, "getCoherentPullRequestObservation").mockImplementation(async (...args) => {
+      calls++;
+      if (calls === (stage === "eligibility" ? 1 : 2)) {
+        if (owner === "replaced")
+          w.database.sqlite
+            .query("UPDATE webhook_deliveries SET claim_token = ? WHERE delivery_id = ?")
+            .run("replacement", `failure-${stage}`);
+        throw new Error("coherent read failed");
+      }
+      return original(...args);
+    });
+    const before = {
+      jobs: w.database.sqlite.query("SELECT * FROM review_jobs").all(),
+      ci: w.database.sqlite.query("SELECT * FROM ci_snapshots").all(),
+      requests: w.database.sqlite.query("SELECT * FROM review_requests").all(),
+      coverage: w.database.sqlite.query("SELECT * FROM completed_review_snapshots").all(),
+      metadata: w.database.sqlite.query("SELECT * FROM pull_request_metadata").all(),
+    };
+    await expect(
+      daemon.dispatchWebhook({
+        deliveryId: `failure-${stage}`,
+        event: "pull_request_review",
+        payload: {
+          action: "submitted",
+          number: 7,
+          repository: { full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
+          sender: { login: "other" },
+          review: { commit_id: HEAD },
+          pull_request: {
+            number: 7,
+            head: { sha: HEAD },
+            base: { sha: BASE },
+            html_url: "https://github.com/acme/widget/pull/7",
+          },
+        },
+      }),
+    ).rejects.toThrow();
+    expect(calls).toBe(stage === "eligibility" ? 1 : 2);
+    expect(w.database.sqlite.query("SELECT * FROM review_jobs").all()).toEqual(before.jobs);
+    if (owner === "replaced") expect(w.database.sqlite.query("SELECT * FROM ci_snapshots").all()).toEqual(before.ci);
+    else expect(w.database.sqlite.query("SELECT * FROM ci_snapshots").all()).not.toEqual(before.ci);
+    expect(w.database.sqlite.query("SELECT * FROM review_requests").all()).toEqual(before.requests);
+    expect(w.database.sqlite.query("SELECT * FROM completed_review_snapshots").all()).toEqual(before.coverage);
+    expect(w.database.sqlite.query("SELECT * FROM pull_request_metadata").all()).toEqual(before.metadata);
+  } finally {
+    await daemon.stop();
+    w.close();
+  }
+});
+
+test.each([
+  "eligibility",
+  "refresh",
+] as const)("review webhook %s failure across pause-resume settles its original delivery", async (stage) => {
+  const w = await makeWorld(["widget"], { useWebhook: true });
+  const daemon = w.startDaemon();
+  try {
+    await daemon.stop.startupReady;
+    w.live.get("widget")!.requested = false;
+    w.live.get("widget")!.authorLogin = "reviewer";
+    const original = w.gateway.getCoherentPullRequestObservation!.bind(w.gateway);
+    let calls = 0;
+    spyOn(w.gateway, "getCoherentPullRequestObservation").mockImplementation(async (...args) => {
+      if (++calls === (stage === "eligibility" ? 1 : 2)) {
+        w.repositories.setRepositoryManaged("repo-0", false, 0);
+        w.repositories.setRepositoryManaged("repo-0", true, 1);
+        throw new Error("read failed across management change");
+      }
+      return original(...args);
+    });
+    const webhook = {
+      deliveryId: `aba-failure-${stage}`,
+      event: "pull_request_review",
+      payload: {
+        action: "submitted",
+        number: 7,
+        repository: { full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
+        sender: { login: "other" },
+        review: { commit_id: HEAD },
+        pull_request: {
+          number: 7,
+          head: { sha: HEAD },
+          base: { sha: BASE },
+          html_url: "https://github.com/acme/widget/pull/7",
+        },
+      },
+    };
+    const ci = w.database.sqlite.query("SELECT * FROM ci_snapshots").all();
+    await daemon.dispatchWebhook(webhook);
+    expect(
+      w.database.sqlite
+        .query("SELECT state, claim_token FROM webhook_deliveries WHERE delivery_id = ?")
+        .get(webhook.deliveryId),
+    ).toEqual({ state: "PROCESSED", claim_token: null });
+    expect(w.database.sqlite.query("SELECT * FROM ci_snapshots").all()).toEqual(ci);
+    w.database.sqlite
+      .query("UPDATE webhook_deliveries SET claim_expires_at = ? WHERE delivery_id = ?")
+      .run("2000-01-01T00:00:00.000Z", webhook.deliveryId);
+    await daemon.dispatchWebhook(webhook);
+    expect(calls).toBe(stage === "eligibility" ? 1 : 2);
+    expect(w.database.sqlite.query("SELECT * FROM ci_snapshots").all()).toEqual(ci);
+  } finally {
+    await daemon.stop();
+    w.close();
+  }
+});
+
+test.each([
+  "approval",
+  "failure",
+] as const)("review webhook retains ordinary %s CI metadata and author", async (mode) => {
+  const w = await makeWorld(["widget"], { useWebhook: true });
+  w.live.get("widget")!.requested = false;
+  const daemon = w.startDaemon();
+  try {
+    await daemon.stop.startupReady;
+    const live = w.live.get("widget")!;
+    live.authorLogin = "reviewer";
+    live.ciApprovalWaiting = mode === "approval";
+    live.checks =
+      mode === "approval"
+        ? []
+        : [{ name: "broken build", state: "failure", bucket: "fail", link: null, workflow: null, running: false }];
+    await daemon.dispatchWebhook({
+      deliveryId: `metadata-${mode}`,
+      event: "pull_request_review",
+      payload: {
+        action: "submitted",
+        number: 7,
+        repository: { full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
+        sender: { login: "other" },
+        review: { commit_id: HEAD },
+        pull_request: {
+          number: 7,
+          head: { sha: HEAD },
+          base: { sha: BASE },
+          html_url: "https://github.com/acme/widget/pull/7",
+        },
+      },
+    });
+    const row = w.database.sqlite
+      .query<{ ci_approval_waiting: number; failed_checks_json: string | null }, []>(
+        "SELECT ci_approval_waiting, failed_checks_json FROM ci_snapshots ORDER BY rowid DESC LIMIT 1",
+      )
+      .get()!;
+    expect(row.ci_approval_waiting).toBe(mode === "approval" ? 1 : 0);
+    expect(row.failed_checks_json === null ? null : JSON.parse(row.failed_checks_json)).toEqual(
+      mode === "failure" ? { names: ["broken build"], total: 1 } : null,
+    );
+    expect(
+      w.database.sqlite
+        .query("SELECT author_login FROM pull_request_metadata WHERE repository_id = ? AND pull_request_number = ?")
+        .get("repo-0", 7),
+    ).toEqual({ author_login: "reviewer" });
+  } finally {
+    await daemon.stop();
+    w.close();
+  }
+});
+
+test("review webhook retains ordinary waiting mergeability display", async () => {
+  const w = await makeWorld(["widget"], { useWebhook: true });
+  w.live.get("widget")!.checks = [...RUNNING];
+  const daemon = w.startDaemon();
+  try {
+    await daemon.stop.startupReady;
+    expect(w.repositories.captureWaitingMergeabilityAuthority("repo-0", 7, HEAD)).toBeDefined();
+    w.live.get("widget")!.mergeable = "CONFLICTING";
+    await daemon.dispatchWebhook({
+      deliveryId: "review-display",
+      event: "pull_request_review",
+      payload: {
+        action: "submitted",
+        number: 7,
+        repository: { full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
+        sender: { login: "other" },
+        review: { commit_id: HEAD },
+        pull_request: {
+          number: 7,
+          head: { sha: HEAD },
+          base: { sha: BASE },
+          html_url: "https://github.com/acme/widget/pull/7",
+        },
+      },
+    });
+    expect(w.repositories.dashboardStatus().cards.find((card) => card.pullRequestNumber === 7)?.kind).toBe(
+      "CONFLICTING",
+    );
+  } finally {
+    await daemon.stop();
+    w.close();
+  }
+});
+
+test.each([
+  "submitted",
+  "dismissed",
+] as const)("review %s wakes authenticated self-review without an assignment", async (action) => {
+  const w = await makeWorld(["widget"], { useWebhook: true });
+  w.live.get("widget")!.requested = false;
+  const daemon = w.startDaemon();
+  try {
+    await daemon.stop.startupReady;
+    w.live.get("widget")!.authorLogin = "reviewer";
+    const webhook = {
+      deliveryId: `self-review-${action}`,
+      event: "pull_request_review",
+      payload: {
+        action,
+        number: 7,
+        repository: { full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
+        sender: { login: "other" },
+        review: { commit_id: HEAD },
+        pull_request: {
+          number: 7,
+          head: { sha: HEAD },
+          base: { sha: BASE },
+          html_url: "https://github.com/acme/widget/pull/7",
+        },
+      },
+    };
+    await daemon.dispatchWebhook(webhook);
+    const job = w.repositories.getActiveReviewJobForHead("repo-0", 7, HEAD);
+    const projection = w.repositories.listOpenReviewRequests("repo-0")[0];
+    expect(job).toMatchObject({
+      requestAuthority: "auto_self",
+      requestEpoch: makeAutoSelfReviewEpoch({
+        host: "github.com",
+        userId: "101",
+        repositoryId: "repo-0",
+        pullRequestNumber: 7,
+        headSha: HEAD,
+      }),
+      state: "QUEUED",
+    });
+    expect(projection?.requestEpoch).toBe(job?.requestEpoch);
+    expect(projection).toMatchObject({
+      requestAuthority: "auto_self",
+      autoSelfReviewUserId: "101",
+      autoSelfReviewHost: "github.com",
+    });
+    await daemon.dispatchWebhook(webhook);
+    expect(w.jobs()).toHaveLength(1);
+  } finally {
+    await daemon.stop();
+    w.close();
+  }
+});
+
+test.each([
+  "paused",
+  "revoked",
+  "author-changed",
+  "pause-resume",
+  "head-moved",
+  "base-moved",
+  "claim-expired",
+  "claim-replaced",
+] as const)(
+  "review webhook does not admit self authority when %s",
+  async (mode) => {
+    const w = await makeWorld(["widget"], { useWebhook: true });
+    w.live.get("widget")!.requested = false;
+    const originalRefresh = w.control.refreshCi.bind(w.control);
+    let armed = false;
+    spyOn(w.control, "refreshCi").mockImplementation(async (...args) => {
+      const observation = await originalRefresh(...args);
+      if (armed) {
+        armed = false;
+        if (mode === "revoked")
+          w.repositories.upsertRepository({ ...w.repositories.getRepository("repo-0")!, autoSelfReview: false });
+        if (mode === "pause-resume") {
+          w.repositories.setRepositoryManaged("repo-0", false, 0);
+          w.repositories.setRepositoryManaged("repo-0", true, 1);
+        }
+        if (mode === "author-changed") w.live.get("widget")!.authorLogin = "someone-else";
+        if (mode === "head-moved") w.live.get("widget")!.headSha = "c".repeat(40);
+        if (mode === "base-moved") {
+          w.live.get("widget")!.baseSha = "c".repeat(40);
+          w.live.get("widget")!.listedBaseSha = "c".repeat(40);
+        }
+        if (mode === "claim-expired")
+          w.database.sqlite
+            .query("UPDATE webhook_deliveries SET claim_expires_at = ? WHERE delivery_id = ?")
+            .run("2000-01-01T00:00:00.000Z", `self-${mode}`);
+        if (mode === "claim-replaced")
+          w.database.sqlite
+            .query("UPDATE webhook_deliveries SET claim_token = ? WHERE delivery_id = ?")
+            .run("replacement", `self-${mode}`);
+      }
+      return observation;
+    });
+    const daemon = w.startDaemon();
+    try {
+      await daemon.stop.startupReady;
+      w.live.get("widget")!.authorLogin = "reviewer";
+      if (mode === "paused") w.repositories.setRepositoryManaged("repo-0", false, 0);
+      armed = true;
+      const cursor = w.repositories.captureCiObservationCursor("repo-0", 7);
+      const webhook = {
+        deliveryId: `self-${mode}`,
+        event: "pull_request_review",
+        payload: {
+          action: "submitted",
+          number: 7,
+          repository: { full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
+          sender: { login: "other" },
+          review: { commit_id: HEAD },
+          pull_request: {
+            number: 7,
+            head: { sha: HEAD },
+            base: { sha: BASE },
+            html_url: "https://github.com/acme/widget/pull/7",
+          },
+        },
+      };
+      if (mode === "claim-expired" || mode === "claim-replaced")
+        await expect(daemon.dispatchWebhook(webhook)).rejects.toThrow();
+      else await daemon.dispatchWebhook(webhook);
+      expect(w.jobs()).toEqual([]);
+      expect(w.repositories.listOpenReviewRequests("repo-0")).toEqual([]);
+      expect(w.repositories.captureCiObservationCursor("repo-0", 7)).toBe(cursor);
+      if (mode === "claim-expired" || mode === "claim-replaced") {
+        const delivery = w.database.sqlite
+          .query<{ state: string; claim_token: string }, [string]>(
+            "SELECT state, claim_token FROM webhook_deliveries WHERE delivery_id = ?",
+          )
+          .get(`self-${mode}`);
+        expect(delivery?.state).toBe("CLAIMED");
+        if (mode === "claim-replaced") expect(delivery?.claim_token).toBe("replacement");
+      }
+    } finally {
+      await daemon.stop();
+      w.close();
+    }
+  },
+  T,
+);
+
+test.each(["live", "claim-expired", "claim-replaced", "pause-resume"] as const)(
+  "review webhook retains authenticated self coverage only with %s authority",
+  async (mode) => {
+    const w = await makeWorld(["widget"], { useWebhook: true });
+    w.live.get("widget")!.requested = false;
+    let armed = false;
+    spyOn(w.gateway, "getPullRequestReviews").mockImplementation(async () => {
+      if (!armed) return [];
+      armed = false;
+      if (mode === "claim-replaced")
+        w.database.sqlite
+          .query("UPDATE webhook_deliveries SET claim_token = ? WHERE delivery_id = ?")
+          .run("replacement", `coverage-${mode}`);
+      if (mode === "claim-expired")
+        w.database.sqlite
+          .query("UPDATE webhook_deliveries SET claim_expires_at = ? WHERE delivery_id = ?")
+          .run("2000-01-01T00:00:00.000Z", `coverage-${mode}`);
+      if (mode === "pause-resume") {
+        w.repositories.setRepositoryManaged("repo-0", false, 0);
+        w.repositories.setRepositoryManaged("repo-0", true, 1);
+      }
+      return [
+        {
+          id: 301,
+          login: "reviewer",
+          commitId: HEAD,
+          state: "COMMENTED",
+          submittedAt: "2026-09-03T00:00:00Z",
+          body: `Reviewed the exact remote head: \`${HEAD}\`\n<!-- parang:pub.v2:${"a".repeat(64)} -->`,
+        },
+      ];
+    });
+    const daemon = w.startDaemon();
+    try {
+      await daemon.stop.startupReady;
+      w.live.get("widget")!.authorLogin = "reviewer";
+      armed = true;
+      const cursor = w.repositories.captureCiObservationCursor("repo-0", 7);
+      const webhook = {
+        deliveryId: `coverage-${mode}`,
+        event: "pull_request_review",
+        payload: {
+          action: "submitted",
+          number: 7,
+          repository: { full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
+          sender: { login: "other" },
+          review: { commit_id: HEAD },
+          pull_request: {
+            number: 7,
+            head: { sha: HEAD },
+            base: { sha: BASE },
+            html_url: "https://github.com/acme/widget/pull/7",
+          },
+        },
+      };
+      if (mode === "claim-replaced" || mode === "claim-expired")
+        await expect(daemon.dispatchWebhook(webhook)).rejects.toThrow();
+      else await daemon.dispatchWebhook(webhook);
+      expect(w.repositories.hasAutoSelfReviewCoverage("repo-0", 7, HEAD, { host: "github.com", userId: "101" })).toBe(
+        mode === "live",
+      );
+      expect(w.repositories.listOpenCompletedReviewSnapshots()).toHaveLength(mode === "live" ? 1 : 0);
+      expect(w.repositories.captureCiObservationCursor("repo-0", 7)).toBe(cursor);
+      expect(w.repositories.listOpenReviewRequests("repo-0")).toEqual([]);
+      expect(w.jobs()).toEqual([]);
+    } finally {
+      await daemon.stop();
+      w.close();
+    }
+  },
+  T,
+);
+
+test.each([false, true])("self-review coverage respects discovery management revision (pause=%s)", async (pause) => {
+  const w = await makeWorld(["widget"]);
+  w.live.get("widget")!.requested = false;
+  w.live.get("widget")!.authorLogin = "reviewer";
+  let start!: () => void;
+  let release!: () => void;
+  const entered = new Promise<void>((resolve) => {
+    start = resolve;
+  });
+  const wait = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  spyOn(w.gateway, "getPullRequestReviews").mockImplementation(async () => {
+    start();
+    await wait;
+    return [
+      {
+        id: 301,
+        login: "reviewer",
+        commitId: HEAD,
+        state: "COMMENTED",
+        submittedAt: "2026-09-03T00:00:00Z",
+        body: `Reviewed the exact remote head: \`${HEAD}\`\n<!-- parang:pub.v2:${"a".repeat(64)} -->`,
+      },
+    ];
+  });
+  try {
+    const repo = policyRepository(w.repositories.getRepository("repo-0")!);
+    const discovery = w.control.discoverOpenPullRequests!(repo);
+    await entered;
+    if (pause) {
+      w.repositories.setRepositoryManaged("repo-0", false, 0);
+      w.repositories.setRepositoryManaged("repo-0", true, 1);
+    }
+    release();
+    await discovery;
+    expect(w.repositories.hasAutoSelfReviewCoverage("repo-0", 7, HEAD, { host: "github.com", userId: "101" })).toBe(
+      !pause,
+    );
+    expect(w.repositories.listOpenCompletedReviewSnapshots()).toHaveLength(pause ? 0 : 1);
+  } finally {
+    w.close();
+  }
+});
 
 test(
   "a review_requested webhook with passed CI admits exactly one review without waiting for a poll",

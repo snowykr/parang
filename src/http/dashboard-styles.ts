@@ -240,7 +240,7 @@ textarea.field{min-height:88px;padding:9px 10px;resize:vertical}
 .settings-section h2:focus-visible,.settings-section:focus-visible{outline:2px solid var(--focus);outline-offset:4px;border-radius:4px}
 .repo-list,.worker-list{display:flex;flex-direction:column;gap:var(--space-3)}
 .repo-card,.worker-card{background:var(--surface);border:1px solid var(--line);border-radius:var(--radius-card);padding:var(--space-4);min-width:0;overflow-wrap:anywhere}
-.repo-card[data-paused=true]{background:color-mix(in srgb,var(--surface) 85%,var(--canvas))}
+.repo-card[data-paused=true]{background:var(--canvas)}
 .repo-card summary,.worker-card summary,.add-card summary{display:flex;align-items:center;gap:10px;cursor:pointer;list-style:none;min-height:32px}
 .repo-card summary::-webkit-details-marker,.worker-card summary::-webkit-details-marker,.add-card summary::-webkit-details-marker{display:none}
 .repo-card summary .chev,.worker-card summary .chev,.add-card summary .chev{width:16px;height:16px;fill:currentColor;color:var(--faint);transition:transform .12s ease;flex:none}
@@ -248,8 +248,12 @@ textarea.field{min-height:88px;padding:9px 10px;resize:vertical}
 details[open] > summary .chev{transform:rotate(90deg)}
 .repo-title{display:flex;align-items:center;gap:8px;min-width:0;flex:1;font-weight:600}
 .repo-title .name{overflow-wrap:anywhere}
-.repo-summary{color:var(--faint);font-size:12px}
+.repo-summary,.repo-management-state{color:var(--faint);font-size:12px}
+.repo-card[data-paused=true] .repo-management-state{font-weight:600}
 .repo-body{padding-top:var(--space-4);margin-top:var(--space-3);border-top:1px solid var(--line);display:flex;flex-direction:column;gap:var(--space-3)}
+.repo-management{padding-bottom:var(--space-3);border-bottom:1px solid var(--line)}
+.repo-management p{margin:var(--space-2) 0 0;color:var(--muted);font-size:13px}
+.repo-management input[aria-disabled=true]{opacity:.6}
 .policy-grid .ui-switch{min-height:36px;font-size:13px;color:var(--text)}
 .repo-actions{display:flex;justify-content:flex-end;gap:var(--space-2);align-items:center;padding-top:var(--space-3);border-top:1px solid var(--line)}
 .add-card{background:var(--surface);border:1px solid var(--line);border-radius:var(--radius-card);padding:var(--space-4)}

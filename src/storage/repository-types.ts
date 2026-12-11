@@ -810,6 +810,11 @@ export const LEGACY_PUBLICATION_STALE_ERROR = "Formal review publication became 
 
 export type RequestedReviewCiDisposition = "awaiting_ci" | "awaiting_admission";
 
+export type RepositoryManagementUpdate =
+  | { readonly kind: "updated"; readonly managed: boolean; readonly revision: number }
+  | { readonly kind: "conflict"; readonly managed: boolean; readonly revision: number }
+  | { readonly kind: "not_found" };
+
 export interface RepositoryInput {
   readonly id: string;
   readonly provider: Provider;
@@ -817,6 +822,9 @@ export interface RepositoryInput {
   readonly owner: string;
   readonly name: string;
   readonly defaultBranch: string;
+  /** Independent durable management state, returned by repository reads. */
+  readonly managed?: boolean;
+  readonly managementRevision?: number;
   /** Automatic reviews on; only automatic admission paths read it. */
   readonly enabled?: boolean;
   /** Shown in the repository list (default true); manual reviews of unlisted rows still run. */
@@ -1399,7 +1407,15 @@ export interface DashboardRequestedReview {
 export type DismissMergedReviewOutcome = "dismissed" | "not_found" | "conflict";
 /** Dashboard-only completed-card presentation dismissal; it never changes PR or review lifecycle state. */
 export type DismissCompletedCardOutcome = "dismissed" | "not_found" | "conflict";
+export class RepositoryPausedError extends Error {
+  constructor(readonly repositoryId: string) {
+    super(`Repository ${repositoryId} is paused`);
+    this.name = "RepositoryPausedError";
+  }
+}
+
 export type RetryReviewOutcome =
+  | "paused"
   | "requeued"
   | "not_found"
   /** The review is queued or running: there is nothing to retry. */

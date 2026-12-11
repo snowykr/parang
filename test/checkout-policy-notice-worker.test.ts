@@ -616,6 +616,52 @@ test("repeated transient pre-fence failures exhaust the real finite budget witho
   expect(api.posts).toEqual([]);
 });
 
+test("pause at the final notice fence parks without exhausting the last retry", async () => {
+  const f = fixture();
+  const api = native(f);
+  for (let index = 0; index < f.row().retry_limit - 1; index++) {
+    await worker.deliverCheckoutPolicyNotice({
+      ...f.delivery(api.api, async () => {
+        throw new Error("transient");
+      }),
+      retryAt: () => "2026-01-01T00:00:00.000Z",
+    });
+  }
+  const count = f.row().retry_count;
+  await worker.deliverCheckoutPolicyNotice(
+    f.delivery(api.api, async () => {
+      expect(f.repositories.setRepositoryManaged(repositoryId, false, 0).kind).toBe("updated");
+      expect(f.repositories.setRepositoryManaged(repositoryId, true, 1).kind).toBe("updated");
+    }),
+  );
+  expect(api.posts).toEqual([]);
+  expect(f.row()).toMatchObject({ state: "PENDING", retry_count: count, claim_token: null, post_fenced_at: null });
+  expect(f.repositories.claimCheckoutPolicyNotice(f.notice.id)).not.toBeNull();
+  expect(f.row().retry_count).toBe(count);
+});
+
+test("pause leaves fenced checkout notices available for reconciliation", () => {
+  const f = fixture();
+  const claim = f.repositories.claimCheckoutPolicyNotice(f.notice.id);
+  if (!claim) throw new Error("expected claim");
+  expect(f.repositories.fenceCheckoutPolicyNotice(claim)).toBeTrue();
+  expect(f.repositories.setRepositoryManaged(repositoryId, false, 0).kind).toBe("updated");
+  expect(f.row()).toMatchObject({ state: "POST_FENCED", claim_token: claim.claimToken });
+  expect(f.repositories.markCheckoutPolicyNoticeAmbiguous(claim, "checkout_policy_notice_transient")).toBeTrue();
+  expect(f.repositories.claimCheckoutPolicyNoticeReconciliation(f.notice.id)).not.toBeNull();
+});
+
+test("pause parks an expired reserved notice before resume without charging reclaim", async () => {
+  const f = fixture();
+  const claim = f.repositories.claimCheckoutPolicyNotice(f.notice.id, 20);
+  if (!claim) throw new Error("expected claim");
+  await Bun.sleep(30);
+  expect(f.repositories.setRepositoryManaged(repositoryId, false, 0).kind).toBe("updated");
+  expect(f.repositories.setRepositoryManaged(repositoryId, true, 1).kind).toBe("updated");
+  expect(f.repositories.claimCheckoutPolicyNotice(f.notice.id)).not.toBeNull();
+  expect(f.row().retry_count).toBe(0);
+});
+
 test("already-aborted shutdown performs no lookup, native discovery or claim and leaves legitimate work pending", async () => {
   const f = fixture();
   const before = f.row();

@@ -13,6 +13,7 @@ import {
   type DashboardCard,
   type DashboardReviewActivity,
   type DashboardReviewExecution,
+  type RepositoryManagementUpdate,
   type RetryReviewOutcome,
   UnresolvedPostSettleError,
 } from "../storage/repository-types.js";
@@ -136,6 +137,11 @@ export interface DashboardRepositories {
     readonly outcome: "updated" | "pending";
     readonly reviewsRequeued?: boolean;
   }>;
+  readonly setManaged?: (
+    id: string,
+    managed: boolean,
+    expectedRevision: number,
+  ) => Promise<RepositoryManagementUpdate> | RepositoryManagementUpdate;
   readonly remove: (id: string) => Promise<boolean> | boolean;
   readonly setUseWebhook?: (
     repositoryId: string,
@@ -208,6 +214,8 @@ const reviewLogger = new StructuredLogger();
 /** Why a review retry queued nothing, in the operator's terms; the dashboard and the CLI show the same sentence. */
 export function retryRefusalMessage(jobId: string, outcome: Exclude<RetryReviewOutcome, "requeued">): string {
   switch (outcome) {
+    case "paused":
+      return `Repository management is paused; no review was queued for job ${jobId}. Resume management in Settings, then retry.`;
     case "not_found":
       return `Review job ${jobId} was not found`;
     case "terminal":
@@ -734,6 +742,8 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
     }
     if (path === "/dashboard/api/repositories/settings" && request.method !== "POST")
       return apiMethodNotAllowed("POST");
+    if (path === "/dashboard/api/repositories/management" && request.method !== "POST")
+      return apiMethodNotAllowed("POST");
     if (path === "/dashboard/api/repositories/use-webhook" && request.method !== "POST")
       return apiMethodNotAllowed("POST");
     if (path === "/dashboard/api/sessions" && request.method === "GET") {
@@ -953,6 +963,32 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
           error instanceof ControlError && error.code === "USAGE" ? 400 : 422,
         );
       }
+    }
+    if (path === "/dashboard/api/repositories/management") {
+      const setManaged = options.controls.repositories?.setManaged;
+      if (setManaged === undefined) return json({ error: "repository_management_adapter_unavailable" }, 503);
+      if (
+        !exactKeys(body, ["repositoryId", "managed", "expectedRevision"]) ||
+        !validId(body.repositoryId) ||
+        typeof body.managed !== "boolean" ||
+        typeof body.expectedRevision !== "number" ||
+        !Number.isSafeInteger(body.expectedRevision) ||
+        body.expectedRevision < 0
+      )
+        return json({ error: "repositoryId, managed and expectedRevision are required" }, 400);
+      const result = await setManaged(body.repositoryId, body.managed, body.expectedRevision);
+      if (result.kind === "not_found") return json({ error: "not_found" }, 404);
+      if (result.kind === "conflict")
+        return json(
+          {
+            error: "Repository management changed. Refresh the latest state and review it before trying again.",
+            code: "management_conflict",
+            managed: result.managed,
+            revision: result.revision,
+          },
+          409,
+        );
+      return json({ status: "updated", managed: result.managed, revision: result.revision });
     }
     if (path === "/dashboard/api/repositories/use-webhook") {
       const setUseWebhook = options.controls.repositories?.setUseWebhook;

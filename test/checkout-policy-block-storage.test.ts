@@ -4,11 +4,13 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { canonicalizeJson, sha256Hex } from "../src/contracts/canonical.js";
+import { policyReviewConfigId } from "../src/cli/policy-identity.js";
+import { canonicalizeJson, canonicalJsonSha256, type JsonValue, sha256Hex } from "../src/contracts/canonical.js";
 import { createControlService } from "../src/control/service.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import type { DashboardControl } from "../src/http/dashboard.js";
 import { controllerWorktreeMarker, controllerWorktreeName } from "../src/runtime/gjc-controller-worktree.js";
+import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { bunCommandRunner } from "../src/runtime/production-command.js";
 import { verifyRemoteCheckoutPolicyBlock } from "../src/runtime/remote-review-compute.js";
 import { agentWorktreeMarker } from "../src/runtime/review-agent-protocol.js";
@@ -1242,10 +1244,118 @@ test("migration 107 to 108 retains local notice custody and admits separately bo
       if (migration.version === 72) legacy.exec("PRAGMA legacy_alter_table=OFF; PRAGMA foreign_keys=ON");
     }
     oldDb = new ParangDatabase(path, legacy);
-    const environments = new Repositories(oldDb).computeEnvironments;
-    environments.confirmLocal(environments.get("local")!.revision, { laneLimit: 1, resumeAdmission: true });
-    const f = blockedAttempt(true, false, oldDb);
-    const block = f.completion.checkoutPolicyBlock!;
+    // Frozen v107 rows: current admission APIs read later management columns.
+    const repositorySettings = {
+      id: "checkout-block-repo",
+      provider: "github" as const,
+      externalId: "123",
+      owner: "acme",
+      name: "widget",
+      defaultBranch: "main",
+      enabled: true,
+    };
+    const reviewConfigId = policyReviewConfigId(repositorySettings, "github.com");
+    const policyDigest = gjcReviewPolicyDigest();
+    const headSha = "a".repeat(40),
+      baseSha = "b".repeat(40);
+    const requestEpoch = "2026-12-03T00:00:00.000Z";
+    const description = createDescriptionObservationV1({ title: "Blocked checkout", body: "Fixture description" });
+    const ciFingerprint = sha256Hex("v107-ci");
+    const evidenceEpoch = canonicalJsonSha256({
+      repositoryId: repositorySettings.id,
+      pullRequestNumber: 7,
+      headSha,
+      baseSha,
+      reviewConfigId,
+      policyDigest,
+      requestEpoch,
+      ciFingerprint,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+    });
+    const timestamp = new Date().toISOString();
+    const token = "legacy-run",
+      jobId = "legacy-job";
+    const workspaceRoot = "/tmp/parang-checkout-block-storage";
+    const checkoutName = controllerWorktreeName({
+      repository: { owner: "acme", name: "widget" },
+      pullRequestNumber: 7,
+      attemptId: token,
+    });
+    const marker = controllerWorktreeMarker({ workspaceRoot, checkoutName, headSha, baseSha });
+    legacy
+      .query(`INSERT INTO repositories (id,provider,external_id,owner,name,default_branch,enabled,review_config_id,policy_digest,github_host,created_at,updated_at)
+      VALUES (?, 'github', ?, 'acme', 'widget', 'main', 1, ?, ?, 'github.com', ?, ?)`)
+      .run(repositorySettings.id, repositorySettings.externalId, reviewConfigId, policyDigest, timestamp, timestamp);
+    legacy
+      .query(`INSERT INTO review_requests (repository_id,pull_request_number,head_sha,requested_at,source,observed_at,request_epoch,request_authority)
+      VALUES (?,7,?,?,'poll',?,?,'assignment')`)
+      .run(repositorySettings.id, headSha, requestEpoch, timestamp, requestEpoch);
+    legacy
+      .query(`INSERT INTO review_description_snapshots (repository_id,pull_request_number,head_sha,base_sha,observed_description_digest,projection_digest,projection_json,observed_at)
+      VALUES (?,7,?,?,?,?,?,?)`)
+      .run(
+        repositorySettings.id,
+        headSha,
+        baseSha,
+        description.observedDescriptionDigest,
+        description.projection.projectionDigest,
+        canonicalizeJson(description.projection as unknown as JsonValue),
+        timestamp,
+      );
+    legacy
+      .query(`INSERT INTO ci_snapshots (id,repository_id,pull_request_number,head_sha,status,observed_at,running,authorization_fingerprint,review_config_id,policy_digest)
+      VALUES ('legacy-ci',?,7,?,'PASSED',?,0,?,?,?)`)
+      .run(repositorySettings.id, headSha, timestamp, ciFingerprint, reviewConfigId, policyDigest);
+    legacy
+      .query(`INSERT INTO review_jobs (id,repository_id,pull_request_number,head_sha,base_sha,review_config_id,ci_snapshot_id,state,priority,requested_at,started_at,heartbeat_at,lease_expires_at,claim_token,evidence_epoch,request_epoch,ci_fingerprint,policy_digest,observed_description_digest,projection_digest,request_authority)
+      VALUES (?,?,7,?,?,?,'legacy-ci','RUNNING',0,?,?,?,?,?,?,?,?,?,?,?,'assignment')`)
+      .run(
+        jobId,
+        repositorySettings.id,
+        headSha,
+        baseSha,
+        reviewConfigId,
+        timestamp,
+        timestamp,
+        timestamp,
+        "2999-01-01T00:00:00.000Z",
+        token,
+        evidenceEpoch,
+        requestEpoch,
+        ciFingerprint,
+        policyDigest,
+        description.observedDescriptionDigest,
+        description.projection.projectionDigest,
+      );
+    legacy
+      .query(`INSERT INTO review_runs (id,job_id,attempt,state,started_at,evidence_epoch,request_epoch,ci_fingerprint,phase)
+      VALUES (?,?,1,'RUNNING',?,?,?,?, 'controller')`)
+      .run(token, jobId, timestamp, evidenceEpoch, requestEpoch, ciFingerprint);
+    legacy
+      .query(`INSERT INTO controller_worktree_custody_v1 (workspace_root,checkout_name,job_id,repository_id,pull_request_number,head_sha,base_sha,evidence_epoch,state,created_at,updated_at,marker_digest,claim_token,execution_protocol)
+      VALUES (?,?,?,?,7,?,?,?,'MATERIALIZED',?,?,?,?,1)`)
+      .run(
+        workspaceRoot,
+        checkoutName,
+        jobId,
+        repositorySettings.id,
+        headSha,
+        baseSha,
+        evidenceEpoch,
+        timestamp,
+        timestamp,
+        marker.digest,
+        token,
+      );
+    const block = {
+      schemaVersion: 1 as const,
+      checkoutPolicyDigest: CHECKOUT_POLICY_DIGEST,
+      blockedInputsDigest: sha256Hex(canonicalizeJson(["evidence"])),
+      paths: [".gjc/evidence"],
+      omittedPathCount: 0,
+    };
+    const f = { repository: repositorySettings, job: { id: jobId, claimToken: token, headSha, baseSha } };
     const identity: CheckoutPolicyNoticeIdentity = {
       version: 1,
       purpose: "checkout_policy_notice",
@@ -1333,6 +1443,8 @@ test("migration 107 to 108 retains local notice custody and admits separately bo
     const localNoticeClaim = repositories.claimCheckoutPolicyNotice("legacy-notice")!;
     expect(localNoticeClaim).not.toBeNull();
     expect(repositories.fenceCheckoutPolicyNotice(localNoticeClaim)).toBeTrue();
+    const local = repositories.computeEnvironments.get("local")!;
+    repositories.computeEnvironments.confirmLocal(local.revision, { laneLimit: 1, resumeAdmission: true });
     const remote = await remoteBlockedAttempt(true, true, upgraded, "remote-upgraded-repo");
     repositories.blockReviewJob(remote.job.id, remote.negative.claimToken, remote.completion, {
       publisherUserId: "42",

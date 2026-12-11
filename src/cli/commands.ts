@@ -316,6 +316,7 @@ const controlCommands: readonly OperationalCommand[] = [
       "Every request starts a new review, even of a head that was already reviewed, unless a review of the current head and base is queued or running.",
       "Returns {outcome, jobId, message, jobs}: accepted queued a new review (admitted, not completed), or took over a queued automatic review of the head as jobId; live means the queued or running review jobId already answers the request and nothing new was queued.",
       "Fails with CONFLICT, queuing nothing, when the pull request is closed or merged (closed), a review POST for its current head is unresolved (publication_unresolved), or it changed while being read (stale).",
+      "A paused repository also returns CONFLICT (paused) without queuing a review. Resume the repository in dashboard Settings before requesting again.",
       "Inspect returned jobs with review show.",
     ],
     operation: "review.request",
@@ -414,6 +415,7 @@ const controlCommands: readonly OperationalCommand[] = [
     details: [
       "Queues a fresh attempt at the pull request's current head; the worker claims it at once. Returns {outcome: requeued}.",
       "Fails with CONFLICT, queuing nothing, when the review is queued or running, already published, has an unresolved review POST, or the pull request is closed.",
+      "A paused repository also returns CONFLICT (paused) without queuing a retry. Resume the repository in dashboard Settings before retrying.",
       "An unresolved review POST that reconciliation cannot settle: check the pull request on GitHub first. If no Parang review was posted for this head, retry with --unresolved-post, which records the POST as not posted; if one was posted, that posts a second one.",
     ],
     operation: "review.retry",

@@ -49,13 +49,15 @@ export type GitHubRepositoryTargets = () => readonly GitHubRepositoryTarget[];
  * manual review (`allRepositories`) may target any durable row, listed or not. */
 export function durableGitHubTargets(repositories: Repositories, allRepositories = false): GitHubRepositoryTargets {
   return () =>
-    (allRepositories ? repositories.listRepositories() : repositories.listEnabledRepositories()).map((repository) => ({
-      id: repository.id,
-      externalId: repository.externalId,
-      reviewConfigId: repository.reviewConfigId ?? "",
-      ...(repository.githubHost === undefined ? {} : { githubHost: repository.githubHost }),
-      useWebhook: repository.useWebhook === true,
-    }));
+    (allRepositories ? repositories.listRepositories() : repositories.listEnabledRepositories())
+      .filter((repository) => allRepositories || repository.managed !== false)
+      .map((repository) => ({
+        id: repository.id,
+        externalId: repository.externalId,
+        reviewConfigId: repository.reviewConfigId ?? "",
+        ...(repository.githubHost === undefined ? {} : { githubHost: repository.githubHost }),
+        useWebhook: repository.useWebhook === true,
+      }));
 }
 
 type GitHubRepositoryTargetInput = GitHubRepositoryTargets | readonly GitHubRepositoryTarget[];

@@ -1,7 +1,7 @@
 // Manual reviews of any accessible pull request, and the repository list's Remove and automatic-review toggle,
 // through the real control and worker runtimes, the dashboard handler and the CLI.
 // The GitHub gateway and the model session are the only fakes.
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -28,7 +28,7 @@ import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js"
 import type { PullRequestRef, RepositoryRef } from "../src/github-user/types.js";
 import { createDashboardHandler } from "../src/http/dashboard.js";
 import { dispatchVerifiedChatEvent } from "../src/ingress/dispatch.js";
-import { durableGitHubTargets, githubWebhookReviewIntent } from "../src/ingress/github.js";
+import { durableGitHubTargets, githubWebhookReviewIntent, manualGitHubReviewIntent } from "../src/ingress/github.js";
 import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { createProductionControlRuntime, createProductionReviewWorkerRuntime } from "../src/runtime/production.js";
 import { createControlReviewReader } from "../src/storage/control-reviews.js";
@@ -351,6 +351,8 @@ async function makeWorld(options: { readonly onDisk?: true } = {}) {
     envFile,
     directory,
     repositories,
+    gateway,
+    api,
     worker,
     local,
     pulls,
@@ -409,6 +411,114 @@ async function makeWorld(options: { readonly onDisk?: true } = {}) {
 const stored = (w: Awaited<ReturnType<typeof makeWorld>>, id: string) =>
   w.repositories.listRepositories().find((repository) => repository.id === id);
 const listedIds = (body: unknown) => (body as { id: string }[]).map((repository) => repository.id);
+
+test("paused manual requests and retry refuse locally across control and chat", async () => {
+  const w = await makeWorld();
+  try {
+    w.pull("acme/widget", 7, "1".repeat(40), false);
+    const jobId = await w.automatic(8, "2".repeat(40));
+    expect(w.repositories.cancelReviewJobById(jobId, "cancelled_by_dashboard")).toBe("cancelled");
+    expect(w.repositories.setRepositoryManaged(listed.id, false, 0).kind).toBe("updated");
+    const read = spyOn(w.gateway, "getPullRequest");
+    const cli = await w.cli(["review", "request", url("acme/widget", 7)]);
+    expect(cli.exit).not.toBe(0);
+    expect(JSON.stringify(cli.err)).toContain("paused");
+    expect(await w.chat({ kind: "review", pullRequestUrl: url("acme/widget", 7) })).toContain("paused");
+    expect(await w.api.retryReview!(jobId)).toBe("paused");
+    const retry = await w.cli(["review", "retry", jobId]);
+    expect(retry.exit).not.toBe(0);
+    expect(JSON.stringify(retry.err)).toContain("paused");
+    expect(read).not.toHaveBeenCalled();
+    expect(w.jobs()).toHaveLength(1);
+  } finally {
+    w.database.close();
+  }
+});
+
+test.each([
+  false,
+  true,
+])("retry refuses a pause during GitHub observation without releasing its stop (resume=%s)", async (resume) => {
+  const w = await makeWorld();
+  try {
+    const jobId = await w.automatic(8, "2".repeat(40));
+    expect(w.repositories.cancelReviewJobById(jobId, "cancelled_by_dashboard")).toBe("cancelled");
+    const read = w.gateway.getPullRequest.bind(w.gateway);
+    spyOn(w.gateway, "getPullRequest").mockImplementation(async (pr) => {
+      w.repositories.setRepositoryManaged(listed.id, false, 0);
+      if (resume) w.repositories.setRepositoryManaged(listed.id, true, 1);
+      return read(pr);
+    });
+    expect(await w.api.retryReview!(jobId)).toBe("paused");
+    expect(w.jobs()).toHaveLength(1);
+    expect(w.jobs()[0]?.state).toBe("CANCELLED");
+    expect(
+      w.database.sqlite
+        .query("SELECT COUNT(*) AS count FROM audit_log WHERE event_type = 'review.operator_stop_released'")
+        .get(),
+    ).toEqual({ count: 0 });
+  } finally {
+    w.database.close();
+  }
+});
+
+test.each([
+  "observation",
+  "commit",
+  "observation_aba",
+  "commit_aba",
+] as const)("manual request refuses pause racing its %s boundary", async (boundary) => {
+  const w = await makeWorld();
+  try {
+    const headSha = "1".repeat(40);
+    const description = createDescriptionObservationV1({ title: "Test", body: "Body" });
+    const identity = {
+      headSha,
+      baseSha: BASE,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+      intentProjection: description.projection,
+    };
+    const repository = w.repositories.getRepository(listed.id)!;
+    const ingress = createReviewIngress(
+      w.repositories,
+      {
+        resolvePullRequest: async () => identity,
+        refreshCi: async () => {
+          if (boundary.startsWith("observation")) {
+            w.repositories.setRepositoryManaged(listed.id, false, 0);
+            if (boundary.endsWith("aba")) w.repositories.setRepositoryManaged(listed.id, true, 1);
+          }
+          return {
+            ...identity,
+            repositoryId: listed.id,
+            pullRequestNumber: 7,
+            reviewConfigId: repository.reviewConfigId!,
+            policyDigest: repository.policyDigest,
+            status: "PASSED" as const,
+          };
+        },
+      } as never,
+      repository.policyDigest,
+    );
+    if (boundary.startsWith("commit")) {
+      const original = w.repositories.admitReviewIngress.bind(w.repositories);
+      spyOn(w.repositories, "admitReviewIngress").mockImplementation((source, key, hash, admit) => {
+        w.repositories.setRepositoryManaged(listed.id, false, 0);
+        if (boundary.endsWith("aba")) w.repositories.setRepositoryManaged(listed.id, true, 1);
+        return original(source, key, hash, admit);
+      });
+    }
+    const intent = manualGitHubReviewIntent(url("acme/widget", 7), "test", ingress.targets);
+    expect(await ingress.reviews.dispatch(intent)).toBe("paused");
+    expect(w.jobs()).toHaveLength(0);
+    expect(w.database.sqlite.query("SELECT COUNT(*) AS count FROM review_ingress").get()).toEqual({ count: 0 });
+    if (boundary.startsWith("observation"))
+      expect(w.database.sqlite.query("SELECT COUNT(*) AS count FROM ci_snapshots").get()).toEqual({ count: 0 });
+  } finally {
+    w.database.close();
+  }
+});
 
 test("default auto self-review discovers only the authenticated author's unassigned PR, independently of assignments and manual work", async () => {
   const w = await makeWorld();

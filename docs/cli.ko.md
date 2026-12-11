@@ -79,6 +79,8 @@ parang env show local --json
 parang env update local <revision> --lanes 0 --json
 ```
 
+저장소 관리 일시 중지는 CLI 옵션이 아니라 대시보드 Settings의 **Managed / Paused** 스위치로 제어합니다. 일시 중지해도 등록된 저장소와 정책, webhook 선호 및 이력은 유지됩니다. 새 검색·알림·자동 접수를 막고 아직 실행을 할당받지 않은 대기 리뷰는 claim하지 않고 보류합니다. 이미 시작된 리뷰와 게시 결과 조정은 계속될 수 있습니다. 일시 중지된 저장소에 대한 수동 `review request`와 `review retry`는 일시 중지 사유와 함께 거부되므로 Settings에서 관리를 재개한 뒤 다시 시도하세요. 재개하면 저장된 설정으로 조건에 맞는 보류 작업을 정상 예약합니다. `repo update --enabled`는 관리 일시 중지가 아니라 **Automatic reviews**를 제어합니다. 끄면 Webhook도 꺼지며 다시 켜도 Webhook은 복원되지 않습니다. Remove는 별개이며 대기 작업을 보류하지 않습니다.
+
 용량은 전역 숫자가 아니라 컴퓨트 환경별 설정입니다. 변경 전에 [컴퓨트 환경](#컴퓨트-환경)을 확인하세요. Local을 0으로 바꿔도 SSH 리뷰는 멈추지 않습니다.
 
 `review status`는 `github.com` PR URL(또는 등록된 엔터프라이즈 호스트·저장소와 정확히 일치하는 식별자)에 대해 데몬이 가진 증거만 읽습니다. 저장소 등록, 대기열 추가, 비공개 PR 정보 조회, GitHub 접근 권한 확인은 하지 않습니다. `remoteAccess: not_checked`는 원격 PR이 없는지, 비공개인지, 접근할 수 없는지를 실시간으로 구분할 수 없다는 뜻입니다. `never_seen`과 `registration`은 알 수 없는 PR과 등록되지 않은 저장소를 구분하고, `registered_no_review`는 관찰된 PR에 작업이 없다는 뜻입니다. `stale_head`는 이전 head의 작업만 있다는 뜻입니다. 관찰된 head에 불변 영수증으로 입증된 `BLOCKED` 작업이 있으면 `disposition: blocked`를 반환하며, 이는 분석·판정이나 리뷰 완료를 뜻하지 않습니다. `observedHead`에는 출처와 관찰 시각이 함께 나오며, **GitHub의 현재 head를 보장하지 않습니다**. `currentJob`은 그 head의 가장 최근 요청으로, 이력 페이지와 무관합니다. `latestJob`은 이전 head를 가리킬 수 있습니다. `history.hasMore`로 범위를 나눠 페이지를 조회합니다. 네이티브 시도와 게시 식별자·상태·대상·판정은 기록되어 있을 때 표시됩니다. 완료된 작업만으로는 리뷰가 게시되었다는 증거가 되지 않으며, 원본 오류나 토큰은 반환하지 않습니다. PR 링크가 기준 링크이며, 이 로컬 조회에서는 리뷰별 URL을 제공하지 않습니다.

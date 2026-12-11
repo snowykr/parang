@@ -397,7 +397,9 @@ export class Repositories extends RepositoryWork {
     const timestamp = now();
     return this.database.sqlite
       .query<CheckoutNoticeRow, [string, string, number]>(`${checkoutNoticeSelectSql}
-      WHERE notices.post_fenced_at IS NULL AND (
+      WHERE notices.post_fenced_at IS NULL
+        AND EXISTS (SELECT 1 FROM repositories WHERE repositories.id = notices.repository_id AND repositories.managed = 1)
+        AND (
         (notices.state IN ('PENDING','DEFERRED') AND (notices.retry_not_before IS NULL OR notices.retry_not_before <= ?))
         OR (notices.state = 'RESERVED' AND notices.lease_expires_at <= ?)) ORDER BY notices.created_at, notices.id LIMIT ?`)
       .all(timestamp, timestamp, limit)
@@ -431,6 +433,7 @@ export class Repositories extends RepositoryWork {
       )
         return null;
       checkoutNoticeSeal(row);
+      if (this.getRepository(row.repository_id)?.managed === false) return null;
       if (!this.checkoutPolicyNoticeAuthorityCurrent(row)) {
         this.stopRevokedCheckoutPolicyNotice(row);
         return null;
@@ -529,6 +532,7 @@ export class Repositories extends RepositoryWork {
       const row = this.matchCheckoutPolicyNoticeClaim(claim);
       if (!row || claim.claimKind !== "delivery" || row.state !== "RESERVED" || row.post_fenced_at !== null)
         return false;
+      if (this.getRepository(row.repository_id)?.managed === false) return false;
       if (!this.checkoutPolicyNoticeAuthorityCurrent(row)) {
         this.stopRevokedCheckoutPolicyNotice(row);
         return false;

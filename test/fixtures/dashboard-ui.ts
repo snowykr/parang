@@ -21,9 +21,13 @@ const now = new Date();
 const ago = (minutes: number): string => new Date(now.getTime() - minutes * minute).toISOString();
 const head = (digit: string): string => digit.repeat(40);
 
-const repositories: RepositoryConfig[] = [
+type PreviewRepository = RepositoryConfig & { managed: boolean; managementRevision: number };
+
+const repositories: PreviewRepository[] = [
   {
     id: "repo-acme-api",
+    managed: true,
+    managementRevision: 0,
     provider: "github",
     externalId: "acme/api",
     owner: "acme",
@@ -39,6 +43,8 @@ const repositories: RepositoryConfig[] = [
   },
   {
     id: "repo-acme-cli",
+    managed: true,
+    managementRevision: 0,
     provider: "github",
     externalId: "acme/cli",
     owner: "acme",
@@ -54,6 +60,8 @@ const repositories: RepositoryConfig[] = [
   },
   {
     id: "repo-long",
+    managed: true,
+    managementRevision: 0,
     provider: "github",
     externalId: "snowykr/kadai-calendar-with-an-unusually-long-repository-name",
     owner: "snowykr",
@@ -382,7 +390,7 @@ export interface DashboardPreview {
     readonly cards: DashboardCard[];
     readonly sessions: DashboardReviewExecution[];
     readonly environments: DashboardComputeEnvironment[];
-    readonly repositories: RepositoryConfig[];
+    readonly repositories: PreviewRepository[];
     readonly writes: string[];
     failRepositoryUpdate: boolean;
     failRepositoryRefresh: boolean;
@@ -530,8 +538,9 @@ export function createDashboardPreview(): DashboardPreview {
       ],
       add: (repository: RepositoryConfig) => {
         state.writes.push(`repository:add:${repository.externalId}`);
-        state.repositories.push(repository);
-        return repository;
+        const stored = { ...repository, managed: true, managementRevision: 0 };
+        state.repositories.push(stored);
+        return stored;
       },
       update: async (id: string, patch: Record<string, unknown>) => {
         state.writes.push(`repository:update:${id}:${JSON.stringify(patch)}`);
@@ -539,6 +548,18 @@ export function createDashboardPreview(): DashboardPreview {
         const repository = state.repositories.find((candidate) => candidate.id === id)!;
         Object.assign(repository, patch);
         return { repository, outcome: "updated" as const, reviewsRequeued: false };
+      },
+      setManaged: (id, managed, expectedRevision) => {
+        const repository = state.repositories.find((candidate) => candidate.id === id);
+        if (!repository) return { kind: "not_found" };
+        if (repository.managementRevision !== expectedRevision)
+          return { kind: "conflict", managed: repository.managed, revision: repository.managementRevision };
+        if (repository.managed !== managed) {
+          repository.managed = managed;
+          repository.managementRevision++;
+          state.writes.push(`repository:management:${id}:${managed}:${repository.managementRevision}`);
+        }
+        return { kind: "updated", managed: repository.managed, revision: repository.managementRevision };
       },
       remove: (id: string) => {
         state.writes.push(`repository:remove:${id}`);
