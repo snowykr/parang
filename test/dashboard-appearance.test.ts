@@ -225,7 +225,7 @@ test("palette tap survives WebKit's ancestor focus before click", async () => {
   trigger.click();
   const option = app.document.querySelector<HTMLButtonElement>('#appearance-dark [data-value="nord-dark"]')!;
   const down = new app.window.Event("pointerdown", { bubbles: true });
-  Object.defineProperty(down, "pointerType", { value: "touch" });
+  Object.defineProperties(down, { pointerType: { value: "touch" }, button: { value: 0 } });
   option.dispatchEvent(down);
   option.dispatchEvent(new app.window.Event("pointerup", { bubbles: true }));
   app.document.querySelector("#appearance")!.dispatchEvent(new app.window.Event("focusin", { bubbles: true }));
@@ -237,16 +237,20 @@ test("palette tap survives WebKit's ancestor focus before click", async () => {
   expect(JSON.parse(storage.get("parang.appearance.v1")!).dark).toBe("nord-dark");
 });
 
-test("touch focus changes cannot dismiss a select before its option click", async () => {
+test("pointer focus changes cannot dismiss a select before its option click", async () => {
   const app = await createDashboardApp();
   const trigger = app.document.querySelector<HTMLButtonElement>("#board-sort-trigger")!;
   const root = trigger.closest<HTMLElement>(".ui-select")!;
   const menu = root.querySelector<HTMLElement>(".ui-select-menu")!;
   const outside = app.document.querySelector<HTMLElement>("#appearance")!;
   const ancestor = root.parentElement!;
-  const pointer = (target: Element, type: string, pointerType = "touch", pointerId = 7) => {
+  const pointer = (target: Element, type: string, pointerType = "touch", pointerId = 7, button = 0) => {
     const event = new app.window.Event(type, { bubbles: true });
-    Object.defineProperties(event, { pointerType: { value: pointerType }, pointerId: { value: pointerId } });
+    Object.defineProperties(event, {
+      pointerType: { value: pointerType },
+      pointerId: { value: pointerId },
+      button: { value: button },
+    });
     target.dispatchEvent(event);
   };
   const focusOutside = () => outside.dispatchEvent(new app.window.Event("focusin", { bubbles: true }));
@@ -300,6 +304,33 @@ test("touch focus changes cannot dismiss a select before its option click", asyn
 
   trigger.click();
   pointer(outside, "pointerdown");
+  expect(menu.hidden).toBe(true);
+
+  trigger.click();
+  pointer(menu, "pointerdown", "mouse");
+  ancestor.dispatchEvent(new app.window.Event("focusin", { bubbles: true }));
+  expect(menu.hidden).toBe(true);
+
+  trigger.click();
+  pointer(menu.querySelector('[data-value="asc"]')!, "pointerdown", "mouse", 7, 2);
+  ancestor.dispatchEvent(new app.window.Event("focusin", { bubbles: true }));
+  expect(menu.hidden).toBe(true);
+
+  trigger.click();
+  const mouseTarget = menu.querySelector<HTMLButtonElement>('[data-value="asc"]')!;
+  pointer(mouseTarget, "pointerdown", "mouse");
+  ancestor.dispatchEvent(new app.window.Event("focusin", { bubbles: true }));
+  expect(menu.hidden).toBe(false);
+  pointer(mouseTarget, "pointerup", "mouse");
+  mouseTarget.click();
+  expect(menu.hidden).toBe(true);
+  expect(root.querySelector(".ui-select-label")?.textContent).toBe("Least recently updated");
+
+  trigger.click();
+  pointer(menu.querySelector('[data-value="desc"]')!, "pointerdown", "mouse");
+  pointer(menu, "pointerup", "mouse");
+  await new Promise((resolve) => setTimeout(resolve, 550));
+  ancestor.dispatchEvent(new app.window.Event("focusin", { bubbles: true }));
   expect(menu.hidden).toBe(true);
 
   trigger.click();
