@@ -70,6 +70,58 @@ function withCurrentReaderSchema<T>(database: ParangDatabase, read: (current: Pa
   }
 }
 
+test("v113 management migration preserves repository preferences and defaults managed", () => {
+  const root = mkdtempSync(join(tmpdir(), "parang-management-v113-"));
+  const path = join(root, "db.sqlite");
+  const sqlite = new Database(path, { create: true, strict: true });
+  sqlite.exec(
+    "PRAGMA foreign_keys = OFF; CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)",
+  );
+  for (const migration of migrations.filter(({ version }) => version <= 113)) {
+    if (migration.version === 72 || migration.version === 108) sqlite.exec("PRAGMA legacy_alter_table = ON");
+    sqlite.exec(migration.sql);
+    if (migration.version === 72 || migration.version === 108) sqlite.exec("PRAGMA legacy_alter_table = OFF");
+    sqlite.query("INSERT INTO schema_migrations VALUES (?, ?)").run(migration.version, timestamp);
+  }
+  const legacy = new ParangDatabase(path, sqlite);
+  try {
+    legacy.sqlite
+      .query(`INSERT INTO repositories (id, provider, external_id, owner, name, default_branch, enabled, use_webhook, created_at, updated_at)
+      VALUES (?, 'github', ?, 'acme', 'widget', 'main', ?, ?, ?, ?)`)
+      .run("enabled", "one", 1, 1, timestamp, timestamp);
+    legacy.sqlite
+      .query(`INSERT INTO repositories (id, provider, external_id, owner, name, default_branch, enabled, use_webhook, created_at, updated_at)
+      VALUES (?, 'github', ?, 'acme', 'other', 'main', ?, ?, ?, ?)`)
+      .run("disabled", "two", 0, 0, timestamp, timestamp);
+    legacy.close();
+    const migrated = new ParangDatabase(path);
+    try {
+      const repositories = new Repositories(migrated);
+      expect(repositories.getRepository("enabled")).toMatchObject({
+        managed: true,
+        managementRevision: 0,
+        enabled: true,
+        useWebhook: true,
+      });
+      expect(repositories.getRepository("disabled")).toMatchObject({
+        managed: true,
+        managementRevision: 0,
+        enabled: false,
+        useWebhook: false,
+      });
+      expect(repositories.setRepositoryManaged("enabled", false, 0)).toEqual({
+        kind: "updated",
+        managed: false,
+        revision: 1,
+      });
+    } finally {
+      migrated.close();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 for (const failure of ["none", "migration", "reader"] as const) {
   test(`current reader schema preserves fixture data, pragmas and caller savepoints after ${failure === "none" ? "success" : `${failure} failure`}`, () => {
     for (const foreignKeys of [0, 1]) {

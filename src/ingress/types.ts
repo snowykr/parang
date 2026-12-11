@@ -24,6 +24,8 @@ export interface ExactHeadReviewRequest {
   readonly baseSha: string;
   readonly presetId: string;
   readonly pullRequestUrl: string;
+  /** Management revision captured before authenticated reads, fenced again in admission. */
+  readonly managementRevision?: number;
   /** Authenticated, bounded PR-description identity captured with this exact head. */
   readonly observedDescriptionDigest: string;
   readonly projectionDigest: string;

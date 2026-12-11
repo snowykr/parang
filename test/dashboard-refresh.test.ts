@@ -4,6 +4,47 @@ import type { DashboardComputeEnvironment } from "../src/http/dashboard-environm
 import { createDashboardApp } from "./fixtures/dashboard-app.js";
 import { emptyDashboardStatus } from "./fixtures/dashboard-ui.js";
 
+test("preview management uses durable CAS through the real dashboard handler", async () => {
+  const app = await createDashboardApp();
+  const repo = app.preview.state.repositories.find((item) => item.id === "repo-acme-api")!;
+  const preferences = { enabled: repo.enabled, requiredCiChecks: [...(repo.requiredCiChecks ?? [])] };
+  await app.click("[data-tab=repositories]");
+  const input = app.document.querySelector<HTMLInputElement>(
+    'input[data-managed][data-repository-id="repo-acme-api"]',
+  )!;
+  expect(input.checked).toBe(true);
+  expect(input.getAttribute("aria-disabled")).toBe("false");
+  input.checked = false;
+  input.dispatchEvent(new app.window.Event("change", { bubbles: true }));
+  await app.settle();
+  expect(input.checked).toBe(false);
+  expect(repo.managed).toBe(false);
+  expect(repo.managementRevision).toBe(1);
+  expect(app.requests).toContain("POST /dashboard/api/repositories/management");
+  expect({ enabled: repo.enabled, requiredCiChecks: repo.requiredCiChecks }).toEqual(preferences);
+  const request = (id: string, managed: boolean, revision: number) =>
+    app.preview.handler(
+      new Request("http://localhost/dashboard/api/repositories/management", {
+        method: "POST",
+        headers: { authorization: app.preview.auth, "content-type": "application/json" },
+        body: JSON.stringify({ repositoryId: id, managed, expectedRevision: revision }),
+      }),
+    );
+  const stale = await request(repo.id, true, 0);
+  expect(stale.status).toBe(409);
+  expect(await stale.json()).toMatchObject({ code: "management_conflict", managed: false, revision: 1 });
+  expect(repo.managed).toBe(false);
+  expect((await request("missing", true, 0)).status).toBe(404);
+  const unchanged = await request(repo.id, false, 1);
+  expect(await unchanged.json()).toEqual({ status: "updated", managed: false, revision: 1 });
+  input.checked = true;
+  input.dispatchEvent(new app.window.Event("change", { bubbles: true }));
+  await app.settle();
+  expect(input.checked).toBe(true);
+  expect(repo.managementRevision).toBe(2);
+  expect({ enabled: repo.enabled, requiredCiChecks: repo.requiredCiChecks }).toEqual(preferences);
+});
+
 test("repository management waits for acknowledgement and reloads after a stale CAS", async () => {
   const app = await createDashboardApp();
   const repo = app.preview.state.repositories.find(

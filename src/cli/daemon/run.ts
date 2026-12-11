@@ -18,7 +18,6 @@ import {
   type ReviewIngressResult,
 } from "../../ingress/dispatch.js";
 import {
-  dispatchGitHubWebhookReview,
   durableGitHubTargets,
   GitHubPullRequestNotAccessibleError,
   type GitHubRepositoryTargets,
@@ -212,7 +211,7 @@ export async function runDaemon(configPath: string, runtime?: ControlPlaneRuntim
 export function startDaemonReviewPaths(
   repositories: Repositories,
   runtime: ControlPlaneRuntime,
-  ingress: ReviewIngress,
+  _ingress: ReviewIngress,
   reviewPolicyDigest: string,
 ): {
   readonly stop: ReturnType<typeof startDaemonLifecycle>;
@@ -223,8 +222,9 @@ export function startDaemonReviewPaths(
   return {
     stop,
     dispatchWebhook: async (webhook) => {
+      // Lifecycle owns the delivery claim and automatic admission. A second
+      // generic dispatch would bypass its duplicate and pause/revision decisions.
       await dispatchDaemonWebhook(repositories, runtime, webhook, dispatchPassedReview);
-      await dispatchGitHubWebhookReview(ingress.reviews, webhook, ingress.targets);
     },
   };
 }
@@ -460,11 +460,17 @@ export function createReviewIngress(
           : repositories.getEnabledRepository(intent.repositoryId);
       if (!repository || repository.reviewConfigId !== intent.presetId) return undefined;
       if (repository.managed === false) throw new RepositoryPausedError(repository.id);
+      const assertManagement = () => {
+        const current = repositories.getRepository(repository.id);
+        if (!current || current.managed === false || current.managementRevision !== repository.managementRevision)
+          throw new RepositoryPausedError(repository.id);
+      };
       const policyRepositoryConfig = policyRepository(repository);
       const resolvedPullRequest =
         intent.headSha === undefined
           ? await runtime.resolvePullRequest?.(policyRepositoryConfig, intent.pullRequestNumber)
           : undefined;
+      assertManagement();
       if (resolvedPullRequest !== undefined && "closed" in resolvedPullRequest) return "closed";
       const explicit = resolvedPullRequest;
       const discovered =
@@ -473,6 +479,7 @@ export function createReviewIngress(
               (candidate) => candidate.pullRequestNumber === intent.pullRequestNumber,
             )
           : undefined;
+      assertManagement();
       const headSha = explicit?.headSha ?? discovered?.headSha;
       if (headSha === undefined) return undefined;
       const observation = await runtime.refreshCi(
@@ -482,6 +489,7 @@ export function createReviewIngress(
         intent.headSha === undefined,
         { waitingMergeabilityLifetimeMs: waitingMergeabilityLifetimeMs(runtime.reconciliationIntervalMs) },
       );
+      assertManagement();
       const observedDescriptionDigest =
         observation?.observedDescriptionDigest ??
         explicit?.observedDescriptionDigest ??
@@ -526,6 +534,7 @@ export function createReviewIngress(
         return undefined;
       const baseSha = observation.baseSha;
       const retained = repositories.withManagedRepository(repository.id, () => {
+        assertManagement();
         const ciSnapshotId = persistCiObservationSnapshot(repositories, observation);
         // Manual admission is CI-exempt, but automatic admission requires current CI.
         if (ciSnapshotId === undefined && intent.headSha !== undefined) return false;
@@ -543,6 +552,7 @@ export function createReviewIngress(
       if (!retained) return undefined;
       return {
         repositoryId: repository.id,
+        ...(repository.managementRevision === undefined ? {} : { managementRevision: repository.managementRevision }),
         pullRequestNumber: observation.pullRequestNumber,
         actor: intent.actor,
         headSha: observation.headSha,
@@ -563,7 +573,8 @@ export function createReviewIngress(
       repositories,
       resolver,
       queue: (request) => {
-        if (repositories.getRepository(request.repositoryId)?.managed === false)
+        const current = repositories.getRepository(request.repositoryId);
+        if (!current || current.managed === false || current.managementRevision !== request.managementRevision)
           throw new RepositoryPausedError(request.repositoryId);
         // An operator's manual request is answered by a review of this head
         // and base that is already queued or running; otherwise it starts a

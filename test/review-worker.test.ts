@@ -3568,6 +3568,50 @@ test("lane-free sealed recovery keeps priority order and skips stale epochs with
   }
 });
 
+test("paused repository recovers exact accepted seal but parks unsealed analysis", () => {
+  const f = fixture();
+  try {
+    const remote = readyRemote(f.control);
+    enqueue(f.control, 1);
+    const job = f.worker.claimNextReviewJob()!;
+    const token = job.claimToken!;
+    f.worker.computeEnvironments.transitionReservation(token, "RESERVED", "DISPATCHING", {
+      descriptorDigest: "a".repeat(64),
+    });
+    f.worker.computeEnvironments.transitionReservation(token, "DISPATCHING", "RUNNING");
+    const { action } = sealReview(f.worker, job);
+    expect(
+      f.worker.acceptComputeResult({
+        claimToken: token,
+        environmentId: remote.id,
+        agentIncarnation: "test-remote-worker",
+        descriptorDigest: "a".repeat(64),
+        resultDigest: "b".repeat(64),
+        sealIdentityDigest: action.identityDigest,
+      }),
+    ).toBeTrue();
+    f.worker.computeEnvironments.releaseReservation(token, "drained");
+    const ordinary = enqueue(f.control, 2);
+    f.control.setReviewPriority(ordinary.id, 100);
+    f.controlDb.sqlite
+      .query("UPDATE review_jobs SET lease_expires_at=? WHERE id=?")
+      .run("2000-01-01T00:00:00.000Z", job.id);
+    expect(f.worker.reconcileExpiredLeases().recoveredReviewJobs).toBe(1);
+    expect(f.control.setRepositoryManaged(repository.id, false, 0).kind).toBe("updated");
+    expect(f.worker.claimNextReviewJob()).toMatchObject({ id: job.id, publicationOnly: true });
+    expect(f.worker.claimNextReviewJob()).toBeNull();
+    expect(f.controlDb.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(ordinary.id)).toEqual({
+      state: "QUEUED",
+    });
+    expect(f.control.setRepositoryManaged(repository.id, true, 1).kind).toBe("updated");
+    expect(f.worker.claimNextReviewJob()?.id).toBe(ordinary.id);
+  } finally {
+    f.workerDb.close();
+    f.controlDb.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
 test.each(["zero", "saturated"] as const)("lane-free sealed recovery bypasses compute head at %s", (capacity) => {
   const f = fixture();
   try {

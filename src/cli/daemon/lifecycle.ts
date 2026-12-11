@@ -246,7 +246,12 @@ export interface ControlPlaneRuntime {
 interface WebhookRefreshState {
   readonly pending: Map<
     string,
-    { readonly repository: RepositoryConfig; readonly pullRequestNumber: number; readonly headSha: string }
+    {
+      readonly repository: RepositoryConfig;
+      readonly pullRequestNumber: number;
+      readonly headSha: string;
+      readonly managementRevision: number | undefined;
+    }
   >;
   readonly timers: Map<string, ReturnType<typeof setTimeout>>;
   stopped: boolean;
@@ -987,6 +992,14 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
           if (stopped || runtime.rateLimitGate?.isBlocked()) break;
           const management = repositories.getRepository(eligible[0]!.repository.id);
           if (!management || management.managed === false) continue;
+          const managementCurrent = () => {
+            const current = repositories.getRepository(management.id);
+            return (
+              current !== undefined &&
+              current.managed !== false &&
+              current.managementRevision === management.managementRevision
+            );
+          };
           const displayAuthorities = eligible.map((entry) =>
             captureWaitingMergeability(
               repositories,
@@ -1014,6 +1027,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
                   read,
                 );
             if (stopped) break;
+            if (!managementCurrent()) continue;
             for (const [index, entry] of eligible.entries())
               seenBases[index] = refreshed.get(
                 `${entry.pending.pullRequestNumber}:${entry.pending.headSha.toLowerCase()}`,
@@ -1028,6 +1042,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
             }
             repositories.recordDiscoveryHealth(eligible[0]!.pending.repositoryId, "ci", "success");
           } catch (error) {
+            if (!managementCurrent()) continue;
             // A failed sibling discards the successful ones, so none of their reads
             // counts: settle only the original independent captures, as after a read
             // that said nothing, and never recapture buffered results.
@@ -1044,6 +1059,14 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
         if (stopped || runtime.rateLimitGate?.isBlocked()) break;
         const repository = pendingCiRepository(pending);
         if (!repository) continue;
+        const managementCurrent = () => {
+          const current = repositories.getRepository(repository.id);
+          return (
+            current !== undefined &&
+            current.managed !== false &&
+            current.managementRevision === repository.managementRevision
+          );
+        };
         const refreshKey = `${pending.repositoryId}:${pending.pullRequestNumber}:${pending.headSha.toLowerCase()}`;
         if (refreshedExactHeads.has(refreshKey)) continue;
         refreshedExactHeads.add(refreshKey);
@@ -1065,6 +1088,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
           );
           observedBase = observation?.baseSha;
           if (stopped) break;
+          if (!managementCurrent()) continue;
           if (!observation) {
             clearCapturedDisplay(displayAuthority);
             continue;
@@ -1078,6 +1102,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
           }
           await applyCiObservation(policyRepository(repository), pending, observation, repository.managementRevision);
         } catch (error) {
+          if (!managementCurrent()) continue;
           clearCapturedDisplay(displayAuthority, observedBase);
           repositoryFailed(pending.repositoryId, "ci", error);
           failed.add(pending.repositoryId);
@@ -1173,6 +1198,8 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
             unique.add(key);
           }
           for (const observation of discovered) {
+            const live = repositories.getRepository(stored.id);
+            if (!live || live.managed === false || live.managementRevision !== stored.managementRevision) break;
             repositories.recordCompletedReviewSnapshot(observation);
             const closedPullRequest =
               observation.status === "MERGED" ||
@@ -1708,6 +1735,7 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
               }
               state.pending.set(key, {
                 repository: policyRepository(repository),
+                managementRevision: repository.managementRevision,
                 pullRequestNumber: candidate.pullRequestNumber,
                 headSha: check.headSha,
               });
@@ -1718,7 +1746,12 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                 state.pending.delete(key);
                 if (!item) return;
                 const liveBeforeRefresh = repositories.getEnabledRepository(item.repository.id);
-                if (!liveBeforeRefresh || liveBeforeRefresh.managed === false || liveBeforeRefresh.useWebhook !== true)
+                if (
+                  !liveBeforeRefresh ||
+                  liveBeforeRefresh.managed === false ||
+                  liveBeforeRefresh.useWebhook !== true ||
+                  liveBeforeRefresh.managementRevision !== item.managementRevision
+                )
                   return;
                 void runtime
                   .refreshCi(item.repository, item.pullRequestNumber, item.headSha, false, {

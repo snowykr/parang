@@ -1161,6 +1161,15 @@ export class RepositoryWork extends RepositoryLifecycle {
     });
   }
 
+  /** Commit asynchronous discovery only under the management generation that authorized its reads. */
+  withManagedRepositoryRevision<T>(repositoryId: string, revision: number, write: () => T): T | undefined {
+    return this.database.transaction(() => {
+      const repository = this.getRepository(repositoryId);
+      if (!repository || repository.managed === false || repository.managementRevision !== revision) return undefined;
+      return write();
+    });
+  }
+
   protected override cancelLiveReviewJob(jobId: string, reason: string, completionCode = reason): boolean {
     const cancelled = super.cancelLiveReviewJob(jobId, reason, completionCode);
     if (cancelled) this.releaseUndispatchedComputeReservations();
@@ -4184,7 +4193,13 @@ export class RepositoryWork extends RepositoryLifecycle {
   listWaitingMergeabilityCandidates(limit = 25): readonly WaitingMergeabilityAuthority[] {
     if (!Number.isSafeInteger(limit) || limit < 1) throw new TypeError("mergeability candidate limit must be positive");
     const at = Date.now();
+    const managed = new Set(
+      this.listRepositories()
+        .filter((repository) => repository.managed !== false)
+        .map((repository) => repository.id),
+    );
     const candidates = this.readDashboardStatus(false, true).cards.flatMap((card) => {
+      if (!managed.has(card.repositoryId)) return [];
       const authority = this.waitingMergeabilityAuthorityForCard(card);
       if (!authority) return [];
       const display = this.readMergeabilityDisplay(authority.repositoryId, authority.pullRequestNumber)!;
@@ -6773,6 +6788,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       JOIN latest_ci_by_head AS latest ON latest.rowid = current.rowid
       JOIN repositories ON repositories.id = current.repository_id
     WHERE current.status IN ('PENDING','FAILED','PASSED')
+      AND repositories.managed = 1
       -- A switched-off or removed repository keeps refreshing CI only for a head
       -- with a queued or running review; its other rows would hold the window.
       AND ((repositories.enabled = 1 AND repositories.listed = 1) OR EXISTS (
@@ -6856,6 +6872,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           AND requests.pull_request_number = jobs.pull_request_number AND requests.request_epoch = jobs.request_epoch) AS auto_self_review_host
       FROM review_jobs AS jobs JOIN repositories ON repositories.id = jobs.repository_id
       WHERE jobs.state = 'QUEUED'
+        AND repositories.managed = 1
         AND (repositories.review_config_id IS NULL OR jobs.review_config_id = repositories.review_config_id)
         AND (repositories.policy_digest IS NULL OR jobs.policy_digest IS NULL OR jobs.policy_digest = repositories.policy_digest)
         -- The latest compatible observation does not bind this head to the current identity...

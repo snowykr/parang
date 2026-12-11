@@ -435,7 +435,10 @@ test("paused manual requests and retry refuse locally across control and chat", 
   }
 });
 
-test("retry refuses a pause during GitHub observation without releasing its stop", async () => {
+test.each([
+  false,
+  true,
+])("retry refuses a pause during GitHub observation without releasing its stop (resume=%s)", async (resume) => {
   const w = await makeWorld();
   try {
     const jobId = await w.automatic(8, "2".repeat(40));
@@ -443,6 +446,7 @@ test("retry refuses a pause during GitHub observation without releasing its stop
     const read = w.gateway.getPullRequest.bind(w.gateway);
     spyOn(w.gateway, "getPullRequest").mockImplementation(async (pr) => {
       w.repositories.setRepositoryManaged(listed.id, false, 0);
+      if (resume) w.repositories.setRepositoryManaged(listed.id, true, 1);
       return read(pr);
     });
     expect(await w.api.retryReview!(jobId)).toBe("paused");
@@ -461,6 +465,8 @@ test("retry refuses a pause during GitHub observation without releasing its stop
 test.each([
   "observation",
   "commit",
+  "observation_aba",
+  "commit_aba",
 ] as const)("manual request refuses pause racing its %s boundary", async (boundary) => {
   const w = await makeWorld();
   try {
@@ -479,7 +485,10 @@ test.each([
       {
         resolvePullRequest: async () => identity,
         refreshCi: async () => {
-          if (boundary === "observation") w.repositories.setRepositoryManaged(listed.id, false, 0);
+          if (boundary.startsWith("observation")) {
+            w.repositories.setRepositoryManaged(listed.id, false, 0);
+            if (boundary.endsWith("aba")) w.repositories.setRepositoryManaged(listed.id, true, 1);
+          }
           return {
             ...identity,
             repositoryId: listed.id,
@@ -492,10 +501,11 @@ test.each([
       } as never,
       repository.policyDigest,
     );
-    if (boundary === "commit") {
+    if (boundary.startsWith("commit")) {
       const original = w.repositories.admitReviewIngress.bind(w.repositories);
       spyOn(w.repositories, "admitReviewIngress").mockImplementation((source, key, hash, admit) => {
         w.repositories.setRepositoryManaged(listed.id, false, 0);
+        if (boundary.endsWith("aba")) w.repositories.setRepositoryManaged(listed.id, true, 1);
         return original(source, key, hash, admit);
       });
     }
@@ -503,7 +513,7 @@ test.each([
     expect(await ingress.reviews.dispatch(intent)).toBe("paused");
     expect(w.jobs()).toHaveLength(0);
     expect(w.database.sqlite.query("SELECT COUNT(*) AS count FROM review_ingress").get()).toEqual({ count: 0 });
-    if (boundary === "observation")
+    if (boundary.startsWith("observation"))
       expect(w.database.sqlite.query("SELECT COUNT(*) AS count FROM ci_snapshots").get()).toEqual({ count: 0 });
   } finally {
     w.database.close();

@@ -253,12 +253,18 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
           const repository = options.repositories.getRepository(request.repositoryId);
           if (!repository || repository.reviewConfigId !== request.presetId) return undefined;
           if (repository.managed === false) throw new RepositoryPausedError(repository.id);
+          const assertManagement = () => {
+            const current = options.repositories.getRepository(repository.id);
+            if (!current || current.managed === false || current.managementRevision !== repository.managementRevision)
+              throw new RepositoryPausedError(repository.id);
+          };
           const pr = { owner: repository.owner, repo: repository.name, number: request.pullRequestNumber };
           const ciSnapshotCursor = options.repositories.captureCiObservationCursor(
             repository.id,
             request.pullRequestNumber,
           );
           const initial = await options.gateway.getPullRequest(pr);
+          assertManagement();
           if (initial.state !== "OPEN") {
             closed = true;
             return undefined;
@@ -268,11 +274,16 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
             options.gateway.getPullRequestGraphQlChecks === undefined
           )
             throw new Error("Explicit GraphQL CI source is unavailable");
-          const observeChecks = async (target: typeof pr, expectedHeadSha: string) =>
-            repository.ciSource === "graphql_status_check_rollup"
-              ? await options.gateway.getPullRequestGraphQlChecks!(target, expectedHeadSha)
-              : await (options.gateway.getPullRequestRestChecks?.(target, expectedHeadSha) ??
-                  options.gateway.getPullRequestChecks(target, expectedHeadSha));
+          const observeChecks = async (target: typeof pr, expectedHeadSha: string) => {
+            assertManagement();
+            const checks =
+              repository.ciSource === "graphql_status_check_rollup"
+                ? await options.gateway.getPullRequestGraphQlChecks!(target, expectedHeadSha)
+                : await (options.gateway.getPullRequestRestChecks?.(target, expectedHeadSha) ??
+                    options.gateway.getPullRequestChecks(target, expectedHeadSha));
+            assertManagement();
+            return checks;
+          };
           const coherent =
             options.gateway.getCoherentPullRequestObservation === undefined
               ? await (async () => {
@@ -303,7 +314,13 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
                     ...(checks.ciApprovalWaiting === true ? { ciApprovalWaiting: true as const } : {}),
                   };
                 })()
-              : await options.gateway.getCoherentPullRequestObservation(pr, initial.headRefOid, observeChecks);
+              : await options.gateway.getCoherentPullRequestObservation(
+                  pr,
+                  initial.headRefOid,
+                  observeChecks,
+                  assertManagement,
+                );
+          assertManagement();
           const pullRequest = coherent.pullRequest;
           const checks = coherent.checks;
           if (pullRequest.state !== "OPEN") {
@@ -336,6 +353,7 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
             intentProjection: coherent.description.projection,
           };
           const retained = options.repositories.withManagedRepository(repository.id, () => {
+            assertManagement();
             if (persistCiObservationSnapshot(options.repositories, observation) === undefined) {
               // A newer CI snapshot must remain untouched, but CI does not authorize
               // this explicit manual retry. Still refuse competing work before
@@ -362,6 +380,9 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
           if (!retained) return undefined;
           return {
             repositoryId: repository.id,
+            ...(repository.managementRevision === undefined
+              ? {}
+              : { managementRevision: repository.managementRevision }),
             pullRequestNumber: request.pullRequestNumber,
             actor: request.actor,
             headSha: pullRequest.headRefOid,
@@ -377,6 +398,9 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
         },
       },
       queue: (request) => {
+        const current = options.repositories.getRepository(request.repositoryId);
+        if (!current || current.managed === false || current.managementRevision !== request.managementRevision)
+          throw new RepositoryPausedError(request.repositoryId);
         const enqueue = () =>
           options.repositories.enqueueReviewForPassedHead(
             request.repositoryId,

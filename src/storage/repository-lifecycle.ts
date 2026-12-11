@@ -813,6 +813,16 @@ export class RepositoryLifecycle {
           "UPDATE repositories SET managed = ?, management_revision = management_revision + 1, updated_at = ? WHERE id = ?",
         )
         .run(Number(managed), now(), id);
+      if (!managed) {
+        // Invalidate even expired unfenced claims at the pause boundary. Resume
+        // must not mistake a parked claim for a failed delivery attempt.
+        this.database.sqlite
+          .query(`UPDATE review_checkout_policy_notices_v1
+          SET state = 'PENDING', claim_token = NULL, lease_expires_at = NULL,
+              retry_not_before = NULL, updated_at = ?
+          WHERE repository_id = ? AND state = 'RESERVED' AND post_fenced_at IS NULL`)
+          .run(now(), id);
+      }
       this.appendWebhookAudit(id, "repository.management_changed", {
         managed,
         revision: current.management_revision + 1,

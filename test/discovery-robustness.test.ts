@@ -1,6 +1,6 @@
 // Request discovery, CI refresh and webhooks across several repositories, through the real control runtime,
 // the daemon lifecycle, the dashboard handler and the CLI. The GitHub gateway is the only fake.
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { startDaemonLifecycle } from "../src/cli/daemon/lifecycle.js";
 import {
   createDashboardControls,
@@ -156,6 +156,7 @@ async function makeWorld(names: readonly string[], options: { useWebhook?: boole
     database,
     repositories,
     control,
+    gateway,
     live,
     listed,
     diagnostics,
@@ -209,6 +210,49 @@ async function makeWorld(names: readonly string[], options: { useWebhook?: boole
     close: () => database.close(),
   };
 }
+
+test("production single CI read crossing management ABA leaves author and CI untouched", async () => {
+  const w = await makeWorld(["widget"]);
+  try {
+    const original = w.gateway.getPullRequest.bind(w.gateway);
+    spyOn(w.gateway, "getPullRequest").mockImplementation(async (pr) => {
+      const result = await original(pr);
+      w.repositories.setRepositoryManaged("repo-0", false, 0);
+      w.repositories.setRepositoryManaged("repo-0", true, 1);
+      return result;
+    });
+    const repository = policyRepository(w.repositories.getRepository("repo-0")!);
+    expect(await w.control.refreshCi(repository, 7, HEAD)).toBeUndefined();
+    expect(w.database.sqlite.query("SELECT COUNT(*) AS count FROM ci_snapshots").get()).toEqual({ count: 0 });
+    expect(w.database.sqlite.query("SELECT COUNT(*) AS count FROM pull_request_metadata").get()).toEqual({ count: 0 });
+  } finally {
+    w.close();
+  }
+});
+
+test("production CI batch stops after management ABA and discards failed-read side effects", async () => {
+  const w = await makeWorld(["widget"]);
+  try {
+    let reads = 0;
+    spyOn(w.gateway, "getCoherentPullRequestObservation").mockImplementation(async () => {
+      reads++;
+      w.repositories.setRepositoryManaged("repo-0", false, 0);
+      w.repositories.setRepositoryManaged("repo-0", true, 1);
+      throw new Error("read failed after pause");
+    });
+    const repository = policyRepository(w.repositories.getRepository("repo-0")!);
+    await expect(
+      w.control.refreshCiBatch!(repository, [
+        { pullRequestNumber: 7, headSha: HEAD },
+        { pullRequestNumber: 8, headSha: HEAD },
+      ]),
+    ).resolves.toEqual(new Map());
+    expect(reads).toBe(1);
+    expect(w.database.sqlite.query("SELECT COUNT(*) AS count FROM ci_snapshots").get()).toEqual({ count: 0 });
+  } finally {
+    w.close();
+  }
+});
 
 test(
   "a repository whose discovery fails does not stop discovery of the repositories after it, and shows its error",

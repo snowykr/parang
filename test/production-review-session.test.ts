@@ -10447,6 +10447,42 @@ test("#73 head-first: typed coherent admission drift queues the latest head with
   }
 });
 
+test.each([
+  "paused",
+  "pause-resume-during-read",
+] as const)("head-drift replacement discovery respects %s management revision", async (mode) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    markLocalReady(repositories);
+    const sealedEpoch = "2026-09-03T00:00:00.000Z";
+    const advancedHead = "f".repeat(40);
+    const authority: HeadFirstAuthority = { headSha, requested: true, requestedAt: sealedEpoch };
+    const harness = await headFirstReviewHarness(repositories, authority);
+    await admitHeadFirstAssignedJob(repositories, harness.control, sealedEpoch);
+    authority.afterCoherentRead = () => {
+      delete authority.afterCoherentRead;
+      authority.headSha = advancedHead;
+      if (mode === "paused") repositories.setRepositoryManaged(repository.id, false, 0);
+      else
+        authority.afterPullRequestRead = () => {
+          delete authority.afterPullRequestRead;
+          repositories.setRepositoryManaged(repository.id, false, 0);
+          repositories.setRepositoryManaged(repository.id, true, 1);
+        };
+      throw new CoherentPullRequestObservationError("head_drift");
+    };
+    expect(await runOneReview(repositories, harness.runtime.executeReview)).toBeTrue();
+    expect(harness.posts).toEqual([]);
+    expect(repositories.listOpenReviewRequests().some((request) => request.headSha === advancedHead)).toBeFalse();
+    expect(
+      database.sqlite.query("SELECT COUNT(*) AS count FROM review_jobs WHERE head_sha = ?").get(advancedHead),
+    ).toEqual({ count: 0 });
+  } finally {
+    database.close();
+  }
+});
+
 test("#73 head-first: a failed live exact-head lookup keeps publication closed with no POST or intent", async () => {
   const database = new ParangDatabase(":memory:");
   try {
