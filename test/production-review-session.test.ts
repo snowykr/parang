@@ -9927,6 +9927,8 @@ for (const outcome of [
   "abort-distinct-error",
   "abort-distinct-error-no-operation",
   "abort-distinct-error-late-confirmation",
+  "abort-overflow",
+  "abort-overflow-no-operation",
   "abort-nonzero-empty",
   "post-analysis-rate-limit",
   "post-analysis-rate-limit-no-operation",
@@ -9988,7 +9990,10 @@ for (const outcome of [
           return job;
         };
         const original = enqueue(firstHead);
-        const realGateway = outcome === "abort-partial" || outcome.startsWith("abort-distinct-error");
+        const realGateway =
+          outcome === "abort-partial" ||
+          outcome.startsWith("abort-distinct-error") ||
+          outcome.startsWith("abort-overflow");
         const abortModel = outcome.startsWith("abort-") || outcome === "shutdown-result";
         const modelReady = join(root, "model-ready");
         let sessionStarts = 0;
@@ -10070,7 +10075,7 @@ for (const outcome of [
               args: [
                 "-e",
                 abortModel
-                  ? `await Bun.stdin.text(); ${outcome === "abort-result" || outcome === "shutdown-result" ? `const { sendReviewTerminalAnalysis } = await import(${JSON.stringify(new URL("../src/runtime/review-terminal-handoff.ts", import.meta.url).href)}); await sendReviewTerminalAnalysis(process.env.PARANG_REVIEW_TERMINAL_SOCKET, ${JSON.stringify(output)});` : ""} ${outcome === "abort-partial" ? 'process.stdout.write("partial");' : ""} const fs = require("node:fs"); fs.writeFileSync(${JSON.stringify(modelReady)}, "ready"); ${outcome.startsWith("abort-distinct-error") || outcome === "abort-nonzero-empty" ? `while (!fs.existsSync(${JSON.stringify(join(root, "model-release"))})) await Bun.sleep(5); ${outcome === "abort-nonzero-empty" ? "process.exit(1);" : ""}` : "setInterval(() => {}, 1000);"}`
+                  ? `await Bun.stdin.text(); ${outcome === "abort-result" || outcome === "shutdown-result" ? `const { sendReviewTerminalAnalysis } = await import(${JSON.stringify(new URL("../src/runtime/review-terminal-handoff.ts", import.meta.url).href)}); await sendReviewTerminalAnalysis(process.env.PARANG_REVIEW_TERMINAL_SOCKET, ${JSON.stringify(output)});` : ""} ${outcome === "abort-partial" ? 'process.stdout.write("partial");' : ""} const fs = require("node:fs"); fs.writeFileSync(${JSON.stringify(modelReady)}, "ready"); ${outcome.startsWith("abort-distinct-error") || outcome.startsWith("abort-overflow") || outcome === "abort-nonzero-empty" ? `while (!fs.existsSync(${JSON.stringify(join(root, "model-release"))})) await Bun.sleep(5); ${outcome === "abort-nonzero-empty" ? "process.exit(1);" : outcome.startsWith("abort-overflow") ? 'process.stdout.write("x".repeat(70000));' : ""}` : "setInterval(() => {}, 1000);"}`
                   : `await Bun.stdin.text(); const { sendReviewTerminalAnalysis } = await import(${JSON.stringify(new URL("../src/runtime/review-terminal-handoff.ts", import.meta.url).href)}); await sendReviewTerminalAnalysis(process.env.PARANG_REVIEW_TERMINAL_SOCKET, ${JSON.stringify(output)}); process.stdout.write(${JSON.stringify(output)});`,
               ],
             };
@@ -10117,6 +10122,7 @@ for (const outcome of [
           reviewHeartbeatIntervalMs:
             abortModel &&
             !outcome.startsWith("abort-distinct-error") &&
+            !outcome.startsWith("abort-overflow") &&
             outcome !== "abort-nonzero-empty" &&
             outcome !== "shutdown-result"
               ? 20
@@ -10142,6 +10148,7 @@ for (const outcome of [
         if (
           outcome !== "post-analysis-rate-limit-no-operation" &&
           outcome !== "abort-distinct-error-no-operation" &&
+          outcome !== "abort-overflow-no-operation" &&
           outcome !== "abort-distinct-error-late-confirmation"
         )
           expect(
@@ -10214,7 +10221,11 @@ for (const outcome of [
           }
           // Exit zero without a handoff makes the session reject with its own
           // error after confirmation but before the next heartbeat abort.
-          if (outcome.startsWith("abort-distinct-error") || outcome === "abort-nonzero-empty")
+          if (
+            outcome.startsWith("abort-distinct-error") ||
+            outcome.startsWith("abort-overflow") ||
+            outcome === "abort-nonzero-empty"
+          )
             await writeFile(join(root, "model-release"), "release");
           await until(
             () =>
@@ -10230,7 +10241,7 @@ for (const outcome of [
                 )
                 .get()!.count === 0,
           );
-          if (outcome === "abort-distinct-error-no-operation") {
+          if (outcome === "abort-distinct-error-no-operation" || outcome === "abort-overflow-no-operation") {
             await until(
               () =>
                 database.sqlite
@@ -10243,10 +10254,11 @@ for (const outcome of [
             ).toEqual({ state: "OPEN" });
             expect(
               database.sqlite.query("SELECT state,completion_code FROM review_jobs WHERE id=?").get(original.id),
-            ).toEqual({
-              state: "FAILED",
-              completion_code: "runtime_failure",
-            });
+            ).toEqual(
+              outcome === "abort-overflow-no-operation"
+                ? { state: "QUEUED", completion_code: "review_analysis_failed" }
+                : { state: "FAILED", completion_code: "runtime_failure" },
+            );
             expect(repositories.computeEnvironments.get("local")).toMatchObject({ running: 0, reserved: 0 });
           } else if (outcome === "abort-empty" || outcome === "abort-nonzero-empty") {
             await until(() => repositories.getEnvironmentRequeue("publication-winner")?.items[0]?.state === "requeued");

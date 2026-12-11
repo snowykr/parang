@@ -18,7 +18,7 @@ import { BUN_UNTRUSTED_CWD_ARGS } from "./bun-untrusted-cwd.js";
 import { GJC_REVIEW_EXECUTION_POLICY, REVIEW_CONFIG_EXIT_CODE } from "./gjc-review-policy.js";
 import { REVIEW_CREDENTIAL_HEADER } from "./gjc-review-provider-view.js";
 import { buildGjcReviewSandbox } from "./gjc-review-sandbox.js";
-import { CommandNotStartedError, DrainedReviewAbortError } from "./production-command.js";
+import { CommandNotStartedError, DrainedReviewAbortError, DrainedReviewBudgetError } from "./production-command.js";
 import { acquireReviewAuthBroker } from "./review-auth-broker.js";
 import { startReviewTerminalHandoff, type TerminalHandoffRejection } from "./review-terminal-handoff.js";
 import { removeTreeBestEffort } from "./tree-cleanup.js";
@@ -328,6 +328,7 @@ export async function runGjcReviewSession(input: GjcReviewSessionInput): Promise
     handoff?.assertRetained();
     return { stdout: result.stdout, stderr: result.stderr };
   } catch (error) {
+    if (error instanceof DrainedReviewBudgetError) producerEnded = true;
     if (error instanceof DrainedReviewAbortError) {
       producerEnded = true;
       if (error.stdout.length === 0) exitedWithoutResult = true;

@@ -35,6 +35,13 @@ export class CommandExecutionError extends Error {
     this.name = "CommandExecutionError";
   }
 }
+/** Budget failure after the supervised producer and output readers terminated. */
+export class DrainedReviewBudgetError extends CommandExecutionError {
+  constructor(kind: CommandExecutionFailure) {
+    super(kind);
+    this.name = "DrainedReviewBudgetError";
+  }
+}
 function positive(value: number | undefined, fallback: number, name: string): number {
   const result = value ?? fallback;
   if (!Number.isSafeInteger(result) || result < 1) throw new TypeError(`${name} must be a positive safe integer`);
@@ -208,6 +215,7 @@ async function runCommand(
       : collected);
     if (failure !== undefined) {
       await termination;
+      if (preserveReviewOutput) throw new DrainedReviewBudgetError(failure);
       throw new CommandExecutionError(failure);
     }
     if (aborted) {

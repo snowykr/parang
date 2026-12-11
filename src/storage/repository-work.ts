@@ -1932,8 +1932,12 @@ export class RepositoryWork extends RepositoryLifecycle {
         const job = this.database.sqlite
           .query(`UPDATE review_jobs SET state='FAILED',finished_at=?,error='result_unknown',
           completion_code='result_unknown',retry_not_before=NULL,heartbeat_at=NULL,lease_expires_at=NULL,claim_token=NULL
-          WHERE id=? AND state='RUNNING' AND claim_token=? AND ?=1 RETURNING repository_id,pull_request_number,head_sha`)
-          .get(timestamp, target.jobId, item.claim_token!, eligible ? 1 : 0) as {
+          WHERE id=? AND state='RUNNING' AND claim_token=? AND EXISTS (
+            SELECT 1 FROM review_runs run WHERE run.id=? AND run.job_id=review_jobs.id AND run.attempt=?
+              AND run.state='RUNNING' AND run.evidence_epoch IS review_jobs.evidence_epoch
+              AND run.request_epoch IS review_jobs.request_epoch AND run.ci_fingerprint IS review_jobs.ci_fingerprint
+          ) RETURNING repository_id,pull_request_number,head_sha`)
+          .get(timestamp, target.jobId, item.claim_token!, item.claim_token!, target.attempt) as {
           repository_id: string;
           pull_request_number: number;
           head_sha: string;
@@ -7452,6 +7456,14 @@ export class RepositoryWork extends RepositoryLifecycle {
       if (this.activeOperatorStopForHead(repositoryId, pullRequestNumber, headSha) !== undefined) return null;
       if (
         status !== "CANCELLED" &&
+        this.database.sqlite
+          .query(`SELECT 1 FROM local_unknown_result_holds_v1
+        WHERE repository_id=? AND pull_request_number=? AND lower(head_sha)=lower(?)`)
+          .get(repositoryId, pullRequestNumber, headSha)
+      )
+        return null;
+      if (
+        status !== "CANCELLED" &&
         requestAuthority !== "manual" &&
         this.reconcileQueuedAutoSelfDescription(repositoryId, pullRequestNumber, headSha, identity) === "refused"
       )
@@ -7937,6 +7949,13 @@ export class RepositoryWork extends RepositoryLifecycle {
       const repository = this.getRepository(repositoryId);
       if (!repository) return null;
       if (this.activeOperatorStopForHead(repositoryId, pullRequestNumber, headSha) !== undefined) return null;
+      if (
+        this.database.sqlite
+          .query(`SELECT 1 FROM local_unknown_result_holds_v1
+        WHERE repository_id=? AND pull_request_number=? AND lower(head_sha)=lower(?)`)
+          .get(repositoryId, pullRequestNumber, headSha)
+      )
+        return null;
       // Private identity migration carries sealed job metadata, not a fresh
       // description observation. Read admission state only after retirement.
       if (
@@ -8504,6 +8523,9 @@ export class RepositoryWork extends RepositoryLifecycle {
 
       )
       WHERE review_jobs.state = 'QUEUED'
+        AND NOT EXISTS (SELECT 1 FROM local_unknown_result_holds_v1 hold
+          WHERE hold.repository_id=review_jobs.repository_id AND hold.pull_request_number=review_jobs.pull_request_number
+            AND lower(hold.head_sha)=lower(review_jobs.head_sha))
         AND NOT EXISTS (SELECT 1 FROM environment_requeue_items pending
           JOIN review_jobs original ON original.id=pending.job_id
           WHERE pending.state='checking' AND original.repository_id=review_jobs.repository_id
