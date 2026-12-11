@@ -24,7 +24,7 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 
 ### Upgrade notes
 
-- This release adds immutable retry and failure records (schema 113). Pause new admission before draining admitted work. Preserve the controller backup and resident private state, and verify matching controller and SSH resident versions before restoring remote admission. Do not start 0.5.2 against the upgraded database; rollback requires the matching pre-upgrade backup. Expired leases, unreclaimed worktrees and attempts without durable admission evidence do not qualify for automatic retry. See the [rollout runbook](https://github.com/snowykr/parang/blob/v0.5.3/docs/rollout-runbook.md).
+- This release adds immutable retry and failure records (schema 113). Pause new admission before draining admitted work. Preserve the controller backup and resident private state, and verify matching controller and SSH resident versions before restoring remote admission. Do not start 0.5.2 against the upgraded database; rollback requires the matching pre-upgrade backup. Expired leases and unreclaimed worktrees prevent automatic retry. An open or legacy admission decision also prevents retry: the worker must have durably recorded that this attempt was never admitted and cannot start later. See the [rollout runbook](https://github.com/snowykr/parang/blob/v0.5.3/docs/rollout-runbook.md).
 
 ## [0.5.2] - 2026-12-09
 
