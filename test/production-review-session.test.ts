@@ -10700,10 +10700,15 @@ await new Promise(() => {});
           expect(repositories.getEnvironmentRequeue("restart-winner")?.items[0]?.state).toBe("checking");
           lock();
           lock = undefined;
-          // Supervisor drain alone cannot close the dead worker's result
-          // handoff authority. Recovery must preserve the checking fence.
+          // Before this preflight barrier the model's terminal socket has
+          // already acknowledged its result. That RESULT forbids replay, but
+          // the killed worker did not close gateway admission; even with the
+          // supervised children drained, restart must retain the physical fence.
           expect(
             database.sqlite.query("SELECT state FROM local_result_handoffs_v1 WHERE job_id=?").get(original.id),
+          ).toEqual({ state: outcome === "drained-admission" ? "OPEN" : "RESULT" });
+          expect(
+            database.sqlite.query("SELECT state FROM local_command_attempts_v1 WHERE job_id=?").get(original.id),
           ).toEqual({ state: "OPEN" });
           await runRestartRecoveryStartup(root, databasePath);
           expect(repositories.getEnvironmentRequeue("restart-winner")?.items[0]?.state).toBe("checking");
