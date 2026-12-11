@@ -14,8 +14,8 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 ### Fixed
 
 - A local source bundle or owned spool write failure no longer disconnects unrelated reviews on the same SSH connection. Actual transport loss still affects the connection (#259).
-- Remote reviews can retry a pre-start infrastructure failure when the original worker proves that execution was never admitted and cannot start later. A missing start acknowledgment alone is not sufficient. The dashboard shows the first observed failure separately from the final outcome; a heartbeat after confirmed publication is no longer reported as lease expiry (#260).
-- Overview restores PR author handles and shows where running reviews are assigned. Worker settings reject stale actions and distinguish active work from queued work on disabled workers (#265, #271, #247, #249).
+- Parang can automatically retry a remote pre-start infrastructure failure when the original worker proves that execution was never admitted and cannot start later. A missing start acknowledgment alone is not sufficient. The dashboard shows the first observed failure separately from the final outcome; a heartbeat after confirmed publication is no longer reported as lease expiry (#260).
+- Overview restores PR author handles and improves placement of running reviews. Worker settings reject stale actions and distinguish active work from queued work on disabled workers (#265, #271, #247, #249).
 - Interrupted operator-held checkout releases remain retryable. CI discovery finds approval-held check suites beyond the first page. Late merge-conflict observations are treated as inconclusive (#210, #213, #236).
 
 ### Changed
@@ -24,7 +24,7 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 
 ### Upgrade notes
 
-- This release adds immutable retry and failure records (schema 113). Pause new admission before draining admitted work. Preserve the controller backup and resident private state, and verify matching controller and SSH resident versions before restoring remote admission. Do not start 0.5.2 against the upgraded database; rollback requires the matching pre-upgrade backup. Expired leases and unreclaimed worktrees prevent automatic retry. An open or legacy admission decision also prevents retry: the worker must have durably recorded that this attempt was never admitted and cannot start later. See the [rollout runbook](https://github.com/snowykr/parang/blob/v0.5.3/docs/rollout-runbook.md).
+- Migrations 112 and 113 add immutable retry and failure records. For coordinated SSH upgrades, record each enabled environment’s lane limit and set its lanes to zero, including Local. Let admitted reviews drain; `parang update` also holds new admissions during the controller update. Preserve the controller backup and resident private state. Verify matching controller and SSH resident versions and successful reconciliation before restoring the recorded lane limits. Do not start 0.5.2 against the upgraded database; rollback requires the matching pre-upgrade backup. Expired leases and unreclaimed worktrees prevent automatic retry. An open or legacy admission decision also prevents automatic retry: the worker must have durably recorded that this attempt was never admitted and cannot start later. Operator Retry remains available for eligible failed reviews under the existing publication and ownership safeguards. See the [rollout runbook](https://github.com/snowykr/parang/blob/v0.5.3/docs/rollout-runbook.md).
 
 ## [0.5.2] - 2026-12-09
 
