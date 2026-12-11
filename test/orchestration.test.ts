@@ -132,6 +132,9 @@ function blockedSchedulerFixture() {
   const repositories = {
     claimNextReviewJob: () => job,
     hasLiveReviewClaim: () => live,
+    settleReviewExecution: (jobId: string, claimToken: string, settle: () => void) => {
+      if (live && jobId === job.id && claimToken === job.claimToken) settle();
+    },
     blockReviewJob: (...args: unknown[]) => {
       blocks.push(args);
     },
