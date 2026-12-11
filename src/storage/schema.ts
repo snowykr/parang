@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 113;
+export const SCHEMA_VERSION = 114;
 
 export const REMOTE_FAILURE_STAGES = ["unknown", "inventory", "bundle", "source_ack", "start_ack", "running"] as const;
 export const REMOTE_FAILURE_REASONS = [
@@ -4317,6 +4317,7 @@ BEGIN SELECT RAISE(ABORT, 'first failure is immutable'); END;
     sql: `
 -- Display-only current-head reads. Generation fences both overlapping reads and
 -- intervening CI/request mutations, including a return to an earlier head.
+-- Mutations fence in-flight reads but cannot replace a confirmed current GET.
 CREATE TABLE dashboard_current_heads (
   repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
   pull_request_number INTEGER NOT NULL CHECK (pull_request_number > 0),
@@ -4326,29 +4327,29 @@ CREATE TABLE dashboard_current_heads (
   PRIMARY KEY (repository_id, pull_request_number)
 );
 CREATE TRIGGER dashboard_head_ci_insert AFTER INSERT ON ci_snapshots BEGIN
-  UPDATE dashboard_current_heads SET generation = generation + 1, head_sha = NULL
+  UPDATE dashboard_current_heads SET generation = generation + 1
   WHERE repository_id = NEW.repository_id AND pull_request_number = NEW.pull_request_number;
 END;
 CREATE TRIGGER dashboard_head_ci_update AFTER UPDATE ON ci_snapshots BEGIN
-  UPDATE dashboard_current_heads SET generation = generation + 1, head_sha = NULL
+  UPDATE dashboard_current_heads SET generation = generation + 1
   WHERE (repository_id = OLD.repository_id AND pull_request_number = OLD.pull_request_number)
      OR (repository_id = NEW.repository_id AND pull_request_number = NEW.pull_request_number);
 END;
 CREATE TRIGGER dashboard_head_ci_delete AFTER DELETE ON ci_snapshots BEGIN
-  UPDATE dashboard_current_heads SET generation = generation + 1, head_sha = NULL
+  UPDATE dashboard_current_heads SET generation = generation + 1
   WHERE repository_id = OLD.repository_id AND pull_request_number = OLD.pull_request_number;
 END;
 CREATE TRIGGER dashboard_head_request_insert AFTER INSERT ON review_requests BEGIN
-  UPDATE dashboard_current_heads SET generation = generation + 1, head_sha = NULL
+  UPDATE dashboard_current_heads SET generation = generation + 1
   WHERE repository_id = NEW.repository_id AND pull_request_number = NEW.pull_request_number;
 END;
 CREATE TRIGGER dashboard_head_request_update AFTER UPDATE ON review_requests BEGIN
-  UPDATE dashboard_current_heads SET generation = generation + 1, head_sha = NULL
+  UPDATE dashboard_current_heads SET generation = generation + 1
   WHERE (repository_id = OLD.repository_id AND pull_request_number = OLD.pull_request_number)
      OR (repository_id = NEW.repository_id AND pull_request_number = NEW.pull_request_number);
 END;
 CREATE TRIGGER dashboard_head_request_delete AFTER DELETE ON review_requests BEGIN
-  UPDATE dashboard_current_heads SET generation = generation + 1, head_sha = NULL
+  UPDATE dashboard_current_heads SET generation = generation + 1
   WHERE repository_id = OLD.repository_id AND pull_request_number = OLD.pull_request_number;
 END;
 `,

@@ -3672,7 +3672,8 @@ export class RepositoryWork extends RepositoryLifecycle {
       const key = keyOf(request.repository_id, request.pull_request_number);
       if (cards.has(key)) continue;
       if (terminalExactHeadKeys.has(`${key}:${request.head_sha.toLowerCase()}`)) continue;
-      const ci = displayCi(request.repository_id, request.pull_request_number, ciByKey.get(key));
+      const ci = ciByKey.get(key);
+      const visibleCi = displayCi(request.repository_id, request.pull_request_number, ci);
       const exactJobs = jobs.filter(
         (job) =>
           job.repository_id === request.repository_id &&
@@ -3802,27 +3803,23 @@ export class RepositoryWork extends RepositoryLifecycle {
         continue;
       }
       if (currentJob !== undefined && (currentJob.state === "FAILED" || currentJob.state === "CANCELLED")) {
-        if (ci?.running === 1 && sameHead(ci.head_sha, request.head_sha))
+        if (visibleCi?.running === 1 && sameHead(visibleCi.head_sha, request.head_sha))
           cards.set(key, queuedCard(currentJob, ci, requestedAt));
         else cards.set(key, inactiveCard(currentJob, requestedAt));
         continue;
       }
-      if (ci?.running === 1 && sameHead(ci.head_sha, request.head_sha))
+      if (visibleCi?.running === 1 && sameHead(visibleCi.head_sha, request.head_sha))
         cards.set(key, {
           kind: "QUEUED",
           lane: "Queued",
           gate: { kind: "CI_RUNNING", tag: "CI RUNNING", copy: "Waiting for CI checks to finish." },
-          ...(sameHead(ci.head_sha, request.head_sha)
-            ? {
-                ciObservation: {
-                  status: ci.status,
-                  running: ci.running === 1,
-                  requirePassedCi: request.require_passed_ci === 1,
-                  policyCurrent: ciPolicyMatchesCurrent(ci, request.review_config_id, request.policy_digest),
-                  ...(ci.ci_approval_waiting === 1 ? { ciApprovalWaiting: true as const } : {}),
-                },
-              }
-            : {}),
+          ciObservation: {
+            status: visibleCi.status,
+            running: true,
+            requirePassedCi: request.require_passed_ci === 1,
+            policyCurrent: ciPolicyMatchesCurrent(visibleCi, request.review_config_id, request.policy_digest),
+            ...(visibleCi.ci_approval_waiting === 1 ? { ciApprovalWaiting: true as const } : {}),
+          },
           tag: "CI RUNNING",
           copy: "Waiting for CI checks to finish.",
           repositoryId: request.repository_id,
@@ -3836,11 +3833,11 @@ export class RepositoryWork extends RepositoryLifecycle {
           ),
           headSha: request.head_sha,
           ...(requestedAt === undefined ? {} : { requestedAt }),
-          ...requestChangedAt(request, ci),
+          ...requestChangedAt(request, visibleCi),
           ...(request.request_epoch === null ? {} : { requestEpoch: request.request_epoch }),
           cancellable: false,
         });
-      else cards.set(key, requestedCard(request, ci));
+      else cards.set(key, requestedCard(request, visibleCi));
     }
 
     // Publication intents/actions and locally completed jobs remain card

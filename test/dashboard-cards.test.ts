@@ -4041,6 +4041,7 @@ test.each([false, true])("confirmed current PR reads fence historical CI for que
     repositories.recordCiSnapshot(repository.id, number, a, "FAILED", undefined, false, undefined, identity);
     const card = () => cards(repositories).find((item) => item.pullRequestNumber === number)!;
     expect(card().lane).toBe("Inactive");
+    const ciCursor = repositories.captureCiObservationCursor(repository.id, number);
     const readB = repositories.captureDashboardHeadRead(repository.id, number);
     expect(repositories.commitDashboardHeadRead(repository.id, number, readB, b)).toBe(true);
     expect(card()).toMatchObject({ lane: "Queued", kind: hasJob ? "QUEUED" : "REQUESTED_AWAITING_CI" });
@@ -4052,8 +4053,28 @@ test.each([false, true])("confirmed current PR reads fence historical CI for que
       staleReason: "not_resolved",
     });
     expect(card()).toMatchObject({ lane: "Queued", kind: hasJob ? "QUEUED" : "REQUESTED_AWAITING_CI" });
-    // An authoritative later CI observation invalidates the display-only read.
+    // The older CI read can still pass its own cursor CAS, but cannot replace a current GET.
+    expect(
+      repositories.recordCiSnapshotIfCurrent({
+        repositoryId: repository.id,
+        pullRequestNumber: number,
+        headSha: a,
+        status: "FAILED",
+        running: false,
+        observationPolicy: identity,
+        ciSnapshotCursor: ciCursor,
+      }),
+    ).toBeDefined();
+    expect(card()).toMatchObject({ lane: "Queued", kind: hasJob ? "QUEUED" : "REQUESTED_AWAITING_CI" });
+    if (job) expect(card()).toMatchObject({ jobId: job.id, cancellable: true });
+    repositories.recordCiSnapshot(repository.id, number, a, "FAILED", undefined, false, undefined, {
+      ...identity,
+      reviewConfigId: "1".repeat(64),
+    });
+    expect(card().lane).toBe("Queued");
     repositories.recordCiSnapshot(repository.id, number, a, "FAILED", undefined, false, undefined, identity);
+    const returnToA = repositories.captureDashboardHeadRead(repository.id, number);
+    expect(repositories.commitDashboardHeadRead(repository.id, number, returnToA, a)).toBe(true);
     expect(card().lane).toBe("Inactive");
     if (job)
       expect(
@@ -4090,7 +4111,7 @@ test("current PR read generations fence overlap and intervening A to B to A auth
     repositories.recordCiSnapshot(repository.id, number, b, "FAILED", undefined, false, undefined, identity);
     repositories.recordCiSnapshot(repository.id, number, a, "FAILED", undefined, false, undefined, identity);
     expect(repositories.commitDashboardHeadRead(repository.id, number, delayed, b)).toBe(false);
-    expect(lane()).toBe("Inactive");
+    expect(lane()).toBe("Queued");
     const delayedRequest = repositories.captureDashboardHeadRead(repository.id, number);
     for (const sha of [b, a])
       repositories.upsertReviewRequest({
@@ -4101,7 +4122,7 @@ test("current PR read generations fence overlap and intervening A to B to A auth
         requestAuthority: "assignment",
       });
     expect(repositories.commitDashboardHeadRead(repository.id, number, delayedRequest, b)).toBe(false);
-    expect(lane()).toBe("Inactive");
+    expect(lane()).toBe("Queued");
     const firstA = repositories.captureDashboardHeadRead(repository.id, number);
     expect(repositories.commitDashboardHeadRead(repository.id, number, firstA, a)).toBe(true);
     const currentB = repositories.captureDashboardHeadRead(repository.id, number);

@@ -1,8 +1,9 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { startDaemonLifecycle } from "../src/cli/daemon/lifecycle.js";
 import { createProductionPassedReviewDispatcher } from "../src/cli/daemon/run.js";
 import type { GhGateway, PullRequestData, PullRequestReview } from "../src/github-user/gh-gateway.js";
 import type { CommandResult } from "../src/github-user/types.js";
+import { StructuredLogger } from "../src/observability/logger.js";
 import { renderFormalReview } from "../src/review/renderer.js";
 import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { createProductionControlRuntime } from "../src/runtime/production.js";
@@ -175,6 +176,55 @@ test.each(["all", "terminal_candidates"] as const)("completed-review %s sweep li
       expect(calls).toEqual(["identity", "open"]);
     }
   } finally {
+    database.close();
+  }
+});
+
+test.each(["capture", "commit"] as const)("completed discovery survives dashboard %s contention", async (phase) => {
+  const database = new ParangDatabase(":memory:");
+  const warn = spyOn(StructuredLogger.prototype, "warn").mockImplementation(() => {});
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const pr = pullRequest(1, "OPEN", head("a"));
+    const base = gatewayFor(new Map([[1, pr]]), new Map([[1, [review("APPROVED", pr.headRefOid)]]]));
+    const calls: string[] = [];
+    const gateway = {
+      ...base,
+      getPullRequest: async (ref: Parameters<GhGateway["getPullRequest"]>[0]) => {
+        calls.push("get");
+        return base.getPullRequest(ref);
+      },
+    };
+    const busy = () => {
+      throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
+    };
+    if (phase === "capture") repositories.captureDashboardHeadRead = busy;
+    else repositories.commitDashboardHeadRead = busy;
+    const runtime = await createProductionControlRuntime({
+      config,
+      repositories,
+      environment: { PARANG_GITHUB_USER_TOKEN: "token" },
+      seams: { gateway },
+    });
+    expect(await runtime.discoverCompletedReviews!(repository)).toContainEqual(
+      expect.objectContaining({
+        pullRequestNumber: 1,
+        headSha: pr.headRefOid,
+        status: "RESOLVED",
+        reviewState: "APPROVED",
+      }),
+    );
+    expect(calls).toEqual(["get"]);
+    expect(warn).toHaveBeenCalledWith(
+      "dashboard current-head persistence contended",
+      expect.objectContaining({
+        repositoryId: repository.id,
+        pullRequestNumber: 1,
+      }),
+    );
+  } finally {
+    warn.mockRestore();
     database.close();
   }
 });

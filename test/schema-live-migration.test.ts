@@ -138,6 +138,37 @@ const UNDO_V104_SQL = [
   "ALTER TABLE pull_request_mergeability_display_v1 DROP COLUMN expires_at;",
 ].join("\n");
 
+test("v114 opens fresh databases and upgrades v113 through the normal constructor", () => {
+  const fresh = new ParangDatabase(":memory:");
+  try {
+    expect(SCHEMA_VERSION).toBe(114);
+    expect(fresh.sqlite.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({ version: 114 });
+    expect(fresh.sqlite.query("SELECT count(*) AS count FROM dashboard_current_heads").get()).toEqual({ count: 0 });
+  } finally {
+    fresh.close();
+  }
+  const root = mkdtempSync(join(tmpdir(), "parang-v114-"));
+  const path = join(root, "database.sqlite");
+  try {
+    const old = historicalDatabase(path, 113);
+    old.close();
+    const upgraded = new ParangDatabase(path);
+    try {
+      expect(upgraded.sqlite.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
+        version: 114,
+      });
+      expect(upgraded.sqlite.query("SELECT count(*) AS count FROM dashboard_current_heads").get()).toEqual({
+        count: 0,
+      });
+      expect(upgraded.sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    } finally {
+      upgraded.close();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("latest schema has no independent self-review comment permission", () => {
   const database = new ParangDatabase(":memory:");
   try {

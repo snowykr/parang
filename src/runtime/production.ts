@@ -1078,9 +1078,38 @@ async function createProductionRoleRuntime(
     > => {
       try {
         const pr = { owner: repository.owner, repo: repository.name, number: pullRequestNumber };
-        const headRead = options.repositories.captureDashboardHeadRead(repository.id, pullRequestNumber);
+        const optionalHeadWrite = <T>(operation: () => T): T | undefined => {
+          try {
+            return operation();
+          } catch (error) {
+            const code = error instanceof Error ? String((error as Error & { code?: string }).code) : "";
+            if (
+              !/^SQLITE_(BUSY|LOCKED)(?:_\w+)?$/.test(code) &&
+              !(error instanceof Error && /database (?:table )?is locked/i.test(error.message))
+            )
+              throw error;
+            new StructuredLogger().warn("dashboard current-head persistence contended", {
+              component: "completed-review-discovery",
+              repositoryId: repository.id,
+              pullRequestNumber,
+              error,
+            });
+            return undefined;
+          }
+        };
+        const headRead = optionalHeadWrite(() =>
+          options.repositories.captureDashboardHeadRead(repository.id, pullRequestNumber),
+        );
         const current = await gateway.getPullRequest(pr);
-        options.repositories.commitDashboardHeadRead(repository.id, pullRequestNumber, headRead, current.headRefOid);
+        if (headRead !== undefined)
+          optionalHeadWrite(() =>
+            options.repositories.commitDashboardHeadRead(
+              repository.id,
+              pullRequestNumber,
+              headRead,
+              current.headRefOid,
+            ),
+          );
         options.repositories.recordPullRequestAuthor(repository.id, pullRequestNumber, current.authorLogin);
         const headSha = current.headRefOid;
         if (current.state.toUpperCase() !== "OPEN")
