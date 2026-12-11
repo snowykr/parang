@@ -76,6 +76,51 @@ function stopTokenOf(repositories: Repositories, jobId: string): string | undefi
 function completion(code: string): ReviewCompletion {
   return { kind: "runtime_failure", code, retry: "defer", phase: "admission", detail: { phase: "admission", code } };
 }
+test("Overview active reviews shows only actionable activity details", async () => {
+  const app = await createDashboardApp();
+  const active = app.document.querySelector<HTMLElement>("#metric-active")!;
+  const note = app.document.querySelector<HTMLElement>("#metric-active-note")!;
+  const drain = app.document.querySelector<HTMLElement>("#disabled-environment-drain")!;
+  const base = emptyDashboardStatus.reviewActivity;
+  const draw = (activity: typeof base) => app.client.drawCards({ ...emptyDashboardStatus, reviewActivity: activity });
+
+  draw(base);
+  expect(active.textContent).toBe("0");
+  expect(note.textContent).toBe("");
+  expect(note.hidden).toBeTrue();
+  expect(drain.hidden).toBeTrue();
+
+  draw({ ...base, runningOnEnabled: 3 });
+  expect(active.textContent).toBe("3");
+  expect(note.textContent).toBe("");
+  expect(note.hidden).toBeTrue();
+  expect(drain.hidden).toBeTrue();
+
+  draw({ ...base, runningOnEnabled: 2, runningOnDisabled: [{ environmentId: "worker-1", label: "Worker one", count: 1 }] });
+  expect(active.textContent).toBe("3");
+  expect(note.hidden).toBeTrue();
+  expect(drain.hidden).toBeFalse();
+  expect(drain.textContent).toContain("Worker one disabled · No new reviews will be assigned. 1 existing review is still running.");
+
+  draw({ ...base, starting: 1, unresolved: 2, finishing: 3, publicationRecovery: 4, unplaced: 5 });
+  expect(active.textContent).toBe("0");
+  expect(note.hidden).toBeFalse();
+  expect(note.textContent).toBe("Not counted: 1 starting, 2 stop or state unconfirmed, 3 finishing after execution, 4 recovering publication, 5 without confirmed placement");
+  expect(drain.hidden).toBeTrue();
+
+  draw({ ...base, runningOnEnabled: -1 });
+  expect(active.textContent).toBe("—");
+  expect(note.hidden).toBeFalse();
+  expect(note.textContent).toBe("Worker activity unavailable");
+  expect(drain.hidden).toBeFalse();
+  expect(drain.textContent).toContain("Current drain status is unknown.");
+
+  draw(base);
+  expect(note.hidden).toBeTrue();
+  expect(note.textContent).toBe("");
+  expect(drain.hidden).toBeTrue();
+});
+
 test("confirmed checkout-policy notices keep a same-PR receipt under a disclosure", async () => {
   const app = await createDashboardApp();
   const item = app.preview.state.cards.find((card) => card.kind === "INACTIVE" && card.tag === "BLOCKED");

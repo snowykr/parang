@@ -254,6 +254,7 @@ function drawReviewActivity(activity) {
         activityCount(worker.count) && worker.count > 0)) {
     $('metric-active').textContent = '—';
     $('metric-active-note').textContent = 'Worker activity unavailable';
+    $('metric-active-note').hidden = false;
     setDrainNotice('Worker activity unavailable. Current drain status is unknown.');
     return;
   }
@@ -266,8 +267,8 @@ function drawReviewActivity(activity) {
     [activity.publicationRecovery, 'recovering publication'],
     [activity.unplaced, 'without confirmed placement'],
   ].filter(([count]) => count > 0).map(([count, label]) => count + ' ' + label);
-  $('metric-active-note').textContent = activity.runningOnEnabled + ' on enabled workers + ' +
-    disabledRunning + ' continuing on disabled workers' + (other.length ? ' · Not counted: ' + other.join(', ') : '');
+  $('metric-active-note').textContent = other.length ? 'Not counted: ' + other.join(', ') : '';
+  $('metric-active-note').hidden = other.length === 0;
   setDrainNotice(activity.runningOnDisabled.map(({ label, count }) =>
     label + ' disabled · No new reviews will be assigned. ' +
     (count === 1 ? '1 existing review is still running.' : count + ' existing reviews are still running.')
