@@ -203,6 +203,27 @@ test("Overview mobile controls align independently of desktop and other toolbars
   expect(app.document.activeElement).toBe(triggers[0]);
 });
 
+test("mobile Overview repository values and options retain distinguishable long names", async () => {
+  const mobileRules = dashboardStyles.split("@media (max-width:767px){")[1]!.split("@media")[0]!;
+  expect(mobileRules).toContain(
+    "#board-repository-filter .ui-select-label,#board-repository-filter .option-label{min-width:0;overflow:visible;white-space:normal;overflow-wrap:anywhere}",
+  );
+  const app = await createDashboardApp();
+  const card = app.preview.state.cards[0]!;
+  const prefix = "owner/" + "unbroken-common-prefix".repeat(4);
+  const labels = [prefix + "-alpha", prefix + "-beta"];
+  app.preview.state.cards.splice(0, app.preview.state.cards.length,
+    ...labels.map((repositoryLabel, index) => ({ ...card, repositoryId: `long-${index}`, repositoryLabel })),
+  );
+  await app.client.refresh(true);
+  const filter = app.document.querySelector("#board-repository-filter")!;
+  filter.querySelector<HTMLButtonElement>(".ui-select-trigger")!.click();
+  const options = [...filter.querySelectorAll<HTMLElement>(".ui-select-option .option-label")];
+  expect(options.map((option) => option.textContent)).toEqual(["All repositories", ...labels]);
+  options[1]!.closest<HTMLButtonElement>(".ui-select-option")!.click();
+  expect(filter.querySelector(".ui-select-label")?.textContent).toBe(labels[0]!);
+});
+
 test("dashboard preview mutations do not leak to another fixture", () => {
   const first = createDashboardPreview();
   const second = createDashboardPreview();
