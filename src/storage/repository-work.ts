@@ -2933,9 +2933,24 @@ export class RepositoryWork extends RepositoryLifecycle {
             .map((row) => [`${row.repository_id}:${row.pull_request_number}`, row.head_sha])
         : [],
     );
-    const displayCi = (repositoryId: string, pullRequestNumber: number, ci: DashboardCurrentCiRow | undefined) => {
+    const displayCi = (
+      repositoryId: string,
+      pullRequestNumber: number,
+      ci: DashboardCurrentCiRow | undefined,
+      requirePassedCi = false,
+    ) => {
       const head = confirmedHeads.get(`${repositoryId}:${pullRequestNumber}`);
-      return ci !== undefined && head !== undefined && !sameHead(head, ci.head_sha) ? undefined : ci;
+      if (ci === undefined) return undefined;
+      if (head !== undefined && !sameHead(head, ci.head_sha)) return undefined;
+      if (
+        includeMergeability &&
+        head === undefined &&
+        requirePassedCi &&
+        ci.running === 0 &&
+        (ci.status === "FAILED" || ci.status === "CANCELLED")
+      )
+        return undefined;
+      return ci;
     };
     const currentDescriptions = this.database.sqlite
       .query<DashboardDescriptionSnapshotRow, []>(`WITH current_description_snapshots AS (
@@ -3180,7 +3195,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       ci: DashboardCurrentCiRow | undefined,
       requestedAt?: string,
     ): DashboardCard => {
-      ci = displayCi(job.repository_id, job.pull_request_number, ci);
+      ci = displayCi(job.repository_id, job.pull_request_number, ci, job.require_passed_ci === 1);
       const gate: DashboardQueuedCard["gate"] =
         job.request_authority !== "manual" &&
         ci !== undefined &&
@@ -3420,12 +3435,21 @@ export class RepositoryWork extends RepositoryLifecycle {
       const ciObservation =
         job?.request_authority === "manual"
           ? undefined
-          : currentCiObservationForJob(job, displayCi(publication.repository_id, publication.pull_request_number, ci), {
-              headSha: publication.head_sha,
-              requirePassedCi: publication.current_require_passed_ci === 1,
-              reviewConfigId: publication.current_review_config_id,
-              policyDigest: publication.current_policy_digest,
-            });
+          : currentCiObservationForJob(
+              job,
+              displayCi(
+                publication.repository_id,
+                publication.pull_request_number,
+                ci,
+                (job?.require_passed_ci ?? publication.current_require_passed_ci) === 1,
+              ),
+              {
+                headSha: publication.head_sha,
+                requirePassedCi: publication.current_require_passed_ci === 1,
+                reviewConfigId: publication.current_review_config_id,
+                policyDigest: publication.current_policy_digest,
+              },
+            );
       return {
         kind: "QUEUED",
         lane: "Queued",
@@ -3471,7 +3495,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       );
     };
     const requestedCard = (request: DashboardRequestRow, ci: DashboardCurrentCiRow | undefined): DashboardCard => {
-      ci = displayCi(request.repository_id, request.pull_request_number, ci);
+      ci = displayCi(request.repository_id, request.pull_request_number, ci, request.require_passed_ci === 1);
       const currentPolicyCi =
         ci !== undefined &&
         sameHead(ci.head_sha, request.head_sha) &&

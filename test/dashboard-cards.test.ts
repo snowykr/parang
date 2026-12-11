@@ -321,7 +321,13 @@ test("card status uses repository metadata casing and hyphens without changing d
     database.close();
   }
 });
-test.each([false, true])("failed CI requires a confirmed matching head with queued job=%s", (hasJob) => {
+test.each([
+  [false, "FAILED"],
+  [true, "FAILED"],
+  [false, "CANCELLED"],
+  [true, "CANCELLED"],
+] as const)("settled CI with queued job=%s status=%s requires a confirmed matching head", async (hasJob, ciStatus) => {
+  const app = await createDashboardApp();
   const { database, repositories } = fixture();
   try {
     const sha = head("a");
@@ -355,35 +361,61 @@ test.each([false, true])("failed CI requires a confirmed matching head with queu
       ? repositories.recordCiAndEnqueue(repository.id, 620, sha, "PASSED", undefined, jobIdentity)
       : null;
     if (hasJob && !job) throw new Error("Expected a queued job");
-    recordCurrentCiSnapshot(repositories, repository.id, 620, sha, "FAILED");
-    const card = () => cards(repositories).find((item) => item.pullRequestNumber === 620);
+    recordCurrentCiSnapshot(repositories, repository.id, 620, sha, ciStatus);
+    const card = () => cards(repositories).find((item) => item.pullRequestNumber === 620)!;
+    const actions = () => {
+      const item = card();
+      return {
+        jobId: item.jobId,
+        cancellable: item.cancellable,
+        cancellation: item.cancellation,
+        retryable: item.retryable,
+        unresolvedPost: item.unresolvedPost,
+      };
+    };
+    const render = () => {
+      const status = repositories.dashboardStatus();
+      app.client.drawCards({ ...status, cards: status.cards.filter((item) => item.pullRequestNumber === 620) });
+      return overviewCard(app.document, "https://github.com/acme/cards/pull/620");
+    };
+    const actionLabels = (element: Element) =>
+      ["Stop review", "Retry review", "Dismiss", "Hide"].map((label) =>
+        Boolean(element.querySelector(`[aria-label^="${label}"]`)),
+      );
     const confirm = (observed: string) => {
       const generation = repositories.captureDashboardHeadRead(repository.id, 620);
       expect(repositories.commitDashboardHeadRead(repository.id, 620, generation, observed)).toBe(true);
     };
     const expectUnconfirmed = () => {
       expect(card()).toMatchObject({
-        kind: hasJob ? "QUEUED" : "CI_BLOCKED",
+        kind: hasJob ? "QUEUED" : "REQUESTED_AWAITING_CI",
         lane: "Queued",
         headSha: sha,
-        ...(hasJob ? { ciObservation: { status: "FAILED", running: false } } : { ciStatus: "FAILED" }),
       });
+      expect(card()).not.toHaveProperty("ciObservation");
+      expect(card()).not.toHaveProperty("ciStatus");
+      const element = render();
+      expect(element.closest(".lane")?.querySelector("h3")?.textContent).toBe("Queued");
+      expect(element.querySelector(".badge")?.textContent).toBe("Review requested");
       if (job) expect(card()).toMatchObject({ jobId: job.id, cancellable: true });
     };
     expectUnconfirmed();
+    const originalActions = actions();
+    const originalLabels = actionLabels(render());
+    expect(originalLabels[0]).toBe(hasJob);
     repositories.captureDashboardHeadRead(repository.id, 620);
     expectUnconfirmed();
     confirm(head("c"));
-    expect(card()).toMatchObject({
-      kind: hasJob ? "QUEUED" : "REQUESTED_AWAITING_CI",
-      lane: "Queued",
-      headSha: sha,
-    });
-    expect(card()).not.toHaveProperty("ciObservation");
-    expect(card()).not.toHaveProperty("ciStatus");
-    if (job) expect(card()).toMatchObject({ jobId: job.id, cancellable: true });
+    expectUnconfirmed();
+    expect(actions()).toEqual(originalActions);
+    expect(actionLabels(render())).toEqual(originalLabels);
     confirm(sha.toUpperCase());
     expect(card()).toMatchObject({ kind: hasJob ? "QUEUED" : "CI_BLOCKED", lane: "Inactive", headSha: sha });
+    expect(actions()).toEqual(originalActions);
+    const confirmed = render();
+    expect(confirmed.closest(".lane")?.querySelector("h3")?.textContent).toBe("Inactive");
+    expect(confirmed.querySelector(".badge")?.textContent).toBe("CI failed");
+    expect(actionLabels(confirmed)).toEqual(originalLabels);
     if (job) expect(card()).toMatchObject({ jobId: job.id, cancellable: true });
   } finally {
     database.close();
@@ -1552,6 +1584,8 @@ test("pending publication changes follow exact-head CI boundaries without pollin
     );
     repositories.cancelReviewJobById(claimed.id, "fixture_ownerless_publication");
     repositories.clearReviewRequest(repository.id, pullRequestNumber, "review_request_removed", sha);
+    const confirmed = repositories.captureDashboardHeadRead(repository.id, pullRequestNumber);
+    expect(repositories.commitDashboardHeadRead(repository.id, pullRequestNumber, confirmed, sha)).toBe(true);
     const initial = cards(repositories).find((card) => card.pullRequestNumber === pullRequestNumber);
     await Bun.sleep(5);
     const snapshotId = recordCurrentCiSnapshot(
@@ -1760,6 +1794,8 @@ test("only an exact owner binding retains pending manual CI bypass apart from de
     );
     expect(replacement?.id).toBe(queued.id);
     expect(replacement?.evidenceEpoch).not.toBe(claimed.evidenceEpoch);
+    const confirmed = repositories.captureDashboardHeadRead(repository.id, pullRequestNumber);
+    expect(repositories.commitDashboardHeadRead(repository.id, pullRequestNumber, confirmed, sha)).toBe(true);
     const mismatched = cards(repositories).find((candidate) => candidate.pullRequestNumber === pullRequestNumber);
     expect(mismatched).toMatchObject({
       kind: "QUEUED",
@@ -2802,6 +2838,8 @@ test("same-head failed CI is a typed blocked queue card, never an Inactive dupli
       source: "poll",
     });
     recordCurrentCiSnapshot(repositories, repository.id, 14, sha, "FAILED");
+    const confirmed = repositories.captureDashboardHeadRead(repository.id, 14);
+    expect(repositories.commitDashboardHeadRead(repository.id, 14, confirmed, sha)).toBe(true);
     const projected = cards(repositories).filter((card) => card.pullRequestNumber === 14);
     expect(projected).toHaveLength(1);
     expect(projected[0]).toMatchObject({ kind: "CI_BLOCKED", tag: "CI BLOCKED", ciStatus: "FAILED" });
@@ -4571,6 +4609,8 @@ test("requested CI awaiting workflow approval is tagged CI APPROVAL WAITING unti
     record("PENDING");
     expect(card()).toMatchObject({ kind: "REQUESTED_AWAITING_CI", tag: "REVIEW REQUESTED" });
     record("FAILED");
+    const confirmed = repositories.captureDashboardHeadRead(repository.id, 625);
+    expect(repositories.commitDashboardHeadRead(repository.id, 625, confirmed, sha)).toBe(true);
     expect(card()).toMatchObject({ kind: "CI_BLOCKED", tag: "CI BLOCKED" });
     record("PASSED");
     expect(card()).toMatchObject({ kind: "REQUESTED_AWAITING_ADMISSION", tag: "CI OBSERVED" });
@@ -4766,6 +4806,8 @@ test("request and displayed CI changes have stable first-observed times across u
     repositories.upsertReviewRequest(request);
     expect(cards(repositories)).toMatchObject([{ updatedAt: requestedAt }]);
 
+    const confirmed = repositories.captureDashboardHeadRead(repository.id, 402);
+    expect(repositories.commitDashboardHeadRead(repository.id, 402, confirmed, sha)).toBe(true);
     const observations = [
       { status: "PENDING", running: false, kind: "REQUESTED_AWAITING_CI" },
       { status: "FAILED", running: false, kind: "CI_BLOCKED" },

@@ -18,6 +18,7 @@ import {
   publicationMarkerV2,
 } from "../src/storage/repository-types.js";
 import { migrations, SCHEMA_VERSION } from "../src/storage/schema.js";
+import { createDashboardApp } from "./fixtures/dashboard-app.js";
 
 const repositoryId = "v37-repo";
 const headSha = "a".repeat(40);
@@ -165,6 +166,114 @@ test("v114 opens fresh databases and upgrades v113 through the normal constructo
       expect(upgraded.sqlite.query("SELECT count(*) AS count FROM dashboard_current_heads").get()).toEqual({
         count: 0,
       });
+      expect(upgraded.sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    } finally {
+      upgraded.close();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("v113 populated failed CI stays neutral until an independent matching head confirmation", async () => {
+  const root = mkdtempSync(join(tmpdir(), "parang-v113-failed-ci-"));
+  const path = join(root, "database.sqlite");
+  const policyDigest = "d".repeat(64);
+  const tables = ["repositories", "review_requests", "ci_snapshots"] as const;
+  const rows = (database: ParangDatabase) =>
+    Object.fromEntries(tables.map((table) => [table, database.sqlite.query(`SELECT * FROM ${table}`).all()]));
+  try {
+    const old = historicalDatabase(path, 113);
+    let before: ReturnType<typeof rows>;
+    try {
+      const repositories = new Repositories(old);
+      repositories.upsertRepository({
+        id: repositoryId,
+        provider: "github",
+        externalId: "123",
+        owner: "acme",
+        name: "widget",
+        defaultBranch: "main",
+        enabled: true,
+        githubHost: "github.com",
+        reviewConfigId,
+        policyDigest,
+        requirePassedCi: true,
+      });
+      repositories.upsertReviewRequest({
+        repositoryId,
+        pullRequestNumber: 7,
+        headSha,
+        source: "poll",
+        requestAuthority: "assignment",
+        requestedAt: timestamp,
+        requestEpoch: timestamp,
+      });
+      repositories.recordCiSnapshot(repositoryId, 7, headSha, "FAILED", undefined, false, undefined, {
+        reviewConfigId,
+        policyDigest,
+      });
+      before = rows(old);
+      expect(before.repositories).toMatchObject([
+        { id: repositoryId, require_passed_ci: 1, review_config_id: reviewConfigId, policy_digest: policyDigest },
+      ]);
+      expect(before.review_requests).toMatchObject([
+        {
+          repository_id: repositoryId,
+          pull_request_number: 7,
+          head_sha: headSha,
+          request_authority: "assignment",
+          request_epoch: timestamp,
+          cleared_at: null,
+        },
+      ]);
+      expect(before.ci_snapshots).toMatchObject([
+        {
+          repository_id: repositoryId,
+          pull_request_number: 7,
+          head_sha: headSha,
+          status: "FAILED",
+          running: 0,
+          review_config_id: reviewConfigId,
+          policy_digest: policyDigest,
+        },
+      ]);
+    } finally {
+      old.close();
+    }
+    const upgraded = new ParangDatabase(path);
+    try {
+      expect(upgraded.sqlite.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
+        version: SCHEMA_VERSION,
+      });
+      expect(rows(upgraded)).toEqual(before);
+      expect(upgraded.sqlite.query("SELECT * FROM dashboard_current_heads").all()).toEqual([]);
+      const repositories = new Repositories(upgraded);
+      const app = await createDashboardApp();
+      const render = () => {
+        const status = repositories.dashboardStatus();
+        expect(status.cards).toHaveLength(1);
+        app.client.drawCards(status);
+        const card = app.document
+          .querySelector('#board a.pr-link[href="https://github.com/acme/widget/pull/7"]')
+          ?.closest(".card");
+        if (!card) throw new Error("Missing migrated review request card");
+        return { projected: status.cards[0]!, card };
+      };
+      const unconfirmed = render();
+      expect(unconfirmed.projected).toMatchObject({ kind: "REQUESTED_AWAITING_CI", lane: "Queued" });
+      expect(unconfirmed.card.closest(".lane")?.querySelector("h3")?.textContent).toBe("Queued");
+      expect(unconfirmed.card.querySelector(".badge")?.textContent).toBe("Review requested");
+      expect(rows(upgraded)).toEqual(before);
+
+      // Only an independent authenticated PR read confirms the current head; the CI snapshot cannot.
+      const generation = repositories.captureDashboardHeadRead(repositoryId, 7);
+      expect(repositories.commitDashboardHeadRead(repositoryId, 7, generation, headSha)).toBe(true);
+      const confirmed = render();
+      expect(confirmed.projected).toMatchObject({ kind: "CI_BLOCKED", lane: "Inactive", ciStatus: "FAILED" });
+      expect(confirmed.card.closest(".lane")?.querySelector("h3")?.textContent).toBe("Inactive");
+      expect(confirmed.card.querySelector(".badge")?.textContent).toBe("CI failed");
+      expect(rows(upgraded)).toEqual(before);
       expect(upgraded.sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
     } finally {
       upgraded.close();
