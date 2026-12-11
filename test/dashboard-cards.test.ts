@@ -101,6 +101,80 @@ test("confirmed checkout-policy notices keep a same-PR receipt under a disclosur
   }
 });
 
+test("Overview renders the observed author for each lane through filtering and refresh", async () => {
+  const app = await createDashboardApp();
+  const lanes = ["Queued", "In progress", "Completed", "Inactive"] as const;
+  const logins = ["a", "@@a-very-long-author-handle-for-wrapping", "<img src=x onerror=alert(1)>", "octocat"];
+  const selected = lanes.map((lane, index) => {
+    const card = app.preview.state.cards.find((item) => item.lane === lane);
+    if (!card) throw new Error(`Missing ${lane} fixture`);
+    return {
+      ...card,
+      authorLogin: logins[index]!,
+      repositoryId: "author-test",
+      repositoryLabel: "owner/a-very-long-repository-name-for-wrapping",
+      ...(card.kind === "RUNNING" ? { environmentLabel: "worker-with-a-long-placement-label" } : {}),
+    };
+  });
+  const { authorLogin: _knownAuthor, ...withoutAuthor } = selected[0]!;
+  const missing = [undefined, "", "  ", "@@"].map((authorLogin, index) => ({
+    ...withoutAuthor,
+    pullRequestNumber: 996 + index,
+    pullRequestUrl: `https://github.com/owner/repo/pull/${996 + index}`,
+    ...(authorLogin === undefined ? {} : { authorLogin }),
+  }));
+  app.preview.state.cards.splice(0, app.preview.state.cards.length, ...selected, ...missing);
+  app.client.state.showAllCards = true;
+  app.requests.length = 0;
+  await app.client.refresh(true);
+  expect(app.requests).toEqual(["GET /dashboard/api/status"]);
+  const check = () => {
+    for (const [index, item] of selected.entries()) {
+      const lane = [...app.document.querySelectorAll(".lane")].find(
+        (node) => node.querySelector("h3")?.textContent === item.lane,
+      );
+      const card = [...(lane?.querySelectorAll(".card") ?? [])].find(
+        (node) => node.querySelector(".pr-link")?.getAttribute("href") === item.pullRequestUrl,
+      );
+      expect(card?.querySelector(".author")?.textContent).toBe("@" + logins[index]!.replace(/^@+/, ""));
+      expect(card?.querySelector(".author")?.children.length).toBe(0);
+      expect(card?.querySelector(".pr-link")?.textContent).toContain(`#${item.pullRequestNumber}`);
+      const summary = card?.querySelector(".overview-card-summary");
+      expect(summary?.children[0]?.className).toBe("card-identity");
+      expect(summary?.children[1]?.className).toBe("card-state");
+      expect(summary?.querySelector(".card-identity .author")?.textContent).toBe(
+        "@" + logins[index]!.replace(/^@+/, ""),
+      );
+      if (item.kind === "RUNNING") {
+        expect(summary?.querySelector(".card-environment")?.textContent).toBe("worker-with-a-long-placement-label");
+        expect(
+          card?.querySelector('.overview-card-head > .card-top-actions [aria-label^="Stop review"]'),
+        ).not.toBeNull();
+      }
+    }
+    for (const item of missing) {
+      const noAuthor = [...app.document.querySelectorAll(".card")].find(
+        (node) => node.querySelector(".pr-link")?.getAttribute("href") === item.pullRequestUrl,
+      );
+      expect(noAuthor).toBeDefined();
+      expect(noAuthor?.querySelector(".author")).toBeNull();
+      expect(noAuthor?.querySelector(".card-identity")?.children.length).toBe(1);
+    }
+  };
+  check();
+  app.document.querySelector<HTMLButtonElement>("#board-repository-trigger")!.click();
+  const option = [...app.document.querySelectorAll<HTMLElement>('[role="option"]')].find((node) =>
+    node.textContent?.includes("owner/a-very-long-repository-name-for-wrapping"),
+  );
+  if (!option) throw new Error("Missing repository filter option");
+  option.click();
+  check();
+  app.requests.length = 0;
+  await app.client.refresh(true);
+  expect(app.requests).toEqual(["GET /dashboard/api/status"]);
+  check();
+});
+
 test("dashboard preview mutations do not leak to another fixture", () => {
   const first = createDashboardPreview();
   const second = createDashboardPreview();
