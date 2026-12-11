@@ -42,6 +42,8 @@ interface Remote {
   remoteHead?: string;
   /** Head of every PR read after the first one: drift inside the coherent read. */
   headAfterFirstRead?: string;
+  /** Exact head returned by CI independently of a subsequent PR read. */
+  checksHead?: string;
   readonly failing: boolean;
   /** Every PR read is rate-limited, once this other PR has been read twice. */
   limited?: { readonly after?: number };
@@ -130,7 +132,7 @@ async function world(pulls: Record<number, Remote>) {
     if (args[0] === "api" && args[1] === "graphql") {
       const number = Number(args.find((arg) => arg.startsWith("number="))!.slice("number=".length));
       calls.push({ kind: "graphql", number });
-      const sha = headOf(number);
+      const sha = pulls[number]!.checksHead ?? headOf(number);
       return ok({
         data: {
           repository: {
@@ -770,6 +772,93 @@ test("a comment that bumps a PR's updated_at costs a light pass no read and neve
       expect(next.listing).toEqual(first.listing);
       previous = next.listing;
     }
+  } finally {
+    w.database.close();
+  }
+});
+
+test.each([
+  "expected_head_mismatch",
+  "head_drift",
+] as const)("real batch %s keeps authenticated head while rejecting incoherent CI", async (scenario) => {
+  const pull: Remote = { author: "contributor", requested: true, listedHead: head(4), failing: true };
+  const w = await world({ 4: pull });
+  try {
+    w.repositories.upsertReviewRequest({
+      repositoryId: configured.id,
+      pullRequestNumber: 4,
+      headSha: head(4),
+      source: "poll",
+      requestAuthority: "assignment",
+    });
+    w.repositories.recordCiSnapshot(configured.id, 4, head(4), "FAILED", undefined, false, undefined, configured);
+    expect(w.repositories.dashboardStatus().cards.find((card) => card.pullRequestNumber === 4)).toMatchObject({
+      lane: "Inactive",
+    });
+    const before = w.database.sqlite.query("SELECT count(*) AS n FROM ci_snapshots").get();
+    if (scenario === "expected_head_mismatch") pull.remoteHead = head(5);
+    else {
+      pull.headAfterFirstRead = head(5);
+      pull.checksHead = head(4);
+    }
+    const result = await w.runtime.refreshCiBatch!(configured, [{ pullRequestNumber: 4, headSha: head(4) }]);
+    expect(result.get(`4:${head(4)}`)).toBeUndefined();
+    expect(w.database.sqlite.query("SELECT count(*) AS n FROM ci_snapshots").get()).toEqual(before);
+    expect(
+      w.database.sqlite
+        .query("SELECT head_sha FROM dashboard_current_heads WHERE repository_id = ? AND pull_request_number = 4")
+        .get(configured.id),
+    ).toEqual({ head_sha: head(5) });
+    expect(w.repositories.dashboardStatus().cards.find((card) => card.pullRequestNumber === 4)).toMatchObject({
+      kind: "REQUESTED_AWAITING_CI",
+      lane: "Queued",
+      headSha: head(4),
+    });
+    expect(w.repositories.claimNextReviewJob()).toBeNull();
+  } finally {
+    w.database.close();
+  }
+});
+
+test("moved open listing hides only the Overview conflict for its old head", async () => {
+  const pull: Remote = { author: "contributor", requested: true, listedHead: head(4), failing: true };
+  const w = await world({ 4: pull });
+  try {
+    w.repositories.upsertReviewRequest({
+      repositoryId: configured.id,
+      pullRequestNumber: 4,
+      headSha: head(4),
+      source: "poll",
+      requestAuthority: "assignment",
+    });
+    const authority = w.repositories.captureWaitingMergeabilityAuthority(configured.id, 4, head(4));
+    if (!authority) throw new Error("expected waiting authority");
+    expect(
+      w.repositories.commitWaitingMergeabilityIfCurrent(authority, {
+        headSha: head(4),
+        baseSha: BASE,
+        mergeability: "CONFLICTING",
+        observedAt: new Date().toISOString(),
+        noChecks: false,
+      }),
+    ).toBe("applied");
+    expect(w.repositories.dashboardStatus().cards.find((card) => card.pullRequestNumber === 4)?.kind).toBe(
+      "CONFLICTING",
+    );
+    const notices = w.repositories.pullRequestNoticeSubjects();
+    const display = w.database.sqlite.query("SELECT * FROM pull_request_mergeability_display_v1").all();
+    pull.remoteHead = head(5);
+    const pass = await discoveryPass(w, true);
+    expect(pass.moved).toContain(4);
+    expect(w.repositories.dashboardStatus().cards.find((card) => card.pullRequestNumber === 4)).toMatchObject({
+      kind: "REQUESTED_AWAITING_CI",
+      lane: "Queued",
+      headSha: head(4),
+    });
+    expect(w.repositories.pullRequestNoticeSubjects()).toEqual(notices);
+    expect(w.database.sqlite.query("SELECT * FROM pull_request_mergeability_display_v1").all()).toEqual(display);
+    expect(w.repositories.listOpenReviewRequests(configured.id)).toMatchObject([{ headSha: head(4) }]);
+    expect(w.repositories.claimNextReviewJob()).toBeNull();
   } finally {
     w.database.close();
   }

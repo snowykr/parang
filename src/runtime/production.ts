@@ -437,6 +437,7 @@ async function createProductionRoleRuntime(
     pullRequestNumber: number,
     read: () => Promise<T>,
     head: (value: T) => string,
+    rejectedHead?: () => string | undefined,
   ): Promise<T> => {
     const optionalWrite = <R>(operation: () => R): R | undefined => {
       try {
@@ -464,12 +465,20 @@ async function createProductionRoleRuntime(
       const generation = optionalWrite(() =>
         options.repositories.captureDashboardHeadRead(repositoryId, pullRequestNumber),
       );
-      const result = await read();
-      if (generation !== undefined && activeDashboardReads.get(key) === token)
-        optionalWrite(() =>
-          options.repositories.commitDashboardHeadRead(repositoryId, pullRequestNumber, generation, head(result)),
-        );
-      return result;
+      const commit = (sha: string | undefined) => {
+        if (sha !== undefined && generation !== undefined && activeDashboardReads.get(key) === token)
+          optionalWrite(() =>
+            options.repositories.commitDashboardHeadRead(repositoryId, pullRequestNumber, generation, sha),
+          );
+      };
+      try {
+        const result = await read();
+        commit(head(result));
+        return result;
+      } catch (error) {
+        commit(rejectedHead?.());
+        throw error;
+      }
     } finally {
       if (activeDashboardReads.get(key) === token) activeDashboardReads.delete(key);
     }
@@ -492,11 +501,16 @@ async function createProductionRoleRuntime(
         : observeChecks(readGateway, repository, target, expected, checks === "reuse_negative");
     try {
       if (readGateway.getCoherentPullRequestObservation !== undefined) {
+        let observedHead: string | undefined;
         return await dashboardHeadRead(
           repository.id,
           pullRequestNumber,
-          () => readGateway.getCoherentPullRequestObservation!(pr, expectedHeadSha, observe, onBaseRead),
+          () =>
+            readGateway.getCoherentPullRequestObservation!(pr, expectedHeadSha, observe, onBaseRead, (sha) => {
+              observedHead = sha;
+            }),
           (result) => result.pullRequest.headRefOid,
+          () => observedHead,
         );
       }
       // Hermetic gateway seams may not expose the concrete helper. Preserve its

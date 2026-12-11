@@ -4037,7 +4037,11 @@ export class RepositoryWork extends RepositoryLifecycle {
           ...(repositoryLabel === undefined ? {} : { repositoryLabel }),
         };
         if (!includeMergeability) return decorated;
-        const shown = this.mergeabilityDisplayCard(decorated);
+        const confirmedHead = confirmedHeads.get(`${decorated.repositoryId}:${decorated.pullRequestNumber}`);
+        const shown =
+          confirmedHead !== undefined && !sameHead(confirmedHead, decorated.headSha)
+            ? decorated
+            : this.mergeabilityDisplayCard(decorated);
         if (shown.kind === "CI_BLOCKED") return { ...shown, lane: "Inactive" as const };
         if (shown.kind === "QUEUED" && shown.gate.kind !== "CI_RUNNING") {
           const ci = shown.ciObservation;
