@@ -909,6 +909,26 @@ export class ResidentReviewAgent {
           if (attempt.state !== "drained" && !known.has(attempt.descriptor.attemptId))
             identities.push({ attemptId: attempt.descriptor.attemptId, descriptorDigest: attempt.descriptorDigest });
         if (identities.length > 256) throw new Error("Reconciliation snapshot exceeds bound");
+        // Only after the in-process result producer has finished may recovered
+        // original-owner drain close an admitted journal without a result.
+        for (const identity of message.attempts) {
+          let attempt = this.journal.get(identity.attemptId);
+          if (
+            !attempt ||
+            attempt.descriptorDigest !== identity.descriptorDigest ||
+            this.running.has(identity.attemptId)
+          )
+            continue;
+          if (attempt.state !== "drained") {
+            const proof = this.options.recoverDrainProof?.(attempt);
+            if (proof && proof.agentId === this.options.agentId) {
+              this.recordRecoveredDrain(attempt, proof);
+              attempt = this.journal.get(identity.attemptId)!;
+            }
+          }
+          if (attempt.state === "drained")
+            this.journal.closeDrainedNoResult(identity.attemptId, identity.descriptorDigest, this.options.agentId);
+        }
         // A durable negative receipt can settle directly from reconcile_ack,
         // before result replay. Send custody first so the controller can persist it.
         this.publishCustody(socket);

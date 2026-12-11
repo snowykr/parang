@@ -69,6 +69,190 @@ const LEGACY_LANE_CONTEXT_UNDEFINED_FIELD_SIGNATURE = "lane_context_undefined_fi
 
 const publisherIdentity = { publisherUserId: "12345678901234567890", publisherHost: "github.com" };
 
+test("environment requeue preserves exact confirmed attempts across replay and expired leases", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    setLocalLaneLimit(repositories, 1);
+    repositories.upsertRepository({ ...repository, enabled: true, githubHost: "github.com", requirePassedCi: false });
+    const queued = repositories.recordCiAndEnqueue(
+      repository.id,
+      7,
+      "a".repeat(40),
+      "PASSED",
+      undefined,
+      reviewIdentity,
+    );
+    if (!queued) throw new Error("expected queued job");
+    const running = repositories.claimNextReviewJob();
+    if (!running?.claimToken) throw new Error("expected claimed job");
+    database.sqlite.query("UPDATE compute_environments SET enabled=0,revision=revision+1 WHERE id='local'").run();
+    const revision = repositories.computeEnvironments.get("local")!.revision;
+    const targets = [
+      { jobId: running.id, attempt: 1, pullRequestNumber: 7 },
+      { jobId: running.id, attempt: 2, pullRequestNumber: 7 },
+    ];
+    const operation = repositories.beginEnvironmentRequeue("request-1", "local", revision, targets);
+    expect(operation.items).toEqual([
+      { jobId: running.id, attempt: 1, pullRequestNumber: 7, state: "checking", reason: null },
+      { jobId: running.id, attempt: 2, pullRequestNumber: 7, state: "excluded", reason: "stale_or_publication_owned" },
+    ]);
+    expect(repositories.beginEnvironmentRequeue("request-1", "local", revision, [...targets].reverse())).toEqual(
+      operation,
+    );
+    expect(() => repositories.beginEnvironmentRequeue("request-1", "local", revision, [targets[0]!])).toThrow();
+    expect(() =>
+      repositories.beginEnvironmentRequeue("request-1", "local", revision, [
+        { ...targets[0]!, pullRequestNumber: 8 },
+        targets[1]!,
+      ]),
+    ).toThrow();
+    expect(
+      repositories.beginEnvironmentRequeue("wrong-pr", "local", revision, [{ ...targets[0]!, pullRequestNumber: 8 }])
+        .items[0],
+    ).toMatchObject({ pullRequestNumber: 8, state: "excluded" });
+    expect(repositories.getEnvironmentRequeue("request-1")).toEqual(operation);
+    expect(
+      JSON.parse(
+        database.sqlite
+          .query<{ targets_json: string }, [string]>(
+            "SELECT targets_json FROM environment_requeue_operations WHERE id=?",
+          )
+          .get("request-1")!.targets_json,
+      ),
+    ).toEqual(targets);
+    database.sqlite
+      .query("UPDATE review_jobs SET lease_expires_at='2000-01-01T00:00:00.000Z' WHERE id=?")
+      .run(running.id);
+    repositories.reconcileExpiredLeases();
+    expect(database.sqlite.query("SELECT state,claim_token FROM review_jobs WHERE id=?").get(running.id)).toEqual({
+      state: "RUNNING",
+      claim_token: running.claimToken,
+    });
+    expect(repositories.requeueInterruptedReviewJob(running.id, running.claimToken, {})).toBeFalse();
+    expect(repositories.settleEnvironmentRequeue("request-1", targets[0]!)?.items[0]?.state).toBe("checking");
+    expect(() =>
+      database.sqlite.query("UPDATE review_jobs SET state='QUEUED',claim_token=NULL WHERE id=?").run(running.id),
+    ).toThrow();
+    database.sqlite.query("UPDATE review_jobs SET state='FAILED',claim_token=NULL WHERE id=?").run(running.id);
+    expect(repositories.settleEnvironmentRequeue("request-1", targets[0]!)?.items[0]?.state).toBe("checking");
+  } finally {
+    database.close();
+  }
+});
+
+test("local environment requeue requires exact custody and drained supervisor executions", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    setLocalLaneLimit(repositories, 1);
+    repositories.upsertRepository({ ...repository, enabled: true, githubHost: "github.com", requirePassedCi: false });
+    repositories.recordCiAndEnqueue(repository.id, 7, "a".repeat(40), "PASSED", undefined, reviewIdentity);
+    const job = repositories.claimNextReviewJob();
+    if (!job?.claimToken || !job.evidenceEpoch) throw new Error("expected local claim with evidence epoch");
+    const custody = {
+      workspaceRoot: "/tmp/requeue-test",
+      checkoutName: "checkout",
+      jobId: job.id,
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha: job.headSha,
+      baseSha: job.baseSha,
+      markerDigest: "a".repeat(64),
+      claimToken: job.claimToken,
+      evidenceEpoch: job.evidenceEpoch,
+    };
+    repositories.controllerWorktrees.reserve(custody);
+    const execution = repositories.controllerWorktrees.beginExecution(custody);
+    database.sqlite.query("UPDATE compute_environments SET enabled=0,revision=revision+1 WHERE id='local'").run();
+    const revision = repositories.computeEnvironments.get("local")!.revision;
+    const target = { jobId: job.id, attempt: 1, pullRequestNumber: 7 };
+    expect(repositories.listEnvironmentRequeueTargets("local")).toEqual([target]);
+    repositories.beginEnvironmentRequeue("local-proof", "local", revision, [target]);
+    expect(repositories.listEnvironmentRequeues("local")[0]?.id).toBe("local-proof");
+    const page = repositories.listCheckingEnvironmentRequeues(1);
+    expect(page[0]).toMatchObject({
+      operationId: "local-proof",
+      claimToken: job.claimToken,
+      jobId: target.jobId,
+      attempt: target.attempt,
+    });
+    expect(repositories.listCheckingEnvironmentRequeues(1, page[0]!.cursor)).toEqual([]);
+    const proof = {
+      kind: "local_supervisor_drained" as const,
+      jobId: job.id,
+      claimToken: job.claimToken,
+      workspaceRoot: custody.workspaceRoot,
+      checkoutName: custody.checkoutName,
+    };
+    expect(repositories.settleEnvironmentRequeue("local-proof", target, proof)?.items[0]?.state).toBe("checking");
+    database.sqlite.query("UPDATE controller_worktree_executions_v1 SET state='DRAINED' WHERE id=?").run(execution);
+    expect(
+      repositories.settleEnvironmentRequeue("local-proof", target, { ...proof, checkoutName: "wrong" })?.items[0]
+        ?.state,
+    ).toBe("checking");
+    expect(repositories.settleEnvironmentRequeue("local-proof", target, proof)?.items[0]?.state).toBe("requeued");
+    expect(repositories.settleEnvironmentRequeue("local-proof", target, proof)?.items[0]?.state).toBe("requeued");
+  } finally {
+    database.close();
+  }
+});
+
+test("environment requeue requires exact remote drain and closed no-result evidence", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    setLocalLaneLimit(repositories, 1);
+    repositories.upsertRepository({ ...repository, enabled: true, githubHost: "github.com", requirePassedCi: false });
+    repositories.recordCiAndEnqueue(repository.id, 7, "a".repeat(40), "PASSED", undefined, reviewIdentity);
+    const job = repositories.claimNextReviewJob();
+    if (!job?.claimToken) throw new Error("expected claimed job");
+    const timestamp = new Date().toISOString();
+    database.sqlite
+      .query(`INSERT INTO compute_environments
+      (id,label,kind,enabled,lane_limit,priority,revision,connection_json,created_at,updated_at)
+      VALUES ('remote','Remote','ssh',0,1,0,1,'{}',?,?)`)
+      .run(timestamp, timestamp);
+    database.sqlite
+      .query(`UPDATE compute_environment_reservations SET environment_id='remote',agent_id='agent',
+      agent_incarnation='incarnation',descriptor_digest=?,state='RUNNING' WHERE claim_token=?`)
+      .run("a".repeat(64), job.claimToken);
+    const target = { jobId: job.id, attempt: 1, pullRequestNumber: 7 };
+    expect(repositories.beginEnvironmentRequeue("remote-request", "remote", 1, [target]).items[0]?.state).toBe(
+      "checking",
+    );
+    const owner = {
+      attemptId: job.claimToken,
+      environmentId: "remote",
+      agentId: "agent",
+      agentIncarnation: "incarnation",
+      descriptorDigest: "a".repeat(64),
+    };
+    const proof = {
+      ...owner,
+      jobId: job.id,
+      claimToken: job.claimToken,
+      evidence: "supervisor_drained" as const,
+      noResult: true,
+      admissionReceipt: { ...owner, decision: "admitted" as const, closedNoResult: true },
+    };
+    expect(
+      repositories.settleEnvironmentRequeue("remote-request", target, { ...proof, noResult: false })?.items[0]?.state,
+    ).toBe("checking");
+    expect(
+      repositories.settleEnvironmentRequeue("remote-request", target, { ...proof, agentId: "other" })?.items[0]?.state,
+    ).toBe("checking");
+    expect(repositories.settleEnvironmentRequeue("remote-request", target, proof)?.items[0]?.state).toBe("requeued");
+    expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(job.id)).toEqual({ state: "QUEUED" });
+    expect(database.sqlite.query("SELECT state FROM review_runs WHERE id=?").get(job.claimToken)).toEqual({
+      state: "CANCELLED",
+    });
+    expect(repositories.settleEnvironmentRequeue("remote-request", target, proof)?.items[0]?.state).toBe("requeued");
+  } finally {
+    database.close();
+  }
+});
+
 class DisplayTriggerRepositories extends Repositories {
   cancelLiveForTest(jobId: string): boolean {
     return this.cancelLiveReviewJob(jobId, "fixture_superseded");

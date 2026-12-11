@@ -100,8 +100,7 @@ export function parseReviewAgentAdmissionReceipt(value: unknown): ReviewAgentAdm
   for (const key of ["attemptId", "environmentId", "agentId", "agentIncarnation"]) identity(receipt[key]);
   digest(receipt.descriptorDigest);
   member(receipt.decision, ["admitted", "never_admit"]);
-  if (typeof receipt.closedNoResult !== "boolean" || (receipt.closedNoResult && receipt.decision !== "never_admit"))
-    fail("Invalid admission closure");
+  if (typeof receipt.closedNoResult !== "boolean") fail("Invalid admission closure");
   return value as ReviewAgentAdmissionReceipt;
 }
 export type ReviewAgentCancelUnknownIdentity = Omit<ReviewAgentDrainReceipt, "evidence">;
@@ -608,6 +607,8 @@ export function parseReviewAgentMessage(value: unknown): ReviewAgentMessage {
               if (entry.state !== "drained" || entry.resultDigest !== null || !Object.hasOwn(entry, "drainReceipt"))
                 fail("Closed no-result requires drain and no result");
               const drain = parseReviewAgentDrainReceipt(entry.drainReceipt);
+              if (receipt.decision === "admitted" && drain.evidence !== "supervisor_drained")
+                fail("Admitted closure requires supervisor drain");
               if (
                 ["attemptId", "descriptorDigest", "environmentId", "agentId", "agentIncarnation"].some(
                   (key) =>

@@ -3165,6 +3165,35 @@ async function createProductionRoleRuntime(
             }
           }
           return await executeGjcReview(job, { ...viewer }, stage, endPreparation);
+        } catch (error) {
+          // This is a live exact-claim unwind, not a timeout, lease expiry, or
+          // restart inference. Storage additionally verifies durable supervisor
+          // drain for every worktree command before it can requeue anything.
+          if (
+            job.environmentId === "local" &&
+            options.seams?.createWorktree === undefined &&
+            options.seams?.runReviewSession === undefined &&
+            reviewAborter.signal.aborted &&
+            error === reviewAborter.signal.reason &&
+            error instanceof DOMException &&
+            error.message === "environment requeue requested"
+          ) {
+            const item = options.repositories.getCheckingEnvironmentRequeue(claimToken);
+            const repository = options.repositories.getRepository(job.repositoryId);
+            if (item && repository)
+              options.repositories.settleEnvironmentRequeue(item.operationId, item, {
+                kind: "local_supervisor_drained",
+                jobId: job.id,
+                claimToken,
+                workspaceRoot,
+                checkoutName: controllerWorktreeName({
+                  repository: { owner: repository.owner, name: repository.name },
+                  pullRequestNumber: job.pullRequestNumber,
+                  attemptId: claimToken,
+                }),
+              });
+          }
+          throw error;
         } finally {
           endPreparation();
           activeJobAborters.delete(claimToken);

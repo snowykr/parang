@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 113;
+export const SCHEMA_VERSION = 114;
 
 export const REMOTE_FAILURE_STAGES = ["unknown", "inventory", "bundle", "source_ack", "start_ack", "running"] as const;
 export const REMOTE_FAILURE_REASONS = [
@@ -4310,6 +4310,37 @@ CREATE TRIGGER remote_attempt_first_failures_no_update BEFORE UPDATE ON remote_a
 BEGIN SELECT RAISE(ABORT, 'first failure is immutable'); END;
 CREATE TRIGGER remote_attempt_first_failures_no_delete BEFORE DELETE ON remote_attempt_first_failures
 BEGIN SELECT RAISE(ABORT, 'first failure is immutable'); END;
+`,
+  },
+  {
+    version: 114,
+    sql: `
+CREATE TABLE environment_requeue_operations (
+  id TEXT PRIMARY KEY,
+  environment_id TEXT NOT NULL REFERENCES compute_environments(id),
+  environment_revision INTEGER NOT NULL,
+  targets_json TEXT NOT NULL CHECK (json_valid(targets_json)),
+  created_at TEXT NOT NULL
+);
+CREATE TABLE environment_requeue_items (
+  operation_id TEXT NOT NULL REFERENCES environment_requeue_operations(id),
+  job_id TEXT NOT NULL,
+  attempt INTEGER NOT NULL CHECK (attempt > 0),
+  pull_request_number INTEGER NOT NULL CHECK (typeof(pull_request_number) = 'integer' AND pull_request_number > 0),
+  claim_token TEXT,
+  state TEXT NOT NULL CHECK (state IN ('checking','requeued','excluded')),
+  reason TEXT,
+  evidence_json TEXT CHECK (evidence_json IS NULL OR json_valid(evidence_json)),
+  PRIMARY KEY (operation_id, job_id, attempt)
+);
+CREATE UNIQUE INDEX environment_requeue_pending_attempt ON environment_requeue_items(claim_token)
+  WHERE state = 'checking';
+CREATE INDEX environment_requeue_pending_job ON environment_requeue_items(job_id) WHERE state = 'checking';
+CREATE TRIGGER environment_requeue_no_unproven_queue BEFORE UPDATE OF state, claim_token ON review_jobs
+WHEN NEW.state = 'QUEUED' AND EXISTS (
+  SELECT 1 FROM environment_requeue_items i WHERE i.job_id=OLD.id AND i.state='checking'
+)
+BEGIN SELECT RAISE(ABORT, 'environment requeue attempt is awaiting termination proof'); END;
 `,
   },
 ];

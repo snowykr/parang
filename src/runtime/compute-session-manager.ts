@@ -13,7 +13,12 @@ import {
   computeEnvironmentConfigurationIdentity,
 } from "../storage/compute-environments.js";
 import type { RemoteWorktreeCustody } from "../storage/remote-worktree-custody.js";
-import { assertCheckoutPolicyBlock, type RemoteReviewDrainConvergence } from "../storage/repository-types.js";
+import {
+  assertCheckoutPolicyBlock,
+  type EnvironmentRequeueOperation,
+  type EnvironmentRequeueTarget,
+  type RemoteReviewDrainConvergence,
+} from "../storage/repository-types.js";
 import { parangVersion } from "../version.js";
 import {
   COMPUTE_REQUIRED_CAPABILITIES,
@@ -119,6 +124,23 @@ export interface ComputeSessionManagerOptions {
   readonly readNegativeResult: (claimToken: string) => NegativeReceipt | null;
   readonly recordNegativeResult: (receipt: NegativeReceipt) => boolean;
   readonly cancelUnrestoredAttempt: (jobId: string, claimToken: string) => boolean;
+  readonly listCheckingEnvironmentRequeues?: (
+    limit: number,
+    after?: number,
+  ) => readonly {
+    cursor: number;
+    operationId: string;
+    environmentId: string;
+    jobId: string;
+    attempt: number;
+    claimToken: string;
+  }[];
+  readonly isCheckingEnvironmentRequeue?: (claimToken: string) => boolean;
+  readonly settleEnvironmentRequeue?: (
+    id: string,
+    target: EnvironmentRequeueTarget,
+    proof?: RemoteReviewDrainConvergence,
+  ) => EnvironmentRequeueOperation | null;
   readonly convergeRemoteReviewDrain: (
     proof: RemoteReviewDrainConvergence,
     observedPhase?: Attempt["phase"],
@@ -184,6 +206,11 @@ interface Attempt {
 export class ComputeSessionManager implements RemoteReviewCompute {
   private readonly sessions = new Map<string, Session>();
   private readonly attempts = new Map<string, Attempt>();
+  private checkingRequeues = new Map<
+    string,
+    { operationId: string; environmentId: string; jobId: string; attempt: number; claimToken: string }
+  >();
+  private requeueCursor = 0;
   private readonly sourceWork = new Set<Promise<void>>();
   // An unresolved local writer outlives its attachment, including session removal,
   // recreation, and transport identity changes. Admission is bound to the stable
@@ -283,6 +310,18 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       }
       if (this.stopped) return;
       const desired = this.options.store.list().filter((environment) => environment.kind === "ssh");
+      const page = this.options.listCheckingEnvironmentRequeues?.(1000, this.requeueCursor) ?? [];
+      this.requeueCursor = page.length === 1000 ? page[page.length - 1]!.cursor : 0;
+      const checking = page.filter((item) => {
+        if (item.environmentId === "local") return false;
+        const operation = this.options.settleEnvironmentRequeue?.(item.operationId, item);
+        return (
+          operation?.items.some(
+            (entry) => entry.jobId === item.jobId && entry.attempt === item.attempt && entry.state === "checking",
+          ) === true
+        );
+      });
+      this.checkingRequeues = new Map(checking.map((item) => [item.claimToken, item]));
       const allReservations = this.options.store.listReservations();
       if (this.awaitingDrainInventory.size > 0) {
         const environmentIds = new Set(desired.map(({ id }) => id));
@@ -298,7 +337,10 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         );
       }
       const reservations = allReservations.filter(
-        (row) => row.state !== "RELEASED" || this.awaitingDrainInventory.has(row.claimToken),
+        (row) =>
+          row.state !== "RELEASED" ||
+          this.awaitingDrainInventory.has(row.claimToken) ||
+          this.isCheckingRequeue(row.claimToken),
       );
       if (this.locallyCancelling.size > 0) {
         const active = new Set<string>();
@@ -315,7 +357,8 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       // Process recovery cannot restore an in-memory validator merely by finding
       // a live lease or SSH peer. Revoke before reconnect, even while offline.
       for (const reservation of allReservations) {
-        if (this.hasLostValidationContext(reservation)) await this.cancelUnrestored(reservation);
+        if (!this.isCheckingRequeue(reservation.claimToken) && this.hasLostValidationContext(reservation))
+          await this.cancelUnrestored(reservation);
       }
       const held = this.options.custody?.listHeld() ?? [];
       const wanted = new Map<string, ComputeEnvironment>();
@@ -481,6 +524,24 @@ export class ComputeSessionManager implements RemoteReviewCompute {
               session!.connecting = false;
             });
         }
+      }
+      for (const item of checking) {
+        const reservation = allReservations.find(
+          (row) =>
+            row.claimToken === item.claimToken && row.jobId === item.jobId && row.environmentId === item.environmentId,
+        );
+        if (!reservation?.descriptorDigest) continue;
+        const session = this.findSession(item.environmentId, item.claimToken);
+        if (!session?.channel || session.hello?.agentId !== reservation.agentId) continue;
+        await session.channel
+          .send({
+            version: 1,
+            type: "cancel",
+            attemptId: item.claimToken,
+            descriptorDigest: reservation.descriptorDigest,
+            reason: "stop",
+          })
+          .catch(() => {});
       }
       for (const [attemptId, attempt] of this.attempts) {
         if (attempt.settled) {
@@ -965,6 +1026,9 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       !this.options.readOrphanResult(row.claimToken)
     );
   }
+  private isCheckingRequeue(claimToken: string): boolean {
+    return this.checkingRequeues.has(claimToken) || this.options.isCheckingEnvironmentRequeue?.(claimToken) === true;
+  }
   private async reconcile(
     session: Session,
     probeQuarantine = false,
@@ -981,14 +1045,14 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     // The resident appends unrequested occupied attempts to the same bounded reply.
     // Leave room for all of them when adding optional RELEASED follow-ups.
     const remaining = physicalHeadroom - MAX_RESIDENT_ORPHANS;
-    if (remaining > 0 && this.awaitingDrainInventory.size > 0) {
+    if (remaining > 0 && (this.awaitingDrainInventory.size > 0 || this.checkingRequeues.size > 0)) {
       const followups = rows.filter(
         (row) =>
           row.state === "RELEASED" &&
           row.descriptorDigest !== null &&
-          this.awaitingDrainInventory.has(row.claimToken) &&
-          this.key(row.environmentId, row.configuration) === session.key &&
-          this.needsDrainInventory(row),
+          (this.checkingRequeues.has(row.claimToken) ||
+            (this.awaitingDrainInventory.has(row.claimToken) && this.needsDrainInventory(row))) &&
+          this.key(row.environmentId, row.configuration) === session.key,
       );
       // Optional no-result checks must never displace protection for a physical
       // reservation. Rotate oversubscribed follow-ups in claim order.
@@ -1155,6 +1219,19 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         }
         continue;
       }
+      if (this.isCheckingRequeue(reservation.claimToken)) {
+        reconciled = false;
+        if (remote.state === "unknown") await this.cancelUnknown(session, reservation);
+        else
+          await channel.send({
+            version: 1,
+            type: "cancel",
+            attemptId: reservation.claimToken,
+            descriptorDigest: reservation.descriptorDigest!,
+            reason: "stop",
+          });
+        continue;
+      }
       // A snapshot can predate a live drained ACK. Never resurrect occupancy.
       if (reservation.state === "RELEASED") continue;
       const task = this.validationTask(reservation);
@@ -1316,6 +1393,36 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     }
     const task = this.validationTask(reservation);
     const delivery = this.attempts.get(reservation.claimToken)?.completedDelivery;
+    if (this.isCheckingRequeue(reservation.claimToken)) {
+      const item = this.checkingRequeues.get(reservation.claimToken);
+      if (
+        !item ||
+        !receipt ||
+        !noResult ||
+        !admissionReceipt?.closedNoResult ||
+        delivery ||
+        session.pendingOrphanResults.has(reservation.claimToken)
+      )
+        return false;
+      const operation = this.options.settleEnvironmentRequeue?.(item.operationId, item, {
+        ...receipt,
+        claimToken: reservation.claimToken,
+        jobId: reservation.jobId,
+        noResult: true,
+        admissionReceipt,
+      });
+      const state = operation?.items.find(
+        (entry) => entry.jobId === item.jobId && entry.attempt === item.attempt,
+      )?.state;
+      if (state !== "requeued") return false;
+      this.checkingRequeues.delete(reservation.claimToken);
+      if (task && !task.settled) {
+        this.retireAttempt(task, "operator_requeue");
+        task.abort.abort();
+        task.reject(new Error("Remote attempt stopped for operator requeue"));
+      }
+      return true;
+    }
     const converged =
       !this.stopped &&
       !(
@@ -1494,6 +1601,18 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       delete task.disconnectedAt;
     }
     if (message.type === "heartbeat" && message.agentIncarnation === session.hello.agentIncarnation) {
+      if (this.isCheckingRequeue(reservation.claimToken)) {
+        void channel
+          .send({
+            version: 1,
+            type: "cancel",
+            attemptId: reservation.claimToken,
+            descriptorDigest: reservation.descriptorDigest!,
+            reason: "stop",
+          })
+          .catch(() => {});
+        return;
+      }
       if (reservation.state === "CANCELLING" || reservation.state === "RELEASED") {
         void this.cancel(message.attemptId, "claim_revoked").catch(() => {});
         return;
@@ -1636,7 +1755,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     );
   }
   private async cancelUnrestored(reservation: ComputeReservation, send = true): Promise<void> {
-    if (this.stopped) return;
+    if (this.stopped || this.isCheckingRequeue(reservation.claimToken)) return;
     if (this.hasLostValidationContext(reservation)) {
       if (this.options.cancelUnrestoredAttempt(reservation.jobId, reservation.claimToken))
         this.options.logAttemptEvent?.("compute_attempt_context_unavailable", {

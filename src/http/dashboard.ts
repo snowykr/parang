@@ -177,6 +177,18 @@ export interface DashboardControl {
   readonly dismissStopped?: (jobId: string, stopToken: string) => "dismissed" | "not_found" | "conflict";
   readonly listComputeEnvironments?: () => DashboardComputeEnvironmentList | Promise<DashboardComputeEnvironmentList>;
   readonly mutateComputeEnvironment?: (mutation: ComputeEnvironmentMutation) => unknown | Promise<unknown>;
+  readonly listEnvironmentRequeueTargets?: (
+    environmentId: string,
+  ) => readonly { jobId: string; attempt: number; pullRequestNumber: number }[];
+  readonly listEnvironmentRequeues?: (
+    environmentId: string,
+  ) => readonly import("../storage/repository-types.js").EnvironmentRequeueOperation[];
+  readonly beginEnvironmentRequeue?: (
+    id: string,
+    environmentId: string,
+    revision: number,
+    targets: readonly { jobId: string; attempt: number; pullRequestNumber: number }[],
+  ) => import("../storage/repository-types.js").EnvironmentRequeueOperation;
   readonly submitReview?: (pullRequestUrl: string) => Promise<DashboardReviewResult> | DashboardReviewResult;
   readonly repositories?: DashboardRepositories;
   readonly sessions?: DashboardSessions;
@@ -629,6 +641,23 @@ ${dashboardEnvironmentsScript}
 ${dashboardAppearanceScript}
 ${dashboardBootScript}</script></body></html>`;
 }
+function projectEnvironmentRequeue(operation: import("../storage/repository-types.js").EnvironmentRequeueOperation) {
+  return {
+    id: operation.id,
+    environmentId: operation.environmentId,
+    environmentRevision: operation.environmentRevision,
+    items: operation.items.map(({ jobId, attempt, pullRequestNumber, state, reason }) => ({
+      jobId,
+      attempt,
+      pullRequestNumber,
+      state,
+      reason:
+        reason === null || reason === "stale_or_publication_owned" || reason === "completed_or_publication_owned"
+          ? reason
+          : "other",
+    })),
+  };
+}
 export function createDashboardHandler(options: DashboardHandlerOptions): DashboardHandler {
   const suppliedAuth =
     options.auth ??
@@ -658,6 +687,78 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
       // Only this route carries the version: the shared status operation keeps its shape.
       const status = options.controls.status();
       return json(version === undefined ? status : { ...status, version });
+    }
+    if (path === "/dashboard/api/environment-requeue") {
+      if (request.method !== "GET" && request.method !== "POST") return apiMethodNotAllowed("GET, POST");
+      if (!sameOrigin(request)) return json({ error: "Origin is not allowed" }, 403);
+      const controls = options.controls;
+      if (
+        !controls.listEnvironmentRequeueTargets ||
+        !controls.listEnvironmentRequeues ||
+        !controls.beginEnvironmentRequeue
+      )
+        return json({ error: "environment_adapter_unavailable" }, 503);
+      if (request.method === "GET") {
+        const id = url.searchParams.get("environmentId");
+        if (!id || id.length > 255) return json({ error: "Invalid environment" }, 400);
+        try {
+          return json({
+            targets: controls
+              .listEnvironmentRequeueTargets(id)
+              .map(({ jobId, attempt, pullRequestNumber }) => ({ jobId, attempt, pullRequestNumber })),
+            operations: controls.listEnvironmentRequeues(id).map(projectEnvironmentRequeue),
+          });
+        } catch {
+          return json({ error: "Unable to read requeue operations" }, 503);
+        }
+      }
+      const body = (await readJson(request, maximum)) as Record<string, unknown> | null;
+      if (
+        !body ||
+        Object.keys(body).sort().join(",") !== "environmentId,id,revision,targets" ||
+        typeof body.id !== "string" ||
+        !body.id ||
+        body.id.length > 255 ||
+        typeof body.environmentId !== "string" ||
+        !body.environmentId ||
+        body.environmentId.length > 255 ||
+        !Number.isSafeInteger(body.revision) ||
+        (body.revision as number) < 1 ||
+        !Array.isArray(body.targets) ||
+        body.targets.length > 1000 ||
+        body.targets.some(
+          (target: unknown) =>
+            !target ||
+            typeof target !== "object" ||
+            Object.keys(target).sort().join(",") !== "attempt,jobId,pullRequestNumber" ||
+            typeof (target as { jobId?: unknown }).jobId !== "string" ||
+            !(target as { jobId: string }).jobId ||
+            (target as { jobId: string }).jobId.length > 255 ||
+            !Number.isSafeInteger((target as { attempt?: unknown }).attempt) ||
+            (target as { attempt: number }).attempt < 1 ||
+            !Number.isSafeInteger((target as { pullRequestNumber?: unknown }).pullRequestNumber) ||
+            (target as { pullRequestNumber: number }).pullRequestNumber < 1,
+        )
+      )
+        return json({ error: "Invalid requeue confirmation" }, 400);
+      try {
+        return json(
+          projectEnvironmentRequeue(
+            controls.beginEnvironmentRequeue(body.id, body.environmentId, body.revision as number, body.targets),
+          ),
+          202,
+        );
+      } catch (error) {
+        return error instanceof TypeError
+          ? json(
+              {
+                error: "The confirmation is stale or conflicts with an existing operation",
+                code: "environment_requeue_rejected",
+              },
+              409,
+            )
+          : json({ error: "Unable to start requeue operation" }, 503);
+      }
     }
     if (path === "/dashboard/api/environments") {
       if (request.method !== "GET" && request.method !== "POST") return apiMethodNotAllowed("GET, POST");

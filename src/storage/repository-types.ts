@@ -3,6 +3,33 @@ import { redactCredentialMaterial } from "../review/renderer.js";
 
 export type Provider = "github";
 
+export interface EnvironmentRequeueTarget {
+  readonly jobId: string;
+  readonly attempt: number;
+}
+
+export interface EnvironmentRequeueConfirmationTarget extends EnvironmentRequeueTarget {
+  readonly pullRequestNumber: number;
+}
+
+export interface LocalReviewDrainConvergence {
+  readonly kind: "local_supervisor_drained";
+  readonly jobId: string;
+  readonly claimToken: string;
+  readonly workspaceRoot: string;
+  readonly checkoutName: string;
+}
+
+export interface EnvironmentRequeueOperation {
+  readonly id: string;
+  readonly environmentId: string;
+  readonly environmentRevision: number;
+  readonly items: readonly (EnvironmentRequeueConfirmationTarget & {
+    readonly state: "checking" | "requeued" | "excluded";
+    readonly reason: string | null;
+  })[];
+}
+
 /** Stable implicit request identity, not an event timestamp or a sortable time. */
 export function makeAutoSelfReviewEpoch(identity: {
   readonly host: string;

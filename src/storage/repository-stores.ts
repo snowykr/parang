@@ -2802,6 +2802,8 @@ export class Repositories extends RepositoryWork {
         .query<{ id: string }, [string]>(`SELECT stale.id
         FROM review_jobs AS stale
         WHERE stale.state = 'RUNNING' AND NOT EXISTS (
+          SELECT 1 FROM environment_requeue_items pending WHERE pending.job_id=stale.id AND pending.state='checking'
+        ) AND NOT EXISTS (
           SELECT 1 FROM action_reservations AS actions WHERE actions.owner_job_id = stale.id
             AND actions.owner_job_epoch = stale.evidence_epoch
             AND actions.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED','ABSENT')
@@ -2821,7 +2823,7 @@ export class Repositories extends RepositoryWork {
         .query(`UPDATE review_jobs SET state = 'FAILED', finished_at = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL, error = ?, completion_code = 'publication_reconciliation' WHERE state = 'RUNNING' AND EXISTS (
         SELECT 1 FROM action_reservations AS actions WHERE actions.owner_job_id = review_jobs.id
           AND actions.owner_job_epoch = review_jobs.evidence_epoch AND actions.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED','ABSENT')
-      ) AND (${leaseCondition})`)
+      ) AND NOT EXISTS (SELECT 1 FROM environment_requeue_items pending WHERE pending.job_id=review_jobs.id AND pending.state='checking') AND (${leaseCondition})`)
         .run(at, "publication_reconciliation", ...leaseParameters);
       this.database.sqlite
         .query(
@@ -2847,7 +2849,8 @@ export class Repositories extends RepositoryWork {
         >(`SELECT j.id,j.claim_token,r.environment_id,r.state AS reservation_state,r.configuration_revision,r.agent_incarnation,
           r.descriptor_digest, (${undispatchedRemoteReservationSql("r")}) AS undispatched
         FROM review_jobs j LEFT JOIN compute_environment_reservations r ON r.claim_token=j.claim_token AND r.job_id=j.id
-        WHERE j.state='RUNNING' AND (j.lease_expires_at IS NULL OR j.lease_expires_at<=?)`)
+        WHERE j.state='RUNNING' AND (j.lease_expires_at IS NULL OR j.lease_expires_at<=?)
+          AND NOT EXISTS (SELECT 1 FROM environment_requeue_items pending WHERE pending.job_id=j.id AND pending.state='checking')`)
         .all(at);
       let resumedReviewJobs = 0;
       for (const job of recoverable) {
@@ -2935,7 +2938,7 @@ export class Repositories extends RepositoryWork {
       this.releaseUndispatchedComputeReservations(at);
       this.database.sqlite
         .query(
-          `UPDATE review_runs SET state = 'FAILED', finished_at = ?, error = ?, detail_json = ?, outcome_kind = 'retryable_lane_runtime_failure', outcome_code = 'runtime_recovery', phase = 'controller' WHERE state = 'RUNNING' AND job_id IN (SELECT id FROM review_jobs WHERE state = 'RUNNING' AND (${leaseCondition}))`,
+          `UPDATE review_runs SET state = 'FAILED', finished_at = ?, error = ?, detail_json = ?, outcome_kind = 'retryable_lane_runtime_failure', outcome_code = 'runtime_recovery', phase = 'controller' WHERE state = 'RUNNING' AND job_id IN (SELECT id FROM review_jobs WHERE state = 'RUNNING' AND (${leaseCondition}) AND NOT EXISTS (SELECT 1 FROM environment_requeue_items pending WHERE pending.job_id=review_jobs.id AND pending.state='checking'))`,
         )
         .run(
           at,
@@ -2944,12 +2947,14 @@ export class Repositories extends RepositoryWork {
           ...leaseParameters,
         );
       const abandoned = this.database.sqlite
-        .query<{ id: string }, string[]>(`SELECT id FROM review_jobs WHERE state = 'RUNNING' AND (${leaseCondition})`)
+        .query<{ id: string }, string[]>(
+          `SELECT id FROM review_jobs WHERE state = 'RUNNING' AND (${leaseCondition}) AND NOT EXISTS (SELECT 1 FROM environment_requeue_items pending WHERE pending.job_id=review_jobs.id AND pending.state='checking')`,
+        )
         .all(...leaseParameters);
       const recoveredReviewJobs =
         this.database.sqlite
           .query<{ id: string }, string[]>(
-            `UPDATE review_jobs SET state = 'FAILED', finished_at = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL, error = 'runtime_recovery', completion_code = 'runtime_recovery' WHERE state = 'RUNNING' AND (${leaseCondition}) RETURNING id`,
+            `UPDATE review_jobs SET state = 'FAILED', finished_at = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL, error = 'runtime_recovery', completion_code = 'runtime_recovery' WHERE state = 'RUNNING' AND (${leaseCondition}) AND NOT EXISTS (SELECT 1 FROM environment_requeue_items pending WHERE pending.job_id=review_jobs.id AND pending.state='checking') RETURNING id`,
           )
           .all(at, ...leaseParameters).length + resumedReviewJobs;
       for (const job of abandoned) this.notifyReviewFailed(job.id, "runtime_recovery", at);

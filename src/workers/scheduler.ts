@@ -58,6 +58,9 @@ export async function runOneReview(
       }
     }
   } catch (error) {
+    // The operator requeue owns this exact physical attempt until evidence
+    // settles it; generic cancellation would discard the claim prematurely.
+    if (repositories.isCheckingEnvironmentRequeue(job.claimToken)) return true;
     if (
       job.preparationDeadline !== undefined &&
       error instanceof RemoteReviewPreparationError &&

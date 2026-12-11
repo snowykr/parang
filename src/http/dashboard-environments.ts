@@ -419,7 +419,66 @@ function renderEnvironment(row,hold){
   }
   form.append(actions);editor.append(form);card.append(draft,editor);
   const feedback=environmentFeedback(card);
+  const requeueSection=document.createElement('section');requeueSection.className='worker-requeue';
+  const requeueButton=document.createElement('button');requeueButton.type='button';requeueButton.className='btn btn-danger';
+  requeueButton.dataset.workerAction='stop-requeue';requeueButton.textContent='Stop and requeue reviews';
+  const requeueResults=document.createElement('div');requeueResults.setAttribute('role','status');
+  const requeueMessage=document.createElement('p');requeueMessage.className='inline-message';requeueMessage.setAttribute('role','status');requeueMessage.hidden=true;
+  requeueSection.append(requeueButton,requeueMessage,requeueResults);card.append(requeueSection);
   let live=row,testConnection,retry,approve,remove,confirmCapacity,localConfirmation=false,confirming=false,edits=0,lastContact;
+  let requeueBusy=false,requeueRefreshing=false;
+  const requeueKey='parang.environment-requeue.'+row.id;
+  const requeueUrl='/dashboard/api/environment-requeue?environmentId='+encodeURIComponent(row.id);
+  function clearMatchingRequeue(id){
+    const current=localStorage.getItem(requeueKey);
+    if(current&&JSON.parse(current).id===id)localStorage.removeItem(requeueKey);
+  }
+  async function submitRequeue(request){
+    try{
+      await call('/dashboard/api/environment-requeue',jsonOptions(request));
+      clearMatchingRequeue(request.id);
+    }catch(error){
+      if(error.status===409&&error.code==='environment_requeue_rejected')clearMatchingRequeue(request.id);
+      throw error;
+    }
+  }
+  function showRequeueOperations(operations){
+    requeueResults.replaceChildren();
+    for(const operation of operations){
+      const group=document.createElement('div'),heading=document.createElement('strong'),list=document.createElement('ul');
+      heading.textContent='Operation '+operation.id;group.append(heading,list);
+      for(const item of operation.items){const entry=document.createElement('li');entry.textContent='PR #'+item.pullRequestNumber+' · '+item.jobId+' · attempt '+item.attempt+': '+item.state+(item.reason?' ('+item.reason+')':'');list.append(entry);}
+      requeueResults.append(group);
+    }
+  }
+  async function refreshRequeues(){
+    if(requeueRefreshing||requeueBusy)return;
+    requeueRefreshing=true;
+    try{
+      const pending=localStorage.getItem(requeueKey);
+      if(pending)await submitRequeue(JSON.parse(pending));
+      const data=await call(requeueUrl,{method:'GET'});showRequeueOperations(data.operations);
+    }catch(error){environmentMessage(requeueMessage,'Requeue status unavailable: '+error.message,true);}
+    finally{requeueRefreshing=false;if(live)updateStatus(live);}
+  }
+  requeueButton.onclick=async()=>{
+    if(!live||live.enabled||hasStaleSettings()||requeueBusy||requeueRefreshing||localStorage.getItem(requeueKey)||confirming)return;
+    requeueBusy=true;requeueButton.disabled=true;environmentMessage(requeueMessage,'');
+    try{
+      const revision=live.revision,label=live.label;
+      const snapshot=await call(requeueUrl,{method:'GET'});
+      if(!live||live.enabled||live.revision!==revision||hasStaleSettings())throw new Error('Worker settings changed. Reload before confirming.');
+      if(!snapshot.targets.length){environmentMessage(feedback,'No running reviews to stop.');return;}
+      const targets=snapshot.targets.map(({jobId,attempt,pullRequestNumber})=>({jobId,attempt,pullRequestNumber}));
+      const descriptions=snapshot.targets.map(target=>'PR #'+target.pullRequestNumber+' · '+target.jobId+' · attempt '+target.attempt).join('\\n');
+      if(!await confirmWorkerAction(requeueButton,{title:'Stop and requeue reviews on '+label+'?',copy:'Progress will be lost. Only these exact attempts are included:\\n'+descriptions,confirmLabel:'Stop and requeue'}))return;
+      if(!live||live.enabled||live.revision!==revision||hasStaleSettings())throw new Error('Worker settings changed. Reload before confirming.');
+      const request={id:crypto.randomUUID(),environmentId:row.id,revision,targets};
+      localStorage.setItem(requeueKey,JSON.stringify(request));
+      await submitRequeue(request);
+    }catch(error){environmentMessage(requeueMessage,'Requeue request: '+error.message,true);}
+    finally{requeueBusy=false;if(live)updateStatus(live);if(!localStorage.getItem(requeueKey))void refreshRequeues();}
+  };
   const occupied=()=>live.running+live.reserved+live.unresolved;
   let settingsConflict=false;
   const hasStaleSettings=()=>live!==null&&(settingsConflict||live.revision!==row.revision);
@@ -480,6 +539,7 @@ function renderEnvironment(row,hold){
       availability(confirmCapacity,stale||!localConfirmation,!localConfirmation);
       availability(resume,false,!localConfirmation&&!resume.checked,resumeLabel);
     }
+    availability(requeueButton,stale||requeueBusy||requeueRefreshing||!!localStorage.getItem(requeueKey)||environmentPending.has(row.id),live.enabled);
     syncAdmission();
   }
   function syncDraft(){
@@ -592,7 +652,7 @@ function renderEnvironment(row,hold){
     live=null;environmentReloads.delete(row.id);
     environmentMessage(staleSettings,'');
     environmentMessage(feedback,'Worker removed. Settings are shown for reference only.');
-    capacity.hidden=true;stamp.hidden=true;
+    capacity.hidden=true;stamp.hidden=true;requeueButton.hidden=true;requeueButton.disabled=true;
     for(const node of [diagnostic,pinned,candidate])showNote(node,'');
     status.textContent='Removed';status.className='badge tone-neutral';
     if(!draft.hidden)draft.textContent='Unsaved draft retained. This worker no longer exists.';
@@ -627,7 +687,7 @@ function renderEnvironment(row,hold){
     updateStatus(current);
   }
   update(row,hold,false);
-  return {card,update,markRemoved,syncAdmission,markSettingsConflict(){settingsConflict=true;updateStatus(live);},
+  return {card,update,markRemoved,syncAdmission,refreshRequeues,markSettingsConflict(){settingsConflict=true;updateStatus(live);},
     get confirming(){return confirming;},get removed(){return !live;}};
 }
 function renderEnvironments(value,activeId){
@@ -668,6 +728,7 @@ async function refreshEnvironments(force=false,activeId){
     const message=$('environment-message');
     if(message.classList.contains('error'))environmentMessage(message,'');
     renderEnvironments(value,activeId);
+    for(const record of environmentCards.values())if(!record.removed)void record.refreshRequeues();
   }catch(error){
     if(sequence!==environmentSequence)return;
     $('environment-summary').textContent='Review capacity unavailable';

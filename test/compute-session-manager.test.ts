@@ -5967,3 +5967,143 @@ test("bounded channel reserves control priority over queued source bytes", async
   expect((await Promise.all(overflow)).includes("bounded")).toBe(true);
   await channel.close();
 });
+
+test("operator requeue explicitly cancels and waits for original closed-no-result journal evidence", async () => {
+  const registry = new RegistryFixture();
+  registry.environment = { ...registry.environment, enabled: false };
+  registry.reserve("attempt", "RUNNING", descriptorDigest);
+  let settled = false;
+  let closed = false;
+  let cancellations = 0;
+  const target = {
+    cursor: 1,
+    operationId: "operation",
+    environmentId: "remote",
+    jobId: "job",
+    attempt: 1,
+    claimToken: "attempt",
+  };
+  const operation = () => ({
+    id: "operation",
+    environmentId: "remote",
+    environmentRevision: 2,
+    items: [
+      {
+        jobId: "job",
+        attempt: 1,
+        pullRequestNumber: 1,
+        state: settled ? ("requeued" as const) : ("checking" as const),
+        reason: null,
+      },
+    ],
+  });
+  const f = fixture({
+    registry,
+    hello: { ...hello, capabilities: [...hello.capabilities, "admission-fence-v1"] },
+    options: {
+      listCheckingEnvironmentRequeues: () => (settled ? [] : [target]),
+      isCheckingEnvironmentRequeue: () => !settled,
+      settleEnvironmentRequeue: (_id, _target, proof) => {
+        if (proof?.admissionReceipt?.closedNoResult) settled = true;
+        return operation();
+      },
+      cancelUnrestoredAttempt: () => {
+        throw new Error("must not discard original claim");
+      },
+      livenessTimeoutMs: 200,
+    },
+    onMessage: (message, transport) => {
+      if (message.type === "cancel") cancellations++;
+      if (message.type === "reconcile")
+        transport.emit({
+          version: 1,
+          type: "reconcile_ack",
+          attempts: message.attempts.map((item) => ({
+            ...item,
+            state: "drained",
+            resultDigest: null,
+            drainReceipt: {
+              ...item,
+              environmentId: "remote",
+              agentId: "agent",
+              agentIncarnation: "incarnation",
+              evidence: "supervisor_drained",
+            },
+            admissionReceipt: {
+              ...item,
+              environmentId: "remote",
+              agentId: "agent",
+              agentIncarnation: "incarnation",
+              decision: "admitted",
+              closedNoResult: closed,
+            },
+          })),
+        });
+    },
+  });
+  await f.manager.poll();
+  await until(() => f.transports[0]?.messages.some((message) => message.type === "reconcile") === true);
+  await f.manager.poll();
+  expect(cancellations).toBeGreaterThan(0);
+  expect(settled).toBe(false);
+  expect(registry.reservations[0]?.state).toBe("RUNNING");
+  closed = true;
+  await Bun.sleep(120);
+  await f.manager.poll();
+  await until(() => settled);
+});
+
+test("admitted no-result closure requires exact durable original drain and fences late results", async () => {
+  const f = await runningAttempt();
+  const start = f.transports[0]!.messages.find((message) => message.type === "start");
+  if (start?.type !== "start") throw new Error("missing descriptor");
+  const root = await mkdtemp(join(tmpdir(), "parang-requeue-journal-"));
+  roots.push(root);
+  await chmod(root, 0o700);
+  const journal = new ReviewAgentJournal(join(root, "journal.sqlite"));
+  const id = start.descriptor.attemptId;
+  const digest = start.descriptorDigest;
+  try {
+    journal.start(start.descriptor, 3, Date.now(), "agent");
+    journal.closeDrainedNoResult(id, digest, "agent");
+    expect(
+      journal.reconcile([{ attemptId: id, descriptorDigest: digest }]).attempts[0]?.admissionReceipt?.closedNoResult,
+    ).toBe(false);
+    journal.markDrained(
+      id,
+      digest,
+      { waitpidEchild: true, outputEof: true },
+      {
+        attemptId: id,
+        descriptorDigest: digest,
+        environmentId: "remote",
+        agentId: "agent",
+        agentIncarnation: "incarnation",
+        evidence: "supervisor_drained",
+      },
+    );
+    journal.closeDrainedNoResult(id, digest, "other-agent");
+    expect(
+      journal.reconcile([{ attemptId: id, descriptorDigest: digest }]).attempts[0]?.admissionReceipt?.closedNoResult,
+    ).toBe(false);
+    journal.closeDrainedNoResult(id, digest, "agent");
+    const snapshot = journal.reconcile([{ attemptId: id, descriptorDigest: digest }]);
+    expect(snapshot.attempts[0]?.admissionReceipt?.closedNoResult).toBe(true);
+    expect(() => encodeReviewAgentFrame(snapshot)).not.toThrow();
+    expect(() =>
+      journal.recordResult({
+        version: 1,
+        type: "result",
+        attemptId: id,
+        descriptorDigest: digest,
+        agentIncarnation: "incarnation",
+        result,
+        resultDigest: reviewAgentResultDigest(result),
+      }),
+    ).toThrow();
+  } finally {
+    journal.close();
+    f.abort.abort();
+    await f.completion.catch(() => {});
+  }
+});

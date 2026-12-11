@@ -36,6 +36,14 @@ with `parang repo ...` and `parang env ...` on the host (with
 file still has `[[repositories]]` or `maxConcurrentReviews`, the daemon logs a
 warning and ignores them; the dashboard's repository list (or
 `parang repo list --json`) shows what the database holds.
+### Stop and requeue work on a disabled worker
+
+In dashboard **Overview → Manage workers**, disable the worker with its admission switch. This alone prevents new admissions; it neither stops nor requeues running work. For an explicit stop, choose **Stop and requeue reviews** on the disabled worker. The confirmation lists the snapshot of PRs, jobs and exact attempts and warns that progress will be lost. Confirm **Stop and requeue** only after checking the list; cancelling sends no requeue request. Later or unlisted attempts are not included. Reload changed settings before trying again; an empty target list does not open a confirmation.
+
+Check the worker card's operation results per attempt. `checking` means recovery is still pending, not that it was requeued; `excluded` means it was not requeued, including when it became stale or a result or publication owns it; `requeued` means the job returned to the queue. The operation and its recovery are durable, but an attempt can remain checking while required termination and result evidence is unavailable. A lost claim or connection alone is not evidence of physical exit. Do not assume immediate reassignment, execution or publication after requeue: normal scheduling and safeguards still apply. This explicit worker-wide operation is not the ordinary individual-review **Retry**, which requests a fresh attempt at the PR's current head and refuses queued or running reviews.
+
+### Notifications
+
 Notification targets come from `parang.env` (`PARANG_DISCORD_WEBHOOK_URL`,
 `PARANG_SLACK_WEBHOOK_URL`, `PARANG_TELEGRAM_BOT_TOKEN` with
 `PARANG_TELEGRAM_CHAT_ID`); a `[notifications]` table in the file is ignored with

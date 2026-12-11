@@ -486,7 +486,22 @@ export class ReviewAgentJournal {
           if (receipt && receipt.descriptorDigest !== descriptorDigest)
             throw new ReviewAgentJournalError("identity_conflict", "Unknown fence descriptor conflicts");
           return receipt
-            ? { attemptId, descriptorDigest, state: "drained" as const, resultDigest: null, drainReceipt: receipt }
+            ? {
+                attemptId,
+                descriptorDigest,
+                state: "drained" as const,
+                resultDigest: null,
+                drainReceipt: receipt,
+                admissionReceipt: {
+                  attemptId,
+                  descriptorDigest,
+                  environmentId: receipt.environmentId,
+                  agentId: receipt.agentId,
+                  agentIncarnation: receipt.agentIncarnation,
+                  decision: "never_admit" as const,
+                  closedNoResult: true,
+                },
+              }
             : { attemptId, descriptorDigest, state: "unknown" as const, resultDigest: null };
         }
         this.require(attemptId, descriptorDigest);
@@ -606,6 +621,32 @@ export class ReviewAgentJournal {
     });
   }
 
+  /** Close an admitted attempt only after its original typed drain and result journal are durable. */
+  closeDrainedNoResult(attemptId: string, descriptorDigest: string, agentId: string): void {
+    this.transaction(() => {
+      const row = this.require(attemptId, descriptorDigest);
+      const decision = this.sqlite
+        .query<{ agent_id: string; decision: string }, [string]>(
+          "SELECT agent_id,decision FROM agent_admission_decisions WHERE attempt_id=?",
+        )
+        .get(attemptId);
+      const stored = this.sqlite
+        .query<{ receipt_json: string }, [string]>("SELECT receipt_json FROM agent_drain_receipts WHERE attempt_id=?")
+        .get(attemptId);
+      if (
+        row.state !== "drained" ||
+        row.result_digest !== null ||
+        !stored ||
+        decision?.decision !== "admitted" ||
+        decision.agent_id !== agentId
+      )
+        return;
+      const receipt = parseReviewAgentDrainReceipt(JSON.parse(stored.receipt_json));
+      if (receipt.agentId !== agentId || receipt.evidence !== "supervisor_drained") return;
+      this.sqlite.query("UPDATE agent_admission_decisions SET closed_no_result=1 WHERE attempt_id=?").run(attemptId);
+    });
+  }
+
   heartbeat(message: HeartbeatMessage): ReviewAgentAttempt {
     parseReviewAgentMessage(message);
     return this.transaction(() => {
@@ -643,10 +684,12 @@ export class ReviewAgentJournal {
       )
         throw new ReviewAgentJournalError("state", "Result exceeds the attempt's admitted output budget");
       const decision = this.sqlite
-        .query<{ decision: string }, [string]>("SELECT decision FROM agent_admission_decisions WHERE attempt_id=?")
+        .query<{ decision: string; closed_no_result: number }, [string]>(
+          "SELECT decision,closed_no_result FROM agent_admission_decisions WHERE attempt_id=?",
+        )
         .get(message.attemptId);
-      if (decision?.decision === "never_admit")
-        throw new ReviewAgentJournalError("state", "Result cannot be retained after never-admit fence");
+      if (decision?.decision === "never_admit" || decision?.closed_no_result === 1)
+        throw new ReviewAgentJournalError("state", "Result cannot be retained after no-result closure");
       if (row.result_digest !== null) {
         if (row.result_digest !== message.resultDigest)
           throw new ReviewAgentJournalError("result_conflict", "Attempt result conflicts with durable result");

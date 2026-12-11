@@ -268,6 +268,10 @@ export function createDashboardControls(
       repositories.dismissCompletedCard(repositoryId, pullRequestNumber, headSha),
     dismissStopped: (jobId, stopToken) => repositories.dismissStoppedCard(jobId, stopToken),
     ...createEnvironmentControls(repositories.computeEnvironments),
+    listEnvironmentRequeueTargets: (environmentId) => repositories.listEnvironmentRequeueTargets(environmentId),
+    listEnvironmentRequeues: (environmentId) => repositories.listEnvironmentRequeues(environmentId),
+    beginEnvironmentRequeue: (id, environmentId, revision, targets) =>
+      repositories.beginEnvironmentRequeue(id, environmentId, revision, targets),
     submitReview: async (pullRequestUrl: string) => {
       const result = await requestManualReview(repositories, repositoryLifecycle, ingress, pullRequestUrl, "dashboard");
       return {

@@ -178,6 +178,8 @@ export function startReviewWorkerLifecycle(
                     }
                     const heartbeat = setInterval(() => {
                       try {
+                        if (local && repositories.isCheckingEnvironmentRequeue(job.claimToken!))
+                          runtime.abortReviewJob?.(job.claimToken!, "environment requeue requested");
                         // The remote session manager renews only on authenticated
                         // per-attempt supervisor evidence. This timer never does.
                         const outcome = renew();
@@ -205,7 +207,7 @@ export function startReviewWorkerLifecycle(
                       clearInterval(heartbeat);
                       // Local execution resolves/rejects only after supervised
                       // drain; remote settlement is not physical exit evidence.
-                      if (local && !job.publicationOnly)
+                      if (local && !job.publicationOnly && !repositories.isCheckingEnvironmentRequeue(job.claimToken))
                         repositories.computeEnvironments.releaseReservation(job.claimToken, "drained");
                     }
                   });

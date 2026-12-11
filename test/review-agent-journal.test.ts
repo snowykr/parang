@@ -114,10 +114,78 @@ test("closed admission receipts require exact matching drain and no retained res
     parseReviewAgentMessage(frame({ ...entry, drainReceipt: { ...entry.drainReceipt, agentId: "other" } })),
   ).toThrow();
   expect(() => parseReviewAgentMessage(frame({ ...entry, resultDigest: "a".repeat(64) }))).toThrow();
+  const admitted = { ...entry, admissionReceipt: { ...entry.admissionReceipt, decision: "admitted" } };
+  expect(() => parseReviewAgentMessage(frame(admitted))).not.toThrow();
   expect(() =>
-    parseReviewAgentMessage(frame({ ...entry, admissionReceipt: { ...entry.admissionReceipt, decision: "admitted" } })),
+    parseReviewAgentMessage(frame({ ...admitted, drainReceipt: { ...entry.drainReceipt, evidence: "not_started" } })),
   ).toThrow();
   expect(() => parseReviewAgentMessage(frame({ ...entry, state: "unknown" }))).toThrow();
+});
+
+test("admitted no-result closure requires original drain and survives restart", () => {
+  const f = fixture();
+  const d = descriptor();
+  const digest = reviewAttemptDescriptorDigest(d);
+  const identity = { attemptId: d.attemptId, descriptorDigest: digest };
+  try {
+    f.journal.start(d, 1, Date.now(), "agent-1");
+    f.journal.closeDrainedNoResult(d.attemptId, digest, "agent-1");
+    expect(f.journal.reconcile([identity]).attempts[0]?.admissionReceipt?.closedNoResult).toBe(false);
+    f.journal.markDrained(d.attemptId, digest, drain, {
+      ...identity,
+      environmentId: d.environmentId,
+      agentId: "agent-1",
+      agentIncarnation: d.agentIncarnation,
+      evidence: "supervisor_drained",
+    });
+    f.journal.closeDrainedNoResult(d.attemptId, digest, "other");
+    expect(f.journal.reconcile([identity]).attempts[0]?.admissionReceipt?.closedNoResult).toBe(false);
+    f.journal.closeDrainedNoResult(d.attemptId, digest, "agent-1");
+    const reopened = new ReviewAgentJournal(f.path);
+    try {
+      const snapshot = reopened.reconcile([identity]);
+      expect(snapshot.attempts[0]?.admissionReceipt?.closedNoResult).toBe(true);
+      expect(() => parseReviewAgentMessage(snapshot)).not.toThrow();
+      const result = {
+        category: "analysis_process_failed" as const,
+        analysis: null,
+        diagnostic: "",
+        sourceDigest: null,
+        synthesisDigest: null,
+      };
+      expect(() =>
+        reopened.recordResult({
+          version: 1,
+          type: "result",
+          ...identity,
+          agentIncarnation: d.agentIncarnation,
+          result,
+          resultDigest: reviewAgentResultDigest(result),
+        }),
+      ).toThrow();
+    } finally {
+      reopened.close();
+    }
+    const completed = descriptor("completed");
+    const completedDigest = reviewAttemptDescriptorDigest(completed);
+    f.journal.start(completed, 1, Date.now(), "agent-1");
+    f.journal.recordResult(resultMessage(completed));
+    f.journal.markDrained(completed.attemptId, completedDigest, drain, {
+      attemptId: completed.attemptId,
+      descriptorDigest: completedDigest,
+      environmentId: completed.environmentId,
+      agentId: "agent-1",
+      agentIncarnation: completed.agentIncarnation,
+      evidence: "supervisor_drained",
+    });
+    f.journal.closeDrainedNoResult(completed.attemptId, completedDigest, "agent-1");
+    expect(
+      f.journal.reconcile([{ attemptId: completed.attemptId, descriptorDigest: completedDigest }]).attempts[0]
+        ?.admissionReceipt?.closedNoResult,
+    ).toBe(false);
+  } finally {
+    f.cleanup();
+  }
 });
 
 test("admission and never-admit decisions are durable and mutually exclusive", () => {
