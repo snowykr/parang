@@ -1692,6 +1692,7 @@ export class RepositoryWork extends RepositoryLifecycle {
                 AND r.accepted_at IS NULL AND r.result_digest IS NULL AND r.seal_identity_digest IS NULL)
               AND NOT EXISTS (SELECT 1 FROM action_reservations a WHERE a.owner_job_id=review_jobs.id
                 AND a.owner_job_epoch IS review_jobs.evidence_epoch)
+              AND NOT EXISTS (SELECT 1 FROM compute_negative_result_receipts n WHERE n.claim_token=review_jobs.claim_token)
             RETURNING id`)
             .get(timestamp, target.jobId, item.claim_token!, item.claim_token!, item.claim_token!);
           if (retired) {

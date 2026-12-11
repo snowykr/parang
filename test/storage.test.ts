@@ -375,7 +375,7 @@ for (const disposition of ["result", "superseded"] as const) {
   });
 }
 
-for (const ownership of ["validator", "accepted", "sealed", "orphan"] as const) {
+for (const ownership of ["validator", "accepted", "sealed", "negative", "orphan"] as const) {
   test(`remote retained-result drain preserves ${ownership} ownership`, () => {
     const database = new ParangDatabase(":memory:");
     try {
@@ -410,6 +410,18 @@ for (const ownership of ["validator", "accepted", "sealed", "orphan"] as const) 
         database.sqlite
           .query("UPDATE compute_environment_reservations SET accepted_at=?,result_digest=? WHERE claim_token=?")
           .run(timestamp, "b".repeat(64), job.claimToken);
+      if (ownership === "negative") {
+        database.sqlite
+          .query("UPDATE compute_environment_reservations SET started_at=? WHERE claim_token=?")
+          .run(timestamp, job.claimToken);
+        expect(
+          repositories.recordNegativeComputeResult({
+            ...owner,
+            resultDigest: "b".repeat(64),
+            outcome: { kind: "analysis_process_failed", reason: "Remote analysis process failed" },
+          }),
+        ).toBeTrue();
+      }
       if (ownership === "sealed")
         database.sqlite
           .query("UPDATE compute_environment_reservations SET seal_identity_digest=? WHERE claim_token=?")
@@ -428,6 +440,15 @@ for (const ownership of ["validator", "accepted", "sealed", "orphan"] as const) 
       expect(database.sqlite.query("SELECT state FROM review_runs WHERE id=?").get(job.claimToken)).toEqual({
         state: expectedState,
       });
+      if (ownership === "negative") {
+        expect(repositories.readNegativeComputeResult(job.claimToken)?.resultDigest).toBe("b".repeat(64));
+        expect(repositories.readOrphanComputeResult(job.claimToken)).toBeNull();
+        expect(
+          database.sqlite
+            .query("SELECT state FROM compute_environment_reservations WHERE claim_token=?")
+            .get(job.claimToken),
+        ).toEqual({ state: "RELEASED" });
+      }
     } finally {
       database.close();
     }
