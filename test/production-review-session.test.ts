@@ -9988,6 +9988,7 @@ for (const outcome of [
           return job;
         };
         const original = enqueue(firstHead);
+        const realGateway = outcome === "abort-partial" || outcome.startsWith("abort-distinct-error");
         const abortModel = outcome.startsWith("abort-") || outcome === "shutdown-result";
         const modelReady = join(root, "model-ready");
         let sessionStarts = 0;
@@ -10046,6 +10047,18 @@ for (const outcome of [
           },
         } as unknown as GhGateway);
         const runner = createSupervisedCommandRunner(lock.fd, (request) => {
+          if (realGateway && request.command === "gh") {
+            const response = cannedHeldReadResponse(
+              request.args,
+              heldReviewPullRequestJson({ headRefOid: firstHead, baseRefOid: firstHead }),
+            );
+            if (response === undefined) throw new Error(`unexpected supervised GitHub read: ${request.args.join(" ")}`);
+            return {
+              ...request,
+              command: process.execPath,
+              args: ["-e", `process.stdout.write(${JSON.stringify(response)});`],
+            };
+          }
           if (request.command === "git" && request.args[0] === "remote" && request.args[1] === "add")
             return { ...request, args: [...request.args.slice(0, 3), remote] };
           if (request.command.endsWith("bwrap")) {
@@ -10075,7 +10088,7 @@ for (const outcome of [
             PARANG_GJC_AGENT_DIR: agentDir,
             PATH: process.env.PATH,
           },
-          seams: { gateway, remoteObservationIntervalMs: 60_000 },
+          seams: { ...(realGateway ? {} : { gateway }), remoteObservationIntervalMs: 60_000 },
         };
         const runtime = await createProductionReviewWorkerRuntime(options);
         const control = await createProductionControlRuntime(options);
@@ -10083,17 +10096,22 @@ for (const outcome of [
         stop = startReviewWorkerLifecycle(repositories, {
           ...workerRuntime,
           executeReview: async (job, registered) => {
-            const result = await workerRuntime.executeReview(job, registered);
-            if (outcome === "abort-distinct-error-late-confirmation") {
-              const local = repositories.computeEnvironments.get("local")!;
-              const targets = repositories.listEnvironmentRequeueTargets("local");
-              expect(targets).toEqual([{ jobId: job.id, attempt: 1, pullRequestNumber: 7 }]);
-              expect(
-                repositories.beginEnvironmentRequeue("publication-winner", "local", local.revision, targets).items[0]
-                  ?.state,
-              ).toBe("checking");
+            try {
+              return await workerRuntime.executeReview(job, registered);
+            } catch (error) {
+              if (outcome === "abort-distinct-error-late-confirmation") {
+                expect(error).toBeInstanceOf(Error);
+                expect((error as Error).message).toBe("Review terminal evidence was not acknowledged");
+                const local = repositories.computeEnvironments.get("local")!;
+                const targets = repositories.listEnvironmentRequeueTargets("local");
+                expect(targets).toEqual([{ jobId: job.id, attempt: 1, pullRequestNumber: 7 }]);
+                expect(
+                  repositories.beginEnvironmentRequeue("publication-winner", "local", local.revision, targets).items[0]
+                    ?.state,
+                ).toBe("checking");
+              }
+              throw error;
             }
-            return result;
           },
           reviewPollIntervalMs: 10,
           reviewHeartbeatIntervalMs:
@@ -10223,8 +10241,11 @@ for (const outcome of [
             expect(
               database.sqlite.query("SELECT state FROM local_result_handoffs_v1 WHERE job_id=?").get(original.id),
             ).toEqual({ state: "OPEN" });
-            expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(original.id)).toEqual({
-              state: "QUEUED",
+            expect(
+              database.sqlite.query("SELECT state,completion_code FROM review_jobs WHERE id=?").get(original.id),
+            ).toEqual({
+              state: "FAILED",
+              completion_code: "runtime_failure",
             });
             expect(repositories.computeEnvironments.get("local")).toMatchObject({ running: 0, reserved: 0 });
           } else if (outcome === "abort-empty" || outcome === "abort-nonzero-empty") {
@@ -10256,6 +10277,14 @@ for (const outcome of [
                 .length,
             ).toBeGreaterThan(0);
             expect(database.sqlite.query("SELECT * FROM action_reservations").all()).toEqual([]);
+            expect(
+              database.sqlite.query("SELECT state FROM local_command_executions_v1 WHERE state='DRAINED'").all().length,
+            ).toBeGreaterThan(0);
+            expect(
+              database.sqlite
+                .query("SELECT state FROM local_command_executions_v1 WHERE state NOT IN ('DRAINED','NOT_STARTED')")
+                .all(),
+            ).toEqual([]);
             const disabled = repositories.computeEnvironments.get("local")!;
             repositories.computeEnvironments.update("local", disabled.revision, { enabled: true });
             markLocalReady(repositories);
