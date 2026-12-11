@@ -2203,6 +2203,16 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                   ...(fresh.autoSelfReviewHost === undefined ? {} : { autoSelfReviewHost: fresh.autoSelfReviewHost }),
                   source: "webhook",
                 });
+                // Required CI must carry the policy under which it was observed.
+                // Do not turn missing or stale provenance into current authority.
+                if (
+                  requiresPassedCi(repository) &&
+                  (observation.policyDigest === undefined || observation.policyDigest !== current.policyDigest)
+                ) {
+                  if (persistCiObservationSnapshot(repositories, observation) !== undefined)
+                    for (const effect of effects) effect();
+                  return;
+                }
                 const recorded = repositories.recordCiObservationWithAuthority({
                   repositoryId: repository.id,
                   pullRequestNumber: ingressIntent.pullRequestNumber,
@@ -2219,7 +2229,7 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                   identity: {
                     baseSha: observation.baseSha!,
                     reviewConfigId: repository.reviewConfigId!,
-                    ...(observation.policyDigest === undefined ? {} : { policyDigest: observation.policyDigest }),
+                    ...(current.policyDigest === undefined ? {} : { policyDigest: current.policyDigest }),
                     requestEpoch: fresh.requestEpoch,
                     ...(fresh.autoSelfReviewUserId === undefined
                       ? {}
@@ -2230,6 +2240,9 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                     projectionDigest: observation.projectionDigest,
                   },
                   force: true,
+                  ...(observation.ciFingerprint === undefined
+                    ? {}
+                    : { authorizationFingerprint: observation.ciFingerprint }),
                   observationPolicy: observation,
                   descriptionSnapshot: {
                     repositoryId: repository.id,

@@ -121,6 +121,83 @@ const reviewObservationIdentity = (
   ciFingerprint: "f".repeat(64),
 });
 
+test.each([
+  ["PASSED", true, false, true, "current"],
+  ["PASSED", true, false, false, "missing"],
+  ["PASSED", true, false, false, "stale"],
+  ["FAILED", true, false, false, "current"],
+  ["FAILED", false, false, true, "current"],
+  ["PENDING", true, true, false, "current"],
+] as const)("review webhook admission honors %s CI (required=%s, running=%s, expected=%s, policy=%s)", async (status, required, running, expected, policy) => {
+  const database = new ParangDatabase(":memory:");
+  const repositories = new Repositories(database);
+  const baseSha = "b".repeat(40);
+  const stored = { ...repository, externalId: "acme/widget", useWebhook: true, requirePassedCi: required };
+  try {
+    repositories.upsertRepository(stored);
+    markLocalReady(repositories);
+    const { policyDigest, ...identity } = reviewObservationIdentity(
+      stored.id,
+      7,
+      headSha,
+      baseSha,
+      stored.reviewConfigId,
+    );
+    const runtime = {
+      githubLogin: "reviewer",
+      refreshCi: async () => ({
+        repositoryId: stored.id,
+        pullRequestNumber: 7,
+        headSha,
+        status,
+        running,
+        ...identity,
+        ...(policy === "missing" ? {} : { policyDigest: policy === "stale" ? "e".repeat(64) : policyDigest }),
+      }),
+      automaticReviewEligibility: async () => ({
+        requested: true,
+        requestEpoch: "2026-09-03T00:00:00.000Z",
+        requestAuthority: "assignment" as const,
+      }),
+    };
+    const webhook = {
+      deliveryId: `review-${status}-${required}-${running}`,
+      event: "pull_request_review",
+      payload: {
+        action: "submitted",
+        number: 7,
+        repository: { full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
+        sender: { login: "other" },
+        review: { commit_id: headSha },
+        pull_request: {
+          number: 7,
+          head: { sha: headSha },
+          base: { sha: baseSha },
+          html_url: "https://github.com/acme/widget/pull/7",
+        },
+      },
+    };
+    await dispatchDaemonWebhook(repositories, runtime, webhook, undefined, { dispatch: async () => "stale" } as never);
+    const jobs = database.sqlite.query<{ id: string; state: string }, []>("SELECT id, state FROM review_jobs").all();
+    expect(jobs).toHaveLength(expected ? 1 : 0);
+    const snapshot = database.sqlite
+      .query<{ policy_digest: string | null; authorization_fingerprint: string | null }, []>(
+        "SELECT policy_digest, authorization_fingerprint FROM ci_snapshots ORDER BY rowid DESC LIMIT 1",
+      )
+      .get();
+    expect(snapshot).toEqual({
+      policy_digest: policy === "missing" ? null : policy === "stale" ? "e".repeat(64) : stored.policyDigest,
+      authorization_fingerprint: identity.ciFingerprint,
+    });
+    const claimed = repositories.claimNextReviewJob();
+    if (expected) {
+      expect(claimed).toMatchObject({ id: jobs[0]!.id, state: "RUNNING", ciFingerprint: identity.ciFingerprint });
+    } else expect(claimed).toBeNull();
+  } finally {
+    database.close();
+  }
+});
+
 test("control lifecycle reconciles fenced publications at startup and periodically after a read failure", async () => {
   const database = new ParangDatabase(":memory:");
   let stop: DaemonLifecycleStop | undefined;
