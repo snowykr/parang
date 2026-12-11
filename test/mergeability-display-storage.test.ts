@@ -156,6 +156,12 @@ function fixture(options: { requirePassedCi?: boolean; githubHost?: string | nul
     return repositories.commitWaitingMergeabilityIfCurrent(authority, observation, lifetimeMs);
   }
 
+  // An independent authenticated PR read confirms the head used by the dashboard.
+  function confirmHead(pr = 7, head = headSha) {
+    const generation = repositories.captureDashboardHeadRead(repositoryId, pr);
+    expect(repositories.commitDashboardHeadRead(repositoryId, pr, generation, head)).toBe(true);
+  }
+
   function card(pr = 7) {
     return repositories
       .dashboardStatus()
@@ -190,7 +196,20 @@ function fixture(options: { requirePassedCi?: boolean; githubHost?: string | nul
   function display() {
     return database.sqlite.query("SELECT * FROM pull_request_mergeability_display_v1 ORDER BY rowid").all();
   }
-  return { database, repositories, repositoryId, request, queue, capture, observe, card, conflicting, domain, display };
+  return {
+    database,
+    repositories,
+    repositoryId,
+    request,
+    queue,
+    capture,
+    observe,
+    confirmHead,
+    card,
+    conflicting,
+    domain,
+    display,
+  };
 }
 
 function nativePublication(f: ReturnType<typeof fixture>, job: ReviewJob) {
@@ -336,6 +355,8 @@ describe("waiting mergeability immutable migration and read-only capture", () =>
     expect(f.domain()).toEqual(before);
     expect(f.display()).toEqual(display);
     expect(f.observe(first)).toBe("applied");
+    const generation = f.repositories.captureDashboardHeadRead(f.repositoryId, 7);
+    expect(f.repositories.commitDashboardHeadRead(f.repositoryId, 7, generation, headSha)).toBe(true);
     expect(f.conflicting()).toMatchObject({
       kind: "CONFLICTING",
       lane: "Inactive",
@@ -349,6 +370,7 @@ describe("waiting mergeability immutable migration and read-only capture", () =>
 
   test("job-backed capture binds exact queued base and preserves priority and action fields", () => {
     const f = fixture();
+    f.confirmHead();
     const job = f.queue();
     const ordinary = f.card();
     expect(ordinary?.kind).toBe("QUEUED");
@@ -397,6 +419,7 @@ describe("waiting mergeability freshness and committed CAS", () => {
   test("freshness uses final-read observedAt and expires exactly at the 120000ms boundary", () =>
     withClock(() => {
       const f = fixture();
+      f.confirmHead();
       f.request();
       const observedAt = new Date(clock - 1_000).toISOString();
       expect(f.observe(f.capture(), "CONFLICTING", observedAt)).toBe("applied");
@@ -412,6 +435,7 @@ describe("waiting mergeability freshness and committed CAS", () => {
   test("a buffered conflict at the freshness boundary counts as a read without reviving red", () =>
     withClock(() => {
       const f = fixture();
+      f.confirmHead();
       f.request();
       const captured = f.capture();
       const at = clock + WAITING_MERGEABILITY_MAX_AGE_MS;
@@ -432,6 +456,7 @@ describe("waiting mergeability freshness and committed CAS", () => {
   test("a late same-base conflict preserves the original expiry and moves to the end without notice evidence", () =>
     withClock(() => {
       const f = fixture();
+      f.confirmHead(1);
       f.request(1);
       f.request(2);
       const originalAt = new Date(clock - 1_000).toISOString();
@@ -548,6 +573,7 @@ describe("waiting mergeability freshness and committed CAS", () => {
     test(`a commit stamped with a ${lifetimeMs}ms lifetime stays current until exactly observedAt plus that lifetime`, () =>
       withClock(() => {
         const f = fixture();
+        f.confirmHead();
         f.request();
         const observedAt = new Date(clock - 10).toISOString();
         expect(f.observe(f.capture(), "CONFLICTING", observedAt, baseSha, lifetimeMs)).toBe("applied");
@@ -583,6 +609,7 @@ describe("waiting mergeability freshness and committed CAS", () => {
   test("a commit without a lifetime replaces the stamp that an invalidation left on the row", () =>
     withClock(() => {
       const f = fixture();
+      f.confirmHead();
       f.request();
       const observedAt = new Date(clock).toISOString();
       expect(f.observe(f.capture(), "CONFLICTING", observedAt, baseSha, 480_000)).toBe("applied");
@@ -603,6 +630,7 @@ describe("waiting mergeability freshness and committed CAS", () => {
   test("coalescing and repeated reads cannot refresh observedAt or change meaningful updatedAt", () =>
     withClock(() => {
       const f = fixture();
+      f.confirmHead();
       f.request();
       expect(f.observe(f.capture())).toBe("applied");
       const first = f.conflicting();
@@ -660,6 +688,7 @@ describe("waiting mergeability freshness and committed CAS", () => {
   test("a newer committed non-conflict changes meaningful time, while repeated clearing commits only advance the cursor", () =>
     withClock(() => {
       const f = fixture();
+      f.confirmHead();
       f.request();
       expect(f.observe(f.capture())).toBe("applied");
       const conflictChangedAt = f.conflicting().updatedAt;
@@ -709,6 +738,7 @@ describe("waiting mergeability freshness and committed CAS", () => {
 describe("waiting authority invalidation and ABA", () => {
   test("request-only remove/relist rejects a buffered old observation and requires a fresh captured read", () => {
     const f = fixture();
+    f.confirmHead();
     f.request();
     const old = f.capture();
     const before = f.domain();
@@ -748,6 +778,7 @@ describe("waiting authority invalidation and ABA", () => {
 
   test("a request-only conflict cannot reappear after remove/relist until a fresh final observation commits", () => {
     const f = fixture();
+    f.confirmHead();
     f.request();
     expect(f.observe(f.capture())).toBe("applied");
     expect(f.card()?.kind).toBe("CONFLICTING");
@@ -772,6 +803,8 @@ describe("waiting authority invalidation and ABA", () => {
 
   test("visibility invalidates only request-only PRs alongside retained admitted work in the same repository", () => {
     const f = fixture();
+    f.confirmHead(7);
+    f.confirmHead(8);
     const job = f.queue(7, "manual");
     f.request(8);
     const admitted = f.capture(7);
@@ -798,6 +831,7 @@ describe("waiting authority invalidation and ABA", () => {
   for (const authority of ["assignment", "manual"] as const) {
     test(`remove/relist retains admitted ${authority} display authority and genuine execution eligibility`, () => {
       const f = fixture();
+      f.confirmHead();
       const job = f.queue(7, authority);
       expect(f.observe(f.capture())).toBe("applied");
       const captured = f.capture();
@@ -897,6 +931,7 @@ describe("waiting authority invalidation and ABA", () => {
 
   test("same identity request rediscovery and CI-only evidence advance neither capability nor conflict identity", () => {
     const f = fixture();
+    f.confirmHead();
     f.queue();
     expect(f.observe(f.capture())).toBe("applied");
     const old = f.capture();
@@ -948,6 +983,33 @@ describe("waiting authority invalidation and ABA", () => {
 });
 
 describe("canonical waiting selection and stronger states", () => {
+  test.each([false, true])("conflict requires a confirmed matching head for display with queued job=%s", (hasJob) => {
+    const f = fixture();
+    const job = hasJob ? f.queue() : undefined;
+    if (!hasJob) f.request();
+    const authority = f.capture();
+    expect(f.observe(authority)).toBe("applied");
+    const expectWaiting = () => {
+      expect(f.card()).toMatchObject({
+        kind: hasJob ? "QUEUED" : "REQUESTED_AWAITING_CI",
+        lane: "Queued",
+        headSha,
+      });
+      if (job) expect(f.card()).toMatchObject({ jobId: job.id, cancellable: true, priority: job.priority });
+    };
+    const confirm = (observed: string) => {
+      const generation = f.repositories.captureDashboardHeadRead(f.repositoryId, 7);
+      expect(f.repositories.commitDashboardHeadRead(f.repositoryId, 7, generation, observed)).toBe(true);
+    };
+    expectWaiting();
+    expect(f.repositories.listWaitingMergeabilityCandidates()).toContainEqual(f.capture());
+    confirm("c".repeat(40));
+    expectWaiting();
+    confirm(headSha.toUpperCase());
+    expect(f.card()).toMatchObject({ kind: "CONFLICTING", lane: "Inactive", headSha, baseSha });
+    if (job) expect(f.card()).toMatchObject({ jobId: job.id, cancellable: true, priority: job.priority });
+  });
+
   test("fresh conflicting plus failed CI has one primary conflict and the real CI detail without writes", () => {
     const f = fixture();
     f.request();
@@ -955,6 +1017,8 @@ describe("canonical waiting selection and stronger states", () => {
       reviewConfigId: configId,
       policyDigest,
     });
+    const generation = f.repositories.captureDashboardHeadRead(f.repositoryId, 7);
+    expect(f.repositories.commitDashboardHeadRead(f.repositoryId, 7, generation, headSha)).toBe(true);
     expect(f.card()?.kind).toBe("CI_BLOCKED");
     const before = f.domain();
     expect(f.observe(f.capture())).toBe("applied");
@@ -987,6 +1051,8 @@ describe("canonical waiting selection and stronger states", () => {
       reviewConfigId: configId,
       policyDigest,
     });
+    const generation = f.repositories.captureDashboardHeadRead(f.repositoryId, 7);
+    expect(f.repositories.commitDashboardHeadRead(f.repositoryId, 7, generation, headSha)).toBe(true);
     expect(f.card()).toMatchObject({ kind: hasJob ? "QUEUED" : "CI_BLOCKED", lane: "Inactive" });
     badge("CI failed");
     expect(f.observe(f.capture())).toBe("applied");
@@ -1005,6 +1071,7 @@ describe("canonical waiting selection and stronger states", () => {
 
   test("current running CI remains visible as detail beneath a single primary conflict", () => {
     const f = fixture();
+    f.confirmHead();
     f.request();
     f.repositories.recordCiSnapshot(f.repositoryId, 7, headSha, "PENDING", undefined, true, sha256Hex("running"), {
       reviewConfigId: configId,
@@ -1021,6 +1088,7 @@ describe("canonical waiting selection and stronger states", () => {
 
   test("a manual queued job without a request projection remains a candidate and never acquires a new CI gate", () => {
     const f = fixture();
+    f.confirmHead();
     const job = f.queue(7, "manual");
     f.database.sqlite.query("DELETE FROM review_requests WHERE repository_id = ?").run(f.repositoryId);
     const authority = f.capture();
@@ -1036,6 +1104,7 @@ describe("canonical waiting selection and stronger states", () => {
   test("manual and optional-CI waiting jobs remain display candidates when disabled and unlisted", () => {
     for (const manual of [false, true]) {
       const f = fixture({ requirePassedCi: manual });
+      f.confirmHead();
       const job = f.queue(7, manual ? "manual" : "assignment");
       f.database.sqlite.query("UPDATE repositories SET enabled = 0, listed = 0 WHERE id = ?").run(f.repositoryId);
       f.repositories.recordCiSnapshot(f.repositoryId, 7, headSha, "FAILED", undefined, false, sha256Hex("failed"), {
@@ -1228,6 +1297,7 @@ describe("canonical waiting selection and stronger states", () => {
 
   test("a waiting request with observed passed CI is an admission candidate, not a display-created job", () => {
     const f = fixture();
+    f.confirmHead();
     f.request();
     f.repositories.recordCiSnapshot(f.repositoryId, 7, headSha, "PASSED", undefined, false, sha256Hex("passed"), {
       reviewConfigId: configId,
@@ -1316,6 +1386,7 @@ describe("a read that says nothing about the conflict", () => {
   test("leaves a current conflict as committed, and clears every other state as a clear does", () =>
     withClock(() => {
       const f = fixture();
+      f.confirmHead(1);
       for (const pr of [1, 2, 3, 4]) f.request(pr);
       const lifetimeMs = 480_000;
       const found = new Date(clock).toISOString();
@@ -1495,6 +1566,7 @@ describe("completed-review observations and the waiting display row", () => {
 
   test("recording an identical observation again, with or without the compaction delete, leaves the display row alone", () => {
     const f = fixture();
+    f.confirmHead();
     f.request();
     f.repositories.recordCompletedReviewSnapshot(notReviewed(f));
     expect(f.observe(f.capture())).toBe("applied");
@@ -1628,6 +1700,7 @@ describe("completed-review observations and the waiting display row", () => {
 
 test("CONFLICTING keeps precedence over a CI APPROVAL WAITING request", () => {
   const f = fixture();
+  f.confirmHead();
   f.request();
   f.repositories.recordCiSnapshot(
     f.repositoryId,

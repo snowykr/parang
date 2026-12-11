@@ -2935,9 +2935,7 @@ export class RepositoryWork extends RepositoryLifecycle {
     );
     const displayCi = (repositoryId: string, pullRequestNumber: number, ci: DashboardCurrentCiRow | undefined) => {
       const head = confirmedHeads.get(`${repositoryId}:${pullRequestNumber}`);
-      return ci !== undefined && head !== undefined && head.toLowerCase() !== ci.head_sha.toLowerCase()
-        ? undefined
-        : ci;
+      return ci !== undefined && head !== undefined && !sameHead(head, ci.head_sha) ? undefined : ci;
     };
     const currentDescriptions = this.database.sqlite
       .query<DashboardDescriptionSnapshotRow, []>(`WITH current_description_snapshots AS (
@@ -4038,10 +4036,9 @@ export class RepositoryWork extends RepositoryLifecycle {
         };
         if (!includeMergeability) return decorated;
         const confirmedHead = confirmedHeads.get(`${decorated.repositoryId}:${decorated.pullRequestNumber}`);
-        const shown =
-          confirmedHead !== undefined && !sameHead(confirmedHead, decorated.headSha)
-            ? decorated
-            : this.mergeabilityDisplayCard(decorated);
+        const headConfirmed = confirmedHead !== undefined && sameHead(confirmedHead, decorated.headSha);
+        if (!headConfirmed) return decorated;
+        const shown = this.mergeabilityDisplayCard(decorated);
         if (shown.kind === "CI_BLOCKED") return { ...shown, lane: "Inactive" as const };
         if (shown.kind === "QUEUED" && shown.gate.kind !== "CI_RUNNING") {
           const ci = shown.ciObservation;

@@ -1423,11 +1423,17 @@ async function createProductionRoleRuntime(
         return;
       }
       // Display-only authenticated PR reads neither observe CI nor admit work.
-      const pr = await gateway.getPullRequest({
-        owner: repository.owner,
-        repo: repository.name,
-        number: authority.pullRequestNumber,
-      });
+      const pr = await dashboardHeadRead(
+        repository.id,
+        authority.pullRequestNumber,
+        () =>
+          gateway.getPullRequest({
+            owner: repository.owner,
+            repo: repository.name,
+            number: authority.pullRequestNumber,
+          }),
+        (current) => current.headRefOid,
+      );
       const mergeabilityObservedAt = new Date().toISOString();
       const display = waitingDisplayObservation(authority, { pullRequest: pr, mergeabilityObservedAt }, lifetimeMs);
       persistWaitingMergeability(options.repositories, display);

@@ -321,6 +321,75 @@ test("card status uses repository metadata casing and hyphens without changing d
     database.close();
   }
 });
+test.each([false, true])("failed CI requires a confirmed matching head with queued job=%s", (hasJob) => {
+  const { database, repositories } = fixture();
+  try {
+    const sha = head("a");
+    const requestEpoch = "2026-12-03T11:00:00.000Z";
+    repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
+      repositoryId: repository.id,
+      pullRequestNumber: 620,
+      headSha: sha,
+      source: "poll",
+      requestedAt: requestEpoch,
+      requestEpoch,
+    });
+    const description = createDescriptionObservationV1({ title: "Waiting PR", body: "Exact description" });
+    repositories.insertOrGetReviewDescriptionSnapshot({
+      repositoryId: repository.id,
+      pullRequestNumber: 620,
+      headSha: sha,
+      baseSha,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+      projection: description.projection,
+    });
+    const jobIdentity = {
+      ...identity,
+      requestEpoch,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+    };
+    const job = hasJob
+      ? repositories.recordCiAndEnqueue(repository.id, 620, sha, "PASSED", undefined, jobIdentity)
+      : null;
+    if (hasJob && !job) throw new Error("Expected a queued job");
+    recordCurrentCiSnapshot(repositories, repository.id, 620, sha, "FAILED");
+    const card = () => cards(repositories).find((item) => item.pullRequestNumber === 620);
+    const confirm = (observed: string) => {
+      const generation = repositories.captureDashboardHeadRead(repository.id, 620);
+      expect(repositories.commitDashboardHeadRead(repository.id, 620, generation, observed)).toBe(true);
+    };
+    const expectUnconfirmed = () => {
+      expect(card()).toMatchObject({
+        kind: hasJob ? "QUEUED" : "CI_BLOCKED",
+        lane: "Queued",
+        headSha: sha,
+        ...(hasJob ? { ciObservation: { status: "FAILED", running: false } } : { ciStatus: "FAILED" }),
+      });
+      if (job) expect(card()).toMatchObject({ jobId: job.id, cancellable: true });
+    };
+    expectUnconfirmed();
+    repositories.captureDashboardHeadRead(repository.id, 620);
+    expectUnconfirmed();
+    confirm(head("c"));
+    expect(card()).toMatchObject({
+      kind: hasJob ? "QUEUED" : "REQUESTED_AWAITING_CI",
+      lane: "Queued",
+      headSha: sha,
+    });
+    expect(card()).not.toHaveProperty("ciObservation");
+    expect(card()).not.toHaveProperty("ciStatus");
+    if (job) expect(card()).toMatchObject({ jobId: job.id, cancellable: true });
+    confirm(sha.toUpperCase());
+    expect(card()).toMatchObject({ kind: hasJob ? "QUEUED" : "CI_BLOCKED", lane: "Inactive", headSha: sha });
+    if (job) expect(card()).toMatchObject({ jobId: job.id, cancellable: true });
+  } finally {
+    database.close();
+  }
+});
+
 test("same-head CI readiness requires the policy that evaluated the observation", () => {
   const { database, repositories } = fixture();
   try {
@@ -522,6 +591,8 @@ test("late old-policy CI keeps queued controls and deferral history without clai
       reviewConfigId,
       policyDigest: gjcReviewPolicyDigest(),
     });
+    const confirmed = repositories.captureDashboardHeadRead(repository.id, 623);
+    expect(repositories.commitDashboardHeadRead(repository.id, 623, confirmed, sha)).toBe(true);
     const status = repositories.dashboardStatus();
     expect(status.cards.find((card) => card.pullRequestNumber === 623)).toMatchObject({
       kind: "QUEUED",
@@ -910,6 +981,8 @@ test("fresh queued CI overrides historical-free gates, while optional and manual
       reviewConfigId,
       policyDigest: gjcReviewPolicyDigest(),
     });
+    const confirmed = repositories.captureDashboardHeadRead(repository.id, 610);
+    expect(repositories.commitDashboardHeadRead(repository.id, 610, confirmed, sha)).toBe(true);
     expect(cards(repositories).find((card) => card.pullRequestNumber === 610)).toMatchObject({
       kind: "QUEUED",
       lane: "Inactive",
@@ -1424,6 +1497,10 @@ test("ownerless pending automatic publications retain only fresh exact-head CI a
         );
       }
 
+      if (scenario.lane === "Inactive") {
+        const confirmed = repositories.captureDashboardHeadRead(repository.id, pullRequestNumber);
+        expect(repositories.commitDashboardHeadRead(repository.id, pullRequestNumber, confirmed, sha)).toBe(true);
+      }
       const projected = cards(repositories).filter((candidate) => candidate.pullRequestNumber === pullRequestNumber);
       expect(projected).toHaveLength(1);
       const card = projected[0];
@@ -3206,6 +3283,8 @@ test("pending publication preserves its card but hides CI from a superseded head
     materialize(repositories, publicationIdentity(number, a, "4"), "pending 40");
     repositories.recordCiSnapshot(repository.id, number, a, "FAILED", undefined, false, undefined, identity);
     const card = () => cards(repositories).find((item) => item.pullRequestNumber === number)!;
+    const confirmed = repositories.captureDashboardHeadRead(repository.id, number);
+    expect(repositories.commitDashboardHeadRead(repository.id, number, confirmed, a)).toBe(true);
     expect(card()).toMatchObject({ kind: "QUEUED", lane: "Inactive", publicationState: "PENDING" });
     const read = repositories.captureDashboardHeadRead(repository.id, number);
     expect(repositories.commitDashboardHeadRead(repository.id, number, read, b)).toBeTrue();
@@ -4119,6 +4198,10 @@ test("current CI moves request and queued cards between lanes without changing t
     record("PASSED");
     check("Queued", "QUEUED", "REQUESTED_AWAITING_ADMISSION", "Ready");
     record("FAILED");
+    for (const number of [623, 624]) {
+      const confirmed = repositories.captureDashboardHeadRead(repository.id, number);
+      expect(repositories.commitDashboardHeadRead(repository.id, number, confirmed, sha)).toBe(true);
+    }
     check("Inactive", "QUEUED", "CI_BLOCKED", "CI failed");
     record("PENDING", true);
     check("Queued", "QUEUED", "QUEUED", "CI in progress");
@@ -4151,9 +4234,10 @@ test.each([false, true])("historical completion rows cannot establish a newer he
     database.sqlite
       .query("UPDATE ci_snapshots SET observed_at = ? WHERE pull_request_number = 623")
       .run("2026-01-01T00:00:00.000Z");
-    expect(cards(repositories).filter((card) => card.pullRequestNumber === 623)).toMatchObject([{ lane: "Inactive" }]);
+    expect(cards(repositories).filter((card) => card.pullRequestNumber === 623)).toMatchObject([{ lane: "Queued" }]);
     const currentRead = repositories.captureDashboardHeadRead(repository.id, 623);
     expect(repositories.commitDashboardHeadRead(repository.id, 623, currentRead, sha)).toBe(true);
+    expect(cards(repositories).filter((card) => card.pullRequestNumber === 623)).toMatchObject([{ lane: "Inactive" }]);
     // A live completed-review scan and a delayed review webhook both write this
     // shape. The insertion timestamp does not prove which source supplied it.
     for (const snapshot of [
@@ -4199,6 +4283,8 @@ test.each([false, true])("confirmed current PR reads fence historical CI for que
       });
     repositories.recordCiSnapshot(repository.id, number, a, "FAILED", undefined, false, undefined, identity);
     const card = () => cards(repositories).find((item) => item.pullRequestNumber === number)!;
+    const readA = repositories.captureDashboardHeadRead(repository.id, number);
+    expect(repositories.commitDashboardHeadRead(repository.id, number, readA, a)).toBe(true);
     expect(card().lane).toBe("Inactive");
     const beforeCard = card();
     const retryBefore = job === undefined ? undefined : repositories.operatorRetryDisposition(job.id);
@@ -4217,13 +4303,17 @@ test.each([false, true])("confirmed current PR reads fence historical CI for que
     const beforeRendered = render();
     expect(beforeRendered.closest(".lane")?.querySelector("h3")?.textContent).toBe("Inactive");
     expect(beforeRendered.querySelector(".badge")?.textContent).toBe("CI failed");
+    expect(Boolean(beforeRendered.querySelector('[aria-label^="Stop review"]'))).toBe(hasJob);
     const ciCursor = repositories.captureCiObservationCursor(repository.id, number);
     const readB = repositories.captureDashboardHeadRead(repository.id, number);
     expect(repositories.commitDashboardHeadRead(repository.id, number, readB, b)).toBe(true);
     expect(card()).toMatchObject({ lane: "Queued", kind: hasJob ? "QUEUED" : "REQUESTED_AWAITING_CI" });
     expect(actions(card())).toEqual(actions(beforeCard));
     expect(job === undefined ? undefined : repositories.operatorRetryDisposition(job.id)).toEqual(retryBefore);
+    expect(card()).not.toHaveProperty("ciObservation");
+    expect(card()).not.toHaveProperty("ciStatus");
     const movedRendered = render();
+    expect(Boolean(movedRendered.querySelector('[aria-label^="Stop review"]'))).toBe(hasJob);
     expect(movedRendered.closest(".lane")?.querySelector("h3")?.textContent).toBe("Queued");
     expect(movedRendered.querySelector(".badge")?.textContent).toBe("Review requested");
     for (const label of ["Stop review", "Retry review", "Dismiss", "Hide"]) {

@@ -7664,10 +7664,15 @@ async function waitingDisplayFixture(mode: "request-only" | "manual" | "optional
   let failure: unknown;
   let passed = false;
   let duringRead = () => {};
+  let duringPullRequestRead = async () => {};
   let reads = 0;
   const gateway = nativeGateway({
     verifyUser: async () => ({ id: "101", login: "reviewer" }),
-    getPullRequest: async () => ({ ...pullRequest, mergeable, headRefOid: remoteHeadSha, baseRefOid: remoteBaseSha }),
+    getPullRequest: async () => {
+      const result = { ...pullRequest, mergeable, headRefOid: remoteHeadSha, baseRefOid: remoteBaseSha };
+      await duringPullRequestRead();
+      return result;
+    },
     getPullRequestReviewRequests: async () => [{ login: "reviewer", requestedAt: "2026-12-01T00:00:00.000Z" }],
     getPullRequestReviews: async () => [],
     getCoherentPullRequestObservation: async () => {
@@ -7735,6 +7740,9 @@ async function waitingDisplayFixture(mode: "request-only" | "manual" | "optional
     },
     duringRead: (callback: () => void) => {
       duringRead = callback;
+    },
+    duringPullRequestRead: (callback: () => Promise<void>) => {
+      duringPullRequestRead = callback;
     },
     reads: () => reads,
   };
@@ -8162,6 +8170,58 @@ test("waiting mergeability production refuses its old display capture after its 
     expect(fixture.database.sqlite.query("SELECT state FROM review_jobs").all()).toEqual([{ state: "QUEUED" }]);
     expect(fixture.display()?.mergeability ?? null).toBeNull();
   } finally {
+    fixture.database.close();
+  }
+});
+
+test("waiting mergeability display-only reads fence delayed heads while failed CI is backed off", async () => {
+  const fixture = await waitingDisplayFixture();
+  let release = () => {};
+  try {
+    fixture.setMergeable("UNKNOWN");
+    fixture.repositories.recordCiSnapshot(
+      repository.id,
+      7,
+      headSha,
+      "FAILED",
+      undefined,
+      false,
+      undefined,
+      fixture.configured,
+    );
+    const authority = fixture.repositories.captureWaitingMergeabilityAuthority(repository.id, 7, headSha);
+    if (!authority) throw new Error("expected waiting display authority");
+    await fixture.runtime.refreshWaitingMergeability!(fixture.configured, authority);
+    const card = () => fixture.repositories.dashboardStatus().cards[0];
+    expect(card()).toMatchObject({ kind: "CI_BLOCKED", lane: "Inactive", headSha });
+    const beforeCi = fixture.database.sqlite.query("SELECT * FROM ci_snapshots").all();
+    const beforeJobs = fixture.database.sqlite.query("SELECT * FROM review_jobs").all();
+
+    let started = () => {};
+    const readStarted = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const delayed = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    fixture.duringPullRequestRead(async () => {
+      started();
+      await delayed;
+    });
+    const oldRead = fixture.runtime.refreshWaitingMergeability!(fixture.configured, authority);
+    await readStarted;
+    fixture.duringPullRequestRead(async () => {});
+    fixture.setRemoteHead("b".repeat(40));
+    await fixture.runtime.refreshWaitingMergeability!(fixture.configured, authority);
+    expect(card()).toMatchObject({ kind: "REQUESTED_AWAITING_CI", lane: "Queued" });
+    release();
+    await oldRead;
+    expect(card()).toMatchObject({ kind: "REQUESTED_AWAITING_CI", lane: "Queued" });
+    expect(fixture.database.sqlite.query("SELECT * FROM ci_snapshots").all()).toEqual(beforeCi);
+    expect(fixture.database.sqlite.query("SELECT * FROM review_jobs").all()).toEqual(beforeJobs);
+    expect(fixture.reads()).toBe(0);
+  } finally {
+    release();
     fixture.database.close();
   }
 });
