@@ -983,7 +983,15 @@ export class ResidentReviewAgent {
               receipt.evidence === "not_started"
             ) {
               const { evidence: _evidence, ...owner } = receipt;
-              this.journal.operatorCancelUnknown(owner, () => receipt);
+              this.journal.recoverOperatorUnknown(
+                owner,
+                () =>
+                  this.options.recoverOperatorUnknown?.(
+                    identity.attemptId,
+                    identity.descriptorDigest,
+                    this.options.environmentId,
+                  ) ?? null,
+              );
             }
           }
         }

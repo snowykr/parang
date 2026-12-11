@@ -406,6 +406,23 @@ test.skipIf(process.platform !== "linux")(
       } finally {
         before.close();
       }
+      const legacyPeer = new Peer(f.resident.socketPath);
+      await legacyPeer.next("hello");
+      Object.assign(f.resident.options, { cancelUnknown: backend.cancelUnknown });
+      legacyPeer.send({ version: 1, type: "cancel_unknown", ...owner });
+      expect((await legacyPeer.next("cancel_unknown_ack")).drainReceipt).toMatchObject({
+        ...owner,
+        evidence: "not_started",
+      });
+      const physicalOnly = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
+      try {
+        const entry = physicalOnly.reconcile([{ attemptId: owner.attemptId, descriptorDigest: owner.descriptorDigest }])
+          .attempts[0];
+        expect(entry).toMatchObject({ state: "drained", drainReceipt: { ...owner, evidence: "not_started" } });
+        expect(entry?.admissionReceipt).toBeUndefined();
+      } finally {
+        physicalOnly.close();
+      }
       await f.close();
       backend.close();
       backend = createAgentReviewExecutor(options);

@@ -497,6 +497,38 @@ export class ReviewAgentJournal {
     });
   }
 
+  /** Recover only an independently verified, already-tagged native operator fence. */
+  recoverOperatorUnknown(
+    identity: ReviewAgentCancelUnknownIdentity,
+    readNativeTag: () => ReviewAgentDrainReceipt | null,
+  ): ReviewAgentDrainReceipt | null {
+    parseReviewAgentMessage({ version: 1, type: "operator_cancel_unknown", ...identity });
+    return this.transaction(() => {
+      if (this.row(identity.attemptId)) return null;
+      const expected = { ...identity, evidence: "not_started" as const };
+      const json = canonicalizeJson(expected as unknown as JsonValue);
+      const existing = this.unknownFence(identity.attemptId);
+      if (existing && canonicalizeJson(existing as unknown as JsonValue) !== json)
+        throw new ReviewAgentJournalError("identity_conflict", "Unknown fence conflicts with original identity");
+      const decision = this.sqlite
+        .query<{ receipt_json: string }, [string]>(
+          "SELECT receipt_json FROM agent_operator_unknown_decisions WHERE attempt_id=?",
+        )
+        .get(identity.attemptId);
+      if (decision && decision.receipt_json !== json)
+        throw new ReviewAgentJournalError("identity_conflict", "Operator fence conflicts");
+      const receipt = readNativeTag();
+      if (!receipt) return null;
+      parseReviewAgentDrainReceipt(receipt);
+      if (canonicalizeJson(receipt as unknown as JsonValue) !== json)
+        throw new ReviewAgentJournalError("identity_conflict", "Operator native fence conflicts");
+      if (!existing) this.sqlite.query("INSERT INTO agent_unknown_fences VALUES (?,?)").run(identity.attemptId, json);
+      if (!decision)
+        this.sqlite.query("INSERT INTO agent_operator_unknown_decisions VALUES (?,?)").run(identity.attemptId, json);
+      return receipt;
+    });
+  }
+
   get(attemptId: string): ReviewAgentAttempt | null {
     const row = this.row(attemptId);
     return row === null ? null : this.snapshot(row);

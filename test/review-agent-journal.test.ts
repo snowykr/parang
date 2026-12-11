@@ -499,6 +499,58 @@ test("operator unknown closure requires its own durable original-owner provenanc
   }
 });
 
+test("hybrid physical tombstone needs matching independently verified operator native tag", () => {
+  const f = fixture();
+  const d = descriptor();
+  const identity = {
+    attemptId: d.attemptId,
+    descriptorDigest: reviewAttemptDescriptorDigest(d),
+    environmentId: d.environmentId,
+    agentId: "agent-1",
+    agentIncarnation: d.agentIncarnation,
+  };
+  const receipt = { ...identity, evidence: "not_started" as const };
+  const key = { attemptId: identity.attemptId, descriptorDigest: identity.descriptorDigest };
+  try {
+    expect(f.journal.cancelUnknown(identity, () => receipt)).toEqual(receipt);
+    expect(f.journal.recoverOperatorUnknown(identity, () => null)).toBeNull();
+    for (const changed of [
+      { ...receipt, agentId: "other" },
+      { ...receipt, agentIncarnation: "other" },
+      { ...receipt, descriptorDigest: "f".repeat(64) },
+      { ...receipt, environmentId: "other" },
+      { ...receipt, attemptId: "other" },
+    ])
+      expect(() => f.journal.recoverOperatorUnknown(identity, () => changed)).toThrow();
+    expect(f.journal.reconcile([key]).attempts[0]?.admissionReceipt).toBeUndefined();
+    expect(() => f.journal.recoverOperatorUnknown({ ...identity, agentIncarnation: "other" }, () => receipt)).toThrow();
+    const known = descriptor("known-result");
+    const knownDigest = reviewAttemptDescriptorDigest(known);
+    f.journal.start(known, 1, Date.now(), "agent-1");
+    f.journal.recordResult(resultMessage(known));
+    expect(
+      f.journal.recoverOperatorUnknown(
+        { ...identity, attemptId: known.attemptId, descriptorDigest: knownDigest },
+        () => {
+          throw new Error("known result must not consult native tag");
+        },
+      ),
+    ).toBeNull();
+    expect(f.journal.recoverOperatorUnknown(identity, () => receipt)).toEqual(receipt);
+    const reopened = new ReviewAgentJournal(f.path);
+    try {
+      expect(reopened.reconcile([key]).attempts[0]?.admissionReceipt).toMatchObject({
+        decision: "never_admit",
+        closedNoResult: true,
+      });
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    f.cleanup();
+  }
+});
+
 test("cancel-unknown never replaces known journal work or admits a fenced identity", () => {
   const f = fixture();
   try {
