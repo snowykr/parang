@@ -446,7 +446,7 @@ function renderEnvironment(row,hold){
     if(item.state==='checking')return 'Checking physical termination; not yet requeued.';
     if(item.state==='requeued')return 'Requeued for normal scheduling; dispatch is not confirmed.';
     switch(item.reason){
-      case 'publication_pending':return 'Excluded: publication is pending reconciliation; do not replay the review.';
+      case 'publication_pending':return 'Excluded: publication was awaiting reconciliation when requeue was requested; no review was replayed.';
       case 'completed_or_publication_owned':return 'Excluded: review completed or publication already owns this attempt.';
       case 'stale_or_publication_owned':return 'Excluded: attempt is stale or publication already owns it.';
       case 'superseded':return 'Excluded: attempt was superseded.';

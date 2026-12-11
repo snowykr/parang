@@ -188,7 +188,7 @@ test("local checking atomically retires a reservation that never dispatched", ()
   }
 });
 
-for (const mode of ["reserved", "drained", "open", "missing"] as const) {
+for (const mode of ["reserved", "superseded", "drained", "worktree", "worktree-open", "open", "missing"] as const) {
   test(`local startup recovers only proven pre-worktree attempts: ${mode}`, () => {
     const database = new ParangDatabase(":memory:");
     try {
@@ -198,7 +198,7 @@ for (const mode of ["reserved", "drained", "open", "missing"] as const) {
       repositories.recordCiAndEnqueue(repository.id, 7, "a".repeat(40), "PASSED", undefined, reviewIdentity);
       const job = repositories.claimNextReviewJob();
       if (!job?.claimToken) throw new Error("expected claim");
-      if (mode !== "reserved") {
+      if (mode !== "reserved" && mode !== "superseded") {
         expect(
           repositories.computeEnvironments.transitionReservation(job.claimToken, "RESERVED", "DISPATCHING", {
             descriptorDigest: "a".repeat(64),
@@ -207,8 +207,29 @@ for (const mode of ["reserved", "drained", "open", "missing"] as const) {
         if (mode !== "missing") {
           expect(repositories.registerLocalCommandCustody(job.id, job.claimToken)).toBeTrue();
           const execution = repositories.beginLocalCommandCustody(job.id, job.claimToken);
-          if (mode === "drained")
+          if (mode === "drained" || mode === "worktree" || mode === "worktree-open")
             database.sqlite.query("UPDATE local_command_executions_v1 SET state='DRAINED' WHERE id=?").run(execution);
+          if (mode === "worktree" || mode === "worktree-open") {
+            if (!job.evidenceEpoch) throw new Error("missing epoch");
+            const custody = {
+              workspaceRoot: "/tmp/local-restart",
+              checkoutName: "checkout",
+              jobId: job.id,
+              repositoryId: repository.id,
+              pullRequestNumber: 7,
+              headSha: job.headSha,
+              baseSha: job.baseSha,
+              markerDigest: "a".repeat(64),
+              claimToken: job.claimToken,
+              evidenceEpoch: job.evidenceEpoch,
+            };
+            repositories.controllerWorktrees.reserve(custody);
+            const worktree = repositories.controllerWorktrees.beginExecution(custody);
+            if (mode === "worktree")
+              database.sqlite
+                .query("UPDATE controller_worktree_executions_v1 SET state='DRAINED' WHERE id=?")
+                .run(worktree);
+          }
         }
       }
       database.sqlite.query("UPDATE compute_environments SET enabled=0,revision=revision+1 WHERE id='local'").run();
@@ -219,14 +240,16 @@ for (const mode of ["reserved", "drained", "open", "missing"] as const) {
         repositories.computeEnvironments.get("local")!.revision,
         [target],
       );
-      const recoverable = mode === "reserved" || mode === "drained";
+      if (mode === "superseded")
+        database.sqlite.query("UPDATE review_jobs SET state='CANCELLED',claim_token=NULL WHERE id=?").run(job.id);
+      const recoverable = mode === "reserved" || mode === "drained" || mode === "worktree" || mode === "superseded";
       expect(repositories.recoverLocalPublicationRequeues()).toBe(recoverable ? 1 : 0);
       expect(repositories.recoverLocalPublicationRequeues()).toBe(0);
       expect(repositories.getEnvironmentRequeue("restart-local")?.items[0]?.state).toBe(
-        recoverable ? "requeued" : "checking",
+        mode === "superseded" ? "excluded" : recoverable ? "requeued" : "checking",
       );
       expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(job.id)).toEqual({
-        state: recoverable ? "QUEUED" : "RUNNING",
+        state: mode === "superseded" ? "CANCELLED" : recoverable ? "QUEUED" : "RUNNING",
       });
       expect(
         database.sqlite

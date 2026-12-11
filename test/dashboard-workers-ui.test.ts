@@ -138,7 +138,7 @@ test("persisted operations reconnect with understandable per-attempt outcomes", 
   await app.client.refreshEnvironments(true);
   await app.settle();
   expect(card.textContent).toContain(
-    "PR #1 · pending · attempt 1: Excluded: publication is pending reconciliation; do not replay the review.",
+    "PR #1 · pending · attempt 1: Excluded: publication was awaiting reconciliation when requeue was requested; no review was replayed.",
   );
   expect(card.textContent).toContain(
     "PR #2 · completed · attempt 1: Excluded: review completed or publication already owns this attempt.",

@@ -10123,22 +10123,23 @@ await running;
   if (code !== 0) throw new Error(`restart worker failed (${code}): ${stdout} ${stderr}`);
 }
 
-test.skipIf(process.platform !== "linux")(
-  "worker startup recovers a checking local reservation after predispatch worker death",
-  async () => {
-    const root = await mkdtemp(join(tmpdir(), "parang-reserved-restart-"));
-    const databasePath = join(root, "parang.sqlite");
-    const database = new ParangDatabase(databasePath);
-    let child: ReturnType<typeof Bun.spawn> | undefined;
-    try {
-      const repositories = new Repositories(database);
-      setLocalLaneLimit(repositories, 1);
-      const configured = { ...repository, reviewConfigId: policyReviewConfigId(repository, "github.com") };
-      const job = admitNativeJob(repositories, configured, new Date().toISOString(), false);
-      const script = join(root, "claim-worker.ts");
-      await writeFile(
-        script,
-        `
+for (const superseded of [false, true])
+  test.skipIf(process.platform !== "linux")(
+    `worker startup recovers a ${superseded ? "superseded" : "current"} local reservation after predispatch worker death`,
+    async () => {
+      const root = await mkdtemp(join(tmpdir(), "parang-reserved-restart-"));
+      const databasePath = join(root, "parang.sqlite");
+      const database = new ParangDatabase(databasePath);
+      let child: ReturnType<typeof Bun.spawn> | undefined;
+      try {
+        const repositories = new Repositories(database);
+        setLocalLaneLimit(repositories, 1);
+        const configured = { ...repository, reviewConfigId: policyReviewConfigId(repository, "github.com") };
+        const job = admitNativeJob(repositories, configured, new Date().toISOString(), false);
+        const script = join(root, "claim-worker.ts");
+        await writeFile(
+          script,
+          `
 import { writeFile } from "node:fs/promises";
 import { ParangDatabase } from ${JSON.stringify(new URL("../src/storage/database.ts", import.meta.url).href)};
 import { Repositories } from ${JSON.stringify(new URL("../src/storage/repositories.ts", import.meta.url).href)};
@@ -10151,66 +10152,125 @@ if (!job || !job.claimToken) throw new Error("fixture claim failed");
 await writeFile(process.env.CLAIMED, job.claimToken);
 await new Promise(() => { setInterval(() => {}, 1000); });
 `,
-      );
-      const marker = join(root, "claimed");
-      child = Bun.spawn([process.execPath, script], {
-        env: { ...process.env, DATABASE: databasePath, CLAIMED: marker },
-        stdout: "inherit",
-        stderr: "inherit",
-      });
-      const deadline = Date.now() + 30_000;
-      while (!fs.existsSync(marker)) {
-        if (Date.now() > deadline || child.exitCode !== null) throw new Error("fixture claim did not start");
-        await Bun.sleep(5);
+        );
+        const marker = join(root, "claimed");
+        child = Bun.spawn([process.execPath, script], {
+          env: { ...process.env, DATABASE: databasePath, CLAIMED: marker },
+          stdout: "inherit",
+          stderr: "inherit",
+        });
+        const deadline = Date.now() + 30_000;
+        while (!fs.existsSync(marker)) {
+          if (Date.now() > deadline || child.exitCode !== null) throw new Error("fixture claim did not start");
+          await Bun.sleep(5);
+        }
+        const claimToken = await Bun.file(marker).text();
+        expect(
+          database.sqlite
+            .query("SELECT state FROM compute_environment_reservations WHERE claim_token=?")
+            .get(claimToken),
+        ).toEqual({ state: "RESERVED" });
+        const local = repositories.computeEnvironments.get("local")!;
+        repositories.computeEnvironments.update("local", local.revision, { enabled: false });
+        const targets = repositories.listEnvironmentRequeueTargets("local");
+        expect(targets).toEqual([{ jobId: job.id, attempt: 1, pullRequestNumber: 7 }]);
+        const revision = repositories.computeEnvironments.get("local")!.revision;
+        expect(
+          repositories.beginEnvironmentRequeue("reserved-restart", "local", revision, targets).items[0]?.state,
+        ).toBe("checking");
+        let successor: ReviewJob | null = null;
+        if (superseded) {
+          const nextHead = "d".repeat(40);
+          const requestedAt = new Date().toISOString();
+          repositories.upsertReviewRequest({
+            requestAuthority: "assignment",
+            repositoryId: repository.id,
+            pullRequestNumber: 7,
+            headSha,
+            source: "poll",
+            requestedAt,
+          });
+          repositories.upsertReviewRequest({
+            requestAuthority: "assignment",
+            repositoryId: repository.id,
+            pullRequestNumber: 7,
+            headSha: nextHead,
+            source: "poll",
+            requestedAt,
+          });
+          const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
+          repositories.insertOrGetReviewDescriptionSnapshot({
+            repositoryId: repository.id,
+            pullRequestNumber: 7,
+            headSha: nextHead,
+            baseSha,
+            observedDescriptionDigest: description.observedDescriptionDigest,
+            projectionDigest: description.projection.projectionDigest,
+            projection: description.projection,
+          });
+          repositories.recordCiSnapshot(repository.id, 7, nextHead, "PASSED");
+          successor = repositories.enqueueReviewForPassedHead(
+            repository.id,
+            7,
+            nextHead,
+            { ...reviewJob(description, configured), requestEpoch: requestedAt },
+            undefined,
+            true,
+            0,
+            "manual",
+          );
+          expect(successor).not.toBeNull();
+          expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(job.id)).toEqual({
+            state: "CANCELLED",
+          });
+          expect(repositories.getEnvironmentRequeue("reserved-restart")?.items[0]?.state).toBe("checking");
+        }
+        process.kill(child.pid, "SIGKILL");
+        await child.exited;
+        expect(child.signalCode).toBe("SIGKILL");
+        expect(database.sqlite.query("SELECT * FROM local_command_attempts_v1").all()).toEqual([]);
+        expect(database.sqlite.query("SELECT * FROM controller_worktree_custody_v1").all()).toEqual([]);
+        await runRestartRecoveryStartup(root, databasePath);
+        expect(repositories.getEnvironmentRequeue("reserved-restart")?.items[0]?.state).toBe(
+          superseded ? "excluded" : "requeued",
+        );
+        expect(
+          database.sqlite
+            .query("SELECT state FROM compute_environment_reservations WHERE claim_token=?")
+            .get(claimToken),
+        ).toEqual({ state: "RELEASED" });
+        expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(job.id)).toEqual({
+          state: superseded ? "CANCELLED" : "QUEUED",
+        });
+        await runRestartRecoveryStartup(root, databasePath);
+        expect(repositories.getEnvironmentRequeue("reserved-restart")?.items[0]?.state).toBe(
+          superseded ? "excluded" : "requeued",
+        );
+        expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(job.id)).toEqual([
+          { attempt: 1 },
+        ]);
+        expect(database.sqlite.query("SELECT * FROM action_reservations").all()).toEqual([]);
+        const disabled = repositories.computeEnvironments.get("local")!;
+        repositories.computeEnvironments.update("local", disabled.revision, { enabled: true });
+        markLocalReady(repositories);
+        expect(repositories.claimNextReviewJob()).toMatchObject({ id: superseded ? successor!.id : job.id });
+        expect(repositories.claimNextReviewJob()).toBeNull();
+        expect(
+          database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=? ORDER BY attempt").all(job.id),
+        ).toEqual(superseded ? [{ attempt: 1 }] : [{ attempt: 1 }, { attempt: 2 }]);
+        if (superseded)
+          expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(successor!.id)).toEqual([
+            { attempt: 1 },
+          ]);
+      } finally {
+        if (child && child.exitCode === null && child.signalCode === null) child.kill();
+        await child?.exited;
+        database.close();
+        await rm(root, { recursive: true, force: true });
       }
-      const claimToken = await Bun.file(marker).text();
-      expect(
-        database.sqlite.query("SELECT state FROM compute_environment_reservations WHERE claim_token=?").get(claimToken),
-      ).toEqual({ state: "RESERVED" });
-      const local = repositories.computeEnvironments.get("local")!;
-      repositories.computeEnvironments.update("local", local.revision, { enabled: false });
-      const targets = repositories.listEnvironmentRequeueTargets("local");
-      expect(targets).toEqual([{ jobId: job.id, attempt: 1, pullRequestNumber: 7 }]);
-      const revision = repositories.computeEnvironments.get("local")!.revision;
-      expect(repositories.beginEnvironmentRequeue("reserved-restart", "local", revision, targets).items[0]?.state).toBe(
-        "checking",
-      );
-      process.kill(child.pid, "SIGKILL");
-      await child.exited;
-      expect(child.signalCode).toBe("SIGKILL");
-      expect(database.sqlite.query("SELECT * FROM local_command_attempts_v1").all()).toEqual([]);
-      expect(database.sqlite.query("SELECT * FROM controller_worktree_custody_v1").all()).toEqual([]);
-      await runRestartRecoveryStartup(root, databasePath);
-      expect(repositories.getEnvironmentRequeue("reserved-restart")?.items[0]?.state).toBe("requeued");
-      expect(
-        database.sqlite.query("SELECT state FROM compute_environment_reservations WHERE claim_token=?").get(claimToken),
-      ).toEqual({ state: "RELEASED" });
-      expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(job.id)).toEqual({
-        state: "QUEUED",
-      });
-      await runRestartRecoveryStartup(root, databasePath);
-      expect(repositories.getEnvironmentRequeue("reserved-restart")?.items[0]?.state).toBe("requeued");
-      expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(job.id)).toEqual([
-        { attempt: 1 },
-      ]);
-      expect(database.sqlite.query("SELECT * FROM action_reservations").all()).toEqual([]);
-      const disabled = repositories.computeEnvironments.get("local")!;
-      repositories.computeEnvironments.update("local", disabled.revision, { enabled: true });
-      markLocalReady(repositories);
-      expect(repositories.claimNextReviewJob()).toMatchObject({ id: job.id });
-      expect(repositories.claimNextReviewJob()).toBeNull();
-      expect(
-        database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=? ORDER BY attempt").all(job.id),
-      ).toEqual([{ attempt: 1 }, { attempt: 2 }]);
-    } finally {
-      if (child && child.exitCode === null && child.signalCode === null) child.kill();
-      await child?.exited;
-      database.close();
-      await rm(root, { recursive: true, force: true });
-    }
-  },
-  90_000,
-);
+    },
+    90_000,
+  );
 
 // A separate process is essential here: a stopped lifecycle or a dropped
 // callback does not prove recovery after the original worker actually dies.
@@ -10221,6 +10281,8 @@ for (const outcome of [
   "orphaned-gateway",
   "orphaned-admission",
   "drained-admission",
+  "drained-worktree",
+  "superseded-worktree",
 ] as const) {
   test.skipIf(process.platform !== "linux")(
     `local publication recovery after worker SIGKILL: ${outcome}`,
@@ -10236,7 +10298,7 @@ for (const outcome of [
         const repositories = new Repositories(database);
         setLocalLaneLimit(repositories, 1);
         const configured =
-          outcome === "drained-admission"
+          outcome === "drained-admission" || outcome === "drained-worktree" || outcome === "superseded-worktree"
             ? { ...repository, reviewConfigId: policyReviewConfigId(repository, "github.com") }
             : repository;
         repositories.upsertRepository({ ...configured, githubHost: "github.com" });
@@ -10395,7 +10457,35 @@ await new Promise(() => {});
         expect(repositories.beginEnvironmentRequeue("restart-winner", "local", revision, targets).items[0]?.state).toBe(
           "checking",
         );
-        if (outcome === "drained-admission") {
+        if (outcome === "drained-admission" || outcome === "drained-worktree" || outcome === "superseded-worktree") {
+          const originalClaim = database.sqlite
+            .query<{ claim_token: string }, [string]>("SELECT claim_token FROM review_jobs WHERE id=?")
+            .get(original.id)!.claim_token;
+          let successor: ReviewJob | null = null;
+          if (outcome === "superseded-worktree") {
+            const requestedAt = new Date().toISOString();
+            repositories.upsertReviewRequest({
+              requestAuthority: "assignment",
+              repositoryId: repository.id,
+              pullRequestNumber: 7,
+              headSha: firstHead,
+              source: "poll",
+              requestedAt,
+            });
+            repositories.upsertReviewRequest({
+              requestAuthority: "assignment",
+              repositoryId: repository.id,
+              pullRequestNumber: 7,
+              headSha: secondHead,
+              source: "poll",
+              requestedAt,
+            });
+            successor = enqueue(secondHead);
+            expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(original.id)).toEqual({
+              state: "CANCELLED",
+            });
+            expect(repositories.getEnvironmentRequeue("restart-winner")?.items[0]?.state).toBe("checking");
+          }
           // Only the worker dies. Its independently owned supervisor observes
           // the closed control pipe, terminates the held read and records drain.
           process.kill(child.pid, "SIGKILL");
@@ -10408,19 +10498,47 @@ await new Promise(() => {});
           expect(
             database.sqlite.query("SELECT state FROM local_command_executions_v1 WHERE state='DRAINED'").all().length,
           ).toBeGreaterThan(1);
-          expect(database.sqlite.query("SELECT * FROM controller_worktree_custody_v1").all()).toEqual([]);
+          if (outcome === "drained-admission") {
+            expect(database.sqlite.query("SELECT * FROM controller_worktree_custody_v1").all()).toEqual([]);
+          } else {
+            expect(
+              database.sqlite.query("SELECT state FROM controller_worktree_executions_v1 WHERE state='DRAINED'").all()
+                .length,
+            ).toBeGreaterThan(0);
+            expect(
+              database.sqlite
+                .query(
+                  "SELECT state FROM controller_worktree_executions_v1 WHERE state NOT IN ('DRAINED','NOT_STARTED')",
+                )
+                .all(),
+            ).toEqual([]);
+            expect(
+              database.sqlite
+                .query("SELECT claim_token FROM controller_worktree_custody_v1 WHERE job_id=?")
+                .all(original.id),
+            ).toEqual([{ claim_token: originalClaim }]);
+            expect(
+              database.sqlite
+                .query("SELECT claim_token FROM local_command_attempts_v1 WHERE job_id=?")
+                .all(original.id),
+            ).toEqual([{ claim_token: originalClaim }]);
+          }
           expect(database.sqlite.query("SELECT * FROM action_reservations").all()).toEqual([]);
           expect(repositories.getEnvironmentRequeue("restart-winner")?.items[0]?.state).toBe("checking");
           lock();
           lock = undefined;
           await runRestartRecoveryStartup(root, databasePath);
-          expect(repositories.getEnvironmentRequeue("restart-winner")?.items[0]?.state).toBe("requeued");
+          expect(repositories.getEnvironmentRequeue("restart-winner")?.items[0]?.state).toBe(
+            outcome === "superseded-worktree" ? "excluded" : "requeued",
+          );
           expect(repositories.computeEnvironments.get("local")).toMatchObject({ running: 0, reserved: 0 });
           expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(original.id)).toEqual({
-            state: "QUEUED",
+            state: outcome === "superseded-worktree" ? "CANCELLED" : "QUEUED",
           });
           await runRestartRecoveryStartup(root, databasePath);
-          expect(repositories.getEnvironmentRequeue("restart-winner")?.items[0]?.state).toBe("requeued");
+          expect(repositories.getEnvironmentRequeue("restart-winner")?.items[0]?.state).toBe(
+            outcome === "superseded-worktree" ? "excluded" : "requeued",
+          );
           expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(original.id)).toEqual([
             { attempt: 1 },
           ]);
@@ -10428,11 +10546,15 @@ await new Promise(() => {});
           const disabled = repositories.computeEnvironments.get("local")!;
           repositories.computeEnvironments.update("local", disabled.revision, { enabled: true });
           markLocalReady(repositories);
-          expect(repositories.claimNextReviewJob()).toMatchObject({ id: original.id });
+          expect(repositories.claimNextReviewJob()).toMatchObject({ id: successor?.id ?? original.id });
           expect(repositories.claimNextReviewJob()).toBeNull();
           expect(
             database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=? ORDER BY attempt").all(original.id),
-          ).toEqual([{ attempt: 1 }, { attempt: 2 }]);
+          ).toEqual(successor ? [{ attempt: 1 }] : [{ attempt: 1 }, { attempt: 2 }]);
+          if (successor)
+            expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(successor.id)).toEqual([
+              { attempt: 1 },
+            ]);
           return;
         }
         await writeFile(join(root, "release"), "release");
