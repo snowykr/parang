@@ -4317,6 +4317,12 @@ BEGIN SELECT RAISE(ABORT, 'first failure is immutable'); END;
     sql: `
 ALTER TABLE repositories ADD COLUMN managed INTEGER NOT NULL DEFAULT 1 CHECK (managed IN (0, 1));
 ALTER TABLE repositories ADD COLUMN management_revision INTEGER NOT NULL DEFAULT 0 CHECK (management_revision >= 0);
+CREATE TABLE assignment_mutation_generations (
+  repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
+  pull_request_number INTEGER NOT NULL CHECK (pull_request_number > 0),
+  generation INTEGER NOT NULL CHECK (generation > 0),
+  PRIMARY KEY (repository_id, pull_request_number)
+);
 DROP TRIGGER review_checkout_policy_notices_v1_monotonic;
 CREATE TRIGGER review_checkout_policy_notices_v1_monotonic BEFORE UPDATE ON review_checkout_policy_notices_v1
 WHEN NOT (

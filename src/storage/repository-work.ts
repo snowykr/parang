@@ -2439,16 +2439,6 @@ export class RepositoryWork extends RepositoryLifecycle {
     const boundedReason = terminalError(reason);
     this.database.transaction(() => {
       const timestamp = now();
-      // An absent assignment still needs durable withdrawal evidence so a read
-      // begun before this event cannot later introduce its stale request.
-      if (headSha !== undefined && requestAuthority === "assignment") {
-        this.database.sqlite
-          .query(`INSERT INTO review_requests
-          (repository_id, pull_request_number, head_sha, source, observed_at, cleared_at, cleared_reason, request_authority, request_epoch)
-          VALUES (?, ?, ?, 'webhook', ?, ?, ?, 'assignment', ?)
-          ON CONFLICT(repository_id, pull_request_number) DO NOTHING`)
-          .run(repositoryId, pullRequestNumber, headSha, timestamp, timestamp, boundedReason, randomUUID());
-      }
       // Projection-only clear: lifecycle closure/draft handling owns job
       // cancellation. An already admitted exact-head analysis must survive a
       // request removal while the final publication boundary revalidates live
@@ -2468,6 +2458,24 @@ export class RepositoryWork extends RepositoryLifecycle {
           requestAuthority ?? (reason === "review_request_removed" ? "assignment" : null),
         );
     });
+  }
+
+  /** Monotonic per-PR assignment mutation generation, independent of request visibility. */
+  captureAssignmentMutationGeneration(repositoryId: string, pullRequestNumber: number): number {
+    return (
+      this.database.sqlite
+        .query<{ generation: number }, [string, number]>(
+          "SELECT generation FROM assignment_mutation_generations WHERE repository_id = ? AND pull_request_number = ?",
+        )
+        .get(repositoryId, pullRequestNumber)?.generation ?? 0
+    );
+  }
+
+  advanceAssignmentMutationGeneration(repositoryId: string, pullRequestNumber: number): void {
+    this.database.sqlite
+      .query(`INSERT INTO assignment_mutation_generations (repository_id, pull_request_number, generation)
+      VALUES (?, ?, 1) ON CONFLICT(repository_id, pull_request_number) DO UPDATE SET generation = generation + 1`)
+      .run(repositoryId, pullRequestNumber);
   }
 
   /** Snapshot all durable request authority, including cleared projections, for admission CAS. */

@@ -474,6 +474,10 @@ export function createReviewIngress(
         intent.headSha === undefined
           ? undefined
           : repositories.captureReviewRequestAuthority(repository.id, intent.pullRequestNumber);
+      const assignmentMutationGeneration =
+        intent.headSha === undefined
+          ? undefined
+          : repositories.captureAssignmentMutationGeneration(repository.id, intent.pullRequestNumber);
       const policyRepositoryConfig = policyRepository(repository);
       const resolvedPullRequest =
         intent.headSha === undefined
@@ -604,6 +608,7 @@ export function createReviewIngress(
         pullRequestUrl: intent.pullRequestUrl,
         requestAuthority: intent.headSha === undefined ? "manual" : "assignment",
         ...(requestAuthoritySnapshot === undefined ? {} : { requestAuthoritySnapshot }),
+        ...(assignmentMutationGeneration === undefined ? {} : { assignmentMutationGeneration }),
         requestEpoch,
         observedDescriptionDigest,
         projectionDigest,
@@ -640,6 +645,9 @@ export function createReviewIngress(
           if (
             !request.requestEpoch ||
             request.requestAuthoritySnapshot === undefined ||
+            request.assignmentMutationGeneration === undefined ||
+            repositories.captureAssignmentMutationGeneration(request.repositoryId, request.pullRequestNumber) !==
+              request.assignmentMutationGeneration ||
             repositories.captureReviewRequestAuthority(request.repositoryId, request.pullRequestNumber) !==
               request.requestAuthoritySnapshot
           )

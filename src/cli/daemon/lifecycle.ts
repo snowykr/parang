@@ -1441,14 +1441,16 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
             claimToken,
             repository.id,
             repository.managementRevision,
-            () =>
+            () => {
+              repositories.advanceAssignmentMutationGeneration(pending.repositoryId, pending.pullRequestNumber);
               repositories.clearReviewRequest(
                 pending.repositoryId,
                 pending.pullRequestNumber,
                 "Review request is no longer active",
                 pending.headSha,
                 "assignment",
-              ),
+              );
+            },
           );
           if (!guarded.applied) throw new Error("Webhook admission authority is no longer current");
           // Continue only through fresh authenticated eligibility below: an
@@ -1534,6 +1536,10 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
             );
             if (!result.applied) throw new Error("Webhook admission authority is no longer current");
           };
+          const assignmentGenerationBefore = repositories.captureAssignmentMutationGeneration(
+            repository.id,
+            pending.pullRequestNumber,
+          );
           const requestAuthorityBefore = repositories.captureReviewRequestAuthority(
             repository.id,
             pending.pullRequestNumber,
@@ -1541,7 +1547,9 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
           const requestStillCurrent = () => {
             const same =
               repositories.captureReviewRequestAuthority(repository.id, pending.pullRequestNumber) ===
-              requestAuthorityBefore;
+                requestAuthorityBefore &&
+              repositories.captureAssignmentMutationGeneration(repository.id, pending.pullRequestNumber) ===
+                assignmentGenerationBefore;
             if (!same) pendingRequestChanged = true;
             return same;
           };
@@ -1598,6 +1606,8 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                   check?.requested &&
                   (check.requestAuthority === "assignment" || check.requestAuthority === "auto_self")
                 ) {
+                  if (action === "review_requested" && check.requestAuthority === "assignment")
+                    repositories.advanceAssignmentMutationGeneration(pending.repositoryId, pending.pullRequestNumber);
                   repositories.upsertReviewRequest({
                     repositoryId: pending.repositoryId,
                     pullRequestNumber: pending.pullRequestNumber,

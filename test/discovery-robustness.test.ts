@@ -740,7 +740,16 @@ test("edited webhook final eligibility failure cannot overwrite newer CI author 
   }
 });
 
-test.each(["unchanged", "withdrawn", "unseeded-withdrawn", "new-epoch", "ci-replaced"] as const)(
+test.each([
+  "unchanged",
+  "withdrawn",
+  "unseeded-withdrawn",
+  "repeated-withdrawal",
+  "different-head",
+  "auto-self",
+  "new-epoch",
+  "ci-replaced",
+] as const)(
   "pending request retains only current projection and CI (%s)",
   async (mode) => {
     const w = await makeWorld(["widget"], { useWebhook: true });
@@ -769,18 +778,38 @@ test.each(["unchanged", "withdrawn", "unseeded-withdrawn", "new-epoch", "ci-repl
       await daemon.stop.startupReady;
       const e1 = "2026-09-03T00:00:00.000Z";
       const e2 = "2026-09-04T00:00:00.000Z";
-      if (mode !== "unseeded-withdrawn")
+      if (mode !== "unseeded-withdrawn" && mode !== "auto-self")
         w.repositories.upsertReviewRequest({
           repositoryId: "repo-0",
           pullRequestNumber: 7,
-          headSha: HEAD,
+          headSha: mode === "different-head" ? "c".repeat(40) : HEAD,
           requestAuthority: "assignment",
           requestEpoch: e1,
           requestedAt: e1,
           source: "poll",
         });
+      if (mode === "repeated-withdrawal")
+        w.repositories.clearReviewRequest("repo-0", 7, "Review request is no longer active", HEAD, "assignment");
+      if (mode === "auto-self")
+        w.repositories.upsertReviewRequest({
+          repositoryId: "repo-0",
+          pullRequestNumber: 7,
+          headSha: HEAD,
+          requestAuthority: "auto_self",
+          requestEpoch: makeAutoSelfReviewEpoch({
+            host: "github.com",
+            userId: "101",
+            repositoryId: "repo-0",
+            pullRequestNumber: 7,
+            headSha: HEAD,
+          }),
+          autoSelfReviewUserId: "101",
+          autoSelfReviewHost: "github.com",
+          source: "poll",
+        });
       w.live.get("widget")!.requested = true;
       armed = true;
+      const generationBefore = w.repositories.captureAssignmentMutationGeneration("repo-0", 7);
       const pending = daemon.dispatchWebhook({
         deliveryId: `projection-${mode}`,
         event: "pull_request",
@@ -799,8 +828,9 @@ test.each(["unchanged", "withdrawn", "unseeded-withdrawn", "new-epoch", "ci-repl
         },
       });
       await ready;
-      if (mode === "withdrawn" || mode === "unseeded-withdrawn") {
+      if (["withdrawn", "unseeded-withdrawn", "repeated-withdrawal", "different-head", "auto-self"].includes(mode)) {
         w.live.get("widget")!.requested = false;
+        if (mode === "auto-self") w.live.get("widget")!.checks = [...RUNNING];
         await daemon.dispatchWebhook({
           deliveryId: "withdraw-concurrent",
           event: "pull_request",
@@ -830,7 +860,10 @@ test.each(["unchanged", "withdrawn", "unseeded-withdrawn", "new-epoch", "ci-repl
           source: "poll",
         });
       if (mode === "ci-replaced") w.repositories.recordCiSnapshot("repo-0", 7, HEAD, "FAILED");
+      if (["withdrawn", "unseeded-withdrawn", "repeated-withdrawal", "different-head", "auto-self"].includes(mode))
+        expect(w.repositories.captureAssignmentMutationGeneration("repo-0", 7)).toBe(generationBefore + 1);
       const projection = w.repositories.captureReviewRequestAuthority("repo-0", 7);
+      if (mode === "unseeded-withdrawn") expect(projection).toBeNull();
       const ci = w.database.sqlite.query("SELECT * FROM ci_snapshots").all();
       const metadata = w.database.sqlite.query("SELECT * FROM pull_request_metadata").all();
       release();

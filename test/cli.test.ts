@@ -2496,7 +2496,7 @@ test("repository policy patches merge with the authoritative row after interleav
   }
 });
 
-test("operator retry admits manual work when only an identical current-bound PASS advances its CI cursor", async () => {
+test("operator retry admits manual work when assignment generation and identical current-bound PASS advance", async () => {
   const checks: readonly PullRequestCheck[] = [
     { name: "Unit tests", state: "SUCCESS", bucket: "pass", link: null, workflow: null, running: false },
   ];
@@ -2547,8 +2547,9 @@ test("operator retry admits manual work when only an identical current-bound PAS
       () => undefined,
     );
     await confirming;
-    // The only concurrent producer appends evidence: no automatic request,
-    // live job, description change, or other admission state is introduced.
+    // Assignment withdrawal visibility is independent of the manual retry.
+    fixture.repositories.advanceAssignmentMutationGeneration(fixture.repository.id, 7);
+    // The concurrent CI producer appends evidence without changing review identity.
     const newerSnapshotId = recordPassedSnapshot();
     expect(newerSnapshotId).not.toBe(initialSnapshotId);
     expect(fixture.database.sqlite.query("SELECT * FROM review_jobs ORDER BY id").all()).toEqual(jobsBefore);
