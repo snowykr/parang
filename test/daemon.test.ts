@@ -1387,6 +1387,8 @@ test("a start projects current CI and repairs a missing digest without relabelin
       projectionDigest: description.projection.projectionDigest,
     });
     if (!job) throw new Error("expected seeded-policy review job");
+    const currentHead = repositories.captureDashboardHeadRead(configured.id, 7);
+    expect(repositories.commitDashboardHeadRead(configured.id, 7, currentHead, headSha)).toBeTrue();
     const jobBefore = database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(job.id);
     for (const [status, kind] of [
       ["PASSED", "REQUESTED_AWAITING_ADMISSION"],

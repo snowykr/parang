@@ -334,6 +334,8 @@ test("a head a review asked for by hand is queued for gets no CI-failed comment"
       source: "poll",
       requestedAt: new Date(Date.now() + 60_000).toISOString(),
     });
+    const currentHead = w.repositories.captureDashboardHeadRead(repository.id, 7);
+    expect(w.repositories.commitDashboardHeadRead(repository.id, 7, currentHead, head("a"))).toBeTrue();
     expect(w.repositories.dashboardStatus().cards).toMatchObject([{ kind: "CI_BLOCKED", ciStatus: "FAILED" }]);
     expect(w.repositories.pullRequestNoticeSubjects()).toEqual([]);
     await w.pass();

@@ -2678,6 +2678,8 @@ test("the dashboard card and the display polling order do not read the flags", (
       expect(w.display(2)).toMatchObject({ mergeable: explicit ? 1 : 0, observed_at: "2026-12-06T05:48:00.000Z" });
       const currentHead = w.repositories.captureDashboardHeadRead(repository.id, 1);
       expect(w.repositories.commitDashboardHeadRead(repository.id, 1, currentHead, head("1"))).toBe(true);
+      const failedHead = w.repositories.captureDashboardHeadRead(repository.id, 3);
+      expect(w.repositories.commitDashboardHeadRead(repository.id, 3, failedHead, head("3"))).toBeTrue();
       const view = () => ({
         cards: w.repositories.dashboardStatus().cards,
         order: w.repositories.listWaitingMergeabilityCandidates().map(({ pullRequestNumber }) => pullRequestNumber),
