@@ -9925,6 +9925,8 @@ for (const outcome of [
   "abort-result",
   "shutdown-result",
   "abort-distinct-error",
+  "abort-distinct-error-no-operation",
+  "abort-distinct-error-late-confirmation",
   "abort-nonzero-empty",
   "post-analysis-rate-limit",
   "post-analysis-rate-limit-no-operation",
@@ -10055,7 +10057,7 @@ for (const outcome of [
               args: [
                 "-e",
                 abortModel
-                  ? `await Bun.stdin.text(); ${outcome === "abort-result" || outcome === "shutdown-result" ? `const { sendReviewTerminalAnalysis } = await import(${JSON.stringify(new URL("../src/runtime/review-terminal-handoff.ts", import.meta.url).href)}); await sendReviewTerminalAnalysis(process.env.PARANG_REVIEW_TERMINAL_SOCKET, ${JSON.stringify(output)});` : ""} ${outcome === "abort-partial" ? 'process.stdout.write("partial");' : ""} const fs = require("node:fs"); fs.writeFileSync(${JSON.stringify(modelReady)}, "ready"); ${outcome === "abort-distinct-error" || outcome === "abort-nonzero-empty" ? `while (!fs.existsSync(${JSON.stringify(join(root, "model-release"))})) await Bun.sleep(5); ${outcome === "abort-nonzero-empty" ? "process.exit(1);" : ""}` : "setInterval(() => {}, 1000);"}`
+                  ? `await Bun.stdin.text(); ${outcome === "abort-result" || outcome === "shutdown-result" ? `const { sendReviewTerminalAnalysis } = await import(${JSON.stringify(new URL("../src/runtime/review-terminal-handoff.ts", import.meta.url).href)}); await sendReviewTerminalAnalysis(process.env.PARANG_REVIEW_TERMINAL_SOCKET, ${JSON.stringify(output)});` : ""} ${outcome === "abort-partial" ? 'process.stdout.write("partial");' : ""} const fs = require("node:fs"); fs.writeFileSync(${JSON.stringify(modelReady)}, "ready"); ${outcome.startsWith("abort-distinct-error") || outcome === "abort-nonzero-empty" ? `while (!fs.existsSync(${JSON.stringify(join(root, "model-release"))})) await Bun.sleep(5); ${outcome === "abort-nonzero-empty" ? "process.exit(1);" : ""}` : "setInterval(() => {}, 1000);"}`
                   : `await Bun.stdin.text(); const { sendReviewTerminalAnalysis } = await import(${JSON.stringify(new URL("../src/runtime/review-terminal-handoff.ts", import.meta.url).href)}); await sendReviewTerminalAnalysis(process.env.PARANG_REVIEW_TERMINAL_SOCKET, ${JSON.stringify(output)}); process.stdout.write(${JSON.stringify(output)});`,
               ],
             };
@@ -10080,10 +10082,23 @@ for (const outcome of [
         const { probeLocalReadiness: _probeLocalReadiness, ...workerRuntime } = runtime;
         stop = startReviewWorkerLifecycle(repositories, {
           ...workerRuntime,
+          executeReview: async (job, registered) => {
+            const result = await workerRuntime.executeReview(job, registered);
+            if (outcome === "abort-distinct-error-late-confirmation") {
+              const local = repositories.computeEnvironments.get("local")!;
+              const targets = repositories.listEnvironmentRequeueTargets("local");
+              expect(targets).toEqual([{ jobId: job.id, attempt: 1, pullRequestNumber: 7 }]);
+              expect(
+                repositories.beginEnvironmentRequeue("publication-winner", "local", local.revision, targets).items[0]
+                  ?.state,
+              ).toBe("checking");
+            }
+            return result;
+          },
           reviewPollIntervalMs: 10,
           reviewHeartbeatIntervalMs:
             abortModel &&
-            outcome !== "abort-distinct-error" &&
+            !outcome.startsWith("abort-distinct-error") &&
             outcome !== "abort-nonzero-empty" &&
             outcome !== "shutdown-result"
               ? 20
@@ -10106,7 +10121,11 @@ for (const outcome of [
         const revision = repositories.computeEnvironments.get("local")!.revision;
         const targets = repositories.listEnvironmentRequeueTargets("local");
         expect(targets).toEqual([{ jobId: original.id, attempt: 1, pullRequestNumber: 7 }]);
-        if (outcome !== "post-analysis-rate-limit-no-operation")
+        if (
+          outcome !== "post-analysis-rate-limit-no-operation" &&
+          outcome !== "abort-distinct-error-no-operation" &&
+          outcome !== "abort-distinct-error-late-confirmation"
+        )
           expect(
             repositories.beginEnvironmentRequeue("publication-winner", "local", revision, targets).items[0]?.state,
           ).toBe("checking");
@@ -10177,7 +10196,7 @@ for (const outcome of [
           }
           // Exit zero without a handoff makes the session reject with its own
           // error after confirmation but before the next heartbeat abort.
-          if (outcome === "abort-distinct-error" || outcome === "abort-nonzero-empty")
+          if (outcome.startsWith("abort-distinct-error") || outcome === "abort-nonzero-empty")
             await writeFile(join(root, "model-release"), "release");
           await until(
             () =>
@@ -10193,14 +10212,54 @@ for (const outcome of [
                 )
                 .get()!.count === 0,
           );
-          if (outcome === "abort-empty" || outcome === "abort-nonzero-empty") {
+          if (outcome === "abort-distinct-error-no-operation") {
+            await until(
+              () =>
+                database.sqlite
+                  .query<{ state: string }, [string]>("SELECT state FROM review_runs WHERE job_id=?")
+                  .get(original.id)?.state !== "RUNNING",
+            );
+            expect(repositories.getEnvironmentRequeue("publication-winner")).toBeNull();
+            expect(
+              database.sqlite.query("SELECT state FROM local_result_handoffs_v1 WHERE job_id=?").get(original.id),
+            ).toEqual({ state: "OPEN" });
+            expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(original.id)).toEqual({
+              state: "QUEUED",
+            });
+            expect(repositories.computeEnvironments.get("local")).toMatchObject({ running: 0, reserved: 0 });
+          } else if (outcome === "abort-empty" || outcome === "abort-nonzero-empty") {
             await until(() => repositories.getEnvironmentRequeue("publication-winner")?.items[0]?.state === "requeued");
             expect(repositories.computeEnvironments.get("local")).toMatchObject({ running: 0, reserved: 0 });
-          } else {
+          } else if (outcome === "abort-result") {
             expect(repositories.getEnvironmentRequeue("publication-winner")?.items[0]?.state).not.toBe("requeued");
             expect(
               database.sqlite.query("SELECT state FROM local_result_handoffs_v1 WHERE job_id=?").get(original.id),
-            ).toEqual({ state: outcome === "abort-result" ? "RESULT" : "OPEN" });
+            ).toEqual({ state: "RESULT" });
+          } else {
+            await until(() => repositories.getEnvironmentRequeue("publication-winner")?.items[0]?.state === "excluded");
+            expect(repositories.getEnvironmentRequeue("publication-winner")?.items[0]).toMatchObject({
+              state: "excluded",
+              reason: "result_unknown",
+            });
+            expect(
+              database.sqlite.query("SELECT state FROM local_result_handoffs_v1 WHERE job_id=?").get(original.id),
+            ).toEqual({ state: "CLOSED_UNKNOWN" });
+            expect(
+              database.sqlite.query("SELECT state,completion_code FROM review_jobs WHERE id=?").get(original.id),
+            ).toEqual({ state: "FAILED", completion_code: "result_unknown" });
+            expect(
+              database.sqlite.query("SELECT state,outcome_code FROM review_runs WHERE job_id=?").get(original.id),
+            ).toEqual({ state: "FAILED", outcome_code: "result_unknown" });
+            expect(repositories.computeEnvironments.get("local")).toMatchObject({ running: 0, reserved: 0 });
+            expect(
+              database.sqlite.query("SELECT state FROM controller_worktree_executions_v1 WHERE state='DRAINED'").all()
+                .length,
+            ).toBeGreaterThan(0);
+            expect(database.sqlite.query("SELECT * FROM action_reservations").all()).toEqual([]);
+            const disabled = repositories.computeEnvironments.get("local")!;
+            repositories.computeEnvironments.update("local", disabled.revision, { enabled: true });
+            markLocalReady(repositories);
+            expect(repositories.claimNextReviewJob()).toBeNull();
           }
           expect(posts).toEqual([]);
           expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(original.id)).toEqual([

@@ -1487,6 +1487,23 @@ export class RepositoryWork extends RepositoryLifecycle {
     );
   }
 
+  /** The caller positively verified producer, output and all admitted handlers ended; outcome remains ambiguous. */
+  closeLocalResultUnknown(jobId: string, claimToken: string): boolean {
+    return (
+      this.database.sqlite
+        .query(`UPDATE local_result_handoffs_v1 SET state='CLOSED_UNKNOWN'
+      WHERE job_id=? AND claim_token=? AND state='OPEN'
+        AND EXISTS (SELECT 1 FROM environment_requeue_items i WHERE i.job_id=local_result_handoffs_v1.job_id
+          AND i.claim_token=local_result_handoffs_v1.claim_token AND i.state='checking')
+        AND EXISTS (SELECT 1 FROM local_command_attempts_v1 a WHERE a.job_id=local_result_handoffs_v1.job_id
+          AND a.claim_token=local_result_handoffs_v1.claim_token AND a.state='CLOSED')
+        AND EXISTS (SELECT 1 FROM local_command_executions_v1 x WHERE x.claim_token=local_result_handoffs_v1.claim_token AND x.state='DRAINED')
+        AND NOT EXISTS (SELECT 1 FROM local_command_executions_v1 x WHERE x.claim_token=local_result_handoffs_v1.claim_token
+          AND x.state NOT IN ('DRAINED','NOT_STARTED'))`)
+        .run(jobId, claimToken).changes === 1
+    );
+  }
+
   beginLocalCommandCustody(jobId: string, claimToken: string): string {
     const id = randomUUID();
     const inserted = this.database.sqlite
@@ -1732,6 +1749,7 @@ export class RepositoryWork extends RepositoryLifecycle {
               AND a.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED')))`)
           .get(item.claim_token!, target.jobId, item.claim_token!, item.claim_token!);
       let neverDispatched = false;
+      let localResultUnknown = false;
       if (!proof) {
         // The RESERVED -> RELEASED CAS competes under this writer transaction
         // with the descriptor/dispatch fence; a null descriptor alone is not proof.
@@ -1789,7 +1807,10 @@ export class RepositoryWork extends RepositoryLifecycle {
           if (!handoff || handoff.state === "OPEN") return this.getEnvironmentRequeue(id);
           if (handoff.state === "RESULT") proof = { ...proof, resultObserved: true };
           else if (handoff.state === "CLOSED_NO_RESULT") proof = { ...proof, resultObserved: false };
-          else return this.getEnvironmentRequeue(id);
+          else if (handoff.state === "CLOSED_UNKNOWN") {
+            localResultUnknown = true;
+            proof = { ...proof, resultObserved: true };
+          } else return this.getEnvironmentRequeue(id);
         }
         if (
           proof.jobId !== target.jobId ||
@@ -1896,6 +1917,53 @@ export class RepositoryWork extends RepositoryLifecycle {
           }
         }
       }
+      const unknownPublicationOwned =
+        localResultUnknown &&
+        (this.hasRecoverableSealedReview(target.jobId, false) ||
+          this.database.sqlite
+            .query(`SELECT 1 FROM review_jobs j JOIN action_reservations a
+          ON a.repository_id=j.repository_id AND a.pull_request_number=j.pull_request_number
+            AND lower(a.head_sha)=lower(j.head_sha)
+          WHERE j.id=? AND ((a.owner_job_id=j.id AND a.owner_job_epoch IS j.evidence_epoch)
+            OR a.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED'))`)
+            .get(target.jobId) !== null);
+      if (localResultUnknown && !finished && !unknownPublicationOwned) {
+        const timestamp = now();
+        const job = this.database.sqlite
+          .query(`UPDATE review_jobs SET state='FAILED',finished_at=?,error='result_unknown',
+          completion_code='result_unknown',retry_not_before=NULL,heartbeat_at=NULL,lease_expires_at=NULL,claim_token=NULL
+          WHERE id=? AND state='RUNNING' AND claim_token=? AND ?=1 RETURNING repository_id,pull_request_number,head_sha`)
+          .get(timestamp, target.jobId, item.claim_token!, eligible ? 1 : 0) as {
+          repository_id: string;
+          pull_request_number: number;
+          head_sha: string;
+        } | null;
+        const original =
+          job ??
+          this.database.sqlite
+            .query<{ repository_id: string; pull_request_number: number; head_sha: string }, [string, string, number]>(
+              `SELECT j.repository_id,j.pull_request_number,j.head_sha FROM review_jobs j
+           JOIN review_runs run ON run.job_id=j.id WHERE j.id=? AND run.id=? AND run.attempt=?
+             AND NOT (j.state='RUNNING' AND j.claim_token=run.id)`,
+            )
+            .get(target.jobId, item.claim_token!, target.attempt);
+        if (!original) throw new Error("Unknown result lost its exact job");
+        const run = this.database.sqlite
+          .query(`UPDATE review_runs SET state='FAILED',finished_at=?,error='result_unknown',
+          outcome_kind='runtime_failure',outcome_code='result_unknown',phase='reconciliation'
+          WHERE id=? AND job_id=? AND attempt=? AND state='RUNNING' RETURNING id`)
+          .get(timestamp, item.claim_token!, target.jobId, target.attempt);
+        if (job && !run) throw new Error("Unknown result lost its exact attempt");
+        this.database.sqlite
+          .query("INSERT INTO local_unknown_result_holds_v1 VALUES (?,?,?,?)")
+          .run(item.claim_token!, original.repository_id, original.pull_request_number, original.head_sha);
+        this.database.sqlite
+          .query(
+            "UPDATE environment_requeue_items SET state='excluded',reason='result_unknown' WHERE operation_id=? AND job_id=? AND attempt=? AND state='checking'",
+          )
+          .run(id, target.jobId, target.attempt);
+        return this.getEnvironmentRequeue(id);
+      }
       if (
         !eligible ||
         ("kind" in proof && (proof.resultObserved || this.hasRecoverableSealedReview(target.jobId, false)))
@@ -1904,7 +1972,16 @@ export class RepositoryWork extends RepositoryLifecycle {
           .query(
             "UPDATE environment_requeue_items SET state='excluded',reason=? WHERE operation_id=? AND job_id=? AND attempt=? AND state='checking'",
           )
-          .run(finished ? "completed_or_publication_owned" : "superseded", id, target.jobId, target.attempt);
+          .run(
+            finished ||
+              ("kind" in proof && proof.resultObserved) ||
+              this.hasRecoverableSealedReview(target.jobId, false)
+              ? "completed_or_publication_owned"
+              : "superseded",
+            id,
+            target.jobId,
+            target.attempt,
+          );
         return this.getEnvironmentRequeue(id);
       }
       const timestamp = now();

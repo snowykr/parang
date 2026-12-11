@@ -1663,6 +1663,7 @@ async function createProductionRoleRuntime(
       onLocalProducerStarted: () => void,
       onLocalResult: () => void,
       onLocalNoResult: () => void,
+      onLocalUnknownResult: () => void,
       onUndrained: (error: UndrainedCommandError) => void,
       gatewayRunner: CommandRunner,
     ): Promise<import("../workers/scheduler.js").ReviewExecution> => {
@@ -2417,6 +2418,7 @@ async function createProductionRoleRuntime(
                               diagnostics!.captureResult(text);
                             },
                             closeWithoutResult: onLocalNoResult,
+                            closeUnknownResult: onLocalUnknownResult,
                             rejectTerminalResult: diagnostics.rejectTerminalResult,
                           },
                         }),
@@ -3155,6 +3157,7 @@ async function createProductionRoleRuntime(
         let localExecutionStarted = false;
         let localProducerStarted = false;
         let localNoResult = false;
+        let localUnknownResult = false;
         let localResultRecorded = false;
         let executionFailed = false;
         let undrained: UndrainedCommandError | undefined;
@@ -3358,6 +3361,9 @@ async function createProductionRoleRuntime(
               () => {
                 localNoResult = true;
               },
+              () => {
+                localUnknownResult = true;
+              },
               recordUndrained,
               gatewayRunner,
             );
@@ -3386,8 +3392,13 @@ async function createProductionRoleRuntime(
           throw error;
         } finally {
           closeGateway();
-          if (!executionFailed && job.environmentId === "local")
-            pendingLocalSettlements.set(claimToken, () => settleLocal(false));
+          if (job.environmentId === "local" && (!executionFailed || (trackResult && localUnknownResult)))
+            pendingLocalSettlements.set(claimToken, () => {
+              // The storage CAS is inside the scheduler arbitration transaction
+              // on deferral, so late confirmation cannot be lost to a prior read.
+              if (trackResult && localUnknownResult) options.repositories.closeLocalResultUnknown(job.id, claimToken);
+              settleLocal(false);
+            });
           endPreparation();
           activeJobAborters.delete(claimToken);
         }

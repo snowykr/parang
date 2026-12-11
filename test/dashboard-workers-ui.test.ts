@@ -449,6 +449,7 @@ test("persisted operations reconnect with understandable per-attempt outcomes", 
       { jobId: "stale", attempt: 1, pullRequestNumber: 3, state: "excluded", reason: "stale_or_publication_owned" },
       { jobId: "drain", attempt: 1, pullRequestNumber: 4, state: "checking", reason: null },
       { jobId: "queued", attempt: 1, pullRequestNumber: 5, state: "requeued", reason: null },
+      { jobId: "unknown", attempt: 1, pullRequestNumber: 6, state: "excluded", reason: "result_unknown" },
     ],
   });
   await app.client.refreshEnvironments(true);
@@ -463,6 +464,9 @@ test("persisted operations reconnect with understandable per-attempt outcomes", 
     "PR #3 · stale · attempt 1: Excluded: attempt is stale or publication already owns it.",
   );
   expect(card.textContent).toContain("PR #4 · drain · attempt 1: Checking physical termination; not yet requeued.");
+  expect(card.textContent).toContain(
+    "PR #6 · unknown · attempt 1: Excluded: execution ended, but its result is unknown; no review was replayed.",
+  );
   expect(card.textContent).toContain(
     "PR #5 · queued · attempt 1: Requeued for normal scheduling; dispatch is not confirmed.",
   );
@@ -737,6 +741,8 @@ test("requeue route validates exact identities, projects safe fields and support
               state: "excluded" as const,
               reason: "stale_or_publication_owned",
             },
+            { jobId: "c", attempt: 3, pullRequestNumber: 44, state: "excluded" as const, reason: "result_unknown" },
+            { jobId: "d", attempt: 4, pullRequestNumber: 45, state: "excluded" as const, reason: "private_diagnostic" },
           ],
         },
       ],
@@ -768,6 +774,8 @@ test("requeue route validates exact identities, projects safe fields and support
         items: [
           { jobId: "a", attempt: 1, pullRequestNumber: 42, state: "requeued", reason: null },
           { jobId: "b", attempt: 2, pullRequestNumber: 43, state: "excluded", reason: "stale_or_publication_owned" },
+          { jobId: "c", attempt: 3, pullRequestNumber: 44, state: "excluded", reason: "result_unknown" },
+          { jobId: "d", attempt: 4, pullRequestNumber: 45, state: "excluded", reason: "other" },
         ],
       },
     ],

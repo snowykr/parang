@@ -63,6 +63,8 @@ export interface GjcReviewSessionInput {
     readonly retainTerminalAnalysis: (text: string) => void;
     /** Called only after a drained producer and an unambiguously empty handoff. */
     readonly closeWithoutResult?: () => void;
+    /** Producer and every output channel ended, but their result is ambiguous. */
+    readonly closeUnknownResult?: () => void;
     readonly rejectTerminalResult: (
       reason: TerminalHandoffRejection,
       observedBytes: number,
@@ -227,6 +229,7 @@ export async function runGjcReviewSession(input: GjcReviewSessionInput): Promise
   let providerView: Awaited<ReturnType<typeof buildGjcReviewSandbox>>["provider"] | undefined;
   let safeToCleanup = true;
   let exitedWithoutResult = false;
+  let producerEnded = false;
   try {
     await criticFile.writeFile(GJC_REVIEW_CRITIC);
     if (input.diagnostics)
@@ -297,6 +300,7 @@ export async function runGjcReviewSession(input: GjcReviewSessionInput): Promise
           exitedWithoutResult = true;
         throw error;
       });
+    producerEnded = true;
     if (result.exitCode !== 0) {
       exitedWithoutResult = result.stdout.length === 0;
       const stderrBytes = Buffer.byteLength(result.stderr);
@@ -324,7 +328,10 @@ export async function runGjcReviewSession(input: GjcReviewSessionInput): Promise
     handoff?.assertRetained();
     return { stdout: result.stdout, stderr: result.stderr };
   } catch (error) {
-    if (error instanceof DrainedReviewAbortError && error.stdout.length === 0) exitedWithoutResult = true;
+    if (error instanceof DrainedReviewAbortError) {
+      producerEnded = true;
+      if (error.stdout.length === 0) exitedWithoutResult = true;
+    }
     if (error instanceof Error && error.name === "UndrainedCommandError") safeToCleanup = false;
     throw error;
   } finally {
@@ -332,8 +339,12 @@ export async function runGjcReviewSession(input: GjcReviewSessionInput): Promise
     // An unresolved physical tree retains every path it may still use. Neither
     // timeout nor transport loss authorizes teardown before positive drain.
     if (safeToCleanup) {
-      const handoffState = await handoff?.close().catch(() => "unknown" as const);
-      if (exitedWithoutResult && handoffState === "empty") input.diagnostics?.closeWithoutResult?.();
+      // A failed listener close is not proof that its admitted handlers ended.
+      const handoffState = await handoff?.close().catch(() => undefined);
+      if (producerEnded && handoffState !== undefined) {
+        if (exitedWithoutResult && handoffState === "empty") input.diagnostics?.closeWithoutResult?.();
+        else if (handoffState !== "retained") input.diagnostics?.closeUnknownResult?.();
+      } else if (exitedWithoutResult && handoffState === "empty") input.diagnostics?.closeWithoutResult?.();
       await removeTreeBestEffort(criticPath);
       await providerView?.cleanup();
     }

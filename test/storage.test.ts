@@ -725,8 +725,111 @@ test("local result handoff wins over no-result closure and cannot be requeued", 
       workspaceRoot: "/tmp/none",
       checkoutName: "none",
     };
-    expect(repositories.settleEnvironmentRequeue("result-won", target, proof)?.items[0]?.state).toBe("excluded");
+    expect(repositories.settleEnvironmentRequeue("result-won", target, proof)?.items[0]).toMatchObject({
+      state: "excluded",
+      reason: "completed_or_publication_owned",
+    });
     expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(job.id)).toEqual({ state: "RUNNING" });
+  } finally {
+    database.close();
+  }
+});
+
+test("ordinary local review cannot install an operator unknown-result hold", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    setLocalLaneLimit(repositories, 1);
+    repositories.upsertRepository({ ...repository, enabled: true, githubHost: "github.com", requirePassedCi: false });
+    repositories.recordCiAndEnqueue(repository.id, 7, "a".repeat(40), "PASSED", undefined, reviewIdentity);
+    const job = repositories.claimNextReviewJob();
+    if (!job?.claimToken) throw new Error("expected claim");
+    expect(repositories.registerLocalCommandCustody(job.id, job.claimToken)).toBeTrue();
+    expect(repositories.openLocalResultHandoff(job.id, job.claimToken)).toBeTrue();
+    const execution = repositories.beginLocalCommandCustody(job.id, job.claimToken);
+    expect(repositories.closeLocalCommandCustody(job.id, job.claimToken)).toBeTrue();
+    database.sqlite.query("UPDATE local_command_executions_v1 SET state='DRAINED' WHERE id=?").run(execution);
+    expect(repositories.closeLocalResultUnknown(job.id, job.claimToken)).toBeFalse();
+    expect(database.sqlite.query("SELECT count(*) AS count FROM local_unknown_result_holds_v1").get()).toEqual({
+      count: 0,
+    });
+    expect(repositories.requeueInterruptedReviewJob(job.id, job.claimToken, {})).toBeTrue();
+  } finally {
+    database.close();
+  }
+});
+
+test("unknown local result requires closed producer and exact physical drain and fences replay", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    setLocalLaneLimit(repositories, 1);
+    repositories.upsertRepository({ ...repository, enabled: true, githubHost: "github.com", requirePassedCi: false });
+    repositories.recordCiAndEnqueue(repository.id, 7, "a".repeat(40), "PASSED", undefined, reviewIdentity);
+    const job = repositories.claimNextReviewJob();
+    if (!job?.claimToken || !job.evidenceEpoch) throw new Error("expected exact claim");
+    expect(repositories.registerLocalCommandCustody(job.id, job.claimToken)).toBeTrue();
+    expect(repositories.openLocalResultHandoff(job.id, job.claimToken)).toBeTrue();
+    const command = repositories.beginLocalCommandCustody(job.id, job.claimToken);
+    const custody = {
+      workspaceRoot: "/tmp/unknown",
+      checkoutName: "checkout",
+      jobId: job.id,
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha: job.headSha,
+      baseSha: job.baseSha,
+      markerDigest: "a".repeat(64),
+      claimToken: job.claimToken,
+      evidenceEpoch: job.evidenceEpoch,
+    };
+    repositories.controllerWorktrees.reserve(custody);
+    const execution = repositories.controllerWorktrees.beginExecution(custody);
+    expect(repositories.closeLocalResultUnknown(job.id, job.claimToken)).toBeFalse();
+    database.sqlite.query("UPDATE compute_environments SET enabled=0,revision=revision+1 WHERE id='local'").run();
+    const target = { jobId: job.id, attempt: 1, pullRequestNumber: 7 };
+    repositories.beginEnvironmentRequeue("unknown", "local", repositories.computeEnvironments.get("local")!.revision, [
+      target,
+    ]);
+    const proof = {
+      kind: "local_supervisor_drained" as const,
+      resultObserved: false,
+      jobId: job.id,
+      claimToken: job.claimToken,
+      workspaceRoot: custody.workspaceRoot,
+      checkoutName: custody.checkoutName,
+    };
+    expect(repositories.closeLocalResultUnknown(job.id, job.claimToken)).toBeFalse();
+    expect(repositories.closeLocalCommandCustody(job.id, job.claimToken)).toBeTrue();
+    expect(repositories.closeLocalResultUnknown(job.id, job.claimToken)).toBeFalse();
+    database.sqlite.query("UPDATE local_command_executions_v1 SET state='DRAINED' WHERE id=?").run(command);
+    expect(repositories.settleEnvironmentRequeue("unknown", target, proof)?.items[0]?.state).toBe("checking");
+    expect(repositories.closeLocalResultUnknown(job.id, job.claimToken)).toBeTrue();
+    expect(repositories.recordLocalResult(job.id, job.claimToken)).toBeFalse();
+    expect(repositories.settleEnvironmentRequeue("unknown", target, proof)?.items[0]?.state).toBe("checking");
+    database.sqlite.query("UPDATE controller_worktree_executions_v1 SET state='DRAINED' WHERE id=?").run(execution);
+    expect(repositories.settleEnvironmentRequeue("unknown", target, proof)?.items[0]).toMatchObject({
+      state: "excluded",
+      reason: "result_unknown",
+    });
+    expect(database.sqlite.query("SELECT state,completion_code FROM review_jobs WHERE id=?").get(job.id)).toEqual({
+      state: "FAILED",
+      completion_code: "result_unknown",
+    });
+    expect(
+      database.sqlite
+        .query("SELECT state FROM compute_environment_reservations WHERE claim_token=?")
+        .get(job.claimToken),
+    ).toEqual({ state: "RELEASED" });
+    expect(() => database.sqlite.query("UPDATE review_jobs SET state='QUEUED' WHERE id=?").run(job.id)).toThrow();
+    expect(() =>
+      database.sqlite
+        .query(`INSERT INTO review_jobs
+      (id,repository_id,pull_request_number,head_sha,base_sha,review_config_id,state,priority,requested_at)
+      VALUES ('same-head',?,7,?,?,?,'QUEUED',0,?)`)
+        .run(repository.id, job.headSha.toUpperCase(), job.baseSha, job.reviewConfigId, new Date().toISOString()),
+    ).toThrow();
+    expect(repositories.settleEnvironmentRequeue("unknown", target, proof)?.items[0]?.reason).toBe("result_unknown");
   } finally {
     database.close();
   }

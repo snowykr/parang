@@ -4362,12 +4362,34 @@ CREATE TABLE local_result_handoffs_v1 (
   claim_token TEXT PRIMARY KEY REFERENCES review_runs(id) ON DELETE RESTRICT,
   job_id TEXT NOT NULL REFERENCES review_jobs(id) ON DELETE RESTRICT,
   attempt INTEGER NOT NULL CHECK (attempt > 0),
-  state TEXT NOT NULL CHECK (state IN ('OPEN','RESULT','CLOSED_NO_RESULT'))
+  state TEXT NOT NULL CHECK (state IN ('OPEN','RESULT','CLOSED_NO_RESULT','CLOSED_UNKNOWN'))
 );
+CREATE TABLE local_unknown_result_holds_v1 (
+  claim_token TEXT PRIMARY KEY REFERENCES review_runs(id) ON DELETE RESTRICT,
+  repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE RESTRICT,
+  pull_request_number INTEGER NOT NULL CHECK (pull_request_number > 0),
+  head_sha TEXT NOT NULL
+);
+CREATE INDEX local_unknown_result_head ON local_unknown_result_holds_v1(repository_id,pull_request_number,head_sha);
+CREATE TRIGGER local_unknown_result_no_replace BEFORE INSERT ON local_unknown_result_holds_v1
+WHEN EXISTS (SELECT 1 FROM local_unknown_result_holds_v1 h WHERE h.claim_token=NEW.claim_token)
+BEGIN SELECT RAISE(ABORT, 'unknown result hold is immutable'); END;
+CREATE TRIGGER local_unknown_result_no_delete BEFORE DELETE ON local_unknown_result_holds_v1
+BEGIN SELECT RAISE(ABORT, 'unknown result hold is durable'); END;
+CREATE TRIGGER local_unknown_result_no_update BEFORE UPDATE ON local_unknown_result_holds_v1
+BEGIN SELECT RAISE(ABORT, 'unknown result hold is immutable'); END;
+CREATE TRIGGER local_unknown_result_no_insert BEFORE INSERT ON review_jobs
+WHEN NEW.state IN ('QUEUED','RUNNING') AND EXISTS (SELECT 1 FROM local_unknown_result_holds_v1 h
+  WHERE h.repository_id=NEW.repository_id AND h.pull_request_number=NEW.pull_request_number AND lower(h.head_sha)=lower(NEW.head_sha))
+BEGIN SELECT RAISE(ABORT, 'unknown result prevents same-head replay'); END;
+CREATE TRIGGER local_unknown_result_no_requeue BEFORE UPDATE ON review_jobs
+WHEN NEW.state IN ('QUEUED','RUNNING') AND EXISTS (SELECT 1 FROM local_unknown_result_holds_v1 h
+  WHERE h.repository_id=NEW.repository_id AND h.pull_request_number=NEW.pull_request_number AND lower(h.head_sha)=lower(NEW.head_sha))
+BEGIN SELECT RAISE(ABORT, 'unknown result prevents same-head replay'); END;
 CREATE TRIGGER local_result_handoffs_no_delete BEFORE DELETE ON local_result_handoffs_v1
 BEGIN SELECT RAISE(ABORT, 'local result handoff is durable'); END;
 CREATE TRIGGER local_result_handoffs_transition BEFORE UPDATE ON local_result_handoffs_v1
-WHEN OLD.state<>'OPEN' OR NEW.state NOT IN ('RESULT','CLOSED_NO_RESULT') OR NEW.claim_token<>OLD.claim_token OR NEW.job_id<>OLD.job_id OR NEW.attempt<>OLD.attempt
+WHEN OLD.state<>'OPEN' OR NEW.state NOT IN ('RESULT','CLOSED_NO_RESULT','CLOSED_UNKNOWN') OR NEW.claim_token<>OLD.claim_token OR NEW.job_id<>OLD.job_id OR NEW.attempt<>OLD.attempt
 BEGIN SELECT RAISE(ABORT, 'invalid local result handoff transition'); END;
 `,
   },

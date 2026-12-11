@@ -482,6 +482,7 @@ function renderEnvironment(row,hold){
     if(item.state==='requeued')return 'Requeued for normal scheduling; dispatch is not confirmed.';
     switch(item.reason){
       case 'publication_pending':return 'Excluded: publication was awaiting reconciliation at exclusion; no review was replayed.';
+      case 'result_unknown':return 'Excluded: execution ended, but its result is unknown; no review was replayed.';
       case 'completed_or_publication_owned':return 'Excluded: review completed or publication already owns this attempt.';
       case 'stale_or_publication_owned':return 'Excluded: attempt is stale or publication already owns it.';
       case 'superseded':return 'Excluded: attempt was superseded.';

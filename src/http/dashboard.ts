@@ -645,6 +645,7 @@ type DashboardRequeueReason =
   | "stale_or_publication_owned"
   | "completed_or_publication_owned"
   | "publication_pending"
+  | "result_unknown"
   | "superseded_or_result"
   | "superseded"
   | "other";
@@ -654,6 +655,7 @@ function projectRequeueReason(reason: string | null): DashboardRequeueReason | n
     case "stale_or_publication_owned":
     case "completed_or_publication_owned":
     case "publication_pending":
+    case "result_unknown":
     case "superseded_or_result":
     case "superseded":
       return reason;
