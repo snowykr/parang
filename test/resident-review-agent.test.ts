@@ -193,6 +193,47 @@ async function transfer(peer: Peer, d: ReviewAttemptDescriptor) {
   return identity;
 }
 
+test.skipIf(process.platform !== "linux")(
+  "operator unknown native fence cannot promote legacy provenance across restart",
+  async () => {
+    const { acquireNativeFileLock } = await import("../src/runtime/native-child-process.js");
+    const { createAgentReviewExecutor } = await import("../src/runtime/agent-review-execution.js");
+    const f = await fixture(async () => {
+      throw new Error("unused");
+    });
+    const lock = await acquireNativeFileLock(join(f.root, "native.lock"), 0);
+    const options = {
+      runtimeRoot: f.runtimeRoot,
+      agentId: "agent-1",
+      agentDir: join(f.root, "provider"),
+      lockFd: lock.fd,
+    };
+    let backend = createAgentReviewExecutor(options);
+    const d = descriptor();
+    const identity = {
+      attemptId: d.attemptId,
+      descriptorDigest: reviewAttemptDescriptorDigest(d),
+      environmentId: d.environmentId,
+      agentId: "agent-1",
+      agentIncarnation: d.agentIncarnation,
+    };
+    try {
+      const legacy = { ...identity, attemptId: "legacy" };
+      expect(backend.cancelUnknown(legacy)).not.toBeNull();
+      expect(backend.operatorCancelUnknown(legacy)).toBeNull();
+      expect(backend.operatorCancelUnknown(identity)?.evidence).toBe("not_started");
+      backend.close();
+      backend = createAgentReviewExecutor(options);
+      expect(backend.operatorCancelUnknown(identity)?.evidence).toBe("not_started");
+      expect(backend.operatorCancelUnknown(legacy)).toBeNull();
+      expect(backend.operatorCancelUnknown({ ...identity, descriptorDigest: "f".repeat(64) })).toBeNull();
+    } finally {
+      backend.close();
+      lock();
+    }
+  },
+);
+
 test("operator requeue receipt is emitted only to explicitly opted-in controllers", async () => {
   const f = await fixture(
     async () => {

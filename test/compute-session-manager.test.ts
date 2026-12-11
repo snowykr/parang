@@ -792,6 +792,148 @@ test.skipIf(process.platform !== "linux")(
   },
 );
 
+for (const provenance of ["operator", "legacy"] as const) {
+  test.skipIf(process.platform !== "linux")(
+    `operator unknown fence reconnect checks provenance: ${provenance}`,
+    async () => {
+      const { acquireNativeFileLock } = await import("../src/runtime/native-child-process.js");
+      const { createAgentReviewExecutor } = await import("../src/runtime/agent-review-execution.js");
+      const root = await mkdtemp(join(tmpdir(), "parang-operator-unknown-"));
+      roots.push(root);
+      const path = join(root, "controller.sqlite");
+      let database = new ParangDatabase(path);
+      let repositories = seedControllerAttempt(database, descriptorDigest, false);
+      database.sqlite.exec("UPDATE compute_environments SET enabled=0 WHERE id='remote'");
+      const target = { jobId: "job", attempt: 1, pullRequestNumber: 1 };
+      expect(repositories.beginEnvironmentRequeue("op", "remote", 2, [target]).items[0]?.state).toBe("checking");
+      const capabilities = [
+        ...COMPUTE_REQUIRED_CAPABILITIES,
+        "admission-fence-v1",
+        "operator-requeue-v1",
+        "operator-unknown-fence-v1",
+      ];
+      const resident = new ResidentReviewAgent({
+        runtimeRoot: join(root, "agent"),
+        environmentId: "remote",
+        agentId: "agent",
+        agentIncarnation: "incarnation",
+        runtimeVersion: hello.runtimeVersion,
+        sdkVersion: hello.sdkVersion,
+        policyDigest,
+        runtimeDigest: "e".repeat(64),
+        presets: ["review-luna"],
+        capabilities,
+        laneLimit: 3,
+        execute: async () => {
+          throw new Error("Must never execute");
+        },
+      });
+      await resident.listen();
+      const lock = await acquireNativeFileLock(join(root, "native.lock"), 0);
+      const backend = createAgentReviewExecutor({
+        runtimeRoot: resident.options.runtimeRoot,
+        agentId: "agent",
+        agentDir: join(root, "provider"),
+        lockFd: lock.fd,
+      });
+      Object.assign(resident.options, backend);
+      if (provenance === "legacy") {
+        const identity = {
+          attemptId: "attempt",
+          descriptorDigest,
+          environmentId: "remote",
+          agentId: "agent",
+          agentIncarnation: "incarnation",
+        };
+        const journal = new ReviewAgentJournal(join(resident.options.runtimeRoot, "attempts.sqlite"));
+        try {
+          expect(journal.cancelUnknown(identity, () => backend.cancelUnknown(identity))).not.toBeNull();
+        } finally {
+          journal.close();
+        }
+      }
+      const socket = connect(resident.socketPath);
+      socket.on("error", () => {});
+      const decoder = new ReviewAgentFrameDecoder();
+      const emitted: ReviewAgentMessage[] = [];
+      let transport: TransportFixture | undefined;
+      socket.on("data", (bytes) => {
+        for (const frame of decoder.push(typeof bytes === "string" ? Buffer.from(bytes) : bytes)) {
+          emitted.push(frame);
+          if (frame.type !== "hello" && transport && !transport.ended) transport.emit(frame);
+        }
+      });
+      const create = () =>
+        fixture({
+          hello: { ...hello, capabilities },
+          options: {
+            ...controllerCallbacks(repositories),
+            listCheckingEnvironmentRequeues: (limit, after) =>
+              repositories.listCheckingEnvironmentRequeues(limit, after),
+            isCheckingEnvironmentRequeue: (token) => repositories.isCheckingEnvironmentRequeue(token),
+            getCheckingEnvironmentRequeue: (token) => repositories.getCheckingEnvironmentRequeue(token),
+            settleEnvironmentRequeue: (id, item, proof, options) =>
+              repositories.settleEnvironmentRequeue(id, item, proof, options),
+          },
+          onMessage: (message, connection) => {
+            transport = connection;
+            socket.write(encodeReviewAgentFrame(message));
+          },
+        });
+      let controller: ReturnType<typeof create> | undefined;
+      try {
+        await until(() => emitted.some((frame) => frame.type === "hello"));
+        controller = create();
+        await controller.manager.poll();
+        await until(() => emitted.some((frame) => frame.type === "cancel_unknown_ack"));
+        expect(controller.transports[0]!.messages.some((frame) => frame.type === "operator_cancel_unknown")).toBeTrue();
+        expect(repositories.getEnvironmentRequeue("op")?.items[0]?.state).toBe("checking");
+        await controller.manager.stop();
+        database.close();
+        database = new ParangDatabase(path);
+        repositories = new Repositories(database);
+        controller = create();
+        await controller.manager.poll();
+        if (provenance === "operator") {
+          await until(() => repositories.getEnvironmentRequeue("op")?.items[0]?.state === "requeued");
+          expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id='job'").get()).toEqual({
+            state: "QUEUED",
+          });
+          expect(
+            emitted.some(
+              (frame) =>
+                frame.type === "reconcile_ack" &&
+                frame.attempts.some(
+                  (entry) =>
+                    entry.admissionReceipt?.decision === "never_admit" && entry.admissionReceipt.closedNoResult,
+                ),
+            ),
+          ).toBeTrue();
+        } else {
+          await until(() => emitted.filter((frame) => frame.type === "cancel_unknown_ack").length >= 2);
+          expect(repositories.getEnvironmentRequeue("op")?.items[0]?.state).toBe("checking");
+          expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id='job'").get()).toEqual({
+            state: "RUNNING",
+          });
+          expect(
+            emitted.some(
+              (frame) =>
+                frame.type === "reconcile_ack" && frame.attempts.some((entry) => entry.admissionReceipt !== undefined),
+            ),
+          ).toBeFalse();
+        }
+      } finally {
+        await controller?.manager.stop();
+        socket.destroy();
+        await resident.close();
+        backend.close();
+        lock();
+        database.close();
+      }
+    },
+  );
+}
+
 test.each([
   "proof",
   "absent-proof",

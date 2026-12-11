@@ -179,7 +179,7 @@ export type ReviewAgentMessage =
         reason: "stop" | "deadline" | "claim_revoked" | "reconcile" | "operator_requeue";
       }
     >
-  | Versioned<ReviewAgentCancelUnknownIdentity & { type: "cancel_unknown" }>
+  | Versioned<ReviewAgentCancelUnknownIdentity & { type: "cancel_unknown" | "operator_cancel_unknown" }>
   | Versioned<
       ReviewAgentCancelUnknownIdentity & {
         type: "cancel_unknown_ack";
@@ -517,6 +517,7 @@ export function parseReviewAgentMessage(value: unknown): ReviewAgentMessage {
       break;
     }
     case "cancel_unknown":
+    case "operator_cancel_unknown":
     case "cancel_unknown_ack": {
       scoped([
         "environmentId",

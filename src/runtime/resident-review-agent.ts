@@ -128,6 +128,7 @@ export interface ResidentReviewAgentOptions {
   /** Original live executor only: durably and irrevocably close native launch admission. */
   fenceNoStart?: (attempt: ReviewAgentAttempt) => ReviewAgentDrainReceipt | null;
   cancelUnknown?: (identity: ReviewAgentCancelUnknownIdentity) => ReviewAgentDrainReceipt | null;
+  operatorCancelUnknown?: (identity: ReviewAgentCancelUnknownIdentity) => ReviewAgentDrainReceipt | null;
   /** Monotonic test clock; never derived from peer wall clocks. */
   now?: () => number;
 }
@@ -886,7 +887,13 @@ export class ResidentReviewAgent {
         run.authorizedUntil = this.now() + message.authorizationMs;
         return;
       }
-      case "cancel_unknown": {
+      case "cancel_unknown":
+      case "operator_cancel_unknown": {
+        if (
+          message.type === "operator_cancel_unknown" &&
+          !this.options.capabilities.includes("operator-unknown-fence-v1")
+        )
+          throw new Error("Operator unknown fence is not supported");
         if (
           message.environmentId !== this.options.environmentId ||
           message.agentId !== this.options.agentId ||
@@ -895,7 +902,10 @@ export class ResidentReviewAgent {
           throw new Error("Cancel-unknown is not addressed to the original resident incarnation");
         const { attemptId, descriptorDigest, environmentId, agentId, agentIncarnation } = message;
         const identity = { attemptId, descriptorDigest, environmentId, agentId, agentIncarnation };
-        const drainReceipt = this.journal.cancelUnknown(identity, () => this.options.cancelUnknown?.(identity) ?? null);
+        const drainReceipt =
+          message.type === "operator_cancel_unknown"
+            ? this.journal.operatorCancelUnknown(identity, () => this.options.operatorCancelUnknown?.(identity) ?? null)
+            : this.journal.cancelUnknown(identity, () => this.options.cancelUnknown?.(identity) ?? null);
         this.send(socket, { version: 1, type: "cancel_unknown_ack", ...identity, drainReceipt });
         return;
       }

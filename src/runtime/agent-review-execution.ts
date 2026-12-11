@@ -55,6 +55,7 @@ export function createAgentReviewExecutor(options: {
   recoverNoStartFence(attempt: ReviewAgentAttempt): ReviewAgentDrainReceipt | null;
   fenceNoStart(attempt: ReviewAgentAttempt): ReviewAgentDrainReceipt | null;
   cancelUnknown(identity: ReviewAgentCancelUnknownIdentity): ReviewAgentDrainReceipt | null;
+  operatorCancelUnknown(identity: ReviewAgentCancelUnknownIdentity): ReviewAgentDrainReceipt | null;
   close(): void;
 } {
   const ledgerPath = join(options.runtimeRoot, "supervisors.sqlite");
@@ -93,6 +94,9 @@ export function createAgentReviewExecutor(options: {
   ) STRICT;`);
   ledger.exec(`CREATE TABLE IF NOT EXISTS agent_execution_unknown_fences (
     attempt_id TEXT PRIMARY KEY REFERENCES agent_execution_owners(attempt_id), receipt_json TEXT NOT NULL
+  ) STRICT;`);
+  ledger.exec(`CREATE TABLE IF NOT EXISTS agent_operator_unknown_fences (
+    attempt_id TEXT PRIMARY KEY REFERENCES agent_execution_unknown_fences(attempt_id)
   ) STRICT;`);
   // Only the executor that first admitted this owner can positively close
   // launch admission. Reopening SQLite after a crash cannot recreate this capability.
@@ -345,6 +349,53 @@ export function createAgentReviewExecutor(options: {
           );
         ledger.query("INSERT INTO agent_execution_no_start_fences VALUES (?)").run(identity.attemptId);
         ledger.query("INSERT INTO agent_execution_unknown_fences VALUES (?,?)").run(identity.attemptId, json);
+        ledger.exec("COMMIT");
+        return receipt;
+      } catch (error) {
+        ledger.exec("ROLLBACK");
+        throw error;
+      }
+    },
+    operatorCancelUnknown: (identity) => {
+      parseReviewAgentMessage({ version: 1, type: "operator_cancel_unknown", ...identity });
+      if (identity.agentId !== options.agentId || live.has(identity.attemptId)) return null;
+      const receipt = { ...identity, evidence: "not_started" as const };
+      const json = canonicalizeJson(receipt);
+      ledger.exec("BEGIN IMMEDIATE");
+      try {
+        const existing = ledger
+          .query<{ receipt_json: string }, [string]>(
+            "SELECT receipt_json FROM agent_execution_unknown_fences WHERE attempt_id=?",
+          )
+          .get(identity.attemptId);
+        if (existing) {
+          const operator = ledger
+            .query("SELECT 1 FROM agent_operator_unknown_fences WHERE attempt_id=?")
+            .get(identity.attemptId);
+          ledger.exec("COMMIT");
+          return operator && existing.receipt_json === json ? receipt : null;
+        }
+        if (
+          ledger.query("SELECT 1 FROM agent_execution_owners WHERE attempt_id=?").get(identity.attemptId) ||
+          ledger
+            .query("SELECT 1 FROM controller_worktree_executions_v1 WHERE attempt_id=? LIMIT 1")
+            .get(identity.attemptId)
+        ) {
+          ledger.exec("COMMIT");
+          return null;
+        }
+        ledger
+          .query("INSERT INTO agent_execution_owners VALUES (?,?,?,?,?)")
+          .run(
+            identity.attemptId,
+            identity.environmentId,
+            identity.agentId,
+            identity.agentIncarnation,
+            identity.descriptorDigest,
+          );
+        ledger.query("INSERT INTO agent_execution_no_start_fences VALUES (?)").run(identity.attemptId);
+        ledger.query("INSERT INTO agent_execution_unknown_fences VALUES (?,?)").run(identity.attemptId, json);
+        ledger.query("INSERT INTO agent_operator_unknown_fences VALUES (?)").run(identity.attemptId);
         ledger.exec("COMMIT");
         return receipt;
       } catch (error) {

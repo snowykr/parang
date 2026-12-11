@@ -179,6 +179,10 @@ export class ReviewAgentJournal {
         attempt_id TEXT PRIMARY KEY,
         receipt_json TEXT NOT NULL
       ) STRICT;`);
+      this.sqlite.exec(`CREATE TABLE IF NOT EXISTS agent_operator_unknown_decisions (
+        attempt_id TEXT PRIMARY KEY REFERENCES agent_unknown_fences(attempt_id),
+        receipt_json TEXT NOT NULL
+      ) STRICT;`);
       this.sqlite.exec(`CREATE TABLE IF NOT EXISTS agent_preparation_failures (
         attempt_id TEXT PRIMARY KEY REFERENCES agent_attempts(attempt_id),
         descriptor_digest TEXT NOT NULL,
@@ -458,6 +462,41 @@ export class ReviewAgentJournal {
     });
   }
 
+  /** Only a separately proven operator-native fence can create this decision. */
+  operatorCancelUnknown(
+    identity: ReviewAgentCancelUnknownIdentity,
+    fenceNative: () => ReviewAgentDrainReceipt | null,
+  ): ReviewAgentDrainReceipt | null {
+    parseReviewAgentMessage({ version: 1, type: "operator_cancel_unknown", ...identity });
+    return this.transaction(() => {
+      if (this.row(identity.attemptId)) return null;
+      const expected = { ...identity, evidence: "not_started" as const };
+      const json = canonicalizeJson(expected as unknown as JsonValue);
+      const existing = this.unknownFence(identity.attemptId);
+      const decision = this.sqlite
+        .query<{ receipt_json: string }, [string]>(
+          "SELECT receipt_json FROM agent_operator_unknown_decisions WHERE attempt_id=?",
+        )
+        .get(identity.attemptId);
+      if (existing && canonicalizeJson(existing as unknown as JsonValue) !== json)
+        throw new ReviewAgentJournalError("identity_conflict", "Unknown fence conflicts with original identity");
+      if (existing && !decision) return null;
+      if (decision) {
+        if (decision.receipt_json !== json)
+          throw new ReviewAgentJournalError("identity_conflict", "Operator fence conflicts");
+        return existing;
+      }
+      const receipt = fenceNative();
+      if (!receipt) return null;
+      parseReviewAgentDrainReceipt(receipt);
+      if (canonicalizeJson(receipt as unknown as JsonValue) !== json)
+        throw new ReviewAgentJournalError("identity_conflict", "Operator native fence conflicts");
+      this.sqlite.query("INSERT INTO agent_unknown_fences VALUES (?,?)").run(identity.attemptId, json);
+      this.sqlite.query("INSERT INTO agent_operator_unknown_decisions VALUES (?,?)").run(identity.attemptId, json);
+      return receipt;
+    });
+  }
+
   get(attemptId: string): ReviewAgentAttempt | null {
     const row = this.row(attemptId);
     return row === null ? null : this.snapshot(row);
@@ -493,6 +532,13 @@ export class ReviewAgentJournal {
           const receipt = this.unknownFence(attemptId);
           if (receipt && receipt.descriptorDigest !== descriptorDigest)
             throw new ReviewAgentJournalError("identity_conflict", "Unknown fence descriptor conflicts");
+          const decision = this.sqlite
+            .query<{ receipt_json: string }, [string]>(
+              "SELECT receipt_json FROM agent_operator_unknown_decisions WHERE attempt_id=?",
+            )
+            .get(attemptId);
+          if (decision && (!receipt || decision.receipt_json !== canonicalizeJson(receipt as unknown as JsonValue)))
+            throw new ReviewAgentJournalError("identity_conflict", "Operator decision conflicts with native fence");
           return receipt
             ? {
                 attemptId,
@@ -500,6 +546,19 @@ export class ReviewAgentJournal {
                 state: "drained" as const,
                 resultDigest: null,
                 drainReceipt: receipt,
+                ...(decision
+                  ? {
+                      admissionReceipt: {
+                        attemptId,
+                        descriptorDigest,
+                        environmentId: receipt.environmentId,
+                        agentId: receipt.agentId,
+                        agentIncarnation: receipt.agentIncarnation,
+                        decision: "never_admit" as const,
+                        closedNoResult: true,
+                      },
+                    }
+                  : {}),
               }
             : { attemptId, descriptorDigest, state: "unknown" as const, resultDigest: null };
         }

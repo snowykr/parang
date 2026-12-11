@@ -65,8 +65,8 @@ class FormDataStub {
 
 export async function createDashboardApp(
   storageOverride?: Pick<Storage, "getItem" | "setItem" | "removeItem">,
+  preview = createDashboardPreview(),
 ): Promise<DashboardApp> {
-  const preview = createDashboardPreview();
   const response = await preview.handler(
     new Request("http://localhost/dashboard", { headers: { authorization: preview.auth } }),
   );

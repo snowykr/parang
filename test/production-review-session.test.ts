@@ -10011,18 +10011,38 @@ for (const outcome of ["success", "lost-response"] as const) {
         expect(posts).toEqual([firstHead]);
         expect(repositories.getEnvironmentRequeue("publication-winner")?.items[0]?.state).toBe("checking");
         expect(repositories.computeEnvironments.get("local")).toMatchObject({ running: 1 });
-        // The POST fence already owns the old head, so admitting a newer head
-        // cannot revoke it. Re-enable admission while the old reservation is held.
+        // A fenced live original still owns the unique live-job slot. A newer
+        // head cannot be queued until the publication owner terminalizes.
         liveHead = secondHead;
-        const successor = enqueue(secondHead);
+        repositories.insertOrGetReviewDescriptionSnapshot({
+          repositoryId: repository.id,
+          pullRequestNumber: 7,
+          headSha: secondHead,
+          baseSha: firstHead,
+          observedDescriptionDigest: description.observedDescriptionDigest,
+          projectionDigest: description.projection.projectionDigest,
+          projection: description.projection,
+        });
+        repositories.recordCiSnapshot(repository.id, 7, secondHead, "PASSED");
+        expect(
+          repositories.enqueueReviewForPassedHead(
+            repository.id,
+            7,
+            secondHead,
+            { ...reviewJob(description), baseSha: firstHead, requestEpoch: new Date().toISOString() },
+            undefined,
+            true,
+            0,
+            "manual",
+          ),
+        ).toBeNull();
         const disabled = repositories.computeEnvironments.get("local")!;
         repositories.computeEnvironments.update("local", disabled.revision, { enabled: true });
         markLocalReady(repositories);
         expect(repositories.claimNextReviewJob()).toBeNull();
-        expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(successor.id)).toEqual({
-          state: "QUEUED",
-        });
-        expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(successor.id)).toEqual([]);
+        expect(
+          database.sqlite.query("SELECT COUNT(*) AS count FROM review_jobs WHERE head_sha=?").get(secondHead),
+        ).toEqual({ count: 0 });
         const enabled = repositories.computeEnvironments.get("local")!;
         repositories.computeEnvironments.update("local", enabled.revision, { enabled: false });
         releasePost();
@@ -10048,6 +10068,7 @@ for (const outcome of ["success", "lost-response"] as const) {
         expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(original.id)).toEqual([
           { attempt: 1 },
         ]);
+        const successor = enqueue(secondHead);
         const stoppedLocal = repositories.computeEnvironments.get("local")!;
         repositories.computeEnvironments.update("local", stoppedLocal.revision, { enabled: true });
         markLocalReady(repositories);
@@ -10587,15 +10608,25 @@ await new Promise(() => {});
           expect(repositories.recoverLocalPublicationRequeues()).toBe(0);
           expect(repositories.getEnvironmentRequeue("restart-winner")?.items[0]?.state).toBe("checking");
           expect(repositories.computeEnvironments.get("local")).toMatchObject({ running: 1 });
-          const successor = enqueue(secondHead);
-          const disabled = repositories.computeEnvironments.get("local")!;
-          repositories.computeEnvironments.update("local", disabled.revision, { enabled: true });
-          markLocalReady(repositories);
-          expect(repositories.claimNextReviewJob()).toBeNull();
-          expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(successor.id)).toEqual({
-            state: "QUEUED",
-          });
-          expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(successor.id)).toEqual([]);
+          if (outcome === "orphaned-gateway") {
+            // Its fenced, still-live original prevents successor admission.
+            expect(() => enqueue(secondHead)).toThrow("fixture job was not enqueued");
+            expect(
+              database.sqlite.query("SELECT COUNT(*) AS count FROM review_jobs WHERE head_sha=?").get(secondHead),
+            ).toEqual({ count: 0 });
+          } else {
+            const successor = enqueue(secondHead);
+            const disabled = repositories.computeEnvironments.get("local")!;
+            repositories.computeEnvironments.update("local", disabled.revision, { enabled: true });
+            markLocalReady(repositories);
+            expect(repositories.claimNextReviewJob()).toBeNull();
+            expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(successor.id)).toEqual({
+              state: "QUEUED",
+            });
+            expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(successor.id)).toEqual(
+              [],
+            );
+          }
           return;
         }
         if (outcome === "fenced-worker-death") {
@@ -10624,15 +10655,25 @@ await new Promise(() => {});
         ).toEqual({
           state: outcome === "success" ? "CONFIRMED" : outcome === "fenced-worker-death" ? "POST_FENCED" : "AMBIGUOUS",
         });
-        const successor = enqueue(secondHead);
+        // A POST_FENCED owner is still RUNNING and blocks new admission;
+        // completed/ambiguous scheduler outcomes can admit a queued successor.
+        const successor = outcome === "fenced-worker-death" ? null : enqueue(secondHead);
+        if (successor === null) {
+          expect(() => enqueue(secondHead)).toThrow("fixture job was not enqueued");
+          expect(
+            database.sqlite.query("SELECT COUNT(*) AS count FROM review_jobs WHERE head_sha=?").get(secondHead),
+          ).toEqual({ count: 0 });
+        }
         const disabled = repositories.computeEnvironments.get("local")!;
         repositories.computeEnvironments.update("local", disabled.revision, { enabled: true });
         markLocalReady(repositories);
         expect(repositories.claimNextReviewJob()).toBeNull();
-        expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(successor.id)).toEqual({
-          state: "QUEUED",
-        });
-        expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(successor.id)).toEqual([]);
+        if (successor) {
+          expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(successor.id)).toEqual({
+            state: "QUEUED",
+          });
+          expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(successor.id)).toEqual([]);
+        }
         const posts: string[] = [];
         const live = { ...pullRequest, headRefOid: secondHead, baseRefOid: firstHead };
         const gateway = nativeGateway({
@@ -10715,6 +10756,36 @@ await new Promise(() => {});
             database.sqlite.query("SELECT state FROM action_reservations WHERE owner_job_id=?").get(original.id),
           ).toEqual({ state: "POST_FENCED" });
           expect(await Bun.file(join(root, "post-count")).text()).toBe("post;");
+          // The publication still owns PR 7, but its released physical lane
+          // must serve independent work rather than remaining occupied.
+          repositories.insertOrGetReviewDescriptionSnapshot({
+            repositoryId: repository.id,
+            pullRequestNumber: 8,
+            headSha: secondHead,
+            baseSha: firstHead,
+            observedDescriptionDigest: description.observedDescriptionDigest,
+            projectionDigest: description.projection.projectionDigest,
+            projection: description.projection,
+          });
+          repositories.recordCiSnapshot(repository.id, 8, secondHead, "PASSED");
+          const unrelated = repositories.enqueueReviewForPassedHead(
+            repository.id,
+            8,
+            secondHead,
+            { ...reviewJob(description), baseSha: firstHead, requestEpoch: new Date().toISOString() },
+            undefined,
+            true,
+            0,
+            "manual",
+          );
+          expect(unrelated).not.toBeNull();
+          expect(repositories.claimNextReviewJob()).toMatchObject({ id: unrelated!.id, pullRequestNumber: 8 });
+          expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(unrelated!.id)).toEqual([
+            { attempt: 1 },
+          ]);
+          expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(original.id)).toEqual([
+            { attempt: 1 },
+          ]);
           expect(posts).toEqual([]);
           return;
         }
@@ -10730,6 +10801,7 @@ await new Promise(() => {});
         ).toEqual({ state: "CONFIRMED" });
         expect(repositories.getEnvironmentRequeue("restart-winner")?.items[0]?.state).toBe("excluded");
         expect(repositories.computeEnvironments.get("local")).toMatchObject({ running: 0, reserved: 0 });
+        if (successor === null) throw new Error("terminal publication must have an admitted successor");
         const runtime = await createProductionReviewWorkerRuntime(options);
         const { probeLocalReadiness: _probeLocalReadiness, ...workerRuntime } = runtime;
         stop = startReviewWorkerLifecycle(repositories, {

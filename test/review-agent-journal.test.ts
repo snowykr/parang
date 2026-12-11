@@ -441,6 +441,59 @@ test("identical start is durable and never launches a second execution, includin
   }
 });
 
+test("operator unknown closure requires its own durable original-owner provenance", () => {
+  const f = fixture();
+  const d = descriptor();
+  const identity = {
+    attemptId: d.attemptId,
+    descriptorDigest: reviewAttemptDescriptorDigest(d),
+    environmentId: d.environmentId,
+    agentId: "agent-1",
+    agentIncarnation: d.agentIncarnation,
+  };
+  const receipt = { ...identity, evidence: "not_started" as const };
+  try {
+    expect(f.journal.operatorCancelUnknown(identity, () => null)).toBeNull();
+    expect(
+      f.journal.reconcile([{ attemptId: identity.attemptId, descriptorDigest: identity.descriptorDigest }]).attempts[0]
+        ?.state,
+    ).toBe("unknown");
+    expect(f.journal.operatorCancelUnknown(identity, () => receipt)).toEqual(receipt);
+    const reopened = new ReviewAgentJournal(f.path);
+    try {
+      expect(
+        reopened.operatorCancelUnknown(identity, () => {
+          throw new Error("must replay");
+        }),
+      ).toEqual(receipt);
+      expect(
+        reopened.reconcile([{ attemptId: identity.attemptId, descriptorDigest: identity.descriptorDigest }])
+          .attempts[0],
+      ).toMatchObject({
+        state: "drained",
+        drainReceipt: receipt,
+        admissionReceipt: { decision: "never_admit", closedNoResult: true, agentId: "agent-1" },
+      });
+      expect(() => reopened.start(d, 1)).toThrow();
+    } finally {
+      reopened.close();
+    }
+    const legacy = { ...identity, attemptId: "legacy" };
+    expect(f.journal.cancelUnknown(legacy, () => ({ ...legacy, evidence: "not_started" }))).not.toBeNull();
+    expect(
+      f.journal.operatorCancelUnknown(legacy, () => {
+        throw new Error("legacy cannot be promoted");
+      }),
+    ).toBeNull();
+    expect(
+      f.journal.reconcile([{ attemptId: legacy.attemptId, descriptorDigest: legacy.descriptorDigest }]).attempts[0]
+        ?.admissionReceipt,
+    ).toBeUndefined();
+  } finally {
+    f.cleanup();
+  }
+});
+
 test("cancel-unknown never replaces known journal work or admits a fenced identity", () => {
   const f = fixture();
   try {

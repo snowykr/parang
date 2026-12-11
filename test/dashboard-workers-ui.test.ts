@@ -104,14 +104,67 @@ test("disabled worker confirmation preserves exact attempts across cancellation,
   targets[1]!.attempt = 4;
   await app.client.refreshEnvironments(true);
   await app.settle();
-  expect(posts).toHaveLength(2);
-  expect(posts[1]).toEqual(posts[0]);
+  expect(posts).toHaveLength(1);
   expect(card.textContent).toContain(
     "PR #42 · job-a · attempt 3: Requeued for normal scheduling; dispatch is not confirmed.",
   );
   expect(card.textContent).toContain(
     "PR #43 · job-b · attempt 2: Excluded: attempt is stale or publication already owns it.",
   );
+});
+
+test.each([
+  "accepted",
+  "rejected",
+])("failed cleanup after %s never causes replay, including after reload", async (result) => {
+  const values = new Map<string, string>();
+  const storage = {
+    getItem: (key: string) => values.get(key) ?? null,
+    setItem: (key: string, value: string) => {
+      values.set(key, value);
+    },
+    removeItem: () => {
+      throw new Error("cleanup denied");
+    },
+  };
+  const app = await createDashboardApp(storage);
+  let posts = 0;
+  if (result === "rejected")
+    app.hooks.push((path, init) => {
+      if (path === "/dashboard/api/environment-requeue" && init.method === "POST") {
+        posts++;
+        return Promise.resolve(
+          Response.json({ error: "stale", code: "environment_requeue_rejected" }, { status: 409 }),
+        );
+      }
+    });
+  const button = workerCard(
+    [...app.document.querySelectorAll<HTMLElement>(".worker-card")],
+    "WSL",
+  ).querySelector<HTMLButtonElement>("[data-worker-action=stop-requeue]")!;
+  button.click();
+  await app.settle();
+  const dialog = app.document.querySelector<HTMLDialogElement>("dialog[open]")!;
+  [...dialog.querySelectorAll("button")].find((b) => b.textContent === "Stop and requeue")!.click();
+  await app.settle();
+  await app.client.refreshEnvironments(true);
+  await app.settle();
+  expect(button.disabled).toBeTrue();
+  expect(button.closest(".worker-card")!.textContent).toContain("Browser storage cannot safely save");
+  expect(
+    result === "accepted" ? app.requests.filter((x) => x === "POST /dashboard/api/environment-requeue").length : posts,
+  ).toBe(1);
+  const recreated = await createDashboardApp(storage, app.preview);
+  await recreated.client.refreshEnvironments(true);
+  await recreated.settle();
+  const newButton = workerCard(
+    [...recreated.document.querySelectorAll<HTMLElement>(".worker-card")],
+    "WSL",
+  ).querySelector<HTMLButtonElement>("[data-worker-action=stop-requeue]")!;
+  expect(newButton.disabled).toBeTrue();
+  expect(recreated.requests.filter((x) => x === "POST /dashboard/api/environment-requeue")).toEqual([]);
+  if (result === "rejected")
+    expect(newButton.closest(".worker-card")!.textContent).toContain("cannot be verified against server history");
 });
 
 test("persisted operations reconnect with understandable per-attempt outcomes", async () => {
@@ -289,6 +342,93 @@ test.each([
   expect(card.textContent).toMatch(/(?:storage (?:is unavailable|cannot (?:safely )?save)|request is invalid)/i);
   expect(app.requests.filter((request) => request === "POST /dashboard/api/environment-requeue")).toEqual([]);
   expect(app.preview.state.requeueOperations).toHaveLength(1);
+  if (failure === "mismatched-set") {
+    const recreated = await createDashboardApp(storage, app.preview);
+    await recreated.client.refreshEnvironments(true);
+    await recreated.settle();
+    expect(recreated.requests.filter((request) => request === "POST /dashboard/api/environment-requeue")).toEqual([]);
+    const recreatedCard = workerCard([...recreated.document.querySelectorAll<HTMLElement>(".worker-card")], "WSL");
+    expect(recreatedCard.textContent).toContain("cannot be verified against server history");
+  }
+});
+
+test.each(["read", "write"])("storage %s denial after an uncertain POST prevents automatic replay", async (failure) => {
+  const values = new Map<string, string>();
+  let denied = false,
+    posts = 0;
+  const storage = {
+    getItem: (key: string) => {
+      if (denied && failure === "read") throw new Error("denied");
+      return values.get(key) ?? null;
+    },
+    setItem: (key: string, value: string) => {
+      if (denied && failure === "write") throw new Error("denied");
+      values.set(key, value);
+    },
+    removeItem: (key: string) => {
+      values.delete(key);
+    },
+  };
+  const app = await createDashboardApp(storage);
+  app.hooks.push((path, init) => {
+    if (!path.startsWith("/dashboard/api/environment-requeue")) return;
+    if (init.method === "GET")
+      return Promise.resolve(
+        Response.json({ targets: [{ jobId: "job", attempt: 1, pullRequestNumber: 7 }], operations: [] }),
+      );
+    posts++;
+    denied = true;
+    return Promise.reject(new Error("connection lost"));
+  });
+  const card = workerCard([...app.document.querySelectorAll<HTMLElement>(".worker-card")], "WSL");
+  const button = card.querySelector<HTMLButtonElement>("[data-worker-action=stop-requeue]")!;
+  button.click();
+  await app.settle();
+  const dialog = app.document.querySelector<HTMLDialogElement>("dialog[open]")!;
+  [...dialog.querySelectorAll("button")].find((b) => b.textContent === "Stop and requeue")!.click();
+  await app.settle();
+  await app.client.refreshEnvironments(true);
+  await app.settle();
+  expect(posts).toBe(1);
+  expect(button.disabled).toBeTrue();
+  expect(card.textContent).toContain("Browser storage");
+});
+
+test("server history identity mismatch blocks pending replay", async () => {
+  const values = new Map<string, string>([
+    [
+      "parang.environment-requeue.wsl",
+      JSON.stringify({
+        id: "same",
+        environmentId: "wsl",
+        revision: 7,
+        targets: [{ jobId: "job", attempt: 1, pullRequestNumber: 7 }],
+      }),
+    ],
+  ]);
+  const storage = {
+    getItem: (key: string) => values.get(key) ?? null,
+    setItem: (key: string, value: string) => {
+      values.set(key, value);
+    },
+    removeItem: (key: string) => {
+      values.delete(key);
+    },
+  };
+  const app = await createDashboardApp(storage);
+  app.preview.state.requeueOperations.push({
+    id: "same",
+    environmentId: "wsl",
+    environmentRevision: 7,
+    items: [{ jobId: "job", attempt: 1, pullRequestNumber: 8, state: "checking", reason: null }],
+  });
+  await app.client.refreshEnvironments(true);
+  await app.settle();
+  const card = workerCard([...app.document.querySelectorAll<HTMLElement>(".worker-card")], "WSL");
+  expect(card.textContent).toContain("does not match server history");
+  expect(card.querySelector<HTMLButtonElement>("[data-worker-action=stop-requeue]")!.disabled).toBeTrue();
+  expect(app.requests.filter((request) => request === "POST /dashboard/api/environment-requeue")).toEqual([]);
+  expect(values.has("parang.environment-requeue.wsl")).toBeTrue();
 });
 
 test("requeue confirmation rejects a changed worker revision without posting", async () => {

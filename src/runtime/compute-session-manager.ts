@@ -1260,6 +1260,14 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         // An exact typed receipt plus the matching durable journal snapshot
         // can settle no-result. A physical ACK alone cannot.
         if (
+          this.isCheckingRequeue(reservation.claimToken) &&
+          remote.drainReceipt?.evidence === "not_started" &&
+          remote.admissionReceipt === undefined &&
+          session.hello.capabilities.includes("operator-unknown-fence-v1")
+        ) {
+          await this.cancelUnknown(session, reservation);
+        }
+        if (
           !this.recordDrain(
             session,
             reservation,
@@ -1399,6 +1407,8 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       !reservation.descriptorDigest
     )
       return false;
+    if (this.isCheckingRequeue(reservation.claimToken) && !hello.capabilities.includes("operator-unknown-fence-v1"))
+      return false;
     const identity = {
       attemptId: reservation.claimToken,
       descriptorDigest: reservation.descriptorDigest,
@@ -1417,7 +1427,14 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       this.responseTimeoutMs,
     );
     const [, message] = await Promise.all([
-      channel.send({ version: 1, type: "cancel_unknown", ...identity }),
+      channel.send({
+        version: 1,
+        type:
+          this.isCheckingRequeue(reservation.claimToken) && hello.capabilities.includes("operator-unknown-fence-v1")
+            ? "operator_cancel_unknown"
+            : "cancel_unknown",
+        ...identity,
+      }),
       response,
     ]);
     if (
@@ -1468,6 +1485,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         !noResult ||
         !admissionReceipt?.closedNoResult ||
         (admissionReceipt.decision === "admitted" && !hello.capabilities.includes("operator-requeue-v1")) ||
+        (admissionReceipt.decision === "never_admit" && !hello.capabilities.includes("operator-unknown-fence-v1")) ||
         delivery ||
         session.pendingOrphanResults.has(reservation.claimToken)
       )
