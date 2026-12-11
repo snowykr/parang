@@ -34,8 +34,9 @@ function renderRepository(repository,status){
   const summary=document.createElement('summary'),chevron=iconSvg('chevronRight');
   chevron.classList.add('chev');
   const name=document.createElement('span');name.className='repo-title repo-name';
+  const managementState=document.createElement('span');managementState.className='repo-management-state';
   const policy=document.createElement('span');policy.className='repo-summary';
-  summary.append(chevron,name,policy);
+  summary.append(chevron,name,managementState,policy);
   const body=document.createElement('div');body.className='repo-body';
   const management=document.createElement('div');management.className='repo-management';
   const managementControl=uiSwitch({label:'Managed',checked:managed,visibleLabel:true,onChange:changeManagement});
@@ -65,6 +66,10 @@ function renderRepository(repository,status){
   for(const [caption,control] of [['CI source',ci],['Required checks',checks]]){
     const field=document.createElement('label');field.className='form-label';field.append(caption,control);fields.append(field);
   }
+  function showManagementState(){
+    card.dataset.paused=String(!managed);
+    managementState.textContent=managed?'Managed':'Paused';
+  }
   async function changeManagement(value,input){
     input.checked=managed;
     if(!present||removing||pending.has('managed')||!Number.isSafeInteger(managementRevision))return;
@@ -72,7 +77,7 @@ function renderRepository(repository,status){
     ++repositoryRefreshSequence;
     try{
       const result=await call('/dashboard/api/repositories/management',jsonOptions({repositoryId:id,managed:value,expectedRevision:managementRevision}));
-      managed=result.managed;managementRevision=result.revision;input.checked=managed;
+      managed=result.managed;managementRevision=result.revision;input.checked=managed;showManagementState();
       say($('repository-message'),managed?'Management resumed.':'Management paused. Running work and publication may continue to drain.');
     }catch(error){
       if(error.code==='management_conflict')managementRevision=undefined;
@@ -127,7 +132,7 @@ function renderRepository(repository,status){
     }
     if(!pending.has('managed')){
       managed=repo.managed===true;managementRevision=repo.managementRevision;
-      managementInput.checked=managed;managementInput.setAttribute('aria-disabled',String(!Number.isSafeInteger(managementRevision)));
+      managementInput.checked=managed;managementInput.setAttribute('aria-disabled',String(!Number.isSafeInteger(managementRevision)));showManagementState();
     }
     for(const [key,value] of Object.entries(repositoryPolicyValues(repo)))if(!pending.has(key))saved[key]=value;
     for(const [key,input] of Object.entries(switches))if(!pending.has(key))setControl(key,input);

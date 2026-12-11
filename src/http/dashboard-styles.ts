@@ -247,7 +247,8 @@ textarea.field{min-height:88px;padding:9px 10px;resize:vertical}
 details[open] > summary .chev{transform:rotate(90deg)}
 .repo-title{display:flex;align-items:center;gap:8px;min-width:0;flex:1;font-weight:600}
 .repo-title .name{overflow-wrap:anywhere}
-.repo-summary{color:var(--faint);font-size:12px}
+.repo-summary,.repo-management-state{color:var(--faint);font-size:12px}
+.repo-card[data-paused=true] .repo-management-state{font-weight:600}
 .repo-body{padding-top:var(--space-4);margin-top:var(--space-3);border-top:1px solid var(--line);display:flex;flex-direction:column;gap:var(--space-3)}
 .repo-management{padding-bottom:var(--space-3);border-bottom:1px solid var(--line)}
 .repo-management p{margin:var(--space-2) 0 0;color:var(--muted);font-size:13px}

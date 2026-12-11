@@ -42,7 +42,7 @@ import {
   publicationBodyDigestV2,
   publicationMarkerV2,
 } from "../src/storage/repository-types.js";
-import { markLocalReady } from "./fixtures/compute-environment.js";
+import { markLocalReady, setLocalLaneLimit } from "./fixtures/compute-environment.js";
 import { seedRepositories } from "./fixtures/repositories.js";
 
 function fakeIo(): { io: CliIo; stdout: string[]; stderr: string[] } {
@@ -2292,6 +2292,119 @@ test("concurrent onboarding rejects a stale same-id and same-slug request", asyn
     otherDatabase.close();
     database.close();
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("paused repository policy edits preserve preferences and requeue only its admitted work", async () => {
+  for (const patch of [
+    { requirePassedCi: false },
+    { ciSource: "graphql_status_check_rollup" as const },
+    { requiredCiChecks: ["Build", "Lint"] },
+  ]) {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      setLocalLaneLimit(repositories, 4);
+      const first = { ...repository, requirePassedCi: false };
+      const second = { ...first, id: "other", externalId: "acme/other", name: "other" };
+      seedRepositories(repositories, [first, second]);
+      const api = createProductionRepositoryCliApi({
+        config: { providers: {} },
+        repositories,
+        gateway: {} as GhGateway,
+        webhookUrl: "",
+        webhookSecret: "",
+      });
+      const enqueue = (id: string, number: number) => {
+        const stored = repositories.getRepository(id)!;
+        return repositories.recordCiAndEnqueue(
+          id,
+          number,
+          "a".repeat(40),
+          "PASSED",
+          undefined,
+          {
+            baseSha: "b".repeat(40),
+            reviewConfigId: stored.reviewConfigId!,
+            policyDigest: stored.policyDigest!,
+          },
+          false,
+          false,
+          0,
+          undefined,
+          undefined,
+          "manual",
+        )!;
+      };
+      const running = enqueue(first.id, 1);
+      const claim = repositories.claimNextReviewJob();
+      expect(claim?.id).toBe(running.id);
+      const queued = enqueue(first.id, 2);
+      const other = enqueue(second.id, 3);
+      expect(repositories.setRepositoryManaged(first.id, false, 0).kind).toBe("updated");
+      expect(repositories.hasLiveReviewClaim(running.id, claim!.claimToken!)).toBeTrue();
+      const otherBefore = database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(other.id);
+      // Make the first case change the policy as well, while retaining claimable manual work.
+      const effectivePatch = "requirePassedCi" in patch ? { requirePassedCi: true } : patch;
+      const result = await api.update!(first.id, effectivePatch);
+      expect(result.reviewsRequeued).toBeTrue();
+      expect(repositories.hasLiveReviewClaim(running.id, claim!.claimToken!)).toBeFalse();
+      expect(database.sqlite.query("SELECT state FROM review_runs WHERE id = ?").get(claim!.claimToken!)).toEqual({
+        state: "CANCELLED",
+      });
+      expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(other.id)).toEqual(otherBefore);
+      expect(
+        database.sqlite
+          .query("SELECT state FROM review_jobs WHERE id IN (?, ?) ORDER BY id")
+          .all(running.id, queued.id),
+      ).toEqual([{ state: "CANCELLED" }, { state: "CANCELLED" }]);
+      expect(repositories.claimNextReviewJob()?.id).toBe(other.id);
+      expect(repositories.claimNextReviewJob()).toBeNull();
+      expect(repositories.setRepositoryManaged(first.id, true, 1).kind).toBe("updated");
+      const claims = [repositories.claimNextReviewJob(), repositories.claimNextReviewJob()];
+      expect(claims.map((job) => job?.pullRequestNumber).sort()).toEqual([1, 2]);
+      expect(new Set(claims.map((job) => job?.id)).size).toBe(2);
+      expect(repositories.claimNextReviewJob()).toBeNull();
+    } finally {
+      database.close();
+    }
+  }
+});
+
+test("paused automatic and webhook preferences survive resume in both states", async () => {
+  for (const enabled of [false, true]) {
+    for (const useWebhook of [false, true]) {
+      if (!enabled && useWebhook) continue;
+      const database = new ParangDatabase(":memory:");
+      try {
+        const repositories = new Repositories(database);
+        seedRepositories(repositories, [repository]);
+        const api = createProductionRepositoryCliApi({
+          config: { providers: {} },
+          repositories,
+          gateway: {} as GhGateway,
+          webhookUrl: "",
+          webhookSecret: "",
+        });
+        expect(repositories.setRepositoryManaged(repository.id, false, 0).kind).toBe("updated");
+        await api.update!(repository.id, { useWebhook: true });
+        await api.update!(repository.id, { enabled: false });
+        expect(repositories.getRepository(repository.id)).toMatchObject({
+          managed: false,
+          enabled: false,
+          useWebhook: false,
+        });
+        if (enabled) {
+          await api.update!(repository.id, { enabled: true });
+          await api.update!(repository.id, { useWebhook });
+        }
+        expect(repositories.getRepository(repository.id)).toMatchObject({ managed: false, enabled, useWebhook });
+        expect(repositories.setRepositoryManaged(repository.id, true, 1).kind).toBe("updated");
+        expect(repositories.getRepository(repository.id)).toMatchObject({ managed: true, enabled, useWebhook });
+      } finally {
+        database.close();
+      }
+    }
   }
 });
 
