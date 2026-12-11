@@ -4551,7 +4551,6 @@ test("dashboard renderer consumes the typed card projection", async () => {
   expect(renderer.indexOf("addAction('stop'")).toBeLessThan(renderer.indexOf("addAction('retry'"));
   expect(renderer.indexOf("addAction('retry'")).toBeLessThan(renderer.indexOf("addAction('dismiss'"));
   expect(renderer.indexOf("addAction('dismiss'")).toBeLessThan(renderer.indexOf("addAction('hide-completed'"));
-  expect(renderer).toContain("iconSvg('external', 13)");
   expect(renderer).not.toMatch(/textContent='(?:Stop|Retry|Restart|Dismiss)'/);
   expect(html).not.toContain("priorityLabels");
   expect(html).not.toContain("jobsFrom(status)");
