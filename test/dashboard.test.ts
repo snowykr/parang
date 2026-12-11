@@ -407,7 +407,7 @@ test("dashboard starts with navigation and renders only metric titles and values
   await rewriter.transform(new Response(page)).text();
   expect(metricCount).toBe(4);
   expect(noteCount).toBe(4);
-  expect(titles).toEqual(["Active reviews", "Queued", "Completed", "Inactive"]);
+  expect(titles).toEqual(["Active reviews", "Queued jobs", "Completed", "Inactive"]);
   expect(values).toEqual([
     { id: "metric-active", text: "—" },
     { id: "metric-queued", text: "—" },
@@ -2736,7 +2736,11 @@ test("dashboard refresh keeps capacity read-only and activity independent of the
   const queueLane = [...app.document.querySelectorAll("#board .lane")].find(
     (lane) => lane.querySelector("h3")?.textContent === "Queued",
   );
-  expect(queueLane?.querySelector(".lane-count")?.textContent).toBe("4");
+  expect(queueLane?.querySelector(".lane-count")?.textContent).toBe("3");
+  const conflict = [...app.document.querySelectorAll("#board .card")].find((card) =>
+    card.querySelector('a[href="https://github.com/acme/api/pull/80"]'),
+  );
+  expect(conflict?.closest(".lane")?.querySelector("h3")?.textContent).toBe("Inactive");
 
   app.preview.state.cards.splice(
     0,
@@ -2746,6 +2750,7 @@ test("dashboard refresh keeps capacity read-only and activity independent of the
   await app.client.refresh(true);
   await app.settle();
   expect(app.document.querySelector("#metric-active")?.textContent).toBe("5");
+  expect(app.document.querySelector("#metric-queued")?.textContent).toBe("2");
   expect(summary.textContent).toBe(before);
 
   app.preview.state.cards.splice(0, app.preview.state.cards.length);
@@ -2754,6 +2759,13 @@ test("dashboard refresh keeps capacity read-only and activity independent of the
   expect(app.document.querySelector("#metric-active")?.textContent).toBe("5");
   expect(app.document.querySelector("#metric-queued")?.textContent).toBe("0");
   expect(app.document.querySelector("#message")?.textContent).toBe("");
+  // The metric is the scheduler's queue depth, not a count of visible cards.
+  app.client.drawCards({ ...emptyDashboardStatus, queueDepth: 2, cards: [] });
+  expect(app.document.querySelector("#metric-queued")?.textContent).toBe("2");
+  const emptyQueueLane = [...app.document.querySelectorAll("#board .lane")].find(
+    (lane) => lane.querySelector("h3")?.textContent === "Queued",
+  );
+  expect(emptyQueueLane?.querySelector(".lane-count")?.textContent).toBe("0");
 });
 test("overview separates six active reviews from five queued retries and clears WSL's drain banner", async () => {
   const database = new ParangDatabase(":memory:");
