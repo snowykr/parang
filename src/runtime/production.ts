@@ -3357,6 +3357,9 @@ async function createProductionRoleRuntime(
           );
           await finishGateway();
           if (undrained) throw undrained;
+          // A normal disposition before model admission is also positive
+          // no-result evidence once the exact gateway operations have drained.
+          if (trackResult && !localProducerStarted) options.repositories.closeLocalResultNoResult(job.id, claimToken);
           return result;
         } catch (error) {
           executionFailed = true;

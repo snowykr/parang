@@ -9907,6 +9907,15 @@ export class RepositoryWork extends RepositoryLifecycle {
   requeueInterruptedReviewJob(jobId: string, claimToken: string, detail: JsonValue): boolean {
     return this.database.transaction(() => {
       if (this.hasFencedReviewPost(jobId)) return false;
+      // An operator excluded this exact acknowledged result after drain. A
+      // later worker-shutdown cancellation must not silently replay it.
+      const excludedResult = this.database.sqlite
+        .query(`SELECT 1 FROM environment_requeue_items i
+        JOIN review_runs run ON run.id=i.claim_token AND run.job_id=i.job_id AND run.attempt=i.attempt
+        JOIN local_result_handoffs_v1 h ON h.claim_token=run.id AND h.job_id=run.job_id AND h.attempt=run.attempt
+        WHERE i.job_id=? AND i.claim_token=? AND i.state='excluded' AND h.state='RESULT'`)
+        .get(jobId, claimToken);
+      if (excludedResult) return false;
       return this.requeueClaimedReviewJob(
         jobId,
         claimToken,

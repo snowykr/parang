@@ -3549,7 +3549,13 @@ test.skipIf(process.platform !== "linux")(
   },
 );
 
-for (const scenario of ["operator-stop", "failure-races-stop"] as const) {
+for (const scenario of [
+  "operator-stop",
+  "ordinary-stop",
+  "partial-stdout",
+  "partial-socket",
+  "failure-races-stop",
+] as const) {
   test.skipIf(process.platform !== "linux")(
     `real analysis supervisor preserves ${scenario} disposition`,
     async () => {
@@ -3589,9 +3595,11 @@ for (const scenario of ["operator-stop", "failure-races-stop"] as const) {
       });
       const marker = join(f.root, "analysis-barrier");
       const analysis =
-        scenario === "operator-stop"
-          ? `import { writeFileSync } from 'node:fs'; writeFileSync(${JSON.stringify(marker)}, 'running'); setInterval(() => {}, 1000);`
-          : `process.stdout.write('x'.repeat(200000)); setInterval(() => {}, 1000);`;
+        scenario === "failure-races-stop"
+          ? `process.stdout.write('x'.repeat(200000)); setInterval(() => {}, 1000);`
+          : scenario === "partial-socket"
+            ? `import { writeFileSync } from 'node:fs'; import { createConnection } from 'node:net'; const s = createConnection(process.env.PARANG_REVIEW_TERMINAL_SOCKET); s.on('error', () => {}); s.on('connect', () => s.end(Buffer.from([0, 0]))); s.on('close', () => { writeFileSync(${JSON.stringify(marker)}, 'partial socket received'); }); setInterval(() => {}, 1000);`
+            : `import { writeFileSync, writeSync } from 'node:fs'; ${scenario === "partial-stdout" ? "writeSync(1, 'partial output');" : ""} writeFileSync(${JSON.stringify(marker)}, 'running'); setInterval(() => {}, 1000);`;
       const script = `
       import { mock } from 'bun:test';
       import { join } from 'node:path';
@@ -3652,12 +3660,16 @@ for (const scenario of ["operator-stop", "failure-races-stop"] as const) {
         if (performance.now() >= barrierDeadline) throw new Error(`Analysis barrier not reached: ${scenario}`);
         await Bun.sleep(10);
       }
-      peer.send({ version: 1, type: "cancel", ...identity, reason: "operator_requeue" });
+      peer.send({
+        version: 1,
+        type: "cancel",
+        ...identity,
+        reason: scenario === "ordinary-stop" ? "stop" : "operator_requeue",
+      });
       await peer.next("cancel_ack");
-      if (scenario === "failure-races-stop") {
-        await writeFile(join(f.root, "release"), "continue");
+      if (scenario === "failure-races-stop") await writeFile(join(f.root, "release"), "continue");
+      if (scenario !== "operator-stop")
         expect((await peer.next("result")).result.category).not.toBe("analysis_completed");
-      }
       await peer.next("cancel_ack");
       peer.send({ version: 1, type: "reconcile", attempts: [identity], admissionFence: true, operatorRequeue: true });
       const entry = (await peer.next("reconcile_ack")).attempts[0]!;

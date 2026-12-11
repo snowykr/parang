@@ -8,7 +8,12 @@ import type { CommandRunner } from "../github-user/types.js";
 import { nativeAnalysisDigest, parseNativeReviewAnalysis, ReviewResultError } from "../review/analysis.js";
 import { acceptComputeSourceBundle, readComputeSourceInventory } from "./compute-source-cache.js";
 import { CheckoutPolicyBlockedError, GjcReviewSessionExitError, runGjcReviewSession } from "./gjc-review-session.js";
-import { CommandExecutionError, CommandNotStartedError, createSupervisedCommandRunner } from "./production-command.js";
+import {
+  CommandExecutionError,
+  CommandNotStartedError,
+  createSupervisedCommandRunner,
+  DrainedReviewAbortError,
+} from "./production-command.js";
 import { OperatorRequeueAbort, type ReviewAgentAttempt, type ReviewAgentDrainProof } from "./review-agent-journal.js";
 import {
   parseReviewAgentDrainReceipt,
@@ -570,6 +575,7 @@ export function createAgentReviewExecutor(options: {
       const { runner, git: evidenceGit } = context(descriptor, signal);
       let result: ReviewAgentResult | null;
       let analysisStarted = false;
+      let analysisClosedWithoutResult = false;
       let diagnostics: ReturnType<typeof createReviewDiagnosticStore> | undefined;
       try {
         signal.throwIfAborted();
@@ -660,6 +666,9 @@ export function createAgentReviewExecutor(options: {
           temporaryRoot: join(options.runtimeRoot, "tmp"),
           diagnostics: {
             executionPath: diagnostics.executionPath,
+            closeWithoutResult: () => {
+              analysisClosedWithoutResult = true;
+            },
             retainTerminalAnalysis: (text) => {
               if (Buffer.byteLength(text) > descriptor.limits.outputBytes)
                 throw new GjcReviewSessionExitError("Terminal analysis exceeds admitted output budget");
@@ -709,7 +718,9 @@ export function createAgentReviewExecutor(options: {
       } catch (error) {
         if (
           signal.reason instanceof OperatorRequeueAbort &&
-          (error === signal.reason || (error instanceof CommandNotStartedError && error.cause === signal.reason))
+          ((!analysisStarted &&
+            (error === signal.reason || (error instanceof CommandNotStartedError && error.cause === signal.reason))) ||
+            (error instanceof DrainedReviewAbortError && error.cause === signal.reason && analysisClosedWithoutResult))
         ) {
           result = null;
         } else {

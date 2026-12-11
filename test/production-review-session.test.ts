@@ -9923,6 +9923,7 @@ for (const outcome of [
   "abort-empty",
   "abort-partial",
   "abort-result",
+  "shutdown-result",
   "abort-distinct-error",
 ] as const) {
   test.skipIf(process.platform !== "linux")(
@@ -9982,7 +9983,7 @@ for (const outcome of [
           return job;
         };
         const original = enqueue(firstHead);
-        const abortModel = outcome.startsWith("abort-");
+        const abortModel = outcome.startsWith("abort-") || outcome === "shutdown-result";
         const modelReady = join(root, "model-ready");
         let sessionStarts = 0;
         let heldPreflight = false;
@@ -10049,7 +10050,7 @@ for (const outcome of [
               args: [
                 "-e",
                 abortModel
-                  ? `await Bun.stdin.text(); ${outcome === "abort-result" ? `const { sendReviewTerminalAnalysis } = await import(${JSON.stringify(new URL("../src/runtime/review-terminal-handoff.ts", import.meta.url).href)}); await sendReviewTerminalAnalysis(process.env.PARANG_REVIEW_TERMINAL_SOCKET, ${JSON.stringify(output)});` : ""} ${outcome === "abort-partial" ? 'process.stdout.write("partial");' : ""} const fs = require("node:fs"); fs.writeFileSync(${JSON.stringify(modelReady)}, "ready"); ${outcome === "abort-distinct-error" ? `while (!fs.existsSync(${JSON.stringify(join(root, "model-release"))})) await Bun.sleep(5);` : "setInterval(() => {}, 1000);"}`
+                  ? `await Bun.stdin.text(); ${outcome === "abort-result" || outcome === "shutdown-result" ? `const { sendReviewTerminalAnalysis } = await import(${JSON.stringify(new URL("../src/runtime/review-terminal-handoff.ts", import.meta.url).href)}); await sendReviewTerminalAnalysis(process.env.PARANG_REVIEW_TERMINAL_SOCKET, ${JSON.stringify(output)});` : ""} ${outcome === "abort-partial" ? 'process.stdout.write("partial");' : ""} const fs = require("node:fs"); fs.writeFileSync(${JSON.stringify(modelReady)}, "ready"); ${outcome === "abort-distinct-error" ? `while (!fs.existsSync(${JSON.stringify(join(root, "model-release"))})) await Bun.sleep(5);` : "setInterval(() => {}, 1000);"}`
                   : `await Bun.stdin.text(); const { sendReviewTerminalAnalysis } = await import(${JSON.stringify(new URL("../src/runtime/review-terminal-handoff.ts", import.meta.url).href)}); await sendReviewTerminalAnalysis(process.env.PARANG_REVIEW_TERMINAL_SOCKET, ${JSON.stringify(output)}); process.stdout.write(${JSON.stringify(output)});`,
               ],
             };
@@ -10075,7 +10076,8 @@ for (const outcome of [
         stop = startReviewWorkerLifecycle(repositories, {
           ...workerRuntime,
           reviewPollIntervalMs: 10,
-          reviewHeartbeatIntervalMs: abortModel && outcome !== "abort-distinct-error" ? 20 : 10_000,
+          reviewHeartbeatIntervalMs:
+            abortModel && outcome !== "abort-distinct-error" && outcome !== "shutdown-result" ? 20 : 10_000,
         });
         const until = async (condition: () => boolean) => {
           const deadline = Date.now() + 30_000;
@@ -10098,6 +10100,26 @@ for (const outcome of [
           repositories.beginEnvironmentRequeue("publication-winner", "local", revision, targets).items[0]?.state,
         ).toBe("checking");
         if (abortModel) {
+          if (outcome === "shutdown-result") {
+            expect(
+              database.sqlite.query("SELECT state FROM local_result_handoffs_v1 WHERE job_id=?").get(original.id),
+            ).toEqual({ state: "RESULT" });
+            await stop();
+            expect(repositories.getEnvironmentRequeue("publication-winner")?.items[0]?.state).toBe("excluded");
+            expect(repositories.computeEnvironments.get("local")).toMatchObject({ running: 0, reserved: 0 });
+            expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(original.id)).not.toEqual({
+              state: "QUEUED",
+            });
+            const disabled = repositories.computeEnvironments.get("local")!;
+            repositories.computeEnvironments.update("local", disabled.revision, { enabled: true });
+            markLocalReady(repositories);
+            expect(repositories.claimNextReviewJob()).toBeNull();
+            expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(original.id)).toEqual([
+              { attempt: 1 },
+            ]);
+            expect(posts).toEqual([]);
+            return;
+          }
           // Exit zero without a handoff makes the session reject with its own
           // error after confirmation but before the next heartbeat abort.
           if (outcome === "abort-distinct-error") await writeFile(join(root, "model-release"), "release");
@@ -10427,6 +10449,7 @@ for (const outcome of [
   "orphaned-admission",
   "drained-admission",
   "live-admission",
+  "changed-base-admission",
   "drained-worktree",
   "superseded-worktree",
 ] as const) {
@@ -10522,13 +10545,13 @@ let launched = false, held = false;
 const runner = createSupervisedCommandRunner(lock.fd, request => {
   if (request.command === "gh") {
     const args = request.args;
-    const preflight = !held && ((c.outcome === "orphaned-admission" || c.outcome === "drained-admission" || c.outcome === "live-admission")
+    const preflight = !held && ((c.outcome === "orphaned-admission" || c.outcome === "drained-admission" || c.outcome === "live-admission" || c.outcome === "changed-base-admission")
       ? args[0] === "pr" && args[1] === "view" && request.executionCustody !== undefined
       : launched && args[0] === "api" && args[1] === "user");
     if (preflight) held = true;
     const post = args.includes("POST");
     const response = args[0] === "api" && args[1] === "user" ? JSON.stringify({ login: "reviewer", id: 101 })
-      : args[0] === "pr" && args[1] === "view" ? c.prView
+      : args[0] === "pr" && args[1] === "view" ? (preflight && c.outcome === "changed-base-admission" ? JSON.stringify({ ...JSON.parse(c.prView), baseRefOid: "d".repeat(40) }) : c.prView)
       : args[0] === "api" && args[1] === "graphql" ? c.rollup
       : args.some(arg => arg.includes("/reviews?") || arg.includes("/timeline?")) ? "[]" : undefined;
     if (!post && response === undefined) throw new Error("unexpected gh command: " + args.join(" "));
@@ -10603,6 +10626,37 @@ await new Promise(() => {});
         expect(repositories.beginEnvironmentRequeue("restart-winner", "local", revision, targets).items[0]?.state).toBe(
           "checking",
         );
+        if (outcome === "changed-base-admission") {
+          await writeFile(join(root, "release"), "release");
+          await child.exited;
+          expect(child.signalCode).toBe("SIGKILL");
+          expect(
+            database.sqlite.query("SELECT state FROM local_result_handoffs_v1 WHERE job_id=?").get(original.id),
+          ).toEqual({ state: "CLOSED_NO_RESULT" });
+          expect(
+            database.sqlite.query("SELECT state FROM local_command_attempts_v1 WHERE job_id=?").get(original.id),
+          ).toEqual({ state: "CLOSED" });
+          expect(
+            database.sqlite
+              .query("SELECT state FROM local_command_executions_v1 WHERE state NOT IN ('DRAINED','NOT_STARTED')")
+              .all(),
+          ).toEqual([]);
+          expect(
+            database.sqlite.query("SELECT state FROM local_command_executions_v1 WHERE state='DRAINED'").all().length,
+          ).toBeGreaterThan(0);
+          expect(database.sqlite.query("SELECT * FROM controller_worktree_custody_v1").all()).toEqual([]);
+          expect(database.sqlite.query("SELECT * FROM action_reservations").all()).toEqual([]);
+          expect(
+            database.sqlite.query("SELECT state,completion_code FROM review_jobs WHERE id=?").get(original.id),
+          ).toMatchObject({ state: "CANCELLED", completion_code: "head_changed" });
+          expect(repositories.getEnvironmentRequeue("restart-winner")?.items[0]?.state).toBe("excluded");
+          expect(repositories.computeEnvironments.get("local")).toMatchObject({ running: 0, reserved: 0 });
+          expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(original.id)).toEqual([
+            { attempt: 1 },
+          ]);
+          expect(fs.existsSync(join(root, "post-count"))).toBeFalse();
+          return;
+        }
         if (outcome === "live-admission") {
           await child.exited;
           expect(child.signalCode).toBe("SIGKILL");
