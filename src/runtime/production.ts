@@ -1660,6 +1660,8 @@ async function createProductionRoleRuntime(
       onPreparationStage: (stage: string) => void,
       onPreparationDispatched: () => void,
       onLocalExecutionStarted: () => void,
+      onLocalResult: () => void,
+      onLocalNoResult: () => void,
       onUndrained: (error: UndrainedCommandError) => void,
       gatewayRunner: CommandRunner,
     ): Promise<import("../workers/scheduler.js").ReviewExecution> => {
@@ -2408,7 +2410,11 @@ async function createProductionRoleRuntime(
                       : {
                           diagnostics: {
                             executionPath: diagnostics.executionPath,
-                            retainTerminalAnalysis: diagnostics.captureResult,
+                            retainTerminalAnalysis: (text) => {
+                              onLocalResult();
+                              diagnostics!.captureResult(text);
+                            },
+                            closeWithoutResult: onLocalNoResult,
                             rejectTerminalResult: diagnostics.rejectTerminalResult,
                           },
                         }),
@@ -2425,6 +2431,7 @@ async function createProductionRoleRuntime(
                   })
             ).then(
               (result) => {
+                if (!remote) onLocalResult();
                 diagnostics?.captureResult(result.stdout);
                 return { kind: "ended" as const, result };
               },
@@ -3097,14 +3104,17 @@ async function createProductionRoleRuntime(
       abortReviewJob(claimToken, reason): void {
         activeJobAborters.get(claimToken)?.abort(new DOMException(reason, "AbortError"));
       },
-      settleNeverStartedReview(job): void {
-        if (job.environmentId !== "local" || !job.claimToken) return;
+      settleNeverStartedReview(job, localExecutionRegistered): void {
+        if (job.environmentId !== "local" || !job.claimToken || !localExecutionRegistered) return;
         const item = options.repositories.getCheckingEnvironmentRequeue(job.claimToken);
         const repository = options.repositories.getRepository(job.repositoryId);
         if (!item || !repository) return;
+        // The daemon owns this freshly registered attempt and has not invoked
+        // executeReview; close its result and command admission before settlement.
         if (
-          !options.repositories.registerLocalCommandCustody(job.id, job.claimToken) ||
-          !options.repositories.closeLocalCommandCustody(job.id, job.claimToken)
+          !options.repositories.openLocalResultHandoff(job.id, job.claimToken) ||
+          !options.repositories.closeLocalCommandCustody(job.id, job.claimToken) ||
+          !options.repositories.closeLocalResultNoResult(job.id, job.claimToken)
         )
           return;
         options.repositories.settleEnvironmentRequeue(item.operationId, item, {
@@ -3131,13 +3141,15 @@ async function createProductionRoleRuntime(
         pendingLocalSettlements.delete(job.claimToken);
         settle?.();
       },
-      executeReview: async (job) => {
+      executeReview: async (job, localExecutionRegistered = false) => {
         // Keyed by the claim, not the job: the same job claimed again while
         // its previous run drains is a different run with its own abort.
         if (!job.claimToken) throw new Error(`Review job ${job.id} is missing a claim token`);
         const claimToken = job.claimToken;
         const reviewAborter = new AbortController();
         let localExecutionStarted = false;
+        let localNoResult = false;
+        let localResultRecorded = false;
         let executionFailed = false;
         let undrained: UndrainedCommandError | undefined;
         const recordUndrained = (error: UndrainedCommandError) => {
@@ -3149,8 +3161,19 @@ async function createProductionRoleRuntime(
           options.executionDatabasePath !== undefined &&
           isSupervisedCommandRunner(runner);
         const registerGateway = trackGateway || (job.environmentId === "local" && options.seams?.gateway !== undefined);
-        if (registerGateway && !options.repositories.registerLocalCommandCustody(job.id, claimToken))
+        if (
+          registerGateway &&
+          !localExecutionRegistered &&
+          !options.repositories.registerLocalCommandCustody(job.id, claimToken)
+        )
           throw new Error("Could not register exact local command custody");
+        const trackResult =
+          registerGateway &&
+          !job.publicationOnly &&
+          options.seams?.createWorktree === undefined &&
+          options.seams?.runReviewSession === undefined;
+        if (trackResult && !options.repositories.openLocalResultHandoff(job.id, claimToken))
+          throw new Error("Could not register exact local result handoff");
         let gatewayClosed = false;
         const closeGateway = () => {
           if (registerGateway && !gatewayClosed) {
@@ -3313,6 +3336,16 @@ async function createProductionRoleRuntime(
             () => {
               localExecutionStarted = true;
             },
+            () => {
+              if (trackResult) {
+                if (!options.repositories.recordLocalResult(job.id, claimToken))
+                  throw new Error("Local result handoff lost its exact attempt fence");
+                localResultRecorded = true;
+              }
+            },
+            () => {
+              localNoResult = true;
+            },
             recordUndrained,
             gatewayRunner,
           );
@@ -3323,14 +3356,11 @@ async function createProductionRoleRuntime(
           executionFailed = true;
           await finishGateway();
           if (undrained) throw undrained;
-          // Only the exact live abort can attest an interrupted attempt. A
-          // missing row, lost claim, timeout, or restart is not drain proof.
-          if (
-            reviewAborter.signal.aborted &&
-            error === reviewAborter.signal.reason &&
-            error instanceof DOMException &&
-            error.message === "environment requeue requested"
-          )
+          // Exception identity is not a result disposition. Only an explicit
+          // producer/listener no-result closure may compete with result handoff;
+          // storage independently verifies this attempt's physical drain.
+          if (trackResult && localResultRecorded) settleLocal(true);
+          else if (trackResult && localNoResult && options.repositories.closeLocalResultNoResult(job.id, claimToken))
             settleLocal(false);
           throw error;
         } finally {

@@ -12,11 +12,11 @@ import { type ReviewExecution, runOneReview } from "../../workers/scheduler.js";
 import type { DaemonDiagnostic, DaemonLifecycleStop } from "./lifecycle.js";
 
 export interface ReviewWorkerRuntime {
-  readonly executeReview: (job: ReviewJob) => Promise<ReviewExecution>;
+  readonly executeReview: (job: ReviewJob, localExecutionRegistered?: boolean) => Promise<ReviewExecution>;
   /** Completes exact local attempt settlement after its durable job disposition. */
   readonly afterReviewSettlement?: (job: ReviewJob) => void;
   readonly isLocalExecutionDrained?: (job: ReviewJob) => boolean;
-  readonly settleNeverStartedReview?: (job: ReviewJob) => void;
+  readonly settleNeverStartedReview?: (job: ReviewJob, localExecutionRegistered: boolean) => void;
   /** Aborts the run of one claim; a later claim of the same job is another run. */
   readonly abortReviewJob?: (claimToken: string, reason: string) => void;
   readonly stopReviewRuntime?: () => Promise<void>;
@@ -151,27 +151,17 @@ export function startReviewWorkerLifecycle(
                             evidenceEpoch: job.evidenceEpoch ?? "",
                           }),
                         );
-                        if (
-                          !repositories.computeEnvironments.transitionReservation(
-                            job.claimToken,
-                            "RESERVED",
-                            "DISPATCHING",
-                            { descriptorDigest },
-                          ) ||
-                          !repositories.computeEnvironments.transitionReservation(
-                            job.claimToken,
-                            "DISPATCHING",
-                            "RUNNING",
-                          )
-                        ) {
+                        if (!repositories.reserveLocalExecution(job.id, job.claimToken, descriptorDigest)) {
                           // A checking RESERVED attempt must be retired by the
                           // transactional never-dispatch CAS, before release.
                           const item = repositories.getCheckingEnvironmentRequeue(job.claimToken);
                           if (item) {
                             repositories.settleEnvironmentRequeue(item.operationId, item);
-                            if (repositories.isCheckingEnvironmentRequeue(job.claimToken))
-                              runtime.settleNeverStartedReview?.(job);
-                          } else repositories.computeEnvironments.releaseReservation(job.claimToken, "drained");
+                            // A failed atomic dispatch does not own any existing
+                            // registration and cannot close it.
+                          }
+                          // Failed dispatch may mean an existing OPEN owner;
+                          // neither absence nor a failed CAS is drain evidence.
                           throw new Error(`Review job ${job.id} lost its local compute reservation`);
                         }
                       }
@@ -186,8 +176,9 @@ export function startReviewWorkerLifecycle(
                       if (renew() !== "renewed") {
                         if (local && !job.publicationOnly) {
                           if (repositories.isCheckingEnvironmentRequeue(job.claimToken))
-                            runtime.settleNeverStartedReview?.(job);
-                          else repositories.computeEnvironments.releaseReservation(job.claimToken, "drained");
+                            runtime.settleNeverStartedReview?.(job, true);
+                          else if (repositories.closeLocalCommandCustody(job.id, job.claimToken))
+                            repositories.computeEnvironments.releaseReservation(job.claimToken, "drained");
                         }
                         runtime.abortReviewJob?.(job.claimToken, "review claim revoked");
                         throw new Error(`Review job ${job.id} could not start with a live claim`);
@@ -215,7 +206,7 @@ export function startReviewWorkerLifecycle(
                       }, heartbeatIntervalMs);
                       let undrained = false;
                       try {
-                        return await runtime.executeReview(job);
+                        return await runtime.executeReview(job, local && !job.publicationOnly);
                       } catch (error) {
                         undrained = error instanceof UndrainedCommandError;
                         if (error instanceof RemoteReviewEnvironmentError)

@@ -427,6 +427,10 @@ function renderEnvironment(row,hold){
   requeueSection.append(requeueButton,requeueMessage,requeueResults);card.append(requeueSection);
   let live=row,testConnection,retry,approve,remove,confirmCapacity,localConfirmation=false,confirming=false,edits=0,lastContact;
   let requeueBusy=false,requeueRefreshing=false;
+  function showRequeueCount(targets){
+    const count=Array.isArray(targets)?targets.length:null;
+    requeueButton.textContent=count===null?'Stop and requeue reviews':'Stop and requeue '+count+' '+(count===1?'review':'reviews');
+  }
   const requeueKey='parang.environment-requeue.'+row.id;
   const requeueUrl='/dashboard/api/environment-requeue?environmentId='+encodeURIComponent(row.id);
   let storageProblem='',storageWriteFailed=false,trustedRequest=null;
@@ -501,11 +505,13 @@ function renderEnvironment(row,hold){
   }
   async function refreshRequeues(){
     if(requeueRefreshing||requeueBusy)return;
-    requeueRefreshing=true;
+    requeueRefreshing=true;showRequeueCount(null);
+    const countRevision=live?.revision;
     try{
       const pending=readPendingRequeue();
       try{
         const data=await call(requeueUrl,{method:'GET'});
+        if(live?.revision===countRevision)showRequeueCount(data.targets);
         if(trustedRequest){
           const trusted=JSON.parse(trustedRequest);
           if(data.operations.some(operation=>operationMatchesRequest(operation,trusted)))revokeTrustedRequeue(trusted);
@@ -543,7 +549,9 @@ function renderEnvironment(row,hold){
     requeueBusy=true;requeueButton.disabled=true;environmentMessage(requeueMessage,'');
     try{
       const revision=live.revision,label=live.label;
+      showRequeueCount(null);
       const snapshot=await call(requeueUrl,{method:'GET'});
+      if(live?.revision===revision)showRequeueCount(snapshot.targets);
       if(!live||live.enabled||live.revision!==revision||hasStaleSettings())throw new Error('Worker settings changed. Reload before confirming.');
       if(!snapshot.targets.length){environmentMessage(feedback,'No running reviews to stop.');return;}
       const targets=snapshot.targets.map(({jobId,attempt,pullRequestNumber})=>({jobId,attempt,pullRequestNumber}));
@@ -580,6 +588,7 @@ function renderEnvironment(row,hold){
     availability(admission,!live||hasStaleSettings()||environmentPending.has(row.id)||environmentDirty.has(row.id));
   }
   function updateStatus(current){
+    if(live&&live.revision!==current.revision)showRequeueCount(null);
     live=current;
     if(titleLabel.textContent!==live.label){
       titleLabel.textContent=live.label;admission.setAttribute('aria-label','Accept new reviews for '+live.label);

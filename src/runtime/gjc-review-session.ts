@@ -18,6 +18,7 @@ import { BUN_UNTRUSTED_CWD_ARGS } from "./bun-untrusted-cwd.js";
 import { GJC_REVIEW_EXECUTION_POLICY, REVIEW_CONFIG_EXIT_CODE } from "./gjc-review-policy.js";
 import { REVIEW_CREDENTIAL_HEADER } from "./gjc-review-provider-view.js";
 import { buildGjcReviewSandbox } from "./gjc-review-sandbox.js";
+import { DrainedReviewAbortError } from "./production-command.js";
 import { acquireReviewAuthBroker } from "./review-auth-broker.js";
 import { startReviewTerminalHandoff, type TerminalHandoffRejection } from "./review-terminal-handoff.js";
 import { removeTreeBestEffort } from "./tree-cleanup.js";
@@ -60,6 +61,8 @@ export interface GjcReviewSessionInput {
   readonly diagnostics?: {
     readonly executionPath: string;
     readonly retainTerminalAnalysis: (text: string) => void;
+    /** Called only after a drained producer and an unambiguously empty handoff. */
+    readonly closeWithoutResult?: () => void;
     readonly rejectTerminalResult: (
       reason: TerminalHandoffRejection,
       observedBytes: number,
@@ -223,6 +226,7 @@ export async function runGjcReviewSession(input: GjcReviewSessionInput): Promise
   let handoff: Awaited<ReturnType<typeof startReviewTerminalHandoff>> | undefined;
   let providerView: Awaited<ReturnType<typeof buildGjcReviewSandbox>>["provider"] | undefined;
   let safeToCleanup = true;
+  let exitedWithoutResult = false;
   try {
     await criticFile.writeFile(GJC_REVIEW_CRITIC);
     if (input.diagnostics)
@@ -287,6 +291,7 @@ export async function runGjcReviewSession(input: GjcReviewSessionInput): Promise
       ...(input.signal === undefined ? {} : { signal: input.signal }),
     });
     if (result.exitCode !== 0) {
+      exitedWithoutResult = result.stdout.length === 0;
       const stderrBytes = Buffer.byteLength(result.stderr);
       const stderrDigest = sha256Hex(result.stderr);
       // The thrown message, and so the persisted job error, keeps only size and
@@ -312,6 +317,7 @@ export async function runGjcReviewSession(input: GjcReviewSessionInput): Promise
     handoff?.assertRetained();
     return { stdout: result.stdout, stderr: result.stderr };
   } catch (error) {
+    if (error instanceof DrainedReviewAbortError && error.stdout.length === 0) exitedWithoutResult = true;
     if (error instanceof Error && error.name === "UndrainedCommandError") safeToCleanup = false;
     throw error;
   } finally {
@@ -319,7 +325,8 @@ export async function runGjcReviewSession(input: GjcReviewSessionInput): Promise
     // An unresolved physical tree retains every path it may still use. Neither
     // timeout nor transport loss authorizes teardown before positive drain.
     if (safeToCleanup) {
-      await handoff?.close().catch(() => {});
+      const handoffState = await handoff?.close().catch(() => "unknown" as const);
+      if (exitedWithoutResult && handoffState === "empty") input.diagnostics?.closeWithoutResult?.();
       await removeTreeBestEffort(criticPath);
       await providerView?.cleanup();
     }

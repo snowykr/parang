@@ -146,6 +146,61 @@ test("environment requeue preserves exact confirmed attempts across replay and e
   }
 });
 
+for (const mode of ["lost-claim", "existing-open", "committed"] as const) {
+  test(`local dispatch and custody registration are atomic: ${mode}`, () => {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      setLocalLaneLimit(repositories, 1);
+      repositories.upsertRepository({ ...repository, enabled: true, githubHost: "github.com", requirePassedCi: false });
+      repositories.recordCiAndEnqueue(repository.id, 7, "a".repeat(40), "PASSED", undefined, reviewIdentity);
+      const job = repositories.claimNextReviewJob();
+      if (!job?.claimToken) throw new Error("expected local claim");
+      if (mode === "lost-claim")
+        database.sqlite.query("UPDATE review_jobs SET state='CANCELLED',claim_token=NULL WHERE id=?").run(job.id);
+      if (mode === "existing-open") expect(repositories.registerLocalCommandCustody(job.id, job.claimToken)).toBeTrue();
+      expect(repositories.reserveLocalExecution(job.id, job.claimToken, "a".repeat(64))).toBe(mode === "committed");
+      expect(
+        database.sqlite
+          .query("SELECT state,descriptor_digest FROM compute_environment_reservations WHERE claim_token=?")
+          .get(job.claimToken),
+      ).toEqual({
+        state: mode === "committed" ? "RUNNING" : "RESERVED",
+        descriptor_digest: mode === "committed" ? "a".repeat(64) : null,
+      });
+      const custody = database.sqlite
+        .query("SELECT state FROM local_command_attempts_v1 WHERE claim_token=?")
+        .get(job.claimToken);
+      expect(custody).toEqual(mode === "lost-claim" ? null : { state: "OPEN" });
+      if (mode === "lost-claim") {
+        expect(
+          database.sqlite
+            .query("SELECT count(*) AS count FROM local_command_attempts_v1 WHERE claim_token=?")
+            .get(job.claimToken),
+        ).toEqual({ count: 0 });
+        expect(repositories.reserveLocalExecution(job.id, job.claimToken, "a".repeat(64))).toBeFalse();
+      }
+      if (mode !== "lost-claim") {
+        database.sqlite.query("UPDATE compute_environments SET enabled=0,revision=revision+1 WHERE id='local'").run();
+        const target = { jobId: job.id, attempt: 1, pullRequestNumber: 7 };
+        repositories.beginEnvironmentRequeue(
+          "atomic",
+          "local",
+          repositories.computeEnvironments.get("local")!.revision,
+          [target],
+        );
+        expect(repositories.settleEnvironmentRequeue("atomic", target)?.items[0]?.state).toBe("checking");
+        expect(repositories.recoverLocalPublicationRequeues()).toBe(0);
+        expect(
+          database.sqlite.query("SELECT state FROM local_command_attempts_v1 WHERE claim_token=?").get(job.claimToken),
+        ).toEqual({ state: "OPEN" });
+      }
+    } finally {
+      database.close();
+    }
+  });
+}
+
 test("local checking atomically retires a reservation that never dispatched", () => {
   const database = new ParangDatabase(":memory:");
   try {
@@ -169,6 +224,10 @@ test("local checking atomically retires a reservation that never dispatched", ()
       }),
     ).toBeFalse();
     expect(repositories.settleEnvironmentRequeue("local-undispatched", target)?.items[0]?.state).toBe("requeued");
+    expect(repositories.registerLocalCommandCustody(job.id, job.claimToken)).toBeFalse();
+    expect(
+      database.sqlite.query("SELECT state FROM local_command_attempts_v1 WHERE claim_token=?").get(job.claimToken),
+    ).toEqual({ state: "CLOSED" });
     expect(
       database.sqlite
         .query("SELECT state FROM compute_environment_reservations WHERE claim_token=?")
@@ -263,17 +322,12 @@ for (const mode of [
       if (mode === "superseded" || mode === "superseded-not-started")
         database.sqlite.query("UPDATE review_jobs SET state='CANCELLED',claim_token=NULL WHERE id=?").run(job.id);
       const superseded = mode === "superseded" || mode === "superseded-not-started";
-      const recoverable =
-        mode === "reserved" ||
-        mode === "drained" ||
-        mode === "worktree" ||
-        mode === "worktree-not-started" ||
-        mode === "worktree-mixed" ||
-        superseded;
+      // Restart plus drain does not prove that the producer closed its handoff.
+      const recoverable = mode === "reserved" || mode === "superseded";
       expect(repositories.recoverLocalPublicationRequeues()).toBe(recoverable ? 1 : 0);
       expect(repositories.recoverLocalPublicationRequeues()).toBe(0);
       expect(repositories.getEnvironmentRequeue("restart-local")?.items[0]?.state).toBe(
-        superseded ? "excluded" : recoverable ? "requeued" : "checking",
+        recoverable && superseded ? "excluded" : recoverable ? "requeued" : "checking",
       );
       expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(job.id)).toEqual({
         state: superseded ? "CANCELLED" : recoverable ? "QUEUED" : "RUNNING",
@@ -607,6 +661,77 @@ test("remote retained-result orphan cleanup after controller restart", async () 
   }
 });
 
+test("local registered OPEN attempt prevents pre-registration retirement", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    setLocalLaneLimit(repositories, 1);
+    repositories.upsertRepository({ ...repository, enabled: true, githubHost: "github.com", requirePassedCi: false });
+    repositories.recordCiAndEnqueue(repository.id, 7, "a".repeat(40), "PASSED", undefined, reviewIdentity);
+    const job = repositories.claimNextReviewJob();
+    if (!job?.claimToken) throw new Error("expected claim");
+    expect(repositories.registerLocalCommandCustody(job.id, job.claimToken)).toBeTrue();
+    database.sqlite.query("UPDATE compute_environments SET enabled=0,revision=revision+1 WHERE id='local'").run();
+    const target = { jobId: job.id, attempt: 1, pullRequestNumber: 7 };
+    repositories.beginEnvironmentRequeue(
+      "registered",
+      "local",
+      repositories.computeEnvironments.get("local")!.revision,
+      [target],
+    );
+    expect(repositories.settleEnvironmentRequeue("registered", target)?.items[0]?.state).toBe("checking");
+    expect(
+      database.sqlite
+        .query("SELECT state FROM compute_environment_reservations WHERE claim_token=?")
+        .get(job.claimToken),
+    ).toEqual({ state: "RESERVED" });
+    expect(
+      database.sqlite.query("SELECT state FROM local_command_attempts_v1 WHERE claim_token=?").get(job.claimToken),
+    ).toEqual({ state: "OPEN" });
+  } finally {
+    database.close();
+  }
+});
+
+test("local result handoff wins over no-result closure and cannot be requeued", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    setLocalLaneLimit(repositories, 1);
+    repositories.upsertRepository({ ...repository, enabled: true, githubHost: "github.com", requirePassedCi: false });
+    repositories.recordCiAndEnqueue(repository.id, 7, "a".repeat(40), "PASSED", undefined, reviewIdentity);
+    const job = repositories.claimNextReviewJob();
+    if (!job?.claimToken) throw new Error("expected claim");
+    expect(repositories.registerLocalCommandCustody(job.id, job.claimToken)).toBeTrue();
+    expect(repositories.openLocalResultHandoff(job.id, job.claimToken)).toBeTrue();
+    expect(repositories.recordLocalResult("wrong", job.claimToken)).toBeFalse();
+    expect(repositories.recordLocalResult(job.id, job.claimToken)).toBeTrue();
+    expect(repositories.recordLocalResult(job.id, job.claimToken)).toBeTrue();
+    expect(repositories.closeLocalCommandCustody(job.id, job.claimToken)).toBeTrue();
+    expect(repositories.closeLocalResultNoResult(job.id, job.claimToken)).toBeFalse();
+    database.sqlite.query("UPDATE compute_environments SET enabled=0,revision=revision+1 WHERE id='local'").run();
+    const target = { jobId: job.id, attempt: 1, pullRequestNumber: 7 };
+    repositories.beginEnvironmentRequeue(
+      "result-won",
+      "local",
+      repositories.computeEnvironments.get("local")!.revision,
+      [target],
+    );
+    const proof = {
+      kind: "local_not_started" as const,
+      resultObserved: false,
+      jobId: job.id,
+      claimToken: job.claimToken,
+      workspaceRoot: "/tmp/none",
+      checkoutName: "none",
+    };
+    expect(repositories.settleEnvironmentRequeue("result-won", target, proof)?.items[0]?.state).toBe("excluded");
+    expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(job.id)).toEqual({ state: "RUNNING" });
+  } finally {
+    database.close();
+  }
+});
+
 test("local environment requeue requires exact custody and drained supervisor executions", () => {
   const database = new ParangDatabase(":memory:");
   try {
@@ -617,6 +742,7 @@ test("local environment requeue requires exact custody and drained supervisor ex
     const job = repositories.claimNextReviewJob();
     if (!job?.claimToken || !job.evidenceEpoch) throw new Error("expected local claim with evidence epoch");
     expect(repositories.registerLocalCommandCustody(job.id, job.claimToken)).toBeTrue();
+    expect(repositories.openLocalResultHandoff(job.id, job.claimToken)).toBeTrue();
     const command = repositories.beginLocalCommandCustody(job.id, job.claimToken);
     const custody = {
       workspaceRoot: "/tmp/requeue-test",
@@ -687,6 +813,9 @@ test("local environment requeue requires exact custody and drained supervisor ex
         .get(),
     ).toEqual({ evidence_json: '{"kind":"local_previous_owner_drained"}' });
     expect(repositories.getEnvironmentRequeue("local-proof")?.items[0]?.state).toBe("checking");
+    expect(repositories.settleEnvironmentRequeue("local-proof", target, proof)?.items[0]?.state).toBe("checking");
+    expect(repositories.closeLocalResultNoResult(job.id, job.claimToken)).toBeTrue();
+    expect(repositories.recordLocalResult(job.id, job.claimToken)).toBeFalse();
     expect(repositories.settleEnvironmentRequeue("local-proof", target, notStarted)?.items[0]?.state).toBe("checking");
     expect(
       repositories.settleEnvironmentRequeue("local-proof", target, { ...proof, checkoutName: "wrong" })?.items[0]

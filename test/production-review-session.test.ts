@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import { readFileSync } from "node:fs";
 import { access, lstat, mkdir, mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -45,6 +46,7 @@ import {
 import {
   bunCommandRunner,
   createSupervisedCommandRunner,
+  DrainedReviewAbortError,
   UndrainedCommandError,
 } from "../src/runtime/production-command.js";
 import {
@@ -55,6 +57,7 @@ import {
   verifyRemoteCheckoutPolicyBlock,
 } from "../src/runtime/remote-review-compute.js";
 import { type ReviewAgentResult, reviewAgentResultDigest } from "../src/runtime/review-agent-protocol.js";
+import { sendReviewTerminalAnalysis, startReviewTerminalHandoff } from "../src/runtime/review-terminal-handoff.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories, type RepositoryInput, type ReviewJob } from "../src/storage/repositories.js";
 import {
@@ -9834,10 +9837,87 @@ test("a 403 through the review-path gateway blocks the worker startup gate", asy
   }
 }, 15_000);
 
+test("terminal result handoff distinguishes retained, empty, partial and failed persistence", async () => {
+  const empty = await startReviewTerminalHandoff(
+    () => {},
+    () => {},
+  );
+  expect(await empty.close()).toBe("empty");
+  let retained = "";
+  const successful = await startReviewTerminalHandoff(
+    (value) => {
+      retained = value;
+    },
+    () => {},
+  );
+  await sendReviewTerminalAnalysis(successful.path, "result");
+  expect(retained).toBe("result");
+  expect(await successful.close()).toBe("retained");
+  const partial = await startReviewTerminalHandoff(
+    () => {},
+    () => {},
+  );
+  await new Promise<void>((resolve, reject) => {
+    const socket = createConnection(partial.path);
+    socket.on("error", reject);
+    socket.on("connect", () => socket.end(Buffer.from([0, 0])));
+    socket.on("close", () => resolve());
+  });
+  expect(await partial.close()).toBe("unknown");
+  const rejected = await startReviewTerminalHandoff(
+    () => {
+      throw new Error("storage rejected");
+    },
+    () => {},
+  );
+  await expect(sendReviewTerminalAnalysis(rejected.path, "result")).rejects.toThrow();
+  expect(await rejected.close()).toBe("unknown");
+});
+
+for (const output of ["", "partial"] as const) {
+  test.skipIf(process.platform !== "linux")(
+    `supervised review abort preserves complete stdout: ${output || "empty"}`,
+    async () => {
+      const root = await mkdtemp(join(tmpdir(), "parang-result-abort-"));
+      const lock = await acquireNativeFileLock(join(root, "lock"), 0);
+      const controller = new AbortController();
+      try {
+        const ready = join(root, "ready");
+        const runner = createSupervisedCommandRunner(lock.fd);
+        const pending = runner({
+          command: process.execPath,
+          args: [
+            "-e",
+            `process.stdout.write(${JSON.stringify(output)}); require("node:fs").writeFileSync(${JSON.stringify(ready)}, "ready"); setInterval(() => {}, 1000);`,
+          ],
+          env: { ...process.env, PARANG_REVIEW_TERMINAL_SOCKET: join(root, "socket") },
+          signal: controller.signal,
+        });
+        const deadline = Date.now() + 10_000;
+        while (!fs.existsSync(ready)) {
+          if (Date.now() > deadline) throw new Error("producer did not start");
+          await Bun.sleep(5);
+        }
+        controller.abort(new DOMException("environment requeue requested", "AbortError"));
+        const error = await pending.then(
+          () => null,
+          (reason: unknown) => reason,
+        );
+        expect(error).toBeInstanceOf(DrainedReviewAbortError);
+        expect((error as DrainedReviewAbortError).stdout).toBe(output);
+      } finally {
+        lock();
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+    30_000,
+  );
+}
+
 // #250: the local worker must retire a publication winner only after its real
 // checkout supervisor has drained. The model is a deterministic child, but it
 // uses the production terminal handoff and the real execution custody runner.
-for (const outcome of ["success", "lost-response"] as const) {
+for (const outcome of ["success", "lost-response", "abort-empty", "abort-partial", "abort-result"] as const) {
   test.skipIf(process.platform !== "linux")(
     `local stop-and-requeue settles a supervised publication winner: ${outcome}`,
     async () => {
@@ -9895,6 +9975,8 @@ for (const outcome of ["success", "lost-response"] as const) {
           return job;
         };
         const original = enqueue(firstHead);
+        const abortModel = outcome.startsWith("abort-");
+        const modelReady = join(root, "model-ready");
         let sessionStarts = 0;
         let heldPreflight = false;
         let postEntered = false;
@@ -9959,7 +10041,9 @@ for (const outcome of ["success", "lost-response"] as const) {
               command: process.execPath,
               args: [
                 "-e",
-                `await Bun.stdin.text(); const { sendReviewTerminalAnalysis } = await import(${JSON.stringify(new URL("../src/runtime/review-terminal-handoff.ts", import.meta.url).href)}); await sendReviewTerminalAnalysis(process.env.PARANG_REVIEW_TERMINAL_SOCKET, ${JSON.stringify(output)}); process.stdout.write(${JSON.stringify(output)});`,
+                abortModel
+                  ? `await Bun.stdin.text(); ${outcome === "abort-result" ? `const { sendReviewTerminalAnalysis } = await import(${JSON.stringify(new URL("../src/runtime/review-terminal-handoff.ts", import.meta.url).href)}); await sendReviewTerminalAnalysis(process.env.PARANG_REVIEW_TERMINAL_SOCKET, ${JSON.stringify(output)});` : ""} ${outcome === "abort-partial" ? 'process.stdout.write("partial");' : ""} require("node:fs").writeFileSync(${JSON.stringify(modelReady)}, "ready"); setInterval(() => {}, 1000);`
+                  : `await Bun.stdin.text(); const { sendReviewTerminalAnalysis } = await import(${JSON.stringify(new URL("../src/runtime/review-terminal-handoff.ts", import.meta.url).href)}); await sendReviewTerminalAnalysis(process.env.PARANG_REVIEW_TERMINAL_SOCKET, ${JSON.stringify(output)}); process.stdout.write(${JSON.stringify(output)});`,
               ],
             };
           }
@@ -9984,7 +10068,7 @@ for (const outcome of ["success", "lost-response"] as const) {
         stop = startReviewWorkerLifecycle(repositories, {
           ...workerRuntime,
           reviewPollIntervalMs: 10,
-          reviewHeartbeatIntervalMs: 10_000,
+          reviewHeartbeatIntervalMs: abortModel ? 20 : 10_000,
         });
         const until = async (condition: () => boolean) => {
           const deadline = Date.now() + 30_000;
@@ -9994,7 +10078,7 @@ for (const outcome of ["success", "lost-response"] as const) {
           }
         };
         await stop.startupReady;
-        await until(() => heldPreflight);
+        await until(() => (abortModel ? fs.existsSync(modelReady) : heldPreflight));
         expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(original.id)).toEqual({
           state: "RUNNING",
         });
@@ -10006,6 +10090,36 @@ for (const outcome of ["success", "lost-response"] as const) {
         expect(
           repositories.beginEnvironmentRequeue("publication-winner", "local", revision, targets).items[0]?.state,
         ).toBe("checking");
+        if (abortModel) {
+          await until(
+            () =>
+              database.sqlite
+                .query<{ state: string }, [string]>("SELECT state FROM local_command_attempts_v1 WHERE job_id=?")
+                .get(original.id)?.state === "CLOSED",
+          );
+          await until(
+            () =>
+              database.sqlite
+                .query<{ count: number }, []>(
+                  "SELECT COUNT(*) AS count FROM controller_worktree_executions_v1 WHERE state='OPEN'",
+                )
+                .get()!.count === 0,
+          );
+          if (outcome === "abort-empty") {
+            await until(() => repositories.getEnvironmentRequeue("publication-winner")?.items[0]?.state === "requeued");
+            expect(repositories.computeEnvironments.get("local")).toMatchObject({ running: 0, reserved: 0 });
+          } else {
+            expect(repositories.getEnvironmentRequeue("publication-winner")?.items[0]?.state).not.toBe("requeued");
+            expect(
+              database.sqlite.query("SELECT state FROM local_result_handoffs_v1 WHERE job_id=?").get(original.id),
+            ).toEqual({ state: outcome === "abort-result" ? "RESULT" : "OPEN" });
+          }
+          expect(posts).toEqual([]);
+          expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(original.id)).toEqual([
+            { attempt: 1 },
+          ]);
+          return;
+        }
         releasePreflight();
         await until(() => postEntered);
         expect(posts).toEqual([firstHead]);

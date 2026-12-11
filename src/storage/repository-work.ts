@@ -1397,6 +1397,32 @@ export class RepositoryWork extends RepositoryLifecycle {
     });
   }
 
+  /** Atomically fence local dispatch and establish custody before runtime may launch. */
+  reserveLocalExecution(jobId: string, claimToken: string, descriptorDigest: string): boolean {
+    if (!/^[a-f0-9]{64}$/.test(descriptorDigest)) throw new TypeError("Invalid local dispatch descriptor");
+    return this.database.transaction(() => {
+      const timestamp = now();
+      const reservation = this.database.sqlite
+        .query(`UPDATE compute_environment_reservations
+        SET state='RUNNING',descriptor_digest=?,started_at=?,updated_at=?
+        WHERE claim_token=? AND job_id=? AND environment_id='local' AND state='RESERVED'
+          AND descriptor_digest IS NULL AND started_at IS NULL AND accepted_at IS NULL
+          AND NOT EXISTS (SELECT 1 FROM local_command_attempts_v1 a WHERE a.claim_token=compute_environment_reservations.claim_token)
+          AND NOT EXISTS (SELECT 1 FROM environment_requeue_items i WHERE i.claim_token=compute_environment_reservations.claim_token AND i.state='checking')
+          AND EXISTS (SELECT 1 FROM review_jobs j JOIN review_runs run ON run.id=j.claim_token AND run.job_id=j.id
+            WHERE j.id=compute_environment_reservations.job_id AND j.claim_token=compute_environment_reservations.claim_token
+              AND j.state='RUNNING' AND run.state='RUNNING' AND j.lease_expires_at>?) RETURNING claim_token`)
+        .get(descriptorDigest, timestamp, timestamp, claimToken, jobId, timestamp);
+      if (!reservation) return false;
+      const inserted = this.database.sqlite
+        .query(`INSERT INTO local_command_attempts_v1 (claim_token,job_id,state)
+        VALUES (?,?,'OPEN')`)
+        .run(claimToken, jobId);
+      if (inserted.changes !== 1) throw new Error("Local dispatch lost its custody registration");
+      return true;
+    });
+  }
+
   registerLocalCommandCustody(jobId: string, claimToken: string): boolean {
     return (
       this.database.sqlite
@@ -1405,13 +1431,59 @@ export class RepositoryWork extends RepositoryLifecycle {
       JOIN review_jobs j ON j.id=run.job_id AND j.claim_token=run.id AND j.state='RUNNING'
       WHERE run.id=? AND run.job_id=? AND run.state='RUNNING' AND (
         EXISTS (SELECT 1 FROM compute_environment_reservations r
-          WHERE r.claim_token=run.id AND r.job_id=run.job_id AND r.environment_id='local')
+          WHERE r.claim_token=run.id AND r.job_id=run.job_id AND r.environment_id='local' AND r.state<>'RELEASED')
         OR (run.phase='publication_recovery' AND NOT EXISTS (
           SELECT 1 FROM compute_environment_reservations r WHERE r.claim_token=run.id
         ))
       )
       ON CONFLICT(claim_token) DO NOTHING`)
         .run(claimToken, jobId).changes === 1
+    );
+  }
+
+  /** Register the exact result producer before it can publish or return a result. */
+  openLocalResultHandoff(jobId: string, claimToken: string): boolean {
+    return (
+      this.database.sqlite
+        .query(`INSERT INTO local_result_handoffs_v1 (claim_token,job_id,attempt,state)
+      SELECT run.id,run.job_id,run.attempt,'OPEN' FROM review_runs run
+      JOIN review_jobs j ON j.id=run.job_id AND j.state='RUNNING' AND j.claim_token=run.id
+      JOIN local_command_attempts_v1 custody ON custody.claim_token=run.id AND custody.job_id=run.job_id AND custody.state='OPEN'
+      WHERE run.id=? AND run.job_id=? AND run.state='RUNNING'
+      ON CONFLICT(claim_token) DO NOTHING`)
+        .run(claimToken, jobId).changes === 1
+    );
+  }
+
+  /** Called before acknowledging or returning any terminal result. */
+  recordLocalResult(jobId: string, claimToken: string): boolean {
+    return this.database.transaction(() => {
+      if (
+        this.database.sqlite
+          .query(`UPDATE local_result_handoffs_v1 SET state='RESULT'
+        WHERE job_id=? AND claim_token=? AND state='OPEN'`)
+          .run(jobId, claimToken).changes === 1
+      )
+        return true;
+      return (
+        this.database.sqlite
+          .query("SELECT 1 FROM local_result_handoffs_v1 WHERE job_id=? AND claim_token=? AND state='RESULT'")
+          .get(jobId, claimToken) !== null
+      );
+    });
+  }
+
+  /** Caller must have positively drained the producer, listener and all admitted handlers. */
+  closeLocalResultNoResult(jobId: string, claimToken: string): boolean {
+    return (
+      this.database.sqlite
+        .query(`UPDATE local_result_handoffs_v1 SET state='CLOSED_NO_RESULT'
+      WHERE job_id=? AND claim_token=? AND state='OPEN'
+        AND EXISTS (SELECT 1 FROM local_command_attempts_v1 a WHERE a.job_id=local_result_handoffs_v1.job_id
+          AND a.claim_token=local_result_handoffs_v1.claim_token AND a.state='CLOSED')
+        AND NOT EXISTS (SELECT 1 FROM local_command_executions_v1 x
+          WHERE x.claim_token=local_result_handoffs_v1.claim_token AND x.state NOT IN ('DRAINED','NOT_STARTED'))`)
+        .run(jobId, claimToken).changes === 1
     );
   }
 
@@ -1460,7 +1532,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         .query(`UPDATE environment_requeue_items SET evidence_json=?
         WHERE state='checking' AND evidence_json IS NULL
           AND EXISTS (SELECT 1 FROM environment_requeue_operations o WHERE o.id=operation_id AND o.environment_id='local')
-          AND EXISTS (SELECT 1 FROM local_command_attempts_v1 a WHERE a.claim_token=environment_requeue_items.claim_token AND a.job_id=environment_requeue_items.job_id)
+          AND EXISTS (SELECT 1 FROM local_command_attempts_v1 a WHERE a.claim_token=environment_requeue_items.claim_token AND a.job_id=environment_requeue_items.job_id AND a.state='CLOSED')
           AND NOT EXISTS (SELECT 1 FROM local_command_executions_v1 x WHERE x.claim_token=environment_requeue_items.claim_token AND x.state NOT IN ('DRAINED','NOT_STARTED'))
           AND EXISTS (SELECT 1 FROM controller_worktree_custody_v1 c
             JOIN controller_worktree_executions_v1 e ON e.workspace_root=c.workspace_root AND e.checkout_name=c.checkout_name
@@ -1516,12 +1588,8 @@ export class RepositoryWork extends RepositoryLifecycle {
             AND NOT EXISTS (SELECT 1 FROM local_command_executions_v1 x WHERE x.claim_token=a.claim_token AND x.state NOT IN ('DRAINED','NOT_STARTED'))`)
           .get(item.job_id, item.claim_token);
         if (!drained) continue;
-        // The exclusive worker lock prevents further launch by the previous owner.
-        this.database.sqlite
-          .query(
-            "UPDATE local_command_attempts_v1 SET state='CLOSED' WHERE job_id=? AND claim_token=? AND state='OPEN'",
-          )
-          .run(item.job_id, item.claim_token);
+        // A worker lock and physical drain do not establish producer handoff closure.
+        if (!this.isLocalCommandCustodyDrained(item.job_id, item.claim_token)) continue;
         const custody = this.database.sqlite
           .query<{ workspace_root: string; checkout_name: string }, [string, string]>(
             "SELECT workspace_root,checkout_name FROM controller_worktree_custody_v1 WHERE job_id=? AND claim_token=?",
@@ -1675,9 +1743,20 @@ export class RepositoryWork extends RepositoryLifecycle {
             AND NOT EXISTS (SELECT 1 FROM environment_requeue_remote_results x WHERE x.claim_token=compute_environment_reservations.claim_token)
             AND NOT EXISTS (SELECT 1 FROM remote_worktree_custody c WHERE c.claim_token=compute_environment_reservations.claim_token AND c.result_digest IS NOT NULL)
             AND NOT EXISTS (SELECT 1 FROM controller_worktree_custody_v1 c WHERE c.claim_token=compute_environment_reservations.claim_token)
+            AND (environment_id<>'local' OR (NOT EXISTS (SELECT 1 FROM local_command_attempts_v1 a
+              WHERE a.claim_token=compute_environment_reservations.claim_token)
+              AND NOT EXISTS (SELECT 1 FROM local_result_handoffs_v1 h
+                WHERE h.claim_token=compute_environment_reservations.claim_token)))
             RETURNING claim_token`)
           .get(now(), item.claim_token!, target.jobId, item.environment_id);
         if (retired) {
+          if (item.environment_id === "local") {
+            const fenced = this.database.sqlite
+              .query(`INSERT INTO local_command_attempts_v1 (claim_token,job_id,state)
+              VALUES (?,?,'CLOSED') ON CONFLICT(claim_token) DO NOTHING`)
+              .run(item.claim_token!, target.jobId);
+            if (fenced.changes !== 1) throw new Error("Local never-dispatch registration fence lost");
+          }
           if (!eligible) {
             this.database.sqlite
               .query(
@@ -1699,12 +1778,18 @@ export class RepositoryWork extends RepositoryLifecycle {
       }
       if (!proof) return this.getEnvironmentRequeue(id);
       if ("kind" in proof) {
-        if (
-          item.environment_id === "local" &&
-          !neverDispatched &&
-          !this.isLocalCommandCustodyDrained(target.jobId, item.claim_token!)
-        )
-          return this.getEnvironmentRequeue(id);
+        if (item.environment_id === "local" && !neverDispatched) {
+          if (!this.isLocalCommandCustodyDrained(target.jobId, item.claim_token!))
+            return this.getEnvironmentRequeue(id);
+          const handoff = this.database.sqlite
+            .query<{ state: string }, [string, string]>(
+              "SELECT state FROM local_result_handoffs_v1 WHERE job_id=? AND claim_token=?",
+            )
+            .get(target.jobId, item.claim_token!);
+          if (!handoff || handoff.state === "OPEN") return this.getEnvironmentRequeue(id);
+          if (handoff.state === "RESULT") proof = { ...proof, resultObserved: true };
+          else if (handoff.state !== "CLOSED_NO_RESULT") return this.getEnvironmentRequeue(id);
+        }
         if (
           proof.jobId !== target.jobId ||
           proof.claimToken !== item.claim_token ||

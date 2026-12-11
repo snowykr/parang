@@ -46,6 +46,45 @@ test("worker cards show observed status, one admission switch, and used capacity
   void app;
 });
 
+test("disabled worker action count follows the server snapshot and is unknown during pending or failed reads", async () => {
+  const { app, cards } = await workers();
+  const card = workerCard(cards, "WSL");
+  const button = card.querySelector<HTMLButtonElement>("[data-worker-action=stop-requeue]")!;
+  expect(button.textContent).toBe("Stop and requeue 2 reviews");
+  let targets = [{ jobId: "one", attempt: 1, pullRequestNumber: 7 }];
+  let deferred: ReturnType<typeof Promise.withResolvers<Response>> | undefined;
+  let fail = false;
+  app.hooks.push((path, init) => {
+    if (path !== "/dashboard/api/environment-requeue?environmentId=wsl" || init.method !== "GET") return;
+    if (deferred) return deferred.promise.then((response) => response.clone());
+    if (fail) return Promise.resolve(Response.json({ error: "unavailable" }, { status: 503 }));
+    return Promise.resolve(Response.json({ targets, operations: [] }));
+  });
+  await app.client.refreshEnvironments(true);
+  await app.settle();
+  expect(button.textContent).toBe("Stop and requeue 1 review");
+  targets = [];
+  await app.client.refreshEnvironments(true);
+  await app.settle();
+  expect(button.textContent).toBe("Stop and requeue 0 reviews");
+  deferred = Promise.withResolvers<Response>();
+  await app.client.refreshEnvironments(true);
+  await app.settle();
+  expect(button.textContent).toBe("Stop and requeue reviews");
+  Object.assign(app.preview.state.environments.find((worker) => worker.id === "wsl")!, { revision: 8 });
+  await app.client.refreshEnvironments(true);
+  await app.settle();
+  deferred.resolve(Response.json({ targets: [{ jobId: "old", attempt: 1, pullRequestNumber: 8 }], operations: [] }));
+  await app.settle();
+  expect(button.textContent).toBe("Stop and requeue reviews");
+  deferred = undefined;
+  fail = true;
+  await app.client.refreshEnvironments(true);
+  await app.settle();
+  expect(button.textContent).toBe("Stop and requeue reviews");
+  expect(app.requests.filter((request) => request === "POST /dashboard/api/environment-requeue")).toEqual([]);
+});
+
 test("disabled worker confirmation preserves exact attempts across cancellation, lost responses and reconnect", async () => {
   const { app, cards } = await workers();
   const card = workerCard(cards, "WSL");

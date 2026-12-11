@@ -4358,6 +4358,17 @@ CREATE TABLE local_command_executions_v1 (
   state TEXT NOT NULL CHECK (state IN ('OPEN','DRAINED','NOT_STARTED'))
 );
 CREATE INDEX local_command_executions_v1_attempt ON local_command_executions_v1(claim_token,state);
+CREATE TABLE local_result_handoffs_v1 (
+  claim_token TEXT PRIMARY KEY REFERENCES review_runs(id) ON DELETE RESTRICT,
+  job_id TEXT NOT NULL REFERENCES review_jobs(id) ON DELETE RESTRICT,
+  attempt INTEGER NOT NULL CHECK (attempt > 0),
+  state TEXT NOT NULL CHECK (state IN ('OPEN','RESULT','CLOSED_NO_RESULT'))
+);
+CREATE TRIGGER local_result_handoffs_no_delete BEFORE DELETE ON local_result_handoffs_v1
+BEGIN SELECT RAISE(ABORT, 'local result handoff is durable'); END;
+CREATE TRIGGER local_result_handoffs_transition BEFORE UPDATE ON local_result_handoffs_v1
+WHEN OLD.state<>'OPEN' OR NEW.state NOT IN ('RESULT','CLOSED_NO_RESULT') OR NEW.claim_token<>OLD.claim_token OR NEW.job_id<>OLD.job_id OR NEW.attempt<>OLD.attempt
+BEGIN SELECT RAISE(ABORT, 'invalid local result handoff transition'); END;
 `,
   },
 ];
