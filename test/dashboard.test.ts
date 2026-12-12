@@ -833,6 +833,25 @@ test("Overview hide restores only the same action after a redraw", async () => {
   }
 });
 
+test("Overview deferred poll never refocuses a superseding stopped action", async () => {
+  const app = await createDashboardApp();
+  const selector = '[aria-label="Hide stopped card for acme/cli #119"]';
+  await app.click(selector);
+  const cards = app.preview.state.cards;
+  const index = cards.findIndex(
+    (card) => card.kind === "INACTIVE" && card.tag === "STOPPED" && card.pullRequestNumber === 119,
+  );
+  cards.splice(index, 1, { ...cards[index]!, stopToken: "replacement-stop-token" } as DashboardCard);
+  await app.client.refresh();
+  expect(app.client.state.refreshPending).toBeTrue();
+  await app.click('dialog[aria-labelledby="confirm-dialog-title"] .dialog-actions button:first-child');
+  await app.settle();
+  expect(app.document.querySelector(selector)).not.toBeNull();
+  expect(app.document.activeElement?.id).toBe("board-sort-trigger");
+  expect(app.document.querySelector("#board")?.outerHTML).not.toContain("replacement-stop-token");
+  expect(app.requests.filter((request) => request.startsWith("POST "))).toEqual([]);
+});
+
 test("Overview hide reports errors before reconciliation and allows another action", async () => {
   const app = await createDashboardApp();
   let releaseStatus!: (response: Response) => void;

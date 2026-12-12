@@ -229,20 +229,24 @@ function overviewCardBadge(item) {
 }
 
 let boardCardMutations = 0;
+function boardFocusTarget(trigger) {
+  const action = hideActionIdentities.get(trigger);
+  return Array.from($('board').querySelectorAll('[data-board-focus]')).find((node) => {
+    if (node.dataset.boardFocus !== trigger.dataset.boardFocus) return false;
+    if (!action) return true;
+    const candidate = hideActionIdentities.get(node);
+    return candidate?.path === action.path && candidate.headSha === action.headSha &&
+      JSON.stringify(candidate.body) === JSON.stringify(action.body) &&
+      !node.disabled && !node.closest('[hidden]') && node.getClientRects().length;
+  }) ?? $('board-sort-trigger');
+}
 async function confirmHideCard(identity, trigger, path, body) {
   if (document.querySelector('dialog[open]') || boardCardMutations) return;
-  const focusKey = trigger.dataset.boardFocus;
-  const actionIdentity = hideActionIdentities.get(trigger);
   const confirmed = await confirmDialog({
     title: 'Hide card for ' + identity + '?',
     copy: 'This hides the card from Overview. It does not delete the pull request or review, or stop or requeue anything.',
     cancelLabel: 'Keep visible', confirmLabel: 'Hide card', trigger,
-    fallback: () => Array.from($('board').querySelectorAll('[data-board-focus]')).find((node) => {
-      const candidate = hideActionIdentities.get(node);
-      return node.dataset.boardFocus === focusKey && candidate?.path === actionIdentity.path &&
-        candidate.headSha === actionIdentity.headSha && JSON.stringify(candidate.body) === JSON.stringify(actionIdentity.body) &&
-        !node.disabled && !node.closest('[hidden]') && node.getClientRects().length;
-    }) ?? $('board-sort-trigger'),
+    fallback: () => boardFocusTarget(trigger),
   });
   if (!confirmed) { resumeBoardRefresh(); return; }
   await mutateBoardCard(path, body, true);
@@ -396,11 +400,7 @@ function renderCardBoard(cards) {
     lanes.push(lane);
   });
   board.replaceChildren(...lanes);
-  if (focusKey) {
-    const replacement = Array.from(board.querySelectorAll('[data-board-focus]'))
-      .find((node) => node.dataset.boardFocus === focusKey);
-    (replacement ?? $('board-sort-trigger')).focus({ preventScroll: true });
-  }
+  if (focusKey) boardFocusTarget(focused).focus({ preventScroll: true });
 }
 
 function toggleCardSort(value) {
