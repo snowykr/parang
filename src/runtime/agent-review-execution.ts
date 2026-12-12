@@ -14,8 +14,14 @@ import {
   createSupervisedCommandRunner,
   DrainedReviewAbortError,
 } from "./production-command.js";
-import { OperatorRequeueAbort, type ReviewAgentAttempt, type ReviewAgentDrainProof } from "./review-agent-journal.js";
 import {
+  ExecutionAuthorizationExpired,
+  OperatorRequeueAbort,
+  type ReviewAgentAttempt,
+  type ReviewAgentDrainProof,
+} from "./review-agent-journal.js";
+import {
+  expiredWithoutAnalysisResult,
   parseReviewAgentDrainReceipt,
   parseReviewAgentMessage,
   type ReviewAgentCancelUnknownIdentity,
@@ -716,15 +722,16 @@ export function createAgentReviewExecutor(options: {
           synthesisDigest: nativeAnalysisDigest(parsed),
         };
       } catch (error) {
-        if (
-          signal.reason instanceof OperatorRequeueAbort &&
-          ((!analysisStarted &&
+        const provenWithoutAnalysis =
+          (!analysisStarted &&
             (error === signal.reason || (error instanceof CommandNotStartedError && error.cause === signal.reason))) ||
-            ((error instanceof DrainedReviewAbortError || error instanceof CommandNotStartedError) &&
-              error.cause === signal.reason &&
-              analysisClosedWithoutResult))
-        ) {
+          ((error instanceof DrainedReviewAbortError || error instanceof CommandNotStartedError) &&
+            error.cause === signal.reason &&
+            analysisClosedWithoutResult);
+        if (signal.reason instanceof OperatorRequeueAbort && provenWithoutAnalysis) {
           result = null;
+        } else if (signal.reason instanceof ExecutionAuthorizationExpired && provenWithoutAnalysis) {
+          result = expiredWithoutAnalysisResult(descriptorDigest);
         } else {
           let processObserved = false;
           if (diagnostics) {

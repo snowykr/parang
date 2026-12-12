@@ -445,6 +445,8 @@ export interface RemoteReviewDrainConvergence {
   };
   /** Authenticated resident fenced late results after the executor ended without a result or closure. */
   readonly terminalUnknown?: boolean;
+  /** Digest delivered with this exact authenticated drained inventory entry. */
+  readonly retainedResultDigest?: string;
   /** Explicit retained-result absence from drained inventory or a durable unknown-attempt fence. */
   readonly noResult: boolean;
 }

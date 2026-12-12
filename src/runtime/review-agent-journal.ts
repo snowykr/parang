@@ -23,6 +23,7 @@ const applicationId = 0x50524147; // PRAG: never open a controller database as a
 const schemaVersion = 1;
 
 export class OperatorRequeueAbort extends Error {}
+export class ExecutionAuthorizationExpired extends Error {}
 
 export class ReviewAgentJournalError extends Error {
   constructor(

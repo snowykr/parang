@@ -28,6 +28,7 @@ import { ResidentReviewAgent } from "../src/runtime/resident-review-agent.js";
 import { REVIEW_AGENT_RESULT_RETENTION_MS, ReviewAgentJournal } from "../src/runtime/review-agent-journal.js";
 import {
   encodeReviewAgentFrame,
+  expiredWithoutAnalysisResult,
   REVIEW_AGENT_MAX_RECONCILE_ATTEMPTS,
   type ReviewAgentDrainReceipt,
   ReviewAgentFrameDecoder,
@@ -329,15 +330,23 @@ function controllerCallbacks(repositories: Repositories): Partial<ComputeSession
 }
 
 test.each([
-  {
-    category: "environment_fault" as const,
-    analysis: null,
-    diagnostic: "Review execution environment_fault",
-    sourceDigest: null,
-    synthesisDigest: null,
-  },
-  result,
-])("digest-only reconnect cannot distinguish retained $category from analysis", async (retainedResult) => {
+  "generic",
+  "analysis",
+  "wrong-descriptor",
+  "expired",
+])("reconnect requeues only proven drained expiry: %s", async (mode) => {
+  const retainedResult =
+    mode === "analysis"
+      ? result
+      : mode === "generic"
+        ? {
+            category: "environment_fault" as const,
+            analysis: null,
+            diagnostic: "Review execution environment_fault",
+            sourceDigest: null,
+            synthesisDigest: null,
+          }
+        : expiredWithoutAnalysisResult(mode === "expired" ? descriptorDigest : "e".repeat(64));
   const database = new ParangDatabase(":memory:");
   const repositories = seedControllerAttempt(database);
   const target = { jobId: "job", attempt: 1, pullRequestNumber: 1 };
@@ -380,7 +389,24 @@ test.each([
   });
   try {
     await controller.manager.poll();
-    await until(() => repositories.getEnvironmentRequeue("op")?.items[0]?.state === "excluded");
+    await until(() => repositories.getEnvironmentRequeue("op")?.items[0]?.state !== "checking");
+    if (mode === "expired") {
+      expect(repositories.getEnvironmentRequeue("op")?.items[0]?.state).toBe("requeued");
+      await controller.manager.poll();
+      expect(repositories.beginEnvironmentRequeue("op", "remote", revision, [target]).items[0]?.state).toBe("requeued");
+      expect(database.sqlite.query("SELECT state,claim_token FROM review_jobs WHERE id='job'").get()).toEqual({
+        state: "QUEUED",
+        claim_token: null,
+      });
+      expect(database.sqlite.query("SELECT state FROM review_runs WHERE job_id='job'").all()).toEqual([
+        { state: "CANCELLED" },
+      ]);
+      expect(
+        database.sqlite.query("SELECT state FROM compute_environment_reservations WHERE claim_token='attempt'").get(),
+      ).toEqual({ state: "RELEASED" });
+      expect(database.sqlite.query("SELECT * FROM review_publication_intents").all()).toEqual([]);
+      return;
+    }
     expect(repositories.getEnvironmentRequeue("op")?.items[0]?.reason).toBe("completed_or_publication_owned");
     expect(database.sqlite.query("SELECT state,completion_code FROM review_jobs WHERE id='job'").get()).toEqual({
       state: "FAILED",

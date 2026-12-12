@@ -30,6 +30,7 @@ import { type ReviewAgentAttempt, ReviewAgentJournal } from "../src/runtime/revi
 import {
   agentWorktreeMarker,
   encodeReviewAgentFrame,
+  expiredWithoutAnalysisResult,
   REVIEW_AGENT_MAX_SOURCE_BYTES,
   type ReviewAgentDrainReceipt,
   ReviewAgentFrameDecoder,
@@ -3459,6 +3460,96 @@ test("monotonic authorization expires despite attachment, and no timer manufactu
   await peer.next("result");
 });
 
+test("authorization expiry preserves usable analysis already retained before drain", async () => {
+  let clock = 100;
+  let retained!: () => void;
+  const retainedReady = new Promise<void>((resolve) => {
+    retained = resolve;
+  });
+  const { nativeAnalysisDigest, parseNativeReviewAnalysis } = await import("../src/review/analysis.js");
+  const d = descriptor();
+  const analysis = JSON.stringify({
+    schemaVersion: 1,
+    headSha: d.headSha,
+    baseSha: d.baseSha,
+    summary: "Usable retained analysis",
+    findings: [],
+    verification: [],
+    limitations: [],
+    axes: Object.fromEntries(["A1", "A2", "A3", "A4", "A5"].map((axis) => [axis, { coverage: "fixture" }])),
+  });
+  const result = {
+    category: "analysis_completed" as const,
+    analysis,
+    diagnostic: "",
+    sourceDigest: "1".repeat(64),
+    synthesisDigest: nativeAnalysisDigest(parseNativeReviewAnalysis(analysis, d.headSha, d.baseSha)),
+  };
+  const { runtimeRoot, resident, peer } = await fixture(
+    async ({ signal, retainResult }) => {
+      retainResult!(result);
+      retained();
+      if (!signal.aborted)
+        await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+      return { result, drainProof: { waitpidEchild: true, outputEof: true } };
+    },
+    { now: () => clock, supervisorAlive: () => true },
+  );
+  const identity = await transfer(peer, d);
+  peer.send({ version: 1, type: "start", descriptor: d, descriptorDigest: identity.descriptorDigest });
+  await peer.next("start_ack");
+  await retainedReady;
+  const journal = new ReviewAgentJournal(join(runtimeRoot, "attempts.sqlite"));
+  try {
+    expect(journal.get(d.attemptId)?.resultDigest).toBe(reviewAgentResultDigest(result));
+    peer.send({
+      version: 1,
+      type: "authorize",
+      ...identity,
+      agentIncarnation: d.agentIncarnation,
+      authorizationMs: 1_000,
+    });
+    peer.send({ version: 1, type: "reconcile", attempts: [identity] });
+    expect((await peer.next("reconcile_ack")).attempts[0]?.state).toBe("running");
+    peer.socket.destroy();
+    clock += 1_001;
+    resident.tick();
+    const reconnected = new Peer(resident.socketPath);
+    await reconnected.next("hello");
+    const deadline = performance.now() + 3_000;
+    while (journal.get(d.attemptId)?.state !== "drained") {
+      if (performance.now() >= deadline) throw new Error("Retained analysis did not drain");
+      await Bun.sleep(10);
+    }
+    reconnected.send({ version: 1, type: "reconcile", attempts: [identity] });
+    const entry = (await reconnected.next("reconcile_ack")).attempts[0]!;
+    const digest = reviewAgentResultDigest(result);
+    expect(digest).not.toBe(reviewAgentResultDigest(expiredWithoutAnalysisResult(identity.descriptorDigest)));
+    expect(entry).toMatchObject({
+      ...identity,
+      state: "drained",
+      resultDigest: digest,
+      drainReceipt: {
+        ...identity,
+        environmentId: d.environmentId,
+        agentId: "agent-1",
+        agentIncarnation: "boot-1",
+        evidence: "supervisor_drained",
+      },
+    });
+    expect(await reconnected.next("result")).toEqual({
+      version: 1,
+      type: "result",
+      ...identity,
+      agentIncarnation: d.agentIncarnation,
+      result,
+      resultDigest: digest,
+    });
+  } finally {
+    journal.close();
+  }
+});
+
 test("late exact authorization after drain preserves the shared socket and a running sibling", async () => {
   const d = descriptor();
   const sibling = { ...d, attemptId: "claim-2", jobId: "job-2" };
@@ -3761,6 +3852,7 @@ for (const scenario of [
   "sandbox-partial-socket",
   "sandbox-independent-error",
   "ordinary-stop",
+  "authorization-expiry",
   "partial-stdout",
   "partial-socket",
   "failure-races-stop",
@@ -3884,21 +3976,76 @@ for (const scenario of [
         if (performance.now() >= barrierDeadline) throw new Error(`Analysis barrier not reached: ${scenario}`);
         await Bun.sleep(10);
       }
-      peer.send({
+      let connected = peer;
+      let observedResult: Extract<ReviewAgentMessage, { type: "result" }> | undefined;
+      if (scenario === "authorization-expiry") {
+        peer.send({
+          version: 1,
+          type: "authorize",
+          ...identity,
+          agentIncarnation: d.agentIncarnation,
+          authorizationMs: 1_000,
+        });
+        peer.send({ version: 1, type: "reconcile", attempts: [identity] });
+        expect((await peer.next("reconcile_ack")).attempts[0]?.state).toBe("running");
+        peer.socket.destroy();
+        const journal = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
+        try {
+          const deadline = performance.now() + 15_000;
+          while (journal.get(d.attemptId)?.state !== "drained") {
+            if (performance.now() >= deadline) throw new Error("Expired native execution did not drain");
+            await Bun.sleep(20);
+          }
+        } finally {
+          journal.close();
+        }
+        connected = new Peer(f.resident.socketPath);
+        await connected.next("hello");
+      } else {
+        peer.send({
+          version: 1,
+          type: "cancel",
+          ...identity,
+          reason: scenario === "ordinary-stop" ? "stop" : "operator_requeue",
+        });
+        await peer.next("cancel_ack");
+        if (scenario === "failure-races-stop" || scenario.startsWith("sandbox-"))
+          await writeFile(join(f.root, "release"), "continue");
+        if (scenario !== "operator-stop" && scenario !== "sandbox-stop") {
+          observedResult = await peer.next("result");
+          expect(observedResult.result.category).not.toBe("analysis_completed");
+        }
+        await peer.next("cancel_ack");
+      }
+      connected.send({
         version: 1,
-        type: "cancel",
-        ...identity,
-        reason: scenario === "ordinary-stop" ? "stop" : "operator_requeue",
+        type: "reconcile",
+        attempts: [identity],
+        admissionFence: true,
+        operatorRequeue: true,
       });
-      await peer.next("cancel_ack");
-      if (scenario === "failure-races-stop" || scenario.startsWith("sandbox-"))
-        await writeFile(join(f.root, "release"), "continue");
-      if (scenario !== "operator-stop" && scenario !== "sandbox-stop")
-        expect((await peer.next("result")).result.category).not.toBe("analysis_completed");
-      await peer.next("cancel_ack");
-      peer.send({ version: 1, type: "reconcile", attempts: [identity], admissionFence: true, operatorRequeue: true });
-      const entry = (await peer.next("reconcile_ack")).attempts[0]!;
+      const entry = (await connected.next("reconcile_ack")).attempts[0]!;
+      const expiredResult = expiredWithoutAnalysisResult(identity.descriptorDigest);
+      const expiredDigest = reviewAgentResultDigest(expiredResult);
+      if (scenario === "authorization-expiry") {
+        expect(entry.state).toBe("drained");
+        expect(entry.resultDigest).toBe(expiredDigest);
+        expect(await connected.next("result")).toEqual({
+          version: 1,
+          type: "result",
+          ...identity,
+          agentIncarnation: d.agentIncarnation,
+          result: expiredResult,
+          resultDigest: expiredDigest,
+        });
+      } else if (scenario === "ordinary-stop") {
+        if (!observedResult) throw new Error("Ordinary stop did not produce a result");
+        expect(observedResult.resultDigest).not.toBe(expiredDigest);
+        expect(entry.resultDigest).toBe(observedResult.resultDigest);
+      }
       expect(entry.drainReceipt).toMatchObject({
+        ...identity,
+        environmentId: d.environmentId,
         agentId: "agent-1",
         agentIncarnation: "boot-1",
         evidence: "supervisor_drained",

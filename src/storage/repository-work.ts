@@ -12,7 +12,11 @@ import {
 import { controllerWorktreeMarker, controllerWorktreeName } from "../runtime/gjc-controller-worktree.js";
 import { gjcReviewPolicyDigest } from "../runtime/gjc-review-session.js";
 import { isVerifiedRemoteCheckoutPolicyBlock } from "../runtime/remote-review-compute.js";
-import { agentWorktreeMarker } from "../runtime/review-agent-protocol.js";
+import {
+  agentWorktreeMarker,
+  expiredWithoutAnalysisResult,
+  reviewAgentResultDigest,
+} from "../runtime/review-agent-protocol.js";
 import { ComputeEnvironmentStore, undispatchedRemoteReservationSql } from "./compute-environments.js";
 import { publicCheckoutPolicyBlockedJobSql, publicCheckoutPolicyBlockedRunSql } from "./control-reviews.js";
 import {
@@ -2134,8 +2138,28 @@ export class RepositoryWork extends RepositoryLifecycle {
         )
         .get(id, target.jobId, target.attempt);
       if (!item || item.state !== "checking") return this.getEnvironmentRequeue(id);
+      // Only the original resident can publish this descriptor-bound receipt.
+      // Generic environment faults and arbitrary retained digests remain results.
+      const expiryDigest =
+        proof &&
+        !("kind" in proof) &&
+        options?.recoverWithoutValidator === true &&
+        proof.noResult === false &&
+        proof.evidence === "supervisor_drained" &&
+        !proof.terminalUnknown &&
+        !proof.admissionReceipt &&
+        proof.retainedResultDigest &&
+        /^[a-f0-9]{64}$/.test(proof.descriptorDigest) &&
+        proof.retainedResultDigest === reviewAgentResultDigest(expiredWithoutAnalysisResult(proof.descriptorDigest)) &&
+        !this.hasRecoverableSealedReview(target.jobId, false) &&
+        !this.hasFencedReviewPost(target.jobId) &&
+        this.database.sqlite
+          .query("SELECT 1 FROM environment_requeue_remote_results WHERE claim_token=? AND result_digest=?")
+          .get(item.claim_token!, proof.retainedResultDigest)
+          ? proof.retainedResultDigest
+          : null;
       const eligible = this.database.sqlite
-        .query<{ claim_token: string }, [string, number, string, string]>(`SELECT j.claim_token
+        .query<{ claim_token: string }, [string, number, string, string, string | null]>(`SELECT j.claim_token
         FROM review_jobs j JOIN review_runs run ON run.id=j.claim_token AND run.job_id=j.id
         JOIN compute_environment_reservations r ON r.claim_token=run.id AND r.job_id=j.id
         WHERE j.id=? AND run.attempt=? AND run.id=? AND r.environment_id=? AND j.state='RUNNING' AND run.state='RUNNING'
@@ -2147,13 +2171,13 @@ export class RepositoryWork extends RepositoryLifecycle {
                 AND lower(a.head_sha)=lower(j.head_sha) AND a.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED')))
           AND NOT EXISTS (SELECT 1 FROM compute_negative_result_receipts n WHERE n.claim_token=r.claim_token)
           AND NOT EXISTS (SELECT 1 FROM compute_orphan_result_receipts n WHERE n.claim_token=r.claim_token)
-          AND NOT EXISTS (SELECT 1 FROM remote_worktree_custody c WHERE c.claim_token=r.claim_token AND c.result_digest IS NOT NULL)
+          AND NOT EXISTS (SELECT 1 FROM remote_worktree_custody c WHERE c.claim_token=r.claim_token AND c.result_digest IS NOT NULL AND c.result_digest IS NOT ?5)
           AND NOT EXISTS (SELECT 1 FROM active_local_unknown_result_holds_v1 h WHERE h.repository_id=j.repository_id
             AND h.pull_request_number=j.pull_request_number AND lower(h.head_sha)=lower(j.head_sha))
-          AND NOT EXISTS (SELECT 1 FROM environment_requeue_remote_results x WHERE x.claim_token=r.claim_token)
+          AND NOT EXISTS (SELECT 1 FROM environment_requeue_remote_results x WHERE x.claim_token=r.claim_token AND x.result_digest IS NOT ?5)
           AND NOT EXISTS (SELECT 1 FROM review_jobs newer WHERE newer.repository_id=j.repository_id
             AND newer.pull_request_number=j.pull_request_number AND newer.id<>j.id AND newer.state IN ('QUEUED','RUNNING'))`)
-        .get(target.jobId, target.attempt, item.claim_token!, item.environment_id);
+        .get(target.jobId, target.attempt, item.claim_token!, item.environment_id, expiryDigest);
       const finished =
         !eligible &&
         this.database.sqlite
@@ -2357,6 +2381,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         }
         if (
           knownResult &&
+          !(expiryDigest && eligible) &&
           options?.recoverWithoutValidator === true &&
           !this.hasFencedReviewPost(target.jobId) &&
           !this.hasRecoverableSealedReview(target.jobId, false)
@@ -2479,7 +2504,9 @@ export class RepositoryWork extends RepositoryLifecycle {
         )
         .run(
           canonicalizeJson(
-            "kind" in proof ? { ...proof } : { ...proof, admissionReceipt: { ...proof.admissionReceipt! } },
+            "kind" in proof || expiryDigest
+              ? { ...proof }
+              : { ...proof, admissionReceipt: { ...proof.admissionReceipt! } },
           ),
           id,
           target.jobId,

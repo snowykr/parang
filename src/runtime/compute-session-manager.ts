@@ -1201,6 +1201,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
               ...remote.drainReceipt,
               claimToken: original.claimToken,
               jobId: original.jobId,
+              retainedResultDigest: remote.resultDigest,
               noResult: false,
             },
             { recoverWithoutValidator: this.validationTask(original) === undefined },

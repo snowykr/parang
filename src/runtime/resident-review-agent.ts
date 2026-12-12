@@ -6,6 +6,7 @@ import { dirname, isAbsolute, join, parse, resolve } from "node:path";
 import type { AgentReviewExecutor } from "./agent-review-execution.js";
 import { AgentWorktreeCustody } from "./agent-worktree-custody.js";
 import {
+  ExecutionAuthorizationExpired,
   OperatorRequeueAbort,
   type ReviewAgentAttempt,
   type ReviewAgentDrainProof,
@@ -485,7 +486,8 @@ export class ResidentReviewAgent {
   }
   private checkAuthorization(run: Running): void {
     run.abort.signal.throwIfAborted();
-    if (this.now() >= Math.min(run.authorizedUntil, run.deadline)) throw new Error("Execution authorization expired");
+    if (this.now() >= Math.min(run.authorizedUntil, run.deadline))
+      throw new ExecutionAuthorizationExpired("Execution authorization expired");
   }
   private recordPreparationFailure(
     attemptId: string,
@@ -1177,7 +1179,7 @@ export class ResidentReviewAgent {
       const remaining = Math.max(0, Math.ceil(run.authorizedUntil - this.now()));
       if (!run.abort.signal.aborted && (remaining === 0 || this.now() >= run.deadline)) {
         this.journal.cancel(attemptId, attempt.descriptorDigest);
-        run.abort.abort(new Error("Execution authorization expired"));
+        run.abort.abort(new ExecutionAuthorizationExpired("Execution authorization expired"));
       }
       this.settlePreparation(attemptId, run);
       if (

@@ -351,6 +351,17 @@ export function reviewAttemptDescriptorDigest(value: ReviewAttemptDescriptor): s
   parseReviewAttemptDescriptor(value);
   return sha256Hex(canonicalizeJson(value as unknown as JsonValue));
 }
+/** Reserved result for owner-proven authorization expiry without analysis. */
+export function expiredWithoutAnalysisResult(descriptorDigest: string): ReviewAgentResult {
+  digest(descriptorDigest);
+  return {
+    category: "environment_fault",
+    analysis: null,
+    diagnostic: `execution_authorization_expired_without_analysis:v1:${descriptorDigest}`,
+    sourceDigest: null,
+    synthesisDigest: null,
+  };
+}
 export function parseReviewAgentResult(value: unknown): ReviewAgentResult {
   const record = object(value, ["category", "analysis", "diagnostic", "sourceDigest", "synthesisDigest"]);
   member(record.category, outcomes);
