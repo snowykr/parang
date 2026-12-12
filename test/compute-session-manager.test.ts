@@ -436,7 +436,7 @@ test("reconnected resident settles admitted not-started operator stop", async ()
   await original.manager.stop();
   const root = await mkdtemp(join(tmpdir(), "parang-admitted-not-started-"));
   roots.push(root);
-  const capabilities = [...COMPUTE_REQUIRED_CAPABILITIES, "admission-fence-v1", "operator-requeue-v1"];
+  const capabilities = [...COMPUTE_REQUIRED_CAPABILITIES, "admission-fence-v1"];
   const options = {
     runtimeRoot: join(root, "agent"),
     environmentId: "remote",
@@ -542,12 +542,7 @@ test.each([
   await original.manager.stop();
   const root = await mkdtemp(join(tmpdir(), "parang-terminal-unknown-"));
   roots.push(root);
-  const capabilities = [
-    ...COMPUTE_REQUIRED_CAPABILITIES,
-    "admission-fence-v1",
-    "operator-requeue-v1",
-    "terminal-unknown-v1",
-  ];
+  const capabilities = [...COMPUTE_REQUIRED_CAPABILITIES, "admission-fence-v1", "terminal-unknown-v1"];
   const options = {
     runtimeRoot: join(root, "agent"),
     environmentId: "remote",
@@ -722,12 +717,7 @@ test("selective unknown probe preserves another revision's live executor and doe
   await original.manager.stop();
   const root = await mkdtemp(join(tmpdir(), "parang-mixed-terminal-"));
   roots.push(root);
-  const capabilities = [
-    ...COMPUTE_REQUIRED_CAPABILITIES,
-    "admission-fence-v1",
-    "operator-requeue-v1",
-    "terminal-unknown-v1",
-  ];
+  const capabilities = [...COMPUTE_REQUIRED_CAPABILITIES, "admission-fence-v1", "terminal-unknown-v1"];
   let aborted = false;
   let finish!: () => void;
   const finished = new Promise<void>((resolve) => {
@@ -1468,7 +1458,7 @@ test.skipIf(process.platform !== "linux")(
 test("live ready session reconciles operator stop after drained ACK without reconnect", async () => {
   const root = await mkdtemp(join(tmpdir(), "parang-live-operator-stop-"));
   roots.push(root);
-  const capabilities = [...COMPUTE_REQUIRED_CAPABILITIES, "admission-fence-v1", "operator-requeue-v1"];
+  const capabilities = [...COMPUTE_REQUIRED_CAPABILITIES, "admission-fence-v1"];
   const finish = Promise.withResolvers<void>();
   let executions = 0;
   let aborted = false;
@@ -1611,7 +1601,7 @@ for (const disposition of [
   test(`live remote result and drain after Stop: ${disposition}`, async () => {
     const root = await mkdtemp(join(tmpdir(), "parang-live-operator-result-"));
     roots.push(root);
-    const capabilities = [...COMPUTE_REQUIRED_CAPABILITIES, "admission-fence-v1", "operator-requeue-v1"];
+    const capabilities = [...COMPUTE_REQUIRED_CAPABILITIES, "admission-fence-v1"];
     const finish = Promise.withResolvers<void>();
     let executions = 0;
     let aborted = false;
@@ -1884,12 +1874,7 @@ for (const provenance of [
       database.sqlite.exec("UPDATE compute_environments SET enabled=0 WHERE id='remote'");
       const target = { jobId: "job", attempt: 1, pullRequestNumber: 1 };
       expect(repositories.beginEnvironmentRequeue("op", "remote", 2, [target]).items[0]?.state).toBe("checking");
-      const capabilities = [
-        ...COMPUTE_REQUIRED_CAPABILITIES,
-        "admission-fence-v1",
-        "operator-requeue-v1",
-        "operator-unknown-fence-v1",
-      ];
+      const capabilities = [...COMPUTE_REQUIRED_CAPABILITIES, "admission-fence-v1", "operator-unknown-fence-v1"];
       let resident = new ResidentReviewAgent({
         runtimeRoot: join(root, "agent"),
         environmentId: "remote",
@@ -3065,6 +3050,25 @@ test("preset reload withdraws old-only capacity without detaching running attemp
   await f.manager.poll();
   await until(() => f.transports.length === 2);
   await until(() => f.registry.environment.status === "ready");
+});
+
+test("same-version resident without operator cancellation cannot reconcile or receive work", async () => {
+  const f = fixture({
+    hello: {
+      ...hello,
+      capabilities: [
+        ...hello.capabilities.filter((capability) => capability !== "operator-requeue-v1"),
+        "admission-fence-v1",
+      ],
+    },
+  });
+  await f.manager.poll();
+  await until(() => ["ready", "blocked"].includes(f.registry.environment.status));
+  expect(f.registry.environment.status).toBe("blocked");
+  expect(f.registry.environment.onlineLanes).toBe(0);
+  expect(
+    f.transports[0]!.messages.some((message) => message.type === "reconcile" || message.type === "start"),
+  ).toBeFalse();
 });
 
 for (const mismatch of ["policy", "preset"] as const) {
@@ -7236,7 +7240,7 @@ test("operator requeue does not settle unknown native drain without journal admi
   let physicalProofCalls = 0;
   const f = fixture({
     registry,
-    hello: { ...hello, capabilities: [...hello.capabilities, "admission-fence-v1", "operator-requeue-v1"] },
+    hello: { ...hello, capabilities: [...hello.capabilities, "admission-fence-v1"] },
     options: {
       listCheckingEnvironmentRequeues: () => [target],
       isCheckingEnvironmentRequeue: () => true,
@@ -7295,12 +7299,7 @@ for (const upgraded of [false, true]) {
       registry,
       hello: {
         ...hello,
-        capabilities: [
-          ...hello.capabilities,
-          "admission-fence-v1",
-          "operator-requeue-v1",
-          ...(upgraded ? ["operator-unknown-fence-v1"] : []),
-        ],
+        capabilities: [...hello.capabilities, "admission-fence-v1", ...(upgraded ? ["operator-unknown-fence-v1"] : [])],
       },
       options: {
         listCheckingEnvironmentRequeues: () => [target],
@@ -7375,7 +7374,7 @@ test.each([
   });
   const f = fixture({
     registry,
-    hello: { ...hello, capabilities: [...hello.capabilities, "admission-fence-v1", "operator-requeue-v1"] },
+    hello: { ...hello, capabilities: [...hello.capabilities, "admission-fence-v1"] },
     options: {
       listCheckingEnvironmentRequeues: () => (settled ? [] : [target]),
       isCheckingEnvironmentRequeue: () => !settled,
@@ -7442,7 +7441,7 @@ for (const agentId of ["agent", "replacement"] as const) {
         ...hello,
         agentId,
         agentIncarnation: "restarted",
-        capabilities: [...hello.capabilities, "admission-fence-v1", "operator-requeue-v1"],
+        capabilities: [...hello.capabilities, "admission-fence-v1"],
       },
       options: {
         listCheckingEnvironmentRequeues: () => [],
@@ -7487,7 +7486,7 @@ for (const agentId of ["agent", "replacement"] as const) {
   });
 }
 
-test("new controller leaves legacy resident checking without sending new requeue frames", async () => {
+test("incompatible resident cannot reconcile a checking attempt or manufacture termination proof", async () => {
   const registry = new RegistryFixture();
   registry.environment = { ...registry.environment, enabled: false };
   registry.reserve("attempt", "RUNNING", descriptorDigest);
@@ -7502,7 +7501,10 @@ test("new controller leaves legacy resident checking without sending new requeue
   let proof = false;
   const f = fixture({
     registry,
-    hello: { ...hello, capabilities: [...hello.capabilities, "admission-fence-v1"] },
+    hello: {
+      ...hello,
+      capabilities: [...hello.capabilities.filter((value) => value !== "operator-requeue-v1"), "admission-fence-v1"],
+    },
     options: {
       listCheckingEnvironmentRequeues: () => [target],
       isCheckingEnvironmentRequeue: () => true,
@@ -7516,27 +7518,15 @@ test("new controller leaves legacy resident checking without sending new requeue
         };
       },
     },
-    onMessage: (message, transport) => {
-      if (message.type === "reconcile") {
-        expect(message.operatorRequeue).toBeUndefined();
-        transport.emit({
-          version: 1,
-          type: "reconcile_ack",
-          attempts: message.attempts.map((item) => ({ ...item, state: "running", resultDigest: null })),
-        });
-      }
-    },
   });
   await f.manager.poll();
-  await until(() => f.transports[0]?.messages.some((message) => message.type === "reconcile") === true);
-  await f.manager.poll();
-  expect(
-    f.transports[0]!.messages.some((message) => message.type === "cancel" && message.reason === "operator_requeue"),
-  ).toBe(false);
+  await until(() => f.transports[0]?.ended === true);
+  expect(f.transports[0]!.messages).toEqual([]);
+  expect(registry.reservations[0]!.state).not.toBe("RELEASED");
   expect(proof).toBe(false);
 });
 
-test("legacy agent with a live validator continues claim and authorization heartbeats during requeue", async () => {
+test("checking Stop cancels rather than renewing a live validator on heartbeat", async () => {
   let checking = false;
   const f = await runningAttempt({ isCheckingEnvironmentRequeue: () => checking });
   checking = true;
@@ -7550,11 +7540,11 @@ test("legacy agent with a live validator continues claim and authorization heart
     supervisorSequence: 1,
     authorizationRemainingMs: 1000,
   });
-  await until(() => f.transports[0]!.messages.some((message) => message.type === "authorize"));
-  expect(f.heartbeats).toContain(reservation.claimToken);
-  expect(
+  await until(() =>
     f.transports[0]!.messages.some((message) => message.type === "cancel" && message.reason === "operator_requeue"),
-  ).toBe(false);
+  );
+  expect(f.heartbeats).not.toContain(reservation.claimToken);
+  expect(f.transports[0]!.messages.some((message) => message.type === "authorize")).toBeFalse();
   f.abort.abort();
   await f.completion.catch(() => {});
 });

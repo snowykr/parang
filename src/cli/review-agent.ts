@@ -360,7 +360,6 @@ export async function runReviewAgent(args: readonly string[]): Promise<number> {
     const capabilities = [
       ...COMPUTE_REQUIRED_CAPABILITIES,
       "admission-fence-v1",
-      "operator-requeue-v1",
       "operator-unknown-fence-v1",
       "terminal-unknown-v1",
     ];

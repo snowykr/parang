@@ -537,12 +537,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         );
         if (!reservation?.descriptorDigest) continue;
         const session = this.findSession(item.environmentId, item.claimToken);
-        if (
-          !session?.channel ||
-          session.hello?.agentId !== reservation.agentId ||
-          !session.hello.capabilities.includes("operator-requeue-v1")
-        )
-          continue;
+        if (!session?.channel || !session.hello || session.hello.agentId !== reservation.agentId) continue;
         await session.channel
           .send({
             version: 1,
@@ -1333,7 +1328,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       if (this.isCheckingRequeue(reservation.claimToken)) {
         reconciled = false;
         if (remote.state === "unknown") await this.cancelUnknown(session, reservation);
-        else if (session.hello.capabilities.includes("operator-requeue-v1"))
+        else
           await channel.send({
             version: 1,
             type: "cancel",
@@ -1747,10 +1742,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       delete task.disconnectedAt;
     }
     if (message.type === "heartbeat" && message.agentIncarnation === session.hello.agentIncarnation) {
-      if (
-        this.isCheckingRequeue(reservation.claimToken) &&
-        session.hello.capabilities.includes("operator-requeue-v1")
-      ) {
+      if (this.isCheckingRequeue(reservation.claimToken)) {
         void channel
           .send({
             version: 1,
