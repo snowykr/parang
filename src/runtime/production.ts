@@ -488,13 +488,12 @@ async function createProductionRoleRuntime(
           : undefined;
       if (requireHeadCapture && generation === undefined) throw new DashboardHeadReadNotAdmitted();
       const invalidate = () => {
-        if (generation !== undefined || managementRevision === undefined || (managementCurrent && !managementCurrent()))
-          return true;
+        if (managementRevision === undefined || (managementCurrent && !managementCurrent())) return true;
         return optionalWrite(() =>
           options.repositories.invalidateDashboardHeadRead(repositoryId, pullRequestNumber, managementRevision),
         );
       };
-      const invalidated = invalidate();
+      const invalidated = generation !== undefined || invalidate();
       const commit = (sha: string | undefined) => {
         // A required GET must not depend on the display cache. If both stores
         // were busy, retry invalidation without ever certifying that GET.
@@ -505,8 +504,8 @@ async function createProductionRoleRuntime(
           managementRevision !== undefined &&
           activeDashboardReads.get(key) === token &&
           (!managementCurrent || managementCurrent())
-        )
-          optionalWrite(() =>
+        ) {
+          const committed = optionalWrite(() =>
             options.repositories.commitDashboardHeadRead(
               repositoryId,
               pullRequestNumber,
@@ -515,6 +514,10 @@ async function createProductionRoleRuntime(
               managementRevision,
             ),
           );
+          // A busy writer must not leave a carried conflict visible after a
+          // positive read. A false CAS, unlike BUSY, belongs to a newer owner.
+          if (committed === undefined) invalidate();
+        }
       };
       try {
         const result = await read();

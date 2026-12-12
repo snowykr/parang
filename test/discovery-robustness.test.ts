@@ -350,6 +350,60 @@ test("display-only read is not admitted when its head capture is locked", async 
   }
 });
 
+test("positive moved head retires a carried conflict when a writer blocks settlement", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "parang-head-commit-"));
+  const path = join(directory, "parang.sqlite");
+  const old = await makeWorld(["widget"], { databasePath: path });
+  const newer = await makeWorld(["widget"], { databasePath: path });
+  try {
+    newer.database.sqlite.exec("PRAGMA busy_timeout = 0");
+    const repository = policyRepository(old.repositories.getRepository("repo-0")!);
+    old.repositories.upsertReviewRequest({
+      repositoryId: "repo-0",
+      pullRequestNumber: 7,
+      headSha: HEAD,
+      source: "poll",
+      requestAuthority: "assignment",
+    });
+    const initial = old.repositories.captureDashboardHeadRead("repo-0", 7);
+    expect(old.repositories.commitDashboardHeadRead("repo-0", 7, initial, HEAD)).toBeTrue();
+    const authority = old.repositories.captureWaitingMergeabilityAuthority("repo-0", 7, HEAD)!;
+    expect(
+      old.repositories.commitWaitingMergeabilityIfCurrent(authority, {
+        headSha: HEAD,
+        baseSha: "b".repeat(40),
+        mergeability: "CONFLICTING",
+        observedAt: new Date().toISOString(),
+        noChecks: false,
+      }),
+    ).toBe("applied");
+    const card = () => old.repositories.dashboardStatus().cards.find((value) => value.pullRequestNumber === 7);
+    expect(card()?.kind).toBe("CONFLICTING");
+    const read = newer.gateway.getPullRequest.bind(newer.gateway);
+    spyOn(newer.gateway, "getPullRequest").mockImplementation(async (pr) => {
+      const result = await read(pr);
+      expect(card()?.kind).toBe("CONFLICTING");
+      old.database.sqlite.exec("BEGIN IMMEDIATE");
+      return { ...result, headRefOid: "c".repeat(40) };
+    });
+    const invalidate = newer.repositories.invalidateDashboardHeadRead.bind(newer.repositories);
+    const retired = spyOn(newer.repositories, "invalidateDashboardHeadRead").mockImplementation((...args) => {
+      const result = invalidate(...args);
+      old.database.sqlite.exec("ROLLBACK");
+      return result;
+    });
+    await newer.control.discoverOpenPullRequests!(repository);
+    expect(retired).toHaveBeenCalledTimes(1);
+    expect(card()?.lane).toBe("Queued");
+    old.repositories.captureDashboardHeadRead("repo-0", 7);
+    expect(card()?.lane).toBe("Queued");
+  } finally {
+    old.close();
+    newer.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test.each([
   false,
   true,
