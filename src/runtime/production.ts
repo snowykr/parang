@@ -527,8 +527,8 @@ async function createProductionRoleRuntime(
           if (
             committed === undefined &&
             optionalWrite(() =>
-              options.repositories.dashboardHeadNeedsRevocation(repositoryId, pullRequestNumber, generation, sha),
-            ) !== false
+              options.repositories.revokeCarriedDashboardHead(repositoryId, pullRequestNumber, generation, sha),
+            ) !== true
           )
             invalidate();
         }

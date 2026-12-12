@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { linkSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { linkSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { ParangDatabase } from "./database.js";
 
@@ -23,13 +23,43 @@ function location(database: ParangDatabase, repositoryId: string, pullRequestNum
   return { key, directory, path: join(directory, key) };
 }
 
+// A WAL reader can see the prior confirmation while another writer is
+// committing its replacement. A marker for that immutable ID cannot retire
+// the replacement, even when the replacement commits before the file write.
+export function revokeDashboardConfirmation(
+  database: ParangDatabase,
+  repositoryId: string,
+  pullRequestNumber: number,
+  confirmationId: string,
+): boolean {
+  if (!/^[a-f0-9]{32}$/.test(confirmationId)) return false;
+  try {
+    const target = location(database, repositoryId, pullRequestNumber);
+    if (target.path) writeFileSync(`${target.path}.${confirmationId}`, "", { flag: "wx", mode: 0o600 });
+    else memoryFences.get(database)?.set(confirmationId, "revoked");
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EEXIST";
+  }
+}
+
 export function readDashboardHeadFence(
   database: ParangDatabase,
   repositoryId: string,
   pullRequestNumber: number,
+  confirmationId?: string,
 ): string | undefined {
   try {
     const target = location(database, repositoryId, pullRequestNumber);
+    if (confirmationId !== undefined) {
+      if (!/^[a-f0-9]{32}$/.test(confirmationId)) return undefined;
+      if (
+        target.path
+          ? statSync(`${target.path}.${confirmationId}`, { throwIfNoEntry: false })
+          : memoryFences.get(database)?.has(confirmationId)
+      )
+        return undefined;
+    }
     if (!target.path) return memoryFences.get(database)?.get(target.key);
     const value = readFileSync(target.path, "utf8");
     return /^[0-9a-f-]{36}$/.test(value) ? value : undefined;

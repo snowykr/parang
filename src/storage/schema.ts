@@ -4376,6 +4376,7 @@ CREATE TABLE dashboard_current_heads (
   settled_generation INTEGER NOT NULL DEFAULT 0,
   head_sha TEXT,
   confirmed_at TEXT,
+  confirmation_id TEXT,
   fence_nonce TEXT,
   PRIMARY KEY (repository_id, pull_request_number)
 );

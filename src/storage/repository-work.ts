@@ -15,7 +15,12 @@ import { isVerifiedRemoteCheckoutPolicyBlock } from "../runtime/remote-review-co
 import { agentWorktreeMarker } from "../runtime/review-agent-protocol.js";
 import { ComputeEnvironmentStore, undispatchedRemoteReservationSql } from "./compute-environments.js";
 import { publicCheckoutPolicyBlockedJobSql, publicCheckoutPolicyBlockedRunSql } from "./control-reviews.js";
-import { discardDashboardHeadFence, readDashboardHeadFence, writeDashboardHeadFence } from "./dashboard-head-fence.js";
+import {
+  discardDashboardHeadFence,
+  readDashboardHeadFence,
+  revokeDashboardConfirmation,
+  writeDashboardHeadFence,
+} from "./dashboard-head-fence.js";
 import {
   DEFAULT_LEASE_MS,
   leaseExpiry,
@@ -1217,21 +1222,23 @@ export class RepositoryWork extends RepositoryLifecycle {
   }
 
   /** Only a differing positive read not superseded by another settlement can revoke a carried badge. */
-  dashboardHeadNeedsRevocation(
+  revokeCarriedDashboardHead(
     repositoryId: string,
     pullRequestNumber: number,
     generation: number,
     headSha: string,
   ): boolean {
-    return this.database.withoutBusyWait(
-      () =>
-        this.database.sqlite
-          .query(
-            `SELECT 1 FROM dashboard_current_heads WHERE repository_id=? AND pull_request_number=?
+    const carried = this.database.withoutBusyWait(() =>
+      this.database.sqlite
+        .query<{ confirmation_id: string }, [string, number, number, string]>(
+          `SELECT confirmation_id FROM dashboard_current_heads WHERE repository_id=? AND pull_request_number=?
        AND captured_generation >= ?3 AND settled_generation < ?3 AND committed_generation = generation
        AND confirmed_at IS NOT NULL AND lower(head_sha) <> lower(?4)`,
-          )
-          .get(repositoryId, pullRequestNumber, generation, headSha) !== null,
+        )
+        .get(repositoryId, pullRequestNumber, generation, headSha),
+    );
+    return (
+      !carried || revokeDashboardConfirmation(this.database, repositoryId, pullRequestNumber, carried.confirmation_id)
     );
   }
 
@@ -1259,6 +1266,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       const result = this.database.sqlite
         .query<{ generation: number }, [string, string, string, number, number, number | null, number | null, number]>(
           `UPDATE dashboard_current_heads SET
+            confirmation_id = CASE WHEN generation = ?5 AND ?8 = 1 THEN lower(hex(randomblob(16))) ELSE confirmation_id END,
             confirmed_at = CASE WHEN generation = ?5 AND ?8 = 1 THEN ?2
               WHEN lower(head_sha) != lower(?1) THEN NULL ELSE confirmed_at END,
             head_sha = CASE WHEN generation = ?5 AND ?8 = 1 THEN ?1 ELSE head_sha END,
@@ -3123,14 +3131,17 @@ export class RepositoryWork extends RepositoryLifecycle {
       const key = `${repositoryId}:${number}`;
       if (confirmedHeads.has(key)) return confirmedHeads.get(key);
       const row = this.database.sqlite
-        .query<{ head_sha: string; confirmed_at: string; fence_nonce: string }, [string, number]>(
-          `SELECT head_sha, confirmed_at, fence_nonce FROM dashboard_current_heads
+        .query<
+          { head_sha: string; confirmed_at: string; confirmation_id: string; fence_nonce: string },
+          [string, number]
+        >(
+          `SELECT head_sha, confirmed_at, confirmation_id, fence_nonce FROM dashboard_current_heads
          WHERE repository_id=? AND pull_request_number=? AND head_sha IS NOT NULL AND confirmed_at IS NOT NULL
            AND fence_nonce IS NOT NULL AND committed_generation=generation`,
         )
         .get(repositoryId, number);
       const evidence =
-        row && readDashboardHeadFence(this.database, repositoryId, number) === row.fence_nonce
+        row && readDashboardHeadFence(this.database, repositoryId, number, row.confirmation_id) === row.fence_nonce
           ? {
               sha: row.head_sha,
               freshForCi: displayEvidenceFresh(

@@ -353,7 +353,8 @@ test("display-only read is not admitted when its head capture is locked", async 
 test.each([
   "writer",
   "inconclusive read",
-])("positive moved head retires a carried conflict after a competing %s", async (competitor) => {
+  "uncommitted successor",
+])("positive moved head respects evidence after a competing %s", async (competitor) => {
   const directory = mkdtempSync(join(tmpdir(), "parang-head-commit-"));
   const path = join(directory, "parang.sqlite");
   const old = await makeWorld(["widget"], { databasePath: path });
@@ -390,7 +391,7 @@ test.each([
     old.database.sqlite.exec("BEGIN IMMEDIATE");
     try {
       expect(newer.repositories.commitDashboardHeadRead("repo-0", 7, late, "c".repeat(40))).toBeFalse();
-      expect(newer.repositories.dashboardHeadNeedsRevocation("repo-0", 7, late, "c".repeat(40))).toBeFalse();
+      expect(newer.repositories.revokeCarriedDashboardHead("repo-0", 7, late, "c".repeat(40))).toBeTrue();
       expect(card()?.kind).toBe("CONFLICTING");
     } finally {
       old.database.sqlite.exec("ROLLBACK");
@@ -401,7 +402,11 @@ test.each([
       if (++reads > 1) throw new Error("inconclusive successor read");
       const result = await read(pr);
       expect(card()?.kind).toBe("CONFLICTING");
-      if (competitor === "writer") old.database.sqlite.exec("BEGIN IMMEDIATE");
+      if (competitor === "uncommitted successor") {
+        const successor = old.repositories.captureDashboardHeadRead("repo-0", 7);
+        old.database.sqlite.exec("BEGIN IMMEDIATE");
+        expect(old.repositories.commitDashboardHeadRead("repo-0", 7, successor, HEAD)).toBeTrue();
+      } else if (competitor === "writer") old.database.sqlite.exec("BEGIN IMMEDIATE");
       else {
         await newer.control.refreshWaitingMergeability!(repository, authority).catch((error) => {
           expect(error.message).toContain("inconclusive successor read");
@@ -411,17 +416,18 @@ test.each([
       }
       return { ...result, headRefOid: "c".repeat(40) };
     });
-    const invalidate = newer.repositories.invalidateDashboardHeadRead.bind(newer.repositories);
-    const retired = spyOn(newer.repositories, "invalidateDashboardHeadRead").mockImplementation((...args) => {
+    const invalidate = newer.repositories.revokeCarriedDashboardHead.bind(newer.repositories);
+    const retired = spyOn(newer.repositories, "revokeCarriedDashboardHead").mockImplementation((...args) => {
       const result = invalidate(...args);
-      old.database.sqlite.exec("ROLLBACK");
+      old.database.sqlite.exec(competitor === "uncommitted successor" ? "COMMIT" : "ROLLBACK");
       return result;
     });
     await newer.control.discoverOpenPullRequests!(repository);
-    expect(retired).toHaveBeenCalledTimes(competitor === "writer" ? 1 : 0);
-    expect(card()?.lane).toBe("Queued");
+    expect(retired).toHaveBeenCalledTimes(competitor === "inconclusive read" ? 0 : 1);
+    const expected = competitor === "uncommitted successor" ? "Inactive" : "Queued";
+    expect(card()?.lane).toBe(expected);
     old.repositories.captureDashboardHeadRead("repo-0", 7);
-    expect(card()?.lane).toBe("Queued");
+    expect(card()?.lane).toBe(expected);
   } finally {
     old.close();
     newer.close();
