@@ -443,7 +443,13 @@ describe("dashboard head confirmation freshness and generations", () => {
       f.request();
       recordCurrentCiSnapshot(f.repositories, f.repositoryId, 7, headSha, "FAILED");
       const old = f.repositories.captureDashboardHeadRead(f.repositoryId, 7);
-      expect(f.repositories.writeDashboardHeadFence(f.repositoryId, 7)).toBeDefined();
+      expect(
+        f.repositories.invalidateDashboardHeadRead(
+          f.repositoryId,
+          7,
+          f.repositories.getRepository(f.repositoryId)!.managementRevision!,
+        ),
+      ).toBeTrue();
       expect(f.repositories.commitDashboardHeadRead(f.repositoryId, 7, old, headSha)).toBe(false);
       expect(f.card()).toMatchObject({ kind: "REQUESTED_AWAITING_CI", lane: "Queued" });
       f.confirmHead();
@@ -457,7 +463,13 @@ describe("dashboard head confirmation freshness and generations", () => {
       f.confirmHead();
       expect(f.observe(f.capture())).toBe("applied");
       expect(f.card()?.kind).toBe("CONFLICTING");
-      expect(f.repositories.writeDashboardHeadFence(f.repositoryId, 7)).toBeDefined();
+      expect(
+        f.repositories.invalidateDashboardHeadRead(
+          f.repositoryId,
+          7,
+          f.repositories.getRepository(f.repositoryId)!.managementRevision!,
+        ),
+      ).toBeTrue();
       expect(f.card()?.lane).toBe("Queued");
       f.repositories.captureDashboardHeadRead(f.repositoryId, 7);
       expect(f.card()?.lane).toBe("Queued");

@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { linkSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { linkSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { ParangDatabase } from "./database.js";
 
@@ -56,14 +56,17 @@ export function discardDashboardHeadFence(
   }
 }
 
+// SQLite orders successful captures. Only a failed capture invalidates this
+// epoch. Never move the current token aside or reinstall a token once removed.
 export function writeDashboardHeadFence(
   database: ParangDatabase,
   repositoryId: string,
   pullRequestNumber: number,
-): { nonce: string; previous: string | undefined } | undefined {
+): string | undefined {
   let temporary: string | undefined;
-  let displaced: string | undefined;
   try {
+    const current = readDashboardHeadFence(database, repositoryId, pullRequestNumber);
+    if (current) return current;
     const target = location(database, repositoryId, pullRequestNumber);
     const nonce = randomUUID();
     if (!target.path || !target.directory) {
@@ -72,33 +75,20 @@ export function writeDashboardHeadFence(
         fences = new Map();
         memoryFences.set(database, fences);
       }
-      const previous = fences.get(target.key);
       fences.set(target.key, nonce);
-      return { nonce, previous };
+      return nonce;
     }
     mkdirSync(target.directory, { recursive: true, mode: 0o700 });
     temporary = join(target.directory, `.${randomUUID()}`);
     writeFileSync(temporary, nonce, { flag: "wx", mode: 0o600 });
-    // Carry a conflict only across the exact nonce displaced here. Do not
-    // overwrite another process that installed a new token in the gap.
-    let previous: string | undefined;
-    const oldPath = `${temporary}.previous`;
-    try {
-      renameSync(target.path, oldPath);
-      displaced = oldPath;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    }
-    if (displaced) previous = readFileSync(displaced, "utf8");
     linkSync(temporary, target.path);
-    return { nonce, previous };
+    return nonce;
   } catch {
     return undefined;
   } finally {
-    for (const path of [temporary, displaced]) {
-      if (!path) continue;
+    if (temporary) {
       try {
-        unlinkSync(path);
+        unlinkSync(temporary);
       } catch {
         // A failed write or rename may have left no temporary file.
       }

@@ -9187,7 +9187,17 @@ test("production pending CI batch skips only the ineligible fallback list and ma
       timeline: [7],
       reviews: [8, 7],
     });
+    const batchStarted = Date.now();
     const batch = await runtime.refreshCiBatch!(configured, pending);
+    const batchEnded = Date.now();
+    for (const [id, single] of baseline) {
+      const observed = batch.get(id)?.displayCiObservedAt;
+      if (!single?.displayCiObservedAt || !observed) throw new Error("Missing authenticated CI observation time");
+      expect(Date.parse(single.displayCiObservedAt)).toBeLessThanOrEqual(batchStarted);
+      expect(Date.parse(observed)).toBeGreaterThanOrEqual(batchStarted);
+      expect(Date.parse(observed)).toBeLessThanOrEqual(batchEnded);
+      baseline.set(id, { ...single, displayCiObservedAt: observed });
+    }
     expect([...batch]).toEqual([...baseline]);
     expect(batch.get(key(9))).toMatchObject({ status: "PENDING" });
     expect(batch.get(key(9))?.requestAuthority).toBeUndefined();
@@ -9207,7 +9217,11 @@ test("production pending CI batch skips only the ineligible fallback list and ma
       reviews: [8, 7, 8, 7],
     });
 
-    expect(await runtime.refreshCi(configured, 7, headSha)).toEqual(batch.get(key(7)));
+    const refreshed = await runtime.refreshCi(configured, 7, headSha);
+    const batched = batch.get(key(7));
+    if (!refreshed?.displayCiObservedAt || !batched) throw new Error("Missing repeated CI observation");
+    expect(Date.parse(refreshed.displayCiObservedAt)).toBeGreaterThanOrEqual(batchEnded);
+    expect(refreshed).toEqual({ ...batched, displayCiObservedAt: refreshed.displayCiObservedAt });
     expect(reads.listings).toBe(6);
     expect(await runtime.automaticReviewEligibility!(configured, 7, headSha)).toEqual({
       requested: true,

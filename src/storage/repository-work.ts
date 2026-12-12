@@ -1196,7 +1196,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         this.database.sqlite
           .query<
             { generation: number },
-            [string, number, string, number | null, number | null, string | null]
+            [string, number, string, number | null, number | null]
           >(`INSERT INTO dashboard_current_heads
         (repository_id, pull_request_number, generation, fence_nonce)
         SELECT ?, ?, 1, ? WHERE ? IS NULL OR EXISTS (
@@ -1206,18 +1206,12 @@ export class RepositoryWork extends RepositoryLifecycle {
           -- A pending poll cannot refresh CI evidence. A separately stamped
           -- conflict remains valid until expiry or positive head invalidation.
           confirmed_at = NULL,
-          committed_generation = CASE WHEN committed_generation = generation AND head_sha IS NOT NULL AND fence_nonce = ?
+          committed_generation = CASE WHEN committed_generation = generation AND head_sha IS NOT NULL AND fence_nonce = excluded.fence_nonce
             THEN generation + 1 ELSE committed_generation END,
           generation = generation + 1, fence_nonce = excluded.fence_nonce
         RETURNING generation`)
-          .get(
-            repositoryId,
-            pullRequestNumber,
-            fenceNonce.nonce,
-            managementRevision ?? null,
-            managementRevision ?? null,
-            fenceNonce.previous ?? null,
-          )?.generation,
+          .get(repositoryId, pullRequestNumber, fenceNonce, managementRevision ?? null, managementRevision ?? null)
+          ?.generation,
     );
   }
 

@@ -488,7 +488,7 @@ async function createProductionRoleRuntime(
           : undefined;
       if (requireHeadCapture && generation === undefined) throw new DashboardHeadReadNotAdmitted();
       const invalidate = () => {
-        if (nonce !== undefined || managementRevision === undefined || (managementCurrent && !managementCurrent()))
+        if (generation !== undefined || managementRevision === undefined || (managementCurrent && !managementCurrent()))
           return true;
         return optionalWrite(() =>
           options.repositories.invalidateDashboardHeadRead(repositoryId, pullRequestNumber, managementRevision),
