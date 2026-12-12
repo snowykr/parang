@@ -26,6 +26,7 @@ export class DatabaseSchemaError extends Error {
 export class ParangDatabase {
   readonly sqlite: Database;
   private transactionDepth = 0;
+  private dashboardConfirmationReader: Database | null | undefined;
 
   /**
    * Opens the deployment's database as the daemon and the review worker share
@@ -277,6 +278,27 @@ export class ParangDatabase {
     }
   }
 
+  /** A display-cache miss must not abort a webhook's authority transaction. */
+  tryWithoutBusyWait<T>(operation: () => T): T | undefined {
+    try {
+      return this.withoutBusyWait(operation);
+    } catch (error) {
+      if (!isSqliteBusy(error)) throw error;
+      return undefined;
+    }
+  }
+
+  /** Run a synchronous optional write without waiting for another SQLite writer. */
+  withoutBusyWait<T>(operation: () => T): T {
+    const timeout = this.sqlite.query<{ timeout: number }, []>("PRAGMA busy_timeout").get()!.timeout;
+    this.sqlite.exec("PRAGMA busy_timeout = 0");
+    try {
+      return operation();
+    } finally {
+      this.sqlite.exec(`PRAGMA busy_timeout = ${timeout}`);
+    }
+  }
+
   transaction<T>(operation: () => T): T {
     const savepoint = `parang_tx_${this.transactionDepth}`;
     const nested = this.transactionDepth > 0;
@@ -306,7 +328,31 @@ export class ParangDatabase {
     }
   }
 
+  /** Read through an independent autocommit connection, never the owner's WAL snapshot. */
+  currentDashboardConfirmation(path: string, repositoryId: string, pullRequestNumber: number): string | null {
+    if (this.dashboardConfirmationReader === undefined) {
+      // A failed open disables this optional cache until the owner is reopened.
+      this.dashboardConfirmationReader = null;
+      this.dashboardConfirmationReader = new Database(path, { readonly: true, strict: true });
+    }
+    const reader = this.dashboardConfirmationReader;
+    if (!reader) throw new Error("Dashboard confirmation reader unavailable");
+    return (
+      reader
+        .query<{ confirmation_id: string | null }, [string, number]>(
+          `SELECT confirmation_id FROM dashboard_current_heads
+           WHERE repository_id = ? AND pull_request_number = ?
+             AND confirmed_at IS NOT NULL AND committed_generation = generation`,
+        )
+        .get(repositoryId, pullRequestNumber)?.confirmation_id ?? null
+    );
+  }
+
   close(): void {
-    this.sqlite.close();
+    try {
+      this.dashboardConfirmationReader?.close();
+    } finally {
+      this.sqlite.close();
+    }
   }
 }

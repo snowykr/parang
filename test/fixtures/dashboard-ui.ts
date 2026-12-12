@@ -156,7 +156,7 @@ function cards(): DashboardCard[] {
     {
       ...base(api, api, 80, 11),
       kind: "CONFLICTING",
-      lane: "Queued",
+      lane: "Inactive",
       tag: "CONFLICTING",
       copy: "Pull request has merge conflicts.",
       baseSha: head("b"),

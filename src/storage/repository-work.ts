@@ -16,6 +16,12 @@ import { agentWorktreeMarker } from "../runtime/review-agent-protocol.js";
 import { ComputeEnvironmentStore, undispatchedRemoteReservationSql } from "./compute-environments.js";
 import { publicCheckoutPolicyBlockedJobSql, publicCheckoutPolicyBlockedRunSql } from "./control-reviews.js";
 import {
+  discardDashboardHeadFence,
+  readDashboardHeadFence,
+  revokeDashboardConfirmation,
+  writeDashboardHeadFence,
+} from "./dashboard-head-fence.js";
+import {
   DEFAULT_LEASE_MS,
   leaseExpiry,
   now,
@@ -220,9 +226,9 @@ function isWaitingMergeabilityCard(card: DashboardCard): card is WaitingMergeabi
   );
 }
 
-function mergeabilityDisplayFresh(observedAt: string, at: number): boolean {
+function displayEvidenceFresh(observedAt: string, at: number, lifetimeMs = WAITING_MERGEABILITY_MAX_AGE_MS): boolean {
   const age = at - Date.parse(observedAt);
-  return Number.isFinite(age) && age >= 0 && age < WAITING_MERGEABILITY_MAX_AGE_MS;
+  return Number.isFinite(age) && age >= 0 && age < lifetimeMs;
 }
 
 /**
@@ -234,7 +240,7 @@ function mergeabilityDisplayCurrent(
   at: number,
 ): boolean {
   if (display.observed_at === null) return false;
-  if (display.expires_at === null) return mergeabilityDisplayFresh(display.observed_at, at);
+  if (display.expires_at === null) return displayEvidenceFresh(display.observed_at, at);
   return at >= Date.parse(display.observed_at) && at < Date.parse(display.expires_at);
 }
 
@@ -460,6 +466,9 @@ type DashboardCurrentCiRow = {
   status: CiStatus;
   running: number;
   ci_approval_waiting: number;
+  observed_at: string;
+  display_ci_observed_at: string | null;
+  display_ci_lifetime_ms: number | null;
   changed_at: string | null;
   authorization_fingerprint: string | null;
   review_config_id: string | null;
@@ -582,6 +591,8 @@ type ActiveOperatorStop = {
 
 /** Authenticated exact-head observation used only by the edited lifecycle admission. */
 export interface AutomaticDescriptionEditAdmission {
+  readonly displayCiObservedAt?: string;
+  readonly displayCiLifetimeMs?: number;
   /** Latest PR-wide CI row captured before refresh; null explicitly means no row. */
   readonly ciSnapshotCursor?: string | null;
   readonly repositoryId: string;
@@ -635,7 +646,12 @@ export interface CiObservationAdmissionInput {
   readonly priority?: number;
   readonly authorizationFingerprint?: string;
   /** Original captured source metadata; absent values remain absent in CI evidence. */
-  readonly observationPolicy?: { readonly reviewConfigId?: string; readonly policyDigest?: string };
+  readonly observationPolicy?: {
+    readonly reviewConfigId?: string;
+    readonly policyDigest?: string;
+    readonly displayCiObservedAt?: string;
+    readonly displayCiLifetimeMs?: number;
+  };
   readonly descriptionSnapshot?: ReviewDescriptionSnapshotInput;
   /** With status CANCELLED: what completed-review discovery records for the closed or merged pull request. */
   readonly endedPullRequest?: CompletedReviewObservation;
@@ -1139,8 +1155,223 @@ export function autoSelfReviewCoverageSql(identity: {
   ))`;
 }
 
+// Deferred reads cannot reserve a SQLite generation until the delivery is accepted.
+// Order concurrent observations locally, using a shared time origin for separate
+// controller processes. A committed watermark is a lower bound after a restart.
+let lastDeferredReadOrder = 0;
+
+interface DeferredDashboardHeadRead {
+  readonly repositoryId: string;
+  readonly pullRequestNumber: number;
+  readonly capturedGeneration: number;
+  readonly readOrder: number;
+  readonly nonce: string;
+  readonly revision: number;
+}
+
 export class RepositoryWork extends RepositoryLifecycle {
   readonly computeEnvironments = new ComputeEnvironmentStore(this.database);
+
+  /** Fence an authenticated read even if the subsequent SQLite capture is busy. */
+  writeDashboardHeadFence(repositoryId: string, pullRequestNumber: number): ReturnType<typeof writeDashboardHeadFence> {
+    return writeDashboardHeadFence(this.database, repositoryId, pullRequestNumber);
+  }
+
+  /** A failed nonce replacement can leave the previous token readable. */
+  invalidateDashboardHeadRead(repositoryId: string, pullRequestNumber: number, managementRevision: number): true {
+    if (discardDashboardHeadFence(this.database, repositoryId, pullRequestNumber)) return true;
+    return this.database.withoutBusyWait(() => {
+      this.database.sqlite
+        .query(`UPDATE dashboard_current_heads SET generation=generation+1, fence_nonce=NULL,
+        confirmed_at=NULL, head_sha=NULL WHERE repository_id=? AND pull_request_number=? AND EXISTS (
+          SELECT 1 FROM repositories WHERE id=?1 AND managed=1 AND management_revision=?)`)
+        .run(repositoryId, pullRequestNumber, managementRevision);
+      return true as const;
+    });
+  }
+
+  /** Webhook reads must not mutate the cache before claim acceptance. */
+  captureDeferredDashboardHeadRead(
+    repositoryId: string,
+    pullRequestNumber: number,
+  ): DeferredDashboardHeadRead | undefined {
+    const snapshot = this.database.tryWithoutBusyWait(() =>
+      this.database.sqlite
+        .query<DeferredDashboardHeadRead, [string, number]>(`SELECT h.repository_id AS repositoryId,
+        h.pull_request_number AS pullRequestNumber, h.captured_generation AS capturedGeneration,
+        h.deferred_read_order AS readOrder, h.fence_nonce AS nonce, r.management_revision AS revision
+        FROM dashboard_current_heads h JOIN repositories r ON r.id=h.repository_id
+        WHERE h.repository_id=? AND h.pull_request_number=? AND r.managed=1 AND h.fence_nonce IS NOT NULL`)
+        .get(repositoryId, pullRequestNumber),
+    );
+    if (!snapshot || readDashboardHeadFence(this.database, repositoryId, pullRequestNumber) !== snapshot.nonce)
+      return undefined;
+    lastDeferredReadOrder = Math.max(
+      lastDeferredReadOrder + 1,
+      snapshot.readOrder + 1,
+      Math.floor((performance.timeOrigin + performance.now()) * 1000),
+    );
+    return { ...snapshot, readOrder: lastDeferredReadOrder };
+  }
+
+  /** Never confirm. An older ordinary GET can settle mid-read, but a newer capture supersedes this observation. */
+  settleDeferredDashboardHeadRead(
+    snapshot: DeferredDashboardHeadRead,
+    observedHeadSha: string,
+    evidence: "settle" | "revoke-only" = "settle",
+  ): boolean {
+    const { repositoryId, pullRequestNumber, capturedGeneration, readOrder, nonce, revision } = snapshot;
+    if (
+      !/^[0-9a-f]{40}$/i.test(observedHeadSha) ||
+      readDashboardHeadFence(this.database, repositoryId, pullRequestNumber) !== nonce
+    )
+      return false;
+    return (
+      this.database.tryWithoutBusyWait(
+        () =>
+          this.database.sqlite
+            .query(`UPDATE dashboard_current_heads SET
+      generation=generation+1, settled_generation=captured_generation, deferred_read_order=?5,
+      committed_generation=CASE WHEN committed_generation=generation AND lower(head_sha)=lower(?1)
+        THEN generation+1 ELSE -1 END,
+      confirmed_at=CASE WHEN lower(head_sha)=lower(?1) THEN confirmed_at ELSE NULL END
+      WHERE repository_id=?2 AND pull_request_number=?3 AND captured_generation=?4 AND deferred_read_order < ?5
+      AND (?8=0 OR (confirmed_at IS NOT NULL AND lower(head_sha)<>lower(?1)))
+      AND fence_nonce=?6 AND EXISTS (
+        SELECT 1 FROM repositories WHERE id=?2 AND managed=1 AND management_revision=?7)
+      RETURNING generation`)
+            .get(
+              observedHeadSha,
+              repositoryId,
+              pullRequestNumber,
+              capturedGeneration,
+              readOrder,
+              nonce,
+              revision,
+              evidence === "revoke-only" ? 1 : 0,
+            ) !== null,
+      ) ?? false
+    );
+  }
+
+  /** Fence a display-only authenticated current-PR read before it starts. */
+  captureDashboardHeadRead(repositoryId: string, pullRequestNumber: number): number;
+  captureDashboardHeadRead(
+    repositoryId: string,
+    pullRequestNumber: number,
+    managementRevision: number | undefined,
+    nonce?: ReturnType<typeof writeDashboardHeadFence>,
+  ): number | undefined;
+  captureDashboardHeadRead(
+    repositoryId: string,
+    pullRequestNumber: number,
+    managementRevision?: number,
+    nonce?: ReturnType<typeof writeDashboardHeadFence>,
+  ): number | undefined {
+    if (
+      managementRevision !== undefined &&
+      !this.database.sqlite
+        .query("SELECT 1 FROM repositories WHERE id = ? AND managed = 1 AND management_revision = ?")
+        .get(repositoryId, managementRevision)
+    )
+      return undefined;
+    const fenceNonce = nonce ?? writeDashboardHeadFence(this.database, repositoryId, pullRequestNumber);
+    if (fenceNonce === undefined) throw new Error("Unable to fence dashboard head read");
+    return this.database.withoutBusyWait(
+      () =>
+        this.database.sqlite
+          .query<
+            { generation: number },
+            [string, number, string, number | null, number | null]
+          >(`INSERT INTO dashboard_current_heads
+        (repository_id, pull_request_number, generation, captured_generation, fence_nonce)
+        SELECT ?, ?, 1, 1, ? WHERE ? IS NULL OR EXISTS (
+          SELECT 1 FROM repositories WHERE id = ?1 AND managed = 1 AND management_revision = ?
+        )
+        ON CONFLICT (repository_id, pull_request_number) DO UPDATE SET
+          committed_generation = CASE WHEN committed_generation = generation AND head_sha IS NOT NULL AND fence_nonce = excluded.fence_nonce
+            THEN generation + 1 ELSE committed_generation END,
+          captured_generation = generation + 1,
+          generation = generation + 1, fence_nonce = excluded.fence_nonce
+        RETURNING generation`)
+          .get(repositoryId, pullRequestNumber, fenceNonce, managementRevision ?? null, managementRevision ?? null)
+          ?.generation,
+    );
+  }
+
+  /** Only a differing positive read not superseded by another settlement can revoke a carried badge. */
+  revokeCarriedDashboardHead(
+    repositoryId: string,
+    pullRequestNumber: number,
+    generation: number,
+    headSha: string,
+  ): boolean {
+    const carried = this.database.withoutBusyWait(() =>
+      this.database.sqlite
+        .query<{ confirmation_id: string }, [string, number, number, string]>(
+          `SELECT confirmation_id FROM dashboard_current_heads WHERE repository_id=? AND pull_request_number=?
+       AND captured_generation >= ?3 AND settled_generation < ?3 AND committed_generation = generation
+       AND confirmed_at IS NOT NULL AND lower(head_sha) <> lower(?4)`,
+        )
+        .get(repositoryId, pullRequestNumber, generation, headSha),
+    );
+    return (
+      !carried || revokeDashboardConfirmation(this.database, repositoryId, pullRequestNumber, carried.confirmation_id)
+    );
+  }
+
+  /** Commit only an uninterrupted read; a stale differing head can only revoke carried evidence. */
+  commitDashboardHeadRead(
+    repositoryId: string,
+    pullRequestNumber: number,
+    generation: number,
+    headSha: string,
+    managementRevision?: number,
+    evidence: "confirm" | "settle" | "revoke-only" = "confirm",
+  ): boolean {
+    if (!/^[0-9a-f]{40}$/i.test(headSha)) return false;
+    const captured = this.database.sqlite
+      .query<{ fence_nonce: string | null }, [string, number, number]>(
+        "SELECT fence_nonce FROM dashboard_current_heads WHERE repository_id = ? AND pull_request_number = ? AND captured_generation >= ?3 AND settled_generation < ?3",
+      )
+      .get(repositoryId, pullRequestNumber, generation);
+    if (
+      !captured?.fence_nonce ||
+      readDashboardHeadFence(this.database, repositoryId, pullRequestNumber) !== captured.fence_nonce
+    )
+      return false;
+    return this.database.withoutBusyWait(() => {
+      const result = this.database.sqlite
+        .query<{ generation: number }, [string, string, string, number, number, number | null, number | null, number]>(
+          `UPDATE dashboard_current_heads SET
+            confirmation_id = CASE WHEN generation = ?5 AND ?8 = 1 THEN lower(hex(randomblob(16))) ELSE confirmation_id END,
+            confirmed_at = CASE WHEN generation = ?5 AND ?8 = 1 THEN ?2
+              WHEN lower(head_sha) != lower(?1) THEN NULL ELSE confirmed_at END,
+            head_sha = CASE WHEN generation = ?5 AND ?8 = 1 THEN ?1 ELSE head_sha END,
+            committed_generation = CASE WHEN generation = ?5 AND ?8 = 1 THEN generation
+              WHEN lower(head_sha) != lower(?1) THEN -1 ELSE committed_generation END,
+            settled_generation = ?5
+          WHERE repository_id = ?3 AND pull_request_number = ?4 AND captured_generation >= ?5
+            AND settled_generation < ?5
+            AND (?8 <> -1 OR (confirmed_at IS NOT NULL AND lower(head_sha) != lower(?1)))
+            AND (?6 IS NULL OR EXISTS (
+              SELECT 1 FROM repositories WHERE id = dashboard_current_heads.repository_id
+                AND managed = 1 AND management_revision = ?7
+            )) RETURNING generation`,
+        )
+        .get(
+          headSha.toLowerCase(),
+          now(),
+          repositoryId,
+          pullRequestNumber,
+          generation,
+          managementRevision ?? null,
+          managementRevision ?? null,
+          evidence === "confirm" ? 1 : evidence === "settle" ? 0 : -1,
+        );
+      return evidence === "confirm" && result?.generation === generation;
+    });
+  }
 
   /** Local preflight only; retryOperatorReview rechecks under its write transaction. */
   reviewJobRepositoryPaused(jobId: string): boolean {
@@ -2961,7 +3192,8 @@ export class RepositoryWork extends RepositoryLifecycle {
       )
       SELECT current.id, current.snapshot_rowid AS rowid, current.repository_id,
       current.pull_request_number, current.head_sha, current.status, current.running, current.ci_approval_waiting,
-      current.authorization_fingerprint, current.review_config_id, current.policy_digest,
+      current.observed_at, current.display_ci_observed_at,
+      current.display_ci_lifetime_ms, current.authorization_fingerprint, current.review_config_id, current.policy_digest,
       (SELECT first.observed_at FROM ci_snapshots AS first
         WHERE first.repository_id = current.repository_id AND first.pull_request_number = current.pull_request_number
           AND first.rowid > current.boundary_rowid
@@ -2969,6 +3201,59 @@ export class RepositoryWork extends RepositoryLifecycle {
       FROM current_boundaries AS current`)
       .all();
     const ciByKey = new Map(currentCi.map((row) => [`${row.repository_id}:${row.pull_request_number}`, row]));
+    // Only the browser projection uses this evidence; notice and mergeability
+    // candidates must continue to use their own authority contracts.
+    const displayNow = Date.now();
+    const confirmedHeads = new Map<string, { sha: string; freshForCi: boolean } | undefined>();
+    const confirmedHeadFor = (repositoryId: string, number: number) => {
+      if (!includeMergeability) return undefined;
+      const key = `${repositoryId}:${number}`;
+      if (confirmedHeads.has(key)) return confirmedHeads.get(key);
+      const row = this.database.sqlite
+        .query<
+          { head_sha: string; confirmed_at: string; confirmation_id: string; fence_nonce: string },
+          [string, number]
+        >(
+          `SELECT head_sha, confirmed_at, confirmation_id, fence_nonce FROM dashboard_current_heads
+         WHERE repository_id=? AND pull_request_number=? AND head_sha IS NOT NULL AND confirmed_at IS NOT NULL
+           AND fence_nonce IS NOT NULL AND committed_generation=generation`,
+        )
+        .get(repositoryId, number);
+      const evidence =
+        row && readDashboardHeadFence(this.database, repositoryId, number, row.confirmation_id) === row.fence_nonce
+          ? {
+              sha: row.head_sha,
+              freshForCi: displayEvidenceFresh(
+                row.confirmed_at,
+                displayNow,
+                ciByKey.get(key)?.display_ci_lifetime_ms ?? undefined,
+              ),
+            }
+          : undefined;
+      confirmedHeads.set(key, evidence);
+      return evidence;
+    };
+    const displayCi = (
+      repositoryId: string,
+      pullRequestNumber: number,
+      ci: DashboardCurrentCiRow | undefined,
+      requirePassedCi = false,
+    ) => {
+      if (ci === undefined) return undefined;
+      const head = confirmedHeadFor(repositoryId, pullRequestNumber);
+      if (head !== undefined && !sameHead(head.sha, ci.head_sha)) return undefined;
+      if (
+        includeMergeability &&
+        requirePassedCi &&
+        ci.running === 0 &&
+        (ci.status === "FAILED" || ci.status === "CANCELLED") &&
+        (!head?.freshForCi ||
+          ci.display_ci_observed_at === null ||
+          !displayEvidenceFresh(ci.display_ci_observed_at, displayNow, ci.display_ci_lifetime_ms ?? undefined))
+      )
+        return undefined;
+      return ci;
+    };
     const currentDescriptions = this.database.sqlite
       .query<DashboardDescriptionSnapshotRow, []>(`WITH current_description_snapshots AS (
         SELECT repository_id, pull_request_number, head_sha, base_sha, MAX(rowid) AS rowid
@@ -3212,6 +3497,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       ci: DashboardCurrentCiRow | undefined,
       requestedAt?: string,
     ): DashboardCard => {
+      ci = displayCi(job.repository_id, job.pull_request_number, ci, job.require_passed_ci === 1);
       const gate: DashboardQueuedCard["gate"] =
         job.request_authority !== "manual" &&
         ci !== undefined &&
@@ -3451,12 +3737,21 @@ export class RepositoryWork extends RepositoryLifecycle {
       const ciObservation =
         job?.request_authority === "manual"
           ? undefined
-          : currentCiObservationForJob(job, ci, {
-              headSha: publication.head_sha,
-              requirePassedCi: publication.current_require_passed_ci === 1,
-              reviewConfigId: publication.current_review_config_id,
-              policyDigest: publication.current_policy_digest,
-            });
+          : currentCiObservationForJob(
+              job,
+              displayCi(
+                publication.repository_id,
+                publication.pull_request_number,
+                ci,
+                (job?.require_passed_ci ?? publication.current_require_passed_ci) === 1,
+              ),
+              {
+                headSha: publication.head_sha,
+                requirePassedCi: publication.current_require_passed_ci === 1,
+                reviewConfigId: publication.current_review_config_id,
+                policyDigest: publication.current_policy_digest,
+              },
+            );
       return {
         kind: "QUEUED",
         lane: "Queued",
@@ -3502,6 +3797,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       );
     };
     const requestedCard = (request: DashboardRequestRow, ci: DashboardCurrentCiRow | undefined): DashboardCard => {
+      ci = displayCi(request.repository_id, request.pull_request_number, ci, request.require_passed_ci === 1);
       const currentPolicyCi =
         ci !== undefined &&
         sameHead(ci.head_sha, request.head_sha) &&
@@ -3696,6 +3992,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       if (cards.has(key)) continue;
       if (terminalExactHeadKeys.has(`${key}:${request.head_sha.toLowerCase()}`)) continue;
       const ci = ciByKey.get(key);
+      const visibleCi = displayCi(request.repository_id, request.pull_request_number, ci);
       const exactJobs = jobs.filter(
         (job) =>
           job.repository_id === request.repository_id &&
@@ -3825,27 +4122,23 @@ export class RepositoryWork extends RepositoryLifecycle {
         continue;
       }
       if (currentJob !== undefined && (currentJob.state === "FAILED" || currentJob.state === "CANCELLED")) {
-        if (ci?.running === 1 && sameHead(ci.head_sha, request.head_sha))
+        if (visibleCi?.running === 1 && sameHead(visibleCi.head_sha, request.head_sha))
           cards.set(key, queuedCard(currentJob, ci, requestedAt));
         else cards.set(key, inactiveCard(currentJob, requestedAt));
         continue;
       }
-      if (ci?.running === 1 && sameHead(ci.head_sha, request.head_sha))
+      if (visibleCi?.running === 1 && sameHead(visibleCi.head_sha, request.head_sha))
         cards.set(key, {
           kind: "QUEUED",
           lane: "Queued",
           gate: { kind: "CI_RUNNING", tag: "CI RUNNING", copy: "Waiting for CI checks to finish." },
-          ...(sameHead(ci.head_sha, request.head_sha)
-            ? {
-                ciObservation: {
-                  status: ci.status,
-                  running: ci.running === 1,
-                  requirePassedCi: request.require_passed_ci === 1,
-                  policyCurrent: ciPolicyMatchesCurrent(ci, request.review_config_id, request.policy_digest),
-                  ...(ci.ci_approval_waiting === 1 ? { ciApprovalWaiting: true as const } : {}),
-                },
-              }
-            : {}),
+          ciObservation: {
+            status: visibleCi.status,
+            running: true,
+            requirePassedCi: request.require_passed_ci === 1,
+            policyCurrent: ciPolicyMatchesCurrent(visibleCi, request.review_config_id, request.policy_digest),
+            ...(visibleCi.ci_approval_waiting === 1 ? { ciApprovalWaiting: true as const } : {}),
+          },
           tag: "CI RUNNING",
           copy: "Waiting for CI checks to finish.",
           repositoryId: request.repository_id,
@@ -3859,11 +4152,11 @@ export class RepositoryWork extends RepositoryLifecycle {
           ),
           headSha: request.head_sha,
           ...(requestedAt === undefined ? {} : { requestedAt }),
-          ...requestChangedAt(request, ci),
+          ...requestChangedAt(request, visibleCi),
           ...(request.request_epoch === null ? {} : { requestEpoch: request.request_epoch }),
           cancellable: false,
         });
-      else cards.set(key, requestedCard(request, ci));
+      else cards.set(key, requestedCard(request, visibleCi));
     }
 
     // Publication intents/actions and locally completed jobs remain card
@@ -4067,7 +4360,25 @@ export class RepositoryWork extends RepositoryLifecycle {
           ...(authorLogin === undefined ? {} : { authorLogin }),
           ...(repositoryLabel === undefined ? {} : { repositoryLabel }),
         };
-        return includeMergeability ? this.mergeabilityDisplayCard(decorated) : decorated;
+        if (!includeMergeability) return decorated;
+        const confirmedHead = confirmedHeadFor(decorated.repositoryId, decorated.pullRequestNumber);
+        if (!confirmedHead || !sameHead(confirmedHead.sha, decorated.headSha)) return decorated;
+        // Conflicts carry their own polling-dependent expiry; only CI uses
+        // the lifetime recorded with the current CI observation.
+        const shown = this.mergeabilityDisplayCard(decorated);
+        if (!confirmedHead.freshForCi) return shown;
+        if (shown.kind === "CI_BLOCKED") return { ...shown, lane: "Inactive" as const };
+        if (shown.kind === "QUEUED" && shown.gate.kind !== "CI_RUNNING") {
+          const ci = shown.ciObservation;
+          if (
+            ci?.policyCurrent === true &&
+            !ci.running &&
+            ci.requirePassedCi &&
+            (ci.status === "FAILED" || ci.status === "CANCELLED")
+          )
+            return { ...shown, lane: "Inactive" as const };
+        }
+        return shown;
       });
   }
 
@@ -4334,7 +4645,7 @@ export class RepositoryWork extends RepositoryLifecycle {
   ): "applied" | "stale" {
     return this.database.transaction(() => {
       if (!this.waitingMergeabilityAuthorityMatches(authority)) return "stale";
-      const mergeable = mergeableObservedAt !== undefined && mergeabilityDisplayFresh(mergeableObservedAt, Date.now());
+      const mergeable = mergeableObservedAt !== undefined && displayEvidenceFresh(mergeableObservedAt, Date.now());
       return this.writeWaitingMergeabilityDisplay(
         authority,
         null,
@@ -4486,7 +4797,7 @@ export class RepositoryWork extends RepositoryLifecycle {
     const conflict: DashboardConflictingCard = {
       ...card,
       kind: "CONFLICTING",
-      lane: "Queued",
+      lane: "Inactive",
       tag: "CONFLICTING",
       copy: "Pull request has merge conflicts.",
       baseSha: display.base_sha,
@@ -5664,14 +5975,19 @@ export class RepositoryWork extends RepositoryLifecycle {
     sourceUrl?: string,
     running = false,
     authorizationFingerprint?: string,
-    observationPolicy?: { readonly reviewConfigId?: string; readonly policyDigest?: string },
+    observationPolicy?: {
+      readonly reviewConfigId?: string;
+      readonly policyDigest?: string;
+      readonly displayCiObservedAt?: string;
+      readonly displayCiLifetimeMs?: number;
+    },
     ciApprovalWaiting = false,
     failedCheckNames?: readonly string[],
   ): string {
     const id = randomUUID();
     this.database.sqlite
       .query(
-        "INSERT INTO ci_snapshots (id, repository_id, pull_request_number, head_sha, status, observed_at, source_url, running, authorization_fingerprint, review_config_id, policy_digest, ci_approval_waiting, failed_checks_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO ci_snapshots (id, repository_id, pull_request_number, head_sha, status, observed_at, source_url, running, authorization_fingerprint, review_config_id, policy_digest, ci_approval_waiting, failed_checks_json, display_ci_observed_at, display_ci_lifetime_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       )
       .run(
         id,
@@ -5687,6 +6003,8 @@ export class RepositoryWork extends RepositoryLifecycle {
         observationPolicy?.policyDigest ?? null,
         ciApprovalWaiting ? 1 : 0,
         failedChecksJson(failedCheckNames),
+        observationPolicy?.displayCiObservedAt ?? null,
+        observationPolicy?.displayCiLifetimeMs ?? null,
       );
     return id;
   }
@@ -6613,7 +6931,12 @@ export class RepositoryWork extends RepositoryLifecycle {
     force = false,
     priority = 0,
     authorizationFingerprint?: string,
-    observationPolicy?: { readonly reviewConfigId?: string; readonly policyDigest?: string },
+    observationPolicy?: {
+      readonly reviewConfigId?: string;
+      readonly policyDigest?: string;
+      readonly displayCiObservedAt?: string;
+      readonly displayCiLifetimeMs?: number;
+    },
     requestAuthority?: "assignment" | "auto_self" | "manual",
     ciApprovalWaiting = false,
     failedCheckNames?: readonly string[],

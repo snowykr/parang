@@ -107,13 +107,18 @@ export interface GhGateway {
   /** Every open pull request's number, so discovery can read the ones that closed first. */
   listOpenPullRequestNumbers?(repository: RepositoryRef): Promise<readonly number[]>;
   getPullRequest(pr: PullRequestRef): Promise<PullRequestData>;
-  getPullRequestChecks(pr: PullRequestRef, expectedHeadSha?: string): Promise<PullRequestChecksObservation>;
+  getPullRequestChecks(
+    pr: PullRequestRef,
+    expectedHeadSha?: string,
+    onHeadRead?: (headSha: string) => void,
+  ): Promise<PullRequestChecksObservation>;
   getCoherentPullRequestObservation?(
     pr: PullRequestRef,
     expectedHeadSha: string,
     observeChecks: ObservePullRequestChecks,
     /** Told the base of each read of the pull request as it returns, also when the observation then fails. */
     onBaseRead?: (baseSha: string) => void,
+    onHeadRead?: (headSha: string) => void,
   ): Promise<CoherentPullRequestObservation>;
   /**
    * With `reuseNegativeDiagnostics`, a failed check run this gateway already read
@@ -125,9 +130,14 @@ export interface GhGateway {
     pr: PullRequestRef,
     expectedHeadSha?: string,
     reuseNegativeDiagnostics?: boolean,
+    onHeadRead?: (headSha: string) => void,
   ): Promise<PullRequestChecksObservation>;
   /** Explicit exception path; never used by routine polling. */
-  getPullRequestGraphQlChecks?(pr: PullRequestRef, expectedHeadSha?: string): Promise<PullRequestChecksObservation>;
+  getPullRequestGraphQlChecks?(
+    pr: PullRequestRef,
+    expectedHeadSha?: string,
+    onHeadRead?: (headSha: string) => void,
+  ): Promise<PullRequestChecksObservation>;
   getPullRequestHeads?(
     repository: RepositoryRef,
     numbers: readonly number[],
@@ -293,18 +303,19 @@ export function createGhGateway(
       expectedHeadSha,
       observeChecks,
       onBaseRead,
+      onHeadRead,
     ): Promise<CoherentPullRequestObservation> {
       try {
-        return await getCoherentPullRequestObservation(run, pr, expectedHeadSha, observeChecks, onBaseRead);
+        return await getCoherentPullRequestObservation(run, pr, expectedHeadSha, observeChecks, onBaseRead, onHeadRead);
       } catch (error) {
         const blocked = await tripGate(error);
         if (blocked) throw blocked;
         throw error;
       }
     },
-    async getPullRequestChecks(pr, expectedHeadSha): Promise<PullRequestChecksObservation> {
+    async getPullRequestChecks(pr, expectedHeadSha, onHeadRead): Promise<PullRequestChecksObservation> {
       try {
-        return await getPullRequestRestChecks(run, pr, expectedHeadSha);
+        return await getPullRequestRestChecks(run, pr, expectedHeadSha, undefined, false, onHeadRead);
       } catch (error) {
         const blocked = await tripGate(error);
         if (blocked) throw blocked;
@@ -315,6 +326,7 @@ export function createGhGateway(
       pr,
       expectedHeadSha,
       reuseNegativeDiagnostics = false,
+      onHeadRead,
     ): Promise<PullRequestChecksObservation> {
       try {
         return await getPullRequestRestChecks(
@@ -323,6 +335,7 @@ export function createGhGateway(
           expectedHeadSha,
           negativeCheckDiagnostics,
           reuseNegativeDiagnostics,
+          onHeadRead,
         );
       } catch (error) {
         const blocked = await tripGate(error);
@@ -330,9 +343,9 @@ export function createGhGateway(
         throw error;
       }
     },
-    async getPullRequestGraphQlChecks(pr, expectedHeadSha): Promise<PullRequestChecksObservation> {
+    async getPullRequestGraphQlChecks(pr, expectedHeadSha, onHeadRead): Promise<PullRequestChecksObservation> {
       try {
-        return await getPullRequestGraphQlChecks(run, pr, expectedHeadSha);
+        return await getPullRequestGraphQlChecks(run, pr, expectedHeadSha, onHeadRead);
       } catch (error) {
         const blocked = await tripGate(error);
         if (blocked) throw blocked;

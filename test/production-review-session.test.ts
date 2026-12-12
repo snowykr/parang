@@ -7699,10 +7699,15 @@ async function waitingDisplayFixture(mode: "request-only" | "manual" | "optional
   let failure: unknown;
   let passed = false;
   let duringRead = () => {};
+  let duringPullRequestRead = async () => {};
   let reads = 0;
   const gateway = nativeGateway({
     verifyUser: async () => ({ id: "101", login: "reviewer" }),
-    getPullRequest: async () => ({ ...pullRequest, mergeable, headRefOid: remoteHeadSha, baseRefOid: remoteBaseSha }),
+    getPullRequest: async () => {
+      const result = { ...pullRequest, mergeable, headRefOid: remoteHeadSha, baseRefOid: remoteBaseSha };
+      await duringPullRequestRead();
+      return result;
+    },
     getPullRequestReviewRequests: async () => [{ login: "reviewer", requestedAt: "2026-12-01T00:00:00.000Z" }],
     getPullRequestReviews: async () => [],
     getCoherentPullRequestObservation: async () => {
@@ -7770,6 +7775,9 @@ async function waitingDisplayFixture(mode: "request-only" | "manual" | "optional
     },
     duringRead: (callback: () => void) => {
       duringRead = callback;
+    },
+    duringPullRequestRead: (callback: () => Promise<void>) => {
+      duringPullRequestRead = callback;
     },
     reads: () => reads,
   };
@@ -7851,7 +7859,7 @@ test("waiting mergeability production carries a fresh authenticated conflict thr
     expect(fixture.display()).toMatchObject({ mergeability: "CONFLICTING", head_sha: headSha, base_sha: baseSha });
     expect(fixture.database.sqlite.query("SELECT status FROM ci_snapshots").all()).toEqual([{ status: "PENDING" }]);
     expect(fixture.database.sqlite.query("SELECT COUNT(*) AS count FROM review_jobs").get()).toEqual({ count: 0 });
-    expect(fixture.repositories.dashboardStatus().cards[0]).toMatchObject({ kind: "CONFLICTING", lane: "Queued" });
+    expect(fixture.repositories.dashboardStatus().cards[0]).toMatchObject({ kind: "CONFLICTING", lane: "Inactive" });
   } finally {
     fixture.database.close();
   }
@@ -8197,6 +8205,52 @@ test("waiting mergeability production refuses its old display capture after its 
     expect(fixture.database.sqlite.query("SELECT state FROM review_jobs").all()).toEqual([{ state: "QUEUED" }]);
     expect(fixture.display()?.mergeability ?? null).toBeNull();
   } finally {
+    fixture.database.close();
+  }
+});
+
+test("waiting mergeability display-only reads fence delayed heads while failed CI is backed off", async () => {
+  const fixture = await waitingDisplayFixture();
+  let release = () => {};
+  try {
+    fixture.setMergeable("UNKNOWN");
+    fixture.repositories.recordCiSnapshot(repository.id, 7, headSha, "FAILED", undefined, false, undefined, {
+      ...fixture.configured,
+      displayCiObservedAt: new Date().toISOString(),
+    });
+    const authority = fixture.repositories.captureWaitingMergeabilityAuthority(repository.id, 7, headSha);
+    if (!authority) throw new Error("expected waiting display authority");
+    await fixture.runtime.refreshWaitingMergeability!(fixture.configured, authority);
+    const card = () => fixture.repositories.dashboardStatus().cards[0];
+    expect(card()).toMatchObject({ kind: "CI_BLOCKED", lane: "Inactive", headSha });
+    const beforeCi = fixture.database.sqlite.query("SELECT * FROM ci_snapshots").all();
+    const beforeJobs = fixture.database.sqlite.query("SELECT * FROM review_jobs").all();
+
+    let started = () => {};
+    const readStarted = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const delayed = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    fixture.duringPullRequestRead(async () => {
+      started();
+      await delayed;
+    });
+    const oldRead = fixture.runtime.refreshWaitingMergeability!(fixture.configured, authority);
+    await readStarted;
+    fixture.duringPullRequestRead(async () => {});
+    fixture.setRemoteHead("b".repeat(40));
+    await fixture.runtime.refreshWaitingMergeability!(fixture.configured, authority);
+    expect(card()).toMatchObject({ kind: "REQUESTED_AWAITING_CI", lane: "Queued" });
+    release();
+    await oldRead;
+    expect(card()).toMatchObject({ kind: "REQUESTED_AWAITING_CI", lane: "Queued" });
+    expect(fixture.database.sqlite.query("SELECT * FROM ci_snapshots").all()).toEqual(beforeCi);
+    expect(fixture.database.sqlite.query("SELECT * FROM review_jobs").all()).toEqual(beforeJobs);
+    expect(fixture.reads()).toBe(0);
+  } finally {
+    release();
     fixture.database.close();
   }
 });
@@ -9127,7 +9181,17 @@ test("production pending CI batch skips only the ineligible fallback list and ma
       timeline: [7],
       reviews: [8, 7],
     });
+    const batchStarted = Date.now();
     const batch = await runtime.refreshCiBatch!(configured, pending);
+    const batchEnded = Date.now();
+    for (const [id, single] of baseline) {
+      const observed = batch.get(id)?.displayCiObservedAt;
+      if (!single?.displayCiObservedAt || !observed) throw new Error("Missing authenticated CI observation time");
+      expect(Date.parse(single.displayCiObservedAt)).toBeLessThanOrEqual(batchStarted);
+      expect(Date.parse(observed)).toBeGreaterThanOrEqual(batchStarted);
+      expect(Date.parse(observed)).toBeLessThanOrEqual(batchEnded);
+      baseline.set(id, { ...single, displayCiObservedAt: observed });
+    }
     expect([...batch]).toEqual([...baseline]);
     expect(batch.get(key(9))).toMatchObject({ status: "PENDING" });
     expect(batch.get(key(9))?.requestAuthority).toBeUndefined();
@@ -9147,7 +9211,11 @@ test("production pending CI batch skips only the ineligible fallback list and ma
       reviews: [8, 7, 8, 7],
     });
 
-    expect(await runtime.refreshCi(configured, 7, headSha)).toEqual(batch.get(key(7)));
+    const refreshed = await runtime.refreshCi(configured, 7, headSha);
+    const batched = batch.get(key(7));
+    if (!refreshed?.displayCiObservedAt || !batched) throw new Error("Missing repeated CI observation");
+    expect(Date.parse(refreshed.displayCiObservedAt)).toBeGreaterThanOrEqual(batchEnded);
+    expect(refreshed).toEqual({ ...batched, displayCiObservedAt: refreshed.displayCiObservedAt });
     expect(reads.listings).toBe(6);
     expect(await runtime.automaticReviewEligibility!(configured, 7, headSha)).toEqual({
       requested: true,
@@ -9882,6 +9950,8 @@ interface HeadFirstAuthority {
   /** Runs after each plain live PR read has been answered. */
   afterPullRequestRead?: () => void;
   afterVerifyUser?: () => Promise<void>;
+  afterReviewsRead?: () => void;
+  authorLogin?: string;
   /** Live PR description body; the fixture body when absent. */
   body?: string;
   /** Reviews GitHub lists for the PR; none when absent. */
@@ -9909,6 +9979,7 @@ async function headFirstReviewHarness(
 ): Promise<{
   readonly runtime: Awaited<ReturnType<typeof createProductionReviewWorkerRuntime>>;
   readonly control: Awaited<ReturnType<typeof createProductionControlRuntime>>;
+  readonly gateway: GhGateway;
   readonly posts: readonly HeadFirstPost[];
   readonly launches: () => number;
 }> {
@@ -9918,6 +9989,7 @@ async function headFirstReviewHarness(
   const livePullRequest = () => ({
     ...pullRequest,
     body: authority.body ?? pullRequest.body,
+    authorLogin: authority.authorLogin ?? pullRequest.authorLogin,
     headRefOid: authority.headSha,
     requestedReviewers: authority.requested ? ["reviewer"] : [],
     state: authority.state ?? pullRequest.state,
@@ -9945,19 +10017,24 @@ async function headFirstReviewHarness(
       return observation;
     },
     listOpenPullRequests: async () =>
-      authority.requested
+      authority.requested || authority.authorLogin === "reviewer"
         ? [
             {
               number: pullRequest.number,
               headSha: authority.headSha,
               baseSha,
-              requestedReviewers: ["reviewer"],
+              authorLogin: authority.authorLogin,
+              requestedReviewers: authority.requested ? ["reviewer"] : [],
             },
           ]
         : [],
     getPullRequestReviewRequests: async () =>
       authority.requested ? [{ login: "reviewer", requestedAt: authority.requestedAt }] : [],
-    getPullRequestReviews: async () => authority.reviews ?? [],
+    getPullRequestReviews: async () => {
+      const reviews = authority.reviews ?? [];
+      authority.afterReviewsRead?.();
+      return reviews;
+    },
     run: async (args: readonly string[], stdin?: string | Uint8Array) => {
       if (!args.includes("POST")) throw new Error(`unexpected gateway invocation: ${args.join(" ")}`);
       const post: unknown = JSON.parse(String(stdin));
@@ -10006,7 +10083,7 @@ async function headFirstReviewHarness(
       },
     },
   });
-  return { runtime, control, posts, launches: () => launches };
+  return { runtime, control, gateway, posts, launches: () => launches };
 }
 
 async function admitHeadFirstAssignedJob(
@@ -10544,6 +10621,74 @@ test.each([
   }
 });
 
+test("inner CI confirmation drift remains a worker read failure without admitting a replacement", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    markLocalReady(repositories);
+    const epoch = "2026-09-03T00:00:00.000Z",
+      advanced = "f".repeat(40);
+    const authority: HeadFirstAuthority = { headSha, requested: true, requestedAt: epoch };
+    const harness = await headFirstReviewHarness(repositories, authority);
+    const job = await admitHeadFirstAssignedJob(repositories, harness.control, epoch);
+    let prReads = 0;
+    const concrete = createGhGateway({ kind: "github_user", token: "token" }, async ({ args }) => {
+      let result: unknown;
+      if (args[0] === "pr" && args[1] === "view") {
+        prReads += 1;
+        result = {
+          ...pullRequest,
+          author: { login: pullRequest.authorLogin },
+          reviewRequests: [],
+          headRefOid: prReads === 1 ? headSha : advanced,
+        };
+      } else if (args[0] === "api" && args[1] === "graphql") {
+        result = {
+          data: {
+            repository: {
+              pullRequest: {
+                headRefOid: headSha,
+                baseRefOid: baseSha,
+                commits: {
+                  nodes: [
+                    {
+                      commit: {
+                        id: "commit",
+                        oid: headSha,
+                        statusCheckRollup: {
+                          contexts: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+                        },
+                      },
+                    },
+                  ],
+                },
+              },
+            },
+          },
+        };
+      } else throw new Error(`unexpected gh invocation: ${args.join(" ")}`);
+      return { exitCode: 0, stdout: JSON.stringify(result), stderr: "" };
+    });
+    Object.assign(harness.gateway, {
+      getCoherentPullRequestObservation: concrete.getCoherentPullRequestObservation,
+      getPullRequestRestChecks: concrete.getPullRequestRestChecks,
+    });
+    await expect(runOneReview(repositories, harness.runtime.executeReview)).rejects.toThrow("head or base changed");
+    expect(prReads).toBe(2);
+    expect(harness.launches()).toBe(0);
+    expect(harness.posts).toEqual([]);
+    expect(
+      database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(job.id),
+    ).toMatchObject({ state: "FAILED", completion_code: "runtime_failure" });
+    expect(database.sqlite.query("SELECT count(*) AS count FROM review_jobs WHERE head_sha = ?").get(advanced)).toEqual(
+      { count: 0 },
+    );
+    expect(repositories.listOpenReviewRequests(repository.id)).toMatchObject([{ headSha }]);
+  } finally {
+    database.close();
+  }
+});
+
 test("#73 head-first: typed coherent admission drift queues the latest head without analyzing the stale one", async () => {
   const database = new ParangDatabase(":memory:");
   try {
@@ -10636,6 +10781,168 @@ test.each([
     expect(
       database.sqlite.query("SELECT COUNT(*) AS count FROM review_jobs WHERE head_sha = ?").get(advancedHead),
     ).toEqual({ count: 0 });
+  } finally {
+    database.close();
+  }
+});
+
+test.each([
+  "current",
+  "pause-resume",
+  "withdraw",
+  "request-replaced",
+] as const)("replacement self-review completion retains only current negative evidence (%s)", async (mode) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    markLocalReady(repositories);
+    const epoch = "2026-09-03T00:00:00.000Z";
+    const advanced = "f".repeat(40);
+    const configured = { ...repository, autoSelfReview: true };
+    const authority: HeadFirstAuthority = { headSha, requested: true, requestedAt: epoch };
+    const harness = await headFirstReviewHarness(repositories, authority);
+    await admitHeadFirstAssignedJob(repositories, harness.control, epoch, configured);
+    authority.afterCoherentRead = () => {
+      delete authority.afterCoherentRead;
+      authority.headSha = advanced;
+      authority.requested = false;
+      authority.authorLogin = "reviewer";
+      authority.reviews = [
+        {
+          id: 999,
+          login: "reviewer",
+          state: "COMMENTED",
+          commitId: advanced,
+          submittedAt: "2026-09-03T00:05:00.000Z",
+          body: `Reviewed the exact remote head: \`${advanced}\`\n<!-- parang:pub.v2:${"d".repeat(64)} -->`,
+        },
+      ];
+      authority.afterReviewsRead = () => {
+        delete authority.afterReviewsRead;
+        if (mode === "pause-resume") {
+          repositories.setRepositoryManaged(repository.id, false, 0);
+          repositories.setRepositoryManaged(repository.id, true, 1);
+        } else if (mode === "withdraw") repositories.advanceAssignmentMutationGeneration(repository.id, 7);
+        else if (mode === "request-replaced")
+          repositories.upsertReviewRequest({
+            repositoryId: repository.id,
+            pullRequestNumber: 7,
+            headSha,
+            source: "poll",
+            requestAuthority: "assignment",
+            requestedAt: "2026-09-03T00:10:00.000Z",
+          });
+      };
+      throw new CoherentPullRequestObservationError("head_drift");
+    };
+    expect(await runOneReview(repositories, harness.runtime.executeReview)).toBeTrue();
+    expect(harness.posts).toEqual([]);
+    expect(
+      repositories.hasAutoSelfReviewCoverage(repository.id, 7, advanced, { host: "github.com", userId: "101" }),
+    ).toBe(mode === "current");
+    expect(activeReviewJobs(database, repositories, repository.id).some((job) => job.headSha === advanced)).toBeFalse();
+    expect(repositories.listOpenReviewRequests().some((request) => request.headSha === advanced)).toBeFalse();
+    expect(
+      database.sqlite
+        .query("SELECT author_login FROM pull_request_metadata WHERE repository_id = ? AND pull_request_number = 7")
+        .get(repository.id),
+    ).toEqual({ author_login: "contributor" });
+  } finally {
+    database.close();
+  }
+});
+
+test.each([
+  "current",
+  "pause-resume",
+  "withdraw",
+  "request-replaced",
+] as const)("replacement coherent failure preserves prior queued CI authority (%s)", async (mode) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    markLocalReady(repositories);
+    const epoch = "2026-09-03T00:00:00.000Z";
+    const advanced = "f".repeat(40);
+    const configured = { ...repository, requirePassedCi: true, requiredCiChecks: ["CI"] };
+    const authority: HeadFirstAuthority = {
+      headSha,
+      requested: true,
+      requestedAt: epoch,
+      checks: [{ name: "CI", state: "success", bucket: "pass", link: null, running: false }],
+    };
+    let replacementReadFailed = false;
+    const advancedJobs = () =>
+      database.sqlite
+        .query<{ id: string; state: string }, [string, string]>(
+          "SELECT id,state FROM review_jobs WHERE repository_id=? AND head_sha=? ORDER BY id",
+        )
+        .all(repository.id, advanced);
+    let beforeFailedRead: ReturnType<typeof advancedJobs> = [];
+    const harness = await headFirstReviewHarness(repositories, authority);
+    await admitHeadFirstAssignedJob(repositories, harness.control, epoch, configured);
+    authority.headSha = advanced;
+    const observation = await harness.control.refreshCi(configured, 7, advanced);
+    authority.headSha = headSha;
+    authority.afterCoherentRead = () => {
+      delete authority.afterCoherentRead;
+      repositories.upsertReviewRequest({
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha: advanced,
+        source: "poll",
+        requestAuthority: "assignment",
+        requestedAt: epoch,
+      });
+      expect(processCiObservation(repositories, observation!).job).toMatchObject({
+        headSha: advanced,
+        state: "QUEUED",
+      });
+      expect(
+        repositories.captureQueuedCiRefreshAuthority({
+          repositoryId: repository.id,
+          pullRequestNumber: 7,
+          headSha: advanced,
+          reviewConfigId,
+          policyDigest: gjcReviewPolicyDigest(),
+        }),
+      ).toBeDefined();
+      authority.headSha = advanced;
+      authority.afterCoherentRead = () => {
+        delete authority.afterCoherentRead;
+        if (mode === "pause-resume") {
+          repositories.setRepositoryManaged(repository.id, false, 0);
+          repositories.setRepositoryManaged(repository.id, true, 1);
+        } else if (mode === "withdraw") repositories.advanceAssignmentMutationGeneration(repository.id, 7);
+        else if (mode === "request-replaced")
+          repositories.upsertReviewRequest({
+            repositoryId: repository.id,
+            pullRequestNumber: 7,
+            headSha,
+            source: "poll",
+            requestAuthority: "assignment",
+            requestedAt: "2026-09-03T00:10:00.000Z",
+          });
+        beforeFailedRead = advancedJobs();
+        replacementReadFailed = true;
+        throw new Error("replacement CI unavailable");
+      };
+      throw new CoherentPullRequestObservationError("head_drift");
+    };
+    expect(await runOneReview(repositories, harness.runtime.executeReview)).toBeTrue();
+    expect(harness.posts).toEqual([]);
+    expect(replacementReadFailed).toBeTrue();
+    const latest = database.sqlite
+      .query<{ status: string }, [string]>(
+        "SELECT status FROM ci_snapshots WHERE repository_id = ? AND pull_request_number = 7 ORDER BY rowid DESC LIMIT 1",
+      )
+      .get(repository.id);
+    // Replacement discovery buffers all CI effects until admission; a failed
+    // read must not revoke CI already admitted independently for this head.
+    expect(latest?.status).toBe("PASSED");
+    expect(beforeFailedRead).toHaveLength(1);
+    expect(advancedJobs()).toEqual(beforeFailedRead);
+    if (mode !== "request-replaced") expect(beforeFailedRead[0]?.state).toBe("QUEUED");
   } finally {
     database.close();
   }
@@ -11780,3 +12087,436 @@ test("a review process that refuses its configuration fails at once instead of r
     await rm(root, { recursive: true, force: true });
   }
 }, 60_000);
+
+for (const scenario of [
+  "accepted",
+  "denied",
+  "superseded",
+  "capture unavailable",
+  "retained assignment",
+  "assignment stale",
+] as const)
+  test(`deferred synchronize head read preserves display authority when ${scenario}`, async () => {
+    const database = new ParangDatabase(":memory:");
+    const reached = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    try {
+      const repositories = new Repositories(database);
+      markLocalReady(repositories);
+      const configured = { ...repository, requirePassedCi: true, githubHost: "github.com", useWebhook: true };
+      repositories.upsertRepository(configured);
+      const requestedAt = new Date().toISOString();
+      repositories.upsertReviewRequest({
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha,
+        source: "poll",
+        requestAuthority: "assignment",
+        requestedAt,
+        requestEpoch: requestedAt,
+      });
+      repositories.recordCiSnapshot(repository.id, 7, headSha, "FAILED", undefined, false, undefined, {
+        ...configured,
+        displayCiObservedAt: new Date().toISOString(),
+      });
+      const generation = repositories.captureDashboardHeadRead(repository.id, 7);
+      expect(repositories.commitDashboardHeadRead(repository.id, 7, generation, headSha)).toBeTrue();
+      const card = () => repositories.dashboardStatus().cards.find((item) => item.pullRequestNumber === 7);
+      expect(card()).toMatchObject({ kind: "CI_BLOCKED", headSha });
+      const row = () =>
+        database.sqlite
+          .query("SELECT * FROM dashboard_current_heads WHERE repository_id = ? AND pull_request_number = 7")
+          .get(repository.id);
+      const before = row();
+      if (scenario === "capture unavailable")
+        spyOn(repositories, "captureDeferredDashboardHeadRead").mockReturnValue(undefined);
+      const assigned = scenario === "retained assignment" || scenario === "assignment stale";
+      let reads = 0;
+      const gateway = nativeGateway({
+        verifyUser: async () => ({ login: "reviewer" }),
+        listOpenPullRequests: async () =>
+          assigned ? [{ number: 7, headSha, baseSha, requestedReviewers: ["reviewer"] }] : [],
+        getPullRequestReviewRequests: async () => [{ login: "reviewer", requestedAt }],
+        getPullRequestReviews: async () => [],
+        getPullRequest: async () => {
+          if (assigned && ++reads === 1) return { ...pullRequest, requestedReviewers: ["reviewer"] };
+          reached.resolve();
+          await release.promise;
+          return { ...pullRequest, headRefOid: "b".repeat(40) };
+        },
+      } as unknown as GhGateway);
+      const control = await createProductionControlRuntime({
+        config: { providers: { github: {} } },
+        repositories,
+        environment: { PARANG_GITHUB_USER_TOKEN: "token" },
+        seams: { gateway },
+      });
+      const handler = dispatchDaemonWebhook(repositories, control, {
+        deliveryId: `deferred-head-${scenario}`,
+        event: "pull_request",
+        payload: {
+          action: "synchronize",
+          number: 7,
+          repository: { full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
+          pull_request: { number: 7, head: { sha: headSha }, base: { sha: baseSha } },
+        },
+      } as never);
+      await reached.promise;
+      expect(row()).toEqual(before);
+      if (scenario === "denied")
+        database.sqlite
+          .query("UPDATE webhook_deliveries SET claim_token = ? WHERE delivery_id = ?")
+          .run("successor", `deferred-head-${scenario}`);
+      if (scenario === "assignment stale") repositories.advanceAssignmentMutationGeneration(repository.id, 7);
+      if (scenario === "superseded") {
+        const newer = repositories.captureDashboardHeadRead(repository.id, 7);
+        expect(repositories.commitDashboardHeadRead(repository.id, 7, newer, headSha)).toBeTrue();
+      }
+      const priorSettlement = row();
+      const requestBefore = repositories.listOpenReviewRequests(repository.id);
+      const ciBefore = database.sqlite.query("SELECT * FROM ci_snapshots").all();
+      const jobsBefore = database.sqlite.query("SELECT * FROM review_jobs").all();
+      release.resolve();
+      if (scenario === "denied") await expect(handler).rejects.toThrow();
+      else await handler;
+      if (scenario === "accepted" || assigned) {
+        expect(row()).toMatchObject({ head_sha: headSha, confirmed_at: null });
+        expect(card()?.kind).not.toBe("CI_BLOCKED");
+        expect(database.sqlite.query("SELECT * FROM ci_snapshots").all()).toEqual(ciBefore);
+        expect(database.sqlite.query("SELECT * FROM review_jobs").all()).toEqual(jobsBefore);
+        if (scenario === "assignment stale")
+          expect(repositories.listOpenReviewRequests(repository.id)).toEqual(requestBefore);
+        expect(
+          database.sqlite
+            .query("SELECT state FROM webhook_deliveries WHERE delivery_id = ?")
+            .get(`deferred-head-${scenario}`),
+        ).toEqual({ state: "PROCESSED" });
+      } else {
+        expect(row()).toEqual(priorSettlement);
+        expect(card()).toMatchObject({ kind: "CI_BLOCKED", headSha });
+      }
+    } finally {
+      release.resolve();
+      database.close();
+    }
+  });
+
+for (const cold of [true, false])
+  test(
+    cold
+      ? "accepted webhook drift fences an older unconfirmed ordinary read"
+      : "failed provisional webhook head cannot supersede an earlier differing ordinary read",
+    async () => {
+      const database = new ParangDatabase(":memory:");
+      const ordinaryStarted = Promise.withResolvers<void>();
+      const releaseOrdinary = Promise.withResolvers<void>();
+      let ordinary: Promise<void> | undefined;
+      try {
+        const repositories = new Repositories(database);
+        markLocalReady(repositories);
+        const configured = { ...repository, requirePassedCi: true, githubHost: "github.com", useWebhook: true };
+        repositories.upsertRepository(configured);
+        const requestedAt = new Date().toISOString();
+        repositories.upsertReviewRequest({
+          repositoryId: repository.id,
+          pullRequestNumber: 7,
+          headSha,
+          source: "poll",
+          requestAuthority: "assignment",
+          requestedAt,
+          requestEpoch: requestedAt,
+        });
+        repositories.recordCiSnapshot(repository.id, 7, headSha, "FAILED", undefined, false, undefined, {
+          ...configured,
+          displayCiObservedAt: new Date().toISOString(),
+        });
+        if (!cold) {
+          const generation = repositories.captureDashboardHeadRead(repository.id, 7);
+          expect(repositories.commitDashboardHeadRead(repository.id, 7, generation, headSha)).toBeTrue();
+        }
+        const card = () => repositories.dashboardStatus().cards.find((item) => item.pullRequestNumber === 7);
+        if (cold) expect(card()?.kind).not.toBe("CI_BLOCKED");
+        else expect(card()).toMatchObject({ kind: "CI_BLOCKED", headSha });
+        const ciBefore = database.sqlite.query("SELECT * FROM ci_snapshots").all();
+        const jobsBefore = database.sqlite.query("SELECT * FROM review_jobs").all();
+        const requestsBefore = repositories.listOpenReviewRequests(repository.id);
+        let reads = 0;
+        const gateway = nativeGateway({
+          verifyUser: async () => ({ login: "reviewer" }),
+          listOpenPullRequests: async () => [],
+          getPullRequest: async () => {
+            if (++reads === 1) {
+              ordinaryStarted.resolve();
+              await releaseOrdinary.promise;
+              return cold ? pullRequest : { ...pullRequest, headRefOid: "e".repeat(40) };
+            }
+            return cold ? { ...pullRequest, headRefOid: "e".repeat(40) } : pullRequest;
+          },
+          getCoherentPullRequestObservation: async () => {
+            throw new Error("coherent read failed before head");
+          },
+        } as unknown as GhGateway);
+        const control = await createProductionControlRuntime({
+          config: { providers: { github: {} } },
+          repositories,
+          environment: { PARANG_GITHUB_USER_TOKEN: "token" },
+          seams: { gateway },
+        });
+        const authority = repositories.captureWaitingMergeabilityAuthority(repository.id, 7, headSha);
+        if (!authority) throw new Error("expected waiting display authority");
+        ordinary = control.refreshWaitingMergeability!(configured, authority);
+        await ordinaryStarted.promise;
+        const delivery = dispatchDaemonWebhook(repositories, control, {
+          deliveryId: "failed-provisional-head",
+          event: "pull_request",
+          payload: {
+            action: "synchronize",
+            number: 7,
+            repository: { full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
+            pull_request: { number: 7, head: { sha: headSha }, base: { sha: baseSha } },
+          },
+        } as never);
+        if (cold) await delivery;
+        else await expect(delivery).rejects.toThrow("coherent read failed before head");
+        expect(reads).toBe(2);
+        expect(database.sqlite.query("SELECT * FROM ci_snapshots").all()).toEqual(ciBefore);
+        expect(database.sqlite.query("SELECT * FROM review_jobs").all()).toEqual(jobsBefore);
+        expect(repositories.listOpenReviewRequests(repository.id)).toEqual(requestsBefore);
+        releaseOrdinary.resolve();
+        await ordinary;
+        expect(card()?.kind).not.toBe("CI_BLOCKED");
+        // A failed same-head preflight allows ordinary H2; accepted drift fences ordinary H1.
+        expect(
+          database.sqlite
+            .query(
+              "SELECT head_sha FROM dashboard_current_heads WHERE repository_id = ? AND pull_request_number = 7 AND confirmed_at IS NOT NULL AND committed_generation = generation",
+            )
+            .get(repository.id),
+        ).toEqual(cold ? null : { head_sha: "e".repeat(40) });
+        expect(database.sqlite.query("SELECT * FROM ci_snapshots").all()).toEqual(ciBefore);
+        expect(database.sqlite.query("SELECT * FROM review_jobs").all()).toEqual(jobsBefore);
+        expect(repositories.listOpenReviewRequests(repository.id)).toEqual(requestsBefore);
+      } finally {
+        releaseOrdinary.resolve();
+        if (ordinary) await ordinary.catch(() => {});
+        database.close();
+      }
+    },
+  );
+
+for (const source of ["coherent", "checks"] as const)
+  test(`cold ordinary head is fenced by nested webhook ${source} drift`, async () => {
+    const database = new ParangDatabase(":memory:");
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let ordinary: Promise<void> | undefined;
+    try {
+      const repositories = new Repositories(database);
+      markLocalReady(repositories);
+      const configured = { ...repository, requirePassedCi: true, githubHost: "github.com", useWebhook: true };
+      repositories.upsertRepository(configured);
+      const requestedAt = new Date().toISOString();
+      repositories.upsertReviewRequest({
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha,
+        source: "poll",
+        requestAuthority: "assignment",
+        requestedAt,
+        requestEpoch: requestedAt,
+      });
+      repositories.recordCiSnapshot(repository.id, 7, headSha, "FAILED", undefined, false, undefined, {
+        ...configured,
+        displayCiObservedAt: requestedAt,
+      });
+      const ciBefore = database.sqlite.query("SELECT * FROM ci_snapshots").all();
+      const jobsBefore = database.sqlite.query("SELECT * FROM review_jobs").all();
+      const requestsBefore = repositories.listOpenReviewRequests(repository.id);
+      let reads = 0;
+      const gateway = nativeGateway({
+        verifyUser: async () => ({ login: "reviewer" }),
+        listOpenPullRequests: async () => [],
+        getPullRequest: async () => {
+          if (++reads === 1) {
+            started.resolve();
+            await release.promise;
+          }
+          return pullRequest;
+        },
+        getPullRequestChecks: (async (_pr, _expected, onHeadRead) => {
+          onHeadRead?.("e".repeat(40));
+          throw new Error("nested head drift");
+        }) satisfies GhGateway["getPullRequestChecks"],
+        getCoherentPullRequestObservation: (async (pr, expected, observe, _base, onHeadRead) => {
+          onHeadRead?.(headSha);
+          if (source === "checks") await observe(pr, expected);
+          else onHeadRead?.("e".repeat(40));
+          throw new Error("nested head drift");
+        }) satisfies NonNullable<GhGateway["getCoherentPullRequestObservation"]>,
+      } as unknown as GhGateway);
+      const control = await createProductionControlRuntime({
+        config: { providers: { github: {} } },
+        repositories,
+        environment: { PARANG_GITHUB_USER_TOKEN: "token" },
+        seams: { gateway },
+      });
+      const authority = repositories.captureWaitingMergeabilityAuthority(repository.id, 7, headSha);
+      if (!authority) throw new Error("expected waiting display authority");
+      ordinary = control.refreshWaitingMergeability!(configured, authority);
+      await started.promise;
+      await expect(
+        dispatchDaemonWebhook(repositories, control, {
+          deliveryId: `nested-drift-${source}`,
+          event: "pull_request",
+          payload: {
+            action: "synchronize",
+            number: 7,
+            repository: { full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
+            pull_request: { number: 7, head: { sha: headSha }, base: { sha: baseSha } },
+          },
+        } as never),
+      ).rejects.toThrow("nested head drift");
+      release.resolve();
+      await ordinary;
+      expect(
+        database.sqlite
+          .query(
+            "SELECT 1 FROM dashboard_current_heads WHERE repository_id=? AND pull_request_number=7 AND confirmed_at IS NOT NULL AND committed_generation=generation AND head_sha=?",
+          )
+          .get(repository.id, headSha),
+      ).toBeNull();
+      expect(repositories.dashboardStatus().cards.find((item) => item.pullRequestNumber === 7)?.kind).not.toBe(
+        "CI_BLOCKED",
+      );
+      expect(database.sqlite.query("SELECT * FROM ci_snapshots").all()).toEqual(ciBefore);
+      expect(database.sqlite.query("SELECT * FROM review_jobs").all()).toEqual(jobsBefore);
+      expect(repositories.listOpenReviewRequests(repository.id)).toEqual(requestsBefore);
+    } finally {
+      release.resolve();
+      if (ordinary) await ordinary.catch(() => {});
+      database.close();
+    }
+  });
+
+test("edited assignment revalidation revokes a confirmed head after authenticated drift", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    markLocalReady(repositories);
+    const configured = { ...repository, requirePassedCi: true, githubHost: "github.com", useWebhook: true };
+    repositories.upsertRepository(configured);
+    const requestedAt = new Date().toISOString();
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha,
+      source: "poll",
+      requestAuthority: "assignment",
+      requestedAt,
+      requestEpoch: requestedAt,
+    });
+    repositories.recordCiSnapshot(repository.id, 7, headSha, "FAILED", undefined, false, undefined, {
+      ...configured,
+      displayCiObservedAt: new Date().toISOString(),
+    });
+    const generation = repositories.captureDashboardHeadRead(repository.id, 7);
+    expect(repositories.commitDashboardHeadRead(repository.id, 7, generation, headSha)).toBeTrue();
+    expect(repositories.dashboardStatus().cards.find((item) => item.pullRequestNumber === 7)).toMatchObject({
+      kind: "CI_BLOCKED",
+    });
+    const ciBefore = database.sqlite.query("SELECT * FROM ci_snapshots").all();
+    const jobsBefore = database.sqlite.query("SELECT * FROM review_jobs").all();
+    const requestsBefore = repositories.listOpenReviewRequests(repository.id);
+    let reads = 0;
+    const gateway = nativeGateway({
+      verifyUser: async () => ({ login: "reviewer" }),
+      listOpenPullRequests: async () => [{ number: 7, headSha, baseSha, requestedReviewers: ["reviewer"] }],
+      getPullRequestReviewRequests: async () => [{ login: "reviewer", requestedAt }],
+      getPullRequestReviews: async () => [],
+      getPullRequest: async () => ({
+        ...pullRequest,
+        requestedReviewers: ["reviewer"],
+        headRefOid: ++reads === 3 ? "e".repeat(40) : headSha,
+      }),
+      getCoherentPullRequestObservation: async () => ({
+        pullRequest,
+        checks: [],
+        description: createDescriptionObservationV1(pullRequest),
+      }),
+    } as unknown as GhGateway);
+    const control = await createProductionControlRuntime({
+      config: { providers: { github: {} } },
+      repositories,
+      environment: { PARANG_GITHUB_USER_TOKEN: "token" },
+      seams: { gateway },
+    });
+    await dispatchDaemonWebhook(repositories, control, {
+      deliveryId: "edited-assignment-drift",
+      event: "pull_request",
+      payload: {
+        action: "edited",
+        number: 7,
+        repository: { full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
+        pull_request: { number: 7, head: { sha: headSha }, base: { sha: baseSha } },
+      },
+    } as never);
+    expect(reads).toBe(3);
+    expect(repositories.dashboardStatus().cards.find((item) => item.pullRequestNumber === 7)?.kind).not.toBe(
+      "CI_BLOCKED",
+    );
+    expect(database.sqlite.query("SELECT * FROM ci_snapshots").all()).toEqual(ciBefore);
+    expect(database.sqlite.query("SELECT * FROM review_jobs").all()).toEqual(jobsBefore);
+    expect(repositories.listOpenReviewRequests(repository.id)).toEqual(requestsBefore);
+  } finally {
+    database.close();
+  }
+});
+
+test("one accepted deferred read batch settles only its latest observed head", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    markLocalReady(repositories);
+    const configured = { ...repository, githubHost: "github.com" };
+    repositories.upsertRepository(configured);
+    const generation = repositories.captureDashboardHeadRead(repository.id, 7);
+    expect(repositories.commitDashboardHeadRead(repository.id, 7, generation, headSha)).toBeTrue();
+    let currentHead = headSha;
+    const gateway = nativeGateway({
+      verifyUser: async () => ({ login: "reviewer" }),
+      getPullRequest: async () => ({ ...pullRequest, headRefOid: currentHead }),
+      getCoherentPullRequestObservation: async () => ({
+        pullRequest: { ...pullRequest, headRefOid: currentHead },
+        checks: [],
+        description: createDescriptionObservationV1(pullRequest),
+      }),
+    } as unknown as GhGateway);
+    const runtime = await createProductionControlRuntime({
+      config: { providers: { github: {} } },
+      repositories,
+      environment: { PARANG_GITHUB_USER_TOKEN: "token" },
+      seams: { gateway },
+    });
+    const effects: Array<() => void> = [];
+    const deferEffect = (effect: () => void) => effects.push(effect);
+    await runtime.refreshCi(configured, 7, headSha, false, { readOnly: true, deferEffect });
+    currentHead = "b".repeat(40);
+    await runtime.refreshCi(configured, 7, headSha, false, { readOnly: true, deferEffect });
+    // A newer rejected claim has its own buffer and must not suppress this batch.
+    const rejectedEffects: Array<() => void> = [];
+    currentHead = headSha;
+    await runtime.refreshCi(configured, 7, headSha, false, {
+      readOnly: true,
+      deferEffect: (effect) => rejectedEffects.push(effect),
+    });
+    expect(rejectedEffects.length).toBeGreaterThan(0);
+    for (const effect of effects) effect();
+    expect(
+      database.sqlite
+        .query("SELECT confirmed_at FROM dashboard_current_heads WHERE repository_id = ? AND pull_request_number = 7")
+        .get(repository.id),
+    ).toEqual({ confirmed_at: null });
+  } finally {
+    database.close();
+  }
+});

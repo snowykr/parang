@@ -208,7 +208,7 @@ function overviewCardBadge(item) {
       if (ci?.ciApprovalWaiting === true && ci.policyCurrent === true && ci.status === 'PENDING') {
         return ['CI APPROVAL WAITING', 'neutral'];
       }
-      if (item.gate.kind === 'CI_RUNNING') return ['CI in progress', 'warn'];
+      if (item.gate.kind === 'CI_RUNNING' || (ci?.policyCurrent === true && ci.running === true)) return ['CI in progress', 'warn'];
       if (!ci) return item.ciBypass === true ? ['Ready', 'ok'] : ['Review requested', 'neutral'];
       if (ci.policyCurrent !== true) return ['Review requested', 'neutral'];
       if (ci.requirePassedCi && ci.status !== 'PASSED') {

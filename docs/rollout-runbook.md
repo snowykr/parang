@@ -1,5 +1,9 @@
 # Parang service rollout and recovery
 
+## Dashboard display cache (schema 115)
+
+The service account needs a writable directory beside the controller database. The hidden `.<SHA-256 of database path>.dashboard-heads` directory holds per-PR display epochs and confirmation revocation markers, not review or publication authority. Obsolete confirmation markers are pruned on subsequent fenced reads and revocations; projection checks the active confirmation through an independent read-only connection, reused for the lifetime of each database owner with a fresh autocommit query for each check, so an older WAL snapshot cannot revive revoked or pruned evidence. Cleanup is best-effort for the touched PR only and requires the database and directory to remain accessible. If the read-only connection fails to open, that owner withholds confirmations until it is restarted. Stop all database users before upgrading to this marker cleanup protocol. With **all database users stopped**, the entire cache for that database may be discarded. Do not remove individual markers or restore an old cache alongside a newer database. Missing epochs suppress failure and conflict badges until fresh authenticated reads confirm the current heads.
+
 ## Service setup
 
 Create the dedicated `parang` account (not covered here), then install the unit
@@ -2077,7 +2081,7 @@ Schema 100 adds `pull_request_mergeability_display_v1`, a purpose-specific displ
 observation/tombstone with its own cursor CAS, separate from the CI snapshot cursor.
 It does not rewrite CI evidence or add an admission or execution gate. A fresh final
 authenticated positive `CONFLICTING` read for the exact head/base may give a waiting
-PR one accessible red **Queued / CONFLICTING** card, retaining existing action
+PR one accessible red **Inactive / CONFLICTING** card, retaining existing action
 controls but omitting explanatory and secondary CI-status text. CI fields remain
 in the status data. Running, completed, BLOCKED and publication states take precedence; a
 queued job's public state remains `QUEUED`. Normal review coverage, publication
