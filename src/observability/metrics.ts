@@ -122,7 +122,7 @@ export class ControlPlaneMetrics {
   queue(depth: number): void {
     this.registry.gauge("parang_queue_depth", "Durable review queue depth", depth);
   }
-  ingress(outcome: "accepted" | "live" | "duplicate" | "stale" | "closed" | "publication_unresolved"): void {
+  ingress(outcome: "accepted" | "live" | "duplicate" | "stale" | "closed" | "publication_unresolved" | "paused"): void {
     this.registry.counter("parang_ingress_total", "Review ingress outcomes", { outcome });
   }
   finalObservation(status: "pending" | "passed" | "failed" | "cancelled"): void {

@@ -2067,6 +2067,41 @@ const descriptionEditOutcomes = (database: ParangDatabase) =>
 const elapseAutoSelfRetry = (database: ParangDatabase) =>
   database.sqlite.exec("UPDATE review_jobs SET retry_not_before = '2000-01-01T00:00:00.000Z' WHERE state = 'QUEUED'");
 
+test.each(["replaced", "expired"] as const)("#160 stale edit writes no audit after its claim is %s", async (mode) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    markLocalReady(repositories);
+    const harness = await autoSelfDescriptionEditHarness(database, repositories);
+    await admitAutoSelfD0(repositories, harness);
+    const older = await harness.startPausedEdited();
+    harness.live.body = "D1 description";
+    await harness.dispatchEdited();
+    await deferD1AndSwitchOff(repositories, harness, "hidden");
+    const before = autoSelfEditState(database);
+    const audit = descriptionEditOutcomes(database);
+    if (mode === "replaced")
+      database.sqlite
+        .query("UPDATE webhook_deliveries SET claim_token = ? WHERE delivery_id = ?")
+        .run("successor", "edited-1");
+    else
+      database.sqlite
+        .query("UPDATE webhook_deliveries SET claim_expires_at = ? WHERE delivery_id = ?")
+        .run("2000-01-01T00:00:00.000Z", "edited-1");
+    older.release();
+    await expect(older.handler).rejects.toThrow();
+    expect(autoSelfEditState(database)).toEqual(before);
+    expect(descriptionEditOutcomes(database)).toEqual(audit);
+    expect(
+      database.sqlite
+        .query<{ state: string }, [string]>("SELECT state FROM webhook_deliveries WHERE delivery_id = ?")
+        .get("edited-1")?.state,
+    ).toBe("CLAIMED");
+  } finally {
+    database.close();
+  }
+});
+
 for (const visibility of ["visible", "hidden"] as const) {
   test(`#160: an in-flight older description observation cannot cancel a newer deferred auto-self job after OFF (${visibility} request)`, async () => {
     const database = new ParangDatabase(":memory:");
@@ -9996,7 +10031,8 @@ for (const outcome of [
           outcome === "shutdown-no-operation" ||
           outcome.startsWith("abort-distinct-error") ||
           outcome.startsWith("abort-overflow");
-        const abortModel = outcome.startsWith("abort-") || outcome === "shutdown-result" || outcome === "shutdown-no-operation";
+        const abortModel =
+          outcome.startsWith("abort-") || outcome === "shutdown-result" || outcome === "shutdown-no-operation";
         const modelReady = join(root, "model-ready");
         let sessionStarts = 0;
         let heldPreflight = false;
@@ -10147,12 +10183,27 @@ for (const outcome of [
           // no operator requeue operation is created.
           await stop();
           expect(repositories.getEnvironmentRequeue("publication-winner")).toBeNull();
-          expect(database.sqlite.query("SELECT state,completion_code FROM review_jobs WHERE id=?").get(original.id)).toEqual({ state: "QUEUED", completion_code: null });
-          expect(database.sqlite.query("SELECT state,outcome_code FROM review_runs WHERE job_id=?").get(original.id)).toEqual({ state: "CANCELLED", outcome_code: "claim_cancelled" });
-          expect(database.sqlite.query("SELECT state FROM local_command_attempts_v1 WHERE job_id=?").get(original.id)).toEqual({ state: "CLOSED" });
-          expect(database.sqlite.query("SELECT state FROM local_command_executions_v1 WHERE state='DRAINED'").all().length).toBeGreaterThan(0);
-          expect(database.sqlite.query("SELECT state FROM controller_worktree_executions_v1 WHERE state='DRAINED'").all().length).toBeGreaterThan(0);
-          expect(database.sqlite.query("SELECT state FROM controller_worktree_executions_v1 WHERE state NOT IN ('DRAINED','NOT_STARTED')").all()).toEqual([]);
+          expect(
+            database.sqlite.query("SELECT state,completion_code FROM review_jobs WHERE id=?").get(original.id),
+          ).toEqual({ state: "QUEUED", completion_code: null });
+          expect(
+            database.sqlite.query("SELECT state,outcome_code FROM review_runs WHERE job_id=?").get(original.id),
+          ).toEqual({ state: "CANCELLED", outcome_code: "claim_cancelled" });
+          expect(
+            database.sqlite.query("SELECT state FROM local_command_attempts_v1 WHERE job_id=?").get(original.id),
+          ).toEqual({ state: "CLOSED" });
+          expect(
+            database.sqlite.query("SELECT state FROM local_command_executions_v1 WHERE state='DRAINED'").all().length,
+          ).toBeGreaterThan(0);
+          expect(
+            database.sqlite.query("SELECT state FROM controller_worktree_executions_v1 WHERE state='DRAINED'").all()
+              .length,
+          ).toBeGreaterThan(0);
+          expect(
+            database.sqlite
+              .query("SELECT state FROM controller_worktree_executions_v1 WHERE state NOT IN ('DRAINED','NOT_STARTED')")
+              .all(),
+          ).toEqual([]);
           expect(repositories.computeEnvironments.get("local")).toMatchObject({ running: 0, reserved: 0 });
           expect(database.sqlite.query("SELECT * FROM action_reservations").all()).toEqual([]);
           expect(posts).toEqual([]);
@@ -10775,6 +10826,7 @@ const runner = createSupervisedCommandRunner(lock.fd, request => {
   if (request.command === "git" && request.args[0] === "remote" && request.args[1] === "add")
     return { ...request, args: [...request.args.slice(0, 3), c.remote] };
   if (request.command.endsWith("bwrap")) {
+    require("node:fs").writeFileSync(join(c.root, "model-started"), "started");
     launched = true;
     return { ...request, command: process.execPath, args: ["-e", ${JSON.stringify(`await Bun.stdin.text(); const { sendReviewTerminalAnalysis } = await import(${JSON.stringify(moduleUrl("../src/runtime/review-terminal-handoff.ts"))}); await sendReviewTerminalAnalysis(process.env.PARANG_REVIEW_TERMINAL_SOCKET, ${JSON.stringify(analysisOutput({ headSha: firstHead, baseSha: firstHead }))}); process.stdout.write(${JSON.stringify(analysisOutput({ headSha: firstHead, baseSha: firstHead }))});`)}] };
   }
@@ -10975,6 +11027,20 @@ await new Promise(() => {});
             database.sqlite.query("SELECT state FROM local_command_executions_v1 WHERE state='DRAINED'").all().length,
           ).toBeGreaterThan(1);
           if (outcome === "drained-admission") {
+            expect(
+              database.sqlite
+                .query("SELECT state FROM local_command_executions_v1 WHERE claim_token=? AND job_id=?")
+                .all(originalClaim, original.id).length,
+            ).toBeGreaterThan(0);
+            expect(
+              database.sqlite
+                .query(
+                  "SELECT * FROM local_command_executions_v1 WHERE claim_token=? AND (job_id<>? OR state NOT IN ('DRAINED','NOT_STARTED'))",
+                )
+                .all(originalClaim, original.id),
+            ).toEqual([]);
+            expect(fs.existsSync(join(root, "model-started"))).toBeFalse();
+            expect(fs.existsSync(join(root, "post-count"))).toBeFalse();
             expect(database.sqlite.query("SELECT * FROM controller_worktree_custody_v1").all()).toEqual([]);
           } else {
             expect(
@@ -11003,10 +11069,8 @@ await new Promise(() => {});
           expect(repositories.getEnvironmentRequeue("restart-winner")?.items[0]?.state).toBe("checking");
           lock();
           lock = undefined;
-          // Before this preflight barrier the model's terminal socket has
-          // already acknowledged its result. That RESULT forbids replay, but
-          // the killed worker did not close gateway admission; even with the
-          // supervised children drained, restart must retain the physical fence.
+          // Worktree cases have an acknowledged RESULT; the admission case
+          // has not reached controller custody or started a result producer.
           expect(
             database.sqlite.query("SELECT state FROM local_result_handoffs_v1 WHERE job_id=?").get(original.id),
           ).toEqual({ state: outcome === "drained-admission" ? "OPEN" : "RESULT" });
@@ -11014,6 +11078,54 @@ await new Promise(() => {});
             database.sqlite.query("SELECT state FROM local_command_attempts_v1 WHERE job_id=?").get(original.id),
           ).toEqual({ state: "OPEN" });
           await runRestartRecoveryStartup(root, databasePath);
+          if (outcome === "drained-admission") {
+            expect(repositories.getEnvironmentRequeue("restart-winner")?.items[0]?.state).toBe("requeued");
+            expect(repositories.computeEnvironments.get("local")).toMatchObject({
+              enabled: false,
+              running: 0,
+              reserved: 0,
+            });
+            expect(
+              database.sqlite
+                .query("SELECT state FROM local_command_attempts_v1 WHERE claim_token=?")
+                .get(originalClaim),
+            ).toEqual({ state: "CLOSED" });
+            expect(
+              database.sqlite
+                .query("SELECT state FROM local_result_handoffs_v1 WHERE claim_token=?")
+                .get(originalClaim),
+            ).toEqual({ state: "CLOSED_NO_RESULT" });
+            expect(database.sqlite.query("SELECT state FROM review_runs WHERE id=?").get(originalClaim)).toEqual({
+              state: "CANCELLED",
+            });
+            expect(
+              database.sqlite
+                .query("SELECT state FROM compute_environment_reservations WHERE claim_token=?")
+                .get(originalClaim),
+            ).toEqual({ state: "RELEASED" });
+            expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(original.id)).toEqual({
+              state: "QUEUED",
+            });
+            expect(fs.existsSync(join(root, "post-count"))).toBeFalse();
+            await runRestartRecoveryStartup(root, databasePath);
+            expect(
+              repositories.beginEnvironmentRequeue("restart-winner", "local", revision, targets).items[0]?.state,
+            ).toBe("requeued");
+            expect(repositories.reserveLocalExecution(original.id, originalClaim, "a".repeat(64))).toBeFalse();
+            expect(repositories.registerLocalCommandCustody(original.id, originalClaim)).toBeFalse();
+            expect(() => repositories.beginLocalCommandCustody(original.id, originalClaim)).toThrow();
+            expect(repositories.openLocalResultHandoff(original.id, originalClaim)).toBeFalse();
+            expect(repositories.recordLocalResult(original.id, originalClaim)).toBeFalse();
+            const disabled = repositories.computeEnvironments.get("local")!;
+            repositories.computeEnvironments.update("local", disabled.revision, { enabled: true });
+            markLocalReady(repositories);
+            expect(repositories.claimNextReviewJob()).toMatchObject({ id: original.id });
+            expect(repositories.claimNextReviewJob()).toBeNull();
+            expect(
+              database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=? ORDER BY attempt").all(original.id),
+            ).toEqual([{ attempt: 1 }, { attempt: 2 }]);
+            return;
+          }
           expect(repositories.getEnvironmentRequeue("restart-winner")?.items[0]?.state).toBe("checking");
           expect(repositories.computeEnvironments.get("local")).toMatchObject({ running: 1 });
           expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(original.id)).toEqual({
@@ -11364,6 +11476,7 @@ interface HeadFirstAuthority {
   afterCoherentRead?: () => void;
   /** Runs after each plain live PR read has been answered. */
   afterPullRequestRead?: () => void;
+  afterVerifyUser?: () => Promise<void>;
   /** Live PR description body; the fixture body when absent. */
   body?: string;
   /** Reviews GitHub lists for the PR; none when absent. */
@@ -11407,6 +11520,7 @@ async function headFirstReviewHarness(
   const gateway = nativeGateway({
     verifyUser: async () => {
       if (authority.failLiveAuthority === true) publicationPreflight = true;
+      await authority.afterVerifyUser?.();
       return { login: "reviewer" };
     },
     getPullRequest: async () => {
@@ -11441,9 +11555,21 @@ async function headFirstReviewHarness(
     getPullRequestReviews: async () => authority.reviews ?? [],
     run: async (args: readonly string[], stdin?: string | Uint8Array) => {
       if (!args.includes("POST")) throw new Error(`unexpected gateway invocation: ${args.join(" ")}`);
-      const post = JSON.parse(String(stdin)) as HeadFirstPost;
-      posts.push(post);
-      authority.onPost?.(post);
+      const post: unknown = JSON.parse(String(stdin));
+      if (
+        typeof post !== "object" ||
+        post === null ||
+        !("event" in post) ||
+        typeof post.event !== "string" ||
+        !("commit_id" in post) ||
+        typeof post.commit_id !== "string" ||
+        !("body" in post) ||
+        typeof post.body !== "string"
+      )
+        throw new Error("review POST payload is missing event, commit_id, or body");
+      const payload = { event: post.event, commit_id: post.commit_id, body: post.body };
+      posts.push(payload);
+      authority.onPost?.(payload);
       return {
         exitCode: 0,
         stdout: JSON.stringify({ submitted_at: "2026-09-03T00:30:00.000Z" }),
@@ -11505,6 +11631,80 @@ async function admitHeadFirstAssignedJob(
   });
   return admitted.job;
 }
+
+test.each([
+  "after claim",
+  "during execution",
+] as const)("paused repository preserves claimed publication identity and event %s", async (pausePoint) => {
+  for (const event of ["APPROVE", "COMMENT"] as const) {
+    const results = [];
+    for (const paused of [false, true]) {
+      const database = new ParangDatabase(":memory:");
+      try {
+        const repositories = new Repositories(database);
+        markLocalReady(repositories);
+        const epoch = "2026-09-03T00:00:00.000Z";
+        const authority: HeadFirstAuthority = { headSha, requested: true, requestedAt: epoch };
+        const harness = await headFirstReviewHarness(repositories, authority, () => {
+          if (event === "COMMENT") {
+            authority.requested = false;
+            repositories.clearReviewRequest(repository.id, 7, "reviewer removed", headSha);
+          }
+          if (paused && pausePoint === "during execution") {
+            expect(repositories.setRepositoryManaged(repository.id, false, 0)).toMatchObject({ kind: "updated" });
+          }
+        });
+        const job = await admitHeadFirstAssignedJob(repositories, harness.control, epoch);
+        expect(
+          await runOneReview(repositories, async (claimed) => {
+            expect(claimed.id).toBe(job.id);
+            if (paused && pausePoint === "after claim") {
+              expect(repositories.setRepositoryManaged(repository.id, false, 0)).toMatchObject({ kind: "updated" });
+            }
+            return harness.runtime.executeReview(claimed);
+          }),
+        ).toBeTrue();
+        expect(harness.launches()).toBe(1);
+        expect(harness.posts).toHaveLength(1);
+        expect(harness.posts[0]).toMatchObject({ event, commit_id: headSha });
+        expect(
+          database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(job.id),
+        ).toEqual({
+          state: "COMPLETED",
+          completion_code: "completed_publication",
+        });
+        const intent = database.sqlite
+          .query<{ identity_digest: string; action_key: string; marker: string; state: string }, []>(
+            "SELECT identity_digest, action_key, marker, state FROM review_publication_intents",
+          )
+          .get();
+        expect(intent).not.toBeNull();
+        expect(intent!.state).toBe("CONFIRMED");
+        expect(harness.posts[0]!.body).toContain(intent!.marker);
+        expect(
+          database.sqlite
+            .query("SELECT identity_digest, action_key, publication_target, state FROM action_reservations")
+            .get(),
+        ).toMatchObject({
+          identity_digest: intent!.identity_digest,
+          action_key: intent!.action_key,
+          publication_target: event === "APPROVE" ? "formal_review" : "pr_comment",
+          state: "CONFIRMED",
+        });
+        results.push({
+          identityDigest: intent!.identity_digest,
+          actionKey: intent!.action_key,
+          marker: intent!.marker,
+          event: harness.posts[0]!.event,
+          commitId: harness.posts[0]!.commit_id,
+        });
+      } finally {
+        database.close();
+      }
+    }
+    expect(results[1]).toEqual(results[0]);
+  }
+});
 
 test("#73 head-first: a manual attempt admitted without a request publishes the same analysis formally once the reviewer is assigned", async () => {
   const database = new ParangDatabase(":memory:");
@@ -11960,6 +12160,108 @@ test("#73 head-first: typed coherent admission drift queues the latest head with
     expect(activeReviewJobs(database, repositories, repository.id)).toEqual([
       expect.objectContaining({ headSha: advancedHead, state: "QUEUED" }),
     ]);
+  } finally {
+    database.close();
+  }
+});
+
+test.each([false, true])("head-drift replacement admission respects withdrawal generation (%s)", async (withdraw) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    markLocalReady(repositories);
+    const epoch = "2026-09-03T00:00:00.000Z";
+    const advancedHead = "f".repeat(40);
+    const authority: HeadFirstAuthority = { headSha, requested: true, requestedAt: epoch };
+    const harness = await headFirstReviewHarness(repositories, authority);
+    await admitHeadFirstAssignedJob(repositories, harness.control, epoch);
+    authority.afterCoherentRead = () => {
+      delete authority.afterCoherentRead;
+      authority.headSha = advancedHead;
+      authority.afterPullRequestRead = () => {
+        delete authority.afterPullRequestRead;
+        if (withdraw) repositories.advanceAssignmentMutationGeneration(repository.id, 7);
+      };
+      throw new CoherentPullRequestObservationError("head_drift");
+    };
+    expect(await runOneReview(repositories, harness.runtime.executeReview)).toBeTrue();
+    expect(harness.posts).toEqual([]);
+    expect(activeReviewJobs(database, repositories, repository.id).some((job) => job.headSha === advancedHead)).toBe(
+      !withdraw,
+    );
+    expect(repositories.listOpenReviewRequests().some((request) => request.headSha === advancedHead)).toBe(!withdraw);
+  } finally {
+    database.close();
+  }
+});
+
+test.each([
+  "paused",
+  "pause-resume-during-read",
+] as const)("head-drift replacement discovery respects %s management revision", async (mode) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    markLocalReady(repositories);
+    const sealedEpoch = "2026-09-03T00:00:00.000Z";
+    const advancedHead = "f".repeat(40);
+    const authority: HeadFirstAuthority = { headSha, requested: true, requestedAt: sealedEpoch };
+    const harness = await headFirstReviewHarness(repositories, authority);
+    await admitHeadFirstAssignedJob(repositories, harness.control, sealedEpoch);
+    let staleCoherentReads = 0;
+    authority.afterCoherentRead = () => {
+      delete authority.afterCoherentRead;
+      authority.headSha = advancedHead;
+      if (mode === "paused") repositories.setRepositoryManaged(repository.id, false, 0);
+      else
+        authority.afterPullRequestRead = () => {
+          delete authority.afterPullRequestRead;
+          repositories.setRepositoryManaged(repository.id, false, 0);
+          repositories.setRepositoryManaged(repository.id, true, 1);
+          authority.afterCoherentRead = () => {
+            staleCoherentReads += 1;
+          };
+        };
+      throw new CoherentPullRequestObservationError("head_drift");
+    };
+    expect(await runOneReview(repositories, harness.runtime.executeReview)).toBeTrue();
+    expect(harness.posts).toEqual([]);
+    expect(staleCoherentReads).toBe(0);
+    expect(repositories.listOpenReviewRequests().some((request) => request.headSha === advancedHead)).toBeFalse();
+    expect(
+      database.sqlite.query("SELECT COUNT(*) AS count FROM review_jobs WHERE head_sha = ?").get(advancedHead),
+    ).toEqual({ count: 0 });
+  } finally {
+    database.close();
+  }
+});
+
+test.each([false, true])("head-drift identity read revoked by pause%s starts no later PR read", async (resume) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    markLocalReady(repositories);
+    const epoch = "2026-09-03T00:00:00.000Z";
+    const authority: HeadFirstAuthority = { headSha, requested: true, requestedAt: epoch };
+    const harness = await headFirstReviewHarness(repositories, authority);
+    await admitHeadFirstAssignedJob(repositories, harness.control, epoch);
+    let subsequentPullReads = 0;
+    authority.afterCoherentRead = () => {
+      delete authority.afterCoherentRead;
+      authority.headSha = "f".repeat(40);
+      authority.afterPullRequestRead = () => {
+        subsequentPullReads += 1;
+      };
+      authority.afterVerifyUser = async () => {
+        delete authority.afterVerifyUser;
+        repositories.setRepositoryManaged(repository.id, false, 0);
+        if (resume) repositories.setRepositoryManaged(repository.id, true, 1);
+      };
+      throw new CoherentPullRequestObservationError("head_drift");
+    };
+    expect(await runOneReview(repositories, harness.runtime.executeReview)).toBeTrue();
+    expect(subsequentPullReads).toBe(0);
+    expect(repositories.listOpenReviewRequests().some((request) => request.headSha === authority.headSha)).toBeFalse();
   } finally {
     database.close();
   }
@@ -12443,6 +12745,55 @@ const elapseReconciliationQuiescence = (database: ParangDatabase): void => {
     "UPDATE action_reservations SET updated_at = '2000-01-01T00:00:00.000Z' WHERE state IN ('AMBIGUOUS','RECONCILING')",
   );
 };
+
+test("paused repository reconciles an ambiguous landed publication without another POST", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    markLocalReady(repositories);
+    const requestedAt = "2026-09-03T00:00:00.000Z";
+    const harness = await unresolvedPostHarness(repositories, requestedAt);
+    await admitHeadFirstAssignedJob(repositories, harness.control, requestedAt);
+    expect(await harness.workerPass()).toBeTrue();
+    const ambiguous = unresolvedPostState(database);
+    expect(ambiguous.actions).toEqual(["AMBIGUOUS"]);
+    const identity = database.sqlite
+      .query("SELECT identity_digest, action_key, marker FROM review_publication_intents")
+      .get();
+    expect(repositories.setRepositoryManaged(repository.id, false, 0)).toMatchObject({ kind: "updated" });
+    harness.live.remoteReviews = [
+      {
+        id: 456,
+        body: harness.postedBodies[0],
+        user: { id: 101, login: "reviewer" },
+        state: "APPROVED",
+        commit_id: headSha,
+        submitted_at: "2026-09-03T00:20:00.000Z",
+      },
+    ];
+    elapseReconciliationQuiescence(database);
+    await harness.controlPass();
+    expect(harness.counts).toMatchObject({ launches: 1, posts: 1, reconciliationReads: 1 });
+    expect(unresolvedPostState(database)).toEqual({
+      jobs: [
+        {
+          state: "COMPLETED",
+          completion_code: "completed_publication",
+          evidence_epoch: ambiguous.jobs[0]!.evidence_epoch,
+        },
+      ],
+      actions: ["CONFIRMED"],
+    });
+    expect(
+      database.sqlite.query("SELECT identity_digest, action_key, marker FROM review_publication_intents").get(),
+    ).toEqual(identity);
+    await harness.controlPass();
+    expect(await harness.workerPass()).toBeFalse();
+    expect(harness.counts).toMatchObject({ launches: 1, posts: 1 });
+  } finally {
+    database.close();
+  }
+});
 
 test.each([
   "MATCH",

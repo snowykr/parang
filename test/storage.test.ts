@@ -23,6 +23,7 @@ import {
   publicationDescriptionIdentityIsCurrent,
   publicationIdentityDigestV2,
   publicationMarkerV2,
+  RepositoryPausedError,
   ReviewIngressPayloadConflictError,
 } from "../src/storage/repository-types.js";
 import { migrations, SCHEMA_VERSION } from "../src/storage/schema.js";
@@ -867,6 +868,168 @@ test("unknown local result requires closed producer and exact physical drain and
   }
 });
 
+test("operator acknowledgement admits exactly one physically drained unknown-result retry", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    setLocalLaneLimit(repositories, 1);
+    repositories.upsertRepository({ ...repository, enabled: true, githubHost: "github.com", requirePassedCi: false });
+    repositories.recordCiAndEnqueue(repository.id, 7, "a".repeat(40), "PASSED", undefined, reviewIdentity);
+    const job = repositories.claimNextReviewJob();
+    if (!job?.claimToken || !job.evidenceEpoch) throw new Error("expected exact claim");
+    expect(repositories.registerLocalCommandCustody(job.id, job.claimToken)).toBeTrue();
+    expect(repositories.openLocalResultHandoff(job.id, job.claimToken)).toBeTrue();
+    const command = repositories.beginLocalCommandCustody(job.id, job.claimToken);
+    const custody = {
+      workspaceRoot: "/tmp/unknown-ack",
+      checkoutName: "checkout",
+      jobId: job.id,
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha: job.headSha,
+      baseSha: job.baseSha,
+      markerDigest: "a".repeat(64),
+      claimToken: job.claimToken,
+      evidenceEpoch: job.evidenceEpoch,
+    };
+    repositories.controllerWorktrees.reserve(custody);
+    const execution = repositories.controllerWorktrees.beginExecution(custody);
+    database.sqlite.query("UPDATE compute_environments SET enabled=0,revision=revision+1 WHERE id='local'").run();
+    const target = { jobId: job.id, attempt: 1, pullRequestNumber: 7 };
+    repositories.beginEnvironmentRequeue(
+      "unknown-ack",
+      "local",
+      repositories.computeEnvironments.get("local")!.revision,
+      [target],
+    );
+    expect(repositories.closeLocalCommandCustody(job.id, job.claimToken)).toBeTrue();
+    database.sqlite.query("UPDATE local_command_executions_v1 SET state='DRAINED' WHERE id=?").run(command);
+    expect(repositories.closeLocalResultUnknown(job.id, job.claimToken)).toBeTrue();
+    database.sqlite.query("UPDATE controller_worktree_executions_v1 SET state='DRAINED' WHERE id=?").run(execution);
+    const proof = {
+      kind: "local_supervisor_drained" as const,
+      resultObserved: false,
+      jobId: job.id,
+      claimToken: job.claimToken,
+      workspaceRoot: custody.workspaceRoot,
+      checkoutName: custody.checkoutName,
+    };
+    expect(repositories.settleEnvironmentRequeue("unknown-ack", target, proof)?.items[0]).toMatchObject({
+      state: "excluded",
+      reason: "result_unknown",
+    });
+    expect(
+      database.sqlite.query("SELECT state,completion_code,claim_token FROM review_jobs WHERE id=?").get(job.id),
+    ).toEqual({ state: "FAILED", completion_code: "result_unknown", claim_token: null });
+    expect(
+      database.sqlite.query("SELECT state FROM local_result_handoffs_v1 WHERE claim_token=?").get(job.claimToken),
+    ).toEqual({ state: "CLOSED_UNKNOWN" });
+    const hold = database.sqlite
+      .query("SELECT * FROM local_unknown_result_holds_v1 WHERE claim_token=?")
+      .get(job.claimToken);
+    expect(hold).not.toBeNull();
+    const claimToken = job.claimToken;
+    if (!claimToken) throw new Error("Missing original claim");
+    const active = () =>
+      database.sqlite.query("SELECT * FROM active_local_unknown_result_holds_v1 WHERE claim_token=?").get(claimToken);
+    const acknowledgements = () =>
+      database.sqlite
+        .query("SELECT * FROM local_unknown_result_acknowledgements_v1 WHERE claim_token=?")
+        .all(claimToken);
+    const snapshot = recordCurrentCiSnapshot(repositories, repository.id, 7, job.headSha, "PASSED");
+    const enqueue = () =>
+      repositories.enqueueReviewForPassedHead(
+        repository.id,
+        7,
+        job.headSha,
+        { ...reviewIdentity, requestEpoch: new Date().toISOString() },
+        snapshot,
+        true,
+        100,
+        "manual",
+      );
+    const exact = { headSha: job.headSha, attempt: 1 };
+    const assertHeld = () => {
+      expect(active()).toEqual(hold);
+      expect(acknowledgements()).toEqual([]);
+    };
+    expect(repositories.retryOperatorReview(job.id, undefined, job.headSha, enqueue)).toBe("blocked_stale");
+    assertHeld();
+    expect(
+      repositories.retryOperatorReview(job.id, undefined, job.headSha, enqueue, undefined, { ...exact, attempt: 2 }),
+    ).toBe("blocked_stale");
+    assertHeld();
+    expect(
+      repositories.retryOperatorReview(job.id, undefined, job.headSha, enqueue, undefined, {
+        ...exact,
+        headSha: "b".repeat(40),
+      }),
+    ).toBe("blocked_head_changed");
+    assertHeld();
+    expect(repositories.setRepositoryManaged(repository.id, false, 0).kind).toBe("updated");
+    expect(repositories.retryOperatorReview(job.id, undefined, job.headSha, enqueue, undefined, exact)).toBe("paused");
+    assertHeld();
+    expect(repositories.setRepositoryManaged(repository.id, true, 1).kind).toBe("updated");
+    expect(
+      repositories.retryOperatorReview(
+        job.id,
+        undefined,
+        job.headSha,
+        () => {
+          expect(enqueue()?.state).toBe("QUEUED");
+          return null;
+        },
+        undefined,
+        exact,
+      ),
+    ).toBe("blocked_stale");
+    assertHeld();
+    expect(database.sqlite.query("SELECT state,completion_code FROM review_jobs WHERE id=?").get(job.id)).toEqual({
+      state: "FAILED",
+      completion_code: "result_unknown",
+    });
+    expect(repositories.retryOperatorReview(job.id, undefined, job.headSha, enqueue, undefined, exact)).toBe(
+      "requeued",
+    );
+    expect(active()).toBeNull();
+    expect(
+      database.sqlite.query("SELECT * FROM local_unknown_result_holds_v1 WHERE claim_token=?").get(job.claimToken),
+    ).toEqual(hold);
+    expect(acknowledgements()).toHaveLength(1);
+    const acknowledgement = acknowledgements()[0];
+    expect(acknowledgement).toMatchObject({ claim_token: job.claimToken });
+    expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(job.id)).toEqual({ state: "QUEUED" });
+    expect(repositories.retryOperatorReview(job.id, undefined, job.headSha, enqueue, undefined, exact)).toBe(
+      "terminal",
+    );
+    expect(acknowledgements()).toEqual([acknowledgement]);
+    expect(() =>
+      database.sqlite
+        .query("UPDATE local_unknown_result_holds_v1 SET head_sha=? WHERE claim_token=?")
+        .run("b".repeat(40), claimToken),
+    ).toThrow();
+    expect(() =>
+      database.sqlite.query("DELETE FROM local_unknown_result_holds_v1 WHERE claim_token=?").run(claimToken),
+    ).toThrow();
+    expect(() =>
+      database.sqlite
+        .query("UPDATE local_unknown_result_acknowledgements_v1 SET acknowledged_at=? WHERE claim_token=?")
+        .run("changed", claimToken),
+    ).toThrow();
+    expect(() =>
+      database.sqlite.query("DELETE FROM local_unknown_result_acknowledgements_v1 WHERE claim_token=?").run(claimToken),
+    ).toThrow();
+    expect(() =>
+      database.sqlite
+        .query("INSERT OR REPLACE INTO local_unknown_result_acknowledgements_v1 VALUES (?,?)")
+        .run(claimToken, "changed"),
+    ).toThrow();
+    expect(acknowledgements()).toEqual([acknowledgement]);
+  } finally {
+    database.close();
+  }
+});
+
 test("unknown-result hold skips an already queued same-head changed-base job without starving another PR", () => {
   const database = new ParangDatabase(":memory:");
   try {
@@ -1249,6 +1412,141 @@ class DisplayTriggerRepositories extends Repositories {
     return this.cancelLiveReviewJob(jobId, "fixture_superseded");
   }
 }
+
+test("management CAS persists across connections and parks claims without changing policy", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "parang-management-"));
+  const path = join(directory, "state.sqlite");
+  const database = new ParangDatabase(path);
+  const second = new ParangDatabase(path);
+  try {
+    const repositories = new Repositories(database);
+    const other = new Repositories(second);
+    setLocalLaneLimit(repositories, 2);
+    repositories.upsertRepository({ ...repository, enabled: true, useWebhook: true, requirePassedCi: false });
+    repositories.upsertRepository({
+      ...repository,
+      id: "repo-2",
+      externalId: "456",
+      enabled: true,
+      requirePassedCi: false,
+    });
+    expect(other.getRepository(repository.id)).toMatchObject({ managed: true, managementRevision: 0 });
+    const enqueue = (id: string, number: number, priority: number) =>
+      repositories.recordCiAndEnqueue(
+        id,
+        number,
+        "a".repeat(40),
+        "PASSED",
+        undefined,
+        reviewIdentity,
+        false,
+        false,
+        priority,
+        undefined,
+        undefined,
+        "manual",
+      );
+    expect(enqueue(repository.id, 1, 10)).not.toBeNull();
+    expect(enqueue("repo-2", 2, 0)).not.toBeNull();
+    expect(repositories.setRepositoryManaged(repository.id, false, 0)).toEqual({
+      kind: "updated",
+      managed: false,
+      revision: 1,
+    });
+    expect(other.setRepositoryManaged(repository.id, true, 0)).toEqual({
+      kind: "conflict",
+      managed: false,
+      revision: 1,
+    });
+    expect(other.setRepositoryManaged("missing", true, 0)).toEqual({ kind: "not_found" });
+    expect(other.getRepository(repository.id)).toMatchObject({
+      enabled: true,
+      useWebhook: true,
+      managed: false,
+      managementRevision: 1,
+    });
+    expect(other.claimNextReviewJob()?.repositoryId).toBe("repo-2");
+    expect(other.claimNextReviewJob()).toBeNull();
+    expect(other.setRepositoryManaged(repository.id, true, 1)).toEqual({ kind: "updated", managed: true, revision: 2 });
+    expect(repositories.claimNextReviewJob()?.repositoryId).toBe(repository.id);
+  } finally {
+    second.close();
+    database.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("paused admission and notice authorization refuse before writes", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({ ...repository, enabled: true });
+    const queued = repositories.recordCiAndEnqueue(
+      repository.id,
+      7,
+      "a".repeat(40),
+      "PASSED",
+      undefined,
+      reviewIdentity,
+    );
+    if (!queued) throw new Error("expected queued review");
+    const entry = {
+      kind: "merge_conflict" as const,
+      headSha: "a".repeat(40),
+      baseSha: "b".repeat(40),
+      observedAt: new Date().toISOString(),
+    };
+    const notice = repositories.createPullRequestNotice(repository.id, 7, entry);
+    if (!notice) throw new Error("expected pending notice");
+    expect(repositories.setRepositoryManaged(repository.id, false, 0).kind).toBe("updated");
+    const snapshots = database.sqlite.query("SELECT COUNT(*) AS count FROM ci_snapshots").get();
+    expect(() =>
+      repositories.recordCiAndEnqueue(repository.id, 8, "a".repeat(40), "PASSED", undefined, reviewIdentity),
+    ).toThrow(RepositoryPausedError);
+    expect(() => repositories.enqueueReviewForPassedHead(repository.id, 8, "a".repeat(40), reviewIdentity)).toThrow(
+      RepositoryPausedError,
+    );
+    expect(
+      repositories.recordCiObservationWithAuthority({
+        repositoryId: repository.id,
+        pullRequestNumber: 8,
+        headSha: "a".repeat(40),
+        status: "PASSED",
+        identity: reviewIdentity,
+      }),
+    ).toEqual({ job: null, paused: true });
+    expect(database.sqlite.query("SELECT COUNT(*) AS count FROM ci_snapshots").get()).toEqual(snapshots);
+    let called = false;
+    expect(
+      repositories.retryOperatorReview(queued.id, undefined, "a".repeat(40), () => {
+        called = true;
+        return null;
+      }),
+    ).toBe("paused");
+    expect(called).toBeFalse();
+    expect(repositories.createPullRequestNotice(repository.id, 8, entry)).toBeUndefined();
+    expect(repositories.beginPullRequestNoticePost(notice.id, "1", () => [entry])).toBeUndefined();
+    repositories.abandonPullRequestNotice(notice.id, "not_due");
+    expect(database.sqlite.query("SELECT state FROM pull_request_notices_v1 WHERE id = ?").get(notice.id)).toEqual({
+      state: "PENDING",
+    });
+    expect(
+      repositories.reconcileAutomaticDescriptionEdit({
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha: "a".repeat(40),
+        baseSha: reviewIdentity.baseSha,
+        requestAuthority: "assignment",
+        requestEpoch: "epoch",
+        status: "PASSED",
+        observedDescriptionDigest: "d".repeat(64),
+        projectionDigest: "e".repeat(64),
+      }),
+    ).toEqual({ outcome: "paused" });
+  } finally {
+    database.close();
+  }
+});
 
 for (const count of [0, 1, 3]) {
   test(`schema100 recovery counts exactly ${count} expired jobs and reservations despite display invalidation`, () => {
@@ -4812,6 +5110,8 @@ test("repository CI policy persists and permits a failing exact head without rev
         ...repository,
         enabled: true,
         listed: true,
+        managed: true,
+        managementRevision: 0,
         prNotices: true,
         useWebhook: false,
         ciSource: "rest_check_runs",
@@ -4923,9 +5223,11 @@ test("contiguous storage migrations preserve existing repositories", async () =>
     expect(legacy.query("PRAGMA foreign_key_check").all()).toEqual([]);
     legacy.close();
     const migrated = new ParangDatabase(path);
-    expect(migrated.sqlite.query("SELECT * FROM repositories WHERE id = ?").get(repository.id)).toEqual(
-      repositoryBefore,
-    );
+    expect(migrated.sqlite.query("SELECT * FROM repositories WHERE id = ?").get(repository.id)).toEqual({
+      ...(repositoryBefore as Record<string, unknown>),
+      managed: 1,
+      management_revision: 0,
+    });
     expect(migrated.sqlite.query("SELECT * FROM completed_review_snapshots WHERE id = ?").get("snapshot-v26")).toEqual(
       snapshotBefore,
     );
@@ -6164,6 +6466,20 @@ test("repository identity conflicts preserve the original row and its foreign-ke
     expect(repositories.listRepositories()).toMatchObject([repository]);
     expect(repositories.listPendingCiObservations()).toMatchObject([
       { repositoryId: repository.id, pullRequestNumber: 7, headSha: "a".repeat(40), requestAuthority: "assignment" },
+    ]);
+  } finally {
+    database.close();
+  }
+});
+
+test("repository metadata updates preserve an explicitly disabled self-review policy", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    expect(repositories.createRepository({ ...repository, autoSelfReview: false })).toBe(true);
+    repositories.upsertRepository({ ...repository, defaultBranch: "release" });
+    expect(repositories.listRepositories()).toMatchObject([
+      { id: repository.id, defaultBranch: "release", autoSelfReview: false },
     ]);
   } finally {
     database.close();

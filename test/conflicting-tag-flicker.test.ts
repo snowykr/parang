@@ -642,7 +642,15 @@ test("a review request and a webhook read name the lifetime of the daemon's own 
 
   const lifetime = { waitingMergeabilityLifetimeMs: 4 * 90_000 };
   expect(named).toEqual([
-    { path: "pull request webhook", read: lifetime },
+    {
+      path: "pull request webhook",
+      read: {
+        ...lifetime,
+        readOnly: true,
+        deferEffect: expect.any(Function),
+        deferFailureEffect: expect.any(Function),
+      },
+    },
     { path: "check webhook", read: lifetime },
     { path: "review request", read: lifetime },
   ]);

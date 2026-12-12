@@ -42,8 +42,8 @@ import {
   publicationBodyDigestV2,
   publicationMarkerV2,
 } from "../src/storage/repository-types.js";
-import { markLocalReady } from "./fixtures/compute-environment.js";
-import { seedRepositories } from "./fixtures/repositories.js";
+import { markLocalReady, setLocalLaneLimit } from "./fixtures/compute-environment.js";
+import { recordCurrentCiSnapshot, seedRepositories } from "./fixtures/repositories.js";
 
 function fakeIo(): { io: CliIo; stdout: string[]; stderr: string[] } {
   const stdout: string[] = [];
@@ -164,6 +164,77 @@ test("one parser accepts globals around command paths and consumes short help fl
   expect(endpoints).toHaveLength(before);
   expect(await runCli(["status", "--endpoint", endpoint], { ...dependencies, control })).toBe(0);
   expect(endpoints).toHaveLength(before);
+});
+
+test("unknown-result acknowledgement parses only a positive safe attempt and cannot combine acknowledgements", async () => {
+  const output = fakeIo();
+  const { control, calls } = fakeControl();
+  for (const value of ["0", "-1", "1.5", "9007199254740992", "abc", "01"]) {
+    expect(
+      await runCli(["review", "retry", "job", "--ack-unknown-result", value, "--json"], { control, io: output.io }),
+    ).toBe(2);
+  }
+  expect(
+    await runCli(["review", "retry", "job", "--ack-unknown-result", "1", "--unresolved-post", "--json"], {
+      control,
+      io: output.io,
+    }),
+  ).toBe(2);
+  expect(calls).toEqual([]);
+  expect(await runCli(["review", "retry", "--help"], { control, io: output.io })).toBe(0);
+  expect(output.stdout.at(-1)).toContain("check GitHub");
+  expect(output.stdout.at(-1)).toContain("duplicate computation");
+  expect(output.stdout.at(-1)).toContain("physical execution has drained");
+});
+
+test("retry acknowledgement forwards only the exact latest job and user-supplied attempt", async () => {
+  const headSha = "a".repeat(40);
+  const job = { id: "job", repositoryId: "repo", pullRequestNumber: 1, headSha, latestAttempt: { number: 3 } };
+  let newest = job;
+  const calls: unknown[][] = [];
+  let outcome: "requeued" | "blocked_stale" = "requeued";
+  const controls = {
+    retry: (...args: unknown[]) => {
+      calls.push(args);
+      return outcome;
+    },
+  } as unknown as DashboardControl;
+  const reviews = { get: () => job, list: () => [newest] } as unknown as ControlReviewReader;
+  const service = createControlService(controls, {} as RepositoryCliApi, reviews);
+  expect(await service.execute("review.retry", { jobId: "job" })).toEqual({ outcome: "requeued" });
+  expect(await service.execute("review.retry", { jobId: "job", unknownResultAttempt: 3 })).toEqual({
+    outcome: "requeued",
+  });
+  expect(calls).toEqual([
+    ["job", undefined],
+    ["job", undefined, { headSha, attempt: 3 }],
+  ]);
+  for (const unknownResultAttempt of [0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, "3"]) {
+    await expect(service.execute("review.retry", { jobId: "job", unknownResultAttempt })).rejects.toMatchObject({
+      code: "USAGE",
+    });
+  }
+  await expect(
+    service.execute("review.retry", { jobId: "job", unknownResultAttempt: 3, unresolvedPost: true }),
+  ).rejects.toMatchObject({ code: "USAGE" });
+  await expect(service.execute("review.retry", { jobId: "job", unknownResultAttempt: 2 })).rejects.toMatchObject({
+    code: "CONFLICT",
+  });
+  newest = { ...job, id: "newer" };
+  await expect(service.execute("review.retry", { jobId: "job", unknownResultAttempt: 3 })).rejects.toMatchObject({
+    code: "CONFLICT",
+  });
+  newest = { ...job, headSha: "b".repeat(40) };
+  await expect(service.execute("review.retry", { jobId: "job", unknownResultAttempt: 3 })).rejects.toMatchObject({
+    code: "CONFLICT",
+  });
+  expect(calls).toHaveLength(2);
+  newest = job;
+  outcome = "blocked_stale";
+  await expect(service.execute("review.retry", { jobId: "job", unknownResultAttempt: 3 })).rejects.toMatchObject({
+    code: "CONFLICT",
+  });
+  expect(calls.at(-1)).toEqual(["job", undefined, { headSha, attempt: 3 }]);
 });
 
 test("checkout BLOCKED is a public review filter without becoming cancellation", async () => {
@@ -320,6 +391,11 @@ test("every operational command routes exact protocol operation and payload", as
       input: { jobId: "job-2", queuedAt: "2026-10-12T14:00:00.000Z", afterAttempt: 0 },
     },
     { argv: ["review", "retry", "job-3", "--json"], operation: "review.retry", input: { jobId: "job-3" } },
+    {
+      argv: ["review", "retry", "job-3", "--ack-unknown-result", "2", "--json"],
+      operation: "review.retry",
+      input: { jobId: "job-3", unknownResultAttempt: 2 },
+    },
     {
       argv: ["review", "priority", "job-4", "High", "--json"],
       operation: "review.priority",
@@ -2295,6 +2371,124 @@ test("concurrent onboarding rejects a stale same-id and same-slug request", asyn
   }
 });
 
+test("paused repository policy edits preserve preferences and requeue only its admitted work", async () => {
+  for (const patch of [
+    { requirePassedCi: false },
+    { ciSource: "graphql_status_check_rollup" as const },
+    { requiredCiChecks: ["Build", "Lint"] },
+  ]) {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      setLocalLaneLimit(repositories, 4);
+      const first = { ...repository, requirePassedCi: false };
+      const second = { ...first, id: "other", externalId: "acme/other", name: "other" };
+      seedRepositories(repositories, [first, second]);
+      const api = createProductionRepositoryCliApi({
+        config: { providers: {} },
+        repositories,
+        gateway: {} as GhGateway,
+        webhookUrl: "",
+        webhookSecret: "",
+      });
+      const enqueue = (id: string, number: number) => {
+        const stored = repositories.getRepository(id)!;
+        return repositories.recordCiAndEnqueue(
+          id,
+          number,
+          "a".repeat(40),
+          "PASSED",
+          undefined,
+          {
+            baseSha: "b".repeat(40),
+            reviewConfigId: stored.reviewConfigId!,
+            policyDigest: stored.policyDigest!,
+            observedDescriptionDigest: "d".repeat(64),
+            projectionDigest: "e".repeat(64),
+          },
+          false,
+          false,
+          0,
+          undefined,
+          undefined,
+          "manual",
+        )!;
+      };
+      const running = enqueue(first.id, 1);
+      const claim = repositories.claimNextReviewJob();
+      expect(claim?.id).toBe(running.id);
+      const queued = enqueue(first.id, 2);
+      const other = enqueue(second.id, 3);
+      expect(repositories.setRepositoryManaged(first.id, false, 0).kind).toBe("updated");
+      expect(repositories.hasLiveReviewClaim(running.id, claim!.claimToken!)).toBeTrue();
+      const otherBefore = database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(other.id);
+      // Make the first case change the policy as well, while retaining claimable manual work.
+      const effectivePatch = "requirePassedCi" in patch ? { requirePassedCi: true } : patch;
+      const result = await api.update!(first.id, effectivePatch);
+      expect(result.reviewsRequeued).toBeTrue();
+      expect(repositories.hasLiveReviewClaim(running.id, claim!.claimToken!)).toBeFalse();
+      expect(database.sqlite.query("SELECT state FROM review_runs WHERE id = ?").get(claim!.claimToken!)).toEqual({
+        state: "CANCELLED",
+      });
+      expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(other.id)).toEqual(otherBefore);
+      expect(
+        database.sqlite
+          .query("SELECT state FROM review_jobs WHERE id IN (?, ?) ORDER BY id")
+          .all(running.id, queued.id),
+      ).toEqual([{ state: "CANCELLED" }, { state: "CANCELLED" }]);
+      expect(repositories.claimNextReviewJob()?.id).toBe(other.id);
+      expect(repositories.claimNextReviewJob()).toBeNull();
+      expect(repositories.setRepositoryManaged(first.id, true, 1).kind).toBe("updated");
+      // Claim requires a current-identity CI observation even for manual work;
+      // the manual authority bypasses its status, not its existence.
+      for (const number of [1, 2]) recordCurrentCiSnapshot(repositories, first.id, number, "a".repeat(40), "FAILED");
+      const claims = [repositories.claimNextReviewJob(), repositories.claimNextReviewJob()];
+      expect(claims.map((job) => job?.pullRequestNumber).sort()).toEqual([1, 2]);
+      expect(new Set(claims.map((job) => job?.id)).size).toBe(2);
+      expect(repositories.claimNextReviewJob()).toBeNull();
+    } finally {
+      database.close();
+    }
+  }
+});
+
+test("paused automatic and webhook preferences survive resume in both states", async () => {
+  for (const enabled of [false, true]) {
+    for (const useWebhook of [false, true]) {
+      if (!enabled && useWebhook) continue;
+      const database = new ParangDatabase(":memory:");
+      try {
+        const repositories = new Repositories(database);
+        seedRepositories(repositories, [repository]);
+        const api = createProductionRepositoryCliApi({
+          config: { providers: {} },
+          repositories,
+          gateway: {} as GhGateway,
+          webhookUrl: "",
+          webhookSecret: "",
+        });
+        expect(repositories.setRepositoryManaged(repository.id, false, 0).kind).toBe("updated");
+        await api.update!(repository.id, { useWebhook: true });
+        await api.update!(repository.id, { enabled: false });
+        expect(repositories.getRepository(repository.id)).toMatchObject({
+          managed: false,
+          enabled: false,
+          useWebhook: false,
+        });
+        if (enabled) {
+          await api.update!(repository.id, { enabled: true });
+          await api.update!(repository.id, { useWebhook });
+        }
+        expect(repositories.getRepository(repository.id)).toMatchObject({ managed: false, enabled, useWebhook });
+        expect(repositories.setRepositoryManaged(repository.id, true, 1).kind).toBe("updated");
+        expect(repositories.getRepository(repository.id)).toMatchObject({ managed: true, enabled, useWebhook });
+      } finally {
+        database.close();
+      }
+    }
+  }
+});
+
 test("repository policy patches merge with the authoritative row after interleaved writes", async () => {
   const root = await mkdtemp(join(tmpdir(), "parang-policy-race-"));
   const database = new ParangDatabase(join(root, "state.sqlite"));
@@ -2378,7 +2572,7 @@ test("repository policy patches merge with the authoritative row after interleav
   }
 });
 
-test("operator retry admits manual work when only an identical current-bound PASS advances its CI cursor", async () => {
+test("operator retry admits manual work when assignment generation and identical current-bound PASS advance", async () => {
   const checks: readonly PullRequestCheck[] = [
     { name: "Unit tests", state: "SUCCESS", bucket: "pass", link: null, workflow: null, running: false },
   ];
@@ -2429,8 +2623,9 @@ test("operator retry admits manual work when only an identical current-bound PAS
       () => undefined,
     );
     await confirming;
-    // The only concurrent producer appends evidence: no automatic request,
-    // live job, description change, or other admission state is introduced.
+    // Assignment withdrawal visibility is independent of the manual retry.
+    fixture.repositories.advanceAssignmentMutationGeneration(fixture.repository.id, 7);
+    // The concurrent CI producer appends evidence without changing review identity.
     const newerSnapshotId = recordPassedSnapshot();
     expect(newerSnapshotId).not.toBe(initialSnapshotId);
     expect(fixture.database.sqlite.query("SELECT * FROM review_jobs ORDER BY id").all()).toEqual(jobsBefore);
@@ -2954,13 +3149,25 @@ test("production lifecycle adapter uses GitHub USER runner and durable webhook s
     const digest = gjcReviewPolicyDigest();
     expect(added).toMatchObject({ policyDigest: digest });
     const listed = await api.list();
-    expect(listed).toMatchObject([{ policyDigest: digest }]);
+    expect(listed).toMatchObject([{ policyDigest: digest, managed: true, managementRevision: 0 }]);
     expect(result).toEqual(listed[0]);
-    await api.ensureWebhookEvents!(listed[0]!);
+    expect(repositories.setRepositoryManaged("widget", false, 0)).toEqual({
+      kind: "updated",
+      managed: false,
+      revision: 1,
+    });
+    const updated = await api.update!("widget", { prNotices: false });
+    const paused = (await api.list())[0]!;
+    expect(paused).toMatchObject({ managed: false, managementRevision: 1, prNotices: false });
+    expect(updated.repository).toEqual(paused);
+    await api.ensureWebhookEvents!(paused);
     expect(repositories.getEnabledRepository("widget")).toMatchObject({ policyDigest: digest });
     // The repository's status only: review jobs are listed by `review list`, not by a removed session view.
     expect(await api.status("widget")).toEqual({ repositories: [expect.objectContaining({ id: "widget" })] });
     expect(await api.remove("widget")).toBeTrue();
+    const relisted = await api.add({ ...repository, useWebhook: true });
+    expect(relisted).toEqual((await api.list())[0]);
+    expect(relisted).toMatchObject({ managed: false, managementRevision: 1, prNotices: false });
     expect(calls.some((args) => args.includes("--input"))).toBeTrue();
     expect(calls.some((args) => args.includes("PATCH"))).toBeTrue();
     expect(calls.some((args) => args.includes("DELETE"))).toBeTrue();

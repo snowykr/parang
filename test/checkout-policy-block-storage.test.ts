@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { policyReviewConfigId } from "../src/cli/policy-identity.js";
-import { canonicalizeJson, sha256Hex } from "../src/contracts/canonical.js";
+import { canonicalizeJson, canonicalJsonSha256, type JsonValue, sha256Hex } from "../src/contracts/canonical.js";
 import { createControlService } from "../src/control/service.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import type { DashboardControl } from "../src/http/dashboard.js";
@@ -1244,7 +1244,7 @@ test("migration 107 to 108 retains local notice custody and admits separately bo
       if (migration.version === 72) legacy.exec("PRAGMA legacy_alter_table=OFF; PRAGMA foreign_keys=ON");
     }
     oldDb = new ParangDatabase(path, legacy);
-    // Frozen v107 rows use only historical columns, not current admission.
+    // Frozen v107 rows: current admission APIs read later management columns.
     const repositorySettings = {
       id: "checkout-block-repo",
       provider: "github" as const,
@@ -1261,24 +1261,22 @@ test("migration 107 to 108 retains local notice custody and admits separately bo
     const requestEpoch = "2026-12-03T00:00:00.000Z";
     const description = createDescriptionObservationV1({ title: "Blocked checkout", body: "Fixture description" });
     const ciFingerprint = sha256Hex("v107-ci");
-    const evidenceEpoch = sha256Hex(
-      canonicalizeJson({
-        repositoryId: repositorySettings.id,
-        pullRequestNumber: 7,
-        headSha,
-        baseSha,
-        reviewConfigId,
-        policyDigest,
-        requestEpoch,
-        ciFingerprint,
-        observedDescriptionDigest: description.observedDescriptionDigest,
-        projectionDigest: description.projection.projectionDigest,
-      }),
-    );
+    const evidenceEpoch = canonicalJsonSha256({
+      repositoryId: repositorySettings.id,
+      pullRequestNumber: 7,
+      headSha,
+      baseSha,
+      reviewConfigId,
+      policyDigest,
+      requestEpoch,
+      ciFingerprint,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+    });
     const timestamp = new Date().toISOString();
     const token = "legacy-run",
-      jobId = "legacy-job",
-      workspaceRoot = "/tmp/parang-checkout-block-storage";
+      jobId = "legacy-job";
+    const workspaceRoot = "/tmp/parang-checkout-block-storage";
     const checkoutName = controllerWorktreeName({
       repository: { owner: "acme", name: "widget" },
       pullRequestNumber: 7,
@@ -1302,7 +1300,7 @@ test("migration 107 to 108 retains local notice custody and admits separately bo
         baseSha,
         description.observedDescriptionDigest,
         description.projection.projectionDigest,
-        JSON.stringify(description.projection),
+        canonicalizeJson(description.projection as unknown as JsonValue),
         timestamp,
       );
     legacy

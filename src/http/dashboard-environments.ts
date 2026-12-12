@@ -399,7 +399,7 @@ function renderEnvironment(row,hold){
   const breakdown=document.createElement('div');breakdown.className='capacity-breakdown';
   const counts={};
   for(const key of ['running','reserved','unresolved']){counts[key]=document.createElement('span');breakdown.append(counts[key]);}
-  usage.append(breakdown);capacity.append(usage);card.append(capacity);
+  usage.append(breakdown);capacity.append(usage);head.append(capacity);
   function note(className,root=card){const p=document.createElement('p');p.className=className;root.append(p);return p;}
   const stamp=document.createElement('div');stamp.className='worker-stamp';card.append(stamp);
   const runtimeNote=note('worker-meta',stamp),contact=note('worker-meta',stamp),observed=note('worker-meta',stamp);

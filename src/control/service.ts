@@ -350,11 +350,18 @@ async function executeOperation(
     }
     case "review.retry": {
       if (
-        !exactKeys(input, ["jobId", "unresolvedPost"], ["jobId"]) ||
+        !exactKeys(input, ["jobId", "unresolvedPost", "unknownResultAttempt"], ["jobId"]) ||
         !validText(input.jobId, 256) ||
-        (input.unresolvedPost !== undefined && input.unresolvedPost !== true)
+        (input.unresolvedPost !== undefined && input.unresolvedPost !== true) ||
+        (input.unknownResultAttempt !== undefined &&
+          (typeof input.unknownResultAttempt !== "number" ||
+            !Number.isSafeInteger(input.unknownResultAttempt) ||
+            input.unknownResultAttempt < 1)) ||
+        (input.unresolvedPost === true && input.unknownResultAttempt !== undefined)
       )
-        usage("jobId is required");
+        usage(
+          "jobId and an optional positive integer unknownResultAttempt are required; acknowledgements cannot be combined",
+        );
       const job = reviews.get(input.jobId);
       if (job === undefined) notFound(`Review job ${input.jobId} was not found`);
       if (controls.retry === undefined) unavailable("Review retry is unavailable");
@@ -363,9 +370,27 @@ async function executeOperation(
       // be an older attempt (an id from a "Review failed" message, say).
       const newest =
         reviews.list({ repositoryId: job.repositoryId, pullRequestNumber: job.pullRequestNumber, limit: 1 })[0] ?? job;
+      if (
+        input.unknownResultAttempt !== undefined &&
+        (newest.id !== job.id ||
+          !job.headSha ||
+          newest.headSha !== job.headSha ||
+          (job.latestAttempt !== undefined && job.latestAttempt.number !== input.unknownResultAttempt) ||
+          (newest.latestAttempt !== undefined && newest.latestAttempt.number !== input.unknownResultAttempt))
+      )
+        throw new ControlError(
+          "CONFLICT",
+          "Retry acknowledgement is stale; refresh review show for the exact job and attempt",
+        );
       let outcome: Awaited<ReturnType<typeof controls.retry>>;
       try {
-        outcome = await controls.retry(input.jobId, input.unresolvedPost === true ? newest.headSha : undefined);
+        outcome =
+          input.unknownResultAttempt === undefined
+            ? await controls.retry(input.jobId, input.unresolvedPost === true ? newest.headSha : undefined)
+            : await controls.retry(input.jobId, undefined, {
+                headSha: job.headSha!,
+                attempt: input.unknownResultAttempt as number,
+              });
       } catch (error) {
         if (error instanceof UnresolvedPostSettleError) throw new ControlError("FAILED", error.message);
         throw error;

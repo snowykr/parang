@@ -21,7 +21,6 @@ function renderTypedCard(item, openNotices) {
   link.textContent = identity;
   link.setAttribute('aria-label', 'Open pull request ' + identity + ' in a new tab');
   link.dataset.boardFocus = focusKey + ':pr';
-  link.append(iconSvg('external', 13));
   identityWrap.append(link);
   const authorLogin = typeof item.authorLogin === 'string' ? item.authorLogin.trim().replace(/^@+/, '').trim() : '';
   if (authorLogin) {

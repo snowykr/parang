@@ -651,7 +651,8 @@ test("migration 110 does not give a v109 REAPING grant or a new automatic grant 
   }, true);
   let database: ParangDatabase | undefined = f.database;
   try {
-    // Seed the v109 schema directly, without running current admission code.
+    // Seed v109 rows directly: today's admission and custody readers require
+    // columns introduced after this historical schema.
     const name = names.materialized;
     const headSha = (41).toString(16).padStart(40, "a");
     const baseSha = "b".repeat(40);

@@ -1,4 +1,4 @@
-import { expect, setSystemTime, test } from "bun:test";
+import { expect, setSystemTime, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -106,6 +106,7 @@ async function fixture(databasePath = ":memory:", options: { queued?: boolean; r
     database,
     repositories,
     api,
+    controls,
     claimed,
     retry,
     hide: (stopToken: string) =>
@@ -128,6 +129,24 @@ async function fixture(databasePath = ":memory:", options: { queued?: boolean; r
     reads: () => reads,
   };
 }
+
+test("operator retry forwards the exact unknown-result acknowledgement to storage", async () => {
+  const f = await fixture();
+  const unknownResult = { headSha: "a".repeat(40), attempt: 1 };
+  const retry = spyOn(f.repositories, "retryOperatorReview").mockReturnValue("blocked_stale");
+  try {
+    expect(await f.controls.retry!(f.claimed.id, undefined, unknownResult)).toBe("blocked_stale");
+    expect(retry).toHaveBeenCalledTimes(1);
+    expect(retry.mock.calls[0]?.[0]).toBe(f.claimed.id);
+    expect(retry.mock.calls[0]?.[2]).toBe(unknownResult.headSha);
+    expect(retry.mock.calls[0]?.[4]).toBeUndefined();
+    expect(retry.mock.calls[0]?.[5]).toEqual(unknownResult);
+    expect(f.reads()).toBeGreaterThan(0);
+  } finally {
+    retry.mockRestore();
+    f.database.close();
+  }
+});
 
 test("stopped card exposes retry and HTTP retry queues fresh head through normal admission", async () => {
   const f = await fixture();
