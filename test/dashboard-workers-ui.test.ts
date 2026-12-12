@@ -121,6 +121,12 @@ test("disabled worker confirmation preserves exact attempts across cancellation,
   button.click();
   await app.settle();
   let dialog = app.document.querySelector<HTMLDialogElement>("dialog[open]")!;
+  expect(dialog.textContent).toContain("Progress will be lost.");
+  expect(dialog.textContent).toContain(
+    "Reviews of each affected PR, including new commits, are blocked until termination is verified.",
+  );
+  expect(dialog.textContent).toContain("If evidence is lost, the block may be indefinite.");
+  expect(dialog.textContent).toContain("Only these exact attempts are included:");
   expect(dialog.textContent).toContain("PR #42 · job-a · attempt 3");
   expect(dialog.textContent).toContain("PR #43 · job-b · attempt 2");
   [...dialog.querySelectorAll("button")].find((b) => b.textContent === "Cancel")!.click();
@@ -771,7 +777,9 @@ test("persisted operations reconnect with understandable per-attempt outcomes", 
   expect(card.textContent).toContain(
     "PR #3 · stale · attempt 1: Excluded: attempt is stale or publication already owns it.",
   );
-  expect(card.textContent).toContain("PR #4 · drain · attempt 1: Checking physical termination; not yet requeued.");
+  expect(card.textContent).toContain(
+    "PR #4 · drain · attempt 1: Checking physical termination; not yet requeued. Reviews of this PR, including new commits, are blocked until termination is verified. If evidence is lost, the block may be indefinite.",
+  );
   expect(card.textContent).toContain(
     "PR #6 · unknown · attempt 1: Excluded: execution ended, but its result is unknown; no review was replayed.",
   );

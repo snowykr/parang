@@ -1764,8 +1764,6 @@ export class RepositoryWork extends RepositoryLifecycle {
         AND c.head_sha=j.head_sha AND c.base_sha=j.base_sha AND c.evidence_epoch IS j.evidence_epoch
       WHERE j.id=? AND ((j.state='RUNNING' AND j.claim_token=run.id AND run.state='RUNNING')
         OR (j.state='CANCELLED' AND j.claim_token IS NULL
-          AND j.completion_code IN ('head_changed','superseded_evidence_epoch','review_config_changed',
-            'cancelled_by_dashboard','cancelled_by_chat')
           AND run.state='CANCELLED' AND run.outcome_kind='claim_cancelled' AND run.outcome_code=j.completion_code))
         AND NOT EXISTS (SELECT 1 FROM review_runs newer_run WHERE newer_run.job_id=j.id AND newer_run.attempt>run.attempt)
         AND NOT EXISTS (SELECT 1 FROM action_reservations a WHERE a.owner_job_id=j.id
@@ -2355,8 +2353,8 @@ export class RepositoryWork extends RepositoryLifecycle {
           return this.getEnvironmentRequeue(id);
         remoteResultUnknown = !knownResult && proof.terminalUnknown === true && receipt?.closedNoResult !== true;
         if (remoteResultUnknown) {
-          // A head change or explicit Stop cancels the claim without proving its result; its
-          // original run and reservation still own the terminal disposition.
+          // Cancellation does not prove a result; the exact original run and
+          // reservation still own the terminal disposition regardless of its reason.
           const exact = this.database.sqlite
             .query(`SELECT 1 FROM review_jobs j
             JOIN review_runs run ON run.job_id=j.id
@@ -2364,7 +2362,6 @@ export class RepositoryWork extends RepositoryLifecycle {
             WHERE j.id=? AND run.id=? AND run.attempt=?
               AND ((j.state='RUNNING' AND j.claim_token=run.id AND run.state='RUNNING') OR
                 (j.state='CANCELLED' AND j.claim_token IS NULL
-                  AND j.completion_code IN ('head_changed','cancelled_by_dashboard','cancelled_by_chat')
                   AND run.state='CANCELLED' AND run.outcome_kind='claim_cancelled' AND run.outcome_code=j.completion_code))
               AND NOT EXISTS (SELECT 1 FROM review_runs newer WHERE newer.job_id=j.id AND newer.attempt>run.attempt)
               AND j.evidence_epoch IS run.evidence_epoch AND j.request_epoch IS run.request_epoch

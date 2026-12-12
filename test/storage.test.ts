@@ -1828,13 +1828,25 @@ test("remote terminal unknown requires exact acknowledgement after restart", asy
   }
 });
 
-for (const successorKind of ["new head", "changed base", "dashboard stop", "chat stop"] as const)
+for (const successorKind of [
+  "new head",
+  "changed base",
+  "policy rotation",
+  "request withdrawn",
+  "dashboard stop",
+  "chat stop",
+] as const)
   test(`remote terminal unknown preserves ${successorKind}`, () => {
     const database = new ParangDatabase(":memory:");
     try {
       const repositories = new Repositories(database);
       setLocalLaneLimit(repositories, 1);
-      repositories.upsertRepository({ ...repository, enabled: true, githubHost: "github.com", requirePassedCi: false });
+      repositories.upsertRepository({
+        ...repository,
+        enabled: true,
+        githubHost: "github.com",
+        requirePassedCi: successorKind === "policy rotation",
+      });
       repositories.recordCiAndEnqueue(repository.id, 7, "a".repeat(40), "PASSED", undefined, reviewIdentity);
       const job = repositories.claimNextReviewJob();
       if (!job?.claimToken) throw new Error("expected original claim");
@@ -1861,18 +1873,49 @@ for (const successorKind of ["new head", "changed base", "dashboard stop", "chat
             : repositories.cancelDashboardJob(job.id, "cancelled_by_chat");
         expect(result.outcome).toBe("cancelled");
       }
-      const successor = stopped
-        ? null
-        : repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, identity);
-      if (!stopped && (!successor || successor.id === job.id)) throw new Error("expected distinct successor");
+      let successor: { id: string } | null;
+      if (successorKind === "request withdrawn") {
+        expect(repositories.recordCiAndEnqueue(repository.id, 7, head, "CANCELLED", undefined, identity)).toBeNull();
+        successor = null;
+      } else if (successorKind === "policy rotation") {
+        const current = repositories.getRepository(repository.id)!;
+        const input = { ...current, requirePassedCi: false };
+        const nextReviewConfigId = policyReviewConfigId(input, "github.com");
+        expect(nextReviewConfigId).not.toBe(current.reviewConfigId);
+        expect(
+          repositories.applyRepositoryPolicy(repository.id, () => ({
+            input,
+            nextReviewConfigId,
+            webhookIntent: undefined,
+          })),
+        ).toEqual({ reviewsRequeued: true });
+        successor = database.sqlite
+          .query<{ id: string }, [string, string]>(
+            "SELECT id FROM review_jobs WHERE repository_id=? AND review_config_id=? AND state='QUEUED'",
+          )
+          .get(repository.id, nextReviewConfigId);
+      } else {
+        successor = stopped
+          ? null
+          : repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, identity);
+      }
+      if (!stopped && successorKind !== "request withdrawn" && (!successor || successor.id === job.id))
+        throw new Error("expected distinct successor");
       const oldJob = database.sqlite.query("SELECT * FROM review_jobs WHERE id=?").get(job.id);
       const oldRun = database.sqlite.query("SELECT * FROM review_runs WHERE id=?").get(job.claimToken);
       const queued = successor && database.sqlite.query("SELECT * FROM review_jobs WHERE id=?").get(successor.id);
+      const reservation = database.sqlite
+        .query("SELECT * FROM compute_environment_reservations WHERE claim_token=?")
+        .get(job.claimToken);
       const reason = stopped
         ? successorKind === "dashboard stop"
           ? "cancelled_by_dashboard"
           : "cancelled_by_chat"
-        : "head_changed";
+        : successorKind === "policy rotation"
+          ? "superseded_evidence_epoch"
+          : successorKind === "request withdrawn"
+            ? "request_not_active"
+            : "head_changed";
       expect(oldJob).toMatchObject({ state: "CANCELLED", completion_code: reason });
       expect(oldRun).toMatchObject({ state: "CANCELLED", outcome_code: reason });
       const proof = {
@@ -1891,6 +1934,18 @@ for (const successorKind of ["new head", "changed base", "dashboard stop", "chat
         repositories.settleEnvironmentRequeue("remote-successor", target, { ...proof, agentId: "other" })?.items[0]
           ?.state,
       ).toBe("checking");
+      expect(
+        repositories.settleEnvironmentRequeue("remote-successor", target, {
+          ...proof,
+          descriptorDigest: "b".repeat(64),
+        })?.items[0]?.state,
+      ).toBe("checking");
+      expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id=?").get(job.id)).toEqual(oldJob);
+      expect(database.sqlite.query("SELECT * FROM review_runs WHERE id=?").get(job.claimToken)).toEqual(oldRun);
+      expect(
+        database.sqlite.query("SELECT * FROM compute_environment_reservations WHERE claim_token=?").get(job.claimToken),
+      ).toEqual(reservation);
+      expect(repositories.claimNextReviewJob()).toBeNull();
       expect(repositories.settleEnvironmentRequeue("remote-successor", target, proof)?.items[0]).toMatchObject({
         state: "excluded",
         reason: "result_unknown",
@@ -1908,7 +1963,7 @@ for (const successorKind of ["new head", "changed base", "dashboard stop", "chat
       expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id=?").get(job.id)).toEqual(oldJob);
       expect(database.sqlite.query("SELECT * FROM review_runs WHERE id=?").get(job.claimToken)).toEqual(oldRun);
       if (!successor) {
-        expect(stopped).toBeTrue();
+        expect(stopped || successorKind === "request withdrawn").toBeTrue();
         expect(repositories.claimNextReviewJob()).toBeNull();
         expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(job.id)).toEqual([
           { attempt: 1 },
@@ -1916,15 +1971,21 @@ for (const successorKind of ["new head", "changed base", "dashboard stop", "chat
         return;
       }
       expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id=?").get(successor.id)).toEqual(queued);
-      if (successorKind === "changed base") {
+      if (successorKind === "changed base" || successorKind === "policy rotation") {
         expect(repositories.claimNextReviewJob()).toBeNull();
+        const reviewConfigId = repositories.getRepository(repository.id)?.reviewConfigId;
+        if (!reviewConfigId) throw new Error("expected a current review policy");
         const snapshot = recordCurrentCiSnapshot(repositories, repository.id, 7, head, "PASSED");
         const enqueue = () =>
           repositories.enqueueReviewForPassedHead(
             repository.id,
             7,
             head,
-            { ...identity, requestEpoch: new Date().toISOString() },
+            {
+              ...identity,
+              reviewConfigId,
+              requestEpoch: new Date().toISOString(),
+            },
             snapshot,
             true,
             100,
@@ -1936,6 +1997,13 @@ for (const successorKind of ["new head", "changed base", "dashboard stop", "chat
         ).toBe("requeued");
       }
       expect(repositories.claimNextReviewJob()?.id).toBe(successor.id);
+      expect(repositories.claimNextReviewJob()).toBeNull();
+      expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(job.id)).toEqual([
+        { attempt: 1 },
+      ]);
+      expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(successor.id)).toEqual([
+        { attempt: 1 },
+      ]);
     } finally {
       database.close();
     }

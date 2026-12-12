@@ -504,7 +504,7 @@ function renderEnvironment(row,hold){
     }
   }
   function requeueOutcome(item){
-    if(item.state==='checking')return 'Checking physical termination; not yet requeued.';
+    if(item.state==='checking')return 'Checking physical termination; not yet requeued. Reviews of this PR, including new commits, are blocked until termination is verified. If evidence is lost, the block may be indefinite.';
     if(item.state==='requeued')return 'Requeued for normal scheduling; dispatch is not confirmed.';
     switch(item.reason){
       case 'publication_pending':return 'Excluded: publication was awaiting reconciliation at exclusion; no review was replayed.';
@@ -606,7 +606,7 @@ function renderEnvironment(row,hold){
       if(!snapshot.targets.length){environmentMessage(feedback,'No running reviews to stop.');return;}
       const targets=snapshot.targets.map(({jobId,attempt,pullRequestNumber})=>({jobId,attempt,pullRequestNumber}));
       const descriptions=snapshot.targets.map(target=>'PR #'+target.pullRequestNumber+' · '+target.jobId+' · attempt '+target.attempt).join('\\n');
-      if(!await confirmWorkerAction(requeueButton,{title:'Stop and requeue reviews on '+label+'?',copy:'Progress will be lost. Only these exact attempts are included:\\n'+descriptions,confirmLabel:'Stop and requeue'}))return;
+      if(!await confirmWorkerAction(requeueButton,{title:'Stop and requeue reviews on '+label+'?',copy:'Progress will be lost. Reviews of each affected PR, including new commits, are blocked until termination is verified. If evidence is lost, the block may be indefinite. Only these exact attempts are included:\\n'+descriptions,confirmLabel:'Stop and requeue'}))return;
       if(!live||live.enabled||live.revision!==revision||hasStaleSettings())throw new Error('Worker settings changed. Reload before confirming.');
       const request={id:crypto.randomUUID(),environmentId:row.id,revision,targets};
       let submission;
