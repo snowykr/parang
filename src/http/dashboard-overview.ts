@@ -66,12 +66,12 @@ function renderTypedCard(item, openNotices) {
     addAction('dismiss', 'close', 'Dismiss merged review', (button) => openDismiss(item, button));
   }
   if (item.kind === 'COMPLETED' && item.lane === 'Completed') {
-    addAction('hide-completed', 'close', 'Hide completed card', () => mutateBoardCard('/dashboard/api/dismiss-completed', {
+    addAction('hide-completed', 'close', 'Hide completed card', (button) => confirmHideCard(identity, button, '/dashboard/api/dismiss-completed', {
       repositoryId: item.repositoryId, pullRequestNumber: item.pullRequestNumber, headSha: item.headSha,
     }));
   }
   if (item.kind === 'INACTIVE' && item.tag === 'STOPPED' && item.jobId && item.stopToken) {
-    addAction('hide-stopped', 'close', 'Hide stopped card', () => mutateBoardCard('/dashboard/api/dismiss-stopped', {
+    addAction('hide-stopped', 'close', 'Hide stopped card', (button) => confirmHideCard(identity, button, '/dashboard/api/dismiss-stopped', {
       jobId: item.jobId, stopToken: item.stopToken,
     }));
   }
@@ -227,13 +227,26 @@ function overviewCardBadge(item) {
 }
 
 let boardCardMutations = 0;
-async function mutateBoardCard(path, body) {
+async function confirmHideCard(identity, trigger, path, body) {
+  if (document.querySelector('dialog[open]') || boardCardMutations) return;
+  const confirmed = await confirmDialog({
+    title: 'Hide card for ' + identity + '?',
+    copy: 'This hides the card from Overview. It does not delete the pull request or review, or stop or requeue anything.',
+    cancelLabel: 'Keep visible', confirmLabel: 'Hide card', trigger,
+    fallback: () => $('board-sort-trigger'),
+  });
+  if (!confirmed) { resumeBoardRefresh(); return; }
+  await mutateBoardCard(path, body, true);
+  resumeBoardRefresh();
+}
+async function mutateBoardCard(path, body, reconcileOnError = false) {
   boardCardMutations++;
   try {
     await call(path, jsonOptions(body));
     await refresh(true);
     return true;
   } catch (error) {
+    if (reconcileOnError) await refresh(true);
     say(message, error.message, true);
     return false;
   } finally {
