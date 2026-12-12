@@ -549,10 +549,10 @@ function renderDashboard(): string {
 <section class="tab-panel active" id="panel-overview" data-panel="overview" role="tabpanel" aria-labelledby="tab-overview">
 <div class="page-head"><div><h1>Review overview</h1></div><span class="updated" id="updated-at"></span></div>
 <div class="metrics">
-<div class="metric"><div class="metric-label">Active reviews</div><div class="metric-value num" id="metric-active">—</div><div class="metric-note" id="metric-active-note" hidden></div></div>
-<div class="metric"><div class="metric-label">Queued</div><div class="metric-value num" id="metric-queued">—</div><div class="metric-note" id="metric-queued-note"></div></div>
-<div class="metric"><div class="metric-label">Completed</div><div class="metric-value num" id="metric-completed">—</div><div class="metric-note" id="metric-completed-note"></div></div>
-<div class="metric"><div class="metric-label">Inactive</div><div class="metric-value num" id="metric-inactive">—</div><div class="metric-note" id="metric-inactive-note"></div></div>
+<div class="metric"><div class="metric-label">Active reviews</div><div class="metric-value num" id="metric-active">—</div></div>
+<div class="metric"><div class="metric-label">Queued</div><div class="metric-value num" id="metric-queued">—</div></div>
+<div class="metric"><div class="metric-label">Completed</div><div class="metric-value num" id="metric-completed">—</div></div>
+<div class="metric"><div class="metric-label">Inactive</div><div class="metric-value num" id="metric-inactive">—</div></div>
 </div>
 <div class="notice" id="update-hold" role="status" hidden><span class="notice-icon" aria-hidden="true">!</span><p></p></div>
 <div class="section-head"><div><h2>Pull requests</h2><div class="section-meta" id="environment-summary" role="status">Review capacity loading…</div></div><a class="btn" id="manage-workers" href="#repositories/review-compute-environments">Manage workers</a></div>

@@ -80,21 +80,16 @@ function completion(code: string): ReviewCompletion {
 test("Overview active reviews shows only actionable activity details", async () => {
   const app = await createDashboardApp();
   const active = app.document.querySelector<HTMLElement>("#metric-active")!;
-  const note = app.document.querySelector<HTMLElement>("#metric-active-note")!;
   const drain = app.document.querySelector<HTMLElement>("#disabled-environment-drain")!;
   const base = emptyDashboardStatus.reviewActivity;
   const draw = (activity: typeof base) => app.client.drawCards({ ...emptyDashboardStatus, reviewActivity: activity });
 
   draw(base);
   expect(active.textContent).toBe("0");
-  expect(note.textContent).toBe("");
-  expect(note.hidden).toBeTrue();
   expect(drain.hidden).toBeTrue();
 
   draw({ ...base, runningOnEnabled: 3 });
-  expect(active.textContent).toBe("3");
-  expect(note.textContent).toBe("");
-  expect(note.hidden).toBeTrue();
+  expect(active.textContent).toBe("0");
   expect(drain.hidden).toBeTrue();
 
   draw({
@@ -102,8 +97,7 @@ test("Overview active reviews shows only actionable activity details", async () 
     runningOnEnabled: 2,
     runningOnDisabled: [{ environmentId: "worker-1", label: "Worker one", count: 1 }],
   });
-  expect(active.textContent).toBe("3");
-  expect(note.hidden).toBeTrue();
+  expect(active.textContent).toBe("0");
   expect(drain.hidden).toBeFalse();
   expect(drain.textContent).toContain(
     "Worker one disabled · No new reviews will be assigned. 1 existing review is still running.",
@@ -111,23 +105,119 @@ test("Overview active reviews shows only actionable activity details", async () 
 
   draw({ ...base, starting: 1, unresolved: 2, finishing: 3, publicationRecovery: 4, unplaced: 5 });
   expect(active.textContent).toBe("0");
-  expect(note.hidden).toBeFalse();
-  expect(note.textContent).toBe(
-    "Not counted: 1 starting, 2 stop or state unconfirmed, 3 finishing after execution, 4 recovering publication, 5 without confirmed placement",
-  );
   expect(drain.hidden).toBeTrue();
 
   draw({ ...base, runningOnEnabled: -1 });
-  expect(active.textContent).toBe("—");
-  expect(note.hidden).toBeFalse();
-  expect(note.textContent).toBe("Worker activity unavailable");
+  expect(active.textContent).toBe("0");
   expect(drain.hidden).toBeFalse();
   expect(drain.textContent).toContain("Current drain status is unknown.");
 
   draw(base);
-  expect(note.hidden).toBeTrue();
-  expect(note.textContent).toBe("");
   expect(drain.hidden).toBeTrue();
+});
+
+test("Overview tiles follow the full filtered board snapshot through controls and refreshes", async () => {
+  const app = await createDashboardApp();
+  const fixture = (lane: DashboardCard["lane"]) => {
+    const item = app.preview.state.cards.find((card) => card.lane === lane);
+    if (!item) throw new Error(`Missing ${lane} fixture`);
+    return item;
+  };
+  const running = fixture("In progress");
+  const queued = fixture("Queued");
+  const completed = fixture("Completed");
+  const inactive = fixture("Inactive");
+  const make = (item: DashboardCard, number: number, repositoryId: string) => ({
+    ...item,
+    repositoryId,
+    repositoryLabel: repositoryId,
+    pullRequestNumber: number,
+    pullRequestUrl: `https://github.com/test/${repositoryId}/pull/${number}`,
+  });
+  const board = [
+    ...Array.from({ length: 6 }, (_, i) => make(running, i + 1, i < 4 ? "alpha" : "beta")),
+    { ...make(running, 7, "alpha"), tag: "PREPARING", copy: "Preparing review." },
+    {
+      ...make(queued, 8, "alpha"),
+      gate: { kind: "CI_RUNNING", tag: "CI RUNNING", copy: "Waiting for CI checks to finish." },
+    },
+    {
+      ...make(queued, 9, "beta"),
+      gate: { kind: "NONE", tag: "QUEUED", copy: "Queued for review." },
+      ciObservation: { status: "FAILED", running: false, requirePassedCi: true, policyCurrent: true },
+    },
+    make(completed, 10, "alpha"),
+    make(completed, 11, "beta"),
+    make(inactive, 12, "beta"),
+  ];
+  let status: unknown = {
+    ...emptyDashboardStatus,
+    cards: board,
+    queueDepth: 0,
+    reviewActivity: { ...emptyDashboardStatus.reviewActivity, runningOnEnabled: 6, starting: 1 },
+  };
+  app.hooks.push((path) =>
+    path === "/dashboard/api/status"
+      ? Promise.resolve(new Response(JSON.stringify(status), { headers: { "content-type": "application/json" } }))
+      : undefined,
+  );
+  const check = (expected: string[]) => {
+    const ids = ["active", "queued", "completed", "inactive"];
+    const tiles = [...app.document.querySelectorAll(".metrics > .metric")];
+    expect(tiles.map((tile) => tile.children.length)).toEqual([2, 2, 2, 2]);
+    expect(app.document.querySelectorAll(".metrics .metric-note")).toHaveLength(0);
+    expect(ids.map((id) => app.document.querySelector(`#metric-${id}`)?.textContent)).toEqual(expected);
+    expect(
+      [...app.document.querySelectorAll("#board .lane")].map(
+        (lane) =>
+          lane.querySelector(".lane-count .match")?.textContent ?? lane.querySelector(".lane-count")?.textContent,
+      ),
+    ).toEqual(expected);
+  };
+  await app.client.refresh(true);
+  check(["7", "2", "2", "1"]);
+  expect(app.document.querySelectorAll("#board .lane:first-child .card")).toHaveLength(5);
+  expect(app.document.querySelectorAll("#board .lane")[1]?.textContent).toContain("CI in progress");
+  expect(app.document.querySelectorAll("#board .lane")[1]?.textContent).toContain("CI failed");
+  await app.click("#board .lane:first-child .lane-more");
+  check(["7", "2", "2", "1"]);
+  await app.click("#board-show .ui-select-trigger");
+  await app.click("#board-show .ui-select-option[data-value='all']");
+  await app.click("#board-sort .ui-select-trigger");
+  await app.click("#board-sort .ui-select-option[data-value='asc']");
+  check(["7", "2", "2", "1"]);
+  await app.click("#board-repository-trigger");
+  await app.click("#board-repository-filter .ui-select-option[data-value='alpha']");
+  check(["5", "1", "1", "0"]);
+  status = { ...emptyDashboardStatus, cards: board.slice(1), queueDepth: 0, reviewActivity: null };
+  await app.client.refresh();
+  check(["4", "1", "1", "0"]);
+  expect(app.document.querySelector("#disabled-environment-drain")?.textContent).toContain(
+    "Current drain status is unknown.",
+  );
+  const saved = status;
+  status = null;
+  await app.client.refresh(true);
+  check(["4", "1", "1", "0"]);
+  expect(app.document.querySelector("#message")?.textContent).toContain("Displayed reviews may be out of date.");
+  expect(app.document.querySelector("#disabled-environment-drain")?.textContent).toContain(
+    "Could not refresh worker activity. Current drain status is unknown.",
+  );
+  status = saved;
+  await app.click("#board-repository-trigger");
+  await app.click("#board-repository-filter .ui-select-option[data-value='beta']");
+  check(["2", "1", "1", "1"]);
+  const clear = [...app.document.querySelectorAll<HTMLButtonElement>(".board-controls button")].find(
+    (button) => button.textContent === "Clear filters",
+  )!;
+  clear.click();
+  check(["6", "2", "2", "1"]);
+  status = { ...emptyDashboardStatus, cards: [make(inactive, 9, "beta"), ...board.slice(0, 8)], queueDepth: 0 };
+  await app.client.refresh(true);
+  check(["7", "1", "0", "1"]);
+  status = { ...emptyDashboardStatus, cards: [], queueDepth: 0 };
+  await app.client.refresh(true);
+  check(["0", "0", "0", "0"]);
 });
 
 test("confirmed checkout-policy notices keep a same-PR receipt under a disclosure", async () => {

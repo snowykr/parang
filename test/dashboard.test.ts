@@ -406,7 +406,7 @@ test("dashboard starts with navigation and renders only metric titles and values
     .on(".metrics .metric-note", { element: () => void noteCount++ });
   await rewriter.transform(new Response(page)).text();
   expect(metricCount).toBe(4);
-  expect(noteCount).toBe(4);
+  expect(noteCount).toBe(0);
   expect(titles).toEqual(["Active reviews", "Queued", "Completed", "Inactive"]);
   expect(values).toEqual([
     { id: "metric-active", text: "—" },
@@ -1856,7 +1856,7 @@ test("dashboard exposes strict administration controls and renders the PR card U
   expect(page.indexOf('id="metric-queued"')).toBeLessThan(page.indexOf('id="metric-completed"'));
   expect(page.indexOf('id="metric-completed"')).toBeLessThan(page.indexOf('id="metric-inactive"'));
   expect(page).toContain('id="disabled-environment-drain" role="status" hidden');
-  expect(page).toContain("lane === 'Inactive'");
+  expect(page).toContain("['Inactive', []]");
   expect(page).toContain("state.refreshPending");
   expect(page).toContain("renderTypedCard");
   expect(page).toContain("item.mergedWithoutFix");
@@ -2794,7 +2794,7 @@ test("worker patches distinguish blank capacity, explicit zero, and cleared SSH 
   expect(patch(sshFields, { ...sshRow, connection: { host: "worker", executionMode: "auto" } })).toEqual({});
 });
 
-test("dashboard refresh keeps capacity read-only and activity independent of the displayed cards", async () => {
+test("dashboard refresh keeps capacity read-only while tiles follow displayed cards", async () => {
   const app = await createDashboardApp();
   expect(app.document.querySelector("#board .board-controls input")).toBeNull();
   expect(app.document.querySelector("#concurrency-status")).toBeNull();
@@ -2803,8 +2803,8 @@ test("dashboard refresh keeps capacity read-only and activity independent of the
   const summary = app.document.querySelector("#environment-summary")!;
   const before = summary.textContent;
   expect(before).toContain("Review lanes");
-  expect(app.document.querySelector("#metric-active")?.textContent).toBe("5");
-  expect(app.document.querySelector("#metric-queued")?.textContent).toBe("2");
+  expect(app.document.querySelector("#metric-active")?.textContent).toBe("2");
+  expect(app.document.querySelector("#metric-queued")?.textContent).toBe("4");
   const queueLane = [...app.document.querySelectorAll("#board .lane")].find(
     (lane) => lane.querySelector("h3")?.textContent === "Queued",
   );
@@ -2817,13 +2817,13 @@ test("dashboard refresh keeps capacity read-only and activity independent of the
   );
   await app.client.refresh(true);
   await app.settle();
-  expect(app.document.querySelector("#metric-active")?.textContent).toBe("5");
+  expect(app.document.querySelector("#metric-active")?.textContent).toBe("0");
   expect(summary.textContent).toBe(before);
 
   app.preview.state.cards.splice(0, app.preview.state.cards.length);
   await app.client.refresh(true);
   await app.settle();
-  expect(app.document.querySelector("#metric-active")?.textContent).toBe("5");
+  expect(app.document.querySelector("#metric-active")?.textContent).toBe("0");
   expect(app.document.querySelector("#metric-queued")?.textContent).toBe("0");
   expect(app.document.querySelector("#message")?.textContent).toBe("");
 });
@@ -2954,6 +2954,10 @@ test("overview separates six active reviews from five queued retries and clears 
       path === "/dashboard/api/status" || path === "/dashboard/api/environments" ? request(path, init) : undefined,
     );
     const metric = (id: string) => app.document.querySelector(`#metric-${id}`)?.textContent;
+    const laneCount = (name: string) =>
+      [...app.document.querySelectorAll("#board .lane")]
+        .find((lane) => lane.querySelector("h3")?.textContent === name)
+        ?.querySelector(".lane-count")?.textContent;
     const banner = app.document.querySelector<HTMLElement>("#disabled-environment-drain")!;
     const refresh = () => app.client.refresh(true);
     await refresh();
@@ -3001,16 +3005,14 @@ test("overview separates six active reviews from five queued retries and clears 
     expect(status.cards.find((card: { jobId?: string }) => card.jobId === retry.id)?.kind).toBe("QUEUED");
     await refresh();
     expect(metric("active")).toBe("6");
-    expect(metric("active-note")).toBe("");
-    expect(app.document.querySelector<HTMLElement>("#metric-active-note")?.hidden).toBeTrue();
+    expect(app.document.querySelector("#metric-active-note")).toBeNull();
     expect(metric("queued")).toBe("5");
 
     for (const [index, job] of existing.entries()) {
       if (index === 0) {
         expect(environment.transitionReservation(job.claimToken, "RUNNING", "RESULT_ACCEPTED")).toBeTrue();
         await refresh();
-        expect(metric("active")).toBe("5");
-        expect(metric("active-note")).toContain("Not counted: 1 finishing after execution");
+        expect(metric("active")).toBe(laneCount("In progress"));
       }
       expect(
         environment.recordReservationDrain(job.claimToken, {
@@ -3023,8 +3025,8 @@ test("overview separates six active reviews from five queued retries and clears 
       ).toBeTrue();
       repositories.completeReviewJob(job.id, job.claimToken, "APPROVED", {});
       await refresh();
-      expect(metric("active")).toBe(String(5 - index));
-      expect(metric("queued")).toBe("5");
+      expect(metric("active")).toBe(laneCount("In progress"));
+      expect(metric("queued")).toBe(laneCount("Queued"));
       expect(banner.hidden).toBe(index === 1);
       expect(banner.querySelector("p")?.textContent).toBe(
         index === 0 ? "WSL disabled · No new reviews will be assigned. 1 existing review is still running." : "",
@@ -3041,13 +3043,12 @@ test("overview separates six active reviews from five queued retries and clears 
     const claimedRetry = claim(7, "local");
     expect(claimedRetry.id).toBe(retry.id);
     await refresh();
-    expect(metric("active")).toBe("3");
-    expect(metric("active-note")).toContain("Not counted: 1 starting");
+    expect(metric("active")).toBe(laneCount("In progress"));
     expect(metric("queued")).toBe("4");
     start(claimedRetry);
     await refresh();
-    expect(metric("active")).toBe("4");
-    expect(metric("queued")).toBe("4");
+    expect(metric("active")).toBe(laneCount("In progress"));
+    expect(metric("queued")).toBe(laneCount("Queued"));
   } finally {
     database.close();
   }

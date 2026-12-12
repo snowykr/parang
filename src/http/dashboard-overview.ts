@@ -251,23 +251,9 @@ function drawReviewActivity(activity) {
       !activity.runningOnDisabled.every(worker => typeof worker?.environmentId === 'string' &&
         worker.environmentId.length > 0 && typeof worker.label === 'string' &&
         activityCount(worker.count) && worker.count > 0)) {
-    $('metric-active').textContent = '—';
-    $('metric-active-note').textContent = 'Worker activity unavailable';
-    $('metric-active-note').hidden = false;
     setDrainNotice('Worker activity unavailable. Current drain status is unknown.');
     return;
   }
-  const disabledRunning = activity.runningOnDisabled.reduce((total, worker) => total + worker.count, 0);
-  $('metric-active').textContent = String(activity.runningOnEnabled + disabledRunning);
-  const other = [
-    [activity.starting, 'starting'],
-    [activity.unresolved, 'stop or state unconfirmed'],
-    [activity.finishing, 'finishing after execution'],
-    [activity.publicationRecovery, 'recovering publication'],
-    [activity.unplaced, 'without confirmed placement'],
-  ].filter(([count]) => count > 0).map(([count, label]) => count + ' ' + label);
-  $('metric-active-note').textContent = other.length ? 'Not counted: ' + other.join(', ') : '';
-  $('metric-active-note').hidden = other.length === 0;
   setDrainNotice(activity.runningOnDisabled.map(({ label, count }) =>
     label + ' disabled · No new reviews will be assigned. ' +
     (count === 1 ? '1 existing review is still running.' : count + ' existing reviews are still running.')
@@ -275,17 +261,13 @@ function drawReviewActivity(activity) {
 }
 
 function drawCards(status) {
-  if (!Array.isArray(status?.cards) || !Number.isSafeInteger(status.queueDepth))
+  if (!Array.isArray(status?.cards))
     throw new Error('Invalid dashboard status response.');
   const cards = status.cards;
   updateBoardRepositoryOptions(cards);
   renderCardBoard(cards);
   state.lastStatus = status;
   drawReviewActivity(status.reviewActivity);
-  $('metric-queued').textContent = String(status.queueDepth);
-  $('metric-queued-note').textContent = 'Not yet claimed';
-  $('metric-completed').textContent = String(cards.filter((item) => item.lane === 'Completed').length);
-  $('metric-inactive').textContent = String(cards.filter((item) => item.lane === 'Inactive').length);
   const hold = status.updateHold;
   const holdNote = $('update-hold');
   const holdCopy = hold ? (hold.kind === 'rollback' ? 'Rollback ' : 'Update ') + hold.id + ' to ' + hold.target +
@@ -322,6 +304,7 @@ function renderCardBoard(cards) {
   const openNotices = new Set(Array.from(board.querySelectorAll('[data-board-notice][open]'), node => node.dataset.boardNotice));
   const lanes = [];
   const repositoryId = boardRepositorySelect.value;
+  const metricIds = { 'In progress': 'metric-active', Queued: 'metric-queued', Completed: 'metric-completed', Inactive: 'metric-inactive' };
   groups.forEach((items, name) => {
     const lane = document.createElement('section');
     lane.className = 'lane';
@@ -332,6 +315,7 @@ function renderCardBoard(cards) {
     const count = document.createElement('span');
     count.className = 'lane-count';
     const matching = repositoryId ? items.filter((item) => item.repositoryId === repositoryId) : items;
+    $(metricIds[name]).textContent = String(matching.length);
     if (repositoryId) {
       const match = document.createElement('span');
       match.className = 'match';
