@@ -9963,6 +9963,8 @@ for (const outcome of [
   "abort-distinct-error",
   "abort-distinct-error-no-operation",
   "abort-distinct-error-late-confirmation",
+  "abort-late-no-result",
+  "abort-late-result",
   "abort-overflow",
   "abort-overflow-no-operation",
   "abort-nonzero-empty",
@@ -10113,7 +10115,7 @@ for (const outcome of [
               args: [
                 "-e",
                 abortModel
-                  ? `await Bun.stdin.text(); if (!process.env.PARANG_REVIEW_TERMINAL_SOCKET) throw new Error("missing production terminal socket"); ${outcome === "abort-result" || outcome === "shutdown-result" ? `const { sendReviewTerminalAnalysis } = await import(${JSON.stringify(new URL("../src/runtime/review-terminal-handoff.ts", import.meta.url).href)}); await sendReviewTerminalAnalysis(process.env.PARANG_REVIEW_TERMINAL_SOCKET, ${JSON.stringify(output)});` : ""} ${outcome === "abort-partial" ? 'process.stdout.write("partial");' : ""} const fs = require("node:fs"); fs.writeFileSync(${JSON.stringify(modelReady)}, "ready"); ${outcome.startsWith("abort-distinct-error") || outcome.startsWith("abort-overflow") || outcome === "abort-nonzero-empty" ? `while (!fs.existsSync(${JSON.stringify(join(root, "model-release"))})) await Bun.sleep(5); ${outcome === "abort-nonzero-empty" ? "process.exit(1);" : outcome.startsWith("abort-overflow") ? 'process.stdout.write("x".repeat(70000));' : ""}` : "setInterval(() => {}, 1000);"}`
+                  ? `await Bun.stdin.text(); if (!process.env.PARANG_REVIEW_TERMINAL_SOCKET) throw new Error("missing production terminal socket"); ${outcome === "abort-result" || outcome === "shutdown-result" || outcome === "abort-late-result" ? `const { sendReviewTerminalAnalysis } = await import(${JSON.stringify(new URL("../src/runtime/review-terminal-handoff.ts", import.meta.url).href)}); await sendReviewTerminalAnalysis(process.env.PARANG_REVIEW_TERMINAL_SOCKET, ${JSON.stringify(output)});` : ""} ${outcome === "abort-partial" ? 'process.stdout.write("partial");' : ""} const fs = require("node:fs"); fs.writeFileSync(${JSON.stringify(modelReady)}, "ready"); ${outcome.startsWith("abort-distinct-error") || outcome.startsWith("abort-overflow") || outcome === "abort-nonzero-empty" ? `while (!fs.existsSync(${JSON.stringify(join(root, "model-release"))})) await Bun.sleep(5); ${outcome === "abort-nonzero-empty" ? "process.exit(1);" : outcome.startsWith("abort-overflow") ? 'process.stdout.write("x".repeat(70000));' : ""}` : "setInterval(() => {}, 1000);"}`
                   : `await Bun.stdin.text(); const { sendReviewTerminalAnalysis } = await import(${JSON.stringify(new URL("../src/runtime/review-terminal-handoff.ts", import.meta.url).href)}); await sendReviewTerminalAnalysis(process.env.PARANG_REVIEW_TERMINAL_SOCKET, ${JSON.stringify(output)}); process.stdout.write(${JSON.stringify(output)});`,
               ],
             };
@@ -10142,9 +10144,14 @@ for (const outcome of [
             try {
               return await workerRuntime.executeReview(job, registered);
             } catch (error) {
-              if (outcome === "abort-distinct-error-late-confirmation") {
+              if (outcome === "abort-distinct-error-late-confirmation" || outcome.startsWith("abort-late-")) {
                 expect(error).toBeInstanceOf(Error);
-                expect((error as Error).message).toBe("Review terminal evidence was not acknowledged");
+                if (outcome === "abort-distinct-error-late-confirmation")
+                  expect((error as Error).message).toBe("Review terminal evidence was not acknowledged");
+                else
+                  expect(
+                    database.sqlite.query("SELECT state FROM local_result_handoffs_v1 WHERE job_id=?").get(job.id),
+                  ).toEqual({ state: outcome === "abort-late-result" ? "RESULT" : "CLOSED_NO_RESULT" });
                 const local = repositories.computeEnvironments.get("local")!;
                 const targets = repositories.listEnvironmentRequeueTargets("local");
                 expect(targets).toEqual([{ jobId: job.id, attempt: 1, pullRequestNumber: 7 }]);
@@ -10162,6 +10169,7 @@ for (const outcome of [
             !outcome.startsWith("abort-distinct-error") &&
             !outcome.startsWith("abort-overflow") &&
             outcome !== "abort-nonzero-empty" &&
+            !outcome.startsWith("abort-late-") &&
             outcome !== "shutdown-result"
               ? 20
               : 10_000,
@@ -10218,7 +10226,8 @@ for (const outcome of [
           outcome !== "post-analysis-rate-limit-no-operation" &&
           outcome !== "abort-distinct-error-no-operation" &&
           outcome !== "abort-overflow-no-operation" &&
-          outcome !== "abort-distinct-error-late-confirmation"
+          outcome !== "abort-distinct-error-late-confirmation" &&
+          !outcome.startsWith("abort-late-")
         )
           expect(
             repositories.beginEnvironmentRequeue("publication-winner", "local", revision, targets).items[0]?.state,
@@ -10290,7 +10299,12 @@ for (const outcome of [
           }
           // Exit zero without a handoff makes the session reject with its own
           // error after confirmation but before the next heartbeat abort.
-          if (
+          if (outcome.startsWith("abort-late-")) {
+            const running = database.sqlite
+              .query<{ claim_token: string }, [string]>("SELECT claim_token FROM review_jobs WHERE id=?")
+              .get(original.id)!;
+            runtime.abortReviewJob!(running.claim_token, "review lease lost");
+          } else if (
             outcome.startsWith("abort-distinct-error") ||
             outcome.startsWith("abort-overflow") ||
             outcome === "abort-nonzero-empty"
@@ -10310,7 +10324,17 @@ for (const outcome of [
                 )
                 .get()!.count === 0,
           );
-          if (outcome === "abort-distinct-error-no-operation" || outcome === "abort-overflow-no-operation") {
+          if (outcome.startsWith("abort-late-")) {
+            const expected = outcome === "abort-late-result" ? "excluded" : "requeued";
+            expect(repositories.getEnvironmentRequeue("publication-winner")?.items[0]).toMatchObject({
+              state: expected,
+            });
+            expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(original.id)).toEqual({
+              state: outcome === "abort-late-result" ? "CANCELLED" : "QUEUED",
+            });
+            expect(repositories.computeEnvironments.get("local")).toMatchObject({ running: 0, reserved: 0 });
+            expect(database.sqlite.query("SELECT * FROM action_reservations").all()).toEqual([]);
+          } else if (outcome === "abort-distinct-error-no-operation" || outcome === "abort-overflow-no-operation") {
             await until(
               () =>
                 database.sqlite

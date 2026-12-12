@@ -3452,7 +3452,6 @@ async function createProductionRoleRuntime(
         let localNoResult = false;
         let localUnknownResult = false;
         let localResultRecorded = false;
-        let executionFailed = false;
         let undrained: UndrainedCommandError | undefined;
         const recordUndrained = (error: UndrainedCommandError) => {
           undrained ??= error;
@@ -3517,7 +3516,7 @@ async function createProductionRoleRuntime(
           closeGateway();
           await Promise.allSettled([...gatewayOperations]);
         };
-        const settleLocal = (resultObserved: boolean) => {
+        const settleLocal = (resultObserved: boolean, retireDrainedResult = false) => {
           if (job.environmentId !== "local") return;
           const item = options.repositories.getCheckingEnvironmentRequeue(claimToken);
           if (!item) return;
@@ -3535,17 +3534,21 @@ async function createProductionRoleRuntime(
             }),
           };
           if (!localExecutionStarted) {
-            options.repositories.settleEnvironmentRequeue(item.operationId, item, {
-              kind: "local_not_started",
-              ...identity,
-            });
+            options.repositories.settleEnvironmentRequeue(
+              item.operationId,
+              item,
+              { kind: "local_not_started", ...identity },
+              { recoverWithoutValidator: false, retireDrainedResult },
+            );
             return;
           }
           if (options.seams?.createWorktree !== undefined || options.seams?.runReviewSession !== undefined) return;
-          options.repositories.settleEnvironmentRequeue(item.operationId, item, {
-            kind: "local_supervisor_drained",
-            ...identity,
-          });
+          options.repositories.settleEnvironmentRequeue(
+            item.operationId,
+            item,
+            { kind: "local_supervisor_drained", ...identity },
+            { recoverWithoutValidator: false, retireDrainedResult },
+          );
         };
         activeJobAborters.set(claimToken, reviewAborter);
         const deadline = job.preparationDeadline === undefined ? undefined : Date.parse(job.preparationDeadline);
@@ -3669,7 +3672,7 @@ async function createProductionRoleRuntime(
             options.repositories.closeLocalResultNoResult(job.id, claimToken);
           return result;
         } catch (error) {
-          executionFailed = true;
+          if (error instanceof UndrainedCommandError) recordUndrained(error);
           await finishGateway();
           if (undrained) throw undrained;
           // Exception identity is not a result disposition. Only an explicit
@@ -3685,12 +3688,12 @@ async function createProductionRoleRuntime(
           throw error;
         } finally {
           closeGateway();
-          if (job.environmentId === "local" && (!executionFailed || (trackResult && localUnknownResult)))
+          if (job.environmentId === "local" && !undrained)
             pendingLocalSettlements.set(claimToken, () => {
               // The storage CAS is inside the scheduler arbitration transaction
               // on deferral, so late confirmation cannot be lost to a prior read.
               if (trackResult && localUnknownResult) options.repositories.closeLocalResultUnknown(job.id, claimToken);
-              settleLocal(false);
+              settleLocal(localResultRecorded, true);
             });
           endPreparation();
           activeJobAborters.delete(claimToken);

@@ -1404,7 +1404,10 @@ test("unknown local result requires closed producer and exact physical drain and
   }
 });
 
-test("operator acknowledgement admits exactly one physically drained unknown-result retry after restart", async () => {
+test.each([
+  "remote",
+  "sealed",
+])("operator acknowledgement admits exactly one physically drained unknown-result retry after restart and permits %s lease recovery", async (recovery) => {
   const directory = await mkdtemp(join(tmpdir(), "parang-unknown-ack-"));
   const path = join(directory, "state.sqlite");
   let database = new ParangDatabase(path);
@@ -1477,13 +1480,29 @@ test("operator acknowledgement admits exactly one physically drained unknown-res
       database.sqlite
         .query("SELECT * FROM local_unknown_result_acknowledgements_v1 WHERE claim_token=?")
         .all(claimToken);
+    const description = createDescriptionObservationV1({ title: "Acknowledged retry", body: "Recovered evidence" });
+    const identity = {
+      ...reviewIdentity,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+    };
+    const descriptionSnapshot = {
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha: job.headSha,
+      baseSha: identity.baseSha,
+      observedDescriptionDigest: identity.observedDescriptionDigest,
+      projectionDigest: identity.projectionDigest,
+      projection: description.projection,
+    };
+    repositories.insertOrGetReviewDescriptionSnapshot(descriptionSnapshot);
     const snapshot = recordCurrentCiSnapshot(repositories, repository.id, 7, job.headSha, "PASSED");
     const enqueue = () =>
       repositories.enqueueReviewForPassedHead(
         repository.id,
         7,
         job.headSha,
-        { ...reviewIdentity, requestEpoch: new Date().toISOString() },
+        { ...identity, requestEpoch: new Date().toISOString() },
         snapshot,
         true,
         100,
@@ -1566,6 +1585,76 @@ test("operator acknowledgement admits exactly one physically drained unknown-res
         .run(claimToken, "changed"),
     ).toThrow();
     expect(acknowledgements()).toEqual([acknowledgement]);
+
+    database.sqlite.query("UPDATE compute_environments SET enabled=1,revision=revision+1 WHERE id='local'").run();
+    markLocalReady(repositories);
+    const retry = repositories.claimNextReviewJob();
+    if (!retry?.claimToken || !retry.evidenceEpoch) throw new Error("expected acknowledged retry claim");
+    expect(retry.id).toBe(job.id);
+    if (recovery === "sealed") {
+      const publication: PublicationIntentV2Identity = {
+        ...identity,
+        channel: "review",
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha: retry.headSha,
+        verdict: "APPROVED",
+        evidenceEpoch: retry.evidenceEpoch,
+        ...(retry.ciFingerprint === undefined ? {} : { ciFingerprint: retry.ciFingerprint }),
+        ...(retry.requestEpoch === undefined ? {} : { requestEpoch: retry.requestEpoch }),
+        descriptionSnapshotKey: makeDescriptionSnapshotKey(descriptionSnapshot),
+      };
+      const body = `Acknowledged result\n${publicationMarkerV2(publication)}`;
+      const action = repositories.materializePublicationIntentV2({
+        ...publication,
+        ...publisherIdentity,
+        body,
+        nativeAuthority: {
+          jobId: retry.id,
+          jobClaimToken: retry.claimToken,
+          sourceSnapshotDigest: "2".repeat(64),
+          acceptedSynthesisDigest: "3".repeat(64),
+          bodyDigest: publicationBodyDigestV2(body),
+        },
+      });
+      expect(
+        repositories.reservePublicationIntentV2(action.intentId, action.actionId, {
+          jobId: retry.id,
+          jobEpoch: retry.evidenceEpoch,
+          jobClaimToken: retry.claimToken,
+        }),
+      ).not.toBeNull();
+    } else {
+      const timestamp = new Date().toISOString();
+      database.sqlite
+        .query(`INSERT INTO compute_environments
+        (id,label,kind,enabled,lane_limit,priority,revision,connection_json,created_at,updated_at)
+        VALUES ('remote','Remote','ssh',0,1,0,1,'{"host":"review-worker"}',?,?)`)
+        .run(timestamp, timestamp);
+      database.sqlite
+        .query(`UPDATE compute_environment_reservations SET environment_id='remote',state='RUNNING',
+        agent_id='agent',agent_incarnation='inc',descriptor_digest=? WHERE claim_token=?`)
+        .run("a".repeat(64), retry.claimToken);
+    }
+    database.sqlite
+      .query("UPDATE review_jobs SET lease_expires_at=? WHERE id=?")
+      .run(new Date(0).toISOString(), retry.id);
+    expect(repositories.reconcileExpiredLeases()).toMatchObject({ recoveredReviewJobs: 1 });
+    expect(database.sqlite.query("SELECT state,completion_code FROM review_jobs WHERE id=?").get(retry.id)).toEqual({
+      state: "QUEUED",
+      completion_code: recovery === "sealed" ? "sealed_result_recovery" : "compute_environment_fault",
+    });
+    if (recovery === "sealed") {
+      const publicationClaim = repositories.claimNextReviewJob();
+      expect(publicationClaim?.id).toBe(retry.id);
+      expect(publicationClaim?.publicationOnly).toBeTrue();
+    } else {
+      expect(
+        database.sqlite
+          .query("SELECT state FROM compute_environment_reservations WHERE claim_token=?")
+          .get(retry.claimToken),
+      ).toEqual({ state: "UNRESOLVED" });
+    }
   } finally {
     database.close();
     await rm(directory, { recursive: true, force: true });

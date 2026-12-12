@@ -2857,7 +2857,7 @@ export class Repositories extends RepositoryWork {
         FROM review_jobs j LEFT JOIN compute_environment_reservations r ON r.claim_token=j.claim_token AND r.job_id=j.id
         WHERE j.state='RUNNING' AND (j.lease_expires_at IS NULL OR j.lease_expires_at<=?)
           AND NOT EXISTS (SELECT 1 FROM environment_requeue_items pending WHERE pending.job_id=j.id AND pending.state='checking')
-          AND NOT EXISTS (SELECT 1 FROM local_unknown_result_holds_v1 h WHERE h.repository_id=j.repository_id
+          AND NOT EXISTS (SELECT 1 FROM active_local_unknown_result_holds_v1 h WHERE h.repository_id=j.repository_id
             AND h.pull_request_number=j.pull_request_number AND lower(h.head_sha)=lower(j.head_sha))`)
         .all(at);
       let resumedReviewJobs = 0;
