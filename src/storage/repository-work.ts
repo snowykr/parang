@@ -1288,9 +1288,17 @@ export class RepositoryWork extends RepositoryLifecycle {
   private clearDriftedMergeabilityDisplay(repositoryId: string, pullRequestNumber: number, headSha: string): void {
     this.database.sqlite
       .query(`UPDATE dashboard_current_heads SET conflict_revocation=lower(hex(randomblob(16)))
-        WHERE repository_id=?1 AND pull_request_number=?2 AND EXISTS (
-          SELECT 1 FROM pull_request_mergeability_display_v1
-          WHERE repository_id=?1 AND pull_request_number=?2 AND mergeability='CONFLICTING' AND lower(head_sha)<>lower(?3))`)
+        WHERE repository_id=?1 AND pull_request_number=?2 AND (
+          lower(head_sha)<>lower(?3) OR EXISTS (
+            SELECT 1 FROM pull_request_mergeability_display_v1
+            WHERE repository_id=?1 AND pull_request_number=?2 AND lower(head_sha)<>lower(?3)
+          ) OR EXISTS (
+            SELECT 1 FROM review_requests WHERE repository_id=?1 AND pull_request_number=?2
+              AND cleared_at IS NULL AND lower(head_sha)<>lower(?3)
+          ) OR EXISTS (
+            SELECT 1 FROM review_jobs WHERE repository_id=?1 AND pull_request_number=?2
+              AND state='QUEUED' AND lower(head_sha)<>lower(?3)
+          ))`)
       .run(repositoryId, pullRequestNumber, headSha);
   }
 

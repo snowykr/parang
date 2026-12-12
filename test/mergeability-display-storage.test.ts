@@ -521,6 +521,26 @@ describe("dashboard head confirmation freshness and generations", () => {
     ).toEqual(before);
   });
 
+  for (const previous of ["MERGEABLE", "empty"] as const) {
+    test(`deferred drift fences a buffered first conflict after ${previous}`, () => {
+      const f = fixture();
+      f.queue();
+      f.confirmHead();
+      if (previous === "MERGEABLE") expect(f.observe(f.capture(), previous)).toBe("applied");
+      const pending = f.capture();
+      const deferred = f.repositories.captureDeferredDashboardHeadRead(f.repositoryId, 7)!;
+      expect(f.repositories.settleDeferredDashboardHeadRead(deferred, "c".repeat(40))).toBeTrue();
+      expect(f.observe(pending)).toBe("applied");
+      f.confirmHead();
+      expect(f.repositories.clearWaitingMergeabilityUnlessConflictCurrent(f.capture(), undefined, { baseSha })).toBe(
+        "kept",
+      );
+      expect(f.card()?.kind).not.toBe("CONFLICTING");
+      expect(f.observe(f.capture())).toBe("applied");
+      expect(f.card()?.kind).toBe("CONFLICTING");
+    });
+  }
+
   test("accepted deferred positive drift permanently retires an old conflict across head ABA and UNKNOWN", () => {
     const f = fixture();
     f.queue();
