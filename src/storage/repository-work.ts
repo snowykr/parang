@@ -1223,11 +1223,12 @@ export class RepositoryWork extends RepositoryLifecycle {
     generation: number,
     headSha: string,
     managementRevision?: number,
+    allowConfirmation = true,
   ): boolean {
     if (!/^[0-9a-f]{40}$/i.test(headSha)) return false;
     const captured = this.database.sqlite
       .query<{ fence_nonce: string | null }, [string, number, number]>(
-        "SELECT fence_nonce FROM dashboard_current_heads WHERE repository_id = ? AND pull_request_number = ? AND captured_generation = ?",
+        "SELECT fence_nonce FROM dashboard_current_heads WHERE repository_id = ? AND pull_request_number = ? AND captured_generation >= ?",
       )
       .get(repositoryId, pullRequestNumber, generation);
     if (
@@ -1237,16 +1238,16 @@ export class RepositoryWork extends RepositoryLifecycle {
       return false;
     return this.database.withoutBusyWait(() => {
       const result = this.database.sqlite
-        .query<{ generation: number }, [string, string, string, number, number, number | null, number | null]>(
+        .query<{ generation: number }, [string, string, string, number, number, number | null, number | null, number]>(
           `UPDATE dashboard_current_heads SET
-            confirmed_at = CASE WHEN generation = ?5 THEN ?2
+            confirmed_at = CASE WHEN generation = ?5 AND ?8 = 1 THEN ?2
               WHEN lower(head_sha) != lower(?1) THEN NULL ELSE confirmed_at END,
-            head_sha = CASE WHEN generation = ?5 THEN ?1 ELSE head_sha END,
-            committed_generation = CASE WHEN generation = ?5 THEN generation
+            head_sha = CASE WHEN generation = ?5 AND ?8 = 1 THEN ?1 ELSE head_sha END,
+            committed_generation = CASE WHEN generation = ?5 AND ?8 = 1 THEN generation
               WHEN lower(head_sha) != lower(?1) THEN -1 ELSE committed_generation END,
-            settled_generation = captured_generation
-          WHERE repository_id = ?3 AND pull_request_number = ?4 AND captured_generation = ?5
-            AND settled_generation != captured_generation
+            settled_generation = ?5
+          WHERE repository_id = ?3 AND pull_request_number = ?4 AND captured_generation >= ?5
+            AND settled_generation < ?5
             AND (?6 IS NULL OR EXISTS (
               SELECT 1 FROM repositories WHERE id = dashboard_current_heads.repository_id
                 AND managed = 1 AND management_revision = ?7
@@ -1260,8 +1261,9 @@ export class RepositoryWork extends RepositoryLifecycle {
           generation,
           managementRevision ?? null,
           managementRevision ?? null,
+          allowConfirmation ? 1 : 0,
         );
-      return result?.generation === generation;
+      return allowConfirmation && result?.generation === generation;
     });
   }
 

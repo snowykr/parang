@@ -350,7 +350,10 @@ test("display-only read is not admitted when its head capture is locked", async 
   }
 });
 
-test("positive moved head retires a carried conflict when a writer blocks settlement", async () => {
+test.each([
+  "writer",
+  "inconclusive read",
+])("positive moved head retires a carried conflict after a competing %s", async (competitor) => {
   const directory = mkdtempSync(join(tmpdir(), "parang-head-commit-"));
   const path = join(directory, "parang.sqlite");
   const old = await makeWorld(["widget"], { databasePath: path });
@@ -380,10 +383,19 @@ test("positive moved head retires a carried conflict when a writer blocks settle
     const card = () => old.repositories.dashboardStatus().cards.find((value) => value.pullRequestNumber === 7);
     expect(card()?.kind).toBe("CONFLICTING");
     const read = newer.gateway.getPullRequest.bind(newer.gateway);
+    let reads = 0;
     spyOn(newer.gateway, "getPullRequest").mockImplementation(async (pr) => {
+      if (++reads > 1) throw new Error("inconclusive successor read");
       const result = await read(pr);
       expect(card()?.kind).toBe("CONFLICTING");
-      old.database.sqlite.exec("BEGIN IMMEDIATE");
+      if (competitor === "writer") old.database.sqlite.exec("BEGIN IMMEDIATE");
+      else {
+        await newer.control.refreshWaitingMergeability!(repository, authority).catch((error) => {
+          expect(error.message).toContain("inconclusive successor read");
+        });
+        expect(reads).toBe(2);
+        expect(card()?.kind).toBe("CONFLICTING");
+      }
       return { ...result, headRefOid: "c".repeat(40) };
     });
     const invalidate = newer.repositories.invalidateDashboardHeadRead.bind(newer.repositories);
@@ -393,7 +405,7 @@ test("positive moved head retires a carried conflict when a writer blocks settle
       return result;
     });
     await newer.control.discoverOpenPullRequests!(repository);
-    expect(retired).toHaveBeenCalledTimes(1);
+    expect(retired).toHaveBeenCalledTimes(competitor === "writer" ? 1 : 0);
     expect(card()?.lane).toBe("Queued");
     old.repositories.captureDashboardHeadRead("repo-0", 7);
     expect(card()?.lane).toBe("Queued");

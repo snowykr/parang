@@ -465,6 +465,21 @@ describe("dashboard head confirmation freshness and generations", () => {
       expect(f.card()?.kind).toBe("CONFLICTING");
     }));
 
+  test("a later inconclusive capture cannot suppress an earlier moved-head revocation", () =>
+    withClock(() => {
+      const f = fixture();
+      f.request();
+      recordCurrentCiSnapshot(f.repositories, f.repositoryId, 7, headSha, "FAILED");
+      f.confirmHead();
+      const moved = f.repositories.captureDashboardHeadRead(f.repositoryId, 7);
+      const pending = f.repositories.captureDashboardHeadRead(f.repositoryId, 7);
+      expect(f.card()).toMatchObject({ kind: "CI_BLOCKED", lane: "Inactive" });
+      expect(f.repositories.commitDashboardHeadRead(f.repositoryId, 7, moved, "c".repeat(40))).toBeFalse();
+      expect(f.card()?.lane).toBe("Queued");
+      expect(f.repositories.commitDashboardHeadRead(f.repositoryId, 7, pending, headSha)).toBeTrue();
+      expect(f.card()?.lane).toBe("Inactive");
+    }));
+
   test("stale same-head success does not refresh confirmation", () =>
     withClock(() => {
       const f = fixture();

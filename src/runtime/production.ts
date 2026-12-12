@@ -510,7 +510,6 @@ async function createProductionRoleRuntime(
           sha !== undefined &&
           generation !== undefined &&
           managementRevision !== undefined &&
-          activeDashboardReads.get(key) === token &&
           (!managementCurrent || managementCurrent())
         ) {
           const committed = optionalWrite(() =>
@@ -520,10 +519,11 @@ async function createProductionRoleRuntime(
               generation,
               sha,
               managementRevision,
+              activeDashboardReads.get(key) === token,
             ),
           );
           // A busy writer must not leave a carried conflict visible after a
-          // positive read. A false CAS, unlike BUSY, belongs to a newer owner.
+          // positive read. A false CAS may already have revoked stale evidence.
           if (committed === undefined) invalidate();
         }
       };
