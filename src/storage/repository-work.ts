@@ -4004,12 +4004,18 @@ export class RepositoryWork extends RepositoryLifecycle {
     // even on another head; a PR-keyed local card must not mask the new head.
     // Preserve newer requests and unrelated live work.
     for (const review of completedReviews) {
-      if (review.tag === MERGED_WITHOUT_FIX_TAG) continue;
       const key = keyOf(review.repositoryId, review.pullRequestNumber);
       if (shownStopKeys.has(key)) continue;
       if (!supersededCardKeys.has(key) && completionSuperseded(key, review.submittedAt)) continue;
       const current = cards.get(key);
       if (current === undefined) continue;
+      // A formal local publication can outlive its completed snapshot. Never let
+      // its ordinary hide action mask the separate merged exception on this head.
+      if (
+        review.tag === MERGED_WITHOUT_FIX_TAG &&
+        (current.kind !== "COMPLETED" || !sameHead(current.headSha, review.headSha))
+      )
+        continue;
       const request = requestByKey.get(key);
       if (request !== undefined) continue;
       if (
@@ -4054,6 +4060,20 @@ export class RepositoryWork extends RepositoryLifecycle {
           if (stop !== undefined && dismissedStops.has(stop.stopToken)) return false;
         }
         if (card.kind !== "COMPLETED" || card.lane !== "Completed") return true;
+        // The feed omits explicitly dismissed merged reviews. Local publication
+        // timestamps need not match GitHub's submission time, so check the
+        // current snapshot identity instead of comparing the local timestamp.
+        if (
+          (card.completionSource === "LOCAL_VERIFIED" || card.completionSource === "LOCAL_PROVISIONAL") &&
+          this.database.sqlite
+            .query(`SELECT 1 FROM completed_review_snapshots s
+            JOIN merged_review_dismissals d ON d.repository_id=s.repository_id AND d.pull_request_number=s.pull_request_number
+              AND d.head_sha=s.head_sha AND d.submitted_at=s.submitted_at
+            WHERE s.rowid=(SELECT MAX(rowid) FROM completed_review_snapshots WHERE repository_id=? AND pull_request_number=?)
+              AND s.status='MERGED' AND lower(s.head_sha)=lower(?)`)
+            .get(card.repositoryId, card.pullRequestNumber, card.headSha)
+        )
+          return false;
         const dismissal = completedDismissals.find(
           (candidate) =>
             candidate.repository_id === card.repositoryId &&
@@ -6046,7 +6066,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           "SELECT head_sha, submitted_at, status FROM completed_review_snapshots WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?) AND status IN ('RESOLVED','MERGED') AND submitted_at IS NOT NULL ORDER BY rowid DESC LIMIT 1",
         )
         .get(repositoryId, pullRequestNumber, headSha);
-      if (snapshotCurrent?.status === "MERGED" && snapshotCurrent.submitted_at === submittedAt) return "conflict";
+      if (snapshotCurrent?.status === "MERGED") return "conflict";
       const current =
         projectedCurrent === undefined
           ? snapshotCurrent === null

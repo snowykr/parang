@@ -3308,6 +3308,47 @@ for (const hideBeforeMerge of [false, true]) {
   });
 }
 
+test("a completed hide cannot mask merged evidence backed by a local formal publication", () => {
+  const { database, repositories } = fixture(false);
+  try {
+    const number = 355;
+    const sha = head("8");
+    const publication = materialize(
+      repositories,
+      publicationIdentity(number, sha, "5", "CHANGES_REQUESTED"),
+      "formal verdict",
+    );
+    setPublicationState(database, publication.action, "CONFIRMED");
+    const current = () => cards(repositories).find((card) => card.pullRequestNumber === number);
+    const local = current();
+    if (local?.kind !== "COMPLETED") throw new Error("expected local completion");
+    expect(local.completionSource).toBe("LOCAL_VERIFIED");
+    const snapshot = {
+      repositoryId: repository.id,
+      pullRequestNumber: number,
+      headSha: sha,
+      reviewState: "CHANGES_REQUESTED" as const,
+      submittedAt: new Date(Date.parse(local.submittedAt) - 1000).toISOString(),
+    };
+    repositories.recordCompletedReviewSnapshot({ ...snapshot, status: "RESOLVED" });
+    const completed = current();
+    if (completed?.kind !== "COMPLETED") throw new Error("expected resolved completion");
+    expect(
+      repositories.dismissCompletedCard(repository.id, number, sha, completed.submittedAt, completed.dismissalEpoch),
+    ).toBe("dismissed");
+    expect(current()).toBeUndefined();
+    repositories.recordCompletedReviewSnapshot({ ...snapshot, status: "MERGED" });
+    expect(repositories.dismissCompletedCard(repository.id, number, sha, local.submittedAt, local.dismissalEpoch)).toBe(
+      "conflict",
+    );
+    expect(current()).toMatchObject({ kind: "COMPLETED", lane: "Inactive", tag: "MERGED WITHOUT FIX" });
+    expect(repositories.dismissMergedCompletedReview(repository.id, number, sha)).toBe("dismissed");
+    expect(current()).toBeUndefined();
+  } finally {
+    database.close();
+  }
+});
+
 test("completed-card dismissal rejects a stale same-head completion identity", () => {
   const { database, repositories } = fixture(false);
   try {
