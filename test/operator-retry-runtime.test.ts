@@ -4220,6 +4220,15 @@ test(
       expect(w.repositories.beginEnvironmentRequeue("held-local", "local", revision, targets).items[0]?.state).toBe(
         "checking",
       );
+      // The injected session omits the native producer registration. An absent
+      // handoff must not authorize an abort; OPEN is not proof of a result-free exit.
+      const run = w.database.sqlite
+        .query<{ id: string }, [string]>("SELECT id FROM review_runs WHERE job_id=? AND state='RUNNING'")
+        .get(jobId);
+      if (!run) throw new Error("Expected the held local run");
+      expect(w.repositories.shouldAbortLocalEnvironmentRequeue(jobId, run.id)).toBeFalse();
+      expect(w.repositories.openLocalResultHandoff(jobId, run.id)).toBeTrue();
+      expect(w.repositories.shouldAbortLocalEnvironmentRequeue(jobId, run.id)).toBeTrue();
       await until(() => aborted);
       expect(w.repositories.getEnvironmentRequeue("held-local")?.items[0]?.state).toBe("checking");
       release();
