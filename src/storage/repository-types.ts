@@ -443,6 +443,8 @@ export interface RemoteReviewDrainConvergence {
     readonly decision: "admitted" | "never_admit";
     readonly closedNoResult: boolean;
   };
+  /** Authenticated resident fenced late results after the executor ended without a result or closure. */
+  readonly terminalUnknown?: boolean;
   /** Explicit retained-result absence from drained inventory or a durable unknown-attempt fence. */
   readonly noResult: boolean;
 }

@@ -417,7 +417,7 @@ const controlCommands: readonly OperationalCommand[] = [
       "Fails with CONFLICT, queuing nothing, when the review is queued or running, already published, has an unresolved review POST, or the pull request is closed.",
       "A paused repository also returns CONFLICT (paused) without queuing a retry. Resume the repository in dashboard Settings before retrying.",
       "An unresolved review POST that reconciliation cannot settle: check the pull request on GitHub first. If no Parang review was posted for this head, retry with --unresolved-post, which records the POST as not posted; if one was posted, that posts a second one.",
-      "For an unknown local result, check GitHub for a review first and inspect review show for the exact job and attempt. --ack-unknown-result acknowledges that attempt; retry may duplicate computation. No retry is released until physical execution has drained.",
+      "For an unknown local or remote result, check GitHub for a review first and inspect review show for the exact job and attempt. --ack-unknown-result acknowledges that attempt; retry may duplicate computation. No retry is released until physical execution has drained.",
     ],
     operation: "review.retry",
     positionals: [positional("job-id", "Review job id")],
@@ -425,7 +425,7 @@ const controlCommands: readonly OperationalCommand[] = [
       flag("unresolved-post", "Confirm the unresolved review POST of the head was not posted"),
       option(
         "ack-unknown-result",
-        "Acknowledge the exact attempt with an unknown local result",
+        "Acknowledge the exact attempt with an unknown result",
         positiveIntegerValue,
         "attempt",
       ),

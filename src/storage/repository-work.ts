@@ -1642,9 +1642,11 @@ export class RepositoryWork extends RepositoryLifecycle {
             AND run.state='FAILED' AND run.outcome_code='publication_absent'))`)
         .get(item.claim_token, item.job_id, item.attempt);
       const sealed = !publisher && this.hasRecoverableSealedReview(item.job_id, false);
+      if (item.handoff_state === "OPEN" && (publisher || sealed)) continue;
       if (!publisher && !sealed) {
         if (
           item.handoff_state !== "RESULT" &&
+          item.handoff_state !== "OPEN" &&
           !(item.handoff_state === "CLOSED_NO_RESULT" && item.command_state === "CLOSED")
         )
           continue;
@@ -1656,6 +1658,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           WHERE j.id=?`)
           .get(item.job_id);
         if (conflict) continue;
+        if (item.handoff_state === "OPEN" && !this.hasExactDrainedLocalUnknownOwner(item)) continue;
       }
       const rollback = Symbol("drained_worktree_recovery_rollback");
       try {
@@ -1688,6 +1691,8 @@ export class RepositoryWork extends RepositoryLifecycle {
           } else if (sealed) {
             if (!this.recoverLocalDrainedSealedPublication(item)) throw rollback;
           } else {
+            if (item.handoff_state === "OPEN" && !this.closeLocalResultUnknown(item.job_id, item.claim_token))
+              throw rollback;
             const operation = this.settleEnvironmentRequeue(
               item.operation_id,
               { jobId: item.job_id, attempt: item.attempt },
@@ -1705,6 +1710,8 @@ export class RepositoryWork extends RepositoryLifecycle {
               (entry) => entry.jobId === item.job_id && entry.attempt === item.attempt,
             );
             if (!settled || (settled.state !== "excluded" && settled.state !== "requeued")) throw rollback;
+            if (item.handoff_state === "OPEN" && (settled.state !== "excluded" || settled.reason !== "result_unknown"))
+              throw rollback;
           }
         });
         recovered++;
@@ -1713,6 +1720,55 @@ export class RepositoryWork extends RepositoryLifecycle {
       }
     }
     return recovered;
+  }
+
+  /** An open handoff is ambiguous, not a negative result; require positive receipts and the current owner. */
+  private hasExactDrainedLocalUnknownOwner(item: {
+    job_id: string;
+    attempt: number;
+    claim_token: string;
+    workspace_root: string;
+    checkout_name: string;
+  }): boolean {
+    return (
+      this.database.sqlite
+        .query(`SELECT 1 FROM review_jobs j
+      JOIN review_runs run ON run.id=j.claim_token AND run.job_id=j.id AND run.attempt=? AND run.state='RUNNING'
+        AND run.evidence_epoch IS j.evidence_epoch AND run.request_epoch IS j.request_epoch
+        AND run.ci_fingerprint IS j.ci_fingerprint
+      JOIN compute_environment_reservations r ON r.claim_token=run.id AND r.job_id=j.id AND r.environment_id='local'
+        AND r.state IN ('DISPATCHING','RUNNING','CANCELLING','UNRESOLVED')
+        AND r.accepted_at IS NULL AND r.result_digest IS NULL AND r.seal_identity_digest IS NULL
+      JOIN controller_worktree_custody_v1 c ON c.claim_token=run.id AND c.job_id=j.id
+        AND c.workspace_root=? AND c.checkout_name=? AND c.execution_protocol=1
+        AND c.repository_id=j.repository_id AND c.pull_request_number=j.pull_request_number
+        AND c.head_sha=j.head_sha AND c.base_sha=j.base_sha AND c.evidence_epoch IS j.evidence_epoch
+      WHERE j.id=? AND j.claim_token=? AND j.state='RUNNING'
+        AND NOT EXISTS (SELECT 1 FROM action_reservations a WHERE a.owner_job_id=j.id)
+        AND NOT EXISTS (SELECT 1 FROM controller_worktree_custody_v1 other WHERE other.job_id=j.id
+          AND other.claim_token<>run.id AND other.state NOT IN ('RECLAIMED','NEVER_MATERIALIZED'))
+        AND EXISTS (SELECT 1 FROM local_command_executions_v1 x WHERE x.claim_token=run.id
+          AND x.job_id=j.id AND x.state='DRAINED')
+        AND EXISTS (SELECT 1 FROM controller_worktree_executions_v1 e WHERE e.claim_token=run.id
+          AND e.workspace_root=? AND e.checkout_name=? AND e.state='DRAINED')
+        AND NOT EXISTS (SELECT 1 FROM compute_negative_result_receipts n WHERE n.claim_token=run.id)
+        AND NOT EXISTS (SELECT 1 FROM compute_orphan_result_receipts n WHERE n.claim_token=run.id)
+        AND NOT EXISTS (SELECT 1 FROM remote_worktree_custody c WHERE c.claim_token=run.id AND c.result_digest IS NOT NULL)
+        AND NOT EXISTS (SELECT 1 FROM environment_requeue_remote_results x WHERE x.claim_token=run.id)
+        AND NOT EXISTS (SELECT 1 FROM active_local_unknown_result_holds_v1 h WHERE h.repository_id=j.repository_id
+          AND h.pull_request_number=j.pull_request_number AND lower(h.head_sha)=lower(j.head_sha))
+        AND NOT EXISTS (SELECT 1 FROM review_jobs newer WHERE newer.repository_id=j.repository_id
+          AND newer.pull_request_number=j.pull_request_number AND newer.id<>j.id AND newer.state IN ('QUEUED','RUNNING'))`)
+        .get(
+          item.attempt,
+          item.workspace_root,
+          item.checkout_name,
+          item.job_id,
+          item.claim_token,
+          item.workspace_root,
+          item.checkout_name,
+        ) !== null
+    );
   }
 
   /** Transfer only the exact current unfenced seal to the existing publication-only queue. */
@@ -2109,6 +2165,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           .get(item.claim_token!, target.jobId, item.claim_token!, item.claim_token!);
       let neverDispatched = false;
       let localResultUnknown = false;
+      let remoteResultUnknown = false;
       if (!proof) {
         // The RESERVED -> RELEASED CAS competes under this writer transaction
         // with the descriptor/dispatch fence; a null descriptor alone is not proof.
@@ -2223,7 +2280,12 @@ export class RepositoryWork extends RepositoryLifecycle {
             .query("SELECT 1 FROM environment_requeue_remote_results WHERE claim_token=?")
             .get(item.claim_token!) !== null;
         if (
-          (!knownResult && (!receipt || proof.noResult !== true || receipt.closedNoResult !== true)) ||
+          (proof.terminalUnknown === true &&
+            (knownResult || receipt?.closedNoResult === true || receipt?.decision === "never_admit")) ||
+          (!knownResult &&
+            (proof.noResult !== true ||
+              (!(receipt?.closedNoResult === true) &&
+                !(proof.terminalUnknown === true && proof.evidence === "supervisor_drained")))) ||
           (knownResult && proof.evidence !== "supervisor_drained") ||
           proof.environmentId === "local" ||
           proof.environmentId !== item.environment_id ||
@@ -2241,8 +2303,47 @@ export class RepositoryWork extends RepositoryLifecycle {
             !(proof.evidence === "not_started" && receipt?.decision === "never_admit"))
         )
           return this.getEnvironmentRequeue(id);
+        remoteResultUnknown = !knownResult && proof.terminalUnknown === true && receipt?.closedNoResult !== true;
+        if (remoteResultUnknown) {
+          // Do not release or classify an execution whose exact claim or publication
+          // authority has already moved, even when its physical drain is authentic.
+          const exact = this.database.sqlite
+            .query(`SELECT 1 FROM review_jobs j
+            JOIN review_runs run ON run.id=j.claim_token AND run.job_id=j.id
+            JOIN compute_environment_reservations r ON r.claim_token=run.id AND r.job_id=j.id
+            WHERE j.id=? AND run.id=? AND run.attempt=? AND j.state='RUNNING' AND run.state='RUNNING'
+              AND j.evidence_epoch IS run.evidence_epoch AND j.request_epoch IS run.request_epoch
+              AND j.ci_fingerprint IS run.ci_fingerprint AND r.environment_id=? AND r.agent_id=?
+              AND r.agent_incarnation=? AND r.descriptor_digest=? AND r.accepted_at IS NULL
+              AND r.result_digest IS NULL AND r.seal_identity_digest IS NULL
+              AND NOT EXISTS (SELECT 1 FROM compute_negative_result_receipts n WHERE n.claim_token=r.claim_token)
+              AND NOT EXISTS (SELECT 1 FROM compute_orphan_result_receipts n WHERE n.claim_token=r.claim_token)
+              AND NOT EXISTS (SELECT 1 FROM remote_worktree_custody c WHERE c.claim_token=r.claim_token AND c.result_digest IS NOT NULL)
+              AND NOT EXISTS (SELECT 1 FROM active_local_unknown_result_holds_v1 h WHERE h.repository_id=j.repository_id
+                AND h.pull_request_number=j.pull_request_number AND lower(h.head_sha)=lower(j.head_sha))
+              AND NOT EXISTS (SELECT 1 FROM action_reservations a WHERE
+                (a.owner_job_id=j.id AND a.owner_job_epoch IS j.evidence_epoch) OR
+                (a.repository_id=j.repository_id AND a.pull_request_number=j.pull_request_number
+                  AND lower(a.head_sha)=lower(j.head_sha) AND a.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED')))`)
+            .get(
+              target.jobId,
+              item.claim_token!,
+              target.attempt,
+              proof.environmentId,
+              proof.agentId,
+              proof.agentIncarnation,
+              proof.descriptorDigest,
+            );
+          if (!exact || this.hasRecoverableSealedReview(target.jobId, false)) return this.getEnvironmentRequeue(id);
+        }
         if (!this.computeEnvironments.recordReservationDrain(item.claim_token!, proof))
           return this.getEnvironmentRequeue(id);
+        if (remoteResultUnknown) {
+          this.database.sqlite
+            .query(`INSERT INTO remote_unknown_result_receipts_v1
+            (claim_token,environment_id,agent_id,agent_incarnation,descriptor_digest) VALUES (?,?,?,?,?)`)
+            .run(item.claim_token!, proof.environmentId, proof.agentId, proof.agentIncarnation, proof.descriptorDigest);
+        }
         if (
           knownResult &&
           options?.recoverWithoutValidator === true &&
@@ -2277,7 +2378,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         }
       }
       const unknownPublicationOwned =
-        localResultUnknown &&
+        (localResultUnknown || remoteResultUnknown) &&
         (this.hasRecoverableSealedReview(target.jobId, false) ||
           this.database.sqlite
             .query(`SELECT 1 FROM review_jobs j JOIN action_reservations a
@@ -2286,7 +2387,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           WHERE j.id=? AND ((a.owner_job_id=j.id AND a.owner_job_epoch IS j.evidence_epoch)
             OR a.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED'))`)
             .get(target.jobId) !== null);
-      if (localResultUnknown && !finished && !unknownPublicationOwned) {
+      if ((localResultUnknown || remoteResultUnknown) && !finished && !unknownPublicationOwned) {
         const timestamp = now();
         const job = this.database.sqlite
           .query(`UPDATE review_jobs SET state='FAILED',finished_at=?,error='result_unknown',
@@ -2317,9 +2418,12 @@ export class RepositoryWork extends RepositoryLifecycle {
           WHERE id=? AND job_id=? AND attempt=? AND state='RUNNING' RETURNING id`)
           .get(timestamp, item.claim_token!, target.jobId, target.attempt);
         if (job && !run) throw new Error("Unknown result lost its exact attempt");
-        this.database.sqlite
-          .query("INSERT INTO local_unknown_result_holds_v1 VALUES (?,?,?,?)")
-          .run(item.claim_token!, original.repository_id, original.pull_request_number, original.head_sha);
+        this.createUnknownResultHold(
+          item.claim_token!,
+          original.repository_id,
+          original.pull_request_number,
+          original.head_sha,
+        );
         this.database.sqlite
           .query(
             "UPDATE environment_requeue_items SET state='excluded',reason='result_unknown' WHERE operation_id=? AND job_id=? AND attempt=? AND state='checking'",
@@ -2755,6 +2859,17 @@ export class RepositoryWork extends RepositoryLifecycle {
     return live === null || live === undefined ? undefined : live;
   }
 
+  private createUnknownResultHold(
+    claimToken: string,
+    repositoryId: string,
+    pullRequestNumber: number,
+    headSha: string,
+  ): void {
+    this.database.sqlite
+      .query("INSERT INTO local_unknown_result_holds_v1 VALUES (?,?,?,?)")
+      .run(claimToken, repositoryId, pullRequestNumber, headSha);
+  }
+
   /**
    * The one definition of "the operator may retry this review now". A job id
    * names its pull request; the newest attempt of that pull request decides.
@@ -2950,11 +3065,27 @@ export class RepositoryWork extends RepositoryLifecycle {
             JOIN review_runs r ON r.id=h.claim_token
             JOIN review_jobs j ON j.id=r.job_id AND j.repository_id=h.repository_id
               AND j.pull_request_number=h.pull_request_number AND lower(j.head_sha)=lower(h.head_sha)
-            JOIN local_result_handoffs_v1 l ON l.claim_token=r.id AND l.job_id=j.id AND l.attempt=r.attempt
             JOIN environment_requeue_items i ON i.claim_token=r.id AND i.job_id=j.id AND i.attempt=r.attempt
             WHERE j.id=? AND r.attempt=? AND lower(h.head_sha)=lower(?)
               AND j.state IN ('FAILED','CANCELLED') AND j.claim_token IS NULL
-              AND r.state IN ('FAILED','CANCELLED') AND l.state='CLOSED_UNKNOWN'
+              AND r.state IN ('FAILED','CANCELLED')
+              AND (EXISTS (SELECT 1 FROM local_result_handoffs_v1 l
+                    WHERE l.claim_token=r.id AND l.job_id=j.id AND l.attempt=r.attempt AND l.state='CLOSED_UNKNOWN')
+                OR EXISTS (SELECT 1 FROM compute_environment_reservations reservation
+                  JOIN compute_reservation_drains drain ON drain.claim_token=reservation.claim_token
+                  JOIN remote_unknown_result_receipts_v1 receipt ON receipt.claim_token=reservation.claim_token
+                  WHERE reservation.claim_token=r.id AND reservation.job_id=j.id AND reservation.environment_id<>'local'
+                    AND reservation.state='RELEASED' AND reservation.accepted_at IS NULL
+                    AND reservation.result_digest IS NULL AND reservation.seal_identity_digest IS NULL
+                    AND drain.evidence='supervisor_drained'
+                    AND drain.environment_id=reservation.environment_id AND drain.agent_id=reservation.agent_id
+                    AND drain.agent_incarnation=reservation.agent_incarnation AND drain.descriptor_digest=reservation.descriptor_digest
+                    AND receipt.environment_id=reservation.environment_id AND receipt.agent_id=reservation.agent_id
+                    AND receipt.agent_incarnation=reservation.agent_incarnation AND receipt.descriptor_digest=reservation.descriptor_digest
+                    AND NOT EXISTS (SELECT 1 FROM compute_negative_result_receipts n WHERE n.claim_token=r.id)
+                    AND NOT EXISTS (SELECT 1 FROM compute_orphan_result_receipts o WHERE o.claim_token=r.id)
+                    AND NOT EXISTS (SELECT 1 FROM environment_requeue_remote_results x WHERE x.claim_token=r.id)
+                    AND NOT EXISTS (SELECT 1 FROM remote_worktree_custody c WHERE c.claim_token=r.id AND c.result_digest IS NOT NULL)))
               AND i.state='excluded' AND i.reason='result_unknown'
               AND NOT EXISTS (SELECT 1 FROM review_runs newer WHERE newer.job_id=j.id AND newer.attempt>r.attempt)
               AND NOT EXISTS (SELECT 1 FROM action_reservations a WHERE a.repository_id=h.repository_id
@@ -2963,7 +3094,10 @@ export class RepositoryWork extends RepositoryLifecycle {
             .get(jobId, unknownResult.attempt, headSha);
           if (
             !held ||
-            !this.isLocalCommandCustodyDrained(jobId, held.claim_token) ||
+            (this.database.sqlite
+              .query("SELECT 1 FROM local_result_handoffs_v1 WHERE claim_token=?")
+              .get(held.claim_token) != null &&
+              !this.isLocalCommandCustodyDrained(jobId, held.claim_token)) ||
             this.database.sqlite
               .query<{ id: string }, [string, number, string]>(`SELECT id FROM review_jobs
               WHERE repository_id=? AND pull_request_number=? AND lower(head_sha)=lower(?)`)
@@ -9628,7 +9762,8 @@ export class RepositoryWork extends RepositoryLifecycle {
           AND d.evidence IN ('authenticated_drain','supervisor_drained')
           AND run.state IN ('CANCELLED','FAILED','COMPLETED') AND run.finished_at IS NOT NULL
           AND NOT (j.state='RUNNING' AND j.claim_token IS r.claim_token)
-          AND NOT EXISTS (SELECT 1 FROM compute_negative_result_receipts n WHERE n.claim_token=r.claim_token)`)
+          AND NOT EXISTS (SELECT 1 FROM compute_negative_result_receipts n WHERE n.claim_token=r.claim_token)
+          AND NOT EXISTS (SELECT 1 FROM remote_unknown_result_receipts_v1 u WHERE u.claim_token=r.claim_token)`)
         .get(
           input.claimToken,
           input.jobId,

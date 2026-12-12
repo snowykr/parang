@@ -729,6 +729,9 @@ test("unsupported cross-tab locking leaves history readable and prevents shared 
   const card = workerCard([...app.document.querySelectorAll<HTMLElement>(".worker-card")], "WSL");
   expect(card.textContent).toContain("PR #8 · history-job");
   expect(card.textContent).toContain("Cross-tab browser locking is unavailable");
+  expect(card.textContent).toContain("Use HTTPS or localhost");
+  const active = workerCard([...app.document.querySelectorAll<HTMLElement>(".worker-card")], "Remote GPU");
+  expect(active.textContent).not.toContain("Cross-tab browser locking is unavailable");
   expect(card.querySelector<HTMLButtonElement>("[data-worker-action=stop-requeue]")!.disabled).toBeTrue();
   expect(card.querySelector<HTMLButtonElement>("[data-worker-action=discard-local-requeue]")!.disabled).toBeTrue();
   expect(values.get(key)).toBe(pending);
@@ -772,6 +775,8 @@ test("persisted operations reconnect with understandable per-attempt outcomes", 
   expect(card.textContent).toContain(
     "PR #6 · unknown · attempt 1: Excluded: execution ended, but its result is unknown; no review was replayed.",
   );
+  expect(card.textContent).toContain("Check GitHub for an existing review");
+  expect(card.textContent).toContain("parang review retry <job-id> --ack-unknown-result 1");
   expect(card.textContent).toContain(
     "PR #5 · queued · attempt 1: Requeued for normal scheduling; dispatch is not confirmed.",
   );

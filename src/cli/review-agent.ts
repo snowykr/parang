@@ -362,6 +362,7 @@ export async function runReviewAgent(args: readonly string[]): Promise<number> {
       "admission-fence-v1",
       "operator-requeue-v1",
       "operator-unknown-fence-v1",
+      "terminal-unknown-v1",
     ];
     if (command !== "serve") {
       process.stdout.write(

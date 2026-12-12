@@ -135,6 +135,76 @@ test("closed admission receipts require exact matching drain and no retained res
   expect(() => parseReviewAgentMessage(frame({ ...entry, state: "unknown" }))).toThrow();
 });
 
+test("terminal unknown fence requires exact admitted supervisor drain and durably rejects late results", () => {
+  const f = fixture();
+  const d = descriptor();
+  const digest = reviewAttemptDescriptorDigest(d);
+  const identity = { attemptId: d.attemptId, descriptorDigest: digest };
+  const receipt = {
+    ...identity,
+    environmentId: d.environmentId,
+    agentId: "agent-1",
+    agentIncarnation: d.agentIncarnation,
+    evidence: "supervisor_drained" as const,
+  };
+  try {
+    f.journal.start(d, 1, Date.now(), "agent-1");
+    expect(f.journal.fenceTerminalUnknown(d.attemptId, digest, "agent-1")).toBe(false);
+    f.journal.markDrained(d.attemptId, digest, drain, receipt);
+    expect(f.journal.fenceTerminalUnknown(d.attemptId, digest, "other")).toBe(false);
+    expect(f.journal.fenceTerminalUnknown(d.attemptId, digest, "agent-1")).toBe(true);
+    const reopened = new ReviewAgentJournal(f.path);
+    try {
+      expect(reopened.hasTerminalUnknownFence(d.attemptId, digest)).toBe(true);
+      expect(reopened.fenceTerminalUnknown(d.attemptId, digest, "agent-1")).toBe(true);
+      expect(() => reopened.recordResult(resultMessage(d))).toThrow("terminal unknown fence");
+      const legacy = new Database(f.path, { readwrite: true });
+      try {
+        expect(() =>
+          legacy
+            .query("UPDATE agent_attempts SET result_json=?, result_digest=? WHERE attempt_id=?")
+            .run("{}", "a".repeat(64), d.attemptId),
+        ).toThrow("terminal unknown result fence");
+        expect(() =>
+          legacy.query("UPDATE agent_admission_decisions SET closed_no_result=1 WHERE attempt_id=?").run(d.attemptId),
+        ).toThrow("terminal unknown closure fence");
+        expect(() =>
+          legacy.query("DELETE FROM agent_terminal_unknown_fences WHERE attempt_id=?").run(d.attemptId),
+        ).toThrow("immutable");
+      } finally {
+        legacy.close();
+      }
+      expect(() => reopened.markDrained(d.attemptId, digest, drain, receipt, true)).toThrow("Terminal unknown");
+      expect(reopened.reconcile([identity]).attempts[0]?.admissionReceipt?.closedNoResult).toBe(false);
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("a late result retained after drain prevents a terminal unknown fence", () => {
+  const f = fixture();
+  const d = descriptor();
+  const digest = reviewAttemptDescriptorDigest(d);
+  try {
+    f.journal.start(d, 1, Date.now(), "agent-1");
+    f.journal.markDrained(d.attemptId, digest, drain, {
+      attemptId: d.attemptId,
+      descriptorDigest: digest,
+      environmentId: d.environmentId,
+      agentId: "agent-1",
+      agentIncarnation: d.agentIncarnation,
+      evidence: "supervisor_drained",
+    });
+    f.journal.recordResult(resultMessage(d));
+    expect(f.journal.fenceTerminalUnknown(d.attemptId, digest, "agent-1")).toBe(false);
+  } finally {
+    f.cleanup();
+  }
+});
+
 test("operator stop intent binds original identity and never substitutes for producer disposition", () => {
   const f = fixture();
   const d = descriptor();

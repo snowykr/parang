@@ -439,7 +439,7 @@ function renderEnvironment(row,hold){
   let storageProblem='',storageWriteFailed=false,trustedRequest=null;
   const requeueLocks=window.navigator?.locks;
   const lockAvailable=typeof requeueLocks?.request==='function';
-  const lockMessage='Cross-tab browser locking is unavailable. Stop and requeue is disabled.';
+  const lockMessage='Cross-tab browser locking is unavailable. Stop and requeue is disabled. Use HTTPS or localhost in a browser that supports Web Locks.';
   async function withRequeueLock(action){
     if(!lockAvailable)throw new Error(lockMessage);
     return requeueLocks.request(requeueKey,{mode:'exclusive'},action);
@@ -508,7 +508,7 @@ function renderEnvironment(row,hold){
     if(item.state==='requeued')return 'Requeued for normal scheduling; dispatch is not confirmed.';
     switch(item.reason){
       case 'publication_pending':return 'Excluded: publication was awaiting reconciliation at exclusion; no review was replayed.';
-      case 'result_unknown':return 'Excluded: execution ended, but its result is unknown; no review was replayed.';
+      case 'result_unknown':return 'Excluded: execution ended, but its result is unknown; no review was replayed. Check GitHub for an existing review. Only if none was posted and repeated analysis is acceptable, use parang review retry <job-id> --ack-unknown-result '+item.attempt+'.';
       case 'completed_or_publication_owned':return 'Excluded: review completed or publication already owns this attempt.';
       case 'stale_or_publication_owned':return 'Excluded: attempt is stale or publication already owns it.';
       case 'superseded':return 'Excluded: attempt was superseded.';
@@ -693,7 +693,8 @@ function renderEnvironment(row,hold){
       availability(resume,false,!localConfirmation&&!resume.checked,resumeLabel);
     }
     const pending=readPendingRequeue();
-    if(storageProblem||!lockAvailable)environmentMessage(requeueMessage,storageProblem||lockMessage,true);
+    if(storageProblem||(!lockAvailable&&(!live.enabled||pending)))environmentMessage(requeueMessage,storageProblem||lockMessage,true);
+    else if(requeueMessage.textContent===lockMessage)environmentMessage(requeueMessage,'');
     availability(requeueButton,stale||requeueBusy||requeueRefreshing||!!pending||!!storageProblem||!lockAvailable||environmentPending.has(row.id),live.enabled);
     availability(discardPending,requeueBusy||requeueRefreshing||confirming||!!storageProblem||!lockAvailable,!pending||trustedRequest===JSON.stringify(pending));
     syncAdmission();

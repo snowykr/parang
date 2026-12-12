@@ -1373,10 +1373,12 @@ test("unknown local result requires closed producer and exact physical drain and
   }
 });
 
-test("operator acknowledgement admits exactly one physically drained unknown-result retry", () => {
-  const database = new ParangDatabase(":memory:");
+test("operator acknowledgement admits exactly one physically drained unknown-result retry after restart", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "parang-unknown-ack-"));
+  const path = join(directory, "state.sqlite");
+  let database = new ParangDatabase(path);
   try {
-    const repositories = new Repositories(database);
+    let repositories = new Repositories(database);
     setLocalLaneLimit(repositories, 1);
     repositories.upsertRepository({ ...repository, enabled: true, githubHost: "github.com", requirePassedCi: false });
     repositories.recordCiAndEnqueue(repository.id, 7, "a".repeat(40), "PASSED", undefined, reviewIdentity);
@@ -1429,6 +1431,9 @@ test("operator acknowledgement admits exactly one physically drained unknown-res
     expect(
       database.sqlite.query("SELECT state FROM local_result_handoffs_v1 WHERE claim_token=?").get(job.claimToken),
     ).toEqual({ state: "CLOSED_UNKNOWN" });
+    database.close();
+    database = new ParangDatabase(path);
+    repositories = new Repositories(database);
     const hold = database.sqlite
       .query("SELECT * FROM local_unknown_result_holds_v1 WHERE claim_token=?")
       .get(job.claimToken);
@@ -1532,6 +1537,114 @@ test("operator acknowledgement admits exactly one physically drained unknown-res
     expect(acknowledgements()).toEqual([acknowledgement]);
   } finally {
     database.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("remote terminal unknown requires exact acknowledgement after restart", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "parang-remote-unknown-ack-"));
+  const path = join(directory, "state.sqlite");
+  let database = new ParangDatabase(path);
+  try {
+    let repositories = new Repositories(database);
+    setLocalLaneLimit(repositories, 1);
+    repositories.upsertRepository({ ...repository, enabled: true, githubHost: "github.com", requirePassedCi: false });
+    repositories.recordCiAndEnqueue(repository.id, 7, "a".repeat(40), "PASSED", undefined, reviewIdentity);
+    const job = repositories.claimNextReviewJob();
+    if (!job?.claimToken) throw new Error("expected exact claim");
+    const timestamp = new Date().toISOString();
+    database.sqlite
+      .query(`INSERT INTO compute_environments
+      (id,label,kind,enabled,lane_limit,priority,revision,connection_json,created_at,updated_at)
+      VALUES ('remote','Remote','ssh',0,1,0,1,'{}',?,?)`)
+      .run(timestamp, timestamp);
+    database.sqlite
+      .query(`UPDATE compute_environment_reservations SET environment_id='remote',state='RUNNING',
+      agent_id='agent',agent_incarnation='inc',descriptor_digest=? WHERE claim_token=?`)
+      .run("a".repeat(64), job.claimToken);
+    const claimToken = job.claimToken;
+    const target = { jobId: job.id, attempt: 1, pullRequestNumber: 7 };
+    repositories.beginEnvironmentRequeue("remote-unknown-ack", "remote", 1, [target]);
+    const proof = {
+      claimToken: job.claimToken,
+      attemptId: job.claimToken,
+      jobId: job.id,
+      environmentId: "remote",
+      agentId: "agent",
+      agentIncarnation: "inc",
+      descriptorDigest: "a".repeat(64),
+      evidence: "supervisor_drained" as const,
+      noResult: true,
+    };
+    expect(() =>
+      database.sqlite
+        .query("INSERT INTO remote_unknown_result_receipts_v1 VALUES (?,?,?,?,?)")
+        .run(claimToken, "remote", "agent", "inc", "a".repeat(64)),
+    ).toThrow();
+    expect(repositories.settleEnvironmentRequeue("remote-unknown-ack", target, proof)?.items[0]?.state).toBe(
+      "checking",
+    );
+    expect(
+      repositories.settleEnvironmentRequeue("remote-unknown-ack", target, {
+        ...proof,
+        agentIncarnation: "wrong",
+        terminalUnknown: true,
+      })?.items[0]?.state,
+    ).toBe("checking");
+    expect(
+      repositories.settleEnvironmentRequeue("remote-unknown-ack", target, {
+        ...proof,
+        terminalUnknown: true,
+      })?.items[0],
+    ).toMatchObject({ state: "excluded", reason: "result_unknown" });
+    expect(
+      database.sqlite
+        .query("SELECT state FROM compute_environment_reservations WHERE claim_token=?")
+        .get(job.claimToken),
+    ).toEqual({ state: "RELEASED" });
+    expect(() =>
+      database.sqlite
+        .query("UPDATE remote_unknown_result_receipts_v1 SET agent_id='other' WHERE claim_token=?")
+        .run(claimToken),
+    ).toThrow();
+    expect(() =>
+      database.sqlite.query("DELETE FROM remote_unknown_result_receipts_v1 WHERE claim_token=?").run(claimToken),
+    ).toThrow();
+    database.close();
+    database = new ParangDatabase(path);
+    repositories = new Repositories(database);
+    const snapshot = recordCurrentCiSnapshot(repositories, repository.id, 7, job.headSha, "PASSED");
+    const enqueue = () =>
+      repositories.enqueueReviewForPassedHead(
+        repository.id,
+        7,
+        job.headSha,
+        { ...reviewIdentity, requestEpoch: new Date().toISOString() },
+        snapshot,
+        true,
+        100,
+        "manual",
+      );
+    expect(repositories.retryOperatorReview(job.id, undefined, job.headSha, enqueue)).toBe("blocked_stale");
+    expect(
+      repositories.retryOperatorReview(job.id, undefined, job.headSha, enqueue, undefined, {
+        headSha: job.headSha,
+        attempt: 2,
+      }),
+    ).toBe("blocked_stale");
+    const exact = { headSha: job.headSha, attempt: 1 };
+    expect(repositories.retryOperatorReview(job.id, undefined, job.headSha, enqueue, undefined, exact)).toBe(
+      "requeued",
+    );
+    expect(repositories.retryOperatorReview(job.id, undefined, job.headSha, enqueue, undefined, exact)).toBe(
+      "terminal",
+    );
+    expect(database.sqlite.query("SELECT claim_token FROM local_unknown_result_acknowledgements_v1").all()).toEqual([
+      { claim_token: job.claimToken },
+    ]);
+  } finally {
+    database.close();
+    await rm(directory, { recursive: true, force: true });
   }
 });
 

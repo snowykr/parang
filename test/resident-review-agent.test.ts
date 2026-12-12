@@ -526,7 +526,7 @@ for (const committed of [false, true]) {
         finished();
         throw new Error("Simulated producer interruption after native drain");
       },
-      { capabilities: ["ready", "admission-fence-v1", "operator-requeue-v1"] },
+      { capabilities: ["ready", "admission-fence-v1", "operator-requeue-v1", "terminal-unknown-v1"] },
     );
     const d = descriptor();
     const identity = await transfer(f.peer, d);
@@ -550,8 +550,50 @@ for (const committed of [false, true]) {
       expect(entry.resultDigest).toBeNull();
       expect(entry.admissionReceipt?.closedNoResult).toBe(committed);
       expect(entry.drainReceipt?.agentIncarnation).toBe("boot-1");
+      expect(entry.terminalUnknown).toBeUndefined();
+      recovered.peer.send({
+        version: 1,
+        type: "reconcile",
+        attempts: [identity],
+        admissionFence: true,
+        operatorRequeue: true,
+        terminalUnknown: true,
+      });
+      const terminal = (await recovered.peer.next("reconcile_ack")).attempts[0]!;
+      expect(terminal.terminalUnknown).toBe(committed ? undefined : true);
+      expect(terminal.admissionReceipt?.closedNoResult).toBe(committed);
+      if (!committed) {
+        const journal = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
+        try {
+          expect(() =>
+            journal.recordResult({
+              version: 1,
+              type: "result",
+              ...identity,
+              agentIncarnation: d.agentIncarnation,
+              result: failedResult,
+              resultDigest: reviewAgentResultDigest(failedResult),
+            }),
+          ).toThrow("terminal unknown fence");
+        } finally {
+          journal.close();
+        }
+      }
     } finally {
       await recovered.close();
+    }
+    if (!committed) {
+      const again = await restart(f, { agentIncarnation: "boot-3", recoverDrainProof: () => null });
+      try {
+        again.peer.send({ version: 1, type: "reconcile", attempts: [identity] });
+        expect((await again.peer.next("reconcile_ack")).attempts[0]?.terminalUnknown).toBeUndefined();
+        again.peer.send({ version: 1, type: "reconcile", attempts: [identity], terminalUnknown: true });
+        const replay = (await again.peer.next("reconcile_ack")).attempts[0]!;
+        expect(replay.terminalUnknown).toBe(true);
+        expect(replay.drainReceipt?.agentIncarnation).toBe("boot-1");
+      } finally {
+        await again.close();
+      }
     }
   });
 }
@@ -611,6 +653,48 @@ test("resident without operator capability rejects unnegotiated requeue opt-in",
   f.peer.send({ version: 1, type: "reconcile", attempts: [], admissionFence: true, operatorRequeue: true });
   await closed;
   expect(f.peer.received.some((message) => message.type === "reconcile_ack")).toBe(false);
+});
+
+test("a drained but still executing producer can retain its late result before terminal proof", async () => {
+  let finish!: () => void;
+  const completed = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  const f = await fixture(
+    async () => {
+      await completed;
+      return { result: failedResult, drainProof: { waitpidEchild: true, outputEof: true } };
+    },
+    { capabilities: ["ready", "terminal-unknown-v1"] },
+  );
+  const d = descriptor();
+  try {
+    const identity = await transfer(f.peer, d);
+    f.peer.send({ version: 1, type: "start", descriptor: d, descriptorDigest: identity.descriptorDigest });
+    await f.peer.next("start_ack");
+    const journal = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
+    try {
+      const attempt = journal.get(d.attemptId)!;
+      journal.markDrained(
+        d.attemptId,
+        identity.descriptorDigest,
+        { waitpidEchild: true, outputEof: true },
+        drainReceipt(attempt),
+      );
+    } finally {
+      journal.close();
+    }
+    f.peer.send({ version: 1, type: "reconcile", attempts: [identity], terminalUnknown: true });
+    expect((await f.peer.next("reconcile_ack")).attempts[0]?.terminalUnknown).toBeUndefined();
+    finish();
+    expect((await f.peer.next("result")).result).toEqual(failedResult);
+    f.peer.send({ version: 1, type: "reconcile", attempts: [identity], terminalUnknown: true });
+    const entry = (await f.peer.next("reconcile_ack")).attempts[0]!;
+    expect(entry.resultDigest).toBe(reviewAgentResultDigest(failedResult));
+    expect(entry.terminalUnknown).toBeUndefined();
+  } finally {
+    finish();
+  }
 });
 
 test("a completed result wins over an operator requeue cancellation", async () => {

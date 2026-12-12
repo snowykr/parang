@@ -210,6 +210,7 @@ export type ReviewAgentMessage =
       attempts: readonly AttemptIdentity[];
       admissionFence?: true;
       operatorRequeue?: true;
+      terminalUnknown?: true;
     }>
   | Versioned<{
       type: "reconcile_ack";
@@ -218,6 +219,7 @@ export type ReviewAgentMessage =
         resultDigest: string | null;
         drainReceipt?: ReviewAgentDrainReceipt;
         admissionReceipt?: ReviewAgentAdmissionReceipt;
+        terminalUnknown?: true;
       })[];
     }>;
 
@@ -575,6 +577,7 @@ export function parseReviewAgentMessage(value: unknown): ReviewAgentMessage {
         "attempts",
         ...(record.type === "reconcile" && Object.hasOwn(record, "admissionFence") ? ["admissionFence"] : []),
         ...(record.type === "reconcile" && Object.hasOwn(record, "operatorRequeue") ? ["operatorRequeue"] : []),
+        ...(record.type === "reconcile" && Object.hasOwn(record, "terminalUnknown") ? ["terminalUnknown"] : []),
       ]);
       if (Object.hasOwn(record, "admissionFence") && record.admissionFence !== true)
         fail("Invalid admission fence opt-in");
@@ -583,6 +586,8 @@ export function parseReviewAgentMessage(value: unknown): ReviewAgentMessage {
         (record.operatorRequeue !== true || record.admissionFence !== true)
       )
         fail("Invalid operator requeue opt-in");
+      if (Object.hasOwn(record, "terminalUnknown") && record.terminalUnknown !== true)
+        fail("Invalid terminal unknown opt-in");
       if (!Array.isArray(record.attempts) || record.attempts.length > REVIEW_AGENT_MAX_RECONCILE_ATTEMPTS)
         fail("Oversized reconciliation page");
       const seen = new Set<string>();
@@ -602,6 +607,9 @@ export function parseReviewAgentMessage(value: unknown): ReviewAgentMessage {
                 ...(item !== null && typeof item === "object" && Object.hasOwn(item, "admissionReceipt")
                   ? ["admissionReceipt"]
                   : []),
+                ...(item !== null && typeof item === "object" && Object.hasOwn(item, "terminalUnknown")
+                  ? ["terminalUnknown"]
+                  : []),
               ],
         );
         identity(entry.attemptId);
@@ -612,6 +620,16 @@ export function parseReviewAgentMessage(value: unknown): ReviewAgentMessage {
           member(entry.state, [...states, "unknown"]);
           if (entry.resultDigest !== null) digest(entry.resultDigest);
           if (entry.state === "unknown" && entry.resultDigest !== null) fail("Unknown attempt cannot have a result");
+          if (Object.hasOwn(entry, "terminalUnknown")) {
+            if (
+              entry.terminalUnknown !== true ||
+              entry.state !== "drained" ||
+              entry.resultDigest !== null ||
+              !Object.hasOwn(entry, "drainReceipt") ||
+              parseReviewAgentDrainReceipt(entry.drainReceipt).evidence !== "supervisor_drained"
+            )
+              fail("Terminal unknown requires supervisor drain and no result");
+          }
           if (Object.hasOwn(entry, "admissionReceipt")) {
             const receipt = parseReviewAgentAdmissionReceipt(entry.admissionReceipt);
             if (
@@ -620,6 +638,18 @@ export function parseReviewAgentMessage(value: unknown): ReviewAgentMessage {
               entry.state === "unknown"
             )
               fail("Admission receipt conflicts with attempt");
+            if (entry.terminalUnknown === true) {
+              const drain = parseReviewAgentDrainReceipt(entry.drainReceipt);
+              if (
+                receipt.decision !== "admitted" ||
+                receipt.closedNoResult ||
+                ["attemptId", "descriptorDigest", "environmentId", "agentId", "agentIncarnation"].some(
+                  (key) =>
+                    receipt[key as keyof ReviewAgentAdmissionReceipt] !== drain[key as keyof ReviewAgentDrainReceipt],
+                )
+              )
+                fail("Terminal unknown conflicts with admission ownership");
+            }
             if (receipt.closedNoResult) {
               if (entry.state !== "drained" || entry.resultDigest !== null || !Object.hasOwn(entry, "drainReceipt"))
                 fail("Closed no-result requires drain and no result");

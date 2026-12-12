@@ -143,6 +143,7 @@ export class ResidentReviewAgent {
   private journal!: ReviewAgentJournal;
   private custody!: AgentWorktreeCustody;
   private readonly reportedCustody = new Map<string, string>();
+  private readonly settledExecutors = new Set<string>();
   private server: Server | undefined;
   private timer: ReturnType<typeof setInterval> | undefined;
   private readonly sockets = new Set<Socket>();
@@ -867,6 +868,11 @@ export class ResidentReviewAgent {
             this.journal.markUnresolved(descriptor.attemptId, message.descriptorDigest);
           })
           .finally(() => {
+            const entry = this.journal.reconcile([
+              { attemptId: descriptor.attemptId, descriptorDigest: message.descriptorDigest },
+            ]).attempts[0];
+            if (entry?.state === "drained" && entry.resultDigest === null && !entry.admissionReceipt?.closedNoResult)
+              this.settledExecutors.add(descriptor.attemptId);
             this.running.delete(descriptor.attemptId);
           });
         return;
@@ -995,10 +1001,57 @@ export class ResidentReviewAgent {
             }
           }
         }
+        const terminalUnknown = new Set<string>();
+        if (message.terminalUnknown) {
+          if (!this.options.capabilities.includes("terminal-unknown-v1"))
+            throw new Error("Terminal unknown is not supported");
+          for (const identity of message.attempts) {
+            const attempt = this.journal.get(identity.attemptId);
+            if (
+              !attempt ||
+              attempt.descriptorDigest !== identity.descriptorDigest ||
+              attempt.descriptor.environmentId !== this.options.environmentId ||
+              this.running.has(identity.attemptId)
+            )
+              continue;
+            let safe =
+              this.journal.hasTerminalUnknownFence(identity.attemptId, identity.descriptorDigest) ||
+              this.settledExecutors.has(identity.attemptId);
+            if (!safe && attempt.descriptor.agentIncarnation !== this.options.agentIncarnation) {
+              // listen() is entered only under the caller's singleton native ownership.
+              // A recovered native receipt must independently match the original drain.
+              const original = this.journal.reconcile([identity]).attempts[0]?.drainReceipt;
+              const recovered = this.options.recoverDrainProof?.(attempt);
+              safe =
+                !!original &&
+                !!recovered &&
+                original.evidence === "supervisor_drained" &&
+                original.attemptId === recovered.attemptId &&
+                original.descriptorDigest === recovered.descriptorDigest &&
+                original.environmentId === recovered.environmentId &&
+                original.agentId === recovered.agentId &&
+                original.agentIncarnation === recovered.agentIncarnation &&
+                original.evidence === recovered.evidence;
+            }
+            if (
+              safe &&
+              this.journal.fenceTerminalUnknown(identity.attemptId, identity.descriptorDigest, this.options.agentId)
+            ) {
+              terminalUnknown.add(identity.attemptId);
+              this.settledExecutors.delete(identity.attemptId);
+            }
+          }
+        }
         // A durable negative receipt can settle directly from reconcile_ack,
         // before result replay. Send custody first so the controller can persist it.
         this.publishCustody(socket);
-        const snapshot = this.journal.reconcile(identities);
+        const reconciled = this.journal.reconcile(identities);
+        const snapshot = {
+          ...reconciled,
+          attempts: reconciled.attempts.map((entry) =>
+            terminalUnknown.has(entry.attemptId) ? { ...entry, terminalUnknown: true as const } : entry,
+          ),
+        };
         if (message.operatorRequeue && !this.options.capabilities.includes("operator-requeue-v1"))
           throw new Error("Operator requeue is not supported");
         const compatible = message.operatorRequeue

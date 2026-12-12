@@ -175,6 +175,10 @@ export class ReviewAgentJournal {
         attempt_id TEXT PRIMARY KEY REFERENCES agent_attempts(attempt_id),
         receipt_json TEXT NOT NULL
       ) STRICT;`);
+      this.sqlite.exec(`CREATE TABLE IF NOT EXISTS agent_terminal_unknown_fences (
+        attempt_id TEXT PRIMARY KEY REFERENCES agent_attempts(attempt_id),
+        receipt_json TEXT NOT NULL
+      ) STRICT;`);
       this.sqlite.exec(`CREATE TABLE IF NOT EXISTS agent_unknown_fences (
         attempt_id TEXT PRIMARY KEY,
         receipt_json TEXT NOT NULL
@@ -207,6 +211,25 @@ export class ReviewAgentJournal {
         decision TEXT NOT NULL CHECK(decision IN ('open','admitted','never_admit')),
         closed_no_result INTEGER NOT NULL DEFAULT 0 CHECK(closed_no_result IN (0,1))
       ) STRICT;`);
+      // The fence remains effective even if an older resident opens this journal.
+      this.sqlite.exec(`
+        CREATE TRIGGER IF NOT EXISTS agent_terminal_unknown_no_result
+        BEFORE UPDATE OF result_json, result_digest ON agent_attempts
+        WHEN EXISTS (SELECT 1 FROM agent_terminal_unknown_fences WHERE attempt_id=OLD.attempt_id)
+          AND (NEW.result_json IS NOT NULL OR NEW.result_digest IS NOT NULL)
+        BEGIN SELECT RAISE(ABORT, 'terminal unknown result fence'); END;
+        CREATE TRIGGER IF NOT EXISTS agent_terminal_unknown_no_closure
+        BEFORE UPDATE OF closed_no_result ON agent_admission_decisions
+        WHEN NEW.closed_no_result != 0 AND EXISTS
+          (SELECT 1 FROM agent_terminal_unknown_fences WHERE attempt_id=OLD.attempt_id)
+        BEGIN SELECT RAISE(ABORT, 'terminal unknown closure fence'); END;
+        CREATE TRIGGER IF NOT EXISTS agent_terminal_unknown_immutable_update
+        BEFORE UPDATE ON agent_terminal_unknown_fences
+        BEGIN SELECT RAISE(ABORT, 'terminal unknown fence is immutable'); END;
+        CREATE TRIGGER IF NOT EXISTS agent_terminal_unknown_immutable_delete
+        BEFORE DELETE ON agent_terminal_unknown_fences
+        BEGIN SELECT RAISE(ABORT, 'terminal unknown fence is immutable'); END;
+      `);
       this.sqlite.exec(`CREATE TABLE IF NOT EXISTS agent_operator_requeue_intents (
         attempt_id TEXT PRIMARY KEY REFERENCES agent_attempts(attempt_id),
         descriptor_digest TEXT NOT NULL,
@@ -550,6 +573,58 @@ export class ReviewAgentJournal {
       .get(environmentId)!.n;
   }
 
+  hasTerminalUnknownFence(attemptId: string, descriptorDigest: string): boolean {
+    this.require(attemptId, descriptorDigest);
+    return Boolean(this.sqlite.query("SELECT 1 FROM agent_terminal_unknown_fences WHERE attempt_id=?").get(attemptId));
+  }
+
+  /** Called only after execution ownership proves that no executor can still publish. */
+  fenceTerminalUnknown(attemptId: string, descriptorDigest: string, agentId: string): boolean {
+    return this.transaction(() => {
+      const row = this.require(attemptId, descriptorDigest);
+      const decision = this.sqlite
+        .query<{ agent_id: string; decision: string; closed_no_result: number }, [string]>(
+          "SELECT agent_id,decision,closed_no_result FROM agent_admission_decisions WHERE attempt_id=?",
+        )
+        .get(attemptId);
+      const stored = this.sqlite
+        .query<{ receipt_json: string }, [string]>("SELECT receipt_json FROM agent_drain_receipts WHERE attempt_id=?")
+        .get(attemptId);
+      if (
+        row.state !== "drained" ||
+        row.result_digest !== null ||
+        !stored ||
+        !decision ||
+        decision.agent_id !== agentId ||
+        decision.decision !== "admitted" ||
+        decision.closed_no_result !== 0
+      )
+        return false;
+      const receipt = parseReviewAgentDrainReceipt(JSON.parse(stored.receipt_json));
+      const descriptor = parseReviewAttemptDescriptor(JSON.parse(row.descriptor_json));
+      if (
+        receipt.evidence !== "supervisor_drained" ||
+        receipt.agentId !== agentId ||
+        receipt.environmentId !== descriptor.environmentId ||
+        receipt.agentIncarnation !== descriptor.agentIncarnation ||
+        receipt.attemptId !== attemptId ||
+        receipt.descriptorDigest !== descriptorDigest
+      )
+        return false;
+      this.sqlite
+        .query("INSERT INTO agent_terminal_unknown_fences VALUES (?,?) ON CONFLICT DO NOTHING")
+        .run(attemptId, stored.receipt_json);
+      const fence = this.sqlite
+        .query<{ receipt_json: string }, [string]>(
+          "SELECT receipt_json FROM agent_terminal_unknown_fences WHERE attempt_id=?",
+        )
+        .get(attemptId);
+      if (fence?.receipt_json !== stored.receipt_json)
+        throw new ReviewAgentJournalError("identity_conflict", "Terminal unknown fence conflicts with drain receipt");
+      return true;
+    });
+  }
+
   /** Snapshot a bounded reconciliation page without changing physical occupancy. */
   reconcile(
     attempts: readonly { attemptId: string; descriptorDigest: string }[],
@@ -715,6 +790,8 @@ export class ReviewAgentJournal {
         this.sqlite.query("INSERT INTO agent_drain_receipts VALUES (?,?) ON CONFLICT DO NOTHING").run(attemptId, json);
       }
       if (closeNoResult) {
+        if (this.sqlite.query("SELECT 1 FROM agent_terminal_unknown_fences WHERE attempt_id=?").get(attemptId))
+          throw new ReviewAgentJournalError("state", "Terminal unknown cannot become no-result closure");
         const decision = this.sqlite
           .query<{ agent_id: string; decision: string }, [string]>(
             "SELECT agent_id,decision FROM agent_admission_decisions WHERE attempt_id=?",
@@ -788,6 +865,8 @@ export class ReviewAgentJournal {
         .get(message.attemptId);
       if (decision?.decision === "never_admit" || decision?.closed_no_result === 1)
         throw new ReviewAgentJournalError("state", "Result cannot be retained after no-result closure");
+      if (this.sqlite.query("SELECT 1 FROM agent_terminal_unknown_fences WHERE attempt_id=?").get(message.attemptId))
+        throw new ReviewAgentJournalError("state", "Result cannot be retained after terminal unknown fence");
       if (row.result_digest !== null) {
         if (row.result_digest !== message.resultDigest)
           throw new ReviewAgentJournalError("result_conflict", "Attempt result conflicts with durable result");

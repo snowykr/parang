@@ -49,6 +49,7 @@ import { DEFAULT_LEASE_MS } from "../src/storage/lease.js";
 import { RemoteWorktreeCustody } from "../src/storage/remote-worktree-custody.js";
 import { Repositories } from "../src/storage/repositories.js";
 import { CHECKOUT_POLICY_DIGEST } from "../src/storage/repository-types.js";
+import { setLocalLaneLimit } from "./fixtures/compute-environment.js";
 
 const policyDigest = "a".repeat(64);
 const descriptorDigest = "b".repeat(64);
@@ -326,6 +327,202 @@ function controllerCallbacks(repositories: Repositories): Partial<ComputeSession
     recordOrphanResult: (receipt) => repositories.recordOrphanComputeResult(receipt),
   };
 }
+
+test("reconnected resident settles fenced terminal unknown without replay and permits a fresh head", async () => {
+  const original = await runningAttempt();
+  const start = original.transports[0]!.messages.find((message) => message.type === "start");
+  if (start?.type !== "start") throw new Error("Missing descriptor");
+  await original.manager.stop();
+  const root = await mkdtemp(join(tmpdir(), "parang-terminal-unknown-"));
+  roots.push(root);
+  const capabilities = [
+    ...COMPUTE_REQUIRED_CAPABILITIES,
+    "admission-fence-v1",
+    "operator-requeue-v1",
+    "terminal-unknown-v1",
+  ];
+  const options = {
+    runtimeRoot: join(root, "agent"),
+    environmentId: "remote",
+    agentId: "agent",
+    agentIncarnation: "incarnation",
+    runtimeVersion: hello.runtimeVersion,
+    sdkVersion: hello.sdkVersion,
+    policyDigest,
+    runtimeDigest: start.descriptor.runtimeDigest,
+    presets: ["review-luna"],
+    capabilities,
+    laneLimit: 3,
+    execute: async () => {
+      throw new Error("Unexpected execution");
+    },
+  };
+  const initial = new ResidentReviewAgent(options);
+  await initial.listen();
+  await initial.close();
+  const journalPath = join(options.runtimeRoot, "attempts.sqlite");
+  let journal = new ReviewAgentJournal(journalPath);
+  journal.start(start.descriptor, 3, Date.now(), "agent");
+  journal.markDrained(
+    "attempt",
+    start.descriptorDigest,
+    { waitpidEchild: true, outputEof: true },
+    {
+      attemptId: "attempt",
+      descriptorDigest: start.descriptorDigest,
+      environmentId: "remote",
+      agentId: "agent",
+      agentIncarnation: "incarnation",
+      evidence: "supervisor_drained",
+    },
+  );
+  journal.close();
+  const resident = new ResidentReviewAgent({
+    ...options,
+    agentIncarnation: "restarted",
+    recoverDrainProof: () => ({
+      attemptId: "attempt",
+      descriptorDigest: start.descriptorDigest,
+      environmentId: "remote",
+      agentId: "agent",
+      agentIncarnation: "incarnation",
+      evidence: "supervisor_drained" as const,
+    }),
+  });
+  await resident.listen();
+  const socket = connect(resident.socketPath);
+  socket.on("error", () => {});
+  const decoder = new ReviewAgentFrameDecoder();
+  const emitted: ReviewAgentMessage[] = [];
+  let transport: TransportFixture | undefined;
+  socket.on("data", (bytes) => {
+    for (const frame of decoder.push(typeof bytes === "string" ? Buffer.from(bytes) : bytes)) {
+      emitted.push(frame);
+      if (frame.type !== "hello" && transport && !transport.ended) transport.emit(frame);
+    }
+  });
+  const database = new ParangDatabase(join(root, "controller.sqlite"));
+  const repositories = seedControllerAttempt(database, start.descriptorDigest);
+  database.sqlite.exec("UPDATE compute_environments SET enabled=0 WHERE id='remote'");
+  const target = { jobId: "job", attempt: 1, pullRequestNumber: 1 };
+  expect(repositories.beginEnvironmentRequeue("op", "remote", 2, [target]).items[0]?.state).toBe("checking");
+  const controller = fixture({
+    hello: { ...hello, agentIncarnation: "restarted", capabilities },
+    options: {
+      ...controllerCallbacks(repositories),
+      listCheckingEnvironmentRequeues: (limit, after) => repositories.listCheckingEnvironmentRequeues(limit, after),
+      isCheckingEnvironmentRequeue: (token) => repositories.isCheckingEnvironmentRequeue(token),
+      getCheckingEnvironmentRequeue: (token) => repositories.getCheckingEnvironmentRequeue(token),
+      settleEnvironmentRequeue: (id, item, proof, opts) => repositories.settleEnvironmentRequeue(id, item, proof, opts),
+    },
+    onMessage: (message, connection) => {
+      transport = connection;
+      socket.write(encodeReviewAgentFrame(message));
+    },
+  });
+  try {
+    await until(() => emitted.some((frame) => frame.type === "hello"));
+    await controller.manager.poll();
+    await until(() => repositories.getEnvironmentRequeue("op")?.items[0]?.reason === "result_unknown");
+    expect(repositories.computeEnvironments.listReservations()[0]).toMatchObject({
+      claimToken: "attempt",
+      state: "RELEASED",
+    });
+    expect(
+      database.sqlite
+        .query(
+          "SELECT claim_token,repository_id,pull_request_number,head_sha FROM active_local_unknown_result_holds_v1",
+        )
+        .all(),
+    ).toEqual([{ claim_token: "attempt", repository_id: "repo", pull_request_number: 1, head_sha: "1".repeat(40) }]);
+    expect(database.sqlite.query("SELECT state,completion_code FROM review_jobs WHERE id='job'").get()).toEqual({
+      state: "FAILED",
+      completion_code: "result_unknown",
+    });
+    expect(database.sqlite.query("SELECT * FROM action_reservations").all()).toEqual([]);
+    expect(database.sqlite.query("SELECT * FROM review_publication_intents").all()).toEqual([]);
+    expect(
+      controller.transports.flatMap((t) => t.messages).some((m) => m.type === "start" || m.type === "authorize"),
+    ).toBeFalse();
+    journal = new ReviewAgentJournal(journalPath);
+    try {
+      expect(() =>
+        journal.recordResult({
+          version: 1,
+          type: "result",
+          attemptId: "attempt",
+          descriptorDigest: start.descriptorDigest,
+          agentIncarnation: "incarnation",
+          result,
+          resultDigest: reviewAgentResultDigest(result),
+        }),
+      ).toThrow();
+    } finally {
+      journal.close();
+    }
+    repositories.upsertRepository({
+      id: "repo",
+      provider: "github",
+      externalId: "owner/repo",
+      owner: "owner",
+      name: "repo",
+      defaultBranch: "main",
+      enabled: true,
+      requirePassedCi: false,
+      reviewConfigId: "c".repeat(64),
+      policyDigest,
+    });
+    setLocalLaneLimit(repositories, 1);
+    const fresh = repositories.recordCiAndEnqueue("repo", 1, "3".repeat(40), "PASSED", undefined, {
+      baseSha: "2".repeat(40),
+      reviewConfigId: "c".repeat(64),
+      policyDigest,
+      observedDescriptionDigest: "d".repeat(64),
+      projectionDigest: "e".repeat(64),
+    });
+    expect(fresh).not.toBeNull();
+    expect(repositories.claimNextReviewJob()).toMatchObject({ id: fresh!.id, headSha: "3".repeat(40) });
+  } finally {
+    await controller.manager.stop();
+    socket.destroy();
+    await resident.close();
+    database.close();
+  }
+});
+
+test("unknown remote settlement requires the original terminal fence, not physical drain alone", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = seedControllerAttempt(database);
+    database.sqlite.exec("UPDATE compute_environments SET enabled=0 WHERE id='remote'");
+    const target = { jobId: "job", attempt: 1, pullRequestNumber: 1 };
+    repositories.beginEnvironmentRequeue("op", "remote", 2, [target]);
+    const proof = {
+      claimToken: "attempt",
+      jobId: "job",
+      attemptId: "attempt",
+      environmentId: "remote",
+      agentId: "agent",
+      agentIncarnation: "incarnation",
+      descriptorDigest,
+      evidence: "supervisor_drained" as const,
+      noResult: true,
+    };
+    for (const invalid of [
+      proof,
+      { ...proof, terminalUnknown: true, agentId: "replacement" },
+      { ...proof, terminalUnknown: true, agentIncarnation: "replacement" },
+      { ...proof, terminalUnknown: true, descriptorDigest: "f".repeat(64) },
+      { ...proof, terminalUnknown: true, noResult: false },
+    ]) {
+      expect(repositories.settleEnvironmentRequeue("op", target, invalid)?.items[0]?.state).toBe("checking");
+      expect(repositories.computeEnvironments.listReservations()[0]?.state).toBe("RUNNING");
+      expect(database.sqlite.query("SELECT * FROM remote_unknown_result_receipts_v1").all()).toEqual([]);
+    }
+  } finally {
+    database.close();
+  }
+});
 
 test("physical drain receipt exact replay is immutable and conflicting evidence cannot change occupancy", () => {
   const database = new ParangDatabase(":memory:");

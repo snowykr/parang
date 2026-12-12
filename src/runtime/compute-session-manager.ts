@@ -1092,6 +1092,40 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       response,
     ]);
     if (message.type !== "reconcile_ack") throw new Error("Missing journal reconciliation");
+    if (this.stopped || session.channel !== channel) return;
+    if (message.attempts.some((entry) => entry.terminalUnknown === true))
+      throw new Error("Unrequested terminal unknown receipt");
+    // Fence only operator-selected attempts, never unrelated inventory entries.
+    const unknownTargets = reservations.filter((row) => this.isCheckingRequeue(row.claimToken));
+    const fenced = new Map<string, (typeof message.attempts)[number]>();
+    if (unknownTargets.length && session.hello.capabilities.includes("terminal-unknown-v1")) {
+      const unknownResponse = channel.waitFor((entry) => entry.type === "reconcile_ack", this.responseTimeoutMs);
+      const [, unknown] = await Promise.all([
+        channel.send({
+          version: 1,
+          type: "reconcile",
+          terminalUnknown: true,
+          ...(session.hello.capabilities.includes("admission-fence-v1") ? { admissionFence: true as const } : {}),
+          ...(session.hello.capabilities.includes("operator-requeue-v1") &&
+          session.hello.capabilities.includes("admission-fence-v1")
+            ? { operatorRequeue: true as const }
+            : {}),
+          attempts: unknownTargets.map((row) => ({
+            attemptId: row.claimToken,
+            descriptorDigest: row.descriptorDigest!,
+          })),
+        }),
+        unknownResponse,
+      ]);
+      if (unknown.type !== "reconcile_ack") throw new Error("Missing terminal unknown reconciliation");
+      const requested = new Map(unknownTargets.map((row) => [row.claimToken, row.descriptorDigest]));
+      for (const entry of unknown.attempts) {
+        if (entry.terminalUnknown !== true) continue;
+        if (requested.get(entry.attemptId) !== entry.descriptorDigest || fenced.has(entry.attemptId))
+          throw new Error("Unexpected terminal unknown receipt");
+        fenced.set(entry.attemptId, entry);
+      }
+    }
     if (
       !session.hello.capabilities.includes("operator-requeue-v1") &&
       message.attempts.some(
@@ -1101,7 +1135,8 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       throw new Error("Unnegotiated operator requeue receipt");
     let reconciled = true;
     const seen = new Set<string>();
-    for (const remote of message.attempts) {
+    for (const inventoryEntry of message.attempts) {
+      const remote = fenced.get(inventoryEntry.attemptId) ?? inventoryEntry;
       if (this.stopped || session.channel !== channel) return;
       if (seen.has(remote.attemptId)) throw new Error("Duplicate reconciled attempt");
       seen.add(remote.attemptId);
@@ -1274,6 +1309,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
             remote.drainReceipt,
             remote.resultDigest === null,
             session.hello.capabilities.includes("admission-fence-v1") ? remote.admissionReceipt : undefined,
+            session.hello.capabilities.includes("terminal-unknown-v1") && remote.terminalUnknown === true,
           )
         ) {
           if (reservation.state !== "RELEASED") reconciled = false;
@@ -1455,6 +1491,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     receipt?: ReviewAgentDrainReceipt,
     noResult = false,
     admissionReceipt?: RemoteReviewDrainConvergence["admissionReceipt"],
+    terminalUnknown = false,
   ): boolean {
     const hello = session.hello;
     if (!hello || reservation.agentId !== hello.agentId || !reservation.descriptorDigest) return false;
@@ -1483,9 +1520,14 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         !item ||
         !receipt ||
         !noResult ||
-        !admissionReceipt?.closedNoResult ||
-        (admissionReceipt.decision === "admitted" && !hello.capabilities.includes("operator-requeue-v1")) ||
-        (admissionReceipt.decision === "never_admit" && !hello.capabilities.includes("operator-unknown-fence-v1")) ||
+        (terminalUnknown && admissionReceipt?.closedNoResult === true) ||
+        (!admissionReceipt?.closedNoResult && !(terminalUnknown && receipt.evidence === "supervisor_drained")) ||
+        (admissionReceipt?.closedNoResult &&
+          admissionReceipt.decision === "admitted" &&
+          !hello.capabilities.includes("operator-requeue-v1")) ||
+        (admissionReceipt?.closedNoResult &&
+          admissionReceipt.decision === "never_admit" &&
+          !hello.capabilities.includes("operator-unknown-fence-v1")) ||
         delivery ||
         session.pendingOrphanResults.has(reservation.claimToken)
       )
@@ -1495,12 +1537,12 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         claimToken: reservation.claimToken,
         jobId: reservation.jobId,
         noResult: true,
-        admissionReceipt,
+        ...(admissionReceipt === undefined ? {} : { admissionReceipt }),
+        ...(terminalUnknown ? { terminalUnknown: true } : {}),
       });
-      const state = operation?.items.find(
-        (entry) => entry.jobId === item.jobId && entry.attempt === item.attempt,
-      )?.state;
-      if (state !== "requeued") return false;
+      const settled = operation?.items.find((entry) => entry.jobId === item.jobId && entry.attempt === item.attempt);
+      if (settled?.state !== "requeued" && !(settled?.state === "excluded" && settled.reason === "result_unknown"))
+        return false;
       this.checkingRequeues.delete(reservation.claimToken);
       if (task && !task.settled) {
         this.retireAttempt(task, "operator_requeue");

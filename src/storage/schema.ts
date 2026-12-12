@@ -4411,6 +4411,28 @@ CREATE TABLE local_result_handoffs_v1 (
   attempt INTEGER NOT NULL CHECK (attempt > 0),
   state TEXT NOT NULL CHECK (state IN ('OPEN','RESULT','CLOSED_NO_RESULT','CLOSED_UNKNOWN'))
 );
+-- A resident's terminal unknown disposition fences later results; physical drain alone is not that disposition.
+CREATE TABLE remote_unknown_result_receipts_v1 (
+  claim_token TEXT PRIMARY KEY REFERENCES compute_environment_reservations(claim_token) ON DELETE RESTRICT,
+  environment_id TEXT NOT NULL REFERENCES compute_environments(id) CHECK (environment_id <> 'local'),
+  agent_id TEXT NOT NULL,
+  agent_incarnation TEXT NOT NULL,
+  descriptor_digest TEXT NOT NULL
+);
+CREATE TRIGGER remote_unknown_result_receipts_authority BEFORE INSERT ON remote_unknown_result_receipts_v1
+WHEN NOT EXISTS (SELECT 1 FROM compute_environment_reservations r
+  JOIN compute_reservation_drains d ON d.claim_token=r.claim_token
+  WHERE r.claim_token=NEW.claim_token AND r.environment_id=NEW.environment_id AND r.agent_id=NEW.agent_id
+    AND r.agent_incarnation=NEW.agent_incarnation AND r.descriptor_digest=NEW.descriptor_digest
+    AND d.environment_id=NEW.environment_id AND d.agent_id=NEW.agent_id
+    AND d.agent_incarnation=NEW.agent_incarnation AND d.descriptor_digest=NEW.descriptor_digest
+    AND d.evidence='supervisor_drained')
+  OR EXISTS (SELECT 1 FROM remote_unknown_result_receipts_v1 WHERE claim_token=NEW.claim_token)
+BEGIN SELECT RAISE(ABORT, 'unknown result receipt requires exact supervisor drain'); END;
+CREATE TRIGGER remote_unknown_result_receipts_no_update BEFORE UPDATE ON remote_unknown_result_receipts_v1
+BEGIN SELECT RAISE(ABORT, 'unknown result receipt is immutable'); END;
+CREATE TRIGGER remote_unknown_result_receipts_no_delete BEFORE DELETE ON remote_unknown_result_receipts_v1
+BEGIN SELECT RAISE(ABORT, 'unknown result receipt is durable'); END;
 CREATE TABLE local_unknown_result_holds_v1 (
   claim_token TEXT PRIMARY KEY REFERENCES review_runs(id) ON DELETE RESTRICT,
   repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE RESTRICT,
