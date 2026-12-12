@@ -1,5 +1,6 @@
 /** Frontend-only dashboard asset; assembled into the single page script. */
 export const dashboardOverviewScript = String.raw`
+const hideActionIdentities = new WeakMap();
 function renderTypedCard(item, openNotices) {
   const queued = item.kind === 'QUEUED' || item.kind === 'CONFLICTING';
   const identity = (item.repositoryLabel ?? 'Repository unavailable') + ' #' + item.pullRequestNumber;
@@ -36,6 +37,7 @@ function renderTypedCard(item, openNotices) {
     const button = iconButton({ icon, label: label + ' for ' + identity, tooltip: label, onClick: () => onClick(button), variant });
     button.dataset.boardFocus = focusKey + ':' + key;
     topActions.append(button);
+    return button;
   };
   if (item.cancellable && item.jobId && (queued || item.kind === 'RUNNING')) {
     addAction('stop', 'stop', 'Stop review', (button) => openStop(item, button), 'danger');
@@ -66,14 +68,14 @@ function renderTypedCard(item, openNotices) {
     addAction('dismiss', 'close', 'Dismiss merged review', (button) => openDismiss(item, button));
   }
   if (item.kind === 'COMPLETED' && item.lane === 'Completed') {
-    addAction('hide-completed', 'close', 'Hide completed card', (button) => confirmHideCard(identity, button, '/dashboard/api/dismiss-completed', {
-      repositoryId: item.repositoryId, pullRequestNumber: item.pullRequestNumber, headSha: item.headSha,
-    }));
+    const body = { repositoryId: item.repositoryId, pullRequestNumber: item.pullRequestNumber, headSha: item.headSha };
+    const button = addAction('hide-completed', 'close', 'Hide completed card', (trigger) => confirmHideCard(identity, trigger, '/dashboard/api/dismiss-completed', body));
+    hideActionIdentities.set(button, { path: '/dashboard/api/dismiss-completed', body, headSha: item.headSha });
   }
   if (item.kind === 'INACTIVE' && item.tag === 'STOPPED' && item.jobId && item.stopToken) {
-    addAction('hide-stopped', 'close', 'Hide stopped card', (button) => confirmHideCard(identity, button, '/dashboard/api/dismiss-stopped', {
-      jobId: item.jobId, stopToken: item.stopToken,
-    }));
+    const body = { jobId: item.jobId, stopToken: item.stopToken };
+    const button = addAction('hide-stopped', 'close', 'Hide stopped card', (trigger) => confirmHideCard(identity, trigger, '/dashboard/api/dismiss-stopped', body));
+    hideActionIdentities.set(button, { path: '/dashboard/api/dismiss-stopped', body, headSha: item.headSha });
   }
   const cardState = document.createElement('div');
   cardState.className = 'card-state';
@@ -229,11 +231,18 @@ function overviewCardBadge(item) {
 let boardCardMutations = 0;
 async function confirmHideCard(identity, trigger, path, body) {
   if (document.querySelector('dialog[open]') || boardCardMutations) return;
+  const focusKey = trigger.dataset.boardFocus;
+  const actionIdentity = hideActionIdentities.get(trigger);
   const confirmed = await confirmDialog({
     title: 'Hide card for ' + identity + '?',
     copy: 'This hides the card from Overview. It does not delete the pull request or review, or stop or requeue anything.',
     cancelLabel: 'Keep visible', confirmLabel: 'Hide card', trigger,
-    fallback: () => $('board-sort-trigger'),
+    fallback: () => Array.from($('board').querySelectorAll('[data-board-focus]')).find((node) => {
+      const candidate = hideActionIdentities.get(node);
+      return node.dataset.boardFocus === focusKey && candidate?.path === actionIdentity.path &&
+        candidate.headSha === actionIdentity.headSha && JSON.stringify(candidate.body) === JSON.stringify(actionIdentity.body) &&
+        !node.disabled && !node.closest('[hidden]') && node.getClientRects().length;
+    }) ?? $('board-sort-trigger'),
   });
   if (!confirmed) { resumeBoardRefresh(); return; }
   await mutateBoardCard(path, body, true);
@@ -246,8 +255,8 @@ async function mutateBoardCard(path, body, reconcileOnError = false) {
     await refresh(true);
     return true;
   } catch (error) {
-    if (reconcileOnError) await refresh(true);
     say(message, error.message, true);
+    if (reconcileOnError) void refresh(true, error.message);
     return false;
   } finally {
     boardCardMutations--;
@@ -446,7 +455,7 @@ function refreshWorkerActivity() {
   setDrainNotice('Refreshing worker activity…');
   return refresh(true);
 }
-async function refresh(force = false) {
+async function refresh(force = false, hideError = '') {
   if (!force && overviewRefreshBlocked()) { state.refreshPending = true; return; }
   if (!force && state.refreshInFlight !== 0) return;
   state.refreshPending = false;
@@ -456,12 +465,15 @@ async function refresh(force = false) {
     const status = await call('/dashboard/api/status', { method: 'GET' });
     if (requestSequence !== state.refreshSequence) return;
     if (!force && overviewRefreshBlocked()) { state.refreshPending = true; return; }
+    const notice = hideError && message.textContent;
     drawCards(status);
+    if (notice) say(message, notice, true);
   } catch (error) {
     if (requestSequence === state.refreshSequence) {
       if ($('disabled-environment-drain')?.hidden === false)
         setDrainNotice('Could not refresh worker activity. Current drain status is unknown.');
-      say(message, error.message + (state.lastStatus ? ' Displayed reviews may be out of date.' : ''), true);
+      if (!hideError || !message.textContent)
+        say(message, error.message + (state.lastStatus ? ' Displayed reviews may be out of date.' : ''), true);
     }
   } finally {
     if (state.refreshInFlight === requestSequence) state.refreshInFlight = 0;
