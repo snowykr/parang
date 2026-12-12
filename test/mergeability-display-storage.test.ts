@@ -446,6 +446,100 @@ describe("waiting mergeability immutable migration and read-only capture", () =>
 });
 
 describe("dashboard head confirmation freshness and generations", () => {
+  for (const initial of ["cold", "warm"] as const) {
+    for (const write of ["none", "request", "ci"] as const) {
+      test(`deferred drift outranks an older positive read after a newer capture (${initial}, ${write})`, () => {
+        const f = fixture();
+        f.request();
+        recordCurrentCiSnapshot(f.repositories, f.repositoryId, 7, headSha, "FAILED");
+        if (initial === "warm") f.confirmHead();
+        const earlier = f.repositories.captureDashboardHeadRead(f.repositoryId, 7);
+        const deferred = f.repositories.captureDeferredDashboardHeadRead(f.repositoryId, 7)!;
+        expect(f.repositories.commitDashboardHeadRead(f.repositoryId, 7, earlier, headSha)).toBeTrue();
+        if (write === "request") f.request();
+        if (write === "ci") recordCurrentCiSnapshot(f.repositories, f.repositoryId, 7, headSha, "FAILED");
+        const pending = f.repositories.captureDashboardHeadRead(f.repositoryId, 7);
+        expect(f.card()?.kind).toBe("CI_BLOCKED");
+        expect(f.repositories.settleDeferredDashboardHeadRead(deferred, "c".repeat(40))).toBeTrue();
+        expect(f.card()?.kind).not.toBe("CI_BLOCKED");
+        expect(f.repositories.commitDashboardHeadRead(f.repositoryId, 7, pending, headSha)).toBeTrue();
+        expect(f.card()?.kind).toBe("CI_BLOCKED");
+      });
+
+      test(`newer positive settlement outranks deferred drift after a same-head write (${initial}, ${write})`, () => {
+        const f = fixture();
+        f.request();
+        recordCurrentCiSnapshot(f.repositories, f.repositoryId, 7, headSha, "FAILED");
+        if (initial === "warm") f.confirmHead();
+        else f.repositories.captureDashboardHeadRead(f.repositoryId, 7);
+        const deferred = f.repositories.captureDeferredDashboardHeadRead(f.repositoryId, 7)!;
+        const newer = f.repositories.captureDashboardHeadRead(f.repositoryId, 7);
+        if (write === "request") f.request();
+        if (write === "ci") recordCurrentCiSnapshot(f.repositories, f.repositoryId, 7, headSha, "FAILED");
+        f.repositories.commitDashboardHeadRead(f.repositoryId, 7, newer, headSha);
+        const pending = f.repositories.captureDashboardHeadRead(f.repositoryId, 7);
+        const before = f.database.sqlite
+          .query(
+            "SELECT confirmed_at, head_sha, settled_generation FROM dashboard_current_heads WHERE repository_id=? AND pull_request_number=7",
+          )
+          .get(f.repositoryId);
+        expect(f.repositories.settleDeferredDashboardHeadRead(deferred, "c".repeat(40))).toBeFalse();
+        expect(
+          f.database.sqlite
+            .query(
+              "SELECT confirmed_at, head_sha, settled_generation FROM dashboard_current_heads WHERE repository_id=? AND pull_request_number=7",
+            )
+            .get(f.repositoryId),
+        ).toEqual(before);
+        if (initial === "warm" || write === "none") expect(f.card()?.kind).toBe("CI_BLOCKED");
+        expect(f.repositories.commitDashboardHeadRead(f.repositoryId, 7, pending, headSha)).toBeTrue();
+        expect(f.card()?.kind).toBe("CI_BLOCKED");
+      });
+    }
+  }
+
+  test("newer changed-head settlement protects its confirmation from deferred drift", () => {
+    const f = fixture();
+    f.request();
+    f.confirmHead();
+    const deferred = f.repositories.captureDeferredDashboardHeadRead(f.repositoryId, 7)!;
+    const newer = f.repositories.captureDashboardHeadRead(f.repositoryId, 7);
+    expect(f.repositories.commitDashboardHeadRead(f.repositoryId, 7, newer, "d".repeat(40))).toBeTrue();
+    f.repositories.captureDashboardHeadRead(f.repositoryId, 7);
+    const before = f.database.sqlite
+      .query(
+        "SELECT head_sha, confirmed_at, confirmation_id FROM dashboard_current_heads WHERE repository_id=? AND pull_request_number=7",
+      )
+      .get(f.repositoryId);
+    expect(f.repositories.settleDeferredDashboardHeadRead(deferred, "c".repeat(40))).toBeFalse();
+    expect(
+      f.database.sqlite
+        .query(
+          "SELECT head_sha, confirmed_at, confirmation_id FROM dashboard_current_heads WHERE repository_id=? AND pull_request_number=7",
+        )
+        .get(f.repositoryId),
+    ).toEqual(before);
+  });
+
+  test("accepted deferred positive drift permanently retires an old conflict across head ABA and UNKNOWN", () => {
+    const f = fixture();
+    f.queue();
+    const authority = f.capture();
+    expect(f.observe(authority)).toBe("applied");
+    f.confirmHead();
+    expect(f.card()?.kind).toBe("CONFLICTING");
+    const deferred = f.repositories.captureDeferredDashboardHeadRead(f.repositoryId, 7)!;
+    const before = f.domain();
+    expect(f.repositories.settleDeferredDashboardHeadRead(deferred, "c".repeat(40))).toBeTrue();
+    expect(f.domain()).toEqual(before);
+    f.confirmHead();
+    expect(f.repositories.clearWaitingMergeabilityUnlessConflictCurrent(f.capture(), undefined, { baseSha })).toBe(
+      "applied",
+    );
+    expect(f.card()?.kind).not.toBe("CONFLICTING");
+    expect(f.domain()).toEqual(before);
+  });
+
   for (const mode of ["inconclusive", "later confirmation", "earlier confirmation"] as const) {
     test(`accepted deferred drift after ordinary capture: ${mode}`, () => {
       const f = fixture();
@@ -620,6 +714,9 @@ describe("dashboard head confirmation freshness and generations", () => {
       expect(f.card()?.lane).toBe("Queued");
       expect(f.repositories.commitDashboardHeadRead(f.repositoryId, 7, stale, headSha)).toBeFalse();
       f.confirmHead();
+      // A matching head alone cannot revive conflict evidence retired by the intervening move.
+      expect(f.card()?.lane).toBe("Queued");
+      expect(f.observe(f.capture())).toBe("applied");
       expect(f.card()?.kind).toBe("CONFLICTING");
       const older = f.repositories.captureDashboardHeadRead(f.repositoryId, 7);
       f.request();

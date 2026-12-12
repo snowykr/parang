@@ -1164,7 +1164,6 @@ interface DeferredDashboardHeadRead {
   readonly repositoryId: string;
   readonly pullRequestNumber: number;
   readonly capturedGeneration: number;
-  readonly confirmationId: string | null;
   readonly readOrder: number;
   readonly nonce: string;
   readonly revision: number;
@@ -1200,8 +1199,6 @@ export class RepositoryWork extends RepositoryLifecycle {
       this.database.sqlite
         .query<DeferredDashboardHeadRead, [string, number]>(`SELECT h.repository_id AS repositoryId,
         h.pull_request_number AS pullRequestNumber, h.captured_generation AS capturedGeneration,
-        CASE WHEN h.confirmed_at IS NOT NULL AND h.committed_generation=h.generation
-          THEN h.confirmation_id ELSE NULL END AS confirmationId,
         h.deferred_read_order AS readOrder, h.fence_nonce AS nonce, r.management_revision AS revision
         FROM dashboard_current_heads h JOIN repositories r ON r.id=h.repository_id
         WHERE h.repository_id=? AND h.pull_request_number=? AND r.managed=1 AND h.fence_nonce IS NOT NULL`)
@@ -1217,24 +1214,25 @@ export class RepositoryWork extends RepositoryLifecycle {
     return { ...snapshot, readOrder: lastDeferredReadOrder };
   }
 
-  /** Never confirm. A newer capture permits only revocation of the exact confirmation observed at capture. */
+  /** Never confirm. A newer capture remains live unless a newer positive read has already settled. */
   settleDeferredDashboardHeadRead(
     snapshot: DeferredDashboardHeadRead,
     observedHeadSha: string,
     evidence: "settle" | "revoke-only" = "settle",
   ): boolean {
-    const { repositoryId, pullRequestNumber, capturedGeneration, confirmationId, readOrder, nonce, revision } =
-      snapshot;
+    const { repositoryId, pullRequestNumber, capturedGeneration, readOrder, nonce, revision } = snapshot;
     if (
       !/^[0-9a-f]{40}$/i.test(observedHeadSha) ||
       readDashboardHeadFence(this.database, repositoryId, pullRequestNumber) !== nonce
     )
       return false;
     return (
-      this.database.tryWithoutBusyWait(() => {
-        const settled =
-          this.database.sqlite
-            .query(`UPDATE dashboard_current_heads SET
+      this.database.tryWithoutBusyWait(() =>
+        this.database.sqlite
+          .transaction(() => {
+            const settled =
+              this.database.sqlite
+                .query(`UPDATE dashboard_current_heads SET
       generation=generation+1, settled_generation=captured_generation, deferred_read_order=?5,
       committed_generation=CASE WHEN committed_generation=generation AND lower(head_sha)=lower(?1)
         THEN generation+1 ELSE -1 END,
@@ -1244,44 +1242,56 @@ export class RepositoryWork extends RepositoryLifecycle {
       AND fence_nonce=?6 AND EXISTS (
         SELECT 1 FROM repositories WHERE id=?2 AND managed=1 AND management_revision=?7)
       RETURNING generation`)
-            .get(
-              observedHeadSha,
-              repositoryId,
-              pullRequestNumber,
-              capturedGeneration,
-              readOrder,
-              nonce,
-              revision,
-              evidence === "revoke-only" ? 1 : 0,
-            ) !== null;
-        if (settled || confirmationId === null) return settled;
-        // Do not settle or fence the newer GET: it may still successfully confirm.
-        // An immutable ID prevents an older observation from revoking its replacement.
-        return (
-          this.database.sqlite
-            .query(`UPDATE dashboard_current_heads SET
+                .get(
+                  observedHeadSha,
+                  repositoryId,
+                  pullRequestNumber,
+                  capturedGeneration,
+                  readOrder,
+                  nonce,
+                  revision,
+                  evidence === "revoke-only" ? 1 : 0,
+                ) !== null;
+            // A newer capture is not itself evidence. Only a newer positive settlement
+            // supersedes this read; leave the pending capture able to commit.
+            const carried =
+              settled ||
+              this.database.sqlite
+                .query(`UPDATE dashboard_current_heads SET
       confirmed_at=CASE WHEN lower(head_sha)<>lower(?1) THEN NULL ELSE confirmed_at END,
       committed_generation=CASE WHEN lower(head_sha)<>lower(?1) THEN -1 ELSE committed_generation END,
       deferred_read_order=?5
       WHERE repository_id=?2 AND pull_request_number=?3 AND captured_generation>?4 AND deferred_read_order<?5
-      AND confirmation_id=?8 AND confirmed_at IS NOT NULL AND committed_generation=generation
-      AND (?9=0 OR lower(head_sha)<>lower(?1)) AND fence_nonce=?6 AND EXISTS (
+      AND settled_generation<=?4
+      AND (?8=0 OR (confirmed_at IS NOT NULL AND lower(head_sha)<>lower(?1))) AND fence_nonce=?6 AND EXISTS (
         SELECT 1 FROM repositories WHERE id=?2 AND managed=1 AND management_revision=?7)
       RETURNING generation`)
-            .get(
-              observedHeadSha,
-              repositoryId,
-              pullRequestNumber,
-              capturedGeneration,
-              readOrder,
-              nonce,
-              revision,
-              confirmationId,
-              evidence === "revoke-only" ? 1 : 0,
-            ) !== null
-        );
-      }) ?? false
+                .get(
+                  observedHeadSha,
+                  repositoryId,
+                  pullRequestNumber,
+                  capturedGeneration,
+                  readOrder,
+                  nonce,
+                  revision,
+                  evidence === "revoke-only" ? 1 : 0,
+                ) !== null;
+            if (carried) this.clearDriftedMergeabilityDisplay(repositoryId, pullRequestNumber, observedHeadSha);
+            return carried;
+          })
+          .deferred(),
+      ) ?? false
     );
+  }
+
+  /** A positive head drift retires only the display evidence, never notice or scheduling state. */
+  private clearDriftedMergeabilityDisplay(repositoryId: string, pullRequestNumber: number, headSha: string): void {
+    this.database.sqlite
+      .query(`UPDATE pull_request_mergeability_display_v1 SET display_cursor=lower(hex(randomblob(16))),
+        authority_digest=NULL, head_sha=NULL, base_sha=NULL, mergeability=NULL, observed_at=NULL,
+        committed_at=NULL, commit_order=NULL, changed_at=NULL, expires_at=NULL, mergeable=0, no_checks=0
+        WHERE repository_id=? AND pull_request_number=? AND head_sha IS NOT NULL AND lower(head_sha)<>lower(?)`)
+      .run(repositoryId, pullRequestNumber, headSha);
   }
 
   /** Fence a display-only authenticated current-PR read before it starts. */
@@ -1370,10 +1380,15 @@ export class RepositoryWork extends RepositoryLifecycle {
       readDashboardHeadFence(this.database, repositoryId, pullRequestNumber) !== captured.fence_nonce
     )
       return false;
-    return this.database.withoutBusyWait(() => {
-      const result = this.database.sqlite
-        .query<{ generation: number }, [string, string, string, number, number, number | null, number | null, number]>(
-          `UPDATE dashboard_current_heads SET
+    return this.database.withoutBusyWait(() =>
+      this.database.sqlite
+        .transaction(() => {
+          const result = this.database.sqlite
+            .query<
+              { generation: number },
+              [string, string, string, number, number, number | null, number | null, number]
+            >(
+              `UPDATE dashboard_current_heads SET
             confirmation_id = CASE WHEN generation = ?5 AND ?8 = 1 THEN lower(hex(randomblob(16))) ELSE confirmation_id END,
             confirmed_at = CASE WHEN generation = ?5 AND ?8 = 1 THEN ?2
               WHEN lower(head_sha) != lower(?1) THEN NULL ELSE confirmed_at END,
@@ -1388,19 +1403,22 @@ export class RepositoryWork extends RepositoryLifecycle {
               SELECT 1 FROM repositories WHERE id = dashboard_current_heads.repository_id
                 AND managed = 1 AND management_revision = ?7
             )) RETURNING generation`,
-        )
-        .get(
-          headSha.toLowerCase(),
-          now(),
-          repositoryId,
-          pullRequestNumber,
-          generation,
-          managementRevision ?? null,
-          managementRevision ?? null,
-          evidence === "confirm" ? 1 : evidence === "settle" ? 0 : -1,
-        );
-      return evidence === "confirm" && result?.generation === generation;
-    });
+            )
+            .get(
+              headSha.toLowerCase(),
+              now(),
+              repositoryId,
+              pullRequestNumber,
+              generation,
+              managementRevision ?? null,
+              managementRevision ?? null,
+              evidence === "confirm" ? 1 : evidence === "settle" ? 0 : -1,
+            );
+          if (result) this.clearDriftedMergeabilityDisplay(repositoryId, pullRequestNumber, headSha);
+          return evidence === "confirm" && result?.generation === generation;
+        })
+        .deferred(),
+    );
   }
 
   /** Local preflight only; retryOperatorReview rechecks under its write transaction. */
