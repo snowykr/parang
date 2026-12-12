@@ -65,6 +65,7 @@ export function createAgentReviewExecutor(options: {
   supervisorAlive(attemptId: string, descriptorDigest: string, agentIncarnation: string): boolean;
   recoverDrainProof(attempt: ReviewAgentAttempt): ReviewAgentDrainReceipt | null;
   recoverNoStartFence(attempt: ReviewAgentAttempt): ReviewAgentDrainReceipt | null;
+  fenceRecoveredPreparation(attempt: ReviewAgentAttempt, currentIncarnation: string): ReviewAgentDrainReceipt | null;
   fenceNoStart(attempt: ReviewAgentAttempt): ReviewAgentDrainReceipt | null;
   cancelUnknown(identity: ReviewAgentCancelUnknownIdentity): ReviewAgentDrainReceipt | null;
   operatorCancelUnknown(
@@ -559,6 +560,51 @@ export function createAgentReviewExecutor(options: {
           owner.agent_incarnation === descriptor.agentIncarnation &&
           owner.descriptor_digest === descriptorDigest &&
           rows.every((row) => row.state === "DRAINED" || row.state === "NOT_STARTED");
+        ledger.exec("COMMIT");
+        if (!valid) return null;
+        return {
+          attemptId: descriptor.attemptId,
+          descriptorDigest,
+          environmentId: descriptor.environmentId,
+          agentId: options.agentId,
+          agentIncarnation: descriptor.agentIncarnation,
+          evidence: rows.some((row) => row.state === "DRAINED") ? "supervisor_drained" : "not_started",
+        };
+      } catch (error) {
+        ledger.exec("ROLLBACK");
+        throw error;
+      }
+    },
+    fenceRecoveredPreparation: (attempt, currentIncarnation) => {
+      const { descriptor, descriptorDigest } = attempt;
+      if (
+        descriptor.agentIncarnation === currentIncarnation ||
+        live.has(descriptor.attemptId) ||
+        originalOwners.has(descriptor.attemptId) ||
+        descriptorDigest !== reviewAttemptDescriptorDigest(descriptor)
+      )
+        return null;
+      ledger.exec("BEGIN IMMEDIATE");
+      try {
+        const owner = ledger
+          .query<
+            { environment_id: string; agent_id: string; agent_incarnation: string; descriptor_digest: string },
+            [string]
+          >("SELECT * FROM agent_execution_owners WHERE attempt_id=?")
+          .get(descriptor.attemptId);
+        const rows = ledger
+          .query<{ state: string }, [string]>("SELECT state FROM controller_worktree_executions_v1 WHERE attempt_id=?")
+          .all(descriptor.attemptId);
+        const valid =
+          owner &&
+          owner.environment_id === descriptor.environmentId &&
+          owner.agent_id === options.agentId &&
+          owner.agent_incarnation === descriptor.agentIncarnation &&
+          owner.descriptor_digest === descriptorDigest &&
+          rows.length > 0 &&
+          rows.every((row) => row.state === "DRAINED" || row.state === "NOT_STARTED");
+        if (valid)
+          ledger.query("INSERT OR IGNORE INTO agent_execution_no_start_fences VALUES (?)").run(descriptor.attemptId);
         ledger.exec("COMMIT");
         if (!valid) return null;
         return {

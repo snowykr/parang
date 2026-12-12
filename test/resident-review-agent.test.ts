@@ -868,6 +868,124 @@ test.skipIf(process.platform !== "linux")(
   },
 );
 
+test.skipIf(process.platform !== "linux")(
+  "restarted executor closes only exact stopped native preparations",
+  async () => {
+    const { acquireNativeFileLock } = await import("../src/runtime/native-child-process.js");
+    const { createAgentReviewExecutor } = await import("../src/runtime/agent-review-execution.js");
+    for (const mode of [
+      "intent-before",
+      "intent-after",
+      "interrupted-fence",
+      "open-native",
+      "wrong-owner",
+      "missing-native",
+      "same-incarnation",
+      "admitted",
+      "retained-result",
+    ] as const) {
+      const f = await fixture(async () => {
+        throw new Error("must not relaunch");
+      });
+      const lock = await acquireNativeFileLock(join(f.root, "native.lock"), 0);
+      const options = {
+        runtimeRoot: f.runtimeRoot,
+        agentId: "agent-1",
+        agentDir: join(f.root, "provider"),
+        lockFd: lock.fd,
+      };
+      let backend = createAgentReviewExecutor(options);
+      const journal = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
+      const ledger = new Database(join(f.runtimeRoot, "supervisors.sqlite"), { readwrite: true });
+      const d = descriptor();
+      const key = { attemptId: d.attemptId, descriptorDigest: reviewAttemptDescriptorDigest(d) };
+      try {
+        journal.prepare(d, 1, "agent-1");
+        journal.enterPreparation(d.attemptId, key.descriptorDigest, "agent-1");
+        const bundle = join(f.root, "broken.bundle");
+        await writeFile(bundle, "invalid source evidence");
+        await expect(backend.prepareSource(d, bundle, new AbortController().signal)).rejects.toThrow();
+        expect(backend.recoverDrainProof(journal.get(d.attemptId)!)).toMatchObject({ evidence: "supervisor_drained" });
+        if (mode === "admitted") journal.start(d, 1, Date.now(), "agent-1");
+        if (mode === "retained-result") {
+          journal.start(d, 1, Date.now(), "agent-1");
+          journal.recordResult({
+            version: 1,
+            type: "result",
+            ...key,
+            agentIncarnation: d.agentIncarnation,
+            result: failedResult,
+            resultDigest: reviewAgentResultDigest(failedResult),
+          });
+        }
+        if (mode !== "intent-after") journal.requestOperatorRequeue(d.attemptId, key.descriptorDigest, "agent-1");
+        if (mode === "interrupted-fence")
+          expect(journal.fenceAdmission(d.attemptId, key.descriptorDigest, "agent-1")).toBe(true);
+        await f.close();
+        backend.close();
+        if (mode === "open-native")
+          ledger.query("INSERT INTO controller_worktree_executions_v1 VALUES ('open',?,'OPEN')").run(d.attemptId);
+        if (mode === "wrong-owner")
+          ledger
+            .query("UPDATE agent_execution_owners SET agent_incarnation='other' WHERE attempt_id=?")
+            .run(d.attemptId);
+        if (mode === "missing-native")
+          ledger.query("DELETE FROM controller_worktree_executions_v1 WHERE attempt_id=?").run(d.attemptId);
+        backend = createAgentReviewExecutor(options);
+        const recovered = await restart(f, {
+          ...backend,
+          ...(mode === "same-incarnation" ? { agentIncarnation: "boot-1" } : {}),
+          capabilities: ["ready", "admission-fence-v1", "operator-requeue-v1"],
+        });
+        try {
+          if (mode === "intent-after") {
+            recovered.peer.send({ version: 1, type: "cancel", ...key, reason: "operator_requeue" });
+            await recovered.peer.next("cancel_ack");
+          }
+          recovered.peer.send({
+            version: 1,
+            type: "reconcile",
+            attempts: [key],
+            admissionFence: true,
+            operatorRequeue: true,
+          });
+          const entry = (await recovered.peer.next("reconcile_ack")).attempts[0]!;
+          if (["intent-before", "intent-after", "interrupted-fence"].includes(mode)) {
+            expect(entry).toMatchObject({
+              state: "drained",
+              resultDigest: null,
+              admissionReceipt: { decision: "never_admit", closedNoResult: true },
+              drainReceipt: { evidence: "supervisor_drained", agentIncarnation: "boot-1" },
+            });
+            expect(() =>
+              journal.recordResult({
+                version: 1,
+                type: "result",
+                ...key,
+                agentIncarnation: d.agentIncarnation,
+                result: failedResult,
+                resultDigest: reviewAgentResultDigest(failedResult),
+              }),
+            ).toThrow();
+            expect(journal.start(d, 1, Date.now(), "agent-1").replayed).toBe(true);
+            await expect(backend.prepareSource(d, bundle, new AbortController().signal)).rejects.toThrow(
+              "Execution launch admission is closed",
+            );
+          } else expect(entry.admissionReceipt?.closedNoResult).not.toBe(true);
+        } finally {
+          await recovered.close();
+        }
+      } finally {
+        journal.close();
+        ledger.close();
+        backend.close();
+        lock();
+      }
+    }
+  },
+  30_000,
+);
+
 test("restart preserves unresolved open admission with not-started drain and operator intent", async () => {
   const f = await fixture(
     async () => {

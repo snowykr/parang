@@ -412,6 +412,7 @@ export async function runReviewAgent(args: readonly string[]): Promise<number> {
       supervisorAlive: backend.supervisorAlive,
       recoverDrainProof: backend.recoverDrainProof,
       recoverNoStartFence: backend.recoverNoStartFence,
+      fenceRecoveredPreparation: backend.fenceRecoveredPreparation,
       fenceNoStart: backend.fenceNoStart,
       cancelUnknown: backend.cancelUnknown,
       operatorCancelUnknown: backend.operatorCancelUnknown,

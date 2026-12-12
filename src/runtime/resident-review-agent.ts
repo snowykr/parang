@@ -126,6 +126,11 @@ export interface ResidentReviewAgentOptions {
   recoverDrainProof?: (attempt: ReviewAgentAttempt) => ReviewAgentDrainReceipt | null;
   /** Replays an exact durable native launch fence, not merely physical drain. */
   recoverNoStartFence?: (attempt: ReviewAgentAttempt) => ReviewAgentDrainReceipt | null;
+  /** Fence a prior incarnation using its exact positive native execution ledger. */
+  fenceRecoveredPreparation?: (
+    attempt: ReviewAgentAttempt,
+    currentIncarnation: string,
+  ) => ReviewAgentDrainReceipt | null;
   /** Original live executor only: durably and irrevocably close native launch admission. */
   fenceNoStart?: (attempt: ReviewAgentAttempt) => ReviewAgentDrainReceipt | null;
   cancelUnknown?: (identity: ReviewAgentCancelUnknownIdentity) => ReviewAgentDrainReceipt | null;
@@ -192,6 +197,7 @@ export class ResidentReviewAgent {
     });
     for (const attempt of this.journal.list()) {
       const { attemptId } = attempt.descriptor;
+      if (this.closeRecoveredPreparation(attempt)) continue;
       const entry = this.journal.reconcile([{ attemptId, descriptorDigest: attempt.descriptorDigest }]).attempts[0];
       if (entry?.admissionReceipt?.decision === "never_admit" && !entry.admissionReceipt.closedNoResult) {
         try {
@@ -968,6 +974,7 @@ export class ResidentReviewAgent {
             ? this.journal.requestOperatorRequeue(message.attemptId, message.descriptorDigest, this.options.agentId)
             : this.journal.cancel(message.attemptId, message.descriptorDigest);
         if (message.reason === "operator_requeue") {
+          this.closeRecoveredPreparation(attempt);
           if (
             attempt.state === "drained" &&
             this.journal.isPreparationQueued(message.attemptId, message.descriptorDigest, this.options.agentId)
@@ -1253,6 +1260,21 @@ export class ResidentReviewAgent {
         this.journal.heartbeat(heartbeat);
         this.broadcast(heartbeat);
       }
+    }
+  }
+  private closeRecoveredPreparation(attempt: ReviewAgentAttempt): boolean {
+    if (!this.options.fenceRecoveredPreparation) return false;
+    try {
+      return this.journal.closeRecoveredPreparation(
+        attempt.descriptor.attemptId,
+        attempt.descriptorDigest,
+        this.options.agentId,
+        this.options.agentIncarnation,
+        this.options.fenceRecoveredPreparation,
+      );
+    } catch {
+      // Missing or conflicting original custody leaves the attempt unresolved.
+      return false;
     }
   }
   private settlePreparation(attemptId: string, run: Running): void {

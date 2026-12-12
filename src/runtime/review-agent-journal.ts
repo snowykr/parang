@@ -796,6 +796,64 @@ export class ReviewAgentJournal {
       return this.snapshot(this.require(attemptId, descriptorDigest));
     });
   }
+  /** Atomically close an interrupted preparation using native custody from its original owner. */
+  closeRecoveredPreparation(
+    attemptId: string,
+    descriptorDigest: string,
+    agentId: string,
+    currentIncarnation: string,
+    fence: (attempt: ReviewAgentAttempt, currentIncarnation: string) => ReviewAgentDrainReceipt | null,
+  ): boolean {
+    return this.transaction(() => {
+      const row = this.require(attemptId, descriptorDigest);
+      const attempt = this.snapshot(row);
+      const descriptor = attempt.descriptor;
+      const decision = this.sqlite
+        .query<{ agent_id: string; decision: string; closed_no_result: number }, [string]>(
+          "SELECT agent_id,decision,closed_no_result FROM agent_admission_decisions WHERE attempt_id=?",
+        )
+        .get(attemptId);
+      if (
+        descriptor.agentIncarnation === currentIncarnation ||
+        !["cancelling", "unresolved", "drained"].includes(row.state) ||
+        row.result_digest !== null ||
+        row.result_json !== null ||
+        !decision ||
+        decision.agent_id !== agentId ||
+        decision.closed_no_result !== 0 ||
+        !["open", "never_admit"].includes(decision.decision) ||
+        !this.sqlite
+          .query(`SELECT 1 FROM agent_operator_requeue_intents
+          WHERE attempt_id=? AND descriptor_digest=? AND agent_id=? AND agent_incarnation=?`)
+          .get(attemptId, descriptorDigest, agentId, descriptor.agentIncarnation) ||
+        this.sqlite.query("SELECT 1 FROM agent_terminal_unknown_fences WHERE attempt_id=?").get(attemptId)
+      )
+        return false;
+      const receipt = fence(attempt, currentIncarnation);
+      if (!receipt) return false;
+      parseReviewAgentDrainReceipt(receipt);
+      if (
+        receipt.attemptId !== attemptId ||
+        receipt.descriptorDigest !== descriptorDigest ||
+        receipt.environmentId !== descriptor.environmentId ||
+        receipt.agentId !== agentId ||
+        receipt.agentIncarnation !== descriptor.agentIncarnation
+      )
+        return false;
+      const json = canonicalizeJson(receipt as unknown as JsonValue);
+      const stored = this.sqlite
+        .query<{ receipt_json: string }, [string]>("SELECT receipt_json FROM agent_drain_receipts WHERE attempt_id=?")
+        .get(attemptId);
+      if (stored && stored.receipt_json !== json) return false;
+      this.sqlite.query("INSERT INTO agent_drain_receipts VALUES (?,?) ON CONFLICT DO NOTHING").run(attemptId, json);
+      this.sqlite
+        .query("UPDATE agent_admission_decisions SET decision='never_admit', closed_no_result=1 WHERE attempt_id=?")
+        .run(attemptId);
+      this.sqlite.query("DELETE FROM agent_queued_preparations WHERE attempt_id=?").run(attemptId);
+      this.sqlite.query("UPDATE agent_attempts SET state='drained' WHERE attempt_id=?").run(attemptId);
+      return true;
+    });
+  }
   /** Close an already drained attempt only with its durable operator intent and original receipt. */
   closeOperatorNoResult(attemptId: string, descriptorDigest: string, agentId: string): void {
     const row = this.require(attemptId, descriptorDigest);

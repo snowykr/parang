@@ -1600,13 +1600,15 @@ for (const provenance of [
   "legacy",
   "legacy after resident restart",
   "queued before Stop delivery",
+  "native preparation before Stop delivery",
 ] as const) {
   test.skipIf(process.platform !== "linux")(
     `operator unknown fence reconnect checks provenance: ${provenance}`,
     async () => {
       const { acquireNativeFileLock } = await import("../src/runtime/native-child-process.js");
       const { createAgentReviewExecutor } = await import("../src/runtime/agent-review-execution.js");
-      const queued = provenance === "queued before Stop delivery";
+      const prepared = provenance === "native preparation before Stop delivery";
+      const queued = provenance === "queued before Stop delivery" || prepared;
       const original = queued ? await runningAttempt({}, false) : undefined;
       const start = original?.transports[0]?.messages.find((frame) => frame.type === "start");
       await original?.manager.stop();
@@ -1644,12 +1646,13 @@ for (const provenance of [
       });
       await resident.listen();
       const lock = await acquireNativeFileLock(join(root, "native.lock"), 0);
-      const backend = createAgentReviewExecutor({
+      const executorOptions = {
         runtimeRoot: resident.options.runtimeRoot,
         agentId: "agent",
         agentDir: join(root, "provider"),
         lockFd: lock.fd,
-      });
+      };
+      let backend = createAgentReviewExecutor(executorOptions);
       Object.assign(resident.options, backend);
       if (provenance !== "operator") {
         const identity = {
@@ -1661,14 +1664,26 @@ for (const provenance of [
         };
         const journal = new ReviewAgentJournal(join(resident.options.runtimeRoot, "attempts.sqlite"));
         try {
-          if (start) journal.prepare(start.descriptor, 3, "agent");
-          else expect(journal.cancelUnknown(identity, () => backend.cancelUnknown(identity))).not.toBeNull();
+          if (start) {
+            journal.prepare(start.descriptor, 3, "agent");
+            if (prepared) {
+              journal.enterPreparation("attempt", descriptorDigest, "agent");
+              const bundle = join(root, "invalid.bundle");
+              await Bun.write(bundle, "invalid source");
+              await expect(
+                backend.prepareSource(start.descriptor, bundle, new AbortController().signal),
+              ).rejects.toThrow();
+              expect(backend.recoverDrainProof(journal.get("attempt")!)?.evidence).toBe("supervisor_drained");
+            }
+          } else expect(journal.cancelUnknown(identity, () => backend.cancelUnknown(identity))).not.toBeNull();
         } finally {
           journal.close();
         }
         if (provenance === "legacy after resident restart" || queued) {
           await resident.close();
-          resident = new ResidentReviewAgent({ ...resident.options, agentIncarnation: "restarted" });
+          backend.close();
+          backend = createAgentReviewExecutor(executorOptions);
+          resident = new ResidentReviewAgent({ ...resident.options, ...backend, agentIncarnation: "restarted" });
           await resident.listen();
         }
       }
@@ -1705,7 +1720,7 @@ for (const provenance of [
         await until(() => emitted.some((frame) => frame.type === "hello"));
         controller = create();
         await controller.manager.poll();
-        await until(() => emitted.some((frame) => frame.type === "cancel_unknown_ack"));
+        await until(() => emitted.some((frame) => frame.type === (prepared ? "reconcile_ack" : "cancel_unknown_ack")));
         if (queued) {
           await controller.manager.poll();
           await until(() => emitted.some((frame) => frame.type === "cancel_ack"));
@@ -1718,15 +1733,18 @@ for (const provenance of [
             }),
           );
         }
-        expect(
-          controller.transports[0]!.messages.find((frame) => frame.type === "operator_cancel_unknown"),
-        ).toMatchObject({
-          attemptId: "attempt",
-          descriptorDigest,
-          agentIncarnation: "incarnation",
-          agentId: "agent",
-          environmentId: "remote",
-        });
+        const unknownProbe = controller.transports[0]!.messages.find(
+          (frame) => frame.type === "operator_cancel_unknown",
+        );
+        if (prepared) expect(unknownProbe).toBeUndefined();
+        else
+          expect(unknownProbe).toMatchObject({
+            attemptId: "attempt",
+            descriptorDigest,
+            agentIncarnation: "incarnation",
+            agentId: "agent",
+            environmentId: "remote",
+          });
         expect(repositories.getEnvironmentRequeue("op")?.items[0]?.state).toBe("checking");
         await controller.manager.stop();
         database.close();
@@ -1735,6 +1753,12 @@ for (const provenance of [
         controller = create();
         await controller.manager.poll();
         await until(() => repositories.getEnvironmentRequeue("op")?.items[0]?.state === "requeued");
+        expect(
+          database.sqlite.query("SELECT state FROM compute_environment_reservations WHERE claim_token='attempt'").get(),
+        ).toEqual({ state: "RELEASED" });
+        expect(database.sqlite.query("SELECT state FROM review_runs WHERE job_id='job'").all()).toEqual([
+          { state: "CANCELLED" },
+        ]);
         expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id='job'").get()).toEqual({
           state: "QUEUED",
         });
