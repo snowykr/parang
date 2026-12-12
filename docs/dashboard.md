@@ -14,6 +14,10 @@ Open **Manage workers** from Overview, expand **Edit environment**, edit the lan
 
 `parang review show` and `parang review status` can report the fixed completion codes `remote_not_started` or `remote_drained_without_result` while a safely reconciled remote attempt is queued for retry, and `remote_prestart_retry_exhausted` when that retry budget is exhausted. A retry is not proof that a review ran or was published. These codes describe the recorded outcome only. Overview Ready/Inactive cards and Reviews execution history separately show the recorded first failure stage and bounded reason for the displayed attempt only when that evidence is present. No first-failure line is shown when it is absent, including for older records; absence does not establish that no failure occurred. These details do not establish the final disposition or prove execution or publication. Control views expose only allowlisted codes, not arbitrary worker errors or credentials. Uncertain execution is not made safe merely by a missing result.
 
+## Hiding completed and stopped cards
+
+Select **X** on a completed or stopped Overview card, check the repository and PR number, then choose **Hide card**. **Keep visible** or Escape cancels. Hiding a card does not delete review history. If another review finishes on the same commit while the dialog is open, the older confirmation cannot hide that newer completion. Check the refreshed card before trying again.
+
 ## Checkout-policy blocks
 
 Known forbidden direct entries in the checkout's `.gjc` directory produce public **BLOCKED**, not a runtime failure or cancellation. The direct-entry policy permits only `agents`; it is not an allowlist-bypass option. The reviewer is blocked before analysis, without launching the review SDK or producing analysis or a verdict. Overview keeps one primary card in **Inactive**, tagged **BLOCKED**, with the summary **Review blocked by checkout policy; no analysis or verdict was produced.** This is distinct from a CI-blocked card.

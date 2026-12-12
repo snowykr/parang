@@ -1346,6 +1346,7 @@ export interface DashboardCompletedCard extends DashboardCardBase {
   readonly copy: "Review completed." | "Merged without a fix.";
   readonly reviewState: CompletedReviewState;
   readonly submittedAt: string;
+  readonly dismissalEpoch: string;
   readonly mergedWithoutFix?: boolean;
   /** Whether completion is locally observed before remote verification or marker-verified. */
   readonly completionSource?: DashboardCompletionSource;
