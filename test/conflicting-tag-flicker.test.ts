@@ -1,7 +1,8 @@
-import { afterEach, expect, setSystemTime, test } from "bun:test";
+import { afterEach, expect, setSystemTime, spyOn, test } from "bun:test";
+import * as fs from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import {
   type CiReadOptions,
   type ControlPlaneRuntime,
@@ -278,6 +279,113 @@ async function conflictingRequestFixture(databasePath = ":memory:") {
     }),
   };
 }
+
+test("a lost exclusive dashboard fence creation reuses the winner and retains capture ordering", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "parang-fence-race-"));
+  const path = join(directory, "parang.sqlite");
+  const first = new ParangDatabase(path);
+  const second = new ParangDatabase(path);
+  const loser = new Repositories(first);
+  const winner = new Repositories(second);
+  loser.upsertRepository(repository);
+  const originalLink = fs.linkSync;
+  let winnerNonce: string | undefined;
+  let winnerGeneration: number | undefined;
+  let lostLink = false;
+  const link = spyOn(fs, "linkSync").mockImplementation((source, destination) => {
+    if (!winnerNonce) {
+      // Run the competing connection after the loser's missing-file read,
+      // but before its real exclusive link operation.
+      link.mockRestore();
+      winnerNonce = winner.writeDashboardHeadFence(repository.id, 7);
+      winnerGeneration = winner.captureDashboardHeadRead(repository.id, 7);
+      try {
+        originalLink(source, destination);
+      } catch (error) {
+        expect((error as NodeJS.ErrnoException).code).toBe("EEXIST");
+        lostLink = true;
+        throw error;
+      }
+      throw new Error("expected exclusive link to lose");
+    }
+    return originalLink(source, destination);
+  });
+  try {
+    const nonce = loser.writeDashboardHeadFence(repository.id, 7);
+    expect(lostLink).toBe(true);
+    expect(winnerNonce).toBeDefined();
+    expect(nonce).toBe(winnerNonce);
+    expect(winner.writeDashboardHeadFence(repository.id, 7)).toBe(winnerNonce);
+    const generation = loser.captureDashboardHeadRead(repository.id, 7);
+    expect(winnerGeneration).toBeDefined();
+    expect(generation).toBeGreaterThan(winnerGeneration!);
+    expect(winner.commitDashboardHeadRead(repository.id, 7, winnerGeneration!, baseSha)).toBe(false);
+    expect(loser.commitDashboardHeadRead(repository.id, 7, generation, headSha)).toBe(true);
+    expect(winner.writeDashboardHeadFence(repository.id, 7)).toBe(winnerNonce);
+  } finally {
+    link.mockRestore();
+    first.close();
+    second.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+for (const winner of ["malformed", "unreadable"] as const) {
+  test(`a lost dashboard fence creation rejects a ${winner} winner`, async () => {
+    const directory = await mkdtemp(join(tmpdir(), "parang-fence-invalid-"));
+    const database = new ParangDatabase(join(directory, "parang.sqlite"));
+    const repositories = new Repositories(database);
+    const originalLink = fs.linkSync;
+    let lostLink = false;
+    const link = spyOn(fs, "linkSync").mockImplementation((source, destination) => {
+      if (winner === "malformed") fs.writeFileSync(destination, "not-a-nonce");
+      else fs.mkdirSync(destination);
+      try {
+        originalLink(source, destination);
+      } catch (error) {
+        expect((error as NodeJS.ErrnoException).code).toBe("EEXIST");
+        lostLink = true;
+        throw error;
+      }
+      throw new Error("expected exclusive link to lose");
+    });
+    try {
+      expect(repositories.writeDashboardHeadFence(repository.id, 7)).toBeUndefined();
+      expect(lostLink).toBe(true);
+    } finally {
+      link.mockRestore();
+      database.close();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+}
+
+test("a real dashboard fence link I/O failure remains unavailable", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "parang-fence-io-"));
+  const database = new ParangDatabase(join(directory, "parang.sqlite"));
+  const repositories = new Repositories(database);
+  const originalLink = fs.linkSync;
+  let failureCode: string | undefined;
+  const link = spyOn(fs, "linkSync").mockImplementation((source, destination) => {
+    // Move the sidecar directory after the temporary file is written so the
+    // actual link fails for a reason other than an existing destination.
+    fs.renameSync(dirname(String(source)), join(directory, "moved"));
+    try {
+      return originalLink(source, destination);
+    } catch (error) {
+      failureCode = (error as NodeJS.ErrnoException).code;
+      throw error;
+    }
+  });
+  try {
+    expect(repositories.writeDashboardHeadFence(repository.id, 7)).toBeUndefined();
+    expect(failureCode).toBe("ENOENT");
+  } finally {
+    link.mockRestore();
+    database.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
 
 test("an unavailable dashboard fence still records explicit MERGEABLE evidence for conflict notices", async () => {
   const f = await conflictingRequestFixture();

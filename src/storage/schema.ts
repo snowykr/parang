@@ -4362,6 +4362,8 @@ BEGIN SELECT RAISE(ABORT, 'checkout notice delivery is irreversible'); END;
   {
     version: 115,
     sql: `
+-- Legacy observed_at is persistence time, not evidence of when the read began.
+-- Leave the display timestamp NULL until an actual CI read supplies it.
 ALTER TABLE ci_snapshots ADD COLUMN display_ci_observed_at TEXT;
 ALTER TABLE ci_snapshots ADD COLUMN display_ci_lifetime_ms INTEGER CHECK (display_ci_lifetime_ms > 0);
 -- Display-only current-head reads. Generation fences both overlapping reads and

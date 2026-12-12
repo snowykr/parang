@@ -29,7 +29,22 @@ import { migrations, SCHEMA_VERSION } from "../src/storage/schema.js";
 import { persistCiObservationSnapshot, processCiObservation } from "../src/workers/ci-gate.js";
 import { markLocalReady } from "./fixtures/compute-environment.js";
 import { createDashboardApp } from "./fixtures/dashboard-app.js";
-import { recordCurrentCiSnapshot } from "./fixtures/repositories.js";
+import { recordCurrentCiSnapshot as recordCiFixture } from "./fixtures/repositories.js";
+
+function recordCurrentCiSnapshot(
+  repositories: Repositories,
+  repositoryId: string,
+  pullRequestNumber: number,
+  head: string,
+  status: Parameters<Repositories["recordCiSnapshot"]>[3],
+): string {
+  const repository = repositories.getRepository(repositoryId)!;
+  return recordCiFixture(repositories, repositoryId, pullRequestNumber, head, status, undefined, false, undefined, {
+    ...(repository.reviewConfigId === undefined ? {} : { reviewConfigId: repository.reviewConfigId }),
+    ...(repository.policyDigest === undefined ? {} : { policyDigest: repository.policyDigest }),
+    displayCiObservedAt: new Date().toISOString(),
+  });
+}
 
 const databases: ParangDatabase[] = [];
 const temporaryDirectories: string[] = [];
@@ -721,6 +736,23 @@ describe("dashboard head confirmation freshness and generations", () => {
       expect(f.card()?.lane).toBe("Queued");
     }));
 
+  test("unstamped settled CI stays raw but cannot become fresh from its persistence time", () =>
+    withClock(() => {
+      const f = fixture();
+      f.request();
+      for (const status of ["FAILED", "CANCELLED"] as const) {
+        const id = f.repositories.recordCiSnapshot(f.repositoryId, 7, headSha, status, undefined, false, undefined, {
+          reviewConfigId: configId,
+          policyDigest,
+        });
+        f.confirmHead();
+        expect(f.repositories.captureCiObservationCursor(f.repositoryId, 7)).toBe(id);
+        expect(f.card()).toMatchObject({ kind: "REQUESTED_AWAITING_CI", lane: "Queued" });
+        recordCurrentCiSnapshot(f.repositories, f.repositoryId, 7, headSha, status);
+        expect(f.card()).toMatchObject({ kind: "CI_BLOCKED", lane: "Inactive" });
+      }
+    }));
+
   test("confirmed head and settled CI independently expire at the freshness boundary", () =>
     withClock(() => {
       const f = fixture();
@@ -1275,6 +1307,7 @@ describe("waiting authority invalidation and ABA", () => {
     f.repositories.recordCiSnapshot(f.repositoryId, 7, headSha, "FAILED", undefined, false, sha256Hex("changed-ci"), {
       reviewConfigId: configId,
       policyDigest,
+      displayCiObservedAt: new Date().toISOString(),
     });
     expect(f.repositories.captureCiObservationCursor(f.repositoryId, 7)).not.toBe(ciCursor);
     expect(f.capture()).toEqual(old);
@@ -1350,6 +1383,7 @@ describe("canonical waiting selection and stronger states", () => {
     f.repositories.recordCiSnapshot(f.repositoryId, 7, headSha, "FAILED", undefined, false, sha256Hex("failed"), {
       reviewConfigId: configId,
       policyDigest,
+      displayCiObservedAt: new Date().toISOString(),
     });
     const generation = f.repositories.captureDashboardHeadRead(f.repositoryId, 7);
     expect(f.repositories.commitDashboardHeadRead(f.repositoryId, 7, generation, headSha)).toBe(true);
@@ -1384,6 +1418,7 @@ describe("canonical waiting selection and stronger states", () => {
     f.repositories.recordCiSnapshot(f.repositoryId, 7, headSha, "FAILED", undefined, false, sha256Hex("failed"), {
       reviewConfigId: configId,
       policyDigest,
+      displayCiObservedAt: new Date().toISOString(),
     });
     const generation = f.repositories.captureDashboardHeadRead(f.repositoryId, 7);
     expect(f.repositories.commitDashboardHeadRead(f.repositoryId, 7, generation, headSha)).toBe(true);

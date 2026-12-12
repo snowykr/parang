@@ -8214,16 +8214,10 @@ test("waiting mergeability display-only reads fence delayed heads while failed C
   let release = () => {};
   try {
     fixture.setMergeable("UNKNOWN");
-    fixture.repositories.recordCiSnapshot(
-      repository.id,
-      7,
-      headSha,
-      "FAILED",
-      undefined,
-      false,
-      undefined,
-      fixture.configured,
-    );
+    fixture.repositories.recordCiSnapshot(repository.id, 7, headSha, "FAILED", undefined, false, undefined, {
+      ...fixture.configured,
+      displayCiObservedAt: new Date().toISOString(),
+    });
     const authority = fixture.repositories.captureWaitingMergeabilityAuthority(repository.id, 7, headSha);
     if (!authority) throw new Error("expected waiting display authority");
     await fixture.runtime.refreshWaitingMergeability!(fixture.configured, authority);
@@ -12121,7 +12115,10 @@ for (const scenario of [
         requestedAt,
         requestEpoch: requestedAt,
       });
-      repositories.recordCiSnapshot(repository.id, 7, headSha, "FAILED", undefined, false, undefined, configured);
+      repositories.recordCiSnapshot(repository.id, 7, headSha, "FAILED", undefined, false, undefined, {
+        ...configured,
+        displayCiObservedAt: new Date().toISOString(),
+      });
       const generation = repositories.captureDashboardHeadRead(repository.id, 7);
       expect(repositories.commitDashboardHeadRead(repository.id, 7, generation, headSha)).toBeTrue();
       const card = () => repositories.dashboardStatus().cards.find((item) => item.pullRequestNumber === 7);
@@ -12229,7 +12226,10 @@ for (const cold of [true, false])
           requestedAt,
           requestEpoch: requestedAt,
         });
-        repositories.recordCiSnapshot(repository.id, 7, headSha, "FAILED", undefined, false, undefined, configured);
+        repositories.recordCiSnapshot(repository.id, 7, headSha, "FAILED", undefined, false, undefined, {
+          ...configured,
+          displayCiObservedAt: new Date().toISOString(),
+        });
         if (!cold) {
           const generation = repositories.captureDashboardHeadRead(repository.id, 7);
           expect(repositories.commitDashboardHeadRead(repository.id, 7, generation, headSha)).toBeTrue();
@@ -12405,7 +12405,10 @@ test("edited assignment revalidation revokes a confirmed head after authenticate
       requestedAt,
       requestEpoch: requestedAt,
     });
-    repositories.recordCiSnapshot(repository.id, 7, headSha, "FAILED", undefined, false, undefined, configured);
+    repositories.recordCiSnapshot(repository.id, 7, headSha, "FAILED", undefined, false, undefined, {
+      ...configured,
+      displayCiObservedAt: new Date().toISOString(),
+    });
     const generation = repositories.captureDashboardHeadRead(repository.id, 7);
     expect(repositories.commitDashboardHeadRead(repository.id, 7, generation, headSha)).toBeTrue();
     expect(repositories.dashboardStatus().cards.find((item) => item.pullRequestNumber === 7)).toMatchObject({

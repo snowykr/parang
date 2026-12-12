@@ -467,7 +467,7 @@ type DashboardCurrentCiRow = {
   running: number;
   ci_approval_waiting: number;
   observed_at: string;
-  display_ci_observed_at: string;
+  display_ci_observed_at: string | null;
   display_ci_lifetime_ms: number | null;
   changed_at: string | null;
   authorization_fingerprint: string | null;
@@ -3192,7 +3192,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       )
       SELECT current.id, current.snapshot_rowid AS rowid, current.repository_id,
       current.pull_request_number, current.head_sha, current.status, current.running, current.ci_approval_waiting,
-      current.observed_at, COALESCE(current.display_ci_observed_at, current.observed_at) AS display_ci_observed_at,
+      current.observed_at, current.display_ci_observed_at,
       current.display_ci_lifetime_ms, current.authorization_fingerprint, current.review_config_id, current.policy_digest,
       (SELECT first.observed_at FROM ci_snapshots AS first
         WHERE first.repository_id = current.repository_id AND first.pull_request_number = current.pull_request_number
@@ -3248,6 +3248,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         ci.running === 0 &&
         (ci.status === "FAILED" || ci.status === "CANCELLED") &&
         (!head?.freshForCi ||
+          ci.display_ci_observed_at === null ||
           !displayEvidenceFresh(ci.display_ci_observed_at, displayNow, ci.display_ci_lifetime_ms ?? undefined))
       )
         return undefined;

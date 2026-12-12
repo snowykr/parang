@@ -161,7 +161,14 @@ export function writeDashboardHeadFence(
     mkdirSync(target.directory, { recursive: true, mode: 0o700 });
     temporary = join(target.directory, `.${randomUUID()}`);
     writeFileSync(temporary, nonce, { flag: "wx", mode: 0o600 });
-    linkSync(temporary, target.path);
+    try {
+      linkSync(temporary, target.path);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      // Another connection installed the epoch after our initial read. Reuse
+      // only a readable, valid token; never replace the winning sidecar.
+      return readDashboardHeadFence(database, repositoryId, pullRequestNumber);
+    }
     return nonce;
   } catch {
     return undefined;

@@ -461,7 +461,10 @@ test.each([
     });
     const initial = old.repositories.captureDashboardHeadRead("repo-0", 7);
     expect(old.repositories.commitDashboardHeadRead("repo-0", 7, initial, HEAD)).toBeTrue();
-    old.repositories.recordCiSnapshot("repo-0", 7, HEAD, "FAILED", undefined, false, undefined, repository);
+    old.repositories.recordCiSnapshot("repo-0", 7, HEAD, "FAILED", undefined, false, undefined, {
+      ...repository,
+      displayCiObservedAt: new Date().toISOString(),
+    });
     const card = () => old.repositories.dashboardStatus().cards.find((value) => value.pullRequestNumber === 7);
     expect(card()).toMatchObject({ lane: "Inactive" });
     const authority = old.repositories.captureWaitingMergeabilityAuthority("repo-0", 7, HEAD)!;

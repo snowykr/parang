@@ -415,7 +415,10 @@ test.each([
       ? repositories.recordCiAndEnqueue(repository.id, 620, sha, "PASSED", undefined, jobIdentity)
       : null;
     if (hasJob && !job) throw new Error("Expected a queued job");
-    recordCurrentCiSnapshot(repositories, repository.id, 620, sha, ciStatus);
+    recordCurrentCiSnapshot(repositories, repository.id, 620, sha, ciStatus, undefined, false, undefined, {
+      ...repository,
+      displayCiObservedAt: new Date().toISOString(),
+    });
     const card = () => cards(repositories).find((item) => item.pullRequestNumber === 620)!;
     const actions = () => {
       const item = card();
@@ -728,6 +731,7 @@ test("late old-policy CI keeps queued controls and deferral history without clai
     recordCurrentCiSnapshot(repositories, repository.id, 623, sha, "FAILED", undefined, false, undefined, {
       reviewConfigId,
       policyDigest: gjcReviewPolicyDigest(),
+      displayCiObservedAt: new Date().toISOString(),
     });
     const confirmed = repositories.captureDashboardHeadRead(repository.id, 623);
     expect(repositories.commitDashboardHeadRead(repository.id, 623, confirmed, sha)).toBe(true);
@@ -1118,6 +1122,7 @@ test("fresh queued CI overrides historical-free gates, while optional and manual
     recordCurrentCiSnapshot(repositories, repository.id, 610, sha, "FAILED", undefined, false, undefined, {
       reviewConfigId,
       policyDigest: gjcReviewPolicyDigest(),
+      displayCiObservedAt: new Date().toISOString(),
     });
     const confirmed = repositories.captureDashboardHeadRead(repository.id, 610);
     expect(repositories.commitDashboardHeadRead(repository.id, 610, confirmed, sha)).toBe(true);
@@ -1135,6 +1140,7 @@ test("fresh queued CI overrides historical-free gates, while optional and manual
     recordCurrentCiSnapshot(repositories, repository.id, 611, optionalSha, "CANCELLED", undefined, false, undefined, {
       reviewConfigId,
       policyDigest: gjcReviewPolicyDigest(),
+      displayCiObservedAt: new Date().toISOString(),
     });
     expect(cards(repositories).find((card) => card.pullRequestNumber === 611)).toMatchObject({
       kind: "QUEUED",
@@ -1631,6 +1637,7 @@ test("ownerless pending automatic publications retain only fresh exact-head CI a
           {
             reviewConfigId: scenario.reviewConfigId ?? reviewConfigId,
             policyDigest: scenario.policyDigest ?? gjcReviewPolicyDigest(),
+            displayCiObservedAt: new Date().toISOString(),
           },
         );
       }
@@ -1706,6 +1713,7 @@ test("pending publication changes follow exact-head CI boundaries without pollin
       {
         reviewConfigId,
         policyDigest: gjcReviewPolicyDigest(),
+        displayCiObservedAt: new Date().toISOString(),
       },
     );
     const observation = database.sqlite
@@ -1728,6 +1736,7 @@ test("pending publication changes follow exact-head CI boundaries without pollin
       {
         reviewConfigId,
         policyDigest: gjcReviewPolicyDigest(),
+        displayCiObservedAt: new Date().toISOString(),
       },
     );
     expect(cards(repositories).find((card) => card.pullRequestNumber === pullRequestNumber)?.updatedAt).toBe(
@@ -1878,6 +1887,7 @@ test("only an exact owner binding retains pending manual CI bypass apart from de
       {
         reviewConfigId,
         policyDigest: gjcReviewPolicyDigest(),
+        displayCiObservedAt: new Date().toISOString(),
       },
     );
     expect(cards(repositories).find((candidate) => candidate.pullRequestNumber === pullRequestNumber)?.updatedAt).toBe(
@@ -2943,7 +2953,10 @@ test("same-head failed CI is a typed blocked queue card, never an Inactive dupli
       headSha: sha,
       source: "poll",
     });
-    recordCurrentCiSnapshot(repositories, repository.id, 14, sha, "FAILED");
+    recordCurrentCiSnapshot(repositories, repository.id, 14, sha, "FAILED", undefined, false, undefined, {
+      ...repository,
+      displayCiObservedAt: new Date().toISOString(),
+    });
     const confirmed = repositories.captureDashboardHeadRead(repository.id, 14);
     expect(repositories.commitDashboardHeadRead(repository.id, 14, confirmed, sha)).toBe(true);
     const projected = cards(repositories).filter((card) => card.pullRequestNumber === 14);
@@ -3425,7 +3438,10 @@ test("pending publication preserves its card but hides CI from a superseded head
       b = head("8"),
       number = 40;
     materialize(repositories, publicationIdentity(number, a, "4"), "pending 40");
-    repositories.recordCiSnapshot(repository.id, number, a, "FAILED", undefined, false, undefined, identity);
+    repositories.recordCiSnapshot(repository.id, number, a, "FAILED", undefined, false, undefined, {
+      ...identity,
+      displayCiObservedAt: new Date().toISOString(),
+    });
     const card = () => cards(repositories).find((item) => item.pullRequestNumber === number)!;
     const confirmed = repositories.captureDashboardHeadRead(repository.id, number);
     expect(repositories.commitDashboardHeadRead(repository.id, number, confirmed, a)).toBe(true);
@@ -4291,16 +4307,11 @@ test("current CI moves request and queued cards between lanes without changing t
     });
     const record = (status: "PASSED" | "FAILED" | "PENDING", running = false, current = true) => {
       for (const number of [623, 624])
-        repositories.recordCiSnapshot(
-          repository.id,
-          number,
-          sha,
-          status,
-          undefined,
-          running,
-          undefined,
-          current ? identity : { ...identity, reviewConfigId: "1".repeat(64) },
-        );
+        repositories.recordCiSnapshot(repository.id, number, sha, status, undefined, running, undefined, {
+          ...identity,
+          ...(current ? {} : { reviewConfigId: "1".repeat(64) }),
+          displayCiObservedAt: new Date().toISOString(),
+        });
     };
     const check = (lane: string, queuedKind: string, requestedKind: string, badge: string) => {
       const status = repositories.dashboardStatus();
@@ -4371,7 +4382,10 @@ test.each([false, true])("historical completion rows cannot establish a newer he
         source: "poll",
         requestAuthority: "assignment",
       });
-    repositories.recordCiSnapshot(repository.id, 623, sha, "FAILED", undefined, false, undefined, identity);
+    repositories.recordCiSnapshot(repository.id, 623, sha, "FAILED", undefined, false, undefined, {
+      ...identity,
+      displayCiObservedAt: new Date().toISOString(),
+    });
     const observedAt = new Date(Date.now() - 30_000).toISOString();
     database.sqlite.query("UPDATE review_requests SET observed_at = ? WHERE pull_request_number = 623").run(observedAt);
     database.sqlite.query("UPDATE ci_snapshots SET observed_at = ? WHERE pull_request_number = 623").run(observedAt);
@@ -4422,7 +4436,10 @@ test.each([false, true])("confirmed current PR reads fence historical CI for que
         source: "poll",
         requestAuthority: "assignment",
       });
-    repositories.recordCiSnapshot(repository.id, number, a, "FAILED", undefined, false, undefined, identity);
+    repositories.recordCiSnapshot(repository.id, number, a, "FAILED", undefined, false, undefined, {
+      ...identity,
+      displayCiObservedAt: new Date().toISOString(),
+    });
     const card = () => cards(repositories).find((item) => item.pullRequestNumber === number)!;
     const readA = repositories.captureDashboardHeadRead(repository.id, number);
     expect(repositories.commitDashboardHeadRead(repository.id, number, readA, a)).toBe(true);
@@ -4446,6 +4463,7 @@ test.each([false, true])("confirmed current PR reads fence historical CI for que
     expect(beforeRendered.querySelector(".badge")?.textContent).toBe("CI failed");
     expect(Boolean(beforeRendered.querySelector('[aria-label^="Stop review"]'))).toBe(hasJob);
     const ciCursor = repositories.captureCiObservationCursor(repository.id, number);
+    const displayCiObservedAt = new Date().toISOString();
     const readB = repositories.captureDashboardHeadRead(repository.id, number);
     expect(repositories.commitDashboardHeadRead(repository.id, number, readB, b)).toBe(true);
     expect(card()).toMatchObject({ lane: "Queued", kind: hasJob ? "QUEUED" : "REQUESTED_AWAITING_CI" });
@@ -4478,7 +4496,7 @@ test.each([false, true])("confirmed current PR reads fence historical CI for que
         headSha: a,
         status: "FAILED",
         running: false,
-        observationPolicy: identity,
+        observationPolicy: { ...identity, displayCiObservedAt },
         ciSnapshotCursor: ciCursor,
       }),
     ).toBeDefined();
@@ -4487,9 +4505,13 @@ test.each([false, true])("confirmed current PR reads fence historical CI for que
     repositories.recordCiSnapshot(repository.id, number, a, "FAILED", undefined, false, undefined, {
       ...identity,
       reviewConfigId: "1".repeat(64),
+      displayCiObservedAt: new Date().toISOString(),
     });
     expect(card().lane).toBe("Queued");
-    repositories.recordCiSnapshot(repository.id, number, a, "FAILED", undefined, false, undefined, identity);
+    repositories.recordCiSnapshot(repository.id, number, a, "FAILED", undefined, false, undefined, {
+      ...identity,
+      displayCiObservedAt: new Date().toISOString(),
+    });
     const returnToA = repositories.captureDashboardHeadRead(repository.id, number);
     expect(repositories.commitDashboardHeadRead(repository.id, number, returnToA, a)).toBe(true);
     expect(card().lane).toBe("Inactive");
@@ -4516,7 +4538,10 @@ test("current PR read generations fence overlap and intervening A to B to A auth
       source: "poll",
       requestAuthority: "assignment",
     });
-    repositories.recordCiSnapshot(repository.id, number, a, "FAILED", undefined, false, undefined, identity);
+    repositories.recordCiSnapshot(repository.id, number, a, "FAILED", undefined, false, undefined, {
+      ...identity,
+      displayCiObservedAt: new Date().toISOString(),
+    });
     const lane = () => cards(repositories).find((item) => item.pullRequestNumber === number)!.lane;
     const old = repositories.captureDashboardHeadRead(repository.id, number);
     const newer = repositories.captureDashboardHeadRead(repository.id, number);
@@ -4525,8 +4550,14 @@ test("current PR read generations fence overlap and intervening A to B to A auth
     expect(repositories.commitDashboardHeadRead(repository.id, number, newer, a)).toBe(false);
     expect(lane()).toBe("Queued");
     const delayed = repositories.captureDashboardHeadRead(repository.id, number);
-    repositories.recordCiSnapshot(repository.id, number, b, "FAILED", undefined, false, undefined, identity);
-    repositories.recordCiSnapshot(repository.id, number, a, "FAILED", undefined, false, undefined, identity);
+    repositories.recordCiSnapshot(repository.id, number, b, "FAILED", undefined, false, undefined, {
+      ...identity,
+      displayCiObservedAt: new Date().toISOString(),
+    });
+    repositories.recordCiSnapshot(repository.id, number, a, "FAILED", undefined, false, undefined, {
+      ...identity,
+      displayCiObservedAt: new Date().toISOString(),
+    });
     expect(repositories.commitDashboardHeadRead(repository.id, number, delayed, b)).toBe(false);
     expect(lane()).toBe("Queued");
     const delayedRequest = repositories.captureDashboardHeadRead(repository.id, number);
@@ -4669,7 +4700,7 @@ test("requested CI awaiting workflow approval is tagged CI APPROVAL WAITING unti
         undefined,
         running,
         undefined,
-        identity,
+        { ...identity, displayCiObservedAt: new Date().toISOString() },
         approvalWaiting,
       );
 
@@ -4837,7 +4868,10 @@ test.each(["PASSED", "FAILED"] as const)("non-running optional %s CI is observed
       headSha: sha,
       source: "poll",
     });
-    recordCurrentCiSnapshot(repositories, repository.id, 416, sha, status);
+    recordCurrentCiSnapshot(repositories, repository.id, 416, sha, status, undefined, false, undefined, {
+      ...repository,
+      displayCiObservedAt: new Date().toISOString(),
+    });
     expect(cards(repositories)).toMatchObject([
       { kind: "REQUESTED_AWAITING_ADMISSION", ciStatus: status, ciRunning: false },
     ]);
@@ -4930,7 +4964,7 @@ test("request and displayed CI changes have stable first-observed times across u
         undefined,
         observation.running,
         undefined,
-        { reviewConfigId, policyDigest: repository.policyDigest },
+        { reviewConfigId, policyDigest: repository.policyDigest, displayCiObservedAt: new Date().toISOString() },
       );
       database.sqlite.query("UPDATE ci_snapshots SET observed_at = ? WHERE id = ?").run(changedAt, snapshot);
       expect(cards(repositories)).toMatchObject([{ kind: observation.kind, updatedAt: changedAt }]);
@@ -4943,7 +4977,7 @@ test("request and displayed CI changes have stable first-observed times across u
         "https://example.com/check",
         observation.running,
         "f".repeat(64),
-        { reviewConfigId, policyDigest: repository.policyDigest },
+        { reviewConfigId, policyDigest: repository.policyDigest, displayCiObservedAt: new Date().toISOString() },
       );
       repositories.upsertReviewRequest(request);
       expect(cards(repositories)).toMatchObject([{ kind: observation.kind, updatedAt: changedAt }]);

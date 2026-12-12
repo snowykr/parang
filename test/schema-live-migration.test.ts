@@ -76,6 +76,70 @@ function withCurrentReaderSchema<T>(database: ParangDatabase, read: (current: Pa
   }
 }
 
+test("v115 does not treat a delayed legacy FAILED persistence as a fresh CI read", () => {
+  const root = mkdtempSync(join(tmpdir(), "parang-v115-legacy-ci-"));
+  const path = join(root, "db.sqlite");
+  const readStart = Date.parse("2026-08-20T23:50:00.000Z");
+  const persistedAt = Date.parse("2026-08-21T00:00:00.000Z");
+  setSystemTime(persistedAt);
+  try {
+    const legacy = historicalDatabase(path, 114);
+    try {
+      legacy.sqlite
+        .query(`INSERT INTO repositories (id, provider, external_id, owner, name, default_branch, enabled,
+          require_passed_ci, github_host, review_config_id, policy_digest, created_at, updated_at)
+          VALUES (?, 'github', 'acme/legacy-ci', 'acme', 'legacy-ci', 'main', 1, 1, 'github.com', ?, ?, ?, ?)`)
+        .run(repositoryId, reviewConfigId, "f".repeat(64), timestamp, timestamp);
+      // The old FAILED read started before checks passed, but persisted much later on the same head.
+      expect(persistedAt - readStart).toBeGreaterThan(120_000);
+      legacy.sqlite
+        .query(`INSERT INTO ci_snapshots (id, repository_id, pull_request_number, head_sha, status, observed_at,
+          running, review_config_id, policy_digest) VALUES ('delayed-failed', ?, 7, ?, 'FAILED', ?, 0, ?, ?)`)
+        .run(repositoryId, headSha, timestamp, reviewConfigId, "f".repeat(64));
+    } finally {
+      legacy.close();
+    }
+    const migrated = new ParangDatabase(path);
+    try {
+      const repositories = new Repositories(migrated);
+      repositories.upsertReviewRequest({
+        repositoryId,
+        pullRequestNumber: 7,
+        headSha,
+        source: "poll",
+        requestAuthority: "assignment",
+      });
+      const generation = repositories.captureDashboardHeadRead(repositoryId, 7);
+      expect(repositories.commitDashboardHeadRead(repositoryId, 7, generation, headSha)).toBeTrue();
+      const card = () => repositories.dashboardStatus().cards.find((candidate) => candidate.pullRequestNumber === 7);
+      const raw = () =>
+        migrated.sqlite
+          .query("SELECT status, observed_at, display_ci_observed_at FROM ci_snapshots WHERE id = 'delayed-failed'")
+          .get();
+      expect(raw()).toEqual({ status: "FAILED", observed_at: timestamp, display_ci_observed_at: null });
+      expect(repositories.captureCiObservationCursor(repositoryId, 7)).toBe("delayed-failed");
+      expect(card()).toMatchObject({ kind: "REQUESTED_AWAITING_CI", lane: "Queued" });
+      // An inconclusive refresh persists no new CI result; another head GET is not a CI read.
+      const retryGeneration = repositories.captureDashboardHeadRead(repositoryId, 7);
+      expect(repositories.commitDashboardHeadRead(repositoryId, 7, retryGeneration, headSha)).toBeTrue();
+      expect(card()).toMatchObject({ kind: "REQUESTED_AWAITING_CI", lane: "Queued" });
+      expect(raw()).toEqual({ status: "FAILED", observed_at: timestamp, display_ci_observed_at: null });
+      repositories.recordCiSnapshot(repositoryId, 7, headSha, "FAILED", undefined, false, undefined, {
+        reviewConfigId,
+        policyDigest: "f".repeat(64),
+        displayCiObservedAt: new Date(persistedAt).toISOString(),
+      });
+      expect(card()).toMatchObject({ kind: "CI_BLOCKED", lane: "Inactive" });
+      expect(migrated.sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    } finally {
+      migrated.close();
+    }
+  } finally {
+    setSystemTime();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("v113 to v115 preserves repository preferences and defaults managed", () => {
   const root = mkdtempSync(join(tmpdir(), "parang-management-v113-"));
   const path = join(root, "db.sqlite");
@@ -270,7 +334,7 @@ test("v114 to v115 preserves paused repositories and mutation generations withou
   }
 });
 
-test("v113 populated failed CI stays neutral until an independent matching head confirmation", async () => {
+test("v113 populated failed CI stays neutral after matching head confirmation until a genuine CI read", async () => {
   const root = mkdtempSync(join(tmpdir(), "parang-v113-failed-ci-"));
   const path = join(root, "database.sqlite");
   const policyDigest = "d".repeat(64);
@@ -376,14 +440,23 @@ test("v113 populated failed CI stays neutral until an independent matching head 
       expect(unconfirmed.card.querySelector(".badge")?.textContent).toBe("Review requested");
       expect(rows(upgraded)).toEqual(expectedRows);
 
-      // Only an independent authenticated PR read confirms the current head; the CI snapshot cannot.
+      // Confirming the head does not establish when the legacy CI read started.
       const generation = repositories.captureDashboardHeadRead(repositoryId, 7);
       expect(repositories.commitDashboardHeadRead(repositoryId, 7, generation, headSha)).toBe(true);
       const confirmed = render();
-      expect(confirmed.projected).toMatchObject({ kind: "CI_BLOCKED", lane: "Inactive", ciStatus: "FAILED" });
-      expect(confirmed.card.closest(".lane")?.querySelector("h3")?.textContent).toBe("Inactive");
-      expect(confirmed.card.querySelector(".badge")?.textContent).toBe("CI failed");
+      expect(confirmed.projected).toMatchObject({ kind: "REQUESTED_AWAITING_CI", lane: "Queued" });
+      expect(confirmed.card.closest(".lane")?.querySelector("h3")?.textContent).toBe("Queued");
+      expect(confirmed.card.querySelector(".badge")?.textContent).toBe("Review requested");
       expect(rows(upgraded)).toEqual(expectedRows);
+      repositories.recordCiSnapshot(repositoryId, 7, headSha, "FAILED", undefined, false, undefined, {
+        reviewConfigId,
+        policyDigest,
+        displayCiObservedAt: new Date().toISOString(),
+      });
+      const refreshed = render();
+      expect(refreshed.projected).toMatchObject({ kind: "CI_BLOCKED", lane: "Inactive", ciStatus: "FAILED" });
+      expect(refreshed.card.closest(".lane")?.querySelector("h3")?.textContent).toBe("Inactive");
+      expect(refreshed.card.querySelector(".badge")?.textContent).toBe("CI failed");
       expect(upgraded.sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
     } finally {
       upgraded.close();
