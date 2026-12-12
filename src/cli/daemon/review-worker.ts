@@ -15,6 +15,8 @@ export interface ReviewWorkerRuntime {
   readonly executeReview: (job: ReviewJob, localExecutionRegistered?: boolean) => Promise<ReviewExecution>;
   /** Completes exact local attempt settlement after its durable job disposition. */
   readonly afterReviewSettlement?: (job: ReviewJob) => void;
+  /** Retries only failed post-disposition settlements owned by this worker. */
+  readonly retryLocalSettlements?: () => void;
   readonly beforeReviewDefer?: (job: ReviewJob) => void;
   readonly isLocalExecutionDrained?: (job: ReviewJob) => boolean;
   readonly settleNeverStartedReview?: (job: ReviewJob, localExecutionRegistered: boolean) => void;
@@ -286,7 +288,15 @@ export function startReviewWorkerLifecycle(
     }
     probeLocal();
   }, heartbeatIntervalMs);
-  const reviewTimer = setInterval(review, runtime.reviewPollIntervalMs ?? 1_000);
+  const reviewTimer = setInterval(() => {
+    if (stopped || !ready) return;
+    try {
+      runtime.retryLocalSettlements?.();
+    } catch (error) {
+      diagnose("review-worker", error);
+    }
+    review();
+  }, runtime.reviewPollIntervalMs ?? 1_000);
   const leaseReconciliationTimer = setInterval(() => {
     reconcileLeases("poll");
     if (stopped || !ready || !runtime.recoverPreviousLocalRequeues) return;

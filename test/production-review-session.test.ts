@@ -10031,6 +10031,7 @@ for (const outcome of [
   "abort-distinct-error",
   "abort-distinct-error-no-operation",
   "abort-distinct-error-late-confirmation",
+  "abort-distinct-error-late-confirmation-retry",
   "abort-late-no-result",
   "abort-late-result",
   "abort-overflow",
@@ -10109,6 +10110,21 @@ for (const outcome of [
         let heldPreflight = false;
         let heldSeal = false;
         let checkingHeartbeats = 0;
+        let settlementAttempts = 0;
+        let settlementSuccesses = 0;
+        let settlementFailures = 0;
+        const settleEnvironmentRequeue = repositories.settleEnvironmentRequeue.bind(repositories);
+        repositories.settleEnvironmentRequeue = (...args) => {
+          settlementAttempts += 1;
+          try {
+            const result = settleEnvironmentRequeue(...args);
+            settlementSuccesses += 1;
+            return result;
+          } catch (error) {
+            settlementFailures += 1;
+            throw error;
+          }
+        };
         const shouldAbort = repositories.shouldAbortLocalEnvironmentRequeue.bind(repositories);
         repositories.shouldAbortLocalEnvironmentRequeue = (jobId, claimToken) => {
           if (repositories.isCheckingEnvironmentRequeue(claimToken)) checkingHeartbeats += 1;
@@ -10230,21 +10246,23 @@ for (const outcome of [
             try {
               return await workerRuntime.executeReview(job, registered);
             } catch (error) {
-              if (outcome === "abort-distinct-error-late-confirmation" || outcome.startsWith("abort-late-")) {
+              if (outcome.startsWith("abort-distinct-error-late-confirmation") || outcome.startsWith("abort-late-")) {
                 expect(error).toBeInstanceOf(Error);
-                if (outcome === "abort-distinct-error-late-confirmation")
+                if (outcome.startsWith("abort-distinct-error-late-confirmation"))
                   expect((error as Error).message).toBe("Review terminal evidence was not acknowledged");
                 else
                   expect(
                     database.sqlite.query("SELECT state FROM local_result_handoffs_v1 WHERE job_id=?").get(job.id),
                   ).toEqual({ state: outcome === "abort-late-result" ? "RESULT" : "CLOSED_NO_RESULT" });
-                const local = repositories.computeEnvironments.get("local")!;
-                const targets = repositories.listEnvironmentRequeueTargets("local");
-                expect(targets).toEqual([{ jobId: job.id, attempt: 1, pullRequestNumber: 7 }]);
-                expect(
-                  repositories.beginEnvironmentRequeue("publication-winner", "local", local.revision, targets).items[0]
-                    ?.state,
-                ).toBe("checking");
+                if (outcome !== "abort-distinct-error-late-confirmation-retry") {
+                  const local = repositories.computeEnvironments.get("local")!;
+                  const targets = repositories.listEnvironmentRequeueTargets("local");
+                  expect(targets).toEqual([{ jobId: job.id, attempt: 1, pullRequestNumber: 7 }]);
+                  expect(
+                    repositories.beginEnvironmentRequeue("publication-winner", "local", local.revision, targets)
+                      .items[0]?.state,
+                  ).toBe("checking");
+                }
               }
               throw error;
             }
@@ -10314,12 +10332,21 @@ for (const outcome of [
           outcome !== "post-analysis-rate-limit-no-operation" &&
           outcome !== "abort-distinct-error-no-operation" &&
           outcome !== "abort-overflow-no-operation" &&
-          outcome !== "abort-distinct-error-late-confirmation" &&
+          (outcome === "abort-distinct-error-late-confirmation-retry" ||
+            !outcome.startsWith("abort-distinct-error-late-confirmation")) &&
           !outcome.startsWith("abort-late-")
         )
           expect(
             repositories.beginEnvironmentRequeue("publication-winner", "local", revision, targets).items[0]?.state,
           ).toBe("checking");
+        if (outcome === "abort-distinct-error-late-confirmation-retry") {
+          database.sqlite.exec(`CREATE TRIGGER fail_local_settlement BEFORE UPDATE OF state ON environment_requeue_items
+            WHEN OLD.state='checking' AND NEW.state <> 'checking'
+            BEGIN SELECT RAISE(ABORT, 'injected settlement transaction failure'); END`);
+          await Bun.sleep(60);
+          expect(settlementAttempts).toBe(0);
+          expect(repositories.getEnvironmentRequeue("publication-winner")?.items[0]?.state).toBe("checking");
+        }
         if (outcome.startsWith("post-analysis-rate-limit")) {
           releasePreflight();
           await until(
@@ -10398,6 +10425,21 @@ for (const outcome of [
             outcome === "abort-nonzero-empty"
           )
             await writeFile(join(root, "model-release"), "release");
+          if (outcome === "abort-distinct-error-late-confirmation-retry") {
+            await until(() => settlementFailures > 0);
+            expect(repositories.getEnvironmentRequeue("publication-winner")?.items[0]?.state).toBe("checking");
+            expect(settlementSuccesses).toBe(0);
+            expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(original.id)).toEqual([
+              { attempt: 1 },
+            ]);
+            database.sqlite.exec("DROP TRIGGER fail_local_settlement");
+            await until(() => repositories.getEnvironmentRequeue("publication-winner")?.items[0]?.state === "excluded");
+            const attemptsAfterRecovery = settlementAttempts;
+            expect(settlementSuccesses).toBe(1);
+            await Bun.sleep(60);
+            expect(settlementAttempts).toBe(attemptsAfterRecovery);
+            expect(settlementSuccesses).toBe(1);
+          }
           await until(
             () =>
               database.sqlite

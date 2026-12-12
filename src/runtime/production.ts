@@ -2203,6 +2203,7 @@ async function createProductionRoleRuntime(
   const createWorker = (): ReviewWorkerRuntime => {
     const activeJobAborters = new Map<string, AbortController>();
     const pendingLocalSettlements = new Map<string, () => void>();
+    const failedLocalSettlements = new Set<string>();
     const activeWorktreeNames = new Set<string>();
     const workspaceRoot = resolve(required(options.environment ?? process.env, "PARANG_WORKSPACE_ROOT"));
     const executeGjcReview = async (
@@ -3707,13 +3708,30 @@ async function createProductionRoleRuntime(
         }
       }
     };
+    const settlePendingLocal = (claimToken: string): void => {
+      const settle = pendingLocalSettlements.get(claimToken);
+      if (!settle) return;
+      try {
+        settle();
+        pendingLocalSettlements.delete(claimToken);
+        failedLocalSettlements.delete(claimToken);
+      } catch (error) {
+        failedLocalSettlements.add(claimToken);
+        throw error;
+      }
+    };
     const settleNeverStartedReview = (
       job: import("../storage/repositories.js").ReviewJob,
       localExecutionRegistered: boolean,
     ): void => {
       if (job.environmentId !== "local" || !job.claimToken || !localExecutionRegistered) return;
       // Only the dispatcher that has not invoked a producer can attest this.
-      options.repositories.closeNeverStartedLocalReview(job.id, job.claimToken);
+      const claimToken = job.claimToken;
+      const settle = () => {
+        options.repositories.closeNeverStartedLocalReview(job.id, claimToken);
+      };
+      pendingLocalSettlements.set(claimToken, settle);
+      settlePendingLocal(claimToken);
     };
     return {
       rateLimitGate: startupGate,
@@ -3736,9 +3754,20 @@ async function createProductionRoleRuntime(
       },
       afterReviewSettlement(job): void {
         if (!job.claimToken) return;
-        const settle = pendingLocalSettlements.get(job.claimToken);
-        pendingLocalSettlements.delete(job.claimToken);
-        settle?.();
+        settlePendingLocal(job.claimToken);
+      },
+      retryLocalSettlements(): void {
+        // Only callbacks that failed after disposition (or an exact pre-entry
+        // no-launch closure) are eligible; prepared/running attempts are not.
+        let failure: unknown;
+        for (const claimToken of failedLocalSettlements) {
+          try {
+            settlePendingLocal(claimToken);
+          } catch (error) {
+            failure ??= error;
+          }
+        }
+        if (failure !== undefined) throw failure;
       },
       executeReview: async (job, localExecutionRegistered = false) => {
         // Keyed by the claim, not the job: the same job claimed again while

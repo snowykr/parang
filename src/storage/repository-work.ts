@@ -2277,6 +2277,10 @@ export class RepositoryWork extends RepositoryLifecycle {
           continue;
         operation = this.settleEnvironmentRequeue(item.operation_id, target);
       } else {
+        if (previousClaims && this.recoverLocalNeverEntered(item)) {
+          recovered++;
+          continue;
+        }
         const preWorktree = this.recoverLocalDrainedPreWorktree(item, target);
         if (preWorktree !== null) {
           if (preWorktree) recovered++;
@@ -2359,6 +2363,57 @@ export class RepositoryWork extends RepositoryLifecycle {
         recovered++;
     }
     return recovered;
+  }
+
+  /** Only a captured prior owner can turn the exact untouched dispatch into a no-launch receipt. */
+  private recoverLocalNeverEntered(item: {
+    operation_id: string;
+    job_id: string;
+    attempt: number;
+    claim_token: string;
+  }): boolean {
+    const proven = this.database.sqlite
+      .query(`SELECT 1 FROM environment_requeue_items i
+      JOIN environment_requeue_operations o ON o.id=i.operation_id AND o.environment_id='local'
+      JOIN review_runs run ON run.id=i.claim_token AND run.job_id=i.job_id AND run.attempt=i.attempt
+      JOIN review_jobs j ON j.id=run.job_id AND j.evidence_epoch IS run.evidence_epoch
+        AND j.request_epoch IS run.request_epoch AND j.ci_fingerprint IS run.ci_fingerprint
+      JOIN compute_environment_reservations r ON r.claim_token=run.id AND r.job_id=run.job_id
+        AND r.environment_id='local' AND r.state='RUNNING' AND r.descriptor_digest IS NOT NULL
+        AND r.started_at IS NOT NULL AND r.accepted_at IS NULL AND r.result_digest IS NULL AND r.seal_identity_digest IS NULL
+      JOIN local_command_attempts_v1 a ON a.claim_token=run.id AND a.job_id=run.job_id AND a.state='OPEN'
+      WHERE i.operation_id=? AND i.job_id=? AND i.attempt=? AND i.claim_token=? AND i.state='checking'
+        AND ((j.state='RUNNING' AND j.claim_token=run.id AND run.state='RUNNING') OR
+          (j.state IN ('CANCELLED','FAILED') AND j.claim_token IS NULL AND j.completion_code IS NOT NULL
+            AND run.state=j.state AND run.outcome_code=j.completion_code))
+        AND NOT EXISTS (SELECT 1 FROM review_runs later WHERE later.job_id=run.job_id AND later.attempt>run.attempt)
+        AND NOT EXISTS (SELECT 1 FROM local_command_executions_v1 x WHERE x.claim_token=run.id)
+        AND NOT EXISTS (SELECT 1 FROM local_result_handoffs_v1 h WHERE h.claim_token=run.id)
+        AND NOT EXISTS (SELECT 1 FROM controller_worktree_custody_v1 c
+          WHERE c.claim_token=run.id OR (c.job_id=run.job_id AND (c.claim_token IS NULL OR c.execution_protocol=0)))
+        AND NOT EXISTS (SELECT 1 FROM controller_worktree_executions_v1 e WHERE e.claim_token=run.id)
+        AND NOT EXISTS (SELECT 1 FROM action_reservations p WHERE
+          (p.owner_job_id=j.id AND p.owner_job_epoch IS j.evidence_epoch) OR
+          (p.repository_id=j.repository_id AND p.pull_request_number=j.pull_request_number
+            AND lower(p.head_sha)=lower(j.head_sha) AND p.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED')))
+        AND NOT EXISTS (SELECT 1 FROM compute_negative_result_receipts n WHERE n.claim_token=run.id)
+        AND NOT EXISTS (SELECT 1 FROM compute_orphan_result_receipts n WHERE n.claim_token=run.id)
+        AND NOT EXISTS (SELECT 1 FROM remote_worktree_custody c WHERE c.claim_token=run.id AND c.result_digest IS NOT NULL)
+        AND NOT EXISTS (SELECT 1 FROM environment_requeue_remote_results x WHERE x.claim_token=run.id)
+        AND NOT EXISTS (SELECT 1 FROM active_local_unknown_result_holds_v1 h WHERE h.repository_id=j.repository_id
+          AND h.pull_request_number=j.pull_request_number AND lower(h.head_sha)=lower(j.head_sha))`)
+      .get(item.operation_id, item.job_id, item.attempt, item.claim_token);
+    if (!proven || this.hasRecoverableSealedReview(item.job_id, false)) return false;
+    const rollback = Symbol("never_entered_recovery_rollback");
+    try {
+      return this.database.transaction(() => {
+        if (!this.closeNeverStartedLocalReview(item.job_id, item.claim_token)) throw rollback;
+        return true;
+      });
+    } catch (error) {
+      if (error === rollback) return false;
+      throw error;
+    }
   }
 
   /** Lock-held recovery of an admitted attempt that never reached worktree custody. */

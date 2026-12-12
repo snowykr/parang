@@ -4143,6 +4143,71 @@ test("a revoked pre-entry local attempt settles the checking Stop without starti
   }
 });
 
+test("a failed pre-entry settlement retries on the same worker poll without starting a producer", async () => {
+  const f = fixture();
+  setLocalLaneLimit(f.control, 1);
+  enqueue(f.control);
+  const runtime = await preEntryRuntime(f);
+  let claim = "";
+  let entered = false;
+  let attempts = 0;
+  const close = f.worker.closeNeverStartedLocalReview.bind(f.worker);
+  f.worker.closeNeverStartedLocalReview = (jobId, token) => {
+    attempts += 1;
+    return close(jobId, token);
+  };
+  const heartbeat = spyOn(f.worker, "heartbeatReviewJob").mockImplementation((jobId, token) => {
+    claim = token;
+    f.controlDb.sqlite.query("UPDATE compute_environments SET enabled=0,revision=revision+1 WHERE id='local'").run();
+    const revision = f.control.computeEnvironments.get("local")!.revision;
+    expect(
+      f.control.beginEnvironmentRequeue("pre-entry-retry", "local", revision, [
+        { jobId, attempt: 1, pullRequestNumber: 7 },
+      ]).items[0]?.state,
+    ).toBe("checking");
+    f.control.cancelReviewJob(jobId, token, "claim_cancelled");
+    f.controlDb.sqlite.exec(`CREATE TRIGGER fail_pre_entry BEFORE INSERT ON local_result_handoffs_v1
+      BEGIN SELECT RAISE(ABORT, 'injected pre-entry transaction failure'); END`);
+    return "revoked";
+  });
+  const stop = startReviewWorkerLifecycle(f.worker, {
+    ...runtime,
+    executeReview: async () => {
+      entered = true;
+      throw new Error("producer must not start");
+    },
+    diagnose: () => {},
+    reviewPollIntervalMs: 10,
+  });
+  try {
+    await until(() => attempts > 0);
+    expect(f.control.getEnvironmentRequeue("pre-entry-retry")?.items[0]?.state).toBe("checking");
+    expect(
+      f.controlDb.sqlite.query("SELECT state FROM local_command_attempts_v1 WHERE claim_token=?").get(claim),
+    ).toEqual({ state: "OPEN" });
+    f.controlDb.sqlite.exec("DROP TRIGGER fail_pre_entry");
+    await until(() => f.control.getEnvironmentRequeue("pre-entry-retry")?.items[0]?.state === "excluded");
+    expect(entered).toBeFalse();
+    expect(
+      f.controlDb.sqlite.query("SELECT state FROM local_result_handoffs_v1 WHERE claim_token=?").get(claim),
+    ).toEqual({ state: "CLOSED_NO_RESULT" });
+    expect(
+      f.controlDb.sqlite
+        .query("SELECT count(*) AS count FROM local_command_executions_v1 WHERE claim_token=?")
+        .get(claim),
+    ).toEqual({ count: 0 });
+    const recoveredAttempts = attempts;
+    await Bun.sleep(50);
+    expect(attempts).toBe(recoveredAttempts);
+  } finally {
+    await stop();
+    heartbeat.mockRestore();
+    f.workerDb.close();
+    f.controlDb.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
 test("a revoked local attempt settles Stop when handoff registration loses the race", async () => {
   const f = fixture();
   setLocalLaneLimit(f.control, 1);
