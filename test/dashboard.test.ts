@@ -3381,8 +3381,97 @@ test("attempt-less public cancellation cannot stop a newer retry", async () => {
   }
 });
 
+test("execution history joins authors by repository and PR without changing ordering or limit", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const first: RepositoryConfig = {
+      id: "first",
+      provider: "github",
+      externalId: "acme/first",
+      owner: "acme",
+      name: "first",
+      defaultBranch: "main",
+      enabled: true,
+    };
+    const second: RepositoryConfig = {
+      ...first,
+      id: "second",
+      externalId: "other/second",
+      owner: "other",
+      name: "second",
+    };
+    seedRepositories(repositories, [first, second]);
+    for (const [repository, number] of [
+      [first, 7],
+      [second, 7],
+      [first, 8],
+    ] as const) {
+      repositories.recordCiAndEnqueue(
+        repository.id,
+        number,
+        "a".repeat(40),
+        "PASSED",
+        undefined,
+        reviewJobIdentity("b".repeat(40), repository),
+      );
+    }
+    const jobs = database.sqlite
+      .query<{ id: string; repository_id: string; pull_request_number: number }, []>(
+        "SELECT id, repository_id, pull_request_number FROM review_jobs",
+      )
+      .all();
+    const job = (repository: string, number: number) => {
+      const found = jobs.find((item) => item.repository_id === repository && item.pull_request_number === number);
+      if (!found) throw new Error("Missing execution fixture job");
+      return found.id;
+    };
+    const insert = database.sqlite.query(
+      "INSERT INTO review_runs (id, job_id, attempt, state, started_at) VALUES (?, ?, ?, ?, ?)",
+    );
+    insert.run("running", job("first", 7), 1, "RUNNING", "2026-09-03T00:00:00Z");
+    insert.run("history", job("first", 7), 2, "FAILED", "2026-09-02T00:00:00Z");
+    insert.run("other", job("second", 7), 1, "FAILED", "2026-09-01T00:00:00Z");
+    insert.run("unknown", job("first", 8), 1, "FAILED", "2026-08-31T00:00:00Z");
+    for (let attempt = 3; attempt <= 202; attempt++) {
+      insert.run(`old-${attempt}`, job("first", 7), attempt, "FAILED", "2020-01-01T00:00:00Z");
+    }
+    const before = repositories.dashboardReviewExecutions();
+    repositories.recordPullRequestAuthor("first", 7, "alice");
+    repositories.recordPullRequestAuthor("second", 7, "bob");
+    const after = repositories.dashboardReviewExecutions();
+    expect(after).toHaveLength(200);
+    expect(after.map(({ authorLogin: _authorLogin, ...rest }) => rest)).toEqual([...before]);
+    expect(
+      after.slice(0, 4).map(({ repositoryId, pullRequestNumber, attempt, state, authorLogin }) => ({
+        repositoryId,
+        pullRequestNumber,
+        attempt,
+        state,
+        authorLogin,
+      })),
+    ).toEqual([
+      { repositoryId: "first", pullRequestNumber: 7, attempt: 1, state: "RUNNING", authorLogin: "alice" },
+      { repositoryId: "first", pullRequestNumber: 7, attempt: 2, state: "FAILED", authorLogin: "alice" },
+      { repositoryId: "second", pullRequestNumber: 7, attempt: 1, state: "FAILED", authorLogin: "bob" },
+      { repositoryId: "first", pullRequestNumber: 8, attempt: 1, state: "FAILED", authorLogin: undefined },
+    ]);
+    expect(after[3]).not.toHaveProperty("authorLogin");
+    repositories.recordPullRequestAuthor("first", 7, "renamed");
+    expect(
+      repositories
+        .dashboardReviewExecutions()
+        .slice(0, 2)
+        .map((item) => item.authorLogin),
+    ).toEqual(["renamed", "renamed"]);
+  } finally {
+    database.close();
+  }
+});
+
 test("dashboard execution API allowlists results and timestamps without exposing runtime authority", async () => {
   const execution = {
+    authorLogin: "alice",
     jobId: "job-1",
     repositoryId: "repo",
     repositoryLabel: "acme/widget",

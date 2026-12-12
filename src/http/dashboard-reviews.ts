@@ -60,6 +60,13 @@ function renderExecutionTable(sessions, retainedKeys = new Set(), expandedKeys =
     link.className = 'pr-link';
     if (link.hasAttribute('href')) link.append(iconSvg('external', 13));
     linkWrap.append(link);
+    const authorLogin = typeof session.authorLogin === 'string' ? session.authorLogin.trim().replace(/^@+/, '').trim() : '';
+    if (authorLogin) {
+      const author = document.createElement('div');
+      author.className = 'author';
+      author.textContent = '@' + authorLogin;
+      linkWrap.append(author);
+    }
     identity.append(linkWrap);
     if (session.state === 'RUNNING' && session.cancellable === true) {
       const stop = iconButton({

@@ -501,6 +501,7 @@ function projectDashboardExecution(session: DashboardReviewExecution): Dashboard
     ...(session.environmentLabel === undefined ? {} : { environmentLabel: session.environmentLabel }),
     repositoryId: session.repositoryId,
     ...(session.repositoryLabel === undefined ? {} : { repositoryLabel: session.repositoryLabel }),
+    ...(session.authorLogin?.trim() ? { authorLogin: session.authorLogin.trim() } : {}),
     pullRequestNumber: session.pullRequestNumber,
     pullRequestUrl: session.pullRequestUrl,
     headSha: session.headSha,
