@@ -157,7 +157,7 @@ test("a queued review whose CI passed shows the conflict from the pass after the
       await stop.refresh();
       expect({ pass, card: fixture.card() }).toMatchObject({
         pass,
-        card: { kind: "CONFLICTING", lane: "Queued", tag: "CONFLICTING", jobId: job!.id, headSha, baseSha },
+        card: { kind: "CONFLICTING", lane: "Inactive", tag: "CONFLICTING", jobId: job!.id, headSha, baseSha },
       });
       // Display only: the review stays queued, and the head is read once per pass.
       expect(fixture.jobs()).toEqual([job!]);
@@ -177,12 +177,19 @@ test("a read that reports the pull request mergeable removes the tag from a queu
     await stop.startupReady;
     setSystemTime(new Date(start + POLL_INTERVAL_MS));
     await stop.refresh();
-    expect(fixture.card()?.kind).toBe("CONFLICTING");
+    expect(fixture.card()).toMatchObject({ kind: "CONFLICTING", lane: "Inactive" });
+    // A simultaneous current CI failure does not displace the conflict badge.
+    fixture.repositories.recordCiSnapshot(repository.id, 7, headSha, "FAILED", undefined, false, undefined, {
+      reviewConfigId: repository.reviewConfigId,
+      policyDigest: repository.policyDigest,
+    });
+    expect(fixture.card()).toMatchObject({ kind: "CONFLICTING", lane: "Inactive" });
+    expect(fixture.repositories.dashboardStatus().cards.filter((card) => card.pullRequestNumber === 7)).toHaveLength(1);
 
     fixture.resolveConflict();
     setSystemTime(new Date(start + 2 * POLL_INTERVAL_MS));
     await stop.refresh();
-    expect(fixture.card()?.kind).toBe("QUEUED");
+    expect(fixture.card()).toMatchObject({ kind: "QUEUED", lane: "Queued" });
     expect(fixture.jobs().map((job) => job.state)).toEqual(["QUEUED"]);
   } finally {
     await stop();
