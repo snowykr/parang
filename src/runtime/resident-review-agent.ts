@@ -959,20 +959,25 @@ export class ResidentReviewAgent {
         return;
       }
       case "reconcile": {
-        const known = new Set(message.attempts.map((item) => item.attemptId));
-        for (const attempt of this.journal.list(this.options.environmentId))
-          if (attempt.state !== "drained" && !known.has(attempt.descriptor.attemptId)) {
-            this.journal.cancel(attempt.descriptor.attemptId, attempt.descriptorDigest);
-            this.running.get(attempt.descriptor.attemptId)?.abort.abort(new Error("Unknown controller attempt"));
-          }
+        const selective = message.terminalUnknown === true;
+        if (selective && !this.options.capabilities.includes("terminal-unknown-v1"))
+          throw new Error("Terminal unknown is not supported");
+        if (selective && message.operatorRequeue && !this.options.capabilities.includes("operator-requeue-v1"))
+          throw new Error("Operator requeue is not supported");
         const identities = [...message.attempts];
-        for (const attempt of this.journal.list(this.options.environmentId))
-          if (attempt.state !== "drained" && !known.has(attempt.descriptor.attemptId))
-            identities.push({ attemptId: attempt.descriptor.attemptId, descriptorDigest: attempt.descriptorDigest });
+        if (!selective) {
+          const known = new Set(message.attempts.map((item) => item.attemptId));
+          for (const attempt of this.journal.list(this.options.environmentId))
+            if (attempt.state !== "drained" && !known.has(attempt.descriptor.attemptId)) {
+              this.journal.cancel(attempt.descriptor.attemptId, attempt.descriptorDigest);
+              this.running.get(attempt.descriptor.attemptId)?.abort.abort(new Error("Unknown controller attempt"));
+              identities.push({ attemptId: attempt.descriptor.attemptId, descriptorDigest: attempt.descriptorDigest });
+            }
+        }
         if (identities.length > 256) throw new Error("Reconciliation snapshot exceeds bound");
         // Recover only already-tagged native fences for requested identities. The
         // recovery callback cannot create or relabel an old-incarnation fence.
-        if (message.operatorRequeue && this.options.capabilities.includes("operator-unknown-fence-v1")) {
+        if (!selective && message.operatorRequeue && this.options.capabilities.includes("operator-unknown-fence-v1")) {
           for (const identity of message.attempts) {
             if (this.journal.get(identity.attemptId)) continue;
             const receipt = this.options.recoverOperatorUnknown?.(
@@ -1003,8 +1008,6 @@ export class ResidentReviewAgent {
         }
         const terminalUnknown = new Set<string>();
         if (message.terminalUnknown) {
-          if (!this.options.capabilities.includes("terminal-unknown-v1"))
-            throw new Error("Terminal unknown is not supported");
           for (const identity of message.attempts) {
             const attempt = this.journal.get(identity.attemptId);
             if (
@@ -1044,7 +1047,7 @@ export class ResidentReviewAgent {
         }
         // A durable negative receipt can settle directly from reconcile_ack,
         // before result replay. Send custody first so the controller can persist it.
-        this.publishCustody(socket);
+        if (!selective) this.publishCustody(socket);
         const reconciled = this.journal.reconcile(identities);
         const snapshot = {
           ...reconciled,
@@ -1052,7 +1055,7 @@ export class ResidentReviewAgent {
             terminalUnknown.has(entry.attemptId) ? { ...entry, terminalUnknown: true as const } : entry,
           ),
         };
-        if (message.operatorRequeue && !this.options.capabilities.includes("operator-requeue-v1"))
+        if (!selective && message.operatorRequeue && !this.options.capabilities.includes("operator-requeue-v1"))
           throw new Error("Operator requeue is not supported");
         const compatible = message.operatorRequeue
           ? snapshot
@@ -1073,7 +1076,8 @@ export class ResidentReviewAgent {
                 attempts: compatible.attempts.map(({ admissionReceipt: _receipt, ...entry }) => entry),
               },
         );
-        for (const result of this.journal.pendingResults(this.options.environmentId)) this.send(socket, result);
+        if (!selective)
+          for (const result of this.journal.pendingResults(this.options.environmentId)) this.send(socket, result);
         return;
       }
       case "worktree_release": {

@@ -1652,11 +1652,12 @@ export class RepositoryWork extends RepositoryLifecycle {
           continue;
         const conflict = this.database.sqlite
           .query(`SELECT 1 FROM review_jobs j JOIN action_reservations a ON
-          (a.owner_job_id=j.id AND a.owner_job_epoch IS j.evidence_epoch) OR
+          (a.owner_job_id=j.id AND a.owner_job_epoch IS j.evidence_epoch
+            AND (a.state<>'ABSENT' OR a.owner_claim_token IS ?)) OR
           (a.repository_id=j.repository_id AND a.pull_request_number=j.pull_request_number
             AND lower(a.head_sha)=lower(j.head_sha) AND a.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED'))
           WHERE j.id=?`)
-          .get(item.job_id);
+          .get(item.claim_token, item.job_id);
         if (conflict) continue;
         if (item.handoff_state === "OPEN" && !this.hasExactDrainedLocalUnknownOwner(item)) continue;
       }
@@ -1722,7 +1723,7 @@ export class RepositoryWork extends RepositoryLifecycle {
     return recovered;
   }
 
-  /** An open handoff is ambiguous, not a negative result; require positive receipts and the current owner. */
+  /** An open handoff is ambiguous, not a negative result; require positive receipts and the exact owner. */
   private hasExactDrainedLocalUnknownOwner(item: {
     job_id: string;
     attempt: number;
@@ -1733,7 +1734,7 @@ export class RepositoryWork extends RepositoryLifecycle {
     return (
       this.database.sqlite
         .query(`SELECT 1 FROM review_jobs j
-      JOIN review_runs run ON run.id=j.claim_token AND run.job_id=j.id AND run.attempt=? AND run.state='RUNNING'
+      JOIN review_runs run ON run.id=? AND run.job_id=j.id AND run.attempt=?
         AND run.evidence_epoch IS j.evidence_epoch AND run.request_epoch IS j.request_epoch
         AND run.ci_fingerprint IS j.ci_fingerprint
       JOIN compute_environment_reservations r ON r.claim_token=run.id AND r.job_id=j.id AND r.environment_id='local'
@@ -1743,8 +1744,16 @@ export class RepositoryWork extends RepositoryLifecycle {
         AND c.workspace_root=? AND c.checkout_name=? AND c.execution_protocol=1
         AND c.repository_id=j.repository_id AND c.pull_request_number=j.pull_request_number
         AND c.head_sha=j.head_sha AND c.base_sha=j.base_sha AND c.evidence_epoch IS j.evidence_epoch
-      WHERE j.id=? AND j.claim_token=? AND j.state='RUNNING'
-        AND NOT EXISTS (SELECT 1 FROM action_reservations a WHERE a.owner_job_id=j.id)
+      WHERE j.id=? AND ((j.state='RUNNING' AND j.claim_token=run.id AND run.state='RUNNING')
+        OR (j.state='CANCELLED' AND j.claim_token IS NULL AND j.completion_code='head_changed'
+          AND run.state='CANCELLED' AND run.outcome_kind='claim_cancelled' AND run.outcome_code='head_changed'
+          AND EXISTS (SELECT 1 FROM review_jobs successor WHERE successor.id<>j.id
+            AND successor.repository_id=j.repository_id AND successor.pull_request_number=j.pull_request_number
+            AND successor.state='QUEUED' AND (lower(successor.head_sha)<>lower(j.head_sha)
+              OR lower(successor.base_sha)<>lower(j.base_sha)))))
+        AND NOT EXISTS (SELECT 1 FROM review_runs newer_run WHERE newer_run.job_id=j.id AND newer_run.attempt>run.attempt)
+        AND NOT EXISTS (SELECT 1 FROM action_reservations a WHERE a.owner_job_id=j.id
+          AND (a.state<>'ABSENT' OR a.owner_claim_token IS run.id))
         AND NOT EXISTS (SELECT 1 FROM controller_worktree_custody_v1 other WHERE other.job_id=j.id
           AND other.claim_token<>run.id AND other.state NOT IN ('RECLAIMED','NEVER_MATERIALIZED'))
         AND EXISTS (SELECT 1 FROM local_command_executions_v1 x WHERE x.claim_token=run.id
@@ -1758,13 +1767,14 @@ export class RepositoryWork extends RepositoryLifecycle {
         AND NOT EXISTS (SELECT 1 FROM active_local_unknown_result_holds_v1 h WHERE h.repository_id=j.repository_id
           AND h.pull_request_number=j.pull_request_number AND lower(h.head_sha)=lower(j.head_sha))
         AND NOT EXISTS (SELECT 1 FROM review_jobs newer WHERE newer.repository_id=j.repository_id
-          AND newer.pull_request_number=j.pull_request_number AND newer.id<>j.id AND newer.state IN ('QUEUED','RUNNING'))`)
+          AND newer.pull_request_number=j.pull_request_number AND newer.id<>j.id
+          AND (newer.state='RUNNING' OR (newer.state='QUEUED' AND j.state='RUNNING')))`)
         .get(
+          item.claim_token,
           item.attempt,
           item.workspace_root,
           item.checkout_name,
           item.job_id,
-          item.claim_token,
           item.workspace_root,
           item.checkout_name,
         ) !== null
@@ -2305,13 +2315,17 @@ export class RepositoryWork extends RepositoryLifecycle {
           return this.getEnvironmentRequeue(id);
         remoteResultUnknown = !knownResult && proof.terminalUnknown === true && receipt?.closedNoResult !== true;
         if (remoteResultUnknown) {
-          // Do not release or classify an execution whose exact claim or publication
-          // authority has already moved, even when its physical drain is authentic.
+          // A head change cancels the old claim without proving its result; its
+          // original run and reservation still own the terminal disposition.
           const exact = this.database.sqlite
             .query(`SELECT 1 FROM review_jobs j
-            JOIN review_runs run ON run.id=j.claim_token AND run.job_id=j.id
+            JOIN review_runs run ON run.job_id=j.id
             JOIN compute_environment_reservations r ON r.claim_token=run.id AND r.job_id=j.id
-            WHERE j.id=? AND run.id=? AND run.attempt=? AND j.state='RUNNING' AND run.state='RUNNING'
+            WHERE j.id=? AND run.id=? AND run.attempt=?
+              AND ((j.state='RUNNING' AND j.claim_token=run.id AND run.state='RUNNING') OR
+                (j.state='CANCELLED' AND j.claim_token IS NULL AND j.completion_code='head_changed'
+                  AND run.state='CANCELLED' AND run.outcome_kind='claim_cancelled' AND run.outcome_code='head_changed'))
+              AND NOT EXISTS (SELECT 1 FROM review_runs newer WHERE newer.job_id=j.id AND newer.attempt>run.attempt)
               AND j.evidence_epoch IS run.evidence_epoch AND j.request_epoch IS run.request_epoch
               AND j.ci_fingerprint IS run.ci_fingerprint AND r.environment_id=? AND r.agent_id=?
               AND r.agent_incarnation=? AND r.descriptor_digest=? AND r.accepted_at IS NULL
@@ -2322,7 +2336,8 @@ export class RepositoryWork extends RepositoryLifecycle {
               AND NOT EXISTS (SELECT 1 FROM active_local_unknown_result_holds_v1 h WHERE h.repository_id=j.repository_id
                 AND h.pull_request_number=j.pull_request_number AND lower(h.head_sha)=lower(j.head_sha))
               AND NOT EXISTS (SELECT 1 FROM action_reservations a WHERE
-                (a.owner_job_id=j.id AND a.owner_job_epoch IS j.evidence_epoch) OR
+                (a.owner_job_id=j.id AND a.owner_job_epoch IS j.evidence_epoch
+                  AND (a.state<>'ABSENT' OR a.owner_claim_token=run.id)) OR
                 (a.repository_id=j.repository_id AND a.pull_request_number=j.pull_request_number
                   AND lower(a.head_sha)=lower(j.head_sha) AND a.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED')))`)
             .get(
@@ -2384,9 +2399,10 @@ export class RepositoryWork extends RepositoryLifecycle {
             .query(`SELECT 1 FROM review_jobs j JOIN action_reservations a
           ON a.repository_id=j.repository_id AND a.pull_request_number=j.pull_request_number
             AND lower(a.head_sha)=lower(j.head_sha)
-          WHERE j.id=? AND ((a.owner_job_id=j.id AND a.owner_job_epoch IS j.evidence_epoch)
+          WHERE j.id=? AND ((a.owner_job_id=j.id AND a.owner_job_epoch IS j.evidence_epoch
+            AND (a.state<>'ABSENT' OR a.owner_claim_token=?))
             OR a.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED'))`)
-            .get(target.jobId) !== null);
+            .get(target.jobId, item.claim_token!) !== null);
       if ((localResultUnknown || remoteResultUnknown) && !finished && !unknownPublicationOwned) {
         const timestamp = now();
         const job = this.database.sqlite

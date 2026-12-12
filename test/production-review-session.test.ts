@@ -10690,6 +10690,8 @@ for (const outcome of [
   "cached-identity-rate-limit-late-confirmation",
   "drained-worktree",
   "unknown-drained-worktree",
+  "unknown-drained-worktree-new-head",
+  "unknown-drained-worktree-new-base",
   "sealed-worktree",
   "superseded-sealed-worktree",
   "superseded-base-sealed-worktree",
@@ -10711,7 +10713,7 @@ for (const outcome of [
         const configured =
           outcome === "drained-admission" ||
           outcome === "drained-worktree" ||
-          outcome === "unknown-drained-worktree" ||
+          outcome.startsWith("unknown-drained-worktree") ||
           outcome === "sealed-worktree" ||
           outcome === "superseded-sealed-worktree" ||
           outcome === "superseded-base-sealed-worktree" ||
@@ -10857,7 +10859,7 @@ const runner = createSupervisedCommandRunner(lock.fd, request => {
   if (request.command.endsWith("bwrap")) {
     require("node:fs").writeFileSync(join(c.root, "model-started"), "started");
     launched = true;
-    return { ...request, env: { ...request.env, FIXTURE_ROOT: c.root }, command: process.execPath, args: ["-e", c.outcome === "unknown-drained-worktree" ? ${JSON.stringify(`await Bun.stdin.text(); const fs = require("node:fs"); fs.writeFileSync(process.env.FIXTURE_ROOT + "/unknown-barrier", "ready"); while (!fs.existsSync(process.env.FIXTURE_ROOT + "/release-model")) await Bun.sleep(5);`)} : ${JSON.stringify(`await Bun.stdin.text(); const { sendReviewTerminalAnalysis } = await import(${JSON.stringify(moduleUrl("../src/runtime/review-terminal-handoff.ts"))}); await sendReviewTerminalAnalysis(process.env.PARANG_REVIEW_TERMINAL_SOCKET, ${JSON.stringify(analysisOutput({ headSha: firstHead, baseSha: firstHead }))}); process.stdout.write(${JSON.stringify(analysisOutput({ headSha: firstHead, baseSha: firstHead }))});`)}] };
+    return { ...request, env: { ...request.env, FIXTURE_ROOT: c.root }, command: process.execPath, args: ["-e", c.outcome.startsWith("unknown-drained-worktree") ? ${JSON.stringify(`await Bun.stdin.text(); const fs = require("node:fs"); fs.writeFileSync(process.env.FIXTURE_ROOT + "/unknown-barrier", "ready"); while (!fs.existsSync(process.env.FIXTURE_ROOT + "/release-model")) await Bun.sleep(5);`)} : ${JSON.stringify(`await Bun.stdin.text(); const { sendReviewTerminalAnalysis } = await import(${JSON.stringify(moduleUrl("../src/runtime/review-terminal-handoff.ts"))}); await sendReviewTerminalAnalysis(process.env.PARANG_REVIEW_TERMINAL_SOCKET, ${JSON.stringify(analysisOutput({ headSha: firstHead, baseSha: firstHead }))}); process.stdout.write(${JSON.stringify(analysisOutput({ headSha: firstHead, baseSha: firstHead }))});`)}] };
   }
   return request;
 });
@@ -10902,7 +10904,7 @@ await new Promise(() => {});
               root,
               sealedWorktree
                 ? "sealed-barrier"
-                : outcome === "unknown-drained-worktree"
+                : outcome.startsWith("unknown-drained-worktree")
                   ? "unknown-barrier"
                   : "preflight",
             ),
@@ -10914,11 +10916,11 @@ await new Promise(() => {});
           expect(
             database.sqlite.query("SELECT state FROM local_command_executions_v1 WHERE state='DRAINED'").all().length,
           ).toBeGreaterThan(0);
-        if (!sealedWorktree && outcome !== "unknown-drained-worktree")
+        if (!sealedWorktree && !outcome.startsWith("unknown-drained-worktree"))
           expect(
             database.sqlite.query("SELECT state FROM local_command_executions_v1 WHERE state='OPEN'").all().length,
           ).toBeGreaterThan(0);
-        if (outcome === "unknown-drained-worktree") {
+        if (outcome.startsWith("unknown-drained-worktree")) {
           process.kill(child.pid, "SIGSTOP");
           await until(() => /^State:\s+T/m.test(readFileSync(`/proc/${child!.pid}/status`, "utf8")));
         }
@@ -10934,7 +10936,7 @@ await new Promise(() => {});
           expect(
             repositories.beginEnvironmentRequeue("restart-winner", "local", revision, targets).items[0]?.state,
           ).toBe("checking");
-        if (outcome === "unknown-drained-worktree") {
+        if (outcome.startsWith("unknown-drained-worktree")) {
           const claim = database.sqlite
             .query<{ claim_token: string }, [string]>("SELECT claim_token FROM review_jobs WHERE id=?")
             .get(original.id)!.claim_token;
@@ -10951,6 +10953,21 @@ await new Promise(() => {});
           process.kill(child.pid, "SIGKILL");
           await child.exited;
           expect(child.signalCode).toBe("SIGKILL");
+          const successorBeforeRestart =
+            outcome === "unknown-drained-worktree-new-head"
+              ? enqueue(secondHead)
+              : outcome === "unknown-drained-worktree-new-base"
+                ? enqueue(firstHead, secondHead)
+                : null;
+          const successorSnapshot =
+            successorBeforeRestart &&
+            database.sqlite.query("SELECT * FROM review_jobs WHERE id=?").get(successorBeforeRestart.id);
+          if (successorBeforeRestart) {
+            expect(
+              database.sqlite.query("SELECT state,completion_code FROM review_jobs WHERE id=?").get(original.id),
+            ).toEqual({ state: "CANCELLED", completion_code: "head_changed" });
+            expect(successorBeforeRestart.id).not.toBe(original.id);
+          }
           lock = await acquireNativeFileLock(databasePath, 10_000);
           for (const table of ["local_command_executions_v1", "controller_worktree_executions_v1"]) {
             const receipts = database.sqlite
@@ -10981,11 +10998,30 @@ await new Promise(() => {});
           await runRestartRecoveryStartup(root, databasePath);
           expect(fs.existsSync(join(root, "restart-publications"))).toBeFalse();
           expect(fs.existsSync(join(root, "post-count"))).toBeFalse();
-          const successor = enqueue(secondHead);
+          if (successorBeforeRestart) {
+            expect(
+              database.sqlite.query("SELECT * FROM review_jobs WHERE id=?").get(successorBeforeRestart.id),
+            ).toEqual(successorSnapshot);
+            expect(
+              database.sqlite.query("SELECT state,completion_code FROM review_jobs WHERE id=?").get(original.id),
+            ).toEqual({ state: "CANCELLED", completion_code: "head_changed" });
+          }
+          expect(
+            database.sqlite
+              .query(
+                "SELECT head_sha FROM active_local_unknown_result_holds_v1 WHERE repository_id=? AND pull_request_number=?",
+              )
+              .get(repository.id, 7),
+          ).toEqual({ head_sha: firstHead });
+          expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(original.id)).toEqual([
+            { attempt: 1 },
+          ]);
+          const successor = successorBeforeRestart ?? enqueue(secondHead);
           const disabled = repositories.computeEnvironments.get("local")!;
           repositories.computeEnvironments.update("local", disabled.revision, { enabled: true });
           markLocalReady(repositories);
-          expect(repositories.claimNextReviewJob()).toMatchObject({ id: successor.id });
+          if (outcome === "unknown-drained-worktree-new-base") expect(repositories.claimNextReviewJob()).toBeNull();
+          else expect(repositories.claimNextReviewJob()).toMatchObject({ id: successor.id });
           return;
         }
         if (sealedWorktree) {

@@ -655,6 +655,128 @@ test("resident without operator capability rejects unnegotiated requeue opt-in",
   expect(f.peer.received.some((message) => message.type === "reconcile_ack")).toBe(false);
 });
 
+test("selective terminal unknown probe isolates a live sibling and retained result from another revision", async () => {
+  let finish!: () => void;
+  const completed = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  let aborted = false;
+  const f = await fixture(
+    async ({ signal }) => {
+      signal.addEventListener("abort", () => {
+        aborted = true;
+      });
+      await completed;
+      return { result: failedResult, drainProof: { waitpidEchild: true, outputEof: true } };
+    },
+    {
+      capabilities: ["ready", "admission-fence-v1", "terminal-unknown-v1"],
+      recoverDrainProof: (attempt) => drainReceipt(attempt),
+    },
+  );
+  const checked = {
+    ...descriptor(),
+    attemptId: "checked-a",
+    jobId: "job-a",
+    agentIncarnation: "boot-old",
+    headSha: "1".repeat(40),
+  };
+  const retained = { ...descriptor(), attemptId: "retained-c", jobId: "job-c", agentIncarnation: "boot-old" };
+  const live = { ...descriptor(), attemptId: "live-b", jobId: "job-b", headSha: "2".repeat(40) };
+  const identity = (d: ReviewAttemptDescriptor) => ({
+    attemptId: d.attemptId,
+    descriptorDigest: reviewAttemptDescriptorDigest(d),
+  });
+  const journal = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
+  try {
+    for (const d of [checked, retained]) {
+      const attempt = journal.start(d, 1, Date.now(), "agent-1").attempt;
+      journal.markDrained(
+        d.attemptId,
+        identity(d).descriptorDigest,
+        { waitpidEchild: true, outputEof: true },
+        drainReceipt(attempt),
+      );
+    }
+    journal.recordResult({
+      version: 1,
+      type: "result",
+      ...identity(retained),
+      agentIncarnation: retained.agentIncarnation,
+      result: failedResult,
+      resultDigest: reviewAgentResultDigest(failedResult),
+    });
+    const liveId = await transfer(f.peer, live);
+    f.peer.send({ version: 1, type: "start", descriptor: live, descriptorDigest: liveId.descriptorDigest });
+    await f.peer.next("start_ack");
+    f.peer.send({ version: 1, type: "reconcile", attempts: [identity(checked), identity(retained), liveId] });
+    await f.peer.next("reconcile_ack");
+    expect((await f.peer.next("result")).attemptId).toBe(retained.attemptId);
+    const before = f.peer.received.length;
+    f.peer.send({
+      version: 1,
+      type: "reconcile",
+      attempts: [identity(checked)],
+      admissionFence: true,
+      terminalUnknown: true,
+    });
+    const probe = await f.peer.next("reconcile_ack");
+    expect(probe.attempts).toHaveLength(1);
+    expect(probe.attempts[0]).toMatchObject({
+      ...identity(checked),
+      terminalUnknown: true,
+      drainReceipt: { agentIncarnation: "boot-old", evidence: "supervisor_drained" },
+    });
+    f.peer.send({ version: 1, type: "reconcile", attempts: [identity(checked)], terminalUnknown: true });
+    await f.peer.next("reconcile_ack");
+    expect(f.peer.received.slice(before).filter((message) => message.type === "result")).toHaveLength(0);
+    expect(aborted).toBe(false);
+    expect(journal.get(live.attemptId)?.state).toBe("running");
+    expect(journal.get(retained.attemptId)?.resultDigest).toBe(reviewAgentResultDigest(failedResult));
+    f.peer.send({ version: 1, type: "reconcile", attempts: [identity(checked)] });
+    const full = await f.peer.next("reconcile_ack");
+    expect(full.attempts).toContainEqual(expect.objectContaining({ ...liveId, state: "cancelling" }));
+    expect((await f.peer.next("result")).attemptId).toBe(retained.attemptId);
+    expect(aborted).toBe(true);
+  } finally {
+    finish();
+    journal.close();
+  }
+});
+
+test("unsupported terminal unknown probe cannot cancel an omitted live attempt", async () => {
+  let finish!: () => void;
+  const completed = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  let aborted = false;
+  const f = await fixture(async ({ signal }) => {
+    signal.addEventListener("abort", () => {
+      aborted = true;
+    });
+    await completed;
+    return { result: failedResult, drainProof: { waitpidEchild: true, outputEof: true } };
+  });
+  try {
+    const d = descriptor();
+    const id = await transfer(f.peer, d);
+    f.peer.send({ version: 1, type: "start", descriptor: d, descriptorDigest: id.descriptorDigest });
+    await f.peer.next("start_ack");
+    const closed = new Promise<void>((resolve) => f.peer.socket.once("close", () => resolve()));
+    f.peer.send({ version: 1, type: "reconcile", attempts: [], terminalUnknown: true });
+    await closed;
+    const journal = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
+    try {
+      expect(journal.get(d.attemptId)?.state).toBe("running");
+    } finally {
+      journal.close();
+    }
+    expect(aborted).toBe(false);
+  } finally {
+    finish();
+  }
+});
+
 test("a drained but still executing producer can retain its late result before terminal proof", async () => {
   let finish!: () => void;
   const completed = new Promise<void>((resolve) => {

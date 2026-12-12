@@ -70,215 +70,246 @@ const LEGACY_LANE_CONTEXT_UNDEFINED_FIELD_SIGNATURE = "lane_context_undefined_fi
 
 const publisherIdentity = { publisherUserId: "12345678901234567890", publisherHost: "github.com" };
 
-test("startup releases a superseded sealed retry despite an older absent publication", () => {
-  const database = new ParangDatabase(":memory:");
-  try {
-    const repositories = new Repositories(database);
-    setLocalLaneLimit(repositories, 1);
-    repositories.upsertRepository({ ...repository, enabled: true, githubHost: "github.com", requirePassedCi: false });
-    const head = "a".repeat(40);
-    const description = createDescriptionObservationV1({ title: "Prior absence", body: "Retry" });
-    const identity = {
-      ...reviewIdentity,
-      observedDescriptionDigest: description.observedDescriptionDigest,
-      projectionDigest: description.projection.projectionDigest,
-    };
-    const snapshot = {
-      repositoryId: repository.id,
-      pullRequestNumber: 7,
-      headSha: head,
-      baseSha: identity.baseSha,
-      observedDescriptionDigest: identity.observedDescriptionDigest,
-      projectionDigest: identity.projectionDigest,
-      projection: description.projection,
-    };
-    repositories.insertOrGetReviewDescriptionSnapshot(snapshot);
-    const queued = repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, identity);
-    const first = repositories.claimNextReviewJob();
-    if (!queued || !first?.claimToken || !first.evidenceEpoch) throw new Error("expected first claim");
-    const seal = (job: typeof first) => {
-      const publication: PublicationIntentV2Identity = {
-        ...identity,
-        channel: "review",
+for (const retryState of ["sealed", "open"] as const)
+  test(`startup recovers a superseded ${retryState} retry despite an older absent publication`, () => {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      setLocalLaneLimit(repositories, 1);
+      repositories.upsertRepository({ ...repository, enabled: true, githubHost: "github.com", requirePassedCi: false });
+      const head = "a".repeat(40);
+      const description = createDescriptionObservationV1({ title: "Prior absence", body: "Retry" });
+      const identity = {
+        ...reviewIdentity,
+        observedDescriptionDigest: description.observedDescriptionDigest,
+        projectionDigest: description.projection.projectionDigest,
+      };
+      const snapshot = {
         repositoryId: repository.id,
         pullRequestNumber: 7,
         headSha: head,
-        verdict: "APPROVED",
-        evidenceEpoch: job.evidenceEpoch!,
-        ...(job.requestEpoch === undefined ? {} : { requestEpoch: job.requestEpoch }),
-        ...(job.ciFingerprint === undefined ? {} : { ciFingerprint: job.ciFingerprint }),
-        descriptionSnapshotKey: makeDescriptionSnapshotKey(snapshot),
+        baseSha: identity.baseSha,
+        observedDescriptionDigest: identity.observedDescriptionDigest,
+        projectionDigest: identity.projectionDigest,
+        projection: description.projection,
       };
-      const body = `Retry result\n${publicationMarkerV2(publication)}`;
-      const action = repositories.materializePublicationIntentV2({
-        ...publication,
-        ...publisherIdentity,
-        body,
-        nativeAuthority: {
-          jobId: job.id,
-          jobClaimToken: job.claimToken!,
-          sourceSnapshotDigest: "2".repeat(64),
-          acceptedSynthesisDigest: "3".repeat(64),
-          bodyDigest: publicationBodyDigestV2(body),
-        },
+      repositories.insertOrGetReviewDescriptionSnapshot(snapshot);
+      const queued = repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, identity);
+      const first = repositories.claimNextReviewJob();
+      if (!queued || !first?.claimToken || !first.evidenceEpoch) throw new Error("expected first claim");
+      const seal = (job: typeof first) => {
+        const publication: PublicationIntentV2Identity = {
+          ...identity,
+          channel: "review",
+          repositoryId: repository.id,
+          pullRequestNumber: 7,
+          headSha: head,
+          verdict: "APPROVED",
+          evidenceEpoch: job.evidenceEpoch!,
+          ...(job.requestEpoch === undefined ? {} : { requestEpoch: job.requestEpoch }),
+          ...(job.ciFingerprint === undefined ? {} : { ciFingerprint: job.ciFingerprint }),
+          descriptionSnapshotKey: makeDescriptionSnapshotKey(snapshot),
+        };
+        const body = `Retry result\n${publicationMarkerV2(publication)}`;
+        const action = repositories.materializePublicationIntentV2({
+          ...publication,
+          ...publisherIdentity,
+          body,
+          nativeAuthority: {
+            jobId: job.id,
+            jobClaimToken: job.claimToken!,
+            sourceSnapshotDigest: "2".repeat(64),
+            acceptedSynthesisDigest: "3".repeat(64),
+            bodyDigest: publicationBodyDigestV2(body),
+          },
+        });
+        return { action, publication, body };
+      };
+      const prior = seal(first);
+      const reservation = repositories.reservePublicationIntentV2(prior.action.intentId, prior.action.actionId, {
+        jobId: first.id,
+        jobEpoch: first.evidenceEpoch,
+        jobClaimToken: first.claimToken,
       });
-      return { action, publication, body };
-    };
-    const prior = seal(first);
-    const reservation = repositories.reservePublicationIntentV2(prior.action.intentId, prior.action.actionId, {
-      jobId: first.id,
-      jobEpoch: first.evidenceEpoch,
-      jobClaimToken: first.claimToken,
-    });
-    if (!reservation) throw new Error("expected first publication reservation");
-    expect(
-      repositories.fencePublicationV2({
-        ...prior.action,
-        ...publisherIdentity,
-        actionKey: publicationActionKeyV2(prior.publication),
-        bodyDigest: publicationBodyDigestV2(prior.body),
-        claimToken: reservation.claimToken,
-        target: "formal_review",
-      }),
-    ).toBeTrue();
-    expect(
-      repositories.markPublicationPostAmbiguousV2(prior.action.intentId, prior.action.actionId, "formal_review"),
-    ).toBeTrue();
-    const firstObservation = repositories.claimPublicationReconciliationWork(1)[0];
-    if (!firstObservation) throw new Error("expected reconciliation");
-    expect(
-      repositories.applyPublicationReconciliationObservation({ ...firstObservation, observation: "NOT_OBSERVED" }),
-    ).toBe("inconclusive");
-    database.sqlite
-      .query("UPDATE action_reservations SET updated_at='2000-01-01T00:00:00.000Z' WHERE id=?")
-      .run(prior.action.actionId);
-    const secondObservation = repositories.claimPublicationReconciliationWork(1)[0];
-    if (!secondObservation) throw new Error("expected second reconciliation");
-    expect(
-      repositories.applyPublicationReconciliationObservation({ ...secondObservation, observation: "NOT_OBSERVED" }),
-    ).toBe("absent");
-    expect(database.sqlite.query("SELECT state,completion_code FROM review_jobs WHERE id=?").get(first.id)).toEqual({
-      state: "FAILED",
-      completion_code: "publication_absent",
-    });
-    expect(repositories.computeEnvironments.releaseReservation(first.claimToken, "not_dispatched")).toBeTrue();
-    expect(
-      repositories.retryOperatorReview(first.id, undefined, head, () =>
-        repositories.enqueueReviewForPassedHead(
-          repository.id,
-          7,
-          head,
-          { ...identity, requestEpoch: new Date().toISOString() },
-          undefined,
-          true,
-          0,
-          "manual",
+      if (!reservation) throw new Error("expected first publication reservation");
+      expect(
+        repositories.fencePublicationV2({
+          ...prior.action,
+          ...publisherIdentity,
+          actionKey: publicationActionKeyV2(prior.publication),
+          bodyDigest: publicationBodyDigestV2(prior.body),
+          claimToken: reservation.claimToken,
+          target: "formal_review",
+        }),
+      ).toBeTrue();
+      expect(
+        repositories.markPublicationPostAmbiguousV2(prior.action.intentId, prior.action.actionId, "formal_review"),
+      ).toBeTrue();
+      const firstObservation = repositories.claimPublicationReconciliationWork(1)[0];
+      if (!firstObservation) throw new Error("expected reconciliation");
+      expect(
+        repositories.applyPublicationReconciliationObservation({ ...firstObservation, observation: "NOT_OBSERVED" }),
+      ).toBe("inconclusive");
+      database.sqlite
+        .query("UPDATE action_reservations SET updated_at='2000-01-01T00:00:00.000Z' WHERE id=?")
+        .run(prior.action.actionId);
+      const secondObservation = repositories.claimPublicationReconciliationWork(1)[0];
+      if (!secondObservation) throw new Error("expected second reconciliation");
+      expect(
+        repositories.applyPublicationReconciliationObservation({ ...secondObservation, observation: "NOT_OBSERVED" }),
+      ).toBe("absent");
+      expect(database.sqlite.query("SELECT state,completion_code FROM review_jobs WHERE id=?").get(first.id)).toEqual({
+        state: "FAILED",
+        completion_code: "publication_absent",
+      });
+      expect(repositories.computeEnvironments.releaseReservation(first.claimToken, "not_dispatched")).toBeTrue();
+      expect(
+        repositories.retryOperatorReview(first.id, undefined, head, () =>
+          repositories.enqueueReviewForPassedHead(
+            repository.id,
+            7,
+            head,
+            { ...identity, requestEpoch: new Date().toISOString() },
+            undefined,
+            true,
+            0,
+            "manual",
+          ),
         ),
-      ),
-    ).toBe("requeued");
-    const retry = repositories.claimNextReviewJob();
-    if (!retry?.claimToken || !retry.evidenceEpoch) throw new Error("expected retry claim");
-    expect(retry.id).toBe(first.id);
-    expect(retry.claimToken).not.toBe(first.claimToken);
-    expect(
-      repositories.computeEnvironments.transitionReservation(retry.claimToken, "RESERVED", "DISPATCHING", {
-        descriptorDigest: "a".repeat(64),
-      }),
-    ).toBeTrue();
-    expect(repositories.registerLocalCommandCustody(retry.id, retry.claimToken)).toBeTrue();
-    expect(repositories.openLocalResultHandoff(retry.id, retry.claimToken)).toBeTrue();
-    const command = repositories.beginLocalCommandCustody(retry.id, retry.claimToken);
-    database.sqlite.query("UPDATE local_command_executions_v1 SET state='DRAINED' WHERE id=?").run(command);
-    const custody = {
-      workspaceRoot: "/tmp/absent-startup",
-      checkoutName: "checkout",
-      jobId: retry.id,
-      repositoryId: repository.id,
-      pullRequestNumber: 7,
-      headSha: head,
-      baseSha: retry.baseSha,
-      markerDigest: "a".repeat(64),
-      claimToken: retry.claimToken,
-      evidenceEpoch: retry.evidenceEpoch,
-    };
-    repositories.controllerWorktrees.reserve(custody);
-    const execution = repositories.controllerWorktrees.beginExecution(custody);
-    database.sqlite.query("UPDATE controller_worktree_executions_v1 SET state='DRAINED' WHERE id=?").run(execution);
-    database.sqlite.query("UPDATE compute_environments SET enabled=0,revision=revision+1 WHERE id='local'").run();
-    repositories.beginEnvironmentRequeue(
-      "absent-startup",
-      "local",
-      repositories.computeEnvironments.get("local")!.revision,
-      [{ jobId: retry.id, attempt: 2, pullRequestNumber: 7 }],
-    );
-    const current = seal(retry);
-    expect(repositories.recordLocalResult(retry.id, retry.claimToken)).toBeTrue();
-    const newBase = "c".repeat(40);
-    repositories.insertOrGetReviewDescriptionSnapshot({ ...snapshot, baseSha: newBase });
-    const successor = repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, {
-      ...identity,
-      baseSha: newBase,
-    });
-    if (!successor) throw new Error("expected changed-base successor");
-    expect(successor.id).not.toBe(retry.id);
-    expect(database.sqlite.query("SELECT state,completion_code FROM review_jobs WHERE id=?").get(retry.id)).toEqual({
-      state: "CANCELLED",
-      completion_code: "head_changed",
-    });
-    const oldAction = database.sqlite.query("SELECT * FROM action_reservations WHERE id=?").get(prior.action.actionId);
-    const oldIntent = database.sqlite
-      .query("SELECT * FROM review_publication_intents WHERE id=?")
-      .get(prior.action.intentId);
-    const sealedAction = database.sqlite
-      .query("SELECT * FROM action_reservations WHERE id=?")
-      .get(current.action.actionId);
-    const sealedIntent = database.sqlite
-      .query("SELECT * FROM review_publication_intents WHERE id=?")
-      .get(current.action.intentId);
-    const successorBefore = database.sqlite.query("SELECT * FROM review_jobs WHERE id=?").get(successor.id);
-    expect(repositories.recoverLocalPublicationRequeues()).toBe(1);
-    expect(repositories.recoverLocalPublicationRequeues()).toBe(0);
-    expect(repositories.getEnvironmentRequeue("absent-startup")?.items[0]).toMatchObject({
-      state: "excluded",
-      reason: "superseded",
-    });
-    expect(
-      database.sqlite
-        .query("SELECT state FROM compute_environment_reservations WHERE claim_token=?")
-        .get(retry.claimToken),
-    ).toEqual({ state: "RELEASED" });
-    expect(database.sqlite.query("SELECT * FROM action_reservations WHERE id=?").get(prior.action.actionId)).toEqual(
-      oldAction,
-    );
-    expect(
-      database.sqlite.query("SELECT * FROM review_publication_intents WHERE id=?").get(prior.action.intentId),
-    ).toEqual(oldIntent);
-    expect(database.sqlite.query("SELECT * FROM action_reservations WHERE id=?").get(current.action.actionId)).toEqual(
-      sealedAction,
-    );
-    expect(
-      database.sqlite.query("SELECT * FROM review_publication_intents WHERE id=?").get(current.action.intentId),
-    ).toEqual(sealedIntent);
-    expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id=?").get(successor.id)).toEqual(successorBefore);
-    const local = repositories.computeEnvironments.get("local")!;
-    repositories.computeEnvironments.update("local", local.revision, { enabled: true });
-    markLocalReady(repositories);
-    const claim = repositories.claimNextReviewJob();
-    if (!claim?.claimToken) throw new Error("Expected successor claim");
-    expect(claim.id).toBe(successor.id);
-    expect(claim.publicationOnly).toBeUndefined();
-    expect(
-      database.sqlite
-        .query("SELECT state FROM compute_environment_reservations WHERE claim_token=?")
-        .get(claim.claimToken),
-    ).toEqual({ state: "RESERVED" });
-    expect(
-      database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=? ORDER BY attempt").all(retry.id),
-    ).toEqual([{ attempt: 1 }, { attempt: 2 }]);
-  } finally {
-    database.close();
-  }
-});
+      ).toBe("requeued");
+      const retry = repositories.claimNextReviewJob();
+      if (!retry?.claimToken || !retry.evidenceEpoch) throw new Error("expected retry claim");
+      expect(retry.id).toBe(first.id);
+      expect(retry.claimToken).not.toBe(first.claimToken);
+      expect(
+        repositories.computeEnvironments.transitionReservation(retry.claimToken, "RESERVED", "DISPATCHING", {
+          descriptorDigest: "a".repeat(64),
+        }),
+      ).toBeTrue();
+      expect(repositories.registerLocalCommandCustody(retry.id, retry.claimToken)).toBeTrue();
+      expect(repositories.openLocalResultHandoff(retry.id, retry.claimToken)).toBeTrue();
+      const command = repositories.beginLocalCommandCustody(retry.id, retry.claimToken);
+      database.sqlite.query("UPDATE local_command_executions_v1 SET state='DRAINED' WHERE id=?").run(command);
+      const custody = {
+        workspaceRoot: "/tmp/absent-startup",
+        checkoutName: "checkout",
+        jobId: retry.id,
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha: head,
+        baseSha: retry.baseSha,
+        markerDigest: "a".repeat(64),
+        claimToken: retry.claimToken,
+        evidenceEpoch: retry.evidenceEpoch,
+      };
+      repositories.controllerWorktrees.reserve(custody);
+      const execution = repositories.controllerWorktrees.beginExecution(custody);
+      database.sqlite.query("UPDATE controller_worktree_executions_v1 SET state='DRAINED' WHERE id=?").run(execution);
+      database.sqlite.query("UPDATE compute_environments SET enabled=0,revision=revision+1 WHERE id='local'").run();
+      repositories.beginEnvironmentRequeue(
+        "absent-startup",
+        "local",
+        repositories.computeEnvironments.get("local")!.revision,
+        [{ jobId: retry.id, attempt: 2, pullRequestNumber: 7 }],
+      );
+      const current = retryState === "sealed" ? seal(retry) : undefined;
+      if (current) expect(repositories.recordLocalResult(retry.id, retry.claimToken)).toBeTrue();
+      const newBase = "c".repeat(40);
+      repositories.insertOrGetReviewDescriptionSnapshot({ ...snapshot, baseSha: newBase });
+      const successor = repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, {
+        ...identity,
+        baseSha: newBase,
+      });
+      if (!successor) throw new Error("expected changed-base successor");
+      expect(successor.id).not.toBe(retry.id);
+      expect(database.sqlite.query("SELECT state,completion_code FROM review_jobs WHERE id=?").get(retry.id)).toEqual({
+        state: "CANCELLED",
+        completion_code: "head_changed",
+      });
+      const oldAction = database.sqlite
+        .query("SELECT * FROM action_reservations WHERE id=?")
+        .get(prior.action.actionId);
+      const oldIntent = database.sqlite
+        .query("SELECT * FROM review_publication_intents WHERE id=?")
+        .get(prior.action.intentId);
+      const sealedAction =
+        current && database.sqlite.query("SELECT * FROM action_reservations WHERE id=?").get(current.action.actionId);
+      const sealedIntent =
+        current &&
+        database.sqlite.query("SELECT * FROM review_publication_intents WHERE id=?").get(current.action.intentId);
+      const successorBefore = database.sqlite.query("SELECT * FROM review_jobs WHERE id=?").get(successor.id);
+      expect(repositories.recoverLocalPublicationRequeues()).toBe(1);
+      expect(repositories.recoverLocalPublicationRequeues()).toBe(0);
+      expect(repositories.getEnvironmentRequeue("absent-startup")?.items[0]).toMatchObject({
+        state: "excluded",
+        reason: retryState === "open" ? "result_unknown" : "superseded",
+      });
+      expect(
+        database.sqlite
+          .query("SELECT state FROM compute_environment_reservations WHERE claim_token=?")
+          .get(retry.claimToken),
+      ).toEqual({ state: "RELEASED" });
+      expect(database.sqlite.query("SELECT * FROM action_reservations WHERE id=?").get(prior.action.actionId)).toEqual(
+        oldAction,
+      );
+      expect(
+        database.sqlite.query("SELECT * FROM review_publication_intents WHERE id=?").get(prior.action.intentId),
+      ).toEqual(oldIntent);
+      if (current) {
+        expect(
+          database.sqlite.query("SELECT * FROM action_reservations WHERE id=?").get(current.action.actionId),
+        ).toEqual(sealedAction);
+        expect(
+          database.sqlite.query("SELECT * FROM review_publication_intents WHERE id=?").get(current.action.intentId),
+        ).toEqual(sealedIntent);
+      } else {
+        expect(
+          database.sqlite
+            .query("SELECT head_sha FROM active_local_unknown_result_holds_v1 WHERE claim_token=?")
+            .get(retry.claimToken),
+        ).toEqual({ head_sha: head });
+      }
+      expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id=?").get(successor.id)).toEqual(successorBefore);
+      const local = repositories.computeEnvironments.get("local")!;
+      repositories.computeEnvironments.update("local", local.revision, { enabled: true });
+      markLocalReady(repositories);
+      if (retryState === "open") {
+        expect(repositories.claimNextReviewJob()).toBeNull();
+        const enqueue = () =>
+          repositories.enqueueReviewForPassedHead(
+            repository.id,
+            7,
+            head,
+            { ...identity, baseSha: newBase, requestEpoch: new Date().toISOString() },
+            undefined,
+            true,
+            0,
+            "manual",
+          );
+        expect(repositories.retryOperatorReview(retry.id, undefined, head, enqueue)).toBe("terminal");
+        expect(
+          repositories.retryOperatorReview(retry.id, undefined, head, enqueue, undefined, {
+            headSha: head,
+            attempt: 2,
+          }),
+        ).toBe("requeued");
+      }
+      const claim = repositories.claimNextReviewJob();
+      if (!claim?.claimToken) throw new Error("Expected successor claim");
+      expect(claim.id).toBe(successor.id);
+      expect(claim.publicationOnly).toBeUndefined();
+      expect(
+        database.sqlite
+          .query("SELECT state FROM compute_environment_reservations WHERE claim_token=?")
+          .get(claim.claimToken),
+      ).toEqual({ state: "RESERVED" });
+      expect(
+        database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=? ORDER BY attempt").all(retry.id),
+      ).toEqual([{ attempt: 1 }, { attempt: 2 }]);
+    } finally {
+      database.close();
+    }
+  });
 
 test("environment requeue preserves exact confirmed attempts across replay and expired leases", () => {
   const database = new ParangDatabase(":memory:");
@@ -1647,6 +1678,95 @@ test("remote terminal unknown requires exact acknowledgement after restart", asy
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+for (const successorKind of ["new head", "changed base"] as const)
+  test(`remote terminal unknown preserves prequeued ${successorKind}`, () => {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      setLocalLaneLimit(repositories, 1);
+      repositories.upsertRepository({ ...repository, enabled: true, githubHost: "github.com", requirePassedCi: false });
+      repositories.recordCiAndEnqueue(repository.id, 7, "a".repeat(40), "PASSED", undefined, reviewIdentity);
+      const job = repositories.claimNextReviewJob();
+      if (!job?.claimToken) throw new Error("expected original claim");
+      const timestamp = new Date().toISOString();
+      database.sqlite
+        .query(`INSERT INTO compute_environments
+      (id,label,kind,enabled,lane_limit,priority,revision,connection_json,created_at,updated_at)
+      VALUES ('remote','Remote','ssh',0,1,0,1,'{"host":"review-worker"}',?,?)`)
+        .run(timestamp, timestamp);
+      database.sqlite
+        .query(`UPDATE compute_environment_reservations SET environment_id='remote',state='RUNNING',
+      agent_id='agent',agent_incarnation='inc',descriptor_digest=? WHERE claim_token=?`)
+        .run("a".repeat(64), job.claimToken);
+      const target = { jobId: job.id, attempt: 1, pullRequestNumber: 7 };
+      repositories.beginEnvironmentRequeue("remote-successor", "remote", 1, [target]);
+      const head = successorKind === "new head" ? "c".repeat(40) : job.headSha;
+      const identity =
+        successorKind === "changed base" ? { ...reviewIdentity, baseSha: "c".repeat(40) } : reviewIdentity;
+      const successor = repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, identity);
+      if (!successor || successor.id === job.id) throw new Error("expected distinct successor");
+      const oldJob = database.sqlite.query("SELECT * FROM review_jobs WHERE id=?").get(job.id);
+      const oldRun = database.sqlite.query("SELECT * FROM review_runs WHERE id=?").get(job.claimToken);
+      const queued = database.sqlite.query("SELECT * FROM review_jobs WHERE id=?").get(successor.id);
+      expect(oldJob).toMatchObject({ state: "CANCELLED", completion_code: "head_changed" });
+      const proof = {
+        claimToken: job.claimToken,
+        attemptId: job.claimToken,
+        jobId: job.id,
+        environmentId: "remote",
+        agentId: "agent",
+        agentIncarnation: "inc",
+        descriptorDigest: "a".repeat(64),
+        evidence: "supervisor_drained" as const,
+        noResult: true,
+        terminalUnknown: true,
+      };
+      expect(
+        repositories.settleEnvironmentRequeue("remote-successor", target, { ...proof, agentId: "other" })?.items[0]
+          ?.state,
+      ).toBe("checking");
+      expect(repositories.settleEnvironmentRequeue("remote-successor", target, proof)?.items[0]).toMatchObject({
+        state: "excluded",
+        reason: "result_unknown",
+      });
+      expect(
+        database.sqlite
+          .query("SELECT state FROM compute_environment_reservations WHERE claim_token=?")
+          .get(job.claimToken),
+      ).toEqual({ state: "RELEASED" });
+      expect(
+        database.sqlite
+          .query("SELECT head_sha FROM active_local_unknown_result_holds_v1 WHERE claim_token=?")
+          .get(job.claimToken),
+      ).toEqual({ head_sha: job.headSha });
+      expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id=?").get(job.id)).toEqual(oldJob);
+      expect(database.sqlite.query("SELECT * FROM review_runs WHERE id=?").get(job.claimToken)).toEqual(oldRun);
+      expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id=?").get(successor.id)).toEqual(queued);
+      if (successorKind === "changed base") {
+        expect(repositories.claimNextReviewJob()).toBeNull();
+        const snapshot = recordCurrentCiSnapshot(repositories, repository.id, 7, head, "PASSED");
+        const enqueue = () =>
+          repositories.enqueueReviewForPassedHead(
+            repository.id,
+            7,
+            head,
+            { ...identity, requestEpoch: new Date().toISOString() },
+            snapshot,
+            true,
+            100,
+            "manual",
+          );
+        expect(repositories.retryOperatorReview(job.id, undefined, head, enqueue)).toBe("terminal");
+        expect(
+          repositories.retryOperatorReview(job.id, undefined, head, enqueue, undefined, { headSha: head, attempt: 1 }),
+        ).toBe("requeued");
+      }
+      expect(repositories.claimNextReviewJob()?.id).toBe(successor.id);
+    } finally {
+      database.close();
+    }
+  });
 
 test("unknown-result hold skips an already queued same-head changed-base job without starving another PR", () => {
   const database = new ParangDatabase(":memory:");

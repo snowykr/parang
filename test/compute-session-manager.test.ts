@@ -328,7 +328,10 @@ function controllerCallbacks(repositories: Repositories): Partial<ComputeSession
   };
 }
 
-test("reconnected resident settles fenced terminal unknown without replay and permits a fresh head", async () => {
+test.each([
+  false,
+  true,
+])("reconnected resident settles fenced terminal unknown with fresh head prequeued=%s", async (prequeued) => {
   const original = await runningAttempt();
   const start = original.transports[0]!.messages.find((message) => message.type === "start");
   if (start?.type !== "start") throw new Error("Missing descriptor");
@@ -406,6 +409,42 @@ test("reconnected resident settles fenced terminal unknown without replay and pe
   database.sqlite.exec("UPDATE compute_environments SET enabled=0 WHERE id='remote'");
   const target = { jobId: "job", attempt: 1, pullRequestNumber: 1 };
   expect(repositories.beginEnvironmentRequeue("op", "remote", 2, [target]).items[0]?.state).toBe("checking");
+  repositories.upsertRepository({
+    id: "repo",
+    provider: "github",
+    externalId: "owner/repo",
+    owner: "owner",
+    name: "repo",
+    defaultBranch: "main",
+    enabled: true,
+    requirePassedCi: false,
+    reviewConfigId: "c".repeat(64),
+    policyDigest,
+  });
+  setLocalLaneLimit(repositories, 1);
+  const enqueueFresh = () =>
+    repositories.recordCiAndEnqueue("repo", 1, "3".repeat(40), "PASSED", undefined, {
+      baseSha: "2".repeat(40),
+      reviewConfigId: "c".repeat(64),
+      policyDigest,
+      observedDescriptionDigest: "d".repeat(64),
+      projectionDigest: "e".repeat(64),
+    });
+  let fresh = prequeued ? enqueueFresh() : null;
+  if (prequeued) {
+    expect(fresh).toMatchObject({ state: "QUEUED", headSha: "3".repeat(40) });
+    expect(database.sqlite.query("SELECT state,completion_code FROM review_jobs WHERE id='job'").get()).toEqual({
+      state: "CANCELLED",
+      completion_code: "head_changed",
+    });
+    expect(repositories.getEnvironmentRequeue("op")?.items[0]?.state).toBe("checking");
+    expect(repositories.computeEnvironments.listReservations()[0]).toMatchObject({
+      claimToken: "attempt",
+      state: "RUNNING",
+    });
+    expect(database.sqlite.query("SELECT * FROM active_local_unknown_result_holds_v1").all()).toEqual([]);
+    expect(repositories.claimNextReviewJob()).toBeNull();
+  }
   const controller = fixture({
     hello: { ...hello, agentIncarnation: "restarted", capabilities },
     options: {
@@ -435,10 +474,11 @@ test("reconnected resident settles fenced terminal unknown without replay and pe
         )
         .all(),
     ).toEqual([{ claim_token: "attempt", repository_id: "repo", pull_request_number: 1, head_sha: "1".repeat(40) }]);
-    expect(database.sqlite.query("SELECT state,completion_code FROM review_jobs WHERE id='job'").get()).toEqual({
-      state: "FAILED",
-      completion_code: "result_unknown",
-    });
+    expect(database.sqlite.query("SELECT state,completion_code FROM review_jobs WHERE id='job'").get()).toEqual(
+      prequeued
+        ? { state: "CANCELLED", completion_code: "head_changed" }
+        : { state: "FAILED", completion_code: "result_unknown" },
+    );
     expect(database.sqlite.query("SELECT * FROM action_reservations").all()).toEqual([]);
     expect(database.sqlite.query("SELECT * FROM review_publication_intents").all()).toEqual([]);
     expect(
@@ -460,26 +500,7 @@ test("reconnected resident settles fenced terminal unknown without replay and pe
     } finally {
       journal.close();
     }
-    repositories.upsertRepository({
-      id: "repo",
-      provider: "github",
-      externalId: "owner/repo",
-      owner: "owner",
-      name: "repo",
-      defaultBranch: "main",
-      enabled: true,
-      requirePassedCi: false,
-      reviewConfigId: "c".repeat(64),
-      policyDigest,
-    });
-    setLocalLaneLimit(repositories, 1);
-    const fresh = repositories.recordCiAndEnqueue("repo", 1, "3".repeat(40), "PASSED", undefined, {
-      baseSha: "2".repeat(40),
-      reviewConfigId: "c".repeat(64),
-      policyDigest,
-      observedDescriptionDigest: "d".repeat(64),
-      projectionDigest: "e".repeat(64),
-    });
+    fresh ??= enqueueFresh();
     expect(fresh).not.toBeNull();
     expect(repositories.claimNextReviewJob()).toMatchObject({ id: fresh!.id, headSha: "3".repeat(40) });
   } finally {
@@ -487,6 +508,257 @@ test("reconnected resident settles fenced terminal unknown without replay and pe
     socket.destroy();
     await resident.close();
     database.close();
+  }
+});
+
+test("selective unknown probe preserves another revision's live executor and does not replay the result spool", async () => {
+  const original = await runningAttempt();
+  const start = original.transports[0]!.messages.find((message) => message.type === "start");
+  if (start?.type !== "start") throw new Error("Missing descriptor");
+  await original.manager.stop();
+  const root = await mkdtemp(join(tmpdir(), "parang-mixed-terminal-"));
+  roots.push(root);
+  const capabilities = [
+    ...COMPUTE_REQUIRED_CAPABILITIES,
+    "admission-fence-v1",
+    "operator-requeue-v1",
+    "terminal-unknown-v1",
+  ];
+  let aborted = false;
+  let finish!: () => void;
+  const finished = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  let running = false;
+  const options = {
+    runtimeRoot: join(root, "agent"),
+    environmentId: "remote",
+    agentId: "agent",
+    agentIncarnation: "incarnation",
+    runtimeVersion: hello.runtimeVersion,
+    sdkVersion: hello.sdkVersion,
+    policyDigest,
+    runtimeDigest: start.descriptor.runtimeDigest,
+    presets: ["review-luna"],
+    capabilities,
+    laneLimit: 3,
+    execute: async ({ signal }: { signal: AbortSignal }) => {
+      running = true;
+      signal.addEventListener("abort", () => {
+        aborted = true;
+      });
+      await finished;
+      return { result, drainProof: { waitpidEchild: true as const, outputEof: true as const } };
+    },
+  };
+  const initial = new ResidentReviewAgent(options);
+  await initial.listen();
+  await initial.close();
+  const journalPath = join(options.runtimeRoot, "attempts.sqlite");
+  const journal = new ReviewAgentJournal(journalPath);
+  const receipt = {
+    attemptId: "attempt",
+    descriptorDigest: start.descriptorDigest,
+    environmentId: "remote",
+    agentId: "agent",
+    agentIncarnation: "incarnation",
+    evidence: "supervisor_drained" as const,
+  };
+  const retainedDescriptor = { ...start.descriptor, attemptId: "retained" };
+  const retainedDigest = reviewAttemptDescriptorDigest(retainedDescriptor);
+  journal.start(start.descriptor, 3, Date.now(), "agent");
+  journal.markDrained("attempt", start.descriptorDigest, { waitpidEchild: true, outputEof: true }, receipt);
+  journal.start(retainedDescriptor, 3, Date.now(), "agent");
+  journal.recordResult({
+    version: 1,
+    type: "result",
+    attemptId: "retained",
+    descriptorDigest: retainedDigest,
+    agentIncarnation: "incarnation",
+    result,
+    resultDigest: reviewAgentResultDigest(result),
+  });
+  journal.markDrained(
+    "retained",
+    retainedDigest,
+    { waitpidEchild: true, outputEof: true },
+    { ...receipt, attemptId: "retained", descriptorDigest: retainedDigest },
+  );
+  journal.close();
+  const resident = new ResidentReviewAgent({
+    ...options,
+    agentIncarnation: "restarted",
+    recoverDrainProof: () => receipt,
+  });
+  await resident.listen();
+  const socket = connect(resident.socketPath);
+  socket.on("error", () => {});
+  const decoder = new ReviewAgentFrameDecoder();
+  const emitted: ReviewAgentMessage[] = [];
+  let transport: TransportFixture | undefined;
+  socket.on("data", (bytes) => {
+    for (const frame of decoder.push(typeof bytes === "string" ? Buffer.from(bytes) : bytes)) {
+      emitted.push(frame);
+      if (frame.type !== "hello" && transport && !transport.ended) transport.emit(frame);
+    }
+  });
+  const send = (message: ReviewAgentMessage) => socket.write(encodeReviewAgentFrame(message));
+  const registry = new RegistryFixture();
+  registry.environment = {
+    ...registry.environment,
+    revision: 1,
+    connection: { host: "other-revision", entrypoint: "/opt/parang/bin/parang" },
+  };
+  let settled = false;
+  let bridging = false;
+  let acceptedReads = 0;
+  const controller = fixture({
+    registry,
+    hello: { ...hello, agentIncarnation: "restarted", capabilities },
+    options: {
+      reconnectBaseMs: 60_000,
+      reconnectMaxMs: 60_000,
+      isCheckingEnvironmentRequeue: (token) => token === "attempt" && !settled,
+      getCheckingEnvironmentRequeue: (token) =>
+        token === "attempt" && !settled ? { operationId: "op", jobId: "job", attempt: 1 } : null,
+      listCheckingEnvironmentRequeues: () =>
+        settled
+          ? []
+          : [
+              {
+                cursor: 1,
+                operationId: "op",
+                environmentId: "remote",
+                jobId: "job",
+                attempt: 1,
+                claimToken: "attempt",
+              },
+            ],
+      settleEnvironmentRequeue: (_id, _target, proof) => {
+        if (proof?.terminalUnknown) {
+          settled = true;
+          registry.recordReservationDrain("attempt", proof);
+        }
+        return {
+          id: "op",
+          environmentId: "remote",
+          environmentRevision: 2,
+          items: [
+            {
+              jobId: "job",
+              attempt: 1,
+              pullRequestNumber: 1,
+              state: settled ? "excluded" : "checking",
+              reason: settled ? "result_unknown" : null,
+            },
+          ],
+        };
+      },
+      readAcceptedResult: (token) => {
+        if (token === "retained") acceptedReads++;
+        return null;
+      },
+    },
+    onMessage: (message, connection) => {
+      if (bridging) {
+        transport = connection;
+        send(message);
+        return;
+      }
+      if (message.type === "reconcile") connection.emit({ version: 1, type: "reconcile_ack", attempts: [] });
+      if (message.type === "source_inventory")
+        connection.emit({
+          version: 1,
+          type: "source_inventory_ack",
+          attemptId: message.descriptor.attemptId,
+          descriptorDigest: message.descriptorDigest,
+          prerequisiteShas: [],
+          preparedSha256: "f".repeat(64),
+        });
+      if (message.type === "start")
+        connection.emit({
+          version: 1,
+          type: "start_ack",
+          attemptId: "sibling",
+          descriptorDigest: message.descriptorDigest,
+          state: "running",
+        });
+    },
+  });
+  const abort = new AbortController();
+  try {
+    await until(() => emitted.some((frame) => frame.type === "hello"));
+    await controller.manager.poll();
+    await until(() => registry.environment.status === "ready");
+    registry.reserve("sibling", "RESERVED", null, 1);
+    const source = await evidence();
+    const completion = controller.manager.execute({
+      ...computeInput({ ...source, attemptId: "sibling" }, abort.signal),
+      attemptId: "sibling",
+      agentIncarnation: "restarted",
+    });
+    void completion.catch(() => {});
+    await until(() => controller.transports[0]!.messages.some((message) => message.type === "start"));
+    const siblingStart = controller.transports[0]!.messages.find((message) => message.type === "start");
+    if (siblingStart?.type !== "start") throw new Error("Missing sibling start");
+    const sibling = siblingStart.descriptor;
+    const siblingDigest = siblingStart.descriptorDigest;
+    const identity = { attemptId: "sibling", descriptorDigest: siblingDigest };
+    await until(() => registry.reservations[0]?.state === "RUNNING");
+    send({ version: 1, type: "source_begin", ...identity, bytes: 3, sha256: sha256Hex("abc") });
+    send({
+      version: 1,
+      type: "source_chunk",
+      ...identity,
+      offset: 0,
+      dataBase64: Buffer.from("abc").toString("base64"),
+    });
+    send({ version: 1, type: "source_end", ...identity });
+    await until(() => emitted.some((frame) => frame.type === "source_ack" && frame.attemptId === "sibling"));
+    send({ version: 1, type: "start", descriptor: sibling, descriptorDigest: siblingDigest });
+    await until(() => running);
+    registry.environment = { ...registry.environment, ...environments, enabled: false };
+    registry.reserve("attempt", "RUNNING", start.descriptorDigest);
+    registry.reserve("retained", "RELEASED", retainedDigest);
+    bridging = true;
+    await controller.manager.poll();
+    await until(() => settled);
+    await until(() => acceptedReads > 0);
+    const frames = controller.transports.flatMap((t) => t.messages).filter((m) => m.type === "reconcile");
+    const full = frames.find(
+      (m) => m.type === "reconcile" && !m.terminalUnknown && m.attempts.some((entry) => entry.attemptId === "attempt"),
+    );
+    const probe = frames.find((m) => m.type === "reconcile" && m.terminalUnknown);
+    expect(full?.attempts.map((entry) => entry.attemptId)).toContain("sibling");
+    expect(full?.attempts.map((entry) => entry.attemptId)).toContain("attempt");
+    expect(probe?.attempts).toEqual([{ attemptId: "attempt", descriptorDigest: start.descriptorDigest }]);
+    expect(emitted.filter((frame) => frame.type === "result" && frame.attemptId === "retained")).toHaveLength(1);
+    expect(aborted).toBeFalse();
+    const verificationJournal = new ReviewAgentJournal(journalPath);
+    try {
+      expect(verificationJournal.get("sibling")?.state).toBe("running");
+      expect(verificationJournal.pendingResults().map((entry) => entry.attemptId)).toContain("retained");
+    } finally {
+      verificationJournal.close();
+    }
+    expect(registry.reservations.find((row) => row.claimToken === "sibling")?.state).toBe("RUNNING");
+    expect(registry.reservations.find((row) => row.claimToken === "attempt")?.state).toBe("RELEASED");
+    expect(
+      controller.transports
+        .flatMap((t) => t.messages)
+        .some(
+          (m) =>
+            (m.type === "cancel" && m.attemptId === "sibling") ||
+            ((m.type === "start" || m.type === "authorize") &&
+              (m.type === "start" ? m.descriptor.attemptId : m.attemptId) === "attempt"),
+        ),
+    ).toBeFalse();
+  } finally {
+    finish();
+    abort.abort();
+    await controller.manager.stop();
+    socket.destroy();
+    await resident.close();
   }
 });
 
