@@ -394,6 +394,14 @@ test.each([
     const readNew = newer.gateway.getPullRequest.bind(newer.gateway);
     const newRead = spyOn(newer.gateway, "getPullRequest").mockImplementation(async (pr) => {
       const result = await readNew(pr);
+      // The writer still prevents SQL invalidation at this point. The old
+      // read must already be unable to certify H1 before the GET returns.
+      const pending = old.database.sqlite
+        .query<{ generation: number }, []>(
+          "SELECT generation FROM dashboard_current_heads WHERE repository_id='repo-0' AND pull_request_number=7",
+        )
+        .get();
+      expect(old.repositories.commitDashboardHeadRead("repo-0", 7, pending!.generation, HEAD)).toBeFalse();
       old.database.sqlite.exec("ROLLBACK");
       return result;
     });

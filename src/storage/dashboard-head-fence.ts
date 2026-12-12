@@ -38,6 +38,24 @@ export function readDashboardHeadFence(
   }
 }
 
+// Replacing a nonce needs free space for a new file. Removing a stale
+// token does not, and is safe even if a concurrent read just replaced it:
+// the only possible effect is to withhold that confirmation from Overview.
+export function discardDashboardHeadFence(
+  database: ParangDatabase,
+  repositoryId: string,
+  pullRequestNumber: number,
+): boolean {
+  try {
+    const target = location(database, repositoryId, pullRequestNumber);
+    if (target.path) unlinkSync(target.path);
+    else memoryFences.get(database)?.delete(target.key);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT";
+  }
+}
+
 export function writeDashboardHeadFence(
   database: ParangDatabase,
   repositoryId: string,

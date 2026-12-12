@@ -309,10 +309,11 @@ test("v113 populated failed CI stays neutral until an independent matching head 
         requestedAt: timestamp,
         requestEpoch: timestamp,
       });
-      repositories.recordCiSnapshot(repositoryId, 7, headSha, "FAILED", undefined, false, undefined, {
-        reviewConfigId,
-        policyDigest,
-      });
+      old.sqlite
+        .query(`INSERT INTO ci_snapshots
+          (id, repository_id, pull_request_number, head_sha, status, observed_at, running, review_config_id, policy_digest)
+          VALUES ('v113-failed', ?, 7, ?, 'FAILED', ?, 0, ?, ?)`)
+        .run(repositoryId, headSha, new Date().toISOString(), reviewConfigId, policyDigest);
       before = rows(old);
       expect(before.repositories).toMatchObject([
         { id: repositoryId, require_passed_ci: 1, review_config_id: reviewConfigId, policy_digest: policyDigest },
@@ -349,6 +350,7 @@ test("v113 populated failed CI stays neutral until an independent matching head 
       const expectedRows = {
         ...before,
         repositories: before.repositories!.map((row) => ({ ...row, managed: 1, management_revision: 0 })),
+        ci_snapshots: before.ci_snapshots!.map((row) => ({ ...row, display_ci_observed_at: null })),
       };
       expect(rows(upgraded)).toEqual(expectedRows);
       expect(upgraded.sqlite.query("SELECT * FROM dashboard_current_heads").all()).toEqual([]);
@@ -1993,6 +1995,7 @@ test("v83 preserves legacy CI evidence without attributing the current repositor
         policy_digest: null,
         ci_approval_waiting: 0,
         failed_checks_json: null,
+        display_ci_observed_at: null,
       });
       const repositories = new Repositories(migrated);
       repositories.upsertReviewRequest({
@@ -2079,6 +2082,7 @@ test("v102 adds a display-only CI approval flag that existing CI snapshots read 
           ...(row as Record<string, unknown>),
           ci_approval_waiting: 0,
           failed_checks_json: null,
+          display_ci_observed_at: null,
         })),
       );
       const repositories = new Repositories(migrated);

@@ -15,7 +15,7 @@ import { isVerifiedRemoteCheckoutPolicyBlock } from "../runtime/remote-review-co
 import { agentWorktreeMarker } from "../runtime/review-agent-protocol.js";
 import { ComputeEnvironmentStore, undispatchedRemoteReservationSql } from "./compute-environments.js";
 import { publicCheckoutPolicyBlockedJobSql, publicCheckoutPolicyBlockedRunSql } from "./control-reviews.js";
-import { readDashboardHeadFence, writeDashboardHeadFence } from "./dashboard-head-fence.js";
+import { discardDashboardHeadFence, readDashboardHeadFence, writeDashboardHeadFence } from "./dashboard-head-fence.js";
 import {
   DEFAULT_LEASE_MS,
   leaseExpiry,
@@ -1157,6 +1157,7 @@ export class RepositoryWork extends RepositoryLifecycle {
 
   /** A failed nonce replacement can leave the previous token readable. */
   invalidateDashboardHeadRead(repositoryId: string, pullRequestNumber: number, managementRevision: number): true {
+    if (discardDashboardHeadFence(this.database, repositoryId, pullRequestNumber)) return true;
     return this.database.withoutBusyWait(() => {
       this.database.sqlite
         .query(`UPDATE dashboard_current_heads SET generation=generation+1, fence_nonce=NULL,

@@ -2079,11 +2079,12 @@ for (const scheduling of ["disabled", "removed"] as const) {
         expect(gjcReviewPolicyBinding()).toEqual(policyBinding);
         expect(gjcReviewPolicyDigest()).toBe(policyDigest);
         expect(ciAuthorizationFingerprint(current, headSha, baseSha, checks)).toBe(ciFingerprint);
-        // v102 and v103 only add display-only columns, unset for existing rows.
+        // v102, v103 and v115 only add display-only columns, unset for existing rows.
         const ciMigrated = (ciBefore as Record<string, unknown>[]).map((row) => ({
           ...row,
           ci_approval_waiting: 0,
           failed_checks_json: null,
+          display_ci_observed_at: null,
         }));
         expect(database.sqlite.query("SELECT * FROM ci_snapshots ORDER BY rowid").all()).toEqual(ciMigrated);
         expect(database.sqlite.query("SELECT * FROM review_description_snapshots").all()).toEqual(descriptionsBefore);
