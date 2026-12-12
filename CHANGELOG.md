@@ -9,6 +9,32 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 
 ## [Unreleased]
 
+## [0.5.4] - 2026-12-13
+
+### Added
+
+- Pause management of a repository without changing Automatic reviews or CI settings. Pause parks queued work and rejects new review requests and retries. Running reviews and publication of sealed results can continue (#254).
+- On a disabled worker, stop and requeue the exact attempts shown in the confirmation. Disabling a worker alone still lets reviews finish. The dashboard distinguishes attempts waiting for proof of termination from those requeued or excluded (#250).
+- Overview asks for confirmation before hiding a completed or stopped card. A new submission for the same head is not hidden by an old confirmation. A PR later merged without a fix can appear again under Inactive, with its own dismissal (#298).
+
+### Changed
+
+- Overview moves confirmed current-head conflicts and settled required CI failures or cancellations to Inactive. Summary tiles count matching PR cards, including cards beyond Top 5. Queued is a card count, not scheduler queue depth; Active is not a measure of occupied worker lanes (#267, #308).
+- Settings shows worker capacity in the header and aligns the Add controls. Overview simplifies activity details and PR links, retains drain warnings, and right-aligns mobile controls (#266, #291, #292, #294).
+- Reviews aligns Stop buttons at the right edge of the PR column and shows the latest observed PR author when available, including on historical attempts (#300, #305).
+
+### Fixed
+
+- Selecting an appearance palette no longer loses the tap when focus moves to an ancestor before the click. This was verified in Playwright WebKit, not on a physical iPhone (#293).
+
+### Upgrade notes
+
+- Upgrading from 0.5.3 advances schema 113 to 116: repository management and assignment revisions (114), dashboard head and CI evidence (115), and operator requeue and execution receipts (116). Refresh open dashboard tabs after upgrading.
+- Record enabled states and lane limits, set lanes to zero including Local, and let admitted work drain. Reconcile outstanding reservations. Stop the worker before the controller. Keep a consistent pre-upgrade backup of the database, configuration, provider state and resident private state. Never open the migrated database with 0.5.3. Rollback requires the matching pre-upgrade backup. See the [rollout runbook](https://github.com/snowykr/parang/blob/v0.5.4/docs/rollout-runbook.md).
+- Upgrade the controller, worker and SSH residents together. Replace the running resident process, not just the executable. Preserve its journal. Residents without `operator-requeue-v1` are blocked even if versions match. Use Test connection or Retry after correcting a compatibility block. Verify matching builds and successful reconciliation before restoring capacity.
+- Stop and requeue requires browser storage and Web Locks (HTTPS or localhost). Stopping loses progress. Do not use it to recover a crashed worker. While termination is being checked, reviews of that PR, including new commits, cannot start. Preserve and reconnect the original worker and its journal: losing termination evidence can block the PR indefinitely. An acknowledgement cannot replace termination proof.
+- For a drained attempt with an unknown result, first check GitHub for an existing review. Only after confirming no review was posted and accepting that analysis may repeat, use `parang review retry <job-id> --ack-unknown-result <attempt>`. This is separate from resolving an uncertain publication POST.
+
 ## [0.5.3] - 2026-12-11
 
 ### Fixed
