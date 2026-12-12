@@ -42,6 +42,8 @@ async function fixture(
   let open = true;
   let failure: Error | undefined;
   let reads = 0;
+  let raceCi = false;
+  let racedSnapshot: string | undefined;
   const gateway = {
     getPullRequest: async () => {
       reads++;
@@ -60,7 +62,13 @@ async function fixture(
         mergeable: "MERGEABLE",
       };
     },
-    getPullRequestChecks: async () => [],
+    getPullRequestChecks: async () => {
+      if (raceCi) {
+        raceCi = false;
+        racedSnapshot = repositories.recordCiSnapshot(repository.id, 7, head, "FAILED");
+      }
+      return [];
+    },
   } as unknown as GhGateway;
   const api = createProductionRepositoryCliApi({ config, repositories, gateway, webhookUrl: "", webhookSecret: "" });
   // The operator's manual review of the current head, as a dashboard or chat request queues it.
@@ -155,6 +163,10 @@ async function fixture(
     controls,
     claimed,
     retry,
+    raceCi: () => {
+      raceCi = true;
+    },
+    racedSnapshot: () => racedSnapshot,
     hide: (stopToken: string) =>
       handler(
         new Request("http://localhost/dashboard/api/dismiss-stopped", {
@@ -190,6 +202,24 @@ test("operator retry forwards the exact unknown-result acknowledgement to storag
     expect(f.reads()).toBeGreaterThan(0);
   } finally {
     retry.mockRestore();
+    f.database.close();
+  }
+});
+
+test("unknown-result retry preserves a newer CI cursor while forwarding acknowledgement", async () => {
+  const f = await fixture(":memory:", { unknown: true });
+  try {
+    f.raceCi();
+    expect(await f.controls.retry!(f.claimed.id, undefined, { headSha: f.claimed.headSha, attempt: 1 })).toBe(
+      "requeued",
+    );
+    const raced = f.racedSnapshot();
+    if (raced === undefined) throw new Error("Expected concurrent CI observation");
+    expect(f.repositories.captureCiObservationCursor("repo", 7)).toBe(raced);
+    expect(f.database.sqlite.query("SELECT claim_token FROM local_unknown_result_acknowledgements_v1").all()).toEqual([
+      { claim_token: f.claimed.claimToken },
+    ]);
+  } finally {
     f.database.close();
   }
 });

@@ -377,6 +377,7 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
                 undefined,
                 pullRequest.headRefOid,
                 retry.unresolvedPostHead !== undefined,
+                retry.unknownResult,
               );
               if (disposition.outcome !== "retryable") return false;
             }

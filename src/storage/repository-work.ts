@@ -1596,11 +1596,12 @@ export class RepositoryWork extends RepositoryLifecycle {
           workspace_root: string;
           checkout_name: string;
           handoff_state: string;
+          command_state: string;
           drained: number;
         },
         []
       >(`SELECT i.operation_id,i.job_id,i.attempt,i.claim_token,
-      c.workspace_root,c.checkout_name,h.state AS handoff_state,
+      c.workspace_root,c.checkout_name,h.state AS handoff_state,a.state AS command_state,
       EXISTS (SELECT 1 FROM controller_worktree_executions_v1 e WHERE e.workspace_root=c.workspace_root
         AND e.checkout_name=c.checkout_name AND e.state='DRAINED') AS drained
       FROM environment_requeue_items i
@@ -1640,8 +1641,13 @@ export class RepositoryWork extends RepositoryLifecycle {
           OR (a.state='ABSENT' AND p.state='ABSENT' AND j.state='FAILED' AND j.completion_code='publication_absent'
             AND run.state='FAILED' AND run.outcome_code='publication_absent'))`)
         .get(item.claim_token, item.job_id, item.attempt);
-      if (!publisher) {
-        if (item.handoff_state !== "RESULT" || this.hasRecoverableSealedReview(item.job_id, false)) continue;
+      const sealed = !publisher && this.hasRecoverableSealedReview(item.job_id, false);
+      if (!publisher && !sealed) {
+        if (
+          item.handoff_state !== "RESULT" &&
+          !(item.handoff_state === "CLOSED_NO_RESULT" && item.command_state === "CLOSED")
+        )
+          continue;
         const conflict = this.database.sqlite
           .query(`SELECT 1 FROM review_jobs j JOIN action_reservations a ON
           (a.owner_job_id=j.id AND a.owner_job_epoch IS j.evidence_epoch) OR
@@ -1679,6 +1685,8 @@ export class RepositoryWork extends RepositoryLifecycle {
                 .get(item.operation_id, item.job_id, item.attempt, item.claim_token)
             )
               throw rollback;
+          } else if (sealed) {
+            if (!this.recoverLocalDrainedSealedPublication(item)) throw rollback;
           } else {
             const operation = this.settleEnvironmentRequeue(
               item.operation_id,
@@ -1687,7 +1695,7 @@ export class RepositoryWork extends RepositoryLifecycle {
                 kind: item.drained ? "local_supervisor_drained" : "local_not_started",
                 jobId: item.job_id,
                 claimToken: item.claim_token,
-                resultObserved: true,
+                resultObserved: item.handoff_state === "RESULT",
                 workspaceRoot: item.workspace_root,
                 checkoutName: item.checkout_name,
               },
@@ -1696,7 +1704,7 @@ export class RepositoryWork extends RepositoryLifecycle {
             const settled = operation?.items.find(
               (entry) => entry.jobId === item.job_id && entry.attempt === item.attempt,
             );
-            if (!settled || settled.state !== "excluded") throw rollback;
+            if (!settled || (settled.state !== "excluded" && settled.state !== "requeued")) throw rollback;
           }
         });
         recovered++;
@@ -1705,6 +1713,70 @@ export class RepositoryWork extends RepositoryLifecycle {
       }
     }
     return recovered;
+  }
+
+  /** Transfer only the exact current unfenced seal to the existing publication-only queue. */
+  private recoverLocalDrainedSealedPublication(item: {
+    operation_id: string;
+    job_id: string;
+    attempt: number;
+    claim_token: string;
+  }): boolean {
+    const exact = this.database.sqlite
+      .query(`SELECT 1 FROM review_jobs j
+      JOIN review_runs run ON run.id=j.claim_token AND run.job_id=j.id AND run.attempt=? AND run.state='RUNNING'
+        AND run.evidence_epoch IS j.evidence_epoch AND run.request_epoch IS j.request_epoch
+        AND run.ci_fingerprint IS j.ci_fingerprint
+      JOIN action_reservations a ON a.owner_job_id=j.id AND a.owner_claim_token=run.id
+        AND a.owner_job_epoch IS run.evidence_epoch
+      JOIN review_publication_intents p ON p.id=a.publication_intent_id AND p.identity_digest=a.identity_digest
+        AND p.action_key=a.action_key AND p.evidence_epoch IS j.evidence_epoch AND p.request_epoch IS j.request_epoch
+        AND p.ci_fingerprint IS j.ci_fingerprint
+      WHERE j.id=? AND j.state='RUNNING' AND run.id=?
+        AND a.state IN ('PENDING','DEFERRED','RELEASED','RESERVED')
+        AND a.publication_protocol IS NULL AND a.publication_target IS NULL AND a.post_fenced_at IS NULL
+        AND p.state IN ('PENDING','DEFERRED','RELEASED','ACTIVE')
+        AND NOT EXISTS (SELECT 1 FROM action_reservations other WHERE other.id<>a.id AND
+          ((other.owner_job_id=j.id AND other.owner_job_epoch IS j.evidence_epoch
+            AND other.state IN ('PENDING','DEFERRED','RELEASED','RESERVED')) OR
+           (other.repository_id=j.repository_id AND other.pull_request_number=j.pull_request_number
+            AND lower(other.head_sha)=lower(j.head_sha) AND other.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED'))))
+        AND NOT EXISTS (SELECT 1 FROM active_local_unknown_result_holds_v1 h WHERE h.repository_id=j.repository_id
+          AND h.pull_request_number=j.pull_request_number AND lower(h.head_sha)=lower(j.head_sha))
+        AND NOT EXISTS (SELECT 1 FROM review_jobs other WHERE other.id<>j.id AND other.repository_id=j.repository_id
+          AND other.pull_request_number=j.pull_request_number AND other.state IN ('QUEUED','RUNNING'))`)
+      .get(item.attempt, item.job_id, item.claim_token);
+    if (!exact) return false;
+    const timestamp = now();
+    this.database.sqlite
+      .query(`UPDATE action_reservations SET state='DEFERRED',claim_token=NULL,
+      heartbeat_at=NULL,lease_expires_at=NULL,updated_at=? WHERE owner_job_id=? AND owner_claim_token=?
+      AND owner_job_epoch=(SELECT evidence_epoch FROM review_jobs WHERE id=?) AND state='RESERVED'
+      AND publication_protocol IS NULL AND post_fenced_at IS NULL`)
+      .run(timestamp, item.job_id, item.claim_token, item.job_id);
+    this.database.sqlite
+      .query(`UPDATE review_publication_intents SET state='DEFERRED',updated_at=?
+      WHERE state='ACTIVE' AND id IN (SELECT publication_intent_id FROM action_reservations
+        WHERE owner_job_id=? AND owner_claim_token=? AND state='DEFERRED' AND post_fenced_at IS NULL)`)
+      .run(timestamp, item.job_id, item.claim_token);
+    this.computeEnvironments.releaseReservation(item.claim_token, "drained");
+    const disposition = this.database.sqlite
+      .query(`UPDATE environment_requeue_items SET state='excluded',
+      reason='completed_or_publication_owned' WHERE operation_id=? AND job_id=? AND attempt=? AND claim_token=?
+      AND state='checking' RETURNING job_id`)
+      .get(item.operation_id, item.job_id, item.attempt, item.claim_token);
+    const run = this.database.sqlite
+      .query(`UPDATE review_runs SET state='CANCELLED',finished_at=?,error='sealed_result_recovery',
+      outcome_kind='retryable_lane_runtime_failure',outcome_code='sealed_result_recovery',phase='reconciliation'
+      WHERE id=? AND job_id=? AND attempt=? AND state='RUNNING' RETURNING id`)
+      .get(timestamp, item.claim_token, item.job_id, item.attempt);
+    const job = this.database.sqlite
+      .query(`UPDATE review_jobs SET state='QUEUED',started_at=NULL,finished_at=NULL,
+      error='sealed_result_recovery',completion_code='sealed_result_recovery',retry_not_before=NULL,heartbeat_at=NULL,
+      lease_expires_at=NULL,claim_token=NULL WHERE id=? AND state='RUNNING' AND claim_token=? RETURNING id`)
+      .get(item.job_id, item.claim_token);
+    if (!disposition || !run || !job) throw new Error("Sealed publication recovery lost its exact attempt");
+    return true;
   }
 
   /** The caller holds the exclusive worker lock and the surrounding writer transaction. */
@@ -2693,8 +2765,9 @@ export class RepositoryWork extends RepositoryLifecycle {
       if (this.liveReviewOfPullRequest(job.repository_id, job.pull_request_number, stop) !== undefined)
         return { outcome: "terminal" };
     } else {
-      // Only an unexecuted same-head queued successor can be waiting solely
-      // on this hold. Any other live work or newer history is a stale retry.
+      // Run insertion order is durable even when an older job row is reused.
+      // Only a same-head queued successor with no newer execution can be
+      // waiting solely on this hold; all other live work is a stale retry.
       const eligible = this.database.sqlite
         .query(`SELECT 1 FROM review_jobs owner
         JOIN active_local_unknown_result_holds_v1 h ON h.repository_id=owner.repository_id
@@ -2703,16 +2776,17 @@ export class RepositoryWork extends RepositoryLifecycle {
         WHERE owner.id=? AND lower(h.head_sha)=lower(?)
           AND NOT EXISTS (SELECT 1 FROM active_local_unknown_result_holds_v1 other
             WHERE other.repository_id=h.repository_id AND other.pull_request_number=h.pull_request_number
-              AND other.claim_token<>h.claim_token)
+              AND lower(other.head_sha)=lower(h.head_sha) AND other.claim_token<>h.claim_token)
+          AND NOT EXISTS (SELECT 1 FROM review_runs newer JOIN review_jobs executed ON executed.id=newer.job_id
+            WHERE executed.repository_id=owner.repository_id AND executed.pull_request_number=owner.pull_request_number
+              AND newer.rowid>r.rowid)
           AND NOT EXISTS (SELECT 1 FROM review_jobs other
             WHERE other.repository_id=owner.repository_id AND other.pull_request_number=owner.pull_request_number
-              AND other.id<>owner.id AND (other.rowid>owner.rowid OR other.state IN ('QUEUED','RUNNING'))
-              AND NOT (other.rowid>owner.rowid AND other.state='QUEUED'
-                AND lower(other.head_sha)=lower(h.head_sha)
-                AND NOT EXISTS (SELECT 1 FROM review_runs executed WHERE executed.job_id=other.id)))
+              AND other.id<>owner.id AND (other.state='RUNNING'
+                OR (other.state='QUEUED' AND lower(other.head_sha)<>lower(h.head_sha))))
           AND (SELECT count(*) FROM review_jobs successor
             WHERE successor.repository_id=owner.repository_id AND successor.pull_request_number=owner.pull_request_number
-              AND successor.rowid>owner.rowid) <= 1`)
+              AND successor.id<>owner.id AND successor.state='QUEUED') <= 1`)
         .get(unknownResult.attempt, jobId, unknownResult.headSha);
       if (!eligible) {
         if (

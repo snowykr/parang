@@ -10480,7 +10480,14 @@ async function runRestartRecoveryStartup(root: string, databasePath: string): Pr
     `
 import { runReviewWorker } from ${JSON.stringify(new URL("../src/cli/review-worker.ts", import.meta.url).href)};
 const running = runReviewWorker(process.env.CONFIG, {
-  executeReview: async () => { throw new Error("disabled worker must not claim"); },
+  executeReview: async (job) => {
+    if (job.publicationOnly) {
+      const { appendFileSync } = await import('node:fs');
+      appendFileSync(${JSON.stringify(join(root, "restart-publications"))}, JSON.stringify({ id: job.id, token: job.claimToken }) + '\\n');
+      throw new Error('fixture stops before publication');
+    }
+    throw new Error("disabled worker must not claim");
+  },
   isWorktreeReclaimable: () => true,
 });
 const ready = (async () => {
@@ -10682,6 +10689,7 @@ for (const outcome of [
   "cached-identity-rate-limit-no-operation",
   "cached-identity-rate-limit-late-confirmation",
   "drained-worktree",
+  "sealed-worktree",
   "superseded-worktree",
 ] as const) {
   test.skipIf(process.platform !== "linux")(
@@ -10700,6 +10708,7 @@ for (const outcome of [
         const configured =
           outcome === "drained-admission" ||
           outcome === "drained-worktree" ||
+          outcome === "sealed-worktree" ||
           outcome === "superseded-worktree" ||
           outcome === "changed-base-crash-before-callback"
             ? { ...repository, reviewConfigId: policyReviewConfigId(repository, "github.com") }
@@ -10775,6 +10784,19 @@ const c = ${JSON.stringify(config)};
 const db = new ParangDatabase(c.databasePath);
 const repositories = new Repositories(db);
 const lock = await acquireNativeFileLock(c.databasePath, 0);
+if (c.outcome === "sealed-worktree") {
+  const materialize = repositories.materializePublicationIntentV2.bind(repositories);
+  repositories.materializePublicationIntentV2 = (...args) => {
+    const local = repositories.computeEnvironments.get("local");
+    repositories.computeEnvironments.update("local", local.revision, { enabled: false });
+    const revision = repositories.computeEnvironments.get("local").revision;
+    repositories.beginEnvironmentRequeue("restart-winner", "local", revision, repositories.listEnvironmentRequeueTargets("local"));
+    const seal = materialize(...args);
+    require("node:fs").writeFileSync(join(c.root, "sealed-barrier"), "ready");
+    process.kill(process.pid, "SIGSTOP");
+    return seal;
+  };
+}
 if (c.outcome.startsWith("cached-identity-rate-limit")) repositories.recordGitHubIdentity("github.com", "reviewer");
 let launched = false, held = false, startupIdentity = false;
 const runner = createSupervisedCommandRunner(lock.fd, request => {
@@ -10783,7 +10805,7 @@ const runner = createSupervisedCommandRunner(lock.fd, request => {
     const cachedIdentity = c.outcome.startsWith("cached-identity-rate-limit") && args[0] === "api" && args[1] === "user";
     const startupFailure = cachedIdentity && !startupIdentity;
     if (startupFailure) startupIdentity = true;
-    const preflight = cachedIdentity && !startupFailure && !held ? true : !held && ((c.outcome === "orphaned-admission" || c.outcome === "drained-admission" || c.outcome === "live-admission" || c.outcome === "changed-base-admission" || c.outcome === "changed-base-crash-before-callback")
+    const preflight = c.outcome === "sealed-worktree" ? false : cachedIdentity && !startupFailure && !held ? true : !held && ((c.outcome === "orphaned-admission" || c.outcome === "drained-admission" || c.outcome === "live-admission" || c.outcome === "changed-base-admission" || c.outcome === "changed-base-crash-before-callback")
       ? args[0] === "pr" && args[1] === "view" && request.executionCustody !== undefined
       : launched && args[0] === "api" && args[1] === "user");
     if (preflight) held = true;
@@ -10864,18 +10886,20 @@ await new Promise(() => {});
             await Bun.sleep(5);
           }
         };
-        await until(() => fs.existsSync(join(root, "preflight")));
+        await until(() => fs.existsSync(join(root, outcome === "sealed-worktree" ? "sealed-barrier" : "preflight")));
         // Cached identity recovery holds the first tracked read; other paths
         // have already drained an earlier tracked identity read.
         if (!outcome.startsWith("cached-identity-rate-limit"))
           expect(
             database.sqlite.query("SELECT state FROM local_command_executions_v1 WHERE state='DRAINED'").all().length,
           ).toBeGreaterThan(0);
-        expect(
-          database.sqlite.query("SELECT state FROM local_command_executions_v1 WHERE state='OPEN'").all().length,
-        ).toBeGreaterThan(0);
+        if (outcome !== "sealed-worktree")
+          expect(
+            database.sqlite.query("SELECT state FROM local_command_executions_v1 WHERE state='OPEN'").all().length,
+          ).toBeGreaterThan(0);
         const local = repositories.computeEnvironments.get("local")!;
-        repositories.computeEnvironments.update("local", local.revision, { enabled: false });
+        if (outcome !== "sealed-worktree")
+          repositories.computeEnvironments.update("local", local.revision, { enabled: false });
         const targets = repositories.listEnvironmentRequeueTargets("local");
         expect(targets).toEqual([{ jobId: original.id, attempt: 1, pullRequestNumber: 7 }]);
         const revision = repositories.computeEnvironments.get("local")!.revision;
@@ -10886,6 +10910,50 @@ await new Promise(() => {});
           expect(
             repositories.beginEnvironmentRequeue("restart-winner", "local", revision, targets).items[0]?.state,
           ).toBe("checking");
+        if (outcome === "sealed-worktree") {
+          const claim = database.sqlite
+            .query<{ claim_token: string }, [string]>("SELECT claim_token FROM review_jobs WHERE id=?")
+            .get(original.id)!.claim_token;
+          expect(
+            database.sqlite.query("SELECT state FROM local_result_handoffs_v1 WHERE claim_token=?").get(claim),
+          ).toEqual({ state: "RESULT" });
+          expect(
+            database.sqlite.query("SELECT state FROM action_reservations WHERE owner_job_id=?").get(original.id),
+          ).toMatchObject({ state: "PENDING" });
+          expect(fs.existsSync(join(root, "post-count"))).toBeFalse();
+          process.kill(child.pid, "SIGKILL");
+          await child.exited;
+          expect(child.signalCode).toBe("SIGKILL");
+          await runRestartRecoveryStartup(root, databasePath);
+          expect(repositories.getEnvironmentRequeue("restart-winner")?.items[0]).toMatchObject({
+            state: "excluded",
+            reason: "completed_or_publication_owned",
+          });
+          expect(
+            database.sqlite.query("SELECT state FROM compute_environment_reservations WHERE claim_token=?").get(claim),
+          ).toEqual({ state: "RELEASED" });
+          expect(
+            database.sqlite.query("SELECT state FROM local_result_handoffs_v1 WHERE claim_token=?").get(claim),
+          ).toEqual({ state: "RESULT" });
+          await runRestartRecoveryStartup(root, databasePath);
+          // The restarted worker claims the sealed payload even with all compute disabled.
+          const records = (await Bun.file(join(root, "restart-publications")).text()).trim().split("\n");
+          expect(records).toHaveLength(1);
+          const publication = JSON.parse(records[0]!);
+          expect(publication.id).toBe(original.id);
+          expect(publication.token).not.toBe(claim);
+          expect(
+            database.sqlite
+              .query("SELECT * FROM compute_environment_reservations WHERE claim_token=?")
+              .get(publication.token),
+          ).toBeNull();
+          expect(repositories.claimNextReviewJob()).toBeNull();
+          expect(fs.existsSync(join(root, "post-count"))).toBeFalse();
+          expect(
+            database.sqlite.query("SELECT id FROM review_runs WHERE job_id=? ORDER BY attempt").all(original.id),
+          ).toEqual([{ id: claim }, { id: publication.token }]);
+          return;
+        }
         if (outcome.startsWith("cached-identity-rate-limit")) {
           await writeFile(join(root, "release"), "release");
           await child.exited;
