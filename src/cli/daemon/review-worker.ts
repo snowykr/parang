@@ -31,6 +31,8 @@ export interface ReviewWorkerRuntime {
   readonly probeLocalReadiness?: () => Promise<LocalReviewReadiness>;
   readonly localReadinessProbeIntervalMs?: number;
   readonly leaseReconciliationIntervalMs?: number;
+  /** Recovers only claims captured before this lock holder admitted any work. */
+  readonly recoverPreviousLocalRequeues?: () => number;
 }
 
 /** Execution owns claims, never global startup recovery or control-plane timers. */
@@ -287,7 +289,15 @@ export function startReviewWorkerLifecycle(
     probeLocal();
   }, heartbeatIntervalMs);
   const reviewTimer = setInterval(review, runtime.reviewPollIntervalMs ?? 1_000);
-  const leaseReconciliationTimer = setInterval(() => reconcileLeases("poll"), leaseReconciliationIntervalMs);
+  const leaseReconciliationTimer = setInterval(() => {
+    reconcileLeases("poll");
+    if (stopped || !ready || !runtime.recoverPreviousLocalRequeues) return;
+    try {
+      runtime.recoverPreviousLocalRequeues();
+    } catch (error) {
+      diagnose("reconciliation", error);
+    }
+  }, leaseReconciliationIntervalMs);
   let stopPromise: Promise<void> | undefined;
   const stop = (): Promise<void> => {
     stopPromise ??= (async () => {

@@ -339,7 +339,9 @@ test("environment requeue preserves exact confirmed attempts across replay and e
       { jobId: running.id, attempt: 1, pullRequestNumber: 7 },
       { jobId: running.id, attempt: 2, pullRequestNumber: 7 },
     ];
+    expect(repositories.listEnvironmentRequeueTargets("local")).toEqual([targets[0]!]);
     const operation = repositories.beginEnvironmentRequeue("request-1", "local", revision, targets);
+    expect(repositories.listEnvironmentRequeueTargets("local")).toEqual([]);
     expect(operation.items).toEqual([
       { jobId: running.id, attempt: 1, pullRequestNumber: 7, state: "checking", reason: null },
       { jobId: running.id, attempt: 2, pullRequestNumber: 7, state: "excluded", reason: "stale_or_publication_owned" },
@@ -383,6 +385,64 @@ test("environment requeue preserves exact confirmed attempts across replay and e
     ).toThrow();
     database.sqlite.query("UPDATE review_jobs SET state='FAILED',claim_token=NULL WHERE id=?").run(running.id);
     expect(repositories.settleEnvironmentRequeue("request-1", targets[0]!)?.items[0]?.state).toBe("checking");
+  } finally {
+    database.close();
+  }
+});
+
+test("checking attempt refuses exact-identity readmission without losing CI or replay", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    setLocalLaneLimit(repositories, 1);
+    repositories.upsertRepository({ ...repository, enabled: true, githubHost: "github.com", requirePassedCi: false });
+    const headA = "a".repeat(40);
+    const headB = "c".repeat(40);
+    repositories.recordCiAndEnqueue(repository.id, 7, headA, "PASSED", undefined, reviewIdentity);
+    const running = repositories.claimNextReviewJob();
+    if (!running?.claimToken) throw new Error("expected claim");
+    expect(
+      repositories.computeEnvironments.transitionReservation(running.claimToken, "RESERVED", "DISPATCHING", {
+        descriptorDigest: "a".repeat(64),
+      }),
+    ).toBeTrue();
+    database.sqlite.query("UPDATE compute_environments SET enabled=0,revision=revision+1 WHERE id='local'").run();
+    const revision = repositories.computeEnvironments.get("local")!.revision;
+    const target = { jobId: running.id, attempt: 1, pullRequestNumber: 7 };
+    const operation = repositories.beginEnvironmentRequeue("checking-readmission", "local", revision, [target]);
+    const next = repositories.recordCiAndEnqueue(repository.id, 7, headB, "PASSED", undefined, reviewIdentity);
+    if (!next) throw new Error("expected changed head admission");
+    expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(running.id)).toEqual({
+      state: "CANCELLED",
+    });
+    expect(repositories.recordCiAndEnqueue(repository.id, 7, headA, "PASSED", undefined, reviewIdentity)).toBeNull();
+    expect(database.sqlite.query("SELECT head_sha FROM ci_snapshots ORDER BY rowid DESC LIMIT 1").get()).toEqual({
+      head_sha: headA,
+    });
+    expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(next.id)).toEqual({ state: "QUEUED" });
+    database.sqlite.query("UPDATE review_jobs SET state='CANCELLED' WHERE id=?").run(next.id);
+    expect(
+      repositories.retryOperatorReview(running.id, undefined, headA, () =>
+        repositories.enqueueReviewForPassedHead(repository.id, 7, headA, reviewIdentity, undefined, true, 0, "manual"),
+      ),
+    ).toBe("blocked_stale");
+    expect(repositories.beginEnvironmentRequeue("checking-readmission", "local", revision, [target])).toEqual(
+      operation,
+    );
+    expect(repositories.getEnvironmentRequeue("checking-readmission")?.items[0]?.state).toBe("checking");
+    const otherIdentity = { ...reviewIdentity, baseSha: "f".repeat(40) };
+    const other = repositories.enqueueReviewForPassedHead(
+      repository.id,
+      7,
+      headA,
+      otherIdentity,
+      undefined,
+      true,
+      0,
+      "manual",
+    );
+    expect(other?.state).toBe("QUEUED");
+    expect(other?.id).not.toBe(running.id);
   } finally {
     database.close();
   }
@@ -1856,6 +1916,86 @@ for (const successorKind of ["new head", "changed base"] as const)
       database.close();
     }
   });
+
+test("description edit refuses a historical checking identity without disturbing newer queued work", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    setLocalLaneLimit(repositories, 1);
+    repositories.upsertRepository({ ...repository, enabled: true, githubHost: "github.com", requirePassedCi: false });
+    const head = "a".repeat(40);
+    repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, reviewIdentity);
+    const original = repositories.claimNextReviewJob();
+    if (!original?.claimToken) throw new Error("expected original claim");
+    expect(
+      repositories.computeEnvironments.transitionReservation(original.claimToken, "RESERVED", "DISPATCHING", {
+        descriptorDigest: "a".repeat(64),
+      }),
+    ).toBeTrue();
+    database.sqlite.query("UPDATE compute_environments SET enabled=0,revision=revision+1 WHERE id='local'").run();
+    const revision = repositories.computeEnvironments.get("local")!.revision;
+    const target = { jobId: original.id, attempt: 1, pullRequestNumber: 7 };
+    const operation = repositories.beginEnvironmentRequeue("historical-description", "local", revision, [target]);
+    expect(operation.items[0]?.state).toBe("checking");
+    const successor = repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, {
+      ...reviewIdentity,
+      baseSha: "c".repeat(40),
+    });
+    if (!successor || successor.id === original.id) throw new Error("expected changed-base successor");
+    expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(original.id)).toEqual({
+      state: "CANCELLED",
+    });
+    expect(successor.state).toBe("QUEUED");
+    expect(successor.requestAuthority).toBe("assignment");
+    const epoch = "2026-12-03T00:00:00.000Z";
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha: head,
+      source: "poll",
+      requestAuthority: "assignment",
+      requestEpoch: epoch,
+    });
+    const description = createDescriptionObservationV1({ title: "Changed description", body: "Historical base" });
+    const before = database.sqlite.query("SELECT * FROM review_jobs WHERE id=?").get(successor.id);
+    const snapshotCount = database.sqlite
+      .query<{ count: number }, []>("SELECT count(*) AS count FROM ci_snapshots")
+      .get()!.count;
+    expect(
+      repositories.reconcileAutomaticDescriptionEdit({
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha: head,
+        baseSha: reviewIdentity.baseSha,
+        reviewConfigId: repository.reviewConfigId,
+        policyDigest: repository.policyDigest,
+        requestAuthority: "assignment",
+        requestEpoch: epoch,
+        status: "PASSED",
+        sourceUrl: "https://example.com/historical-ci",
+        observedDescriptionDigest: description.observedDescriptionDigest,
+        projectionDigest: description.projection.projectionDigest,
+        projection: description.projection,
+      }),
+    ).toEqual({ outcome: "not_admitted" });
+    expect(database.sqlite.query("SELECT count(*) AS count FROM ci_snapshots").get()).toEqual({
+      count: snapshotCount + 1,
+    });
+    expect(
+      database.sqlite.query("SELECT head_sha,source_url FROM ci_snapshots ORDER BY rowid DESC LIMIT 1").get(),
+    ).toEqual({
+      head_sha: head,
+      source_url: "https://example.com/historical-ci",
+    });
+    expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id=?").get(successor.id)).toEqual(before);
+    expect(repositories.getEnvironmentRequeue("historical-description")).toEqual(operation);
+    expect(repositories.beginEnvironmentRequeue("historical-description", "local", revision, [target])).toEqual(
+      operation,
+    );
+  } finally {
+    database.close();
+  }
+});
 
 test("unknown-result hold skips an already queued same-head changed-base job without starving another PR", () => {
   const database = new ParangDatabase(":memory:");
@@ -12446,5 +12586,56 @@ test.each([
     }
   } finally {
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("local restart recovery only touches claims captured before new admission", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    setLocalLaneLimit(repositories, 2);
+    repositories.upsertRepository({ ...repository, enabled: true, githubHost: "github.com", requirePassedCi: false });
+    repositories.recordCiAndEnqueue(repository.id, 7, "a".repeat(40), "PASSED", undefined, reviewIdentity);
+    const previous = repositories.claimNextReviewJob();
+    if (!previous?.claimToken) throw new Error("expected previous claim");
+    const captured = repositories.capturePreviousLocalClaims();
+    repositories.recordCiAndEnqueue(repository.id, 8, "a".repeat(40), "PASSED", undefined, reviewIdentity);
+    const current = repositories.claimNextReviewJob();
+    if (!current?.claimToken) throw new Error("expected current claim");
+    expect(captured.has(previous.claimToken)).toBeTrue();
+    expect(captured.has(current.claimToken)).toBeFalse();
+    expect(repositories.reserveLocalExecution(current.id, current.claimToken, "a".repeat(64))).toBeTrue();
+    expect(repositories.openLocalResultHandoff(current.id, current.claimToken)).toBeTrue();
+    const execution = repositories.beginLocalCommandCustody(current.id, current.claimToken);
+    expect(repositories.drainLocalCommandCustody(execution)).toBeTrue();
+    database.sqlite.query("UPDATE compute_environments SET enabled=0,revision=revision+1 WHERE id='local'").run();
+    repositories.beginEnvironmentRequeue(
+      "captured-restart",
+      "local",
+      repositories.computeEnvironments.get("local")!.revision,
+      [
+        { jobId: previous.id, attempt: 1, pullRequestNumber: 7 },
+        { jobId: current.id, attempt: 1, pullRequestNumber: 8 },
+      ],
+    );
+    expect(repositories.recoverLocalPublicationRequeues(new Set())).toBe(0);
+    expect(repositories.recoverLocalPublicationRequeues(captured)).toBe(1);
+    expect(repositories.recoverLocalPublicationRequeues(captured)).toBe(0);
+    const operation = repositories.getEnvironmentRequeue("captured-restart")!;
+    expect(operation.items.find((item) => item.jobId === previous.id)?.state).toBe("requeued");
+    expect(operation.items.find((item) => item.jobId === current.id)?.state).toBe("checking");
+    expect(
+      database.sqlite
+        .query("SELECT state FROM compute_environment_reservations WHERE claim_token=?")
+        .get(current.claimToken),
+    ).toEqual({ state: "RUNNING" });
+    expect(
+      database.sqlite.query("SELECT state FROM local_command_attempts_v1 WHERE claim_token=?").get(current.claimToken),
+    ).toEqual({ state: "OPEN" });
+    expect(
+      database.sqlite.query("SELECT state FROM local_result_handoffs_v1 WHERE claim_token=?").get(current.claimToken),
+    ).toEqual({ state: "OPEN" });
+  } finally {
+    database.close();
   }
 });

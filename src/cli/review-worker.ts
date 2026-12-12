@@ -130,6 +130,7 @@ export async function runReviewWorker(configPath: string, runtime?: ReviewWorker
     });
     // Prior owners cannot start more commands while this lock is held. Storage
     // also requires durable per-command drain evidence before releasing custody.
+    const previousLocalClaims = repositories.capturePreviousLocalClaims();
     repositories.recoverLocalPublicationRequeues();
     reconcileRepositoryPolicies(config, repositories);
     const workspaceMetadata = await lstatOrAbsent(workspaceRoot);
@@ -336,6 +337,9 @@ export async function runReviewWorker(configPath: string, runtime?: ReviewWorker
     if (shutdown.signal.aborted) return;
     const workerRuntime = {
       ...createdRuntime,
+      ...(previousLocalClaims.size > 0
+        ? { recoverPreviousLocalRequeues: () => repositories.recoverLocalPublicationRequeues(previousLocalClaims) }
+        : {}),
       metrics,
       ...(runtime === undefined
         ? {

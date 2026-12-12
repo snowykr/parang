@@ -10759,6 +10759,7 @@ for (const outcome of [
   "unknown-drained-worktree-new-head",
   "unknown-drained-worktree-new-base",
   "unknown-drained-worktree-cancelled-successor",
+  "unknown-drained-worktree-late-confirmation-policy-rotation",
   "sealed-worktree",
   "superseded-sealed-worktree",
   "superseded-base-sealed-worktree",
@@ -10998,7 +10999,8 @@ await new Promise(() => {});
         const revision = repositories.computeEnvironments.get("local")!.revision;
         if (
           outcome !== "cached-identity-rate-limit-no-operation" &&
-          outcome !== "cached-identity-rate-limit-late-confirmation"
+          outcome !== "cached-identity-rate-limit-late-confirmation" &&
+          outcome !== "unknown-drained-worktree-late-confirmation-policy-rotation"
         )
           expect(
             repositories.beginEnvironmentRequeue("restart-winner", "local", revision, targets).items[0]?.state,
@@ -11020,6 +11022,71 @@ await new Promise(() => {});
           process.kill(child.pid, "SIGKILL");
           await child.exited;
           expect(child.signalCode).toBe("SIGKILL");
+          if (outcome === "unknown-drained-worktree-late-confirmation-policy-rotation") {
+            // Match the startup ordering: capture old owners and scan before a
+            // control-plane confirmation arrives; polling retains that capture.
+            lock = await acquireNativeFileLock(databasePath, 10_000);
+            const previousClaims = repositories.capturePreviousLocalClaims();
+            expect(previousClaims.has(claim)).toBeTrue();
+            expect(repositories.recoverLocalPublicationRequeues()).toBe(0);
+            expect(
+              repositories.beginEnvironmentRequeue("restart-winner", "local", revision, targets).items[0]?.state,
+            ).toBe("checking");
+            const rotated = { ...configured, requirePassedCi: !configured.requirePassedCi };
+            const nextReviewConfigId = policyReviewConfigId(rotated, "github.com");
+            expect(nextReviewConfigId).not.toBe(configured.reviewConfigId);
+            expect(
+              repositories.applyRepositoryPolicy(repository.id, (current) => ({
+                input: { ...current, requirePassedCi: rotated.requirePassedCi },
+                nextReviewConfigId,
+                webhookIntent: undefined,
+              })),
+            ).toEqual({ reviewsRequeued: true });
+            expect(
+              database.sqlite.query("SELECT state,completion_code FROM review_jobs WHERE id=?").get(original.id),
+            ).toEqual({
+              state: "CANCELLED",
+              completion_code: "superseded_evidence_epoch",
+            });
+            const successor = database.sqlite
+              .query<{ id: string }, [string, string]>(
+                "SELECT id FROM review_jobs WHERE repository_id=? AND review_config_id=? AND state='QUEUED'",
+              )
+              .get(repository.id, nextReviewConfigId);
+            expect(successor).not.toBeNull();
+            expect(successor!.id).not.toBe(original.id);
+            const successorSnapshot = database.sqlite.query("SELECT * FROM review_jobs WHERE id=?").get(successor!.id);
+            const originalSnapshot = database.sqlite.query("SELECT * FROM review_jobs WHERE id=?").get(original.id);
+            const originalRunSnapshot = database.sqlite.query("SELECT * FROM review_runs WHERE id=?").get(claim);
+            expect(repositories.recoverLocalPublicationRequeues(previousClaims)).toBe(1);
+            expect(repositories.recoverLocalPublicationRequeues(previousClaims)).toBe(0);
+            expect(repositories.getEnvironmentRequeue("restart-winner")?.items[0]).toMatchObject({
+              state: "excluded",
+              reason: "result_unknown",
+            });
+            expect(
+              database.sqlite.query("SELECT state FROM local_result_handoffs_v1 WHERE claim_token=?").get(claim),
+            ).toEqual({
+              state: "CLOSED_UNKNOWN",
+            });
+            expect(repositories.computeEnvironments.get("local")).toMatchObject({ running: 0, reserved: 0 });
+            expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id=?").get(successor!.id)).toEqual(
+              successorSnapshot,
+            );
+            expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id=?").get(original.id)).toEqual(
+              originalSnapshot,
+            );
+            expect(database.sqlite.query("SELECT * FROM review_runs WHERE id=?").get(claim)).toEqual(
+              originalRunSnapshot,
+            );
+            expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(original.id)).toEqual([
+              { attempt: 1 },
+            ]);
+            expect(database.sqlite.query("SELECT * FROM review_runs WHERE job_id=?").all(successor!.id)).toEqual([]);
+            expect(fs.existsSync(join(root, "restart-publications"))).toBeFalse();
+            expect(fs.existsSync(join(root, "post-count"))).toBeFalse();
+            return;
+          }
           if (outcome === "unknown-drained-worktree-cancelled-successor") {
             const cancelled = enqueue(secondHead);
             repositories.cancelDashboardQueuedJob(cancelled.id, "cancelled_by_dashboard", cancelled.requestedAt, 0);

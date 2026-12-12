@@ -4046,6 +4046,41 @@ test("worker lock-holder publishes local freshness and withdraws it before shutd
   }
 });
 
+test("worker polls previous-owner recovery while a current execution remains active", async () => {
+  const f = fixture();
+  setLocalLaneLimit(f.control, 1);
+  enqueue(f.control);
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<ReviewExecution>();
+  let polls = 0;
+  const stop = startReviewWorkerLifecycle(f.worker, {
+    leaseReconciliationIntervalMs: 5,
+    recoverPreviousLocalRequeues: () => {
+      polls++;
+      return 0;
+    },
+    executeReview: async () => {
+      started.resolve();
+      return release.promise;
+    },
+  });
+  try {
+    await stop.startupReady;
+    await barrier(started.promise);
+    await until(() => polls > 0);
+    expect(occupiedLanes(f.control)).toBe(1);
+  } finally {
+    release.resolve({ verdict: "APPROVED", detail: {} });
+    await stop();
+    const finalPolls = polls;
+    await Bun.sleep(15);
+    expect(polls).toBe(finalPolls);
+    f.controlDb.close();
+    f.workerDb.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
 test("startup reconciliation failure cannot claim work, and shutdown drains startup", async () => {
   const f = fixture();
   enqueue(f.control);

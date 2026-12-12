@@ -2688,7 +2688,8 @@ async function createProductionRoleRuntime(
               remoteResult = result.result;
               return { stdout: result.stdout };
             };
-            if (!remote) onLocalProducerStarted();
+            if (!remote && (diagnostics === undefined || options.seams?.runReviewSession !== undefined))
+              onLocalProducerStarted();
             if (!remote && options.seams?.runReviewSession !== undefined) onLocalExecutionStarted();
             const session = (
               remote
@@ -2710,6 +2711,8 @@ async function createProductionRoleRuntime(
                               onLocalResult();
                               diagnostics!.captureResult(text);
                             },
+                            openingLocalHandoff: onLocalProducerStarted,
+                            closeBeforeLocalLaunch: onLocalNoResult,
                             closeWithoutResult: onLocalNoResult,
                             closeUnknownResult: onLocalUnknownResult,
                             rejectTerminalResult: diagnostics.rejectTerminalResult,

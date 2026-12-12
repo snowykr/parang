@@ -61,6 +61,10 @@ export interface GjcReviewSessionInput {
   readonly diagnostics?: {
     readonly executionPath: string;
     readonly retainTerminalAnalysis: (text: string) => void;
+    /** Local only: prior setup failures cannot have admitted a terminal result. */
+    readonly openingLocalHandoff?: () => void;
+    /** Local only: sandbox preparation failed before dispatch and the listener closed empty. */
+    readonly closeBeforeLocalLaunch?: () => void;
     /** Called only after a drained producer and an unambiguously empty handoff. */
     readonly closeWithoutResult?: () => void;
     /** Producer and every output channel ended, but their result is ambiguous. */
@@ -230,14 +234,17 @@ export async function runGjcReviewSession(input: GjcReviewSessionInput): Promise
   let safeToCleanup = true;
   let exitedWithoutResult = false;
   let producerEnded = false;
+  let dispatchAttempted = false;
   try {
     await criticFile.writeFile(GJC_REVIEW_CRITIC);
-    if (input.diagnostics)
+    if (input.diagnostics) {
+      input.diagnostics.openingLocalHandoff?.();
       handoff = await startReviewTerminalHandoff(
         input.diagnostics.retainTerminalAnalysis,
         input.diagnostics.rejectTerminalResult,
         input.temporaryRoot,
       );
+    }
     const sandbox = await buildGjcReviewSandbox({
       cwd: input.cwd,
       agentDir: input.agentDir,
@@ -255,6 +262,7 @@ export async function runGjcReviewSession(input: GjcReviewSessionInput): Promise
       ...(input.diagnostics ? { executionPath: input.diagnostics.executionPath, terminalSocket: handoff!.path } : {}),
     });
     providerView = sandbox.provider;
+    dispatchAttempted = true;
     const result = await input
       .runner({
         command: sandbox.command,
@@ -342,7 +350,8 @@ export async function runGjcReviewSession(input: GjcReviewSessionInput): Promise
     if (safeToCleanup) {
       // A failed listener close is not proof that its admitted handlers ended.
       const handoffState = await handoff?.close().catch(() => undefined);
-      if (producerEnded && handoffState !== undefined) {
+      if (!dispatchAttempted && handoffState === "empty") input.diagnostics?.closeBeforeLocalLaunch?.();
+      else if (producerEnded && handoffState !== undefined) {
         if (exitedWithoutResult && handoffState === "empty") input.diagnostics?.closeWithoutResult?.();
         else if (handoffState !== "retained") input.diagnostics?.closeUnknownResult?.();
       } else if (exitedWithoutResult && handoffState === "empty") input.diagnostics?.closeWithoutResult?.();

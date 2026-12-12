@@ -16,6 +16,8 @@ In **Overview → Manage workers**, turn off the worker's admission switch first
 
 The worker card displays each operation's per-attempt status: `checking` is still being reconciled, `excluded` was not requeued (for example, the attempt changed or a result/publication owns it), and `requeued` means the job was returned to the queue. Checking can remain unresolved; it is not a successful requeue. Recovery is durable and requires the relevant termination and result evidence, not merely a lost connection or claim. Requeued does not mean immediately assigned, run, or published; normal scheduling and safeguards still apply. This worker-wide, exact-attempt operation is distinct from ordinary **Retry** on an individual review, which requests a fresh attempt at the PR's current head and refuses queued or running reviews.
 
+An attempt already `checking` is omitted from new confirmations. Until it settles, another review of that PR cannot start, even for a new commit. Preserve the original worker and its journal; reconnect that worker to reconcile the exact attempt. If termination evidence is permanently lost, the PR can remain blocked indefinitely. Neither a replacement worker nor a retry acknowledgement proves termination.
+
 Stop and requeue requires Web Locks (HTTPS or localhost). Without them you can still inspect operation history. If the worker card reports `result_unknown`, execution has ended but the review is not automatically repeated. Check GitHub before using the [explicit CLI retry](cli.md) for that exact attempt. A disconnected worker without sufficient termination evidence remains `checking` instead.
 
 ## Remote pre-start retries
