@@ -3254,6 +3254,60 @@ test("completed-card dismissal fences same-head request epochs and preserves exa
   }
 });
 
+for (const hideBeforeMerge of [false, true]) {
+  test(`completed hide ${hideBeforeMerge ? "before" : "after"} a same-identity merge cannot hide merged evidence`, () => {
+    const { database, repositories } = fixture(false);
+    try {
+      const number = 354;
+      const sha = head("8");
+      const requestEpoch = "2026-08-20T00:00:00.000Z";
+      const submittedAt = "2026-08-21T00:00:00.000Z";
+      repositories.upsertReviewRequest({
+        requestAuthority: "assignment",
+        repositoryId: repository.id,
+        pullRequestNumber: number,
+        headSha: sha,
+        source: "webhook",
+        requestedAt: requestEpoch,
+      });
+      const snapshot = {
+        repositoryId: repository.id,
+        pullRequestNumber: number,
+        headSha: sha,
+        reviewState: "CHANGES_REQUESTED" as const,
+        requestEpoch,
+        submittedAt,
+      };
+      repositories.recordCompletedReviewSnapshot({ ...snapshot, status: "RESOLVED" });
+      const card = cards(repositories).find((item) => item.kind === "COMPLETED" && item.pullRequestNumber === number);
+      if (!card || card.kind !== "COMPLETED") throw new Error("expected completed card");
+      expect(card.dismissalEpoch).toBe(requestEpoch);
+      const hide = () =>
+        repositories.dismissCompletedCard(repository.id, number, sha, submittedAt, card.dismissalEpoch);
+      if (hideBeforeMerge) {
+        expect(hide()).toBe("dismissed");
+        expect(hide()).toBe("dismissed");
+        expect(cards(repositories).filter((item) => item.pullRequestNumber === number)).toEqual([]);
+      }
+      repositories.recordCompletedReviewSnapshot({ ...snapshot, status: "MERGED" });
+      expect(hide()).toBe("conflict");
+      expect(cards(repositories).filter((item) => item.pullRequestNumber === number)).toMatchObject([
+        { kind: "COMPLETED", lane: "Inactive", tag: "MERGED WITHOUT FIX", headSha: sha, submittedAt },
+      ]);
+      expect(
+        repositories.dashboardStatus().completedReviews.filter((item) => item.pullRequestNumber === number),
+      ).toMatchObject([{ tag: "MERGED WITHOUT FIX", headSha: sha, submittedAt }]);
+      expect(repositories.dismissMergedCompletedReview(repository.id, number, sha)).toBe("dismissed");
+      expect(repositories.dismissMergedCompletedReview(repository.id, number, sha)).toBe("dismissed");
+      expect(cards(repositories).filter((item) => item.pullRequestNumber === number)).toEqual([]);
+      // Even after explicit merged dismissal, the historical snapshot cannot authorize a stale completed hide.
+      expect(hide()).toBe("conflict");
+    } finally {
+      database.close();
+    }
+  });
+}
+
 test("completed-card dismissal rejects a stale same-head completion identity", () => {
   const { database, repositories } = fixture(false);
   try {

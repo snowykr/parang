@@ -4053,7 +4053,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           const stop = activeStops.find((candidate) => candidate.jobId === card.jobId);
           if (stop !== undefined && dismissedStops.has(stop.stopToken)) return false;
         }
-        if (card.kind !== "COMPLETED") return true;
+        if (card.kind !== "COMPLETED" || card.lane !== "Completed") return true;
         const dismissal = completedDismissals.find(
           (candidate) =>
             candidate.repository_id === card.repositoryId &&
@@ -5269,7 +5269,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         },
         []
       >(`SELECT current.repository_id, current.pull_request_number, repositories.owner, repositories.name, repositories.github_host, current.head_sha, current.status, current.review_state, current.submitted_at,
-      EXISTS (
+      current.status = 'RESOLVED' AND EXISTS (
         SELECT 1 FROM completed_review_card_dismissals AS dismissed
         WHERE dismissed.repository_id = current.repository_id
           AND dismissed.pull_request_number = current.pull_request_number
@@ -6042,10 +6042,11 @@ export class RepositoryWork extends RepositoryLifecycle {
       );
       const projectedCurrent = projected.find((card) => card.headSha.toLowerCase() === headSha.toLowerCase());
       const snapshotCurrent = this.database.sqlite
-        .query<{ head_sha: string; submitted_at: string }, [string, number, string]>(
-          "SELECT head_sha, submitted_at FROM completed_review_snapshots WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?) AND status IN ('RESOLVED','MERGED') AND submitted_at IS NOT NULL ORDER BY rowid DESC LIMIT 1",
+        .query<{ head_sha: string; submitted_at: string; status: "RESOLVED" | "MERGED" }, [string, number, string]>(
+          "SELECT head_sha, submitted_at, status FROM completed_review_snapshots WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?) AND status IN ('RESOLVED','MERGED') AND submitted_at IS NOT NULL ORDER BY rowid DESC LIMIT 1",
         )
         .get(repositoryId, pullRequestNumber, headSha);
+      if (snapshotCurrent?.status === "MERGED" && snapshotCurrent.submitted_at === submittedAt) return "conflict";
       const current =
         projectedCurrent === undefined
           ? snapshotCurrent === null
