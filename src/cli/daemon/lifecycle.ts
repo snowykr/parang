@@ -1820,6 +1820,9 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                         ...(refreshed.displayCiObservedAt === undefined
                           ? {}
                           : { displayCiObservedAt: refreshed.displayCiObservedAt }),
+                        ...(refreshed.displayCiLifetimeMs === undefined
+                          ? {}
+                          : { displayCiLifetimeMs: refreshed.displayCiLifetimeMs }),
                         ...(refreshed.ciSnapshotCursor === undefined
                           ? {}
                           : { ciSnapshotCursor: refreshed.ciSnapshotCursor }),

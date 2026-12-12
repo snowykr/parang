@@ -350,7 +350,11 @@ test("v113 populated failed CI stays neutral until an independent matching head 
       const expectedRows = {
         ...before,
         repositories: before.repositories!.map((row) => ({ ...row, managed: 1, management_revision: 0 })),
-        ci_snapshots: before.ci_snapshots!.map((row) => ({ ...row, display_ci_observed_at: null })),
+        ci_snapshots: before.ci_snapshots!.map((row) => ({
+          ...row,
+          display_ci_observed_at: null,
+          display_ci_lifetime_ms: null,
+        })),
       };
       expect(rows(upgraded)).toEqual(expectedRows);
       expect(upgraded.sqlite.query("SELECT * FROM dashboard_current_heads").all()).toEqual([]);
@@ -1996,6 +2000,7 @@ test("v83 preserves legacy CI evidence without attributing the current repositor
         ci_approval_waiting: 0,
         failed_checks_json: null,
         display_ci_observed_at: null,
+        display_ci_lifetime_ms: null,
       });
       const repositories = new Repositories(migrated);
       repositories.upsertReviewRequest({
@@ -2083,6 +2088,7 @@ test("v102 adds a display-only CI approval flag that existing CI snapshots read 
           ci_approval_waiting: 0,
           failed_checks_json: null,
           display_ci_observed_at: null,
+          display_ci_lifetime_ms: null,
         })),
       );
       const repositories = new Repositories(migrated);

@@ -2085,6 +2085,7 @@ for (const scheduling of ["disabled", "removed"] as const) {
           ci_approval_waiting: 0,
           failed_checks_json: null,
           display_ci_observed_at: null,
+          display_ci_lifetime_ms: null,
         }));
         expect(database.sqlite.query("SELECT * FROM ci_snapshots ORDER BY rowid").all()).toEqual(ciMigrated);
         expect(database.sqlite.query("SELECT * FROM review_description_snapshots").all()).toEqual(descriptionsBefore);

@@ -10,6 +10,7 @@ import {
   startDaemonLifecycle,
 } from "../src/cli/daemon/lifecycle.js";
 import { createDashboardControls, createReviewIngress } from "../src/cli/daemon/run.js";
+import { sha256Hex } from "../src/contracts/canonical.js";
 import type { GhGateway } from "../src/github-user/gh-gateway.js";
 import {
   CoherentPullRequestObservationError,
@@ -25,6 +26,7 @@ import {
   WAITING_MERGEABILITY_POLL_CYCLE_SIZE,
 } from "../src/storage/repository-types.js";
 import { processCiObservation } from "../src/workers/ci-gate.js";
+import { createDashboardApp } from "./fixtures/dashboard-app.js";
 
 // The daemon's default poll interval (`PARANG_POLL_INTERVAL_MS` in src/cli/daemon/run.ts),
 // which is also the cadence of its reconciliation passes.
@@ -88,26 +90,39 @@ async function conflictingRequestFixture(databasePath = ":memory:") {
     requestAuthority: "assignment",
   });
   let duringRead = () => {};
+  let duringGet = () => {};
   let mergeable = pullRequest.mergeable;
   let failure: Error | undefined;
   let checksFailure: Error | undefined;
   let readTakesMs = 0;
   let base = baseSha;
+  let failedCi = false;
+  let ciReads = 0;
   const gateway = {
     verifyUser: async () => ({ id: "101", login: "reviewer" }),
     getPullRequest: async () => {
+      duringGet();
       if (failure) throw failure;
       return { ...pullRequest, baseRefOid: base, mergeable };
     },
     getPullRequestReviewRequests: async () => [{ login: "reviewer", requestedAt: requestEpoch }],
     getPullRequestReviews: async () => [],
     getCoherentPullRequestObservation: async () => {
+      ciReads += 1;
       duringRead();
       if (failure) throw failure;
       if (checksFailure) throw checksFailure;
       return {
         pullRequest: { ...pullRequest, baseRefOid: base, mergeable },
-        checks: [{ name: "CI", state: "PENDING", bucket: "pending", running: false, link: null }],
+        checks: [
+          {
+            name: "CI",
+            state: failedCi ? "FAILURE" : "PENDING",
+            bucket: failedCi ? "fail" : "pending",
+            running: false,
+            link: null,
+          },
+        ],
         description: createDescriptionObservationV1(pullRequest),
         // The read's answer about the conflict, as old as the read took when it reaches the pass.
         mergeabilityObservedAt: new Date(Date.now() - readTakesMs).toISOString(),
@@ -129,6 +144,48 @@ async function conflictingRequestFixture(databasePath = ":memory:") {
     repositories,
     runtime,
     cardKind,
+    ciReads: () => ciReads,
+    failCi: () => {
+      failedCi = true;
+      mergeable = "MERGEABLE";
+    },
+    queue: () => {
+      const description = createDescriptionObservationV1(pullRequest);
+      repositories.insertOrGetReviewDescriptionSnapshot({
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha,
+        baseSha,
+        observedDescriptionDigest: description.observedDescriptionDigest,
+        projectionDigest: description.projection.projectionDigest,
+        projection: description.projection,
+      });
+      const identity = {
+        baseSha,
+        reviewConfigId: repository.reviewConfigId,
+        policyDigest: repository.policyDigest,
+        requestEpoch,
+        ciFingerprint: sha256Hex("admitted-ci"),
+        observedDescriptionDigest: description.observedDescriptionDigest,
+        projectionDigest: description.projection.projectionDigest,
+      };
+      const job = repositories.recordCiAndEnqueue(
+        repository.id,
+        7,
+        headSha,
+        "PASSED",
+        undefined,
+        identity,
+        false,
+        false,
+        17,
+        identity.ciFingerprint,
+        identity,
+        "assignment",
+      );
+      if (!job) throw new Error("expected queued job");
+      return job;
+    },
     /** One CI read of the requested head stored as a pass stores it, outside any lifecycle. */
     readCi: async () => {
       const observation = await runtime.refreshCi(repository, 7, headSha);
@@ -138,6 +195,9 @@ async function conflictingRequestFixture(databasePath = ":memory:") {
     /** Runs `callback` while a pass is reading the pull request from GitHub, before it stores the result. */
     duringRead: (callback: () => void) => {
       duringRead = callback;
+    },
+    duringGet: (callback: () => void) => {
+      duringGet = callback;
     },
     /** The conflict is resolved on GitHub: every later read reports the pull request as mergeable. */
     resolveConflict: () => {
@@ -217,6 +277,174 @@ async function conflictingRequestFixture(databasePath = ":memory:") {
       staleReason: "not_resolved",
     }),
   };
+}
+
+for (const hasJob of [false, true]) {
+  test(`failed CI stays inactive across routine backed-off polls and a failed GET (queued job=${hasJob})`, async () => {
+    const start = Date.parse("2026-12-05T00:00:00.000Z");
+    setSystemTime(start);
+    const fixture = await conflictingRequestFixture();
+    if (hasJob) fixture.queue();
+    fixture.failCi();
+    await fixture.readCi();
+    const app = await createDashboardApp();
+    const card = () => fixture.repositories.dashboardStatus().cards.find((value) => value.pullRequestNumber === 7);
+    const expectFailed = () => {
+      const status = fixture.repositories.dashboardStatus();
+      expect(status.cards.filter((value) => value.pullRequestNumber === 7)).toHaveLength(1);
+      expect(card()).toMatchObject(
+        hasJob
+          ? {
+              kind: "QUEUED",
+              lane: "Inactive",
+              ciObservation: { status: "FAILED", running: false, policyCurrent: true, requirePassedCi: true },
+            }
+          : { kind: "CI_BLOCKED", lane: "Inactive", ciStatus: "FAILED" },
+      );
+      app.client.drawCards(status);
+      const element = app.document
+        .querySelector('#board a.pr-link[href="https://github.com/acme/widget/pull/7"]')
+        ?.closest(".card");
+      expect(element?.closest(".lane")?.querySelector("h3")?.textContent).toBe("Inactive");
+      expect(element?.querySelector(".badge")?.textContent).toBe("CI failed");
+    };
+    expectFailed();
+    const originalInterval = globalThis.setInterval;
+    let tick: (() => void) | undefined;
+    globalThis.setInterval = ((...args: Parameters<typeof setInterval>) => {
+      if (args[1] === DEFAULT_POLL_INTERVAL_MS) tick = () => args[0]();
+      return originalInterval(...args);
+    }) as typeof setInterval;
+    let daemon: ReturnType<typeof startDaemonLifecycle>;
+    try {
+      daemon = fixture.startDaemon();
+    } finally {
+      globalThis.setInterval = originalInterval;
+    }
+    try {
+      await daemon.startupReady;
+      expect(tick).toBeDefined();
+      expectFailed();
+      const readsAtStartup = fixture.ciReads();
+      const whileReading: unknown[] = [];
+      fixture.duringRead(() => {
+        whileReading.push(card());
+      });
+      fixture.duringGet(() => {
+        whileReading.push(card());
+      });
+      const readCounts: number[] = [];
+      for (let pass = 1; pass <= 12; pass++) {
+        setSystemTime(start + pass * DEFAULT_POLL_INTERVAL_MS);
+        expectFailed();
+        tick!();
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+        expectFailed();
+        readCounts.push(fixture.ciReads() - readsAtStartup);
+      }
+      // Startup made the second identical observation; the routine path retries at
+      // the five-cadence cutoff, not on every poll or an operator's forced refresh.
+      expect(readsAtStartup).toBe(2);
+      expect(readCounts).toEqual([0, 0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 2]);
+      expect(whileReading.length).toBeGreaterThan(0);
+      for (const value of whileReading)
+        expect(value).toMatchObject(
+          hasJob
+            ? {
+                kind: "QUEUED",
+                lane: "Inactive",
+                ciObservation: { status: "FAILED", running: false, policyCurrent: true, requirePassedCi: true },
+              }
+            : { kind: "CI_BLOCKED", lane: "Inactive", ciStatus: "FAILED" },
+        );
+      fixture.failReads(new Error("GET failed"));
+      // Continue normal polls until the next CI GET actually fails; no synthetic success is inserted.
+      const beforeFailure = fixture.ciReads();
+      for (let pass = 13; pass <= 19; pass++) {
+        setSystemTime(start + pass * DEFAULT_POLL_INTERVAL_MS);
+        expectFailed();
+        tick!();
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+        expectFailed();
+        if (fixture.ciReads() > beforeFailure) break;
+      }
+      expect(fixture.ciReads()).toBeGreaterThan(beforeFailure);
+      for (const value of whileReading)
+        expect(value).toMatchObject(
+          hasJob
+            ? {
+                kind: "QUEUED",
+                lane: "Inactive",
+                ciObservation: { status: "FAILED", running: false, policyCurrent: true, requirePassedCi: true },
+              }
+            : { kind: "CI_BLOCKED", lane: "Inactive", ciStatus: "FAILED" },
+        );
+      setSystemTime(start + 24 * 60 * 60_000);
+      expect(card()).not.toMatchObject(
+        hasJob ? { ciObservation: { status: "FAILED" } } : { kind: "CI_BLOCKED", ciStatus: "FAILED" },
+      );
+    } finally {
+      await daemon();
+    }
+  });
+
+  test(`failed GET and same-head pending/request writes retain a stamped conflict until expiry (queued job=${hasJob})`, async () => {
+    const start = Date.parse("2026-12-05T00:00:00.000Z");
+    setSystemTime(start);
+    const fixture = await conflictingRequestFixture();
+    if (hasJob) fixture.queue();
+    const authority = fixture.repositories.captureWaitingMergeabilityAuthority(repository.id, 7, headSha);
+    if (!authority) throw new Error("expected waiting display authority");
+    await fixture.runtime.refreshWaitingMergeability!(repository, authority, 4 * DEFAULT_POLL_INTERVAL_MS);
+    expect(fixture.cardKind()).toBe("CONFLICTING");
+    const stamp = fixture.stored();
+    expect(stamp?.observed_at).toBeTruthy();
+    const during: (string | undefined)[] = [];
+    fixture.duringGet(() => during.push(fixture.cardKind()));
+    const countPending = () =>
+      fixture.database.sqlite
+        .query<{ count: number }, []>(
+          "SELECT COUNT(*) AS count FROM ci_snapshots WHERE repository_id = 'repo-1' AND pull_request_number = 7 AND status = 'PENDING'",
+        )
+        .get()!.count;
+    const beforeFailure = countPending();
+    fixture.failReads(new Error("GET failed before head"));
+    await expect(fixture.runtime.refreshCi(repository, 7, headSha)).rejects.toThrow("GET failed before head");
+    expect(during).toEqual(["CONFLICTING"]);
+    if (hasJob) expect(countPending()).toBeGreaterThan(beforeFailure);
+    expect(fixture.cardKind()).toBe("CONFLICTING");
+    fixture.repositories.recordCiSnapshot(
+      repository.id,
+      7,
+      headSha,
+      "PENDING",
+      undefined,
+      false,
+      sha256Hex("pending"),
+      {
+        reviewConfigId: repository.reviewConfigId,
+        policyDigest: repository.policyDigest,
+      },
+    );
+    expect(fixture.cardKind()).toBe("CONFLICTING");
+    fixture.repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha,
+      source: "poll",
+      requestedAt: requestEpoch,
+      requestEpoch,
+      requestAuthority: "assignment",
+    });
+    expect(fixture.cardKind()).toBe("CONFLICTING");
+    expect(fixture.stored()?.expires_at).toBe(stamp?.expires_at);
+    const expiresAt =
+      stamp!.expires_at === null
+        ? Date.parse(stamp!.observed_at!) + WAITING_MERGEABILITY_MAX_AGE_MS
+        : Date.parse(stamp!.expires_at);
+    setSystemTime(expiresAt + 1);
+    expect(fixture.cardKind()).not.toBe("CONFLICTING");
+  });
 }
 
 test("a pull request that conflicts on every read keeps its CONFLICTING tag from one default-interval pass to the next", async () => {

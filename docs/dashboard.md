@@ -34,6 +34,8 @@ A conflict the daemon has committed stays on the card for four of its poll inter
 
 A waiting card appears in **Inactive** with a CI failure badge when passing CI is required and a current, policy-matching observation for its head shows settled failed or cancelled CI. This is a CI gate result, not a failed review attempt. Pending or running CI, optional CI, manual CI bypass, and unknown or stale observations do not qualify. The card projection does not change admission or the underlying job: a queued job remains `QUEUED`. The queue-depth metric counts unclaimed jobs, not cards in the **Queued** lane, so it can include jobs projected in **Inactive**.
 
+For daemon polls, the confirmed head and the CI observation each expire after eight poll intervals (16 minutes by default). This covers the five-interval backoff for unchanged failures. An inconclusive read does not renew either timestamp, and a confirmed change of head invalidates the old badge immediately. Observations without a recorded cadence use a two-minute limit.
+
 ## CI approval waiting
 
 A requested PR whose workflows GitHub holds for maintainer approval, with no check completed yet and no higher-precedence state such as a current conflict, stays in **Queued** with the white **REVIEW REQUESTED** styling but is tagged **CI APPROVAL WAITING**, even while another check is pending; review admission still waits for CI as before.

@@ -221,9 +221,9 @@ function isWaitingMergeabilityCard(card: DashboardCard): card is WaitingMergeabi
   );
 }
 
-function mergeabilityDisplayFresh(observedAt: string, at: number): boolean {
+function displayEvidenceFresh(observedAt: string, at: number, lifetimeMs = WAITING_MERGEABILITY_MAX_AGE_MS): boolean {
   const age = at - Date.parse(observedAt);
-  return Number.isFinite(age) && age >= 0 && age < WAITING_MERGEABILITY_MAX_AGE_MS;
+  return Number.isFinite(age) && age >= 0 && age < lifetimeMs;
 }
 
 /**
@@ -235,7 +235,7 @@ function mergeabilityDisplayCurrent(
   at: number,
 ): boolean {
   if (display.observed_at === null) return false;
-  if (display.expires_at === null) return mergeabilityDisplayFresh(display.observed_at, at);
+  if (display.expires_at === null) return displayEvidenceFresh(display.observed_at, at);
   return at >= Date.parse(display.observed_at) && at < Date.parse(display.expires_at);
 }
 
@@ -463,6 +463,7 @@ type DashboardCurrentCiRow = {
   ci_approval_waiting: number;
   observed_at: string;
   display_ci_observed_at: string;
+  display_ci_lifetime_ms: number | null;
   changed_at: string | null;
   authorization_fingerprint: string | null;
   review_config_id: string | null;
@@ -586,6 +587,7 @@ type ActiveOperatorStop = {
 /** Authenticated exact-head observation used only by the edited lifecycle admission. */
 export interface AutomaticDescriptionEditAdmission {
   readonly displayCiObservedAt?: string;
+  readonly displayCiLifetimeMs?: number;
   /** Latest PR-wide CI row captured before refresh; null explicitly means no row. */
   readonly ciSnapshotCursor?: string | null;
   readonly repositoryId: string;
@@ -643,6 +645,7 @@ export interface CiObservationAdmissionInput {
     readonly reviewConfigId?: string;
     readonly policyDigest?: string;
     readonly displayCiObservedAt?: string;
+    readonly displayCiLifetimeMs?: number;
   };
   readonly descriptionSnapshot?: ReviewDescriptionSnapshotInput;
   /** With status CANCELLED: what completed-review discovery records for the closed or merged pull request. */
@@ -1198,16 +1201,14 @@ export class RepositoryWork extends RepositoryLifecycle {
             { generation: number },
             [string, number, string, number | null, number | null]
           >(`INSERT INTO dashboard_current_heads
-        (repository_id, pull_request_number, generation, fence_nonce)
-        SELECT ?, ?, 1, ? WHERE ? IS NULL OR EXISTS (
+        (repository_id, pull_request_number, generation, captured_generation, fence_nonce)
+        SELECT ?, ?, 1, 1, ? WHERE ? IS NULL OR EXISTS (
           SELECT 1 FROM repositories WHERE id = ?1 AND managed = 1 AND management_revision = ?
         )
         ON CONFLICT (repository_id, pull_request_number) DO UPDATE SET
-          -- A pending poll cannot refresh CI evidence. A separately stamped
-          -- conflict remains valid until expiry or positive head invalidation.
-          confirmed_at = NULL,
           committed_generation = CASE WHEN committed_generation = generation AND head_sha IS NOT NULL AND fence_nonce = excluded.fence_nonce
             THEN generation + 1 ELSE committed_generation END,
+          captured_generation = generation + 1,
           generation = generation + 1, fence_nonce = excluded.fence_nonce
         RETURNING generation`)
           .get(repositoryId, pullRequestNumber, fenceNonce, managementRevision ?? null, managementRevision ?? null)
@@ -1215,7 +1216,7 @@ export class RepositoryWork extends RepositoryLifecycle {
     );
   }
 
-  /** Commit only while no later read or CI/request authority has intervened. */
+  /** Commit only an uninterrupted read; a stale differing head can only revoke carried evidence. */
   commitDashboardHeadRead(
     repositoryId: string,
     pullRequestNumber: number,
@@ -1226,7 +1227,7 @@ export class RepositoryWork extends RepositoryLifecycle {
     if (!/^[0-9a-f]{40}$/i.test(headSha)) return false;
     const captured = this.database.sqlite
       .query<{ fence_nonce: string | null }, [string, number, number]>(
-        "SELECT fence_nonce FROM dashboard_current_heads WHERE repository_id = ? AND pull_request_number = ? AND generation = ?",
+        "SELECT fence_nonce FROM dashboard_current_heads WHERE repository_id = ? AND pull_request_number = ? AND captured_generation = ?",
       )
       .get(repositoryId, pullRequestNumber, generation);
     if (
@@ -1234,25 +1235,34 @@ export class RepositoryWork extends RepositoryLifecycle {
       readDashboardHeadFence(this.database, repositoryId, pullRequestNumber) !== captured.fence_nonce
     )
       return false;
-    return this.database.withoutBusyWait(
-      () =>
-        this.database.sqlite
-          .query(`UPDATE dashboard_current_heads SET head_sha = ?, confirmed_at = ?, committed_generation = generation
-      WHERE repository_id = ? AND pull_request_number = ? AND generation = ? AND confirmed_at IS NULL
-        AND (? IS NULL OR EXISTS (
-          SELECT 1 FROM repositories WHERE id = dashboard_current_heads.repository_id
-            AND managed = 1 AND management_revision = ?
-        ))`)
-          .run(
-            headSha.toLowerCase(),
-            now(),
-            repositoryId,
-            pullRequestNumber,
-            generation,
-            managementRevision ?? null,
-            managementRevision ?? null,
-          ).changes === 1,
-    );
+    return this.database.withoutBusyWait(() => {
+      const result = this.database.sqlite
+        .query<{ generation: number }, [string, string, string, number, number, number | null, number | null]>(
+          `UPDATE dashboard_current_heads SET
+            confirmed_at = CASE WHEN generation = ?5 THEN ?2
+              WHEN lower(head_sha) != lower(?1) THEN NULL ELSE confirmed_at END,
+            head_sha = CASE WHEN generation = ?5 THEN ?1 ELSE head_sha END,
+            committed_generation = CASE WHEN generation = ?5 THEN generation
+              WHEN lower(head_sha) != lower(?1) THEN -1 ELSE committed_generation END,
+            settled_generation = captured_generation
+          WHERE repository_id = ?3 AND pull_request_number = ?4 AND captured_generation = ?5
+            AND settled_generation != captured_generation
+            AND (?6 IS NULL OR EXISTS (
+              SELECT 1 FROM repositories WHERE id = dashboard_current_heads.repository_id
+                AND managed = 1 AND management_revision = ?7
+            )) RETURNING generation`,
+        )
+        .get(
+          headSha.toLowerCase(),
+          now(),
+          repositoryId,
+          pullRequestNumber,
+          generation,
+          managementRevision ?? null,
+          managementRevision ?? null,
+        );
+      return result?.generation === generation;
+    });
   }
 
   /** Local preflight only; retryOperatorReview rechecks under its write transaction. */
@@ -3075,7 +3085,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       SELECT current.id, current.snapshot_rowid AS rowid, current.repository_id,
       current.pull_request_number, current.head_sha, current.status, current.running, current.ci_approval_waiting,
       current.observed_at, COALESCE(current.display_ci_observed_at, current.observed_at) AS display_ci_observed_at,
-      current.authorization_fingerprint, current.review_config_id, current.policy_digest,
+      current.display_ci_lifetime_ms, current.authorization_fingerprint, current.review_config_id, current.policy_digest,
       (SELECT first.observed_at FROM ci_snapshots AS first
         WHERE first.repository_id = current.repository_id AND first.pull_request_number = current.pull_request_number
           AND first.rowid > current.boundary_rowid
@@ -3086,50 +3096,48 @@ export class RepositoryWork extends RepositoryLifecycle {
     // Only the browser projection uses this evidence; notice and mergeability
     // candidates must continue to use their own authority contracts.
     const displayNow = Date.now();
-    const confirmedHeads = new Map<string, { sha: string; freshForCi: boolean }>(
-      includeMergeability
-        ? this.database.sqlite
-            .query<
-              {
-                repository_id: string;
-                pull_request_number: number;
-                head_sha: string;
-                confirmed_at: string | null;
-                fence_nonce: string;
-              },
-              []
-            >(
-              "SELECT repository_id, pull_request_number, head_sha, confirmed_at, fence_nonce FROM dashboard_current_heads WHERE head_sha IS NOT NULL AND fence_nonce IS NOT NULL AND committed_generation = generation",
-            )
-            .all()
-            .filter(
-              (row) =>
-                readDashboardHeadFence(this.database, row.repository_id, row.pull_request_number) === row.fence_nonce,
-            )
-            .map((row) => [
-              `${row.repository_id}:${row.pull_request_number}`,
-              {
-                sha: row.head_sha,
-                freshForCi: row.confirmed_at !== null && mergeabilityDisplayFresh(row.confirmed_at, displayNow),
-              },
-            ])
-        : [],
-    );
+    const confirmedHeads = new Map<string, { sha: string; freshForCi: boolean } | undefined>();
+    const confirmedHeadFor = (repositoryId: string, number: number) => {
+      if (!includeMergeability) return undefined;
+      const key = `${repositoryId}:${number}`;
+      if (confirmedHeads.has(key)) return confirmedHeads.get(key);
+      const row = this.database.sqlite
+        .query<{ head_sha: string; confirmed_at: string; fence_nonce: string }, [string, number]>(
+          `SELECT head_sha, confirmed_at, fence_nonce FROM dashboard_current_heads
+         WHERE repository_id=? AND pull_request_number=? AND head_sha IS NOT NULL AND confirmed_at IS NOT NULL
+           AND fence_nonce IS NOT NULL AND committed_generation=generation`,
+        )
+        .get(repositoryId, number);
+      const evidence =
+        row && readDashboardHeadFence(this.database, repositoryId, number) === row.fence_nonce
+          ? {
+              sha: row.head_sha,
+              freshForCi: displayEvidenceFresh(
+                row.confirmed_at,
+                displayNow,
+                ciByKey.get(key)?.display_ci_lifetime_ms ?? undefined,
+              ),
+            }
+          : undefined;
+      confirmedHeads.set(key, evidence);
+      return evidence;
+    };
     const displayCi = (
       repositoryId: string,
       pullRequestNumber: number,
       ci: DashboardCurrentCiRow | undefined,
       requirePassedCi = false,
     ) => {
-      const head = confirmedHeads.get(`${repositoryId}:${pullRequestNumber}`);
       if (ci === undefined) return undefined;
+      const head = confirmedHeadFor(repositoryId, pullRequestNumber);
       if (head !== undefined && !sameHead(head.sha, ci.head_sha)) return undefined;
       if (
         includeMergeability &&
         requirePassedCi &&
         ci.running === 0 &&
         (ci.status === "FAILED" || ci.status === "CANCELLED") &&
-        (!head?.freshForCi || !mergeabilityDisplayFresh(ci.display_ci_observed_at, displayNow))
+        (!head?.freshForCi ||
+          !displayEvidenceFresh(ci.display_ci_observed_at, displayNow, ci.display_ci_lifetime_ms ?? undefined))
       )
         return undefined;
       return ci;
@@ -4241,10 +4249,10 @@ export class RepositoryWork extends RepositoryLifecycle {
           ...(repositoryLabel === undefined ? {} : { repositoryLabel }),
         };
         if (!includeMergeability) return decorated;
-        const confirmedHead = confirmedHeads.get(`${decorated.repositoryId}:${decorated.pullRequestNumber}`);
+        const confirmedHead = confirmedHeadFor(decorated.repositoryId, decorated.pullRequestNumber);
         if (!confirmedHead || !sameHead(confirmedHead.sha, decorated.headSha)) return decorated;
         // Conflicts carry their own polling-dependent expiry; only CI uses
-        // the fixed confirmation window.
+        // the lifetime recorded with the current CI observation.
         const shown = this.mergeabilityDisplayCard(decorated);
         if (!confirmedHead.freshForCi) return shown;
         if (shown.kind === "CI_BLOCKED") return { ...shown, lane: "Inactive" as const };
@@ -4525,7 +4533,7 @@ export class RepositoryWork extends RepositoryLifecycle {
   ): "applied" | "stale" {
     return this.database.transaction(() => {
       if (!this.waitingMergeabilityAuthorityMatches(authority)) return "stale";
-      const mergeable = mergeableObservedAt !== undefined && mergeabilityDisplayFresh(mergeableObservedAt, Date.now());
+      const mergeable = mergeableObservedAt !== undefined && displayEvidenceFresh(mergeableObservedAt, Date.now());
       return this.writeWaitingMergeabilityDisplay(
         authority,
         null,
@@ -5859,6 +5867,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       readonly reviewConfigId?: string;
       readonly policyDigest?: string;
       readonly displayCiObservedAt?: string;
+      readonly displayCiLifetimeMs?: number;
     },
     ciApprovalWaiting = false,
     failedCheckNames?: readonly string[],
@@ -5866,7 +5875,7 @@ export class RepositoryWork extends RepositoryLifecycle {
     const id = randomUUID();
     this.database.sqlite
       .query(
-        "INSERT INTO ci_snapshots (id, repository_id, pull_request_number, head_sha, status, observed_at, source_url, running, authorization_fingerprint, review_config_id, policy_digest, ci_approval_waiting, failed_checks_json, display_ci_observed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO ci_snapshots (id, repository_id, pull_request_number, head_sha, status, observed_at, source_url, running, authorization_fingerprint, review_config_id, policy_digest, ci_approval_waiting, failed_checks_json, display_ci_observed_at, display_ci_lifetime_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       )
       .run(
         id,
@@ -5883,6 +5892,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         ciApprovalWaiting ? 1 : 0,
         failedChecksJson(failedCheckNames),
         observationPolicy?.displayCiObservedAt ?? null,
+        observationPolicy?.displayCiLifetimeMs ?? null,
       );
     return id;
   }
@@ -6813,6 +6823,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       readonly reviewConfigId?: string;
       readonly policyDigest?: string;
       readonly displayCiObservedAt?: string;
+      readonly displayCiLifetimeMs?: number;
     },
     requestAuthority?: "assignment" | "auto_self" | "manual",
     ciApprovalWaiting = false,

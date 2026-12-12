@@ -417,6 +417,71 @@ describe("waiting mergeability immutable migration and read-only capture", () =>
 });
 
 describe("dashboard head confirmation freshness and generations", () => {
+  test("inconclusive reads and same-head failure fences preserve confirmed conflict and its timestamp", () =>
+    withClock(() => {
+      const f = fixture();
+      f.queue();
+      f.confirmHead();
+      expect(f.observe(f.capture())).toBe("applied");
+      const confirmation = () =>
+        f.database.sqlite
+          .query<{ confirmed_at: string }, []>(
+            "SELECT confirmed_at FROM dashboard_current_heads WHERE pull_request_number = 7",
+          )
+          .get()!.confirmed_at;
+      const original = confirmation();
+      setSystemTime(clock + 1_000);
+      f.repositories.captureDashboardHeadRead(f.repositoryId, 7);
+      expect(f.card()?.kind).toBe("CONFLICTING");
+      expect(confirmation()).toBe(original);
+      recordCurrentCiSnapshot(f.repositories, f.repositoryId, 7, headSha, "PENDING");
+      f.request();
+      expect(f.card()?.kind).toBe("CONFLICTING");
+      expect(confirmation()).toBe(original);
+      f.confirmHead();
+      expect(confirmation()).not.toBe(original);
+    }));
+
+  test("stale positive reads invalidate a different carried head but never a newer successful read", () =>
+    withClock(() => {
+      const f = fixture();
+      f.request();
+      f.confirmHead();
+      expect(f.observe(f.capture())).toBe("applied");
+      const stale = f.repositories.captureDashboardHeadRead(f.repositoryId, 7);
+      f.request();
+      expect(f.card()?.kind).toBe("CONFLICTING");
+      expect(f.repositories.commitDashboardHeadRead(f.repositoryId, 7, stale, "c".repeat(40))).toBeFalse();
+      expect(f.card()?.lane).toBe("Queued");
+      expect(f.repositories.commitDashboardHeadRead(f.repositoryId, 7, stale, headSha)).toBeFalse();
+      f.confirmHead();
+      expect(f.card()?.kind).toBe("CONFLICTING");
+      const older = f.repositories.captureDashboardHeadRead(f.repositoryId, 7);
+      f.request();
+      const newer = f.repositories.captureDashboardHeadRead(f.repositoryId, 7);
+      expect(f.repositories.commitDashboardHeadRead(f.repositoryId, 7, newer, headSha)).toBeTrue();
+      expect(f.repositories.commitDashboardHeadRead(f.repositoryId, 7, newer, headSha)).toBeFalse();
+      expect(f.repositories.commitDashboardHeadRead(f.repositoryId, 7, older, "c".repeat(40))).toBeFalse();
+      expect(f.card()?.kind).toBe("CONFLICTING");
+    }));
+
+  test("stale same-head success does not refresh confirmation", () =>
+    withClock(() => {
+      const f = fixture();
+      f.request();
+      f.confirmHead();
+      const generation = f.repositories.captureDashboardHeadRead(f.repositoryId, 7);
+      f.request();
+      setSystemTime(clock + 1_000);
+      expect(f.repositories.commitDashboardHeadRead(f.repositoryId, 7, generation, headSha)).toBeFalse();
+      const row = f.database.sqlite
+        .query<{ confirmed_at: string }, []>(
+          "SELECT confirmed_at FROM dashboard_current_heads WHERE pull_request_number = 7",
+        )
+        .get();
+      expect(row?.confirmed_at).toBe(new Date(clock).toISOString());
+    }));
+
   test("same-head writes retain only a current confirmation; intervening ABA cannot revive it", () =>
     withClock(() => {
       const f = fixture();

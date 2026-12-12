@@ -486,7 +486,15 @@ async function createProductionRoleRuntime(
               options.repositories.captureDashboardHeadRead(repositoryId, pullRequestNumber, managementRevision, nonce),
             )
           : undefined;
-      if (requireHeadCapture && generation === undefined) throw new DashboardHeadReadNotAdmitted();
+      if (requireHeadCapture && generation === undefined) {
+        if (nonce === undefined && managementRevision !== undefined && (!managementCurrent || managementCurrent()))
+          new StructuredLogger().warn("dashboard head fence unavailable; skipped display read", {
+            component: "completed-review-discovery",
+            repositoryId,
+            pullRequestNumber,
+          });
+        throw new DashboardHeadReadNotAdmitted();
+      }
       const invalidate = () => {
         if (managementRevision === undefined || (managementCurrent && !managementCurrent())) return true;
         return optionalWrite(() =>
@@ -1790,6 +1798,8 @@ async function createProductionRoleRuntime(
           headSha: entry.headSha,
           status: ciStatus(repository, checks),
           displayCiObservedAt,
+          // Two four-poll cycles cover five backoff cadences plus the next read and jitter.
+          ...(lifetimeMs === undefined ? {} : { displayCiLifetimeMs: lifetimeMs * 2 }),
           ciSnapshotCursor: entry.ciSnapshotCursor,
           ...(coherent.ciApprovalWaiting === true ? { ciApprovalWaiting: true as const } : {}),
           running: checks.some((check) => check.running === true),
@@ -1996,6 +2006,7 @@ async function createProductionRoleRuntime(
         headSha,
         status: ciStatus(repository, checks),
         displayCiObservedAt,
+        ...(lifetimeMs === undefined ? {} : { displayCiLifetimeMs: lifetimeMs * 2 }),
         ciSnapshotCursor,
         ...(coherent.ciApprovalWaiting === true ? { ciApprovalWaiting: true as const } : {}),
         running: checks.some((check) => check.running === true),

@@ -4363,6 +4363,7 @@ BEGIN SELECT RAISE(ABORT, 'checkout notice delivery is irreversible'); END;
     version: 115,
     sql: `
 ALTER TABLE ci_snapshots ADD COLUMN display_ci_observed_at TEXT;
+ALTER TABLE ci_snapshots ADD COLUMN display_ci_lifetime_ms INTEGER CHECK (display_ci_lifetime_ms > 0);
 -- Display-only current-head reads. Generation fences both overlapping reads and
 -- intervening CI/request mutations, including a return to an earlier head.
 -- Mutations fence in-flight reads but cannot replace a confirmed current GET.
@@ -4371,6 +4372,8 @@ CREATE TABLE dashboard_current_heads (
   pull_request_number INTEGER NOT NULL CHECK (pull_request_number > 0),
   generation INTEGER NOT NULL DEFAULT 0,
   committed_generation INTEGER NOT NULL DEFAULT 0,
+  captured_generation INTEGER NOT NULL DEFAULT 0,
+  settled_generation INTEGER NOT NULL DEFAULT 0,
   head_sha TEXT,
   confirmed_at TEXT,
   fence_nonce TEXT,
