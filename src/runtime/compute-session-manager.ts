@@ -1298,10 +1298,11 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         if (
           this.isCheckingRequeue(reservation.claimToken) &&
           remote.drainReceipt?.evidence === "not_started" &&
+          remote.resultDigest === null &&
           remote.admissionReceipt === undefined &&
           session.hello.capabilities.includes("operator-unknown-fence-v1")
         ) {
-          await this.cancelUnknown(session, reservation);
+          await this.cancelUnknown(session, reservation, remote.drainReceipt);
         }
         if (
           !this.recordDrain(
@@ -1433,18 +1434,36 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       );
     await this.sendReleases(session);
   }
-  private async cancelUnknown(session: Session, reservation: ComputeReservation): Promise<boolean> {
+  private async cancelUnknown(
+    session: Session,
+    reservation: ComputeReservation,
+    originalDrain?: ReviewAgentDrainReceipt,
+  ): Promise<boolean> {
     const channel = session.channel;
     const hello = session.hello;
     if (
       !channel ||
       !hello ||
       reservation.agentId !== hello.agentId ||
-      reservation.agentIncarnation !== hello.agentIncarnation ||
+      !reservation.agentIncarnation ||
       !reservation.descriptorDigest
     )
       return false;
-    if (this.isCheckingRequeue(reservation.claimToken) && !hello.capabilities.includes("operator-unknown-fence-v1"))
+    const operator = this.isCheckingRequeue(reservation.claimToken);
+    if (operator && !hello.capabilities.includes("operator-unknown-fence-v1")) return false;
+    // A restarted resident may revalidate an existing original no-start fence,
+    // never create one on behalf of its predecessor or settle on this ACK alone.
+    if (
+      reservation.agentIncarnation !== hello.agentIncarnation &&
+      (!operator ||
+        !hello.capabilities.includes("admission-fence-v1") ||
+        originalDrain?.evidence !== "not_started" ||
+        originalDrain.attemptId !== reservation.claimToken ||
+        originalDrain.environmentId !== reservation.environmentId ||
+        originalDrain.agentId !== reservation.agentId ||
+        originalDrain.agentIncarnation !== reservation.agentIncarnation ||
+        originalDrain.descriptorDigest !== reservation.descriptorDigest)
+    )
       return false;
     const identity = {
       attemptId: reservation.claimToken,
@@ -1466,10 +1485,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     const [, message] = await Promise.all([
       channel.send({
         version: 1,
-        type:
-          this.isCheckingRequeue(reservation.claimToken) && hello.capabilities.includes("operator-unknown-fence-v1")
-            ? "operator_cancel_unknown"
-            : "cancel_unknown",
+        type: operator ? "operator_cancel_unknown" : "cancel_unknown",
         ...identity,
       }),
       response,

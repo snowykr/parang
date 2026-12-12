@@ -345,12 +345,27 @@ export function createAgentReviewExecutor(options: {
           )
           .get(identity.attemptId);
         if (existing) {
+          const original = ledger
+            .query(`SELECT 1 FROM agent_execution_owners o
+            JOIN agent_execution_no_start_fences n ON n.attempt_id=o.attempt_id
+            WHERE o.attempt_id=? AND o.environment_id=? AND o.agent_id=? AND o.agent_incarnation=?
+              AND o.descriptor_digest=?
+              AND NOT EXISTS (SELECT 1 FROM controller_worktree_executions_v1 e WHERE e.attempt_id=o.attempt_id)`)
+            .get(
+              identity.attemptId,
+              identity.environmentId,
+              identity.agentId,
+              identity.agentIncarnation,
+              identity.descriptorDigest,
+            );
           ledger.exec("COMMIT");
-          return existing.receipt_json === json ? receipt : null;
+          return original && existing.receipt_json === json ? receipt : null;
         }
         // Known native custody, even drained work, is not a never-admitted attempt.
         if (
           ledger.query("SELECT 1 FROM agent_execution_owners WHERE attempt_id=?").get(identity.attemptId) ||
+          ledger.query("SELECT 1 FROM agent_execution_no_start_fences WHERE attempt_id=?").get(identity.attemptId) ||
+          ledger.query("SELECT 1 FROM agent_operator_unknown_fences WHERE attempt_id=?").get(identity.attemptId) ||
           ledger
             .query("SELECT 1 FROM controller_worktree_executions_v1 WHERE attempt_id=? LIMIT 1")
             .get(identity.attemptId)

@@ -456,6 +456,46 @@ test("admitted and legacy attempts never acquire negative proof", () => {
   }
 });
 
+test("stopped queued admission closes only with exact original intent and no-start receipt", () => {
+  const f = fixture();
+  const d = descriptor();
+  const digest = reviewAttemptDescriptorDigest(d);
+  const receipt = {
+    attemptId: d.attemptId,
+    descriptorDigest: digest,
+    environmentId: d.environmentId,
+    agentId: "agent-1",
+    agentIncarnation: d.agentIncarnation,
+    evidence: "not_started" as const,
+  };
+  try {
+    f.journal.prepare(d, 1, "agent-1");
+    expect(f.journal.fenceStoppedQueuedAdmission(receipt)).toBe(false);
+    f.journal.requestOperatorRequeue(d.attemptId, digest, "agent-1");
+    for (const changed of [
+      { ...receipt, agentId: "other" },
+      { ...receipt, environmentId: "other" },
+      { ...receipt, agentIncarnation: "other" },
+      { ...receipt, evidence: "supervisor_drained" as const },
+    ])
+      expect(f.journal.fenceStoppedQueuedAdmission(changed)).toBe(false);
+    expect(f.journal.isPreparationQueued(d.attemptId, digest, "agent-1")).toBe(true);
+    expect(f.journal.fenceStoppedQueuedAdmission(receipt)).toBe(true);
+    expect(f.journal.isPreparationQueued(d.attemptId, digest, "agent-1")).toBe(true);
+    const reopened = new ReviewAgentJournal(f.path);
+    try {
+      reopened.markDrained(d.attemptId, digest, { notStarted: true }, receipt, true);
+      expect(
+        reopened.reconcile([{ attemptId: d.attemptId, descriptorDigest: digest }]).attempts[0]?.admissionReceipt,
+      ).toMatchObject({ decision: "never_admit", closedNoResult: true });
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    f.cleanup();
+  }
+});
+
 test("queued preparation evidence is exact and ends before native admission", () => {
   const f = fixture();
   const agentId = "agent-1";
@@ -655,6 +695,20 @@ test("operator unknown closure requires its own durable original-owner provenanc
       decision: "never_admit",
       closedNoResult: true,
     });
+    expect(f.journal.operatorCancelUnknown(legacy, () => null, true)).toBeNull();
+    expect(f.journal.operatorCancelUnknown(legacy, () => ({ ...legacy, evidence: "not_started" }), true)).toEqual({
+      ...legacy,
+      evidence: "not_started",
+    });
+    expect(
+      f.journal.operatorCancelUnknown(
+        { ...legacy, attemptId: "absent" },
+        () => {
+          throw new Error("must not create original evidence");
+        },
+        true,
+      ),
+    ).toBeNull();
   } finally {
     f.cleanup();
   }

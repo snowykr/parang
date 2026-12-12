@@ -195,7 +195,9 @@ export class ResidentReviewAgent {
       const entry = this.journal.reconcile([{ attemptId, descriptorDigest: attempt.descriptorDigest }]).attempts[0];
       if (entry?.admissionReceipt?.decision === "never_admit" && !entry.admissionReceipt.closedNoResult) {
         try {
-          const fence = this.options.recoverNoStartFence?.(attempt);
+          const fence = this.journal.isPreparationQueued(attemptId, attempt.descriptorDigest, this.options.agentId)
+            ? this.fenceQueuedPreparation(attempt)
+            : this.options.recoverNoStartFence?.(attempt);
           if (fence && fence.agentId === this.options.agentId) {
             this.recordRecoveredDrain(attempt, fence, true);
             continue;
@@ -206,24 +208,31 @@ export class ResidentReviewAgent {
       }
       if (attempt.state !== "drained") {
         const physicalDrain = this.options.recoverDrainProof?.(attempt);
-        const queuedFence = physicalDrain ? null : this.fenceQueuedPreparation(attempt);
-        const proof = physicalDrain ?? queuedFence;
+        const stoppedQueued = this.journal.isStoppedPreparationQueued(
+          attemptId,
+          attempt.descriptorDigest,
+          this.options.agentId,
+        );
+        const queuedFence = !physicalDrain || stoppedQueued ? this.fenceQueuedPreparation(attempt) : null;
+        const proof = stoppedQueued ? queuedFence : (physicalDrain ?? queuedFence);
         if (proof && proof.agentId === this.options.agentId) {
           // Only the journal contains a classified result. The raw terminal
           // checkpoint predates native exit/schema validation and cannot be
           // promoted to success by a drain receipt (which has no exit status).
+          const closedStoppedQueued = queuedFence !== null && this.journal.fenceStoppedQueuedAdmission(queuedFence);
           this.recordRecoveredDrain(
             attempt,
             proof,
-            queuedFence !== null &&
-              entry?.admissionReceipt?.decision === "never_admit" &&
-              entry.admissionReceipt.agentId === this.options.agentId,
+            closedStoppedQueued ||
+              (queuedFence !== null &&
+                entry?.admissionReceipt?.decision === "never_admit" &&
+                entry.admissionReceipt.agentId === this.options.agentId),
           );
           if (attempt.resultDigest !== null)
             await rm(join(this.options.runtimeRoot, "diagnostics", `${attempt.descriptor.attemptId}.analysis.json`), {
               force: true,
             });
-        } else this.journal.markUnresolved(attempt.descriptor.attemptId, attempt.descriptorDigest);
+        } else if (!stoppedQueued) this.journal.markUnresolved(attempt.descriptor.attemptId, attempt.descriptorDigest);
       }
       this.journal.closeOperatorNoResult(attemptId, attempt.descriptorDigest, this.options.agentId);
     }
@@ -914,7 +923,7 @@ export class ResidentReviewAgent {
         if (
           message.environmentId !== this.options.environmentId ||
           message.agentId !== this.options.agentId ||
-          message.agentIncarnation !== this.options.agentIncarnation
+          (message.agentIncarnation !== this.options.agentIncarnation && message.type !== "operator_cancel_unknown")
         )
           throw new Error("Cancel-unknown is not addressed to the original resident incarnation");
         const { attemptId, descriptorDigest, environmentId, agentId, agentIncarnation } = message;
@@ -923,7 +932,11 @@ export class ResidentReviewAgent {
           message.type === "operator_cancel_unknown"
             ? this.journal.operatorCancelUnknown(
                 identity,
-                (requireExisting) => this.options.operatorCancelUnknown?.(identity, requireExisting) ?? null,
+                (requireExisting) =>
+                  message.agentIncarnation !== this.options.agentIncarnation && !requireExisting
+                    ? null
+                    : (this.options.operatorCancelUnknown?.(identity, requireExisting) ?? null),
+                message.agentIncarnation !== this.options.agentIncarnation,
               )
             : this.journal.cancelUnknown(identity, () => this.options.cancelUnknown?.(identity) ?? null);
         this.send(socket, { version: 1, type: "cancel_unknown_ack", ...identity, drainReceipt });

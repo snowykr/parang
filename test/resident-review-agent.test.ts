@@ -335,6 +335,95 @@ test.skipIf(process.platform !== "linux")(
   },
 );
 
+test.skipIf(process.platform !== "linux")(
+  "restart promotes only explicitly probed original ordinary fence",
+  async () => {
+    const { acquireNativeFileLock } = await import("../src/runtime/native-child-process.js");
+    const { createAgentReviewExecutor } = await import("../src/runtime/agent-review-execution.js");
+    const f = await fixture(async () => {
+      throw new Error("unused");
+    });
+    const lock = await acquireNativeFileLock(join(f.root, "native.lock"), 0);
+    const options = {
+      runtimeRoot: f.runtimeRoot,
+      agentId: "agent-1",
+      agentDir: join(f.root, "provider"),
+      lockFd: lock.fd,
+    };
+    let backend = createAgentReviewExecutor(options);
+    const d = descriptor();
+    const owner = {
+      attemptId: d.attemptId,
+      descriptorDigest: reviewAttemptDescriptorDigest(d),
+      environmentId: d.environmentId,
+      agentId: "agent-1",
+      agentIncarnation: d.agentIncarnation,
+    };
+    const sibling = { ...owner, attemptId: "sibling" };
+    const missing = { ...owner, attemptId: "missing-native" };
+    const partial = { ...owner, attemptId: "partial" };
+    const journal = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
+    const ledger = new Database(join(f.runtimeRoot, "supervisors.sqlite"), { readwrite: true });
+    try {
+      for (const item of [owner, sibling, partial])
+        expect(journal.cancelUnknown(item, () => backend.cancelUnknown(item))).not.toBeNull();
+      journal.cancelUnknown(missing, () => ({ ...missing, evidence: "not_started" }));
+      ledger.query("DELETE FROM agent_execution_no_start_fences WHERE attempt_id=?").run(partial.attemptId);
+      await f.close();
+      backend.close();
+      backend = createAgentReviewExecutor(options);
+      const recovered = await restart(f, {
+        ...backend,
+        capabilities: ["ready", "admission-fence-v1", "operator-requeue-v1", "operator-unknown-fence-v1"],
+      });
+      try {
+        const keys = [owner, sibling, missing, partial].map(({ attemptId, descriptorDigest }) => ({
+          attemptId,
+          descriptorDigest,
+        }));
+        recovered.peer.send({
+          version: 1,
+          type: "reconcile",
+          attempts: keys,
+          admissionFence: true,
+          operatorRequeue: true,
+        });
+        const before = (await recovered.peer.next("reconcile_ack")).attempts;
+        expect(before.every((entry) => entry.admissionReceipt === undefined)).toBe(true);
+        expect(before[0]?.drainReceipt).toEqual({ ...owner, evidence: "not_started" });
+        for (const item of [missing, partial, owner]) {
+          recovered.peer.send({ version: 1, type: "operator_cancel_unknown", ...item });
+          const ack = await recovered.peer.next("cancel_unknown_ack");
+          expect(ack.drainReceipt).toEqual(item === owner ? { ...owner, evidence: "not_started" } : null);
+        }
+        recovered.peer.send({
+          version: 1,
+          type: "reconcile",
+          attempts: keys,
+          admissionFence: true,
+          operatorRequeue: true,
+        });
+        const after = (await recovered.peer.next("reconcile_ack")).attempts;
+        expect(after[0]?.admissionReceipt).toMatchObject({ ...owner, decision: "never_admit", closedNoResult: true });
+        expect(after.slice(1).every((entry) => entry.admissionReceipt === undefined)).toBe(true);
+        expect(
+          ledger.query("SELECT 1 FROM agent_execution_owners WHERE attempt_id=?").get(missing.attemptId),
+        ).toBeNull();
+        expect(
+          ledger.query("SELECT 1 FROM agent_execution_no_start_fences WHERE attempt_id=?").get(partial.attemptId),
+        ).toBeNull();
+      } finally {
+        await recovered.close();
+      }
+    } finally {
+      journal.close();
+      ledger.close();
+      backend.close();
+      lock();
+    }
+  },
+);
+
 test("new incarnation rejects recovered unknown fence with a different owner", async () => {
   const capabilities = ["ready", "admission-fence-v1", "operator-requeue-v1", "operator-unknown-fence-v1"];
   const f = await fixture(
@@ -595,6 +684,99 @@ test("operator stop after admission closes positively not-started execution", as
     admissionReceipt: { decision: "admitted", closedNoResult: true },
   });
 });
+
+test.skipIf(process.platform !== "linux")(
+  "restart closes stopped queued preparation only with intact original native fence",
+  async () => {
+    const { acquireNativeFileLock } = await import("../src/runtime/native-child-process.js");
+    const { createAgentReviewExecutor } = await import("../src/runtime/agent-review-execution.js");
+    for (const mode of [
+      "intact",
+      "native-committed",
+      "journal-fenced",
+      "partial",
+      "wrong-marker",
+      "no-intent",
+    ] as const) {
+      const f = await fixture(async () => {
+        throw new Error("unused");
+      });
+      const lock = await acquireNativeFileLock(join(f.root, "native.lock"), 0);
+      const options = {
+        runtimeRoot: f.runtimeRoot,
+        agentId: "agent-1",
+        agentDir: join(f.root, "provider"),
+        lockFd: lock.fd,
+      };
+      let backend = createAgentReviewExecutor(options);
+      const d = descriptor();
+      const key = { attemptId: d.attemptId, descriptorDigest: reviewAttemptDescriptorDigest(d) };
+      const owner = {
+        ...key,
+        environmentId: d.environmentId,
+        agentId: "agent-1",
+        agentIncarnation: d.agentIncarnation,
+      };
+      const journal = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
+      const db = new Database(join(f.runtimeRoot, "attempts.sqlite"), { readwrite: true });
+      const ledger = new Database(join(f.runtimeRoot, "supervisors.sqlite"), { readwrite: true });
+      try {
+        journal.prepare(d, 1, "agent-1");
+        if (mode === "no-intent") journal.cancel(d.attemptId, key.descriptorDigest);
+        else journal.requestOperatorRequeue(d.attemptId, key.descriptorDigest, "agent-1");
+        if (mode === "wrong-marker")
+          db.query("UPDATE agent_queued_preparations SET agent_id='other' WHERE attempt_id=?").run(d.attemptId);
+        if (mode === "native-committed" || mode === "journal-fenced" || mode === "partial")
+          expect(backend.cancelUnknown(owner)).not.toBeNull();
+        if (mode === "journal-fenced")
+          expect(journal.fenceStoppedQueuedAdmission({ ...owner, evidence: "not_started" })).toBe(true);
+        if (mode === "partial")
+          ledger.query("DELETE FROM agent_execution_no_start_fences WHERE attempt_id=?").run(d.attemptId);
+        await f.close();
+        backend.close();
+        backend = createAgentReviewExecutor(options);
+        const recovered = await restart(f, {
+          ...backend,
+          capabilities: ["ready", "admission-fence-v1", "operator-requeue-v1"],
+        });
+        try {
+          recovered.peer.send({
+            version: 1,
+            type: "reconcile",
+            attempts: [key],
+            admissionFence: true,
+            operatorRequeue: true,
+          });
+          const entry = (await recovered.peer.next("reconcile_ack")).attempts[0]!;
+          if (mode === "intact" || mode === "native-committed" || mode === "journal-fenced") {
+            expect(entry).toMatchObject({
+              state: "drained",
+              drainReceipt: { ...owner, evidence: "not_started" },
+              admissionReceipt: { ...owner, decision: "never_admit", closedNoResult: true },
+            });
+            expect(journal.isPreparationQueued(d.attemptId, key.descriptorDigest, "agent-1")).toBe(false);
+          } else {
+            expect(entry.admissionReceipt?.closedNoResult).not.toBe(true);
+            if (mode === "partial") {
+              expect(journal.isPreparationQueued(d.attemptId, key.descriptorDigest, "agent-1")).toBe(true);
+              expect(
+                ledger.query("SELECT 1 FROM agent_execution_no_start_fences WHERE attempt_id=?").get(d.attemptId),
+              ).toBeNull();
+            }
+          }
+        } finally {
+          await recovered.close();
+        }
+      } finally {
+        journal.close();
+        db.close();
+        ledger.close();
+        backend.close();
+        lock();
+      }
+    }
+  },
+);
 
 test("restart preserves unresolved open admission with not-started drain and operator intent", async () => {
   const f = await fixture(

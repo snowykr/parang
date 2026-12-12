@@ -312,6 +312,48 @@ export class ReviewAgentJournal {
         .get(attemptId, agentId) !== null
     );
   }
+  isStoppedPreparationQueued(attemptId: string, descriptorDigest: string, agentId: string): boolean {
+    const row = this.require(attemptId, descriptorDigest);
+    const descriptor = parseReviewAttemptDescriptor(JSON.parse(row.descriptor_json));
+    return (
+      row.state === "cancelling" &&
+      this.isPreparationQueued(attemptId, descriptorDigest, agentId) &&
+      this.sqlite
+        .query(`SELECT 1 FROM agent_operator_requeue_intents
+        WHERE attempt_id=? AND descriptor_digest=? AND agent_id=? AND agent_incarnation=?`)
+        .get(attemptId, descriptorDigest, agentId, descriptor.agentIncarnation) !== null
+    );
+  }
+  /** Close open admission only while the exact stopped queued preparation still has native no-start proof. */
+  fenceStoppedQueuedAdmission(receipt: ReviewAgentDrainReceipt): boolean {
+    parseReviewAgentDrainReceipt(receipt);
+    return this.transaction(() => {
+      const row = this.require(receipt.attemptId, receipt.descriptorDigest);
+      const descriptor = parseReviewAttemptDescriptor(JSON.parse(row.descriptor_json));
+      if (
+        receipt.evidence !== "not_started" ||
+        row.state !== "cancelling" ||
+        row.result_digest !== null ||
+        receipt.environmentId !== descriptor.environmentId ||
+        receipt.agentIncarnation !== descriptor.agentIncarnation ||
+        !this.sqlite
+          .query("SELECT 1 FROM agent_queued_preparations WHERE attempt_id=? AND agent_id=?")
+          .get(receipt.attemptId, receipt.agentId) ||
+        !this.sqlite
+          .query(`SELECT 1 FROM agent_operator_requeue_intents
+          WHERE attempt_id=? AND descriptor_digest=? AND agent_id=? AND agent_incarnation=?`)
+          .get(receipt.attemptId, receipt.descriptorDigest, receipt.agentId, receipt.agentIncarnation) ||
+        this.sqlite.query("SELECT 1 FROM agent_terminal_unknown_fences WHERE attempt_id=?").get(receipt.attemptId)
+      )
+        return false;
+      return (
+        this.sqlite
+          .query(`UPDATE agent_admission_decisions SET decision='never_admit'
+        WHERE attempt_id=? AND agent_id=? AND decision='open' AND closed_no_result=0`)
+          .run(receipt.attemptId, receipt.agentId).changes === 1
+      );
+    });
+  }
   /** Forget the queued proof durably before invoking anything that can create a native owner. */
   enterPreparation(attemptId: string, descriptorDigest: string, agentId: string): void {
     this.transaction(() => {
@@ -490,6 +532,7 @@ export class ReviewAgentJournal {
   operatorCancelUnknown(
     identity: ReviewAgentCancelUnknownIdentity,
     fenceNative: (requireExisting: boolean) => ReviewAgentDrainReceipt | null,
+    requireOriginal = false,
   ): ReviewAgentDrainReceipt | null {
     parseReviewAgentMessage({ version: 1, type: "operator_cancel_unknown", ...identity });
     return this.transaction(() => {
@@ -504,9 +547,14 @@ export class ReviewAgentJournal {
         .get(identity.attemptId);
       if (existing && canonicalizeJson(existing as unknown as JsonValue) !== json)
         throw new ReviewAgentJournalError("identity_conflict", "Unknown fence conflicts with original identity");
+      if (requireOriginal && !existing) return null;
       if (decision) {
         if (decision.receipt_json !== json)
           throw new ReviewAgentJournalError("identity_conflict", "Operator fence conflicts");
+        if (requireOriginal) {
+          const confirmed = fenceNative(true);
+          if (!confirmed || canonicalizeJson(confirmed as unknown as JsonValue) !== json) return null;
+        }
         return existing;
       }
       const receipt = fenceNative(existing !== null);

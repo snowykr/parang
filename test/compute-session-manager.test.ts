@@ -1595,7 +1595,7 @@ test("live ready session reconciles operator stop after drained ACK without reco
   }
 });
 
-for (const provenance of ["operator", "legacy"] as const) {
+for (const provenance of ["operator", "legacy", "legacy after resident restart"] as const) {
   test.skipIf(process.platform !== "linux")(
     `operator unknown fence reconnect checks provenance: ${provenance}`,
     async () => {
@@ -1615,7 +1615,7 @@ for (const provenance of ["operator", "legacy"] as const) {
         "operator-requeue-v1",
         "operator-unknown-fence-v1",
       ];
-      const resident = new ResidentReviewAgent({
+      let resident = new ResidentReviewAgent({
         runtimeRoot: join(root, "agent"),
         environmentId: "remote",
         agentId: "agent",
@@ -1640,7 +1640,7 @@ for (const provenance of ["operator", "legacy"] as const) {
         lockFd: lock.fd,
       });
       Object.assign(resident.options, backend);
-      if (provenance === "legacy") {
+      if (provenance !== "operator") {
         const identity = {
           attemptId: "attempt",
           descriptorDigest,
@@ -1653,6 +1653,11 @@ for (const provenance of ["operator", "legacy"] as const) {
           expect(journal.cancelUnknown(identity, () => backend.cancelUnknown(identity))).not.toBeNull();
         } finally {
           journal.close();
+        }
+        if (provenance === "legacy after resident restart") {
+          await resident.close();
+          resident = new ResidentReviewAgent({ ...resident.options, agentIncarnation: "restarted" });
+          await resident.listen();
         }
       }
       const socket = connect(resident.socketPath);
@@ -1668,7 +1673,7 @@ for (const provenance of ["operator", "legacy"] as const) {
       });
       const create = () =>
         fixture({
-          hello: { ...hello, capabilities },
+          hello: { ...hello, capabilities, agentIncarnation: resident.options.agentIncarnation },
           options: {
             ...controllerCallbacks(repositories),
             listCheckingEnvironmentRequeues: (limit, after) =>
@@ -1689,7 +1694,15 @@ for (const provenance of ["operator", "legacy"] as const) {
         controller = create();
         await controller.manager.poll();
         await until(() => emitted.some((frame) => frame.type === "cancel_unknown_ack"));
-        expect(controller.transports[0]!.messages.some((frame) => frame.type === "operator_cancel_unknown")).toBeTrue();
+        expect(
+          controller.transports[0]!.messages.find((frame) => frame.type === "operator_cancel_unknown"),
+        ).toMatchObject({
+          attemptId: "attempt",
+          descriptorDigest,
+          agentIncarnation: "incarnation",
+          agentId: "agent",
+          environmentId: "remote",
+        });
         expect(repositories.getEnvironmentRequeue("op")?.items[0]?.state).toBe("checking");
         await controller.manager.stop();
         database.close();
