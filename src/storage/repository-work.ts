@@ -2997,7 +2997,7 @@ export class RepositoryWork extends RepositoryLifecycle {
               AND lower(other.head_sha)=lower(h.head_sha) AND other.claim_token<>h.claim_token)
           AND NOT EXISTS (SELECT 1 FROM review_runs newer JOIN review_jobs executed ON executed.id=newer.job_id
             WHERE executed.repository_id=owner.repository_id AND executed.pull_request_number=owner.pull_request_number
-              AND newer.rowid>r.rowid)
+              AND lower(executed.head_sha)=lower(h.head_sha) AND newer.rowid>r.rowid)
           AND NOT EXISTS (SELECT 1 FROM review_jobs other
             WHERE other.repository_id=owner.repository_id AND other.pull_request_number=owner.pull_request_number
               AND other.id<>owner.id AND (other.state='RUNNING'
@@ -3018,11 +3018,14 @@ export class RepositoryWork extends RepositoryLifecycle {
         return { outcome: "blocked_stale" };
       }
     }
-    // Published: the newest attempt completed, or the pull request's current
-    // formal review answers it - the same exact-head evidence that keeps a
-    // queued job from being claimed.
+    // For an unknown-result acknowledgement, publication must be checked against
+    // the held head, not a newer attempt on another head. Ordinary retries use
+    // the newest attempt as before.
     const attempt = this.database.sqlite
-      .query<{ state: JobState; head_sha: string; completion_code: string | null; answered: number }, [string, number]>(
+      .query<
+        { state: JobState; head_sha: string; completion_code: string | null; answered: number },
+        [string | null, string, number]
+      >(
         `SELECT attempt.state, attempt.head_sha, attempt.completion_code, EXISTS (
             SELECT 1 FROM completed_review_snapshots AS completed
             WHERE completed.repository_id = attempt.repository_id
@@ -3049,9 +3052,9 @@ export class RepositoryWork extends RepositoryLifecycle {
                   )))
           ) AS answered
          FROM review_jobs AS attempt
-         WHERE attempt.rowid = ${newestAttemptRowid("?", "?")}`,
+         WHERE attempt.rowid = COALESCE((SELECT rowid FROM review_jobs WHERE id = ?), ${newestAttemptRowid("?", "?")})`,
       )
-      .get(job.repository_id, job.pull_request_number);
+      .get(unknownResult === undefined ? null : jobId, job.repository_id, job.pull_request_number);
     if (attempt === null || attempt === undefined) return { outcome: "not_found" };
     if (attempt.state === "COMPLETED" || attempt.answered === 1) return { outcome: "blocked_publication_committed" };
     // The restored database does not know of the review published before the

@@ -336,7 +336,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
               (row) =>
                 this.awaitingDrainInventory.has(row.claimToken) &&
                 environmentIds.has(row.environmentId) &&
-                this.needsDrainInventory(row),
+                (this.isCheckingRequeue(row.claimToken) || this.needsDrainInventory(row)),
             )
             .map(({ claimToken }) => claimToken),
         );
@@ -1703,7 +1703,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       if (
         session.hello.capabilities.includes("admission-fence-v1") &&
         message.drainReceipt &&
-        this.needsDrainInventory(reservation) &&
+        (this.isCheckingRequeue(reservation.claimToken) || this.needsDrainInventory(reservation)) &&
         reservation.state !== "RELEASED"
       ) {
         // Keep custody durable across a controller restart until reconciliation

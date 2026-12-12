@@ -2527,7 +2527,128 @@ for (const mode of ["unknown result", "pre-worktree recovery"] as const)
     }
   });
 
-test("acknowledging a current distinct-head hold preserves an older hold and rejects newer execution", () => {
+for (const bOutcome of ["cancelled", "completed", "same-head newer"] as const)
+  test(`unknown A can be acknowledged after B ${bOutcome} only without newer A execution`, () => {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      setLocalLaneLimit(repositories, 1);
+      repositories.upsertRepository({ ...repository, enabled: true, githubHost: "github.com", requirePassedCi: false });
+      const headA = "a".repeat(40);
+      const headB = "c".repeat(40);
+      const admitted = repositories.recordCiAndEnqueue(repository.id, 7, headA, "PASSED", undefined, reviewIdentity);
+      const a = repositories.claimNextReviewJob();
+      if (!admitted || !a?.claimToken || !a.evidenceEpoch) throw new Error("expected A claim");
+      const token = a.claimToken;
+      expect(repositories.registerLocalCommandCustody(a.id, token)).toBeTrue();
+      expect(repositories.openLocalResultHandoff(a.id, token)).toBeTrue();
+      const command = repositories.beginLocalCommandCustody(a.id, token);
+      const custody = {
+        workspaceRoot: "/tmp/unknown-return-a",
+        checkoutName: "checkout",
+        jobId: a.id,
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha: headA,
+        baseSha: a.baseSha,
+        markerDigest: "a".repeat(64),
+        claimToken: token,
+        evidenceEpoch: a.evidenceEpoch,
+      };
+      repositories.controllerWorktrees.reserve(custody);
+      const execution = repositories.controllerWorktrees.beginExecution(custody);
+      database.sqlite.query("UPDATE compute_environments SET enabled=0,revision=revision+1 WHERE id='local'").run();
+      const target = { jobId: a.id, attempt: 1, pullRequestNumber: 7 };
+      repositories.beginEnvironmentRequeue(
+        "unknown-return-a",
+        "local",
+        repositories.computeEnvironments.get("local")!.revision,
+        [target],
+      );
+      expect(repositories.closeLocalCommandCustody(a.id, token)).toBeTrue();
+      database.sqlite.query("UPDATE local_command_executions_v1 SET state='DRAINED' WHERE id=?").run(command);
+      database.sqlite.query("UPDATE controller_worktree_executions_v1 SET state='DRAINED' WHERE id=?").run(execution);
+      expect(repositories.closeLocalResultUnknown(a.id, token)).toBeTrue();
+      expect(
+        repositories.settleEnvironmentRequeue("unknown-return-a", target, {
+          kind: "local_supervisor_drained",
+          resultObserved: false,
+          jobId: a.id,
+          claimToken: token,
+          workspaceRoot: custody.workspaceRoot,
+          checkoutName: custody.checkoutName,
+        })?.items[0]?.reason,
+      ).toBe("result_unknown");
+      const local = repositories.computeEnvironments.get("local")!;
+      repositories.computeEnvironments.update("local", local.revision, { enabled: true });
+      markLocalReady(repositories);
+      expect(
+        repositories.recordCiAndEnqueue(repository.id, 7, headB, "PASSED", undefined, reviewIdentity),
+      ).not.toBeNull();
+      const b = repositories.claimNextReviewJob();
+      if (!b?.claimToken) throw new Error("expected B claim");
+      const exact = { headSha: headA, attempt: 1 };
+      expect(repositories.retryOperatorReview(a.id, undefined, headB, () => null, undefined, exact)).toBe(
+        "blocked_head_changed",
+      );
+      expect(repositories.retryOperatorReview(a.id, undefined, headA, () => null, undefined, exact)).toBe(
+        "blocked_stale",
+      );
+      if (bOutcome === "completed") {
+        repositories.completeReviewJob(b.id, b.claimToken, "APPROVED", { reason: "completed B" });
+      } else {
+        repositories.cancelReviewJob(b.id, b.claimToken, "fixture_cancelled");
+      }
+      expect(repositories.retryOperatorReview(a.id, undefined, headB, () => null, undefined, exact)).toBe(
+        "blocked_head_changed",
+      );
+      expect(
+        database.sqlite.query("SELECT count(*) AS count FROM local_unknown_result_acknowledgements_v1").get(),
+      ).toEqual({ count: 0 });
+      const snapshot = recordCurrentCiSnapshot(repositories, repository.id, 7, headA, "PASSED");
+      const enqueue = () =>
+        repositories.enqueueReviewForPassedHead(
+          repository.id,
+          7,
+          headA,
+          { ...reviewIdentity, requestEpoch: new Date().toISOString() },
+          snapshot,
+          true,
+          100,
+          "manual",
+        );
+      expect(repositories.retryOperatorReview(a.id, undefined, headA, enqueue)).not.toBe("requeued");
+      if (bOutcome === "same-head newer") {
+        database.sqlite
+          .query(`INSERT INTO review_runs (id, job_id, attempt, state, started_at)
+          VALUES ('newer-a', ?, 2, 'CANCELLED', ?)`)
+          .run(a.id, new Date().toISOString());
+        expect(repositories.retryOperatorReview(a.id, undefined, headA, enqueue, undefined, exact)).toBe(
+          "blocked_stale",
+        );
+        expect(
+          database.sqlite.query("SELECT count(*) AS count FROM local_unknown_result_acknowledgements_v1").get(),
+        ).toEqual({ count: 0 });
+        return;
+      }
+      expect(repositories.retryOperatorReview(a.id, undefined, headA, enqueue, undefined, exact)).toBe("requeued");
+      expect(repositories.retryOperatorReview(a.id, undefined, headA, enqueue, undefined, exact)).not.toBe("requeued");
+      expect(database.sqlite.query("SELECT claim_token FROM local_unknown_result_acknowledgements_v1").all()).toEqual([
+        { claim_token: token },
+      ]);
+      const retried = repositories.claimNextReviewJob();
+      expect(retried?.headSha).toBe(headA);
+      expect(retried?.claimToken).toBeTruthy();
+      expect(repositories.claimNextReviewJob()).toBeNull();
+      expect(database.sqlite.query("SELECT count(*) AS count FROM review_runs WHERE job_id=?").get(a.id)).toEqual({
+        count: 2,
+      });
+    } finally {
+      database.close();
+    }
+  });
+
+test("acknowledging a distinct-head hold preserves the other hold", () => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
@@ -2598,6 +2719,12 @@ test("acknowledging a current distinct-head hold preserves an older hold and rej
         100,
         "manual",
       );
+    expect(
+      repositories.operatorRetryDisposition(a.job.id, undefined, headA, false, {
+        headSha: headA,
+        attempt: 1,
+      }).outcome,
+    ).toBe("retryable");
     expect(
       repositories.retryOperatorReview(a.job.id, undefined, headA, () => null, undefined, {
         headSha: headA,
