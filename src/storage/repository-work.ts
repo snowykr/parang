@@ -1746,11 +1746,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         AND c.head_sha=j.head_sha AND c.base_sha=j.base_sha AND c.evidence_epoch IS j.evidence_epoch
       WHERE j.id=? AND ((j.state='RUNNING' AND j.claim_token=run.id AND run.state='RUNNING')
         OR (j.state='CANCELLED' AND j.claim_token IS NULL AND j.completion_code='head_changed'
-          AND run.state='CANCELLED' AND run.outcome_kind='claim_cancelled' AND run.outcome_code='head_changed'
-          AND EXISTS (SELECT 1 FROM review_jobs successor WHERE successor.id<>j.id
-            AND successor.repository_id=j.repository_id AND successor.pull_request_number=j.pull_request_number
-            AND successor.state='QUEUED' AND (lower(successor.head_sha)<>lower(j.head_sha)
-              OR lower(successor.base_sha)<>lower(j.base_sha)))))
+          AND run.state='CANCELLED' AND run.outcome_kind='claim_cancelled' AND run.outcome_code='head_changed'))
         AND NOT EXISTS (SELECT 1 FROM review_runs newer_run WHERE newer_run.job_id=j.id AND newer_run.attempt>run.attempt)
         AND NOT EXISTS (SELECT 1 FROM action_reservations a WHERE a.owner_job_id=j.id
           AND (a.state<>'ABSENT' OR a.owner_claim_token IS run.id))

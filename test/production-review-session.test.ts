@@ -10692,6 +10692,7 @@ for (const outcome of [
   "unknown-drained-worktree",
   "unknown-drained-worktree-new-head",
   "unknown-drained-worktree-new-base",
+  "unknown-drained-worktree-cancelled-successor",
   "sealed-worktree",
   "superseded-sealed-worktree",
   "superseded-base-sealed-worktree",
@@ -10953,6 +10954,14 @@ await new Promise(() => {});
           process.kill(child.pid, "SIGKILL");
           await child.exited;
           expect(child.signalCode).toBe("SIGKILL");
+          if (outcome === "unknown-drained-worktree-cancelled-successor") {
+            const cancelled = enqueue(secondHead);
+            repositories.cancelDashboardQueuedJob(cancelled.id, "cancelled_by_dashboard", cancelled.requestedAt, 0);
+            expect(
+              database.sqlite.query("SELECT state,completion_code FROM review_jobs WHERE id=?").get(original.id),
+            ).toEqual({ state: "CANCELLED", completion_code: "head_changed" });
+            expect(database.sqlite.query("SELECT 1 FROM review_jobs WHERE state='QUEUED'").get()).toBeNull();
+          }
           const successorBeforeRestart =
             outcome === "unknown-drained-worktree-new-head"
               ? enqueue(secondHead)
@@ -11016,7 +11025,9 @@ await new Promise(() => {});
           expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(original.id)).toEqual([
             { attempt: 1 },
           ]);
-          const successor = successorBeforeRestart ?? enqueue(secondHead);
+          const successor =
+            successorBeforeRestart ??
+            enqueue(outcome === "unknown-drained-worktree-cancelled-successor" ? "d".repeat(40) : secondHead);
           const disabled = repositories.computeEnvironments.get("local")!;
           repositories.computeEnvironments.update("local", disabled.revision, { enabled: true });
           markLocalReady(repositories);
