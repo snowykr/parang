@@ -1546,9 +1546,14 @@ describe("canonical waiting selection and stronger states", () => {
     };
     expectWaiting();
     expect(f.repositories.listWaitingMergeabilityCandidates()).toContainEqual(f.capture());
+    confirm(headSha.toUpperCase());
+    expect(f.card()).toMatchObject({ kind: "CONFLICTING", lane: "Inactive", headSha, baseSha });
     confirm("c".repeat(40));
     expectWaiting();
     confirm(headSha.toUpperCase());
+    // The head returned, but the old conflict was observed before the move.
+    expectWaiting();
+    expect(f.observe(f.capture())).toBe("applied");
     expect(f.card()).toMatchObject({ kind: "CONFLICTING", lane: "Inactive", headSha, baseSha });
     if (job) expect(f.card()).toMatchObject({ jobId: job.id, cancellable: true, priority: job.priority });
   });
