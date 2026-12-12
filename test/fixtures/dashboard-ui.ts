@@ -494,14 +494,17 @@ export function createDashboardPreview(): DashboardPreview {
           card.headSha === headSha,
       );
     },
-    dismissCompleted: (repositoryId: string, pullRequestNumber: number, headSha: string) => {
-      state.writes.push(`hide-completed:${repositoryId}:${pullRequestNumber}:${headSha}`);
-      return removeCard(
-        (card) =>
-          card.repositoryId === repositoryId &&
-          card.pullRequestNumber === pullRequestNumber &&
-          card.headSha === headSha,
+    dismissCompleted: (repositoryId: string, pullRequestNumber: number, headSha: string, submittedAt: string) => {
+      state.writes.push(`hide-completed:${repositoryId}:${pullRequestNumber}:${headSha}:${submittedAt}`);
+      const card = state.cards.find(
+        (candidate) =>
+          candidate.kind === "COMPLETED" &&
+          candidate.repositoryId === repositoryId &&
+          candidate.pullRequestNumber === pullRequestNumber,
       );
+      if (!card) return "not_found";
+      if (card.kind !== "COMPLETED" || card.headSha !== headSha || card.submittedAt !== submittedAt) return "conflict";
+      return removeCard((candidate) => candidate === card);
     },
     dismissStopped: (jobId: string, stopToken: string) => {
       state.writes.push(`hide-stopped:${jobId}:${stopToken}`);

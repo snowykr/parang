@@ -5,7 +5,7 @@ function renderTypedCard(item, openNotices) {
   const queued = item.kind === 'QUEUED' || item.kind === 'CONFLICTING';
   const identity = (item.repositoryLabel ?? 'Repository unavailable') + ' #' + item.pullRequestNumber;
   // These keys only restore UI focus; action payloads always use the captured status card.
-  const focusKey = JSON.stringify([item.repositoryId, item.pullRequestNumber, item.headSha, item.kind, item.jobId]);
+  const focusKey = JSON.stringify([item.repositoryId, item.pullRequestNumber, item.headSha, item.kind, item.jobId, item.kind === 'COMPLETED' ? item.submittedAt : null]);
   const el = document.createElement('article');
   el.className = 'card';
   const head = document.createElement('div');
@@ -68,7 +68,7 @@ function renderTypedCard(item, openNotices) {
     addAction('dismiss', 'close', 'Dismiss merged review', (button) => openDismiss(item, button));
   }
   if (item.kind === 'COMPLETED' && item.lane === 'Completed') {
-    const body = { repositoryId: item.repositoryId, pullRequestNumber: item.pullRequestNumber, headSha: item.headSha };
+    const body = { repositoryId: item.repositoryId, pullRequestNumber: item.pullRequestNumber, headSha: item.headSha, submittedAt: item.submittedAt };
     const button = addAction('hide-completed', 'close', 'Hide completed card', (trigger) => confirmHideCard(identity, trigger, '/dashboard/api/dismiss-completed', body));
     hideActionIdentities.set(button, { path: '/dashboard/api/dismiss-completed', body, headSha: item.headSha });
   }

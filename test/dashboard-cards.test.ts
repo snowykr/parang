@@ -1806,7 +1806,7 @@ test("a same-head manual rereview remains In progress over rediscovered completi
       reviewState: "APPROVED",
       submittedAt: "2026-08-30T00:00:00.000Z",
     });
-    expect(repositories.dismissCompletedCard(repository.id, 90, sha)).toBe("dismissed");
+    expect(repositories.dismissCompletedCard(repository.id, 90, sha, "2026-08-30T00:00:00.000Z")).toBe("dismissed");
 
     const status = repositories.dashboardStatus();
     expect(status.cards.filter((card) => card.pullRequestNumber === 90)).toMatchObject([
@@ -2999,13 +2999,14 @@ for (const reviewState of ["APPROVED", "CHANGES_REQUESTED"] as const) {
         staleReason: "stale_head",
       });
       expect(cards(repositories)).toHaveLength(0);
+      const submittedAt = new Date().toISOString();
       repositories.recordCompletedReviewSnapshot({
         repositoryId: repository.id,
         pullRequestNumber: 40,
         headSha: currentHead,
         status: "RESOLVED",
         reviewState,
-        submittedAt: new Date().toISOString(),
+        submittedAt,
       });
       expect(cards(repositories)).toMatchObject([
         {
@@ -3019,7 +3020,7 @@ for (const reviewState of ["APPROVED", "CHANGES_REQUESTED"] as const) {
       expect(cards(repositories)).toHaveLength(1);
       recordCurrentCiSnapshot(repositories, repository.id, 40, currentHead, "PENDING", undefined, true);
       expect(cards(repositories)).toMatchObject([{ kind: "COMPLETED", headSha: currentHead, reviewState }]);
-      expect(repositories.dismissCompletedCard(repository.id, 40, currentHead)).toBe("dismissed");
+      expect(repositories.dismissCompletedCard(repository.id, 40, currentHead, submittedAt)).toBe("dismissed");
       expect(cards(repositories)).toHaveLength(0);
     } finally {
       database.close();
@@ -3102,7 +3103,7 @@ for (const scenario of [
         .completedReviews.find((review) => review.pullRequestNumber === number);
       if (!completion) throw new Error("expected verified manual completion");
       expect(completion).toMatchObject({ headSha: completedHead, reviewState: "COMMENTED", submittedAt });
-      expect(repositories.dismissCompletedCard(repository.id, number, completedHead)).toBe("dismissed");
+      expect(repositories.dismissCompletedCard(repository.id, number, completedHead, submittedAt)).toBe("dismissed");
       const visible = () =>
         repositories.dashboardStatus().completedReviews.filter((review) => review.pullRequestNumber === number);
       expect(visible()).toEqual([]);
@@ -3135,7 +3136,7 @@ for (const scenario of [
       expect(visible()).toEqual(scenario === "older timestamp" || scenario === "equal timestamp" ? [] : [completion]);
       // Re-observing an unchanged identity never reopens a newly dismissed completion.
       if (scenario !== "older timestamp" && scenario !== "equal timestamp") {
-        expect(repositories.dismissCompletedCard(repository.id, number, completedHead)).toBe("dismissed");
+        expect(repositories.dismissCompletedCard(repository.id, number, completedHead, submittedAt)).toBe("dismissed");
         const request = repositories.listOpenReviewRequests(repository.id)[0]!;
         await Bun.sleep(2);
         repositories.upsertReviewRequest(request);
@@ -3147,6 +3148,47 @@ for (const scenario of [
   });
 }
 
+test("completed-card dismissal rejects a stale same-head completion identity", () => {
+  const { database, repositories } = fixture(false);
+  try {
+    const sha = head("4");
+    const oldSubmittedAt = "2026-08-22T00:33:00.000Z";
+    const newSubmittedAt = "2026-08-22T00:34:00.000Z";
+    const recordCompletion = (submittedAt: string) =>
+      repositories.recordCompletedReviewSnapshot({
+        repositoryId: repository.id,
+        pullRequestNumber: 352,
+        headSha: sha,
+        status: "RESOLVED",
+        reviewState: "APPROVED",
+        submittedAt,
+      });
+    recordCompletion(oldSubmittedAt);
+    expect(repositories.dismissCompletedCard(repository.id, 352, sha, oldSubmittedAt)).toBe("dismissed");
+    expect(repositories.dismissCompletedCard(repository.id, 352, sha, oldSubmittedAt)).toBe("dismissed");
+    recordCompletion(newSubmittedAt);
+    expect(cards(repositories).filter((card) => card.pullRequestNumber === 352)).toMatchObject([
+      { kind: "COMPLETED", headSha: sha, submittedAt: newSubmittedAt },
+    ]);
+    expect(repositories.dismissCompletedCard(repository.id, 352, sha, oldSubmittedAt)).toBe("conflict");
+    expect(
+      database.sqlite
+        .query<{ submitted_at: string }, [string, number]>(
+          "SELECT submitted_at FROM completed_review_card_dismissals WHERE repository_id = ? AND pull_request_number = ? ORDER BY submitted_at",
+        )
+        .all(repository.id, 352),
+    ).toEqual([{ submitted_at: oldSubmittedAt }]);
+    expect(cards(repositories).filter((card) => card.pullRequestNumber === 352)).toMatchObject([
+      { kind: "COMPLETED", headSha: sha, submittedAt: newSubmittedAt },
+    ]);
+    expect(repositories.dismissCompletedCard(repository.id, 352, sha, newSubmittedAt)).toBe("dismissed");
+    expect(cards(repositories).some((card) => card.pullRequestNumber === 352)).toBeFalse();
+    expect(repositories.dismissCompletedCard(repository.id, 352, sha, newSubmittedAt)).toBe("dismissed");
+  } finally {
+    database.close();
+  }
+});
+
 test("completed-card dismissal targets the exact locally verified projection", () => {
   const { database, repositories } = fixture(false);
   try {
@@ -3157,9 +3199,11 @@ test("completed-card dismissal targets the exact locally verified projection", (
       { kind: "COMPLETED", completionSource: "LOCAL_VERIFIED", headSha: sha },
     ]);
 
-    expect(repositories.dismissCompletedCard(repository.id, 35, sha)).toBe("dismissed");
+    const completion = cards(repositories).find((card) => card.pullRequestNumber === 35);
+    if (completion?.kind !== "COMPLETED") throw new Error("expected completed card");
+    expect(repositories.dismissCompletedCard(repository.id, 35, sha, completion.submittedAt)).toBe("dismissed");
     expect(cards(repositories).some((card) => card.pullRequestNumber === 35)).toBeFalse();
-    expect(repositories.dismissCompletedCard(repository.id, 35, sha)).toBe("dismissed");
+    expect(repositories.dismissCompletedCard(repository.id, 35, sha, completion.submittedAt)).toBe("dismissed");
   } finally {
     database.close();
   }

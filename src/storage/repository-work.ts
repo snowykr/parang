@@ -6003,11 +6003,18 @@ export class RepositoryWork extends RepositoryLifecycle {
       return "dismissed";
     });
   }
-  dismissCompletedCard(repositoryId: string, pullRequestNumber: number, headSha: string): DismissCompletedCardOutcome {
+  dismissCompletedCard(
+    repositoryId: string,
+    pullRequestNumber: number,
+    headSha: string,
+    submittedAt: string,
+  ): DismissCompletedCardOutcome {
     if (!Number.isSafeInteger(pullRequestNumber) || pullRequestNumber < 1)
       throw new TypeError("completed card pull request number must be a positive safe integer");
     if (!/^[0-9a-f]{40}$/i.test(headSha))
       throw new TypeError("completed card head SHA must be a 40-character Git commit ID");
+    if (typeof submittedAt !== "string" || submittedAt.length === 0)
+      throw new TypeError("completed card submitted time must be a non-empty string");
     return this.database.transaction((): DismissCompletedCardOutcome => {
       const repository = this.database.sqlite
         .query<{ id: string }, [string]>("SELECT id FROM repositories WHERE id = ?")
@@ -6034,13 +6041,19 @@ export class RepositoryWork extends RepositoryLifecycle {
           : { headSha: projectedCurrent.headSha, submittedAt: projectedCurrent.submittedAt };
       if (current === undefined) {
         const dismissed = this.database.sqlite
+          .query<{ found: number }, [string, number, string, string]>(
+            "SELECT 1 AS found FROM completed_review_card_dismissals WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?) AND submitted_at = ? LIMIT 1",
+          )
+          .get(repositoryId, pullRequestNumber, headSha, submittedAt);
+        if (dismissed) return "dismissed";
+        const priorDismissal = this.database.sqlite
           .query<{ found: number }, [string, number, string]>(
             "SELECT 1 AS found FROM completed_review_card_dismissals WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?) LIMIT 1",
           )
           .get(repositoryId, pullRequestNumber, headSha);
-        if (dismissed) return "dismissed";
-        return projected.length === 0 ? "not_found" : "conflict";
+        return projected.length === 0 && !priorDismissal ? "not_found" : "conflict";
       }
+      if (current.submittedAt !== submittedAt) return "conflict";
       const dismissedAt = now();
       const request = this.database.sqlite
         .query<{ request_epoch: string | null; observed_at: string }, [string, number]>(
