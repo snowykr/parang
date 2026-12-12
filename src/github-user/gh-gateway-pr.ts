@@ -213,8 +213,9 @@ export async function getPullRequestRestChecks(
   headSha?: string,
   negatives?: NegativeCheckDiagnostics,
   reuse = false,
+  onHeadRead?: (headSha: string) => void,
 ): Promise<PullRequestChecksObservation> {
-  return observePullRequestChecks(run, pr, headSha, true, negatives, reuse);
+  return observePullRequestChecks(run, pr, headSha, true, negatives, reuse, onHeadRead);
 }
 
 /** `complete` is false when the budget ran out before every annotation page was read. */
@@ -561,12 +562,15 @@ export async function getCoherentPullRequestObservation(
   observeChecks: ObservePullRequestChecks,
   /** Told the base of each read of the pull request as it returns, also when the observation then fails. */
   onBaseRead?: (baseSha: string) => void,
+  /** Exact authenticated GET evidence, independent of CI coherence. */
+  onHeadRead?: (headSha: string) => void,
 ): Promise<CoherentPullRequestObservation> {
   assertPullRequestRef(pr);
   assertHeadSha(expectedHeadSha);
   if (typeof observeChecks !== "function") throw new TypeError("A pull request check observer is required");
 
   const before = await getPullRequest(run, pr);
+  onHeadRead?.(before.headRefOid);
   onBaseRead?.(before.baseRefOid);
   const expectedHead = expectedHeadSha.toLowerCase();
   if (before.headRefOid.toLowerCase() !== expectedHead) {
@@ -575,6 +579,7 @@ export async function getCoherentPullRequestObservation(
   const description = descriptionObservation(before);
   const checks = await observeChecks(pr, expectedHeadSha);
   const after = await getPullRequest(run, pr);
+  onHeadRead?.(after.headRefOid);
   onBaseRead?.(after.baseRefOid);
   const mergeabilityObservedAt = new Date(Date.now()).toISOString();
 
@@ -734,8 +739,9 @@ export async function getPullRequestGraphQlChecks(
   run: Run,
   pr: PullRequestRef,
   expectedHeadSha?: string,
+  onHeadRead?: (headSha: string) => void,
 ): Promise<PullRequestChecksObservation> {
-  return observePullRequestChecks(run, pr, expectedHeadSha, false);
+  return observePullRequestChecks(run, pr, expectedHeadSha, false, undefined, false, onHeadRead);
 }
 
 type MappedRollupContext = Readonly<{
@@ -918,6 +924,7 @@ async function observePullRequestChecks(
   enrich: boolean,
   negatives?: NegativeCheckDiagnostics,
   reuse = false,
+  onHeadRead?: (headSha: string) => void,
 ): Promise<PullRequestChecksObservation> {
   const rollup = await collectPullRequestRollup(run, pr, expectedHeadSha);
   const checks: PullRequestCheck[] = [];
@@ -954,8 +961,12 @@ async function observePullRequestChecks(
     checks.push(observed);
   }
   const confirmed = await getPullRequest(run, pr);
-  if (confirmed.headRefOid.toLowerCase() !== rollup.head || confirmed.baseRefOid.toLowerCase() !== rollup.base)
+  onHeadRead?.(confirmed.headRefOid);
+  const headChanged = confirmed.headRefOid.toLowerCase() !== rollup.head;
+  const baseChanged = confirmed.baseRefOid.toLowerCase() !== rollup.base;
+  if (headChanged || baseChanged) {
     throw new Error("Pull request head or base changed while observing CI");
+  }
   return rollup.ciApprovalWaiting ? Object.assign(checks, { ciApprovalWaiting: true as const }) : checks;
 }
 

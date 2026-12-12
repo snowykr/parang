@@ -1183,10 +1183,21 @@ for (const build of [failedRuntime, stoppedFromDashboard] as const)
         w.live.checks = [...FAILED_CI];
         w.session.mode = "ok";
         expect(offersRetry(await w.card())).toBeTrue();
+        const beforeRetry = new Date().toISOString();
         expect(await w.http("/dashboard/api/retry", { jobId })).toEqual({
           status: 202,
           body: { status: "requeued", jobId },
         });
+        const latest = w.database.sqlite
+          .query<{ status: string; display_ci_observed_at: string | null; observed_at: string }, []>(
+            "SELECT status, display_ci_observed_at, observed_at FROM ci_snapshots ORDER BY rowid DESC LIMIT 1",
+          )
+          .get();
+        expect(latest?.status).toBe("FAILED");
+        if (!latest?.display_ci_observed_at) throw new Error("retry lost its CI read time");
+        expect(
+          latest.display_ci_observed_at >= beforeRetry && latest.display_ci_observed_at <= latest.observed_at,
+        ).toBeTrue();
         expect(await w.work()).toEqual({ ran: true });
         expect(w.posts).toEqual(["APPROVE"]);
         expect(w.job(jobId)).toMatchObject({ state: "COMPLETED", completion_code: "completed_publication" });
