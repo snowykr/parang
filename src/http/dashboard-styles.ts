@@ -306,7 +306,7 @@ details[open] > summary .chev{transform:rotate(90deg)}
 dialog{margin:auto;border:1px solid var(--line);border-radius:var(--radius-dialog);background:var(--overlay);color:var(--text);padding:0;width:min(440px,calc(100vw - 32px));max-height:calc(100dvh - 32px);box-shadow:0 24px 90px #00000055}
 dialog::backdrop{background:var(--backdrop);backdrop-filter:blur(3px)}
 .dialog-inner{padding:var(--space-5)}
-.dialog-inner h2{font-size:17px;margin:0 0 6px}
+.dialog-inner h2{font-size:17px;margin:0 0 6px;overflow-wrap:anywhere}
 .dialog-inner .dialog-copy{color:var(--muted);margin:0 0 var(--space-5);overflow-wrap:anywhere}
 .dialog-actions{display:flex;justify-content:flex-end;gap:var(--space-2);flex-wrap:wrap}
 

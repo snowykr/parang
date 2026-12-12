@@ -738,6 +738,8 @@ test("dashboard stopped hide requires an observed stop token and waits for durab
   expect(hide?.getAttribute("aria-label")).toContain("Hide stopped card for acme/cli #119");
   expect(hide?.getAttribute("aria-label")).not.toContain("undefined");
   await app.click('#board .card [aria-label="Hide stopped card for acme/cli #119"]');
+  expect(app.preview.state.writes).toEqual([]);
+  await app.click('dialog[aria-labelledby="confirm-dialog-title"] .btn-danger');
   expect(app.preview.state.writes).toContain("hide-stopped:job-stopped-cli-119:stop-token-119");
   expect(app.document.querySelector(overviewPrLink("acme/cli", 119))).toBeNull();
   expect([...app.document.querySelectorAll("#board .card")].some((card) => card.textContent?.includes("STOPPED"))).toBe(
@@ -752,6 +754,297 @@ test("dashboard stopped hide requires an observed stop token and waits for durab
   await app.settle();
   expect(app.document.querySelector("[aria-label^='Hide stopped card']")).toBeNull();
 });
+test("Overview hide confirmations preserve identity, focus, and cancel without writes", async () => {
+  for (const [label, identity, endpoint] of [
+    ["Hide completed card for acme/api #308", "acme/api #308", "/dashboard/api/dismiss-completed"],
+    ["Hide stopped card for acme/cli #119", "acme/cli #119", "/dashboard/api/dismiss-stopped"],
+  ] as const) {
+    const app = await createDashboardApp();
+    const trigger = app.document.querySelector<HTMLButtonElement>(`[aria-label="${label}"]`)!;
+    const selector = 'dialog[aria-labelledby="confirm-dialog-title"]';
+    trigger.focus();
+    trigger.click();
+    await app.settle();
+    const dialog = app.document.querySelector<HTMLDialogElement>(selector)!;
+    expect(dialog.textContent).toContain(identity);
+    expect(dialog.textContent).toContain("does not delete the pull request or review, or stop or requeue anything");
+    expect(app.document.activeElement?.textContent).toBe("Keep visible");
+    expect(app.requests.filter((request) => request === `POST ${endpoint}`)).toEqual([]);
+    await app.click(`${selector} .dialog-actions button:first-child`);
+    expect(app.document.activeElement).toBe(trigger);
+    trigger.click();
+    await app.settle();
+    app.document.querySelector(selector)!.dispatchEvent(new app.window.Event("cancel", { cancelable: true }));
+    await app.settle();
+    expect(app.document.activeElement).toBe(trigger);
+    expect(app.requests.filter((request) => request === `POST ${endpoint}`)).toEqual([]);
+    expect(trigger.isConnected).toBeTrue();
+  }
+  expect(dashboardStyles).toContain(".dialog-actions{flex-direction:column-reverse}");
+  expect(dashboardStyles).toContain(".dialog-actions .btn{width:100%}");
+});
+
+test("Overview hide restores only the same action after a redraw", async () => {
+  for (const kind of ["completed", "stopped"] as const) {
+    for (const close of ["cancel", "escape"] as const) {
+      const app = await createDashboardApp();
+      const label =
+        kind === "completed" ? "Hide completed card for acme/api #308" : "Hide stopped card for acme/cli #119";
+      const selector = `[aria-label="${label}"]`;
+      const trigger = app.document.querySelector<HTMLButtonElement>(selector)!;
+      trigger.click();
+      await app.settle();
+      await app.client.refresh(true);
+      const replacement = app.document.querySelector<HTMLButtonElement>(selector)!;
+      expect(replacement).not.toBe(trigger);
+      if (close === "cancel")
+        await app.click('dialog[aria-labelledby="confirm-dialog-title"] .dialog-actions button:first-child');
+      else
+        app.document
+          .querySelector('dialog[aria-labelledby="confirm-dialog-title"]')!
+          .dispatchEvent(new app.window.Event("cancel", { cancelable: true }));
+      await app.settle();
+      expect(app.document.activeElement).toBe(replacement);
+      expect(app.preview.state.writes).toEqual([]);
+    }
+    for (const change of ["removed", "head", ...(kind === "stopped" ? ["token"] : [])]) {
+      const app = await createDashboardApp();
+      const original = app.preview.state.cards.find((card) =>
+        kind === "completed"
+          ? card.kind === "COMPLETED" && card.pullRequestNumber === 308
+          : card.kind === "INACTIVE" && card.tag === "STOPPED" && card.pullRequestNumber === 119,
+      )!;
+      const label =
+        kind === "completed" ? "Hide completed card for acme/api #308" : "Hide stopped card for acme/cli #119";
+      await app.click(`[aria-label="${label}"]`);
+      const index = app.preview.state.cards.indexOf(original);
+      if (change === "removed") app.preview.state.cards.splice(index, 1);
+      else
+        app.preview.state.cards.splice(index, 1, {
+          ...original,
+          ...(change === "head" ? { headSha: "e".repeat(40) } : { stopToken: "secret-new-token" }),
+        } as DashboardCard);
+      await app.client.refresh(true);
+      expect(app.document.querySelector("#board")?.outerHTML).not.toContain("secret-new-token");
+      await app.click('dialog[aria-labelledby="confirm-dialog-title"] .dialog-actions button:first-child');
+      expect(app.document.activeElement?.id).toBe("board-sort-trigger");
+      expect(app.preview.state.writes).toEqual([]);
+    }
+  }
+});
+
+test("Overview deferred poll never refocuses a superseding stopped action", async () => {
+  const app = await createDashboardApp();
+  const selector = '[aria-label="Hide stopped card for acme/cli #119"]';
+  await app.click(selector);
+  const cards = app.preview.state.cards;
+  const index = cards.findIndex(
+    (card) => card.kind === "INACTIVE" && card.tag === "STOPPED" && card.pullRequestNumber === 119,
+  );
+  cards.splice(index, 1, { ...cards[index]!, stopToken: "replacement-stop-token" } as DashboardCard);
+  await app.client.refresh();
+  expect(app.client.state.refreshPending).toBeTrue();
+  await app.click('dialog[aria-labelledby="confirm-dialog-title"] .dialog-actions button:first-child');
+  await app.settle();
+  expect(app.document.querySelector(selector)).not.toBeNull();
+  expect(app.document.activeElement?.id).toBe("board-sort-trigger");
+  expect(app.document.querySelector("#board")?.outerHTML).not.toContain("replacement-stop-token");
+  expect(app.requests.filter((request) => request.startsWith("POST "))).toEqual([]);
+});
+
+test("Overview hide reports errors before reconciliation and allows another action", async () => {
+  const app = await createDashboardApp();
+  let releaseStatus!: (response: Response) => void;
+  let statusRequested = false;
+  app.hooks.push((path) => {
+    if (path === "/dashboard/api/dismiss-completed")
+      return Promise.resolve(Response.json({ error: "first hide failed" }, { status: 409 }));
+    if (path === "/dashboard/api/status" && !statusRequested) {
+      statusRequested = true;
+      return new Promise<Response>((resolve) => {
+        releaseStatus = resolve;
+      });
+    }
+    return undefined;
+  });
+  await app.click('[aria-label="Hide completed card for acme/api #308"]');
+  await app.click('dialog[aria-labelledby="confirm-dialog-title"] .btn-danger');
+  expect(statusRequested).toBeTrue();
+  expect(app.document.querySelector("#message")?.textContent).toBe("first hide failed");
+  await app.click('[aria-label="Hide stopped card for acme/cli #119"]');
+  expect(app.document.querySelector('dialog[aria-labelledby="confirm-dialog-title"][open]')).not.toBeNull();
+  await app.click('dialog[aria-labelledby="confirm-dialog-title"] .dialog-actions button:first-child');
+  const original = app.preview.state.cards.find((card) => card.pullRequestNumber === 308)!;
+  const index = app.preview.state.cards.indexOf(original);
+  app.preview.state.cards.splice(index, 1);
+  const status = await app.preview.handler(
+    new Request("http://localhost/dashboard/api/status", { headers: { authorization: app.preview.auth } }),
+  );
+  releaseStatus(status);
+  await app.settle();
+  expect(app.document.querySelector("#message")?.textContent).toBe("first hide failed");
+  expect(app.document.querySelector('[aria-label="Hide completed card for acme/api #308"]')).toBeNull();
+});
+
+test("Overview late reconciliation cannot overwrite a newer hide error", async () => {
+  const app = await createDashboardApp();
+  let releaseStatus!: (response: Response) => void;
+  let statusRequested = false;
+  app.hooks.push((path) => {
+    if (path === "/dashboard/api/dismiss-completed")
+      return Promise.resolve(Response.json({ error: "first failure" }, { status: 409 }));
+    if (path === "/dashboard/api/dismiss-stopped")
+      return Promise.resolve(Response.json({ error: "newer failure" }, { status: 409 }));
+    if (path === "/dashboard/api/status" && !statusRequested) {
+      statusRequested = true;
+      return new Promise<Response>((resolve) => {
+        releaseStatus = resolve;
+      });
+    }
+    return undefined;
+  });
+  await app.click('[aria-label="Hide completed card for acme/api #308"]');
+  await app.click('dialog[aria-labelledby="confirm-dialog-title"] .btn-danger');
+  await app.click('[aria-label="Hide stopped card for acme/cli #119"]');
+  await app.click('dialog[aria-labelledby="confirm-dialog-title"] .btn-danger');
+  expect(app.document.querySelector("#message")?.textContent).toBe("newer failure");
+  releaseStatus(Response.json({ error: "late status failure" }, { status: 500 }));
+  await app.settle();
+  expect(app.document.querySelector("#message")?.textContent).toBe("newer failure");
+});
+
+test("Overview hide leaves the card visible while its successful POST is pending", async () => {
+  const app = await createDashboardApp();
+  let releasePost!: (response: Response) => void;
+  app.hooks.push((path) =>
+    path === "/dashboard/api/dismiss-completed"
+      ? new Promise<Response>((resolve) => {
+          releasePost = resolve;
+        })
+      : undefined,
+  );
+  await app.click('[aria-label="Hide completed card for acme/api #308"]');
+  await app.click('dialog[aria-labelledby="confirm-dialog-title"] .btn-danger');
+  expect(app.document.querySelector(overviewPrLink("acme/api", 308))).not.toBeNull();
+  const index = app.preview.state.cards.findIndex((card) => card.pullRequestNumber === 308);
+  app.preview.state.cards.splice(index, 1);
+  releasePost(Response.json({ ok: true }));
+  await app.settle();
+  expect(app.document.querySelector(overviewPrLink("acme/api", 308))).toBeNull();
+});
+
+test("Overview hide dialog exposes a long repository identity and both choices", async () => {
+  const app = await createDashboardApp();
+  Object.defineProperty(app.window, "innerWidth", { configurable: true, value: 320 });
+  const card = app.preview.state.cards.find((item) => item.kind === "COMPLETED" && item.pullRequestNumber === 308)!;
+  const repository = `acme/${"a".repeat(100)}`;
+  app.client.drawCards({ ...emptyDashboardStatus, cards: [{ ...card, repositoryLabel: repository }] });
+  await app.click(`[aria-label="Hide completed card for ${repository} #308"]`);
+  const dialog = app.document.querySelector('dialog[aria-labelledby="confirm-dialog-title"]')!;
+  expect(dialog.querySelector("h2")?.textContent).toBe(`Hide card for ${repository} #308?`);
+  expect([...dialog.querySelectorAll(".dialog-actions button")].map((button) => button.textContent)).toEqual([
+    "Keep visible",
+    "Hide card",
+  ]);
+  expect(app.document.activeElement?.textContent).toBe("Keep visible");
+  expect(dashboardStyles).toContain(".dialog-inner h2{font-size:17px;margin:0 0 6px;overflow-wrap:anywhere}");
+});
+
+test("Overview completed hide confirms exactly once and removes only after success", async () => {
+  const app = await createDashboardApp();
+  const card = app.preview.state.cards.find((item) => item.kind === "COMPLETED" && item.pullRequestNumber === 308)!;
+  await app.click('[aria-label="Hide completed card for acme/api #308"]');
+  expect(app.document.querySelector(overviewPrLink("acme/api", 308))).not.toBeNull();
+  expect(app.preview.state.writes).toEqual([]);
+  const confirm = app.document.querySelector<HTMLButtonElement>(
+    'dialog[aria-labelledby="confirm-dialog-title"] .btn-danger',
+  )!;
+  confirm.click();
+  confirm.click();
+  await app.settle();
+  expect(app.preview.state.writes).toEqual([
+    `hide-completed:${card.repositoryId}:${card.pullRequestNumber}:${card.headSha}`,
+  ]);
+  expect(app.document.querySelector(overviewPrLink("acme/api", 308))).toBeNull();
+  expect(app.document.activeElement?.id).toBe("board-sort-trigger");
+});
+
+test("Overview hide submits the captured identity after refresh and reconciles mutation errors", async () => {
+  for (const kind of ["completed", "stopped"] as const) {
+    const app = await createDashboardApp();
+    const original = app.preview.state.cards.find((card) =>
+      kind === "completed"
+        ? card.kind === "COMPLETED" && card.pullRequestNumber === 308
+        : card.kind === "INACTIVE" && card.tag === "STOPPED" && card.pullRequestNumber === 119,
+    )!;
+    const label =
+      kind === "completed" ? "Hide completed card for acme/api #308" : "Hide stopped card for acme/cli #119";
+    const endpoint = `/dashboard/api/dismiss-${kind}`;
+    const requests: unknown[] = [];
+    app.hooks.push((path, init) => {
+      if (path !== endpoint) return undefined;
+      requests.push(JSON.parse(String(init.body)));
+      return Promise.resolve(Response.json({ error: "stale card" }, { status: 409 }));
+    });
+    const trigger = app.document.querySelector<HTMLButtonElement>(`[aria-label="${label}"]`)!;
+    trigger.click();
+    await app.settle();
+    const replacement =
+      kind === "completed" ? { ...original, headSha: "b".repeat(40) } : { ...original, stopToken: "new-token" };
+    const index = app.preview.state.cards.indexOf(original);
+    app.preview.state.cards.splice(index, 1, replacement as DashboardCard);
+    await app.client.refresh();
+    expect(app.client.state.refreshPending).toBeTrue();
+    await app.client.refresh(true);
+    const confirm = app.document.querySelector<HTMLButtonElement>(
+      'dialog[aria-labelledby="confirm-dialog-title"] .btn-danger',
+    )!;
+    confirm.click();
+    confirm.click();
+    await app.settle();
+    expect(requests).toEqual([
+      kind === "completed"
+        ? {
+            repositoryId: original.repositoryId,
+            pullRequestNumber: original.pullRequestNumber,
+            headSha: original.headSha,
+          }
+        : { jobId: original.jobId, stopToken: original.kind === "INACTIVE" ? original.stopToken : undefined },
+    ]);
+    expect(app.document.querySelector("#message")?.textContent).toContain("stale card");
+    expect(app.document.querySelector(`[aria-label="${label}"]`)).not.toBeNull();
+    expect(app.document.activeElement?.id).toBe("board-sort-trigger");
+  }
+});
+
+test("Overview merged dismissal retains its single warning and exact identity", async () => {
+  const app = await createDashboardApp();
+  const card = app.preview.state.cards.find((item) => item.kind === "COMPLETED" && item.pullRequestNumber === 305)!;
+  const trigger = app.document.querySelector<HTMLButtonElement>(
+    '[aria-label="Dismiss merged review for acme/cli #305"]',
+  )!;
+  trigger.focus();
+  trigger.click();
+  await app.settle();
+  expect(app.document.querySelector("#dismiss-copy")?.textContent).toContain(
+    "this exact merged evidence epoch until GitHub records new evidence",
+  );
+  expect(app.document.activeElement?.id).toBe("dismiss-close");
+  expect(app.preview.state.writes).toEqual([]);
+  app.document.querySelector("#dismiss-dialog")!.dispatchEvent(new app.window.Event("cancel", { cancelable: true }));
+  await app.settle();
+  expect(app.document.activeElement).toBe(trigger);
+  expect(app.preview.state.writes).toEqual([]);
+  trigger.click();
+  await app.settle();
+  await app.click("#dismiss-close");
+  expect(app.preview.state.writes).toEqual([]);
+  trigger.click();
+  await app.settle();
+  await app.click("#dismiss-confirm");
+  expect(app.preview.state.writes).toEqual([`dismiss:${card.repositoryId}:${card.pullRequestNumber}:${card.headSha}`]);
+});
+
 test("dashboard conflicting cards keep only the accessible red status tag and queued job actions", async () => {
   const app = await createDashboardApp();
   const conflicts = [...app.document.querySelectorAll("#board .card")].filter((card) =>
