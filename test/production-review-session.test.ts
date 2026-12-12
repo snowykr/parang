@@ -10024,6 +10024,7 @@ for (const outcome of [
   "success",
   "lost-response",
   "abort-empty",
+  "abort-empty-handoff-retry",
   "abort-partial",
   "abort-result",
   "shutdown-result",
@@ -10237,6 +10238,21 @@ for (const outcome of [
           },
           seams: { ...(realGateway ? {} : { gateway }), remoteObservationIntervalMs: 60_000 },
         };
+        let closureFailures = 0;
+        if (outcome === "abort-empty-handoff-retry") {
+          const close = repositories.closeLocalResultNoResult.bind(repositories);
+          repositories.closeLocalResultNoResult = (...args) => {
+            try {
+              return close(...args);
+            } catch (error) {
+              closureFailures++;
+              throw error;
+            }
+          };
+          database.sqlite.exec(`CREATE TRIGGER fail_empty_closure BEFORE UPDATE OF state ON local_result_handoffs_v1
+            WHEN OLD.state='OPEN' AND NEW.state='CLOSED_NO_RESULT'
+            BEGIN SELECT RAISE(ABORT, 'injected handoff transaction failure'); END`);
+        }
         const runtime = await createProductionReviewWorkerRuntime(options);
         const control = await createProductionControlRuntime(options);
         const { probeLocalReadiness: _probeLocalReadiness, ...workerRuntime } = runtime;
@@ -10425,6 +10441,22 @@ for (const outcome of [
             outcome === "abort-nonzero-empty"
           )
             await writeFile(join(root, "model-release"), "release");
+          if (outcome === "abort-empty-handoff-retry") {
+            await until(() => closureFailures >= 2);
+            expect(repositories.getEnvironmentRequeue("publication-winner")?.items[0]?.state).toBe("checking");
+            expect(
+              database.sqlite.query("SELECT state FROM local_result_handoffs_v1 WHERE job_id=?").get(original.id),
+            ).toEqual({ state: "OPEN" });
+            database.sqlite.exec("DROP TRIGGER fail_empty_closure");
+            await until(() => repositories.getEnvironmentRequeue("publication-winner")?.items[0]?.state === "requeued");
+            expect(
+              database.sqlite.query("SELECT state FROM local_result_handoffs_v1 WHERE job_id=?").get(original.id),
+            ).toEqual({ state: "CLOSED_NO_RESULT" });
+            expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(original.id)).toEqual([
+              { attempt: 1 },
+            ]);
+            expect(settlementSuccesses).toBe(1);
+          }
           if (outcome === "abort-distinct-error-late-confirmation-retry") {
             await until(() => settlementFailures > 0);
             expect(repositories.getEnvironmentRequeue("publication-winner")?.items[0]?.state).toBe("checking");
@@ -10483,7 +10515,7 @@ for (const outcome of [
                 : { state: "FAILED", completion_code: "runtime_failure" },
             );
             expect(repositories.computeEnvironments.get("local")).toMatchObject({ running: 0, reserved: 0 });
-          } else if (outcome === "abort-empty" || outcome === "abort-nonzero-empty") {
+          } else if (outcome.startsWith("abort-empty") || outcome === "abort-nonzero-empty") {
             await until(() => repositories.getEnvironmentRequeue("publication-winner")?.items[0]?.state === "requeued");
             expect(repositories.computeEnvironments.get("local")).toMatchObject({ running: 0, reserved: 0 });
           } else {

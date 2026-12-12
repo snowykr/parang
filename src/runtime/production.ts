@@ -3780,6 +3780,15 @@ async function createProductionRoleRuntime(
         let localNoResult = false;
         let localUnknownResult = false;
         let localResultRecorded = false;
+        let retryEmptyClosure = false;
+        const closeEmptyHandoff = () => {
+          // Keep the observed disposition across a failed write. A normal CAS
+          // miss is not permission to replace a different terminal outcome.
+          retryEmptyClosure = true;
+          const closed = options.repositories.closeLocalResultNoResult(job.id, claimToken);
+          retryEmptyClosure = false;
+          return closed;
+        };
         let undrained: UndrainedCommandError | undefined;
         const recordUndrained = (error: UndrainedCommandError) => {
           undrained ??= error;
@@ -3998,8 +4007,7 @@ async function createProductionRoleRuntime(
           if (undrained) throw undrained;
           // A normal disposition before model admission is also positive
           // no-result evidence once the exact gateway operations have drained.
-          if (trackResult && (!localProducerStarted || localNoResult))
-            options.repositories.closeLocalResultNoResult(job.id, claimToken);
+          if (trackResult && (!localProducerStarted || localNoResult)) closeEmptyHandoff();
           return result;
         } catch (error) {
           if (error instanceof UndrainedCommandError) recordUndrained(error);
@@ -4009,12 +4017,7 @@ async function createProductionRoleRuntime(
           // producer/listener no-result closure may compete with result handoff;
           // storage independently verifies this attempt's physical drain.
           if (trackResult && localResultRecorded) settleLocal(true);
-          else if (
-            trackResult &&
-            (!localProducerStarted || localNoResult) &&
-            options.repositories.closeLocalResultNoResult(job.id, claimToken)
-          )
-            settleLocal(false);
+          else if (trackResult && (!localProducerStarted || localNoResult) && closeEmptyHandoff()) settleLocal(false);
           throw error;
         } finally {
           closeGateway();
@@ -4022,6 +4025,7 @@ async function createProductionRoleRuntime(
             pendingLocalSettlements.set(claimToken, () => {
               // The storage CAS is inside the scheduler arbitration transaction
               // on deferral, so late confirmation cannot be lost to a prior read.
+              if (retryEmptyClosure) closeEmptyHandoff();
               if (trackResult && localUnknownResult) options.repositories.closeLocalResultUnknown(job.id, claimToken);
               settleLocal(localResultRecorded, true);
             });
