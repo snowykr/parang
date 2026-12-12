@@ -24,6 +24,8 @@ An optional host-authored notice may be posted as a native pull-request `COMMENT
 
 ## Merge-conflict display
 
+The badge also requires a confirmed current head. After an upgrade or loss of the display cache during database contention, a waiting PR may appear in **Queued** until a successful authenticated read confirms the head, even if the conflict observation has not expired.
+
 A fresh final authenticated GitHub read reporting `CONFLICTING` for the exact current head and base gives a waiting PR one primary card in **Inactive**, tagged **CONFLICTING**. The red styling is accompanied by the text label, so color is not the only indication. Like CI failed cards, conflict cards do not add an explanatory sentence or secondary CI status text. Existing action controls remain available. Running, completed, stopped, checkout-policy **BLOCKED** and publication states take precedence; conflict takes badge precedence over CI failure and does not add a second primary card.
 
 This is display-only: it changes neither CI status nor review admission or execution gates, and a queued job's public state remains `QUEUED`. A head, base, request or policy change clears the conflict indication. A read that says nothing about the conflict never shows one or extends one: `UNKNOWN` while GitHub computes, a read error, a missing observation timestamp, stale evidence, or a change of the PR's description during the read. Such a read leaves a conflict that an earlier read found against the base it sees on the card until its lifetime ends. It clears any other indication, including a conflict found against another base. Normal review coverage and publication behavior are unchanged.

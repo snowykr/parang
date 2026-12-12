@@ -10863,7 +10863,7 @@ test.each([
   "pause-resume",
   "withdraw",
   "request-replaced",
-] as const)("replacement coherent failure fences only current queued CI authority (%s)", async (mode) => {
+] as const)("replacement coherent failure preserves prior queued CI authority (%s)", async (mode) => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
@@ -10943,7 +10943,9 @@ test.each([
         "SELECT status FROM ci_snapshots WHERE repository_id = ? AND pull_request_number = 7 ORDER BY rowid DESC LIMIT 1",
       )
       .get(repository.id);
-    expect(latest?.status).toBe(mode === "current" ? "PENDING" : "PASSED");
+    // Replacement discovery buffers all CI effects until admission; a failed
+    // read must not revoke CI already admitted independently for this head.
+    expect(latest?.status).toBe("PASSED");
     expect(beforeFailedRead).toHaveLength(1);
     expect(advancedJobs()).toEqual(beforeFailedRead);
     if (mode !== "request-replaced") expect(beforeFailedRead[0]?.state).toBe("QUEUED");

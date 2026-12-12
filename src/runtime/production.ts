@@ -2272,7 +2272,6 @@ async function createProductionRoleRuntime(
             deferEffect: (effect) => {
               effects.push(effect);
             },
-            deferFailureEffect: applyNegativeEffect,
           });
           if (!managementCurrent() || !observation || observation.status === "CANCELLED") return;
           const request = await freshReviewRequestAuthority(
