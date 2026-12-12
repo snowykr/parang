@@ -178,10 +178,9 @@ export function startReviewWorkerLifecycle(
                               : "revoked";
                       if (renew() !== "renewed") {
                         if (local && !job.publicationOnly) {
-                          if (repositories.isCheckingEnvironmentRequeue(job.claimToken))
-                            runtime.settleNeverStartedReview?.(job, true);
+                          if (runtime.settleNeverStartedReview) runtime.settleNeverStartedReview(job, true);
                           else if (repositories.closeLocalCommandCustody(job.id, job.claimToken))
-                            repositories.computeEnvironments.releaseReservation(job.claimToken, "drained");
+                            repositories.computeEnvironments.releaseLocalReservationUnlessChecking(job.claimToken);
                         }
                         runtime.abortReviewJob?.(job.claimToken, "review claim revoked");
                         throw new Error(`Review job ${job.id} could not start with a live claim`);
@@ -223,10 +222,9 @@ export function startReviewWorkerLifecycle(
                           local &&
                           !job.publicationOnly &&
                           !undrained &&
-                          (runtime.isLocalExecutionDrained?.(job) ?? true) &&
-                          !repositories.isCheckingEnvironmentRequeue(job.claimToken)
+                          (runtime.isLocalExecutionDrained?.(job) ?? true)
                         )
-                          repositories.computeEnvironments.releaseReservation(job.claimToken, "drained");
+                          repositories.computeEnvironments.releaseLocalReservationUnlessChecking(job.claimToken);
                       }
                     },
                     runtime.afterReviewSettlement,

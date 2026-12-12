@@ -968,6 +968,17 @@ export class ComputeEnvironmentStore {
       return true;
     });
   }
+  /** Release normal local execution only while no operator owns this exact attempt. */
+  releaseLocalReservationUnlessChecking(claimToken: string): boolean {
+    return (
+      this.database.sqlite
+        .query(`UPDATE compute_environment_reservations SET state='RELEASED',updated_at=?
+          WHERE claim_token=? AND environment_id='local' AND state<>'RELEASED'
+            AND NOT EXISTS (SELECT 1 FROM environment_requeue_items i
+              WHERE i.claim_token=compute_environment_reservations.claim_token AND i.state='checking')`)
+        .run(new Date().toISOString(), claimToken).changes === 1
+    );
+  }
   /** 'drained' is accepted only from coordinator-verified agent/native drain
    * evidence; a timeout, disconnect or expired central lease is never proof. */
   releaseReservation(claimToken: string, proof: "not_dispatched" | "drained"): boolean {
@@ -976,7 +987,10 @@ export class ComputeEnvironmentStore {
     return (
       this.database.sqlite
         .query(
-          "UPDATE compute_environment_reservations SET state='RELEASED',updated_at=? WHERE claim_token=? AND state<>'RELEASED' AND (?='drained' OR (state='RESERVED' AND descriptor_digest IS NULL))",
+          `UPDATE compute_environment_reservations SET state='RELEASED',updated_at=? WHERE claim_token=? AND state<>'RELEASED'
+          AND (?='drained' OR (state='RESERVED' AND descriptor_digest IS NULL AND NOT EXISTS (
+            SELECT 1 FROM environment_requeue_items i WHERE i.claim_token=compute_environment_reservations.claim_token AND i.state='checking'
+          )))`,
         )
         .run(new Date().toISOString(), claimToken, proof).changes === 1
     );

@@ -538,6 +538,7 @@ function renderEnvironment(row,hold){
       const pending=readPendingRequeue();
       try{
         const data=await call(requeueUrl,{method:'GET'});
+        if(requeueMessage.textContent.startsWith('Requeue status unavailable: '))environmentMessage(requeueMessage,'');
         if(live?.revision===countRevision)showRequeueCount(data.targets);
         if(trustedRequest){
           const trusted=JSON.parse(trustedRequest);
@@ -547,21 +548,35 @@ function renderEnvironment(row,hold){
         if(pending){
           const current=readPendingRequeue();
           if(!current||JSON.stringify(current)!==JSON.stringify(pending))return;
-          const operation=data.operations.find(operation=>operation.id===pending.id);
+          let operation=data.operations.find(operation=>operation.id===pending.id);
+          if(!operation){
+            const result=await call('/dashboard/api/environment-requeue?operationId='+encodeURIComponent(pending.id),{method:'GET'});
+            if(!result||!Object.prototype.hasOwnProperty.call(result,'operation')||result.operation===undefined)throw new Error('Operation lookup unavailable');
+            operation=result.operation;
+          }
+          const matches=operation&&operationMatchesRequest(operation,pending);
+          if(matches)revokeTrustedRequeue(pending);
+          if(!currentCard(countRevision)||JSON.stringify(readPendingRequeue())!==JSON.stringify(pending))return;
           if(operation){
-            if(operationMatchesRequest(operation,pending))await clearMatchingRequeue(pending);
+            if(matches)await clearMatchingRequeue(pending,countRevision);
             else{storageWriteFailed=true;storageProblem='Stored requeue request does not match server history. Stop and requeue is disabled.';}
           }else if(trustedRequest===JSON.stringify(pending)){
+            let submission;
             try{
-              const probe=requeueKey+'.probe.'+crypto.randomUUID();
-              localStorage.setItem(probe,'1');
-              if(localStorage.getItem(probe)!=='1')throw new Error('Storage write failed');
-              localStorage.removeItem(probe);
-              if(localStorage.getItem(probe)!==null)throw new Error('Storage cleanup failed');
-              const current=readPendingRequeue();
-              if(!current||JSON.stringify(current)!==trustedRequest)return;
+              await withRequeueLock(()=>{
+                if(!currentCard(countRevision)||trustedRequest!==JSON.stringify(pending))return;
+                const current=readPendingRequeue();
+                if(!current||JSON.stringify(current)!==trustedRequest)return;
+                const probe=requeueKey+'.probe.'+crypto.randomUUID();
+                localStorage.setItem(probe,'1');
+                if(localStorage.getItem(probe)!=='1')throw new Error('Storage write failed');
+                localStorage.removeItem(probe);
+                if(localStorage.getItem(probe)!==null)throw new Error('Storage cleanup failed');
+                if(!currentCard(countRevision)||JSON.stringify(readPendingRequeue())!==trustedRequest)return;
+                submission=submitRequeue(pending);
+              });
             }catch{storageWriteFailed=true;storageProblem='Browser storage cannot safely save requeue requests. Stop and requeue is disabled.';return;}
-            try{await submitRequeue(pending);}catch(error){environmentMessage(requeueMessage,'Requeue request: '+error.message,true);}
+            if(submission)try{await submission;}catch(error){environmentMessage(requeueMessage,'Requeue request: '+error.message,true);}
           }else{
             storageProblem='Stored requeue request cannot be verified against server history. Stop and requeue is disabled. Preserve browser storage and ask an administrator to reconcile the operation ID before taking further action.';
             environmentMessage(requeueMessage,storageProblem,true);

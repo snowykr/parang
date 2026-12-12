@@ -1600,199 +1600,250 @@ test("live ready session reconciles operator stop after drained ACK without reco
   }
 });
 
-test("live ready session pairs accepted result and drain after operator stop without replay", async () => {
-  const root = await mkdtemp(join(tmpdir(), "parang-live-operator-result-"));
-  roots.push(root);
-  const capabilities = [...COMPUTE_REQUIRED_CAPABILITIES, "admission-fence-v1", "operator-requeue-v1"];
-  const finish = Promise.withResolvers<void>();
-  let executions = 0;
-  let aborted = false;
-  const resident = new ResidentReviewAgent({
-    runtimeRoot: join(root, "agent"),
-    environmentId: "remote",
-    agentId: "agent",
-    agentIncarnation: "incarnation",
-    runtimeVersion: hello.runtimeVersion,
-    sdkVersion: hello.sdkVersion,
-    policyDigest,
-    runtimeDigest: computeRuntimeDigest(hello.runtimeVersion, hello.sdkVersion),
-    presets: ["review-luna"],
-    capabilities,
-    laneLimit: 3,
-    sourceInventory: async () => [],
-    prepareSource: async () => {},
-    execute: async ({ signal }) => {
-      executions++;
-      signal.addEventListener(
-        "abort",
-        () => {
-          aborted = true;
-        },
-        { once: true },
-      );
-      await finish.promise;
-      return { result, drainProof: { waitpidEchild: true, outputEof: true } };
-    },
-  });
-  await resident.listen();
-  const socket = connect(resident.socketPath);
-  socket.on("error", () => {});
-  const decoder = new ReviewAgentFrameDecoder();
-  const emitted: ReviewAgentMessage[] = [];
-  let transport: TransportFixture | undefined;
-  let heldDrain: ReviewAgentMessage | undefined;
-  socket.on("data", (bytes) => {
-    for (const frame of decoder.push(typeof bytes === "string" ? Buffer.from(bytes) : bytes)) {
-      emitted.push(frame);
-      if (frame.type === "cancel_ack" && frame.state === "drained") heldDrain = frame;
-      else if (frame.type !== "hello" && transport && !transport.ended) transport.emit(frame);
-    }
-  });
-  const database = new ParangDatabase(":memory:");
-  const repositories = seedControllerAttempt(database, descriptorDigest, true, "agent", true);
-  database.sqlite.exec("UPDATE repositories SET github_host='github.com' WHERE id='repo'");
-  const description = createDescriptionObservationV1({ title: "Review", body: "Result before stop" });
-  const snapshot = {
-    repositoryId: "repo",
-    pullRequestNumber: 1,
-    headSha: "1".repeat(40),
-    baseSha: "2".repeat(40),
-    observedDescriptionDigest: description.observedDescriptionDigest,
-    projectionDigest: description.projection.projectionDigest,
-    projection: description.projection,
-  };
-  repositories.insertOrGetReviewDescriptionSnapshot(snapshot);
-  const epoch = "f".repeat(64);
-  database.sqlite
-    .query(
-      `UPDATE review_jobs SET evidence_epoch=?,policy_digest=?,observed_description_digest=?,projection_digest=? WHERE id='job'`,
-    )
-    .run(epoch, policyDigest, snapshot.observedDescriptionDigest, snapshot.projectionDigest);
-  database.sqlite.query("UPDATE review_runs SET evidence_epoch=? WHERE id='attempt'").run(epoch);
-  const identity = {
-    channel: "review" as const,
-    repositoryId: "repo",
-    pullRequestNumber: 1,
-    headSha: snapshot.headSha,
-    baseSha: snapshot.baseSha,
-    reviewConfigId: "c".repeat(64),
-    policyDigest,
-    observedDescriptionDigest: snapshot.observedDescriptionDigest,
-    projectionDigest: snapshot.projectionDigest,
-    evidenceEpoch: epoch,
-    verdict: "APPROVED" as const,
-    descriptionSnapshotKey: makeDescriptionSnapshotKey(snapshot),
-  };
-  const controller = fixture({
-    hello: { ...hello, capabilities },
-    options: {
-      ...controllerCallbacks(repositories),
-      livenessTimeoutMs: 60_000,
-      listCheckingEnvironmentRequeues: (limit, after) => repositories.listCheckingEnvironmentRequeues(limit, after),
-      isCheckingEnvironmentRequeue: (token) => repositories.isCheckingEnvironmentRequeue(token),
-      getCheckingEnvironmentRequeue: (token) => repositories.getCheckingEnvironmentRequeue(token),
-      recordEnvironmentRequeueResult: (receipt) => repositories.recordEnvironmentRequeueResult(receipt),
-      settleEnvironmentRequeue: (id, item, proof, opts) => repositories.settleEnvironmentRequeue(id, item, proof, opts),
-    },
-    onMessage: (message, connection) => {
-      transport = connection;
-      socket.write(encodeReviewAgentFrame(message));
-    },
-  });
-  try {
-    await until(() => emitted.some((frame) => frame.type === "hello"));
-    await controller.manager.poll();
-    await until(() => repositories.computeEnvironments.get("remote")?.status === "ready");
-    expect(
-      repositories.computeEnvironments.reserve({
-        jobId: "job",
-        claimToken: "attempt",
-        environmentId: "remote",
-        configurationRevision: 2,
-      }),
-    ).toBeTrue();
-    const completion = controller.manager.execute(computeInput(await evidence()));
-    await until(() => executions === 1 && repositories.computeEnvironments.listReservations()[0]?.state === "RUNNING");
-    const target = { jobId: "job", attempt: 1, pullRequestNumber: 1 };
-    database.sqlite.exec("UPDATE compute_environments SET enabled=0 WHERE id='remote'");
-    expect(repositories.beginEnvironmentRequeue("live-result", "remote", 2, [target]).items[0]?.state).toBe("checking");
-    await controller.manager.poll();
-    await until(() => aborted);
-    finish.resolve();
-    const outcome = await completion;
-    if (outcome.kind !== "analysis_completed") throw new Error("Expected live analysis result");
-    await until(() => heldDrain !== undefined);
-    const body = `Accepted review\n${publicationMarkerV2(identity)}`;
-    const seal = repositories.materializePublicationIntentV2({
-      ...identity,
-      body,
-      publisherHost: "github.com",
-      publisherUserId: "101",
-      publisherLogin: "reviewer",
-      nativeAuthority: {
-        jobId: "job",
-        jobClaimToken: "attempt",
-        sourceSnapshotDigest: "2".repeat(64),
-        acceptedSynthesisDigest: "3".repeat(64),
-        bodyDigest: publicationBodyDigestV2(body),
+for (const disposition of ["sealed", "defer", "shutdown", "expiry"] as const) {
+  test(`live remote result and drain after Stop: ${disposition}`, async () => {
+    const root = await mkdtemp(join(tmpdir(), "parang-live-operator-result-"));
+    roots.push(root);
+    const capabilities = [...COMPUTE_REQUIRED_CAPABILITIES, "admission-fence-v1", "operator-requeue-v1"];
+    const finish = Promise.withResolvers<void>();
+    let executions = 0;
+    let aborted = false;
+    const resident = new ResidentReviewAgent({
+      runtimeRoot: join(root, "agent"),
+      environmentId: "remote",
+      agentId: "agent",
+      agentIncarnation: "incarnation",
+      runtimeVersion: hello.runtimeVersion,
+      sdkVersion: hello.sdkVersion,
+      policyDigest,
+      runtimeDigest: computeRuntimeDigest(hello.runtimeVersion, hello.sdkVersion),
+      presets: ["review-luna"],
+      capabilities,
+      laneLimit: 3,
+      sourceInventory: async () => [],
+      prepareSource: async () => {},
+      execute: async ({ signal }) => {
+        executions++;
+        signal.addEventListener(
+          "abort",
+          () => {
+            aborted = true;
+          },
+          { once: true },
+        );
+        await finish.promise;
+        return { result, drainProof: { waitpidEchild: true, outputEof: true } };
       },
     });
-    expect(
-      repositories.acceptComputeResult({
-        claimToken: "attempt",
-        environmentId: outcome.delivery.environmentId,
-        agentIncarnation: outcome.delivery.agentIncarnation,
-        descriptorDigest: outcome.delivery.descriptorDigest,
-        resultDigest: outcome.delivery.resultDigest,
-        sealIdentityDigest: seal.identityDigest,
-      }),
-    ).toBeTrue();
-    await controller.manager.acknowledge(outcome.delivery);
-    expect(repositories.getEnvironmentRequeue("live-result")?.items[0]?.state).toBe("checking");
-    expect(repositories.computeEnvironments.listReservations()[0]?.state).not.toBe("RELEASED");
-    expect(database.sqlite.query("SELECT * FROM compute_reservation_drains").all()).toEqual([]);
-    const priorReconciles = controller.transports[0]!.messages.filter((frame) => frame.type === "reconcile").length;
-    transport!.emit(heldDrain!);
-    await until(() =>
-      (controller.manager as unknown as { awaitingDrainInventory: Set<string> }).awaitingDrainInventory.has("attempt"),
-    );
-    expect(repositories.computeEnvironments.listReservations()[0]?.state).not.toBe("RELEASED");
-    await controller.manager.poll();
-    await until(() => repositories.getEnvironmentRequeue("live-result")?.items[0]?.state === "excluded");
-    expect(repositories.computeEnvironments.listReservations()[0]?.state).toBe("RELEASED");
-    const reconciles = controller.transports[0]!.messages.filter((frame) => frame.type === "reconcile");
-    expect(reconciles.length).toBeGreaterThan(priorReconciles);
-    expect(reconciles.at(-1)).toMatchObject({
-      attempts: [{ attemptId: "attempt", descriptorDigest: outcome.delivery.descriptorDigest }],
+    await resident.listen();
+    const socket = connect(resident.socketPath);
+    socket.on("error", () => {});
+    const decoder = new ReviewAgentFrameDecoder();
+    const emitted: ReviewAgentMessage[] = [];
+    let transport: TransportFixture | undefined;
+    let heldDrain: ReviewAgentMessage | undefined;
+    socket.on("data", (bytes) => {
+      for (const frame of decoder.push(typeof bytes === "string" ? Buffer.from(bytes) : bytes)) {
+        emitted.push(frame);
+        if (frame.type === "cancel_ack" && frame.state === "drained") heldDrain = frame;
+        else if (frame.type !== "hello" && transport && !transport.ended) transport.emit(frame);
+      }
     });
-    expect(
-      emitted.some(
-        (frame) =>
-          frame.type === "reconcile_ack" &&
-          frame.attempts.some(
-            (entry) =>
-              entry.attemptId === "attempt" &&
-              entry.state === "drained" &&
-              entry.resultDigest === outcome.delivery.resultDigest &&
-              entry.drainReceipt?.evidence === "supervisor_drained",
+    const database = new ParangDatabase(":memory:");
+    const repositories = seedControllerAttempt(database, descriptorDigest, true, "agent", true);
+    database.sqlite.exec("UPDATE repositories SET github_host='github.com' WHERE id='repo'");
+    const description = createDescriptionObservationV1({ title: "Review", body: "Result before stop" });
+    const snapshot = {
+      repositoryId: "repo",
+      pullRequestNumber: 1,
+      headSha: "1".repeat(40),
+      baseSha: "2".repeat(40),
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+      projection: description.projection,
+    };
+    repositories.insertOrGetReviewDescriptionSnapshot(snapshot);
+    const epoch = "f".repeat(64);
+    database.sqlite
+      .query(
+        `UPDATE review_jobs SET evidence_epoch=?,policy_digest=?,observed_description_digest=?,projection_digest=? WHERE id='job'`,
+      )
+      .run(epoch, policyDigest, snapshot.observedDescriptionDigest, snapshot.projectionDigest);
+    database.sqlite.query("UPDATE review_runs SET evidence_epoch=? WHERE id='attempt'").run(epoch);
+    const identity = {
+      channel: "review" as const,
+      repositoryId: "repo",
+      pullRequestNumber: 1,
+      headSha: snapshot.headSha,
+      baseSha: snapshot.baseSha,
+      reviewConfigId: "c".repeat(64),
+      policyDigest,
+      observedDescriptionDigest: snapshot.observedDescriptionDigest,
+      projectionDigest: snapshot.projectionDigest,
+      evidenceEpoch: epoch,
+      verdict: "APPROVED" as const,
+      descriptionSnapshotKey: makeDescriptionSnapshotKey(snapshot),
+    };
+    const controller = fixture({
+      hello: { ...hello, capabilities },
+      options: {
+        ...controllerCallbacks(repositories),
+        livenessTimeoutMs: 60_000,
+        listCheckingEnvironmentRequeues: (limit, after) => repositories.listCheckingEnvironmentRequeues(limit, after),
+        isCheckingEnvironmentRequeue: (token) => repositories.isCheckingEnvironmentRequeue(token),
+        getCheckingEnvironmentRequeue: (token) => repositories.getCheckingEnvironmentRequeue(token),
+        recordEnvironmentRequeueResult: (receipt) => repositories.recordEnvironmentRequeueResult(receipt),
+        settleEnvironmentRequeue: (id, item, proof, opts) =>
+          repositories.settleEnvironmentRequeue(id, item, proof, opts),
+      },
+      onMessage: (message, connection) => {
+        transport = connection;
+        socket.write(encodeReviewAgentFrame(message));
+      },
+    });
+    try {
+      await until(() => emitted.some((frame) => frame.type === "hello"));
+      await controller.manager.poll();
+      await until(() => repositories.computeEnvironments.get("remote")?.status === "ready");
+      expect(
+        repositories.computeEnvironments.reserve({
+          jobId: "job",
+          claimToken: "attempt",
+          environmentId: "remote",
+          configurationRevision: 2,
+        }),
+      ).toBeTrue();
+      const completion = controller.manager.execute(computeInput(await evidence()));
+      await until(
+        () => executions === 1 && repositories.computeEnvironments.listReservations()[0]?.state === "RUNNING",
+      );
+      const target = { jobId: "job", attempt: 1, pullRequestNumber: 1 };
+      database.sqlite.exec("UPDATE compute_environments SET enabled=0 WHERE id='remote'");
+      expect(repositories.beginEnvironmentRequeue("live-result", "remote", 2, [target]).items[0]?.state).toBe(
+        "checking",
+      );
+      await controller.manager.poll();
+      await until(() => aborted);
+      finish.resolve();
+      const outcome = await completion;
+      if (outcome.kind !== "analysis_completed") throw new Error("Expected live analysis result");
+      await until(() => heldDrain !== undefined);
+      if (disposition !== "sealed") {
+        // The controller has the result but its pre-seal read has not completed.
+        transport!.emit(heldDrain!);
+        await until(() =>
+          (controller.manager as unknown as { awaitingDrainInventory: Set<string> }).awaitingDrainInventory.has(
+            "attempt",
           ),
-      ),
-    ).toBeTrue();
-    expect(database.sqlite.query("SELECT count(*) AS count FROM review_publication_intents").get()).toEqual({
-      count: 1,
-    });
-    expect(emitted.filter((frame) => frame.type === "result" && frame.attemptId === "attempt")).toHaveLength(1);
-    expect(executions).toBe(1);
-    expect(controller.connections).toHaveLength(1);
-    expect(controller.transports[0]!.ended).toBeFalse();
-  } finally {
-    finish.resolve();
-    await controller.manager.stop();
-    socket.destroy();
-    await resident.close();
-    database.close();
-  }
-});
+        );
+        await controller.manager.poll();
+        await until(() => repositories.getEnvironmentRequeue("live-result")?.items[0]?.state === "excluded");
+        expect(repositories.computeEnvironments.listReservations()[0]?.state).toBe("RELEASED");
+        if (disposition === "defer") {
+          expect(
+            repositories.deferReviewJob("job", "attempt", {
+              kind: "runtime_failure",
+              code: "github_rate_limited",
+              detail: { phase: "controller" },
+              retry: "defer",
+              phase: "controller",
+            }),
+          ).toBeTrue();
+        } else if (disposition === "shutdown") {
+          expect(repositories.requeueInterruptedReviewJob("job", "attempt", { reason: "shutdown" })).toBeTrue();
+        } else {
+          database.sqlite
+            .query("UPDATE review_jobs SET lease_expires_at=? WHERE id='job'")
+            .run(new Date(0).toISOString());
+          repositories.reconcileExpiredLeases();
+        }
+        expect(
+          database.sqlite.query("SELECT state,claim_token,completion_code FROM review_jobs WHERE id='job'").get(),
+        ).toEqual({ state: "CANCELLED", claim_token: null, completion_code: "operator_result_not_replayed" });
+        expect(database.sqlite.query("SELECT state,outcome_code FROM review_runs WHERE id='attempt'").get()).toEqual({
+          state: "CANCELLED",
+          outcome_code: "operator_result_not_replayed",
+        });
+        expect(database.sqlite.query("SELECT count(*) AS count FROM review_runs WHERE job_id='job'").get()).toEqual({
+          count: 1,
+        });
+        expect(executions).toBe(1);
+        return;
+      }
+      const body = `Accepted review\n${publicationMarkerV2(identity)}`;
+      const seal = repositories.materializePublicationIntentV2({
+        ...identity,
+        body,
+        publisherHost: "github.com",
+        publisherUserId: "101",
+        publisherLogin: "reviewer",
+        nativeAuthority: {
+          jobId: "job",
+          jobClaimToken: "attempt",
+          sourceSnapshotDigest: "2".repeat(64),
+          acceptedSynthesisDigest: "3".repeat(64),
+          bodyDigest: publicationBodyDigestV2(body),
+        },
+      });
+      expect(
+        repositories.acceptComputeResult({
+          claimToken: "attempt",
+          environmentId: outcome.delivery.environmentId,
+          agentIncarnation: outcome.delivery.agentIncarnation,
+          descriptorDigest: outcome.delivery.descriptorDigest,
+          resultDigest: outcome.delivery.resultDigest,
+          sealIdentityDigest: seal.identityDigest,
+        }),
+      ).toBeTrue();
+      await controller.manager.acknowledge(outcome.delivery);
+      expect(repositories.getEnvironmentRequeue("live-result")?.items[0]?.state).toBe("checking");
+      expect(repositories.computeEnvironments.listReservations()[0]?.state).not.toBe("RELEASED");
+      expect(database.sqlite.query("SELECT * FROM compute_reservation_drains").all()).toEqual([]);
+      const priorReconciles = controller.transports[0]!.messages.filter((frame) => frame.type === "reconcile").length;
+      transport!.emit(heldDrain!);
+      await until(() =>
+        (controller.manager as unknown as { awaitingDrainInventory: Set<string> }).awaitingDrainInventory.has(
+          "attempt",
+        ),
+      );
+      expect(repositories.computeEnvironments.listReservations()[0]?.state).not.toBe("RELEASED");
+      await controller.manager.poll();
+      await until(() => repositories.getEnvironmentRequeue("live-result")?.items[0]?.state === "excluded");
+      expect(repositories.computeEnvironments.listReservations()[0]?.state).toBe("RELEASED");
+      const reconciles = controller.transports[0]!.messages.filter((frame) => frame.type === "reconcile");
+      expect(reconciles.length).toBeGreaterThan(priorReconciles);
+      expect(reconciles.at(-1)).toMatchObject({
+        attempts: [{ attemptId: "attempt", descriptorDigest: outcome.delivery.descriptorDigest }],
+      });
+      expect(
+        emitted.some(
+          (frame) =>
+            frame.type === "reconcile_ack" &&
+            frame.attempts.some(
+              (entry) =>
+                entry.attemptId === "attempt" &&
+                entry.state === "drained" &&
+                entry.resultDigest === outcome.delivery.resultDigest &&
+                entry.drainReceipt?.evidence === "supervisor_drained",
+            ),
+        ),
+      ).toBeTrue();
+      expect(database.sqlite.query("SELECT count(*) AS count FROM review_publication_intents").get()).toEqual({
+        count: 1,
+      });
+      expect(emitted.filter((frame) => frame.type === "result" && frame.attemptId === "attempt")).toHaveLength(1);
+      expect(executions).toBe(1);
+      expect(controller.connections).toHaveLength(1);
+      expect(controller.transports[0]!.ended).toBeFalse();
+    } finally {
+      finish.resolve();
+      await controller.manager.stop();
+      socket.destroy();
+      await resident.close();
+      database.close();
+    }
+  });
+}
 
 for (const provenance of [
   "operator",

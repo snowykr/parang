@@ -21,6 +21,7 @@ import { startReviewWorkerLifecycle } from "../src/cli/daemon/review-worker.js";
 import { createProductionPassedReviewDispatcher } from "../src/cli/daemon/run.js";
 import { policyReviewConfigId } from "../src/cli/policy-identity.js";
 import { canonicalizeJson, sha256Hex } from "../src/contracts/canonical.js";
+import { createGhGateway } from "../src/github-user/gh-gateway.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { RateLimitGate } from "../src/github-user/rate-limit.js";
 import { parseNativeReviewAnalysis, validateNativeReviewEvidence } from "../src/review/analysis.js";
@@ -4004,6 +4005,221 @@ test("environment faults fail over at most three times in one evidence epoch", (
     expect(f.controlDb.sqlite.query("SELECT count(*) AS count FROM review_runs WHERE job_id=?").get(queued.id)).toEqual(
       { count: 3 },
     );
+  } finally {
+    f.workerDb.close();
+    f.controlDb.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
+for (const order of ["stop-first", "release-first"] as const)
+  test(`local drain and operator Stop serialize when ${order}`, async () => {
+    const f = fixture();
+    setLocalLaneLimit(f.control, 1);
+    const queued = enqueue(f.control);
+    const started = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<ReviewExecution>();
+    const observed = Promise.withResolvers<void>();
+    const store = f.worker.computeEnvironments;
+    const release = store.releaseLocalReservationUnlessChecking.bind(store);
+    let token = "";
+    const hook = spyOn(store, "releaseLocalReservationUnlessChecking").mockImplementation((claim) => {
+      token = claim;
+      const target = { jobId: queued.id, attempt: 1, pullRequestNumber: 7 };
+      // This is the stale pre-release observation made by the old worker path.
+      expect(f.worker.isCheckingEnvironmentRequeue(claim)).toBeFalse();
+      const stopAttempt = () => f.control.beginEnvironmentRequeue("race", "local", revision, [target]);
+      if (order === "stop-first") {
+        expect(stopAttempt().items[0]?.state).toBe("checking");
+        expect(release(claim)).toBeFalse();
+        expect(f.control.computeEnvironments.listReservations()[0]?.state).not.toBe("RELEASED");
+      } else {
+        expect(release(claim)).toBeTrue();
+        expect(stopAttempt().items[0]).toMatchObject({ state: "excluded", reason: "stale_or_publication_owned" });
+      }
+      observed.resolve();
+      return order === "release-first";
+    });
+    let revision = 0;
+    const stop = startReviewWorkerLifecycle(f.worker, {
+      executeReview: async () => {
+        started.resolve();
+        return finish.promise;
+      },
+      reviewPollIntervalMs: 60_000,
+    });
+    try {
+      await barrier(started.promise);
+      f.controlDb.sqlite.query("UPDATE compute_environments SET enabled=0,revision=revision+1 WHERE id='local'").run();
+      revision = f.control.computeEnvironments.get("local")!.revision;
+      finish.resolve({ verdict: "APPROVED", detail: {} });
+      await barrier(observed.promise);
+      expect(token).not.toBe("");
+    } finally {
+      finish.resolve({ verdict: "APPROVED", detail: {} });
+      await stop();
+      hook.mockRestore();
+      f.workerDb.close();
+      f.controlDb.close();
+      rmSync(f.directory, { recursive: true, force: true });
+    }
+  });
+
+function preEntryRuntime(f: ReturnType<typeof fixture>) {
+  const gateway = createGhGateway({ kind: "github_user", token: "fixture" }, async ({ command, args }) => {
+    if (command !== "gh" || args[0] !== "api" || args[1] !== "user") throw new Error("Unexpected pre-entry command");
+    return { exitCode: 0, stdout: JSON.stringify({ login: "reviewer", id: 101 }), stderr: "" };
+  });
+  return createProductionReviewWorkerRuntime({
+    config: { providers: { github: {} } },
+    repositories: f.worker,
+    executionDatabasePath: f.path,
+    environment: {
+      PARANG_GITHUB_USER_TOKEN: "fixture",
+      PARANG_WORKSPACE_ROOT: f.directory,
+      PARANG_GJC_AGENT_DIR: f.directory,
+    },
+    seams: { gateway },
+  });
+}
+
+test("a revoked pre-entry local attempt settles the checking Stop without starting a producer", async () => {
+  const f = fixture();
+  setLocalLaneLimit(f.control, 1);
+  const queued = enqueue(f.control);
+  const runtime = await preEntryRuntime(f);
+  const settled = Promise.withResolvers<void>();
+  let claim = "";
+  const heartbeat = spyOn(f.worker, "heartbeatReviewJob").mockImplementation((jobId, token) => {
+    claim = token;
+    f.controlDb.sqlite.query("UPDATE compute_environments SET enabled=0,revision=revision+1 WHERE id='local'").run();
+    const revision = f.control.computeEnvironments.get("local")!.revision;
+    const target = { jobId, attempt: 1, pullRequestNumber: 7 };
+    expect(f.control.beginEnvironmentRequeue("pre-entry", "local", revision, [target]).items[0]?.state).toBe(
+      "checking",
+    );
+    f.control.cancelReviewJob(jobId, token, "claim_cancelled");
+    return "revoked";
+  });
+  let entered = false;
+  const stop = startReviewWorkerLifecycle(f.worker, {
+    ...runtime,
+    executeReview: async () => {
+      entered = true;
+      throw new Error("producer must not start");
+    },
+    settleNeverStartedReview: (job, registered) => {
+      runtime.settleNeverStartedReview!(job, registered);
+      settled.resolve();
+    },
+    diagnose: () => {},
+    reviewPollIntervalMs: 60_000,
+  });
+  try {
+    await barrier(settled.promise);
+    expect(entered).toBeFalse();
+    expect(f.control.getEnvironmentRequeue("pre-entry")?.items[0]).toMatchObject({
+      state: "excluded",
+      reason: "superseded",
+    });
+    expect(f.control.computeEnvironments.listReservations().find((row) => row.claimToken === claim)?.state).toBe(
+      "RELEASED",
+    );
+    expect(
+      f.controlDb.sqlite.query("SELECT state FROM local_result_handoffs_v1 WHERE claim_token=?").get(claim),
+    ).toEqual({ state: "CLOSED_NO_RESULT" });
+    expect(
+      f.controlDb.sqlite
+        .query("SELECT count(*) AS count FROM local_command_executions_v1 WHERE claim_token=?")
+        .get(claim),
+    ).toEqual({ count: 0 });
+    expect(queued.id).not.toBe("");
+  } finally {
+    await stop();
+    heartbeat.mockRestore();
+    f.workerDb.close();
+    f.controlDb.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
+test("a revoked local attempt settles Stop when handoff registration loses the race", async () => {
+  const f = fixture();
+  setLocalLaneLimit(f.control, 1);
+  enqueue(f.control);
+  const runtime = await preEntryRuntime(f);
+  const settled = Promise.withResolvers<void>();
+  const original = f.worker.openLocalResultHandoff.bind(f.worker);
+  let claim = "";
+  const handoff = spyOn(f.worker, "openLocalResultHandoff").mockImplementation((jobId, token) => {
+    claim = token;
+    f.controlDb.sqlite.query("UPDATE compute_environments SET enabled=0,revision=revision+1 WHERE id='local'").run();
+    const revision = f.control.computeEnvironments.get("local")!.revision;
+    const target = { jobId, attempt: 1, pullRequestNumber: 7 };
+    expect(f.control.beginEnvironmentRequeue("handoff-race", "local", revision, [target]).items[0]?.state).toBe(
+      "checking",
+    );
+    f.control.cancelReviewJob(jobId, token, "claim_cancelled");
+    return original(jobId, token);
+  });
+  const stop = startReviewWorkerLifecycle(f.worker, {
+    ...runtime,
+    afterReviewSettlement: (job) => {
+      runtime.afterReviewSettlement?.(job);
+      settled.resolve();
+    },
+    diagnose: () => {},
+    reviewPollIntervalMs: 60_000,
+  });
+  try {
+    await barrier(settled.promise);
+    expect(f.control.getEnvironmentRequeue("handoff-race")?.items[0]).toMatchObject({
+      state: "excluded",
+      reason: "superseded",
+    });
+    expect(f.control.computeEnvironments.listReservations().find((row) => row.claimToken === claim)?.state).toBe(
+      "RELEASED",
+    );
+    expect(
+      f.controlDb.sqlite.query("SELECT state FROM local_result_handoffs_v1 WHERE claim_token=?").get(claim),
+    ).toEqual({ state: "CLOSED_NO_RESULT" });
+    expect(
+      f.controlDb.sqlite
+        .query("SELECT count(*) AS count FROM local_command_executions_v1 WHERE claim_token=?")
+        .get(claim),
+    ).toEqual({ count: 0 });
+  } finally {
+    await stop();
+    handoff.mockRestore();
+    f.workerDb.close();
+    f.controlDb.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
+test("operator owns a remote RESERVED attempt before ordinary never-dispatch release", () => {
+  const f = fixture();
+  try {
+    setLocalLaneLimit(f.control, 0);
+    const remote = readyRemote(f.control, 10, 2);
+    const queued = enqueue(f.control);
+    const job = f.worker.claimNextReviewJob()!;
+    expect(job).toMatchObject({ id: queued.id, environmentId: remote.id });
+    const token = job.claimToken!;
+    f.controlDb.sqlite.query("UPDATE compute_environments SET enabled=0,revision=revision+1 WHERE id=?").run(remote.id);
+    const revision = f.control.computeEnvironments.get(remote.id)!.revision;
+    const target = { jobId: job.id, attempt: 1, pullRequestNumber: 7 };
+    expect(f.control.beginEnvironmentRequeue("reserved-race", remote.id, revision, [target]).items[0]?.state).toBe(
+      "checking",
+    );
+    expect(f.worker.computeEnvironments.releaseReservation(token, "not_dispatched")).toBeFalse();
+    f.worker.cancelReviewJob(job.id, token, "stale_request");
+    const state = () =>
+      f.worker.computeEnvironments.listReservations(remote.id).find((row) => row.claimToken === token)?.state;
+    expect(state()).toBe("RESERVED");
+    expect(f.control.settleEnvironmentRequeue("reserved-race", target)?.items[0]?.state).toBe("excluded");
+    expect(f.control.listCheckingEnvironmentRequeues(10)).toEqual([]);
+    expect(state()).toBe("RELEASED");
   } finally {
     f.workerDb.close();
     f.controlDb.close();

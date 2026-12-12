@@ -2883,6 +2883,10 @@ export class Repositories extends RepositoryWork {
       let resumedReviewJobs = 0;
       for (const job of recoverable) {
         const sealed = this.hasRecoverableSealedReview(job.id);
+        if (!sealed && this.retireExcludedResult(job.id, job.claim_token, false)) {
+          resumedReviewJobs += 1;
+          continue;
+        }
         if (!sealed && job.undispatched === 1 && this.finishRemotePreparationFailure(job.id, job.claim_token, at)) {
           resumedReviewJobs += 1;
           continue;

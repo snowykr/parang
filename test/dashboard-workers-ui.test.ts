@@ -101,6 +101,8 @@ test("disabled worker confirmation preserves exact attempts across cancellation,
   let operation: any = null;
   app.hooks.push((path, init) => {
     if (!path.startsWith("/dashboard/api/environment-requeue")) return;
+    if (path.includes("?operationId=") && init.method === "GET")
+      return Promise.resolve(Response.json({ operation: null }));
     if (init.method === "GET")
       return Promise.resolve(Response.json({ targets, operations: operation ? [operation] : [] }));
     const request = JSON.parse(String(init.body));
@@ -183,6 +185,8 @@ test.each([
   const app = await createDashboardApp(storage);
   app.hooks.push((path, init) => {
     if (!path.startsWith("/dashboard/api/environment-requeue")) return;
+    if (path.includes("?operationId=") && init.method === "GET")
+      return Promise.resolve(Response.json({ operation: null }));
     if (init.method === "GET")
       return Promise.resolve(
         Response.json({ targets: [{ jobId: "job", attempt: 1, pullRequestNumber: 7 }], operations: [] }),
@@ -287,6 +291,8 @@ test.each([
     deferredHistory: ReturnType<typeof Promise.withResolvers<Response>> | undefined;
   app.hooks.push((path, init) => {
     if (!path.startsWith("/dashboard/api/environment-requeue")) return;
+    if (path.includes("?operationId=") && init.method === "GET")
+      return Promise.resolve(Response.json({ operation: null }));
     if (init.method === "GET")
       return (
         deferredHistory?.promise ??
@@ -352,6 +358,8 @@ test.each([
   let deferredHistory: ReturnType<typeof Promise.withResolvers<Response>> | undefined;
   app.hooks.push((path, init) => {
     if (!path.startsWith("/dashboard/api/environment-requeue")) return;
+    if (path.includes("?operationId=") && init.method === "GET")
+      return Promise.resolve(Response.json({ operation: null }));
     if (init.method === "GET")
       return deferredHistory
         ? deferredHistory.promise.then((response) => response.clone())
@@ -414,6 +422,8 @@ test("acknowledgement does not clear a replacement with the same operation ID", 
   const post = Promise.withResolvers<Response>();
   app.hooks.push((path, init) => {
     if (!path.startsWith("/dashboard/api/environment-requeue")) return;
+    if (path.includes("?operationId=") && init.method === "GET")
+      return Promise.resolve(Response.json({ operation: null }));
     if (init.method === "GET")
       return Promise.resolve(
         Response.json({ targets: [{ jobId: "job", attempt: 1, pullRequestNumber: 7 }], operations: [] }),
@@ -811,6 +821,8 @@ test("definitive stale replay rejection allows a fresh confirmation without chan
   let attempt = 1;
   app.hooks.push((path, init) => {
     if (!path.startsWith("/dashboard/api/environment-requeue")) return;
+    if (path.includes("?operationId=") && init.method === "GET")
+      return Promise.resolve(Response.json({ operation: null }));
     if (init.method === "GET")
       return Promise.resolve(
         Response.json({ targets: [{ jobId: "job", attempt, pullRequestNumber: 5 }], operations: [] }),
@@ -957,6 +969,8 @@ test.each(["read", "write"])("storage %s denial after an uncertain POST prevents
   const app = await createDashboardApp(storage);
   app.hooks.push((path, init) => {
     if (!path.startsWith("/dashboard/api/environment-requeue")) return;
+    if (path.includes("?operationId=") && init.method === "GET")
+      return Promise.resolve(Response.json({ operation: null }));
     if (init.method === "GET")
       return Promise.resolve(
         Response.json({ targets: [{ jobId: "job", attempt: 1, pullRequestNumber: 7 }], operations: [] }),
@@ -977,6 +991,263 @@ test.each(["read", "write"])("storage %s denial after an uncertain POST prevents
   expect(posts).toBe(1);
   expect(button.disabled).toBeTrue();
   expect(card.textContent).toContain("Browser storage");
+});
+
+test("uncertain POST is not retried when exact lookup fails", async () => {
+  const { app, cards } = await workers();
+  let posts = 0;
+  app.hooks.push((path, init) => {
+    if (path === "/dashboard/api/environment-requeue?environmentId=wsl")
+      return Promise.resolve(
+        Response.json({ targets: [{ jobId: "job", attempt: 1, pullRequestNumber: 7 }], operations: [] }),
+      );
+    if (path.startsWith("/dashboard/api/environment-requeue?operationId="))
+      return Promise.resolve(Response.json({ error: "offline" }, { status: 503 }));
+    if (path === "/dashboard/api/environment-requeue" && init.method === "POST") {
+      posts++;
+      return Promise.reject(new Error("connection lost"));
+    }
+  });
+  const card = workerCard(cards, "WSL");
+  card.querySelector<HTMLButtonElement>("[data-worker-action=stop-requeue]")!.click();
+  await app.settle();
+  const dialog = app.document.querySelector<HTMLDialogElement>("dialog[open]")!;
+  [...dialog.querySelectorAll("button")].find((button) => button.textContent === "Stop and requeue")!.click();
+  await app.settle();
+  expect(posts).toBe(1);
+  await app.client.refreshEnvironments(true);
+  await app.settle();
+  expect(posts).toBe(1);
+  expect(card.textContent).toContain("Requeue status unavailable");
+});
+
+test("successful requeue refresh preserves unrelated warnings", async () => {
+  const { app, cards } = await workers();
+  const card = workerCard(cards, "WSL");
+  const message = card.querySelector<HTMLElement>(".worker-requeue .inline-message")!;
+  message.textContent = "A different warning";
+  message.hidden = false;
+  await app.client.refreshEnvironments(true);
+  await app.settle();
+  expect(message.textContent).toBe("A different warning");
+  expect(message.hidden).toBeFalse();
+});
+
+test("uncertain POST retry cannot start after a concurrent discard wins the lock", async () => {
+  const key = "parang.v2.environment-requeue.wsl";
+  const values = new Map<string, string>();
+  const storage = {
+    getItem: (name: string) => values.get(name) ?? null,
+    setItem: (name: string, value: string) => {
+      values.set(name, value);
+    },
+    removeItem: (name: string) => {
+      values.delete(name);
+    },
+  };
+  let queue = Promise.resolve<unknown>(undefined);
+  const locks = {
+    request(_name: string, _options: { mode: "exclusive" }, callback: () => unknown) {
+      const result = queue.then(callback);
+      queue = result.catch(() => {});
+      return result;
+    },
+  };
+  const app = await createDashboardApp(storage, undefined, locks);
+  let posts = 0;
+  app.hooks.push((path, init) => {
+    if (path === "/dashboard/api/environment-requeue?environmentId=wsl")
+      return Promise.resolve(
+        Response.json({ targets: [{ jobId: "job", attempt: 1, pullRequestNumber: 7 }], operations: [] }),
+      );
+    if (path.startsWith("/dashboard/api/environment-requeue?operationId="))
+      return Promise.resolve(Response.json({ operation: null }));
+    if (path === "/dashboard/api/environment-requeue" && init.method === "POST") {
+      posts++;
+      return Promise.reject(new Error("connection lost"));
+    }
+  });
+  const card = workerCard([...app.document.querySelectorAll<HTMLElement>(".worker-card")], "WSL");
+  card.querySelector<HTMLButtonElement>("[data-worker-action=stop-requeue]")!.click();
+  await app.settle();
+  const dialog = app.document.querySelector<HTMLDialogElement>("dialog[open]")!;
+  [...dialog.querySelectorAll("button")].find((button) => button.textContent === "Stop and requeue")!.click();
+  await app.settle();
+  expect(posts).toBe(1);
+  expect(values.has(key)).toBeTrue();
+  const release = Promise.withResolvers<void>();
+  void locks.request(key, { mode: "exclusive" }, () => release.promise);
+  const discard = locks.request(key, { mode: "exclusive" }, () => values.delete(key));
+  await app.client.refreshEnvironments(true);
+  await app.settle();
+  release.resolve();
+  await discard;
+  await app.settle();
+  expect(values.has(key)).toBeFalse();
+  expect(posts).toBe(1);
+});
+
+test.each([
+  "matching",
+  "mismatching",
+])("aged-out terminal operation with %s identity is reconciled without posting", async (kind) => {
+  const values = new Map<string, string>();
+  const key = "parang.v2.environment-requeue.wsl";
+  const storage = {
+    getItem: (name: string) => values.get(name) ?? null,
+    setItem: (name: string, value: string) => {
+      values.set(name, value);
+    },
+    removeItem: (name: string) => {
+      values.delete(name);
+    },
+  };
+  const app = await createDashboardApp(storage);
+  const pending = {
+    id: "aged",
+    environmentId: "wsl",
+    revision: 7,
+    targets: [{ jobId: "job", attempt: 1, pullRequestNumber: 7 }],
+  };
+  values.set(key, JSON.stringify(pending));
+  let lookups = 0;
+  app.hooks.push((path, init) => {
+    if (path === "/dashboard/api/environment-requeue?environmentId=wsl")
+      return Promise.resolve(Response.json({ targets: [], operations: [] }));
+    if (path === "/dashboard/api/environment-requeue?operationId=aged") {
+      lookups++;
+      return Promise.resolve(
+        Response.json({
+          operation: {
+            id: "aged",
+            environmentId: "wsl",
+            environmentRevision: 7,
+            items: [
+              {
+                jobId: "job",
+                attempt: 1,
+                pullRequestNumber: kind === "matching" ? 7 : 8,
+                state: "requeued",
+                reason: null,
+              },
+            ],
+          },
+        }),
+      );
+    }
+  });
+  await app.client.refreshEnvironments(true);
+  await app.settle();
+  const card = workerCard([...app.document.querySelectorAll<HTMLElement>(".worker-card")], "WSL");
+  expect(lookups).toBeGreaterThan(0);
+  expect(values.has(key)).toBe(kind === "mismatching");
+  if (kind === "mismatching") expect(card.textContent).toContain("does not match server history");
+  expect(app.requests.filter((request) => request === "POST /dashboard/api/environment-requeue")).toEqual([]);
+});
+
+test("aged-out lookup failure retains intent and a successful refresh clears only transient status", async () => {
+  const values = new Map<string, string>();
+  const key = "parang.v2.environment-requeue.wsl";
+  const storage = {
+    getItem: (name: string) => values.get(name) ?? null,
+    setItem: (name: string, value: string) => {
+      values.set(name, value);
+    },
+    removeItem: (name: string) => {
+      values.delete(name);
+    },
+  };
+  const app = await createDashboardApp(storage);
+  const pending = {
+    id: "aged",
+    environmentId: "wsl",
+    revision: 7,
+    targets: [{ jobId: "job", attempt: 1, pullRequestNumber: 7 }],
+  };
+  values.set(key, JSON.stringify(pending));
+  let fail = true;
+  app.hooks.push((path) => {
+    if (path === "/dashboard/api/environment-requeue?environmentId=wsl")
+      return Promise.resolve(Response.json({ targets: [], operations: [] }));
+    if (path === "/dashboard/api/environment-requeue?operationId=aged")
+      return Promise.resolve(
+        fail
+          ? Response.json({ error: "offline" }, { status: 503 })
+          : Response.json({
+              operation: {
+                id: "aged",
+                environmentId: "wsl",
+                environmentRevision: 7,
+                items: [{ ...pending.targets[0], state: "excluded", reason: "superseded" }],
+              },
+            }),
+      );
+  });
+  await app.client.refreshEnvironments(true);
+  await app.settle();
+  const card = workerCard([...app.document.querySelectorAll<HTMLElement>(".worker-card")], "WSL");
+  expect(values.get(key)).toBe(JSON.stringify(pending));
+  expect(card.textContent).toContain("Requeue status unavailable");
+  fail = false;
+  await app.client.refreshEnvironments(true);
+  await app.settle();
+  expect(values.has(key)).toBeFalse();
+  expect(card.textContent).not.toContain("Requeue status unavailable");
+  expect(app.requests.filter((request) => request === "POST /dashboard/api/environment-requeue")).toEqual([]);
+});
+
+test.each([
+  "replaced",
+  "revision",
+])("aged-out lookup %s race preserves local intent without posting", async (change) => {
+  const values = new Map<string, string>();
+  const key = "parang.v2.environment-requeue.wsl";
+  const storage = {
+    getItem: (name: string) => values.get(name) ?? null,
+    setItem: (name: string, value: string) => {
+      values.set(name, value);
+    },
+    removeItem: (name: string) => {
+      values.delete(name);
+    },
+  };
+  const app = await createDashboardApp(storage);
+  const pending = {
+    id: "aged",
+    environmentId: "wsl",
+    revision: 7,
+    targets: [{ jobId: "job", attempt: 1, pullRequestNumber: 7 }],
+  };
+  values.set(key, JSON.stringify(pending));
+  const deferred = Promise.withResolvers<Response>();
+  app.hooks.push((path) => {
+    if (path === "/dashboard/api/environment-requeue?environmentId=wsl")
+      return Promise.resolve(Response.json({ targets: [], operations: [] }));
+    if (path === "/dashboard/api/environment-requeue?operationId=aged")
+      return deferred.promise.then((response) => response.clone());
+  });
+  await app.client.refreshEnvironments(true);
+  await app.settle();
+  if (change === "replaced") values.set(key, JSON.stringify({ ...pending, id: "new" }));
+  else {
+    Object.assign(app.preview.state.environments.find((worker) => worker.id === "wsl")!, { revision: 8 });
+    await app.client.refreshEnvironments(true);
+    await app.settle();
+  }
+  const expected = values.get(key);
+  deferred.resolve(
+    Response.json({
+      operation: {
+        id: "aged",
+        environmentId: "wsl",
+        environmentRevision: 7,
+        items: [{ ...pending.targets[0], state: "requeued", reason: null }],
+      },
+    }),
+  );
+  await app.settle();
+  expect(values.get(key)).toBe(expected);
+  expect(app.requests.filter((request) => request === "POST /dashboard/api/environment-requeue")).toEqual([]);
 });
 
 test("server history identity mismatch blocks pending replay", async () => {
@@ -1022,6 +1293,8 @@ test("requeue confirmation rejects a changed worker revision without posting", a
   let posts = 0;
   app.hooks.push((path, init) => {
     if (!path.startsWith("/dashboard/api/environment-requeue")) return;
+    if (path.includes("?operationId=") && init.method === "GET")
+      return Promise.resolve(Response.json({ operation: null }));
     if (init.method === "GET")
       return Promise.resolve(
         Response.json({ targets: [{ jobId: "job", attempt: 1, pullRequestNumber: 5 }], operations: [] }),

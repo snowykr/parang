@@ -1331,10 +1331,21 @@ export class RepositoryWork extends RepositoryLifecycle {
 
   listEnvironmentRequeues(environmentId: string): EnvironmentRequeueOperation[] {
     const rows = this.database.sqlite
-      .query<{ id: string }, [string]>(
-        "SELECT id FROM environment_requeue_operations WHERE environment_id=? ORDER BY rowid DESC LIMIT 100",
+      .query<{ id: string }, [string, string]>(
+        `SELECT o.id FROM environment_requeue_operations o
+         WHERE o.environment_id=? AND (
+           EXISTS (SELECT 1 FROM environment_requeue_items i WHERE i.operation_id=o.id AND i.state='checking')
+           OR o.id IN (
+             SELECT terminal.id FROM environment_requeue_operations terminal
+             WHERE terminal.environment_id=? AND NOT EXISTS (
+               SELECT 1 FROM environment_requeue_items i WHERE i.operation_id=terminal.id AND i.state='checking'
+             )
+             ORDER BY terminal.rowid DESC LIMIT 100
+           )
+         )
+         ORDER BY o.rowid DESC`,
       )
-      .all(environmentId);
+      .all(environmentId, environmentId);
     return rows.map((row) => this.getEnvironmentRequeue(row.id)!);
   }
 
@@ -1774,6 +1785,48 @@ export class RepositoryWork extends RepositoryLifecycle {
     );
   }
 
+  /** Only the live dispatcher, before producer registration or any command, may attest no launch. */
+  closeNeverStartedLocalReview(jobId: string, claimToken: string): boolean {
+    return this.database.transaction(() => {
+      const closed = this.database.sqlite
+        .query(`UPDATE local_command_attempts_v1 SET state='CLOSED'
+        WHERE job_id=?1 AND claim_token=?2 AND state='OPEN'
+          AND EXISTS (SELECT 1 FROM compute_environment_reservations r
+            JOIN review_runs run ON run.id=r.claim_token AND run.job_id=r.job_id
+            WHERE r.job_id=?1 AND r.claim_token=?2 AND r.environment_id='local' AND r.state='RUNNING'
+              AND r.accepted_at IS NULL AND r.result_digest IS NULL AND r.seal_identity_digest IS NULL)
+          AND NOT EXISTS (SELECT 1 FROM local_command_executions_v1 WHERE claim_token=?2)
+          AND NOT EXISTS (SELECT 1 FROM local_result_handoffs_v1 WHERE claim_token=?2)
+          AND NOT EXISTS (SELECT 1 FROM controller_worktree_custody_v1 WHERE claim_token=?2)
+          AND NOT EXISTS (SELECT 1 FROM controller_worktree_executions_v1 WHERE claim_token=?2)
+          RETURNING claim_token`)
+        .get(jobId, claimToken);
+      if (!closed) return false;
+      const handoff = this.database.sqlite
+        .query(`INSERT INTO local_result_handoffs_v1 (job_id,claim_token,attempt,state)
+          SELECT job_id,id,attempt,'CLOSED_NO_RESULT' FROM review_runs WHERE job_id=? AND id=? RETURNING claim_token`)
+        .get(jobId, claimToken);
+      if (!handoff) throw new Error("Local pre-entry closure lost its exact attempt");
+      // A Stop cannot enter between this no-launch receipt and release. There
+      // is no worktree identity to pass: both custody tables were checked above.
+      const item = this.getCheckingEnvironmentRequeue(claimToken);
+      if (!item) return this.computeEnvironments.releaseLocalReservationUnlessChecking(claimToken);
+      const operation = this.settleEnvironmentRequeue(item.operationId, item, {
+        kind: "local_not_started",
+        jobId,
+        claimToken,
+        resultObserved: false,
+        workspaceRoot: "",
+        checkoutName: "",
+      });
+      return (
+        operation?.items.some(
+          (target) => target.jobId === jobId && target.attempt === item.attempt && target.state !== "checking",
+        ) ?? false
+      );
+    });
+  }
+
   /** Register the exact result producer before it can publish or return a result. */
   openLocalResultHandoff(jobId: string, claimToken: string): boolean {
     return (
@@ -2095,13 +2148,12 @@ export class RepositoryWork extends RepositoryLifecycle {
     attempt: number;
     claim_token: string;
   }): boolean {
-    // A changed head or base can cancel the owner after sealing but before POST. The
-    // physical drain proof belongs to the old attempt; it must not requeue the
-    // cancelled job or transfer its seal over the successor.
+    // Revocation after sealing can outlive the replacement job. Retire only
+    // the exact drained owner; never transfer its seal or replay its review.
     const superseded = this.database.sqlite
       .query(`SELECT 1 FROM review_jobs j
       JOIN review_runs run ON run.id=? AND run.job_id=j.id AND run.attempt=?
-        AND run.state='CANCELLED' AND run.outcome_kind='claim_cancelled' AND run.outcome_code='head_changed'
+        AND run.state=j.state AND run.outcome_code=j.completion_code
         AND run.evidence_epoch IS j.evidence_epoch AND run.request_epoch IS j.request_epoch
         AND run.ci_fingerprint IS j.ci_fingerprint
       JOIN action_reservations a ON a.owner_job_id=j.id AND a.owner_claim_token=run.id
@@ -2114,14 +2166,11 @@ export class RepositoryWork extends RepositoryLifecycle {
         AND p.policy_digest=j.policy_digest AND p.observed_description_digest=j.observed_description_digest
         AND p.projection_digest=j.projection_digest AND p.identity_version=2 AND p.channel='review'
         AND p.source_tree_id IS NULL AND p.state IN ('PENDING','DEFERRED','RELEASED','ACTIVE')
-      WHERE j.id=? AND j.state='CANCELLED' AND j.completion_code='head_changed' AND j.claim_token IS NULL
+      WHERE j.id=? AND j.state IN ('CANCELLED','FAILED') AND j.claim_token IS NULL
+        AND NOT EXISTS (SELECT 1 FROM review_runs newer WHERE newer.job_id=j.id AND newer.attempt>run.attempt)
         AND a.state IN ('PENDING','DEFERRED','RELEASED','RESERVED')
         AND a.publication_protocol IS NULL AND a.publication_target IS NULL
         AND a.post_fenced_at IS NULL AND a.confirmed_at IS NULL AND a.absent_at IS NULL
-        AND EXISTS (SELECT 1 FROM review_jobs successor WHERE successor.id<>j.id
-          AND successor.repository_id=j.repository_id AND successor.pull_request_number=j.pull_request_number
-          AND (lower(successor.head_sha)<>lower(j.head_sha) OR lower(successor.base_sha)<>lower(j.base_sha))
-          AND successor.state IN ('QUEUED','RUNNING'))
         AND NOT EXISTS (SELECT 1 FROM action_reservations other WHERE
           (other.owner_job_id=j.id OR (other.repository_id=j.repository_id
             AND other.pull_request_number=j.pull_request_number AND lower(other.head_sha)=lower(j.head_sha)))
@@ -2808,7 +2857,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           "kind" in proof &&
           proof.resultObserved
         ) {
-          this.retireExcludedLocalResult(target.jobId, eligible.claim_token);
+          this.retireExcludedResult(target.jobId, eligible.claim_token);
         }
         return this.getEnvironmentRequeue(id);
       }
@@ -11205,20 +11254,35 @@ export class RepositoryWork extends RepositoryLifecycle {
     });
   }
 
-  private retireExcludedLocalResult(jobId: string, claimToken: string): boolean {
-    // An acknowledged result excluded by the operator cannot be replayed
-    // through a subsequent scheduler deferral of the same attempt.
+  protected retireExcludedResult(jobId: string, claimToken: string, includeLocal = true): boolean {
+    // An excluded result cannot be replayed through a later disposition of
+    // the same attempt. Negative remote outcomes retain their ordinary retry.
     if (
       this.database.sqlite
         .query(`SELECT 1 FROM environment_requeue_items i
         JOIN review_runs run ON run.id=i.claim_token AND run.job_id=i.job_id AND run.attempt=i.attempt
-        JOIN local_result_handoffs_v1 h ON h.claim_token=run.id AND h.job_id=run.job_id AND h.attempt=run.attempt
-        WHERE i.job_id=? AND i.claim_token=? AND i.state='excluded' AND h.state='RESULT'`)
-        .get(jobId, claimToken)
+        WHERE i.job_id=? AND i.claim_token=? AND i.state='excluded' AND (
+          (? AND EXISTS (SELECT 1 FROM local_result_handoffs_v1 h WHERE h.claim_token=run.id
+            AND h.job_id=run.job_id AND h.attempt=run.attempt AND h.state='RESULT')) OR
+          (EXISTS (SELECT 1 FROM environment_requeue_remote_results x WHERE x.claim_token=run.id)
+            AND NOT EXISTS (SELECT 1 FROM compute_negative_result_receipts n WHERE n.claim_token=run.id)
+            AND NOT EXISTS (SELECT 1 FROM compute_orphan_result_receipts n WHERE n.claim_token=run.id))
+        )`)
+        .get(jobId, claimToken, includeLocal ? 1 : 0)
     ) {
       // A sealed result remains owned by publication recovery; an unsealed
       // result has no executor after exclusion and must not replay or linger.
-      if (this.hasFencedReviewPost(jobId) || this.hasRecoverableSealedReview(jobId, false)) return true;
+      if (this.hasFencedReviewPost(jobId)) return true;
+      if (this.hasRecoverableSealedReview(jobId, false)) {
+        // Keep the existing local disposition; remote sealed results must
+        // continue through publication-only deferral/recovery.
+        return (
+          includeLocal &&
+          this.database.sqlite
+            .query(`SELECT 1 FROM local_result_handoffs_v1 WHERE claim_token=? AND job_id=? AND state='RESULT'`)
+            .get(claimToken, jobId) !== null
+        );
+      }
       const timestamp = now();
       const job = this.database.sqlite
         .query(`UPDATE review_jobs SET state='CANCELLED',finished_at=?,
@@ -11244,7 +11308,7 @@ export class RepositoryWork extends RepositoryLifecycle {
   deferReviewJob(jobId: string, claimToken: string, completion: ReviewCompletion, retryNotBefore?: string): boolean {
     assertReviewCompletion(completion);
     return this.database.transaction(() => {
-      if (this.retireExcludedLocalResult(jobId, claimToken)) return true;
+      if (this.retireExcludedResult(jobId, claimToken)) return true;
       // The publication intent this run deferred, whose own retry budget then
       // applies. An intent an earlier run deferred does not own this deferral:
       // a later failure before the intent is a pre-intent failure, bounded below.
@@ -11355,6 +11419,8 @@ export class RepositoryWork extends RepositoryLifecycle {
   requeueInterruptedReviewJob(jobId: string, claimToken: string, detail: JsonValue): boolean {
     return this.database.transaction(() => {
       if (this.hasFencedReviewPost(jobId)) return false;
+      if (!this.hasRecoverableSealedReview(jobId, false) && this.retireExcludedResult(jobId, claimToken, false))
+        return true;
       // An operator excluded this exact acknowledged result after drain. A
       // later worker-shutdown cancellation must not silently replay it.
       const excludedResult = this.database.sqlite

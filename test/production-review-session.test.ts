@@ -10833,6 +10833,8 @@ for (const outcome of [
   "sealed-worktree",
   "superseded-sealed-worktree",
   "superseded-base-sealed-worktree",
+  "cancelled-successor-sealed-worktree",
+  "policy-rotation-sealed-worktree",
   "superseded-worktree",
 ] as const) {
   test.skipIf(process.platform !== "linux")(
@@ -10852,9 +10854,7 @@ for (const outcome of [
           outcome === "drained-admission" ||
           outcome === "drained-worktree" ||
           outcome.startsWith("unknown-drained-worktree") ||
-          outcome === "sealed-worktree" ||
-          outcome === "superseded-sealed-worktree" ||
-          outcome === "superseded-base-sealed-worktree" ||
+          outcome.endsWith("sealed-worktree") ||
           outcome === "superseded-worktree" ||
           outcome === "changed-base-crash-before-callback"
             ? { ...repository, reviewConfigId: policyReviewConfigId(repository, "github.com") }
@@ -10930,7 +10930,7 @@ const c = ${JSON.stringify(config)};
 const db = new ParangDatabase(c.databasePath);
 const repositories = new Repositories(db);
 const lock = await acquireNativeFileLock(c.databasePath, 0);
-if (c.outcome === "sealed-worktree" || c.outcome === "superseded-sealed-worktree" || c.outcome === "superseded-base-sealed-worktree") {
+if (c.outcome.endsWith("sealed-worktree")) {
   const materialize = repositories.materializePublicationIntentV2.bind(repositories);
   repositories.materializePublicationIntentV2 = (...args) => {
     const local = repositories.computeEnvironments.get("local");
@@ -10951,7 +10951,7 @@ const runner = createSupervisedCommandRunner(lock.fd, request => {
     const cachedIdentity = c.outcome.startsWith("cached-identity-rate-limit") && args[0] === "api" && args[1] === "user";
     const startupFailure = cachedIdentity && !startupIdentity;
     if (startupFailure) startupIdentity = true;
-    const preflight = (c.outcome === "sealed-worktree" || c.outcome === "superseded-sealed-worktree" || c.outcome === "superseded-base-sealed-worktree") ? false : cachedIdentity && !startupFailure && !held ? true : !held && ((c.outcome === "orphaned-admission" || c.outcome === "drained-admission" || c.outcome === "live-admission" || c.outcome === "changed-base-admission" || c.outcome === "changed-base-crash-before-callback")
+    const preflight = (c.outcome.endsWith("sealed-worktree")) ? false : cachedIdentity && !startupFailure && !held ? true : !held && ((c.outcome === "orphaned-admission" || c.outcome === "drained-admission" || c.outcome === "live-admission" || c.outcome === "changed-base-admission" || c.outcome === "changed-base-crash-before-callback")
       ? args[0] === "pr" && args[1] === "view" && request.executionCustody !== undefined
       : launched && args[0] === "api" && args[1] === "user");
     if (preflight) held = true;
@@ -11032,10 +11032,7 @@ await new Promise(() => {});
             await Bun.sleep(5);
           }
         };
-        const sealedWorktree =
-          outcome === "sealed-worktree" ||
-          outcome === "superseded-sealed-worktree" ||
-          outcome === "superseded-base-sealed-worktree";
+        const sealedWorktree = outcome.endsWith("sealed-worktree");
         await until(() =>
           fs.existsSync(
             join(
@@ -11296,21 +11293,43 @@ await new Promise(() => {});
             database.sqlite.query("SELECT state FROM action_reservations WHERE owner_job_id=?").get(original.id),
           ).toMatchObject({ state: "PENDING" });
           expect(fs.existsSync(join(root, "post-count"))).toBeFalse();
-          let successor: ReviewJob | null = null;
+          let successor: Pick<ReviewJob, "id"> | null = null;
           let successorBeforeRecovery: unknown;
           let actionBeforeRecovery: unknown;
           let intentBeforeRecovery: unknown;
-          if (outcome === "superseded-sealed-worktree" || outcome === "superseded-base-sealed-worktree") {
-            successor =
-              outcome === "superseded-base-sealed-worktree" ? enqueue(firstHead, secondHead) : enqueue(secondHead);
-            if (outcome === "superseded-base-sealed-worktree") {
-              expect(successor.headSha).toBe(original.headSha);
-              expect(successor.baseSha).not.toBe(original.baseSha);
+          if (outcome !== "sealed-worktree") {
+            const rotated = outcome === "policy-rotation-sealed-worktree";
+            if (rotated) {
+              const input = { ...configured, requirePassedCi: !configured.requirePassedCi };
+              const nextReviewConfigId = policyReviewConfigId(input, "github.com");
+              expect(
+                repositories.applyRepositoryPolicy(repository.id, (current) => ({
+                  input: { ...current, requirePassedCi: input.requirePassedCi },
+                  nextReviewConfigId,
+                  webhookIntent: undefined,
+                })),
+              ).toEqual({ reviewsRequeued: true });
+              successor = database.sqlite
+                .query<{ id: string }, [string, string]>(
+                  "SELECT id FROM review_jobs WHERE repository_id=? AND review_config_id=? AND state='QUEUED'",
+                )
+                .get(repository.id, nextReviewConfigId)!;
+            } else {
+              const next =
+                outcome === "superseded-base-sealed-worktree" ? enqueue(firstHead, secondHead) : enqueue(secondHead);
+              if (outcome === "superseded-base-sealed-worktree") {
+                expect(next.headSha).toBe(original.headSha);
+                expect(next.baseSha).not.toBe(original.baseSha);
+              }
+              if (outcome === "cancelled-successor-sealed-worktree") {
+                expect(repositories.cancelDashboardJob(next.id, "cancelled_by_dashboard").outcome).toBe("cancelled");
+              }
+              successor = next;
             }
             expect(successor.id).not.toBe(original.id);
             expect(
               database.sqlite.query("SELECT state,completion_code FROM review_jobs WHERE id=?").get(original.id),
-            ).toEqual({ state: "CANCELLED", completion_code: "head_changed" });
+            ).toEqual({ state: "CANCELLED", completion_code: rotated ? "superseded_evidence_epoch" : "head_changed" });
             expect(repositories.getEnvironmentRequeue("restart-winner")?.items[0]?.state).toBe("checking");
             successorBeforeRecovery = database.sqlite.query("SELECT * FROM review_jobs WHERE id=?").get(successor.id);
             actionBeforeRecovery = database.sqlite
@@ -11350,7 +11369,8 @@ await new Promise(() => {});
             const disabled = repositories.computeEnvironments.get("local")!;
             repositories.computeEnvironments.update("local", disabled.revision, { enabled: true });
             markLocalReady(repositories);
-            expect(repositories.claimNextReviewJob()).toMatchObject({ id: successor.id });
+            if (outcome === "cancelled-successor-sealed-worktree") expect(repositories.claimNextReviewJob()).toBeNull();
+            else expect(repositories.claimNextReviewJob()).toMatchObject({ id: successor.id });
             expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(original.id)).toEqual([
               { attempt: 1 },
             ]);
@@ -11718,7 +11738,9 @@ await new Promise(() => {});
               throw error;
             }
           });
-          lock = await acquireNativeFileLock(databasePath, 0);
+          // Process status is not a lock-release notification. Require actual
+          // acquisition while the orphan is still alive, as on worker restart.
+          lock = await acquireNativeFileLock(databasePath, 1_000);
           expect(fs.existsSync(`/proc/${orphan.pid}`)).toBeTrue();
           expect(
             database.sqlite.query("SELECT state FROM local_command_executions_v1 WHERE state='OPEN'").all(),

@@ -3707,6 +3707,14 @@ async function createProductionRoleRuntime(
         }
       }
     };
+    const settleNeverStartedReview = (
+      job: import("../storage/repositories.js").ReviewJob,
+      localExecutionRegistered: boolean,
+    ): void => {
+      if (job.environmentId !== "local" || !job.claimToken || !localExecutionRegistered) return;
+      // Only the dispatcher that has not invoked a producer can attest this.
+      options.repositories.closeNeverStartedLocalReview(job.id, job.claimToken);
+    };
     return {
       rateLimitGate: startupGate,
       isWorktreeReclaimable: (name: string) => !activeWorktreeNames.has(name),
@@ -3717,32 +3725,7 @@ async function createProductionRoleRuntime(
       abortReviewJob(claimToken, reason): void {
         activeJobAborters.get(claimToken)?.abort(new DOMException(reason, "AbortError"));
       },
-      settleNeverStartedReview(job, localExecutionRegistered): void {
-        if (job.environmentId !== "local" || !job.claimToken || !localExecutionRegistered) return;
-        const item = options.repositories.getCheckingEnvironmentRequeue(job.claimToken);
-        const repository = options.repositories.getRepository(job.repositoryId);
-        if (!item || !repository) return;
-        // The daemon owns this freshly registered attempt and has not invoked
-        // executeReview; close its result and command admission before settlement.
-        if (
-          !options.repositories.openLocalResultHandoff(job.id, job.claimToken) ||
-          !options.repositories.closeLocalCommandCustody(job.id, job.claimToken) ||
-          !options.repositories.closeLocalResultNoResult(job.id, job.claimToken)
-        )
-          return;
-        options.repositories.settleEnvironmentRequeue(item.operationId, item, {
-          kind: "local_not_started",
-          jobId: job.id,
-          claimToken: job.claimToken,
-          resultObserved: false,
-          workspaceRoot,
-          checkoutName: controllerWorktreeName({
-            repository: { owner: repository.owner, name: repository.name },
-            pullRequestNumber: job.pullRequestNumber,
-            attemptId: job.claimToken,
-          }),
-        });
-      },
+      settleNeverStartedReview,
       isLocalExecutionDrained(job): boolean {
         return (
           job.claimToken !== undefined && options.repositories.isLocalCommandCustodyDrained(job.id, job.claimToken)
@@ -3789,8 +3772,10 @@ async function createProductionRoleRuntime(
           !job.publicationOnly &&
           options.seams?.createWorktree === undefined &&
           options.seams?.runReviewSession === undefined;
-        if (trackResult && !options.repositories.openLocalResultHandoff(job.id, claimToken))
+        if (trackResult && !options.repositories.openLocalResultHandoff(job.id, claimToken)) {
+          settleNeverStartedReview(job, localExecutionRegistered);
           throw new Error("Could not register exact local result handoff");
+        }
         let gatewayClosed = false;
         const closeGateway = () => {
           if (registerGateway && !gatewayClosed) {
