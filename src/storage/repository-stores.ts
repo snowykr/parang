@@ -281,6 +281,26 @@ function checkoutNoticeTimestamp(value: string): void {
 export class Repositories extends RepositoryWork {
   readonly controllerWorktrees = new ControllerWorktreeCustody(this.database);
 
+  /** Only a checking, exact local attempt with an open, unowned result may be interrupted. */
+  shouldAbortLocalEnvironmentRequeue(jobId: string, claimToken: string): boolean {
+    return (
+      this.database.sqlite
+        .query(`SELECT 1 FROM environment_requeue_items i
+      JOIN environment_requeue_operations o ON o.id=i.operation_id AND o.environment_id='local'
+      JOIN review_jobs j ON j.id=i.job_id AND j.state='RUNNING' AND j.claim_token=i.claim_token
+      JOIN review_runs run ON run.id=i.claim_token AND run.job_id=i.job_id AND run.attempt=i.attempt AND run.state='RUNNING'
+      JOIN local_result_handoffs_v1 h ON h.claim_token=run.id AND h.job_id=run.job_id AND h.attempt=run.attempt AND h.state='OPEN'
+      JOIN compute_environment_reservations r ON r.claim_token=run.id AND r.job_id=run.job_id AND r.environment_id='local'
+      WHERE i.job_id=? AND i.claim_token=? AND i.state='checking'
+        AND r.accepted_at IS NULL AND r.result_digest IS NULL AND r.seal_identity_digest IS NULL
+        AND NOT EXISTS (SELECT 1 FROM action_reservations a WHERE
+          (a.owner_job_id=j.id AND a.owner_job_epoch IS j.evidence_epoch) OR
+          (a.repository_id=j.repository_id AND a.pull_request_number=j.pull_request_number
+            AND lower(a.head_sha)=lower(j.head_sha) AND a.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED')))`)
+        .get(jobId, claimToken) !== null
+    );
+  }
+
   private readCheckoutPolicyNotice(id: string): CheckoutNoticeRow | null {
     return this.database.sqlite
       .query<CheckoutNoticeRow, [string]>(`${checkoutNoticeSelectSql} WHERE notices.id = ?`)

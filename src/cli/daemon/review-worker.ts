@@ -186,7 +186,7 @@ export function startReviewWorkerLifecycle(
                       }
                       const heartbeat = setInterval(() => {
                         try {
-                          if (local && repositories.isCheckingEnvironmentRequeue(job.claimToken!))
+                          if (local && repositories.shouldAbortLocalEnvironmentRequeue(job.id, job.claimToken!))
                             runtime.abortReviewJob?.(job.claimToken!, "environment requeue requested");
                           // The remote session manager renews only on authenticated
                           // per-attempt supervisor evidence. This timer never does.

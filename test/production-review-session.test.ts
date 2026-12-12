@@ -9979,6 +9979,7 @@ for (const outcome of [
       const database = new ParangDatabase(databasePath);
       const lock = await acquireNativeFileLock(databasePath, 0);
       let releasePreflight = () => {};
+      let releaseSeal = () => {};
       let releasePost = () => {};
       let stop: ReturnType<typeof startReviewWorkerLifecycle> | undefined;
       try {
@@ -10038,11 +10039,21 @@ for (const outcome of [
         const modelReady = join(root, "model-ready");
         let sessionStarts = 0;
         let heldPreflight = false;
+        let heldSeal = false;
+        let checkingHeartbeats = 0;
+        const shouldAbort = repositories.shouldAbortLocalEnvironmentRequeue.bind(repositories);
+        repositories.shouldAbortLocalEnvironmentRequeue = (jobId, claimToken) => {
+          if (repositories.isCheckingEnvironmentRequeue(claimToken)) checkingHeartbeats += 1;
+          return shouldAbort(jobId, claimToken);
+        };
         let postEntered = false;
         let firstBody = "";
         const posts: string[] = [];
         const preflightGate = new Promise<void>((resolve) => {
           releasePreflight = resolve;
+        });
+        const sealGate = new Promise<void>((resolve) => {
+          releaseSeal = resolve;
         });
         const postGate = new Promise<void>((resolve) => {
           releasePost = resolve;
@@ -10055,6 +10066,13 @@ for (const outcome of [
               await preflightGate;
               if (outcome.startsWith("post-analysis-rate-limit"))
                 throw new GhRateLimitedError("rest_primary", Date.now() + 60_000);
+            }
+            if (
+              !heldSeal &&
+              database.sqlite.query("SELECT 1 FROM action_reservations WHERE owner_job_id=?").get(original.id)
+            ) {
+              heldSeal = true;
+              await sealGate;
             }
             return { login: "reviewer", id: "101" };
           },
@@ -10115,7 +10133,7 @@ for (const outcome of [
               args: [
                 "-e",
                 abortModel
-                  ? `await Bun.stdin.text(); if (!process.env.PARANG_REVIEW_TERMINAL_SOCKET) throw new Error("missing production terminal socket"); ${outcome === "abort-result" || outcome === "shutdown-result" || outcome === "abort-late-result" ? `const { sendReviewTerminalAnalysis } = await import(${JSON.stringify(new URL("../src/runtime/review-terminal-handoff.ts", import.meta.url).href)}); await sendReviewTerminalAnalysis(process.env.PARANG_REVIEW_TERMINAL_SOCKET, ${JSON.stringify(output)});` : ""} ${outcome === "abort-partial" ? 'process.stdout.write("partial");' : ""} const fs = require("node:fs"); fs.writeFileSync(${JSON.stringify(modelReady)}, "ready"); ${outcome.startsWith("abort-distinct-error") || outcome.startsWith("abort-overflow") || outcome === "abort-nonzero-empty" ? `while (!fs.existsSync(${JSON.stringify(join(root, "model-release"))})) await Bun.sleep(5); ${outcome === "abort-nonzero-empty" ? "process.exit(1);" : outcome.startsWith("abort-overflow") ? 'process.stdout.write("x".repeat(70000));' : ""}` : "setInterval(() => {}, 1000);"}`
+                  ? `await Bun.stdin.text(); if (!process.env.PARANG_REVIEW_TERMINAL_SOCKET) throw new Error("missing production terminal socket"); ${outcome === "abort-result" || outcome === "shutdown-result" || outcome === "abort-late-result" ? `const { sendReviewTerminalAnalysis } = await import(${JSON.stringify(new URL("../src/runtime/review-terminal-handoff.ts", import.meta.url).href)}); await sendReviewTerminalAnalysis(process.env.PARANG_REVIEW_TERMINAL_SOCKET, ${JSON.stringify(output)});` : ""} ${outcome === "abort-partial" ? 'process.stdout.write("partial");' : ""} const fs = require("node:fs"); fs.writeFileSync(${JSON.stringify(modelReady)}, "ready"); ${outcome.startsWith("abort-distinct-error") || outcome.startsWith("abort-overflow") || outcome === "abort-nonzero-empty" || outcome === "abort-result" ? `while (!fs.existsSync(${JSON.stringify(join(root, "model-release"))})) await Bun.sleep(5); ${outcome === "abort-nonzero-empty" ? "process.exit(1);" : outcome.startsWith("abort-overflow") ? 'process.stdout.write("x".repeat(70000));' : outcome === "abort-result" ? `process.stdout.write(${JSON.stringify(output)});` : ""}` : "setInterval(() => {}, 1000);"}`
                   : `await Bun.stdin.text(); const { sendReviewTerminalAnalysis } = await import(${JSON.stringify(new URL("../src/runtime/review-terminal-handoff.ts", import.meta.url).href)}); await sendReviewTerminalAnalysis(process.env.PARANG_REVIEW_TERMINAL_SOCKET, ${JSON.stringify(output)}); process.stdout.write(${JSON.stringify(output)});`,
               ],
             };
@@ -10165,12 +10183,14 @@ for (const outcome of [
           },
           reviewPollIntervalMs: 10,
           reviewHeartbeatIntervalMs:
-            abortModel &&
-            !outcome.startsWith("abort-distinct-error") &&
-            !outcome.startsWith("abort-overflow") &&
-            outcome !== "abort-nonzero-empty" &&
-            !outcome.startsWith("abort-late-") &&
-            outcome !== "shutdown-result"
+            outcome === "success" ||
+            outcome === "lost-response" ||
+            (abortModel &&
+              !outcome.startsWith("abort-distinct-error") &&
+              !outcome.startsWith("abort-overflow") &&
+              outcome !== "abort-nonzero-empty" &&
+              !outcome.startsWith("abort-late-") &&
+              outcome !== "shutdown-result")
               ? 20
               : 10_000,
         });
@@ -10276,7 +10296,7 @@ for (const outcome of [
           ]);
           return;
         }
-        if (abortModel) {
+        if (abortModel && outcome !== "abort-result") {
           if (outcome === "shutdown-result") {
             expect(
               database.sqlite.query("SELECT state FROM local_result_handoffs_v1 WHERE job_id=?").get(original.id),
@@ -10356,11 +10376,6 @@ for (const outcome of [
           } else if (outcome === "abort-empty" || outcome === "abort-nonzero-empty") {
             await until(() => repositories.getEnvironmentRequeue("publication-winner")?.items[0]?.state === "requeued");
             expect(repositories.computeEnvironments.get("local")).toMatchObject({ running: 0, reserved: 0 });
-          } else if (outcome === "abort-result") {
-            expect(repositories.getEnvironmentRequeue("publication-winner")?.items[0]?.state).not.toBe("requeued");
-            expect(
-              database.sqlite.query("SELECT state FROM local_result_handoffs_v1 WHERE job_id=?").get(original.id),
-            ).toEqual({ state: "RESULT" });
           } else {
             await until(() => repositories.getEnvironmentRequeue("publication-winner")?.items[0]?.state === "excluded");
             expect(repositories.getEnvironmentRequeue("publication-winner")?.items[0]).toMatchObject({
@@ -10401,8 +10416,31 @@ for (const outcome of [
           ]);
           return;
         }
+        if (outcome === "abort-result") {
+          expect(
+            database.sqlite.query("SELECT state FROM local_result_handoffs_v1 WHERE job_id=?").get(original.id),
+          ).toEqual({ state: "RESULT" });
+          const beforeResultHeartbeat = checkingHeartbeats;
+          await until(() => checkingHeartbeats > beforeResultHeartbeat);
+          expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(original.id)).toEqual({
+            state: "RUNNING",
+          });
+          await writeFile(join(root, "model-release"), "release");
+          await until(() => heldPreflight);
+        }
+        const beforePreflightHeartbeat = checkingHeartbeats;
+        await until(() => checkingHeartbeats > beforePreflightHeartbeat);
         releasePreflight();
+        await until(() => heldSeal);
+        const beforeSealHeartbeat = checkingHeartbeats;
+        await until(() => checkingHeartbeats > beforeSealHeartbeat);
+        expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(original.id)).toEqual({
+          state: "RUNNING",
+        });
+        releaseSeal();
         await until(() => postEntered);
+        const beforePostHeartbeat = checkingHeartbeats;
+        await until(() => checkingHeartbeats > beforePostHeartbeat);
         expect(posts).toEqual([firstHead]);
         expect(repositories.getEnvironmentRequeue("publication-winner")?.items[0]?.state).toBe("checking");
         expect(repositories.computeEnvironments.get("local")).toMatchObject({ running: 1 });
@@ -10442,7 +10480,10 @@ for (const outcome of [
         repositories.computeEnvironments.update("local", enabled.revision, { enabled: false });
         releasePost();
         await until(() => repositories.getEnvironmentRequeue("publication-winner")?.items[0]?.state !== "checking");
-        expect(repositories.getEnvironmentRequeue("publication-winner")?.items[0]?.state).toBe("excluded");
+        expect(repositories.getEnvironmentRequeue("publication-winner")?.items[0]).toMatchObject({
+          state: "excluded",
+          reason: outcome === "lost-response" ? "publication_pending" : "completed_or_publication_owned",
+        });
         expect(
           database.sqlite
             .query("SELECT state FROM controller_worktree_executions_v1 WHERE state NOT IN ('DRAINED','NOT_STARTED')")
@@ -10479,6 +10520,7 @@ for (const outcome of [
         ]);
       } finally {
         releasePreflight();
+        releaseSeal();
         releasePost();
         await stop?.();
         lock();

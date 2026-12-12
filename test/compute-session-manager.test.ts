@@ -329,6 +329,71 @@ function controllerCallbacks(repositories: Repositories): Partial<ComputeSession
 }
 
 test.each([
+  {
+    category: "environment_fault" as const,
+    analysis: null,
+    diagnostic: "Review execution environment_fault",
+    sourceDigest: null,
+    synthesisDigest: null,
+  },
+  result,
+])("digest-only reconnect cannot distinguish retained $category from analysis", async (retainedResult) => {
+  const database = new ParangDatabase(":memory:");
+  const repositories = seedControllerAttempt(database);
+  const target = { jobId: "job", attempt: 1, pullRequestNumber: 1 };
+  repositories.computeEnvironments.update("remote", 2, { enabled: false });
+  const revision = repositories.computeEnvironments.get("remote")!.revision;
+  expect(repositories.beginEnvironmentRequeue("op", "remote", revision, [target]).items[0]?.state).toBe("checking");
+  const digest = reviewAgentResultDigest(retainedResult);
+  const controller = fixture({
+    options: {
+      ...controllerCallbacks(repositories),
+      listCheckingEnvironmentRequeues: (limit, after) => repositories.listCheckingEnvironmentRequeues(limit, after),
+      isCheckingEnvironmentRequeue: (token) => repositories.isCheckingEnvironmentRequeue(token),
+      getCheckingEnvironmentRequeue: (token) => repositories.getCheckingEnvironmentRequeue(token),
+      recordEnvironmentRequeueResult: (receipt) => repositories.recordEnvironmentRequeueResult(receipt),
+      settleEnvironmentRequeue: (id, item, proof, opts) => repositories.settleEnvironmentRequeue(id, item, proof, opts),
+    },
+    onMessage: (message, transport) => {
+      if (message.type === "reconcile")
+        transport.emit({
+          version: 1,
+          type: "reconcile_ack",
+          attempts: [
+            {
+              attemptId: "attempt",
+              descriptorDigest,
+              state: "drained",
+              resultDigest: digest,
+              drainReceipt: {
+                environmentId: "remote",
+                agentId: "agent",
+                agentIncarnation: "incarnation",
+                attemptId: "attempt",
+                descriptorDigest,
+                evidence: "supervisor_drained",
+              },
+            },
+          ],
+        });
+    },
+  });
+  try {
+    await controller.manager.poll();
+    await until(() => repositories.getEnvironmentRequeue("op")?.items[0]?.state === "excluded");
+    expect(repositories.getEnvironmentRequeue("op")?.items[0]?.reason).toBe("completed_or_publication_owned");
+    expect(database.sqlite.query("SELECT state,completion_code FROM review_jobs WHERE id='job'").get()).toEqual({
+      state: "FAILED",
+      completion_code: "retained_result_recovery",
+    });
+    expect(database.sqlite.query("SELECT * FROM review_publication_intents").all()).toEqual([]);
+  } finally {
+    await controller.manager.stop();
+    database.close();
+  }
+});
+
+test.each([
   false,
   true,
 ])("reconnected resident settles fenced terminal unknown with fresh head prequeued=%s", async (prequeued) => {
