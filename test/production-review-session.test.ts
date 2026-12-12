@@ -11524,6 +11524,16 @@ await new Promise(() => {});
           process.kill(child.pid, "SIGKILL");
           await child.exited;
           expect(child.signalCode).toBe("SIGKILL");
+          // Waiting for the worker alone does not wait for its supervisor to
+          // release inherited descriptors. The orphan itself must stay alive.
+          await until(() => {
+            try {
+              return /^State:\s+Z/m.test(readFileSync(`/proc/${orphan.supervisor}/status`, "utf8"));
+            } catch (error) {
+              if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
+              throw error;
+            }
+          });
           lock = await acquireNativeFileLock(databasePath, 0);
           expect(fs.existsSync(`/proc/${orphan.pid}`)).toBeTrue();
           expect(
