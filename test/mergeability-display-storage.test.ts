@@ -450,6 +450,21 @@ describe("dashboard head confirmation freshness and generations", () => {
       expect(f.card()).toMatchObject({ kind: "CI_BLOCKED", lane: "Inactive" });
     }));
 
+  test("a third inconclusive poll cannot restore a conflict invalidated outside SQLite", () =>
+    withClock(() => {
+      const f = fixture();
+      f.request();
+      f.confirmHead();
+      expect(f.observe(f.capture())).toBe("applied");
+      expect(f.card()?.kind).toBe("CONFLICTING");
+      expect(f.repositories.writeDashboardHeadFence(f.repositoryId, 7)).toBeDefined();
+      expect(f.card()?.lane).toBe("Queued");
+      f.repositories.captureDashboardHeadRead(f.repositoryId, 7);
+      expect(f.card()?.lane).toBe("Queued");
+      f.repositories.captureDashboardHeadRead(f.repositoryId, 7);
+      expect(f.card()?.lane).toBe("Queued");
+    }));
+
   test("confirmed head and settled CI independently expire at the freshness boundary", () =>
     withClock(() => {
       const f = fixture();

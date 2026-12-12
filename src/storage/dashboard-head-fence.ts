@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { linkSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { ParangDatabase } from "./database.js";
 
@@ -60,8 +60,9 @@ export function writeDashboardHeadFence(
   database: ParangDatabase,
   repositoryId: string,
   pullRequestNumber: number,
-): string | undefined {
+): { nonce: string; previous: string | undefined } | undefined {
   let temporary: string | undefined;
+  let displaced: string | undefined;
   try {
     const target = location(database, repositoryId, pullRequestNumber);
     const nonce = randomUUID();
@@ -71,21 +72,33 @@ export function writeDashboardHeadFence(
         fences = new Map();
         memoryFences.set(database, fences);
       }
+      const previous = fences.get(target.key);
       fences.set(target.key, nonce);
-      return nonce;
+      return { nonce, previous };
     }
     mkdirSync(target.directory, { recursive: true, mode: 0o700 });
     temporary = join(target.directory, `.${randomUUID()}`);
     writeFileSync(temporary, nonce, { flag: "wx", mode: 0o600 });
-    renameSync(temporary, target.path);
-    temporary = undefined;
-    return nonce;
+    // Carry a conflict only across the exact nonce displaced here. Do not
+    // overwrite another process that installed a new token in the gap.
+    let previous: string | undefined;
+    const oldPath = `${temporary}.previous`;
+    try {
+      renameSync(target.path, oldPath);
+      displaced = oldPath;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+    if (displaced) previous = readFileSync(displaced, "utf8");
+    linkSync(temporary, target.path);
+    return { nonce, previous };
   } catch {
     return undefined;
   } finally {
-    if (temporary) {
+    for (const path of [temporary, displaced]) {
+      if (!path) continue;
       try {
-        unlinkSync(temporary);
+        unlinkSync(path);
       } catch {
         // A failed write or rename may have left no temporary file.
       }
