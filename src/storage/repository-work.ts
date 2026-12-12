@@ -3038,6 +3038,15 @@ export class RepositoryWork extends RepositoryLifecycle {
         publicationByKey.set(key, candidate);
     }
     const requestByKey = new Map(requests.map((row) => [`${row.repository_id}:${row.pull_request_number}`, row]));
+    // Completed cards also need the epoch of requests already cleared by their review.
+    const dismissalEpochs = new Map<string, string>(
+      this.database.sqlite
+        .query<{ repository_id: string; pull_request_number: number; epoch: string }, []>(
+          "SELECT repository_id, pull_request_number, COALESCE(request_epoch, observed_at) AS epoch FROM review_requests",
+        )
+        .all()
+        .map((row) => [`${row.repository_id}:${row.pull_request_number}`, row.epoch]),
+    );
     const repositoryById = new Map(
       this.database.sqlite
         .query<{ id: string; owner: string; name: string; github_host: string | null }, []>(
@@ -3348,6 +3357,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       copy: review.tag === "MERGED WITHOUT FIX" ? "Merged without a fix." : "Review completed.",
       reviewState: review.reviewState,
       submittedAt: review.submittedAt,
+      dismissalEpoch: dismissalEpochs.get(keyOf(review.repositoryId, review.pullRequestNumber)) ?? review.submittedAt,
       ...changedAt(
         review.updatedAt,
         review.submittedAt,
@@ -6008,6 +6018,7 @@ export class RepositoryWork extends RepositoryLifecycle {
     pullRequestNumber: number,
     headSha: string,
     submittedAt: string,
+    dismissalEpoch: string,
   ): DismissCompletedCardOutcome {
     if (!Number.isSafeInteger(pullRequestNumber) || pullRequestNumber < 1)
       throw new TypeError("completed card pull request number must be a positive safe integer");
@@ -6015,6 +6026,8 @@ export class RepositoryWork extends RepositoryLifecycle {
       throw new TypeError("completed card head SHA must be a 40-character Git commit ID");
     if (typeof submittedAt !== "string" || submittedAt.length === 0)
       throw new TypeError("completed card submitted time must be a non-empty string");
+    if (typeof dismissalEpoch !== "string" || dismissalEpoch.length === 0)
+      throw new TypeError("completed card dismissal epoch must be a non-empty string");
     return this.database.transaction((): DismissCompletedCardOutcome => {
       const repository = this.database.sqlite
         .query<{ id: string }, [string]>("SELECT id FROM repositories WHERE id = ?")
@@ -6039,13 +6052,21 @@ export class RepositoryWork extends RepositoryLifecycle {
             ? undefined
             : { headSha: snapshotCurrent.head_sha, submittedAt: snapshotCurrent.submitted_at }
           : { headSha: projectedCurrent.headSha, submittedAt: projectedCurrent.submittedAt };
+      const request = this.database.sqlite
+        .query<{ request_epoch: string | null; observed_at: string }, [string, number]>(
+          "SELECT request_epoch, observed_at FROM review_requests WHERE repository_id = ? AND pull_request_number = ?",
+        )
+        .get(repositoryId, pullRequestNumber);
+      const requestEpoch = request?.request_epoch ?? request?.observed_at ?? current?.submittedAt ?? submittedAt;
+      if (requestEpoch !== dismissalEpoch) return "conflict";
+      if (current !== undefined && current.submittedAt !== submittedAt) return "conflict";
+      const dismissed = this.database.sqlite
+        .query<{ found: number }, [string, number, string, string, string]>(
+          "SELECT 1 AS found FROM completed_review_card_dismissals WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?) AND submitted_at = ? AND request_epoch = ? LIMIT 1",
+        )
+        .get(repositoryId, pullRequestNumber, headSha, submittedAt, dismissalEpoch);
+      if (dismissed) return "dismissed";
       if (current === undefined) {
-        const dismissed = this.database.sqlite
-          .query<{ found: number }, [string, number, string, string]>(
-            "SELECT 1 AS found FROM completed_review_card_dismissals WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?) AND submitted_at = ? LIMIT 1",
-          )
-          .get(repositoryId, pullRequestNumber, headSha, submittedAt);
-        if (dismissed) return "dismissed";
         const priorDismissal = this.database.sqlite
           .query<{ found: number }, [string, number, string]>(
             "SELECT 1 AS found FROM completed_review_card_dismissals WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?) LIMIT 1",
@@ -6053,14 +6074,8 @@ export class RepositoryWork extends RepositoryLifecycle {
           .get(repositoryId, pullRequestNumber, headSha);
         return projected.length === 0 && !priorDismissal ? "not_found" : "conflict";
       }
-      if (current.submittedAt !== submittedAt) return "conflict";
+
       const dismissedAt = now();
-      const request = this.database.sqlite
-        .query<{ request_epoch: string | null; observed_at: string }, [string, number]>(
-          "SELECT request_epoch, observed_at FROM review_requests WHERE repository_id = ? AND pull_request_number = ?",
-        )
-        .get(repositoryId, pullRequestNumber);
-      const requestEpoch = request?.request_epoch ?? request?.observed_at ?? current.submittedAt;
       this.database.sqlite
         .query(`INSERT INTO completed_review_card_dismissals (repository_id, pull_request_number, head_sha, submitted_at, request_epoch, dismissed_at)
         VALUES (?, ?, ?, ?, ?, ?)

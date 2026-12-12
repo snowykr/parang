@@ -963,7 +963,7 @@ test("Overview completed hide confirms exactly once and removes only after succe
   confirm.click();
   await app.settle();
   expect(app.preview.state.writes).toEqual([
-    `hide-completed:${card.repositoryId}:${card.pullRequestNumber}:${card.headSha}:${card.kind === "COMPLETED" ? card.submittedAt : ""}`,
+    `hide-completed:${card.repositoryId}:${card.pullRequestNumber}:${card.headSha}:${card.kind === "COMPLETED" ? card.submittedAt : ""}:${card.kind === "COMPLETED" ? card.dismissalEpoch : ""}`,
   ]);
   expect(app.document.querySelector(overviewPrLink("acme/api", 308))).toBeNull();
   expect(app.document.activeElement?.id).toBe("board-sort-trigger");
@@ -1009,6 +1009,7 @@ test("Overview hide submits the captured identity after refresh and reconciles m
             pullRequestNumber: original.pullRequestNumber,
             headSha: original.headSha,
             submittedAt: original.kind === "COMPLETED" ? original.submittedAt : undefined,
+            dismissalEpoch: original.kind === "COMPLETED" ? original.dismissalEpoch : undefined,
           }
         : { jobId: original.jobId, stopToken: original.kind === "INACTIVE" ? original.stopToken : undefined },
     ]);
@@ -1406,11 +1407,18 @@ test("dashboard merged-review dismissal enforces auth, origin, body, and outcome
 test("dashboard completed-card dismissal enforces auth, origin, body, and outcomes", async () => {
   const headSha = "a".repeat(40);
   const submittedAt = "2026-08-20T00:01:00.123+09:00";
-  const calls: Array<{ repositoryId: string; pullRequestNumber: number; headSha: string; submittedAt: string }> = [];
+  const dismissalEpoch = "2026-08-19T23:02:00.456+09:00";
+  const calls: Array<{
+    repositoryId: string;
+    pullRequestNumber: number;
+    headSha: string;
+    submittedAt: string;
+    dismissalEpoch: string;
+  }> = [];
   let outcome: "dismissed" | "not_found" | "conflict" = "dismissed";
   const dashboard = handler({
-    dismissCompleted: (repositoryId, pullRequestNumber, headSha, submittedAt) => {
-      calls.push({ repositoryId, pullRequestNumber, headSha, submittedAt });
+    dismissCompleted: (repositoryId, pullRequestNumber, headSha, submittedAt, dismissalEpoch) => {
+      calls.push({ repositoryId, pullRequestNumber, headSha, submittedAt, dismissalEpoch });
       return outcome;
     },
   });
@@ -1431,12 +1439,20 @@ test("dashboard completed-card dismissal enforces auth, origin, body, and outcom
       )
     ).status,
   ).toBe(401);
-  const identity = { repositoryId: "repo", pullRequestNumber: 7, headSha, submittedAt };
+  const identity = { repositoryId: "repo", pullRequestNumber: 7, headSha, submittedAt, dismissalEpoch };
   expect((await dashboard(request(identity, "https://attacker.example"))).status).toBe(403);
   expect((await dashboard(request({ ...identity, extra: true }))).status).toBe(400);
   expect((await dashboard(request({ repositoryId: "repo", pullRequestNumber: 7, headSha }))).status).toBe(400);
-  for (const value of ["", null, 1, true, {}, []]) {
-    expect((await dashboard(request({ ...identity, submittedAt: value }))).status).toBe(400);
+  expect(
+    (await dashboard(request({ repositoryId: "repo", pullRequestNumber: 7, headSha, dismissalEpoch }))).status,
+  ).toBe(400);
+  expect((await dashboard(request({ repositoryId: "repo", pullRequestNumber: 7, headSha, submittedAt }))).status).toBe(
+    400,
+  );
+  for (const field of ["submittedAt", "dismissalEpoch"]) {
+    for (const value of ["", null, 1, true, {}, []]) {
+      expect((await dashboard(request({ ...identity, [field]: value }))).status).toBe(400);
+    }
   }
   expect(await (await dashboard(request(identity))).json()).toEqual({
     status: "dismissed",
@@ -1636,7 +1652,13 @@ test("completed-card dismissal is local and a later review request supersedes it
       )
       .get(repository.id, 7);
     expect(repositories.listOpenReviewRequests(repository.id)).toEqual([]);
-    expect(repositories.dismissCompletedCard(repository.id, 7, headSha, "2026-08-21T00:00:00.000Z")).toBe("dismissed");
+    const card = repositories
+      .dashboardStatus()
+      .cards.find((item) => item.kind === "COMPLETED" && item.pullRequestNumber === 7);
+    if (!card || card.kind !== "COMPLETED") throw new Error("expected completed card");
+    expect(repositories.dismissCompletedCard(repository.id, 7, headSha, card.submittedAt, card.dismissalEpoch)).toBe(
+      "dismissed",
+    );
     expect(repositories.dashboardStatus().completedReviews).toEqual([]);
     expect(
       database.sqlite
@@ -1705,7 +1727,9 @@ test("completed-card dismissal hides a local provisional completion without remo
     ]);
     const card = repositories.dashboardStatus().cards[0];
     if (card?.kind !== "COMPLETED") throw new Error("expected local completion");
-    expect(repositories.dismissCompletedCard(repository.id, 8, headSha, card.submittedAt)).toBe("dismissed");
+    expect(repositories.dismissCompletedCard(repository.id, 8, headSha, card.submittedAt, card.dismissalEpoch)).toBe(
+      "dismissed",
+    );
     expect(
       repositories
         .dashboardStatus()

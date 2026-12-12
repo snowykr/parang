@@ -263,8 +263,8 @@ export function createDashboardControls(
       repositoryLifecycle.retryReview?.(jobId, unresolvedPostHead) ?? "terminal",
     dismissMerged: (repositoryId, pullRequestNumber, headSha) =>
       repositories.dismissMergedCompletedReview(repositoryId, pullRequestNumber, headSha),
-    dismissCompleted: (repositoryId, pullRequestNumber, headSha, submittedAt) =>
-      repositories.dismissCompletedCard(repositoryId, pullRequestNumber, headSha, submittedAt),
+    dismissCompleted: (repositoryId, pullRequestNumber, headSha, submittedAt, dismissalEpoch) =>
+      repositories.dismissCompletedCard(repositoryId, pullRequestNumber, headSha, submittedAt, dismissalEpoch),
     dismissStopped: (jobId, stopToken) => repositories.dismissStoppedCard(jobId, stopToken),
     ...createEnvironmentControls(repositories.computeEnvironments),
     submitReview: async (pullRequestUrl: string) => {

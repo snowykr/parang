@@ -45,11 +45,18 @@ test("preview management uses durable CAS through the real dashboard handler", a
   expect({ enabled: repo.enabled, requiredCiChecks: repo.requiredCiChecks }).toEqual(preferences);
 });
 
-test("completed hide keeps a newer same-head completion visible after a stale confirmation", async () => {
+test.each([
+  "submission",
+  "request epoch",
+] as const)("completed hide keeps a newer same-head %s visible after a stale confirmation", async (change) => {
   const app = await createDashboardApp();
   const fixture = app.preview.state.cards.find((card) => card.kind === "COMPLETED" && card.pullRequestNumber === 308);
   if (!fixture || fixture.kind !== "COMPLETED") throw new Error("completed fixture missing");
-  const original = { ...fixture, submittedAt: "2026-08-20T00:01:00.123+09:00" };
+  const original = {
+    ...fixture,
+    submittedAt: "2026-08-20T00:01:00.123+09:00",
+    dismissalEpoch: "2026-08-19T23:00:00.456+09:00",
+  };
   const index = app.preview.state.cards.indexOf(fixture);
   app.preview.state.cards.splice(index, 1, original);
   await app.client.refresh(true);
@@ -69,7 +76,10 @@ test("completed hide keeps a newer same-head completion visible after a stale co
       });
   });
   await app.click(label);
-  const replacement = { ...original, submittedAt: new Date(Date.parse(original.submittedAt) + 1000).toISOString() };
+  const replacement =
+    change === "submission"
+      ? { ...original, submittedAt: "2026-08-20T00:01:01.123+09:00" }
+      : { ...original, dismissalEpoch: "2026-08-20T23:00:00.456+09:00" };
   app.preview.state.cards.splice(index, 1, replacement);
   await app.client.refresh(true);
   const confirm = app.document.querySelector<HTMLButtonElement>(
@@ -84,6 +94,7 @@ test("completed hide keeps a newer same-head completion visible after a stale co
       pullRequestNumber: original.pullRequestNumber,
       headSha: original.headSha,
       submittedAt: original.submittedAt,
+      dismissalEpoch: original.dismissalEpoch,
     },
   ]);
   expect(statuses).toEqual([409]);
