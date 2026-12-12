@@ -86,7 +86,7 @@ function stopTokenOf(repositories: Repositories, jobId: string): string | undefi
 function completion(code: string): ReviewCompletion {
   return { kind: "runtime_failure", code, retry: "defer", phase: "admission", detail: { phase: "admission", code } };
 }
-test("Overview active reviews shows only actionable activity details", async () => {
+test("Overview counts cards independently of worker activity and preserves drain notices", async () => {
   const app = await createDashboardApp();
   const active = app.document.querySelector<HTMLElement>("#metric-active")!;
   const drain = app.document.querySelector<HTMLElement>("#disabled-environment-drain")!;

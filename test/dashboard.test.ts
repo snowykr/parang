@@ -3346,6 +3346,8 @@ test("overview separates six active reviews from five queued retries and clears 
     for (const [index, job] of existing.entries()) {
       if (index === 0) {
         expect(environment.transitionReservation(job.claimToken, "RUNNING", "RESULT_ACCEPTED")).toBeTrue();
+        const finishing = await (await request("/dashboard/api/status")).json();
+        expect(finishing.reviewActivity.finishing).toBe(1);
         await refresh();
         expect(metric("active")).toBe(laneCount("In progress"));
       }
@@ -3377,7 +3379,10 @@ test("overview separates six active reviews from five queued retries and clears 
     repositories.completeReviewJob(drained.id, drained.claimToken, "APPROVED", {});
     const claimedRetry = claim(7, "local");
     expect(claimedRetry.id).toBe(retry.id);
+    const starting = await (await request("/dashboard/api/status")).json();
+    expect(starting.reviewActivity.starting).toBe(1);
     await refresh();
+    expect(metric("active")).toBe("4");
     expect(metric("active")).toBe(laneCount("In progress"));
     expect(metric("queued")).toBe("4");
     start(claimedRetry);
