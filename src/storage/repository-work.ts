@@ -1249,7 +1249,7 @@ export class RepositoryWork extends RepositoryLifecycle {
     generation: number,
     headSha: string,
     managementRevision?: number,
-    allowConfirmation = true,
+    evidence: "confirm" | "settle" | "revoke-only" = "confirm",
   ): boolean {
     if (!/^[0-9a-f]{40}$/i.test(headSha)) return false;
     const captured = this.database.sqlite
@@ -1275,6 +1275,7 @@ export class RepositoryWork extends RepositoryLifecycle {
             settled_generation = ?5
           WHERE repository_id = ?3 AND pull_request_number = ?4 AND captured_generation >= ?5
             AND settled_generation < ?5
+            AND (?8 <> -1 OR (confirmed_at IS NOT NULL AND lower(head_sha) != lower(?1)))
             AND (?6 IS NULL OR EXISTS (
               SELECT 1 FROM repositories WHERE id = dashboard_current_heads.repository_id
                 AND managed = 1 AND management_revision = ?7
@@ -1288,9 +1289,9 @@ export class RepositoryWork extends RepositoryLifecycle {
           generation,
           managementRevision ?? null,
           managementRevision ?? null,
-          allowConfirmation ? 1 : 0,
+          evidence === "confirm" ? 1 : evidence === "settle" ? 0 : -1,
         );
-      return allowConfirmation && result?.generation === generation;
+      return evidence === "confirm" && result?.generation === generation;
     });
   }
 

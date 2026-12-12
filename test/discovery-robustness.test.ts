@@ -547,6 +547,43 @@ test.each([
   }
 });
 
+test("failed checks after a force-push cannot renew a pre-check dashboard head", async () => {
+  const w = await makeWorld(["widget"]);
+  try {
+    const live = w.live.get("widget")!;
+    live.checks = [...RUNNING];
+    await w.controlPass();
+    live.checks = [{ name: "CI", state: "failure", bucket: "fail", link: null, workflow: null, running: false }];
+    const repository = policyRepository(w.repositories.getRepository("repo-0")!);
+    const failure = await w.control.refreshCi(repository, 7, HEAD);
+    expect(failure?.status).toBe("FAILED");
+    processCiObservation(w.repositories, failure!);
+    expect((await requestCard(w))?.kind).toBe("CI_BLOCKED");
+    // Leave CI fresh but age only the independent head confirmation.
+    const stale = new Date(Date.now() - 121_000).toISOString();
+    w.database.sqlite
+      .query("UPDATE dashboard_current_heads SET confirmed_at=? WHERE repository_id='repo-0' AND pull_request_number=7")
+      .run(stale);
+    expect((await requestCard(w))?.kind).toBe("REQUESTED_AWAITING_CI");
+    spyOn(w.gateway, "getCoherentPullRequestObservation").mockImplementation(async (...args) => {
+      args[4]?.(HEAD);
+      live.headSha = "d".repeat(40);
+      throw new Error("checks unavailable before final GET");
+    });
+    await expect(w.control.refreshCi(repository, 7, HEAD)).rejects.toThrow("checks unavailable before final GET");
+    expect(
+      w.database.sqlite
+        .query(
+          "SELECT confirmed_at FROM dashboard_current_heads WHERE repository_id='repo-0' AND pull_request_number=7",
+        )
+        .get(),
+    ).toEqual({ confirmed_at: stale });
+    expect((await requestCard(w))?.kind).toBe("REQUESTED_AWAITING_CI");
+  } finally {
+    w.close();
+  }
+});
+
 test("production single CI read crossing management ABA leaves author and CI untouched", async () => {
   const w = await makeWorld(["widget"]);
   try {

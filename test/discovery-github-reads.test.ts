@@ -787,7 +787,7 @@ test.each([
   "expected_head_mismatch",
   "inner_head_drift",
   "outer_head_drift",
-] as const)("real batch %s keeps authenticated head while rejecting incoherent CI", async (scenario) => {
+] as const)("real batch %s revokes the prior head without confirming incoherent CI", async (scenario) => {
   const pull: Remote = { author: "contributor", requested: true, listedHead: head(4), failing: true };
   const w = await world({ 4: pull });
   try {
@@ -818,9 +818,11 @@ test.each([
     expect(w.database.sqlite.query("SELECT count(*) AS n FROM ci_snapshots").get()).toEqual(before);
     expect(
       w.database.sqlite
-        .query("SELECT head_sha FROM dashboard_current_heads WHERE repository_id = ? AND pull_request_number = 4")
+        .query(
+          "SELECT confirmed_at, committed_generation FROM dashboard_current_heads WHERE repository_id = ? AND pull_request_number = 4",
+        )
         .get(configured.id),
-    ).toEqual({ head_sha: head(5) });
+    ).toEqual({ confirmed_at: null, committed_generation: -1 });
     expect(w.repositories.dashboardStatus().cards.find((card) => card.pullRequestNumber === 4)).toMatchObject({
       kind: "REQUESTED_AWAITING_CI",
       lane: "Queued",
@@ -879,9 +881,11 @@ test("inner drift rejects the whole batch without applying a sibling pass, while
     });
     expect(
       w.database.sqlite
-        .query("SELECT head_sha FROM dashboard_current_heads WHERE repository_id = ? AND pull_request_number = 4")
+        .query(
+          "SELECT confirmed_at, committed_generation FROM dashboard_current_heads WHERE repository_id = ? AND pull_request_number = 4",
+        )
         .get(configured.id),
-    ).toEqual({ head_sha: head(5) });
+    ).toEqual({ confirmed_at: null, committed_generation: -1 });
     expect(w.repositories.claimNextReviewJob()).toBeNull();
   } finally {
     w.database.close();

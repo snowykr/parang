@@ -480,6 +480,25 @@ describe("dashboard head confirmation freshness and generations", () => {
       expect(f.card()?.lane).toBe("Inactive");
     }));
 
+  test.each([
+    "revoke-only",
+    "settle",
+  ] as const)("only a final same-head read orders against an older moved-head revocation (%s)", (evidence) =>
+    withClock(() => {
+      const f = fixture();
+      f.request();
+      recordCurrentCiSnapshot(f.repositories, f.repositoryId, 7, headSha, "FAILED");
+      f.confirmHead();
+      const moved = f.repositories.captureDashboardHeadRead(f.repositoryId, 7);
+      const failed = f.repositories.captureDashboardHeadRead(f.repositoryId, 7);
+      expect(
+        f.repositories.commitDashboardHeadRead(f.repositoryId, 7, failed, headSha, undefined, evidence),
+      ).toBeFalse();
+      expect(f.card()?.lane).toBe("Inactive");
+      expect(f.repositories.commitDashboardHeadRead(f.repositoryId, 7, moved, "c".repeat(40))).toBeFalse();
+      expect(f.card()?.lane).toBe(evidence === "revoke-only" ? "Queued" : "Inactive");
+    }));
+
   test("stale same-head success does not refresh confirmation", () =>
     withClock(() => {
       const f = fixture();

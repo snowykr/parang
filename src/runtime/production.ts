@@ -443,7 +443,7 @@ async function createProductionRoleRuntime(
     repositoryId: string,
     pullRequestNumber: number,
     read: () => Promise<T>,
-    head: (value: T) => string,
+    head: (value: T) => string | { readonly provisional: string },
     rejectedHead?: () => string | undefined,
     managementCurrent?: () => boolean,
     skipHeadPersistence = false,
@@ -502,7 +502,7 @@ async function createProductionRoleRuntime(
         );
       };
       const invalidated = generation !== undefined || invalidate();
-      const commit = (sha: string | undefined) => {
+      const commit = (sha: string | undefined, provisional: boolean) => {
         // A required GET must not depend on the display cache. If both stores
         // were busy, retry invalidation without ever certifying that GET.
         if (!invalidated) invalidate();
@@ -519,7 +519,7 @@ async function createProductionRoleRuntime(
               generation,
               sha,
               managementRevision,
-              activeDashboardReads.get(key) === token,
+              provisional ? "revoke-only" : activeDashboardReads.get(key) === token ? "confirm" : "settle",
             ),
           );
           // A busy writer must not leave a carried conflict visible after a
@@ -539,7 +539,7 @@ async function createProductionRoleRuntime(
                 generation,
                 sha,
                 managementRevision,
-                false,
+                "revoke-only",
               ),
             );
           }
@@ -547,10 +547,12 @@ async function createProductionRoleRuntime(
       };
       try {
         const result = await read();
-        commit(head(result));
+        const observed = head(result);
+        commit(typeof observed === "string" ? observed : observed.provisional, typeof observed !== "string");
         return result;
       } catch (error) {
-        commit(rejectedHead?.());
+        // A pre-check GET can disprove a carried head, but cannot refresh it.
+        commit(rejectedHead?.(), true);
         throw error;
       }
     } finally {
@@ -1898,7 +1900,7 @@ async function createProductionRoleRuntime(
             repo: repository.name,
             number: pullRequestNumber,
           }),
-        (result) => result.headRefOid,
+        (result) => ({ provisional: result.headRefOid }),
         undefined,
         managementCurrent,
         readOnly || deferEffect !== undefined,
