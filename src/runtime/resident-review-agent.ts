@@ -129,7 +129,10 @@ export interface ResidentReviewAgentOptions {
   /** Original live executor only: durably and irrevocably close native launch admission. */
   fenceNoStart?: (attempt: ReviewAgentAttempt) => ReviewAgentDrainReceipt | null;
   cancelUnknown?: (identity: ReviewAgentCancelUnknownIdentity) => ReviewAgentDrainReceipt | null;
-  operatorCancelUnknown?: (identity: ReviewAgentCancelUnknownIdentity) => ReviewAgentDrainReceipt | null;
+  operatorCancelUnknown?: (
+    identity: ReviewAgentCancelUnknownIdentity,
+    requireExisting: boolean,
+  ) => ReviewAgentDrainReceipt | null;
   recoverOperatorUnknown?: (
     attemptId: string,
     descriptorDigest: string,
@@ -918,7 +921,10 @@ export class ResidentReviewAgent {
         const identity = { attemptId, descriptorDigest, environmentId, agentId, agentIncarnation };
         const drainReceipt =
           message.type === "operator_cancel_unknown"
-            ? this.journal.operatorCancelUnknown(identity, () => this.options.operatorCancelUnknown?.(identity) ?? null)
+            ? this.journal.operatorCancelUnknown(
+                identity,
+                (requireExisting) => this.options.operatorCancelUnknown?.(identity, requireExisting) ?? null,
+              )
             : this.journal.cancelUnknown(identity, () => this.options.cancelUnknown?.(identity) ?? null);
         this.send(socket, { version: 1, type: "cancel_unknown_ack", ...identity, drainReceipt });
         return;

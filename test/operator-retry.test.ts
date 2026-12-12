@@ -22,7 +22,12 @@ function stopTokenOf(repositories: Repositories, jobId: string): string | undefi
 
 async function fixture(
   databasePath = ":memory:",
-  options: { queued?: boolean; requestEpoch?: string; unknown?: boolean } = {},
+  options: {
+    queued?: boolean;
+    requestEpoch?: string;
+    unknown?: boolean;
+    stopDuringUnknown?: "dashboard" | "chat";
+  } = {},
 ) {
   const database = new ParangDatabase(databasePath);
   const repositories = new Repositories(database);
@@ -126,6 +131,13 @@ async function fixture(
       repositories.computeEnvironments.get("local")!.revision,
       [target],
     );
+    if (options.stopDuringUnknown) {
+      const stopped =
+        options.stopDuringUnknown === "dashboard"
+          ? repositories.cancelDashboardExecution(claimed.id, "cancelled_by_dashboard", 1)
+          : repositories.cancelDashboardJob(claimed.id, "cancelled_by_chat");
+      expect(stopped.outcome).toBe("cancelled");
+    }
     expect(repositories.closeLocalCommandCustody(claimed.id, claimed.claimToken)).toBeTrue();
     database.sqlite.query("UPDATE local_command_executions_v1 SET state='DRAINED' WHERE id=?").run(command);
     database.sqlite.query("UPDATE controller_worktree_executions_v1 SET state='DRAINED' WHERE id=?").run(execution);
@@ -199,6 +211,13 @@ test("operator retry forwards the exact unknown-result acknowledgement to storag
     expect(retry.mock.calls[0]?.[2]).toBe(unknownResult.headSha);
     expect(retry.mock.calls[0]?.[4]).toBeUndefined();
     expect(retry.mock.calls[0]?.[5]).toEqual(unknownResult);
+    const reviewConfigId = f.repositories.getRepository("repo")?.reviewConfigId;
+    if (!reviewConfigId) throw new Error("expected current review configuration");
+    expect(retry.mock.calls[0]?.[6]).toEqual({
+      baseSha: "b".repeat(40),
+      reviewConfigId,
+      policyDigest: gjcReviewPolicyDigest(),
+    });
     expect(f.reads()).toBeGreaterThan(0);
   } finally {
     retry.mockRestore();
@@ -223,6 +242,36 @@ test("unknown-result retry preserves a newer CI cursor while forwarding acknowle
     f.database.close();
   }
 });
+
+for (const stop of ["dashboard", "chat"] as const)
+  test(`${stop} stop during unknown drain permits one explicit same-identity acknowledgement`, async () => {
+    const f = await fixture(":memory:", { unknown: true, stopDuringUnknown: stop });
+    try {
+      const exact = { headSha: f.claimed.headSha, attempt: 1 };
+      if (!f.claimed.claimToken) throw new Error("expected original claim token");
+      const historical = f.database.sqlite.query("SELECT * FROM review_runs WHERE id=?").get(f.claimed.claimToken);
+      expect(await f.controls.retry!(f.claimed.id)).not.toBe("requeued");
+      expect(await f.controls.retry!(f.claimed.id, undefined, { ...exact, attempt: 2 })).toBe("blocked_stale");
+      expect(await f.controls.retry!(f.claimed.id, undefined, exact)).toBe("requeued");
+      expect(await f.controls.retry!(f.claimed.id, undefined, exact)).not.toBe("requeued");
+      expect(f.database.sqlite.query("SELECT * FROM review_runs WHERE id=?").get(f.claimed.claimToken)).toEqual(
+        historical,
+      );
+      expect(f.database.sqlite.query("SELECT claim_token FROM local_unknown_result_acknowledgements_v1").all()).toEqual(
+        [{ claim_token: f.claimed.claimToken }],
+      );
+      const local = f.repositories.computeEnvironments.get("local")!;
+      f.repositories.computeEnvironments.update("local", local.revision, { enabled: true });
+      markLocalReady(f.repositories);
+      expect(f.repositories.claimNextReviewJob()?.id).toBe(f.claimed.id);
+      expect(f.repositories.claimNextReviewJob()).toBeNull();
+      expect(
+        f.database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=? ORDER BY attempt").all(f.claimed.id),
+      ).toEqual([{ attempt: 1 }, { attempt: 2 }]);
+    } finally {
+      f.database.close();
+    }
+  });
 
 test("stopped card exposes retry and HTTP retry queues fresh head through normal admission", async () => {
   const f = await fixture();

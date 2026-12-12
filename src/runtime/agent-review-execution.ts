@@ -67,7 +67,10 @@ export function createAgentReviewExecutor(options: {
   recoverNoStartFence(attempt: ReviewAgentAttempt): ReviewAgentDrainReceipt | null;
   fenceNoStart(attempt: ReviewAgentAttempt): ReviewAgentDrainReceipt | null;
   cancelUnknown(identity: ReviewAgentCancelUnknownIdentity): ReviewAgentDrainReceipt | null;
-  operatorCancelUnknown(identity: ReviewAgentCancelUnknownIdentity): ReviewAgentDrainReceipt | null;
+  operatorCancelUnknown(
+    identity: ReviewAgentCancelUnknownIdentity,
+    requireExisting?: boolean,
+  ): ReviewAgentDrainReceipt | null;
   recoverOperatorUnknown(
     attemptId: string,
     descriptorDigest: string,
@@ -400,7 +403,7 @@ export function createAgentReviewExecutor(options: {
         ? receipt
         : null;
     },
-    operatorCancelUnknown: (identity) => {
+    operatorCancelUnknown: (identity, requireExisting = false) => {
       parseReviewAgentMessage({ version: 1, type: "operator_cancel_unknown", ...identity });
       if (identity.agentId !== options.agentId || live.has(identity.attemptId)) return null;
       const receipt = { ...identity, evidence: "not_started" as const };
@@ -413,13 +416,36 @@ export function createAgentReviewExecutor(options: {
           )
           .get(identity.attemptId);
         if (existing) {
+          const original = ledger
+            .query(`SELECT 1 FROM agent_execution_owners o
+            JOIN agent_execution_no_start_fences n ON n.attempt_id=o.attempt_id
+            WHERE o.attempt_id=? AND o.environment_id=? AND o.agent_id=? AND o.agent_incarnation=?
+              AND o.descriptor_digest=?
+              AND NOT EXISTS (SELECT 1 FROM controller_worktree_executions_v1 e WHERE e.attempt_id=o.attempt_id)`)
+            .get(
+              identity.attemptId,
+              identity.environmentId,
+              identity.agentId,
+              identity.agentIncarnation,
+              identity.descriptorDigest,
+            );
           const operator = ledger
             .query("SELECT 1 FROM agent_operator_unknown_fences WHERE attempt_id=?")
             .get(identity.attemptId);
+          if (!original || existing.receipt_json !== json || (!requireExisting && !operator)) {
+            ledger.exec("COMMIT");
+            return null;
+          }
+          ledger
+            .query("INSERT INTO agent_operator_unknown_fences VALUES (?) ON CONFLICT DO NOTHING")
+            .run(identity.attemptId);
           ledger.exec("COMMIT");
-          return operator && existing.receipt_json === json ? receipt : null;
+          return receipt;
         }
         if (
+          requireExisting ||
+          ledger.query("SELECT 1 FROM agent_execution_no_start_fences WHERE attempt_id=?").get(identity.attemptId) ||
+          ledger.query("SELECT 1 FROM agent_operator_unknown_fences WHERE attempt_id=?").get(identity.attemptId) ||
           ledger.query("SELECT 1 FROM agent_execution_owners WHERE attempt_id=?").get(identity.attemptId) ||
           ledger
             .query("SELECT 1 FROM controller_worktree_executions_v1 WHERE attempt_id=? LIMIT 1")

@@ -13,6 +13,7 @@ import {
   COMPUTE_REQUIRED_CAPABILITIES,
   COMPUTE_SDK_VERSION,
   ComputeAgentChannel,
+  computeRuntimeDigest,
 } from "../src/runtime/compute-agent-channel.js";
 import { ComputeSessionManager, type ComputeSessionManagerOptions } from "../src/runtime/compute-session-manager.js";
 import { ComputeSshPrerequisiteError, type ComputeSshSession } from "../src/runtime/compute-ssh.js";
@@ -272,6 +273,7 @@ function seedControllerAttempt(
   digest = descriptorDigest,
   startAcknowledged = true,
   agentId: string | null = "agent",
+  reserveAfterReady = false,
 ) {
   const repositories = new Repositories(database);
   const at = new Date().toISOString();
@@ -297,14 +299,16 @@ function seedControllerAttempt(
     .query(`INSERT INTO review_runs (id,job_id,attempt,state,started_at,environment_id)
     VALUES ('attempt','job',1,'RUNNING',?,'remote')`)
     .run(at);
+  if (reserveAfterReady) return repositories;
   database.sqlite
     .query(`INSERT INTO compute_environment_reservations
     (claim_token,job_id,environment_id,configuration_revision,configuration_json,state,agent_id,agent_incarnation,descriptor_digest,started_at,reserved_at,updated_at)
-    VALUES ('attempt','job','remote',2,?,?,?,'incarnation',?,?,?,?)`)
+    VALUES ('attempt','job','remote',2,?,?,?,?,?,?,?,?)`)
     .run(
       JSON.stringify({ connection: environments.connection, pinnedHostKey: environments.pinnedHostKey }),
       startAcknowledged ? "RUNNING" : "DISPATCHING",
       agentId,
+      "incarnation",
       digest,
       startAcknowledged ? at : null,
       at,
@@ -1456,6 +1460,141 @@ test.skipIf(process.platform !== "linux")(
   },
 );
 
+test("live ready session reconciles operator stop after drained ACK without reconnect", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-live-operator-stop-"));
+  roots.push(root);
+  const capabilities = [...COMPUTE_REQUIRED_CAPABILITIES, "admission-fence-v1", "operator-requeue-v1"];
+  const finish = Promise.withResolvers<void>();
+  let executions = 0;
+  let aborted = false;
+  const resident = new ResidentReviewAgent({
+    runtimeRoot: join(root, "agent"),
+    environmentId: "remote",
+    agentId: "agent",
+    agentIncarnation: "incarnation",
+    runtimeVersion: hello.runtimeVersion,
+    sdkVersion: hello.sdkVersion,
+    policyDigest,
+    runtimeDigest: computeRuntimeDigest(hello.runtimeVersion, hello.sdkVersion),
+    presets: ["review-luna"],
+    capabilities,
+    laneLimit: 3,
+    sourceInventory: async () => [],
+    prepareSource: async () => {},
+    execute: async ({ signal }) => {
+      executions++;
+      signal.addEventListener(
+        "abort",
+        () => {
+          aborted = true;
+        },
+        { once: true },
+      );
+      await finish.promise;
+      return { result: null, drainProof: { waitpidEchild: true, outputEof: true } };
+    },
+  });
+  await resident.listen();
+  const socket = connect(resident.socketPath);
+  socket.on("error", () => {});
+  const decoder = new ReviewAgentFrameDecoder();
+  const emitted: ReviewAgentMessage[] = [];
+  let transport: TransportFixture | undefined;
+  socket.on("data", (bytes) => {
+    for (const frame of decoder.push(typeof bytes === "string" ? Buffer.from(bytes) : bytes)) {
+      emitted.push(frame);
+      if (frame.type !== "hello" && transport && !transport.ended) transport.emit(frame);
+    }
+  });
+  const database = new ParangDatabase(":memory:");
+  const repositories = seedControllerAttempt(database, descriptorDigest, true, "agent", true);
+  const controller = fixture({
+    hello: { ...hello, capabilities },
+    options: {
+      ...controllerCallbacks(repositories),
+      livenessTimeoutMs: 60_000,
+      listCheckingEnvironmentRequeues: (limit, after) => repositories.listCheckingEnvironmentRequeues(limit, after),
+      isCheckingEnvironmentRequeue: (token) => repositories.isCheckingEnvironmentRequeue(token),
+      getCheckingEnvironmentRequeue: (token) => repositories.getCheckingEnvironmentRequeue(token),
+      settleEnvironmentRequeue: (id, item, proof, opts) => repositories.settleEnvironmentRequeue(id, item, proof, opts),
+    },
+    onMessage: (message, connection) => {
+      transport = connection;
+      socket.write(encodeReviewAgentFrame(message));
+    },
+  });
+  try {
+    await until(() => emitted.some((frame) => frame.type === "hello"));
+    await controller.manager.poll();
+    await until(() => repositories.computeEnvironments.get("remote")?.status === "ready");
+    expect(
+      repositories.computeEnvironments.reserve({
+        jobId: "job",
+        claimToken: "attempt",
+        environmentId: "remote",
+        configurationRevision: 2,
+      }),
+    ).toBeTrue();
+    const completion = controller.manager.execute(computeInput(await evidence()));
+    void completion.catch(() => {});
+    await until(() => executions === 1 && repositories.computeEnvironments.listReservations()[0]?.state === "RUNNING");
+    const start = controller.transports[0]!.messages.find((frame) => frame.type === "start");
+    if (start?.type !== "start") throw new Error("Missing live start");
+    const target = { jobId: "job", attempt: 1, pullRequestNumber: 1 };
+    database.sqlite.exec("UPDATE compute_environments SET enabled=0 WHERE id='remote'");
+    expect(repositories.beginEnvironmentRequeue("live-stop", "remote", 2, [target]).items[0]?.state).toBe("checking");
+    await controller.manager.poll();
+    await until(() => aborted);
+    expect(repositories.getEnvironmentRequeue("live-stop")?.items[0]?.state).toBe("checking");
+    expect(repositories.computeEnvironments.listReservations()[0]?.state).not.toBe("RELEASED");
+    expect(database.sqlite.query("SELECT * FROM compute_reservation_drains").all()).toEqual([]);
+    const priorReconciles = controller.transports[0]!.messages.filter((frame) => frame.type === "reconcile").length;
+    finish.resolve();
+    await until(() => emitted.some((frame) => frame.type === "cancel_ack" && frame.state === "drained"));
+    await until(() =>
+      (controller.manager as unknown as { awaitingDrainInventory: Set<string> }).awaitingDrainInventory.has("attempt"),
+    );
+    expect(repositories.getEnvironmentRequeue("live-stop")?.items[0]?.state).toBe("checking");
+    expect(repositories.computeEnvironments.listReservations()[0]?.state).not.toBe("RELEASED");
+    await controller.manager.poll();
+    await until(() => repositories.getEnvironmentRequeue("live-stop")?.items[0]?.state === "requeued");
+    const reconciles = controller.transports[0]!.messages.filter((frame) => frame.type === "reconcile");
+    expect(reconciles.length).toBeGreaterThan(priorReconciles);
+    expect(reconciles.at(-1)).toMatchObject({
+      attempts: [{ attemptId: "attempt", descriptorDigest: start.descriptorDigest }],
+    });
+    expect(
+      emitted.some(
+        (frame) =>
+          frame.type === "reconcile_ack" &&
+          frame.attempts.some(
+            (entry) =>
+              entry.attemptId === "attempt" &&
+              entry.descriptorDigest === start.descriptorDigest &&
+              entry.state === "drained" &&
+              entry.resultDigest === null &&
+              entry.admissionReceipt?.decision === "admitted" &&
+              entry.admissionReceipt.closedNoResult,
+          ),
+      ),
+    ).toBeTrue();
+    expect(repositories.computeEnvironments.listReservations()[0]?.state).toBe("RELEASED");
+    expect(database.sqlite.query("SELECT state,claim_token FROM review_jobs WHERE id='job'").get()).toEqual({
+      state: "QUEUED",
+      claim_token: null,
+    });
+    expect(executions).toBe(1);
+    expect(controller.connections).toHaveLength(1);
+    expect(controller.transports[0]!.ended).toBeFalse();
+  } finally {
+    finish.resolve();
+    await controller.manager.stop();
+    socket.destroy();
+    await resident.close();
+    database.close();
+  }
+});
+
 for (const provenance of ["operator", "legacy"] as const) {
   test.skipIf(process.platform !== "linux")(
     `operator unknown fence reconnect checks provenance: ${provenance}`,
@@ -1558,34 +1697,19 @@ for (const provenance of ["operator", "legacy"] as const) {
         repositories = new Repositories(database);
         controller = create();
         await controller.manager.poll();
-        if (provenance === "operator") {
-          await until(() => repositories.getEnvironmentRequeue("op")?.items[0]?.state === "requeued");
-          expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id='job'").get()).toEqual({
-            state: "QUEUED",
-          });
-          expect(
-            emitted.some(
-              (frame) =>
-                frame.type === "reconcile_ack" &&
-                frame.attempts.some(
-                  (entry) =>
-                    entry.admissionReceipt?.decision === "never_admit" && entry.admissionReceipt.closedNoResult,
-                ),
-            ),
-          ).toBeTrue();
-        } else {
-          await until(() => emitted.filter((frame) => frame.type === "cancel_unknown_ack").length >= 2);
-          expect(repositories.getEnvironmentRequeue("op")?.items[0]?.state).toBe("checking");
-          expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id='job'").get()).toEqual({
-            state: "RUNNING",
-          });
-          expect(
-            emitted.some(
-              (frame) =>
-                frame.type === "reconcile_ack" && frame.attempts.some((entry) => entry.admissionReceipt !== undefined),
-            ),
-          ).toBeFalse();
-        }
+        await until(() => repositories.getEnvironmentRequeue("op")?.items[0]?.state === "requeued");
+        expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id='job'").get()).toEqual({
+          state: "QUEUED",
+        });
+        expect(
+          emitted.some(
+            (frame) =>
+              frame.type === "reconcile_ack" &&
+              frame.attempts.some(
+                (entry) => entry.admissionReceipt?.decision === "never_admit" && entry.admissionReceipt.closedNoResult,
+              ),
+          ),
+        ).toBeTrue();
       } finally {
         await controller?.manager.stop();
         socket.destroy();

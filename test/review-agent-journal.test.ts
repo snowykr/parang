@@ -236,6 +236,31 @@ test("operator stop intent binds original identity and never substitutes for pro
   }
 });
 
+test("open not-started operator intent remains unclosed during recovery", () => {
+  const f = fixture();
+  const d = descriptor();
+  const digest = reviewAttemptDescriptorDigest(d);
+  const key = { attemptId: d.attemptId, descriptorDigest: digest };
+  const receipt = {
+    ...key,
+    environmentId: d.environmentId,
+    agentId: "agent-1",
+    agentIncarnation: d.agentIncarnation,
+    evidence: "not_started" as const,
+  };
+  try {
+    f.journal.prepare(d, 1, "agent-1");
+    f.journal.requestOperatorRequeue(d.attemptId, digest, "agent-1");
+    f.journal.markDrained(d.attemptId, digest, { notStarted: true }, receipt);
+    expect(() => f.journal.closeOperatorNoResult(d.attemptId, digest, "agent-1")).not.toThrow();
+    expect(f.journal.fenceTerminalUnknown(d.attemptId, digest, "agent-1")).toBe(false);
+    expect(f.journal.reconcile([key]).attempts[0]).toMatchObject({ state: "drained", drainReceipt: receipt });
+    expect(f.journal.reconcile([key]).attempts[0]?.admissionReceipt).toBeUndefined();
+  } finally {
+    f.cleanup();
+  }
+});
+
 test("admitted not-started closure requires exact operator intent and survives recovery", () => {
   const f = fixture();
   const d = descriptor();
@@ -600,15 +625,36 @@ test("operator unknown closure requires its own durable original-owner provenanc
     }
     const legacy = { ...identity, attemptId: "legacy" };
     expect(f.journal.cancelUnknown(legacy, () => ({ ...legacy, evidence: "not_started" }))).not.toBeNull();
+    const key = { attemptId: legacy.attemptId, descriptorDigest: legacy.descriptorDigest };
+    expect(f.journal.reconcile([key]).attempts[0]?.admissionReceipt).toBeUndefined();
+    for (const changed of [
+      { ...legacy, descriptorDigest: "f".repeat(64) },
+      { ...legacy, environmentId: "other" },
+      { ...legacy, agentId: "other" },
+      { ...legacy, agentIncarnation: "other" },
+    ])
+      expect(() =>
+        f.journal.operatorCancelUnknown(changed, () => {
+          throw new Error("must not consult native");
+        }),
+      ).toThrow("identity");
     expect(
-      f.journal.operatorCancelUnknown(legacy, () => {
-        throw new Error("legacy cannot be promoted");
+      f.journal.operatorCancelUnknown(legacy, (requireExisting) => {
+        expect(requireExisting).toBe(true);
+        return null;
       }),
     ).toBeNull();
+    expect(f.journal.reconcile([key]).attempts[0]?.admissionReceipt).toBeUndefined();
     expect(
-      f.journal.reconcile([{ attemptId: legacy.attemptId, descriptorDigest: legacy.descriptorDigest }]).attempts[0]
-        ?.admissionReceipt,
-    ).toBeUndefined();
+      f.journal.operatorCancelUnknown(legacy, (requireExisting) => {
+        expect(requireExisting).toBe(true);
+        return { ...legacy, evidence: "not_started" };
+      }),
+    ).toEqual({ ...legacy, evidence: "not_started" });
+    expect(f.journal.reconcile([key]).attempts[0]?.admissionReceipt).toMatchObject({
+      decision: "never_admit",
+      closedNoResult: true,
+    });
   } finally {
     f.cleanup();
   }

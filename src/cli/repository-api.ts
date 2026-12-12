@@ -442,6 +442,7 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
           enqueue,
           retry.unresolvedPostHead,
           retry.unknownResult,
+          { baseSha: request.baseSha, reviewConfigId: request.presetId, policyDigest },
         );
         // Only an admitted request is recorded and counted; a refusal rolls back its receipt.
         if (retryOutcome !== "requeued") throw new ReviewIngressQueueRefused();

@@ -722,6 +722,64 @@ async function assigned(
   return { w, jobId: admitted.job.id };
 }
 
+test(
+  "CLI exact unknown acknowledgement reuses a dashboard-stopped drained job once",
+  async () => {
+    const { w, jobId } = await assigned();
+    try {
+      const job = w.repositories.claimNextReviewJob();
+      if (!job?.claimToken) throw new Error("expected running claim");
+      const timestamp = new Date().toISOString();
+      w.database.sqlite
+        .query(`INSERT INTO compute_environments
+      (id,label,kind,enabled,lane_limit,priority,revision,connection_json,created_at,updated_at)
+      VALUES ('remote','Remote','ssh',0,1,0,1,'{"host":"review-worker"}',?,?)`)
+        .run(timestamp, timestamp);
+      w.database.sqlite
+        .query(`UPDATE compute_environment_reservations SET environment_id='remote',state='RUNNING',
+      agent_id='agent',agent_incarnation='inc',descriptor_digest=? WHERE claim_token=?`)
+        .run("a".repeat(64), job.claimToken);
+      const target = { jobId, attempt: 1, pullRequestNumber: 7 };
+      w.repositories.beginEnvironmentRequeue("cli-unknown", "remote", 1, [target]);
+      expect(await w.http("/dashboard/api/cancel", { jobId, attempt: 1 })).toMatchObject({ status: 200 });
+      const historical = w.database.sqlite.query("SELECT * FROM review_runs WHERE id=?").get(job.claimToken);
+      expect(
+        w.repositories.settleEnvironmentRequeue("cli-unknown", target, {
+          claimToken: job.claimToken,
+          attemptId: job.claimToken,
+          jobId,
+          environmentId: "remote",
+          agentId: "agent",
+          agentIncarnation: "inc",
+          descriptorDigest: "a".repeat(64),
+          evidence: "supervisor_drained",
+          noResult: true,
+          terminalUnknown: true,
+        })?.items[0]?.reason,
+      ).toBe("result_unknown");
+      expect((await w.cli(["review", "retry", jobId])).exit).not.toBe(0);
+      expect((await w.cli(["review", "retry", jobId, "--ack-unknown-result", "2"])).exit).not.toBe(0);
+      expect(await w.cli(["review", "retry", jobId, "--ack-unknown-result", "1"])).toMatchObject({
+        exit: 0,
+        out: { ok: true, data: { outcome: "requeued" } },
+      });
+      expect((await w.cli(["review", "retry", jobId, "--ack-unknown-result", "1"])).exit).not.toBe(0);
+      expect(w.database.sqlite.query("SELECT * FROM review_runs WHERE id=?").get(job.claimToken)).toEqual(historical);
+      expect(w.database.sqlite.query("SELECT claim_token FROM local_unknown_result_acknowledgements_v1").all()).toEqual(
+        [{ claim_token: job.claimToken }],
+      );
+      expect(w.repositories.claimNextReviewJob()?.id).toBe(jobId);
+      expect(w.repositories.claimNextReviewJob()).toBeNull();
+      expect(
+        w.database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=? ORDER BY attempt").all(jobId),
+      ).toEqual([{ attempt: 1 }, { attempt: 2 }]);
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
 const latestCiApprovalWaiting = (w: World) =>
   w.database.sqlite
     .query<{ ci_approval_waiting: number }, []>(

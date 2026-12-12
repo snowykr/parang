@@ -489,7 +489,7 @@ export class ReviewAgentJournal {
   /** Only a separately proven operator-native fence can create this decision. */
   operatorCancelUnknown(
     identity: ReviewAgentCancelUnknownIdentity,
-    fenceNative: () => ReviewAgentDrainReceipt | null,
+    fenceNative: (requireExisting: boolean) => ReviewAgentDrainReceipt | null,
   ): ReviewAgentDrainReceipt | null {
     parseReviewAgentMessage({ version: 1, type: "operator_cancel_unknown", ...identity });
     return this.transaction(() => {
@@ -504,18 +504,17 @@ export class ReviewAgentJournal {
         .get(identity.attemptId);
       if (existing && canonicalizeJson(existing as unknown as JsonValue) !== json)
         throw new ReviewAgentJournalError("identity_conflict", "Unknown fence conflicts with original identity");
-      if (existing && !decision) return null;
       if (decision) {
         if (decision.receipt_json !== json)
           throw new ReviewAgentJournalError("identity_conflict", "Operator fence conflicts");
         return existing;
       }
-      const receipt = fenceNative();
+      const receipt = fenceNative(existing !== null);
       if (!receipt) return null;
       parseReviewAgentDrainReceipt(receipt);
       if (canonicalizeJson(receipt as unknown as JsonValue) !== json)
         throw new ReviewAgentJournalError("identity_conflict", "Operator native fence conflicts");
-      this.sqlite.query("INSERT INTO agent_unknown_fences VALUES (?,?)").run(identity.attemptId, json);
+      if (!existing) this.sqlite.query("INSERT INTO agent_unknown_fences VALUES (?,?)").run(identity.attemptId, json);
       this.sqlite.query("INSERT INTO agent_operator_unknown_decisions VALUES (?,?)").run(identity.attemptId, json);
       return receipt;
     });
@@ -759,6 +758,12 @@ export class ReviewAgentJournal {
       .query<{ receipt_json: string }, [string]>("SELECT receipt_json FROM agent_drain_receipts WHERE attempt_id=?")
       .get(attemptId);
     if (!intent || intent.agent_id !== agentId || !stored) return;
+    const decision = this.sqlite
+      .query<{ agent_id: string; decision: string }, [string]>(
+        "SELECT agent_id,decision FROM agent_admission_decisions WHERE attempt_id=?",
+      )
+      .get(attemptId);
+    if (!decision || decision.agent_id !== agentId || !["admitted", "never_admit"].includes(decision.decision)) return;
     const receipt = parseReviewAgentDrainReceipt(JSON.parse(stored.receipt_json));
     if (receipt.evidence !== "not_started") return;
     this.markDrained(attemptId, descriptorDigest, { notStarted: true }, receipt, true);

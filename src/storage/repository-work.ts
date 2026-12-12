@@ -3094,17 +3094,26 @@ export class RepositoryWork extends RepositoryLifecycle {
     enqueue: () => ReviewJob | null,
     unresolvedPostHead?: string,
     unknownResult?: { readonly headSha: string; readonly attempt: number },
+    currentIdentity?: ReviewIdentity,
   ): RetryReviewOutcome {
     const rollback = Symbol("operator_retry_rollback");
     const unresolvedPost = unresolvedPostHead !== undefined;
     try {
       return this.database.transaction(() => {
         const owner = this.database.sqlite
-          .query<{ managed: number }, [string]>(
-            "SELECT repositories.managed FROM review_jobs JOIN repositories ON repositories.id = review_jobs.repository_id WHERE review_jobs.id = ?",
+          .query<{ managed: number; review_config_id: string | null; policy_digest: string | null }, [string]>(
+            "SELECT repositories.managed, repositories.review_config_id, repositories.policy_digest FROM review_jobs JOIN repositories ON repositories.id = review_jobs.repository_id WHERE review_jobs.id = ?",
           )
           .get(jobId);
         if (owner?.managed === 0) return "paused";
+        if (
+          currentIdentity !== undefined &&
+          (!owner ||
+            owner.review_config_id !== currentIdentity.reviewConfigId ||
+            (owner.policy_digest !== null &&
+              owner.policy_digest !== (currentIdentity.policyDigest ?? currentIdentity.reviewConfigId)))
+        )
+          return "blocked_stale";
         // The operator confirmed the POST of the head they looked at; GitHub has moved on since.
         if (unresolvedPost && headSha.toLowerCase() !== unresolvedPostHead.toLowerCase()) return "blocked_head_changed";
         if (unknownResult !== undefined && unknownResult.headSha.toLowerCase() !== headSha.toLowerCase())
@@ -3210,7 +3219,6 @@ export class RepositoryWork extends RepositoryLifecycle {
         const queued = enqueue();
         if (
           queued === null ||
-          (cancelledHeldOwner && queued.id === jobId) ||
           queued.state !== "QUEUED" ||
           queued.repositoryId !== disposition.repositoryId ||
           queued.pullRequestNumber !== disposition.pullRequestNumber ||
@@ -3224,10 +3232,15 @@ export class RepositoryWork extends RepositoryLifecycle {
               repository_id: string;
               pull_request_number: number;
               head_sha: string;
+              base_sha: string;
+              review_config_id: string;
+              policy_digest: string | null;
               evidence_epoch: string | null;
             },
             [string]
-          >("SELECT state, repository_id, pull_request_number, head_sha, evidence_epoch FROM review_jobs WHERE id = ?")
+          >(
+            "SELECT state, repository_id, pull_request_number, head_sha, base_sha, review_config_id, policy_digest, evidence_epoch FROM review_jobs WHERE id = ?",
+          )
           .get(queued.id);
         if (
           persisted === null ||
@@ -3236,7 +3249,12 @@ export class RepositoryWork extends RepositoryLifecycle {
           !persisted.evidence_epoch ||
           persisted.repository_id !== disposition.repositoryId ||
           persisted.pull_request_number !== disposition.pullRequestNumber ||
-          persisted.head_sha.toLowerCase() !== headSha.toLowerCase()
+          persisted.head_sha.toLowerCase() !== headSha.toLowerCase() ||
+          (cancelledHeldOwner && queued.id === jobId && currentIdentity === undefined) ||
+          (currentIdentity !== undefined &&
+            (persisted.base_sha.toLowerCase() !== currentIdentity.baseSha.toLowerCase() ||
+              persisted.review_config_id !== currentIdentity.reviewConfigId ||
+              persisted.policy_digest !== (currentIdentity.policyDigest ?? currentIdentity.reviewConfigId)))
         )
           throw rollback;
         return "requeued";

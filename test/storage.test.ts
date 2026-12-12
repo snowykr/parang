@@ -1836,6 +1836,7 @@ for (const successorKind of [
   "changed base",
   "policy rotation",
   "request withdrawn",
+  "head A to B to A",
   "closed stale request",
   "failed claim",
   "dashboard stop",
@@ -1882,6 +1883,18 @@ for (const successorKind of [
       if (successorKind === "request withdrawn") {
         expect(repositories.recordCiAndEnqueue(repository.id, 7, head, "CANCELLED", undefined, identity)).toBeNull();
         successor = null;
+      } else if (successorKind === "head A to B to A") {
+        successor = repositories.recordCiAndEnqueue(repository.id, 7, "c".repeat(40), "PASSED", undefined, identity);
+        expect(successor).not.toBeNull();
+        repositories.upsertReviewRequest({
+          repositoryId: repository.id,
+          pullRequestNumber: 7,
+          headSha: head,
+          source: "poll",
+          requestAuthority: "assignment",
+        });
+        expect(repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, identity)).toBeNull();
+        successor = null;
       } else if (successorKind === "closed stale request") {
         const detail = { phase: "controller", code: "pull_request_closed" };
         repositories.cancelReviewJob(job.id, job.claimToken, "pull_request_closed", detail, {
@@ -1919,7 +1932,7 @@ for (const successorKind of [
       }
       if (
         !stopped &&
-        !["request withdrawn", "closed stale request", "failed claim"].includes(successorKind) &&
+        !["request withdrawn", "head A to B to A", "closed stale request", "failed claim"].includes(successorKind) &&
         (!successor || successor.id === job.id)
       )
         throw new Error("expected distinct successor");
@@ -1992,12 +2005,53 @@ for (const successorKind of [
       expect(database.sqlite.query("SELECT * FROM review_runs WHERE id=?").get(job.claimToken)).toEqual(oldRun);
       if (!successor) {
         expect(
-          stopped || ["request withdrawn", "closed stale request", "failed claim"].includes(successorKind),
+          stopped ||
+            ["request withdrawn", "head A to B to A", "closed stale request", "failed claim"].includes(successorKind),
         ).toBeTrue();
         expect(repositories.claimNextReviewJob()).toBeNull();
         expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(job.id)).toEqual([
           { attempt: 1 },
         ]);
+        if (stopped || successorKind === "request withdrawn" || successorKind === "head A to B to A") {
+          const snapshot = recordCurrentCiSnapshot(repositories, repository.id, 7, head, "PASSED");
+          const enqueue = () =>
+            repositories.enqueueReviewForPassedHead(
+              repository.id,
+              7,
+              head,
+              { ...identity, requestEpoch: new Date().toISOString() },
+              snapshot,
+              true,
+              0,
+              "manual",
+            );
+          expect(enqueue()).toBeNull();
+          const disposition = repositories.operatorRetryDisposition(job.id, undefined, head, false, {
+            headSha: head,
+            attempt: 1,
+          });
+          const stopToken = disposition.outcome === "retryable" ? disposition.stopToken : undefined;
+          const exact = { headSha: head, attempt: 1 };
+          expect(repositories.retryOperatorReview(job.id, stopToken, head, enqueue)).not.toBe("requeued");
+          expect(repositories.retryOperatorReview(job.id, stopToken, head, enqueue, undefined, exact)).toBe(
+            "blocked_stale",
+          );
+          expect(repositories.retryOperatorReview(job.id, stopToken, head, enqueue, undefined, exact, identity)).toBe(
+            "requeued",
+          );
+          expect(
+            repositories.retryOperatorReview(job.id, stopToken, head, enqueue, undefined, exact, identity),
+          ).not.toBe("requeued");
+          expect(database.sqlite.query("SELECT * FROM review_runs WHERE id=?").get(job.claimToken)).toEqual(oldRun);
+          expect(
+            database.sqlite.query("SELECT claim_token FROM local_unknown_result_acknowledgements_v1").all(),
+          ).toEqual([{ claim_token: job.claimToken }]);
+          expect(repositories.claimNextReviewJob()?.id).toBe(job.id);
+          expect(repositories.claimNextReviewJob()).toBeNull();
+          expect(
+            database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=? ORDER BY attempt").all(job.id),
+          ).toEqual([{ attempt: 1 }, { attempt: 2 }]);
+        }
         return;
       }
       expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id=?").get(successor.id)).toEqual(queued);
@@ -2292,6 +2346,7 @@ test("unknown-result hold skips an already queued same-head changed-base job wit
           ),
         undefined,
         exact,
+        { ...reviewIdentity, baseSha: successor.baseSha },
       ),
     ).toBe("blocked_stale");
     expect(
@@ -2309,7 +2364,12 @@ test("unknown-result hold skips an already queued same-head changed-base job wit
     ).toBe("blocked_stale");
     expect(acknowledgements()).toEqual([]);
     expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id=?").get(successor.id)).toEqual(queuedBefore);
-    expect(repositories.retryOperatorReview(job.id, undefined, head, enqueue, undefined, exact)).toBe("requeued");
+    expect(
+      repositories.retryOperatorReview(job.id, undefined, head, enqueue, undefined, exact, {
+        ...reviewIdentity,
+        baseSha: successor.baseSha,
+      }),
+    ).toBe("requeued");
     expect(acknowledgements()).toHaveLength(1);
     expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id=?").get(job.id)).toEqual(oldJob);
     expect(database.sqlite.query("SELECT * FROM review_runs WHERE id=?").get(job.claimToken)).toEqual(oldRun);

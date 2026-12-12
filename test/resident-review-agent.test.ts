@@ -240,7 +240,7 @@ test("resident replays explicit operator unknown closure after restart", async (
 });
 
 test.skipIf(process.platform !== "linux")(
-  "operator unknown native fence cannot promote legacy provenance across restart",
+  "operator unknown promotes only an intact original legacy native fence",
   async () => {
     const { acquireNativeFileLock } = await import("../src/runtime/native-child-process.js");
     const { createAgentReviewExecutor } = await import("../src/runtime/agent-review-execution.js");
@@ -265,14 +265,69 @@ test.skipIf(process.platform !== "linux")(
     };
     try {
       const legacy = { ...identity, attemptId: "legacy" };
-      expect(backend.cancelUnknown(legacy)).not.toBeNull();
+      Object.assign(f.resident.options, {
+        capabilities: ["ready", "admission-fence-v1", "operator-requeue-v1", "operator-unknown-fence-v1"],
+        cancelUnknown: backend.cancelUnknown,
+        operatorCancelUnknown: backend.operatorCancelUnknown,
+      });
+      f.peer.send({ version: 1, type: "cancel_unknown", ...legacy });
+      expect((await f.peer.next("cancel_unknown_ack")).drainReceipt?.evidence).toBe("not_started");
+      const key = { attemptId: legacy.attemptId, descriptorDigest: legacy.descriptorDigest };
+      f.peer.send({ version: 1, type: "reconcile", attempts: [key], admissionFence: true, operatorRequeue: true });
+      expect((await f.peer.next("reconcile_ack")).attempts[0]?.admissionReceipt).toBeUndefined();
       expect(backend.operatorCancelUnknown(legacy)).toBeNull();
+      for (const changed of [
+        { ...legacy, descriptorDigest: "f".repeat(64) },
+        { ...legacy, environmentId: "other" },
+        { ...legacy, agentId: "other" },
+        { ...legacy, agentIncarnation: "other" },
+        { ...legacy, attemptId: "missing" },
+      ])
+        expect(backend.operatorCancelUnknown(changed, true)).toBeNull();
+      f.peer.send({ version: 1, type: "operator_cancel_unknown", ...legacy });
+      expect((await f.peer.next("cancel_unknown_ack")).drainReceipt?.evidence).toBe("not_started");
+      f.peer.send({ version: 1, type: "reconcile", attempts: [key], admissionFence: true, operatorRequeue: true });
+      expect((await f.peer.next("reconcile_ack")).attempts[0]?.admissionReceipt).toMatchObject({
+        decision: "never_admit",
+        closedNoResult: true,
+      });
       expect(backend.operatorCancelUnknown(identity)?.evidence).toBe("not_started");
       backend.close();
       backend = createAgentReviewExecutor(options);
       expect(backend.operatorCancelUnknown(identity)?.evidence).toBe("not_started");
-      expect(backend.operatorCancelUnknown(legacy)).toBeNull();
+      expect(backend.operatorCancelUnknown(legacy, true)?.evidence).toBe("not_started");
       expect(backend.operatorCancelUnknown({ ...identity, descriptorDigest: "f".repeat(64) })).toBeNull();
+      const missingNative = { ...identity, attemptId: "missing-native" };
+      const journal = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
+      try {
+        journal.cancelUnknown(missingNative, () => ({ ...missingNative, evidence: "not_started" }));
+        expect(
+          journal.operatorCancelUnknown(missingNative, (required) =>
+            backend.operatorCancelUnknown(missingNative, required),
+          ),
+        ).toBeNull();
+        expect(
+          journal.reconcile([{ attemptId: missingNative.attemptId, descriptorDigest: missingNative.descriptorDigest }])
+            .attempts[0]?.admissionReceipt,
+        ).toBeUndefined();
+      } finally {
+        journal.close();
+      }
+      const partial = { ...identity, attemptId: "partial" };
+      expect(backend.cancelUnknown(partial)).not.toBeNull();
+      const ledger = new Database(join(f.runtimeRoot, "supervisors.sqlite"), { readwrite: true });
+      try {
+        ledger.query("DELETE FROM agent_execution_no_start_fences WHERE attempt_id=?").run(partial.attemptId);
+        expect(backend.operatorCancelUnknown(partial, true)).toBeNull();
+        expect(
+          ledger.query("SELECT 1 FROM agent_execution_no_start_fences WHERE attempt_id=?").get(partial.attemptId),
+        ).toBeNull();
+        expect(
+          ledger.query("SELECT 1 FROM agent_execution_owners WHERE attempt_id=?").get(missingNative.attemptId),
+        ).toBeNull();
+      } finally {
+        ledger.close();
+      }
     } finally {
       backend.close();
       lock();
@@ -539,6 +594,53 @@ test("operator stop after admission closes positively not-started execution", as
     drainReceipt: { evidence: "not_started", agentId: "agent-1", agentIncarnation: "boot-1" },
     admissionReceipt: { decision: "admitted", closedNoResult: true },
   });
+});
+
+test("restart preserves unresolved open admission with not-started drain and operator intent", async () => {
+  const f = await fixture(
+    async () => {
+      throw new Error("must not execute");
+    },
+    { capabilities: ["ready", "admission-fence-v1", "operator-requeue-v1", "terminal-unknown-v1"] },
+  );
+  const d = descriptor();
+  const identity = { attemptId: d.attemptId, descriptorDigest: reviewAttemptDescriptorDigest(d) };
+  const journal = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
+  try {
+    journal.prepare(d, 1, "agent-1");
+    journal.requestOperatorRequeue(d.attemptId, identity.descriptorDigest, "agent-1");
+    journal.markDrained(
+      d.attemptId,
+      identity.descriptorDigest,
+      { notStarted: true },
+      {
+        ...identity,
+        environmentId: d.environmentId,
+        agentId: "agent-1",
+        agentIncarnation: d.agentIncarnation,
+        evidence: "not_started",
+      },
+    );
+  } finally {
+    journal.close();
+  }
+  await f.close();
+  const recovered = await restart(f);
+  try {
+    recovered.peer.send({
+      version: 1,
+      type: "reconcile",
+      attempts: [identity],
+      admissionFence: true,
+      operatorRequeue: true,
+      terminalUnknown: true,
+    });
+    const entry = (await recovered.peer.next("reconcile_ack")).attempts[0];
+    expect(entry).toMatchObject({ state: "drained", resultDigest: null, drainReceipt: { evidence: "not_started" } });
+    expect(entry?.admissionReceipt).toBeUndefined();
+  } finally {
+    await recovered.close();
+  }
 });
 
 test("restart closes an already drained not-started operator stop but preserves retained results", async () => {
