@@ -183,6 +183,8 @@ export interface DashboardControl {
     repositoryId: string,
     pullRequestNumber: number,
     headSha: string,
+    submittedAt: string,
+    dismissalEpoch: string,
   ) => "dismissed" | "not_found" | "conflict";
   readonly dismissStopped?: (jobId: string, stopToken: string) => "dismissed" | "not_found" | "conflict";
   readonly listComputeEnvironments?: () => DashboardComputeEnvironmentList | Promise<DashboardComputeEnvironmentList>;
@@ -520,6 +522,7 @@ function projectDashboardExecution(session: DashboardReviewExecution): Dashboard
     ...(session.environmentLabel === undefined ? {} : { environmentLabel: session.environmentLabel }),
     repositoryId: session.repositoryId,
     ...(session.repositoryLabel === undefined ? {} : { repositoryLabel: session.repositoryLabel }),
+    ...(session.authorLogin?.trim() ? { authorLogin: session.authorLogin.trim() } : {}),
     pullRequestNumber: session.pullRequestNumber,
     pullRequestUrl: session.pullRequestUrl,
     headSha: session.headSha,
@@ -568,10 +571,10 @@ function renderDashboard(): string {
 <section class="tab-panel active" id="panel-overview" data-panel="overview" role="tabpanel" aria-labelledby="tab-overview">
 <div class="page-head"><div><h1>Review overview</h1></div><span class="updated" id="updated-at"></span></div>
 <div class="metrics">
-<div class="metric"><div class="metric-label">Active reviews</div><div class="metric-value num" id="metric-active">—</div><div class="metric-note" id="metric-active-note"></div></div>
-<div class="metric"><div class="metric-label">Queued</div><div class="metric-value num" id="metric-queued">—</div><div class="metric-note" id="metric-queued-note"></div></div>
-<div class="metric"><div class="metric-label">Completed</div><div class="metric-value num" id="metric-completed">—</div><div class="metric-note" id="metric-completed-note"></div></div>
-<div class="metric"><div class="metric-label">Inactive</div><div class="metric-value num" id="metric-inactive">—</div><div class="metric-note" id="metric-inactive-note"></div></div>
+<div class="metric"><div class="metric-label">Active reviews</div><div class="metric-value num" id="metric-active">—</div></div>
+<div class="metric"><div class="metric-label">Queued</div><div class="metric-value num" id="metric-queued">—</div></div>
+<div class="metric"><div class="metric-label">Completed</div><div class="metric-value num" id="metric-completed">—</div></div>
+<div class="metric"><div class="metric-label">Inactive</div><div class="metric-value num" id="metric-inactive">—</div></div>
 </div>
 <div class="notice" id="update-hold" role="status" hidden><span class="notice-icon" aria-hidden="true">!</span><p></p></div>
 <div class="section-head"><div><h2>Pull requests</h2><div class="section-meta" id="environment-summary" role="status">Review capacity loading…</div></div><a class="btn" id="manage-workers" href="#repositories/review-compute-environments">Manage workers</a></div>
@@ -1006,7 +1009,9 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
       if (options.controls.dismissCompleted === undefined)
         return json({ error: "completed_dismissal_adapter_unavailable" }, 503);
       if (
-        !exactKeys(body, ["repositoryId", "pullRequestNumber", "headSha"]) ||
+        !exactKeys(body, ["repositoryId", "pullRequestNumber", "headSha", "submittedAt", "dismissalEpoch"]) ||
+        !validText(body.dismissalEpoch) ||
+        !validText(body.submittedAt, 64) ||
         !validId(body.repositoryId) ||
         typeof body.pullRequestNumber !== "number" ||
         !Number.isSafeInteger(body.pullRequestNumber) ||
@@ -1014,9 +1019,18 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
         typeof body.headSha !== "string" ||
         !/^[0-9a-f]{40}$/i.test(body.headSha)
       ) {
-        return json({ error: "repositoryId, pullRequestNumber and headSha are required" }, 400);
+        return json(
+          { error: "repositoryId, pullRequestNumber, headSha, submittedAt and dismissalEpoch are required" },
+          400,
+        );
       }
-      const result = options.controls.dismissCompleted(body.repositoryId, body.pullRequestNumber, body.headSha);
+      const result = options.controls.dismissCompleted(
+        body.repositoryId,
+        body.pullRequestNumber,
+        body.headSha,
+        body.submittedAt,
+        body.dismissalEpoch,
+      );
       return result === "dismissed"
         ? json({
             status: result,

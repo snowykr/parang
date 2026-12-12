@@ -308,7 +308,7 @@ details[open] > summary .chev{transform:rotate(90deg)}
 dialog{margin:auto;border:1px solid var(--line);border-radius:var(--radius-dialog);background:var(--overlay);color:var(--text);padding:0;width:min(440px,calc(100vw - 32px));max-height:calc(100dvh - 32px);box-shadow:0 24px 90px #00000055}
 dialog::backdrop{background:var(--backdrop);backdrop-filter:blur(3px)}
 .dialog-inner{padding:var(--space-5)}
-.dialog-inner h2{font-size:17px;margin:0 0 6px}
+.dialog-inner h2{font-size:17px;margin:0 0 6px;overflow-wrap:anywhere}
 .dialog-inner .dialog-copy{color:var(--muted);margin:0 0 var(--space-5);overflow-wrap:anywhere;white-space:pre-line}
 .dialog-actions{display:flex;justify-content:flex-end;gap:var(--space-2);flex-wrap:wrap}
 
@@ -316,7 +316,6 @@ dialog::backdrop{background:var(--backdrop);backdrop-filter:blur(3px)}
 .execution-table{min-width:760px}
 .execution-table .execution-status{min-width:260px;max-width:440px}
 .execution-table .card-head{gap:8px}
-.execution-table .card-identity{flex:0 1 auto}
 .execution-meta{color:var(--faint);margin-top:4px;overflow-wrap:anywhere}
 .execution-summary{margin-top:6px;white-space:pre-wrap;overflow-wrap:anywhere}
 .execution-time{white-space:nowrap;font-variant-numeric:tabular-nums}
@@ -366,7 +365,6 @@ dialog::backdrop{background:var(--backdrop);backdrop-filter:blur(3px)}
 .history th:nth-child(2){width:57cqw}
 .history th:nth-child(n+3){width:160px}
 .history .identity,.history .status{min-width:0;max-width:none}
-.history .identity .card-head{flex-wrap:wrap}
 .history .time{white-space:normal;overflow-wrap:anywhere}
 .pagination .range{width:100%}
 }

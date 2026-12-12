@@ -69,6 +69,7 @@ export async function createDashboardApp(
   locks: {
     request: (name: string, options: { mode: "exclusive" }, callback: () => unknown) => Promise<unknown>;
   } | null = { request: async (_name, _options, callback) => callback() },
+  initialHook?: DashboardApp["hooks"][number],
 ): Promise<DashboardApp> {
   const response = await preview.handler(
     new Request("http://localhost/dashboard", { headers: { authorization: preview.auth } }),
@@ -174,7 +175,7 @@ export async function createDashboardApp(
   };
 
   const requests: string[] = [];
-  const hooks: Array<(path: string, init: RequestInit) => Promise<Response> | undefined> = [];
+  const hooks: DashboardApp["hooks"] = initialHook ? [initialHook] : [];
   const fetchStub = async (path: string, init: RequestInit = {}) => {
     for (const hook of hooks) {
       const response = hook(path, init);

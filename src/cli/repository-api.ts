@@ -277,6 +277,7 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
             repository.id,
             request.pullRequestNumber,
           );
+          const displayCiObservedAt = new Date().toISOString();
           const initial = await options.gateway.getPullRequest(pr);
           assertManagement();
           if (initial.state !== "OPEN") {
@@ -359,6 +360,7 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
             policyDigest,
             status,
             ciSnapshotCursor,
+            displayCiObservedAt,
             running: checks.some((check) => check.running === true),
             ...(coherent.ciApprovalWaiting === true ? { ciApprovalWaiting: true as const } : {}),
             ciFingerprint: resolvedCiFingerprint,

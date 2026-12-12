@@ -45,6 +45,64 @@ test("preview management uses durable CAS through the real dashboard handler", a
   expect({ enabled: repo.enabled, requiredCiChecks: repo.requiredCiChecks }).toEqual(preferences);
 });
 
+test.each([
+  "submission",
+  "request epoch",
+] as const)("completed hide keeps a newer same-head %s visible after a stale confirmation", async (change) => {
+  const app = await createDashboardApp();
+  const fixture = app.preview.state.cards.find((card) => card.kind === "COMPLETED" && card.pullRequestNumber === 308);
+  if (!fixture || fixture.kind !== "COMPLETED") throw new Error("completed fixture missing");
+  const original = {
+    ...fixture,
+    submittedAt: "2026-08-20T00:01:00.123+09:00",
+    dismissalEpoch: "2026-08-19T23:00:00.456+09:00",
+  };
+  const index = app.preview.state.cards.indexOf(fixture);
+  app.preview.state.cards.splice(index, 1, original);
+  await app.client.refresh(true);
+  const label = '[aria-label="Hide completed card for acme/api #308"]';
+  const requests: unknown[] = [];
+  const statuses: number[] = [];
+  app.hooks.push((path, init) => {
+    if (path !== "/dashboard/api/dismiss-completed") return undefined;
+    requests.push(JSON.parse(String(init.body)));
+    const headers = new Headers(init.headers);
+    headers.set("authorization", app.preview.auth);
+    return app.preview
+      .handler(new Request(new URL(path, "http://localhost"), { ...init, headers }))
+      .then((response) => {
+        statuses.push(response.status);
+        return response;
+      });
+  });
+  await app.click(label);
+  const replacement =
+    change === "submission"
+      ? { ...original, submittedAt: "2026-08-20T00:01:01.123+09:00" }
+      : { ...original, dismissalEpoch: "2026-08-20T23:00:00.456+09:00" };
+  app.preview.state.cards.splice(index, 1, replacement);
+  await app.client.refresh(true);
+  const confirm = app.document.querySelector<HTMLButtonElement>(
+    'dialog[aria-labelledby="confirm-dialog-title"] .btn-danger',
+  )!;
+  confirm.click();
+  confirm.click();
+  await app.settle();
+  expect(requests).toEqual([
+    {
+      repositoryId: original.repositoryId,
+      pullRequestNumber: original.pullRequestNumber,
+      headSha: original.headSha,
+      submittedAt: original.submittedAt,
+      dismissalEpoch: original.dismissalEpoch,
+    },
+  ]);
+  expect(statuses).toEqual([409]);
+  expect(app.preview.state.cards).toContain(replacement);
+  expect(app.document.querySelector(label)).not.toBeNull();
+  expect(app.document.activeElement?.id).toBe("board-sort-trigger");
+});
+
 test("repository management waits for acknowledgement and reloads after a stale CAS", async () => {
   const app = await createDashboardApp();
   const repo = app.preview.state.repositories.find(
