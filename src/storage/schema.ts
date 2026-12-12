@@ -4378,14 +4378,14 @@ CREATE TABLE dashboard_current_heads (
 );
 CREATE TRIGGER dashboard_head_ci_insert AFTER INSERT ON ci_snapshots BEGIN
   UPDATE dashboard_current_heads SET
-    committed_generation = CASE WHEN committed_generation = generation AND lower(head_sha) = lower(NEW.head_sha)
+    committed_generation = CASE WHEN committed_generation = generation AND confirmed_at IS NOT NULL AND lower(head_sha) = lower(NEW.head_sha)
       THEN generation + 1 ELSE committed_generation END,
     generation = generation + 1
   WHERE repository_id = NEW.repository_id AND pull_request_number = NEW.pull_request_number;
 END;
 CREATE TRIGGER dashboard_head_ci_update AFTER UPDATE ON ci_snapshots BEGIN
   UPDATE dashboard_current_heads SET
-    committed_generation = CASE WHEN committed_generation = generation
+    committed_generation = CASE WHEN committed_generation = generation AND confirmed_at IS NOT NULL
       AND OLD.repository_id = NEW.repository_id AND OLD.pull_request_number = NEW.pull_request_number
       AND lower(OLD.head_sha) = lower(NEW.head_sha) AND lower(head_sha) = lower(NEW.head_sha)
       THEN generation + 1 ELSE committed_generation END,
@@ -4399,14 +4399,14 @@ CREATE TRIGGER dashboard_head_ci_delete AFTER DELETE ON ci_snapshots BEGIN
 END;
 CREATE TRIGGER dashboard_head_request_insert AFTER INSERT ON review_requests BEGIN
   UPDATE dashboard_current_heads SET
-    committed_generation = CASE WHEN committed_generation = generation AND lower(head_sha) = lower(NEW.head_sha)
+    committed_generation = CASE WHEN committed_generation = generation AND confirmed_at IS NOT NULL AND lower(head_sha) = lower(NEW.head_sha)
       THEN generation + 1 ELSE committed_generation END,
     generation = generation + 1
   WHERE repository_id = NEW.repository_id AND pull_request_number = NEW.pull_request_number;
 END;
 CREATE TRIGGER dashboard_head_request_update AFTER UPDATE ON review_requests BEGIN
   UPDATE dashboard_current_heads SET
-    committed_generation = CASE WHEN committed_generation = generation
+    committed_generation = CASE WHEN committed_generation = generation AND confirmed_at IS NOT NULL
       AND OLD.repository_id = NEW.repository_id AND OLD.pull_request_number = NEW.pull_request_number
       AND lower(OLD.head_sha) = lower(NEW.head_sha) AND lower(head_sha) = lower(NEW.head_sha)
       THEN generation + 1 ELSE committed_generation END,

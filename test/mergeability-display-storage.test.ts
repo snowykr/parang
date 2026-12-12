@@ -456,6 +456,19 @@ describe("dashboard head confirmation freshness and generations", () => {
       expect(f.card()).toMatchObject({ kind: "CI_BLOCKED", lane: "Inactive" });
     }));
 
+  test("a same-head request mutation cannot certify a carried conflict over a moved read", () =>
+    withClock(() => {
+      const f = fixture();
+      f.request();
+      f.confirmHead();
+      expect(f.observe(f.capture())).toBe("applied");
+      const pending = f.repositories.captureDashboardHeadRead(f.repositoryId, 7);
+      expect(f.card()?.kind).toBe("CONFLICTING");
+      f.request();
+      expect(f.repositories.commitDashboardHeadRead(f.repositoryId, 7, pending, "c".repeat(40))).toBeFalse();
+      expect(f.card()?.lane).toBe("Queued");
+    }));
+
   test("a third inconclusive poll cannot restore a conflict invalidated outside SQLite", () =>
     withClock(() => {
       const f = fixture();
