@@ -10759,6 +10759,8 @@ for (const outcome of [
   "unknown-drained-worktree-new-head",
   "unknown-drained-worktree-new-base",
   "unknown-drained-worktree-cancelled-successor",
+  "unknown-drained-worktree-dashboard-stop",
+  "unknown-drained-worktree-chat-stop",
   "unknown-drained-worktree-late-confirmation-policy-rotation",
   "sealed-worktree",
   "superseded-sealed-worktree",
@@ -10994,8 +10996,10 @@ await new Promise(() => {});
         }
         const local = repositories.computeEnvironments.get("local")!;
         if (!sealedWorktree) repositories.computeEnvironments.update("local", local.revision, { enabled: false });
-        const targets = repositories.listEnvironmentRequeueTargets("local");
-        expect(targets).toEqual([{ jobId: original.id, attempt: 1, pullRequestNumber: 7 }]);
+        const targets = [{ jobId: original.id, attempt: 1, pullRequestNumber: 7 }];
+        // Sealed fixtures confirmed this exact snapshot inside materialization.
+        // It is replayable, but no longer offered to a second operation.
+        expect(repositories.listEnvironmentRequeueTargets("local")).toEqual(sealedWorktree ? [] : targets);
         const revision = repositories.computeEnvironments.get("local")!.revision;
         if (
           outcome !== "cached-identity-rate-limit-no-operation" &&
@@ -11084,6 +11088,51 @@ await new Promise(() => {});
             ]);
             expect(database.sqlite.query("SELECT * FROM review_runs WHERE job_id=?").all(successor!.id)).toEqual([]);
             expect(fs.existsSync(join(root, "restart-publications"))).toBeFalse();
+            expect(fs.existsSync(join(root, "post-count"))).toBeFalse();
+            return;
+          }
+          if (
+            outcome === "unknown-drained-worktree-dashboard-stop" ||
+            outcome === "unknown-drained-worktree-chat-stop"
+          ) {
+            lock = await acquireNativeFileLock(databasePath, 10_000);
+            const previousClaims = repositories.capturePreviousLocalClaims();
+            const dashboard = outcome === "unknown-drained-worktree-dashboard-stop";
+            const stopped = dashboard
+              ? repositories.cancelDashboardExecution(original.id, "cancelled_by_dashboard", 1)
+              : repositories.cancelDashboardJob(original.id, "cancelled_by_chat");
+            expect(stopped.outcome).toBe("cancelled");
+            const reason = dashboard ? "cancelled_by_dashboard" : "cancelled_by_chat";
+            const job = () => database.sqlite.query("SELECT * FROM review_jobs WHERE id=?").get(original.id);
+            const run = () => database.sqlite.query("SELECT * FROM review_runs WHERE id=?").get(claim);
+            const before = { job: job(), run: run() };
+            expect(before.job).toMatchObject({ state: "CANCELLED", completion_code: reason });
+            expect(before.run).toMatchObject({
+              state: "CANCELLED",
+              outcome_kind: "claim_cancelled",
+              outcome_code: reason,
+            });
+            expect(repositories.recoverLocalPublicationRequeues(previousClaims)).toBe(1);
+            expect(repositories.recoverLocalPublicationRequeues()).toBe(0);
+            expect({ job: job(), run: run() }).toEqual(before);
+            expect(repositories.getEnvironmentRequeue("restart-winner")?.items[0]).toMatchObject({
+              state: "excluded",
+              reason: "result_unknown",
+            });
+            expect(
+              database.sqlite.query("SELECT state FROM local_result_handoffs_v1 WHERE claim_token=?").get(claim),
+            ).toEqual({ state: "CLOSED_UNKNOWN" });
+            expect(
+              database.sqlite
+                .query(
+                  "SELECT head_sha FROM active_local_unknown_result_holds_v1 WHERE repository_id=? AND pull_request_number=7",
+                )
+                .all(repository.id),
+            ).toEqual([{ head_sha: firstHead }]);
+            expect(repositories.computeEnvironments.get("local")).toMatchObject({ running: 0, reserved: 0 });
+            expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(original.id)).toEqual([
+              { attempt: 1 },
+            ]);
             expect(fs.existsSync(join(root, "post-count"))).toBeFalse();
             return;
           }
