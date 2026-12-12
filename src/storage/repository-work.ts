@@ -1752,7 +1752,8 @@ export class RepositoryWork extends RepositoryLifecycle {
         AND NOT EXISTS (SELECT 1 FROM action_reservations other WHERE
           (other.owner_job_id=j.id OR (other.repository_id=j.repository_id
             AND other.pull_request_number=j.pull_request_number AND lower(other.head_sha)=lower(j.head_sha)))
-          AND other.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED','ABSENT'))`)
+          AND (other.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED')
+            OR (other.state='ABSENT' AND other.owner_claim_token IS run.id)))`)
       .get(item.claim_token, item.attempt, item.job_id);
     if (superseded) {
       if (!this.computeEnvironments.releaseReservation(item.claim_token, "drained")) return false;
