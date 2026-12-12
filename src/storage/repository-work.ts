@@ -9357,12 +9357,15 @@ export class RepositoryWork extends RepositoryLifecycle {
   }
   /** Requeues may change diagnostics, but cannot turn recovered publication into compute. */
   private hasSealedRecoveryLineage(job: JobRow): boolean {
-    if (job.completion_code === "sealed_result_recovery") return true;
+    // Normal lease recovery uses the same diagnostic code and still permits
+    // manual promotion. Only an operator exclusion forbids a fresh analysis.
     if (job.evidence_epoch == null) return false;
     return (
       this.database.sqlite
-        .query(`SELECT 1 FROM review_runs
-        WHERE job_id=? AND evidence_epoch=? AND outcome_code='sealed_result_recovery' LIMIT 1`)
+        .query(`SELECT 1 FROM review_runs r JOIN environment_requeue_items i
+          ON i.job_id=r.job_id AND i.claim_token=r.id AND i.attempt=r.attempt
+        WHERE r.job_id=? AND r.evidence_epoch=? AND r.outcome_code='sealed_result_recovery'
+          AND i.state='excluded' AND i.reason='completed_or_publication_owned' LIMIT 1`)
         .get(job.id, job.evidence_epoch) !== null
     );
   }
