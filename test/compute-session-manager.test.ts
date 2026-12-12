@@ -1595,12 +1595,23 @@ test("live ready session reconciles operator stop after drained ACK without reco
   }
 });
 
-for (const provenance of ["operator", "legacy", "legacy after resident restart"] as const) {
+for (const provenance of [
+  "operator",
+  "legacy",
+  "legacy after resident restart",
+  "queued before Stop delivery",
+] as const) {
   test.skipIf(process.platform !== "linux")(
     `operator unknown fence reconnect checks provenance: ${provenance}`,
     async () => {
       const { acquireNativeFileLock } = await import("../src/runtime/native-child-process.js");
       const { createAgentReviewExecutor } = await import("../src/runtime/agent-review-execution.js");
+      const queued = provenance === "queued before Stop delivery";
+      const original = queued ? await runningAttempt({}, false) : undefined;
+      const start = original?.transports[0]?.messages.find((frame) => frame.type === "start");
+      await original?.manager.stop();
+      if (queued && !start) throw new Error("Expected preparation descriptor");
+      const descriptorDigest = start?.descriptorDigest ?? "b".repeat(64);
       const root = await mkdtemp(join(tmpdir(), "parang-operator-unknown-"));
       roots.push(root);
       const path = join(root, "controller.sqlite");
@@ -1650,11 +1661,12 @@ for (const provenance of ["operator", "legacy", "legacy after resident restart"]
         };
         const journal = new ReviewAgentJournal(join(resident.options.runtimeRoot, "attempts.sqlite"));
         try {
-          expect(journal.cancelUnknown(identity, () => backend.cancelUnknown(identity))).not.toBeNull();
+          if (start) journal.prepare(start.descriptor, 3, "agent");
+          else expect(journal.cancelUnknown(identity, () => backend.cancelUnknown(identity))).not.toBeNull();
         } finally {
           journal.close();
         }
-        if (provenance === "legacy after resident restart") {
+        if (provenance === "legacy after resident restart" || queued) {
           await resident.close();
           resident = new ResidentReviewAgent({ ...resident.options, agentIncarnation: "restarted" });
           await resident.listen();
@@ -1694,6 +1706,18 @@ for (const provenance of ["operator", "legacy", "legacy after resident restart"]
         controller = create();
         await controller.manager.poll();
         await until(() => emitted.some((frame) => frame.type === "cancel_unknown_ack"));
+        if (queued) {
+          await controller.manager.poll();
+          await until(() => emitted.some((frame) => frame.type === "cancel_ack"));
+          expect(controller.transports[0]!.messages).toContainEqual(
+            expect.objectContaining({
+              type: "cancel",
+              attemptId: "attempt",
+              descriptorDigest,
+              reason: "operator_requeue",
+            }),
+          );
+        }
         expect(
           controller.transports[0]!.messages.find((frame) => frame.type === "operator_cancel_unknown"),
         ).toMatchObject({

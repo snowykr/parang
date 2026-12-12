@@ -213,8 +213,8 @@ export class ResidentReviewAgent {
           attempt.descriptorDigest,
           this.options.agentId,
         );
-        const queuedFence = !physicalDrain || stoppedQueued ? this.fenceQueuedPreparation(attempt) : null;
-        const proof = stoppedQueued ? queuedFence : (physicalDrain ?? queuedFence);
+        const queuedFence = this.fenceQueuedPreparation(attempt);
+        const proof = stoppedQueued ? queuedFence : (queuedFence ?? physicalDrain);
         if (proof && proof.agentId === this.options.agentId) {
           // Only the journal contains a classified result. The raw terminal
           // checkpoint predates native exit/schema validation and cannot be
@@ -227,6 +227,7 @@ export class ResidentReviewAgent {
               (queuedFence !== null &&
                 entry?.admissionReceipt?.decision === "never_admit" &&
                 entry.admissionReceipt.agentId === this.options.agentId),
+            queuedFence !== null,
           );
           if (attempt.resultDigest !== null)
             await rm(join(this.options.runtimeRoot, "diagnostics", `${attempt.descriptor.attemptId}.analysis.json`), {
@@ -389,6 +390,7 @@ export class ResidentReviewAgent {
     attempt: ReviewAgentAttempt,
     receipt: ReviewAgentDrainReceipt,
     closeNoResult = false,
+    preserveQueued = false,
   ): void {
     this.journal.markDrained(
       attempt.descriptor.attemptId,
@@ -396,6 +398,7 @@ export class ResidentReviewAgent {
       receipt.evidence === "not_started" ? { notStarted: true } : { waitpidEchild: true, outputEof: true },
       receipt,
       closeNoResult,
+      preserveQueued,
     );
   }
   private markDrained(
@@ -963,8 +966,36 @@ export class ResidentReviewAgent {
           message.reason === "operator_requeue"
             ? this.journal.requestOperatorRequeue(message.attemptId, message.descriptorDigest, this.options.agentId)
             : this.journal.cancel(message.attemptId, message.descriptorDigest);
-        if (message.reason === "operator_requeue")
+        if (message.reason === "operator_requeue") {
+          if (
+            attempt.state === "drained" &&
+            this.journal.isPreparationQueued(message.attemptId, message.descriptorDigest, this.options.agentId)
+          ) {
+            const { descriptor, descriptorDigest } = attempt;
+            const identity = {
+              attemptId: descriptor.attemptId,
+              descriptorDigest,
+              environmentId: descriptor.environmentId,
+              agentId: this.options.agentId,
+              agentIncarnation: descriptor.agentIncarnation,
+            };
+            try {
+              const receipt = this.options.operatorCancelUnknown?.(identity, true);
+              if (
+                receipt?.evidence === "not_started" &&
+                receipt.attemptId === identity.attemptId &&
+                receipt.descriptorDigest === identity.descriptorDigest &&
+                receipt.environmentId === identity.environmentId &&
+                receipt.agentId === identity.agentId &&
+                receipt.agentIncarnation === identity.agentIncarnation
+              )
+                this.journal.fenceStoppedQueuedAdmission(receipt);
+            } catch {
+              // Missing or conflicting original native evidence cannot close admission.
+            }
+          }
           this.journal.closeOperatorNoResult(message.attemptId, message.descriptorDigest, this.options.agentId);
+        }
         this.running
           .get(message.attemptId)
           ?.abort.abort(

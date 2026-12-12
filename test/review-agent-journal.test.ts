@@ -496,6 +496,38 @@ test("stopped queued admission closes only with exact original intent and no-sta
   }
 });
 
+test("delayed stopped queue closure requires retained marker and identical stored drain", () => {
+  const f = fixture();
+  const d = descriptor();
+  const digest = reviewAttemptDescriptorDigest(d);
+  const key = { attemptId: d.attemptId, descriptorDigest: digest };
+  const receipt = {
+    ...key,
+    environmentId: d.environmentId,
+    agentId: "agent-1",
+    agentIncarnation: d.agentIncarnation,
+    evidence: "not_started" as const,
+  };
+  try {
+    f.journal.prepare(d, 1, "agent-1");
+    f.journal.markDrained(d.attemptId, digest, { notStarted: true }, receipt, false, true);
+    expect(f.journal.fenceStoppedQueuedAdmission(receipt)).toBe(false);
+    expect(f.journal.reconcile([key]).attempts[0]?.admissionReceipt).toBeUndefined();
+    f.journal.requestOperatorRequeue(d.attemptId, digest, "agent-1");
+    expect(f.journal.fenceStoppedQueuedAdmission({ ...receipt, agentId: "other" })).toBe(false);
+    expect(f.journal.fenceStoppedQueuedAdmission({ ...receipt, environmentId: "other" })).toBe(false);
+    expect(f.journal.fenceStoppedQueuedAdmission(receipt)).toBe(true);
+    f.journal.closeOperatorNoResult(d.attemptId, digest, "agent-1");
+    expect(f.journal.reconcile([key]).attempts[0]?.admissionReceipt).toMatchObject({
+      decision: "never_admit",
+      closedNoResult: true,
+    });
+    expect(f.journal.isPreparationQueued(d.attemptId, digest, "agent-1")).toBe(false);
+  } finally {
+    f.cleanup();
+  }
+});
+
 test("queued preparation evidence is exact and ends before native admission", () => {
   const f = fixture();
   const agentId = "agent-1";

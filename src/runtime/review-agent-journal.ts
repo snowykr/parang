@@ -332,7 +332,7 @@ export class ReviewAgentJournal {
       const descriptor = parseReviewAttemptDescriptor(JSON.parse(row.descriptor_json));
       if (
         receipt.evidence !== "not_started" ||
-        row.state !== "cancelling" ||
+        (row.state !== "cancelling" && row.state !== "drained") ||
         row.result_digest !== null ||
         receipt.environmentId !== descriptor.environmentId ||
         receipt.agentIncarnation !== descriptor.agentIncarnation ||
@@ -343,7 +343,13 @@ export class ReviewAgentJournal {
           .query(`SELECT 1 FROM agent_operator_requeue_intents
           WHERE attempt_id=? AND descriptor_digest=? AND agent_id=? AND agent_incarnation=?`)
           .get(receipt.attemptId, receipt.descriptorDigest, receipt.agentId, receipt.agentIncarnation) ||
-        this.sqlite.query("SELECT 1 FROM agent_terminal_unknown_fences WHERE attempt_id=?").get(receipt.attemptId)
+        this.sqlite.query("SELECT 1 FROM agent_terminal_unknown_fences WHERE attempt_id=?").get(receipt.attemptId) ||
+        (row.state === "drained" &&
+          this.sqlite
+            .query<{ receipt_json: string }, [string]>(
+              "SELECT receipt_json FROM agent_drain_receipts WHERE attempt_id=?",
+            )
+            .get(receipt.attemptId)?.receipt_json !== canonicalizeJson(receipt as unknown as JsonValue))
       )
         return false;
       return (
@@ -828,6 +834,7 @@ export class ReviewAgentJournal {
     proof: ReviewAgentDrainProof,
     receipt?: ReviewAgentDrainReceipt,
     closeNoResult = false,
+    preserveQueued = false,
   ): ReviewAgentAttempt {
     if (
       !proof ||
@@ -889,7 +896,8 @@ export class ReviewAgentJournal {
           );
         this.sqlite.query("UPDATE agent_admission_decisions SET closed_no_result=1 WHERE attempt_id=?").run(attemptId);
       }
-      this.sqlite.query("DELETE FROM agent_queued_preparations WHERE attempt_id=?").run(attemptId);
+      if (!preserveQueued || closeNoResult)
+        this.sqlite.query("DELETE FROM agent_queued_preparations WHERE attempt_id=?").run(attemptId);
       this.sqlite.query("UPDATE agent_attempts SET state = 'drained' WHERE attempt_id = ?").run(attemptId);
       return this.snapshot(this.require(attemptId, descriptorDigest));
     });

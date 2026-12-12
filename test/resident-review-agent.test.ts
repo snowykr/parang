@@ -778,6 +778,96 @@ test.skipIf(process.platform !== "linux")(
   },
 );
 
+test.skipIf(process.platform !== "linux")(
+  "delayed operator stop revalidates original queued fence after restart",
+  async () => {
+    const { acquireNativeFileLock } = await import("../src/runtime/native-child-process.js");
+    const { createAgentReviewExecutor } = await import("../src/runtime/agent-review-execution.js");
+    for (const mode of ["intact", "missing-native", "wrong-owner", "missing-marker", "conflicting-receipt"] as const) {
+      const f = await fixture(async () => {
+        throw new Error("unused");
+      });
+      const lock = await acquireNativeFileLock(join(f.root, "native.lock"), 0);
+      const options = {
+        runtimeRoot: f.runtimeRoot,
+        agentId: "agent-1",
+        agentDir: join(f.root, "provider"),
+        lockFd: lock.fd,
+      };
+      let backend = createAgentReviewExecutor(options);
+      const d = descriptor();
+      const key = { attemptId: d.attemptId, descriptorDigest: reviewAttemptDescriptorDigest(d) };
+      const owner = {
+        ...key,
+        environmentId: d.environmentId,
+        agentId: "agent-1",
+        agentIncarnation: d.agentIncarnation,
+      };
+      const journal = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
+      const db = new Database(join(f.runtimeRoot, "attempts.sqlite"), { readwrite: true });
+      const ledger = new Database(join(f.runtimeRoot, "supervisors.sqlite"), { readwrite: true });
+      try {
+        journal.prepare(d, 1, "agent-1");
+        await f.close();
+        backend.close();
+        backend = createAgentReviewExecutor(options);
+        const recovered = await restart(f, {
+          ...backend,
+          capabilities: ["ready", "admission-fence-v1", "operator-requeue-v1"],
+        });
+        try {
+          recovered.peer.send({
+            version: 1,
+            type: "reconcile",
+            attempts: [key],
+            admissionFence: true,
+            operatorRequeue: true,
+          });
+          const before = (await recovered.peer.next("reconcile_ack")).attempts[0]!;
+          expect(before).toMatchObject({ state: "drained", drainReceipt: { ...owner, evidence: "not_started" } });
+          expect(before.admissionReceipt).toBeUndefined();
+          expect(journal.isPreparationQueued(d.attemptId, key.descriptorDigest, "agent-1")).toBe(true);
+          if (mode === "missing-native")
+            ledger.query("DELETE FROM agent_execution_no_start_fences WHERE attempt_id=?").run(d.attemptId);
+          if (mode === "wrong-owner")
+            ledger
+              .query("UPDATE agent_execution_owners SET agent_incarnation='other' WHERE attempt_id=?")
+              .run(d.attemptId);
+          if (mode === "missing-marker")
+            db.query("DELETE FROM agent_queued_preparations WHERE attempt_id=?").run(d.attemptId);
+          if (mode === "conflicting-receipt")
+            db.query("UPDATE agent_drain_receipts SET receipt_json=? WHERE attempt_id=?").run(
+              JSON.stringify({ ...owner, agentId: "other", evidence: "not_started" }),
+              d.attemptId,
+            );
+          recovered.peer.send({ version: 1, type: "cancel", ...key, reason: "operator_requeue" });
+          await recovered.peer.next("cancel_ack");
+          recovered.peer.send({
+            version: 1,
+            type: "reconcile",
+            attempts: [key],
+            admissionFence: true,
+            operatorRequeue: true,
+          });
+          const after = (await recovered.peer.next("reconcile_ack")).attempts[0]!;
+          if (mode === "intact") {
+            expect(after.admissionReceipt).toMatchObject({ ...owner, decision: "never_admit", closedNoResult: true });
+            expect(journal.isPreparationQueued(d.attemptId, key.descriptorDigest, "agent-1")).toBe(false);
+          } else expect(after.admissionReceipt?.closedNoResult).not.toBe(true);
+        } finally {
+          await recovered.close();
+        }
+      } finally {
+        journal.close();
+        db.close();
+        ledger.close();
+        backend.close();
+        lock();
+      }
+    }
+  },
+);
+
 test("restart preserves unresolved open admission with not-started drain and operator intent", async () => {
   const f = await fixture(
     async () => {
