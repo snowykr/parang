@@ -463,7 +463,11 @@ async function createProductionRoleRuntime(
           ? options.repositories.captureDeferredDashboardHeadRead(repositoryId, pullRequestNumber)
           : undefined;
       const sequence = ++deferredDashboardReadSequence;
-      const deferSettlement = (sha: string | undefined, defer: ((effect: () => void) => void) | undefined) => {
+      const deferSettlement = (
+        sha: string | undefined,
+        defer: ((effect: () => void) => void) | undefined,
+        evidence: "settle" | "revoke-only",
+      ) => {
         if (sha === undefined || defer === undefined) return;
         let latest = deferredDashboardReads.get(defer);
         if (!latest) {
@@ -477,16 +481,17 @@ async function createProductionRoleRuntime(
         const batch = latest;
         defer(() => {
           if (batch.get(key) === sequence && (!managementCurrent || managementCurrent()))
-            options.repositories.settleDeferredDashboardHeadRead(snapshot, sha);
+            options.repositories.settleDeferredDashboardHeadRead(snapshot, sha, evidence);
         });
       };
       try {
         const result = await read();
         const observed = head(result);
-        deferSettlement(typeof observed === "string" ? observed : observed.provisional, deferHeadEffect);
+        if (typeof observed === "string") deferSettlement(observed, deferHeadEffect, "settle");
+        else deferSettlement(observed.provisional, deferHeadEffect, "revoke-only");
         return result;
       } catch (error) {
-        deferSettlement(rejectedHead?.(), deferHeadFailureEffect ?? deferHeadEffect);
+        deferSettlement(rejectedHead?.(), deferHeadFailureEffect ?? deferHeadEffect, "revoke-only");
         throw error;
       }
     }

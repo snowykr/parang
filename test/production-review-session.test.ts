@@ -12204,6 +12204,97 @@ for (const scenario of [
     }
   });
 
+test("failed provisional webhook head cannot supersede an earlier differing ordinary read", async () => {
+  const database = new ParangDatabase(":memory:");
+  const ordinaryStarted = Promise.withResolvers<void>();
+  const releaseOrdinary = Promise.withResolvers<void>();
+  let ordinary: Promise<void> | undefined;
+  try {
+    const repositories = new Repositories(database);
+    markLocalReady(repositories);
+    const configured = { ...repository, requirePassedCi: true, githubHost: "github.com", useWebhook: true };
+    repositories.upsertRepository(configured);
+    const requestedAt = new Date().toISOString();
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha,
+      source: "poll",
+      requestAuthority: "assignment",
+      requestedAt,
+      requestEpoch: requestedAt,
+    });
+    repositories.recordCiSnapshot(repository.id, 7, headSha, "FAILED", undefined, false, undefined, configured);
+    const generation = repositories.captureDashboardHeadRead(repository.id, 7);
+    expect(repositories.commitDashboardHeadRead(repository.id, 7, generation, headSha)).toBeTrue();
+    const card = () => repositories.dashboardStatus().cards.find((item) => item.pullRequestNumber === 7);
+    expect(card()).toMatchObject({ kind: "CI_BLOCKED", headSha });
+    const ciBefore = database.sqlite.query("SELECT * FROM ci_snapshots").all();
+    const jobsBefore = database.sqlite.query("SELECT * FROM review_jobs").all();
+    const requestsBefore = repositories.listOpenReviewRequests(repository.id);
+    let reads = 0;
+    const gateway = nativeGateway({
+      verifyUser: async () => ({ login: "reviewer" }),
+      listOpenPullRequests: async () => [],
+      getPullRequest: async () => {
+        if (++reads === 1) {
+          ordinaryStarted.resolve();
+          await releaseOrdinary.promise;
+          return { ...pullRequest, headRefOid: "e".repeat(40) };
+        }
+        return pullRequest;
+      },
+      getCoherentPullRequestObservation: async () => {
+        throw new Error("coherent read failed before head");
+      },
+    } as unknown as GhGateway);
+    const control = await createProductionControlRuntime({
+      config: { providers: { github: {} } },
+      repositories,
+      environment: { PARANG_GITHUB_USER_TOKEN: "token" },
+      seams: { gateway },
+    });
+    const authority = repositories.captureWaitingMergeabilityAuthority(repository.id, 7, headSha);
+    if (!authority) throw new Error("expected waiting display authority");
+    ordinary = control.refreshWaitingMergeability!(configured, authority);
+    await ordinaryStarted.promise;
+    await expect(
+      dispatchDaemonWebhook(repositories, control, {
+        deliveryId: "failed-provisional-head",
+        event: "pull_request",
+        payload: {
+          action: "synchronize",
+          number: 7,
+          repository: { full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
+          pull_request: { number: 7, head: { sha: headSha }, base: { sha: baseSha } },
+        },
+      } as never),
+    ).rejects.toThrow("coherent read failed before head");
+    expect(reads).toBe(2);
+    expect(database.sqlite.query("SELECT * FROM ci_snapshots").all()).toEqual(ciBefore);
+    expect(database.sqlite.query("SELECT * FROM review_jobs").all()).toEqual(jobsBefore);
+    expect(repositories.listOpenReviewRequests(repository.id)).toEqual(requestsBefore);
+    releaseOrdinary.resolve();
+    await ordinary;
+    expect(card()?.kind).not.toBe("CI_BLOCKED");
+    // The ordinary GET is authoritative for H2; the failed preflight must not fence it out.
+    expect(
+      database.sqlite
+        .query(
+          "SELECT head_sha FROM dashboard_current_heads WHERE repository_id = ? AND pull_request_number = 7 AND confirmed_at IS NOT NULL AND committed_generation = generation",
+        )
+        .get(repository.id),
+    ).toEqual({ head_sha: "e".repeat(40) });
+    expect(database.sqlite.query("SELECT * FROM ci_snapshots").all()).toEqual(ciBefore);
+    expect(database.sqlite.query("SELECT * FROM review_jobs").all()).toEqual(jobsBefore);
+    expect(repositories.listOpenReviewRequests(repository.id)).toEqual(requestsBefore);
+  } finally {
+    releaseOrdinary.resolve();
+    if (ordinary) await ordinary.catch(() => {});
+    database.close();
+  }
+});
+
 test("one accepted deferred read batch settles only its latest observed head", async () => {
   const database = new ParangDatabase(":memory:");
   try {

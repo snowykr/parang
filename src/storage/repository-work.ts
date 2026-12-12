@@ -1215,7 +1215,11 @@ export class RepositoryWork extends RepositoryLifecycle {
   }
 
   /** Never confirm. An older ordinary GET can settle mid-read, but a newer capture supersedes this observation. */
-  settleDeferredDashboardHeadRead(snapshot: DeferredDashboardHeadRead, observedHeadSha: string): boolean {
+  settleDeferredDashboardHeadRead(
+    snapshot: DeferredDashboardHeadRead,
+    observedHeadSha: string,
+    evidence: "settle" | "revoke-only" = "settle",
+  ): boolean {
     const { repositoryId, pullRequestNumber, capturedGeneration, readOrder, nonce, revision } = snapshot;
     if (
       !/^[0-9a-f]{40}$/i.test(observedHeadSha) ||
@@ -1232,11 +1236,20 @@ export class RepositoryWork extends RepositoryLifecycle {
         THEN generation+1 ELSE -1 END,
       confirmed_at=CASE WHEN lower(head_sha)=lower(?1) THEN confirmed_at ELSE NULL END
       WHERE repository_id=?2 AND pull_request_number=?3 AND captured_generation=?4 AND deferred_read_order < ?5
+      AND (?8=0 OR (confirmed_at IS NOT NULL AND lower(head_sha)<>lower(?1)))
       AND fence_nonce=?6 AND EXISTS (
         SELECT 1 FROM repositories WHERE id=?2 AND managed=1 AND management_revision=?7)
       RETURNING generation`)
-            .get(observedHeadSha, repositoryId, pullRequestNumber, capturedGeneration, readOrder, nonce, revision) !==
-          null,
+            .get(
+              observedHeadSha,
+              repositoryId,
+              pullRequestNumber,
+              capturedGeneration,
+              readOrder,
+              nonce,
+              revision,
+              evidence === "revoke-only" ? 1 : 0,
+            ) !== null,
       ) ?? false
     );
   }
