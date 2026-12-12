@@ -1722,6 +1722,46 @@ export class RepositoryWork extends RepositoryLifecycle {
     attempt: number;
     claim_token: string;
   }): boolean {
+    // A newer head can cancel the owner after sealing but before POST. The
+    // physical drain proof belongs to the old attempt; it must not requeue the
+    // cancelled job or transfer its seal over the successor.
+    const superseded = this.database.sqlite
+      .query(`SELECT 1 FROM review_jobs j
+      JOIN review_runs run ON run.id=? AND run.job_id=j.id AND run.attempt=?
+        AND run.state='CANCELLED' AND run.outcome_kind='claim_cancelled' AND run.outcome_code='head_changed'
+        AND run.evidence_epoch IS j.evidence_epoch AND run.request_epoch IS j.request_epoch
+        AND run.ci_fingerprint IS j.ci_fingerprint
+      JOIN action_reservations a ON a.owner_job_id=j.id AND a.owner_claim_token=run.id
+        AND a.owner_job_epoch IS run.evidence_epoch
+      JOIN review_publication_intents p ON p.id=a.publication_intent_id AND p.identity_digest=a.identity_digest
+        AND p.action_key=a.action_key AND p.evidence_epoch IS j.evidence_epoch
+        AND p.request_epoch IS j.request_epoch AND p.ci_fingerprint IS j.ci_fingerprint
+        AND p.repository_id=j.repository_id AND p.pull_request_number=j.pull_request_number
+        AND p.head_sha=j.head_sha AND p.base_sha=j.base_sha AND p.review_config_id=j.review_config_id
+        AND p.policy_digest=j.policy_digest AND p.observed_description_digest=j.observed_description_digest
+        AND p.projection_digest=j.projection_digest AND p.identity_version=2 AND p.channel='review'
+        AND p.source_tree_id IS NULL AND p.state IN ('PENDING','DEFERRED','RELEASED','ACTIVE')
+      WHERE j.id=? AND j.state='CANCELLED' AND j.completion_code='head_changed' AND j.claim_token IS NULL
+        AND a.state IN ('PENDING','DEFERRED','RELEASED','RESERVED')
+        AND a.publication_protocol IS NULL AND a.publication_target IS NULL
+        AND a.post_fenced_at IS NULL AND a.confirmed_at IS NULL AND a.absent_at IS NULL
+        AND EXISTS (SELECT 1 FROM review_jobs successor WHERE successor.id<>j.id
+          AND successor.repository_id=j.repository_id AND successor.pull_request_number=j.pull_request_number
+          AND lower(successor.head_sha)<>lower(j.head_sha) AND successor.state IN ('QUEUED','RUNNING'))
+        AND NOT EXISTS (SELECT 1 FROM action_reservations other WHERE
+          (other.owner_job_id=j.id OR (other.repository_id=j.repository_id
+            AND other.pull_request_number=j.pull_request_number AND lower(other.head_sha)=lower(j.head_sha)))
+          AND other.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED','ABSENT'))`)
+      .get(item.claim_token, item.attempt, item.job_id);
+    if (superseded) {
+      if (!this.computeEnvironments.releaseReservation(item.claim_token, "drained")) return false;
+      return (
+        this.database.sqlite
+          .query(`UPDATE environment_requeue_items SET state='excluded',reason='superseded'
+        WHERE operation_id=? AND job_id=? AND attempt=? AND claim_token=? AND state='checking'`)
+          .run(item.operation_id, item.job_id, item.attempt, item.claim_token).changes === 1
+      );
+    }
     const exact = this.database.sqlite
       .query(`SELECT 1 FROM review_jobs j
       JOIN review_runs run ON run.id=j.claim_token AND run.job_id=j.id AND run.attempt=? AND run.state='RUNNING'
@@ -8683,6 +8723,10 @@ export class RepositoryWork extends RepositoryLifecycle {
         this.cancelLiveReviewJobs(repositoryId, pullRequestNumber, "head_changed", existing.id);
         return mapJob(existing);
       }
+      // A recovered seal owns its original authorization. CI rediscovery must
+      // not rewrite that queued owner into a new controller attempt.
+      if (existing?.state === "QUEUED" && existing.completion_code === "sealed_result_recovery")
+        return mapJob(existing);
       if (effectiveAuthority !== "manual") {
         const covered = this.database.sqlite
           .query<{ covered: number }, [string, number, string, string, string, string, string | null, string | null]>(
@@ -9142,7 +9186,9 @@ export class RepositoryWork extends RepositoryLifecycle {
       let selected:
         | { job: ClaimJobRow; epoch: ReviewEvidenceEpoch; publicationOnly: boolean; environments: typeof eligible }
         | undefined;
-      for (const job of candidates()) {
+      let candidateIterator = candidates();
+      for (let next = candidateIterator.next(); !next.done; next = candidateIterator.next()) {
+        const job = next.value;
         const epoch = this.getReviewEvidenceEpoch(
           job.repository_id,
           job.pull_request_number,
@@ -9168,7 +9214,26 @@ export class RepositoryWork extends RepositoryLifecycle {
         );
         // Only exact sealed publication recovery may cross a management pause.
         // The candidate scan continues so a paused repository cannot starve others.
-        const publicationOnly = job.evidence_epoch === epoch.digest && this.hasRecoverableSealedReview(job.id);
+        const publicationOnly =
+          job.evidence_epoch === epoch.digest &&
+          job.ci_fingerprint === job.authorization_fingerprint &&
+          this.hasRecoverableSealedReview(job.id);
+        // A recovered seal is never authority for a fresh controller run.
+        // Retire stale evidence without touching its publication fence. Restart
+        // pagination after removing the row so no candidate is skipped.
+        if (
+          job.completion_code === "sealed_result_recovery" &&
+          (job.evidence_epoch !== epoch.digest || job.ci_fingerprint !== job.authorization_fingerprint)
+        ) {
+          this.database.sqlite
+            .query(`UPDATE review_jobs SET state='CANCELLED',finished_at=?,
+              error='superseded_evidence_epoch',completion_code='superseded_evidence_epoch',retry_not_before=NULL
+              WHERE id=? AND state='QUEUED'`)
+            .run(timestamp, job.id);
+          candidateIterator = candidates();
+          continue;
+        }
+        if (job.completion_code === "sealed_result_recovery" && !publicationOnly) continue;
         if (job.managed === 0 && !publicationOnly) continue;
         // A no-start retry belongs to the exact authority that earned its
         // infra budget. A newer CI snapshot is not permission to rewrite that

@@ -344,7 +344,15 @@ for (const mode of [
   });
 }
 
-for (const mode of ["no-result", "missing-command", "open-worktree", "seal", "seal-competing-owner"] as const) {
+for (const mode of [
+  "no-result",
+  "missing-command",
+  "open-worktree",
+  "seal",
+  "seal-competing-owner",
+  "seal-ci",
+  "seal-epoch",
+] as const) {
   test(`local startup recovers drained worktree handoffs: ${mode}`, () => {
     const database = new ParangDatabase(":memory:");
     try {
@@ -507,6 +515,65 @@ for (const mode of ["no-result", "missing-command", "open-worktree", "seal", "se
               .query("SELECT identity_digest,body FROM review_publication_intents WHERE id=?")
               .get(action.intentId),
           ).toEqual(beforeSeal);
+          if (mode === "seal-ci" || mode === "seal-epoch") {
+            const original = database.sqlite.query("SELECT * FROM review_jobs WHERE id=?").get(job.id);
+            if (mode === "seal-epoch")
+              database.sqlite
+                .query(`INSERT INTO review_requests
+                (repository_id,pull_request_number,head_sha,requested_at,source,observed_at,request_epoch,request_authority)
+                VALUES (?,7,?,'2026-01-01T00:00:00.000Z','poll','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z','assignment')`)
+                .run(repository.id, job.headSha);
+            else
+              recordCurrentCiSnapshot(
+                repositories,
+                repository.id,
+                7,
+                job.headSha,
+                "PASSED",
+                undefined,
+                false,
+                "f".repeat(64),
+              );
+            // Admission must not rewrite the recovered owner even when the
+            // latest observation changes the evidence used by the next claim.
+            repositories.recordCiAndEnqueue(
+              repository.id,
+              7,
+              job.headSha,
+              "PASSED",
+              undefined,
+              identity,
+              false,
+              false,
+              0,
+              mode === "seal-ci" ? "f".repeat(64) : undefined,
+            );
+            expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id=?").get(job.id)).toEqual(original);
+            repositories.recordCiAndEnqueue(repository.id, 8, "c".repeat(40), "PASSED", undefined, identity);
+            database.sqlite
+              .query("UPDATE compute_environments SET enabled=1,revision=revision+1 WHERE id='local'")
+              .run();
+            markLocalReady(repositories);
+            const other = repositories.claimNextReviewJob();
+            expect(other?.pullRequestNumber).toBe(8);
+            expect(other?.publicationOnly).toBeUndefined();
+            expect(
+              database.sqlite.query("SELECT state,completion_code,claim_token FROM review_jobs WHERE id=?").get(job.id),
+            ).toEqual({
+              state: "CANCELLED",
+              completion_code: "superseded_evidence_epoch",
+              claim_token: null,
+            });
+            expect(
+              database.sqlite
+                .query("SELECT identity_digest,body FROM review_publication_intents WHERE id=?")
+                .get(action.intentId),
+            ).toEqual(beforeSeal);
+            expect(
+              database.sqlite.query("SELECT COUNT(*) AS count FROM review_runs WHERE job_id=?").get(job.id),
+            ).toEqual({ count: 1 });
+            return;
+          }
           const publicationClaim = repositories.claimNextReviewJob();
           if (!publicationClaim?.claimToken) throw new Error("Expected exact publication recovery claim");
           expect(publicationClaim.publicationOnly).toBeTrue();

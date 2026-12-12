@@ -10690,6 +10690,7 @@ for (const outcome of [
   "cached-identity-rate-limit-late-confirmation",
   "drained-worktree",
   "sealed-worktree",
+  "superseded-sealed-worktree",
   "superseded-worktree",
 ] as const) {
   test.skipIf(process.platform !== "linux")(
@@ -10709,6 +10710,7 @@ for (const outcome of [
           outcome === "drained-admission" ||
           outcome === "drained-worktree" ||
           outcome === "sealed-worktree" ||
+          outcome === "superseded-sealed-worktree" ||
           outcome === "superseded-worktree" ||
           outcome === "changed-base-crash-before-callback"
             ? { ...repository, reviewConfigId: policyReviewConfigId(repository, "github.com") }
@@ -10784,7 +10786,7 @@ const c = ${JSON.stringify(config)};
 const db = new ParangDatabase(c.databasePath);
 const repositories = new Repositories(db);
 const lock = await acquireNativeFileLock(c.databasePath, 0);
-if (c.outcome === "sealed-worktree") {
+if (c.outcome === "sealed-worktree" || c.outcome === "superseded-sealed-worktree") {
   const materialize = repositories.materializePublicationIntentV2.bind(repositories);
   repositories.materializePublicationIntentV2 = (...args) => {
     const local = repositories.computeEnvironments.get("local");
@@ -10805,7 +10807,7 @@ const runner = createSupervisedCommandRunner(lock.fd, request => {
     const cachedIdentity = c.outcome.startsWith("cached-identity-rate-limit") && args[0] === "api" && args[1] === "user";
     const startupFailure = cachedIdentity && !startupIdentity;
     if (startupFailure) startupIdentity = true;
-    const preflight = c.outcome === "sealed-worktree" ? false : cachedIdentity && !startupFailure && !held ? true : !held && ((c.outcome === "orphaned-admission" || c.outcome === "drained-admission" || c.outcome === "live-admission" || c.outcome === "changed-base-admission" || c.outcome === "changed-base-crash-before-callback")
+    const preflight = (c.outcome === "sealed-worktree" || c.outcome === "superseded-sealed-worktree") ? false : cachedIdentity && !startupFailure && !held ? true : !held && ((c.outcome === "orphaned-admission" || c.outcome === "drained-admission" || c.outcome === "live-admission" || c.outcome === "changed-base-admission" || c.outcome === "changed-base-crash-before-callback")
       ? args[0] === "pr" && args[1] === "view" && request.executionCustody !== undefined
       : launched && args[0] === "api" && args[1] === "user");
     if (preflight) held = true;
@@ -10886,20 +10888,20 @@ await new Promise(() => {});
             await Bun.sleep(5);
           }
         };
-        await until(() => fs.existsSync(join(root, outcome === "sealed-worktree" ? "sealed-barrier" : "preflight")));
+        const sealedWorktree = outcome === "sealed-worktree" || outcome === "superseded-sealed-worktree";
+        await until(() => fs.existsSync(join(root, sealedWorktree ? "sealed-barrier" : "preflight")));
         // Cached identity recovery holds the first tracked read; other paths
         // have already drained an earlier tracked identity read.
         if (!outcome.startsWith("cached-identity-rate-limit"))
           expect(
             database.sqlite.query("SELECT state FROM local_command_executions_v1 WHERE state='DRAINED'").all().length,
           ).toBeGreaterThan(0);
-        if (outcome !== "sealed-worktree")
+        if (!sealedWorktree)
           expect(
             database.sqlite.query("SELECT state FROM local_command_executions_v1 WHERE state='OPEN'").all().length,
           ).toBeGreaterThan(0);
         const local = repositories.computeEnvironments.get("local")!;
-        if (outcome !== "sealed-worktree")
-          repositories.computeEnvironments.update("local", local.revision, { enabled: false });
+        if (!sealedWorktree) repositories.computeEnvironments.update("local", local.revision, { enabled: false });
         const targets = repositories.listEnvironmentRequeueTargets("local");
         expect(targets).toEqual([{ jobId: original.id, attempt: 1, pullRequestNumber: 7 }]);
         const revision = repositories.computeEnvironments.get("local")!.revision;
@@ -10910,7 +10912,7 @@ await new Promise(() => {});
           expect(
             repositories.beginEnvironmentRequeue("restart-winner", "local", revision, targets).items[0]?.state,
           ).toBe("checking");
-        if (outcome === "sealed-worktree") {
+        if (sealedWorktree) {
           const claim = database.sqlite
             .query<{ claim_token: string }, [string]>("SELECT claim_token FROM review_jobs WHERE id=?")
             .get(original.id)!.claim_token;
@@ -10921,10 +10923,61 @@ await new Promise(() => {});
             database.sqlite.query("SELECT state FROM action_reservations WHERE owner_job_id=?").get(original.id),
           ).toMatchObject({ state: "PENDING" });
           expect(fs.existsSync(join(root, "post-count"))).toBeFalse();
+          let successor: ReviewJob | null = null;
+          let successorBeforeRecovery: unknown;
+          let actionBeforeRecovery: unknown;
+          let intentBeforeRecovery: unknown;
+          if (outcome === "superseded-sealed-worktree") {
+            successor = enqueue(secondHead);
+            expect(successor.id).not.toBe(original.id);
+            expect(
+              database.sqlite.query("SELECT state,completion_code FROM review_jobs WHERE id=?").get(original.id),
+            ).toEqual({ state: "CANCELLED", completion_code: "head_changed" });
+            expect(repositories.getEnvironmentRequeue("restart-winner")?.items[0]?.state).toBe("checking");
+            successorBeforeRecovery = database.sqlite.query("SELECT * FROM review_jobs WHERE id=?").get(successor.id);
+            actionBeforeRecovery = database.sqlite
+              .query("SELECT * FROM action_reservations WHERE owner_job_id=?")
+              .get(original.id);
+            intentBeforeRecovery = database.sqlite.query("SELECT * FROM review_publication_intents").get();
+          }
           process.kill(child.pid, "SIGKILL");
           await child.exited;
           expect(child.signalCode).toBe("SIGKILL");
           await runRestartRecoveryStartup(root, databasePath);
+          if (successor) {
+            expect(repositories.getEnvironmentRequeue("restart-winner")?.items[0]).toMatchObject({
+              state: "excluded",
+              reason: "superseded",
+            });
+            expect(
+              database.sqlite
+                .query("SELECT state FROM compute_environment_reservations WHERE claim_token=?")
+                .get(claim),
+            ).toEqual({ state: "RELEASED" });
+            expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(original.id)).toEqual({
+              state: "CANCELLED",
+            });
+            expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id=?").get(successor.id)).toEqual(
+              successorBeforeRecovery,
+            );
+            expect(
+              database.sqlite.query("SELECT * FROM action_reservations WHERE owner_job_id=?").get(original.id),
+            ).toEqual(actionBeforeRecovery);
+            expect(database.sqlite.query("SELECT * FROM review_publication_intents").get()).toEqual(
+              intentBeforeRecovery,
+            );
+            await runRestartRecoveryStartup(root, databasePath);
+            expect(fs.existsSync(join(root, "restart-publications"))).toBeFalse();
+            expect(fs.existsSync(join(root, "post-count"))).toBeFalse();
+            const disabled = repositories.computeEnvironments.get("local")!;
+            repositories.computeEnvironments.update("local", disabled.revision, { enabled: true });
+            markLocalReady(repositories);
+            expect(repositories.claimNextReviewJob()).toMatchObject({ id: successor.id });
+            expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(original.id)).toEqual([
+              { attempt: 1 },
+            ]);
+            return;
+          }
           expect(repositories.getEnvironmentRequeue("restart-winner")?.items[0]).toMatchObject({
             state: "excluded",
             reason: "completed_or_publication_owned",
