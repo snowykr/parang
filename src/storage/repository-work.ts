@@ -1202,7 +1202,13 @@ export class RepositoryWork extends RepositoryLifecycle {
         SELECT ?, ?, 1, ? WHERE ? IS NULL OR EXISTS (
           SELECT 1 FROM repositories WHERE id = ?1 AND managed = 1 AND management_revision = ?
         )
-        ON CONFLICT (repository_id, pull_request_number) DO UPDATE SET generation = generation + 1, fence_nonce = excluded.fence_nonce
+        ON CONFLICT (repository_id, pull_request_number) DO UPDATE SET
+          -- A pending poll cannot refresh CI evidence. A separately stamped
+          -- conflict remains valid until expiry or positive head invalidation.
+          confirmed_at = NULL,
+          committed_generation = CASE WHEN committed_generation = generation AND head_sha IS NOT NULL
+            THEN generation + 1 ELSE committed_generation END,
+          generation = generation + 1, fence_nonce = excluded.fence_nonce
         RETURNING generation`)
           .get(repositoryId, pullRequestNumber, fenceNonce, managementRevision ?? null, managementRevision ?? null)
           ?.generation,
@@ -1232,7 +1238,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       () =>
         this.database.sqlite
           .query(`UPDATE dashboard_current_heads SET head_sha = ?, confirmed_at = ?, committed_generation = generation
-      WHERE repository_id = ? AND pull_request_number = ? AND generation = ? AND committed_generation <> generation
+      WHERE repository_id = ? AND pull_request_number = ? AND generation = ? AND confirmed_at IS NULL
         AND (? IS NULL OR EXISTS (
           SELECT 1 FROM repositories WHERE id = dashboard_current_heads.repository_id
             AND managed = 1 AND management_revision = ?
@@ -3088,12 +3094,12 @@ export class RepositoryWork extends RepositoryLifecycle {
                 repository_id: string;
                 pull_request_number: number;
                 head_sha: string;
-                confirmed_at: string;
+                confirmed_at: string | null;
                 fence_nonce: string;
               },
               []
             >(
-              "SELECT repository_id, pull_request_number, head_sha, confirmed_at, fence_nonce FROM dashboard_current_heads WHERE head_sha IS NOT NULL AND confirmed_at IS NOT NULL AND fence_nonce IS NOT NULL AND committed_generation = generation",
+              "SELECT repository_id, pull_request_number, head_sha, confirmed_at, fence_nonce FROM dashboard_current_heads WHERE head_sha IS NOT NULL AND fence_nonce IS NOT NULL AND committed_generation = generation",
             )
             .all()
             .filter(
@@ -3102,7 +3108,10 @@ export class RepositoryWork extends RepositoryLifecycle {
             )
             .map((row) => [
               `${row.repository_id}:${row.pull_request_number}`,
-              { sha: row.head_sha, freshForCi: mergeabilityDisplayFresh(row.confirmed_at, displayNow) },
+              {
+                sha: row.head_sha,
+                freshForCi: row.confirmed_at !== null && mergeabilityDisplayFresh(row.confirmed_at, displayNow),
+              },
             ])
         : [],
     );
