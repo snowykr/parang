@@ -1216,6 +1216,25 @@ export class RepositoryWork extends RepositoryLifecycle {
     );
   }
 
+  /** Only a differing positive read not superseded by another settlement can revoke a carried badge. */
+  dashboardHeadNeedsRevocation(
+    repositoryId: string,
+    pullRequestNumber: number,
+    generation: number,
+    headSha: string,
+  ): boolean {
+    return this.database.withoutBusyWait(
+      () =>
+        this.database.sqlite
+          .query(
+            `SELECT 1 FROM dashboard_current_heads WHERE repository_id=? AND pull_request_number=?
+       AND captured_generation >= ?3 AND settled_generation < ?3 AND committed_generation = generation
+       AND confirmed_at IS NOT NULL AND lower(head_sha) <> lower(?4)`,
+          )
+          .get(repositoryId, pullRequestNumber, generation, headSha) !== null,
+    );
+  }
+
   /** Commit only an uninterrupted read; a stale differing head can only revoke carried evidence. */
   commitDashboardHeadRead(
     repositoryId: string,
@@ -1228,7 +1247,7 @@ export class RepositoryWork extends RepositoryLifecycle {
     if (!/^[0-9a-f]{40}$/i.test(headSha)) return false;
     const captured = this.database.sqlite
       .query<{ fence_nonce: string | null }, [string, number, number]>(
-        "SELECT fence_nonce FROM dashboard_current_heads WHERE repository_id = ? AND pull_request_number = ? AND captured_generation >= ?",
+        "SELECT fence_nonce FROM dashboard_current_heads WHERE repository_id = ? AND pull_request_number = ? AND captured_generation >= ?3 AND settled_generation < ?3",
       )
       .get(repositoryId, pullRequestNumber, generation);
     if (

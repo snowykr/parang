@@ -382,6 +382,19 @@ test.each([
     ).toBe("applied");
     const card = () => old.repositories.dashboardStatus().cards.find((value) => value.pullRequestNumber === 7);
     expect(card()?.kind).toBe("CONFLICTING");
+    // A late H2 cannot even attempt a writer transaction after H1 was
+    // reconfirmed. Otherwise BUSY could discard the newer owner's epoch.
+    const late = newer.repositories.captureDashboardHeadRead("repo-0", 7);
+    const current = old.repositories.captureDashboardHeadRead("repo-0", 7);
+    expect(old.repositories.commitDashboardHeadRead("repo-0", 7, current, HEAD)).toBeTrue();
+    old.database.sqlite.exec("BEGIN IMMEDIATE");
+    try {
+      expect(newer.repositories.commitDashboardHeadRead("repo-0", 7, late, "c".repeat(40))).toBeFalse();
+      expect(newer.repositories.dashboardHeadNeedsRevocation("repo-0", 7, late, "c".repeat(40))).toBeFalse();
+      expect(card()?.kind).toBe("CONFLICTING");
+    } finally {
+      old.database.sqlite.exec("ROLLBACK");
+    }
     const read = newer.gateway.getPullRequest.bind(newer.gateway);
     let reads = 0;
     spyOn(newer.gateway, "getPullRequest").mockImplementation(async (pr) => {

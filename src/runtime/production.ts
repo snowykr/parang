@@ -524,7 +524,13 @@ async function createProductionRoleRuntime(
           );
           // A busy writer must not leave a carried conflict visible after a
           // positive read. A false CAS may already have revoked stale evidence.
-          if (committed === undefined) invalidate();
+          if (
+            committed === undefined &&
+            optionalWrite(() =>
+              options.repositories.dashboardHeadNeedsRevocation(repositoryId, pullRequestNumber, generation, sha),
+            ) !== false
+          )
+            invalidate();
         }
       };
       try {
