@@ -314,7 +314,6 @@ dialog::backdrop{background:var(--backdrop);backdrop-filter:blur(3px)}
 .execution-table{min-width:760px}
 .execution-table .execution-status{min-width:260px;max-width:440px}
 .execution-table .card-head{gap:8px}
-.execution-table .card-identity{flex:0 1 auto}
 .execution-meta{color:var(--faint);margin-top:4px;overflow-wrap:anywhere}
 .execution-summary{margin-top:6px;white-space:pre-wrap;overflow-wrap:anywhere}
 .execution-time{white-space:nowrap;font-variant-numeric:tabular-nums}
@@ -364,7 +363,6 @@ dialog::backdrop{background:var(--backdrop);backdrop-filter:blur(3px)}
 .history th:nth-child(2){width:57cqw}
 .history th:nth-child(n+3){width:160px}
 .history .identity,.history .status{min-width:0;max-width:none}
-.history .identity .card-head{flex-wrap:wrap}
 .history .time{white-space:normal;overflow-wrap:anywhere}
 .pagination .range{width:100%}
 }

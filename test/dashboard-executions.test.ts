@@ -368,6 +368,65 @@ test("both dashboard surfaces retain the displayed cancellation identity and sho
   expect(app.document.querySelector("#sessions")?.textContent).toContain("acme/web #102");
 });
 
+test("execution authors stay with their identity through filtering, pagination and refresh", async () => {
+  const app = await createDashboardApp();
+  const direct = app.client.renderExecutionTable([row({ authorLogin: "@@<img src=x>" }), row({ jobId: "missing" })]);
+  expect(direct.querySelector(".author")?.textContent).toBe("@<img src=x>");
+  expect(direct.querySelector("img")).toBeNull();
+  expect(direct.querySelectorAll("tbody tr")[1]?.querySelector(".author")).toBeNull();
+  let sessions = Array.from({ length: 30 }, (_, index) =>
+    row({
+      jobId: String(index).padStart(2, "0"),
+      pullRequestNumber: 100 + index,
+      authorLogin: index === 26 ? " @@alice " : index === 27 ? "  " : `author-${index}`,
+      state: index === 26 ? "RUNNING" : "COMPLETED",
+      environmentId: "worker-a",
+    }),
+  );
+  sessions.push(
+    row({
+      jobId: "other",
+      repositoryId: "other",
+      repositoryLabel: "other/repo",
+      pullRequestNumber: 126,
+      authorLogin: "bob",
+      environmentId: "worker-b",
+    }),
+  );
+  app.hooks.push((path) => (path === "/dashboard/api/sessions" ? Promise.resolve(Response.json(sessions)) : undefined));
+  await app.click("[data-tab=reviews]");
+  await app.click("#sessions-environment-filter .ui-select-trigger");
+  await app.click("#sessions-environment-filter [data-value='id:worker-a']");
+  await app.click(".pagination button:last-child");
+  const identity = (number: number) =>
+    [...app.document.querySelectorAll("#sessions tbody tr")].find((element) =>
+      element.querySelector(".pr-link")?.textContent?.includes(`#${number}`),
+    );
+  const known = identity(126)!;
+  expect(known.querySelector(".card-identity")?.children[0]?.textContent).toContain("acme/widget #126");
+  expect(known.querySelector(".card-identity")?.children[1]?.textContent).toBe("@alice");
+  expect(known.querySelector(".card-identity .author")?.nextElementSibling).toBeNull();
+  expect(known.querySelector(".attempt")?.textContent).toContain("Attempt 1");
+  expect(known.querySelector("[aria-label^='Stop review']")).not.toBeNull();
+  expect(identity(127)?.querySelector(".author")).toBeNull();
+  expect(identity(127)?.querySelector(".card-identity")?.children).toHaveLength(1);
+  sessions = sessions.map((item) => (item.jobId === "26" ? { ...item, authorLogin: "renamed" } : item));
+  await app.client.refreshSessions();
+  expect(identity(126)?.querySelector(".author")?.textContent).toBe("@renamed");
+  sessions = sessions.filter((item) => item.jobId !== "26");
+  await app.client.refreshSessions();
+  expect(identity(126)?.querySelector(".author")?.textContent).toBe("@renamed");
+  expect(identity(126)?.querySelector<HTMLButtonElement>("[aria-label^='Stop review']")?.disabled).toBeTrue();
+  await app.click("#sessions-clear");
+  await app.click("#sessions-repository-filter .ui-select-trigger");
+  await app.click("#sessions-repository-filter [data-value='other']");
+  expect(
+    [...app.document.querySelectorAll("#sessions tbody tr")]
+      .find((element) => element.querySelector(".pr-link")?.textContent?.includes("other/repo #126"))
+      ?.querySelector(".author")?.textContent,
+  ).toBe("@bob");
+});
+
 test("execution rows name the repository by owner/name, never by the internal repository id", async () => {
   const app = await createDashboardApp();
   const table = app.client.renderExecutionTable([
