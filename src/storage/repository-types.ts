@@ -1178,6 +1178,7 @@ export interface WaitingMergeabilityAuthority {
   readonly requestAuthority: "assignment" | "auto_self" | "manual";
   readonly authorityDigest: string;
   readonly expectedDisplayCursor: string | null;
+  readonly conflictRevocation?: string;
 }
 
 export interface WaitingMergeabilityObservation {

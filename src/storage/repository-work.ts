@@ -1287,10 +1287,10 @@ export class RepositoryWork extends RepositoryLifecycle {
   /** A positive head drift retires only the display evidence, never notice or scheduling state. */
   private clearDriftedMergeabilityDisplay(repositoryId: string, pullRequestNumber: number, headSha: string): void {
     this.database.sqlite
-      .query(`UPDATE pull_request_mergeability_display_v1 SET display_cursor=lower(hex(randomblob(16))),
-        authority_digest=NULL, head_sha=NULL, base_sha=NULL, mergeability=NULL, observed_at=NULL,
-        committed_at=NULL, commit_order=NULL, changed_at=NULL, expires_at=NULL, mergeable=0, no_checks=0
-        WHERE repository_id=? AND pull_request_number=? AND head_sha IS NOT NULL AND lower(head_sha)<>lower(?)`)
+      .query(`UPDATE dashboard_current_heads SET conflict_revocation=lower(hex(randomblob(16)))
+        WHERE repository_id=?1 AND pull_request_number=?2 AND EXISTS (
+          SELECT 1 FROM pull_request_mergeability_display_v1
+          WHERE repository_id=?1 AND pull_request_number=?2 AND mergeability='CONFLICTING' AND lower(head_sha)<>lower(?3))`)
       .run(repositoryId, pullRequestNumber, headSha);
   }
 
@@ -3252,17 +3252,26 @@ export class RepositoryWork extends RepositoryLifecycle {
     // Only the browser projection uses this evidence; notice and mergeability
     // candidates must continue to use their own authority contracts.
     const displayNow = Date.now();
-    const confirmedHeads = new Map<string, { sha: string; freshForCi: boolean } | undefined>();
+    const confirmedHeads = new Map<
+      string,
+      { sha: string; freshForCi: boolean; conflictRevoked: boolean } | undefined
+    >();
     const confirmedHeadFor = (repositoryId: string, number: number) => {
       if (!includeMergeability) return undefined;
       const key = `${repositoryId}:${number}`;
       if (confirmedHeads.has(key)) return confirmedHeads.get(key);
       const row = this.database.sqlite
         .query<
-          { head_sha: string; confirmed_at: string; confirmation_id: string; fence_nonce: string },
+          {
+            head_sha: string;
+            confirmed_at: string;
+            confirmation_id: string;
+            fence_nonce: string;
+            conflict_revocation: string | null;
+          },
           [string, number]
         >(
-          `SELECT head_sha, confirmed_at, confirmation_id, fence_nonce FROM dashboard_current_heads
+          `SELECT head_sha, confirmed_at, confirmation_id, fence_nonce, conflict_revocation FROM dashboard_current_heads
          WHERE repository_id=? AND pull_request_number=? AND head_sha IS NOT NULL AND confirmed_at IS NOT NULL
            AND fence_nonce IS NOT NULL AND committed_generation=generation`,
         )
@@ -3271,6 +3280,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         row && readDashboardHeadFence(this.database, repositoryId, number, row.confirmation_id) === row.fence_nonce
           ? {
               sha: row.head_sha,
+              conflictRevoked: row.conflict_revocation !== null,
               freshForCi: displayEvidenceFresh(
                 row.confirmed_at,
                 displayNow,
@@ -4413,7 +4423,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         if (!confirmedHead || !sameHead(confirmedHead.sha, decorated.headSha)) return decorated;
         // Conflicts carry their own polling-dependent expiry; only CI uses
         // the lifetime recorded with the current CI observation.
-        const shown = this.mergeabilityDisplayCard(decorated);
+        const shown = confirmedHead.conflictRevoked ? decorated : this.mergeabilityDisplayCard(decorated);
         if (!confirmedHead.freshForCi) return shown;
         if (shown.kind === "CI_BLOCKED") return { ...shown, lane: "Inactive" as const };
         if (shown.kind === "QUEUED" && shown.gate.kind !== "CI_RUNNING") {
@@ -4560,7 +4570,13 @@ export class RepositoryWork extends RepositoryLifecycle {
               },
       }),
     );
+    const revocation = this.database.sqlite
+      .query<{ conflict_revocation: string | null }, [string, number]>(
+        "SELECT conflict_revocation FROM dashboard_current_heads WHERE repository_id=? AND pull_request_number=?",
+      )
+      .get(card.repositoryId, card.pullRequestNumber)?.conflict_revocation;
     return {
+      ...(revocation ? { conflictRevocation: revocation } : {}),
       repositoryId: card.repositoryId,
       pullRequestNumber: card.pullRequestNumber,
       headSha: card.headSha.toLowerCase(),
@@ -4669,7 +4685,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       const conflicting = observation.mergeability === "CONFLICTING" && baseSha !== null;
       const fresh = at - observedAt < WAITING_MERGEABILITY_MAX_AGE_MS;
       if (conflicting && !fresh) return this.settleInconclusiveWaitingMergeability(authority, lifetimeMs, baseSha, at);
-      return this.writeWaitingMergeabilityDisplay(
+      const outcome = this.writeWaitingMergeabilityDisplay(
         authority,
         conflicting ? baseSha : null,
         conflicting,
@@ -4678,6 +4694,14 @@ export class RepositoryWork extends RepositoryLifecycle {
         observation.mergeability === "MERGEABLE" && fresh,
         conflicting && observation.noChecks === true,
       );
+      // An inconclusive carry or an older read cannot undo a subsequent head move.
+      if (outcome === "applied" && conflicting && authority.conflictRevocation) {
+        this.database.sqlite
+          .query(`UPDATE dashboard_current_heads SET conflict_revocation=NULL
+          WHERE repository_id=? AND pull_request_number=? AND conflict_revocation=?`)
+          .run(authority.repositoryId, authority.pullRequestNumber, authority.conflictRevocation);
+      }
+      return outcome;
     });
   }
 

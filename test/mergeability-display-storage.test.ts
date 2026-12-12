@@ -530,14 +530,21 @@ describe("dashboard head confirmation freshness and generations", () => {
     expect(f.card()?.kind).toBe("CONFLICTING");
     const deferred = f.repositories.captureDeferredDashboardHeadRead(f.repositoryId, 7)!;
     const before = f.domain();
+    const oldRead = f.capture();
+    const display = () => f.database.sqlite.query("SELECT * FROM pull_request_mergeability_display_v1").all();
+    const prior = display();
     expect(f.repositories.settleDeferredDashboardHeadRead(deferred, "c".repeat(40))).toBeTrue();
+    expect(display()).toEqual(prior);
+    expect(f.observe(oldRead)).toBe("applied");
     expect(f.domain()).toEqual(before);
     f.confirmHead();
     expect(f.repositories.clearWaitingMergeabilityUnlessConflictCurrent(f.capture(), undefined, { baseSha })).toBe(
-      "applied",
+      "kept",
     );
     expect(f.card()?.kind).not.toBe("CONFLICTING");
     expect(f.domain()).toEqual(before);
+    expect(f.observe(f.capture())).toBe("applied");
+    expect(f.card()?.kind).toBe("CONFLICTING");
   });
 
   for (const mode of ["inconclusive", "later confirmation", "earlier confirmation"] as const) {
