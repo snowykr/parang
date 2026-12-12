@@ -6,6 +6,8 @@ Details behind step 5 of the [README](../README.md#5-add-a-repository-and-manage
 
 **Overview cards:** status badges replace the routine explanatory sentences. Retry times, controls, and actionable diagnostics for failed, stopped, cancelled, blocked, or owner-confirmation cards remain available. A running card shows the current worker placement label next to **In progress** when one is known. The label can appear as soon as a worker is reserved, so it does not mean execution has started. No label is inferred when the current attempt has no placement or is only recovering publication.
 
+**Overview totals:** Each tile counts all cards in its lane matching the repository filter, even in **Top 5**. **Active reviews** counts the **In progress** cards, including those still starting. **Queued** counts cards, not unclaimed jobs. Worker capacity and scheduler queue depth are separate measures.
+
 ## Worker capacity
 
 Open **Manage workers** from Overview, expand **Edit environment**, edit the lane limit, then choose **Save settings**. A saved limit of 10 does not mean 10 lanes are immediately available. Each worker's **Used** disclosure breaks down Running, Reserved, and Unresolved lanes; Overview reports how many lanes are available across workers. The switch next to a worker's status controls new admissions, not reviews already running.
@@ -13,6 +15,10 @@ Open **Manage workers** from Overview, expand **Edit environment**, edit the lan
 ## Remote pre-start retries
 
 `parang review show` and `parang review status` can report the fixed completion codes `remote_not_started` or `remote_drained_without_result` while a safely reconciled remote attempt is queued for retry, and `remote_prestart_retry_exhausted` when that retry budget is exhausted. A retry is not proof that a review ran or was published. These codes describe the recorded outcome only. Overview Ready/Inactive cards and Reviews execution history separately show the recorded first failure stage and bounded reason for the displayed attempt only when that evidence is present. No first-failure line is shown when it is absent, including for older records; absence does not establish that no failure occurred. These details do not establish the final disposition or prove execution or publication. Control views expose only allowlisted codes, not arbitrary worker errors or credentials. Uncertain execution is not made safe merely by a missing result.
+
+## Hiding completed and stopped cards
+
+Select **X** on a completed or stopped Overview card, check the repository and PR number, then choose **Hide card**. **Keep visible** or Escape cancels. Hiding a card does not delete review history. If another review finishes on the same commit while the dialog is open, the older confirmation cannot hide that newer completion. Check the refreshed card before trying again.
 
 ## Checkout-policy blocks
 
@@ -24,15 +30,23 @@ An optional host-authored notice may be posted as a native pull-request `COMMENT
 
 ## Merge-conflict display
 
-A fresh final authenticated GitHub read reporting `CONFLICTING` for the exact current head and base gives a waiting PR one primary card in **Queued**, tagged **CONFLICTING**. The red styling is accompanied by the text label, so color is not the only indication. Like CI failed cards, conflict cards do not add an explanatory sentence or secondary CI status text. Existing action controls remain available. Running, completed, checkout-policy **BLOCKED** and publication states take precedence; conflict display does not add a second primary card.
+The badge also requires a confirmed current head. After an upgrade or loss of the display cache during database contention, a waiting PR may appear in **Queued** until a successful authenticated read confirms the head, even if the conflict observation has not expired.
+
+A fresh final authenticated GitHub read reporting `CONFLICTING` for the exact current head and base gives a waiting PR one primary card in **Inactive**, tagged **CONFLICTING**. The red styling is accompanied by the text label, so color is not the only indication. Like CI failed cards, conflict cards do not add an explanatory sentence or secondary CI status text. Existing action controls remain available. Running, completed, stopped, checkout-policy **BLOCKED** and publication states take precedence; conflict takes badge precedence over CI failure and does not add a second primary card.
 
 This is display-only: it changes neither CI status nor review admission or execution gates, and a queued job's public state remains `QUEUED`. A head, base, request or policy change clears the conflict indication. A read that says nothing about the conflict never shows one or extends one: `UNKNOWN` while GitHub computes, a read error, a missing observation timestamp, stale evidence, or a change of the PR's description during the read. Such a read leaves a conflict that an earlier read found against the base it sees on the card until its lifetime ends. It clears any other indication, including a conflict found against another base. Normal review coverage and publication behavior are unchanged.
 
 A conflict the daemon has committed stays on the card for four of its poll intervals, counted from the read that found it: **eight minutes** at the default `PARANG_POLL_INTERVAL_MS` of 120,000 ms. The daemon normally reads a waiting PR again well within that time, so the tag stays for as long as the PR conflicts, and a read that finds no conflict or a new head removes it at once. A new base removes it too when a review is already queued for the old one; for a request still waiting, the same read decides against the new base. The lifetime is not a promise to revisit every PR within it. Backlog, coalescing and rate-limit gates do not extend it; an indication whose lifetime has ended disappears until fresh positive evidence arrives. A read is committed only while it is less than 120,000 ms old. `parang status` shows the same card as the dashboard. There is no configurable TTL.
 
+## Required CI failures
+
+A waiting card appears in **Inactive** with a CI failure badge when passing CI is required and a current, policy-matching observation for its head shows settled failed or cancelled CI. This is a CI gate result, not a failed review attempt. Pending or running CI, optional CI, manual CI bypass, and unknown or stale observations do not qualify. The card projection does not change admission or the underlying job: a queued job remains `QUEUED`. The scheduler’s `queueDepth` counts unclaimed jobs, not cards in the **Queued** lane, so it can include jobs projected in **Inactive**.
+
+For daemon polls, the confirmed head and the CI observation each expire after eight poll intervals (16 minutes by default). This covers the five-interval backoff for unchanged failures. An inconclusive read does not renew either timestamp, and a confirmed change of head invalidates the old badge immediately. A recorded read start without a polling interval has a two-minute limit. Older rows without a read start cannot show a CI failure badge until a new CI read supplies one.
+
 ## CI approval waiting
 
-A requested PR whose workflows GitHub holds for maintainer approval, with no check completed yet, stays in **Queued** with the white **REVIEW REQUESTED** styling but is tagged **CI APPROVAL WAITING**, even while another check is pending; review admission still waits for CI as before.
+A requested PR whose workflows GitHub holds for maintainer approval, with no check completed yet and no higher-precedence state such as a current conflict, stays in **Queued** with the white **REVIEW REQUESTED** styling but is tagged **CI APPROVAL WAITING**, even while another check is pending; review admission still waits for CI as before.
 
 ## Manual review requests
 

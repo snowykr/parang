@@ -179,6 +179,8 @@ export interface DashboardControl {
     repositoryId: string,
     pullRequestNumber: number,
     headSha: string,
+    submittedAt: string,
+    dismissalEpoch: string,
   ) => "dismissed" | "not_found" | "conflict";
   readonly dismissStopped?: (jobId: string, stopToken: string) => "dismissed" | "not_found" | "conflict";
   readonly listComputeEnvironments?: () => DashboardComputeEnvironmentList | Promise<DashboardComputeEnvironmentList>;
@@ -866,7 +868,9 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
       if (options.controls.dismissCompleted === undefined)
         return json({ error: "completed_dismissal_adapter_unavailable" }, 503);
       if (
-        !exactKeys(body, ["repositoryId", "pullRequestNumber", "headSha"]) ||
+        !exactKeys(body, ["repositoryId", "pullRequestNumber", "headSha", "submittedAt", "dismissalEpoch"]) ||
+        !validText(body.dismissalEpoch) ||
+        !validText(body.submittedAt, 64) ||
         !validId(body.repositoryId) ||
         typeof body.pullRequestNumber !== "number" ||
         !Number.isSafeInteger(body.pullRequestNumber) ||
@@ -874,9 +878,18 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
         typeof body.headSha !== "string" ||
         !/^[0-9a-f]{40}$/i.test(body.headSha)
       ) {
-        return json({ error: "repositoryId, pullRequestNumber and headSha are required" }, 400);
+        return json(
+          { error: "repositoryId, pullRequestNumber, headSha, submittedAt and dismissalEpoch are required" },
+          400,
+        );
       }
-      const result = options.controls.dismissCompleted(body.repositoryId, body.pullRequestNumber, body.headSha);
+      const result = options.controls.dismissCompleted(
+        body.repositoryId,
+        body.pullRequestNumber,
+        body.headSha,
+        body.submittedAt,
+        body.dismissalEpoch,
+      );
       return result === "dismissed"
         ? json({
             status: result,

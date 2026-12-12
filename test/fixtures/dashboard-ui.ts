@@ -156,7 +156,7 @@ function cards(): DashboardCard[] {
     {
       ...base(api, api, 80, 11),
       kind: "CONFLICTING",
-      lane: "Queued",
+      lane: "Inactive",
       tag: "CONFLICTING",
       copy: "Pull request has merge conflicts.",
       baseSha: head("b"),
@@ -183,6 +183,7 @@ function cards(): DashboardCard[] {
       copy: "Review completed.",
       reviewState: "APPROVED",
       submittedAt: ago(18),
+      dismissalEpoch: ago(18),
     },
     {
       ...base(api, api, 120, 26, { submittedAt: ago(26) }),
@@ -192,6 +193,7 @@ function cards(): DashboardCard[] {
       copy: "Review completed.",
       reviewState: "CHANGES_REQUESTED",
       submittedAt: ago(26),
+      dismissalEpoch: ago(26),
     },
     {
       ...base(cli, cli, 305, 31, { submittedAt: ago(31) }),
@@ -201,6 +203,7 @@ function cards(): DashboardCard[] {
       copy: "Merged without a fix.",
       reviewState: "COMMENTED",
       submittedAt: ago(31),
+      dismissalEpoch: ago(31),
       mergedWithoutFix: true,
     },
     {
@@ -494,14 +497,31 @@ export function createDashboardPreview(): DashboardPreview {
           card.headSha === headSha,
       );
     },
-    dismissCompleted: (repositoryId: string, pullRequestNumber: number, headSha: string) => {
-      state.writes.push(`hide-completed:${repositoryId}:${pullRequestNumber}:${headSha}`);
-      return removeCard(
-        (card) =>
-          card.repositoryId === repositoryId &&
-          card.pullRequestNumber === pullRequestNumber &&
-          card.headSha === headSha,
+    dismissCompleted: (
+      repositoryId: string,
+      pullRequestNumber: number,
+      headSha: string,
+      submittedAt: string,
+      dismissalEpoch: string,
+    ) => {
+      state.writes.push(
+        `hide-completed:${repositoryId}:${pullRequestNumber}:${headSha}:${submittedAt}:${dismissalEpoch}`,
       );
+      const card = state.cards.find(
+        (candidate) =>
+          candidate.kind === "COMPLETED" &&
+          candidate.repositoryId === repositoryId &&
+          candidate.pullRequestNumber === pullRequestNumber,
+      );
+      if (!card) return "not_found";
+      if (
+        card.kind !== "COMPLETED" ||
+        card.headSha !== headSha ||
+        card.submittedAt !== submittedAt ||
+        card.dismissalEpoch !== dismissalEpoch
+      )
+        return "conflict";
+      return removeCard((candidate) => candidate === card);
     },
     dismissStopped: (jobId: string, stopToken: string) => {
       state.writes.push(`hide-stopped:${jobId}:${stopToken}`);
