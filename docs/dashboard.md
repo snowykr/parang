@@ -6,6 +6,8 @@ Details behind step 5 of the [README](../README.md#5-add-a-repository-and-manage
 
 **Overview cards:** status badges replace the routine explanatory sentences. Retry times, controls, and actionable diagnostics for failed, stopped, cancelled, blocked, or owner-confirmation cards remain available. A running card shows the current worker placement label next to **In progress** when one is known. The label can appear as soon as a worker is reserved, so it does not mean execution has started. No label is inferred when the current attempt has no placement or is only recovering publication.
 
+**Overview totals:** Each tile counts all cards in its lane matching the repository filter, even in **Top 5**. **Active reviews** counts the **In progress** cards, including those still starting. **Queued** counts cards, not unclaimed jobs. Worker capacity and scheduler queue depth are separate measures.
+
 ## Worker capacity
 
 Open **Manage workers** from Overview, expand **Edit environment**, edit the lane limit, then choose **Save settings**. A saved limit of 10 does not mean 10 lanes are immediately available. Each worker's **Used** disclosure breaks down Running, Reserved, and Unresolved lanes; Overview reports how many lanes are available across workers. The switch next to a worker's status controls new admissions, not reviews already running.
@@ -38,7 +40,7 @@ A conflict the daemon has committed stays on the card for four of its poll inter
 
 ## Required CI failures
 
-A waiting card appears in **Inactive** with a CI failure badge when passing CI is required and a current, policy-matching observation for its head shows settled failed or cancelled CI. This is a CI gate result, not a failed review attempt. Pending or running CI, optional CI, manual CI bypass, and unknown or stale observations do not qualify. The card projection does not change admission or the underlying job: a queued job remains `QUEUED`. The queue-depth metric counts unclaimed jobs, not cards in the **Queued** lane, so it can include jobs projected in **Inactive**.
+A waiting card appears in **Inactive** with a CI failure badge when passing CI is required and a current, policy-matching observation for its head shows settled failed or cancelled CI. This is a CI gate result, not a failed review attempt. Pending or running CI, optional CI, manual CI bypass, and unknown or stale observations do not qualify. The card projection does not change admission or the underlying job: a queued job remains `QUEUED`. The scheduler’s `queueDepth` counts unclaimed jobs, not cards in the **Queued** lane, so it can include jobs projected in **Inactive**.
 
 For daemon polls, the confirmed head and the CI observation each expire after eight poll intervals (16 minutes by default). This covers the five-interval backoff for unchanged failures. An inconclusive read does not renew either timestamp, and a confirmed change of head invalidates the old badge immediately. A recorded read start without a polling interval has a two-minute limit. Older rows without a read start cannot show a CI failure badge until a new CI read supplies one.
 
@@ -50,7 +52,7 @@ A requested PR whose workflows GitHub holds for maintainer approval, with no che
 
 A repository you have not added is recorded once, without being listed; its review appears as an ordinary PR card. The review is a formal one when the account is a requested reviewer at the final read or its own latest review on the pull request other than a `COMMENT` is a (not dismissed) `CHANGES_REQUESTED`, and a `COMMENT` review otherwise (always on its own pull request). Every request starts a new review, even of a head that was already reviewed and whatever its base or description, unless a review of that head and base is already queued or running: then the dashboard names that review's job instead of queuing a second one. A queued automatic review of the head is taken over by the request as the same job, and a review of an older head or base is replaced. A request also releases the pull request's Stop, as Retry does. It queues nothing, and says why, when repository management is paused, the pull request is closed or merged, or when a review POST for its current head is still unresolved (a second review could otherwise be posted twice). A missing or inaccessible pull request is reported as such.
 
-**Board filters and order:** filter by repository and sort by **Recently updated** (default) or **Least recently updated**. Filtered lane counts show matches out of the total; the four summary metrics still show all repositories. Sorting uses recorded card activity rather than worker priority, and cards without a recorded time stay last.
+**Board filters and order:** filter by repository and sort by **Recently updated** (default) or **Least recently updated**. Each filtered lane header shows matches out of the lane total. Its summary tile shows only the matching count. Sorting uses recorded card activity rather than worker priority, and cards without a recorded time stay last.
 
 **Cards per lane:** **Top 5** is the default. Expand **Show N more** to inspect one lane, including its remaining actions, or select **All cards** to expand the entire board. Lane disclosures, filters, and sort order survive polling while the page stays open; changing them does not change review state.
 
