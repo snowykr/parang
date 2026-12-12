@@ -529,8 +529,20 @@ async function createProductionRoleRuntime(
             optionalWrite(() =>
               options.repositories.revokeCarriedDashboardHead(repositoryId, pullRequestNumber, generation, sha),
             ) !== true
-          )
-            invalidate();
+          ) {
+            // The marker may fail while a newer confirmation commits. Never
+            // remove its shared epoch; retry only a generation-guarded revocation.
+            optionalWrite(() =>
+              options.repositories.commitDashboardHeadRead(
+                repositoryId,
+                pullRequestNumber,
+                generation,
+                sha,
+                managementRevision,
+                false,
+              ),
+            );
+          }
         }
       };
       try {
