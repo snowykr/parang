@@ -446,6 +446,24 @@ describe("waiting mergeability immutable migration and read-only capture", () =>
 });
 
 describe("dashboard head confirmation freshness and generations", () => {
+  for (const mode of ["inconclusive", "later confirmation", "earlier confirmation"] as const) {
+    test(`accepted deferred drift after ordinary capture: ${mode}`, () => {
+      const f = fixture();
+      f.request();
+      recordCurrentCiSnapshot(f.repositories, f.repositoryId, 7, headSha, "FAILED");
+      f.confirmHead();
+      const deferred = f.repositories.captureDeferredDashboardHeadRead(f.repositoryId, 7)!;
+      const generation = f.repositories.captureDashboardHeadRead(f.repositoryId, 7);
+      const confirm = () => f.repositories.commitDashboardHeadRead(f.repositoryId, 7, generation, headSha);
+      if (mode === "earlier confirmation") expect(confirm()).toBeTrue();
+      expect(f.card()?.kind).toBe("CI_BLOCKED");
+      f.repositories.settleDeferredDashboardHeadRead(deferred, "c".repeat(40));
+      if (mode !== "earlier confirmation") expect(f.card()?.kind).not.toBe("CI_BLOCKED");
+      if (mode === "later confirmation") expect(confirm()).toBeTrue();
+      if (mode !== "inconclusive") expect(f.card()?.kind).toBe("CI_BLOCKED");
+    });
+  }
+
   test("a stale WAL projection cannot revive a deferred moved-head settlement", () => {
     const directory = mkdtempSync(join(tmpdir(), "parang-deferred-stale-"));
     temporaryDirectories.push(directory);

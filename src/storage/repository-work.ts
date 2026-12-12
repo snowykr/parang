@@ -1164,6 +1164,7 @@ interface DeferredDashboardHeadRead {
   readonly repositoryId: string;
   readonly pullRequestNumber: number;
   readonly capturedGeneration: number;
+  readonly confirmationId: string | null;
   readonly readOrder: number;
   readonly nonce: string;
   readonly revision: number;
@@ -1199,6 +1200,8 @@ export class RepositoryWork extends RepositoryLifecycle {
       this.database.sqlite
         .query<DeferredDashboardHeadRead, [string, number]>(`SELECT h.repository_id AS repositoryId,
         h.pull_request_number AS pullRequestNumber, h.captured_generation AS capturedGeneration,
+        CASE WHEN h.confirmed_at IS NOT NULL AND h.committed_generation=h.generation
+          THEN h.confirmation_id ELSE NULL END AS confirmationId,
         h.deferred_read_order AS readOrder, h.fence_nonce AS nonce, r.management_revision AS revision
         FROM dashboard_current_heads h JOIN repositories r ON r.id=h.repository_id
         WHERE h.repository_id=? AND h.pull_request_number=? AND r.managed=1 AND h.fence_nonce IS NOT NULL`)
@@ -1214,21 +1217,22 @@ export class RepositoryWork extends RepositoryLifecycle {
     return { ...snapshot, readOrder: lastDeferredReadOrder };
   }
 
-  /** Never confirm. An older ordinary GET can settle mid-read, but a newer capture supersedes this observation. */
+  /** Never confirm. A newer capture permits only revocation of the exact confirmation observed at capture. */
   settleDeferredDashboardHeadRead(
     snapshot: DeferredDashboardHeadRead,
     observedHeadSha: string,
     evidence: "settle" | "revoke-only" = "settle",
   ): boolean {
-    const { repositoryId, pullRequestNumber, capturedGeneration, readOrder, nonce, revision } = snapshot;
+    const { repositoryId, pullRequestNumber, capturedGeneration, confirmationId, readOrder, nonce, revision } =
+      snapshot;
     if (
       !/^[0-9a-f]{40}$/i.test(observedHeadSha) ||
       readDashboardHeadFence(this.database, repositoryId, pullRequestNumber) !== nonce
     )
       return false;
     return (
-      this.database.tryWithoutBusyWait(
-        () =>
+      this.database.tryWithoutBusyWait(() => {
+        const settled =
           this.database.sqlite
             .query(`UPDATE dashboard_current_heads SET
       generation=generation+1, settled_generation=captured_generation, deferred_read_order=?5,
@@ -1249,8 +1253,34 @@ export class RepositoryWork extends RepositoryLifecycle {
               nonce,
               revision,
               evidence === "revoke-only" ? 1 : 0,
-            ) !== null,
-      ) ?? false
+            ) !== null;
+        if (settled || confirmationId === null) return settled;
+        // Do not settle or fence the newer GET: it may still successfully confirm.
+        // An immutable ID prevents an older observation from revoking its replacement.
+        return (
+          this.database.sqlite
+            .query(`UPDATE dashboard_current_heads SET
+      confirmed_at=CASE WHEN lower(head_sha)<>lower(?1) THEN NULL ELSE confirmed_at END,
+      committed_generation=CASE WHEN lower(head_sha)<>lower(?1) THEN -1 ELSE committed_generation END,
+      deferred_read_order=?5
+      WHERE repository_id=?2 AND pull_request_number=?3 AND captured_generation>?4 AND deferred_read_order<?5
+      AND confirmation_id=?8 AND confirmed_at IS NOT NULL AND committed_generation=generation
+      AND (?9=0 OR lower(head_sha)<>lower(?1)) AND fence_nonce=?6 AND EXISTS (
+        SELECT 1 FROM repositories WHERE id=?2 AND managed=1 AND management_revision=?7)
+      RETURNING generation`)
+            .get(
+              observedHeadSha,
+              repositoryId,
+              pullRequestNumber,
+              capturedGeneration,
+              readOrder,
+              nonce,
+              revision,
+              confirmationId,
+              evidence === "revoke-only" ? 1 : 0,
+            ) !== null
+        );
+      }) ?? false
     );
   }
 
