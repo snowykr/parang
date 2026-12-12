@@ -4374,6 +4374,7 @@ CREATE TABLE dashboard_current_heads (
   committed_generation INTEGER NOT NULL DEFAULT 0,
   captured_generation INTEGER NOT NULL DEFAULT 0,
   settled_generation INTEGER NOT NULL DEFAULT 0,
+  deferred_read_order INTEGER NOT NULL DEFAULT 0,
   head_sha TEXT,
   confirmed_at TEXT,
   confirmation_id TEXT,

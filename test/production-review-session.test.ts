@@ -12094,7 +12094,14 @@ test("a review process that refuses its configuration fails at once instead of r
   }
 }, 60_000);
 
-for (const scenario of ["accepted", "denied", "superseded", "capture unavailable"] as const)
+for (const scenario of [
+  "accepted",
+  "denied",
+  "superseded",
+  "capture unavailable",
+  "retained assignment",
+  "assignment stale",
+] as const)
   test(`deferred synchronize head read preserves display authority when ${scenario}`, async () => {
     const database = new ParangDatabase(":memory:");
     const reached = Promise.withResolvers<void>();
@@ -12126,10 +12133,16 @@ for (const scenario of ["accepted", "denied", "superseded", "capture unavailable
       const before = row();
       if (scenario === "capture unavailable")
         spyOn(repositories, "captureDeferredDashboardHeadRead").mockReturnValue(undefined);
+      const assigned = scenario === "retained assignment" || scenario === "assignment stale";
+      let reads = 0;
       const gateway = nativeGateway({
         verifyUser: async () => ({ login: "reviewer" }),
-        listOpenPullRequests: async () => [],
+        listOpenPullRequests: async () =>
+          assigned ? [{ number: 7, headSha, baseSha, requestedReviewers: ["reviewer"] }] : [],
+        getPullRequestReviewRequests: async () => [{ login: "reviewer", requestedAt }],
+        getPullRequestReviews: async () => [],
         getPullRequest: async () => {
+          if (assigned && ++reads === 1) return { ...pullRequest, requestedReviewers: ["reviewer"] };
           reached.resolve();
           await release.promise;
           return { ...pullRequest, headRefOid: "b".repeat(40) };
@@ -12157,17 +12170,30 @@ for (const scenario of ["accepted", "denied", "superseded", "capture unavailable
         database.sqlite
           .query("UPDATE webhook_deliveries SET claim_token = ? WHERE delivery_id = ?")
           .run("successor", `deferred-head-${scenario}`);
+      if (scenario === "assignment stale") repositories.advanceAssignmentMutationGeneration(repository.id, 7);
       if (scenario === "superseded") {
         const newer = repositories.captureDashboardHeadRead(repository.id, 7);
         expect(repositories.commitDashboardHeadRead(repository.id, 7, newer, headSha)).toBeTrue();
       }
       const priorSettlement = row();
+      const requestBefore = repositories.listOpenReviewRequests(repository.id);
+      const ciBefore = database.sqlite.query("SELECT * FROM ci_snapshots").all();
+      const jobsBefore = database.sqlite.query("SELECT * FROM review_jobs").all();
       release.resolve();
       if (scenario === "denied") await expect(handler).rejects.toThrow();
       else await handler;
-      if (scenario === "accepted") {
+      if (scenario === "accepted" || assigned) {
         expect(row()).toMatchObject({ head_sha: headSha, confirmed_at: null });
         expect(card()?.kind).not.toBe("CI_BLOCKED");
+        expect(database.sqlite.query("SELECT * FROM ci_snapshots").all()).toEqual(ciBefore);
+        expect(database.sqlite.query("SELECT * FROM review_jobs").all()).toEqual(jobsBefore);
+        if (scenario === "assignment stale")
+          expect(repositories.listOpenReviewRequests(repository.id)).toEqual(requestBefore);
+        expect(
+          database.sqlite
+            .query("SELECT state FROM webhook_deliveries WHERE delivery_id = ?")
+            .get(`deferred-head-${scenario}`),
+        ).toEqual({ state: "PROCESSED" });
       } else {
         expect(row()).toEqual(priorSettlement);
         expect(card()).toMatchObject({ kind: "CI_BLOCKED", headSha });

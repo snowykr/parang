@@ -490,6 +490,44 @@ test.each([
   }
 });
 
+test("deferred display revocation follows read start across independently accepted claims", () => {
+  const { database, repositories } = fixture();
+  try {
+    const capture = () => repositories.captureDashboardHeadRead(repository.id, 620);
+    const confirm = (generation = capture()) =>
+      expect(repositories.commitDashboardHeadRead(repository.id, 620, generation, head("a"))).toBeTrue();
+    const snapshot = () => repositories.captureDeferredDashboardHeadRead(repository.id, 620)!;
+    const confirmed = () =>
+      database.sqlite
+        .query(
+          "SELECT 1 FROM dashboard_current_heads WHERE repository_id=? AND pull_request_number=620 AND confirmed_at IS NOT NULL AND committed_generation=generation",
+        )
+        .get(repository.id) !== null;
+    confirm();
+    const older = snapshot();
+    const newer = snapshot();
+    expect(repositories.settleDeferredDashboardHeadRead(older, head("a"))).toBeTrue();
+    expect(repositories.settleDeferredDashboardHeadRead(newer, head("b"))).toBeTrue();
+    expect(confirmed()).toBeFalse();
+    confirm();
+    const stale = snapshot();
+    expect(repositories.settleDeferredDashboardHeadRead(snapshot(), head("a"))).toBeTrue();
+    expect(repositories.settleDeferredDashboardHeadRead(stale, head("b"))).toBeFalse();
+    expect(confirmed()).toBeTrue();
+    const earlierGet = capture();
+    const mismatch = snapshot();
+    confirm(earlierGet);
+    expect(repositories.settleDeferredDashboardHeadRead(mismatch, head("b"))).toBeTrue();
+    expect(confirmed()).toBeFalse();
+    const beforeLaterGet = snapshot();
+    confirm();
+    expect(repositories.settleDeferredDashboardHeadRead(beforeLaterGet, head("b"))).toBeFalse();
+    expect(confirmed()).toBeTrue();
+  } finally {
+    database.close();
+  }
+});
+
 test("same-head CI readiness requires the policy that evaluated the observation", () => {
   const { database, repositories } = fixture();
   try {

@@ -1,4 +1,3 @@
-import { Database } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
 import { linkSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -24,47 +23,13 @@ function location(database: ParangDatabase, repositoryId: string, pullRequestNum
   return { key, directory, path: join(directory, key), databasePath: main.file };
 }
 
-// A separate connection is essential: the caller may hold a WAL snapshot that
-// predates both a replacement confirmation and the marker cleanup.
-function currentConfirmation(
-  databasePath: string,
+// The independent connection avoids the caller's potentially stale WAL snapshot.
+function pruneMarkers(
+  database: ParangDatabase,
+  target: ReturnType<typeof location>,
   repositoryId: string,
   pullRequestNumber: number,
-  existing?: Database | null,
-): string | null {
-  if (existing === null) throw new Error("Unable to open fresh dashboard confirmation reader");
-  const connection = existing ?? new Database(databasePath, { readonly: true, strict: true });
-  try {
-    return (
-      connection
-        .query<{ confirmation_id: string | null }, [string, number]>(
-          "SELECT confirmation_id FROM dashboard_current_heads WHERE repository_id = ? AND pull_request_number = ?",
-        )
-        .get(repositoryId, pullRequestNumber)?.confirmation_id ?? null
-    );
-  } finally {
-    if (!existing) connection.close();
-  }
-}
-
-// Reuse one connection for a projection, but never hold a read transaction:
-// every confirmation check must see a fresh committed SQLite snapshot.
-export function withDashboardHeadFenceReader<T>(database: ParangDatabase, read: (reader: Database | null) => T): T {
-  let reader: Database | null = null;
-  try {
-    const path = location(database, "", 0).databasePath;
-    if (path) reader = new Database(path, { readonly: true, strict: true });
-  } catch {
-    // A missing reader makes file-backed confirmation checks fail closed.
-  }
-  try {
-    return read(reader);
-  } finally {
-    reader?.close();
-  }
-}
-
-function pruneMarkers(target: ReturnType<typeof location>, repositoryId: string, pullRequestNumber: number): void {
+): void {
   if (!target.directory || !target.databasePath) return;
   try {
     // List first: an ID in this list must already have been committed before
@@ -74,7 +39,7 @@ function pruneMarkers(target: ReturnType<typeof location>, repositoryId: string,
       (name) => name.startsWith(prefix) && /^[a-f0-9]{32}$/.test(name.slice(prefix.length)),
     );
     if (!names.length) return;
-    const current = currentConfirmation(target.databasePath, repositoryId, pullRequestNumber);
+    const current = database.currentDashboardConfirmation(target.databasePath, repositoryId, pullRequestNumber);
     for (const name of names) {
       if (name.slice(prefix.length) !== current) {
         try {
@@ -104,13 +69,16 @@ export function revokeDashboardConfirmation(
     if (target.path && target.databasePath) {
       // Never create a marker for an uncommitted confirmation: cleaners only
       // retain the ID visible on a fresh connection.
-      if (currentConfirmation(target.databasePath, repositoryId, pullRequestNumber) !== confirmationId) return false;
+      if (
+        database.currentDashboardConfirmation(target.databasePath, repositoryId, pullRequestNumber) !== confirmationId
+      )
+        return false;
       try {
         writeFileSync(`${target.path}.${confirmationId}`, "", { flag: "wx", mode: 0o600 });
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
       }
-      pruneMarkers(target, repositoryId, pullRequestNumber);
+      pruneMarkers(database, target, repositoryId, pullRequestNumber);
     } else memoryFences.get(database)?.set(confirmationId, "revoked");
     return true;
   } catch {
@@ -123,7 +91,6 @@ export function readDashboardHeadFence(
   repositoryId: string,
   pullRequestNumber: number,
   confirmationId?: string,
-  freshReader?: Database | null,
 ): string | undefined {
   try {
     const target = location(database, repositoryId, pullRequestNumber);
@@ -140,7 +107,7 @@ export function readDashboardHeadFence(
     if (
       confirmationId !== undefined &&
       (!target.databasePath ||
-        currentConfirmation(target.databasePath, repositoryId, pullRequestNumber, freshReader) !== confirmationId)
+        database.currentDashboardConfirmation(target.databasePath, repositoryId, pullRequestNumber) !== confirmationId)
     )
       return undefined;
     const value = readFileSync(target.path, "utf8");
@@ -178,7 +145,7 @@ export function writeDashboardHeadFence(
   let temporary: string | undefined;
   try {
     const target = location(database, repositoryId, pullRequestNumber);
-    pruneMarkers(target, repositoryId, pullRequestNumber);
+    pruneMarkers(database, target, repositoryId, pullRequestNumber);
     const current = readDashboardHeadFence(database, repositoryId, pullRequestNumber);
     if (current) return current;
     const nonce = randomUUID();

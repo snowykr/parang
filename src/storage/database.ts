@@ -26,6 +26,7 @@ export class DatabaseSchemaError extends Error {
 export class ParangDatabase {
   readonly sqlite: Database;
   private transactionDepth = 0;
+  private dashboardConfirmationReader: Database | null | undefined;
 
   /**
    * Opens the deployment's database as the daemon and the review worker share
@@ -327,7 +328,31 @@ export class ParangDatabase {
     }
   }
 
+  /** Read through an independent autocommit connection, never the owner's WAL snapshot. */
+  currentDashboardConfirmation(path: string, repositoryId: string, pullRequestNumber: number): string | null {
+    if (this.dashboardConfirmationReader === undefined) {
+      // A failed open disables this optional cache until the owner is reopened.
+      this.dashboardConfirmationReader = null;
+      this.dashboardConfirmationReader = new Database(path, { readonly: true, strict: true });
+    }
+    const reader = this.dashboardConfirmationReader;
+    if (!reader) throw new Error("Dashboard confirmation reader unavailable");
+    return (
+      reader
+        .query<{ confirmation_id: string | null }, [string, number]>(
+          `SELECT confirmation_id FROM dashboard_current_heads
+           WHERE repository_id = ? AND pull_request_number = ?
+             AND confirmed_at IS NOT NULL AND committed_generation = generation`,
+        )
+        .get(repositoryId, pullRequestNumber)?.confirmation_id ?? null
+    );
+  }
+
   close(): void {
-    this.sqlite.close();
+    try {
+      this.dashboardConfirmationReader?.close();
+    } finally {
+      this.sqlite.close();
+    }
   }
 }

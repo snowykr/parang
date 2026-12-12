@@ -1,4 +1,3 @@
-import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import { policyReviewConfigId } from "../cli/policy-identity.js";
 import { ROLLBACK_CANCEL_CODE } from "../cli/update/live-db.js";
@@ -20,7 +19,6 @@ import {
   discardDashboardHeadFence,
   readDashboardHeadFence,
   revokeDashboardConfirmation,
-  withDashboardHeadFenceReader,
   writeDashboardHeadFence,
 } from "./dashboard-head-fence.js";
 import {
@@ -1157,12 +1155,16 @@ export function autoSelfReviewCoverageSql(identity: {
   ))`;
 }
 
+// Deferred reads cannot reserve a SQLite generation until the delivery is accepted.
+// Order concurrent observations locally, using a shared time origin for separate
+// controller processes. A committed watermark is a lower bound after a restart.
+let lastDeferredReadOrder = 0;
+
 interface DeferredDashboardHeadRead {
   readonly repositoryId: string;
   readonly pullRequestNumber: number;
-  readonly generation: number;
-  readonly settledGeneration: number;
-  readonly confirmationId: string | null;
+  readonly capturedGeneration: number;
+  readonly readOrder: number;
   readonly nonce: string;
   readonly revision: number;
 }
@@ -1196,21 +1198,25 @@ export class RepositoryWork extends RepositoryLifecycle {
     const snapshot = this.database.tryWithoutBusyWait(() =>
       this.database.sqlite
         .query<DeferredDashboardHeadRead, [string, number]>(`SELECT h.repository_id AS repositoryId,
-        h.pull_request_number AS pullRequestNumber, h.generation, h.settled_generation AS settledGeneration,
-        h.confirmation_id AS confirmationId, h.fence_nonce AS nonce, r.management_revision AS revision
+        h.pull_request_number AS pullRequestNumber, h.captured_generation AS capturedGeneration,
+        h.deferred_read_order AS readOrder, h.fence_nonce AS nonce, r.management_revision AS revision
         FROM dashboard_current_heads h JOIN repositories r ON r.id=h.repository_id
         WHERE h.repository_id=? AND h.pull_request_number=? AND r.managed=1 AND h.fence_nonce IS NOT NULL`)
         .get(repositoryId, pullRequestNumber),
     );
-    return snapshot && readDashboardHeadFence(this.database, repositoryId, pullRequestNumber) === snapshot.nonce
-      ? snapshot
-      : undefined;
+    if (!snapshot || readDashboardHeadFence(this.database, repositoryId, pullRequestNumber) !== snapshot.nonce)
+      return undefined;
+    lastDeferredReadOrder = Math.max(
+      lastDeferredReadOrder + 1,
+      snapshot.readOrder + 1,
+      Math.floor((performance.timeOrigin + performance.now()) * 1000),
+    );
+    return { ...snapshot, readOrder: lastDeferredReadOrder };
   }
 
-  /** Accepted observations can retire, never confirm. The first settlement of a shared snapshot wins. */
+  /** Never confirm. An older ordinary GET can settle mid-read, but a newer capture supersedes this observation. */
   settleDeferredDashboardHeadRead(snapshot: DeferredDashboardHeadRead, observedHeadSha: string): boolean {
-    const { repositoryId, pullRequestNumber, generation, settledGeneration, confirmationId, nonce, revision } =
-      snapshot;
+    const { repositoryId, pullRequestNumber, capturedGeneration, readOrder, nonce, revision } = snapshot;
     if (
       !/^[0-9a-f]{40}$/i.test(observedHeadSha) ||
       readDashboardHeadFence(this.database, repositoryId, pullRequestNumber) !== nonce
@@ -1221,24 +1227,16 @@ export class RepositoryWork extends RepositoryLifecycle {
         () =>
           this.database.sqlite
             .query(`UPDATE dashboard_current_heads SET
-      generation=generation+1, settled_generation=captured_generation,
+      generation=generation+1, settled_generation=captured_generation, deferred_read_order=?5,
       committed_generation=CASE WHEN committed_generation=generation AND lower(head_sha)=lower(?1)
         THEN generation+1 ELSE -1 END,
       confirmed_at=CASE WHEN lower(head_sha)=lower(?1) THEN confirmed_at ELSE NULL END
-      WHERE repository_id=?2 AND pull_request_number=?3 AND generation=?4 AND settled_generation=?5
-      AND confirmation_id IS ?6 AND fence_nonce=?7 AND EXISTS (
-        SELECT 1 FROM repositories WHERE id=?2 AND managed=1 AND management_revision=?8)
+      WHERE repository_id=?2 AND pull_request_number=?3 AND captured_generation=?4 AND deferred_read_order < ?5
+      AND fence_nonce=?6 AND EXISTS (
+        SELECT 1 FROM repositories WHERE id=?2 AND managed=1 AND management_revision=?7)
       RETURNING generation`)
-            .get(
-              observedHeadSha,
-              repositoryId,
-              pullRequestNumber,
-              generation,
-              settledGeneration,
-              confirmationId,
-              nonce,
-              revision,
-            ) !== null,
+            .get(observedHeadSha, repositoryId, pullRequestNumber, capturedGeneration, readOrder, nonce, revision) !==
+          null,
       ) ?? false
     );
   }
@@ -2964,26 +2962,6 @@ export class RepositoryWork extends RepositoryLifecycle {
     terminalExactHeadKeys: ReadonlySet<string>,
     includeMergeability: boolean,
   ): readonly DashboardCard[] {
-    return withDashboardHeadFenceReader(this.database, (fenceReader) =>
-      this.dashboardCardsWithFence(requests, completedReviews, terminalExactHeadKeys, includeMergeability, fenceReader),
-    );
-  }
-
-  private dashboardCardsWithFence(
-    requests: readonly DashboardRequestRow[],
-    completedReviews: readonly {
-      readonly repositoryId: string;
-      readonly pullRequestNumber: number;
-      readonly pullRequestUrl: string;
-      readonly headSha: string;
-      readonly reviewState: CompletedReviewState;
-      readonly submittedAt: string;
-      readonly tag?: "MERGED WITHOUT FIX";
-    }[],
-    terminalExactHeadKeys: ReadonlySet<string>,
-    includeMergeability: boolean,
-    fenceReader: Database | null,
-  ): readonly DashboardCard[] {
     const terminalPullRequestKeys = new Set(
       [...terminalExactHeadKeys].map((key) => key.slice(0, key.lastIndexOf(":"))),
     );
@@ -3229,9 +3207,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         )
         .get(repositoryId, number);
       const evidence =
-        row &&
-        readDashboardHeadFence(this.database, repositoryId, number, row.confirmation_id, fenceReader) ===
-          row.fence_nonce
+        row && readDashboardHeadFence(this.database, repositoryId, number, row.confirmation_id) === row.fence_nonce
           ? {
               sha: row.head_sha,
               freshForCi: displayEvidenceFresh(

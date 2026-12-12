@@ -610,6 +610,7 @@ async function createProductionRoleRuntime(
     deferEffect?: (effect: () => void) => void,
     skipHeadPersistence = false,
     deferSuccessEffect?: (effect: () => void) => void,
+    deferHeadEffect?: (effect: () => void) => void,
   ): Promise<CoherentPullRequestObservation & { readonly mergeabilityObservedAt?: string }> => {
     const assertManagement = () => {
       if (managementCurrent && !managementCurrent()) throw new RepositoryPausedError(repository.id);
@@ -647,8 +648,8 @@ async function createProductionRoleRuntime(
           managementCurrent,
           skipHeadPersistence,
           false,
-          deferSuccessEffect,
-          deferEffect,
+          deferHeadEffect ?? deferSuccessEffect,
+          deferHeadEffect ?? deferEffect,
         );
       }
       // Hermetic gateway seams may not expose the concrete helper. Preserve its
@@ -699,8 +700,8 @@ async function createProductionRoleRuntime(
         managementCurrent,
         skipHeadPersistence,
         false,
-        deferSuccessEffect,
-        deferEffect,
+        deferHeadEffect ?? deferSuccessEffect,
+        deferHeadEffect ?? deferEffect,
       );
     } catch (error) {
       const fence = () => {
@@ -1048,6 +1049,7 @@ async function createProductionRoleRuntime(
     deferCoverage = false,
     deferEffect?: (effect: () => void) => void,
     deferFailureEffect?: (effect: () => void) => void,
+    deferHeadEffect?: (effect: () => void) => void,
   ): Promise<AutomaticEligibility> => {
     if (!managementCurrent()) return notRequested;
     if (!readGateway.listOpenPullRequests)
@@ -1112,6 +1114,7 @@ async function createProductionRoleRuntime(
       deferFailureEffect ?? deferEffect,
       deferEffect !== undefined,
       deferEffect,
+      deferHeadEffect,
     );
     if (baseSha !== undefined && coherent.pullRequest.baseRefOid.toLowerCase() !== baseSha.toLowerCase())
       return notRequested;
@@ -1135,6 +1138,7 @@ async function createProductionRoleRuntime(
       readonly deferCoverage?: boolean;
       readonly deferEffect?: (effect: () => void) => void;
       readonly deferFailureEffect?: (effect: () => void) => void;
+      readonly deferHeadEffect?: (effect: () => void) => void;
     },
   ) =>
     freshReviewRequestAuthority(
@@ -1147,6 +1151,7 @@ async function createProductionRoleRuntime(
       options?.deferCoverage,
       options?.deferEffect,
       options?.deferFailureEffect,
+      options?.deferHeadEffect,
     );
   const observationAuthority = async (
     readGateway: GhGateway,
@@ -1921,6 +1926,7 @@ async function createProductionRoleRuntime(
       readOnly = false,
       deferEffect,
       deferFailureEffect,
+      deferHeadEffect,
       managementCurrent = captureManagement(repository.id),
     }: CiReadOptions & { readGateway?: GhGateway; managementCurrent?: () => boolean } = {},
   ): Promise<CiObservation | undefined> => {
@@ -1952,8 +1958,8 @@ async function createProductionRoleRuntime(
         managementCurrent,
         readOnly || deferEffect !== undefined,
         false,
-        deferEffect,
-        deferFailureEffect,
+        deferHeadEffect ?? deferEffect,
+        deferHeadEffect ?? deferFailureEffect,
       );
       if (!managementCurrent()) return undefined;
       readBase = pr.baseRefOid;
@@ -2003,6 +2009,7 @@ async function createProductionRoleRuntime(
         deferFailureEffect ?? deferEffect,
         readOnly || deferEffect !== undefined,
         deferEffect,
+        deferHeadEffect,
       );
       if (!managementCurrent()) return undefined;
       const checks = coherent.checks.filter((check) => !isNeedsHuman(check));

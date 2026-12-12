@@ -431,6 +431,64 @@ describe("waiting mergeability immutable migration and read-only capture", () =>
 });
 
 describe("dashboard head confirmation freshness and generations", () => {
+  test("a stale WAL projection cannot revive a deferred moved-head settlement", () => {
+    const directory = mkdtempSync(join(tmpdir(), "parang-deferred-stale-"));
+    temporaryDirectories.push(directory);
+    const path = join(directory, "state.sqlite");
+    const f = fixture({ databasePath: path });
+    f.request();
+    recordCurrentCiSnapshot(f.repositories, f.repositoryId, 7, headSha, "FAILED");
+    f.confirmHead();
+    const prior = f.database.sqlite
+      .query<{ confirmation_id: string }, []>(
+        "SELECT confirmation_id FROM dashboard_current_heads WHERE pull_request_number = 7",
+      )
+      .get()!;
+    const deferred = f.repositories.captureDeferredDashboardHeadRead(f.repositoryId, 7)!;
+    const reader = new ParangDatabase(path);
+    databases.push(reader);
+    const staleRepositories = new Repositories(reader);
+    reader.sqlite.exec("BEGIN");
+    const card = () => staleRepositories.dashboardStatus().cards.find((candidate) => candidate.pullRequestNumber === 7);
+    expect(card()).toMatchObject({ kind: "CI_BLOCKED", lane: "Inactive" });
+    expect(f.repositories.settleDeferredDashboardHeadRead(deferred, "c".repeat(40))).toBeTrue();
+    const row = f.database.sqlite
+      .query<{ confirmation_id: string; confirmed_at: string | null }, []>(
+        "SELECT confirmation_id, confirmed_at FROM dashboard_current_heads WHERE pull_request_number = 7",
+      )
+      .get()!;
+    expect(row.confirmation_id).toBe(prior.confirmation_id);
+    expect(row.confirmed_at).toBeNull();
+    expect(card()?.kind).not.toBe("CI_BLOCKED");
+    reader.sqlite.exec("ROLLBACK");
+  });
+
+  test("fresh confirmation reads reuse one lazy connection and close it with the owner", () => {
+    const directory = mkdtempSync(join(tmpdir(), "parang-head-reader-"));
+    temporaryDirectories.push(directory);
+    const path = join(directory, "state.sqlite");
+    const f = fixture({ databasePath: path });
+    const owner = new ParangDatabase(path);
+    const internals = owner as unknown as { dashboardConfirmationReader?: import("bun:sqlite").Database };
+    expect(internals.dashboardConfirmationReader).toBeUndefined();
+    f.request();
+    f.confirmHead();
+    const row = f.database.sqlite
+      .query<{ confirmation_id: string; fence_nonce: string }, []>(
+        "SELECT confirmation_id, fence_nonce FROM dashboard_current_heads WHERE pull_request_number = 7",
+      )
+      .get()!;
+    expect(readDashboardHeadFence(owner, f.repositoryId, 7, row.confirmation_id)).toBe(row.fence_nonce);
+    const connection = internals.dashboardConfirmationReader!;
+    expect(connection).toBeDefined();
+    for (let i = 0; i < 20; i++) {
+      expect(readDashboardHeadFence(owner, f.repositoryId, 7, row.confirmation_id)).toBe(row.fence_nonce);
+      expect(internals.dashboardConfirmationReader).toBe(connection);
+    }
+    owner.close();
+    expect(() => connection.query("SELECT 1").get()).toThrow();
+  });
+
   test("contention markers are pruned without reviving a stale WAL reader or revoking a replacement", () => {
     const directory = mkdtempSync(join(tmpdir(), "parang-head-markers-"));
     temporaryDirectories.push(directory);
@@ -440,9 +498,14 @@ describe("dashboard head confirmation freshness and generations", () => {
     const writer = new ParangDatabase(path);
     databases.push(reader, writer);
     f.request();
+    recordCurrentCiSnapshot(f.repositories, f.repositoryId, 7, headSha, "FAILED");
     f.confirmHead();
+    const staleRepositories = new Repositories(reader);
+    const projection = (store: Repositories) =>
+      store.dashboardStatus().cards.find((card) => card.pullRequestNumber === 7);
     const moved = f.repositories.captureDashboardHeadRead(f.repositoryId, 7);
     reader.sqlite.exec("BEGIN");
+    expect(projection(staleRepositories)?.kind).toBe("CI_BLOCKED");
     const stale = reader.sqlite
       .query<{ confirmation_id: string; fence_nonce: string }, []>(
         "SELECT confirmation_id, fence_nonce FROM dashboard_current_heads WHERE pull_request_number = 7",
@@ -468,6 +531,9 @@ describe("dashboard head confirmation freshness and generations", () => {
     writeFileSync(join(directory, fenceDirectory, `${key}.${stale.confirmation_id}`), "");
     // A subsequent capture removes the obsolete marker while the old snapshot remains open.
     f.repositories.captureDashboardHeadRead(f.repositoryId, 7);
+    expect(readdirSync(join(directory, fenceDirectory))).not.toContain(`${key}.${stale.confirmation_id}`);
+    expect(projection(staleRepositories)?.kind).not.toBe("CI_BLOCKED");
+    expect(projection(f.repositories)?.kind).toBe("CI_BLOCKED");
     expect(readDashboardHeadFence(reader, f.repositoryId, 7, stale.confirmation_id)).toBeUndefined();
     expect(readDashboardHeadFence(f.database, f.repositoryId, 7, current.confirmation_id)).toBe(current.fence_nonce);
     for (let i = 0; i < 10; i++) {

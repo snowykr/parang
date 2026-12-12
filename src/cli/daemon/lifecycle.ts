@@ -141,6 +141,8 @@ export interface CiReadOptions {
   /** Buffer effects until the caller's delivery authority is transactionally verified. */
   readonly deferEffect?: (effect: () => void) => void;
   readonly deferFailureEffect?: (effect: () => void) => void;
+  /** Buffer authenticated head observations independently of admission effects. */
+  readonly deferHeadEffect?: (effect: () => void) => void;
 }
 
 /** What the control-plane lifecycle uses; review execution has its own `ReviewWorkerRuntime`. */
@@ -241,6 +243,7 @@ export interface ControlPlaneRuntime {
       readonly deferCoverage?: boolean;
       readonly deferEffect?: (effect: () => void) => void;
       readonly deferFailureEffect?: (effect: () => void) => void;
+      readonly deferHeadEffect?: (effect: () => void) => void;
     },
   ) => Promise<AutomaticReviewEligibility>;
   /** Reconciles controller work and worktrees after GitHub reports a closed PR. */
@@ -1609,13 +1612,23 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
             return;
           }
           webhookAuthority = { id: repository.id, revision: repository.managementRevision };
-          const guardPending = (apply: () => void) => {
+          const pendingHeadEffects: Array<() => void> = [];
+          const deferPendingHeadEffect = (effect: () => void) => {
+            pendingHeadEffects.push(effect);
+          };
+          const applyPendingHeads = () => {
+            for (const effect of pendingHeadEffects.splice(0)) effect();
+          };
+          const guardPending = (apply?: () => void) => {
             const result = repositories.withLiveWebhookClaim(
               webhook.deliveryId,
               claimToken,
               repository.id,
               repository.managementRevision,
-              apply,
+              () => {
+                applyPendingHeads();
+                apply?.();
+              },
             );
             if (!result.applied) throw new Error("Webhook admission authority is no longer current");
           };
@@ -1658,6 +1671,7 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                     deferCoverage: true,
                     deferEffect: deferPendingEffect,
                     deferFailureEffect: deferPendingFailureEffect,
+                    deferHeadEffect: deferPendingHeadEffect,
                   },
                 );
             if (check?.deferredCoverage)
@@ -1716,6 +1730,7 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                   readOnly: true,
                   deferEffect: deferPendingEffect,
                   deferFailureEffect: deferPendingFailureEffect,
+                  deferHeadEffect: deferPendingHeadEffect,
                 },
               );
               const afterRefresh = repositories.getEnabledRepository(repository.id);
@@ -1728,6 +1743,9 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                 repositories.markWebhookProcessed(webhook.deliveryId, claimToken);
                 return;
               }
+              // Display evidence is independent of request/CI admission, but
+              // still requires the live delivery and management transaction.
+              if (pendingHeadEffects.length && (refreshed || invalidate)) guardPending();
               if (!refreshed && !invalidate)
                 guardPending(() => {
                   if (!requestStillCurrent()) return;
@@ -1754,6 +1772,7 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                             deferCoverage: true,
                             deferEffect: deferPendingEffect,
                             deferFailureEffect: deferPendingFailureEffect,
+                            deferHeadEffect: deferPendingHeadEffect,
                           },
                         );
                   if (revalidated?.deferredCoverage)
@@ -1924,6 +1943,7 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
               repository.id,
               repository.managementRevision,
               () => {
+                applyPendingHeads();
                 for (const effect of pendingFailureEffects.splice(0)) effect();
               },
             );
