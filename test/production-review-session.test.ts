@@ -9924,6 +9924,7 @@ for (const outcome of [
   "abort-partial",
   "abort-result",
   "shutdown-result",
+  "shutdown-no-operation",
   "abort-distinct-error",
   "abort-distinct-error-no-operation",
   "abort-distinct-error-late-confirmation",
@@ -9992,9 +9993,10 @@ for (const outcome of [
         const original = enqueue(firstHead);
         const realGateway =
           outcome === "abort-partial" ||
+          outcome === "shutdown-no-operation" ||
           outcome.startsWith("abort-distinct-error") ||
           outcome.startsWith("abort-overflow");
-        const abortModel = outcome.startsWith("abort-") || outcome === "shutdown-result";
+        const abortModel = outcome.startsWith("abort-") || outcome === "shutdown-result" || outcome === "shutdown-no-operation";
         const modelReady = join(root, "model-ready");
         let sessionStarts = 0;
         let heldPreflight = false;
@@ -10075,7 +10077,7 @@ for (const outcome of [
               args: [
                 "-e",
                 abortModel
-                  ? `await Bun.stdin.text(); ${outcome === "abort-result" || outcome === "shutdown-result" ? `const { sendReviewTerminalAnalysis } = await import(${JSON.stringify(new URL("../src/runtime/review-terminal-handoff.ts", import.meta.url).href)}); await sendReviewTerminalAnalysis(process.env.PARANG_REVIEW_TERMINAL_SOCKET, ${JSON.stringify(output)});` : ""} ${outcome === "abort-partial" ? 'process.stdout.write("partial");' : ""} const fs = require("node:fs"); fs.writeFileSync(${JSON.stringify(modelReady)}, "ready"); ${outcome.startsWith("abort-distinct-error") || outcome.startsWith("abort-overflow") || outcome === "abort-nonzero-empty" ? `while (!fs.existsSync(${JSON.stringify(join(root, "model-release"))})) await Bun.sleep(5); ${outcome === "abort-nonzero-empty" ? "process.exit(1);" : outcome.startsWith("abort-overflow") ? 'process.stdout.write("x".repeat(70000));' : ""}` : "setInterval(() => {}, 1000);"}`
+                  ? `await Bun.stdin.text(); if (!process.env.PARANG_REVIEW_TERMINAL_SOCKET) throw new Error("missing production terminal socket"); ${outcome === "abort-result" || outcome === "shutdown-result" ? `const { sendReviewTerminalAnalysis } = await import(${JSON.stringify(new URL("../src/runtime/review-terminal-handoff.ts", import.meta.url).href)}); await sendReviewTerminalAnalysis(process.env.PARANG_REVIEW_TERMINAL_SOCKET, ${JSON.stringify(output)});` : ""} ${outcome === "abort-partial" ? 'process.stdout.write("partial");' : ""} const fs = require("node:fs"); fs.writeFileSync(${JSON.stringify(modelReady)}, "ready"); ${outcome.startsWith("abort-distinct-error") || outcome.startsWith("abort-overflow") || outcome === "abort-nonzero-empty" ? `while (!fs.existsSync(${JSON.stringify(join(root, "model-release"))})) await Bun.sleep(5); ${outcome === "abort-nonzero-empty" ? "process.exit(1);" : outcome.startsWith("abort-overflow") ? 'process.stdout.write("x".repeat(70000));' : ""}` : "setInterval(() => {}, 1000);"}`
                   : `await Bun.stdin.text(); const { sendReviewTerminalAnalysis } = await import(${JSON.stringify(new URL("../src/runtime/review-terminal-handoff.ts", import.meta.url).href)}); await sendReviewTerminalAnalysis(process.env.PARANG_REVIEW_TERMINAL_SOCKET, ${JSON.stringify(output)}); process.stdout.write(${JSON.stringify(output)});`,
               ],
             };
@@ -10140,6 +10142,22 @@ for (const outcome of [
         expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(original.id)).toEqual({
           state: "RUNNING",
         });
+        if (outcome === "shutdown-no-operation") {
+          // The supervised model is running with the production diagnostics socket;
+          // no operator requeue operation is created.
+          await stop();
+          expect(repositories.getEnvironmentRequeue("publication-winner")).toBeNull();
+          expect(database.sqlite.query("SELECT state,completion_code FROM review_jobs WHERE id=?").get(original.id)).toEqual({ state: "QUEUED", completion_code: null });
+          expect(database.sqlite.query("SELECT state,outcome_code FROM review_runs WHERE job_id=?").get(original.id)).toEqual({ state: "CANCELLED", outcome_code: "claim_cancelled" });
+          expect(database.sqlite.query("SELECT state FROM local_command_attempts_v1 WHERE job_id=?").get(original.id)).toEqual({ state: "CLOSED" });
+          expect(database.sqlite.query("SELECT state FROM local_command_executions_v1 WHERE state='DRAINED'").all().length).toBeGreaterThan(0);
+          expect(database.sqlite.query("SELECT state FROM controller_worktree_executions_v1 WHERE state='DRAINED'").all().length).toBeGreaterThan(0);
+          expect(database.sqlite.query("SELECT state FROM controller_worktree_executions_v1 WHERE state NOT IN ('DRAINED','NOT_STARTED')").all()).toEqual([]);
+          expect(repositories.computeEnvironments.get("local")).toMatchObject({ running: 0, reserved: 0 });
+          expect(database.sqlite.query("SELECT * FROM action_reservations").all()).toEqual([]);
+          expect(posts).toEqual([]);
+          return;
+        }
         const local = repositories.computeEnvironments.get("local")!;
         repositories.computeEnvironments.update("local", local.revision, { enabled: false });
         const revision = repositories.computeEnvironments.get("local")!.revision;
