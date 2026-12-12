@@ -877,6 +877,7 @@ test("a review request and a webhook read name the lifetime of the daemon's own 
         readOnly: true,
         deferEffect: expect.any(Function),
         deferFailureEffect: expect.any(Function),
+        deferHeadEffect: expect.any(Function),
       },
     },
     { path: "check webhook", read: lifetime },

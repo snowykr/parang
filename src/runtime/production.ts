@@ -1958,7 +1958,12 @@ async function createProductionRoleRuntime(
             repo: repository.name,
             number: pullRequestNumber,
           }),
-        (result) => ({ provisional: result.headRefOid }),
+        // A mismatch ends this webhook read; even with no carried confirmation it
+        // must fence older pending reads. Matching heads still need coherent CI.
+        (result) =>
+          deferHeadEffect && result.headRefOid.toLowerCase() !== headSha.toLowerCase()
+            ? result.headRefOid
+            : { provisional: result.headRefOid },
         undefined,
         managementCurrent,
         readOnly || deferEffect !== undefined,
