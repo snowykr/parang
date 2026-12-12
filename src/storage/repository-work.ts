@@ -1295,10 +1295,15 @@ export class RepositoryWork extends RepositoryLifecycle {
           ) OR EXISTS (
             SELECT 1 FROM review_requests WHERE repository_id=?1 AND pull_request_number=?2
               AND cleared_at IS NULL AND lower(head_sha)<>lower(?3)
-          ) OR EXISTS (
+          ) OR (NOT EXISTS (
+            SELECT 1 FROM review_requests WHERE repository_id=?1 AND pull_request_number=?2 AND cleared_at IS NULL
+          ) AND EXISTS (
             SELECT 1 FROM review_jobs WHERE repository_id=?1 AND pull_request_number=?2
               AND state='QUEUED' AND lower(head_sha)<>lower(?3)
-          ))`)
+          ) AND NOT EXISTS (
+            SELECT 1 FROM review_jobs WHERE repository_id=?1 AND pull_request_number=?2
+              AND state='QUEUED' AND lower(head_sha)=lower(?3)
+          )))`)
       .run(repositoryId, pullRequestNumber, headSha);
   }
 

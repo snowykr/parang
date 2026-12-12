@@ -120,8 +120,14 @@ function fixture(
     return epochValue;
   }
 
-  function queue(pr = 7, authority: "assignment" | "manual" = "assignment", head = headSha, base = baseSha): ReviewJob {
-    request(pr, head);
+  function queue(
+    pr = 7,
+    authority: "assignment" | "manual" = "assignment",
+    head = headSha,
+    base = baseSha,
+    seedRequest = true,
+  ): ReviewJob {
+    if (seedRequest) request(pr, head);
     const description = createDescriptionObservationV1({
       title: `Real waiting PR ${pr}`,
       body: "Retained exact description.",
@@ -519,6 +525,19 @@ describe("dashboard head confirmation freshness and generations", () => {
         )
         .get(f.repositoryId),
     ).toEqual(before);
+  });
+
+  test("a different queued manual head cannot revoke a fresh requested-head conflict", () => {
+    const f = fixture();
+    f.request();
+    f.queue(7, "manual", "c".repeat(40), baseSha, false);
+    f.confirmHead();
+    for (let i = 0; i < 2; i++) {
+      const read = f.capture();
+      f.confirmHead();
+      expect(f.observe(read)).toBe("applied");
+      expect(f.card()?.kind).toBe("CONFLICTING");
+    }
   });
 
   for (const previous of ["MERGEABLE", "empty"] as const) {
