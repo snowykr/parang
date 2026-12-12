@@ -302,6 +302,110 @@ test.each([
   }
 });
 
+test("required discovery continues without optional head capture when the sidecar is unavailable", async () => {
+  const w = await makeWorld(["widget"]);
+  try {
+    const repository = policyRepository(w.repositories.getRepository("repo-0")!);
+    spyOn(w.repositories, "writeDashboardHeadFence").mockReturnValue(undefined);
+    const capture = spyOn(w.repositories, "captureDashboardHeadRead");
+    const get = spyOn(w.gateway, "getPullRequest");
+    const observations = await w.control.discoverOpenPullRequests!(repository);
+    expect(get).toHaveBeenCalledTimes(1);
+    expect(capture).not.toHaveBeenCalled();
+    expect(observations).toHaveLength(1);
+  } finally {
+    w.close();
+  }
+});
+
+test("display-only read is not admitted when its head capture is locked", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "parang-display-lock-"));
+  const path = join(directory, "parang.sqlite");
+  const writer = await makeWorld(["widget"], { databasePath: path });
+  const reader = await makeWorld(["widget"], { databasePath: path });
+  try {
+    reader.database.sqlite.exec("PRAGMA busy_timeout = 0");
+    writer.repositories.upsertReviewRequest({
+      repositoryId: "repo-0",
+      pullRequestNumber: 7,
+      headSha: HEAD,
+      source: "poll",
+      requestAuthority: "assignment",
+    });
+    const authority = reader.repositories.captureWaitingMergeabilityAuthority("repo-0", 7, HEAD)!;
+    const repository = policyRepository(reader.repositories.getRepository("repo-0")!);
+    const get = spyOn(reader.gateway, "getPullRequest");
+    writer.database.sqlite.exec("BEGIN IMMEDIATE");
+    try {
+      await reader.control.refreshWaitingMergeability!(repository, authority);
+      expect(get).not.toHaveBeenCalled();
+    } finally {
+      writer.database.sqlite.exec("ROLLBACK");
+    }
+  } finally {
+    writer.close();
+    reader.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("independent runtime read under writer contention fences a late older display head", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "parang-head-order-"));
+  const path = join(directory, "parang.sqlite");
+  const old = await makeWorld(["widget"], { databasePath: path });
+  const newer = await makeWorld(["widget"], { databasePath: path });
+  try {
+    old.database.sqlite.exec("PRAGMA busy_timeout = 0");
+    newer.database.sqlite.exec("PRAGMA busy_timeout = 0");
+    const repository = policyRepository(old.repositories.getRepository("repo-0")!);
+    await newer.control.discoverOpenPullRequests!(repository);
+    old.repositories.upsertReviewRequest({
+      repositoryId: "repo-0",
+      pullRequestNumber: 7,
+      headSha: HEAD,
+      source: "poll",
+      requestAuthority: "assignment",
+    });
+    const initial = old.repositories.captureDashboardHeadRead("repo-0", 7);
+    expect(old.repositories.commitDashboardHeadRead("repo-0", 7, initial, HEAD)).toBeTrue();
+    old.repositories.recordCiSnapshot("repo-0", 7, HEAD, "FAILED", undefined, false, undefined, repository);
+    const card = () => old.repositories.dashboardStatus().cards.find((value) => value.pullRequestNumber === 7);
+    expect(card()).toMatchObject({ lane: "Inactive" });
+    const authority = old.repositories.captureWaitingMergeabilityAuthority("repo-0", 7, HEAD)!;
+    let release!: () => void;
+    let started!: () => void;
+    const waiting = new Promise<void>((resolve) => (release = resolve));
+    const entered = new Promise<void>((resolve) => (started = resolve));
+    const readOld = old.gateway.getPullRequest.bind(old.gateway);
+    spyOn(old.gateway, "getPullRequest").mockImplementation(async (pr) => {
+      const result = await readOld(pr);
+      started();
+      await waiting;
+      return result;
+    });
+    const late = old.control.refreshWaitingMergeability!(repository, authority);
+    await entered;
+    newer.live.get("widget")!.headSha = "c".repeat(40);
+    const readNew = newer.gateway.getPullRequest.bind(newer.gateway);
+    const newRead = spyOn(newer.gateway, "getPullRequest").mockImplementation(async (pr) => {
+      const result = await readNew(pr);
+      old.database.sqlite.exec("ROLLBACK");
+      return result;
+    });
+    old.database.sqlite.exec("BEGIN IMMEDIATE");
+    const observations = await newer.control.discoverOpenPullRequests!(repository);
+    expect(newRead).toHaveBeenCalledTimes(1);
+    expect(observations).toHaveLength(1);
+    release();
+    await late;
+    expect(card()).toMatchObject({ lane: "Queued" });
+  } finally {
+    old.close();
+    newer.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test.each([
   "absent",
   "existing",
@@ -315,6 +419,7 @@ test.each([
     const heads = () => w.database.sqlite.query("SELECT * FROM dashboard_current_heads").all();
     const before = heads();
     expect(before).toHaveLength(initial === "existing" ? 1 : 0);
+    const fence = spyOn(w.repositories, "writeDashboardHeadFence");
     const capture = spyOn(w.repositories, "captureDashboardHeadRead");
     const commit = spyOn(w.repositories, "commitDashboardHeadRead");
     const single = spyOn(w.gateway, "getPullRequest");
@@ -330,6 +435,7 @@ test.each([
     expect(coherent).toHaveBeenCalledTimes(1);
     expect(effects.length).toBeGreaterThan(0);
     // Simulate rejected admission: deferred effects are discarded, not run.
+    expect(fence).not.toHaveBeenCalled();
     expect(capture).not.toHaveBeenCalled();
     expect(commit).not.toHaveBeenCalled();
     expect(heads()).toEqual(before);

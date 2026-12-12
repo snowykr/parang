@@ -4371,14 +4371,24 @@ CREATE TABLE dashboard_current_heads (
   generation INTEGER NOT NULL DEFAULT 0,
   committed_generation INTEGER NOT NULL DEFAULT 0,
   head_sha TEXT,
+  confirmed_at TEXT,
+  fence_nonce TEXT,
   PRIMARY KEY (repository_id, pull_request_number)
 );
 CREATE TRIGGER dashboard_head_ci_insert AFTER INSERT ON ci_snapshots BEGIN
-  UPDATE dashboard_current_heads SET generation = generation + 1
+  UPDATE dashboard_current_heads SET
+    committed_generation = CASE WHEN committed_generation = generation AND lower(head_sha) = lower(NEW.head_sha)
+      THEN generation + 1 ELSE committed_generation END,
+    generation = generation + 1
   WHERE repository_id = NEW.repository_id AND pull_request_number = NEW.pull_request_number;
 END;
 CREATE TRIGGER dashboard_head_ci_update AFTER UPDATE ON ci_snapshots BEGIN
-  UPDATE dashboard_current_heads SET generation = generation + 1
+  UPDATE dashboard_current_heads SET
+    committed_generation = CASE WHEN committed_generation = generation
+      AND OLD.repository_id = NEW.repository_id AND OLD.pull_request_number = NEW.pull_request_number
+      AND lower(OLD.head_sha) = lower(NEW.head_sha) AND lower(head_sha) = lower(NEW.head_sha)
+      THEN generation + 1 ELSE committed_generation END,
+    generation = generation + 1
   WHERE (repository_id = OLD.repository_id AND pull_request_number = OLD.pull_request_number)
      OR (repository_id = NEW.repository_id AND pull_request_number = NEW.pull_request_number);
 END;
@@ -4387,11 +4397,19 @@ CREATE TRIGGER dashboard_head_ci_delete AFTER DELETE ON ci_snapshots BEGIN
   WHERE repository_id = OLD.repository_id AND pull_request_number = OLD.pull_request_number;
 END;
 CREATE TRIGGER dashboard_head_request_insert AFTER INSERT ON review_requests BEGIN
-  UPDATE dashboard_current_heads SET generation = generation + 1
+  UPDATE dashboard_current_heads SET
+    committed_generation = CASE WHEN committed_generation = generation AND lower(head_sha) = lower(NEW.head_sha)
+      THEN generation + 1 ELSE committed_generation END,
+    generation = generation + 1
   WHERE repository_id = NEW.repository_id AND pull_request_number = NEW.pull_request_number;
 END;
 CREATE TRIGGER dashboard_head_request_update AFTER UPDATE ON review_requests BEGIN
-  UPDATE dashboard_current_heads SET generation = generation + 1
+  UPDATE dashboard_current_heads SET
+    committed_generation = CASE WHEN committed_generation = generation
+      AND OLD.repository_id = NEW.repository_id AND OLD.pull_request_number = NEW.pull_request_number
+      AND lower(OLD.head_sha) = lower(NEW.head_sha) AND lower(head_sha) = lower(NEW.head_sha)
+      THEN generation + 1 ELSE committed_generation END,
+    generation = generation + 1
   WHERE (repository_id = OLD.repository_id AND pull_request_number = OLD.pull_request_number)
      OR (repository_id = NEW.repository_id AND pull_request_number = NEW.pull_request_number);
 END;

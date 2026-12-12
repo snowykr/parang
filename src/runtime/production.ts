@@ -438,6 +438,7 @@ async function createProductionRoleRuntime(
   // A locally newer read also supersedes in-flight reads when its optional
   // capture cannot acquire the writer lock.
   const activeDashboardReads = new Map<string, object>();
+  class DashboardHeadReadNotAdmitted extends Error {}
   const dashboardHeadRead = async <T>(
     repositoryId: string,
     pullRequestNumber: number,
@@ -446,6 +447,7 @@ async function createProductionRoleRuntime(
     rejectedHead?: () => string | undefined,
     managementCurrent?: () => boolean,
     skipHeadPersistence = false,
+    requireHeadCapture = false,
   ): Promise<T> => {
     // Deferred admissions must not create or advance display authority before
     // their claim has been accepted. A late capture would misorder this read.
@@ -474,12 +476,17 @@ async function createProductionRoleRuntime(
     activeDashboardReads.set(key, token);
     try {
       const managementRevision = options.repositories.getRepository(repositoryId)?.managementRevision;
-      const generation =
+      const nonce =
         managementRevision !== undefined && (!managementCurrent || managementCurrent())
+          ? options.repositories.writeDashboardHeadFence(repositoryId, pullRequestNumber)
+          : undefined;
+      const generation =
+        nonce !== undefined && managementRevision !== undefined && (!managementCurrent || managementCurrent())
           ? optionalWrite(() =>
-              options.repositories.captureDashboardHeadRead(repositoryId, pullRequestNumber, managementRevision),
+              options.repositories.captureDashboardHeadRead(repositoryId, pullRequestNumber, managementRevision, nonce),
             )
           : undefined;
+      if (requireHeadCapture && generation === undefined) throw new DashboardHeadReadNotAdmitted();
       const commit = (sha: string | undefined) => {
         if (
           sha !== undefined &&
@@ -1656,6 +1663,8 @@ async function createProductionRoleRuntime(
         (current) => current.headRefOid,
         undefined,
         managementCurrent,
+        false,
+        true,
       );
       if (!managementCurrent()) return;
       const mergeabilityObservedAt = new Date().toISOString();
@@ -1664,6 +1673,7 @@ async function createProductionRoleRuntime(
         persistWaitingMergeability(options.repositories, display);
       });
     } catch (error) {
+      if (error instanceof DashboardHeadReadNotAdmitted) return;
       writeWhileManagementCurrent(repository.id, managementCurrent, () => releaseWaitingDisplay(authority, lifetimeMs));
       throw error;
     }

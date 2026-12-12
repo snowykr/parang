@@ -15,6 +15,7 @@ import { isVerifiedRemoteCheckoutPolicyBlock } from "../runtime/remote-review-co
 import { agentWorktreeMarker } from "../runtime/review-agent-protocol.js";
 import { ComputeEnvironmentStore, undispatchedRemoteReservationSql } from "./compute-environments.js";
 import { publicCheckoutPolicyBlockedJobSql, publicCheckoutPolicyBlockedRunSql } from "./control-reviews.js";
+import { readDashboardHeadFence, writeDashboardHeadFence } from "./dashboard-head-fence.js";
 import {
   DEFAULT_LEASE_MS,
   leaseExpiry,
@@ -460,6 +461,7 @@ type DashboardCurrentCiRow = {
   status: CiStatus;
   running: number;
   ci_approval_waiting: number;
+  observed_at: string;
   changed_at: string | null;
   authorization_fingerprint: string | null;
   review_config_id: string | null;
@@ -1142,32 +1144,49 @@ export function autoSelfReviewCoverageSql(identity: {
 export class RepositoryWork extends RepositoryLifecycle {
   readonly computeEnvironments = new ComputeEnvironmentStore(this.database);
 
+  /** Fence an authenticated read even if the subsequent SQLite capture is busy. */
+  writeDashboardHeadFence(repositoryId: string, pullRequestNumber: number): string | undefined {
+    return writeDashboardHeadFence(this.database, repositoryId, pullRequestNumber);
+  }
+
   /** Fence a display-only authenticated current-PR read before it starts. */
   captureDashboardHeadRead(repositoryId: string, pullRequestNumber: number): number;
   captureDashboardHeadRead(
     repositoryId: string,
     pullRequestNumber: number,
     managementRevision: number | undefined,
+    nonce?: string,
   ): number | undefined;
   captureDashboardHeadRead(
     repositoryId: string,
     pullRequestNumber: number,
     managementRevision?: number,
+    nonce?: string,
   ): number | undefined {
+    if (
+      managementRevision !== undefined &&
+      !this.database.sqlite
+        .query("SELECT 1 FROM repositories WHERE id = ? AND managed = 1 AND management_revision = ?")
+        .get(repositoryId, managementRevision)
+    )
+      return undefined;
+    const fenceNonce = nonce ?? writeDashboardHeadFence(this.database, repositoryId, pullRequestNumber);
+    if (fenceNonce === undefined) throw new Error("Unable to fence dashboard head read");
     return this.database.withoutBusyWait(
       () =>
         this.database.sqlite
           .query<
             { generation: number },
-            [string, number, number | null, number | null]
+            [string, number, string, number | null, number | null]
           >(`INSERT INTO dashboard_current_heads
-        (repository_id, pull_request_number, generation)
-        SELECT ?, ?, 1 WHERE ? IS NULL OR EXISTS (
+        (repository_id, pull_request_number, generation, fence_nonce)
+        SELECT ?, ?, 1, ? WHERE ? IS NULL OR EXISTS (
           SELECT 1 FROM repositories WHERE id = ?1 AND managed = 1 AND management_revision = ?
         )
-        ON CONFLICT (repository_id, pull_request_number) DO UPDATE SET generation = generation + 1
+        ON CONFLICT (repository_id, pull_request_number) DO UPDATE SET generation = generation + 1, fence_nonce = excluded.fence_nonce
         RETURNING generation`)
-          .get(repositoryId, pullRequestNumber, managementRevision ?? null, managementRevision ?? null)?.generation,
+          .get(repositoryId, pullRequestNumber, fenceNonce, managementRevision ?? null, managementRevision ?? null)
+          ?.generation,
     );
   }
 
@@ -1180,10 +1199,20 @@ export class RepositoryWork extends RepositoryLifecycle {
     managementRevision?: number,
   ): boolean {
     if (!/^[0-9a-f]{40}$/i.test(headSha)) return false;
+    const captured = this.database.sqlite
+      .query<{ fence_nonce: string | null }, [string, number, number]>(
+        "SELECT fence_nonce FROM dashboard_current_heads WHERE repository_id = ? AND pull_request_number = ? AND generation = ?",
+      )
+      .get(repositoryId, pullRequestNumber, generation);
+    if (
+      !captured?.fence_nonce ||
+      readDashboardHeadFence(this.database, repositoryId, pullRequestNumber) !== captured.fence_nonce
+    )
+      return false;
     return this.database.withoutBusyWait(
       () =>
         this.database.sqlite
-          .query(`UPDATE dashboard_current_heads SET head_sha = ?, committed_generation = generation
+          .query(`UPDATE dashboard_current_heads SET head_sha = ?, confirmed_at = ?, committed_generation = generation
       WHERE repository_id = ? AND pull_request_number = ? AND generation = ? AND committed_generation <> generation
         AND (? IS NULL OR EXISTS (
           SELECT 1 FROM repositories WHERE id = dashboard_current_heads.repository_id
@@ -1191,6 +1220,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         ))`)
           .run(
             headSha.toLowerCase(),
+            now(),
             repositoryId,
             pullRequestNumber,
             generation,
@@ -3019,7 +3049,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       )
       SELECT current.id, current.snapshot_rowid AS rowid, current.repository_id,
       current.pull_request_number, current.head_sha, current.status, current.running, current.ci_approval_waiting,
-      current.authorization_fingerprint, current.review_config_id, current.policy_digest,
+      current.observed_at, current.authorization_fingerprint, current.review_config_id, current.policy_digest,
       (SELECT first.observed_at FROM ci_snapshots AS first
         WHERE first.repository_id = current.repository_id AND first.pull_request_number = current.pull_request_number
           AND first.rowid > current.boundary_rowid
@@ -3032,10 +3062,24 @@ export class RepositoryWork extends RepositoryLifecycle {
     const confirmedHeads = new Map<string, string>(
       includeMergeability
         ? this.database.sqlite
-            .query<{ repository_id: string; pull_request_number: number; head_sha: string }, []>(
-              "SELECT repository_id, pull_request_number, head_sha FROM dashboard_current_heads WHERE head_sha IS NOT NULL",
+            .query<
+              {
+                repository_id: string;
+                pull_request_number: number;
+                head_sha: string;
+                confirmed_at: string;
+                fence_nonce: string;
+              },
+              []
+            >(
+              "SELECT repository_id, pull_request_number, head_sha, confirmed_at, fence_nonce FROM dashboard_current_heads WHERE head_sha IS NOT NULL AND confirmed_at IS NOT NULL AND fence_nonce IS NOT NULL AND committed_generation = generation",
             )
             .all()
+            .filter(
+              (row) =>
+                mergeabilityDisplayFresh(row.confirmed_at, Date.now()) &&
+                readDashboardHeadFence(this.database, row.repository_id, row.pull_request_number) === row.fence_nonce,
+            )
             .map((row) => [`${row.repository_id}:${row.pull_request_number}`, row.head_sha])
         : [],
     );
@@ -3050,10 +3094,10 @@ export class RepositoryWork extends RepositoryLifecycle {
       if (head !== undefined && !sameHead(head, ci.head_sha)) return undefined;
       if (
         includeMergeability &&
-        head === undefined &&
         requirePassedCi &&
         ci.running === 0 &&
-        (ci.status === "FAILED" || ci.status === "CANCELLED")
+        (ci.status === "FAILED" || ci.status === "CANCELLED") &&
+        (head === undefined || !mergeabilityDisplayFresh(ci.observed_at, Date.now()))
       )
         return undefined;
       return ci;

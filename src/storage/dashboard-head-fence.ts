@@ -1,0 +1,76 @@
+import { createHash, randomUUID } from "node:crypto";
+import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import type { ParangDatabase } from "./database.js";
+
+// In-memory databases are private to their connection. File-backed databases use
+// a disposable sibling directory shared by independently opened connections.
+const memoryFences = new WeakMap<ParangDatabase, Map<string, string>>();
+
+function location(database: ParangDatabase, repositoryId: string, pullRequestNumber: number) {
+  const key = createHash("sha256")
+    .update(JSON.stringify([repositoryId, pullRequestNumber]))
+    .digest("hex");
+  const main = database.sqlite
+    .query<{ file: string }, []>("PRAGMA database_list")
+    .all()
+    .find((row) => row.file);
+  if (!main) return { key };
+  const directory = join(
+    dirname(main.file),
+    `.${createHash("sha256").update(main.file).digest("hex")}.dashboard-heads`,
+  );
+  return { key, directory, path: join(directory, key) };
+}
+
+export function readDashboardHeadFence(
+  database: ParangDatabase,
+  repositoryId: string,
+  pullRequestNumber: number,
+): string | undefined {
+  try {
+    const target = location(database, repositoryId, pullRequestNumber);
+    if (!target.path) return memoryFences.get(database)?.get(target.key);
+    const value = readFileSync(target.path, "utf8");
+    return /^[0-9a-f-]{36}$/.test(value) ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function writeDashboardHeadFence(
+  database: ParangDatabase,
+  repositoryId: string,
+  pullRequestNumber: number,
+): string | undefined {
+  let temporary: string | undefined;
+  try {
+    const target = location(database, repositoryId, pullRequestNumber);
+    const nonce = randomUUID();
+    if (!target.path || !target.directory) {
+      let fences = memoryFences.get(database);
+      if (!fences) {
+        fences = new Map();
+        memoryFences.set(database, fences);
+      }
+      fences.set(target.key, nonce);
+      return nonce;
+    }
+    mkdirSync(target.directory, { recursive: true, mode: 0o700 });
+    temporary = join(target.directory, `.${randomUUID()}`);
+    writeFileSync(temporary, nonce, { flag: "wx", mode: 0o600 });
+    renameSync(temporary, target.path);
+    temporary = undefined;
+    return nonce;
+  } catch {
+    return undefined;
+  } finally {
+    if (temporary) {
+      try {
+        unlinkSync(temporary);
+      } catch {
+        // A failed write or rename may have left no temporary file.
+      }
+    }
+  }
+}

@@ -24,6 +24,7 @@ import { migrations, SCHEMA_VERSION } from "../src/storage/schema.js";
 import { persistCiObservationSnapshot, processCiObservation } from "../src/workers/ci-gate.js";
 import { markLocalReady } from "./fixtures/compute-environment.js";
 import { createDashboardApp } from "./fixtures/dashboard-app.js";
+import { recordCurrentCiSnapshot } from "./fixtures/repositories.js";
 
 const databases: ParangDatabase[] = [];
 const clock = Date.now();
@@ -415,6 +416,60 @@ describe("waiting mergeability immutable migration and read-only capture", () =>
   });
 });
 
+describe("dashboard head confirmation freshness and generations", () => {
+  test("same-head writes retain only a current confirmation; intervening ABA cannot revive it", () =>
+    withClock(() => {
+      const f = fixture();
+      f.request();
+      recordCurrentCiSnapshot(f.repositories, f.repositoryId, 7, headSha, "FAILED");
+      f.confirmHead();
+      expect(f.card()).toMatchObject({ kind: "CI_BLOCKED", lane: "Inactive" });
+      f.request();
+      recordCurrentCiSnapshot(f.repositories, f.repositoryId, 7, headSha, "FAILED");
+      expect(f.card()).toMatchObject({ kind: "CI_BLOCKED", lane: "Inactive" });
+      const old = f.repositories.captureDashboardHeadRead(f.repositoryId, 7);
+      f.request(7, "c".repeat(40));
+      f.request();
+      recordCurrentCiSnapshot(f.repositories, f.repositoryId, 7, headSha, "FAILED");
+      expect(f.repositories.commitDashboardHeadRead(f.repositoryId, 7, old, headSha)).toBe(false);
+      expect(f.card()).toMatchObject({ kind: "REQUESTED_AWAITING_CI", lane: "Queued" });
+      f.confirmHead();
+      expect(f.card()).toMatchObject({ kind: "CI_BLOCKED", lane: "Inactive" });
+    }));
+
+  test("a newer fenced read invalidates an older SQLite confirmation even without a capture", () =>
+    withClock(() => {
+      const f = fixture();
+      f.request();
+      recordCurrentCiSnapshot(f.repositories, f.repositoryId, 7, headSha, "FAILED");
+      const old = f.repositories.captureDashboardHeadRead(f.repositoryId, 7);
+      expect(f.repositories.writeDashboardHeadFence(f.repositoryId, 7)).toBeDefined();
+      expect(f.repositories.commitDashboardHeadRead(f.repositoryId, 7, old, headSha)).toBe(false);
+      expect(f.card()).toMatchObject({ kind: "REQUESTED_AWAITING_CI", lane: "Queued" });
+      f.confirmHead();
+      expect(f.card()).toMatchObject({ kind: "CI_BLOCKED", lane: "Inactive" });
+    }));
+
+  test("confirmed head and settled CI independently expire at the freshness boundary", () =>
+    withClock(() => {
+      const f = fixture();
+      f.request();
+      recordCurrentCiSnapshot(f.repositories, f.repositoryId, 7, headSha, "FAILED");
+      f.confirmHead();
+      setSystemTime(clock + WAITING_MERGEABILITY_MAX_AGE_MS - 1);
+      expect(f.card()).toMatchObject({ kind: "CI_BLOCKED", lane: "Inactive" });
+      setSystemTime(clock + WAITING_MERGEABILITY_MAX_AGE_MS);
+      expect(f.card()).toMatchObject({ kind: "REQUESTED_AWAITING_CI", lane: "Queued" });
+      f.confirmHead();
+      expect(f.card()).toMatchObject({ kind: "REQUESTED_AWAITING_CI", lane: "Queued" });
+      recordCurrentCiSnapshot(f.repositories, f.repositoryId, 7, headSha, "FAILED");
+      expect(f.card()).toMatchObject({ kind: "CI_BLOCKED", lane: "Inactive" });
+      setSystemTime(clock + 2 * WAITING_MERGEABILITY_MAX_AGE_MS);
+      recordCurrentCiSnapshot(f.repositories, f.repositoryId, 7, headSha, "FAILED");
+      expect(f.card()).toMatchObject({ kind: "REQUESTED_AWAITING_CI", lane: "Queued" });
+    }));
+});
+
 describe("waiting mergeability freshness and committed CAS", () => {
   test("freshness uses final-read observedAt and expires exactly at the 120000ms boundary", () =>
     withClock(() => {
@@ -450,6 +505,7 @@ describe("waiting mergeability freshness and committed CAS", () => {
       });
       expect(f.card()?.kind).toBe("REQUESTED_AWAITING_CI");
       expect(f.observe(f.capture(), "CONFLICTING", new Date(clock + 1).toISOString())).toBe("applied");
+      f.confirmHead();
       expect(f.card()?.kind).toBe("CONFLICTING");
     }));
 
@@ -486,6 +542,7 @@ describe("waiting mergeability freshness and committed CAS", () => {
         second,
       ]);
       expect(order()).toEqual([2, 1]);
+      f.confirmHead(1);
       expect(f.conflicting(1).mergeabilityObservedAt).toBe(originalAt);
       setSystemTime(clock - 1_000 + originalLifetimeMs);
       expect(f.card(1)?.kind).toBe("REQUESTED_AWAITING_CI");
@@ -573,7 +630,9 @@ describe("waiting mergeability freshness and committed CAS", () => {
     test(`a commit stamped with a ${lifetimeMs}ms lifetime stays current until exactly observedAt plus that lifetime`, () =>
       withClock(() => {
         const f = fixture();
+        setSystemTime(clock - 10);
         f.confirmHead();
+        setSystemTime(clock);
         f.request();
         const observedAt = new Date(clock - 10).toISOString();
         expect(f.observe(f.capture(), "CONFLICTING", observedAt, baseSha, lifetimeMs)).toBe("applied");
@@ -581,6 +640,7 @@ describe("waiting mergeability freshness and committed CAS", () => {
           { observed_at: observedAt, expires_at: new Date(clock - 10 + lifetimeMs).toISOString() },
         ]);
         setSystemTime(clock - 10 + lifetimeMs - 1);
+        f.confirmHead();
         expect(f.conflicting().mergeabilityObservedAt).toBe(observedAt);
         setSystemTime(clock - 10 + lifetimeMs);
         expect(f.card()?.kind).toBe("REQUESTED_AWAITING_CI");
@@ -590,6 +650,7 @@ describe("waiting mergeability freshness and committed CAS", () => {
         setSystemTime(clock - 10 - 1);
         expect(f.card()?.kind).toBe("REQUESTED_AWAITING_CI");
         setSystemTime(clock - 10);
+        f.confirmHead();
         expect(f.card()?.kind).toBe("CONFLICTING");
       }));
 
@@ -1091,6 +1152,7 @@ describe("canonical waiting selection and stronger states", () => {
     f.confirmHead();
     const job = f.queue(7, "manual");
     f.database.sqlite.query("DELETE FROM review_requests WHERE repository_id = ?").run(f.repositoryId);
+    f.confirmHead();
     const authority = f.capture();
     expect(authority).toMatchObject({ baseSha, requestAuthority: "manual" });
     const before = f.domain();
@@ -1412,6 +1474,7 @@ describe("a read that says nothing about the conflict", () => {
       expect(observation(1)).toEqual(observed);
       expect(row(1)!.display_cursor).not.toBe(before.display_cursor);
       expect(row(1)!.commit_order as number).toBeGreaterThan(before.commit_order as number);
+      f.confirmHead(1);
       expect(f.conflicting(1).kind).toBe("CONFLICTING");
       // A read that saw the base the conflict was found against keeps it too; one that saw
       // another base does not, and is checked last below.

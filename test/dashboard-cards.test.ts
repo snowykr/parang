@@ -15,6 +15,7 @@ import {
   type PublicationIntentV2Identity,
   publicationMarkerV2,
   type ReviewCompletion,
+  WAITING_MERGEABILITY_MAX_AGE_MS,
 } from "../src/storage/repository-types.js";
 import { runOneReview } from "../src/workers/scheduler.js";
 import { markLocalReady, setLocalLaneLimit } from "./fixtures/compute-environment.js";
@@ -77,6 +78,59 @@ function stopTokenOf(repositories: Repositories, jobId: string): string | undefi
 function completion(code: string): ReviewCompletion {
   return { kind: "runtime_failure", code, retry: "defer", phase: "admission", detail: { phase: "admission", code } };
 }
+test("Overview active reviews shows only actionable activity details", async () => {
+  const app = await createDashboardApp();
+  const active = app.document.querySelector<HTMLElement>("#metric-active")!;
+  const note = app.document.querySelector<HTMLElement>("#metric-active-note")!;
+  const drain = app.document.querySelector<HTMLElement>("#disabled-environment-drain")!;
+  const base = emptyDashboardStatus.reviewActivity;
+  const draw = (activity: typeof base) => app.client.drawCards({ ...emptyDashboardStatus, reviewActivity: activity });
+
+  draw(base);
+  expect(active.textContent).toBe("0");
+  expect(note.textContent).toBe("");
+  expect(note.hidden).toBeTrue();
+  expect(drain.hidden).toBeTrue();
+
+  draw({ ...base, runningOnEnabled: 3 });
+  expect(active.textContent).toBe("3");
+  expect(note.textContent).toBe("");
+  expect(note.hidden).toBeTrue();
+  expect(drain.hidden).toBeTrue();
+
+  draw({
+    ...base,
+    runningOnEnabled: 2,
+    runningOnDisabled: [{ environmentId: "worker-1", label: "Worker one", count: 1 }],
+  });
+  expect(active.textContent).toBe("3");
+  expect(note.hidden).toBeTrue();
+  expect(drain.hidden).toBeFalse();
+  expect(drain.textContent).toContain(
+    "Worker one disabled · No new reviews will be assigned. 1 existing review is still running.",
+  );
+
+  draw({ ...base, starting: 1, unresolved: 2, finishing: 3, publicationRecovery: 4, unplaced: 5 });
+  expect(active.textContent).toBe("0");
+  expect(note.hidden).toBeFalse();
+  expect(note.textContent).toBe(
+    "Not counted: 1 starting, 2 stop or state unconfirmed, 3 finishing after execution, 4 recovering publication, 5 without confirmed placement",
+  );
+  expect(drain.hidden).toBeTrue();
+
+  draw({ ...base, runningOnEnabled: -1 });
+  expect(active.textContent).toBe("—");
+  expect(note.hidden).toBeFalse();
+  expect(note.textContent).toBe("Worker activity unavailable");
+  expect(drain.hidden).toBeFalse();
+  expect(drain.textContent).toContain("Current drain status is unknown.");
+
+  draw(base);
+  expect(note.hidden).toBeTrue();
+  expect(note.textContent).toBe("");
+  expect(drain.hidden).toBeTrue();
+});
+
 test("confirmed checkout-policy notices keep a same-PR receipt under a disclosure", async () => {
   const app = await createDashboardApp();
   const item = app.preview.state.cards.find((card) => card.kind === "INACTIVE" && card.tag === "BLOCKED");
@@ -417,6 +471,20 @@ test.each([
     expect(confirmed.querySelector(".badge")?.textContent).toBe("CI failed");
     expect(actionLabels(confirmed)).toEqual(originalLabels);
     if (job) expect(card()).toMatchObject({ jobId: job.id, cancellable: true });
+    const expired = new Date(Date.now() - WAITING_MERGEABILITY_MAX_AGE_MS - 1).toISOString();
+    database.sqlite
+      .query(
+        "UPDATE dashboard_current_heads SET confirmed_at = ? WHERE repository_id = ? AND pull_request_number = 620",
+      )
+      .run(expired, repository.id);
+    expectUnconfirmed();
+    expect(actions()).toEqual(originalActions);
+    confirm(sha);
+    database.sqlite
+      .query("UPDATE ci_snapshots SET observed_at = ? WHERE repository_id = ? AND pull_request_number = 620")
+      .run(expired, repository.id);
+    expectUnconfirmed();
+    expect(actionLabels(render())).toEqual(originalLabels);
   } finally {
     database.close();
   }
@@ -4266,12 +4334,9 @@ test.each([false, true])("historical completion rows cannot establish a newer he
         requestAuthority: "assignment",
       });
     repositories.recordCiSnapshot(repository.id, 623, sha, "FAILED", undefined, false, undefined, identity);
-    database.sqlite
-      .query("UPDATE review_requests SET observed_at = ? WHERE pull_request_number = 623")
-      .run("2026-01-01T00:00:00.000Z");
-    database.sqlite
-      .query("UPDATE ci_snapshots SET observed_at = ? WHERE pull_request_number = 623")
-      .run("2026-01-01T00:00:00.000Z");
+    const observedAt = new Date(Date.now() - 30_000).toISOString();
+    database.sqlite.query("UPDATE review_requests SET observed_at = ? WHERE pull_request_number = 623").run(observedAt);
+    database.sqlite.query("UPDATE ci_snapshots SET observed_at = ? WHERE pull_request_number = 623").run(observedAt);
     expect(cards(repositories).filter((card) => card.pullRequestNumber === 623)).toMatchObject([{ lane: "Queued" }]);
     const currentRead = repositories.captureDashboardHeadRead(repository.id, 623);
     expect(repositories.commitDashboardHeadRead(repository.id, 623, currentRead, sha)).toBe(true);
@@ -4287,7 +4352,7 @@ test.each([false, true])("historical completion rows cannot establish a newer he
         pullRequestNumber: 623,
         headSha: head("c"),
         ...snapshot,
-        observedAt: "2026-01-02T00:00:00.000Z",
+        observedAt: new Date().toISOString(),
       });
       expect(cards(repositories).filter((card) => card.pullRequestNumber === 623)).toMatchObject([
         { kind: hasJob ? "QUEUED" : "CI_BLOCKED", lane: "Inactive", headSha: sha },
@@ -4798,7 +4863,8 @@ test("request and displayed CI changes have stable first-observed times across u
       source: "poll" as const,
     };
     repositories.upsertReviewRequest(request);
-    const requestedAt = "2026-08-22T00:01:00.000Z";
+    const start = Date.now() - 60_000;
+    const requestedAt = new Date(start).toISOString();
     database.sqlite
       .query("UPDATE review_requests SET observed_at = ? WHERE pull_request_number = 402")
       .run(requestedAt);
@@ -4816,7 +4882,7 @@ test("request and displayed CI changes have stable first-observed times across u
       { status: "FAILED", running: false, kind: "CI_BLOCKED" },
     ] as const;
     for (const [index, observation] of observations.entries()) {
-      const changedAt = `2026-08-22T00:0${index + 2}:00.000Z`;
+      const changedAt = new Date(start + (index + 1) * 10_000).toISOString();
       const snapshot = recordCurrentCiSnapshot(
         repositories,
         repository.id,
