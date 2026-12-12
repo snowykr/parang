@@ -424,7 +424,8 @@ test("dashboard uses visible board labels and the three-to-two-to-one policy gri
   expect(labels.every((label) => !label.classList.contains("sr-only"))).toBe(true);
   expect(dashboardStyles).toContain(".form-grid,.policy-grid{");
   expect(dashboardStyles).toContain("grid-template-columns:repeat(auto-fit,minmax(min(100%,max(245px,");
-  expect(dashboardStyles).toContain(".execution-table .card-identity{flex:0 1 auto}");
+  expect(dashboardStyles).toContain(".card-identity{min-width:0;flex:1}");
+  expect(dashboardStyles).not.toContain(".execution-table .card-identity{flex:0 1 auto}");
   expect(dashboardStyles).toContain("details > summary{min-height:44px}");
   expect(dashboardStyles).toContain(".policy-grid .ui-switch{min-height:44px}");
   expect(dashboardStyles).not.toContain(".table-wrap");
