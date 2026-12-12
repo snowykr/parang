@@ -549,7 +549,7 @@ function renderDashboard(): string {
 <section class="tab-panel active" id="panel-overview" data-panel="overview" role="tabpanel" aria-labelledby="tab-overview">
 <div class="page-head"><div><h1>Review overview</h1></div><span class="updated" id="updated-at"></span></div>
 <div class="metrics">
-<div class="metric"><div class="metric-label">Active reviews</div><div class="metric-value num" id="metric-active">—</div><div class="metric-note" id="metric-active-note"></div></div>
+<div class="metric"><div class="metric-label">Active reviews</div><div class="metric-value num" id="metric-active">—</div><div class="metric-note" id="metric-active-note" hidden></div></div>
 <div class="metric"><div class="metric-label">Queued</div><div class="metric-value num" id="metric-queued">—</div><div class="metric-note" id="metric-queued-note"></div></div>
 <div class="metric"><div class="metric-label">Completed</div><div class="metric-value num" id="metric-completed">—</div><div class="metric-note" id="metric-completed-note"></div></div>
 <div class="metric"><div class="metric-label">Inactive</div><div class="metric-value num" id="metric-inactive">—</div><div class="metric-note" id="metric-inactive-note"></div></div>

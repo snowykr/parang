@@ -3001,7 +3001,8 @@ test("overview separates six active reviews from five queued retries and clears 
     expect(status.cards.find((card: { jobId?: string }) => card.jobId === retry.id)?.kind).toBe("QUEUED");
     await refresh();
     expect(metric("active")).toBe("6");
-    expect(metric("active-note")).toBe("4 on enabled workers + 2 continuing on disabled workers");
+    expect(metric("active-note")).toBe("");
+    expect(app.document.querySelector<HTMLElement>("#metric-active-note")?.hidden).toBeTrue();
     expect(metric("queued")).toBe("5");
 
     for (const [index, job] of existing.entries()) {
