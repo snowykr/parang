@@ -12304,6 +12304,161 @@ for (const cold of [true, false])
     },
   );
 
+for (const source of ["coherent", "checks"] as const)
+  test(`cold ordinary head is fenced by nested webhook ${source} drift`, async () => {
+    const database = new ParangDatabase(":memory:");
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let ordinary: Promise<void> | undefined;
+    try {
+      const repositories = new Repositories(database);
+      markLocalReady(repositories);
+      const configured = { ...repository, requirePassedCi: true, githubHost: "github.com", useWebhook: true };
+      repositories.upsertRepository(configured);
+      const requestedAt = new Date().toISOString();
+      repositories.upsertReviewRequest({
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha,
+        source: "poll",
+        requestAuthority: "assignment",
+        requestedAt,
+        requestEpoch: requestedAt,
+      });
+      repositories.recordCiSnapshot(repository.id, 7, headSha, "FAILED", undefined, false, undefined, configured);
+      const ciBefore = database.sqlite.query("SELECT * FROM ci_snapshots").all();
+      const jobsBefore = database.sqlite.query("SELECT * FROM review_jobs").all();
+      const requestsBefore = repositories.listOpenReviewRequests(repository.id);
+      let reads = 0;
+      const gateway = nativeGateway({
+        verifyUser: async () => ({ login: "reviewer" }),
+        listOpenPullRequests: async () => [],
+        getPullRequest: async () => {
+          if (++reads === 1) {
+            started.resolve();
+            await release.promise;
+          }
+          return pullRequest;
+        },
+        getPullRequestChecks: (async (_pr, _expected, onHeadRead) => {
+          onHeadRead?.("e".repeat(40));
+          throw new Error("nested head drift");
+        }) satisfies GhGateway["getPullRequestChecks"],
+        getCoherentPullRequestObservation: (async (pr, expected, observe, _base, onHeadRead) => {
+          onHeadRead?.(headSha);
+          if (source === "checks") await observe(pr, expected);
+          else onHeadRead?.("e".repeat(40));
+          throw new Error("nested head drift");
+        }) satisfies NonNullable<GhGateway["getCoherentPullRequestObservation"]>,
+      } as unknown as GhGateway);
+      const control = await createProductionControlRuntime({
+        config: { providers: { github: {} } },
+        repositories,
+        environment: { PARANG_GITHUB_USER_TOKEN: "token" },
+        seams: { gateway },
+      });
+      const authority = repositories.captureWaitingMergeabilityAuthority(repository.id, 7, headSha);
+      if (!authority) throw new Error("expected waiting display authority");
+      ordinary = control.refreshWaitingMergeability!(configured, authority);
+      await started.promise;
+      await expect(
+        dispatchDaemonWebhook(repositories, control, {
+          deliveryId: `nested-drift-${source}`,
+          event: "pull_request",
+          payload: {
+            action: "synchronize",
+            number: 7,
+            repository: { full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
+            pull_request: { number: 7, head: { sha: headSha }, base: { sha: baseSha } },
+          },
+        } as never),
+      ).rejects.toThrow("nested head drift");
+      release.resolve();
+      await ordinary;
+      expect(repositories.dashboardStatus().cards.find((item) => item.pullRequestNumber === 7)?.kind).not.toBe(
+        "CI_BLOCKED",
+      );
+      expect(database.sqlite.query("SELECT * FROM ci_snapshots").all()).toEqual(ciBefore);
+      expect(database.sqlite.query("SELECT * FROM review_jobs").all()).toEqual(jobsBefore);
+      expect(repositories.listOpenReviewRequests(repository.id)).toEqual(requestsBefore);
+    } finally {
+      release.resolve();
+      if (ordinary) await ordinary.catch(() => {});
+      database.close();
+    }
+  });
+
+test("edited assignment revalidation revokes a confirmed head after authenticated drift", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    markLocalReady(repositories);
+    const configured = { ...repository, requirePassedCi: true, githubHost: "github.com", useWebhook: true };
+    repositories.upsertRepository(configured);
+    const requestedAt = new Date().toISOString();
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha,
+      source: "poll",
+      requestAuthority: "assignment",
+      requestedAt,
+      requestEpoch: requestedAt,
+    });
+    repositories.recordCiSnapshot(repository.id, 7, headSha, "FAILED", undefined, false, undefined, configured);
+    const generation = repositories.captureDashboardHeadRead(repository.id, 7);
+    expect(repositories.commitDashboardHeadRead(repository.id, 7, generation, headSha)).toBeTrue();
+    expect(repositories.dashboardStatus().cards.find((item) => item.pullRequestNumber === 7)).toMatchObject({
+      kind: "CI_BLOCKED",
+    });
+    const ciBefore = database.sqlite.query("SELECT * FROM ci_snapshots").all();
+    const jobsBefore = database.sqlite.query("SELECT * FROM review_jobs").all();
+    const requestsBefore = repositories.listOpenReviewRequests(repository.id);
+    let reads = 0;
+    const gateway = nativeGateway({
+      verifyUser: async () => ({ login: "reviewer" }),
+      listOpenPullRequests: async () => [{ number: 7, headSha, baseSha, requestedReviewers: ["reviewer"] }],
+      getPullRequestReviewRequests: async () => [{ login: "reviewer", requestedAt }],
+      getPullRequestReviews: async () => [],
+      getPullRequest: async () => ({
+        ...pullRequest,
+        requestedReviewers: ["reviewer"],
+        headRefOid: ++reads === 3 ? "e".repeat(40) : headSha,
+      }),
+      getCoherentPullRequestObservation: async () => ({
+        pullRequest,
+        checks: [],
+        description: createDescriptionObservationV1(pullRequest),
+      }),
+    } as unknown as GhGateway);
+    const control = await createProductionControlRuntime({
+      config: { providers: { github: {} } },
+      repositories,
+      environment: { PARANG_GITHUB_USER_TOKEN: "token" },
+      seams: { gateway },
+    });
+    await dispatchDaemonWebhook(repositories, control, {
+      deliveryId: "edited-assignment-drift",
+      event: "pull_request",
+      payload: {
+        action: "edited",
+        number: 7,
+        repository: { full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
+        pull_request: { number: 7, head: { sha: headSha }, base: { sha: baseSha } },
+      },
+    } as never);
+    expect(reads).toBe(3);
+    expect(repositories.dashboardStatus().cards.find((item) => item.pullRequestNumber === 7)?.kind).not.toBe(
+      "CI_BLOCKED",
+    );
+    expect(database.sqlite.query("SELECT * FROM ci_snapshots").all()).toEqual(ciBefore);
+    expect(database.sqlite.query("SELECT * FROM review_jobs").all()).toEqual(jobsBefore);
+    expect(repositories.listOpenReviewRequests(repository.id)).toEqual(requestsBefore);
+  } finally {
+    database.close();
+  }
+});
+
 test("one accepted deferred read batch settles only its latest observed head", async () => {
   const database = new ParangDatabase(":memory:");
   try {

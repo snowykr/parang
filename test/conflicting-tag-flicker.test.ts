@@ -279,6 +279,28 @@ async function conflictingRequestFixture(databasePath = ":memory:") {
   };
 }
 
+test("an unavailable dashboard fence still records explicit MERGEABLE evidence for conflict notices", async () => {
+  const f = await conflictingRequestFixture();
+  const refresh = async () => {
+    const authority = f.repositories.captureWaitingMergeabilityAuthority(repository.id, 7, headSha);
+    if (!authority) throw new Error("expected waiting authority");
+    await f.runtime.refreshWaitingMergeability!(repository, authority);
+  };
+  await refresh();
+  expect(f.cardKind()).toBe("CONFLICTING");
+  f.resolveConflict();
+  f.repositories.writeDashboardHeadFence = () => undefined;
+  await refresh();
+  expect(
+    f.database.sqlite
+      .query(
+        "SELECT mergeable FROM pull_request_mergeability_display_v1 WHERE repository_id = ? AND pull_request_number = 7",
+      )
+      .get(repository.id),
+  ).toEqual({ mergeable: 1 });
+  expect(f.cardKind()).not.toBe("CONFLICTING");
+});
+
 for (const hasJob of [false, true]) {
   test(`failed CI stays inactive across routine backed-off polls and a failed GET (queued job=${hasJob})`, async () => {
     const start = Date.parse("2026-12-05T00:00:00.000Z");

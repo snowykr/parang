@@ -448,7 +448,7 @@ async function createProductionRoleRuntime(
     pullRequestNumber: number,
     read: () => Promise<T>,
     head: (value: T) => string | { readonly provisional: string },
-    rejectedHead?: () => string | undefined,
+    rejectedHead?: () => string | { readonly provisional: string } | undefined,
     managementCurrent?: () => boolean,
     skipHeadPersistence = false,
     requireHeadCapture = false,
@@ -491,7 +491,12 @@ async function createProductionRoleRuntime(
         else deferSettlement(observed.provisional, deferHeadEffect, "revoke-only");
         return result;
       } catch (error) {
-        deferSettlement(rejectedHead?.(), deferHeadFailureEffect ?? deferHeadEffect, "revoke-only");
+        const observed = rejectedHead?.();
+        deferSettlement(
+          typeof observed === "string" ? observed : observed?.provisional,
+          deferHeadFailureEffect ?? deferHeadEffect,
+          typeof observed === "string" ? "settle" : "revoke-only",
+        );
         throw error;
       }
     }
@@ -530,13 +535,16 @@ async function createProductionRoleRuntime(
             )
           : undefined;
       if (requireHeadCapture && generation === undefined) {
-        if (nonce === undefined && managementRevision !== undefined && (!managementCurrent || managementCurrent()))
-          new StructuredLogger().warn("dashboard head fence unavailable; skipped display read", {
-            component: "completed-review-discovery",
-            repositoryId,
-            pullRequestNumber,
-          });
-        throw new DashboardHeadReadNotAdmitted();
+        // A missing sidecar must not suppress MERGEABLE evidence for conflict
+        // notices. Retire the cache below; never certify this untracked GET.
+        // A failed SQL capture with an available epoch still indicates contention.
+        if (nonce !== undefined || managementRevision === undefined || (managementCurrent && !managementCurrent()))
+          throw new DashboardHeadReadNotAdmitted();
+        new StructuredLogger().warn("dashboard head fence unavailable; reading notice evidence only", {
+          component: "completed-review-discovery",
+          repositoryId,
+          pullRequestNumber,
+        });
       }
       const invalidate = () => {
         if (managementRevision === undefined || (managementCurrent && !managementCurrent())) return true;
@@ -545,6 +553,7 @@ async function createProductionRoleRuntime(
         );
       };
       const invalidated = generation !== undefined || invalidate();
+      if (requireHeadCapture && !invalidated) throw new DashboardHeadReadNotAdmitted();
       const commit = (sha: string | undefined, provisional: boolean) => {
         // A required GET must not depend on the display cache. If both stores
         // were busy, retry invalidation without ever certifying that GET.
@@ -595,7 +604,8 @@ async function createProductionRoleRuntime(
         return result;
       } catch (error) {
         // A pre-check GET can disprove a carried head, but cannot refresh it.
-        commit(rejectedHead?.(), true);
+        const observed = rejectedHead?.();
+        commit(typeof observed === "string" ? observed : observed?.provisional, true);
         throw error;
       }
     } finally {
@@ -623,6 +633,12 @@ async function createProductionRoleRuntime(
     const authority = captureQueuedCiRefreshAuthority(repository, pullRequestNumber, expectedHeadSha);
     const pr = { owner: repository.owner, repo: repository.name, number: pullRequestNumber };
     let observedHead: string | undefined;
+    const rejectedHead = () =>
+      observedHead === undefined
+        ? undefined
+        : observedHead.toLowerCase() !== expectedHeadSha.toLowerCase()
+          ? observedHead
+          : { provisional: observedHead };
     const observe = async (target: typeof pr, expected: string | undefined): Promise<PullRequestChecksObservation> => {
       assertManagement();
       const result =
@@ -649,7 +665,7 @@ async function createProductionRoleRuntime(
               observedHead = sha;
             }),
           (result) => result.pullRequest.headRefOid,
-          () => observedHead,
+          rejectedHead,
           managementCurrent,
           skipHeadPersistence,
           false,
@@ -701,7 +717,7 @@ async function createProductionRoleRuntime(
           };
         },
         (result) => result.pullRequest.headRefOid,
-        () => observedHead,
+        rejectedHead,
         managementCurrent,
         skipHeadPersistence,
         false,
@@ -1091,11 +1107,21 @@ async function createProductionRoleRuntime(
         candidate.headSha,
       );
       if (!managementCurrent() || decision.kind !== "requested") return notRequested;
-      const current = await readGateway.getPullRequest({
-        owner: repository.owner,
-        repo: repository.name,
-        number: pullRequestNumber,
-      });
+      const current = await dashboardHeadRead(
+        repository.id,
+        pullRequestNumber,
+        () => readGateway.getPullRequest({ owner: repository.owner, repo: repository.name, number: pullRequestNumber }),
+        (result) =>
+          result.headRefOid.toLowerCase() !== candidate.headSha.toLowerCase()
+            ? result.headRefOid
+            : { provisional: result.headRefOid },
+        undefined,
+        managementCurrent,
+        true,
+        false,
+        deferHeadEffect ?? deferEffect,
+        deferHeadEffect ?? deferFailureEffect,
+      );
       if (
         !managementCurrent() ||
         current.state !== "OPEN" ||
