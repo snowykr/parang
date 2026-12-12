@@ -1763,8 +1763,8 @@ export class RepositoryWork extends RepositoryLifecycle {
         AND c.repository_id=j.repository_id AND c.pull_request_number=j.pull_request_number
         AND c.head_sha=j.head_sha AND c.base_sha=j.base_sha AND c.evidence_epoch IS j.evidence_epoch
       WHERE j.id=? AND ((j.state='RUNNING' AND j.claim_token=run.id AND run.state='RUNNING')
-        OR (j.state='CANCELLED' AND j.claim_token IS NULL
-          AND run.state='CANCELLED' AND run.outcome_kind='claim_cancelled' AND run.outcome_code=j.completion_code))
+        OR (j.state IN ('CANCELLED','FAILED') AND j.claim_token IS NULL
+          AND run.state=j.state AND run.outcome_code=j.completion_code))
         AND NOT EXISTS (SELECT 1 FROM review_runs newer_run WHERE newer_run.job_id=j.id AND newer_run.attempt>run.attempt)
         AND NOT EXISTS (SELECT 1 FROM action_reservations a WHERE a.owner_job_id=j.id
           AND (a.state<>'ABSENT' OR a.owner_claim_token IS run.id))
@@ -2334,7 +2334,6 @@ export class RepositoryWork extends RepositoryLifecycle {
             (proof.noResult !== true ||
               (!(receipt?.closedNoResult === true) &&
                 !(proof.terminalUnknown === true && proof.evidence === "supervisor_drained")))) ||
-          (knownResult && proof.evidence !== "supervisor_drained") ||
           proof.environmentId === "local" ||
           proof.environmentId !== item.environment_id ||
           proof.jobId !== target.jobId ||
@@ -2348,7 +2347,12 @@ export class RepositoryWork extends RepositoryLifecycle {
               receipt.descriptorDigest !== proof.descriptorDigest ||
               (receipt.decision !== "admitted" && receipt.decision !== "never_admit"))) ||
           (proof.evidence !== "supervisor_drained" &&
-            !(proof.evidence === "not_started" && receipt?.decision === "never_admit"))
+            !(
+              proof.evidence === "not_started" &&
+              (knownResult ||
+                (receipt?.closedNoResult === true &&
+                  (receipt.decision === "admitted" || receipt.decision === "never_admit")))
+            ))
         )
           return this.getEnvironmentRequeue(id);
         remoteResultUnknown = !knownResult && proof.terminalUnknown === true && receipt?.closedNoResult !== true;
@@ -2361,8 +2365,8 @@ export class RepositoryWork extends RepositoryLifecycle {
             JOIN compute_environment_reservations r ON r.claim_token=run.id AND r.job_id=j.id
             WHERE j.id=? AND run.id=? AND run.attempt=?
               AND ((j.state='RUNNING' AND j.claim_token=run.id AND run.state='RUNNING') OR
-                (j.state='CANCELLED' AND j.claim_token IS NULL
-                  AND run.state='CANCELLED' AND run.outcome_kind='claim_cancelled' AND run.outcome_code=j.completion_code))
+                (j.state IN ('CANCELLED','FAILED') AND j.claim_token IS NULL
+                  AND run.state=j.state AND run.outcome_code=j.completion_code))
               AND NOT EXISTS (SELECT 1 FROM review_runs newer WHERE newer.job_id=j.id AND newer.attempt>run.attempt)
               AND j.evidence_epoch IS run.evidence_epoch AND j.request_epoch IS run.request_epoch
               AND j.ci_fingerprint IS run.ci_fingerprint AND r.environment_id=? AND r.agent_id=?

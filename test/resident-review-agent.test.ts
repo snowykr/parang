@@ -514,6 +514,110 @@ test("operator requeue receipt is emitted only to explicitly opted-in controller
   }
 });
 
+test("operator stop after admission closes positively not-started execution", async () => {
+  const f = await fixture(
+    async ({ signal }) => {
+      await new Promise<void>((resolve) => {
+        if (signal.aborted) resolve();
+        else signal.addEventListener("abort", () => resolve(), { once: true });
+      });
+      return { result: null, drainProof: { notStarted: true } };
+    },
+    { capabilities: ["ready", "admission-fence-v1", "operator-requeue-v1"] },
+  );
+  const d = descriptor();
+  const identity = await transfer(f.peer, d);
+  f.peer.send({ version: 1, type: "start", descriptor: d, descriptorDigest: identity.descriptorDigest });
+  await f.peer.next("start_ack");
+  f.peer.send({ version: 1, type: "cancel", ...identity, reason: "operator_requeue" });
+  await f.peer.next("cancel_ack");
+  await f.peer.next("cancel_ack");
+  f.peer.send({ version: 1, type: "reconcile", attempts: [identity], admissionFence: true, operatorRequeue: true });
+  expect((await f.peer.next("reconcile_ack")).attempts[0]).toMatchObject({
+    state: "drained",
+    resultDigest: null,
+    drainReceipt: { evidence: "not_started", agentId: "agent-1", agentIncarnation: "boot-1" },
+    admissionReceipt: { decision: "admitted", closedNoResult: true },
+  });
+});
+
+test("restart closes an already drained not-started operator stop but preserves retained results", async () => {
+  const f = await fixture(
+    async () => {
+      throw new Error("must not execute");
+    },
+    { capabilities: ["ready", "admission-fence-v1", "operator-requeue-v1", "terminal-unknown-v1"] },
+  );
+  const d = descriptor();
+  const identity = { attemptId: d.attemptId, descriptorDigest: reviewAttemptDescriptorDigest(d) };
+  const resultDescriptor = { ...d, attemptId: "claim-2" };
+  const resultIdentity = {
+    attemptId: resultDescriptor.attemptId,
+    descriptorDigest: reviewAttemptDescriptorDigest(resultDescriptor),
+  };
+  const journal = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
+  try {
+    for (const [item, id, result] of [
+      [d, identity, false],
+      [resultDescriptor, resultIdentity, true],
+    ] as const) {
+      journal.start(item, 1, Date.now(), "agent-1");
+      if (result)
+        journal.recordResult({
+          version: 1,
+          type: "result",
+          ...id,
+          agentIncarnation: item.agentIncarnation,
+          result: failedResult,
+          resultDigest: reviewAgentResultDigest(failedResult),
+        });
+      journal.markDrained(
+        item.attemptId,
+        id.descriptorDigest,
+        { notStarted: true },
+        {
+          ...id,
+          environmentId: item.environmentId,
+          agentId: "agent-1",
+          agentIncarnation: item.agentIncarnation,
+          evidence: "not_started",
+        },
+      );
+      journal.requestOperatorRequeue(item.attemptId, id.descriptorDigest, "agent-1");
+    }
+  } finally {
+    journal.close();
+  }
+  await f.close();
+  const recovered = await restart(f);
+  try {
+    recovered.peer.send({
+      version: 1,
+      type: "reconcile",
+      attempts: [identity, resultIdentity],
+      admissionFence: true,
+      operatorRequeue: true,
+      terminalUnknown: true,
+    });
+    const entries = (await recovered.peer.next("reconcile_ack")).attempts;
+    expect(entries[0]).toMatchObject({
+      state: "drained",
+      resultDigest: null,
+      drainReceipt: { evidence: "not_started" },
+      admissionReceipt: { decision: "admitted", closedNoResult: true },
+    });
+    expect(entries[1]).toMatchObject({
+      state: "drained",
+      resultDigest: reviewAgentResultDigest(failedResult),
+      drainReceipt: { evidence: "not_started" },
+      admissionReceipt: { decision: "admitted", closedNoResult: false },
+    });
+    expect(recovered.peer.messages.some((message) => message.type === "result")).toBe(false);
+  } finally {
+    await recovered.close();
+  }
+});
+
 for (const committed of [false, true]) {
   test(`restart after physical drain replays only committed operator disposition: ${committed}`, async () => {
     let finished!: () => void;

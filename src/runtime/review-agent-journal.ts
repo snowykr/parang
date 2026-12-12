@@ -743,6 +743,26 @@ export class ReviewAgentJournal {
       return this.snapshot(this.require(attemptId, descriptorDigest));
     });
   }
+  /** Close an already drained attempt only with its durable operator intent and original receipt. */
+  closeOperatorNoResult(attemptId: string, descriptorDigest: string, agentId: string): void {
+    const row = this.require(attemptId, descriptorDigest);
+    if (
+      row.state !== "drained" ||
+      row.result_digest !== null ||
+      this.hasTerminalUnknownFence(attemptId, descriptorDigest)
+    )
+      return;
+    const intent = this.sqlite
+      .query<{ agent_id: string }, [string]>("SELECT agent_id FROM agent_operator_requeue_intents WHERE attempt_id=?")
+      .get(attemptId);
+    const stored = this.sqlite
+      .query<{ receipt_json: string }, [string]>("SELECT receipt_json FROM agent_drain_receipts WHERE attempt_id=?")
+      .get(attemptId);
+    if (!intent || intent.agent_id !== agentId || !stored) return;
+    const receipt = parseReviewAgentDrainReceipt(JSON.parse(stored.receipt_json));
+    if (receipt.evidence !== "not_started") return;
+    this.markDrained(attemptId, descriptorDigest, { notStarted: true }, receipt, true);
+  }
   cancel(attemptId: string, descriptorDigest: string): ReviewAgentAttempt {
     return this.changeState(attemptId, descriptorDigest, "cancelling");
   }
@@ -801,8 +821,7 @@ export class ReviewAgentJournal {
         if (
           !receipt ||
           !decision ||
-          (decision.decision !== "never_admit" &&
-            !(decision.decision === "admitted" && receipt.evidence === "supervisor_drained")) ||
+          (decision.decision !== "never_admit" && decision.decision !== "admitted") ||
           decision.agent_id !== receipt.agentId ||
           (decision.decision === "admitted" &&
             !this.sqlite

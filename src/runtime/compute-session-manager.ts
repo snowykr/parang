@@ -1542,8 +1542,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         ...(terminalUnknown ? { terminalUnknown: true } : {}),
       });
       const settled = operation?.items.find((entry) => entry.jobId === item.jobId && entry.attempt === item.attempt);
-      if (settled?.state !== "requeued" && !(settled?.state === "excluded" && settled.reason === "result_unknown"))
-        return false;
+      if (settled?.state !== "requeued" && settled?.state !== "excluded") return false;
       this.checkingRequeues.delete(reservation.claimToken);
       if (task && !task.settled) {
         this.retireAttempt(task, "operator_requeue");

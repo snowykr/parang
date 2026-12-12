@@ -131,7 +131,7 @@ test("closed admission receipts require exact matching drain and no retained res
   expect(() => parseReviewAgentMessage(frame(admitted))).not.toThrow();
   expect(() =>
     parseReviewAgentMessage(frame({ ...admitted, drainReceipt: { ...entry.drainReceipt, evidence: "not_started" } })),
-  ).toThrow();
+  ).not.toThrow();
   expect(() => parseReviewAgentMessage(frame({ ...entry, state: "unknown" }))).toThrow();
 });
 
@@ -228,6 +228,51 @@ test("operator stop intent binds original identity and never substitutes for pro
       expect(() => reopened.requestOperatorRequeue(d.attemptId, "f".repeat(64), "agent-1")).toThrow();
       reopened.markDrained(d.attemptId, digest, drain, receipt, true);
       expect(reopened.reconcile([identity]).attempts[0]?.admissionReceipt?.closedNoResult).toBe(true);
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("admitted not-started closure requires exact operator intent and survives recovery", () => {
+  const f = fixture();
+  const d = descriptor();
+  const digest = reviewAttemptDescriptorDigest(d);
+  const identity = { attemptId: d.attemptId, descriptorDigest: digest };
+  const receipt = {
+    ...identity,
+    environmentId: d.environmentId,
+    agentId: "agent-1",
+    agentIncarnation: d.agentIncarnation,
+    evidence: "not_started" as const,
+  };
+  try {
+    f.journal.start(d, 1, Date.now(), "agent-1");
+    expect(() => f.journal.markDrained(d.attemptId, digest, { notStarted: true }, receipt, true)).toThrow();
+    f.journal.markDrained(d.attemptId, digest, { notStarted: true }, receipt);
+    f.journal.closeOperatorNoResult(d.attemptId, digest, "agent-1");
+    expect(f.journal.reconcile([identity]).attempts[0]?.admissionReceipt?.closedNoResult).toBe(false);
+    expect(() => f.journal.requestOperatorRequeue(d.attemptId, digest, "other")).toThrow();
+    expect(() => f.journal.requestOperatorRequeue(d.attemptId, "f".repeat(64), "agent-1")).toThrow();
+    f.journal.requestOperatorRequeue(d.attemptId, digest, "agent-1");
+    expect(() =>
+      f.journal.markDrained(d.attemptId, digest, { notStarted: true }, { ...receipt, agentIncarnation: "other" }, true),
+    ).toThrow();
+    expect(() =>
+      f.journal.markDrained(d.attemptId, digest, { notStarted: true }, { ...receipt, agentId: "other" }, true),
+    ).toThrow();
+    const reopened = new ReviewAgentJournal(f.path);
+    try {
+      reopened.closeOperatorNoResult(d.attemptId, digest, "agent-1");
+      const snapshot = reopened.reconcile([identity]);
+      expect(snapshot.attempts[0]).toMatchObject({
+        drainReceipt: receipt,
+        admissionReceipt: { decision: "admitted", closedNoResult: true },
+      });
+      expect(() => parseReviewAgentMessage(snapshot)).not.toThrow();
+      expect(() => reopened.recordResult(resultMessage(d))).toThrow();
     } finally {
       reopened.close();
     }

@@ -222,6 +222,7 @@ export class ResidentReviewAgent {
             });
         } else this.journal.markUnresolved(attempt.descriptor.attemptId, attempt.descriptorDigest);
       }
+      this.journal.closeOperatorNoResult(attemptId, attempt.descriptorDigest, this.options.agentId);
     }
     for (const name of await readdir(join(this.options.runtimeRoot, "transfers"))) {
       const metadata = await lstat(join(this.options.runtimeRoot, "transfers", name));
@@ -406,7 +407,7 @@ export class ResidentReviewAgent {
         agentIncarnation: attempt.descriptor.agentIncarnation,
         evidence: "notStarted" in proof ? "not_started" : "supervisor_drained",
       },
-      closeNoResult && !("notStarted" in proof),
+      closeNoResult,
     );
   }
   private drainEvidence(attemptId: string, descriptorDigest: string): { drainReceipt?: ReviewAgentDrainReceipt } {
@@ -943,6 +944,8 @@ export class ResidentReviewAgent {
           message.reason === "operator_requeue"
             ? this.journal.requestOperatorRequeue(message.attemptId, message.descriptorDigest, this.options.agentId)
             : this.journal.cancel(message.attemptId, message.descriptorDigest);
+        if (message.reason === "operator_requeue")
+          this.journal.closeOperatorNoResult(message.attemptId, message.descriptorDigest, this.options.agentId);
         this.running
           .get(message.attemptId)
           ?.abort.abort(

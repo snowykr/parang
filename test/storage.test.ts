@@ -1054,7 +1054,10 @@ test("remote never-dispatched requeue survives restart and competes with dispatc
 });
 
 for (const disposition of ["result", "superseded"] as const) {
-  test(`remote requeue ${disposition} waits for exact drain then excludes`, () => {
+  test.each([
+    "supervisor_drained",
+    "not_started",
+  ] as const)(`remote requeue ${disposition} waits for exact %s drain then excludes`, (evidence) => {
     const database = new ParangDatabase(":memory:");
     try {
       const repositories = new Repositories(database);
@@ -1106,7 +1109,7 @@ for (const disposition of ["result", "superseded"] as const) {
       const proof = {
         ...owner,
         ...receipt,
-        evidence: "supervisor_drained" as const,
+        evidence,
         noResult: disposition !== "result",
         ...(disposition === "result"
           ? {}
@@ -1833,6 +1836,8 @@ for (const successorKind of [
   "changed base",
   "policy rotation",
   "request withdrawn",
+  "closed stale request",
+  "failed claim",
   "dashboard stop",
   "chat stop",
 ] as const)
@@ -1877,6 +1882,19 @@ for (const successorKind of [
       if (successorKind === "request withdrawn") {
         expect(repositories.recordCiAndEnqueue(repository.id, 7, head, "CANCELLED", undefined, identity)).toBeNull();
         successor = null;
+      } else if (successorKind === "closed stale request") {
+        const detail = { phase: "controller", code: "pull_request_closed" };
+        repositories.cancelReviewJob(job.id, job.claimToken, "pull_request_closed", detail, {
+          kind: "stale_request",
+          code: "pull_request_closed",
+          detail,
+          retry: "none",
+          phase: "controller",
+        });
+        successor = null;
+      } else if (successorKind === "failed claim") {
+        repositories.failReviewJob(job.id, job.claimToken, "review_session_stale");
+        successor = null;
       } else if (successorKind === "policy rotation") {
         const current = repositories.getRepository(repository.id)!;
         const input = { ...current, requirePassedCi: false };
@@ -1899,7 +1917,11 @@ for (const successorKind of [
           ? null
           : repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, identity);
       }
-      if (!stopped && successorKind !== "request withdrawn" && (!successor || successor.id === job.id))
+      if (
+        !stopped &&
+        !["request withdrawn", "closed stale request", "failed claim"].includes(successorKind) &&
+        (!successor || successor.id === job.id)
+      )
         throw new Error("expected distinct successor");
       const oldJob = database.sqlite.query("SELECT * FROM review_jobs WHERE id=?").get(job.id);
       const oldRun = database.sqlite.query("SELECT * FROM review_runs WHERE id=?").get(job.claimToken);
@@ -1915,9 +1937,15 @@ for (const successorKind of [
           ? "superseded_evidence_epoch"
           : successorKind === "request withdrawn"
             ? "request_not_active"
-            : "head_changed";
-      expect(oldJob).toMatchObject({ state: "CANCELLED", completion_code: reason });
-      expect(oldRun).toMatchObject({ state: "CANCELLED", outcome_code: reason });
+            : successorKind === "closed stale request"
+              ? "pull_request_closed"
+              : successorKind === "failed claim"
+                ? "review_session_stale"
+                : "head_changed";
+      const state = successorKind === "failed claim" ? "FAILED" : "CANCELLED";
+      expect(oldJob).toMatchObject({ state, completion_code: reason });
+      expect(oldRun).toMatchObject({ state, outcome_code: reason });
+      if (successorKind === "closed stale request") expect(oldRun).toMatchObject({ outcome_kind: "stale_request" });
       const proof = {
         claimToken: job.claimToken,
         attemptId: job.claimToken,
@@ -1963,7 +1991,9 @@ for (const successorKind of [
       expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id=?").get(job.id)).toEqual(oldJob);
       expect(database.sqlite.query("SELECT * FROM review_runs WHERE id=?").get(job.claimToken)).toEqual(oldRun);
       if (!successor) {
-        expect(stopped || successorKind === "request withdrawn").toBeTrue();
+        expect(
+          stopped || ["request withdrawn", "closed stale request", "failed claim"].includes(successorKind),
+        ).toBeTrue();
         expect(repositories.claimNextReviewJob()).toBeNull();
         expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(job.id)).toEqual([
           { attempt: 1 },
@@ -2636,7 +2666,10 @@ test("local environment requeue requires exact custody and drained supervisor ex
   }
 });
 
-test("environment requeue requires exact remote drain and closed no-result evidence", () => {
+test.each([
+  "supervisor_drained",
+  "not_started",
+] as const)("environment requeue requires exact %s drain and closed no-result evidence", (evidence) => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
@@ -2649,7 +2682,7 @@ test("environment requeue requires exact remote drain and closed no-result evide
     database.sqlite
       .query(`INSERT INTO compute_environments
       (id,label,kind,enabled,lane_limit,priority,revision,connection_json,created_at,updated_at)
-      VALUES ('remote','Remote','ssh',0,1,0,1,'{}',?,?)`)
+      VALUES ('remote','Remote','ssh',0,1,0,1,'{"host":"review-worker"}',?,?)`)
       .run(timestamp, timestamp);
     database.sqlite
       .query(`UPDATE compute_environment_reservations SET environment_id='remote',agent_id='agent',
@@ -2670,7 +2703,7 @@ test("environment requeue requires exact remote drain and closed no-result evide
       ...owner,
       jobId: job.id,
       claimToken: job.claimToken,
-      evidence: "supervisor_drained" as const,
+      evidence,
       noResult: true,
       admissionReceipt: { ...owner, decision: "admitted" as const, closedNoResult: true },
     };
@@ -2680,12 +2713,105 @@ test("environment requeue requires exact remote drain and closed no-result evide
     expect(
       repositories.settleEnvironmentRequeue("remote-request", target, { ...proof, agentId: "other" })?.items[0]?.state,
     ).toBe("checking");
+    const { admissionReceipt, ...proofWithoutAdmission } = proof;
+    expect(
+      repositories.settleEnvironmentRequeue("remote-request", target, proofWithoutAdmission)?.items[0]?.state,
+    ).toBe("checking");
+    expect(
+      repositories.settleEnvironmentRequeue("remote-request", target, { ...proof, agentIncarnation: "wrong" })?.items[0]
+        ?.state,
+    ).toBe("checking");
+    expect(
+      repositories.settleEnvironmentRequeue("remote-request", target, { ...proof, descriptorDigest: "b".repeat(64) })
+        ?.items[0]?.state,
+    ).toBe("checking");
+    expect(
+      repositories.settleEnvironmentRequeue("remote-request", target, {
+        ...proof,
+        admissionReceipt: { ...admissionReceipt, closedNoResult: false },
+      })?.items[0]?.state,
+    ).toBe("checking");
     expect(repositories.settleEnvironmentRequeue("remote-request", target, proof)?.items[0]?.state).toBe("requeued");
+    expect(
+      database.sqlite
+        .query("SELECT state FROM compute_environment_reservations WHERE claim_token=?")
+        .get(job.claimToken),
+    ).toEqual({ state: "RELEASED" });
     expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(job.id)).toEqual({ state: "QUEUED" });
     expect(database.sqlite.query("SELECT state FROM review_runs WHERE id=?").get(job.claimToken)).toEqual({
       state: "CANCELLED",
     });
     expect(repositories.settleEnvironmentRequeue("remote-request", target, proof)?.items[0]?.state).toBe("requeued");
+    markLocalReady(repositories);
+    const retry = repositories.claimNextReviewJob();
+    expect(retry?.id).toBe(job.id);
+    expect(retry?.claimToken).not.toBe(job.claimToken);
+    expect(repositories.claimNextReviewJob()).toBeNull();
+    expect(
+      database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=? ORDER BY attempt").all(job.id),
+    ).toEqual([{ attempt: 1 }, { attempt: 2 }]);
+  } finally {
+    database.close();
+  }
+});
+
+test("admitted not-started stop preserves a queued successor", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    setLocalLaneLimit(repositories, 1);
+    repositories.upsertRepository({ ...repository, enabled: true, githubHost: "github.com", requirePassedCi: false });
+    repositories.recordCiAndEnqueue(repository.id, 7, "a".repeat(40), "PASSED", undefined, reviewIdentity);
+    const job = repositories.claimNextReviewJob();
+    if (!job?.claimToken) throw new Error("expected claim");
+    const timestamp = new Date().toISOString();
+    database.sqlite
+      .query(`INSERT INTO compute_environments
+      (id,label,kind,enabled,lane_limit,priority,revision,connection_json,created_at,updated_at)
+      VALUES ('remote','Remote','ssh',0,1,0,1,'{"host":"review-worker"}',?,?)`)
+      .run(timestamp, timestamp);
+    database.sqlite
+      .query(`UPDATE compute_environment_reservations SET environment_id='remote',state='RUNNING',
+      agent_id='agent',agent_incarnation='inc',descriptor_digest=? WHERE claim_token=?`)
+      .run("a".repeat(64), job.claimToken);
+    const target = { jobId: job.id, attempt: 1, pullRequestNumber: 7 };
+    repositories.beginEnvironmentRequeue("successor-not-started", "remote", 1, [target]);
+    const successor = repositories.recordCiAndEnqueue(
+      repository.id,
+      7,
+      "b".repeat(40),
+      "PASSED",
+      undefined,
+      reviewIdentity,
+    );
+    if (!successor || successor.id === job.id) throw new Error("expected successor");
+    const before = database.sqlite.query("SELECT * FROM review_jobs WHERE id=?").get(successor.id);
+    const owner = {
+      attemptId: job.claimToken,
+      environmentId: "remote",
+      agentId: "agent",
+      agentIncarnation: "inc",
+      descriptorDigest: "a".repeat(64),
+    };
+    const proof = {
+      ...owner,
+      jobId: job.id,
+      claimToken: job.claimToken,
+      evidence: "not_started" as const,
+      noResult: true,
+      admissionReceipt: { ...owner, decision: "admitted" as const, closedNoResult: true },
+    };
+    expect(repositories.settleEnvironmentRequeue("successor-not-started", target, proof)?.items[0]?.state).toBe(
+      "excluded",
+    );
+    expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id=?").get(successor.id)).toEqual(before);
+    expect(
+      database.sqlite
+        .query("SELECT state FROM compute_environment_reservations WHERE claim_token=?")
+        .get(job.claimToken),
+    ).toEqual({ state: "RELEASED" });
+    markLocalReady(repositories);
+    expect(repositories.claimNextReviewJob()?.id).toBe(successor.id);
   } finally {
     database.close();
   }
