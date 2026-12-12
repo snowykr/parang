@@ -1817,6 +1817,9 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                           : { autoSelfReviewHost: authority.autoSelfReviewHost }),
                         ...(refreshed.ciFingerprint === undefined ? {} : { ciFingerprint: refreshed.ciFingerprint }),
                         status: refreshed.status,
+                        ...(refreshed.displayCiObservedAt === undefined
+                          ? {}
+                          : { displayCiObservedAt: refreshed.displayCiObservedAt }),
                         ...(refreshed.ciSnapshotCursor === undefined
                           ? {}
                           : { ciSnapshotCursor: refreshed.ciSnapshotCursor }),

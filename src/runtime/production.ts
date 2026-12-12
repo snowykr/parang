@@ -487,7 +487,18 @@ async function createProductionRoleRuntime(
             )
           : undefined;
       if (requireHeadCapture && generation === undefined) throw new DashboardHeadReadNotAdmitted();
+      const invalidate = () => {
+        if (nonce !== undefined || managementRevision === undefined || (managementCurrent && !managementCurrent()))
+          return true;
+        return optionalWrite(() =>
+          options.repositories.invalidateDashboardHeadRead(repositoryId, pullRequestNumber, managementRevision),
+        );
+      };
+      const invalidated = invalidate();
       const commit = (sha: string | undefined) => {
+        // A required GET must not depend on the display cache. If both stores
+        // were busy, retry invalidation without ever certifying that GET.
+        if (!invalidated) invalidate();
         if (
           sha !== undefined &&
           generation !== undefined &&
@@ -1710,6 +1721,7 @@ async function createProductionRoleRuntime(
         if (!managementCurrent()) return new Map();
         const key = `${entry.pullRequestNumber}:${entry.headSha.toLowerCase()}`;
         let coherent: CoherentPullRequestObservation & { readonly mergeabilityObservedAt?: string };
+        const displayCiObservedAt = new Date().toISOString();
         try {
           coherent = await observeCoherentPullRequest(
             gateway,
@@ -1774,6 +1786,7 @@ async function createProductionRoleRuntime(
           pullRequestNumber: entry.pullRequestNumber,
           headSha: entry.headSha,
           status: ciStatus(repository, checks),
+          displayCiObservedAt,
           ciSnapshotCursor: entry.ciSnapshotCursor,
           ...(coherent.ciApprovalWaiting === true ? { ciApprovalWaiting: true as const } : {}),
           running: checks.some((check) => check.running === true),
@@ -1893,6 +1906,7 @@ async function createProductionRoleRuntime(
           );
         return undefined;
       }
+      const displayCiObservedAt = new Date().toISOString();
       const coherent = await observeCoherentPullRequest(
         readGateway,
         repository,
@@ -1978,6 +1992,7 @@ async function createProductionRoleRuntime(
         pullRequestNumber,
         headSha,
         status: ciStatus(repository, checks),
+        displayCiObservedAt,
         ciSnapshotCursor,
         ...(coherent.ciApprovalWaiting === true ? { ciApprovalWaiting: true as const } : {}),
         running: checks.some((check) => check.running === true),

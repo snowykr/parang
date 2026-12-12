@@ -21,6 +21,8 @@ export interface CiCheckFailure {
   readonly link?: string;
 }
 export interface CiObservation {
+  /** Conservative time before the authenticated CI read; display freshness only. */
+  readonly displayCiObservedAt?: string;
   /** PR-wide CI row captured before refresh; undefined is direct input, null is no row. */
   readonly ciSnapshotCursor?: string | null;
   /** A fresh exact-target authenticated display read was handled, not proof of a durable write. */

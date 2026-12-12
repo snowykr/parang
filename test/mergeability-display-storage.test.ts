@@ -639,8 +639,11 @@ describe("waiting mergeability freshness and committed CAS", () => {
         expect(f.display()).toMatchObject([
           { observed_at: observedAt, expires_at: new Date(clock - 10 + lifetimeMs).toISOString() },
         ]);
+        if (lifetimeMs > WAITING_MERGEABILITY_MAX_AGE_MS) {
+          setSystemTime(clock - 10 + WAITING_MERGEABILITY_MAX_AGE_MS);
+          expect(f.conflicting().mergeabilityObservedAt).toBe(observedAt);
+        }
         setSystemTime(clock - 10 + lifetimeMs - 1);
-        f.confirmHead();
         expect(f.conflicting().mergeabilityObservedAt).toBe(observedAt);
         setSystemTime(clock - 10 + lifetimeMs);
         expect(f.card()?.kind).toBe("REQUESTED_AWAITING_CI");
@@ -650,7 +653,6 @@ describe("waiting mergeability freshness and committed CAS", () => {
         setSystemTime(clock - 10 - 1);
         expect(f.card()?.kind).toBe("REQUESTED_AWAITING_CI");
         setSystemTime(clock - 10);
-        f.confirmHead();
         expect(f.card()?.kind).toBe("CONFLICTING");
       }));
 

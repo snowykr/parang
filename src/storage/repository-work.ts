@@ -462,6 +462,7 @@ type DashboardCurrentCiRow = {
   running: number;
   ci_approval_waiting: number;
   observed_at: string;
+  display_ci_observed_at: string;
   changed_at: string | null;
   authorization_fingerprint: string | null;
   review_config_id: string | null;
@@ -584,6 +585,7 @@ type ActiveOperatorStop = {
 
 /** Authenticated exact-head observation used only by the edited lifecycle admission. */
 export interface AutomaticDescriptionEditAdmission {
+  readonly displayCiObservedAt?: string;
   /** Latest PR-wide CI row captured before refresh; null explicitly means no row. */
   readonly ciSnapshotCursor?: string | null;
   readonly repositoryId: string;
@@ -637,7 +639,11 @@ export interface CiObservationAdmissionInput {
   readonly priority?: number;
   readonly authorizationFingerprint?: string;
   /** Original captured source metadata; absent values remain absent in CI evidence. */
-  readonly observationPolicy?: { readonly reviewConfigId?: string; readonly policyDigest?: string };
+  readonly observationPolicy?: {
+    readonly reviewConfigId?: string;
+    readonly policyDigest?: string;
+    readonly displayCiObservedAt?: string;
+  };
   readonly descriptionSnapshot?: ReviewDescriptionSnapshotInput;
   /** With status CANCELLED: what completed-review discovery records for the closed or merged pull request. */
   readonly endedPullRequest?: CompletedReviewObservation;
@@ -1147,6 +1153,18 @@ export class RepositoryWork extends RepositoryLifecycle {
   /** Fence an authenticated read even if the subsequent SQLite capture is busy. */
   writeDashboardHeadFence(repositoryId: string, pullRequestNumber: number): string | undefined {
     return writeDashboardHeadFence(this.database, repositoryId, pullRequestNumber);
+  }
+
+  /** A failed nonce replacement can leave the previous token readable. */
+  invalidateDashboardHeadRead(repositoryId: string, pullRequestNumber: number, managementRevision: number): true {
+    return this.database.withoutBusyWait(() => {
+      this.database.sqlite
+        .query(`UPDATE dashboard_current_heads SET generation=generation+1, fence_nonce=NULL,
+        confirmed_at=NULL, head_sha=NULL WHERE repository_id=? AND pull_request_number=? AND EXISTS (
+          SELECT 1 FROM repositories WHERE id=?1 AND managed=1 AND management_revision=?)`)
+        .run(repositoryId, pullRequestNumber, managementRevision);
+      return true as const;
+    });
   }
 
   /** Fence a display-only authenticated current-PR read before it starts. */
@@ -3049,7 +3067,8 @@ export class RepositoryWork extends RepositoryLifecycle {
       )
       SELECT current.id, current.snapshot_rowid AS rowid, current.repository_id,
       current.pull_request_number, current.head_sha, current.status, current.running, current.ci_approval_waiting,
-      current.observed_at, current.authorization_fingerprint, current.review_config_id, current.policy_digest,
+      current.observed_at, COALESCE(current.display_ci_observed_at, current.observed_at) AS display_ci_observed_at,
+      current.authorization_fingerprint, current.review_config_id, current.policy_digest,
       (SELECT first.observed_at FROM ci_snapshots AS first
         WHERE first.repository_id = current.repository_id AND first.pull_request_number = current.pull_request_number
           AND first.rowid > current.boundary_rowid
@@ -3059,7 +3078,8 @@ export class RepositoryWork extends RepositoryLifecycle {
     const ciByKey = new Map(currentCi.map((row) => [`${row.repository_id}:${row.pull_request_number}`, row]));
     // Only the browser projection uses this evidence; notice and mergeability
     // candidates must continue to use their own authority contracts.
-    const confirmedHeads = new Map<string, string>(
+    const displayNow = Date.now();
+    const confirmedHeads = new Map<string, { sha: string; freshForCi: boolean }>(
       includeMergeability
         ? this.database.sqlite
             .query<
@@ -3077,10 +3097,12 @@ export class RepositoryWork extends RepositoryLifecycle {
             .all()
             .filter(
               (row) =>
-                mergeabilityDisplayFresh(row.confirmed_at, Date.now()) &&
                 readDashboardHeadFence(this.database, row.repository_id, row.pull_request_number) === row.fence_nonce,
             )
-            .map((row) => [`${row.repository_id}:${row.pull_request_number}`, row.head_sha])
+            .map((row) => [
+              `${row.repository_id}:${row.pull_request_number}`,
+              { sha: row.head_sha, freshForCi: mergeabilityDisplayFresh(row.confirmed_at, displayNow) },
+            ])
         : [],
     );
     const displayCi = (
@@ -3091,13 +3113,13 @@ export class RepositoryWork extends RepositoryLifecycle {
     ) => {
       const head = confirmedHeads.get(`${repositoryId}:${pullRequestNumber}`);
       if (ci === undefined) return undefined;
-      if (head !== undefined && !sameHead(head, ci.head_sha)) return undefined;
+      if (head !== undefined && !sameHead(head.sha, ci.head_sha)) return undefined;
       if (
         includeMergeability &&
         requirePassedCi &&
         ci.running === 0 &&
         (ci.status === "FAILED" || ci.status === "CANCELLED") &&
-        (head === undefined || !mergeabilityDisplayFresh(ci.observed_at, Date.now()))
+        (!head?.freshForCi || !mergeabilityDisplayFresh(ci.display_ci_observed_at, displayNow))
       )
         return undefined;
       return ci;
@@ -4210,9 +4232,11 @@ export class RepositoryWork extends RepositoryLifecycle {
         };
         if (!includeMergeability) return decorated;
         const confirmedHead = confirmedHeads.get(`${decorated.repositoryId}:${decorated.pullRequestNumber}`);
-        const headConfirmed = confirmedHead !== undefined && sameHead(confirmedHead, decorated.headSha);
-        if (!headConfirmed) return decorated;
+        if (!confirmedHead || !sameHead(confirmedHead.sha, decorated.headSha)) return decorated;
+        // Conflicts carry their own polling-dependent expiry; only CI uses
+        // the fixed confirmation window.
         const shown = this.mergeabilityDisplayCard(decorated);
+        if (!confirmedHead.freshForCi) return shown;
         if (shown.kind === "CI_BLOCKED") return { ...shown, lane: "Inactive" as const };
         if (shown.kind === "QUEUED" && shown.gate.kind !== "CI_RUNNING") {
           const ci = shown.ciObservation;
@@ -5821,14 +5845,18 @@ export class RepositoryWork extends RepositoryLifecycle {
     sourceUrl?: string,
     running = false,
     authorizationFingerprint?: string,
-    observationPolicy?: { readonly reviewConfigId?: string; readonly policyDigest?: string },
+    observationPolicy?: {
+      readonly reviewConfigId?: string;
+      readonly policyDigest?: string;
+      readonly displayCiObservedAt?: string;
+    },
     ciApprovalWaiting = false,
     failedCheckNames?: readonly string[],
   ): string {
     const id = randomUUID();
     this.database.sqlite
       .query(
-        "INSERT INTO ci_snapshots (id, repository_id, pull_request_number, head_sha, status, observed_at, source_url, running, authorization_fingerprint, review_config_id, policy_digest, ci_approval_waiting, failed_checks_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO ci_snapshots (id, repository_id, pull_request_number, head_sha, status, observed_at, source_url, running, authorization_fingerprint, review_config_id, policy_digest, ci_approval_waiting, failed_checks_json, display_ci_observed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       )
       .run(
         id,
@@ -5844,6 +5872,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         observationPolicy?.policyDigest ?? null,
         ciApprovalWaiting ? 1 : 0,
         failedChecksJson(failedCheckNames),
+        observationPolicy?.displayCiObservedAt ?? null,
       );
     return id;
   }
@@ -6770,7 +6799,11 @@ export class RepositoryWork extends RepositoryLifecycle {
     force = false,
     priority = 0,
     authorizationFingerprint?: string,
-    observationPolicy?: { readonly reviewConfigId?: string; readonly policyDigest?: string },
+    observationPolicy?: {
+      readonly reviewConfigId?: string;
+      readonly policyDigest?: string;
+      readonly displayCiObservedAt?: string;
+    },
     requestAuthority?: "assignment" | "auto_self" | "manual",
     ciApprovalWaiting = false,
     failedCheckNames?: readonly string[],

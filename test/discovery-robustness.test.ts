@@ -1,6 +1,6 @@
 // Request discovery, CI refresh and webhooks across several repositories, through the real control runtime,
 // the daemon lifecycle, the dashboard handler and the CLI. The GitHub gateway is the only fake.
-import { expect, spyOn, test } from "bun:test";
+import { expect, setSystemTime, spyOn, test } from "bun:test";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -25,6 +25,7 @@ import { createProductionControlRuntime, makeAutoSelfReviewEpoch } from "../src/
 import { createControlReviewReader } from "../src/storage/control-reviews.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
+import { processCiObservation } from "../src/workers/ci-gate.js";
 import { markLocalReady } from "./fixtures/compute-environment.js";
 import { deferClaimedReview } from "./fixtures/repositories.js";
 
@@ -349,7 +350,10 @@ test("display-only read is not admitted when its head capture is locked", async 
   }
 });
 
-test("independent runtime read under writer contention fences a late older display head", async () => {
+test.each([
+  false,
+  true,
+])("independent runtime read under writer contention fences a late older display head (nonce failure: %s)", async (nonceFailure) => {
   const directory = mkdtempSync(join(tmpdir(), "parang-head-order-"));
   const path = join(directory, "parang.sqlite");
   const old = await makeWorld(["widget"], { databasePath: path });
@@ -386,6 +390,7 @@ test("independent runtime read under writer contention fences a late older displ
     const late = old.control.refreshWaitingMergeability!(repository, authority);
     await entered;
     newer.live.get("widget")!.headSha = "c".repeat(40);
+    if (nonceFailure) spyOn(newer.repositories, "writeDashboardHeadFence").mockReturnValue(undefined);
     const readNew = newer.gateway.getPullRequest.bind(newer.gateway);
     const newRead = spyOn(newer.gateway, "getPullRequest").mockImplementation(async (pr) => {
       const result = await readNew(pr);
@@ -461,6 +466,71 @@ test("production single CI read crossing management ABA leaves author and CI unt
     expect(w.database.sqlite.query("SELECT COUNT(*) AS count FROM pull_request_metadata").get()).toEqual({ count: 0 });
   } finally {
     w.close();
+  }
+});
+
+test.each([119_000, 121_000])("buffered CI retains read-time display freshness after %d ms", async (delay) => {
+  const directory = mkdtempSync(join(tmpdir(), "parang-ci-batch-age-"));
+  const path = join(directory, "parang.sqlite");
+  const w = await makeWorld(["widget"], { databasePath: path });
+  const independent = await makeWorld(["widget"], { databasePath: path });
+  const start = Date.now();
+  let release!: () => void;
+  const blocked = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let entered!: () => void;
+  const siblingEntered = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  try {
+    setSystemTime(new Date(start));
+    w.live.get("widget")!.checks = [...RUNNING];
+    await w.controlPass();
+    w.live.get("widget")!.checks = [
+      { name: "CI", state: "failure", bucket: "fail", link: null, workflow: null, running: false },
+    ];
+    const original = w.gateway.getCoherentPullRequestObservation!.bind(w.gateway);
+    spyOn(w.gateway, "getCoherentPullRequestObservation").mockImplementation(async (...args) => {
+      if (args[0].number === 8) {
+        entered();
+        await blocked;
+      }
+      return original(...args);
+    });
+    const repository = policyRepository(w.repositories.getRepository("repo-0")!);
+    const pending = w.control.refreshCiBatch!(repository, [
+      { pullRequestNumber: 7, headSha: HEAD },
+      { pullRequestNumber: 8, headSha: HEAD },
+    ]);
+    await siblingEntered;
+    setSystemTime(new Date(start + delay));
+    w.live.get("widget")!.checks = [...PASSED];
+    const authority = independent.repositories.captureWaitingMergeabilityAuthority("repo-0", 7, HEAD);
+    expect(authority).toBeDefined();
+    const headRead = spyOn(independent.gateway, "getPullRequest");
+    await independent.control.refreshWaitingMergeability!(repository, authority!);
+    expect(headRead).toHaveBeenCalledTimes(1);
+    release();
+    const batch = await pending;
+    const failed = batch.get(`7:${HEAD}`);
+    expect(failed?.status).toBe("FAILED");
+    processCiObservation(w.repositories, failed!);
+    const row = w.database.sqlite
+      .query<{ observed_at: string; display_ci_observed_at: string }, []>(
+        "SELECT observed_at, display_ci_observed_at FROM ci_snapshots WHERE pull_request_number = 7 ORDER BY rowid DESC LIMIT 1",
+      )
+      .get()!;
+    expect(row.observed_at).toBe(new Date(start + delay).toISOString());
+    expect(row.display_ci_observed_at).toBe(new Date(start).toISOString());
+    const card = await requestCard(w);
+    expect(card?.kind).toBe(delay < 120_000 ? "CI_BLOCKED" : "REQUESTED_AWAITING_CI");
+  } finally {
+    release();
+    setSystemTime();
+    independent.close();
+    w.close();
+    rmSync(directory, { recursive: true, force: true });
   }
 });
 

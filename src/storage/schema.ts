@@ -4362,6 +4362,7 @@ BEGIN SELECT RAISE(ABORT, 'checkout notice delivery is irreversible'); END;
   {
     version: 115,
     sql: `
+ALTER TABLE ci_snapshots ADD COLUMN display_ci_observed_at TEXT;
 -- Display-only current-head reads. Generation fences both overlapping reads and
 -- intervening CI/request mutations, including a return to an earlier head.
 -- Mutations fence in-flight reads but cannot replace a confirmed current GET.
