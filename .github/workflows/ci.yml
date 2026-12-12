@@ -81,7 +81,8 @@ jobs:
             runner: ubuntu-24.04-arm
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 20
+    # The ARM64 suite alone can take 20 minutes, before setup and cleanup.
+    timeout-minutes: ${{ matrix.runner == 'ubuntu-24.04-arm' && 30 || 20 }}
     env:
       CI_SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
     steps:
