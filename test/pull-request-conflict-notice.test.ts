@@ -143,7 +143,7 @@ function world() {
       false,
       0,
       undefined,
-      undefined,
+      { ...identity, displayCiObservedAt: new Date().toISOString() },
       undefined,
       false,
       names,

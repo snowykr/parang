@@ -800,7 +800,10 @@ test.each([
     });
     const initialHeadRead = w.repositories.captureDashboardHeadRead(configured.id, 4);
     expect(w.repositories.commitDashboardHeadRead(configured.id, 4, initialHeadRead, head(4))).toBeTrue();
-    w.repositories.recordCiSnapshot(configured.id, 4, head(4), "FAILED", undefined, false, undefined, configured);
+    w.repositories.recordCiSnapshot(configured.id, 4, head(4), "FAILED", undefined, false, undefined, {
+      ...configured,
+      displayCiObservedAt: new Date().toISOString(),
+    });
     expect(w.repositories.dashboardStatus().cards.find((card) => card.pullRequestNumber === 4)).toMatchObject({
       lane: "Inactive",
     });
@@ -856,7 +859,10 @@ test("inner drift rejects the whole batch without applying a sibling pass, while
       });
     const initialHeadRead = w.repositories.captureDashboardHeadRead(configured.id, 4);
     expect(w.repositories.commitDashboardHeadRead(configured.id, 4, initialHeadRead, head(4))).toBeTrue();
-    w.repositories.recordCiSnapshot(configured.id, 4, head(4), "FAILED", undefined, false, undefined, configured);
+    w.repositories.recordCiSnapshot(configured.id, 4, head(4), "FAILED", undefined, false, undefined, {
+      ...configured,
+      displayCiObservedAt: new Date().toISOString(),
+    });
     expect(w.repositories.dashboardStatus().cards.find((card) => card.pullRequestNumber === 4)).toMatchObject({
       kind: "CI_BLOCKED",
       lane: "Inactive",

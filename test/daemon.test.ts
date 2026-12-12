@@ -1589,6 +1589,7 @@ test("a start projects current CI and repairs a missing digest without relabelin
       ["FAILED", "CI_BLOCKED"],
     ] as const) {
       repositories.recordCiSnapshot(configured.id, 7, headSha, status, undefined, false, undefined, {
+        displayCiObservedAt: new Date().toISOString(),
         reviewConfigId: seeded.reviewConfigId,
         policyDigest: digest,
       });

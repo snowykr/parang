@@ -36,7 +36,7 @@ A conflict the daemon has committed stays on the card for four of its poll inter
 
 A waiting card appears in **Inactive** with a CI failure badge when passing CI is required and a current, policy-matching observation for its head shows settled failed or cancelled CI. This is a CI gate result, not a failed review attempt. Pending or running CI, optional CI, manual CI bypass, and unknown or stale observations do not qualify. The card projection does not change admission or the underlying job: a queued job remains `QUEUED`. The queue-depth metric counts unclaimed jobs, not cards in the **Queued** lane, so it can include jobs projected in **Inactive**.
 
-For daemon polls, the confirmed head and the CI observation each expire after eight poll intervals (16 minutes by default). This covers the five-interval backoff for unchanged failures. An inconclusive read does not renew either timestamp, and a confirmed change of head invalidates the old badge immediately. Observations without a recorded cadence use a two-minute limit.
+For daemon polls, the confirmed head and the CI observation each expire after eight poll intervals (16 minutes by default). This covers the five-interval backoff for unchanged failures. An inconclusive read does not renew either timestamp, and a confirmed change of head invalidates the old badge immediately. A recorded read start without a polling interval has a two-minute limit. Older rows without a read start cannot show a CI failure badge until a new CI read supplies one.
 
 ## CI approval waiting
 

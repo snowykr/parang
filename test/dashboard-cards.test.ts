@@ -484,7 +484,7 @@ test.each([
     expect(actions()).toEqual(originalActions);
     confirm(sha);
     database.sqlite
-      .query("UPDATE ci_snapshots SET observed_at = ? WHERE repository_id = ? AND pull_request_number = 620")
+      .query("UPDATE ci_snapshots SET display_ci_observed_at = ? WHERE repository_id = ? AND pull_request_number = 620")
       .run(expired, repository.id);
     expectUnconfirmed();
     expect(actionLabels(render())).toEqual(originalLabels);

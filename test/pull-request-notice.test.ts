@@ -313,7 +313,7 @@ test("a head a review asked for by hand is queued for gets no CI-failed comment"
       false,
       0,
       undefined,
-      undefined,
+      { ...identity, displayCiObservedAt: new Date().toISOString() },
       "manual",
       false,
       ["Test"],

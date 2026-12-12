@@ -12325,7 +12325,10 @@ for (const source of ["coherent", "checks"] as const)
         requestedAt,
         requestEpoch: requestedAt,
       });
-      repositories.recordCiSnapshot(repository.id, 7, headSha, "FAILED", undefined, false, undefined, configured);
+      repositories.recordCiSnapshot(repository.id, 7, headSha, "FAILED", undefined, false, undefined, {
+        ...configured,
+        displayCiObservedAt: requestedAt,
+      });
       const ciBefore = database.sqlite.query("SELECT * FROM ci_snapshots").all();
       const jobsBefore = database.sqlite.query("SELECT * FROM review_jobs").all();
       const requestsBefore = repositories.listOpenReviewRequests(repository.id);
@@ -12375,6 +12378,13 @@ for (const source of ["coherent", "checks"] as const)
       ).rejects.toThrow("nested head drift");
       release.resolve();
       await ordinary;
+      expect(
+        database.sqlite
+          .query(
+            "SELECT 1 FROM dashboard_current_heads WHERE repository_id=? AND pull_request_number=7 AND confirmed_at IS NOT NULL AND committed_generation=generation AND head_sha=?",
+          )
+          .get(repository.id, headSha),
+      ).toBeNull();
       expect(repositories.dashboardStatus().cards.find((item) => item.pullRequestNumber === 7)?.kind).not.toBe(
         "CI_BLOCKED",
       );
