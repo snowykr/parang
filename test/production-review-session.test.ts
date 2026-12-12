@@ -10691,6 +10691,7 @@ for (const outcome of [
   "drained-worktree",
   "sealed-worktree",
   "superseded-sealed-worktree",
+  "superseded-base-sealed-worktree",
   "superseded-worktree",
 ] as const) {
   test.skipIf(process.platform !== "linux")(
@@ -10711,6 +10712,7 @@ for (const outcome of [
           outcome === "drained-worktree" ||
           outcome === "sealed-worktree" ||
           outcome === "superseded-sealed-worktree" ||
+          outcome === "superseded-base-sealed-worktree" ||
           outcome === "superseded-worktree" ||
           outcome === "changed-base-crash-before-callback"
             ? { ...repository, reviewConfigId: policyReviewConfigId(repository, "github.com") }
@@ -10733,12 +10735,12 @@ for (const outcome of [
         const secondHead = await runGit(["rev-parse", "HEAD"], source);
         await runGit(["clone", "--bare", "--quiet", source, remote], root);
         const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
-        const enqueue = (head: string) => {
+        const enqueue = (head: string, base = firstHead) => {
           repositories.insertOrGetReviewDescriptionSnapshot({
             repositoryId: repository.id,
             pullRequestNumber: 7,
             headSha: head,
-            baseSha: firstHead,
+            baseSha: base,
             observedDescriptionDigest: description.observedDescriptionDigest,
             projectionDigest: description.projection.projectionDigest,
             projection: description.projection,
@@ -10748,7 +10750,7 @@ for (const outcome of [
             repository.id,
             7,
             head,
-            { ...reviewJob(description, configured), baseSha: firstHead, requestEpoch: new Date().toISOString() },
+            { ...reviewJob(description, configured), baseSha: base, requestEpoch: new Date().toISOString() },
             undefined,
             true,
             0,
@@ -10786,7 +10788,7 @@ const c = ${JSON.stringify(config)};
 const db = new ParangDatabase(c.databasePath);
 const repositories = new Repositories(db);
 const lock = await acquireNativeFileLock(c.databasePath, 0);
-if (c.outcome === "sealed-worktree" || c.outcome === "superseded-sealed-worktree") {
+if (c.outcome === "sealed-worktree" || c.outcome === "superseded-sealed-worktree" || c.outcome === "superseded-base-sealed-worktree") {
   const materialize = repositories.materializePublicationIntentV2.bind(repositories);
   repositories.materializePublicationIntentV2 = (...args) => {
     const local = repositories.computeEnvironments.get("local");
@@ -10807,7 +10809,7 @@ const runner = createSupervisedCommandRunner(lock.fd, request => {
     const cachedIdentity = c.outcome.startsWith("cached-identity-rate-limit") && args[0] === "api" && args[1] === "user";
     const startupFailure = cachedIdentity && !startupIdentity;
     if (startupFailure) startupIdentity = true;
-    const preflight = (c.outcome === "sealed-worktree" || c.outcome === "superseded-sealed-worktree") ? false : cachedIdentity && !startupFailure && !held ? true : !held && ((c.outcome === "orphaned-admission" || c.outcome === "drained-admission" || c.outcome === "live-admission" || c.outcome === "changed-base-admission" || c.outcome === "changed-base-crash-before-callback")
+    const preflight = (c.outcome === "sealed-worktree" || c.outcome === "superseded-sealed-worktree" || c.outcome === "superseded-base-sealed-worktree") ? false : cachedIdentity && !startupFailure && !held ? true : !held && ((c.outcome === "orphaned-admission" || c.outcome === "drained-admission" || c.outcome === "live-admission" || c.outcome === "changed-base-admission" || c.outcome === "changed-base-crash-before-callback")
       ? args[0] === "pr" && args[1] === "view" && request.executionCustody !== undefined
       : launched && args[0] === "api" && args[1] === "user");
     if (preflight) held = true;
@@ -10888,7 +10890,10 @@ await new Promise(() => {});
             await Bun.sleep(5);
           }
         };
-        const sealedWorktree = outcome === "sealed-worktree" || outcome === "superseded-sealed-worktree";
+        const sealedWorktree =
+          outcome === "sealed-worktree" ||
+          outcome === "superseded-sealed-worktree" ||
+          outcome === "superseded-base-sealed-worktree";
         await until(() => fs.existsSync(join(root, sealedWorktree ? "sealed-barrier" : "preflight")));
         // Cached identity recovery holds the first tracked read; other paths
         // have already drained an earlier tracked identity read.
@@ -10927,8 +10932,13 @@ await new Promise(() => {});
           let successorBeforeRecovery: unknown;
           let actionBeforeRecovery: unknown;
           let intentBeforeRecovery: unknown;
-          if (outcome === "superseded-sealed-worktree") {
-            successor = enqueue(secondHead);
+          if (outcome === "superseded-sealed-worktree" || outcome === "superseded-base-sealed-worktree") {
+            successor =
+              outcome === "superseded-base-sealed-worktree" ? enqueue(firstHead, secondHead) : enqueue(secondHead);
+            if (outcome === "superseded-base-sealed-worktree") {
+              expect(successor.headSha).toBe(original.headSha);
+              expect(successor.baseSha).not.toBe(original.baseSha);
+            }
             expect(successor.id).not.toBe(original.id);
             expect(
               database.sqlite.query("SELECT state,completion_code FROM review_jobs WHERE id=?").get(original.id),

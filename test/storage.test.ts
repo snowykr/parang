@@ -352,6 +352,8 @@ for (const mode of [
   "seal-competing-owner",
   "seal-ci",
   "seal-epoch",
+  "seal-defer-ci",
+  "seal-shutdown-ci",
 ] as const) {
   test(`local startup recovers drained worktree handoffs: ${mode}`, () => {
     const database = new ParangDatabase(":memory:");
@@ -515,7 +517,33 @@ for (const mode of [
               .query("SELECT identity_digest,body FROM review_publication_intents WHERE id=?")
               .get(action.intentId),
           ).toEqual(beforeSeal);
-          if (mode === "seal-ci" || mode === "seal-epoch") {
+          if (mode === "seal-ci" || mode === "seal-epoch" || mode === "seal-defer-ci" || mode === "seal-shutdown-ci") {
+            if (mode === "seal-defer-ci" || mode === "seal-shutdown-ci") {
+              const publicationClaim = repositories.claimNextReviewJob();
+              if (!publicationClaim?.claimToken) throw new Error("Expected publication recovery claim");
+              expect(publicationClaim.publicationOnly).toBeTrue();
+              const requeued =
+                mode === "seal-defer-ci"
+                  ? repositories.deferReviewJob(
+                      job.id,
+                      publicationClaim.claimToken,
+                      {
+                        kind: "runtime_failure",
+                        code: "github_rate_limited",
+                        detail: { phase: "publication" },
+                        retry: "defer",
+                        phase: "publication",
+                      },
+                      new Date(0).toISOString(),
+                    )
+                  : repositories.requeueInterruptedReviewJob(job.id, publicationClaim.claimToken, {
+                      reason: "shutdown",
+                    });
+              expect(requeued).toBeTrue();
+              expect(database.sqlite.query("SELECT completion_code FROM review_jobs WHERE id=?").get(job.id)).toEqual({
+                completion_code: mode === "seal-defer-ci" ? "github_rate_limited" : null,
+              });
+            }
             const original = database.sqlite.query("SELECT * FROM review_jobs WHERE id=?").get(job.id);
             if (mode === "seal-epoch")
               database.sqlite
@@ -546,7 +574,7 @@ for (const mode of [
               false,
               false,
               0,
-              mode === "seal-ci" ? "f".repeat(64) : undefined,
+              mode !== "seal-epoch" ? "f".repeat(64) : undefined,
             );
             expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id=?").get(job.id)).toEqual(original);
             repositories.recordCiAndEnqueue(repository.id, 8, "c".repeat(40), "PASSED", undefined, identity);
@@ -571,7 +599,23 @@ for (const mode of [
             ).toEqual(beforeSeal);
             expect(
               database.sqlite.query("SELECT COUNT(*) AS count FROM review_runs WHERE job_id=?").get(job.id),
-            ).toEqual({ count: 1 });
+            ).toEqual({ count: mode === "seal-defer-ci" || mode === "seal-shutdown-ci" ? 2 : 1 });
+            if (mode === "seal-defer-ci" || mode === "seal-shutdown-ci") {
+              const successor = repositories.recordCiAndEnqueue(
+                repository.id,
+                7,
+                job.headSha,
+                "PASSED",
+                undefined,
+                identity,
+                false,
+                false,
+                0,
+                "f".repeat(64),
+              );
+              expect(successor?.state).toBe("QUEUED");
+              expect(successor?.evidenceEpoch).not.toBe(job.evidenceEpoch);
+            }
             return;
           }
           const publicationClaim = repositories.claimNextReviewJob();

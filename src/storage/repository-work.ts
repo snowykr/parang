@@ -1722,7 +1722,7 @@ export class RepositoryWork extends RepositoryLifecycle {
     attempt: number;
     claim_token: string;
   }): boolean {
-    // A newer head can cancel the owner after sealing but before POST. The
+    // A changed head or base can cancel the owner after sealing but before POST. The
     // physical drain proof belongs to the old attempt; it must not requeue the
     // cancelled job or transfer its seal over the successor.
     const superseded = this.database.sqlite
@@ -1747,7 +1747,8 @@ export class RepositoryWork extends RepositoryLifecycle {
         AND a.post_fenced_at IS NULL AND a.confirmed_at IS NULL AND a.absent_at IS NULL
         AND EXISTS (SELECT 1 FROM review_jobs successor WHERE successor.id<>j.id
           AND successor.repository_id=j.repository_id AND successor.pull_request_number=j.pull_request_number
-          AND lower(successor.head_sha)<>lower(j.head_sha) AND successor.state IN ('QUEUED','RUNNING'))
+          AND (lower(successor.head_sha)<>lower(j.head_sha) OR lower(successor.base_sha)<>lower(j.base_sha))
+          AND successor.state IN ('QUEUED','RUNNING'))
         AND NOT EXISTS (SELECT 1 FROM action_reservations other WHERE
           (other.owner_job_id=j.id OR (other.repository_id=j.repository_id
             AND other.pull_request_number=j.pull_request_number AND lower(other.head_sha)=lower(j.head_sha)))
@@ -8725,8 +8726,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       }
       // A recovered seal owns its original authorization. CI rediscovery must
       // not rewrite that queued owner into a new controller attempt.
-      if (existing?.state === "QUEUED" && existing.completion_code === "sealed_result_recovery")
-        return mapJob(existing);
+      if (existing?.state === "QUEUED" && this.hasSealedRecoveryLineage(existing)) return mapJob(existing);
       if (effectiveAuthority !== "manual") {
         const covered = this.database.sqlite
           .query<{ covered: number }, [string, number, string, string, string, string, string | null, string | null]>(
@@ -9218,11 +9218,12 @@ export class RepositoryWork extends RepositoryLifecycle {
           job.evidence_epoch === epoch.digest &&
           job.ci_fingerprint === job.authorization_fingerprint &&
           this.hasRecoverableSealedReview(job.id);
+        const sealedRecovery = this.hasSealedRecoveryLineage(job);
         // A recovered seal is never authority for a fresh controller run.
         // Retire stale evidence without touching its publication fence. Restart
         // pagination after removing the row so no candidate is skipped.
         if (
-          job.completion_code === "sealed_result_recovery" &&
+          sealedRecovery &&
           (job.evidence_epoch !== epoch.digest || job.ci_fingerprint !== job.authorization_fingerprint)
         ) {
           this.database.sqlite
@@ -9233,7 +9234,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           candidateIterator = candidates();
           continue;
         }
-        if (job.completion_code === "sealed_result_recovery" && !publicationOnly) continue;
+        if (sealedRecovery && !publicationOnly) continue;
         if (job.managed === 0 && !publicationOnly) continue;
         // A no-start retry belongs to the exact authority that earned its
         // infra budget. A newer CI snapshot is not permission to rewrite that
@@ -9353,6 +9354,18 @@ export class RepositoryWork extends RepositoryLifecycle {
       };
     });
   }
+  /** Requeues may change diagnostics, but cannot turn recovered publication into compute. */
+  private hasSealedRecoveryLineage(job: JobRow): boolean {
+    if (job.completion_code === "sealed_result_recovery") return true;
+    if (job.evidence_epoch == null) return false;
+    return (
+      this.database.sqlite
+        .query(`SELECT 1 FROM review_runs
+        WHERE job_id=? AND evidence_epoch=? AND outcome_code='sealed_result_recovery' LIMIT 1`)
+        .get(job.id, job.evidence_epoch) !== null
+    );
+  }
+
   /** A sealed payload is reusable only in its original evidence epoch, before POST. */
   protected hasRecoverableSealedReview(jobId: string, requireAcceptedRemoteResult = true): boolean {
     const rows = this.database.sqlite
