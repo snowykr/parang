@@ -438,6 +438,10 @@ async function createProductionRoleRuntime(
   // A locally newer read also supersedes in-flight reads when its optional
   // capture cannot acquire the writer lock.
   const activeDashboardReads = new Map<string, object>();
+  // Effects from one claim share a buffer. Only its last observation for a PR
+  // may settle a snapshot; another claim must never suppress that observation.
+  const deferredDashboardReads = new WeakMap<(effect: () => void) => void, Map<string, number>>();
+  let deferredDashboardReadSequence = 0;
   class DashboardHeadReadNotAdmitted extends Error {}
   const dashboardHeadRead = async <T>(
     repositoryId: string,
@@ -448,10 +452,44 @@ async function createProductionRoleRuntime(
     managementCurrent?: () => boolean,
     skipHeadPersistence = false,
     requireHeadCapture = false,
+    deferHeadEffect?: (effect: () => void) => void,
+    deferHeadFailureEffect?: (effect: () => void) => void,
   ): Promise<T> => {
-    // Deferred admissions must not create or advance display authority before
-    // their claim has been accepted. A late capture would misorder this read.
-    if (skipHeadPersistence) return read();
+    if (skipHeadPersistence) {
+      // Read the existing fence before the authenticated GET, without granting
+      // rejected deliveries any durable authority or capturing after the GET.
+      const snapshot =
+        deferHeadEffect || deferHeadFailureEffect
+          ? options.repositories.captureDeferredDashboardHeadRead(repositoryId, pullRequestNumber)
+          : undefined;
+      const sequence = ++deferredDashboardReadSequence;
+      const deferSettlement = (sha: string | undefined, defer: ((effect: () => void) => void) | undefined) => {
+        if (sha === undefined || defer === undefined) return;
+        let latest = deferredDashboardReads.get(defer);
+        if (!latest) {
+          latest = new Map();
+          deferredDashboardReads.set(defer, latest);
+        }
+        const key = `${repositoryId}:${pullRequestNumber}`;
+        if ((latest.get(key) ?? 0) > sequence) return;
+        latest.set(key, sequence);
+        if (snapshot === undefined) return;
+        const batch = latest;
+        defer(() => {
+          if (batch.get(key) === sequence && (!managementCurrent || managementCurrent()))
+            options.repositories.settleDeferredDashboardHeadRead(snapshot, sha);
+        });
+      };
+      try {
+        const result = await read();
+        const observed = head(result);
+        deferSettlement(typeof observed === "string" ? observed : observed.provisional, deferHeadEffect);
+        return result;
+      } catch (error) {
+        deferSettlement(rejectedHead?.(), deferHeadFailureEffect ?? deferHeadEffect);
+        throw error;
+      }
+    }
     const optionalWrite = <R>(operation: () => R): R | undefined => {
       try {
         return operation();
@@ -571,6 +609,7 @@ async function createProductionRoleRuntime(
     managementCurrent?: () => boolean,
     deferEffect?: (effect: () => void) => void,
     skipHeadPersistence = false,
+    deferSuccessEffect?: (effect: () => void) => void,
   ): Promise<CoherentPullRequestObservation & { readonly mergeabilityObservedAt?: string }> => {
     const assertManagement = () => {
       if (managementCurrent && !managementCurrent()) throw new RepositoryPausedError(repository.id);
@@ -607,6 +646,9 @@ async function createProductionRoleRuntime(
           () => observedHead,
           managementCurrent,
           skipHeadPersistence,
+          false,
+          deferSuccessEffect,
+          deferEffect,
         );
       }
       // Hermetic gateway seams may not expose the concrete helper. Preserve its
@@ -656,6 +698,9 @@ async function createProductionRoleRuntime(
         () => observedHead,
         managementCurrent,
         skipHeadPersistence,
+        false,
+        deferSuccessEffect,
+        deferEffect,
       );
     } catch (error) {
       const fence = () => {
@@ -692,6 +737,7 @@ async function createProductionRoleRuntime(
       managementCurrent,
       deferEffect,
       deferEffect !== undefined,
+      deferEffect,
     );
     return { pullRequest };
   };
@@ -1065,6 +1111,7 @@ async function createProductionRoleRuntime(
       managementCurrent,
       deferFailureEffect ?? deferEffect,
       deferEffect !== undefined,
+      deferEffect,
     );
     if (baseSha !== undefined && coherent.pullRequest.baseRefOid.toLowerCase() !== baseSha.toLowerCase())
       return notRequested;
@@ -1904,6 +1951,9 @@ async function createProductionRoleRuntime(
         undefined,
         managementCurrent,
         readOnly || deferEffect !== undefined,
+        false,
+        deferEffect,
+        deferFailureEffect,
       );
       if (!managementCurrent()) return undefined;
       readBase = pr.baseRefOid;
@@ -1952,6 +2002,7 @@ async function createProductionRoleRuntime(
         managementCurrent,
         deferFailureEffect ?? deferEffect,
         readOnly || deferEffect !== undefined,
+        deferEffect,
       );
       if (!managementCurrent()) return undefined;
       const checks = coherent.checks.filter((check) => !isNeedsHuman(check));

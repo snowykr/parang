@@ -277,6 +277,16 @@ export class ParangDatabase {
     }
   }
 
+  /** A display-cache miss must not abort a webhook's authority transaction. */
+  tryWithoutBusyWait<T>(operation: () => T): T | undefined {
+    try {
+      return this.withoutBusyWait(operation);
+    } catch (error) {
+      if (!isSqliteBusy(error)) throw error;
+      return undefined;
+    }
+  }
+
   /** Run a synchronous optional write without waiting for another SQLite writer. */
   withoutBusyWait<T>(operation: () => T): T {
     const timeout = this.sqlite.query<{ timeout: number }, []>("PRAGMA busy_timeout").get()!.timeout;

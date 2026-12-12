@@ -2,7 +2,7 @@
 
 ## Dashboard display cache (schema 115)
 
-The service account needs a writable directory beside the controller database. The hidden `.<SHA-256 of database path>.dashboard-heads` directory holds per-PR display epochs and confirmation revocation markers, not review or publication authority. With **all database users stopped**, the entire cache for that database may be discarded. Do not remove individual markers or restore an old cache alongside a newer database. Missing epochs suppress failure and conflict badges until fresh authenticated reads confirm the current heads.
+The service account needs a writable directory beside the controller database. The hidden `.<SHA-256 of database path>.dashboard-heads` directory holds per-PR display epochs and confirmation revocation markers, not review or publication authority. Obsolete confirmation markers are pruned on subsequent fenced reads and revocations; projection checks the current confirmation through a fresh database connection so an older WAL snapshot cannot revive pruned evidence. Cleanup is best-effort and requires the database and directory to remain accessible. Stop all database users before upgrading to this marker cleanup protocol. With **all database users stopped**, the entire cache for that database may be discarded. Do not remove individual markers or restore an old cache alongside a newer database. Missing epochs suppress failure and conflict badges until fresh authenticated reads confirm the current heads.
 
 ## Service setup
 

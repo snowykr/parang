@@ -12093,3 +12093,136 @@ test("a review process that refuses its configuration fails at once instead of r
     await rm(root, { recursive: true, force: true });
   }
 }, 60_000);
+
+for (const scenario of ["accepted", "denied", "superseded", "capture unavailable"] as const)
+  test(`deferred synchronize head read preserves display authority when ${scenario}`, async () => {
+    const database = new ParangDatabase(":memory:");
+    const reached = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    try {
+      const repositories = new Repositories(database);
+      markLocalReady(repositories);
+      const configured = { ...repository, requirePassedCi: true, githubHost: "github.com", useWebhook: true };
+      repositories.upsertRepository(configured);
+      const requestedAt = new Date().toISOString();
+      repositories.upsertReviewRequest({
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha,
+        source: "poll",
+        requestAuthority: "assignment",
+        requestedAt,
+        requestEpoch: requestedAt,
+      });
+      repositories.recordCiSnapshot(repository.id, 7, headSha, "FAILED", undefined, false, undefined, configured);
+      const generation = repositories.captureDashboardHeadRead(repository.id, 7);
+      expect(repositories.commitDashboardHeadRead(repository.id, 7, generation, headSha)).toBeTrue();
+      const card = () => repositories.dashboardStatus().cards.find((item) => item.pullRequestNumber === 7);
+      expect(card()).toMatchObject({ kind: "CI_BLOCKED", headSha });
+      const row = () =>
+        database.sqlite
+          .query("SELECT * FROM dashboard_current_heads WHERE repository_id = ? AND pull_request_number = 7")
+          .get(repository.id);
+      const before = row();
+      if (scenario === "capture unavailable")
+        spyOn(repositories, "captureDeferredDashboardHeadRead").mockReturnValue(undefined);
+      const gateway = nativeGateway({
+        verifyUser: async () => ({ login: "reviewer" }),
+        listOpenPullRequests: async () => [],
+        getPullRequest: async () => {
+          reached.resolve();
+          await release.promise;
+          return { ...pullRequest, headRefOid: "b".repeat(40) };
+        },
+      } as unknown as GhGateway);
+      const control = await createProductionControlRuntime({
+        config: { providers: { github: {} } },
+        repositories,
+        environment: { PARANG_GITHUB_USER_TOKEN: "token" },
+        seams: { gateway },
+      });
+      const handler = dispatchDaemonWebhook(repositories, control, {
+        deliveryId: `deferred-head-${scenario}`,
+        event: "pull_request",
+        payload: {
+          action: "synchronize",
+          number: 7,
+          repository: { full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
+          pull_request: { number: 7, head: { sha: headSha }, base: { sha: baseSha } },
+        },
+      } as never);
+      await reached.promise;
+      expect(row()).toEqual(before);
+      if (scenario === "denied")
+        database.sqlite
+          .query("UPDATE webhook_deliveries SET claim_token = ? WHERE delivery_id = ?")
+          .run("successor", `deferred-head-${scenario}`);
+      if (scenario === "superseded") {
+        const newer = repositories.captureDashboardHeadRead(repository.id, 7);
+        expect(repositories.commitDashboardHeadRead(repository.id, 7, newer, headSha)).toBeTrue();
+      }
+      const priorSettlement = row();
+      release.resolve();
+      if (scenario === "denied") await expect(handler).rejects.toThrow();
+      else await handler;
+      if (scenario === "accepted") {
+        expect(row()).toMatchObject({ head_sha: headSha, confirmed_at: null });
+        expect(card()?.kind).not.toBe("CI_BLOCKED");
+      } else {
+        expect(row()).toEqual(priorSettlement);
+        expect(card()).toMatchObject({ kind: "CI_BLOCKED", headSha });
+      }
+    } finally {
+      release.resolve();
+      database.close();
+    }
+  });
+
+test("one accepted deferred read batch settles only its latest observed head", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    markLocalReady(repositories);
+    const configured = { ...repository, githubHost: "github.com" };
+    repositories.upsertRepository(configured);
+    const generation = repositories.captureDashboardHeadRead(repository.id, 7);
+    expect(repositories.commitDashboardHeadRead(repository.id, 7, generation, headSha)).toBeTrue();
+    let currentHead = headSha;
+    const gateway = nativeGateway({
+      verifyUser: async () => ({ login: "reviewer" }),
+      getPullRequest: async () => ({ ...pullRequest, headRefOid: currentHead }),
+      getCoherentPullRequestObservation: async () => ({
+        pullRequest: { ...pullRequest, headRefOid: currentHead },
+        checks: [],
+        description: createDescriptionObservationV1(pullRequest),
+      }),
+    } as unknown as GhGateway);
+    const runtime = await createProductionControlRuntime({
+      config: { providers: { github: {} } },
+      repositories,
+      environment: { PARANG_GITHUB_USER_TOKEN: "token" },
+      seams: { gateway },
+    });
+    const effects: Array<() => void> = [];
+    const deferEffect = (effect: () => void) => effects.push(effect);
+    await runtime.refreshCi(configured, 7, headSha, false, { readOnly: true, deferEffect });
+    currentHead = "b".repeat(40);
+    await runtime.refreshCi(configured, 7, headSha, false, { readOnly: true, deferEffect });
+    // A newer rejected claim has its own buffer and must not suppress this batch.
+    const rejectedEffects: Array<() => void> = [];
+    currentHead = headSha;
+    await runtime.refreshCi(configured, 7, headSha, false, {
+      readOnly: true,
+      deferEffect: (effect) => rejectedEffects.push(effect),
+    });
+    expect(rejectedEffects.length).toBeGreaterThan(0);
+    for (const effect of effects) effect();
+    expect(
+      database.sqlite
+        .query("SELECT confirmed_at FROM dashboard_current_heads WHERE repository_id = ? AND pull_request_number = 7")
+        .get(repository.id),
+    ).toEqual({ confirmed_at: null });
+  } finally {
+    database.close();
+  }
+});

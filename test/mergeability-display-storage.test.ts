@@ -1,7 +1,12 @@
 import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
+import { createHash } from "node:crypto";
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { canonicalizeJson, sha256Hex } from "../src/contracts/canonical.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { controllerWorktreeMarker, controllerWorktreeName } from "../src/runtime/gjc-controller-worktree.js";
+import { readDashboardHeadFence, revokeDashboardConfirmation } from "../src/storage/dashboard-head-fence.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import {
@@ -27,6 +32,7 @@ import { createDashboardApp } from "./fixtures/dashboard-app.js";
 import { recordCurrentCiSnapshot } from "./fixtures/repositories.js";
 
 const databases: ParangDatabase[] = [];
+const temporaryDirectories: string[] = [];
 const clock = Date.now();
 const headSha = "a".repeat(40);
 const baseSha = "b".repeat(40);
@@ -36,6 +42,7 @@ const requestEpoch = "2026-12-03T11:00:00.000Z";
 afterEach(() => {
   setSystemTime();
   for (const database of databases.splice(0)) database.close();
+  for (const directory of temporaryDirectories.splice(0)) rmSync(directory, { recursive: true, force: true });
 });
 
 function withClock(run: () => void): void {
@@ -47,8 +54,15 @@ function withClock(run: () => void): void {
   }
 }
 
-function fixture(options: { requirePassedCi?: boolean; githubHost?: string | null; partialPolicy?: boolean } = {}) {
-  const database = new ParangDatabase(":memory:");
+function fixture(
+  options: {
+    requirePassedCi?: boolean;
+    githubHost?: string | null;
+    partialPolicy?: boolean;
+    databasePath?: string;
+  } = {},
+) {
+  const database = new ParangDatabase(options.databasePath ?? ":memory:");
   databases.push(database);
   const repositories = new Repositories(database);
   const repositoryId = "mergeability-repo";
@@ -417,6 +431,58 @@ describe("waiting mergeability immutable migration and read-only capture", () =>
 });
 
 describe("dashboard head confirmation freshness and generations", () => {
+  test("contention markers are pruned without reviving a stale WAL reader or revoking a replacement", () => {
+    const directory = mkdtempSync(join(tmpdir(), "parang-head-markers-"));
+    temporaryDirectories.push(directory);
+    const path = join(directory, "state.sqlite");
+    const f = fixture({ databasePath: path });
+    const reader = new ParangDatabase(path);
+    const writer = new ParangDatabase(path);
+    databases.push(reader, writer);
+    f.request();
+    f.confirmHead();
+    const moved = f.repositories.captureDashboardHeadRead(f.repositoryId, 7);
+    reader.sqlite.exec("BEGIN");
+    const stale = reader.sqlite
+      .query<{ confirmation_id: string; fence_nonce: string }, []>(
+        "SELECT confirmation_id, fence_nonce FROM dashboard_current_heads WHERE pull_request_number = 7",
+      )
+      .get()!;
+    writer.sqlite.exec("BEGIN IMMEDIATE");
+    expect(f.repositories.revokeCarriedDashboardHead(f.repositoryId, 7, moved, "c".repeat(40))).toBeTrue();
+    expect(readDashboardHeadFence(reader, f.repositoryId, 7, stale.confirmation_id)).toBeUndefined();
+    writer.sqlite.exec("ROLLBACK");
+    f.confirmHead();
+    const current = f.database.sqlite
+      .query<{ confirmation_id: string; fence_nonce: string }, []>(
+        "SELECT confirmation_id, fence_nonce FROM dashboard_current_heads WHERE pull_request_number = 7",
+      )
+      .get()!;
+    expect(readDashboardHeadFence(f.database, f.repositoryId, 7, current.confirmation_id)).toBe(current.fence_nonce);
+    expect(revokeDashboardConfirmation(reader, f.repositoryId, 7, stale.confirmation_id)).toBeFalse();
+    // Simulate a late legacy writer leaving an old marker after replacement.
+    const fenceDirectory = readdirSync(directory).find((name) => name.endsWith(".dashboard-heads"))!;
+    const key = createHash("sha256")
+      .update(JSON.stringify([f.repositoryId, 7]))
+      .digest("hex");
+    writeFileSync(join(directory, fenceDirectory, `${key}.${stale.confirmation_id}`), "");
+    // A subsequent capture removes the obsolete marker while the old snapshot remains open.
+    f.repositories.captureDashboardHeadRead(f.repositoryId, 7);
+    expect(readDashboardHeadFence(reader, f.repositoryId, 7, stale.confirmation_id)).toBeUndefined();
+    expect(readDashboardHeadFence(f.database, f.repositoryId, 7, current.confirmation_id)).toBe(current.fence_nonce);
+    for (let i = 0; i < 10; i++) {
+      f.confirmHead();
+      const generation = f.repositories.captureDashboardHeadRead(f.repositoryId, 7);
+      writer.sqlite.exec("BEGIN IMMEDIATE");
+      expect(f.repositories.revokeCarriedDashboardHead(f.repositoryId, 7, generation, "c".repeat(40))).toBeTrue();
+      writer.sqlite.exec("ROLLBACK");
+    }
+    expect(
+      readdirSync(join(directory, fenceDirectory)).filter((name) => /^[a-f0-9]{64}\.[a-f0-9]{32}$/.test(name)).length,
+    ).toBeLessThanOrEqual(1);
+    expect(readDashboardHeadFence(reader, f.repositoryId, 7, stale.confirmation_id)).toBeUndefined();
+    reader.sqlite.exec("ROLLBACK");
+  });
   test("inconclusive reads and same-head failure fences preserve confirmed conflict and its timestamp", () =>
     withClock(() => {
       const f = fixture();
