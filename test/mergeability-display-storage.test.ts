@@ -558,6 +558,21 @@ describe("dashboard head confirmation freshness and generations", () => {
     });
   }
 
+  test("accepted deferred confirmation fences older ordinary drift without fencing a newer pending read", () => {
+    const f = fixture();
+    f.request();
+    f.confirmHead();
+    expect(f.observe(f.capture())).toBe("applied");
+    const older = f.repositories.captureDashboardHeadRead(f.repositoryId, 7);
+    const deferred = f.repositories.captureDeferredDashboardHeadRead(f.repositoryId, 7)!;
+    const pending = f.repositories.captureDashboardHeadRead(f.repositoryId, 7);
+    expect(f.repositories.settleDeferredDashboardHeadRead(deferred, headSha)).toBeTrue();
+    expect(f.repositories.commitDashboardHeadRead(f.repositoryId, 7, older, "c".repeat(40))).toBeFalse();
+    expect(f.card()?.kind).toBe("CONFLICTING");
+    expect(f.repositories.commitDashboardHeadRead(f.repositoryId, 7, pending, headSha)).toBeTrue();
+    expect(f.card()?.kind).toBe("CONFLICTING");
+  });
+
   test("a stale WAL projection cannot revive a deferred moved-head settlement", () => {
     const directory = mkdtempSync(join(tmpdir(), "parang-deferred-stale-"));
     temporaryDirectories.push(directory);

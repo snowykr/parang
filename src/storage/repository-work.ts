@@ -1260,7 +1260,7 @@ export class RepositoryWork extends RepositoryLifecycle {
                 .query(`UPDATE dashboard_current_heads SET
       confirmed_at=CASE WHEN lower(head_sha)<>lower(?1) THEN NULL ELSE confirmed_at END,
       committed_generation=CASE WHEN lower(head_sha)<>lower(?1) THEN -1 ELSE committed_generation END,
-      deferred_read_order=?5
+      settled_generation=?4, deferred_read_order=?5
       WHERE repository_id=?2 AND pull_request_number=?3 AND captured_generation>?4 AND deferred_read_order<?5
       AND settled_generation<=?4
       AND (?8=0 OR (confirmed_at IS NOT NULL AND lower(head_sha)<>lower(?1))) AND fence_nonce=?6 AND EXISTS (
