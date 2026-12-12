@@ -11273,8 +11273,9 @@ export class RepositoryWork extends RepositoryLifecycle {
       // A sealed result remains owned by publication recovery; an unsealed
       // result has no executor after exclusion and must not replay or linger.
       if (this.hasFencedReviewPost(jobId)) return true;
-      if (this.hasRecoverableSealedReview(jobId, false)) {
-        // Keep the existing local disposition; remote sealed results must
+      if (this.hasRecoverableSealedReview(jobId)) {
+        // Only an accepted remote seal can bypass retirement. Local results
+        // keep the existing disposition; accepted remote results must
         // continue through publication-only deferral/recovery.
         return (
           includeLocal &&
@@ -11419,8 +11420,7 @@ export class RepositoryWork extends RepositoryLifecycle {
   requeueInterruptedReviewJob(jobId: string, claimToken: string, detail: JsonValue): boolean {
     return this.database.transaction(() => {
       if (this.hasFencedReviewPost(jobId)) return false;
-      if (!this.hasRecoverableSealedReview(jobId, false) && this.retireExcludedResult(jobId, claimToken, false))
-        return true;
+      if (this.retireExcludedResult(jobId, claimToken, false)) return true;
       // An operator excluded this exact acknowledged result after drain. A
       // later worker-shutdown cancellation must not silently replay it.
       const excludedResult = this.database.sqlite

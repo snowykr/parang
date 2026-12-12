@@ -1600,7 +1600,14 @@ test("live ready session reconciles operator stop after drained ACK without reco
   }
 });
 
-for (const disposition of ["sealed", "defer", "shutdown", "expiry"] as const) {
+for (const disposition of [
+  "sealed",
+  "defer",
+  "shutdown",
+  "expiry",
+  "unaccepted-expiry",
+  "unaccepted-shutdown",
+] as const) {
   test(`live remote result and drain after Stop: ${disposition}`, async () => {
     const root = await mkdtemp(join(tmpdir(), "parang-live-operator-result-"));
     roots.push(root);
@@ -1728,8 +1735,27 @@ for (const disposition of ["sealed", "defer", "shutdown", "expiry"] as const) {
       const outcome = await completion;
       if (outcome.kind !== "analysis_completed") throw new Error("Expected live analysis result");
       await until(() => heldDrain !== undefined);
+      const materialize = () => {
+        const body = `Accepted review\n${publicationMarkerV2(identity)}`;
+        return repositories.materializePublicationIntentV2({
+          ...identity,
+          body,
+          publisherHost: "github.com",
+          publisherUserId: "101",
+          publisherLogin: "reviewer",
+          nativeAuthority: {
+            jobId: "job",
+            jobClaimToken: "attempt",
+            sourceSnapshotDigest: "2".repeat(64),
+            acceptedSynthesisDigest: "3".repeat(64),
+            bodyDigest: publicationBodyDigestV2(body),
+          },
+        });
+      };
       if (disposition !== "sealed") {
-        // The controller has the result but its pre-seal read has not completed.
+        // The validator can be interrupted either before sealing or between
+        // materialization and the separate compute-acceptance transaction.
+        if (disposition.startsWith("unaccepted-")) materialize();
         transport!.emit(heldDrain!);
         await until(() =>
           (controller.manager as unknown as { awaitingDrainInventory: Set<string> }).awaitingDrainInventory.has(
@@ -1749,7 +1775,7 @@ for (const disposition of ["sealed", "defer", "shutdown", "expiry"] as const) {
               phase: "controller",
             }),
           ).toBeTrue();
-        } else if (disposition === "shutdown") {
+        } else if (disposition.endsWith("shutdown")) {
           expect(repositories.requeueInterruptedReviewJob("job", "attempt", { reason: "shutdown" })).toBeTrue();
         } else {
           database.sqlite
@@ -1770,21 +1796,7 @@ for (const disposition of ["sealed", "defer", "shutdown", "expiry"] as const) {
         expect(executions).toBe(1);
         return;
       }
-      const body = `Accepted review\n${publicationMarkerV2(identity)}`;
-      const seal = repositories.materializePublicationIntentV2({
-        ...identity,
-        body,
-        publisherHost: "github.com",
-        publisherUserId: "101",
-        publisherLogin: "reviewer",
-        nativeAuthority: {
-          jobId: "job",
-          jobClaimToken: "attempt",
-          sourceSnapshotDigest: "2".repeat(64),
-          acceptedSynthesisDigest: "3".repeat(64),
-          bodyDigest: publicationBodyDigestV2(body),
-        },
-      });
+      const seal = materialize();
       expect(
         repositories.acceptComputeResult({
           claimToken: "attempt",
