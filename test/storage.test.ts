@@ -1828,8 +1828,8 @@ test("remote terminal unknown requires exact acknowledgement after restart", asy
   }
 });
 
-for (const successorKind of ["new head", "changed base"] as const)
-  test(`remote terminal unknown preserves prequeued ${successorKind}`, () => {
+for (const successorKind of ["new head", "changed base", "dashboard stop", "chat stop"] as const)
+  test(`remote terminal unknown preserves ${successorKind}`, () => {
     const database = new ParangDatabase(":memory:");
     try {
       const repositories = new Repositories(database);
@@ -1853,12 +1853,28 @@ for (const successorKind of ["new head", "changed base"] as const)
       const head = successorKind === "new head" ? "c".repeat(40) : job.headSha;
       const identity =
         successorKind === "changed base" ? { ...reviewIdentity, baseSha: "c".repeat(40) } : reviewIdentity;
-      const successor = repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, identity);
-      if (!successor || successor.id === job.id) throw new Error("expected distinct successor");
+      const stopped = successorKind === "dashboard stop" || successorKind === "chat stop";
+      if (stopped) {
+        const result =
+          successorKind === "dashboard stop"
+            ? repositories.cancelDashboardExecution(job.id, "cancelled_by_dashboard", 1)
+            : repositories.cancelDashboardJob(job.id, "cancelled_by_chat");
+        expect(result.outcome).toBe("cancelled");
+      }
+      const successor = stopped
+        ? null
+        : repositories.recordCiAndEnqueue(repository.id, 7, head, "PASSED", undefined, identity);
+      if (!stopped && (!successor || successor.id === job.id)) throw new Error("expected distinct successor");
       const oldJob = database.sqlite.query("SELECT * FROM review_jobs WHERE id=?").get(job.id);
       const oldRun = database.sqlite.query("SELECT * FROM review_runs WHERE id=?").get(job.claimToken);
-      const queued = database.sqlite.query("SELECT * FROM review_jobs WHERE id=?").get(successor.id);
-      expect(oldJob).toMatchObject({ state: "CANCELLED", completion_code: "head_changed" });
+      const queued = successor && database.sqlite.query("SELECT * FROM review_jobs WHERE id=?").get(successor.id);
+      const reason = stopped
+        ? successorKind === "dashboard stop"
+          ? "cancelled_by_dashboard"
+          : "cancelled_by_chat"
+        : "head_changed";
+      expect(oldJob).toMatchObject({ state: "CANCELLED", completion_code: reason });
+      expect(oldRun).toMatchObject({ state: "CANCELLED", outcome_code: reason });
       const proof = {
         claimToken: job.claimToken,
         attemptId: job.claimToken,
@@ -1891,6 +1907,14 @@ for (const successorKind of ["new head", "changed base"] as const)
       ).toEqual({ head_sha: job.headSha });
       expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id=?").get(job.id)).toEqual(oldJob);
       expect(database.sqlite.query("SELECT * FROM review_runs WHERE id=?").get(job.claimToken)).toEqual(oldRun);
+      if (!successor) {
+        expect(stopped).toBeTrue();
+        expect(repositories.claimNextReviewJob()).toBeNull();
+        expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(job.id)).toEqual([
+          { attempt: 1 },
+        ]);
+        return;
+      }
       expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id=?").get(successor.id)).toEqual(queued);
       if (successorKind === "changed base") {
         expect(repositories.claimNextReviewJob()).toBeNull();

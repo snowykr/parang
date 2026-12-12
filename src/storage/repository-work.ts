@@ -2355,7 +2355,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           return this.getEnvironmentRequeue(id);
         remoteResultUnknown = !knownResult && proof.terminalUnknown === true && receipt?.closedNoResult !== true;
         if (remoteResultUnknown) {
-          // A head change cancels the old claim without proving its result; its
+          // A head change or explicit Stop cancels the claim without proving its result; its
           // original run and reservation still own the terminal disposition.
           const exact = this.database.sqlite
             .query(`SELECT 1 FROM review_jobs j
@@ -2363,8 +2363,9 @@ export class RepositoryWork extends RepositoryLifecycle {
             JOIN compute_environment_reservations r ON r.claim_token=run.id AND r.job_id=j.id
             WHERE j.id=? AND run.id=? AND run.attempt=?
               AND ((j.state='RUNNING' AND j.claim_token=run.id AND run.state='RUNNING') OR
-                (j.state='CANCELLED' AND j.claim_token IS NULL AND j.completion_code='head_changed'
-                  AND run.state='CANCELLED' AND run.outcome_kind='claim_cancelled' AND run.outcome_code='head_changed'))
+                (j.state='CANCELLED' AND j.claim_token IS NULL
+                  AND j.completion_code IN ('head_changed','cancelled_by_dashboard','cancelled_by_chat')
+                  AND run.state='CANCELLED' AND run.outcome_kind='claim_cancelled' AND run.outcome_code=j.completion_code))
               AND NOT EXISTS (SELECT 1 FROM review_runs newer WHERE newer.job_id=j.id AND newer.attempt>run.attempt)
               AND j.evidence_epoch IS run.evidence_epoch AND j.request_epoch IS run.request_epoch
               AND j.ci_fingerprint IS run.ci_fingerprint AND r.environment_id=? AND r.agent_id=?
