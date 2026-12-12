@@ -11816,7 +11816,9 @@ await new Promise(() => {});
             process.kill(orphanPid, "SIGKILL");
           } catch {}
         }
-        if (child && child.exitCode === null && child.signalCode === null) child.kill();
+        // A failed assertion can leave this fixture suspended at its SIGSTOP barrier.
+        // SIGTERM stays pending in that state, so awaiting exit would hang teardown.
+        if (child && child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
         await child?.exited;
         await stop?.();
         lock?.();
