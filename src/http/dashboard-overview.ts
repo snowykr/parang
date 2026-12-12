@@ -304,6 +304,7 @@ function renderCardBoard(cards) {
   const openNotices = new Set(Array.from(board.querySelectorAll('[data-board-notice][open]'), node => node.dataset.boardNotice));
   const lanes = [];
   const repositoryId = boardRepositorySelect.value;
+  const counts = new Map();
   const metricIds = { 'In progress': 'metric-active', Queued: 'metric-queued', Completed: 'metric-completed', Inactive: 'metric-inactive' };
   groups.forEach((items, name) => {
     const lane = document.createElement('section');
@@ -315,7 +316,7 @@ function renderCardBoard(cards) {
     const count = document.createElement('span');
     count.className = 'lane-count';
     const matching = repositoryId ? items.filter((item) => item.repositoryId === repositoryId) : items;
-    $(metricIds[name]).textContent = String(matching.length);
+    counts.set(metricIds[name], matching.length);
     if (repositoryId) {
       const match = document.createElement('span');
       match.className = 'match';
@@ -358,6 +359,7 @@ function renderCardBoard(cards) {
     lanes.push(lane);
   });
   board.replaceChildren(...lanes);
+  for (const [id, total] of counts) $(id).textContent = String(total);
   if (focusKey) {
     const replacement = Array.from(board.querySelectorAll('[data-board-focus]'))
       .find((node) => node.dataset.boardFocus === focusKey);

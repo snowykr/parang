@@ -63,7 +63,7 @@ class FormDataStub {
   }
 }
 
-export async function createDashboardApp(): Promise<DashboardApp> {
+export async function createDashboardApp(initialHook?: DashboardApp["hooks"][number]): Promise<DashboardApp> {
   const preview = createDashboardPreview();
   const response = await preview.handler(
     new Request("http://localhost/dashboard", { headers: { authorization: preview.auth } }),
@@ -169,7 +169,7 @@ export async function createDashboardApp(): Promise<DashboardApp> {
   };
 
   const requests: string[] = [];
-  const hooks: Array<(path: string, init: RequestInit) => Promise<Response> | undefined> = [];
+  const hooks: DashboardApp["hooks"] = initialHook ? [initialHook] : [];
   const fetchStub = async (path: string, init: RequestInit = {}) => {
     for (const hook of hooks) {
       const response = hook(path, init);

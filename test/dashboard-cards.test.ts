@@ -136,7 +136,8 @@ test("Overview tiles follow the full filtered board snapshot through controls an
   });
   const board = [
     ...Array.from({ length: 6 }, (_, i) => make(running, i + 1, i < 4 ? "alpha" : "beta")),
-    { ...make(running, 7, "alpha"), tag: "PREPARING", copy: "Preparing review." },
+    // A starting claim is already an In progress card, but is not counted as a running worker.
+    make(running, 7, "alpha"),
     {
       ...make(queued, 8, "alpha"),
       gate: { kind: "CI_RUNNING", tag: "CI RUNNING", copy: "Waiting for CI checks to finish." },
@@ -196,6 +197,24 @@ test("Overview tiles follow the full filtered board snapshot through controls an
     "Current drain status is unknown.",
   );
   const saved = status;
+  status = {
+    ...emptyDashboardStatus,
+    cards: [{ ...make(queued, 13, "alpha"), kind: "QUEUED", gate: undefined }, make(inactive, 14, "beta")],
+  };
+  const firstLoad = await createDashboardApp((path) =>
+    path === "/dashboard/api/status" ? Promise.resolve(Response.json(status)) : undefined,
+  );
+  expect(firstLoad.document.querySelectorAll("#board .lane")).toHaveLength(0);
+  expect([...firstLoad.document.querySelectorAll(".metrics .metric-value")].map((node) => node.textContent)).toEqual([
+    "—",
+    "—",
+    "—",
+    "—",
+  ]);
+  expect(firstLoad.document.querySelector("#message")?.textContent).not.toBe("");
+  await app.client.refresh(true);
+  check(["4", "1", "1", "0"]);
+  expect(app.document.querySelector("#message")?.textContent).toContain("Displayed reviews may be out of date.");
   status = null;
   await app.client.refresh(true);
   check(["4", "1", "1", "0"]);
