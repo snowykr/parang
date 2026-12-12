@@ -349,7 +349,7 @@ function trapDialog(dialog) {
 function showDialog(dialog, focusTarget) {
   if (typeof dialog.showModal === 'function') dialog.showModal();
   else dialog.setAttribute('open', '');
-  setTimeout(() => focusTarget?.focus(), 0);
+  setTimeout(() => { if (dialog.hasAttribute('open')) focusTarget?.focus(); }, 0);
 }
 function hideDialog(dialog) {
   if (typeof dialog.close === 'function') dialog.close();
@@ -385,7 +385,10 @@ function confirmDialog({ title, copy, confirmLabel = "Confirm", cancelLabel = "C
   document.body.append(dialog);
   trapDialog(dialog);
   return new Promise((resolve) => {
+    let finished = false;
     const finish = (value) => {
+      if (finished) return;
+      finished = true;
       hideDialog(dialog);
       dialog.remove();
       const target = trigger instanceof HTMLElement && trigger.isConnected && !trigger.disabled &&
