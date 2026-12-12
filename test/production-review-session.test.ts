@@ -11808,7 +11808,11 @@ await new Promise(() => {});
             try {
               return /^State:\s+Z/m.test(readFileSync(`/proc/${orphan.supervisor}/status`, "utf8"));
             } catch (error) {
-              if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
+              const code = (error as NodeJS.ErrnoException).code;
+              // Linux can reap the supervisor between open and read. Reopen
+              // on the next poll; ESRCH itself is not proof of termination.
+              if (code === "ESRCH") return false;
+              if (code === "ENOENT") return true;
               throw error;
             }
           });
