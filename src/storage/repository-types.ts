@@ -925,6 +925,8 @@ export interface DashboardFirstFailure {
 }
 /** Public per-attempt execution history; no claim or controller-session authority. */
 export interface DashboardReviewExecution {
+  /** Latest observed PR author, when metadata is available. */
+  readonly authorLogin?: string;
   readonly jobId: string;
   readonly environmentId?: string;
   readonly environmentLabel?: string;

@@ -313,6 +313,7 @@ type DashboardJobRow = {
   publication_state: PublicationIntentState | null;
 };
 type DashboardReviewExecutionRow = {
+  author_login: string | null;
   first_failure_stage: string | null;
   first_failure_reason: string | null;
   job_id: string;
@@ -5384,7 +5385,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         DashboardReviewExecutionRow,
         [string]
       >(`SELECT runs.job_id, jobs.repository_id, runs.environment_id, environments.label AS environment_label,
-        jobs.pull_request_number, repositories.owner, repositories.name,
+        jobs.pull_request_number, repositories.owner, repositories.name, pr_metadata.author_login,
         CASE WHEN ${publicCheckoutPolicyBlockedRunSql("runs")} THEN blocked_history.github_host ELSE repositories.github_host END AS github_host,
         CASE WHEN ${publicCheckoutPolicyBlockedRunSql("runs")} THEN blocked_history.head_sha ELSE jobs.head_sha END AS head_sha,
         runs.attempt, CASE WHEN ${publicCheckoutPolicyBlockedRunSql("runs")} THEN 'BLOCKED' ELSE runs.state END AS state,
@@ -5398,6 +5399,8 @@ export class RepositoryWork extends RepositoryLifecycle {
       FROM review_runs AS runs
       JOIN review_jobs AS jobs ON jobs.id = runs.job_id
       JOIN repositories ON repositories.id = jobs.repository_id
+      LEFT JOIN pull_request_metadata AS pr_metadata ON pr_metadata.repository_id = jobs.repository_id
+        AND pr_metadata.pull_request_number = jobs.pull_request_number
       LEFT JOIN review_checkout_policy_blocks_v1 AS blocked_history ON blocked_history.run_id = runs.id
       LEFT JOIN compute_environments AS environments ON environments.id = runs.environment_id
       LEFT JOIN remote_attempt_first_failures AS first_failure ON first_failure.run_id = runs.id
@@ -5414,6 +5417,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       return {
         jobId: row.job_id,
         repositoryId: row.repository_id,
+        ...(row.author_login === null ? {} : { authorLogin: row.author_login }),
         ...(row.environment_id === null ? {} : { environmentId: row.environment_id }),
         ...(row.environment_label === null ? {} : { environmentLabel: row.environment_label }),
         ...(repositoryLabel === undefined ? {} : { repositoryLabel }),
