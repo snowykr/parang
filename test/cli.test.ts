@@ -187,7 +187,7 @@ test("unknown-result acknowledgement parses only a positive safe attempt and can
   expect(output.stdout.at(-1)).toContain("physical execution has drained");
 });
 
-test("retry acknowledgement forwards only the exact latest job and user-supplied attempt", async () => {
+test("retry acknowledgement forwards the held job and user-supplied attempt despite a newer card", async () => {
   const headSha = "a".repeat(40);
   const job = { id: "job", repositoryId: "repo", pullRequestNumber: 1, headSha, latestAttempt: { number: 3 } };
   let newest = job;
@@ -221,14 +221,14 @@ test("retry acknowledgement forwards only the exact latest job and user-supplied
     code: "CONFLICT",
   });
   newest = { ...job, id: "newer" };
-  await expect(service.execute("review.retry", { jobId: "job", unknownResultAttempt: 3 })).rejects.toMatchObject({
-    code: "CONFLICT",
+  expect(await service.execute("review.retry", { jobId: "job", unknownResultAttempt: 3 })).toEqual({
+    outcome: "requeued",
   });
   newest = { ...job, headSha: "b".repeat(40) };
-  await expect(service.execute("review.retry", { jobId: "job", unknownResultAttempt: 3 })).rejects.toMatchObject({
-    code: "CONFLICT",
+  expect(await service.execute("review.retry", { jobId: "job", unknownResultAttempt: 3 })).toEqual({
+    outcome: "requeued",
   });
-  expect(calls).toHaveLength(2);
+  expect(calls).toHaveLength(4);
   newest = job;
   outcome = "blocked_stale";
   await expect(service.execute("review.retry", { jobId: "job", unknownResultAttempt: 3 })).rejects.toMatchObject({

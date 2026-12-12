@@ -473,7 +473,7 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
     unknownResult?: { readonly headSha: string; readonly attempt: number },
   ): Promise<RetryReviewOutcome> => {
     if (options.repositories.reviewJobRepositoryPaused(jobId)) return "paused";
-    const review = options.repositories.operatorRetryDisposition(jobId, undefined, null);
+    const review = options.repositories.operatorRetryDisposition(jobId, undefined, null, false, unknownResult);
     if (review.outcome !== "retryable") return review.outcome;
     if (options.repositories.getRepository(review.repositoryId)?.managed === false) return "paused";
     const result = await admitRetry(review.pullRequestUrl, {

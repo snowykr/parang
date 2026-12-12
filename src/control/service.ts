@@ -365,18 +365,14 @@ async function executeOperation(
       const job = reviews.get(input.jobId);
       if (job === undefined) notFound(`Review job ${input.jobId} was not found`);
       if (controls.retry === undefined) unavailable("Review retry is unavailable");
-      // The CLI confirms the unresolved review POST of the head of the pull
-      // request's newest attempt, the one the retry checks; the given job may
-      // be an older attempt (an id from a "Review failed" message, say).
+      // An unresolved POST confirmation concerns the newest head. An unknown
+      // result acknowledgement instead names its exact historical owner; storage
+      // checks any successor and the held claim again under the write transaction.
       const newest =
         reviews.list({ repositoryId: job.repositoryId, pullRequestNumber: job.pullRequestNumber, limit: 1 })[0] ?? job;
       if (
         input.unknownResultAttempt !== undefined &&
-        (newest.id !== job.id ||
-          !job.headSha ||
-          newest.headSha !== job.headSha ||
-          (job.latestAttempt !== undefined && job.latestAttempt.number !== input.unknownResultAttempt) ||
-          (newest.latestAttempt !== undefined && newest.latestAttempt.number !== input.unknownResultAttempt))
+        (!job.headSha || (job.latestAttempt !== undefined && job.latestAttempt.number !== input.unknownResultAttempt))
       )
         throw new ControlError(
           "CONFLICT",

@@ -20,7 +20,10 @@ function stopTokenOf(repositories: Repositories, jobId: string): string | undefi
   return disposition.outcome === "retryable" ? disposition.stopToken : undefined;
 }
 
-async function fixture(databasePath = ":memory:", options: { queued?: boolean; requestEpoch?: string } = {}) {
+async function fixture(
+  databasePath = ":memory:",
+  options: { queued?: boolean; requestEpoch?: string; unknown?: boolean } = {},
+) {
   const database = new ParangDatabase(databasePath);
   const repositories = new Repositories(database);
   const repository = {
@@ -88,10 +91,53 @@ async function fixture(databasePath = ":memory:", options: { queued?: boolean; r
     database.close();
     throw new Error("Initial review was not claimable");
   }
-  const cancellation = options.queued
-    ? repositories.cancelDashboardQueuedJob(claimed.id, "cancelled_by_dashboard", claimed.requestedAt, 0)
-    : repositories.cancelDashboardJob(claimed.id, "cancelled_by_dashboard");
-  expect(cancellation.outcome).toBe("cancelled");
+  if (options.unknown) {
+    if (!claimed.claimToken || !claimed.evidenceEpoch) throw new Error("Expected exact local claim");
+    expect(repositories.registerLocalCommandCustody(claimed.id, claimed.claimToken)).toBeTrue();
+    expect(repositories.openLocalResultHandoff(claimed.id, claimed.claimToken)).toBeTrue();
+    const command = repositories.beginLocalCommandCustody(claimed.id, claimed.claimToken);
+    const custody = {
+      workspaceRoot: "/tmp/operator-retry-unknown",
+      checkoutName: "checkout",
+      jobId: claimed.id,
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha: claimed.headSha,
+      baseSha: claimed.baseSha,
+      markerDigest: "a".repeat(64),
+      claimToken: claimed.claimToken,
+      evidenceEpoch: claimed.evidenceEpoch,
+    };
+    repositories.controllerWorktrees.reserve(custody);
+    const execution = repositories.controllerWorktrees.beginExecution(custody);
+    database.sqlite.query("UPDATE compute_environments SET enabled=0,revision=revision+1 WHERE id='local'").run();
+    const target = { jobId: claimed.id, attempt: 1, pullRequestNumber: 7 };
+    repositories.beginEnvironmentRequeue(
+      "retry-unknown",
+      "local",
+      repositories.computeEnvironments.get("local")!.revision,
+      [target],
+    );
+    expect(repositories.closeLocalCommandCustody(claimed.id, claimed.claimToken)).toBeTrue();
+    database.sqlite.query("UPDATE local_command_executions_v1 SET state='DRAINED' WHERE id=?").run(command);
+    database.sqlite.query("UPDATE controller_worktree_executions_v1 SET state='DRAINED' WHERE id=?").run(execution);
+    expect(repositories.closeLocalResultUnknown(claimed.id, claimed.claimToken)).toBeTrue();
+    expect(
+      repositories.settleEnvironmentRequeue("retry-unknown", target, {
+        kind: "local_supervisor_drained",
+        resultObserved: false,
+        jobId: claimed.id,
+        claimToken: claimed.claimToken,
+        workspaceRoot: custody.workspaceRoot,
+        checkoutName: custody.checkoutName,
+      })?.items[0]?.reason,
+    ).toBe("result_unknown");
+  } else {
+    const cancellation = options.queued
+      ? repositories.cancelDashboardQueuedJob(claimed.id, "cancelled_by_dashboard", claimed.requestedAt, 0)
+      : repositories.cancelDashboardJob(claimed.id, "cancelled_by_dashboard");
+    expect(cancellation.outcome).toBe("cancelled");
+  }
   const controls = createDashboardControls(repositories, api, {} as Parameters<typeof createDashboardControls>[2]);
   const handler = createDashboardHandler({ controls });
   const retry = () =>
@@ -131,7 +177,7 @@ async function fixture(databasePath = ":memory:", options: { queued?: boolean; r
 }
 
 test("operator retry forwards the exact unknown-result acknowledgement to storage", async () => {
-  const f = await fixture();
+  const f = await fixture(":memory:", { unknown: true });
   const unknownResult = { headSha: "a".repeat(40), attempt: 1 };
   const retry = spyOn(f.repositories, "retryOperatorReview").mockReturnValue("blocked_stale");
   try {

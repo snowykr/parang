@@ -10671,6 +10671,7 @@ for (const outcome of [
   "lost-response",
   "lost-response-independent-lane",
   "fenced-worker-death",
+  "fenced-worker-death-absent",
   "orphaned-gateway",
   "orphaned-admission",
   "drained-admission",
@@ -10811,7 +10812,7 @@ const runner = createSupervisedCommandRunner(lock.fd, request => {
         const payload = JSON.parse(await Bun.stdin.text());
         fs.appendFileSync(root + "/post-count", "post;");
         fs.writeFileSync(root + "/post.json", JSON.stringify(payload));
-        if (process.env.OUTCOME === "orphaned-gateway" || process.env.OUTCOME === "fenced-worker-death") {
+        if (process.env.OUTCOME === "orphaned-gateway" || process.env.OUTCOME.startsWith("fenced-worker-death")) {
           fs.writeFileSync(root + "/orphan.json.tmp", JSON.stringify({ pid: process.pid, supervisor: process.ppid }));
           fs.renameSync(root + "/orphan.json.tmp", root + "/orphan.json");
           await new Promise(() => { setInterval(() => {}, 1000); });
@@ -11126,28 +11127,70 @@ await new Promise(() => {});
             ).toEqual([{ attempt: 1 }, { attempt: 2 }]);
             return;
           }
-          expect(repositories.getEnvironmentRequeue("restart-winner")?.items[0]?.state).toBe("checking");
-          expect(repositories.computeEnvironments.get("local")).toMatchObject({ running: 1 });
+          expect(repositories.getEnvironmentRequeue("restart-winner")?.items[0]?.state).toBe("excluded");
+          expect(repositories.computeEnvironments.get("local")).toMatchObject({
+            enabled: false,
+            running: 0,
+            reserved: 0,
+          });
+          expect(
+            database.sqlite.query("SELECT state FROM local_command_attempts_v1 WHERE claim_token=?").get(originalClaim),
+          ).toEqual({ state: "CLOSED" });
+          expect(
+            database.sqlite.query("SELECT state FROM local_result_handoffs_v1 WHERE claim_token=?").get(originalClaim),
+          ).toEqual({ state: "RESULT" });
+          expect(
+            database.sqlite
+              .query("SELECT state FROM compute_environment_reservations WHERE claim_token=?")
+              .get(originalClaim),
+          ).toEqual({ state: "RELEASED" });
           expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(original.id)).toEqual({
-            state: outcome === "superseded-worktree" ? "CANCELLED" : "RUNNING",
+            state: "CANCELLED",
+          });
+          expect(database.sqlite.query("SELECT state FROM review_runs WHERE id=?").get(originalClaim)).toEqual({
+            state: "CANCELLED",
           });
           await runRestartRecoveryStartup(root, databasePath);
-          expect(repositories.getEnvironmentRequeue("restart-winner")?.items[0]?.state).toBe("checking");
+          expect(repositories.getEnvironmentRequeue("restart-winner")?.items[0]?.state).toBe("excluded");
           expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(original.id)).toEqual([
             { attempt: 1 },
           ]);
           expect(fs.existsSync(join(root, "post-count"))).toBeFalse();
+          if (!successor) {
+            repositories.insertOrGetReviewDescriptionSnapshot({
+              repositoryId: repository.id,
+              pullRequestNumber: 8,
+              headSha: secondHead,
+              baseSha: firstHead,
+              observedDescriptionDigest: description.observedDescriptionDigest,
+              projectionDigest: description.projection.projectionDigest,
+              projection: description.projection,
+            });
+            repositories.recordCiSnapshot(repository.id, 8, secondHead, "PASSED");
+            successor = repositories.enqueueReviewForPassedHead(
+              repository.id,
+              8,
+              secondHead,
+              { ...reviewJob(description, configured), baseSha: firstHead, requestEpoch: new Date().toISOString() },
+              undefined,
+              true,
+              0,
+              "manual",
+            );
+          }
+          expect(successor).not.toBeNull();
+          expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(successor!.id)).toEqual({
+            state: "QUEUED",
+          });
           const disabled = repositories.computeEnvironments.get("local")!;
           repositories.computeEnvironments.update("local", disabled.revision, { enabled: true });
           markLocalReady(repositories);
+          expect(repositories.claimNextReviewJob()).toMatchObject({ id: successor!.id });
           expect(repositories.claimNextReviewJob()).toBeNull();
           expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(original.id)).toEqual([
             { attempt: 1 },
           ]);
-          if (successor)
-            expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(successor.id)).toEqual(
-              [],
-            );
+          expect(fs.existsSync(join(root, "post-count"))).toBeFalse();
           return;
         }
         await writeFile(join(root, "release"), "release");
@@ -11201,13 +11244,13 @@ await new Promise(() => {});
           }
           return;
         }
-        if (outcome === "fenced-worker-death") {
+        if (outcome.startsWith("fenced-worker-death")) {
           await until(() => fs.existsSync(join(root, "orphan.json")));
           process.kill(child.pid, "SIGKILL");
         }
         await child.exited;
         expect(child.signalCode).toBe("SIGKILL");
-        if (outcome === "fenced-worker-death") lock = await acquireNativeFileLock(databasePath, 10_000);
+        if (outcome.startsWith("fenced-worker-death")) lock = await acquireNativeFileLock(databasePath, 10_000);
         expect(repositories.getEnvironmentRequeue("restart-winner")?.items[0]?.state).toBe("checking");
         expect(repositories.computeEnvironments.get("local")).toMatchObject({ running: 1 });
         expect(
@@ -11225,15 +11268,20 @@ await new Promise(() => {});
         expect(
           database.sqlite.query("SELECT state FROM action_reservations WHERE owner_job_id=?").get(original.id),
         ).toEqual({
-          state: outcome === "success" ? "CONFIRMED" : outcome === "fenced-worker-death" ? "POST_FENCED" : "AMBIGUOUS",
+          state:
+            outcome === "success"
+              ? "CONFIRMED"
+              : outcome.startsWith("fenced-worker-death")
+                ? "POST_FENCED"
+                : "AMBIGUOUS",
         });
         // A POST_FENCED owner is still RUNNING and blocks new admission;
         // completed/ambiguous scheduler outcomes can admit a queued successor.
         const successor =
-          outcome === "fenced-worker-death" || outcome === "lost-response-independent-lane"
+          outcome.startsWith("fenced-worker-death") || outcome === "lost-response-independent-lane"
             ? null
             : enqueue(secondHead);
-        if (outcome === "fenced-worker-death") {
+        if (outcome.startsWith("fenced-worker-death")) {
           expect(() => enqueue(secondHead)).toThrow("fixture job was not enqueued");
           expect(
             database.sqlite.query("SELECT COUNT(*) AS count FROM review_jobs WHERE head_sha=?").get(secondHead),
@@ -11265,16 +11313,18 @@ await new Promise(() => {});
             return {
               exitCode: 0,
               stdout: JSON.stringify([
-                [
-                  {
-                    id: 456,
-                    body: firstPost.body,
-                    user: { id: 101, login: "reviewer" },
-                    state: "APPROVED",
-                    commit_id: firstHead,
-                    submitted_at: new Date().toISOString(),
-                  },
-                ],
+                outcome === "fenced-worker-death-absent"
+                  ? []
+                  : [
+                      {
+                        id: 456,
+                        body: firstPost.body,
+                        user: { id: 101, login: "reviewer" },
+                        state: "APPROVED",
+                        commit_id: firstHead,
+                        submitted_at: new Date().toISOString(),
+                      },
+                    ],
               ]),
               stderr: "",
             };
@@ -11328,18 +11378,27 @@ await new Promise(() => {});
             .query("SELECT state FROM local_result_handoffs_v1 WHERE job_id=? AND claim_token=?")
             .get(original.id, claim),
         ).toEqual({ state: "RESULT" });
-        if (outcome === "fenced-worker-death") {
-          // The supervisor drained its child, but its dead owner never closed
-          // command admission. Lock reacquisition cannot prove no other child
-          // survived a lost supervisor; OPEN is intentionally not repaired.
+        if (outcome.startsWith("fenced-worker-death")) {
+          // Reacquisition fences admission; both durable receipt sets prove
+          // physical drain independently of the still-fenced publication.
           expect(
             database.sqlite
               .query("SELECT state FROM local_command_attempts_v1 WHERE job_id=? AND claim_token=?")
               .get(original.id, claim),
           ).toEqual({ state: "OPEN" });
+          expect(repositories.recoverLocalPublicationRequeues()).toBe(1);
           expect(repositories.recoverLocalPublicationRequeues()).toBe(0);
-          expect(repositories.getEnvironmentRequeue("restart-winner")?.items[0]?.state).toBe("checking");
-          expect(repositories.computeEnvironments.get("local")).toMatchObject({ running: 1 });
+          expect(repositories.getEnvironmentRequeue("restart-winner")?.items[0]).toMatchObject({
+            state: "excluded",
+            reason: "publication_pending",
+          });
+          expect(repositories.computeEnvironments.get("local")).toMatchObject({ running: 0, reserved: 0 });
+          expect(
+            database.sqlite.query("SELECT state FROM local_command_attempts_v1 WHERE claim_token=?").get(claim),
+          ).toEqual({ state: "CLOSED" });
+          expect(
+            database.sqlite.query("SELECT state FROM local_result_handoffs_v1 WHERE claim_token=?").get(claim),
+          ).toEqual({ state: "RESULT" });
           expect(
             database.sqlite
               .query("SELECT state FROM action_reservations WHERE owner_job_id=? AND owner_claim_token=?")
@@ -11351,6 +11410,63 @@ await new Promise(() => {});
           expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(original.id)).toEqual([
             { attempt: 1 },
           ]);
+          expect(await Bun.file(join(root, "post-count")).text()).toBe("post;");
+          expect(posts).toEqual([]);
+          repositories.insertOrGetReviewDescriptionSnapshot({
+            repositoryId: repository.id,
+            pullRequestNumber: 8,
+            headSha: secondHead,
+            baseSha: firstHead,
+            observedDescriptionDigest: description.observedDescriptionDigest,
+            projectionDigest: description.projection.projectionDigest,
+            projection: description.projection,
+          });
+          repositories.recordCiSnapshot(repository.id, 8, secondHead, "PASSED");
+          const unrelated = repositories.enqueueReviewForPassedHead(
+            repository.id,
+            8,
+            secondHead,
+            { ...reviewJob(description, configured), baseSha: firstHead, requestEpoch: new Date().toISOString() },
+            undefined,
+            true,
+            0,
+            "manual",
+          );
+          expect(unrelated).not.toBeNull();
+          expect(repositories.claimNextReviewJob()).toMatchObject({ id: unrelated!.id });
+          expect(repositories.claimNextReviewJob()).toBeNull();
+          const control = await createProductionControlRuntime(options);
+          await control.reconcilePublications!();
+          expect(
+            database.sqlite.query("SELECT state FROM action_reservations WHERE owner_job_id=?").get(original.id),
+          ).toEqual({ state: "POST_FENCED" });
+          // Lease reconciliation promotes a fenced POST only after its
+          // quiescence window, independent of the physical reservation release.
+          repositories.reconcileExpiredLeases(new Date(Date.now() + 16 * 60_000).toISOString());
+          expect(
+            database.sqlite.query("SELECT state FROM action_reservations WHERE owner_job_id=?").get(original.id),
+          ).toEqual({ state: "AMBIGUOUS" });
+          await control.reconcilePublications!();
+          if (outcome === "fenced-worker-death-absent") {
+            expect(
+              database.sqlite.query("SELECT state FROM action_reservations WHERE owner_job_id=?").get(original.id),
+            ).toEqual({ state: "AMBIGUOUS" });
+            await control.reconcilePublications!();
+            expect(
+              database.sqlite.query("SELECT state FROM action_reservations WHERE owner_job_id=?").get(original.id),
+            ).toEqual({ state: "AMBIGUOUS" });
+            database.sqlite
+              .query("UPDATE action_reservations SET updated_at='2000-01-01T00:00:00.000Z' WHERE owner_job_id=?")
+              .run(original.id);
+            await control.reconcilePublications!();
+            expect(
+              database.sqlite.query("SELECT state FROM action_reservations WHERE owner_job_id=?").get(original.id),
+            ).toEqual({ state: "ABSENT" });
+          } else {
+            expect(
+              database.sqlite.query("SELECT state FROM action_reservations WHERE owner_job_id=?").get(original.id),
+            ).toEqual({ state: "CONFIRMED" });
+          }
           expect(await Bun.file(join(root, "post-count")).text()).toBe("post;");
           expect(posts).toEqual([]);
           return;
