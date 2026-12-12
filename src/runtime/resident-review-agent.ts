@@ -195,9 +195,7 @@ export class ResidentReviewAgent {
       const entry = this.journal.reconcile([{ attemptId, descriptorDigest: attempt.descriptorDigest }]).attempts[0];
       if (entry?.admissionReceipt?.decision === "never_admit" && !entry.admissionReceipt.closedNoResult) {
         try {
-          const fence = this.journal.isPreparationQueued(attemptId, attempt.descriptorDigest, this.options.agentId)
-            ? this.fenceQueuedPreparation(attempt)
-            : this.options.recoverNoStartFence?.(attempt);
+          const fence = this.options.recoverNoStartFence?.(attempt);
           if (fence && fence.agentId === this.options.agentId) {
             this.recordRecoveredDrain(attempt, fence, true);
             continue;
@@ -213,7 +211,10 @@ export class ResidentReviewAgent {
           attempt.descriptorDigest,
           this.options.agentId,
         );
-        const queuedFence = this.fenceQueuedPreparation(attempt);
+        // A generic physical drain cannot complete a prior never-admit decision.
+        // Revalidate queued provenance separately only for an open or stopped preparation.
+        const queuedFence =
+          !physicalDrain || stoppedQueued || !entry?.admissionReceipt ? this.fenceQueuedPreparation(attempt) : null;
         const proof = stoppedQueued ? queuedFence : (queuedFence ?? physicalDrain);
         if (proof && proof.agentId === this.options.agentId) {
           // Only the journal contains a classified result. The raw terminal

@@ -608,7 +608,7 @@ test.skipIf(process.platform !== "linux")(
         expect(entries[1]?.admissionReceipt).toBeUndefined();
         const missing = { ...owner, attemptId: "never-created" };
         recovered.peer.send({ version: 1, type: "operator_cancel_unknown", ...missing });
-        await new Promise<void>((resolve) => recovered.peer.socket.once("close", () => resolve()));
+        expect(await recovered.peer.next("cancel_unknown_ack")).toMatchObject({ ...missing, drainReceipt: null });
         expect(
           backend.recoverOperatorUnknown(missing.attemptId, missing.descriptorDigest, missing.environmentId),
         ).toBeNull();
