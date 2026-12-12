@@ -1356,6 +1356,8 @@ test("migration 107 to 108 retains local notice custody and admits separately bo
       omittedPathCount: 0,
     };
     const f = { repository: repositorySettings, job: { id: jobId, claimToken: token, headSha, baseSha } };
+    expect(legacy.query("SELECT name FROM sqlite_schema WHERE name='environment_requeue_items'").get()).toBeNull();
+    expect(legacy.query("SELECT max(version) AS version FROM schema_migrations").get()).toEqual({ version: 107 });
     const identity: CheckoutPolicyNoticeIdentity = {
       version: 1,
       purpose: "checkout_policy_notice",

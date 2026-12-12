@@ -34,6 +34,31 @@ import { createDashboardPreview, emptyDashboardStatus } from "./fixtures/dashboa
 import { deferClaimedReview, recordCurrentCiSnapshot, seedRepositories } from "./fixtures/repositories.js";
 
 const auth = `Basic ${Buffer.from("operator:secret").toString("base64")}`;
+test("requeue lookup distinguishes absent operation from invalid, unauthorized and failed reads", async () => {
+  const calls: string[] = [];
+  const dashboard = handler({
+    getEnvironmentRequeue(id) {
+      calls.push(id);
+      if (id === "broken") throw new Error("private diagnostic");
+      return null;
+    },
+  });
+  const get = (query: string, headers: HeadersInit = { authorization: auth }) =>
+    dashboard(new Request(`http://localhost/dashboard/api/environment-requeue?${query}`, { headers }));
+  expect((await get("operationId=missing", {})).status).toBe(401);
+  expect((await get("operationId=missing", { authorization: auth, origin: "https://example.org" })).status).toBe(403);
+  for (const query of ["operationId=", "operationId=x&operationId=y", "operationId=x&environmentId=local"]) {
+    expect((await get(query)).status).toBe(400);
+  }
+  const missing = await get("operationId=missing");
+  expect(missing.status).toBe(200);
+  expect(await missing.json()).toEqual({ operation: null });
+  const failed = await get("operationId=broken");
+  expect(failed.status).toBe(503);
+  expect(await failed.json()).toEqual({ error: "Unable to read requeue operation" });
+  expect(calls).toEqual(["missing", "broken"]);
+});
+
 const reviewDescriptionIdentity = {
   observedDescriptionDigest: "d".repeat(64),
   projectionDigest: "e".repeat(64),

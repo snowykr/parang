@@ -259,14 +259,19 @@ export function createDashboardControls(
     cancel,
     cancelQueued: async (jobId, queuedAt, afterAttempt) =>
       repositories.cancelDashboardQueuedJob(jobId, "cancelled_by_dashboard", queuedAt, afterAttempt).outcome,
-    retry: async (jobId, unresolvedPostHead) =>
-      repositoryLifecycle.retryReview?.(jobId, unresolvedPostHead) ?? "terminal",
+    retry: async (jobId, unresolvedPostHead, unknownResult) =>
+      repositoryLifecycle.retryReview?.(jobId, unresolvedPostHead, unknownResult) ?? "terminal",
     dismissMerged: (repositoryId, pullRequestNumber, headSha) =>
       repositories.dismissMergedCompletedReview(repositoryId, pullRequestNumber, headSha),
     dismissCompleted: (repositoryId, pullRequestNumber, headSha, submittedAt, dismissalEpoch) =>
       repositories.dismissCompletedCard(repositoryId, pullRequestNumber, headSha, submittedAt, dismissalEpoch),
     dismissStopped: (jobId, stopToken) => repositories.dismissStoppedCard(jobId, stopToken),
     ...createEnvironmentControls(repositories.computeEnvironments),
+    listEnvironmentRequeueTargets: (environmentId) => repositories.listEnvironmentRequeueTargets(environmentId),
+    getEnvironmentRequeue: (id) => repositories.getEnvironmentRequeue(id),
+    listEnvironmentRequeues: (environmentId) => repositories.listEnvironmentRequeues(environmentId),
+    beginEnvironmentRequeue: (id, environmentId, revision, targets) =>
+      repositories.beginEnvironmentRequeue(id, environmentId, revision, targets),
     submitReview: async (pullRequestUrl: string) => {
       const result = await requestManualReview(repositories, repositoryLifecycle, ingress, pullRequestUrl, "dashboard");
       return {

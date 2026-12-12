@@ -419,7 +419,233 @@ function renderEnvironment(row,hold){
   }
   form.append(actions);editor.append(form);card.append(draft,editor);
   const feedback=environmentFeedback(card);
+  const requeueSection=document.createElement('section');requeueSection.className='worker-requeue';
+  const requeueButton=document.createElement('button');requeueButton.type='button';requeueButton.className='btn btn-danger';
+  requeueButton.dataset.workerAction='stop-requeue';requeueButton.textContent='Stop and requeue reviews';
+  const discardPending=document.createElement('button');discardPending.type='button';discardPending.className='btn';
+  discardPending.dataset.workerAction='discard-local-requeue';discardPending.textContent='Discard local pending request';discardPending.hidden=true;
+  const requeueResults=document.createElement('div');requeueResults.setAttribute('role','status');
+  const requeueMessage=document.createElement('p');requeueMessage.className='inline-message';requeueMessage.setAttribute('role','status');requeueMessage.hidden=true;
+  requeueSection.append(requeueButton,discardPending,requeueMessage,requeueResults);card.append(requeueSection);
   let live=row,testConnection,retry,approve,remove,confirmCapacity,localConfirmation=false,confirming=false,edits=0,lastContact;
+  let requeueBusy=false,requeueRefreshing=false;
+  function showRequeueCount(targets){
+    const count=Array.isArray(targets)?targets.length:null;
+    requeueButton.textContent=count===null?'Stop and requeue reviews':'Stop and requeue '+count+' '+(count===1?'review':'reviews');
+  }
+  const requeueKey='parang.v2.environment-requeue.'+row.id;
+  const legacyRequeueKey='parang.environment-requeue.'+row.id;
+  const requeueUrl='/dashboard/api/environment-requeue?environmentId='+encodeURIComponent(row.id);
+  let storageProblem='',storageWriteFailed=false,trustedRequest=null;
+  const requeueLocks=window.navigator?.locks;
+  const lockAvailable=typeof requeueLocks?.request==='function';
+  const lockMessage='Cross-tab browser locking is unavailable. Stop and requeue is disabled. Use HTTPS or localhost in a browser that supports Web Locks.';
+  async function withRequeueLock(action){
+    if(!lockAvailable)throw new Error(lockMessage);
+    return requeueLocks.request(requeueKey,{mode:'exclusive'},action);
+  }
+  function readPendingRequeue(){
+    try{
+      if(localStorage.getItem(legacyRequeueKey)!==null){storageProblem='An older browser request exists. Stop and requeue is disabled; preserve it and ask an administrator to reconcile it.';return null;}
+      const raw=localStorage.getItem(requeueKey);
+      if(raw===null){storageProblem=storageWriteFailed?'Browser storage cannot save requeue requests. Stop and requeue is disabled.':'';return null;}
+      let value;
+      try{value=JSON.parse(raw);}catch{value=null;}
+      const valid=value&&typeof value==='object'&&!Array.isArray(value)&&Object.keys(value).sort().join(',')==='environmentId,id,revision,targets'&&
+        typeof value.id==='string'&&value.id.length>0&&value.id.length<=255&&value.environmentId===row.id&&
+        Number.isSafeInteger(value.revision)&&value.revision>0&&Array.isArray(value.targets)&&value.targets.length<=1000&&
+        value.targets.every(target=>target&&typeof target==='object'&&!Array.isArray(target)&&Object.keys(target).sort().join(',')==='attempt,jobId,pullRequestNumber'&&
+          typeof target.jobId==='string'&&target.jobId.length>0&&target.jobId.length<=255&&Number.isSafeInteger(target.attempt)&&target.attempt>0&&
+          Number.isSafeInteger(target.pullRequestNumber)&&target.pullRequestNumber>0);
+      if(!valid||new Set(value.targets.map(target=>JSON.stringify([target.jobId,target.attempt]))).size!==value.targets.length){storageProblem='Stored requeue request is invalid or belongs to another worker. Submission is disabled; review browser storage before proceeding.';return null;}
+      if(storageWriteFailed){if(!storageProblem)storageProblem='Browser storage cannot safely save requeue requests. Stop and requeue is disabled.';return null;}
+      storageProblem='';return value;
+    }catch{
+      storageProblem='Browser storage is unavailable. Stop and requeue is disabled because the request cannot be safely recovered.';return null;
+    }
+  }
+  function currentCard(revision){
+    return live!==null&&environmentCards.get(row.id)?.card===card&&card.isConnected&&live.revision===revision;
+  }
+  async function clearMatchingRequeue(request,revision=live?.revision,requireAbsent=false){
+    try{
+      if(requireAbsent){
+        if(!currentCard(revision))return 'stale';
+        let result;
+        try{result=await call('/dashboard/api/environment-requeue?operationId='+encodeURIComponent(request.id),{method:'GET'});}catch{return 'unavailable';}
+        if(!result||!Object.prototype.hasOwnProperty.call(result,'operation'))return 'unavailable';
+        if(result.operation!==null)return 'exists';
+      }
+      return await withRequeueLock(()=>{
+        if(!currentCard(revision))return 'stale';
+        const current=readPendingRequeue();
+        if(storageProblem)return 'unavailable';
+        if(!current||JSON.stringify(current)!==JSON.stringify(request))return 'changed';
+        localStorage.removeItem(requeueKey);
+        if(localStorage.getItem(requeueKey)!==null)throw new Error('Removal was not persisted');
+        return 'removed';
+      });
+    }catch{storageWriteFailed=true;storageProblem=lockAvailable?'Browser storage cannot safely save requeue requests. Stop and requeue is disabled.':lockMessage;return 'unavailable';}
+  }
+  function revokeTrustedRequeue(request){
+    if(trustedRequest===JSON.stringify(request))trustedRequest=null;
+  }
+  async function submitRequeue(request){
+    try{
+      await call('/dashboard/api/environment-requeue',jsonOptions(request));
+      revokeTrustedRequeue(request);
+      await clearMatchingRequeue(request);
+    }catch(error){
+      if(error.status===409&&error.code==='environment_requeue_rejected'){
+        revokeTrustedRequeue(request);
+        await clearMatchingRequeue(request);
+      }
+      throw error;
+    }
+  }
+  function requeueOutcome(item){
+    if(item.state==='checking')return 'Checking physical termination; not yet requeued. Reviews of this PR, including new commits, are blocked until termination is verified. If evidence is lost, the block may be indefinite.';
+    if(item.state==='requeued')return 'Requeued for normal scheduling; dispatch is not confirmed.';
+    switch(item.reason){
+      case 'publication_pending':return 'Excluded: publication was awaiting reconciliation at exclusion; no review was replayed.';
+      case 'result_unknown':return 'Excluded: execution ended, but its result is unknown; no review was replayed. Check GitHub for an existing review. Only if none was posted and repeated analysis is acceptable, use parang review retry <job-id> --ack-unknown-result '+item.attempt+'.';
+      case 'completed_or_publication_owned':return 'Excluded: review completed or publication already owns this attempt.';
+      case 'stale_or_publication_owned':return 'Excluded: attempt is stale or publication already owns it.';
+      case 'superseded':return 'Excluded: attempt was superseded.';
+      case 'superseded_or_result':return 'Excluded: attempt was superseded or produced a result.';
+      default:return 'Excluded: no requeue was performed.';
+    }
+  }
+  function showRequeueOperations(operations){
+    requeueResults.replaceChildren();
+    for(const operation of operations){
+      const group=document.createElement('div'),heading=document.createElement('strong'),list=document.createElement('ul');
+      heading.textContent='Operation '+operation.id;group.append(heading,list);
+      for(const item of operation.items){const entry=document.createElement('li');entry.textContent='PR #'+item.pullRequestNumber+' · '+item.jobId+' · attempt '+item.attempt+': '+requeueOutcome(item);list.append(entry);}
+      requeueResults.append(group);
+    }
+  }
+  function operationMatchesRequest(operation,request){
+    const identities=items=>items.map(({jobId,attempt,pullRequestNumber})=>JSON.stringify([jobId,attempt,pullRequestNumber])).sort();
+    return operation.id===request.id&&operation.environmentId===request.environmentId&&operation.environmentRevision===request.revision&&
+      JSON.stringify(identities(operation.items))===JSON.stringify(identities(request.targets));
+  }
+  async function refreshRequeues(){
+    if(requeueRefreshing||requeueBusy)return;
+    requeueRefreshing=true;showRequeueCount(null);
+    const countRevision=live?.revision;
+    try{
+      const pending=readPendingRequeue();
+      try{
+        const data=await call(requeueUrl,{method:'GET'});
+        if(requeueMessage.textContent.startsWith('Requeue status unavailable: '))environmentMessage(requeueMessage,'');
+        if(live?.revision===countRevision)showRequeueCount(data.targets);
+        if(trustedRequest){
+          const trusted=JSON.parse(trustedRequest);
+          if(data.operations.some(operation=>operationMatchesRequest(operation,trusted)))revokeTrustedRequeue(trusted);
+        }
+        showRequeueOperations(data.operations);
+        if(pending){
+          const current=readPendingRequeue();
+          if(!current||JSON.stringify(current)!==JSON.stringify(pending))return;
+          let operation=data.operations.find(operation=>operation.id===pending.id);
+          if(!operation){
+            const result=await call('/dashboard/api/environment-requeue?operationId='+encodeURIComponent(pending.id),{method:'GET'});
+            if(!result||!Object.prototype.hasOwnProperty.call(result,'operation')||result.operation===undefined)throw new Error('Operation lookup unavailable');
+            operation=result.operation;
+          }
+          const matches=operation&&operationMatchesRequest(operation,pending);
+          if(matches)revokeTrustedRequeue(pending);
+          if(!currentCard(countRevision)||JSON.stringify(readPendingRequeue())!==JSON.stringify(pending))return;
+          if(operation){
+            if(matches)await clearMatchingRequeue(pending,countRevision);
+            else{storageWriteFailed=true;storageProblem='Stored requeue request does not match server history. Stop and requeue is disabled.';}
+          }else if(trustedRequest===JSON.stringify(pending)){
+            let submission;
+            try{
+              await withRequeueLock(()=>{
+                if(!currentCard(countRevision)||trustedRequest!==JSON.stringify(pending))return;
+                const current=readPendingRequeue();
+                if(!current||JSON.stringify(current)!==trustedRequest)return;
+                const probe=requeueKey+'.probe.'+crypto.randomUUID();
+                localStorage.setItem(probe,'1');
+                if(localStorage.getItem(probe)!=='1')throw new Error('Storage write failed');
+                localStorage.removeItem(probe);
+                if(localStorage.getItem(probe)!==null)throw new Error('Storage cleanup failed');
+                if(!currentCard(countRevision)||JSON.stringify(readPendingRequeue())!==trustedRequest)return;
+                submission=submitRequeue(pending);
+              });
+            }catch{storageWriteFailed=true;storageProblem='Browser storage cannot safely save requeue requests. Stop and requeue is disabled.';return;}
+            if(submission)try{await submission;}catch(error){environmentMessage(requeueMessage,'Requeue request: '+error.message,true);}
+          }else{
+            storageProblem='Stored requeue request cannot be verified against server history. Stop and requeue is disabled. Preserve browser storage and ask an administrator to reconcile the operation ID before taking further action.';
+            environmentMessage(requeueMessage,storageProblem,true);
+          }
+        }
+      }catch(error){environmentMessage(requeueMessage,'Requeue status unavailable: '+error.message,true);}
+    }finally{requeueRefreshing=false;if(live)updateStatus(live);}
+  }
+  discardPending.onclick=async()=>{
+    const pending=readPendingRequeue();
+    if(!live||!pending||storageProblem||!lockAvailable||requeueBusy||requeueRefreshing||confirming||trustedRequest===JSON.stringify(pending))return;
+    const revision=live.revision,identity=JSON.stringify(pending);
+    if(!await confirmWorkerAction(discardPending,{
+      title:'Discard local pending request?',
+      copy:'This removes only this browser’s saved request for operation '+pending.id+'. It does not cancel a server operation. A request still in flight could be accepted later. Verify its outcome before starting another operation.',
+      confirmLabel:'Discard local request',cancelLabel:'Keep local request',
+    }))return;
+    if(!live||live.revision!==revision||requeueBusy||requeueRefreshing)return;
+    const current=readPendingRequeue();
+    if(!current||JSON.stringify(current)!==identity)return;
+    requeueBusy=true;updateStatus(live);
+    try{
+      const outcome=await clearMatchingRequeue(pending,revision,true);
+      if(outcome==='stale')throw new Error('Worker settings changed; local request retained.');
+      if(outcome==='changed')throw new Error('Local request changed; it was not discarded.');
+      if(outcome==='exists')throw new Error('A server operation with this ID exists; local request retained.');
+      if(outcome!=='removed')throw new Error('Operation lookup or browser storage is unavailable; local request retained.');
+      environmentMessage(requeueMessage,'Local pending request discarded. No server operation was cancelled.');
+    }catch(error){environmentMessage(requeueMessage,'Local request retained: '+error.message,true);}
+    finally{requeueBusy=false;if(live)updateStatus(live);}
+  };
+  requeueButton.onclick=async()=>{
+    const pending=readPendingRequeue();
+    if(!live||live.enabled||hasStaleSettings()||requeueBusy||requeueRefreshing||pending||storageProblem||!lockAvailable||confirming){if(live)updateStatus(live);return;}
+    requeueBusy=true;requeueButton.disabled=true;environmentMessage(requeueMessage,'');
+    try{
+      const revision=live.revision,label=live.label;
+      showRequeueCount(null);
+      const snapshot=await call(requeueUrl,{method:'GET'});
+      if(live?.revision===revision)showRequeueCount(snapshot.targets);
+      if(!live||live.enabled||live.revision!==revision||hasStaleSettings())throw new Error('Worker settings changed. Reload before confirming.');
+      if(!snapshot.targets.length){environmentMessage(feedback,'No running reviews to stop.');return;}
+      const targets=snapshot.targets.map(({jobId,attempt,pullRequestNumber})=>({jobId,attempt,pullRequestNumber}));
+      const descriptions=snapshot.targets.map(target=>'PR #'+target.pullRequestNumber+' · '+target.jobId+' · attempt '+target.attempt).join('\\n');
+      if(!await confirmWorkerAction(requeueButton,{title:'Stop and requeue reviews on '+label+'?',copy:'Progress will be lost. Reviews of each affected PR, including new commits, are blocked until termination is verified. If evidence is lost, the block may be indefinite. Only these exact attempts are included:\\n'+descriptions,confirmLabel:'Stop and requeue'}))return;
+      if(!live||live.enabled||live.revision!==revision||hasStaleSettings())throw new Error('Worker settings changed. Reload before confirming.');
+      const request={id:crypto.randomUUID(),environmentId:row.id,revision,targets};
+      let submission;
+      try{
+        const outcome=await withRequeueLock(()=>{
+          if(!currentCard(revision)||live.enabled||hasStaleSettings())return 'stale';
+          if(readPendingRequeue())return 'changed';
+          if(storageProblem)throw new Error(storageProblem);
+          try{localStorage.setItem(requeueKey,JSON.stringify(request));}catch(error){storageWriteFailed=true;throw error;}
+          const saved=readPendingRequeue();
+          if(!saved||JSON.stringify(saved)!==JSON.stringify(request)){storageWriteFailed=true;throw new Error('The exact requeue request could not be saved.');}
+          if(!currentCard(revision)||live.enabled||hasStaleSettings())return 'saved-stale';
+          trustedRequest=JSON.stringify(request);
+          submission=submitRequeue(request);
+          return 'saved';
+        });
+        if(outcome==='stale')throw new Error('Worker settings changed; no request was saved.');
+        if(outcome==='changed')throw new Error('Local request changed; no request was saved.');
+        if(outcome==='saved-stale')throw new Error('Worker settings changed; saved request retained without submission.');
+      }catch(error){if(storageWriteFailed||!lockAvailable){storageProblem=lockAvailable?'Browser storage cannot safely save requeue requests. Stop and requeue is disabled.':lockMessage;}throw error;}
+      await submission;
+    }catch(error){environmentMessage(requeueMessage,'Requeue request: '+error.message,true);}
+    finally{requeueBusy=false;if(live)updateStatus(live);if(!readPendingRequeue())void refreshRequeues();}
+  };
   const occupied=()=>live.running+live.reserved+live.unresolved;
   let settingsConflict=false;
   const hasStaleSettings=()=>live!==null&&(settingsConflict||live.revision!==row.revision);
@@ -440,6 +666,7 @@ function renderEnvironment(row,hold){
     availability(admission,!live||hasStaleSettings()||environmentPending.has(row.id)||environmentDirty.has(row.id));
   }
   function updateStatus(current){
+    if(live&&live.revision!==current.revision)showRequeueCount(null);
     live=current;
     if(titleLabel.textContent!==live.label){
       titleLabel.textContent=live.label;admission.setAttribute('aria-label','Accept new reviews for '+live.label);
@@ -480,6 +707,11 @@ function renderEnvironment(row,hold){
       availability(confirmCapacity,stale||!localConfirmation,!localConfirmation);
       availability(resume,false,!localConfirmation&&!resume.checked,resumeLabel);
     }
+    const pending=readPendingRequeue();
+    if(storageProblem||(!lockAvailable&&(!live.enabled||pending)))environmentMessage(requeueMessage,storageProblem||lockMessage,true);
+    else if(requeueMessage.textContent===lockMessage)environmentMessage(requeueMessage,'');
+    availability(requeueButton,stale||requeueBusy||requeueRefreshing||!!pending||!!storageProblem||!lockAvailable||environmentPending.has(row.id),live.enabled);
+    availability(discardPending,requeueBusy||requeueRefreshing||confirming||!!storageProblem||!lockAvailable,!pending||trustedRequest===JSON.stringify(pending));
     syncAdmission();
   }
   function syncDraft(){
@@ -592,7 +824,7 @@ function renderEnvironment(row,hold){
     live=null;environmentReloads.delete(row.id);
     environmentMessage(staleSettings,'');
     environmentMessage(feedback,'Worker removed. Settings are shown for reference only.');
-    capacity.hidden=true;stamp.hidden=true;
+    capacity.hidden=true;stamp.hidden=true;requeueButton.hidden=true;requeueButton.disabled=true;discardPending.hidden=true;discardPending.disabled=true;
     for(const node of [diagnostic,pinned,candidate])showNote(node,'');
     status.textContent='Removed';status.className='badge tone-neutral';
     if(!draft.hidden)draft.textContent='Unsaved draft retained. This worker no longer exists.';
@@ -627,7 +859,7 @@ function renderEnvironment(row,hold){
     updateStatus(current);
   }
   update(row,hold,false);
-  return {card,update,markRemoved,syncAdmission,markSettingsConflict(){settingsConflict=true;updateStatus(live);},
+  return {card,update,markRemoved,syncAdmission,refreshRequeues,markSettingsConflict(){settingsConflict=true;updateStatus(live);},
     get confirming(){return confirming;},get removed(){return !live;}};
 }
 function renderEnvironments(value,activeId){
@@ -668,6 +900,7 @@ async function refreshEnvironments(force=false,activeId){
     const message=$('environment-message');
     if(message.classList.contains('error'))environmentMessage(message,'');
     renderEnvironments(value,activeId);
+    for(const record of environmentCards.values())if(!record.removed)void record.refreshRequeues();
   }catch(error){
     if(sequence!==environmentSequence)return;
     $('environment-summary').textContent='Review capacity unavailable';

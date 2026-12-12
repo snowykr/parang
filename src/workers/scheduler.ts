@@ -28,36 +28,50 @@ function isCancellation(error: unknown): boolean {
 export async function runOneReview(
   repositories: Repositories,
   execute: (job: ReviewJob) => Promise<ReviewExecution>,
+  afterSettlement?: (job: ReviewJob) => void,
+  beforeDefer?: (job: ReviewJob) => void,
 ): Promise<boolean> {
   const job = repositories.claimNextReviewJob();
   if (!job) return false;
-  if (!job.claimToken) throw new Error(`Review job ${job.id} is missing a claim token`);
-  if (!repositories.hasLiveReviewClaim(job.id, job.claimToken)) return true;
+  const { claimToken } = job;
+  if (!claimToken) throw new Error(`Review job ${job.id} is missing a claim token`);
+  if (!repositories.hasLiveReviewClaim(job.id, claimToken)) return true;
   try {
     const result = await execute(job);
-    if (repositories.hasLiveReviewClaim(job.id, job.claimToken)) {
+    repositories.settleReviewExecution(job.id, claimToken, () => {
       if (result.completion !== undefined) assertReviewCompletion(result.completion);
       const durableDetail = result.completion?.detail ?? result.detail;
       if (result.completion === undefined) {
         if (result.verdict === undefined) throw new Error("Review execution is missing its verdict");
         if (result.verdict === "OWNER_CONFIRMATION_REQUIRED")
-          repositories.failReviewJob(job.id, job.claimToken, "owner_confirmation_required", durableDetail);
-        else repositories.completeReviewJob(job.id, job.claimToken, result.verdict, durableDetail);
+          repositories.failReviewJob(job.id, claimToken, "owner_confirmation_required", durableDetail);
+        else repositories.completeReviewJob(job.id, claimToken, result.verdict, durableDetail);
       } else if (result.completion.kind === "blocked") {
         if (result.verdict !== undefined) throw new TypeError("blocked execution cannot carry a verdict");
-        repositories.blockReviewJob(job.id, job.claimToken, result.completion, result.checkoutPolicyNoticePublisher);
+        repositories.blockReviewJob(job.id, claimToken, result.completion, result.checkoutPolicyNoticePublisher);
       } else if (result.completion.kind === "review_submitted") {
-        repositories.completeReviewJobAfterGjc(job.id, job.claimToken, durableDetail, result.completion);
+        repositories.completeReviewJobAfterGjc(job.id, claimToken, durableDetail, result.completion);
       } else if (result.completion.kind === "completed_publication") {
         if (result.verdict === undefined) throw new Error("Published review completion is missing its verdict");
-        repositories.completeReviewJob(job.id, job.claimToken, result.verdict, durableDetail, result.completion);
+        repositories.completeReviewJob(job.id, claimToken, result.verdict, durableDetail, result.completion);
       } else if (result.completion.retry === "defer") {
-        repositories.deferReviewJob(job.id, job.claimToken, result.completion, result.completion.retryNotBefore);
+        // A confirmed operator attempt competes atomically with ordinary
+        // deferral; storage decides from the original durable result fence.
+        beforeDefer?.(job);
+        if (
+          !repositories.deferReviewJob(job.id, claimToken, result.completion, result.completion.retryNotBefore) &&
+          repositories.hasLiveReviewClaim(job.id, claimToken) &&
+          !repositories.isCheckingEnvironmentRequeue(claimToken)
+        )
+          throw new Error("Review deferral did not settle its exact claim");
       } else {
-        repositories.cancelReviewJob(job.id, job.claimToken, result.completion.code, durableDetail, result.completion);
+        repositories.cancelReviewJob(job.id, claimToken, result.completion.code, durableDetail, result.completion);
       }
-    }
+    });
   } catch (error) {
+    // The operator requeue owns this exact physical attempt until evidence
+    // settles it; generic cancellation would discard the claim prematurely.
+    if (repositories.isCheckingEnvironmentRequeue(claimToken)) return true;
     if (
       job.preparationDeadline !== undefined &&
       error instanceof RemoteReviewPreparationError &&
@@ -65,7 +79,7 @@ export async function runOneReview(
     ) {
       // Only the exact undispatched owner can record this controller outcome.
       // After expiry, record late evidence without changing the settled run or its successor.
-      repositories.failReviewPreparationDrainUnresolved(job.id, job.claimToken);
+      repositories.failReviewPreparationDrainUnresolved(job.id, claimToken);
       return true;
     }
     if (
@@ -73,21 +87,21 @@ export async function runOneReview(
       !isCancellation(error) &&
       repositories.retryReviewPreparationFailure(
         job.id,
-        job.claimToken,
+        claimToken,
         Date.now() >= Date.parse(job.preparationDeadline)
           ? "controller_preparation_timeout"
           : "controller_preparation_failed",
       )
     )
       return true;
-    if (!repositories.hasLiveReviewClaim(job.id, job.claimToken)) return true;
+    if (!repositories.hasLiveReviewClaim(job.id, claimToken)) return true;
     const message = error instanceof Error ? error.message : String(error);
     if (isCancellation(error)) {
       // An interrupted review is not a result: the same job goes back to the
       // queue for the next worker, unless its review POST is already fenced.
       if (
         message === REVIEW_WORKER_SHUTDOWN &&
-        repositories.requeueInterruptedReviewJob(job.id, job.claimToken, {
+        repositories.requeueInterruptedReviewJob(job.id, claimToken, {
           phase: "operator",
           code: "claim_cancelled",
           reason: message,
@@ -97,7 +111,7 @@ export async function runOneReview(
       const code = "claim_cancelled";
       repositories.cancelReviewJob(
         job.id,
-        job.claimToken,
+        claimToken,
         code,
         { phase: "operator", code, reason: message || "Review execution cancelled" },
         {
@@ -114,7 +128,7 @@ export async function runOneReview(
       return true;
     }
     const detail = { phase: "controller", code: "runtime_failure", error: message } as const;
-    repositories.failReviewJob(job.id, job.claimToken, message, detail, {
+    repositories.failReviewJob(job.id, claimToken, message, detail, {
       kind: "runtime_failure",
       code: "runtime_failure",
       detail,
@@ -125,6 +139,8 @@ export async function runOneReview(
       ...(job.ciFingerprint === undefined ? {} : { ciFingerprint: job.ciFingerprint }),
     });
     throw error;
+  } finally {
+    afterSettlement?.(job);
   }
   return true;
 }

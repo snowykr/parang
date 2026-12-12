@@ -86,10 +86,23 @@ test("reconcile admission opt-in is explicit and strictly validated", () => {
   expect(() =>
     parseReviewAgentMessage({ version: 1, type: "reconcile", attempts: [], admissionFence: true }),
   ).not.toThrow();
-  for (const value of [false, null, "true", 1])
+  for (const value of [false, null, "true", 1]) {
     expect(() =>
       parseReviewAgentMessage({ version: 1, type: "reconcile", attempts: [], admissionFence: value }),
     ).toThrow();
+    expect(() =>
+      parseReviewAgentMessage({
+        version: 1,
+        type: "reconcile",
+        attempts: [],
+        admissionFence: true,
+        operatorRequeue: value,
+      }),
+    ).toThrow();
+  }
+  expect(() =>
+    parseReviewAgentMessage({ version: 1, type: "reconcile", attempts: [], operatorRequeue: true }),
+  ).toThrow();
 });
 
 test("closed admission receipts require exact matching drain and no retained result", () => {
@@ -114,10 +127,267 @@ test("closed admission receipts require exact matching drain and no retained res
     parseReviewAgentMessage(frame({ ...entry, drainReceipt: { ...entry.drainReceipt, agentId: "other" } })),
   ).toThrow();
   expect(() => parseReviewAgentMessage(frame({ ...entry, resultDigest: "a".repeat(64) }))).toThrow();
+  const admitted = { ...entry, admissionReceipt: { ...entry.admissionReceipt, decision: "admitted" } };
+  expect(() => parseReviewAgentMessage(frame(admitted))).not.toThrow();
   expect(() =>
-    parseReviewAgentMessage(frame({ ...entry, admissionReceipt: { ...entry.admissionReceipt, decision: "admitted" } })),
-  ).toThrow();
+    parseReviewAgentMessage(frame({ ...admitted, drainReceipt: { ...entry.drainReceipt, evidence: "not_started" } })),
+  ).not.toThrow();
   expect(() => parseReviewAgentMessage(frame({ ...entry, state: "unknown" }))).toThrow();
+});
+
+test("terminal unknown fence requires exact admitted supervisor drain and durably rejects late results", () => {
+  const f = fixture();
+  const d = descriptor();
+  const digest = reviewAttemptDescriptorDigest(d);
+  const identity = { attemptId: d.attemptId, descriptorDigest: digest };
+  const receipt = {
+    ...identity,
+    environmentId: d.environmentId,
+    agentId: "agent-1",
+    agentIncarnation: d.agentIncarnation,
+    evidence: "supervisor_drained" as const,
+  };
+  try {
+    f.journal.start(d, 1, Date.now(), "agent-1");
+    expect(f.journal.fenceTerminalUnknown(d.attemptId, digest, "agent-1")).toBe(false);
+    f.journal.markDrained(d.attemptId, digest, drain, receipt);
+    expect(f.journal.fenceTerminalUnknown(d.attemptId, digest, "other")).toBe(false);
+    expect(f.journal.fenceTerminalUnknown(d.attemptId, digest, "agent-1")).toBe(true);
+    const reopened = new ReviewAgentJournal(f.path);
+    try {
+      expect(reopened.hasTerminalUnknownFence(d.attemptId, digest)).toBe(true);
+      expect(reopened.fenceTerminalUnknown(d.attemptId, digest, "agent-1")).toBe(true);
+      expect(() => reopened.recordResult(resultMessage(d))).toThrow("terminal unknown fence");
+      const legacy = new Database(f.path, { readwrite: true });
+      try {
+        expect(() =>
+          legacy
+            .query("UPDATE agent_attempts SET result_json=?, result_digest=? WHERE attempt_id=?")
+            .run("{}", "a".repeat(64), d.attemptId),
+        ).toThrow("terminal unknown result fence");
+        expect(() =>
+          legacy.query("UPDATE agent_admission_decisions SET closed_no_result=1 WHERE attempt_id=?").run(d.attemptId),
+        ).toThrow("terminal unknown closure fence");
+        expect(() =>
+          legacy.query("DELETE FROM agent_terminal_unknown_fences WHERE attempt_id=?").run(d.attemptId),
+        ).toThrow("immutable");
+      } finally {
+        legacy.close();
+      }
+      expect(() => reopened.markDrained(d.attemptId, digest, drain, receipt, true)).toThrow("Terminal unknown");
+      expect(reopened.reconcile([identity]).attempts[0]?.admissionReceipt?.closedNoResult).toBe(false);
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("a late result retained after drain prevents a terminal unknown fence", () => {
+  const f = fixture();
+  const d = descriptor();
+  const digest = reviewAttemptDescriptorDigest(d);
+  try {
+    f.journal.start(d, 1, Date.now(), "agent-1");
+    f.journal.markDrained(d.attemptId, digest, drain, {
+      attemptId: d.attemptId,
+      descriptorDigest: digest,
+      environmentId: d.environmentId,
+      agentId: "agent-1",
+      agentIncarnation: d.agentIncarnation,
+      evidence: "supervisor_drained",
+    });
+    f.journal.recordResult(resultMessage(d));
+    expect(f.journal.fenceTerminalUnknown(d.attemptId, digest, "agent-1")).toBe(false);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("operator stop intent binds original identity and never substitutes for producer disposition", () => {
+  const f = fixture();
+  const d = descriptor();
+  const digest = reviewAttemptDescriptorDigest(d);
+  const identity = { attemptId: d.attemptId, descriptorDigest: digest };
+  const receipt = {
+    ...identity,
+    environmentId: d.environmentId,
+    agentId: "agent-1",
+    agentIncarnation: d.agentIncarnation,
+    evidence: "supervisor_drained" as const,
+  };
+  try {
+    f.journal.start(d, 1, Date.now(), "agent-1");
+    expect(() => f.journal.requestOperatorRequeue(d.attemptId, digest, "other")).toThrow();
+    expect(() => f.journal.markDrained(d.attemptId, digest, drain, receipt, true)).toThrow();
+    f.journal.requestOperatorRequeue(d.attemptId, digest, "agent-1");
+    const reopened = new ReviewAgentJournal(f.path);
+    try {
+      expect(reopened.reconcile([identity]).attempts[0]?.admissionReceipt?.closedNoResult).toBe(false);
+      expect(() => reopened.requestOperatorRequeue(d.attemptId, "f".repeat(64), "agent-1")).toThrow();
+      reopened.markDrained(d.attemptId, digest, drain, receipt, true);
+      expect(reopened.reconcile([identity]).attempts[0]?.admissionReceipt?.closedNoResult).toBe(true);
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("open not-started operator intent remains unclosed during recovery", () => {
+  const f = fixture();
+  const d = descriptor();
+  const digest = reviewAttemptDescriptorDigest(d);
+  const key = { attemptId: d.attemptId, descriptorDigest: digest };
+  const receipt = {
+    ...key,
+    environmentId: d.environmentId,
+    agentId: "agent-1",
+    agentIncarnation: d.agentIncarnation,
+    evidence: "not_started" as const,
+  };
+  try {
+    f.journal.prepare(d, 1, "agent-1");
+    f.journal.requestOperatorRequeue(d.attemptId, digest, "agent-1");
+    f.journal.markDrained(d.attemptId, digest, { notStarted: true }, receipt);
+    expect(() => f.journal.closeOperatorNoResult(d.attemptId, digest, "agent-1")).not.toThrow();
+    expect(f.journal.fenceTerminalUnknown(d.attemptId, digest, "agent-1")).toBe(false);
+    expect(f.journal.reconcile([key]).attempts[0]).toMatchObject({ state: "drained", drainReceipt: receipt });
+    expect(f.journal.reconcile([key]).attempts[0]?.admissionReceipt).toBeUndefined();
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("admitted not-started closure requires exact operator intent and survives recovery", () => {
+  const f = fixture();
+  const d = descriptor();
+  const digest = reviewAttemptDescriptorDigest(d);
+  const identity = { attemptId: d.attemptId, descriptorDigest: digest };
+  const receipt = {
+    ...identity,
+    environmentId: d.environmentId,
+    agentId: "agent-1",
+    agentIncarnation: d.agentIncarnation,
+    evidence: "not_started" as const,
+  };
+  try {
+    f.journal.start(d, 1, Date.now(), "agent-1");
+    expect(() => f.journal.markDrained(d.attemptId, digest, { notStarted: true }, receipt, true)).toThrow();
+    f.journal.markDrained(d.attemptId, digest, { notStarted: true }, receipt);
+    f.journal.closeOperatorNoResult(d.attemptId, digest, "agent-1");
+    expect(f.journal.reconcile([identity]).attempts[0]?.admissionReceipt?.closedNoResult).toBe(false);
+    expect(() => f.journal.requestOperatorRequeue(d.attemptId, digest, "other")).toThrow();
+    expect(() => f.journal.requestOperatorRequeue(d.attemptId, "f".repeat(64), "agent-1")).toThrow();
+    f.journal.requestOperatorRequeue(d.attemptId, digest, "agent-1");
+    expect(() =>
+      f.journal.markDrained(d.attemptId, digest, { notStarted: true }, { ...receipt, agentIncarnation: "other" }, true),
+    ).toThrow();
+    expect(() =>
+      f.journal.markDrained(d.attemptId, digest, { notStarted: true }, { ...receipt, agentId: "other" }, true),
+    ).toThrow();
+    const reopened = new ReviewAgentJournal(f.path);
+    try {
+      reopened.closeOperatorNoResult(d.attemptId, digest, "agent-1");
+      const snapshot = reopened.reconcile([identity]);
+      expect(snapshot.attempts[0]).toMatchObject({
+        drainReceipt: receipt,
+        admissionReceipt: { decision: "admitted", closedNoResult: true },
+      });
+      expect(() => parseReviewAgentMessage(snapshot)).not.toThrow();
+      expect(() => reopened.recordResult(resultMessage(d))).toThrow();
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("admitted no-result closure requires original drain and survives restart", () => {
+  const f = fixture();
+  const d = descriptor();
+  const digest = reviewAttemptDescriptorDigest(d);
+  const identity = { attemptId: d.attemptId, descriptorDigest: digest };
+  try {
+    f.journal.start(d, 1, Date.now(), "agent-1");
+    f.journal.requestOperatorRequeue(d.attemptId, digest, "agent-1");
+    expect(f.journal.reconcile([identity]).attempts[0]?.admissionReceipt?.closedNoResult).toBe(false);
+    f.journal.markDrained(
+      d.attemptId,
+      digest,
+      drain,
+      {
+        ...identity,
+        environmentId: d.environmentId,
+        agentId: "agent-1",
+        agentIncarnation: d.agentIncarnation,
+        evidence: "supervisor_drained",
+      },
+      true,
+    );
+    const reopened = new ReviewAgentJournal(f.path);
+    try {
+      const snapshot = reopened.reconcile([identity]);
+      expect(snapshot.attempts[0]?.admissionReceipt?.closedNoResult).toBe(true);
+      expect(() => parseReviewAgentMessage(snapshot)).not.toThrow();
+      const result = {
+        category: "analysis_process_failed" as const,
+        analysis: null,
+        diagnostic: "",
+        sourceDigest: null,
+        synthesisDigest: null,
+      };
+      expect(() =>
+        reopened.recordResult({
+          version: 1,
+          type: "result",
+          ...identity,
+          agentIncarnation: d.agentIncarnation,
+          result,
+          resultDigest: reviewAgentResultDigest(result),
+        }),
+      ).toThrow();
+    } finally {
+      reopened.close();
+    }
+    const completed = descriptor("completed");
+    const completedDigest = reviewAttemptDescriptorDigest(completed);
+    f.journal.start(completed, 1, Date.now(), "agent-1");
+    f.journal.recordResult(resultMessage(completed));
+    f.journal.markDrained(completed.attemptId, completedDigest, drain, {
+      attemptId: completed.attemptId,
+      descriptorDigest: completedDigest,
+      environmentId: completed.environmentId,
+      agentId: "agent-1",
+      agentIncarnation: completed.agentIncarnation,
+      evidence: "supervisor_drained",
+    });
+    expect(() =>
+      f.journal.markDrained(
+        completed.attemptId,
+        completedDigest,
+        drain,
+        {
+          attemptId: completed.attemptId,
+          descriptorDigest: completedDigest,
+          environmentId: completed.environmentId,
+          agentId: "agent-1",
+          agentIncarnation: completed.agentIncarnation,
+          evidence: "supervisor_drained",
+        },
+        true,
+      ),
+    ).toThrow();
+    expect(
+      f.journal.reconcile([{ attemptId: completed.attemptId, descriptorDigest: completedDigest }]).attempts[0]
+        ?.admissionReceipt?.closedNoResult,
+    ).toBe(false);
+  } finally {
+    f.cleanup();
+  }
 });
 
 test("admission and never-admit decisions are durable and mutually exclusive", () => {
@@ -181,6 +451,78 @@ test("admitted and legacy attempts never acquire negative proof", () => {
       f.journal.reconcile([{ attemptId: legacy.attemptId, descriptorDigest: legacyDigest }]).attempts[0]
         ?.admissionReceipt,
     ).toBeUndefined();
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("stopped queued admission closes only with exact original intent and no-start receipt", () => {
+  const f = fixture();
+  const d = descriptor();
+  const digest = reviewAttemptDescriptorDigest(d);
+  const receipt = {
+    attemptId: d.attemptId,
+    descriptorDigest: digest,
+    environmentId: d.environmentId,
+    agentId: "agent-1",
+    agentIncarnation: d.agentIncarnation,
+    evidence: "not_started" as const,
+  };
+  try {
+    f.journal.prepare(d, 1, "agent-1");
+    expect(f.journal.fenceStoppedQueuedAdmission(receipt)).toBe(false);
+    f.journal.requestOperatorRequeue(d.attemptId, digest, "agent-1");
+    for (const changed of [
+      { ...receipt, agentId: "other" },
+      { ...receipt, environmentId: "other" },
+      { ...receipt, agentIncarnation: "other" },
+      { ...receipt, evidence: "supervisor_drained" as const },
+    ])
+      expect(f.journal.fenceStoppedQueuedAdmission(changed)).toBe(false);
+    expect(f.journal.isPreparationQueued(d.attemptId, digest, "agent-1")).toBe(true);
+    expect(f.journal.fenceStoppedQueuedAdmission(receipt)).toBe(true);
+    expect(f.journal.isPreparationQueued(d.attemptId, digest, "agent-1")).toBe(true);
+    const reopened = new ReviewAgentJournal(f.path);
+    try {
+      reopened.markDrained(d.attemptId, digest, { notStarted: true }, receipt, true);
+      expect(
+        reopened.reconcile([{ attemptId: d.attemptId, descriptorDigest: digest }]).attempts[0]?.admissionReceipt,
+      ).toMatchObject({ decision: "never_admit", closedNoResult: true });
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("delayed stopped queue closure requires retained marker and identical stored drain", () => {
+  const f = fixture();
+  const d = descriptor();
+  const digest = reviewAttemptDescriptorDigest(d);
+  const key = { attemptId: d.attemptId, descriptorDigest: digest };
+  const receipt = {
+    ...key,
+    environmentId: d.environmentId,
+    agentId: "agent-1",
+    agentIncarnation: d.agentIncarnation,
+    evidence: "not_started" as const,
+  };
+  try {
+    f.journal.prepare(d, 1, "agent-1");
+    f.journal.markDrained(d.attemptId, digest, { notStarted: true }, receipt, false, true);
+    expect(f.journal.fenceStoppedQueuedAdmission(receipt)).toBe(false);
+    expect(f.journal.reconcile([key]).attempts[0]?.admissionReceipt).toBeUndefined();
+    f.journal.requestOperatorRequeue(d.attemptId, digest, "agent-1");
+    expect(f.journal.fenceStoppedQueuedAdmission({ ...receipt, agentId: "other" })).toBe(false);
+    expect(f.journal.fenceStoppedQueuedAdmission({ ...receipt, environmentId: "other" })).toBe(false);
+    expect(f.journal.fenceStoppedQueuedAdmission(receipt)).toBe(true);
+    f.journal.closeOperatorNoResult(d.attemptId, digest, "agent-1");
+    expect(f.journal.reconcile([key]).attempts[0]?.admissionReceipt).toMatchObject({
+      decision: "never_admit",
+      closedNoResult: true,
+    });
+    expect(f.journal.isPreparationQueued(d.attemptId, digest, "agent-1")).toBe(false);
   } finally {
     f.cleanup();
   }
@@ -311,6 +653,151 @@ test("identical start is durable and never launches a second execution, includin
   }
 });
 
+test("operator unknown closure requires its own durable original-owner provenance", () => {
+  const f = fixture();
+  const d = descriptor();
+  const identity = {
+    attemptId: d.attemptId,
+    descriptorDigest: reviewAttemptDescriptorDigest(d),
+    environmentId: d.environmentId,
+    agentId: "agent-1",
+    agentIncarnation: d.agentIncarnation,
+  };
+  const receipt = { ...identity, evidence: "not_started" as const };
+  try {
+    expect(f.journal.operatorCancelUnknown(identity, () => null)).toBeNull();
+    expect(() =>
+      f.journal.operatorCancelUnknown(identity, () => {
+        throw new Error("crash after native commit");
+      }),
+    ).toThrow();
+    expect(
+      f.journal.reconcile([{ attemptId: identity.attemptId, descriptorDigest: identity.descriptorDigest }]).attempts[0]
+        ?.state,
+    ).toBe("unknown");
+    expect(f.journal.operatorCancelUnknown(identity, () => receipt)).toEqual(receipt);
+    const reopened = new ReviewAgentJournal(f.path);
+    try {
+      expect(
+        reopened.operatorCancelUnknown(identity, () => {
+          throw new Error("must replay");
+        }),
+      ).toEqual(receipt);
+      expect(
+        reopened.reconcile([{ attemptId: identity.attemptId, descriptorDigest: identity.descriptorDigest }])
+          .attempts[0],
+      ).toMatchObject({
+        state: "drained",
+        drainReceipt: receipt,
+        admissionReceipt: { decision: "never_admit", closedNoResult: true, agentId: "agent-1" },
+      });
+      expect(() => reopened.start(d, 1)).toThrow();
+    } finally {
+      reopened.close();
+    }
+    const legacy = { ...identity, attemptId: "legacy" };
+    expect(f.journal.cancelUnknown(legacy, () => ({ ...legacy, evidence: "not_started" }))).not.toBeNull();
+    const key = { attemptId: legacy.attemptId, descriptorDigest: legacy.descriptorDigest };
+    expect(f.journal.reconcile([key]).attempts[0]?.admissionReceipt).toBeUndefined();
+    for (const changed of [
+      { ...legacy, descriptorDigest: "f".repeat(64) },
+      { ...legacy, environmentId: "other" },
+      { ...legacy, agentId: "other" },
+      { ...legacy, agentIncarnation: "other" },
+    ])
+      expect(() =>
+        f.journal.operatorCancelUnknown(changed, () => {
+          throw new Error("must not consult native");
+        }),
+      ).toThrow("identity");
+    expect(
+      f.journal.operatorCancelUnknown(legacy, (requireExisting) => {
+        expect(requireExisting).toBe(true);
+        return null;
+      }),
+    ).toBeNull();
+    expect(f.journal.reconcile([key]).attempts[0]?.admissionReceipt).toBeUndefined();
+    expect(
+      f.journal.operatorCancelUnknown(legacy, (requireExisting) => {
+        expect(requireExisting).toBe(true);
+        return { ...legacy, evidence: "not_started" };
+      }),
+    ).toEqual({ ...legacy, evidence: "not_started" });
+    expect(f.journal.reconcile([key]).attempts[0]?.admissionReceipt).toMatchObject({
+      decision: "never_admit",
+      closedNoResult: true,
+    });
+    expect(f.journal.operatorCancelUnknown(legacy, () => null, true)).toBeNull();
+    expect(f.journal.operatorCancelUnknown(legacy, () => ({ ...legacy, evidence: "not_started" }), true)).toEqual({
+      ...legacy,
+      evidence: "not_started",
+    });
+    expect(
+      f.journal.operatorCancelUnknown(
+        { ...legacy, attemptId: "absent" },
+        () => {
+          throw new Error("must not create original evidence");
+        },
+        true,
+      ),
+    ).toBeNull();
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("hybrid physical tombstone needs matching independently verified operator native tag", () => {
+  const f = fixture();
+  const d = descriptor();
+  const identity = {
+    attemptId: d.attemptId,
+    descriptorDigest: reviewAttemptDescriptorDigest(d),
+    environmentId: d.environmentId,
+    agentId: "agent-1",
+    agentIncarnation: d.agentIncarnation,
+  };
+  const receipt = { ...identity, evidence: "not_started" as const };
+  const key = { attemptId: identity.attemptId, descriptorDigest: identity.descriptorDigest };
+  try {
+    expect(f.journal.cancelUnknown(identity, () => receipt)).toEqual(receipt);
+    expect(f.journal.recoverOperatorUnknown(identity, () => null)).toBeNull();
+    for (const changed of [
+      { ...receipt, agentId: "other" },
+      { ...receipt, agentIncarnation: "other" },
+      { ...receipt, descriptorDigest: "f".repeat(64) },
+      { ...receipt, environmentId: "other" },
+      { ...receipt, attemptId: "other" },
+    ])
+      expect(() => f.journal.recoverOperatorUnknown(identity, () => changed)).toThrow();
+    expect(f.journal.reconcile([key]).attempts[0]?.admissionReceipt).toBeUndefined();
+    expect(() => f.journal.recoverOperatorUnknown({ ...identity, agentIncarnation: "other" }, () => receipt)).toThrow();
+    const known = descriptor("known-result");
+    const knownDigest = reviewAttemptDescriptorDigest(known);
+    f.journal.start(known, 1, Date.now(), "agent-1");
+    f.journal.recordResult(resultMessage(known));
+    expect(
+      f.journal.recoverOperatorUnknown(
+        { ...identity, attemptId: known.attemptId, descriptorDigest: knownDigest },
+        () => {
+          throw new Error("known result must not consult native tag");
+        },
+      ),
+    ).toBeNull();
+    expect(f.journal.recoverOperatorUnknown(identity, () => receipt)).toEqual(receipt);
+    const reopened = new ReviewAgentJournal(f.path);
+    try {
+      expect(reopened.reconcile([key]).attempts[0]?.admissionReceipt).toMatchObject({
+        decision: "never_admit",
+        closedNoResult: true,
+      });
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    f.cleanup();
+  }
+});
+
 test("cancel-unknown never replaces known journal work or admits a fenced identity", () => {
   const f = fixture();
   try {
@@ -350,10 +837,11 @@ test("cancel-unknown never replaces known journal work or admits a fenced identi
     expect(() => f.journal.start(d, 1)).toThrow("permanently closed");
     const reopened = new ReviewAgentJournal(f.path);
     try {
-      expect(
-        reopened.reconcile([{ attemptId: identity.attemptId, descriptorDigest: identity.descriptorDigest }])
-          .attempts[0],
-      ).toMatchObject({ state: "drained", drainReceipt: receipt });
+      const recovered = reopened.reconcile([
+        { attemptId: identity.attemptId, descriptorDigest: identity.descriptorDigest },
+      ]).attempts[0];
+      expect(recovered).toMatchObject({ state: "drained", drainReceipt: receipt });
+      expect(recovered?.admissionReceipt).toBeUndefined();
       expect(() => reopened.start(d, 1)).toThrow("permanently closed");
     } finally {
       reopened.close();

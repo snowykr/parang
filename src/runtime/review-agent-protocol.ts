@@ -100,8 +100,7 @@ export function parseReviewAgentAdmissionReceipt(value: unknown): ReviewAgentAdm
   for (const key of ["attemptId", "environmentId", "agentId", "agentIncarnation"]) identity(receipt[key]);
   digest(receipt.descriptorDigest);
   member(receipt.decision, ["admitted", "never_admit"]);
-  if (typeof receipt.closedNoResult !== "boolean" || (receipt.closedNoResult && receipt.decision !== "never_admit"))
-    fail("Invalid admission closure");
+  if (typeof receipt.closedNoResult !== "boolean") fail("Invalid admission closure");
   return value as ReviewAgentAdmissionReceipt;
 }
 export type ReviewAgentCancelUnknownIdentity = Omit<ReviewAgentDrainReceipt, "evidence">;
@@ -174,8 +173,13 @@ export type ReviewAgentMessage =
   | Versioned<
       AttemptIdentity & { type: "cancel_ack"; state: ReviewAgentAttemptState; drainReceipt?: ReviewAgentDrainReceipt }
     >
-  | Versioned<AttemptIdentity & { type: "cancel"; reason: "stop" | "deadline" | "claim_revoked" | "reconcile" }>
-  | Versioned<ReviewAgentCancelUnknownIdentity & { type: "cancel_unknown" }>
+  | Versioned<
+      AttemptIdentity & {
+        type: "cancel";
+        reason: "stop" | "deadline" | "claim_revoked" | "reconcile" | "operator_requeue";
+      }
+    >
+  | Versioned<ReviewAgentCancelUnknownIdentity & { type: "cancel_unknown" | "operator_cancel_unknown" }>
   | Versioned<
       ReviewAgentCancelUnknownIdentity & {
         type: "cancel_unknown_ack";
@@ -201,7 +205,13 @@ export type ReviewAgentMessage =
       }
     >
   | Versioned<AttemptIdentity & { type: "result_ack"; resultDigest: string }>
-  | Versioned<{ type: "reconcile"; attempts: readonly AttemptIdentity[]; admissionFence?: true }>
+  | Versioned<{
+      type: "reconcile";
+      attempts: readonly AttemptIdentity[];
+      admissionFence?: true;
+      operatorRequeue?: true;
+      terminalUnknown?: true;
+    }>
   | Versioned<{
       type: "reconcile_ack";
       attempts: readonly (AttemptIdentity & {
@@ -209,6 +219,7 @@ export type ReviewAgentMessage =
         resultDigest: string | null;
         drainReceipt?: ReviewAgentDrainReceipt;
         admissionReceipt?: ReviewAgentAdmissionReceipt;
+        terminalUnknown?: true;
       })[];
     }>;
 
@@ -339,6 +350,17 @@ export function parseReviewAttemptDescriptor(value: unknown): ReviewAttemptDescr
 export function reviewAttemptDescriptorDigest(value: ReviewAttemptDescriptor): string {
   parseReviewAttemptDescriptor(value);
   return sha256Hex(canonicalizeJson(value as unknown as JsonValue));
+}
+/** Reserved result for owner-proven authorization expiry without analysis. */
+export function expiredWithoutAnalysisResult(descriptorDigest: string): ReviewAgentResult {
+  digest(descriptorDigest);
+  return {
+    category: "environment_fault",
+    analysis: null,
+    diagnostic: `execution_authorization_expired_without_analysis:v1:${descriptorDigest}`,
+    sourceDigest: null,
+    synthesisDigest: null,
+  };
 }
 export function parseReviewAgentResult(value: unknown): ReviewAgentResult {
   const record = object(value, ["category", "analysis", "diagnostic", "sourceDigest", "synthesisDigest"]);
@@ -508,6 +530,7 @@ export function parseReviewAgentMessage(value: unknown): ReviewAgentMessage {
       break;
     }
     case "cancel_unknown":
+    case "operator_cancel_unknown":
     case "cancel_unknown_ack": {
       scoped([
         "environmentId",
@@ -530,7 +553,7 @@ export function parseReviewAgentMessage(value: unknown): ReviewAgentMessage {
     }
     case "cancel":
       scoped(["reason"]);
-      member(record.reason, ["stop", "deadline", "claim_revoked", "reconcile"]);
+      member(record.reason, ["stop", "deadline", "claim_revoked", "reconcile", "operator_requeue"]);
       break;
     case "heartbeat":
       scoped(["agentIncarnation", "supervisorSequence", "authorizationRemainingMs"]);
@@ -564,9 +587,18 @@ export function parseReviewAgentMessage(value: unknown): ReviewAgentMessage {
         ...base,
         "attempts",
         ...(record.type === "reconcile" && Object.hasOwn(record, "admissionFence") ? ["admissionFence"] : []),
+        ...(record.type === "reconcile" && Object.hasOwn(record, "operatorRequeue") ? ["operatorRequeue"] : []),
+        ...(record.type === "reconcile" && Object.hasOwn(record, "terminalUnknown") ? ["terminalUnknown"] : []),
       ]);
       if (Object.hasOwn(record, "admissionFence") && record.admissionFence !== true)
         fail("Invalid admission fence opt-in");
+      if (
+        Object.hasOwn(record, "operatorRequeue") &&
+        (record.operatorRequeue !== true || record.admissionFence !== true)
+      )
+        fail("Invalid operator requeue opt-in");
+      if (Object.hasOwn(record, "terminalUnknown") && record.terminalUnknown !== true)
+        fail("Invalid terminal unknown opt-in");
       if (!Array.isArray(record.attempts) || record.attempts.length > REVIEW_AGENT_MAX_RECONCILE_ATTEMPTS)
         fail("Oversized reconciliation page");
       const seen = new Set<string>();
@@ -586,6 +618,9 @@ export function parseReviewAgentMessage(value: unknown): ReviewAgentMessage {
                 ...(item !== null && typeof item === "object" && Object.hasOwn(item, "admissionReceipt")
                   ? ["admissionReceipt"]
                   : []),
+                ...(item !== null && typeof item === "object" && Object.hasOwn(item, "terminalUnknown")
+                  ? ["terminalUnknown"]
+                  : []),
               ],
         );
         identity(entry.attemptId);
@@ -596,6 +631,16 @@ export function parseReviewAgentMessage(value: unknown): ReviewAgentMessage {
           member(entry.state, [...states, "unknown"]);
           if (entry.resultDigest !== null) digest(entry.resultDigest);
           if (entry.state === "unknown" && entry.resultDigest !== null) fail("Unknown attempt cannot have a result");
+          if (Object.hasOwn(entry, "terminalUnknown")) {
+            if (
+              entry.terminalUnknown !== true ||
+              entry.state !== "drained" ||
+              entry.resultDigest !== null ||
+              !Object.hasOwn(entry, "drainReceipt") ||
+              parseReviewAgentDrainReceipt(entry.drainReceipt).evidence !== "supervisor_drained"
+            )
+              fail("Terminal unknown requires supervisor drain and no result");
+          }
           if (Object.hasOwn(entry, "admissionReceipt")) {
             const receipt = parseReviewAgentAdmissionReceipt(entry.admissionReceipt);
             if (
@@ -604,6 +649,18 @@ export function parseReviewAgentMessage(value: unknown): ReviewAgentMessage {
               entry.state === "unknown"
             )
               fail("Admission receipt conflicts with attempt");
+            if (entry.terminalUnknown === true) {
+              const drain = parseReviewAgentDrainReceipt(entry.drainReceipt);
+              if (
+                receipt.decision !== "admitted" ||
+                receipt.closedNoResult ||
+                ["attemptId", "descriptorDigest", "environmentId", "agentId", "agentIncarnation"].some(
+                  (key) =>
+                    receipt[key as keyof ReviewAgentAdmissionReceipt] !== drain[key as keyof ReviewAgentDrainReceipt],
+                )
+              )
+                fail("Terminal unknown conflicts with admission ownership");
+            }
             if (receipt.closedNoResult) {
               if (entry.state !== "drained" || entry.resultDigest !== null || !Object.hasOwn(entry, "drainReceipt"))
                 fail("Closed no-result requires drain and no result");

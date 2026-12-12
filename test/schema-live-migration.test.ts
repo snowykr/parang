@@ -76,6 +76,27 @@ function withCurrentReaderSchema<T>(database: ParangDatabase, read: (current: Pa
   }
 }
 
+test.each([113, 114, 115])("released v%i upgrade installs local command custody with the requeue schema", (version) => {
+  const old = historicalDatabase(":memory:", version);
+  try {
+    withCurrentReaderSchema(old, (current) => {
+      expect(current.sqlite.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
+        version: 116,
+      });
+      expect(
+        current.sqlite
+          .query(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('local_command_attempts_v1','local_command_executions_v1') ORDER BY name",
+          )
+          .all(),
+      ).toEqual([{ name: "local_command_attempts_v1" }, { name: "local_command_executions_v1" }]);
+      expect(current.sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    });
+  } finally {
+    old.close();
+  }
+});
+
 test("v115 does not treat a delayed legacy FAILED persistence as a fresh CI read", () => {
   const root = mkdtempSync(join(tmpdir(), "parang-v115-legacy-ci-"));
   const path = join(root, "db.sqlite");
@@ -140,7 +161,7 @@ test("v115 does not treat a delayed legacy FAILED persistence as a fresh CI read
   }
 });
 
-test("v113 to v115 preserves repository preferences and defaults managed", () => {
+test("v113 to v116 preserves repository preferences and defaults managed", () => {
   const root = mkdtempSync(join(tmpdir(), "parang-management-v113-"));
   const path = join(root, "db.sqlite");
   const sqlite = new Database(path, { create: true, strict: true });
@@ -168,7 +189,7 @@ test("v113 to v115 preserves repository preferences and defaults managed", () =>
     try {
       expect(
         migrated.sqlite.query("SELECT version FROM schema_migrations WHERE version >= 113 ORDER BY version").all(),
-      ).toEqual([{ version: 113 }, { version: 114 }, { version: 115 }]);
+      ).toEqual([{ version: 113 }, { version: 114 }, { version: 115 }, { version: 116 }]);
       expect(migrated.sqlite.query("SELECT * FROM dashboard_current_heads").all()).toEqual([]);
       const repositories = new Repositories(migrated);
       expect(repositories.getRepository("enabled")).toMatchObject({
@@ -264,16 +285,16 @@ const UNDO_V104_SQL = [
   "ALTER TABLE pull_request_mergeability_display_v1 DROP COLUMN expires_at;",
 ].join("\n");
 
-test("v115 opens fresh databases and upgrades v113 through the normal constructor", () => {
+test("v116 opens fresh databases and upgrades v113 through the normal constructor", () => {
   const fresh = new ParangDatabase(":memory:");
   try {
-    expect(SCHEMA_VERSION).toBe(115);
-    expect(fresh.sqlite.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({ version: 115 });
+    expect(SCHEMA_VERSION).toBe(116);
+    expect(fresh.sqlite.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({ version: 116 });
     expect(fresh.sqlite.query("SELECT count(*) AS count FROM dashboard_current_heads").get()).toEqual({ count: 0 });
   } finally {
     fresh.close();
   }
-  const root = mkdtempSync(join(tmpdir(), "parang-v115-"));
+  const root = mkdtempSync(join(tmpdir(), "parang-v116-"));
   const path = join(root, "database.sqlite");
   try {
     const old = historicalDatabase(path, 113);
@@ -281,11 +302,11 @@ test("v115 opens fresh databases and upgrades v113 through the normal constructo
     const upgraded = new ParangDatabase(path);
     try {
       expect(upgraded.sqlite.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
-        version: 115,
+        version: 116,
       });
       expect(
         upgraded.sqlite.query("SELECT version FROM schema_migrations WHERE version >= 113 ORDER BY version").all(),
-      ).toEqual([{ version: 113 }, { version: 114 }, { version: 115 }]);
+      ).toEqual([{ version: 113 }, { version: 114 }, { version: 115 }, { version: 116 }]);
       expect(upgraded.sqlite.query("SELECT count(*) AS count FROM dashboard_current_heads").get()).toEqual({
         count: 0,
       });
@@ -298,7 +319,7 @@ test("v115 opens fresh databases and upgrades v113 through the normal constructo
   }
 });
 
-test("v114 to v115 preserves paused repositories and mutation generations without inventing heads", () => {
+test("v114 to v116 preserves paused repositories and mutation generations without inventing heads", () => {
   const root = mkdtempSync(join(tmpdir(), "parang-v114-populated-"));
   const path = join(root, "database.sqlite");
   try {
@@ -323,7 +344,7 @@ test("v114 to v115 preserves paused repositories and mutation generations withou
       ]);
       expect(
         upgraded.sqlite.query("SELECT version FROM schema_migrations WHERE version >= 114 ORDER BY version").all(),
-      ).toEqual([{ version: 114 }, { version: 115 }]);
+      ).toEqual([{ version: 114 }, { version: 115 }, { version: 116 }]);
       expect(upgraded.sqlite.query("SELECT * FROM dashboard_current_heads").all()).toEqual([]);
       expect(upgraded.sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
     } finally {
@@ -2931,7 +2952,6 @@ test("v104 leaves existing display rows without an expiry and makes only the com
       expect(parts(triggersBefore.get(deleteTrigger)).condition).toBeUndefined();
 
       // The row a v103 daemon committed has no expiry: it stays current for the commit freshness.
-      const repositories = new Repositories(migrated);
       const kind = () =>
         withCurrentReaderSchema(migrated, (current) => {
           const reader = new Repositories(current);
@@ -2950,20 +2970,9 @@ test("v104 leaves existing display rows without an expiry and makes only the com
 
       // An identical observation and its compaction no longer touch the row; a differing one does.
       const committed = display(sqlite);
-      repositories.recordCompletedReviewSnapshot({
-        repositoryId,
-        pullRequestNumber: 7,
-        headSha,
-        status: "STALE",
-        staleReason: "not_resolved",
-      });
-      repositories.recordCompletedReviewSnapshot({
-        repositoryId,
-        pullRequestNumber: 7,
-        headSha,
-        status: "STALE",
-        staleReason: "not_resolved",
-      });
+      notReviewed(sqlite, "v104-identical-middle");
+      notReviewed(sqlite, "v104-identical-latest");
+      sqlite.query("DELETE FROM completed_review_snapshots WHERE id = ?").run("v104-identical-middle");
       expect(sqlite.query("SELECT COUNT(*) AS rows FROM completed_review_snapshots").get()).toEqual({ rows: 2 });
       expect(display(sqlite)).toEqual(committed);
       // Today's writer consults the current dashboard schema. Keep the historical

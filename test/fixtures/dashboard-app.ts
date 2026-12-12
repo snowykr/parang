@@ -63,8 +63,14 @@ class FormDataStub {
   }
 }
 
-export async function createDashboardApp(initialHook?: DashboardApp["hooks"][number]): Promise<DashboardApp> {
-  const preview = createDashboardPreview();
+export async function createDashboardApp(
+  storageOverride?: Pick<Storage, "getItem" | "setItem" | "removeItem">,
+  preview = createDashboardPreview(),
+  locks: {
+    request: (name: string, options: { mode: "exclusive" }, callback: () => unknown) => Promise<unknown>;
+  } | null = { request: async (_name, _options, callback) => callback() },
+  initialHook?: DashboardApp["hooks"][number],
+): Promise<DashboardApp> {
   const response = await preview.handler(
     new Request("http://localhost/dashboard", { headers: { authorization: preview.auth } }),
   );
@@ -243,12 +249,14 @@ return {refresh,drawCards,renderExecutionHistory,refreshSessions,refreshReposito
     };
   }
   const client = factory(
-    window,
+    new Proxy(window, {
+      get: (target, property) => (property === "navigator" ? { locks } : Reflect.get(target, property)),
+    }),
     document,
     fetchStub,
     location,
     history,
-    localStorage,
+    storageOverride ?? localStorage,
     window.matchMedia,
     () => 0,
     () => {},

@@ -716,6 +716,12 @@ test("migration 110 does not give a v109 REAPING grant or a new automatic grant 
       .query(`INSERT INTO controller_worktree_executions_v1
       (id, workspace_root, checkout_name, claim_token, state) VALUES (?, ?, ?, ?, 'NOT_STARTED')`)
       .run("v109-execution", f.workspaceRoot, name, claimToken);
+    expect(
+      f.database.sqlite.query("SELECT name FROM sqlite_schema WHERE name='environment_requeue_items'").get(),
+    ).toBeNull();
+    expect(f.database.sqlite.query("SELECT max(version) AS version FROM schema_migrations").get()).toEqual({
+      version: 109,
+    });
     const rowSql = "SELECT * FROM controller_worktree_custody_v1 WHERE workspace_root = ? AND checkout_name = ?";
     const before = f.database.sqlite
       .query<Record<string, unknown>, [string, string]>(rowSql)

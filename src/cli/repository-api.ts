@@ -83,8 +83,12 @@ export interface RepositoryCliApi extends RepositoryHostBindingCliApi {
     readonly owner: string;
     readonly name: string;
   }): Promise<void>;
-  /** `unresolvedPostHead`: the operator confirms the unresolved review POST of that head was not posted. */
-  retryReview?(jobId: string, unresolvedPostHead?: string): Promise<RetryReviewOutcome>;
+  /** `unresolvedPostHead` confirms an unresolved POST was not posted; `unknownResult` acknowledges the exact local attempt. */
+  retryReview?(
+    jobId: string,
+    unresolvedPostHead?: string,
+    unknownResult?: { readonly headSha: string; readonly attempt: number },
+  ): Promise<RetryReviewOutcome>;
   ensureWebhookEvents?(repository: RepositoryConfig, mode?: "scheduled"): Promise<void>;
   setUseWebhook?(
     repositoryId: string,
@@ -234,7 +238,12 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
   /** Observes the pull request afresh and queues its current head as the operator retry of `retry.jobId`. */
   const admitRetry = async (
     pullRequestUrl: string,
-    retry: { readonly jobId: string; readonly stopToken?: string; readonly unresolvedPostHead?: string },
+    retry: {
+      readonly jobId: string;
+      readonly stopToken?: string;
+      readonly unresolvedPostHead?: string;
+      readonly unknownResult?: { readonly headSha: string; readonly attempt: number };
+    },
   ): Promise<{ retryOutcome?: RetryReviewOutcome; closed?: true }> => {
     let resolvedCiFingerprint: string | undefined;
     let retryOutcome: RetryReviewOutcome | undefined;
@@ -370,6 +379,7 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
                 undefined,
                 pullRequest.headRefOid,
                 retry.unresolvedPostHead !== undefined,
+                retry.unknownResult,
               );
               if (disposition.outcome !== "retryable") return false;
             }
@@ -433,6 +443,8 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
           request.headSha,
           enqueue,
           retry.unresolvedPostHead,
+          retry.unknownResult,
+          { baseSha: request.baseSha, reviewConfigId: request.presetId, policyDigest },
         );
         // Only an admitted request is recorded and counted; a refusal rolls back its receipt.
         if (retryOutcome !== "requeued") throw new ReviewIngressQueueRefused();
@@ -456,15 +468,22 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
    * unresolved is decided for that head, inside the admission; with
    * `unresolvedPostHead` the operator confirms the POST of that head was not
    * posted, and the retry is refused if GitHub's head is another one.
+   * `unknownResult` acknowledges an exact local attempt with an unknown result;
+   * storage validates the acknowledgement before admitting the retry.
    */
-  const retryReview = async (jobId: string, unresolvedPostHead?: string): Promise<RetryReviewOutcome> => {
+  const retryReview = async (
+    jobId: string,
+    unresolvedPostHead?: string,
+    unknownResult?: { readonly headSha: string; readonly attempt: number },
+  ): Promise<RetryReviewOutcome> => {
     if (options.repositories.reviewJobRepositoryPaused(jobId)) return "paused";
-    const review = options.repositories.operatorRetryDisposition(jobId, undefined, null);
+    const review = options.repositories.operatorRetryDisposition(jobId, undefined, null, false, unknownResult);
     if (review.outcome !== "retryable") return review.outcome;
     if (options.repositories.getRepository(review.repositoryId)?.managed === false) return "paused";
     const result = await admitRetry(review.pullRequestUrl, {
       ...review,
       ...(unresolvedPostHead === undefined ? {} : { unresolvedPostHead }),
+      ...(unknownResult === undefined ? {} : { unknownResult }),
     });
     return result.retryOutcome ?? (result.closed ? "blocked_closed" : "blocked_stale");
   };

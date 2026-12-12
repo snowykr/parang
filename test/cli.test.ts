@@ -166,6 +166,77 @@ test("one parser accepts globals around command paths and consumes short help fl
   expect(endpoints).toHaveLength(before);
 });
 
+test("unknown-result acknowledgement parses only a positive safe attempt and cannot combine acknowledgements", async () => {
+  const output = fakeIo();
+  const { control, calls } = fakeControl();
+  for (const value of ["0", "-1", "1.5", "9007199254740992", "abc", "01"]) {
+    expect(
+      await runCli(["review", "retry", "job", "--ack-unknown-result", value, "--json"], { control, io: output.io }),
+    ).toBe(2);
+  }
+  expect(
+    await runCli(["review", "retry", "job", "--ack-unknown-result", "1", "--unresolved-post", "--json"], {
+      control,
+      io: output.io,
+    }),
+  ).toBe(2);
+  expect(calls).toEqual([]);
+  expect(await runCli(["review", "retry", "--help"], { control, io: output.io })).toBe(0);
+  expect(output.stdout.at(-1)).toContain("check GitHub");
+  expect(output.stdout.at(-1)).toContain("duplicate computation");
+  expect(output.stdout.at(-1)).toContain("physical execution has drained");
+});
+
+test("retry acknowledgement forwards the held job and user-supplied attempt despite a newer card", async () => {
+  const headSha = "a".repeat(40);
+  const job = { id: "job", repositoryId: "repo", pullRequestNumber: 1, headSha, latestAttempt: { number: 3 } };
+  let newest = job;
+  const calls: unknown[][] = [];
+  let outcome: "requeued" | "blocked_stale" = "requeued";
+  const controls = {
+    retry: (...args: unknown[]) => {
+      calls.push(args);
+      return outcome;
+    },
+  } as unknown as DashboardControl;
+  const reviews = { get: () => job, list: () => [newest] } as unknown as ControlReviewReader;
+  const service = createControlService(controls, {} as RepositoryCliApi, reviews);
+  expect(await service.execute("review.retry", { jobId: "job" })).toEqual({ outcome: "requeued" });
+  expect(await service.execute("review.retry", { jobId: "job", unknownResultAttempt: 3 })).toEqual({
+    outcome: "requeued",
+  });
+  expect(calls).toEqual([
+    ["job", undefined],
+    ["job", undefined, { headSha, attempt: 3 }],
+  ]);
+  for (const unknownResultAttempt of [0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, "3"]) {
+    await expect(service.execute("review.retry", { jobId: "job", unknownResultAttempt })).rejects.toMatchObject({
+      code: "USAGE",
+    });
+  }
+  await expect(
+    service.execute("review.retry", { jobId: "job", unknownResultAttempt: 3, unresolvedPost: true }),
+  ).rejects.toMatchObject({ code: "USAGE" });
+  await expect(service.execute("review.retry", { jobId: "job", unknownResultAttempt: 2 })).rejects.toMatchObject({
+    code: "CONFLICT",
+  });
+  newest = { ...job, id: "newer" };
+  expect(await service.execute("review.retry", { jobId: "job", unknownResultAttempt: 3 })).toEqual({
+    outcome: "requeued",
+  });
+  newest = { ...job, headSha: "b".repeat(40) };
+  expect(await service.execute("review.retry", { jobId: "job", unknownResultAttempt: 3 })).toEqual({
+    outcome: "requeued",
+  });
+  expect(calls).toHaveLength(4);
+  newest = job;
+  outcome = "blocked_stale";
+  await expect(service.execute("review.retry", { jobId: "job", unknownResultAttempt: 3 })).rejects.toMatchObject({
+    code: "CONFLICT",
+  });
+  expect(calls.at(-1)).toEqual(["job", undefined, { headSha, attempt: 3 }]);
+});
+
 test("checkout BLOCKED is a public review filter without becoming cancellation", async () => {
   const output = fakeIo();
   const { control, calls } = fakeControl();
@@ -320,6 +391,11 @@ test("every operational command routes exact protocol operation and payload", as
       input: { jobId: "job-2", queuedAt: "2026-10-12T14:00:00.000Z", afterAttempt: 0 },
     },
     { argv: ["review", "retry", "job-3", "--json"], operation: "review.retry", input: { jobId: "job-3" } },
+    {
+      argv: ["review", "retry", "job-3", "--ack-unknown-result", "2", "--json"],
+      operation: "review.retry",
+      input: { jobId: "job-3", unknownResultAttempt: 2 },
+    },
     {
       argv: ["review", "priority", "job-4", "High", "--json"],
       operation: "review.priority",

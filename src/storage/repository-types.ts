@@ -3,6 +3,43 @@ import { redactCredentialMaterial } from "../review/renderer.js";
 
 export type Provider = "github";
 
+export interface EnvironmentRequeueTarget {
+  readonly jobId: string;
+  readonly attempt: number;
+}
+
+export interface EnvironmentRequeueConfirmationTarget extends EnvironmentRequeueTarget {
+  readonly pullRequestNumber: number;
+}
+
+export interface LocalReviewDrainConvergence {
+  readonly kind: "local_supervisor_drained";
+  readonly resultObserved: boolean;
+  readonly jobId: string;
+  readonly claimToken: string;
+  readonly workspaceRoot: string;
+  readonly checkoutName: string;
+}
+
+export interface LocalReviewNotStarted {
+  readonly kind: "local_not_started";
+  readonly resultObserved: boolean;
+  readonly jobId: string;
+  readonly claimToken: string;
+  readonly workspaceRoot: string;
+  readonly checkoutName: string;
+}
+
+export interface EnvironmentRequeueOperation {
+  readonly id: string;
+  readonly environmentId: string;
+  readonly environmentRevision: number;
+  readonly items: readonly (EnvironmentRequeueConfirmationTarget & {
+    readonly state: "checking" | "requeued" | "excluded";
+    readonly reason: string | null;
+  })[];
+}
+
 /** Stable implicit request identity, not an event timestamp or a sortable time. */
 export function makeAutoSelfReviewEpoch(identity: {
   readonly host: string;
@@ -406,6 +443,10 @@ export interface RemoteReviewDrainConvergence {
     readonly decision: "admitted" | "never_admit";
     readonly closedNoResult: boolean;
   };
+  /** Authenticated resident fenced late results after the executor ended without a result or closure. */
+  readonly terminalUnknown?: boolean;
+  /** Digest delivered with this exact authenticated drained inventory entry. */
+  readonly retainedResultDigest?: string;
   /** Explicit retained-result absence from drained inventory or a durable unknown-attempt fence. */
   readonly noResult: boolean;
 }

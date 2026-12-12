@@ -410,20 +410,34 @@ const controlCommands: readonly OperationalCommand[] = [
   {
     kind: "control",
     path: ["review", "retry"],
-    usage: "review retry <job-id> [--unresolved-post]",
+    usage: "review retry <job-id> [--unresolved-post | --ack-unknown-result <attempt>]",
     summary: "Retry a review that failed, was cancelled or stopped, or is waiting out a deferral.",
     details: [
       "Queues a fresh attempt at the pull request's current head; the worker claims it at once. Returns {outcome: requeued}.",
       "Fails with CONFLICT, queuing nothing, when the review is queued or running, already published, has an unresolved review POST, or the pull request is closed.",
       "A paused repository also returns CONFLICT (paused) without queuing a retry. Resume the repository in dashboard Settings before retrying.",
       "An unresolved review POST that reconciliation cannot settle: check the pull request on GitHub first. If no Parang review was posted for this head, retry with --unresolved-post, which records the POST as not posted; if one was posted, that posts a second one.",
+      "For an unknown local or remote result, check GitHub for a review first and inspect review show for the exact job and attempt. --ack-unknown-result acknowledges that attempt; retry may duplicate computation. No retry is released until physical execution has drained.",
     ],
     operation: "review.retry",
     positionals: [positional("job-id", "Review job id")],
-    options: [flag("unresolved-post", "Confirm the unresolved review POST of the head was not posted")],
+    options: [
+      flag("unresolved-post", "Confirm the unresolved review POST of the head was not posted"),
+      option(
+        "ack-unknown-result",
+        "Acknowledge the exact attempt with an unknown result",
+        positiveIntegerValue,
+        "attempt",
+      ),
+    ],
+    validate: ({ options }) => {
+      if (options["unresolved-post"] === true && options["ack-unknown-result"] !== undefined)
+        throw new CliUsageError("--unresolved-post and --ack-unknown-result cannot be combined");
+    },
     input: ({ positionals, options }) => ({
       jobId: positionals[0] as string,
       ...(options["unresolved-post"] === true ? { unresolvedPost: true } : {}),
+      ...(options["ack-unknown-result"] !== undefined ? { unknownResultAttempt: options["ack-unknown-result"] } : {}),
     }),
   },
   {

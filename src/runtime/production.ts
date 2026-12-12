@@ -78,7 +78,7 @@ import {
   isCommentReviewCompletion,
   runGjcReviewSession,
 } from "./gjc-review-session.js";
-import { CommandNotStartedError } from "./native-child-process.js";
+import { CommandNotStartedError, UndrainedCommandError } from "./native-child-process.js";
 import {
   bunCommandRunner,
   CommandExecutionError,
@@ -2180,14 +2180,19 @@ async function createProductionRoleRuntime(
   const pullRequestNoticeGate = new RateLimitGate();
   // Both analysis and notice reads share the authenticated gateway, rate gate
   // and caller's shutdown signal; notices never start a review subprocess.
-  const boundGateway = (signal: AbortSignal): GhGateway =>
+  const boundGateway = (
+    signal: AbortSignal,
+    onUndrained?: (error: UndrainedCommandError) => void,
+    commandRunner: CommandRunner = runner,
+  ): GhGateway =>
     options.seams?.gateway ??
     createGhGateway(
       credential,
       async (request) => {
         try {
-          return await runner({ ...request, signal });
+          return await commandRunner({ ...request, signal });
         } catch (error) {
+          if (error instanceof UndrainedCommandError) onUndrained?.(error);
           if (error instanceof CommandNotStartedError) throw error.cause;
           throw error;
         }
@@ -2197,6 +2202,8 @@ async function createProductionRoleRuntime(
     );
   const createWorker = (): ReviewWorkerRuntime => {
     const activeJobAborters = new Map<string, AbortController>();
+    const pendingLocalSettlements = new Map<string, () => void>();
+    const failedLocalSettlements = new Set<string>();
     const activeWorktreeNames = new Set<string>();
     const workspaceRoot = resolve(required(options.environment ?? process.env, "PARANG_WORKSPACE_ROOT"));
     const executeGjcReview = async (
@@ -2204,6 +2211,13 @@ async function createProductionRoleRuntime(
       viewer: { readonly id?: string; readonly login: string },
       onPreparationStage: (stage: string) => void,
       onPreparationDispatched: () => void,
+      onLocalExecutionStarted: () => void,
+      onLocalProducerStarted: () => void,
+      onLocalResult: () => void,
+      onLocalNoResult: () => void,
+      onLocalUnknownResult: () => void,
+      onUndrained: (error: UndrainedCommandError) => void,
+      gatewayRunner: CommandRunner,
     ): Promise<import("../workers/scheduler.js").ReviewExecution> => {
       const executionConfig =
         options.configPath === undefined ? options.config : await loadConfigFile(options.configPath);
@@ -2249,7 +2263,7 @@ async function createProductionRoleRuntime(
       // here: the scheduler recognises a shutdown cancellation only as the
       // abort itself, and a CommandNotStartedError would end the job as a
       // runtime failure instead of a requeueable claim cancellation.
-      const gateway: GhGateway = boundGateway(reviewAborter.signal);
+      const gateway: GhGateway = boundGateway(reviewAborter.signal, onUndrained, gatewayRunner);
       // These failures precede the session manager's descriptor and attachment events.
       // Raw Git/GitHub exceptions can contain URLs, credentials or repository data.
       const remote = job.environmentId !== undefined && job.environmentId !== "local";
@@ -2482,6 +2496,7 @@ async function createProductionRoleRuntime(
           publisherLogin: authenticated.login,
         };
         pr = await gateway.getPullRequest(reviewRef);
+        reviewAborter.signal.throwIfAborted();
       } catch (error) {
         logRemotePreparationFailure("github_identity_or_pr", reviewAborter.signal.aborted ? "aborted" : "read_failed");
         reviewAborter.signal.throwIfAborted();
@@ -2533,8 +2548,10 @@ async function createProductionRoleRuntime(
             return observe();
           throw error;
         });
+        reviewAborter.signal.throwIfAborted();
       } catch (error) {
         logRemotePreparationFailure("github_snapshot", reviewAborter.signal.aborted ? "aborted" : "read_failed");
+        reviewAborter.signal.throwIfAborted();
         if (!(error instanceof CoherentPullRequestObservationError)) {
           const deferred = deferredGitHubRead(error);
           if (deferred !== undefined) return deferred;
@@ -2655,6 +2672,7 @@ async function createProductionRoleRuntime(
         !isSupervisedCommandRunner(runner)
       )
         throw new Error("controller worktree execution requires a supervisor-capable command runner");
+      if (!remote && sealed === null && options.seams?.createWorktree !== undefined) onLocalExecutionStarted();
       if (!remote && sealed === null && options.seams?.createWorktree === undefined)
         options.repositories.controllerWorktrees.reserve(custody);
       const worktreeRunner: CommandRunner =
@@ -2664,11 +2682,14 @@ async function createProductionRoleRuntime(
               request.signal?.throwIfAborted();
               const executionId = options.repositories.controllerWorktrees.beginExecution(custody);
               try {
-                return await runner({
+                const result = await runner({
                   ...request,
                   executionCustody: { databasePath: options.executionDatabasePath!, executionId },
                 });
+                onLocalExecutionStarted();
+                return result;
               } catch (error) {
+                if (error instanceof UndrainedCommandError) onUndrained(error);
                 if (error instanceof CommandNotStartedError) {
                   if (!options.repositories.controllerWorktrees.recordExecutionNotStarted(custody, executionId))
                     throw new Error("controller worktree pre-launch proof lost its exact execution fence", {
@@ -2676,6 +2697,7 @@ async function createProductionRoleRuntime(
                     });
                   throw error.cause;
                 }
+                onLocalExecutionStarted();
                 throw error;
               }
             };
@@ -2847,7 +2869,7 @@ async function createProductionRoleRuntime(
                 });
               }
               if (pollingSignal.aborted) return;
-              monitorGateway ??= boundGateway(pollingSignal);
+              monitorGateway ??= boundGateway(pollingSignal, onUndrained, gatewayRunner);
               const current = await monitorGateway.getPullRequest(reviewRef).catch(() => undefined);
               if (pollingSignal.aborted) return;
               if (current !== undefined && current.state !== "OPEN") {
@@ -2980,6 +3002,9 @@ async function createProductionRoleRuntime(
               remoteResult = result.result;
               return { stdout: result.stdout };
             };
+            if (!remote && (diagnostics === undefined || options.seams?.runReviewSession !== undefined))
+              onLocalProducerStarted();
+            if (!remote && options.seams?.runReviewSession !== undefined) onLocalExecutionStarted();
             const session = (
               remote
                 ? runRemote()
@@ -2996,7 +3021,14 @@ async function createProductionRoleRuntime(
                       : {
                           diagnostics: {
                             executionPath: diagnostics.executionPath,
-                            retainTerminalAnalysis: diagnostics.captureResult,
+                            retainTerminalAnalysis: (text) => {
+                              onLocalResult();
+                              diagnostics!.captureResult(text);
+                            },
+                            openingLocalHandoff: onLocalProducerStarted,
+                            closeBeforeLocalLaunch: onLocalNoResult,
+                            closeWithoutResult: onLocalNoResult,
+                            closeUnknownResult: onLocalUnknownResult,
                             rejectTerminalResult: diagnostics.rejectTerminalResult,
                           },
                         }),
@@ -3013,6 +3045,7 @@ async function createProductionRoleRuntime(
                   })
             ).then(
               (result) => {
+                if (!remote) onLocalResult();
                 diagnostics?.captureResult(result.stdout);
                 return { kind: "ended" as const, result };
               },
@@ -3039,6 +3072,8 @@ async function createProductionRoleRuntime(
                   ...(jobSignal === undefined ? [] : [jobSignal]),
                   AbortSignal.timeout(TERMINAL_CLOSURE_PROBE_MS),
                 ]),
+                onUndrained,
+                gatewayRunner,
               );
               if (first.kind === "closed") {
                 await recordEndedPullRequest(terminalProbe, repository, job.pullRequestNumber, first.pullRequest);
@@ -3673,6 +3708,31 @@ async function createProductionRoleRuntime(
         }
       }
     };
+    const settlePendingLocal = (claimToken: string): void => {
+      const settle = pendingLocalSettlements.get(claimToken);
+      if (!settle) return;
+      try {
+        settle();
+        pendingLocalSettlements.delete(claimToken);
+        failedLocalSettlements.delete(claimToken);
+      } catch (error) {
+        failedLocalSettlements.add(claimToken);
+        throw error;
+      }
+    };
+    const settleNeverStartedReview = (
+      job: import("../storage/repositories.js").ReviewJob,
+      localExecutionRegistered: boolean,
+    ): void => {
+      if (job.environmentId !== "local" || !job.claimToken || !localExecutionRegistered) return;
+      // Only the dispatcher that has not invoked a producer can attest this.
+      const claimToken = job.claimToken;
+      const settle = () => {
+        options.repositories.closeNeverStartedLocalReview(job.id, claimToken);
+      };
+      pendingLocalSettlements.set(claimToken, settle);
+      settlePendingLocal(claimToken);
+    };
     return {
       rateLimitGate: startupGate,
       isWorktreeReclaimable: (name: string) => !activeWorktreeNames.has(name),
@@ -3683,12 +3743,152 @@ async function createProductionRoleRuntime(
       abortReviewJob(claimToken, reason): void {
         activeJobAborters.get(claimToken)?.abort(new DOMException(reason, "AbortError"));
       },
-      executeReview: async (job) => {
+      settleNeverStartedReview,
+      isLocalExecutionDrained(job): boolean {
+        return (
+          job.claimToken !== undefined && options.repositories.isLocalCommandCustodyDrained(job.id, job.claimToken)
+        );
+      },
+      beforeReviewDefer(job): void {
+        if (job.claimToken) pendingLocalSettlements.get(job.claimToken)?.();
+      },
+      afterReviewSettlement(job): void {
+        if (!job.claimToken) return;
+        settlePendingLocal(job.claimToken);
+      },
+      retryLocalSettlements(): void {
+        // Only callbacks that failed after disposition (or an exact pre-entry
+        // no-launch closure) are eligible; prepared/running attempts are not.
+        let failure: unknown;
+        for (const claimToken of failedLocalSettlements) {
+          try {
+            settlePendingLocal(claimToken);
+          } catch (error) {
+            failure ??= error;
+          }
+        }
+        if (failure !== undefined) throw failure;
+      },
+      executeReview: async (job, localExecutionRegistered = false) => {
         // Keyed by the claim, not the job: the same job claimed again while
         // its previous run drains is a different run with its own abort.
         if (!job.claimToken) throw new Error(`Review job ${job.id} is missing a claim token`);
         const claimToken = job.claimToken;
         const reviewAborter = new AbortController();
+        let localExecutionStarted = false;
+        let localProducerStarted = false;
+        let localNoResult = false;
+        let localUnknownResult = false;
+        let localResultRecorded = false;
+        let retryEmptyClosure = false;
+        const closeEmptyHandoff = () => {
+          // Keep the observed disposition across a failed write. A normal CAS
+          // miss is not permission to replace a different terminal outcome.
+          retryEmptyClosure = true;
+          const closed = options.repositories.closeLocalResultNoResult(job.id, claimToken);
+          retryEmptyClosure = false;
+          return closed;
+        };
+        let undrained: UndrainedCommandError | undefined;
+        const recordUndrained = (error: UndrainedCommandError) => {
+          undrained ??= error;
+        };
+        const trackGateway =
+          job.environmentId === "local" &&
+          options.seams?.gateway === undefined &&
+          options.executionDatabasePath !== undefined &&
+          isSupervisedCommandRunner(runner);
+        const registerGateway = trackGateway || (job.environmentId === "local" && options.seams?.gateway !== undefined);
+        if (
+          registerGateway &&
+          !localExecutionRegistered &&
+          !options.repositories.registerLocalCommandCustody(job.id, claimToken)
+        )
+          throw new Error("Could not register exact local command custody");
+        const trackResult =
+          registerGateway &&
+          !job.publicationOnly &&
+          options.seams?.createWorktree === undefined &&
+          options.seams?.runReviewSession === undefined;
+        if (trackResult && !options.repositories.openLocalResultHandoff(job.id, claimToken)) {
+          settleNeverStartedReview(job, localExecutionRegistered);
+          throw new Error("Could not register exact local result handoff");
+        }
+        let gatewayClosed = false;
+        const closeGateway = () => {
+          if (registerGateway && !gatewayClosed) {
+            if (!options.repositories.closeLocalCommandCustody(job.id, claimToken))
+              throw new Error("Could not close exact local command custody");
+            gatewayClosed = true;
+          }
+        };
+        const gatewayOperations = new Set<Promise<unknown>>();
+        const gatewayRunner: CommandRunner = !trackGateway
+          ? runner
+          : (request) => {
+              const operation = (async () => {
+                const executionId = options.repositories.beginLocalCommandCustody(job.id, claimToken);
+                try {
+                  return await runner({
+                    ...request,
+                    executionCustody: {
+                      databasePath: options.executionDatabasePath!,
+                      executionId,
+                      gatewayClaimToken: claimToken,
+                    },
+                  });
+                } catch (error) {
+                  if (error instanceof UndrainedCommandError) recordUndrained(error);
+                  if (
+                    error instanceof CommandNotStartedError &&
+                    !options.repositories.drainLocalCommandCustody(executionId)
+                  )
+                    throw new Error("Local command pre-launch proof lost its exact execution fence", { cause: error });
+                  throw error;
+                }
+              })();
+              gatewayOperations.add(operation);
+              void operation.finally(() => gatewayOperations.delete(operation)).catch(() => {});
+              return operation;
+            };
+        const finishGateway = async () => {
+          closeGateway();
+          await Promise.allSettled([...gatewayOperations]);
+        };
+        const settleLocal = (resultObserved: boolean, retireDrainedResult = false) => {
+          if (job.environmentId !== "local") return;
+          const item = options.repositories.getCheckingEnvironmentRequeue(claimToken);
+          if (!item) return;
+          const repository = options.repositories.getRepository(job.repositoryId);
+          if (!repository) return;
+          const identity = {
+            jobId: job.id,
+            claimToken,
+            resultObserved,
+            workspaceRoot,
+            checkoutName: controllerWorktreeName({
+              repository: { owner: repository.owner, name: repository.name },
+              pullRequestNumber: job.pullRequestNumber,
+              attemptId: claimToken,
+            }),
+          };
+          if (!localExecutionStarted) {
+            options.repositories.settleEnvironmentRequeue(
+              item.operationId,
+              item,
+              { kind: "local_not_started", ...identity },
+              { recoverWithoutValidator: false, retireDrainedResult },
+            );
+            return;
+          }
+          if (options.seams?.createWorktree !== undefined || options.seams?.runReviewSession !== undefined) return;
+          options.repositories.settleEnvironmentRequeue(
+            item.operationId,
+            item,
+            { kind: "local_supervisor_drained", ...identity },
+            { recoverWithoutValidator: false, retireDrainedResult },
+          );
+        };
         activeJobAborters.set(claimToken, reviewAborter);
         const deadline = job.preparationDeadline === undefined ? undefined : Date.parse(job.preparationDeadline);
         const stage = (stage: string): void => {
@@ -3720,58 +3920,115 @@ async function createProductionRoleRuntime(
         stage("claim");
         stage("admission");
         try {
-          if (viewer.id === undefined) {
-            const detail = {
-              phase: "controller",
-              code: "github_identity_unavailable",
-              reason: "A fresh authenticated GitHub account ID is required after rate-limited startup.",
-            } as const;
-            const deferred = () => {
-              const retryAt = startupGate.blockedUntil() ?? Date.now() + 60_000;
-              return {
-                detail,
-                completion: executionCompletion(
-                  job,
-                  "runtime_failure",
-                  detail.code,
-                  detail,
-                  "defer",
-                  "controller",
-                  new Date(retryAt).toISOString(),
-                ),
-              };
-            };
-            if (startupGate.isBlocked()) return deferred();
-            try {
-              // Recovery is part of the review path: share the job signal so a
-              // shutdown terminates this read instead of awaiting the child.
-              const authenticated = await boundGateway(reviewAborter.signal).verifyUser(credential.login);
-              reviewAborter.signal.throwIfAborted();
-              if (authenticated.id === undefined || !/^[1-9][0-9]*$/.test(authenticated.id)) return deferred();
-              // Another claim may have completed recovery while this read was pending.
-              if (viewer.id !== undefined && authenticated.id !== viewer.id) {
-                const detail = {
-                  phase: "controller",
-                  code: "request_not_active",
-                  reason: "Authenticated publishing account changed.",
-                } as const;
+          const result = await (async () => {
+            if (viewer.id === undefined) {
+              const detail = {
+                phase: "controller",
+                code: "github_identity_unavailable",
+                reason: "A fresh authenticated GitHub account ID is required after rate-limited startup.",
+              } as const;
+              const deferred = () => {
+                const retryAt = startupGate.blockedUntil() ?? Date.now() + 60_000;
                 return {
                   detail,
-                  completion: executionCompletion(job, "stale_request", detail.code, detail, "none", "controller"),
+                  completion: executionCompletion(
+                    job,
+                    "runtime_failure",
+                    detail.code,
+                    detail,
+                    "defer",
+                    "controller",
+                    new Date(retryAt).toISOString(),
+                  ),
                 };
+              };
+              if (startupGate.isBlocked()) return deferred();
+              try {
+                // Recovery is part of the review path: share the job signal so a
+                // shutdown terminates this read instead of awaiting the child.
+                const authenticated = await boundGateway(
+                  reviewAborter.signal,
+                  recordUndrained,
+                  gatewayRunner,
+                ).verifyUser(credential.login);
+                reviewAborter.signal.throwIfAborted();
+                if (authenticated.id === undefined || !/^[1-9][0-9]*$/.test(authenticated.id)) return deferred();
+                // Another claim may have completed recovery while this read was pending.
+                if (viewer.id !== undefined && authenticated.id !== viewer.id) {
+                  const detail = {
+                    phase: "controller",
+                    code: "request_not_active",
+                    reason: "Authenticated publishing account changed.",
+                  } as const;
+                  return {
+                    detail,
+                    completion: executionCompletion(job, "stale_request", detail.code, detail, "none", "controller"),
+                  };
+                }
+                viewer = { id: authenticated.id, login: authenticated.login };
+                options.repositories.recordGitHubIdentity(identityHost, viewer.login);
+              } catch (error) {
+                reviewAborter.signal.throwIfAborted();
+                const classified = classifyGhError(error);
+                if (!classified) throw error;
+                if (!startupGate.isBlocked()) startupGate.recordBlocked(classified.kind, rateLimitDeadline(classified));
+                return deferred();
               }
-              viewer = { id: authenticated.id, login: authenticated.login };
-              options.repositories.recordGitHubIdentity(identityHost, viewer.login);
-            } catch (error) {
-              reviewAborter.signal.throwIfAborted();
-              const classified = classifyGhError(error);
-              if (!classified) throw error;
-              if (!startupGate.isBlocked()) startupGate.recordBlocked(classified.kind, rateLimitDeadline(classified));
-              return deferred();
             }
-          }
-          return await executeGjcReview(job, { ...viewer }, stage, endPreparation);
+            return await executeGjcReview(
+              job,
+              { ...viewer },
+              stage,
+              endPreparation,
+              () => {
+                localExecutionStarted = true;
+              },
+              () => {
+                localProducerStarted = true;
+              },
+              () => {
+                if (trackResult) {
+                  if (!options.repositories.recordLocalResult(job.id, claimToken))
+                    throw new Error("Local result handoff lost its exact attempt fence");
+                  localResultRecorded = true;
+                }
+              },
+              () => {
+                localNoResult = true;
+              },
+              () => {
+                localUnknownResult = true;
+              },
+              recordUndrained,
+              gatewayRunner,
+            );
+          })();
+          await finishGateway();
+          if (undrained) throw undrained;
+          // A normal disposition before model admission is also positive
+          // no-result evidence once the exact gateway operations have drained.
+          if (trackResult && (!localProducerStarted || localNoResult)) closeEmptyHandoff();
+          return result;
+        } catch (error) {
+          if (error instanceof UndrainedCommandError) recordUndrained(error);
+          await finishGateway();
+          if (undrained) throw undrained;
+          // Exception identity is not a result disposition. Only an explicit
+          // producer/listener no-result closure may compete with result handoff;
+          // storage independently verifies this attempt's physical drain.
+          if (trackResult && localResultRecorded) settleLocal(true);
+          else if (trackResult && (!localProducerStarted || localNoResult) && closeEmptyHandoff()) settleLocal(false);
+          throw error;
         } finally {
+          closeGateway();
+          if (job.environmentId === "local" && !undrained)
+            pendingLocalSettlements.set(claimToken, () => {
+              // The storage CAS is inside the scheduler arbitration transaction
+              // on deferral, so late confirmation cannot be lost to a prior read.
+              if (retryEmptyClosure) closeEmptyHandoff();
+              if (trackResult && localUnknownResult) options.repositories.closeLocalResultUnknown(job.id, claimToken);
+              settleLocal(localResultRecorded, true);
+            });
           endPreparation();
           activeJobAborters.delete(claimToken);
         }

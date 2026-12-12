@@ -410,7 +410,11 @@ export function spawnSupervisedCommand(input: {
   readonly lockFd: number;
   readonly cwd?: string;
   readonly stdin?: Uint8Array;
-  readonly executionCustody?: { readonly databasePath: string; readonly executionId: string };
+  readonly executionCustody?: {
+    readonly databasePath: string;
+    readonly executionId: string;
+    readonly gatewayClaimToken?: string;
+  };
   readonly onSupervisorStarted?: (alive: () => boolean) => void;
 }): NativeCommandProcess {
   let helperMayExist = false;
@@ -435,7 +439,11 @@ function spawnSupervisedCommandInternal(
     readonly lockFd: number;
     readonly cwd?: string;
     readonly stdin?: Uint8Array;
-    readonly executionCustody?: { readonly databasePath: string; readonly executionId: string };
+    readonly executionCustody?: {
+      readonly databasePath: string;
+      readonly executionId: string;
+      readonly gatewayClaimToken?: string;
+    };
     readonly onSupervisorStarted?: (alive: () => boolean) => void;
   },
   setHelperMayExist: (value: boolean) => void,

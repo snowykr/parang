@@ -4,6 +4,7 @@ import type { RateLimitGate } from "../../github-user/rate-limit.js";
 import { StructuredLogger } from "../../observability/logger.js";
 import type { ControlPlaneMetrics } from "../../observability/metrics.js";
 import type { LocalReviewReadiness } from "../../runtime/local-review-readiness.js";
+import { UndrainedCommandError } from "../../runtime/native-child-process.js";
 import { RemoteReviewEnvironmentError } from "../../runtime/remote-review-compute.js";
 import type { Repositories, ReviewJob } from "../../storage/repositories.js";
 import { reconcileExpiredLeases } from "../../workers/reconciler.js";
@@ -11,7 +12,14 @@ import { type ReviewExecution, runOneReview } from "../../workers/scheduler.js";
 import type { DaemonDiagnostic, DaemonLifecycleStop } from "./lifecycle.js";
 
 export interface ReviewWorkerRuntime {
-  readonly executeReview: (job: ReviewJob) => Promise<ReviewExecution>;
+  readonly executeReview: (job: ReviewJob, localExecutionRegistered?: boolean) => Promise<ReviewExecution>;
+  /** Completes exact local attempt settlement after its durable job disposition. */
+  readonly afterReviewSettlement?: (job: ReviewJob) => void;
+  /** Retries only failed post-disposition settlements owned by this worker. */
+  readonly retryLocalSettlements?: () => void;
+  readonly beforeReviewDefer?: (job: ReviewJob) => void;
+  readonly isLocalExecutionDrained?: (job: ReviewJob) => boolean;
+  readonly settleNeverStartedReview?: (job: ReviewJob, localExecutionRegistered: boolean) => void;
   /** Aborts the run of one claim; a later claim of the same job is another run. */
   readonly abortReviewJob?: (claimToken: string, reason: string) => void;
   readonly stopReviewRuntime?: () => Promise<void>;
@@ -25,6 +33,8 @@ export interface ReviewWorkerRuntime {
   readonly probeLocalReadiness?: () => Promise<LocalReviewReadiness>;
   readonly localReadinessProbeIntervalMs?: number;
   readonly leaseReconciliationIntervalMs?: number;
+  /** Recovers only claims captured before this lock holder admitted any work. */
+  readonly recoverPreviousLocalRequeues?: () => number;
 }
 
 /** Execution owns claims, never global startup recovery or control-plane timers. */
@@ -128,87 +138,100 @@ export function startReviewWorkerLifecycle(
               (async () => {
                 let worked = false;
                 try {
-                  worked = await runOneReview(repositories, async (job) => {
-                    // Release the pump after admission, not after model execution.
-                    reportClaim(true);
-                    if (!job.claimToken) throw new Error(`Review job ${job.id} is missing a claim token`);
-                    if (!job.environmentId) throw new Error(`Review job ${job.id} is missing environment placement`);
-                    const local = job.environmentId === "local";
-                    if (local && !job.publicationOnly) {
-                      const descriptorDigest = sha256Hex(
-                        canonicalizeJson({
-                          jobId: job.id,
-                          claimToken: job.claimToken,
-                          environmentId: "local",
-                          agentIncarnation: job.environmentIncarnation ?? "",
-                          evidenceEpoch: job.evidenceEpoch ?? "",
-                        }),
-                      );
-                      if (
-                        !repositories.computeEnvironments.transitionReservation(
-                          job.claimToken,
-                          "RESERVED",
-                          "DISPATCHING",
-                          { descriptorDigest },
-                        ) ||
-                        !repositories.computeEnvironments.transitionReservation(
-                          job.claimToken,
-                          "DISPATCHING",
-                          "RUNNING",
-                        )
-                      ) {
-                        // No native executor was invoked on this path.
-                        repositories.computeEnvironments.releaseReservation(job.claimToken, "drained");
-                        throw new Error(`Review job ${job.id} lost its local compute reservation`);
-                      }
-                    }
-                    const renew = (): "renewed" | "expired" | "revoked" =>
-                      local
-                        ? repositories.heartbeatReviewJob(job.id, job.claimToken!)
-                        : repositories.hasLiveReviewClaim(job.id, job.claimToken!)
-                          ? "renewed"
-                          : repositories.hasCurrentReviewClaim(job.id, job.claimToken!)
-                            ? "expired"
-                            : "revoked";
-                    if (renew() !== "renewed") {
-                      if (local && !job.publicationOnly)
-                        repositories.computeEnvironments.releaseReservation(job.claimToken, "drained");
-                      runtime.abortReviewJob?.(job.claimToken, "review claim revoked");
-                      throw new Error(`Review job ${job.id} could not start with a live claim`);
-                    }
-                    const heartbeat = setInterval(() => {
-                      try {
-                        // The remote session manager renews only on authenticated
-                        // per-attempt supervisor evidence. This timer never does.
-                        const outcome = renew();
-                        if (outcome === "renewed") return;
-                        clearInterval(heartbeat);
-                        runtime.abortReviewJob?.(
-                          job.claimToken!,
-                          outcome === "expired" ? "review lease expired" : "review claim revoked",
+                  worked = await runOneReview(
+                    repositories,
+                    async (job) => {
+                      // Release the pump after admission, not after model execution.
+                      reportClaim(true);
+                      if (!job.claimToken) throw new Error(`Review job ${job.id} is missing a claim token`);
+                      if (!job.environmentId) throw new Error(`Review job ${job.id} is missing environment placement`);
+                      const local = job.environmentId === "local";
+                      if (local && !job.publicationOnly) {
+                        const descriptorDigest = sha256Hex(
+                          canonicalizeJson({
+                            jobId: job.id,
+                            claimToken: job.claimToken,
+                            environmentId: "local",
+                            agentIncarnation: job.environmentIncarnation ?? "",
+                            evidenceEpoch: job.evidenceEpoch ?? "",
+                          }),
                         );
-                        if (outcome === "expired")
-                          diagnose("review-worker", new Error(`Review job ${job.id} lease expired`));
-                      } catch (error) {
-                        clearInterval(heartbeat);
-                        runtime.abortReviewJob?.(job.claimToken!, "review lease lost");
-                        diagnose("review-worker", error);
+                        if (!repositories.reserveLocalExecution(job.id, job.claimToken, descriptorDigest)) {
+                          // A checking RESERVED attempt must be retired by the
+                          // transactional never-dispatch CAS, before release.
+                          const item = repositories.getCheckingEnvironmentRequeue(job.claimToken);
+                          if (item) {
+                            repositories.settleEnvironmentRequeue(item.operationId, item);
+                            // A failed atomic dispatch does not own any existing
+                            // registration and cannot close it.
+                          }
+                          // Failed dispatch may mean an existing OPEN owner;
+                          // neither absence nor a failed CAS is drain evidence.
+                          throw new Error(`Review job ${job.id} lost its local compute reservation`);
+                        }
                       }
-                    }, heartbeatIntervalMs);
-                    try {
-                      return await runtime.executeReview(job);
-                    } catch (error) {
-                      if (error instanceof RemoteReviewEnvironmentError)
-                        repositories.retryReviewEnvironmentFailure(job.id, job.claimToken);
-                      throw error;
-                    } finally {
-                      clearInterval(heartbeat);
-                      // Local execution resolves/rejects only after supervised
-                      // drain; remote settlement is not physical exit evidence.
-                      if (local && !job.publicationOnly)
-                        repositories.computeEnvironments.releaseReservation(job.claimToken, "drained");
-                    }
-                  });
+                      const renew = (): "renewed" | "expired" | "revoked" =>
+                        local
+                          ? repositories.heartbeatReviewJob(job.id, job.claimToken!)
+                          : repositories.hasLiveReviewClaim(job.id, job.claimToken!)
+                            ? "renewed"
+                            : repositories.hasCurrentReviewClaim(job.id, job.claimToken!)
+                              ? "expired"
+                              : "revoked";
+                      if (renew() !== "renewed") {
+                        if (local && !job.publicationOnly) {
+                          if (runtime.settleNeverStartedReview) runtime.settleNeverStartedReview(job, true);
+                          else if (repositories.closeLocalCommandCustody(job.id, job.claimToken))
+                            repositories.computeEnvironments.releaseLocalReservationUnlessChecking(job.claimToken);
+                        }
+                        runtime.abortReviewJob?.(job.claimToken, "review claim revoked");
+                        throw new Error(`Review job ${job.id} could not start with a live claim`);
+                      }
+                      const heartbeat = setInterval(() => {
+                        try {
+                          if (local && repositories.shouldAbortLocalEnvironmentRequeue(job.id, job.claimToken!))
+                            runtime.abortReviewJob?.(job.claimToken!, "environment requeue requested");
+                          // The remote session manager renews only on authenticated
+                          // per-attempt supervisor evidence. This timer never does.
+                          const outcome = renew();
+                          if (outcome === "renewed") return;
+                          clearInterval(heartbeat);
+                          runtime.abortReviewJob?.(
+                            job.claimToken!,
+                            outcome === "expired" ? "review lease expired" : "review claim revoked",
+                          );
+                          if (outcome === "expired")
+                            diagnose("review-worker", new Error(`Review job ${job.id} lease expired`));
+                        } catch (error) {
+                          clearInterval(heartbeat);
+                          runtime.abortReviewJob?.(job.claimToken!, "review lease lost");
+                          diagnose("review-worker", error);
+                        }
+                      }, heartbeatIntervalMs);
+                      let undrained = false;
+                      try {
+                        return await runtime.executeReview(job, local && !job.publicationOnly);
+                      } catch (error) {
+                        undrained = error instanceof UndrainedCommandError;
+                        if (error instanceof RemoteReviewEnvironmentError)
+                          repositories.retryReviewEnvironmentFailure(job.id, job.claimToken);
+                        throw error;
+                      } finally {
+                        clearInterval(heartbeat);
+                        // Local execution resolves/rejects only after supervised
+                        // drain; remote settlement is not physical exit evidence.
+                        if (
+                          local &&
+                          !job.publicationOnly &&
+                          !undrained &&
+                          (runtime.isLocalExecutionDrained?.(job) ?? true)
+                        )
+                          repositories.computeEnvironments.releaseLocalReservationUnlessChecking(job.claimToken);
+                      }
+                    },
+                    runtime.afterReviewSettlement,
+                    runtime.beforeReviewDefer,
+                  );
                   reportClaim(worked);
                 } catch (error) {
                   reportClaim(false);
@@ -265,8 +288,24 @@ export function startReviewWorkerLifecycle(
     }
     probeLocal();
   }, heartbeatIntervalMs);
-  const reviewTimer = setInterval(review, runtime.reviewPollIntervalMs ?? 1_000);
-  const leaseReconciliationTimer = setInterval(() => reconcileLeases("poll"), leaseReconciliationIntervalMs);
+  const reviewTimer = setInterval(() => {
+    if (stopped || !ready) return;
+    try {
+      runtime.retryLocalSettlements?.();
+    } catch (error) {
+      diagnose("review-worker", error);
+    }
+    review();
+  }, runtime.reviewPollIntervalMs ?? 1_000);
+  const leaseReconciliationTimer = setInterval(() => {
+    reconcileLeases("poll");
+    if (stopped || !ready || !runtime.recoverPreviousLocalRequeues) return;
+    try {
+      runtime.recoverPreviousLocalRequeues();
+    } catch (error) {
+      diagnose("reconciliation", error);
+    }
+  }, leaseReconciliationIntervalMs);
   let stopPromise: Promise<void> | undefined;
   const stop = (): Promise<void> => {
     stopPromise ??= (async () => {

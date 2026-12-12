@@ -15,6 +15,16 @@ export const DEFAULT_COMMAND_TIMEOUT_MS = 600_000;
 export const MAX_COMMAND_OUTPUT_BYTES = 8_388_608;
 export const COMMAND_TERMINATION_GRACE_MS = 250;
 export type CommandExecutionFailure = "timeout" | "stdout_overflow" | "stderr_overflow";
+/** A review producer aborted after supervisor exit and complete output EOF. */
+export class DrainedReviewAbortError extends Error {
+  constructor(
+    readonly stdout: string,
+    cause: unknown,
+  ) {
+    super("Review producer aborted after supervised drain", { cause });
+    this.name = "DrainedReviewAbortError";
+  }
+}
 export class CommandExecutionError extends Error {
   constructor(readonly kind: CommandExecutionFailure) {
     super(
@@ -23,6 +33,13 @@ export class CommandExecutionError extends Error {
         : `Command ${kind === "stdout_overflow" ? "stdout" : "stderr"} exceeded output limit`,
     );
     this.name = "CommandExecutionError";
+  }
+}
+/** Budget failure after the supervised producer and output readers terminated. */
+export class DrainedReviewBudgetError extends CommandExecutionError {
+  constructor(kind: CommandExecutionFailure) {
+    super(kind);
+    this.name = "DrainedReviewBudgetError";
   }
 }
 function positive(value: number | undefined, fallback: number, name: string): number {
@@ -75,6 +92,7 @@ async function runCommand(
   const exited = child.exited;
   let failure: CommandExecutionFailure | undefined;
   let aborted = false;
+  const preserveReviewOutput = certifyPreSpawnFailure && request.env.PARANG_REVIEW_TERMINAL_SOCKET !== undefined;
   let killTimer: ReturnType<typeof setTimeout> | undefined;
   let termination: Promise<void> | undefined;
   const signal = (value: "SIGTERM" | "SIGKILL"): void => {
@@ -106,7 +124,7 @@ async function runCommand(
   const abort = (): void => {
     if (failure !== undefined || aborted) return;
     aborted = true;
-    cancelStreams();
+    if (!preserveReviewOutput) cancelStreams();
     signal("SIGTERM");
     termination = new Promise((resolve) => {
       killTimer = setTimeout(() => {
@@ -132,7 +150,8 @@ async function runCommand(
         if (done) break;
         totalSize += value.byteLength;
         if (!request.truncateOutput && totalSize > limit) {
-          stop(kind);
+          if (aborted && preserveReviewOutput) failure = kind;
+          else stop(kind);
           break;
         }
         if (!request.discardOutput) {
@@ -159,11 +178,11 @@ async function runCommand(
         }
       }
     } catch (error) {
-      if (failure === undefined && !aborted) throw error;
+      if ((failure === undefined && !aborted) || (aborted && preserveReviewOutput)) throw error;
     } finally {
       reader.releaseLock();
     }
-    if (failure !== undefined || aborted) return new Uint8Array();
+    if (failure !== undefined || (aborted && !preserveReviewOutput)) return new Uint8Array();
     const bytes = new Uint8Array(request.discardOutput ? 0 : retainedSize);
     let offset = 0;
     for (const chunk of chunks) {
@@ -173,18 +192,36 @@ async function runCommand(
     return bytes;
   };
   const timer = timeout === Infinity ? undefined : setTimeout(() => stop("timeout"), timeout);
+  let drainTimer: ReturnType<typeof setTimeout> | undefined;
+  let onDrainAbort: (() => void) | undefined;
   try {
-    const [stdoutBytes, stderrBytes, exitCode] = await Promise.all([
+    const collected = Promise.all([
       collect(stdout, stdoutLimit, "stdout_overflow"),
       collect(stderr, stderrLimit, "stderr_overflow"),
       exited,
     ]);
+    const [stdoutBytes, stderrBytes, exitCode] = await (preserveReviewOutput
+      ? Promise.race([
+          collected,
+          new Promise<never>((_resolve, reject) => {
+            const signal = request.signal;
+            onDrainAbort = () => {
+              drainTimer = setTimeout(() => reject(new UndrainedCommandError()), 5_000);
+            };
+            if (signal?.aborted) onDrainAbort();
+            else signal?.addEventListener("abort", onDrainAbort, { once: true });
+          }),
+        ])
+      : collected);
     if (failure !== undefined) {
       await termination;
+      if (preserveReviewOutput) throw new DrainedReviewBudgetError(failure);
       throw new CommandExecutionError(failure);
     }
     if (aborted) {
       await termination;
+      if (preserveReviewOutput)
+        throw new DrainedReviewAbortError(new TextDecoder().decode(stdoutBytes), request.signal?.reason);
       throw request.signal?.reason instanceof Error
         ? request.signal.reason
         : new DOMException("Command aborted", "AbortError");
@@ -197,14 +234,34 @@ async function runCommand(
     };
   } catch (error) {
     if (certifyPreSpawnFailure) {
+      if (error instanceof UndrainedCommandError) {
+        cancelStreams();
+        signal("SIGKILL");
+        throw error;
+      }
       cancelStreams();
       signal("SIGTERM");
       // A failed output reader is not proof that the supervisor or its children drained.
-      await exited;
+      // Do not wait forever for a lost helper with a surviving descendant.
+      if (preserveReviewOutput) {
+        let bound: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([
+            exited,
+            new Promise<never>((_resolve, reject) => {
+              bound = setTimeout(() => reject(new UndrainedCommandError()), 5_000);
+            }),
+          ]);
+        } finally {
+          if (bound !== undefined) clearTimeout(bound);
+        }
+      } else await exited;
     }
     throw error;
   } finally {
     request.signal?.removeEventListener("abort", abort);
+    if (onDrainAbort) request.signal?.removeEventListener("abort", onDrainAbort);
+    if (drainTimer !== undefined) clearTimeout(drainTimer);
     if (timer !== undefined) clearTimeout(timer);
     if (killTimer !== undefined) clearTimeout(killTimer);
   }
@@ -271,6 +328,9 @@ function snapshotCommandRequest(
           executionCustody: {
             databasePath: executionCustody.databasePath,
             executionId: executionCustody.executionId,
+            ...(executionCustody.gatewayClaimToken === undefined
+              ? {}
+              : { gatewayClaimToken: executionCustody.gatewayClaimToken }),
           },
         }),
   };
@@ -289,12 +349,11 @@ export function createSupervisedCommandRunner(
       readonly env: Readonly<Record<string, string | undefined>>;
       readonly lockFd: number;
       readonly cwd?: string;
-      readonly executionCustody?: { readonly databasePath: string; readonly executionId: string };
+      readonly executionCustody?: NonNullable<CommandRequest["executionCustody"]>;
     };
     try {
       const custody = request.executionCustody;
-      const boundCustody =
-        custody === undefined ? undefined : { databasePath: custody.databasePath, executionId: custody.executionId };
+      const boundCustody = custody === undefined ? undefined : { ...custody };
       prepared = snapshotCommandRequest(prepareRequest === undefined ? request : prepareRequest(request), boundCustody);
       spawnInput = {
         argv: [prepared.command, ...prepared.args],

@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 115;
+export const SCHEMA_VERSION = 116;
 
 export const REMOTE_FAILURE_STAGES = ["unknown", "inventory", "bundle", "source_ack", "start_ack", "running"] as const;
 export const REMOTE_FAILURE_REASONS = [
@@ -4426,6 +4426,124 @@ CREATE TRIGGER dashboard_head_request_delete AFTER DELETE ON review_requests BEG
   UPDATE dashboard_current_heads SET generation = generation + 1
   WHERE repository_id = OLD.repository_id AND pull_request_number = OLD.pull_request_number;
 END;
+`,
+  },
+  {
+    version: 116,
+    sql: `
+CREATE TABLE environment_requeue_operations (
+  id TEXT PRIMARY KEY,
+  environment_id TEXT NOT NULL REFERENCES compute_environments(id),
+  environment_revision INTEGER NOT NULL,
+  targets_json TEXT NOT NULL CHECK (json_valid(targets_json)),
+  created_at TEXT NOT NULL
+);
+CREATE TABLE environment_requeue_items (
+  operation_id TEXT NOT NULL REFERENCES environment_requeue_operations(id),
+  job_id TEXT NOT NULL,
+  attempt INTEGER NOT NULL CHECK (attempt > 0),
+  pull_request_number INTEGER NOT NULL CHECK (typeof(pull_request_number) = 'integer' AND pull_request_number > 0),
+  claim_token TEXT,
+  state TEXT NOT NULL CHECK (state IN ('checking','requeued','excluded')),
+  reason TEXT,
+  evidence_json TEXT CHECK (evidence_json IS NULL OR json_valid(evidence_json)),
+  PRIMARY KEY (operation_id, job_id, attempt)
+);
+CREATE TABLE environment_requeue_remote_results (
+  claim_token TEXT PRIMARY KEY REFERENCES compute_environment_reservations(claim_token),
+  result_digest TEXT NOT NULL CHECK (length(result_digest)=64 AND result_digest NOT GLOB '*[^0-9a-f]*'),
+  observed_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX environment_requeue_pending_attempt ON environment_requeue_items(claim_token)
+  WHERE state = 'checking';
+CREATE INDEX environment_requeue_pending_job ON environment_requeue_items(job_id) WHERE state = 'checking';
+CREATE TRIGGER environment_requeue_no_unproven_queue BEFORE UPDATE OF state, claim_token ON review_jobs
+WHEN NEW.state = 'QUEUED' AND EXISTS (
+  SELECT 1 FROM environment_requeue_items i WHERE i.job_id=OLD.id AND i.state='checking'
+)
+BEGIN SELECT RAISE(ABORT, 'environment requeue attempt is awaiting termination proof'); END;
+CREATE TABLE local_command_attempts_v1 (
+  claim_token TEXT PRIMARY KEY REFERENCES review_runs(id) ON DELETE RESTRICT,
+  job_id TEXT NOT NULL REFERENCES review_jobs(id) ON DELETE RESTRICT,
+  state TEXT NOT NULL CHECK (state IN ('OPEN','CLOSED'))
+);
+CREATE TABLE local_command_executions_v1 (
+  id TEXT PRIMARY KEY,
+  job_id TEXT NOT NULL REFERENCES review_jobs(id) ON DELETE RESTRICT,
+  claim_token TEXT NOT NULL REFERENCES local_command_attempts_v1(claim_token) ON DELETE RESTRICT,
+  state TEXT NOT NULL CHECK (state IN ('OPEN','DRAINED','NOT_STARTED'))
+);
+CREATE INDEX local_command_executions_v1_attempt ON local_command_executions_v1(claim_token,state);
+CREATE TABLE local_result_handoffs_v1 (
+  claim_token TEXT PRIMARY KEY REFERENCES review_runs(id) ON DELETE RESTRICT,
+  job_id TEXT NOT NULL REFERENCES review_jobs(id) ON DELETE RESTRICT,
+  attempt INTEGER NOT NULL CHECK (attempt > 0),
+  state TEXT NOT NULL CHECK (state IN ('OPEN','RESULT','CLOSED_NO_RESULT','CLOSED_UNKNOWN'))
+);
+-- A resident's terminal unknown disposition fences later results; physical drain alone is not that disposition.
+CREATE TABLE remote_unknown_result_receipts_v1 (
+  claim_token TEXT PRIMARY KEY REFERENCES compute_environment_reservations(claim_token) ON DELETE RESTRICT,
+  environment_id TEXT NOT NULL REFERENCES compute_environments(id) CHECK (environment_id <> 'local'),
+  agent_id TEXT NOT NULL,
+  agent_incarnation TEXT NOT NULL,
+  descriptor_digest TEXT NOT NULL
+);
+CREATE TRIGGER remote_unknown_result_receipts_authority BEFORE INSERT ON remote_unknown_result_receipts_v1
+WHEN NOT EXISTS (SELECT 1 FROM compute_environment_reservations r
+  JOIN compute_reservation_drains d ON d.claim_token=r.claim_token
+  WHERE r.claim_token=NEW.claim_token AND r.environment_id=NEW.environment_id AND r.agent_id=NEW.agent_id
+    AND r.agent_incarnation=NEW.agent_incarnation AND r.descriptor_digest=NEW.descriptor_digest
+    AND d.environment_id=NEW.environment_id AND d.agent_id=NEW.agent_id
+    AND d.agent_incarnation=NEW.agent_incarnation AND d.descriptor_digest=NEW.descriptor_digest
+    AND d.evidence='supervisor_drained')
+  OR EXISTS (SELECT 1 FROM remote_unknown_result_receipts_v1 WHERE claim_token=NEW.claim_token)
+BEGIN SELECT RAISE(ABORT, 'unknown result receipt requires exact supervisor drain'); END;
+CREATE TRIGGER remote_unknown_result_receipts_no_update BEFORE UPDATE ON remote_unknown_result_receipts_v1
+BEGIN SELECT RAISE(ABORT, 'unknown result receipt is immutable'); END;
+CREATE TRIGGER remote_unknown_result_receipts_no_delete BEFORE DELETE ON remote_unknown_result_receipts_v1
+BEGIN SELECT RAISE(ABORT, 'unknown result receipt is durable'); END;
+CREATE TABLE local_unknown_result_holds_v1 (
+  claim_token TEXT PRIMARY KEY REFERENCES review_runs(id) ON DELETE RESTRICT,
+  repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE RESTRICT,
+  pull_request_number INTEGER NOT NULL CHECK (pull_request_number > 0),
+  head_sha TEXT NOT NULL
+);
+CREATE INDEX local_unknown_result_head ON local_unknown_result_holds_v1(repository_id,pull_request_number,head_sha);
+CREATE TRIGGER local_unknown_result_no_replace BEFORE INSERT ON local_unknown_result_holds_v1
+WHEN EXISTS (SELECT 1 FROM local_unknown_result_holds_v1 h WHERE h.claim_token=NEW.claim_token)
+BEGIN SELECT RAISE(ABORT, 'unknown result hold is immutable'); END;
+CREATE TRIGGER local_unknown_result_no_delete BEFORE DELETE ON local_unknown_result_holds_v1
+BEGIN SELECT RAISE(ABORT, 'unknown result hold is durable'); END;
+CREATE TRIGGER local_unknown_result_no_update BEFORE UPDATE ON local_unknown_result_holds_v1
+BEGIN SELECT RAISE(ABORT, 'unknown result hold is immutable'); END;
+CREATE TABLE local_unknown_result_acknowledgements_v1 (
+  claim_token TEXT PRIMARY KEY REFERENCES local_unknown_result_holds_v1(claim_token) ON DELETE RESTRICT,
+  acknowledged_at TEXT NOT NULL
+);
+CREATE TRIGGER local_unknown_ack_no_replace BEFORE INSERT ON local_unknown_result_acknowledgements_v1
+WHEN EXISTS (SELECT 1 FROM local_unknown_result_acknowledgements_v1 WHERE claim_token=NEW.claim_token)
+BEGIN SELECT RAISE(ABORT, 'unknown result acknowledgement is immutable'); END;
+CREATE TRIGGER local_unknown_ack_no_update BEFORE UPDATE ON local_unknown_result_acknowledgements_v1
+BEGIN SELECT RAISE(ABORT, 'unknown result acknowledgement is immutable'); END;
+CREATE TRIGGER local_unknown_ack_no_delete BEFORE DELETE ON local_unknown_result_acknowledgements_v1
+BEGIN SELECT RAISE(ABORT, 'unknown result acknowledgement is durable'); END;
+CREATE VIEW active_local_unknown_result_holds_v1 AS
+SELECT h.* FROM local_unknown_result_holds_v1 h WHERE NOT EXISTS (
+  SELECT 1 FROM local_unknown_result_acknowledgements_v1 a WHERE a.claim_token=h.claim_token
+);
+CREATE TRIGGER local_unknown_result_no_insert BEFORE INSERT ON review_jobs
+WHEN NEW.state IN ('QUEUED','RUNNING') AND EXISTS (SELECT 1 FROM active_local_unknown_result_holds_v1 h
+  WHERE h.repository_id=NEW.repository_id AND h.pull_request_number=NEW.pull_request_number AND lower(h.head_sha)=lower(NEW.head_sha))
+BEGIN SELECT RAISE(ABORT, 'unknown result prevents same-head replay'); END;
+CREATE TRIGGER local_unknown_result_no_requeue BEFORE UPDATE OF state, repository_id, pull_request_number, head_sha ON review_jobs
+WHEN NEW.state IN ('QUEUED','RUNNING') AND EXISTS (SELECT 1 FROM active_local_unknown_result_holds_v1 h
+  WHERE h.repository_id=NEW.repository_id AND h.pull_request_number=NEW.pull_request_number AND lower(h.head_sha)=lower(NEW.head_sha))
+BEGIN SELECT RAISE(ABORT, 'unknown result prevents same-head replay'); END;
+CREATE TRIGGER local_result_handoffs_no_delete BEFORE DELETE ON local_result_handoffs_v1
+BEGIN SELECT RAISE(ABORT, 'local result handoff is durable'); END;
+CREATE TRIGGER local_result_handoffs_transition BEFORE UPDATE ON local_result_handoffs_v1
+WHEN OLD.state<>'OPEN' OR NEW.state NOT IN ('RESULT','CLOSED_NO_RESULT','CLOSED_UNKNOWN') OR NEW.claim_token<>OLD.claim_token OR NEW.job_id<>OLD.job_id OR NEW.attempt<>OLD.attempt
+BEGIN SELECT RAISE(ABORT, 'invalid local result handoff transition'); END;
 `,
   },
 ];

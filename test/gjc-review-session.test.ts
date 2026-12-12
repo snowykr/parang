@@ -1086,6 +1086,35 @@ test.each([
   ).rejects.toThrow("gh JSON field submitted_at must be a string");
 });
 
+test.each([
+  "before-listener",
+  "sandbox",
+] as const)("sandbox refusal closes only an opened empty local handoff (%s)", async (stage) => {
+  await withCheckout(async (cwd) => {
+    const calls: string[] = [];
+    await expect(
+      runGjcReviewSession({
+        ...sessionInput(cwd, async () => {
+          calls.push("runner");
+          throw new Error("unexpected producer");
+        }),
+        agentDir: cwd,
+        ...(stage === "before-listener" ? { cwd: join(cwd, "nonexistent-parent", "checkout") } : {}),
+        diagnostics: {
+          openingLocalHandoff: () => calls.push("opening"),
+          executionPath: join(dirname(cwd), "execution.json"),
+          retainTerminalAnalysis: () => calls.push("result"),
+          rejectTerminalResult: () => calls.push("rejected"),
+          closeBeforeLocalLaunch: () => calls.push("not-started"),
+          closeWithoutResult: () => calls.push("drained"),
+          closeUnknownResult: () => calls.push("unknown"),
+        },
+      }),
+    ).rejects.toThrow(stage === "before-listener" ? /ENOENT/ : /Unsafe review sandbox binding/);
+    expect(calls).toEqual(stage === "before-listener" ? [] : ["opening", "not-started"]);
+  });
+});
+
 test("propagates unsuccessful GJC execution", async () => {
   await withCheckout(async (cwd) => {
     await expect(

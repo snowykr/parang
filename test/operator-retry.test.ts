@@ -1,4 +1,4 @@
-import { expect, setSystemTime, test } from "bun:test";
+import { expect, setSystemTime, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -20,7 +20,15 @@ function stopTokenOf(repositories: Repositories, jobId: string): string | undefi
   return disposition.outcome === "retryable" ? disposition.stopToken : undefined;
 }
 
-async function fixture(databasePath = ":memory:", options: { queued?: boolean; requestEpoch?: string } = {}) {
+async function fixture(
+  databasePath = ":memory:",
+  options: {
+    queued?: boolean;
+    requestEpoch?: string;
+    unknown?: boolean;
+    stopDuringUnknown?: "dashboard" | "chat";
+  } = {},
+) {
   const database = new ParangDatabase(databasePath);
   const repositories = new Repositories(database);
   const repository = {
@@ -39,6 +47,8 @@ async function fixture(databasePath = ":memory:", options: { queued?: boolean; r
   let open = true;
   let failure: Error | undefined;
   let reads = 0;
+  let raceCi = false;
+  let racedSnapshot: string | undefined;
   const gateway = {
     getPullRequest: async () => {
       reads++;
@@ -57,7 +67,13 @@ async function fixture(databasePath = ":memory:", options: { queued?: boolean; r
         mergeable: "MERGEABLE",
       };
     },
-    getPullRequestChecks: async () => [],
+    getPullRequestChecks: async () => {
+      if (raceCi) {
+        raceCi = false;
+        racedSnapshot = repositories.recordCiSnapshot(repository.id, 7, head, "FAILED");
+      }
+      return [];
+    },
   } as unknown as GhGateway;
   const api = createProductionRepositoryCliApi({ config, repositories, gateway, webhookUrl: "", webhookSecret: "" });
   // The operator's manual review of the current head, as a dashboard or chat request queues it.
@@ -88,10 +104,60 @@ async function fixture(databasePath = ":memory:", options: { queued?: boolean; r
     database.close();
     throw new Error("Initial review was not claimable");
   }
-  const cancellation = options.queued
-    ? repositories.cancelDashboardQueuedJob(claimed.id, "cancelled_by_dashboard", claimed.requestedAt, 0)
-    : repositories.cancelDashboardJob(claimed.id, "cancelled_by_dashboard");
-  expect(cancellation.outcome).toBe("cancelled");
+  if (options.unknown) {
+    if (!claimed.claimToken || !claimed.evidenceEpoch) throw new Error("Expected exact local claim");
+    expect(repositories.registerLocalCommandCustody(claimed.id, claimed.claimToken)).toBeTrue();
+    expect(repositories.openLocalResultHandoff(claimed.id, claimed.claimToken)).toBeTrue();
+    const command = repositories.beginLocalCommandCustody(claimed.id, claimed.claimToken);
+    const custody = {
+      workspaceRoot: "/tmp/operator-retry-unknown",
+      checkoutName: "checkout",
+      jobId: claimed.id,
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha: claimed.headSha,
+      baseSha: claimed.baseSha,
+      markerDigest: "a".repeat(64),
+      claimToken: claimed.claimToken,
+      evidenceEpoch: claimed.evidenceEpoch,
+    };
+    repositories.controllerWorktrees.reserve(custody);
+    const execution = repositories.controllerWorktrees.beginExecution(custody);
+    database.sqlite.query("UPDATE compute_environments SET enabled=0,revision=revision+1 WHERE id='local'").run();
+    const target = { jobId: claimed.id, attempt: 1, pullRequestNumber: 7 };
+    repositories.beginEnvironmentRequeue(
+      "retry-unknown",
+      "local",
+      repositories.computeEnvironments.get("local")!.revision,
+      [target],
+    );
+    if (options.stopDuringUnknown) {
+      const stopped =
+        options.stopDuringUnknown === "dashboard"
+          ? repositories.cancelDashboardExecution(claimed.id, "cancelled_by_dashboard", 1)
+          : repositories.cancelDashboardJob(claimed.id, "cancelled_by_chat");
+      expect(stopped.outcome).toBe("cancelled");
+    }
+    expect(repositories.closeLocalCommandCustody(claimed.id, claimed.claimToken)).toBeTrue();
+    database.sqlite.query("UPDATE local_command_executions_v1 SET state='DRAINED' WHERE id=?").run(command);
+    database.sqlite.query("UPDATE controller_worktree_executions_v1 SET state='DRAINED' WHERE id=?").run(execution);
+    expect(repositories.closeLocalResultUnknown(claimed.id, claimed.claimToken)).toBeTrue();
+    expect(
+      repositories.settleEnvironmentRequeue("retry-unknown", target, {
+        kind: "local_supervisor_drained",
+        resultObserved: false,
+        jobId: claimed.id,
+        claimToken: claimed.claimToken,
+        workspaceRoot: custody.workspaceRoot,
+        checkoutName: custody.checkoutName,
+      })?.items[0]?.reason,
+    ).toBe("result_unknown");
+  } else {
+    const cancellation = options.queued
+      ? repositories.cancelDashboardQueuedJob(claimed.id, "cancelled_by_dashboard", claimed.requestedAt, 0)
+      : repositories.cancelDashboardJob(claimed.id, "cancelled_by_dashboard");
+    expect(cancellation.outcome).toBe("cancelled");
+  }
   const controls = createDashboardControls(repositories, api, {} as Parameters<typeof createDashboardControls>[2]);
   const handler = createDashboardHandler({ controls });
   const retry = () =>
@@ -106,8 +172,13 @@ async function fixture(databasePath = ":memory:", options: { queued?: boolean; r
     database,
     repositories,
     api,
+    controls,
     claimed,
     retry,
+    raceCi: () => {
+      raceCi = true;
+    },
+    racedSnapshot: () => racedSnapshot,
     hide: (stopToken: string) =>
       handler(
         new Request("http://localhost/dashboard/api/dismiss-stopped", {
@@ -128,6 +199,79 @@ async function fixture(databasePath = ":memory:", options: { queued?: boolean; r
     reads: () => reads,
   };
 }
+
+test("operator retry forwards the exact unknown-result acknowledgement to storage", async () => {
+  const f = await fixture(":memory:", { unknown: true });
+  const unknownResult = { headSha: "a".repeat(40), attempt: 1 };
+  const retry = spyOn(f.repositories, "retryOperatorReview").mockReturnValue("blocked_stale");
+  try {
+    expect(await f.controls.retry!(f.claimed.id, undefined, unknownResult)).toBe("blocked_stale");
+    expect(retry).toHaveBeenCalledTimes(1);
+    expect(retry.mock.calls[0]?.[0]).toBe(f.claimed.id);
+    expect(retry.mock.calls[0]?.[2]).toBe(unknownResult.headSha);
+    expect(retry.mock.calls[0]?.[4]).toBeUndefined();
+    expect(retry.mock.calls[0]?.[5]).toEqual(unknownResult);
+    const reviewConfigId = f.repositories.getRepository("repo")?.reviewConfigId;
+    if (!reviewConfigId) throw new Error("expected current review configuration");
+    expect(retry.mock.calls[0]?.[6]).toEqual({
+      baseSha: "b".repeat(40),
+      reviewConfigId,
+      policyDigest: gjcReviewPolicyDigest(),
+    });
+    expect(f.reads()).toBeGreaterThan(0);
+  } finally {
+    retry.mockRestore();
+    f.database.close();
+  }
+});
+
+test("unknown-result retry preserves a newer CI cursor while forwarding acknowledgement", async () => {
+  const f = await fixture(":memory:", { unknown: true });
+  try {
+    f.raceCi();
+    expect(await f.controls.retry!(f.claimed.id, undefined, { headSha: f.claimed.headSha, attempt: 1 })).toBe(
+      "requeued",
+    );
+    const raced = f.racedSnapshot();
+    if (raced === undefined) throw new Error("Expected concurrent CI observation");
+    expect(f.repositories.captureCiObservationCursor("repo", 7)).toBe(raced);
+    expect(f.database.sqlite.query("SELECT claim_token FROM local_unknown_result_acknowledgements_v1").all()).toEqual([
+      { claim_token: f.claimed.claimToken },
+    ]);
+  } finally {
+    f.database.close();
+  }
+});
+
+for (const stop of ["dashboard", "chat"] as const)
+  test(`${stop} stop during unknown drain permits one explicit same-identity acknowledgement`, async () => {
+    const f = await fixture(":memory:", { unknown: true, stopDuringUnknown: stop });
+    try {
+      const exact = { headSha: f.claimed.headSha, attempt: 1 };
+      if (!f.claimed.claimToken) throw new Error("expected original claim token");
+      const historical = f.database.sqlite.query("SELECT * FROM review_runs WHERE id=?").get(f.claimed.claimToken);
+      expect(await f.controls.retry!(f.claimed.id)).not.toBe("requeued");
+      expect(await f.controls.retry!(f.claimed.id, undefined, { ...exact, attempt: 2 })).toBe("blocked_stale");
+      expect(await f.controls.retry!(f.claimed.id, undefined, exact)).toBe("requeued");
+      expect(await f.controls.retry!(f.claimed.id, undefined, exact)).not.toBe("requeued");
+      expect(f.database.sqlite.query("SELECT * FROM review_runs WHERE id=?").get(f.claimed.claimToken)).toEqual(
+        historical,
+      );
+      expect(f.database.sqlite.query("SELECT claim_token FROM local_unknown_result_acknowledgements_v1").all()).toEqual(
+        [{ claim_token: f.claimed.claimToken }],
+      );
+      const local = f.repositories.computeEnvironments.get("local")!;
+      f.repositories.computeEnvironments.update("local", local.revision, { enabled: true });
+      markLocalReady(f.repositories);
+      expect(f.repositories.claimNextReviewJob()?.id).toBe(f.claimed.id);
+      expect(f.repositories.claimNextReviewJob()).toBeNull();
+      expect(
+        f.database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=? ORDER BY attempt").all(f.claimed.id),
+      ).toEqual([{ attempt: 1 }, { attempt: 2 }]);
+    } finally {
+      f.database.close();
+    }
+  });
 
 test("stopped card exposes retry and HTTP retry queues fresh head through normal admission", async () => {
   const f = await fixture();

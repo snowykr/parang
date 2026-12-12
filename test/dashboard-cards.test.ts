@@ -210,7 +210,7 @@ test("Overview tiles follow the full filtered board snapshot through controls an
     ...emptyDashboardStatus,
     cards: [{ ...make(queued, 13, "alpha"), kind: "QUEUED", gate: undefined }, make(inactive, 14, "beta")],
   };
-  const firstLoad = await createDashboardApp((path) =>
+  const firstLoad = await createDashboardApp(undefined, undefined, undefined, (path) =>
     path === "/dashboard/api/status" ? Promise.resolve(Response.json(status)) : undefined,
   );
   expect(firstLoad.document.querySelectorAll("#board .lane")).toHaveLength(0);

@@ -8,9 +8,21 @@ import type { CommandRunner } from "../github-user/types.js";
 import { nativeAnalysisDigest, parseNativeReviewAnalysis, ReviewResultError } from "../review/analysis.js";
 import { acceptComputeSourceBundle, readComputeSourceInventory } from "./compute-source-cache.js";
 import { CheckoutPolicyBlockedError, GjcReviewSessionExitError, runGjcReviewSession } from "./gjc-review-session.js";
-import { CommandExecutionError, CommandNotStartedError, createSupervisedCommandRunner } from "./production-command.js";
-import type { ReviewAgentAttempt, ReviewAgentDrainProof } from "./review-agent-journal.js";
 import {
+  CommandExecutionError,
+  CommandNotStartedError,
+  createSupervisedCommandRunner,
+  DrainedReviewAbortError,
+} from "./production-command.js";
+import {
+  ExecutionAuthorizationExpired,
+  OperatorRequeueAbort,
+  type ReviewAgentAttempt,
+  type ReviewAgentDrainProof,
+} from "./review-agent-journal.js";
+import {
+  expiredWithoutAnalysisResult,
+  parseReviewAgentDrainReceipt,
   parseReviewAgentMessage,
   type ReviewAgentCancelUnknownIdentity,
   type ReviewAgentDrainReceipt,
@@ -27,9 +39,11 @@ export interface AgentReviewExecutionInput {
   readonly signal: AbortSignal;
   /** Synchronously journal the classified result before return or diagnostic cleanup. */
   readonly retainResult?: (result: ReviewAgentResult) => void;
+  /** Commit attributable operator cancellation after native custody has drained. */
+  readonly retainOperatorStopped?: (proof: ReviewAgentDrainProof) => void;
 }
 export interface AgentReviewExecutionOutput {
-  readonly result: ReviewAgentResult;
+  readonly result: ReviewAgentResult | null;
   readonly drainProof: ReviewAgentDrainProof;
 }
 export type AgentReviewExecutor = (input: AgentReviewExecutionInput) => Promise<AgentReviewExecutionOutput>;
@@ -51,8 +65,18 @@ export function createAgentReviewExecutor(options: {
   supervisorAlive(attemptId: string, descriptorDigest: string, agentIncarnation: string): boolean;
   recoverDrainProof(attempt: ReviewAgentAttempt): ReviewAgentDrainReceipt | null;
   recoverNoStartFence(attempt: ReviewAgentAttempt): ReviewAgentDrainReceipt | null;
+  fenceRecoveredPreparation(attempt: ReviewAgentAttempt, currentIncarnation: string): ReviewAgentDrainReceipt | null;
   fenceNoStart(attempt: ReviewAgentAttempt): ReviewAgentDrainReceipt | null;
   cancelUnknown(identity: ReviewAgentCancelUnknownIdentity): ReviewAgentDrainReceipt | null;
+  operatorCancelUnknown(
+    identity: ReviewAgentCancelUnknownIdentity,
+    requireExisting?: boolean,
+  ): ReviewAgentDrainReceipt | null;
+  recoverOperatorUnknown(
+    attemptId: string,
+    descriptorDigest: string,
+    environmentId: string,
+  ): ReviewAgentDrainReceipt | null;
   close(): void;
 } {
   const ledgerPath = join(options.runtimeRoot, "supervisors.sqlite");
@@ -91,6 +115,9 @@ export function createAgentReviewExecutor(options: {
   ) STRICT;`);
   ledger.exec(`CREATE TABLE IF NOT EXISTS agent_execution_unknown_fences (
     attempt_id TEXT PRIMARY KEY REFERENCES agent_execution_owners(attempt_id), receipt_json TEXT NOT NULL
+  ) STRICT;`);
+  ledger.exec(`CREATE TABLE IF NOT EXISTS agent_operator_unknown_fences (
+    attempt_id TEXT PRIMARY KEY REFERENCES agent_execution_unknown_fences(attempt_id)
   ) STRICT;`);
   // Only the executor that first admitted this owner can positively close
   // launch admission. Reopening SQLite after a crash cannot recreate this capability.
@@ -319,11 +346,122 @@ export function createAgentReviewExecutor(options: {
           )
           .get(identity.attemptId);
         if (existing) {
+          const original = ledger
+            .query(`SELECT 1 FROM agent_execution_owners o
+            JOIN agent_execution_no_start_fences n ON n.attempt_id=o.attempt_id
+            WHERE o.attempt_id=? AND o.environment_id=? AND o.agent_id=? AND o.agent_incarnation=?
+              AND o.descriptor_digest=?
+              AND NOT EXISTS (SELECT 1 FROM controller_worktree_executions_v1 e WHERE e.attempt_id=o.attempt_id)`)
+            .get(
+              identity.attemptId,
+              identity.environmentId,
+              identity.agentId,
+              identity.agentIncarnation,
+              identity.descriptorDigest,
+            );
           ledger.exec("COMMIT");
-          return existing.receipt_json === json ? receipt : null;
+          return original && existing.receipt_json === json ? receipt : null;
         }
         // Known native custody, even drained work, is not a never-admitted attempt.
         if (
+          ledger.query("SELECT 1 FROM agent_execution_owners WHERE attempt_id=?").get(identity.attemptId) ||
+          ledger.query("SELECT 1 FROM agent_execution_no_start_fences WHERE attempt_id=?").get(identity.attemptId) ||
+          ledger.query("SELECT 1 FROM agent_operator_unknown_fences WHERE attempt_id=?").get(identity.attemptId) ||
+          ledger
+            .query("SELECT 1 FROM controller_worktree_executions_v1 WHERE attempt_id=? LIMIT 1")
+            .get(identity.attemptId)
+        ) {
+          ledger.exec("COMMIT");
+          return null;
+        }
+        ledger
+          .query("INSERT INTO agent_execution_owners VALUES (?,?,?,?,?)")
+          .run(
+            identity.attemptId,
+            identity.environmentId,
+            identity.agentId,
+            identity.agentIncarnation,
+            identity.descriptorDigest,
+          );
+        ledger.query("INSERT INTO agent_execution_no_start_fences VALUES (?)").run(identity.attemptId);
+        ledger.query("INSERT INTO agent_execution_unknown_fences VALUES (?,?)").run(identity.attemptId, json);
+        ledger.exec("COMMIT");
+        return receipt;
+      } catch (error) {
+        ledger.exec("ROLLBACK");
+        throw error;
+      }
+    },
+    recoverOperatorUnknown: (attemptId, descriptorDigest, environmentId) => {
+      const stored = ledger
+        .query<{ receipt_json: string }, [string, string, string, string]>(`
+        SELECT f.receipt_json FROM agent_operator_unknown_fences t
+        JOIN agent_execution_unknown_fences f ON f.attempt_id=t.attempt_id
+        JOIN agent_execution_no_start_fences n ON n.attempt_id=t.attempt_id
+        JOIN agent_execution_owners o ON o.attempt_id=t.attempt_id
+        WHERE t.attempt_id=? AND o.descriptor_digest=? AND o.environment_id=? AND o.agent_id=?
+          AND NOT EXISTS (SELECT 1 FROM controller_worktree_executions_v1 e WHERE e.attempt_id=t.attempt_id)
+      `)
+        .get(attemptId, descriptorDigest, environmentId, options.agentId);
+      if (!stored || live.has(attemptId)) return null;
+      const receipt = parseReviewAgentDrainReceipt(JSON.parse(stored.receipt_json));
+      const owner = ledger
+        .query<{ agent_incarnation: string }, [string]>(
+          "SELECT agent_incarnation FROM agent_execution_owners WHERE attempt_id=?",
+        )
+        .get(attemptId);
+      return receipt.attemptId === attemptId &&
+        receipt.descriptorDigest === descriptorDigest &&
+        receipt.environmentId === environmentId &&
+        receipt.agentId === options.agentId &&
+        receipt.agentIncarnation === owner?.agent_incarnation &&
+        receipt.evidence === "not_started"
+        ? receipt
+        : null;
+    },
+    operatorCancelUnknown: (identity, requireExisting = false) => {
+      parseReviewAgentMessage({ version: 1, type: "operator_cancel_unknown", ...identity });
+      if (identity.agentId !== options.agentId || live.has(identity.attemptId)) return null;
+      const receipt = { ...identity, evidence: "not_started" as const };
+      const json = canonicalizeJson(receipt);
+      ledger.exec("BEGIN IMMEDIATE");
+      try {
+        const existing = ledger
+          .query<{ receipt_json: string }, [string]>(
+            "SELECT receipt_json FROM agent_execution_unknown_fences WHERE attempt_id=?",
+          )
+          .get(identity.attemptId);
+        if (existing) {
+          const original = ledger
+            .query(`SELECT 1 FROM agent_execution_owners o
+            JOIN agent_execution_no_start_fences n ON n.attempt_id=o.attempt_id
+            WHERE o.attempt_id=? AND o.environment_id=? AND o.agent_id=? AND o.agent_incarnation=?
+              AND o.descriptor_digest=?
+              AND NOT EXISTS (SELECT 1 FROM controller_worktree_executions_v1 e WHERE e.attempt_id=o.attempt_id)`)
+            .get(
+              identity.attemptId,
+              identity.environmentId,
+              identity.agentId,
+              identity.agentIncarnation,
+              identity.descriptorDigest,
+            );
+          const operator = ledger
+            .query("SELECT 1 FROM agent_operator_unknown_fences WHERE attempt_id=?")
+            .get(identity.attemptId);
+          if (!original || existing.receipt_json !== json || (!requireExisting && !operator)) {
+            ledger.exec("COMMIT");
+            return null;
+          }
+          ledger
+            .query("INSERT INTO agent_operator_unknown_fences VALUES (?) ON CONFLICT DO NOTHING")
+            .run(identity.attemptId);
+          ledger.exec("COMMIT");
+          return receipt;
+        }
+        if (
+          requireExisting ||
+          ledger.query("SELECT 1 FROM agent_execution_no_start_fences WHERE attempt_id=?").get(identity.attemptId) ||
+          ledger.query("SELECT 1 FROM agent_operator_unknown_fences WHERE attempt_id=?").get(identity.attemptId) ||
           ledger.query("SELECT 1 FROM agent_execution_owners WHERE attempt_id=?").get(identity.attemptId) ||
           ledger
             .query("SELECT 1 FROM controller_worktree_executions_v1 WHERE attempt_id=? LIMIT 1")
@@ -343,6 +481,7 @@ export function createAgentReviewExecutor(options: {
           );
         ledger.query("INSERT INTO agent_execution_no_start_fences VALUES (?)").run(identity.attemptId);
         ledger.query("INSERT INTO agent_execution_unknown_fences VALUES (?,?)").run(identity.attemptId, json);
+        ledger.query("INSERT INTO agent_operator_unknown_fences VALUES (?)").run(identity.attemptId);
         ledger.exec("COMMIT");
         return receipt;
       } catch (error) {
@@ -436,6 +575,51 @@ export function createAgentReviewExecutor(options: {
         throw error;
       }
     },
+    fenceRecoveredPreparation: (attempt, currentIncarnation) => {
+      const { descriptor, descriptorDigest } = attempt;
+      if (
+        descriptor.agentIncarnation === currentIncarnation ||
+        live.has(descriptor.attemptId) ||
+        originalOwners.has(descriptor.attemptId) ||
+        descriptorDigest !== reviewAttemptDescriptorDigest(descriptor)
+      )
+        return null;
+      ledger.exec("BEGIN IMMEDIATE");
+      try {
+        const owner = ledger
+          .query<
+            { environment_id: string; agent_id: string; agent_incarnation: string; descriptor_digest: string },
+            [string]
+          >("SELECT * FROM agent_execution_owners WHERE attempt_id=?")
+          .get(descriptor.attemptId);
+        const rows = ledger
+          .query<{ state: string }, [string]>("SELECT state FROM controller_worktree_executions_v1 WHERE attempt_id=?")
+          .all(descriptor.attemptId);
+        const valid =
+          owner &&
+          owner.environment_id === descriptor.environmentId &&
+          owner.agent_id === options.agentId &&
+          owner.agent_incarnation === descriptor.agentIncarnation &&
+          owner.descriptor_digest === descriptorDigest &&
+          rows.length > 0 &&
+          rows.every((row) => row.state === "DRAINED" || row.state === "NOT_STARTED");
+        if (valid)
+          ledger.query("INSERT OR IGNORE INTO agent_execution_no_start_fences VALUES (?)").run(descriptor.attemptId);
+        ledger.exec("COMMIT");
+        if (!valid) return null;
+        return {
+          attemptId: descriptor.attemptId,
+          descriptorDigest,
+          environmentId: descriptor.environmentId,
+          agentId: options.agentId,
+          agentIncarnation: descriptor.agentIncarnation,
+          evidence: rows.some((row) => row.state === "DRAINED") ? "supervisor_drained" : "not_started",
+        };
+      } catch (error) {
+        ledger.exec("ROLLBACK");
+        throw error;
+      }
+    },
     recoverDrainProof: (attempt) => {
       const { descriptor, descriptorDigest } = attempt;
       const owner = ledger
@@ -479,11 +663,12 @@ export function createAgentReviewExecutor(options: {
         [...owner.checks].some((alive) => alive())
       );
     },
-    execute: async ({ descriptor, bundlePath, signal, retainResult }) => {
+    execute: async ({ descriptor, bundlePath, signal, retainResult, retainOperatorStopped }) => {
       const descriptorDigest = reviewAttemptDescriptorDigest(descriptor);
       const { runner, git: evidenceGit } = context(descriptor, signal);
-      let result: ReviewAgentResult;
+      let result: ReviewAgentResult | null;
       let analysisStarted = false;
+      let analysisClosedWithoutResult = false;
       let diagnostics: ReturnType<typeof createReviewDiagnosticStore> | undefined;
       try {
         signal.throwIfAborted();
@@ -574,6 +759,9 @@ export function createAgentReviewExecutor(options: {
           temporaryRoot: join(options.runtimeRoot, "tmp"),
           diagnostics: {
             executionPath: diagnostics.executionPath,
+            closeWithoutResult: () => {
+              analysisClosedWithoutResult = true;
+            },
             retainTerminalAnalysis: (text) => {
               if (Buffer.byteLength(text) > descriptor.limits.outputBytes)
                 throw new GjcReviewSessionExitError("Terminal analysis exceeds admitted output budget");
@@ -621,37 +809,49 @@ export function createAgentReviewExecutor(options: {
           synthesisDigest: nativeAnalysisDigest(parsed),
         };
       } catch (error) {
-        let processObserved = false;
-        if (diagnostics) {
-          try {
-            processObserved = lstatSync(diagnostics.executionPath).size > 0;
-          } catch {}
-        }
-        const category =
-          error instanceof CheckoutPolicyBlockedError
-            ? "checkout_policy_blocked"
-            : error instanceof ReviewResultError ||
-                (processObserved &&
-                  (error instanceof GjcReviewSessionExitError ||
-                    (analysisStarted && error instanceof CommandExecutionError)))
-              ? "analysis_process_failed"
-              : error instanceof Error &&
-                  /untrusted GJC runtime customization|already defines a critic|must not be symlinks|real directory/.test(
-                    error.message,
-                  )
-                ? "pr_checkout_rejected"
-                : "environment_fault";
-        // Never return raw host exceptions, paths or provider diagnostics over the wire.
-        result = {
-          category,
-          analysis: null,
-          diagnostic:
+        const provenWithoutAnalysis =
+          (!analysisStarted &&
+            (error === signal.reason || (error instanceof CommandNotStartedError && error.cause === signal.reason))) ||
+          ((error instanceof DrainedReviewAbortError || error instanceof CommandNotStartedError) &&
+            error.cause === signal.reason &&
+            analysisClosedWithoutResult);
+        if (signal.reason instanceof OperatorRequeueAbort && provenWithoutAnalysis) {
+          result = null;
+        } else if (signal.reason instanceof ExecutionAuthorizationExpired && provenWithoutAnalysis) {
+          result = expiredWithoutAnalysisResult(descriptorDigest);
+        } else {
+          let processObserved = false;
+          if (diagnostics) {
+            try {
+              processObserved = lstatSync(diagnostics.executionPath).size > 0;
+            } catch {}
+          }
+          const category =
             error instanceof CheckoutPolicyBlockedError
-              ? JSON.stringify(error.checkoutPolicyBlock)
-              : `Review execution ${category}`,
-          sourceDigest: null,
-          synthesisDigest: null,
-        };
+              ? "checkout_policy_blocked"
+              : error instanceof ReviewResultError ||
+                  (processObserved &&
+                    (error instanceof GjcReviewSessionExitError ||
+                      (analysisStarted && error instanceof CommandExecutionError)))
+                ? "analysis_process_failed"
+                : error instanceof Error &&
+                    /untrusted GJC runtime customization|already defines a critic|must not be symlinks|real directory/.test(
+                      error.message,
+                    )
+                  ? "pr_checkout_rejected"
+                  : "environment_fault";
+          // Never return raw host exceptions, paths or provider diagnostics over the wire.
+          result = {
+            category,
+            analysis: null,
+            diagnostic:
+              error instanceof CheckoutPolicyBlockedError
+                ? JSON.stringify(error.checkoutPolicyBlock)
+                : `Review execution ${category}`,
+            sourceDigest: null,
+            synthesisDigest: null,
+          };
+        }
       }
       const open = ledger
         .query<{ count: number }, [string]>(
@@ -663,13 +863,21 @@ export function createAgentReviewExecutor(options: {
       // above can still reject it. Once classified, the existing bounded journal
       // must own the complete envelope before any post-execution crash/cleanup.
       // Persistence failure propagates; it must not become a different result.
-      retainResult?.(result);
+      if (result !== null) retainResult?.(result);
+      else {
+        const launched = ledger
+          .query<{ count: number }, [string]>(
+            "SELECT count(*) AS count FROM controller_worktree_executions_v1 WHERE attempt_id=? AND state='DRAINED'",
+          )
+          .get(descriptor.attemptId)!.count;
+        retainOperatorStopped?.(launched === 0 ? { notStarted: true } : { waitpidEchild: true, outputEof: true });
+      }
       live.delete(descriptor.attemptId);
       prepared.delete(descriptor.attemptId);
       diagnostics?.finish(
-        result.category === "analysis_completed"
+        result?.category === "analysis_completed"
           ? "completed"
-          : result.category === "checkout_policy_blocked"
+          : result?.category === "checkout_policy_blocked"
             ? "blocked"
             : signal.aborted
               ? "cancelled"

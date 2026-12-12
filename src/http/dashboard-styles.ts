@@ -283,6 +283,8 @@ details[open] > summary .chev{transform:rotate(90deg)}
 .worker-form .form-section > .section-title{font-size:12px;color:var(--muted);margin-bottom:var(--space-2)}
 .worker-actions{display:flex;gap:var(--space-2);flex-wrap:wrap;align-items:center}
 .worker-actions .spacer{margin-left:auto}
+.worker-requeue{margin-top:var(--space-3);overflow-wrap:anywhere}
+.worker-requeue ul{margin:var(--space-2) 0;padding-left:var(--space-5)}
 .worker-feedback{min-height:18px}
 .worker-feedback:empty{display:none}
 .worker-meta{color:var(--muted);font-size:13px}
@@ -307,7 +309,7 @@ dialog{margin:auto;border:1px solid var(--line);border-radius:var(--radius-dialo
 dialog::backdrop{background:var(--backdrop);backdrop-filter:blur(3px)}
 .dialog-inner{padding:var(--space-5)}
 .dialog-inner h2{font-size:17px;margin:0 0 6px;overflow-wrap:anywhere}
-.dialog-inner .dialog-copy{color:var(--muted);margin:0 0 var(--space-5);overflow-wrap:anywhere}
+.dialog-inner .dialog-copy{color:var(--muted);margin:0 0 var(--space-5);overflow-wrap:anywhere;white-space:pre-line}
 .dialog-actions{display:flex;justify-content:flex-end;gap:var(--space-2);flex-wrap:wrap}
 
 /* Tables */

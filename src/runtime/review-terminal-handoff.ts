@@ -34,6 +34,7 @@ export async function startReviewTerminalHandoff(
   let closing = false;
   const server = createServer((socket) => {
     if (admitted || closing) {
+      if (closing) failure ??= new Error("Review terminal handoff received a late connection");
       socket.destroy();
       return;
     }
@@ -138,8 +139,11 @@ export async function startReviewTerminalHandoff(
       if (failure) throw failure;
       if (!retained) throw new Error("Review terminal evidence was not acknowledged");
     },
-    async close(): Promise<void> {
+    async close(): Promise<"retained" | "empty" | "unknown"> {
       closing = true;
+      // An admitted but incomplete frame is not evidence of no result.
+      if (sockets.size > 0 && !retained)
+        failure ??= new Error("Review terminal handoff closed with an active connection");
       for (const socket of sockets) socket.destroy();
       await new Promise<void>((resolve, rejectClose) =>
         server.close((error) => (error ? rejectClose(error) : resolve())),
@@ -147,6 +151,7 @@ export async function startReviewTerminalHandoff(
       // A retained analysis is already acknowledged; a damaged handoff
       // directory must not turn teardown into the review's failure.
       await removeTreeBestEffort(directory);
+      return failure ? "unknown" : retained ? "retained" : admitted ? "unknown" : "empty";
     },
   };
 }
