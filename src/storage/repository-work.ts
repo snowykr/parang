@@ -4060,18 +4060,12 @@ export class RepositoryWork extends RepositoryLifecycle {
           if (stop !== undefined && dismissedStops.has(stop.stopToken)) return false;
         }
         if (card.kind !== "COMPLETED" || card.lane !== "Completed") return true;
-        // The feed omits explicitly dismissed merged reviews. Local publication
-        // timestamps need not match GitHub's submission time, so check the
-        // current snapshot identity instead of comparing the local timestamp.
+        // The bounded feed omits dismissed and older merged reviews. Apply the
+        // same head-specific snapshot rule as dismissal, not the local timestamp.
         if (
           (card.completionSource === "LOCAL_VERIFIED" || card.completionSource === "LOCAL_PROVISIONAL") &&
-          this.database.sqlite
-            .query(`SELECT 1 FROM completed_review_snapshots s
-            JOIN merged_review_dismissals d ON d.repository_id=s.repository_id AND d.pull_request_number=s.pull_request_number
-              AND d.head_sha=s.head_sha AND d.submitted_at=s.submitted_at
-            WHERE s.rowid=(SELECT MAX(rowid) FROM completed_review_snapshots WHERE repository_id=? AND pull_request_number=?)
-              AND s.status='MERGED' AND lower(s.head_sha)=lower(?)`)
-            .get(card.repositoryId, card.pullRequestNumber, card.headSha)
+          this.latestCompletedSnapshotForHead(card.repositoryId, card.pullRequestNumber, card.headSha)?.status ===
+            "MERGED"
         )
           return false;
         const dismissal = completedDismissals.find(
@@ -6033,6 +6027,15 @@ export class RepositoryWork extends RepositoryLifecycle {
       return "dismissed";
     });
   }
+  private latestCompletedSnapshotForHead(repositoryId: string, pullRequestNumber: number, headSha: string) {
+    return this.database.sqlite
+      .query<{ head_sha: string; submitted_at: string; status: "RESOLVED" | "MERGED" }, [string, number, string]>(
+        `SELECT head_sha, submitted_at, status FROM completed_review_snapshots
+         WHERE repository_id=? AND pull_request_number=? AND lower(head_sha)=lower(?)
+           AND status IN ('RESOLVED','MERGED') AND submitted_at IS NOT NULL ORDER BY rowid DESC LIMIT 1`,
+      )
+      .get(repositoryId, pullRequestNumber, headSha);
+  }
   dismissCompletedCard(
     repositoryId: string,
     pullRequestNumber: number,
@@ -6061,11 +6064,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           card.pullRequestNumber === pullRequestNumber,
       );
       const projectedCurrent = projected.find((card) => card.headSha.toLowerCase() === headSha.toLowerCase());
-      const snapshotCurrent = this.database.sqlite
-        .query<{ head_sha: string; submitted_at: string; status: "RESOLVED" | "MERGED" }, [string, number, string]>(
-          "SELECT head_sha, submitted_at, status FROM completed_review_snapshots WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?) AND status IN ('RESOLVED','MERGED') AND submitted_at IS NOT NULL ORDER BY rowid DESC LIMIT 1",
-        )
-        .get(repositoryId, pullRequestNumber, headSha);
+      const snapshotCurrent = this.latestCompletedSnapshotForHead(repositoryId, pullRequestNumber, headSha);
       if (snapshotCurrent?.status === "MERGED") return "conflict";
       const current =
         projectedCurrent === undefined

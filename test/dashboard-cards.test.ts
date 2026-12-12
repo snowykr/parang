@@ -3349,6 +3349,38 @@ test("a completed hide cannot mask merged evidence backed by a local formal publ
   }
 });
 
+test("a merged review outside the completed feed cannot resurrect a local hide action", () => {
+  const { database, repositories } = fixture(false);
+  try {
+    const sha = head("8");
+    const publication = materialize(
+      repositories,
+      publicationIdentity(355, sha, "5", "CHANGES_REQUESTED"),
+      "formal verdict",
+    );
+    setPublicationState(database, publication.action, "CONFIRMED");
+    const current = () => cards(repositories).find((card) => card.pullRequestNumber === 355);
+    expect(current()).toMatchObject({ kind: "COMPLETED", completionSource: "LOCAL_VERIFIED" });
+    const snapshot = {
+      repositoryId: repository.id,
+      pullRequestNumber: 355,
+      headSha: sha,
+      reviewState: "CHANGES_REQUESTED" as const,
+      submittedAt: new Date(Date.now() - 1000).toISOString(),
+    };
+    repositories.recordCompletedReviewSnapshot({ ...snapshot, status: "MERGED" });
+    expect(current()).toMatchObject({ lane: "Inactive", tag: "MERGED WITHOUT FIX" });
+    for (let i = 0; i < 200; i++)
+      repositories.recordCompletedReviewSnapshot({ ...snapshot, pullRequestNumber: 1000 + i, status: "RESOLVED" });
+    const feed = repositories.dashboardStatus().completedReviews;
+    expect(feed).toHaveLength(200);
+    expect(feed.some((row) => row.pullRequestNumber === 355)).toBeFalse();
+    expect(current()).toBeUndefined();
+  } finally {
+    database.close();
+  }
+});
+
 test("completed-card dismissal rejects a stale same-head completion identity", () => {
   const { database, repositories } = fixture(false);
   try {
