@@ -1035,6 +1035,16 @@ test.each([
   expect(feedback.textContent).toBe(`${error} Connection test succeeded.`);
 });
 
+test("an error without final punctuation stays separate from the probe message", async () => {
+  const { requests, form, feedback, finish } = await requestedProbe();
+  editWorkerField(form, "host", "new-host");
+  const save = submitWorkerForm(form);
+  requests.at(-1)!.reject(new Error("Unable to change compute environment"));
+  await save;
+  await finish("succeeded");
+  expect(feedback.textContent).toBe("Unable to change compute environment. Connection test succeeded.");
+});
+
 test("an error the user has since resolved does not return with the probe result", async () => {
   const { requests, form, feedback, finish, reason } = await requestedProbe();
   const host = workerField(form, "host").value;

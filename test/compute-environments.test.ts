@@ -837,6 +837,15 @@ test("probe outcomes belong to the current SSH revision and generation, independ
   });
 });
 
+test.each(["ready", "compatible", "reconciled"] as const)("a probe whose worker is not %s is a failure", (flag) => {
+  withStore((store) => {
+    const remote = readyRemote(store);
+    const generation = store.requestProbe(remote.id, remote.revision, "test");
+    expect(store.completeProbe(remote.id, generation, observation(remote.revision, { [flag]: false }))).toBeTrue();
+    expect(store.get(remote.id)!.probe).toMatchObject({ generation, state: "failed" });
+  });
+});
+
 test("probe completion requires a current request-relative observation, including same-millisecond completion", () => {
   withStore((store, database) => {
     const remote = readyRemote(store);

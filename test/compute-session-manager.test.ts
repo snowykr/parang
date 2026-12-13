@@ -3869,6 +3869,50 @@ test("a coordinator stop leaves an unanswered probe for the next coordinator", a
   }
 });
 
+test("a coordinator stop during connection setup leaves the probe pending", async () => {
+  const database = new ParangDatabase(":memory:");
+  const store = new Repositories(database).computeEnvironments;
+  const remote = store.add({
+    label: "Remote",
+    connection: { host: "worker", entrypoint: "/opt/parang/bin/parang" },
+    laneLimit: 2,
+  });
+  database.sqlite
+    .query("UPDATE compute_environments SET pinned_host_key_json=? WHERE id=?")
+    .run(JSON.stringify(environments.pinnedHostKey), remote.id);
+  let transport: TransportFixture | undefined;
+  let hold: Promise<string> | undefined;
+  const held = Promise.withResolvers<string>();
+  const f = fixture({
+    options: {
+      store,
+      readPreset: () => hold ?? Promise.resolve("review-luna"),
+      connect: async () => {
+        transport = new TransportFixture(() => {});
+        return transport;
+      },
+    },
+  });
+  try {
+    const generation = store.requestProbe(remote.id, remote.revision, "test");
+    await f.manager.poll();
+    await until(() => transport !== undefined);
+    await Bun.sleep(5);
+    hold = held.promise;
+    const poll = f.manager.poll();
+    const stopping = f.manager.stop();
+    transport!.emit({ ...hello, environmentId: remote.id });
+    await Bun.sleep(5);
+    held.resolve("review-luna");
+    await Promise.all([poll, stopping]);
+    expect(store.get(remote.id)!.probe).toMatchObject({ generation, state: "pending" });
+  } finally {
+    held.resolve("review-luna");
+    await f.manager.stop();
+    database.close();
+  }
+});
+
 test("#311 real store restores a first-attachment block after a concurrent scheduling edit", async () => {
   const database = new ParangDatabase(":memory:");
   const store = new Repositories(database).computeEnvironments;

@@ -461,7 +461,8 @@ function renderEnvironment(row,hold){
   // The last action and the tracked probe report independently in one message.
   function showFeedback(){
     const probe=trackedProbe?'Connection '+trackedProbe.kind+probeCopy[trackedProbe.state]:'';
-    environmentMessage(feedbackNode,[notice.text,probe].filter(Boolean).join(' '),
+    const action=probe?notice.text.replace(/[^.…!?]$/,'$&.'):notice.text;
+    environmentMessage(feedbackNode,[action,probe].filter(Boolean).join(' '),
       notice.error||trackedProbe?.state==='failed'||trackedProbe?.state==='superseded');
   }
   function feedback(text,error=false){
