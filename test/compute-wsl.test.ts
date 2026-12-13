@@ -278,8 +278,10 @@ test("independent shared-looking WSL trees cannot redeem one Windows host pin", 
   const parent = "12 10 0:55 / /mnt/wsl rw shared:2 - tmpfs tmpfs rw";
   const child = "13 12 8:9 /var/lib/parang-agent /mnt/wsl/parang-agent rw shared:3 - ext4 /dev/sdb rw";
   const views = `${parent}\n${child}`;
-  const pin = { inode: 123n, witness: "8:9 /var/lib/parang-agent 123\n" };
+  const pin = { dev: 0x809n, mountId: 13, inode: 123n, witness: "8:9 /var/lib/parang-agent 123\n" };
   expect(() => verifyWslPermitMount(13, views, pin)).not.toThrow();
+  expect(() => verifyWslPermitMount(13, views, { ...pin, dev: 0x80an })).toThrow("host pin");
+  expect(() => verifyWslPermitMount(13, views, { ...pin, mountId: 14 })).toThrow("host pin");
   const other = views
     .replace("0:55", "0:88")
     .replace("shared:2", "shared:21")
@@ -293,7 +295,7 @@ test("independent shared-looking WSL trees cannot redeem one Windows host pin", 
 test("WSL host permits require a shared durable mount, never distribution-local roots", () => {
   const parent = "12 10 0:55 / /mnt/wsl rw shared:2 - tmpfs tmpfs rw";
   const shared = "13 12 8:9 /var/lib/parang-agent /mnt/wsl/parang-agent rw shared:3 - ext4 /dev/sdb rw";
-  const pin = { inode: 123n, witness: "8:9 /var/lib/parang-agent 123" };
+  const pin = { dev: 0x809n, mountId: 13, inode: 123n, witness: "8:9 /var/lib/parang-agent 123" };
   for (const device of ["8:1", "8:2"]) {
     const local = `10 1 ${device} / / rw - ext4 /dev/sda rw\n${parent}`;
     expect(() => verifyWslPermitMount(10, local, pin)).toThrow("shared durable");

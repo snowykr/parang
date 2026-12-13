@@ -93,6 +93,40 @@ function expectCode(operation: () => unknown, code: ReviewAgentJournalError["cod
 }
 const drain = { waitpidEchild: true, outputEof: true } as const;
 
+test("pinned permit checks the actual open handle across two name swaps", () => {
+  const f = fixture();
+  const path = join(f.directory, "permits.sqlite");
+  try {
+    writeFileSync(path, "", { mode: 0o600 });
+    const pin = statSync(path, { bigint: true });
+    const holder = new HostPreparationPermits(path, f.directory, "agent", { dev: pin.dev, ino: pin.ino });
+    try {
+      renameSync(path, `${path}.opened`);
+      writeFileSync(path, "", { mode: 0o600 });
+      const replacement = statSync(path, { bigint: true });
+      // Model an already-open Q, with P visible only for the pathname sample.
+      Object.defineProperty(holder, "pin", {
+        value: {
+          get dev() {
+            if (existsSync(`${path}.opened`)) {
+              renameSync(path, `${path}.replacement`);
+              renameSync(`${path}.opened`, path);
+            }
+            return replacement.dev;
+          },
+          ino: replacement.ino,
+        },
+      });
+      const attempt = f.journal.prepare(directAttempt("swap"), 1, "agent").attempt;
+      expect(() => holder.acquire(attempt)).toThrow("identity");
+    } finally {
+      holder.close();
+    }
+  } finally {
+    f.cleanup();
+  }
+});
+
 test("pinned permit database replacement or disappearance cannot initialize a second authority", () => {
   const f = fixture();
   const path = join(f.directory, "permits.sqlite");

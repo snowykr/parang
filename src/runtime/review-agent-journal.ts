@@ -1,5 +1,5 @@
 import { Database, constants as sqliteConstants } from "bun:sqlite";
-import { closeSync, constants, lstatSync, openSync, realpathSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, realpathSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { canonicalizeJson, type JsonValue } from "../contracts/canonical.js";
 import {
@@ -134,16 +134,40 @@ function laneLimit(limit: number): void {
 // One service-owned database per executor, independent of optional runtime roots.
 // Commit order is deliberate: local queued owner -> host permit -> native entry;
 // release follows local durable admission or proven drain, never socket teardown.
+function regularDescriptors(): number[] {
+  return readdirSync("/proc/self/fd")
+    .map(Number)
+    .filter((fd) => {
+      try {
+        return fstatSync(fd).isFile();
+      } catch (error) {
+        // The directory enumeration itself leaves a closed descriptor in its listing.
+        if (error instanceof Error && "code" in error && error.code === "EBADF") return false;
+        throw error;
+      }
+    });
+}
+
 export class HostPreparationPermits {
   private readonly db: Database;
+  private readonly backingFd?: number;
   constructor(
     path: string,
     private readonly root: string,
     private readonly agentId: string,
     private readonly pin?: { dev: bigint; ino: bigint },
   ) {
-    this.db = new Database(preparePath(path, !pin), { create: false, readwrite: true, strict: true });
+    const filename = preparePath(path, !pin);
+    // Bun exposes no SQLite main-file fd. Isolate the synchronous open before
+    // any query can open sidecars. Never guess if the descriptor is ambiguous.
+    const before = pin ? new Set(regularDescriptors()) : undefined;
+    this.db = new Database(filename, { create: false, readwrite: true, strict: true });
     try {
+      if (before) {
+        const opened = regularDescriptors().filter((fd) => !before.has(fd));
+        if (opened.length !== 1) throw new Error("Ambiguous preparation database identity");
+        this.backingFd = opened[0]!;
+      }
       this.verifyBacking();
       this.db.exec("PRAGMA busy_timeout=1000; PRAGMA synchronous=FULL; BEGIN IMMEDIATE");
       const id = this.db.query<{ application_id: number }, []>("PRAGMA application_id").get()!.application_id;
@@ -159,7 +183,8 @@ export class HostPreparationPermits {
   }
   private verifyBacking(): void {
     if (!this.pin) return;
-    const actual = lstatSync(this.db.filename, { bigint: true });
+    if (this.backingFd === undefined) throw new Error("Missing preparation database identity");
+    const actual = fstatSync(this.backingFd, { bigint: true });
     // Ask the SQLite VFS whether its open handle still names this inode.
     const moved = new Int32Array([1, 0]); // Bun requires at least pointer-sized storage.
     if (

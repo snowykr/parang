@@ -400,7 +400,7 @@ const sharedWslPermits = "/mnt/wsl/parang-agent";
 export function verifyWslPermitMount(
   mountId: number,
   mountInfo: string,
-  pin: { inode: bigint; witness: string },
+  pin: { inode: bigint; witness: string; dev: bigint; mountId: number },
 ): void {
   const mount = verifyResolvedComputeMount({ resolvedPath: sharedWslPermits, mountId, mountInfo });
   const entries = mountInfo
@@ -419,7 +419,14 @@ export function verifyWslPermitMount(
     !shared(children[0]!)
   )
     throw new Error("Direct preparation requires one shared durable WSL host mount at /mnt/wsl/parang-agent");
-  if (pin.witness.trim() !== `${mount.device} ${children[0]![3]} ${pin.inode}`)
+  // Linux dev_t packs the low 8 minor bits below the 12 low major bits.
+  const major = ((pin.dev >> 8n) & 0xfffn) | ((pin.dev >> 32n) & 0xfffff000n);
+  const minor = (pin.dev & 0xffn) | ((pin.dev >> 12n) & 0xffffff00n);
+  if (
+    pin.mountId !== mountId ||
+    `${major}:${minor}` !== mount.device ||
+    pin.witness.trim() !== `${mount.device} ${children[0]![3]} ${pin.inode}`
+  )
     throw new Error("Preparation database does not match Windows host pin");
 }
 
@@ -450,11 +457,22 @@ export async function hostPreparationPermitPath(): Promise<{ path: string; pin?:
         mountPath(drive[1] ?? "") !== "C:\\"
       )
         throw new Error("Expected the Windows host pin on the system drive");
-      const db = await lstat(database, { bigint: true });
-      if (!db.isFile() || db.dev !== (await lstat(path, { bigint: true })).dev)
-        throw new Error("Invalid Windows host permit database");
-      verifyWslPermitMount(mount.mountId, info, { inode: db.ino, witness: await witness.readFile("utf8") });
-      return { path: database, pin: { dev: db.dev, ino: db.ino } };
+      const handle = await open(database, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      try {
+        const db = await handle.stat({ bigint: true });
+        const fdInfo = await readFile(`/proc/self/fdinfo/${handle.fd}`, "utf8");
+        const mountId = Number(/^mnt_id:\s+(\d+)$/mu.exec(fdInfo)?.[1]);
+        if (!db.isFile() || db.nlink !== 1n) throw new Error("Invalid Windows host permit database");
+        verifyWslPermitMount(mount.mountId, info, {
+          mountId,
+          dev: db.dev,
+          inode: db.ino,
+          witness: await witness.readFile("utf8"),
+        });
+        return { path: database, pin: { dev: db.dev, ino: db.ino } };
+      } finally {
+        await handle.close();
+      }
     } finally {
       await witness.close();
     }
