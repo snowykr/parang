@@ -130,16 +130,14 @@ export function syncChangelog(input: {
 
 /**
  * Lines of develop's changelog that a sync neither keeps nor has from the release's source, each as
- * often as it is missing. The released section itself says nothing about what was kept.
+ * often as it is missing. A released section that the sync adds says nothing about what was kept.
  */
 export function droppedLines(develop: string, source: string, sync: string, version: string): string[] {
-  const others = (changelog: string) => {
-    const lines = changelog.split("\n");
-    const section = findSection(lines, version);
-    return section === undefined ? lines : [...lines.slice(0, section.start), ...lines.slice(section.end)];
-  };
-  const known = [...others(sync), ...(changelogSection(source, "Unreleased") ?? "").split("\n")];
-  return others(develop).filter((line) => {
+  const synced = sync.split("\n");
+  const added = changelogSection(develop, version) === undefined ? findSection(synced, version) : undefined;
+  if (added !== undefined) synced.splice(added.start, added.end - added.start);
+  const known = [...synced, ...(changelogSection(source, "Unreleased") ?? "").split("\n")];
+  return develop.split("\n").filter((line) => {
     if (!hasEntries(line)) return false;
     const found = known.indexOf(line);
     if (found !== -1) known.splice(found, 1);
