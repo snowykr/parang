@@ -373,9 +373,28 @@ test(
     r.passGates(pull.number, { verdict: "CHANGES REQUESTED" });
     expect(ok(r.release("promote", "0.2.0")).stdout).toContain("action_required Parang review: CHANGES REQUESTED");
     r.passGates(pull.number, { gitGuardian: "neutral" });
+    const say = (login: string, body: string) =>
+      r.update((state) => {
+        state.pullComments[pull.number] = [...(state.pullComments[pull.number] ?? []), { login, body }];
+      });
+    say("stranger", `${candidate} was not scanned.`);
+    say("fixture", "An earlier head was not scanned.");
+    const undisclosed = ok(r.release("promote", "0.2.0")).stdout;
+    expect(undisclosed).toContain("action_required GitGuardian Security Checks: neutral, NOT scanned");
+    expect(undisclosed).not.toContain("gh pr merge");
+    // The command it prints is what it waits for.
+    say("fixture", new RegExp(`gh pr comment ${pull.number} .*--body '([^']+)'`).exec(undisclosed)![1]!);
+
+    // Withdrawing the only approval takes the gate back.
+    const dismiss = (state: string) =>
+      r.update((current) => {
+        for (const review of current.reviews[pull.number]!) if (review.body.includes("APPROVED")) review.state = state;
+      });
+    dismiss("DISMISSED");
+    expect(ok(r.release("promote", "0.2.0")).stdout).not.toContain("gh pr merge");
+    dismiss("COMMENTED");
     const ready = ok(r.release("promote", "0.2.0")).stdout;
-    expect(ready).toContain("NOT scanned");
-    expect(ready).toContain(`gh pr comment ${pull.number}`);
+    expect(ready).toContain("neutral, NOT scanned, disclosed on the pull request");
     expect(ready).toContain(
       `gh pr merge ${pull.number} --repo fixture/parang --squash --match-head-commit ${candidate} --subject 'Release 0.2.0 (#${pull.number})'`,
     );
@@ -492,17 +511,36 @@ test(
     r.remote("tag", "-a", "v0.2.0", "-m", "parang v0.2.0", commit);
     r.local("fetch", "-q", "origin", "--tags");
     r.local("checkout", "-q", "develop");
-    r.local("merge", "-q", "--no-ff", "--no-commit", "v0.2.0");
-    r.write({ "src/smuggled.ts": "\n" });
-    r.local("add", "-A");
-    r.local("commit", "-q", "-m", "chore: sync main after 0.2.0");
-    r.local("push", "-q", "origin", "develop");
-    refused(r.release("promote", "0.3.0"), `main moved to ${commit} after release/0.3.0 was prepared`);
+    const before = r.local("rev-parse", "develop");
+    const sync = (edit: () => void) => {
+      r.local("reset", "-q", "--hard", before);
+      r.local("merge", "-q", "--no-ff", "--no-commit", "v0.2.0");
+      edit();
+      r.local("add", "-A");
+      r.local("commit", "-q", "-m", "chore: sync main after 0.2.0");
+      r.local("push", "-q", "--force", "origin", "develop");
+    };
+    const replace = (path: string, from: string, to: string) => () => {
+      const text = readFileSync(join(r.clone, path), "utf8");
+      expect(text).toContain(from);
+      r.write({ [path]: text.replace(from, to) });
+    };
+    sync(() => undefined);
+    for (const command of ["promote", "prepare"])
+      refused(r.release(command, "0.3.0"), `main moved to ${commit} after release/0.3.0 was prepared`);
     r.local("branch", "-D", "release/0.3.0");
-    refused(
-      r.release("prepare", "0.3.0", ...inputs(r)),
-      `no reviewedCommits entry for ${r.local("rev-parse", "develop")} "chore: sync main after 0.2.0"`,
-    );
+    expect(ok(r.release("prepare", "0.3.0", "--dry-run")).stdout).not.toContain("sync main");
+    for (const edit of [
+      () => r.write({ "src/smuggled.ts": "\n" }),
+      replace("package.json", '"version"', '"sideEffects": true, "version"'),
+      replace("releases/0.2.0.json", "No migration", "A migration"),
+    ]) {
+      sync(edit);
+      refused(
+        r.release("prepare", "0.3.0", ...inputs(r)),
+        `no reviewedCommits entry for ${r.local("rev-parse", "develop")} "chore: sync main after 0.2.0"`,
+      );
+    }
   },
   timeout,
 );
@@ -513,6 +551,24 @@ test(
     const r = create();
     for (const line of ["## Highlights", "[docs]: https://example.invalid"])
       refused(r.release("prepare", "0.2.0", ...inputs(r, {}, `- A fix.\n\n${line}\n`)), JSON.stringify(line));
+  },
+  timeout,
+);
+
+test(
+  "an issue named only on the pull request, and not in its squash message, has to be decided too",
+  () => {
+    const r = create();
+    for (const number of [7, 8]) r.issue(number, `Issue ${number}`);
+    const { number } = r.land("fix: thing", "Text.", () => r.write({ "src/one.ts": "\n" }));
+    r.update((state) => {
+      const pull = state.pulls.find((entry) => entry.number === number)!;
+      pull.title = "fix: thing of #7";
+      pull.body = "Text.\n\nFor #8";
+    });
+    const listed = ok(r.release("prepare", "0.2.0", "--dry-run")).stdout;
+    expect(listed).toContain(`#7 Issue 7 (from #${number})`);
+    expect(listed).toContain(`#8 Issue 8 (from #${number})`);
   },
   timeout,
 );
