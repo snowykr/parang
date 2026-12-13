@@ -354,6 +354,9 @@ bun scripts/release.ts promote 0.5.5     # 다시 실행: 게이트 상태와, �
 # 병합 후 main 자체의 CI가 통과하면:
 bun scripts/release.ts publish 0.5.5 --dry-run
 bun scripts/release.ts publish 0.5.5     # v0.5.5 태그를 push하면 Release 워크플로가 GitHub release를 만듭니다
+# 릴리스한 커밋을 develop에 합치기: backmerge/0.5.5 브랜치를 리뷰하고 바로 그 커밋을 적용합니다.
+bun scripts/release.ts backmerge 0.5.5
+bun scripts/release.ts backmerge 0.5.5 --apply <커밋>
 ```
 
 scope 파일에는 이 릴리스가 해결하는 이슈를 적습니다. 자동으로 추정하는 것은 없습니다. 포함된 PR이 언급한 이슈는 모두 `resolved`(`kind`는 `fix` 또는 `change`)나 이유를 적은 `related`에 있어야 하고, 직접 커밋과 revert는 각각 `reviewedCommits`에 메모가 필요합니다. `compatibility`에는 마이그레이션과 controller/worker 호환 조건을 적습니다.
@@ -384,7 +387,9 @@ scope 파일에는 이 릴리스가 해결하는 이슈를 적습니다. 자동�
 
 이미 닫힌 이슈는 건너뜁니다. `release-hold` 라벨이 있거나, 승격 병합 후에 다시 열렸거나, 그 뒤 `develop`에서 해당 PR이 revert된 이슈는 직접 판단하도록 열어 둡니다. `issues X.Y.Z --dry-run`은 대상과 정확한 문구를 출력합니다. 릴리스했다고 해서 배포됐다는 뜻은 아닙니다.
 
-게시한 뒤에는 병합 커밋으로 `main`을 `develop`에 합치세요. 다음 `prepare`에 필요합니다. `--dry-run`은 가져온 객체까지 포함해 아무것도 쓰지 않습니다. 종료 코드: `0` 완료, `1` 거부(변경 없음), `2` 사용법 오류, `3` 도중 실패(마무리 방법을 메시지에 출력), `4` git 또는 GitHub를 읽을 수 없음.
+`backmerge`는 현재의 `main`이 아니라 릴리스한 커밋을 `backmerge/X.Y.Z` 브랜치에서 지금의 `develop`에 병합합니다. 버전, 릴리스한 `CHANGELOG.md` 섹션, 매니페스트만 바꾸고, 새 `[Unreleased]` 항목을 포함해 그 사이 `develop`에 들어온 작업은 모두 유지합니다. PR은 리뷰만 하고 버튼으로 병합하지 마세요. squash하면 다음 `prepare`에 필요한 조상 관계가 사라집니다. `--apply <커밋>`은 그 커밋, 또는 `main`에 있는 동일한 릴리스 트리의 CI가 통과했을 때 리뷰한 커밋으로 `develop`을 fast-forward합니다. `develop`이 움직였으면 `backmerge`를 다시 실행하고 새 커밋을 리뷰하세요. sync가 빠지면 다음 `prepare`만 막히고, 이미 게시한 릴리스에는 영향이 없습니다.
+
+`--dry-run`은 가져온 객체까지 포함해 아무것도 쓰지 않습니다. 종료 코드: `0` 완료, `1` 거부(변경 없음), `2` 사용법 오류, `3` 도중 실패(마무리 방법을 메시지에 출력), `4` git 또는 GitHub를 읽을 수 없음.
 
 ## 개발
 
