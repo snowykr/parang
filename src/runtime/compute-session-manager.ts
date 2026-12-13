@@ -424,14 +424,16 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         // Disabled environments may need a single bounded journal recovery at
         // startup. Never reconnect them for scheduling or poll historical rows forever.
         const existing = this.sessions.get(currentKey);
+        if (existing) {
+          // The current key confirms the saved transport still matches. Write any
+          // waiting contact before this pass can remove the session.
+          existing.environment = environment;
+          this.flushPeerContact(existing);
+        }
         if (
           existing?.replayUntil !== undefined &&
           performance.now() >= existing.replayUntil + (existing.pendingReplayWrites ? this.responseTimeoutMs : 0)
         ) {
-          // The current key confirms the saved transport still matches. Retry the
-          // original receipt once before expiry can remove this session.
-          existing.environment = environment;
-          this.flushPeerContact(existing);
           delete existing.replayAttemptsLeft;
           delete existing.replayUntil;
         }
@@ -527,7 +529,6 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           session.hello?.presets.includes(this.preset)
         )
           delete session.admissionIncompatibility;
-        this.flushPeerContact(session);
         // The coordinator can maintain its own admission decision, but this is not peer contact.
         if (session.admissionBlock) {
           this.options.store.renewAdmissionBlock(

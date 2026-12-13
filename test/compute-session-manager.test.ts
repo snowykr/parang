@@ -3623,6 +3623,30 @@ test("contact waiting on a busy writer survives a revision edit during the next 
   }
 });
 
+test("disabling a worker keeps the contact that was still waiting for a busy writer", async () => {
+  const registry = new RegistryFixture();
+  const record = registry.recordPeerContact.bind(registry);
+  let busy = true;
+  const writes = spyOn(registry, "recordPeerContact").mockImplementation((id, revision, target, at) =>
+    busy ? false : record(id, revision, target, at),
+  );
+  const f = fixture({ registry });
+  try {
+    await f.manager.poll();
+    await until(() => registry.environment.status === "ready" && writes.mock.calls.length > 0);
+    expect(registry.environment.lastContact).toBeNull();
+    const received = writes.mock.calls.at(-1)![3];
+    registry.environment = { ...registry.environment, revision: 3, enabled: false };
+    busy = false;
+    await f.manager.poll();
+    expect(f.transports[0]!.ended).toBeTrue();
+    expect(registry.environment.lastContact).toBe(received);
+  } finally {
+    await f.manager.stop();
+    writes.mockRestore();
+  }
+});
+
 test("busy target binding never prevents attachment and retries before writing contact", async () => {
   const clock = spyOn(Date, "now").mockReturnValue(1_800_000_000_000);
   const registry = new RegistryFixture();
