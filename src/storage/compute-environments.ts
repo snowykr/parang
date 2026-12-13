@@ -356,6 +356,7 @@ export class ComputeEnvironmentStore {
       effectiveWslDistribution: observed?.effective_wsl_distribution ?? null,
     };
     const identity = executionConfigurationIdentity(configuration);
+    const transportIdentity = computeEnvironmentConfigurationIdentity(configuration);
     // Revision changes include label/limits/priority edits, which must not
     // drain an unchanged executor. Compare immutable execution identity, not
     // the revision or JSON object insertion order, while counting every slot.
@@ -365,12 +366,13 @@ export class ComputeEnvironmentStore {
        UNION ALL SELECT configuration_json FROM remote_worktree_custody WHERE environment_id=? AND state<>'RECLAIMED'`,
       )
       .all(row.id, row.id)
-      .some(
-        (reservation) =>
-          executionConfigurationIdentity(
-            JSON.parse(reservation.configuration_json) as ComputeEnvironmentConfiguration,
-          ) !== identity,
-      );
+      .some((reservation) => {
+        const retained = JSON.parse(reservation.configuration_json) as ComputeEnvironmentConfiguration;
+        if (computeEnvironmentConfigurationIdentity(retained) !== transportIdentity) return true;
+        // Unknown mode in a non-ready report is not evidence of a mode change.
+        if (!fresh || observed.status !== "ready") return false;
+        return executionConfigurationIdentity(retained) !== identity;
+      });
     const candidate = this.database.sqlite
       .query<{ public_key: string; fingerprint: string }, [string, number]>(
         "SELECT public_key,fingerprint FROM compute_environment_host_key_candidates WHERE environment_id=? AND configuration_revision=?",
@@ -628,6 +630,23 @@ export class ComputeEnvironmentStore {
           .query(`UPDATE compute_environment_observations SET configuration_revision=?,
         status='blocked',ready=0,reconciled=0,diagnostic=?,expires_at=?,coordinator_block=1 WHERE environment_id=?`)
           .run(revision, diagnostic, expiresAt, id).changes === 1
+      );
+    });
+  }
+  /** Publish the observation and its coordinator ownership as one atomic write. */
+  recordAdmissionBlock(
+    id: string,
+    configuration: ComputeEnvironmentConfiguration,
+    observation: ComputeEnvironmentObservation,
+  ): boolean {
+    return this.database.transaction(() => {
+      this.recordObservation(id, observation);
+      return this.renewAdmissionBlock(
+        id,
+        observation.configurationRevision,
+        configuration,
+        observation.diagnostic!,
+        observation.expiresAt,
       );
     });
   }

@@ -17,7 +17,11 @@ import {
   computeRuntimeDigest,
 } from "../src/runtime/compute-agent-channel.js";
 import { ComputeSessionManager, type ComputeSessionManagerOptions } from "../src/runtime/compute-session-manager.js";
-import { ComputeSshPrerequisiteError, type ComputeSshSession } from "../src/runtime/compute-ssh.js";
+import {
+  ComputeSshHostKeyError,
+  ComputeSshPrerequisiteError,
+  type ComputeSshSession,
+} from "../src/runtime/compute-ssh.js";
 import type { ComputeLanding } from "../src/runtime/compute-wsl.js";
 import { UndrainedCommandError } from "../src/runtime/native-child-process.js";
 import {
@@ -162,6 +166,9 @@ class RegistryFixture {
       };
     }
     return true;
+  }
+  recordAdmissionBlock(id: string, _configuration: unknown, observation: ComputeEnvironmentObservation) {
+    return this.recordObservation(id, observation);
   }
   completeAdmissionBlockProbe(
     id: string,
@@ -3220,6 +3227,33 @@ test("a superseded probe failure cannot complete the newer request or clear its 
   }
 });
 
+test("authorization write failure cannot complete a superseding probe", async () => {
+  const f = await runningAttempt({}, true);
+  const transport = f.transports[0]!;
+  const start = transport.messages.find((message) => message.type === "start")!;
+  f.registry.probes = [
+    {
+      environmentId: "remote",
+      configurationRevision: 2,
+      generation: 2,
+      kind: "retry",
+      requestedAt: new Date().toISOString(),
+    },
+  ];
+  transport.failWrites = true;
+  transport.emit({
+    version: 1,
+    type: "heartbeat",
+    attemptId: "attempt",
+    descriptorDigest: start.descriptorDigest,
+    agentIncarnation: "incarnation",
+    supervisorSequence: 1,
+    authorizationRemainingMs: 1000,
+  });
+  await until(() => transport.ended);
+  expect(f.registry.probes.map((probe) => probe.generation)).toEqual([2]);
+});
+
 test("a superseded successful reconciliation cannot clear the block or complete a newer probe", async () => {
   const failure = new ComputeSshPrerequisiteError("/usr/bin/ssh", new Error("private"));
   let calls = 0;
@@ -3307,6 +3341,34 @@ test.each(["eof", "late hello"] as const)("superseded probe %s cannot complete i
   } finally {
     await f.manager.stop();
   }
+});
+
+test("pinned landing preflight rejection replaces the prerequisite reason without changing the pin", async () => {
+  const failure = new ComputeSshPrerequisiteError("/usr/bin/ssh", new Error("private"));
+  let attempts = 0;
+  const f = fixture({
+    options: {
+      probeLanding: async () => {
+        if (++attempts === 1) throw failure;
+        throw new ComputeSshHostKeyError();
+      },
+    },
+  });
+  const pin = f.registry.environment.pinnedHostKey;
+  await f.manager.poll();
+  await until(() => f.registry.environment.status === "blocked");
+  f.registry.probes.push({
+    environmentId: "remote",
+    configurationRevision: 2,
+    generation: 1,
+    kind: "retry",
+    requestedAt: new Date().toISOString(),
+  });
+  await f.manager.poll();
+  await until(() => f.registry.probes.length === 0);
+  expect(f.registry.observations.at(-1)?.diagnostic).toContain("host key changed");
+  expect(f.registry.environment.pinnedHostKey).toEqual(pin);
+  expect(f.registry.environment.onlineLanes).toBe(0);
 });
 
 test("a pinned host key rejection replaces a prerequisite block without changing the pin", async () => {
@@ -4717,6 +4779,8 @@ function seedAcceptedRelease(database: ParangDatabase, unknownAgent = false) {
 test("latched block does not prevent reconnect for held custody after reservation release", async () => {
   const database = new ParangDatabase(":memory:");
   const { repositories, custody, message } = seedAcceptedRelease(database);
+  database.sqlite.exec(`UPDATE compute_environment_reservations SET configuration_json=json_set(configuration_json,'$.effectiveExecutionMode','native');
+    UPDATE remote_worktree_custody SET configuration_json=json_set(configuration_json,'$.effectiveExecutionMode','native')`);
   const failure = new ComputeSshPrerequisiteError("/usr/bin/ssh", new Error("private"));
   let attempts = 0;
   const transports: TransportFixture[] = [];
