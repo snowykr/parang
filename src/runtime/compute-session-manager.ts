@@ -940,6 +940,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
               latched.diagnostic,
               recorded.expiresAt,
               latched.heartbeatAt,
+              recorded.peerTarget,
             )
           : this.options.store.completeProbe(session.environment.id, probeGeneration, recorded);
       if (recordedSuccessfully) delete session.capabilityProbe;
@@ -2751,7 +2752,9 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     if (session.blocked) status = "blocked";
     // A held local writer blocks admission, not authenticated custody transport.
     session.blocked ||= status === "blocked" && !(sourceHeld && sourceDrainFailure);
+    const previousBlock = session.admissionBlock;
     if (
+      !staleProbe &&
       session.blocked &&
       (!session.admissionBlock ||
         reason === "agent_incompatible" ||
@@ -2760,12 +2763,21 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     ) {
       session.admissionBlock = { diagnostic, heartbeatAt: new Date().toISOString() };
     }
-    this.observe(
+    const published = this.observe(
       session,
       status === "offline" && session.admissionQuarantined ? "blocked" : status,
       diagnostic,
       probeGeneration,
     );
+    // A successor may arrive between the generation check and the store CAS.
+    // Never renew a losing probe's reason from the next poll.
+    if (!published && probeGeneration != null) {
+      if (previousBlock) session.admissionBlock = previousBlock;
+      else {
+        delete session.admissionBlock;
+        session.blocked = false;
+      }
+    }
     for (const reservation of this.reservations(session)) {
       this.unresolve(reservation);
       const task = this.attempts.get(reservation.claimToken);

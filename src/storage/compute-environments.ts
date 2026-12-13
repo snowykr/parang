@@ -701,6 +701,7 @@ export class ComputeEnvironmentStore {
     diagnostic: string,
     expiresAt: string,
     observedAt: string,
+    peerTarget?: string,
   ): boolean {
     return this.database.transaction(() => {
       const row = this.row(id);
@@ -712,16 +713,18 @@ export class ComputeEnvironmentStore {
       };
       if (computeEnvironmentConfigurationIdentity(current) !== computeEnvironmentConfigurationIdentity(configuration))
         return false;
-      // Preserve the latest actual observation's identity and contact, even if a
-      // retry displaced the display decision while this coordinator was paused.
+      // Preserve the latest actual observation's identity and same-target contact,
+      // even if a retry displaced the display decision while this coordinator was paused.
       return (
         this.database.sqlite
           .query(`INSERT INTO compute_environment_observations
-          (environment_id,configuration_revision,agent_incarnation,status,ready,compatible,reconciled,heartbeat_at,expires_at,diagnostic,coordinator_block)
-          VALUES (?,?,'unverified','blocked',0,0,0,?,?,?,1)
+          (environment_id,configuration_revision,agent_incarnation,status,ready,compatible,reconciled,heartbeat_at,expires_at,diagnostic,coordinator_block,peer_target)
+          VALUES (?,?,'unverified','blocked',0,0,0,?,?,?,1,?)
           ON CONFLICT(environment_id) DO UPDATE SET configuration_revision=excluded.configuration_revision,
-          status='blocked',ready=0,reconciled=0,diagnostic=excluded.diagnostic,expires_at=excluded.expires_at,coordinator_block=1`)
-          .run(id, revision, observedAt, expiresAt, diagnostic).changes === 1
+          status='blocked',ready=0,reconciled=0,diagnostic=excluded.diagnostic,expires_at=excluded.expires_at,coordinator_block=1,
+          peer_contact_at=CASE WHEN excluded.peer_target IS NULL OR excluded.peer_target IS compute_environment_observations.peer_target THEN compute_environment_observations.peer_contact_at ELSE NULL END,
+          peer_target=coalesce(excluded.peer_target,compute_environment_observations.peer_target)`)
+          .run(id, revision, observedAt, expiresAt, diagnostic, peerTarget ?? null).changes === 1
       );
     });
   }
@@ -740,6 +743,7 @@ export class ComputeEnvironmentStore {
         observation.diagnostic!,
         observation.expiresAt,
         observation.heartbeatAt,
+        observation.peerTarget,
       );
     });
   }
@@ -822,13 +826,17 @@ export class ComputeEnvironmentStore {
     diagnostic: string,
     expiresAt: string,
     observedAt: string,
+    peerTarget?: string,
   ): boolean {
     return this.database.transaction(() => {
       const request = this.pendingProbes().find(
         (probe) =>
           probe.environmentId === id && probe.configurationRevision === revision && probe.generation === generation,
       );
-      if (!request || !this.renewAdmissionBlock(id, revision, configuration, diagnostic, expiresAt, observedAt))
+      if (
+        !request ||
+        !this.renewAdmissionBlock(id, revision, configuration, diagnostic, expiresAt, observedAt, peerTarget)
+      )
         return false;
       return (
         this.database.sqlite
