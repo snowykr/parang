@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { developRange, pinRelease } from "./candidate.js";
+import { developRange, pinRelease, referencedNumbers } from "./candidate.js";
 import { DisposableRepository, type Result } from "./disposable.js";
 import { Refusal } from "./errors.js";
 import type { Git, RemoteRefs } from "./git.js";
@@ -43,7 +43,8 @@ function copy(
     previousSource: pins.previous.source,
   });
   const numbers = new Set(issues);
-  for (const { message } of range) for (const match of message.matchAll(/#(\d+)\b/g)) numbers.add(Number(match[1]));
+  for (const { message } of range)
+    for (const number of referencedNumbers(message, github.repository)) numbers.add(number);
   const pulls = range.flatMap(({ commit }) => github.pullRequestsOfCommit(commit));
   const titles = [...numbers].flatMap((number) => {
     const issue = github.issue(number);
