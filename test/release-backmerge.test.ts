@@ -249,10 +249,31 @@ test(
     r.local("push", "-q", "-f", "origin", `${unrelated}:refs/heads/backmerge/0.2.0`);
     refused(r.release("backmerge", "0.2.0"), "does not contain v0.2.0");
     const merged = push(resolved);
-    ok(r.release("backmerge", "0.2.0"));
+    expect(ok(r.release("backmerge", "0.2.0")).stdout).toContain(
+      "leaves out these lines of develop's CHANGELOG.md:\n- One, reworded.\n\n",
+    );
     r.passGates(pullOf(r)[0]!.number);
     ok(r.release("backmerge", "0.2.0", "--apply", merged));
     expect(develop(r)).toBe(merged);
+  },
+  timeout,
+);
+
+test(
+  "a merge by hand that loses a later changelog entry is not a sync, also when its tree was tested on main",
+  () => {
+    const { r, commit } = create((r) =>
+      r.land("docs: later entry", "Text.", () =>
+        r.write({ "CHANGELOG.md": changelog(r).replace("- One.\n", "- One.\n- Two.\n") }),
+      ),
+    );
+    const before = develop(r);
+    const lossy = r.remote("commit-tree", `${commit}^{tree}`, "-p", before, "-p", commit, "-m", "By hand");
+    r.remote("update-ref", "refs/heads/backmerge/0.2.0", lossy);
+    const problem = "does not keep the rest of develop's CHANGELOG.md";
+    refused(r.release("backmerge", "0.2.0"), problem);
+    refused(r.release("backmerge", "0.2.0", "--apply", lossy), problem);
+    expect(develop(r)).toBe(before);
   },
   timeout,
 );
@@ -306,6 +327,9 @@ test("syncChangelog keeps develop's own edits elsewhere and drops groups that th
       develop: text("\n### Added\n\n- New\n- A\n  wrapped\n\n### Fixed\n\n- B\n\n### Removed\n\n- C\n", "Typo fixed."),
     }),
   ).toBe(released("\n### Added\n\n- New\n\n### Removed\n\n- C\n", "Typo fixed."));
+  expect(syncChangelog({ ...input, source: text("\n- A\n"), develop: text("\n- A revised\n- A\n") })).toBe(
+    released("\n- A revised\n"),
+  );
   expect(syncChangelog({ ...input, source: text(""), develop: text("\n- Only later\n") })).toBe(
     released("\n- Only later\n"),
   );
