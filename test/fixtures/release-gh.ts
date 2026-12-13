@@ -30,6 +30,15 @@ export interface FakeGitHubState {
     jobs: { name: string; status: string; conclusion: string | null }[];
   }[];
   closing: Record<number, number[]>;
+  releases: {
+    id: number;
+    tag: string;
+    title: string;
+    body: string;
+    draft: boolean;
+    prerelease: boolean;
+    latest: boolean;
+  }[];
   /** Fails matching calls. `lost` performs the write first, as when only the response is lost. */
   failures: { match: string; stderr: string; lost?: boolean; times: number }[];
 }
@@ -53,6 +62,20 @@ function pullJson(state: FakeGitHubState, pull: FakeGitHubState["pulls"][number]
     merge_commit_sha: pull.mergeCommit,
     base: { ref: pull.base },
     head: { ref: pull.headRef, sha: pull.headSha, repo: { full_name: state.repository } },
+  };
+}
+
+function releaseJson(state: FakeGitHubState, release: FakeGitHubState["releases"][number]) {
+  return {
+    id: release.id,
+    tag_name: release.tag,
+    name: release.title,
+    // GitHub stores what a browser edit sends with CRLF.
+    body: release.body.replaceAll("\n", "\r\n"),
+    html_url: `https://github.test/${state.repository}/releases/tag/${release.tag}`,
+    draft: release.draft,
+    prerelease: release.prerelease,
+    published_at: release.draft ? null : "2026-12-13T00:00:00Z",
   };
 }
 
@@ -87,7 +110,27 @@ function answer(state: FakeGitHubState, method: string, path: string, body: any)
     state.pulls.push(pull);
     return pullJson(state, pull);
   }
+  if (method === "POST" && route === "releases") {
+    if (state.releases.some((release) => release.tag === body.tag_name && !release.draft))
+      throw new Reject("HTTP 422: Validation Failed (already_exists)");
+    if (git(state.origin, "for-each-ref", `refs/tags/${body.tag_name}`) === "")
+      throw new Error("the release would have created its own tag");
+    const latest = body.make_latest === "true";
+    if (latest) for (const release of state.releases) release.latest = false;
+    const { tag_name: tag, name: title, draft, prerelease } = body;
+    const release = { id: 9000 + state.releases.length, tag, title, body: body.body, draft, prerelease, latest };
+    state.releases.push(release);
+    return releaseJson(state, release);
+  }
   if (method !== "GET") throw new Reject(`HTTP 405: ${method} ${route}`);
+  if (route === "releases") return state.releases.map((release) => releaseJson(state, release));
+  if (route === "releases/latest" || route.startsWith("releases/tags/")) {
+    const release = state.releases.find((entry) =>
+      route === "releases/latest" ? entry.latest : entry.tag === route.slice("releases/tags/".length) && !entry.draft,
+    );
+    if (release === undefined) throw new Reject("HTTP 404");
+    return releaseJson(state, release);
+  }
   if (route === "pulls") {
     const head = query.get("head")?.split(":")[1];
     return state.pulls

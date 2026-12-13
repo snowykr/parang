@@ -12,12 +12,13 @@ import {
 } from "./candidate.js";
 import { changelogSection, hasEntries } from "./changelog.js";
 import { PartialFailure, Refusal } from "./errors.js";
-import { type Gate, promotionGates } from "./gates.js";
-import { Git, type RemoteRefs } from "./git.js";
-import { GitHub, type PullRequest, repositoryName } from "./github.js";
+import { describeGates, promotionGates } from "./gates.js";
+import type { Git, RemoteRefs } from "./git.js";
+import type { GitHub, PullRequest } from "./github.js";
 import { parseScope } from "./manifest.js";
 import { findPromotion } from "./promoted.js";
 import { candidateMessage, promotionBody, promotionTitle, refuseClosingWords, squashMessage } from "./render.js";
+import { withRepository } from "./repository.js";
 
 export interface PrepareOptions {
   readonly version: string;
@@ -42,20 +43,6 @@ function readInput(path: string): string {
 
 function show(command: readonly string[]): string {
   return command.map((part) => (/^[\w./:=@+-]+$/.test(part) ? part : `'${part.replaceAll("'", "'\\''")}'`)).join(" ");
-}
-
-/** Runs `action` on the current repository; a scratch repository keeps nothing. */
-export function withRepository<T>(scratch: boolean, action: (git: Git, github: GitHub, refs: RemoteRefs) => T): T {
-  const git = Git.open(process.cwd(), { scratch });
-  try {
-    git.requireCleanTree();
-    const refs = git.remoteRefs();
-    const manifest = git.file("HEAD", "package.json");
-    if (manifest === undefined) throw new Refusal("HEAD has no package.json");
-    return action(git, new GitHub(repositoryName(manifest), git.root), refs);
-  } finally {
-    git.close();
-  }
 }
 
 /** The candidate on the local or the remote release branch; both must be the same commit. */
@@ -172,15 +159,6 @@ Next: review and qualify exactly this commit, then
   bun scripts/release.ts promote ${version} --dry-run
   bun scripts/release.ts promote ${version}`);
   });
-}
-
-export function describeGates(gates: readonly Gate[]): string {
-  return gates
-    .map(
-      (gate) =>
-        `  ${gate.state.padEnd(15)} ${gate.name}: ${gate.detail}${gate.url === undefined ? "" : `  ${gate.url}`}`,
-    )
-    .join("\n");
 }
 
 /** The promotion pull request of a candidate, or undefined before there is one. */

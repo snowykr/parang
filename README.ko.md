@@ -351,9 +351,9 @@ bun scripts/release.ts prepare 0.5.5 --scope ~/release/scope.json --notes ~/rele
 bun scripts/release.ts promote 0.5.5 --dry-run
 bun scripts/release.ts promote 0.5.5
 bun scripts/release.ts promote 0.5.5     # 다시 실행: 게이트 상태와, 모두 충족되면 정확한 병합 명령
-# 병합 후 origin/main과 같은 main에서:
-bun scripts/release.ts publish --dry-run
-bun scripts/release.ts publish           # vX.Y.Z 태그 생성·push, GitHub release 생성
+# 병합 후 main 자체의 CI가 통과하면:
+bun scripts/release.ts publish 0.5.5 --dry-run
+bun scripts/release.ts publish 0.5.5     # v0.5.5 태그를 push하면 Release 워크플로가 GitHub release를 만듭니다
 ```
 
 scope 파일에는 이 릴리스가 해결하는 이슈를 적습니다. 자동으로 추정하는 것은 없습니다. 포함된 PR이 언급한 이슈는 모두 `resolved`(`kind`는 `fix` 또는 `change`)나 이유를 적은 `related`에 있어야 하고, 직접 커밋과 revert는 각각 `reviewedCommits`에 메모가 필요합니다. `compatibility`에는 마이그레이션과 controller/worker 호환 조건을 적습니다.
@@ -371,7 +371,7 @@ scope 파일에는 이 릴리스가 해결하는 이슈를 적습니다. 자동�
 
 `promote`는 후보가 가리키는 `develop` 커밋에서 후보를 다시 만들어 비교하고, 다른 차이가 있으면 거부합니다. 브랜치를 push하고 PR을 열 뿐 병합하지 않습니다. PR 실행의 `Check`, `Test`, `Test (arm64)`, GitGuardian, 그리고 바로 그 head에 대한 Parang의 `APPROVED`가 모두 있어야 병합 명령이 나옵니다. GitGuardian의 `neutral`은 검사하지 않았다는 뜻이며, 이를 알리는 댓글 명령이 함께 출력됩니다. PR은 이슈를 `Refs #123`으로 참조합니다. `main`으로 가는 PR에 닫기 키워드가 있으면 릴리스 전에 이슈가 닫히기 때문입니다. `promote`는 닫기 키워드와 손으로 연결한 이슈를 모두 거부합니다. `main`이 움직였으면 다시 준비하세요.
 
-`publish`는 `main`이 깨끗하고 `origin/main`과 같으며, 버전이 최신 태그보다 새롭고, 태그가 로컬과 origin 어디에도 없으며, `CHANGELOG.md`에 그 버전 섹션이 있을 때만 진행합니다. 그 섹션이 릴리스 노트가 됩니다. 게시한 뒤에는 병합 커밋으로 `main`을 `develop`에 합치세요. 다음 `prepare`에 필요합니다. `--dry-run`은 가져온 객체까지 포함해 아무것도 쓰지 않습니다. 종료 코드: `0` 완료, `1` 거부(변경 없음), `2` 사용법 오류, `3` 도중 실패(마무리 방법을 메시지에 출력), `4` git 또는 GitHub를 읽을 수 없음.
+`publish`는 병합된 승격 PR을 GitHub에서 찾으므로 릴리스 브랜치나 `main` 체크아웃이 필요 없습니다. `main`의 커밋이 고정된 부모와 후보의 트리를 그대로 가지는지, 승격 게이트가 여전히 충족되는지 확인하고, 그 커밋에 대한 `main` push의 `CI` 성공을 요구합니다. 새 태그는 `main`의 끝 커밋에만 만듭니다. push된 annotated tag가 유일한 게시 주체인 `Release` 워크플로를 시작합니다. 워크플로는 모든 검사를 반복하고, `CHANGELOG.md`의 해당 버전 섹션으로 GitHub release를 만든 뒤 다시 읽어 확인합니다. 이미 있는 태그와 release는 옮기거나 바꾸지 않으며, 두 단계 모두 반복해도 안전합니다. 복구하거나 게시 없이 예행연습하려면 `main`에서 정확한 버전으로 워크플로를 시작하세요([Releases](docs/rollout-runbook.md#releases)). 게시한 뒤에는 병합 커밋으로 `main`을 `develop`에 합치세요. 다음 `prepare`에 필요합니다. `--dry-run`은 가져온 객체까지 포함해 아무것도 쓰지 않습니다. 종료 코드: `0` 완료, `1` 거부(변경 없음), `2` 사용법 오류, `3` 도중 실패(마무리 방법을 메시지에 출력), `4` git 또는 GitHub를 읽을 수 없음.
 
 ## 개발
 

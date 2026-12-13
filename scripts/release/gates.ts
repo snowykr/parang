@@ -79,3 +79,12 @@ export function promotionGates(github: GitHub, pull: PullRequest): Gate[] {
     parangGate(github.owner, github.reviews(pull.number), pull.headSha),
   ];
 }
+
+export function describeGates(gates: readonly Gate[]): string {
+  return gates
+    .map(
+      (gate) =>
+        `  ${gate.state.padEnd(15)} ${gate.name}: ${gate.detail}${gate.url === undefined ? "" : `  ${gate.url}`}`,
+    )
+    .join("\n");
+}

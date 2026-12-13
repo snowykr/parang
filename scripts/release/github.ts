@@ -49,6 +49,15 @@ export interface WorkflowRun {
   readonly url: string;
 }
 
+export interface GitHubRelease {
+  readonly id: number;
+  readonly tag: string;
+  readonly body: string;
+  readonly url: string;
+  readonly draft: boolean;
+  readonly prerelease: boolean;
+}
+
 type Json = Record<string, any>;
 
 function pullRequest(data: Json): PullRequest {
@@ -64,6 +73,17 @@ function pullRequest(data: Json): PullRequest {
     headRef: data.head.ref,
     headSha: data.head.sha,
     headRepository: data.head.repo?.full_name,
+  };
+}
+
+function release(data: Json): GitHubRelease {
+  return {
+    id: data.id,
+    tag: data.tag_name,
+    body: (data.body ?? "").replaceAll("\r\n", "\n"),
+    url: data.html_url,
+    draft: data.draft,
+    prerelease: data.prerelease,
   };
 }
 
@@ -181,6 +201,34 @@ export class GitHub {
     const nodes = JSON.parse(result.stdout).data?.repository?.pullRequest?.closingIssuesReferences?.nodes;
     if (!Array.isArray(nodes)) throw new Unavailable(`GitHub did not say which issues #${number} would close`);
     return nodes.map((node: { number: number }) => node.number);
+  }
+
+  /** Every release; drafts are listed only for a login that may write. */
+  releases(): GitHubRelease[] {
+    return this.list("releases").map(release);
+  }
+
+  releaseByTag(tag: string): GitHubRelease | undefined {
+    const data = this.readOptional(`releases/tags/${tag}`);
+    return data === undefined ? undefined : release(data);
+  }
+
+  latestRelease(): GitHubRelease | undefined {
+    const data = this.readOptional("releases/latest");
+    return data === undefined ? undefined : release(data);
+  }
+
+  /** The reason it failed, or undefined. A failure does not prove that nothing was created. */
+  createRelease(input: { tag: string; title: string; body: string; latest: boolean }): string | undefined {
+    const result = this.call(["--method", "POST", `repos/${this.repository}/releases`], {
+      tag_name: input.tag,
+      name: input.title,
+      body: input.body,
+      draft: false,
+      prerelease: false,
+      make_latest: input.latest ? "true" : "false",
+    });
+    return result.code === 0 ? undefined : result.stderr.trim();
   }
 
   createPullRequest(input: { head: string; base: string; title: string; body: string }): PullRequest {
