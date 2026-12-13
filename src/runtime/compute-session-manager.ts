@@ -940,6 +940,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
               latched.diagnostic,
               recorded.expiresAt,
               latched.heartbeatAt,
+              recorded.peerTarget,
             )
           : this.options.store.completeProbe(session.environment.id, probeGeneration, recorded);
       if (recordedSuccessfully) delete session.capabilityProbe;

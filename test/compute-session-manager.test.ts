@@ -196,6 +196,8 @@ class RegistryFixture {
     _configuration: unknown,
     diagnostic: string,
     expiresAt: string,
+    _observedAt: string,
+    peerTarget?: string,
   ) {
     const probe = this.probes.find(
       (row) => row.environmentId === id && row.configurationRevision === revision && row.generation === generation,
@@ -211,6 +213,7 @@ class RegistryFixture {
       reconciled: false,
       diagnostic,
       expiresAt,
+      ...(peerTarget === undefined ? {} : { peerTarget }),
     });
     this.probes = this.probes.filter((row) => row !== probe);
     return true;
@@ -3814,6 +3817,97 @@ test("real store completes one failed retry after a newer authenticated observat
     setSystemTime();
   }
 });
+
+for (const changedTarget of [true, false]) {
+  test(`busy latched retry preserves contact only for the same resolved target: changed=${changedTarget}`, async () => {
+    const root = await mkdtemp(join(tmpdir(), "parang-latched-contact-"));
+    roots.push(root);
+    const path = join(root, "controller.sqlite");
+    const database = new ParangDatabase(path);
+    const writer = new Database(path);
+    const store = new Repositories(database).computeEnvironments;
+    const remote = store.add({
+      label: "Remote",
+      connection: { host: "alias", entrypoint: "/opt/parang/bin/parang" },
+      laneLimit: 2,
+    });
+    database.sqlite
+      .query("UPDATE compute_environments SET pinned_host_key_json=? WHERE id=?")
+      .run(JSON.stringify(environments.pinnedHostKey), remote.id);
+    const failure = new ComputeSshPrerequisiteError("/usr/bin/ssh", new Error("private"));
+    let calls = 0;
+    let locked = false;
+    let bindingWasBusy = false;
+    let channel: TransportFixture | undefined;
+    const bind = store.bindPeerTarget.bind(store);
+    const binding = spyOn(store, "bindPeerTarget").mockImplementation((id, revision, target) => {
+      const result = bind(id, revision, target);
+      if (locked && !result) bindingWasBusy = true;
+      return result;
+    });
+    const f = fixture({
+      options: {
+        store,
+        resolveEndpoint: async () => {
+          if (calls === 2) {
+            writer.exec("BEGIN IMMEDIATE");
+            locked = true;
+          }
+          return { host: calls === 2 && changedTarget ? "target-b" : "target-a", user: "worker", port: 22 };
+        },
+        connect: async () => {
+          if (++calls === 1) throw failure;
+          if (calls === 2) {
+            channel = new TransportFixture(() => {});
+            queueMicrotask(() => channel!.emit({ ...hello, environmentId: remote.id }));
+            return channel;
+          }
+          writer.exec("ROLLBACK");
+          locked = false;
+          throw new Error("private transport failure");
+        },
+      },
+    });
+    try {
+      await f.manager.poll();
+      await until(() => store.get(remote.id)?.status === "blocked");
+      store.requestProbe(remote.id, remote.revision, "retry");
+      await f.manager.poll();
+      await until(() => channel?.messages.some((frame) => frame.type === "reconcile") === true);
+      await until(() => store.get(remote.id)!.lastContact !== null);
+      const contact = store.get(remote.id)!.lastContact;
+      await channel!.close();
+      await until(() => store.pendingProbes().length === 0);
+      const identity = database.sqlite
+        .query(
+          "SELECT agent_id, agent_incarnation, heartbeat_at FROM compute_environment_observations WHERE environment_id=?",
+        )
+        .get(remote.id);
+      store.requestProbe(remote.id, remote.revision, "retry");
+      await f.manager.poll();
+      await until(() => calls === 3 && store.pendingProbes().length === 0);
+      expect(bindingWasBusy).toBeTrue();
+      expect(store.get(remote.id)).toMatchObject({
+        status: "blocked",
+        diagnostic: failure.message,
+        lastContact: changedTarget ? null : contact,
+      });
+      expect(
+        database.sqlite
+          .query(
+            "SELECT agent_id, agent_incarnation, heartbeat_at FROM compute_environment_observations WHERE environment_id=?",
+          )
+          .get(remote.id),
+      ).toEqual(identity);
+    } finally {
+      if (locked) writer.exec("ROLLBACK");
+      await f.manager.stop();
+      binding.mockRestore();
+      writer.close();
+      database.close();
+    }
+  });
+}
 
 test("a superseded probe failure cannot complete the newer request or clear its block", async () => {
   const failure = new ComputeSshPrerequisiteError("/usr/bin/ssh", new Error("private"));
