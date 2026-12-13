@@ -94,6 +94,24 @@ export interface RangeCommit {
   readonly revert: boolean;
 }
 
+/** By its title, git's own sentence or the one of GitHub's Revert button, however the lines are wrapped. */
+export function isRevert(message: string): boolean {
+  return /^revert\b/i.test(message) || /\breverts\s+(commit\s+[0-9a-f]{7,}|([\w.-]+\/[\w.-]+)?#\d+)/i.test(message);
+}
+
+/** The numbers a message refers to in this repository, in every form that GitHub links. */
+export function referencedNumbers(message: string, repository: string): Set<number> {
+  const forms =
+    /https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/(?:issues|pull)\/(\d+)|([\w.-]+\/[\w.-]+)#(\d+)\b|(?<![\w&])(?:#|GH-)(\d+)\b/gi;
+  const numbers = new Set<number>();
+  for (const [, linked, linkedNumber, qualifier, qualifiedNumber, bare] of message.matchAll(forms)) {
+    const named = linked ?? qualifier;
+    if (named === undefined || named.toLowerCase() === repository.toLowerCase())
+      numbers.add(Number(linkedNumber ?? qualifiedNumber ?? bare));
+  }
+  return numbers;
+}
+
 /** develop's own commits since the previous release's source, without syncs of main. */
 export function developRange(
   git: Git,
@@ -107,13 +125,19 @@ export function developRange(
     .filter((commit) => {
       const [first, ...merged] = git.parents(commit);
       if (merged.length === 0) return true;
-      // A sync brings in only main's commits; any other merge is reviewed like a direct commit.
-      return git.text(["rev-list", "--no-merges", ...merged, `^${first}`, `^${pins.mainBase}`]) !== "";
+      // A sync brings in only main's commits and changes only release metadata. Any other merge,
+      // also one that carries an edit of its own, is reviewed like a direct commit.
+      return (
+        git.text(["rev-list", "--no-merges", ...merged, `^${first}`, `^${pins.mainBase}`]) !== "" ||
+        git
+          .changedPaths(first!, commit)
+          .some((path) => !/^(package\.json|CHANGELOG\.md|releases\/.+\.json)$/.test(path))
+      );
     })
     .map((commit) => {
       const message = git.message(commit);
       const subject = message.split("\n", 1)[0]!;
-      return { commit, subject, message, revert: /^revert\b/i.test(subject) || /This reverts commit/.test(message) };
+      return { commit, subject, message, revert: isRevert(message) };
     });
 }
 
@@ -130,9 +154,8 @@ export function inventory(github: GitHub, range: readonly RangeCommit[]): Invent
   const needsReview: Inventory["needsReview"] = [];
   const mentioned = new Map<number, Set<number>>();
   for (const { commit, subject, message, revert } of range) {
-    const merged = github
-      .pullRequestsOfCommit(commit)
-      .filter((pull) => pull.merged && pull.mergeCommit === commit && pull.base === "develop");
+    // Not by base branch: an upper layer of a stack keeps the layer below it as its base.
+    const merged = github.pullRequestsOfCommit(commit).filter((pull) => pull.merged && pull.mergeCommit === commit);
     const pull = merged.length === 1 ? merged[0]! : undefined;
     if (pull === undefined)
       needsReview.push({
@@ -144,8 +167,7 @@ export function inventory(github: GitHub, range: readonly RangeCommit[]): Invent
       pullRequests.push({ number: pull.number, title: pull.title, commit });
       if (revert) needsReview.push({ commit, subject, why: "revert" });
     }
-    for (const match of message.matchAll(/(?<![\w/#&])#(\d+)\b/g)) {
-      const number = Number(match[1]);
+    for (const number of referencedNumbers(message, github.repository)) {
       if (number === pull?.number) continue;
       const from = mentioned.get(number) ?? new Set();
       if (pull !== undefined) from.add(pull.number);
