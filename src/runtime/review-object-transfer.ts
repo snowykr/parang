@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { constants } from "node:fs";
 import { copyFile, link, lstat, mkdir, readdir, realpath, rename, rm } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 
@@ -169,6 +170,7 @@ export async function linkReviewObjectFiles(
   targetGitDir: string,
   git: ReviewObjectGit = runReviewObjectGit,
   signal?: AbortSignal,
+  mode: "link" | "copy" = "link",
 ): Promise<void> {
   await assertIsolatedReviewObjectRepository(sourceGitDir, git, signal);
   for (const entry of await readdir(join(sourceGitDir, "objects"), { withFileTypes: true })) {
@@ -186,7 +188,15 @@ export async function linkReviewObjectFiles(
           : /^(?:[a-f0-9]{38}|[a-f0-9]{62})$/.test(file.name))
       )
         continue;
-      await link(join(source, file.name), join(target, file.name));
+      // A mutable cache must not share inodes with a verified snapshot: an
+      // in-place write through either path would otherwise change both.
+      if (mode === "copy")
+        await copyFile(
+          join(source, file.name),
+          join(target, file.name),
+          constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE,
+        );
+      else await link(join(source, file.name), join(target, file.name));
     }
   }
 }
