@@ -144,15 +144,17 @@ test("a maintained admission block survives scheduling edits without inventing c
         }),
       ),
     ).toBeTrue();
+    const configuration = { connection: remote.connection, pinnedHostKey: remote.pinnedHostKey };
     remote = store.update(remote.id, remote.revision, { priority: 5 });
-    expect(remote).toMatchObject({
-      status: "blocked",
-      diagnostic: "Prerequisite missing",
-      lastContact: contact,
-      onlineLanes: 0,
-    });
+    expect(remote).toMatchObject({ status: "offline", onlineLanes: 0 });
     expect(
-      store.renewAdmissionBlock(remote.id, remote.revision, contact, new Date(start + 3000).toISOString()),
+      store.renewAdmissionBlock(
+        remote.id,
+        remote.revision,
+        configuration,
+        "Prerequisite missing",
+        new Date(start + 3000).toISOString(),
+      ),
     ).toBeTrue();
     expect(store.get(remote.id, new Date(start + 2500).toISOString())).toMatchObject({
       status: "blocked",
@@ -164,8 +166,50 @@ test("a maintained admission block survives scheduling edits without inventing c
     remote = store.update(remote.id, remote.revision, { connection: { host: "replacement" } });
     expect(remote.status).toBe("offline");
     expect(
-      store.renewAdmissionBlock(remote.id, remote.revision, contact, new Date(start + 5000).toISOString()),
+      store.renewAdmissionBlock(
+        remote.id,
+        remote.revision,
+        configuration,
+        "Prerequisite missing",
+        new Date(start + 5000).toISOString(),
+      ),
     ).toBeFalse();
+  });
+});
+
+test("reasserting an owned block preserves a newer authenticated identity and contact", () => {
+  withStore((store) => {
+    const remote = store.add({ label: "Remote", connection: { host: "worker" } });
+    const start = Date.now();
+    const contact = new Date(start + 2000).toISOString();
+    expect(
+      store.recordObservation(
+        remote.id,
+        observation(remote.revision, {
+          agentId: "authenticated",
+          agentIncarnation: "boot-2",
+          status: "reconciling",
+          ready: false,
+          heartbeatAt: contact,
+          expiresAt: new Date(start + 3000).toISOString(),
+        }),
+      ),
+    ).toBeTrue();
+    expect(
+      store.renewAdmissionBlock(
+        remote.id,
+        remote.revision,
+        { connection: remote.connection, pinnedHostKey: remote.pinnedHostKey },
+        "Prerequisite missing",
+        new Date(start + 10_000).toISOString(),
+      ),
+    ).toBeTrue();
+    expect(store.get(remote.id, new Date(start + 5000).toISOString())).toMatchObject({
+      status: "blocked",
+      diagnostic: "Prerequisite missing",
+      lastContact: contact,
+      availableLanes: 0,
+    });
   });
 });
 

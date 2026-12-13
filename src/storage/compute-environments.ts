@@ -498,14 +498,6 @@ export class ComputeEnvironmentStore {
           new Date().toISOString(),
           id,
         );
-      if (!endpointChanged) {
-        // Scheduling changes do not invalidate a coordinator-owned admission block.
-        // Ready observations are deliberately not carried across revisions.
-        this.database.sqlite
-          .query(`UPDATE compute_environment_observations SET configuration_revision=?
-          WHERE environment_id=? AND configuration_revision=? AND status='blocked'`)
-          .run(old.revision + 1, id, old.revision);
-      }
       return this.get(id)!;
     });
   }
@@ -606,15 +598,32 @@ export class ComputeEnvironmentStore {
     });
   }
   /** Renew only the coordinator's exact latched block, without claiming peer contact. */
-  renewAdmissionBlock(id: string, revision: number, heartbeatAt: string, expiresAt: string): boolean {
-    return (
-      this.database.sqlite
-        .query(`UPDATE compute_environment_observations SET expires_at=?
-      WHERE environment_id=? AND configuration_revision=? AND status='blocked' AND heartbeat_at=?
-        AND expires_at>? AND EXISTS (SELECT 1 FROM compute_environments
-          WHERE id=? AND revision=? AND removed_at IS NULL)`)
-        .run(expiresAt, id, revision, heartbeatAt, new Date().toISOString(), id, revision).changes === 1
-    );
+  renewAdmissionBlock(
+    id: string,
+    revision: number,
+    configuration: ComputeEnvironmentConfiguration,
+    diagnostic: string,
+    expiresAt: string,
+  ): boolean {
+    return this.database.transaction(() => {
+      const row = this.row(id);
+      if (row === null || row.kind !== "ssh" || row.revision !== revision) return false;
+      const current = {
+        connection: row.connection_json === null ? null : (JSON.parse(row.connection_json) as SSHConnection),
+        pinnedHostKey:
+          row.pinned_host_key_json === null ? null : (JSON.parse(row.pinned_host_key_json) as PinnedHostKey),
+      };
+      if (computeEnvironmentConfigurationIdentity(current) !== computeEnvironmentConfigurationIdentity(configuration))
+        return false;
+      // Preserve the latest actual observation's identity and contact, even if a
+      // retry displaced the display decision while this coordinator was paused.
+      return (
+        this.database.sqlite
+          .query(`UPDATE compute_environment_observations SET configuration_revision=?,
+        status='blocked',ready=0,reconciled=0,diagnostic=?,expires_at=? WHERE environment_id=?`)
+          .run(revision, diagnostic, expiresAt, id).changes === 1
+      );
+    });
   }
   recordObservation(id: string, observation: ComputeEnvironmentObservation): boolean {
     text(observation.agentIncarnation, "agent incarnation", 255);
