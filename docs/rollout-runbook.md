@@ -109,18 +109,6 @@ preserved. Restarting the control plane must not revoke healthy worker leases.
 Durable dashboard cancellations reach worker children on the next claim heartbeat
 (10 seconds by default), rather than through an in-process callback.
 
-### Direct-source preparation on an SSH host
-
-Before enabling `direct-source-v1`, provision `/var/lib/parang-agent` as a private directory (mode `0700`) owned by the resident service account. Use durable host-local storage with no symlink components. All runtime roots on the same physical executor must see the **same** directory and use that account. Separate private mount namespaces with independent copies are unsupported. The directory is not a workspace, cache, or release directory.
-
-On WSL2, the distribution-local directory alone is **not sufficient**. Provision a single durable Linux-backed directory for the Windows host and expose it as a shared mount at `/mnt/wsl/parang-agent` under the shared `/mnt/wsl` mount. Restore that mount before starting residents after reboot. The default `/mnt/wsl` tmpfs, Windows drives, private mounts and per-distribution copies are not supported. Verify the same backing directory and shared propagation from every selected distribution before activation. Do not enable direct preparation across isolated WSL instances that cannot share this authority.
-
-For WSL only, provision the private `preparation.sqlite` file (mode `0600`, empty only on first installation) before launch. Windows must supply a single administrator-managed, read-only-to-residents `C:\ProgramData\Parang\preparation.pin` through the standard `/mnt/c` drive. Its single UTF-8 line contains the shared mount's `major:minor` and escaped backing root (fields 3 and 4 of `/proc/self/mountinfo`), followed by the database inode in decimal, separated by spaces. A missing or mismatched pin blocks startup. If device numbering changes, stop all owners and verify the original backing volume and database before updating the host pin. Never regenerate it automatically from a distribution's local view.
-
-The resident stores shared ownership in `preparation.sqlite`. Up to four attempts can hold preparation permits per host, including at most two for one GitHub host and repository node ID. These are not execution lanes. A busy response leaves the attempt eligible for ordinary reconciliation, not immediate retry. A permit remains held across disconnect, cancellation and restart until the owning journal records execution admission or physical drain. Inspect the original runtime root and reconcile that owner rather than deleting rows or moving it to another root.
-
-For coordinated backup, drain and stop **all** residents using this host directory. Preserve it alongside each resident's runtime state, including `attempts.sqlite`, supervisor evidence and any SQLite sidecars. Never restore the shared database independently or substitute an empty directory for an existing installation.
-
 ### Native review execution budget
 
 Each native review receives its own host execution deadline: 60 minutes by

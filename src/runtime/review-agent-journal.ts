@@ -1,5 +1,5 @@
-import { Database, constants as sqliteConstants } from "bun:sqlite";
-import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, realpathSync } from "node:fs";
+import { Database } from "bun:sqlite";
+import { closeSync, constants, lstatSync, openSync, realpathSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { canonicalizeJson, type JsonValue } from "../contracts/canonical.js";
 import {
@@ -90,7 +90,7 @@ function privateFile(path: string): void {
   )
     throw new TypeError("Agent journal must be a private, owned regular file");
 }
-function preparePath(path: string, create = true): string {
+function preparePath(path: string): string {
   if (path === ":memory:") throw new TypeError("Agent journals must be durable host-local files");
   const absolute = resolve(path);
   const parent = dirname(absolute);
@@ -103,17 +103,16 @@ function preparePath(path: string, create = true): string {
     realpathSync(parent) !== parent
   )
     throw new TypeError("Agent journal directory must be private, owned, and free of symlinks");
-  if (create)
-    try {
-      const fd = openSync(
-        absolute,
-        constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW,
-        0o600,
-      );
-      closeSync(fd);
-    } catch (error) {
-      if (!(error instanceof Error) || !("code" in error) || error.code !== "EEXIST") throw error;
-    }
+  try {
+    const fd = openSync(
+      absolute,
+      constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW,
+      0o600,
+    );
+    closeSync(fd);
+  } catch (error) {
+    if (!(error instanceof Error) || !("code" in error) || error.code !== "EEXIST") throw error;
+  }
   privateFile(absolute);
   for (const suffix of ["-wal", "-shm", "-journal"]) {
     try {
@@ -129,130 +128,6 @@ function timestamp(now: number): void {
 }
 function laneLimit(limit: number): void {
   if (!Number.isSafeInteger(limit) || limit < 0 || limit > 32) throw new TypeError("Agent lane limit must be 0–32");
-}
-
-// One service-owned database per executor, independent of optional runtime roots.
-// Commit order is deliberate: local queued owner -> host permit -> native entry;
-// release follows local durable admission or proven drain, never socket teardown.
-function regularDescriptors(): number[] {
-  return readdirSync("/proc/self/fd")
-    .map(Number)
-    .filter((fd) => {
-      try {
-        return fstatSync(fd).isFile();
-      } catch (error) {
-        // The directory enumeration itself leaves a closed descriptor in its listing.
-        if (error instanceof Error && "code" in error && error.code === "EBADF") return false;
-        throw error;
-      }
-    });
-}
-
-export class HostPreparationPermits {
-  private readonly db: Database;
-  private readonly backingFd?: number;
-  constructor(
-    path: string,
-    private readonly root: string,
-    private readonly agentId: string,
-    private readonly pin?: { dev: bigint; ino: bigint },
-  ) {
-    const filename = preparePath(path, !pin);
-    // Bun exposes no SQLite main-file fd. Isolate the synchronous open before
-    // any query can open sidecars. Never guess if the descriptor is ambiguous.
-    const before = pin ? new Set(regularDescriptors()) : undefined;
-    this.db = new Database(filename, { create: false, readwrite: true, strict: true });
-    try {
-      if (before) {
-        const opened = regularDescriptors().filter((fd) => !before.has(fd));
-        if (opened.length !== 1) throw new Error("Ambiguous preparation database identity");
-        this.backingFd = opened[0]!;
-      }
-      this.verifyBacking();
-      this.db.exec("PRAGMA busy_timeout=1000; PRAGMA synchronous=FULL; BEGIN IMMEDIATE");
-      const id = this.db.query<{ application_id: number }, []>("PRAGMA application_id").get()!.application_id;
-      if (id === 0 && !this.db.query("SELECT 1 FROM sqlite_master").get()) {
-        this.db.exec(`PRAGMA application_id=1347569232;
-          CREATE TABLE host_permits(root TEXT NOT NULL,agent TEXT NOT NULL,attempt TEXT NOT NULL,digest TEXT NOT NULL,host TEXT NOT NULL,node TEXT NOT NULL,PRIMARY KEY(root,agent,attempt)) STRICT;`);
-      } else if (id !== 1347569232) throw new Error("Invalid preparation permit database");
-      this.db.exec("COMMIT; PRAGMA busy_timeout=0");
-    } catch (error) {
-      this.db.close();
-      throw error;
-    }
-  }
-  private verifyBacking(): void {
-    if (!this.pin) return;
-    if (this.backingFd === undefined) throw new Error("Missing preparation database identity");
-    const actual = fstatSync(this.backingFd, { bigint: true });
-    // HAS_MOVED follows symlinks and ignores the device, so check the name itself too.
-    const named = lstatSync(this.db.filename, { bigint: true });
-    // Ask the SQLite VFS whether its open handle still names this inode.
-    const moved = new Int32Array([1, 0]); // Bun requires at least pointer-sized storage.
-    if (
-      actual.dev !== this.pin.dev ||
-      actual.ino !== this.pin.ino ||
-      !actual.isFile() ||
-      named.dev !== this.pin.dev ||
-      named.ino !== this.pin.ino ||
-      !named.isFile() ||
-      this.db.fileControl("main", sqliteConstants.SQLITE_FCNTL_HAS_MOVED, moved) !== 0 ||
-      moved[0] !== 0
-    )
-      throw new Error("Preparation database identity changed");
-  }
-  acquire(attempt: ReviewAgentAttempt): boolean {
-    this.verifyBacking();
-    const { attemptId, sourceIdentity: source } = attempt.descriptor;
-    if (!source || attempt.state !== "preparing") return false;
-    try {
-      return this.db
-        .transaction(() => {
-          const existing = this.db
-            .query<{ digest: string }, [string, string, string]>(
-              "SELECT digest FROM host_permits WHERE root=? AND agent=? AND attempt=?",
-            )
-            .get(this.root, this.agentId, attemptId);
-          if (existing) return existing.digest === attempt.descriptorDigest;
-          const usage = this.db
-            .query<{ total: number; same: number }, [string, string]>(
-              "SELECT count(*) total,count(*) FILTER(WHERE host=? AND node=?) same FROM host_permits",
-            )
-            .get(source.host, source.repositoryNodeId)!;
-          if (usage.total >= DIRECT_HOST_PREPARATIONS || usage.same >= DIRECT_REPOSITORY_PREPARATIONS) return false;
-          this.db
-            .query("INSERT INTO host_permits VALUES(?,?,?,?,?,?)")
-            .run(this.root, this.agentId, attemptId, attempt.descriptorDigest, source.host, source.repositoryNodeId);
-          return true;
-        })
-        .immediate();
-    } catch (error) {
-      if (error instanceof Error && "code" in error && error.code === "SQLITE_BUSY") return false;
-      throw error;
-    }
-  }
-  reconcile(journal: ReviewAgentJournal): void {
-    try {
-      const rows = this.db
-        .query<{ attempt: string; digest: string }, [string, string]>(
-          "SELECT attempt,digest FROM host_permits WHERE root=? AND agent=?",
-        )
-        .all(this.root, this.agentId);
-      for (const row of rows) {
-        const attempt = journal.get(row.attempt);
-        if (!attempt?.descriptor.sourceIdentity || attempt.descriptorDigest !== row.digest) continue;
-        if (attempt.state !== "drained" && !journal.executionClock(row.attempt, row.digest)) continue;
-        this.db
-          .query("DELETE FROM host_permits WHERE root=? AND agent=? AND attempt=? AND digest=?")
-          .run(this.root, this.agentId, row.attempt, row.digest);
-      }
-    } catch (error) {
-      if (!(error instanceof Error && "code" in error && error.code === "SQLITE_BUSY")) throw error;
-    }
-  }
-  close(): void {
-    this.db.close();
-  }
 }
 
 /** Host-local recovery evidence, not the controller queue or publication authority. */

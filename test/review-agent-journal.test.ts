@@ -1,21 +1,10 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import {
-  chmodSync,
-  existsSync,
-  mkdtempSync,
-  realpathSync,
-  renameSync,
-  rmSync,
-  statSync,
-  symlinkSync,
-  writeFileSync,
-} from "node:fs";
+import { chmodSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { sha256Hex } from "../src/contracts/canonical.js";
 import {
-  HostPreparationPermits,
   REVIEW_AGENT_RESULT_RETENTION_MS,
   ReviewAgentJournal,
   ReviewAgentJournalError,
@@ -92,85 +81,6 @@ function expectCode(operation: () => unknown, code: ReviewAgentJournalError["cod
   expect((caught as ReviewAgentJournalError).code).toBe(code);
 }
 const drain = { waitpidEchild: true, outputEof: true } as const;
-
-test("pinned permit checks the actual open handle across two name swaps", () => {
-  const f = fixture();
-  const path = join(f.directory, "permits.sqlite");
-  try {
-    writeFileSync(path, "", { mode: 0o600 });
-    const pin = statSync(path, { bigint: true });
-    const holder = new HostPreparationPermits(path, f.directory, "agent", { dev: pin.dev, ino: pin.ino });
-    try {
-      renameSync(path, `${path}.opened`);
-      writeFileSync(path, "", { mode: 0o600 });
-      const replacement = statSync(path, { bigint: true });
-      // Model an already-open Q, with P visible only for the pathname sample.
-      Object.defineProperty(holder, "pin", {
-        value: {
-          get dev() {
-            if (existsSync(`${path}.opened`)) {
-              renameSync(path, `${path}.replacement`);
-              renameSync(`${path}.opened`, path);
-            }
-            return replacement.dev;
-          },
-          ino: replacement.ino,
-        },
-      });
-      const attempt = f.journal.prepare(directAttempt("swap"), 1, "agent").attempt;
-      expect(() => holder.acquire(attempt)).toThrow("identity");
-    } finally {
-      holder.close();
-    }
-  } finally {
-    f.cleanup();
-  }
-});
-
-test("pinned permit rejects a pathname redirected back to the database it already opened", () => {
-  const f = fixture();
-  const path = join(f.directory, "permits.sqlite");
-  try {
-    writeFileSync(path, "", { mode: 0o600 });
-    const { dev, ino } = statSync(path, { bigint: true });
-    const holder = new HostPreparationPermits(path, f.directory, "agent", { dev, ino });
-    try {
-      renameSync(path, `${path}.original`);
-      symlinkSync(`${path}.original`, path);
-      const attempt = f.journal.prepare(directAttempt("redirect"), 1, "agent").attempt;
-      expect(() => holder.acquire(attempt)).toThrow("identity");
-      rmSync(path);
-      renameSync(`${path}.original`, path);
-      expect(holder.acquire(attempt)).toBeTrue();
-    } finally {
-      holder.close();
-    }
-  } finally {
-    f.cleanup();
-  }
-});
-
-test("pinned permit database replacement or disappearance cannot initialize a second authority", () => {
-  const f = fixture();
-  const path = join(f.directory, "permits.sqlite");
-  try {
-    writeFileSync(path, "", { mode: 0o600 });
-    const { dev, ino } = statSync(path, { bigint: true });
-    const open = () => new HostPreparationPermits(path, f.directory, "agent", { dev, ino });
-    renameSync(path, `${path}.original`);
-    writeFileSync(path, "", { mode: 0o600 });
-    expect(open).toThrow("identity");
-    expect(statSync(path).size).toBe(0);
-    rmSync(path);
-    expect(open).toThrow();
-    expect(existsSync(path)).toBeFalse();
-    renameSync(`${path}.original`, path);
-    open().close();
-    expect(statSync(path).size).toBeGreaterThan(0);
-  } finally {
-    f.cleanup();
-  }
-});
 
 function directAttempt(attemptId: string, repositoryNodeId = "R_A", environmentId = "ssh-1"): ReviewAttemptDescriptor {
   const d = descriptor(attemptId, environmentId);

@@ -1,6 +1,5 @@
 import { constants } from "node:fs";
 import { lstat, mkdir, open, readFile, realpath } from "node:fs/promises";
-import { release } from "node:os";
 import { posix } from "node:path";
 
 export type ComputeExecutionMode = "auto" | "native-linux" | "wsl";
@@ -393,91 +392,6 @@ export async function prepareComputeAgentRoots(
     await validateComputeLinuxRoot(await ensurePrivateComputeDirectory(root));
   }
   return { runtimeRoot, workspaceRoot, cacheRoot, temporaryRoot };
-}
-
-const sharedWslPermits = "/mnt/wsl/parang-agent";
-
-export function verifyWslPermitMount(
-  mountId: number,
-  mountInfo: string,
-  pin: { inode: bigint; witness: string; dev: bigint; mountId: number },
-): void {
-  const mount = verifyResolvedComputeMount({ resolvedPath: sharedWslPermits, mountId, mountInfo });
-  const entries = mountInfo
-    .trim()
-    .split("\n")
-    .map((line) => line.split(" - ")[0]!.split(" "));
-  const shared = (fields: string[]) => fields.slice(6).some((value) => /^shared:[1-9]\d*$/u.test(value));
-  const parents = entries.filter((fields) => fields[4] === "/mnt/wsl");
-  const children = entries.filter((fields) => fields[4] === sharedWslPermits);
-  if (
-    mount.mountPoint !== sharedWslPermits ||
-    parents.length !== 1 ||
-    children.length !== 1 ||
-    children[0]![1] !== parents[0]![0] ||
-    !shared(parents[0]!) ||
-    !shared(children[0]!)
-  )
-    throw new Error("Direct preparation requires one shared durable WSL host mount at /mnt/wsl/parang-agent");
-  // Linux dev_t packs the low 8 minor bits below the 12 low major bits.
-  const major = ((pin.dev >> 8n) & 0xfffn) | ((pin.dev >> 32n) & 0xfffff000n);
-  const minor = (pin.dev & 0xffn) | ((pin.dev >> 12n) & 0xffffff00n);
-  if (
-    pin.mountId !== mountId ||
-    `${major}:${minor}` !== mount.device ||
-    pin.witness.trim() !== `${mount.device} ${children[0]![3]} ${pin.inode}`
-  )
-    throw new Error("Preparation database does not match Windows host pin");
-}
-
-export async function hostPreparationPermitPath(): Promise<{ path: string; pin?: { dev: bigint; ino: bigint } }> {
-  const wsl = /microsoft|wsl/iu.test(release()) || process.env.WSL_DISTRO_NAME !== undefined;
-  const path = wsl ? sharedWslPermits : "/var/lib/parang-agent";
-  const { resolvedPath, mount } = await validateComputeLinuxRoot(path);
-  if (resolvedPath !== path) throw new Error("Host permit directory cannot be redirected");
-  const database = posix.join(path, "preparation.sqlite");
-  if (wsl) {
-    // The pin is provisioned once on Windows, never by a distribution. The
-    // database itself stays on durable Linux storage, not a Windows drive.
-    const file = "/mnt/c/ProgramData/Parang/preparation.pin";
-    if ((await realpath(file)) !== file) throw new Error("Windows host pin cannot be redirected");
-    const witness = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    try {
-      const stat = await witness.stat();
-      const info = await readFile("/proc/self/mountinfo", "utf8");
-      const id = /^mnt_id:\s+(\d+)$/mu.exec(await readFile(`/proc/self/fdinfo/${witness.fd}`, "utf8"))?.[1];
-      const line = info.split("\n").find((line) => line.startsWith(`${id} `));
-      const drive = line?.split(" - ")[1]?.split(" ");
-      if (
-        !stat.isFile() ||
-        stat.size > 4096 ||
-        line?.split(" ")[4] !== "/mnt/c" ||
-        line.split(" ")[3] !== "/" ||
-        drive?.[0] !== "9p" ||
-        mountPath(drive[1] ?? "") !== "C:\\"
-      )
-        throw new Error("Expected the Windows host pin on the system drive");
-      const handle = await open(database, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-      try {
-        const db = await handle.stat({ bigint: true });
-        const fdInfo = await readFile(`/proc/self/fdinfo/${handle.fd}`, "utf8");
-        const mountId = Number(/^mnt_id:\s+(\d+)$/mu.exec(fdInfo)?.[1]);
-        if (!db.isFile() || db.nlink !== 1n) throw new Error("Invalid Windows host permit database");
-        verifyWslPermitMount(mount.mountId, info, {
-          mountId,
-          dev: db.dev,
-          inode: db.ino,
-          witness: await witness.readFile("utf8"),
-        });
-        return { path: database, pin: { dev: db.dev, ino: db.ino } };
-      } finally {
-        await handle.close();
-      }
-    } finally {
-      await witness.close();
-    }
-  }
-  return { path: database };
 }
 
 export async function validateComputeLinuxRoot(

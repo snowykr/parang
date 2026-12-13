@@ -130,7 +130,6 @@ async function fixture(
     Pick<
       ResidentReviewAgentOptions,
       | "laneLimit"
-      | "hostPermitPath"
       | "capabilities"
       | "now"
       | "supervisorAlive"
@@ -160,7 +159,6 @@ async function fixture(
     capabilities: ["ready"],
     laneLimit: 1,
     execute,
-    hostPermitPath: join(root, "host.sqlite"),
     ...extra,
   });
   await resident.listen();
@@ -809,54 +807,6 @@ test("direct wire joins preparation replays and launches only once after start",
     releasePreparation();
     releaseExecution();
   }
-});
-
-test("direct capacity survives unresolved owners across separate runtime roots", async () => {
-  const dir = await realpath(await mkdtemp(join(tmpdir(), "host-permits-")));
-  cleanups.push(() => rm(dir, { recursive: true, force: true }));
-  const prepared: string[] = [];
-  const create = () =>
-    fixture(
-      async () => {
-        throw new Error("unexpected launch");
-      },
-      {
-        hostPermitPath: join(dir, "host.sqlite"),
-        capabilities: ["ready", "execution-clock-v1", "direct-source-v1"],
-        prepareDirectSource: async (d) => {
-          prepared.push(d.attemptId);
-        },
-      },
-    );
-  const a = await create(),
-    b = await create();
-  const submit = async (peer: Peer, id: string, node: string) => {
-    const base = directDescriptor(id);
-    const d = { ...base, sourceIdentity: { ...base.sourceIdentity!, repositoryNodeId: node } };
-    peer.send({
-      version: 1,
-      type: "direct_prepare",
-      descriptor: d,
-      descriptorDigest: reviewAttemptDescriptorDigest(d),
-    });
-    const deadline = performance.now() + 1500;
-    while (performance.now() < deadline) {
-      const m = peer.received.find(
-        (m) => (m.type === "direct_ready" || m.type === "direct_busy") && m.attemptId === id,
-      );
-      if (m) return m.type;
-      await Bun.sleep(1);
-    }
-    throw new Error("missing capacity response");
-  };
-  expect(await submit(a.peer, "a1", "R_A")).toBe("direct_ready");
-  expect(await submit(a.peer, "a2", "R_A")).toBe("direct_ready");
-  expect(await submit(b.peer, "a3", "R_A")).toBe("direct_busy");
-  expect(await submit(a.peer, "b1", "R_B")).toBe("direct_ready");
-  expect(await submit(a.peer, "b2", "R_B")).toBe("direct_ready");
-  await a.close();
-  expect(await submit(b.peer, "c1", "R_C")).toBe("direct_busy");
-  expect(prepared).toEqual(["a1", "a2", "b1", "b2"]);
 });
 
 test("direct capacity bounds prepared snapshots independently of the execution lane", async () => {
