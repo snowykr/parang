@@ -3,6 +3,7 @@ import { expect, test } from "bun:test";
 type Job = {
   if?: string;
   needs?: string | string[];
+  concurrency?: { group: string; "cancel-in-progress": boolean };
   permissions: Record<string, string>;
   steps?: { uses?: string; run?: string; env?: Record<string, string>; with?: Record<string, unknown> }[];
 };
@@ -49,6 +50,8 @@ test("verification has no write access and publication waits for it", () => {
   expect(Object.entries(publish!.permissions).filter(([, access]) => access !== "read")).toEqual([
     ["contents", "write"],
   ]);
+  // Two versions at once could both decide that they are the latest.
+  expect(publish!.concurrency).toEqual({ group: "release-publication", "cancel-in-progress": false });
   const command = 'bun scripts/release.ts publish-release "$' + '{RELEASE#v}"';
   expect(verify!.steps!.at(-1)!.run).toBe(`${command} --dry-run`);
   expect(publish!.steps!.at(-1)!.run).toBe(command);
