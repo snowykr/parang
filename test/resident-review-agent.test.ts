@@ -5523,14 +5523,15 @@ test.skipIf(process.platform !== "linux")(
       { mode: 0o700 },
     );
     const lock = await acquireNativeFileLock(join(f.root, "native.lock"), 0);
-    const backend = createAgentReviewExecutor({
+    const options = {
       runtimeRoot: f.runtimeRoot,
       agentId: "agent-1",
       agentDir: join(f.root, "provider"),
       lockFd: lock.fd,
       approvedSourceHost: "github.example",
       environment: { PATH: `${bin}:/usr/bin:/bin`, HOME: home },
-    });
+    };
+    let backend = createAgentReviewExecutor(options);
     const signal = new AbortController().signal;
     const evidenceDir = join(f.runtimeRoot, "evidence", d.attemptId);
     const bundlePath = join(f.root, "never-created.bundle");
@@ -5584,8 +5585,26 @@ test.skipIf(process.platform !== "linux")(
         ledger.close();
       }
       expect(backend.supervisorAlive(d.attemptId, reviewAttemptDescriptorDigest(d), d.agentIncarnation)).toBe(false);
-      await backend.discardPreparedSource(d);
+      backend.close();
+      backend = createAgentReviewExecutor(options);
+      const custody = new Database(join(f.runtimeRoot, "supervisors.sqlite"));
+      try {
+        custody.query("INSERT INTO controller_worktree_executions_v1 VALUES ('pending',?,'OPEN')").run(d.attemptId);
+        await expect(backend.discardPreparedSource(d)).rejects.toThrow("supervisor custody");
+        expect((await lstat(evidenceDir)).isDirectory()).toBeTrue();
+        custody.exec("UPDATE controller_worktree_executions_v1 SET state='DRAINED' WHERE id='pending'");
+      } finally {
+        custody.close();
+      }
+      await expect(backend.discardPreparedSource({ ...d, jobId: "other" })).rejects.toThrow();
+      const discard = backend.discardPreparedSource(d);
+      await expect(backend.execute({ descriptor: d, bundlePath, signal })).rejects.toThrow();
+      await discard;
       await expect(lstat(evidenceDir)).rejects.toThrow();
+      await mkdir(evidenceDir, { mode: 0o700 });
+      await writeFile(join(evidenceDir, "foreign"), "untouched");
+      await expect(backend.discardPreparedSource(d)).rejects.toThrow();
+      expect(await readFile(join(evidenceDir, "foreign"), "utf8")).toBe("untouched");
     } finally {
       if (originalPath === undefined) delete process.env.PATH;
       else process.env.PATH = originalPath;

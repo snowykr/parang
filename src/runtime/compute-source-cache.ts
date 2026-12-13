@@ -330,6 +330,7 @@ export async function prepareDirectComputeSource(
     readonly git: ReviewObjectGit;
     readonly signal: AbortSignal;
     readonly fetch: (gitDir: string) => Promise<void>;
+    readonly onReserved?: (attemptDirectory: string) => void;
   },
 ): Promise<{ readonly gitDir: string; readonly graph: ReviewObjectGraph }> {
   const identity = parseReviewSourceIdentity(input.identity, input.approvedHost);
@@ -374,6 +375,7 @@ export async function prepareDirectComputeSource(
   let unresolved = false;
   let succeeded = false;
   try {
+    input.onReserved?.(attempt);
     await init(gitDir);
     let seed: CacheMetadata | undefined;
     const generation = async (directory: string) => {
