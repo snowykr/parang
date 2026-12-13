@@ -5159,11 +5159,18 @@ for (const scenario of [
   });
 }
 
-test("a restored admission block permits lost negative ACK replay after physical release without placement", async () => {
+test.each([
+  "immediate",
+  "transient",
+  "disabled",
+  "exhausted",
+])("a restored admission block permits lost negative ACK replay after physical release without placement: %s", async (mode) => {
   const registry = new RegistryFixture();
   registry.reserve("attempt", "RELEASED", descriptorDigest);
   const diagnostic = "SSH prerequisite unavailable";
   registry.readAdmissionBlock = () => ({ diagnostic, heartbeatAt: new Date().toISOString() });
+  if (mode === "disabled") registry.environment = { ...registry.environment, enabled: false };
+  let connects = 0;
   const negative = {
     category: "analysis_process_failed" as const,
     analysis: null,
@@ -5184,7 +5191,14 @@ test("a restored admission block permits lost negative ACK replay after physical
   });
   const f = fixture({
     registry,
-    options: { hasLiveClaim: () => false },
+    options: {
+      hasLiveClaim: () => false,
+      resolveEndpoint: async (endpoint) => {
+        connects++;
+        if (mode === "exhausted" || (mode === "transient" && connects === 1)) throw new Error("temporary");
+        return endpoint;
+      },
+    },
     onMessage: (message, transport) => {
       if (message.type !== "reconcile") return;
       transport.emit({ version: 1, type: "reconcile_ack", attempts: [] });
@@ -5200,6 +5214,19 @@ test("a restored admission block permits lost negative ACK replay after physical
     },
   });
   await f.manager.poll();
+  if (mode === "transient" || mode === "exhausted") {
+    for (let i = 0; i < 4; i++) {
+      await Bun.sleep(5);
+      await f.manager.poll();
+    }
+  }
+  if (mode === "exhausted") {
+    expect(connects).toBe(3);
+    expect(f.transports).toHaveLength(0);
+    expect(registry.observations.some((o) => o.status === "ready")).toBeFalse();
+    return;
+  }
+  expect(connects).toBe(mode === "transient" ? 2 : 1);
   await until(() => f.transports[0]?.messages.some((m) => m.type === "result_ack") === true);
   expect(f.transports).toHaveLength(1);
   expect(f.transports[0]!.messages).toContainEqual({
