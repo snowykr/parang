@@ -1177,6 +1177,11 @@ administrators create them. Keep both: the workflow checks the tag once and then
 relies on them. The repository is public, so the jobs that only read need no
 credentials for git.
 
+The workflow guards against mistakes and interruptions, not against somebody with
+write access to the repository. They could start it, and could also create a
+release or push a workflow of their own without it. Only the owner has that
+access.
+
 The record of a release survives the release branch. The manifest
 `releases/X.Y.Z.json` is in the commit on `main`. The tag message names the
 promotion, the candidate, its `develop` source and the tree. The GitHub release
