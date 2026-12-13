@@ -3242,6 +3242,60 @@ for (const selective of ["matched", "extra", "silent"] as const) {
   });
 }
 
+test("a restarted worker's reply counts as contact while it still reports an attempt from before the restart", async () => {
+  const start = 1_800_000_000_000;
+  const clock = spyOn(Date, "now").mockReturnValue(start);
+  const registry = new RegistryFixture();
+  registry.reserve("contact-attempt", "RUNNING", descriptorDigest);
+  registry.reservations = registry.reservations.map((row) => ({
+    ...row,
+    agentId: hello.agentId,
+    agentIncarnation: "before-restart",
+  }));
+  const subscribe = ComputeAgentChannel.prototype.subscribe;
+  const subscription = spyOn(ComputeAgentChannel.prototype, "subscribe").mockImplementation(function (
+    this: ComputeAgentChannel,
+    listener,
+  ) {
+    return subscribe.call(this, (message, matched) => {
+      if (message.type === "reconcile_ack") clock.mockReturnValue(start + 1_000);
+      listener(message, matched);
+    });
+  });
+  const f = fixture({
+    registry,
+    onMessage: (message, transport) => {
+      if (message.type !== "reconcile") return;
+      transport.emit({
+        version: 1,
+        type: "reconcile_ack",
+        attempts: message.attempts.map((item) => ({
+          ...item,
+          state: "unresolved" as const,
+          resultDigest: null,
+          admissionReceipt: {
+            ...item,
+            environmentId: hello.environmentId,
+            agentId: hello.agentId,
+            agentIncarnation: "before-restart",
+            decision: "admitted" as const,
+            closedNoResult: false,
+          },
+        })),
+      });
+    },
+  });
+  try {
+    await f.manager.poll();
+    await Bun.sleep(20);
+    expect(registry.environment.lastContact).toBe(new Date(start + 1_000).toISOString());
+  } finally {
+    await f.manager.stop();
+    subscription.mockRestore();
+    clock.mockRestore();
+  }
+});
+
 test("busy contact persistence retains the newer frame over deferred reconciliation", async () => {
   const start = 1_800_000_000_000;
   const clock = spyOn(Date, "now").mockReturnValue(start);

@@ -1254,12 +1254,12 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         if (found.has(entry.attemptId) || expected.get(entry.attemptId) !== entry.descriptorDigest) return;
         found.add(entry.attemptId);
       }
+      // After a worker restart, receipts still name the incarnation that owned the attempt.
       for (const receipt of [entry.drainReceipt, entry.admissionReceipt]) {
         if (
           receipt &&
           (receipt.environmentId !== session.environment.id ||
             receipt.agentId !== session.hello?.agentId ||
-            receipt.agentIncarnation !== session.hello?.agentIncarnation ||
             receipt.attemptId !== entry.attemptId ||
             receipt.descriptorDigest !== entry.descriptorDigest)
         )
