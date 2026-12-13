@@ -145,6 +145,21 @@ class RegistryFixture {
     this.environment = { ...this.environment, hostKeyCandidate: candidate };
     return true;
   }
+  recordPeerContact(
+    _id: string,
+    revision: number,
+    configuration: Pick<ComputeEnvironment, "connection" | "pinnedHostKey">,
+    at: string,
+  ) {
+    if (
+      revision !== this.environment.revision ||
+      JSON.stringify(configuration.connection) !== JSON.stringify(this.environment.connection) ||
+      JSON.stringify(configuration.pinnedHostKey) !== JSON.stringify(this.environment.pinnedHostKey)
+    )
+      return false;
+    this.environment = { ...this.environment, lastContact: at };
+    return true;
+  }
   recordObservation(_id: string, observation: ComputeEnvironmentObservation) {
     this.observations.push(observation);
     if (observation.configurationRevision === this.environment.revision) {
@@ -2911,6 +2926,56 @@ function fixture(
   managers.push(manager);
   return { manager, registry, transports, connections, heartbeats };
 }
+
+test("peer contact follows received agent frames, not connection attempts or readiness refreshes", async () => {
+  const clock = spyOn(Date, "now").mockReturnValue(1_800_000_000_000);
+  let fail = true;
+  const f = fixture({
+    beforeConnect: async () => {
+      if (fail) throw new Error("unreachable");
+    },
+  });
+  try {
+    await f.manager.poll();
+    await until(() => f.registry.observations.some((item) => item.status === "offline"));
+    expect(f.registry.environment.lastContact).toBeNull();
+    expect(f.registry.environment.onlineLanes).toBe(0);
+    fail = false;
+    clock.mockReturnValue(1_800_000_001_000);
+    await f.manager.poll();
+    await until(() => f.registry.environment.status === "ready");
+    expect(f.registry.environment.lastContact).toBe(new Date(1_800_000_001_000).toISOString());
+    clock.mockReturnValue(1_800_000_002_000);
+    await f.manager.poll();
+    expect(f.registry.environment.lastContact).toBe(new Date(1_800_000_001_000).toISOString());
+    f.transports[0]!.emit({ version: 1, type: "reconcile_ack", attempts: [] });
+    await until(() => f.registry.environment.lastContact === new Date(1_800_000_002_000).toISOString());
+    fail = true;
+    clock.mockReturnValue(1_800_000_003_000);
+    await f.transports[0]!.close();
+    await until(() => f.registry.environment.status === "offline");
+    await f.manager.poll();
+    expect(f.registry.environment.lastContact).toBe(new Date(1_800_000_002_000).toISOString());
+    expect(f.registry.environment.onlineLanes).toBe(0);
+  } finally {
+    await f.manager.stop();
+    clock.mockRestore();
+  }
+});
+
+test("an incompatible or wrong-environment hello is not peer contact", async () => {
+  for (const invalid of [
+    { ...hello, environmentId: "other" },
+    { ...hello, policyDigest: "f".repeat(64) },
+  ]) {
+    const f = fixture({ hello: invalid });
+    await f.manager.poll();
+    await until(() => f.registry.environment.status === "blocked");
+    expect(f.registry.environment.lastContact).toBeNull();
+    expect(f.registry.environment.onlineLanes).toBe(0);
+    await f.manager.stop();
+  }
+});
 
 test("SSH prerequisites remain actionable in observations without exposing other connection errors", async () => {
   for (const stage of [

@@ -76,12 +76,14 @@ function withCurrentReaderSchema<T>(database: ParangDatabase, read: (current: Pa
   }
 }
 
-test.each([113, 114, 115])("released v%i upgrade installs local command custody with the requeue schema", (version) => {
+test.each([
+  113, 114, 115, 116,
+])("released v%i upgrade installs local command custody with the requeue schema", (version) => {
   const old = historicalDatabase(":memory:", version);
   try {
     withCurrentReaderSchema(old, (current) => {
       expect(current.sqlite.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
-        version: 116,
+        version: 117,
       });
       expect(
         current.sqlite
@@ -161,7 +163,7 @@ test("v115 does not treat a delayed legacy FAILED persistence as a fresh CI read
   }
 });
 
-test("v113 to v116 preserves repository preferences and defaults managed", () => {
+test("v113 to v117 preserves repository preferences and defaults managed", () => {
   const root = mkdtempSync(join(tmpdir(), "parang-management-v113-"));
   const path = join(root, "db.sqlite");
   const sqlite = new Database(path, { create: true, strict: true });
@@ -189,7 +191,7 @@ test("v113 to v116 preserves repository preferences and defaults managed", () =>
     try {
       expect(
         migrated.sqlite.query("SELECT version FROM schema_migrations WHERE version >= 113 ORDER BY version").all(),
-      ).toEqual([{ version: 113 }, { version: 114 }, { version: 115 }, { version: 116 }]);
+      ).toEqual([{ version: 113 }, { version: 114 }, { version: 115 }, { version: 116 }, { version: 117 }]);
       expect(migrated.sqlite.query("SELECT * FROM dashboard_current_heads").all()).toEqual([]);
       const repositories = new Repositories(migrated);
       expect(repositories.getRepository("enabled")).toMatchObject({
@@ -285,16 +287,42 @@ const UNDO_V104_SQL = [
   "ALTER TABLE pull_request_mergeability_display_v1 DROP COLUMN expires_at;",
 ].join("\n");
 
-test("v116 opens fresh databases and upgrades v113 through the normal constructor", () => {
+test("v116 observations retain their heartbeat without inventing SSH contact", () => {
+  const old = historicalDatabase(":memory:", 116);
+  try {
+    old.sqlite
+      .query(`INSERT INTO compute_environments(id,label,kind,enabled,lane_limit,priority,revision,connection_json,created_at,updated_at)
+      VALUES ('remote','Remote','ssh',1,4,0,1,'{"host":"example.org"}',?,?)`)
+      .run(timestamp, timestamp);
+    old.sqlite
+      .query(`INSERT INTO compute_environment_observations(environment_id,configuration_revision,agent_incarnation,status,ready,compatible,reconciled,heartbeat_at,expires_at)
+      VALUES ('remote',1,'unverified','reconciling',0,0,0,?,datetime(?, '+45 seconds'))`)
+      .run(timestamp, timestamp);
+    withCurrentReaderSchema(old, (current) => {
+      expect(
+        current.sqlite
+          .query(
+            "SELECT heartbeat_at,peer_contact_at FROM compute_environment_observations WHERE environment_id='remote'",
+          )
+          .get(),
+      ).toEqual({ heartbeat_at: timestamp, peer_contact_at: null });
+      expect(current.sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    });
+  } finally {
+    old.close();
+  }
+});
+
+test("v117 opens fresh databases and upgrades v113 through the normal constructor", () => {
   const fresh = new ParangDatabase(":memory:");
   try {
-    expect(SCHEMA_VERSION).toBe(116);
-    expect(fresh.sqlite.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({ version: 116 });
+    expect(SCHEMA_VERSION).toBe(117);
+    expect(fresh.sqlite.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({ version: 117 });
     expect(fresh.sqlite.query("SELECT count(*) AS count FROM dashboard_current_heads").get()).toEqual({ count: 0 });
   } finally {
     fresh.close();
   }
-  const root = mkdtempSync(join(tmpdir(), "parang-v116-"));
+  const root = mkdtempSync(join(tmpdir(), "parang-v117-"));
   const path = join(root, "database.sqlite");
   try {
     const old = historicalDatabase(path, 113);
@@ -302,11 +330,11 @@ test("v116 opens fresh databases and upgrades v113 through the normal constructo
     const upgraded = new ParangDatabase(path);
     try {
       expect(upgraded.sqlite.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
-        version: 116,
+        version: 117,
       });
       expect(
         upgraded.sqlite.query("SELECT version FROM schema_migrations WHERE version >= 113 ORDER BY version").all(),
-      ).toEqual([{ version: 113 }, { version: 114 }, { version: 115 }, { version: 116 }]);
+      ).toEqual([{ version: 113 }, { version: 114 }, { version: 115 }, { version: 116 }, { version: 117 }]);
       expect(upgraded.sqlite.query("SELECT count(*) AS count FROM dashboard_current_heads").get()).toEqual({
         count: 0,
       });
@@ -319,7 +347,7 @@ test("v116 opens fresh databases and upgrades v113 through the normal constructo
   }
 });
 
-test("v114 to v116 preserves paused repositories and mutation generations without inventing heads", () => {
+test("v114 to v117 preserves paused repositories and mutation generations without inventing heads", () => {
   const root = mkdtempSync(join(tmpdir(), "parang-v114-populated-"));
   const path = join(root, "database.sqlite");
   try {
@@ -344,7 +372,7 @@ test("v114 to v116 preserves paused repositories and mutation generations withou
       ]);
       expect(
         upgraded.sqlite.query("SELECT version FROM schema_migrations WHERE version >= 114 ORDER BY version").all(),
-      ).toEqual([{ version: 114 }, { version: 115 }, { version: 116 }]);
+      ).toEqual([{ version: 114 }, { version: 115 }, { version: 116 }, { version: 117 }]);
       expect(upgraded.sqlite.query("SELECT * FROM dashboard_current_heads").all()).toEqual([]);
       expect(upgraded.sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
     } finally {

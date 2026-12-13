@@ -982,9 +982,51 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       },
       () => {},
     );
+    const validHello = (message: Hello) =>
+      message.environmentId === environment.id &&
+      message.runtimeVersion === (this.options.runtimeVersion ?? parangVersion()) &&
+      message.sdkVersion === (this.options.sdkVersion ?? COMPUTE_SDK_VERSION) &&
+      message.policyDigest === this.options.policyDigest &&
+      COMPUTE_REQUIRED_CAPABILITIES.every((capability) => message.capabilities.includes(capability));
+    let authenticatedHello: Hello | undefined;
+    let sawHello = false;
     const helloPromise = channel.waitFor((message) => message.type === "hello", this.responseTimeoutMs);
     channel.subscribe((message) => {
-      if (!this.stopped && session.channel === channel) this.receive(session, message);
+      if (this.stopped || session.abort.signal.aborted || session.channel !== channel) return;
+      if (message.type === "hello" && !sawHello) {
+        sawHello = true;
+        if (validHello(message)) authenticatedHello = message;
+      }
+      const peerMessage =
+        message.type === "hello"
+          ? message === authenticatedHello
+          : authenticatedHello !== undefined &&
+            [
+              "source_inventory_ack",
+              "source_retry",
+              "source_ack",
+              "start_ack",
+              "cancel_ack",
+              "cancel_unknown_ack",
+              "heartbeat",
+              "progress",
+              "result",
+              "reconcile_ack",
+              "worktree_release_ack",
+            ].includes(message.type);
+      if (peerMessage) {
+        try {
+          this.options.store.recordPeerContact(
+            environment.id,
+            session.environment.revision,
+            environment,
+            new Date(Date.now()).toISOString(),
+          );
+        } catch {
+          // Display-only contact must not turn a storage failure into a shared channel disconnect.
+        }
+      }
+      this.receive(session, message);
     });
     void channel.closed.then((error) => {
       if (session.channel === channel)
@@ -993,13 +1035,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     const hello = await helloPromise;
     if (session.channel !== channel || !canAttach()) return;
     if (hello.type !== "hello") throw new Error("Missing agent hello");
-    if (
-      hello.environmentId !== environment.id ||
-      hello.runtimeVersion !== (this.options.runtimeVersion ?? parangVersion()) ||
-      hello.sdkVersion !== (this.options.sdkVersion ?? COMPUTE_SDK_VERSION) ||
-      hello.policyDigest !== this.options.policyDigest ||
-      COMPUTE_REQUIRED_CAPABILITIES.some((capability) => !hello.capabilities.includes(capability))
-    ) {
+    if (!validHello(hello)) {
       await this.detach(
         session,
         "Agent runtime, SDK, policy, or readiness capabilities are incompatible",

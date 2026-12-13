@@ -328,6 +328,7 @@ export class ComputeEnvironmentStore {
           reconciled: number;
           heartbeat_at: string;
           expires_at: string;
+          peer_contact_at: string | null;
           diagnostic: string | null;
           effective_execution_mode: "native" | "wsl" | null;
           effective_wsl_distribution: string | null;
@@ -404,7 +405,7 @@ export class ComputeEnvironmentStore {
       reserved: counts.reserved,
       unresolved: counts.unresolved,
       status: materialConfigurationOccupied ? "reconciling" : fresh ? observed.status : "offline",
-      lastContact: observed?.heartbeat_at ?? null,
+      lastContact: (row.kind === "local" ? observed?.heartbeat_at : observed?.peer_contact_at) ?? null,
       diagnostic: materialConfigurationOccupied
         ? "Draining executions from the previous configuration"
         : fresh
@@ -482,6 +483,10 @@ export class ComputeEnvironmentStore {
           pinnedHostKey: null,
         });
       if (endpointChanged && this.hasCustody(id)) throw new ComputeEnvironmentBusyError();
+      if (endpointChanged)
+        this.database.sqlite
+          .query("UPDATE compute_environment_observations SET peer_contact_at=NULL WHERE environment_id=?")
+          .run(id);
       // Reservations retain the exact old connection/key snapshot for recovery.
       // A new revision cannot receive work until separately reconciled and ready.
       this.database.sqlite
@@ -589,12 +594,40 @@ export class ComputeEnvironmentStore {
       )
         throw new ComputeEnvironmentValidationError("Approve the host key observed for this configuration");
       this.validateHostKey(candidate);
-      if (this.hasCustody(id) && JSON.stringify(candidate) !== JSON.stringify(this.get(id)!.pinnedHostKey))
-        throw new ComputeEnvironmentBusyError();
+      const keyChanged = JSON.stringify(candidate) !== JSON.stringify(this.get(id)!.pinnedHostKey);
+      if (this.hasCustody(id) && keyChanged) throw new ComputeEnvironmentBusyError();
+      if (keyChanged)
+        this.database.sqlite
+          .query("UPDATE compute_environment_observations SET peer_contact_at=NULL WHERE environment_id=?")
+          .run(id);
       this.database.sqlite
         .query("UPDATE compute_environments SET pinned_host_key_json=?,revision=revision+1,updated_at=? WHERE id=?")
         .run(JSON.stringify(candidate), new Date().toISOString(), id);
       return this.get(id)!;
+    });
+  }
+  /** Record receipt only for the currently configured, authenticated transport identity. */
+  recordPeerContact(id: string, revision: number, configuration: ComputeEnvironmentConfiguration, at: string): boolean {
+    if (!Number.isFinite(Date.parse(at))) throw new ComputeEnvironmentValidationError("Invalid peer contact time");
+    return this.database.transaction(() => {
+      const row = this.row(id);
+      if (row === null || row.kind !== "ssh" || row.revision !== revision) return false;
+      const current: ComputeEnvironmentConfiguration = {
+        connection: row.connection_json === null ? null : (JSON.parse(row.connection_json) as SSHConnection),
+        pinnedHostKey:
+          row.pinned_host_key_json === null ? null : (JSON.parse(row.pinned_host_key_json) as PinnedHostKey),
+      };
+      if (
+        current.pinnedHostKey === null ||
+        computeEnvironmentConfigurationIdentity(current) !== computeEnvironmentConfigurationIdentity(configuration)
+      )
+        return false;
+      return (
+        this.database.sqlite
+          .query(`UPDATE compute_environment_observations SET peer_contact_at=?
+        WHERE environment_id=? AND (peer_contact_at IS NULL OR julianday(peer_contact_at)<=julianday(?))`)
+          .run(at, id, at).changes === 1
+      );
     });
   }
   recordObservation(id: string, observation: ComputeEnvironmentObservation): boolean {

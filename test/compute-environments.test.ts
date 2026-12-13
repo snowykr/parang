@@ -125,6 +125,30 @@ async function withLegacy(saved: number | undefined, use: (path: string) => void
   }
 }
 
+test("SSH peer contact is independent of observations and fenced to the configured target", () => {
+  withStore((store) => {
+    let remote = readyRemote(store);
+    const original = { connection: remote.connection, pinnedHostKey: remote.pinnedHostKey };
+    const first = "2026-01-01T00:00:01.000Z";
+    const second = "2026-01-01T00:00:02.000Z";
+    expect(remote.lastContact).toBeNull();
+    expect(store.recordPeerContact(remote.id, remote.revision, original, first)).toBeTrue();
+    expect(
+      store.recordObservation(remote.id, observation(remote.revision, { status: "offline", ready: false })),
+    ).toBeTrue();
+    expect(store.get(remote.id)!.lastContact).toBe(first);
+    expect(store.recordPeerContact(remote.id, remote.revision, original, second)).toBeTrue();
+    expect(store.recordPeerContact(remote.id, remote.revision, original, first)).toBeFalse();
+    remote = store.update(remote.id, remote.revision, { label: "Renamed" });
+    expect(remote.lastContact).toBe(second);
+    remote = store.update(remote.id, remote.revision, { connection: { host: "different" } });
+    expect(remote.lastContact).toBeNull();
+    expect(remote.availableLanes).toBe(0);
+    expect(store.recordPeerContact(remote.id, remote.revision, original, second)).toBeFalse();
+    expect(store.get(remote.id)!.lastContact).toBeNull();
+  });
+});
+
 test("fresh local singleton is configured at three but HTTP/database availability is not executor readiness", () => {
   withStore((store, database) => {
     expect(store.list()).toMatchObject([
