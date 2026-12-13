@@ -4443,6 +4443,15 @@ test.skipIf(process.platform !== "linux")(
 );
 
 for (const scenario of [
+  "diagnostic-success",
+  "diagnostic-session-failure",
+  "diagnostic-parse-failure",
+  "checkpoint-session-write",
+  "checkpoint-session-fsync",
+  "checkpoint-parse-write",
+  "checkpoint-parse-fsync",
+  "checkpoint-stop-session-write",
+  "checkpoint-stop-session-fsync",
   "operator-stop",
   "sandbox-stop",
   "sandbox-partial-socket",
@@ -4491,15 +4500,30 @@ for (const scenario of [
         transferId: "full",
       });
       const marker = join(f.root, "analysis-barrier");
-      const analysis =
-        scenario === "failure-races-stop"
+      const checkpointScenario = scenario.startsWith("checkpoint-");
+      const operatorStop = scenario === "operator-stop" || scenario.startsWith("checkpoint-stop-");
+      const diagnosticScenario = scenario.startsWith("diagnostic-") || (checkpointScenario && !operatorStop);
+      const diagnosticChild = `
+        import { writeFileSync } from 'node:fs';
+        import { ReviewDiagnosticsObserver } from ${JSON.stringify(fileURLToPath(new URL("../src/runtime/gjc-review-diagnostics.ts", import.meta.url)))};
+        import { sendReviewTerminalAnalysis } from ${JSON.stringify(fileURLToPath(new URL("../src/runtime/review-terminal-handoff.ts", import.meta.url)))};
+        const observer = new ReviewDiagnosticsObserver((snapshot) => writeFileSync(process.env.PARANG_REVIEW_DIAGNOSTIC_PATH, JSON.stringify(snapshot)));
+        observer.finish(${JSON.stringify(scenario === "diagnostic-session-failure" ? "error" : "completed")}, ${scenario !== "diagnostic-session-failure"});
+        if (${scenario !== "diagnostic-session-failure"}) await sendReviewTerminalAnalysis(process.env.PARANG_REVIEW_TERMINAL_SOCKET, ${JSON.stringify(scenario === "diagnostic-parse-failure" ? "{}" : JSON.stringify({ schemaVersion: 1, headSha, baseSha, summary: "Reviewed", findings: [], verification: [], limitations: [], axes: Object.fromEntries(["A1", "A2", "A3", "A4", "A5"].map((axis) => [axis, { coverage: "fixture" }])) }))});
+        process.exit(${scenario === "diagnostic-session-failure" ? 1 : 0});
+      `;
+      const analysis = diagnosticScenario
+        ? diagnosticChild
+        : scenario === "failure-races-stop"
           ? `process.stdout.write('x'.repeat(200000)); setInterval(() => {}, 1000);`
           : scenario === "partial-socket"
             ? `import { writeFileSync } from 'node:fs'; import { createConnection } from 'node:net'; const s = createConnection(process.env.PARANG_REVIEW_TERMINAL_SOCKET); s.on('error', () => {}); s.on('connect', () => s.end(Buffer.from([0, 0]))); s.on('close', () => { writeFileSync(${JSON.stringify(marker)}, 'partial socket received'); }); setInterval(() => {}, 1000);`
-            : `import { writeFileSync, writeSync } from 'node:fs'; ${scenario === "partial-stdout" ? "writeSync(1, 'partial output');" : ""} writeFileSync(${JSON.stringify(marker)}, 'running'); setInterval(() => {}, 1000);`;
+            : `import { writeFileSync, writeSync } from 'node:fs'; ${operatorStop ? `const { ReviewDiagnosticsObserver } = await import(${JSON.stringify(fileURLToPath(new URL("../src/runtime/gjc-review-diagnostics.ts", import.meta.url)))}); const observer = new ReviewDiagnosticsObserver((snapshot) => writeFileSync(process.env.PARANG_REVIEW_DIAGNOSTIC_PATH, JSON.stringify(snapshot))); observer.finish('aborted');` : ""} ${scenario === "partial-stdout" ? "writeSync(1, 'partial output');" : ""} writeFileSync(${JSON.stringify(marker)}, 'running'); setInterval(() => {}, 1000);`;
       const script = `
-      import { mock } from 'bun:test';
+      import { mock, spyOn } from 'bun:test';
+      import * as fs from 'node:fs';
       import { join } from 'node:path';
+      import { createHash } from 'node:crypto';
       import { writeFile, access } from 'node:fs/promises';
       import { createConnection } from 'node:net';
       const options = JSON.parse(process.env.RESIDENT_OPTIONS);
@@ -4530,7 +4554,49 @@ for (const scenario of [
       const lock = await acquireNativeFileLock(join(options.runtimeRoot, 'native.lock'), 0);
       const backend = createAgentReviewExecutor({ runtimeRoot: options.runtimeRoot, agentId: options.agentId,
         agentDir: join(options.runtimeRoot, 'provider'), lockFd: lock.fd });
-      const resident = new ResidentReviewAgent({ ...options, ...backend });
+      const execute = async (input) => {
+        if (!process.env.CHECKPOINT_STAGE) return backend.execute(input);
+        const temporary = join(options.runtimeRoot, 'workspaces', '.review-diagnostics',
+          createHash('sha256').update(input.descriptor.attemptId).digest('hex') + '.json.tmp');
+        const originalOpen = fs.openSync, originalWrite = fs.writeFileSync, originalSync = fs.fsyncSync, originalClose = fs.closeSync;
+        let temporaryFd, targetFd, injected = false;
+        const open = spyOn(fs, 'openSync').mockImplementation((path, flags, mode) => {
+          const fd = originalOpen(path, flags, mode);
+          if (path === temporary) temporaryFd = fd;
+          return fd;
+        });
+        const write = spyOn(fs, 'writeFileSync').mockImplementation((...args) => {
+          if (!injected && args[0] === temporaryFd && typeof args[1] === 'string') {
+            const record = JSON.parse(args[1]);
+            if (record.stage === process.env.CHECKPOINT_STAGE && record.outcome === 'running') {
+              if (process.env.CHECKPOINT_FAILURE === 'write') {
+                originalWrite(args[0], args[1].slice(0, 12));
+                injected = true;
+                originalWrite(process.env.INJECTION_MARKER, 'write');
+                throw new Error('injected checkpoint write failure');
+              }
+              targetFd = args[0];
+            }
+          }
+          return originalWrite(...args);
+        });
+        const sync = spyOn(fs, 'fsyncSync').mockImplementation((fd) => {
+          if (!injected && fd === targetFd) {
+            injected = true;
+            originalWrite(process.env.INJECTION_MARKER, 'fsync');
+            throw new Error('injected checkpoint fsync failure');
+          }
+          return originalSync(fd);
+        });
+        const close = spyOn(fs, 'closeSync').mockImplementation((fd) => {
+          if (fd === temporaryFd) temporaryFd = undefined;
+          if (fd === targetFd) targetFd = undefined;
+          return originalClose(fd);
+        });
+        try { return await backend.execute(input); }
+        finally { close.mockRestore(); sync.mockRestore(); write.mockRestore(); open.mockRestore(); }
+      };
+      const resident = new ResidentReviewAgent({ ...options, ...backend, execute });
       await resident.listen(); console.log('ready');
     `;
       const child = Bun.spawn([process.execPath, "--eval", script], {
@@ -4549,6 +4615,9 @@ for (const scenario of [
           SANDBOX_ERROR: scenario === "sandbox-independent-error" ? "1" : "0",
           BARRIER_PATH: marker,
           RELEASE_PATH: join(f.root, "release"),
+          CHECKPOINT_STAGE: checkpointScenario ? (scenario.includes("-parse-") ? "parse" : "session") : "",
+          CHECKPOINT_FAILURE: scenario.endsWith("-fsync") ? "fsync" : "write",
+          INJECTION_MARKER: join(f.root, "checkpoint-injected"),
         },
       });
       cleanups.push(async () => {
@@ -4567,6 +4636,54 @@ for (const scenario of [
       await peer.next("source_ack", 15_000);
       peer.send({ version: 1, type: "start", descriptor: d, descriptorDigest: identity.descriptorDigest });
       expect((await peer.next("start_ack")).state).toBe("running");
+      if (diagnosticScenario) {
+        const result = await peer.next("result", 15_000);
+        expect(result.result.category).toBe(
+          scenario === "diagnostic-success" || checkpointScenario ? "analysis_completed" : "analysis_process_failed",
+        );
+        const diagnosticPath = join(
+          f.runtimeRoot,
+          "workspaces",
+          ".review-diagnostics",
+          `${sha256Hex(d.attemptId)}.json`,
+        );
+        const diagnostic = JSON.parse(await readFile(diagnosticPath, "utf8"));
+        expect(diagnostic).toMatchObject({
+          stage: scenario === "diagnostic-session-failure" ? "session" : "parse",
+          outcome: scenario === "diagnostic-success" || checkpointScenario ? "completed" : "failed",
+          execution: {
+            stage: "terminal",
+            outcome: scenario === "diagnostic-session-failure" ? "error" : "completed",
+            terminalAssistantAccepted: scenario !== "diagnostic-session-failure",
+          },
+        });
+        if (checkpointScenario) {
+          expect(await readFile(join(f.root, "checkpoint-injected"), "utf8")).toBe(
+            scenario.endsWith("-fsync") ? "fsync" : "write",
+          );
+          expect(await Bun.file(`${diagnosticPath}.tmp`).exists()).toBeFalse();
+          expect(result.result.analysis).toBe(
+            JSON.stringify({
+              schemaVersion: 1,
+              headSha,
+              baseSha,
+              summary: "Reviewed",
+              findings: [],
+              verification: [],
+              limitations: [],
+              axes: Object.fromEntries(["A1", "A2", "A3", "A4", "A5"].map((axis) => [axis, { coverage: "fixture" }])),
+            }),
+          );
+          expect(result.resultDigest).toBe(reviewAgentResultDigest(result.result));
+        }
+        const journal = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
+        try {
+          expect(journal.get(d.attemptId)?.result).toEqual(result.result);
+        } finally {
+          journal.close();
+        }
+        return;
+      }
       const barrierDeadline = performance.now() + 15_000;
       while (!(await Bun.file(marker).exists())) {
         if (performance.now() >= barrierDeadline) throw new Error(`Analysis barrier not reached: ${scenario}`);
@@ -4607,7 +4724,7 @@ for (const scenario of [
         await peer.next("cancel_ack");
         if (scenario === "failure-races-stop" || scenario.startsWith("sandbox-"))
           await writeFile(join(f.root, "release"), "continue");
-        if (scenario !== "operator-stop" && scenario !== "sandbox-stop") {
+        if (!operatorStop && scenario !== "sandbox-stop") {
           observedResult = await peer.next("result");
           expect(observedResult.result.category).not.toBe("analysis_completed");
         }
@@ -4646,12 +4763,40 @@ for (const scenario of [
         agentIncarnation: "boot-1",
         evidence: "supervisor_drained",
       });
-      if (scenario === "operator-stop" || scenario === "sandbox-stop") {
+      if (operatorStop || scenario === "sandbox-stop") {
         expect(entry.resultDigest).toBeNull();
         expect(entry.admissionReceipt).toMatchObject({ decision: "admitted", closedNoResult: true });
       } else {
         expect(entry.resultDigest).not.toBeNull();
         expect(entry.admissionReceipt?.closedNoResult).toBe(false);
+      }
+      if (operatorStop) {
+        const diagnosticPath = join(
+          f.runtimeRoot,
+          "workspaces",
+          ".review-diagnostics",
+          `${sha256Hex(d.attemptId)}.json`,
+        );
+        const diagnostic = JSON.parse(await readFile(diagnosticPath, "utf8"));
+        expect(diagnostic).toMatchObject({
+          stage: "session",
+          outcome: "cancelled",
+          execution: { stage: "terminal", outcome: "aborted", terminalAssistantAccepted: false },
+        });
+        if (checkpointScenario) {
+          expect(await readFile(join(f.root, "checkpoint-injected"), "utf8")).toBe(
+            scenario.endsWith("-fsync") ? "fsync" : "write",
+          );
+          expect(await Bun.file(`${diagnosticPath}.tmp`).exists()).toBeFalse();
+          const journal = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
+          try {
+            expect(journal.get(d.attemptId)?.state).toBe("drained");
+            expect(journal.get(d.attemptId)?.result).toBeNull();
+          } finally {
+            journal.close();
+          }
+          expect(connected.messages.some((message) => message.type === "result")).toBeFalse();
+        }
       }
       const ledger = new Database(join(f.runtimeRoot, "supervisors.sqlite"), { readonly: true });
       try {
