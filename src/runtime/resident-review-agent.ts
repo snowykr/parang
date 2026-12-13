@@ -7,6 +7,7 @@ import type { AgentReviewExecutor } from "./agent-review-execution.js";
 import { AgentWorktreeCustody } from "./agent-worktree-custody.js";
 import {
   ExecutionAuthorizationExpired,
+  HostPreparationPermits,
   OperatorRequeueAbort,
   type ReviewAgentAttempt,
   type ReviewAgentDrainProof,
@@ -107,6 +108,7 @@ interface Running {
 }
 export interface ResidentReviewAgentOptions {
   runtimeRoot: string;
+  hostPermitPath?: string;
   workspaceRoot?: string;
   cacheRoot?: string;
   environmentId: string;
@@ -165,6 +167,7 @@ export class ResidentReviewAgent {
   private journal!: ReviewAgentJournal;
   private custody!: AgentWorktreeCustody;
   private readonly reportedCustody = new Map<string, string>();
+  private permits?: HostPreparationPermits;
   private readonly settledExecutors = new Set<string>();
   private server: Server | undefined;
   private timer: ReturnType<typeof setInterval> | undefined;
@@ -284,6 +287,14 @@ export class ResidentReviewAgent {
         if (receipt?.decision === "never_admit" && receipt.closedNoResult && receipt.agentId === this.options.agentId)
           await this.discardPreparation(attempt).catch(() => {});
       } else await this.reclaimSource(attempt).catch(() => {});
+    }
+    if (this.options.prepareDirectSource && this.options.capabilities.includes("direct-source-v1")) {
+      this.permits = new HostPreparationPermits(
+        this.options.hostPermitPath ?? "/var/lib/parang-agent/preparation.sqlite",
+        this.options.runtimeRoot,
+        this.options.agentId,
+      );
+      this.permits.reconcile(this.journal);
     }
     // Caller owns the singleton flock; never unlink a socket before acquiring it.
     await rm(this.socketPath, { force: true });
@@ -634,6 +645,10 @@ export class ResidentReviewAgent {
             return;
           }
           try {
+            if (!this.permits?.acquire(admitted.attempt)) {
+              this.send(socket, { version: 1, type: "direct_busy", attemptId, descriptorDigest });
+              return;
+            }
             if (!run.directReady)
               await this.runPreparation(
                 run,
@@ -974,6 +989,8 @@ export class ResidentReviewAgent {
         // This ACK records execution admission, not the start of a model child.
         // Git heartbeats during preparation must never substitute for it.
         run.executionAdmitted = true;
+        // An unavailable permit database can only delay capacity recovery.
+        if (descriptor.sourceIdentity) this.releaseSettledPermits();
         delete run.directProgressAt;
         run.directGrantOrigins.clear();
         this.running.set(descriptor.attemptId, run);
@@ -1429,7 +1446,15 @@ export class ResidentReviewAgent {
       }
     }
   }
+  private releaseSettledPermits(): void {
+    try {
+      this.permits?.reconcile(this.journal);
+    } catch {
+      /* Retain the permit and retry on the next tick. */
+    }
+  }
   tick(): void {
+    this.releaseSettledPermits();
     this.publishCustody(undefined, true);
     for (const attemptId of this.sourceSpool.keys()) {
       const attempt = this.journal.get(attemptId);
@@ -1553,6 +1578,8 @@ export class ResidentReviewAgent {
     for (const [attemptId, run] of this.running) this.settlePreparation(attemptId, run);
     for (const transfer of this.transfers.values()) await transfer.file.close().catch(() => {});
     await Promise.all(this.cleanups);
+    this.releaseSettledPermits();
+    this.permits?.close();
     this.custody?.close();
     this.journal?.close();
   }

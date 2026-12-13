@@ -130,6 +130,83 @@ function laneLimit(limit: number): void {
   if (!Number.isSafeInteger(limit) || limit < 0 || limit > 32) throw new TypeError("Agent lane limit must be 0–32");
 }
 
+// One service-owned database per executor, independent of optional runtime roots.
+// Commit order is deliberate: local queued owner -> host permit -> native entry;
+// release follows local durable admission or proven drain, never socket teardown.
+export class HostPreparationPermits {
+  private readonly db: Database;
+  constructor(
+    path: string,
+    private readonly root: string,
+    private readonly agentId: string,
+  ) {
+    this.db = new Database(preparePath(path), { create: false, readwrite: true, strict: true });
+    try {
+      this.db.exec("PRAGMA busy_timeout=1000; PRAGMA synchronous=FULL; BEGIN IMMEDIATE");
+      const id = this.db.query<{ application_id: number }, []>("PRAGMA application_id").get()!.application_id;
+      if (id === 0 && !this.db.query("SELECT 1 FROM sqlite_master").get()) {
+        this.db.exec(`PRAGMA application_id=1347569232;
+          CREATE TABLE host_permits(root TEXT NOT NULL,agent TEXT NOT NULL,attempt TEXT NOT NULL,digest TEXT NOT NULL,host TEXT NOT NULL,node TEXT NOT NULL,PRIMARY KEY(root,agent,attempt)) STRICT;`);
+      } else if (id !== 1347569232) throw new Error("Invalid preparation permit database");
+      this.db.exec("COMMIT; PRAGMA busy_timeout=0");
+    } catch (error) {
+      this.db.close();
+      throw error;
+    }
+  }
+  acquire(attempt: ReviewAgentAttempt): boolean {
+    const { attemptId, sourceIdentity: source } = attempt.descriptor;
+    if (!source || attempt.state !== "preparing") return false;
+    try {
+      return this.db
+        .transaction(() => {
+          const existing = this.db
+            .query<{ digest: string }, [string, string, string]>(
+              "SELECT digest FROM host_permits WHERE root=? AND agent=? AND attempt=?",
+            )
+            .get(this.root, this.agentId, attemptId);
+          if (existing) return existing.digest === attempt.descriptorDigest;
+          const usage = this.db
+            .query<{ total: number; same: number }, [string, string]>(
+              "SELECT count(*) total,count(*) FILTER(WHERE host=? AND node=?) same FROM host_permits",
+            )
+            .get(source.host, source.repositoryNodeId)!;
+          if (usage.total >= DIRECT_HOST_PREPARATIONS || usage.same >= DIRECT_REPOSITORY_PREPARATIONS) return false;
+          this.db
+            .query("INSERT INTO host_permits VALUES(?,?,?,?,?,?)")
+            .run(this.root, this.agentId, attemptId, attempt.descriptorDigest, source.host, source.repositoryNodeId);
+          return true;
+        })
+        .immediate();
+    } catch (error) {
+      if (error instanceof Error && "code" in error && error.code === "SQLITE_BUSY") return false;
+      throw error;
+    }
+  }
+  reconcile(journal: ReviewAgentJournal): void {
+    try {
+      const rows = this.db
+        .query<{ attempt: string; digest: string }, [string, string]>(
+          "SELECT attempt,digest FROM host_permits WHERE root=? AND agent=?",
+        )
+        .all(this.root, this.agentId);
+      for (const row of rows) {
+        const attempt = journal.get(row.attempt);
+        if (!attempt?.descriptor.sourceIdentity || attempt.descriptorDigest !== row.digest) continue;
+        if (attempt.state !== "drained" && !journal.executionClock(row.attempt, row.digest)) continue;
+        this.db
+          .query("DELETE FROM host_permits WHERE root=? AND agent=? AND attempt=? AND digest=?")
+          .run(this.root, this.agentId, row.attempt, row.digest);
+      }
+    } catch (error) {
+      if (!(error instanceof Error && "code" in error && error.code === "SQLITE_BUSY")) throw error;
+    }
+  }
+  close(): void {
+    this.db.close();
+  }
+}
+
 /** Host-local recovery evidence, not the controller queue or publication authority. */
 export class ReviewAgentJournal {
   private readonly sqlite: Database;
