@@ -117,6 +117,9 @@ class RegistryFixture {
   environment = { ...environments };
   observations: ComputeEnvironmentObservation[] = [];
   renewals: string[] = [];
+  readAdmissionBlock() {
+    return null;
+  }
   renewAdmissionBlock(_id: string, _revision: number, _configuration: unknown, diagnostic: string, _expiresAt: string) {
     this.renewals.push(diagnostic);
     return true;
@@ -3619,6 +3622,131 @@ test("#311 real store restores ready on the next poll after a scheduling edit ra
     await f.manager.stop();
     recorded.mockRestore();
     clock.mockRestore();
+    database.close();
+  }
+});
+
+test("#311 restart hydration retains a block carried concurrently by a second writer", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-block-hydration-"));
+  roots.push(root);
+  const path = join(root, "controller.sqlite");
+  const database = new ParangDatabase(path);
+  const other = new ParangDatabase(path);
+  const store = new Repositories(database).computeEnvironments;
+  const writer = new Repositories(other).computeEnvironments;
+  const remote = store.add({ label: "Remote", connection: { host: "worker" } });
+  const reason = "SSH prerequisite unavailable";
+  const at = new Date().toISOString();
+  expect(
+    store.renewAdmissionBlock(
+      remote.id,
+      remote.revision,
+      remote,
+      reason,
+      new Date(Date.now() + 45000).toISOString(),
+      at,
+    ),
+  ).toBeTrue();
+  const read = store.readAdmissionBlock.bind(store);
+  const hook = spyOn(store, "readAdmissionBlock").mockImplementationOnce((...args) => {
+    writer.update(remote.id, remote.revision, { priority: 9 });
+    return read(...args);
+  });
+  const gate = Promise.withResolvers<void>();
+  let calls = 0;
+  const restarted = fixture({
+    options: {
+      store,
+      resolveEndpoint: async () => {
+        calls++;
+        await gate.promise;
+        throw new Error("temporary");
+      },
+    },
+  });
+  try {
+    await restarted.manager.poll();
+    await restarted.manager.poll();
+    gate.resolve();
+    if (calls) await until(() => store.get(remote.id)?.status === "offline");
+    expect(
+      store.readAdmissionBlock(remote.id, { connection: { host: "replacement" }, pinnedHostKey: null }),
+    ).toBeNull();
+    expect(hook).toHaveBeenCalled();
+    expect(store.get(remote.id)).toMatchObject({
+      revision: remote.revision + 1,
+      status: "blocked",
+      diagnostic: reason,
+      availableLanes: 0,
+    });
+    expect(calls).toBe(0);
+  } finally {
+    gate.resolve();
+    hook.mockRestore();
+    await restarted.manager.stop();
+    other.close();
+    database.close();
+  }
+});
+
+test("#311 abrupt restart preserves the exact admission block through a failed retry", async () => {
+  const database = new ParangDatabase(":memory:");
+  const store = new Repositories(database).computeEnvironments;
+  const remote = store.add({
+    label: "Remote",
+    connection: { host: "worker", entrypoint: "/opt/parang/bin/parang" },
+    laneLimit: 2,
+  });
+  database.sqlite
+    .query("UPDATE compute_environments SET pinned_host_key_json=? WHERE id=?")
+    .run(JSON.stringify(environments.pinnedHostKey), remote.id);
+  const failure = new ComputeSshPrerequisiteError("/usr/bin/ssh", new Error("private"));
+  const original = fixture({
+    options: {
+      store,
+      resolveEndpoint: async () => {
+        throw failure;
+      },
+    },
+  });
+  let calls = 0;
+  const restarted = fixture({
+    hello: { ...hello, environmentId: remote.id },
+    options: {
+      store,
+      resolveEndpoint: async (endpoint) => {
+        calls++;
+        if (calls === 1) throw new Error("temporary");
+        return endpoint;
+      },
+    },
+  });
+  try {
+    await original.manager.poll();
+    await until(() => store.get(remote.id)?.status === "blocked");
+    const initial = store.get(remote.id)!;
+    const edited = store.update(remote.id, initial.revision, { priority: 7 });
+    // No graceful stop writes an offline observation before the new manager takes over.
+    store.requestProbe(remote.id, edited.revision, "retry");
+    await restarted.manager.poll();
+    await until(() => store.pendingProbes().length === 0);
+    expect(store.get(remote.id)).toMatchObject({
+      status: "blocked",
+      diagnostic: failure.message,
+      lastContact: initial.lastContact,
+      availableLanes: 0,
+    });
+    await restarted.manager.poll();
+    expect(calls).toBe(1);
+    expect(store.listEligible().some((row) => row.id === remote.id)).toBeFalse();
+    store.requestProbe(remote.id, edited.revision, "retry");
+    await restarted.manager.poll();
+    await until(() => store.pendingProbes().length === 0);
+    expect(store.get(remote.id)).toMatchObject({ status: "ready", availableLanes: 2 });
+    expect(store.readAdmissionBlock(remote.id, edited)).toBeNull();
+  } finally {
+    await restarted.manager.stop();
+    await original.manager.stop();
     database.close();
   }
 });
