@@ -5202,6 +5202,7 @@ test.each([
     onMessage: (message, transport) => {
       if (message.type !== "reconcile") return;
       transport.emit({ version: 1, type: "reconcile_ack", attempts: [] });
+      if (mode === "disabled") return;
       transport.emit({
         version: 1,
         type: "result",
@@ -5227,6 +5228,21 @@ test.each([
     return;
   }
   expect(connects).toBe(mode === "transient" ? 2 : 1);
+  if (mode === "disabled") {
+    await until(() => f.transports[0]?.messages.some((m) => m.type === "reconcile") === true);
+    await Bun.sleep(5);
+    await f.manager.poll();
+    expect(f.transports[0]!.ended).toBeFalse();
+    f.transports[0]!.emit({
+      version: 1,
+      type: "result",
+      attemptId: "attempt",
+      descriptorDigest,
+      agentIncarnation: "incarnation",
+      result: negative,
+      resultDigest,
+    });
+  }
   await until(() => f.transports[0]?.messages.some((m) => m.type === "result_ack") === true);
   expect(f.transports).toHaveLength(1);
   expect(f.transports[0]!.messages).toContainEqual({
@@ -5240,6 +5256,17 @@ test.each([
   expect(registry.renewals).toContain(diagnostic);
   expect(registry.reservations[0]?.state).toBe("RELEASED");
   expect(f.heartbeats).toEqual([]);
+  if (mode === "disabled") {
+    const clock = spyOn(performance, "now").mockReturnValue(performance.now() + 2000);
+    try {
+      await f.manager.poll();
+      await f.manager.poll();
+      expect(f.transports[0]!.ended).toBeTrue();
+      expect(connects).toBe(1);
+    } finally {
+      clock.mockRestore();
+    }
+  }
 });
 
 test("lost negative ACK survives controller restart and retires only exact remote spool", async () => {

@@ -176,6 +176,8 @@ interface Session {
   ready: boolean;
   blocked: boolean;
   replayAttemptsLeft?: number;
+  replayUntil?: number;
+  pendingReplayWrites?: number;
   admissionBlock?: { diagnostic: string; heartbeatAt: string; awaitingHostKey?: true };
   connecting: boolean;
   failures: number;
@@ -416,6 +418,13 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         // startup. Never reconnect them for scheduling or poll historical rows forever.
         const existing = this.sessions.get(currentKey);
         if (
+          existing?.replayUntil !== undefined &&
+          performance.now() >= existing.replayUntil + (existing.pendingReplayWrites ? this.responseTimeoutMs : 0)
+        ) {
+          delete existing.replayAttemptsLeft;
+          delete existing.replayUntil;
+        }
+        if (
           environment.enabled ||
           held.some((row) => row.environmentId === environment.id) ||
           reservations.some((row) => row.environmentId === environment.id) ||
@@ -423,7 +432,8 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         )
           wanted.set(currentKey, environment);
         else if (
-          (existing?.replayAttemptsLeft !== undefined && (existing.replayAttemptsLeft > 0 || existing.connecting)) ||
+          (existing?.replayAttemptsLeft !== undefined &&
+            (existing.replayAttemptsLeft > 0 || existing.connecting || existing.replayUntil !== undefined)) ||
           (!this.startupReplayScanned && hasReleasedReceipt(currentKey, environment))
         ) {
           replayOnly.add(currentKey);
@@ -1579,7 +1589,10 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     for (const delivery of session.retainedOrphanAcks.values()) await this.sendOrphanAck(session, delivery);
     session.retainedOrphanAcks.clear();
     if (this.stopped || session.channel !== channel) return;
-    if (reconciled) delete session.replayAttemptsLeft;
+    // The resident streams retained results separately after reconcile_ack.
+    // Do not extend the window on periodic reconciliations or peer traffic.
+    if (reconciled && session.replayAttemptsLeft !== undefined)
+      session.replayUntil ??= performance.now() + this.responseTimeoutMs;
     const sourceHeld = this.sourceHeld(session.environment.id);
     if (
       session.admissionBlock &&
@@ -2178,16 +2191,29 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     } else void this.sendOrphanAck(session, delivery).catch(() => {});
     return true;
   }
+  private async writeResultAck(
+    session: Session,
+    channel: ComputeAgentChannel,
+    delivery: RemoteReviewDelivery,
+  ): Promise<void> {
+    const replay = session.replayAttemptsLeft !== undefined;
+    if (replay) session.pendingReplayWrites = (session.pendingReplayWrites ?? 0) + 1;
+    try {
+      await channel.send({
+        version: 1,
+        type: "result_ack",
+        attemptId: delivery.attemptId,
+        descriptorDigest: delivery.descriptorDigest,
+        resultDigest: delivery.resultDigest,
+      });
+    } finally {
+      if (replay) session.pendingReplayWrites!--;
+    }
+  }
   private async sendOrphanAck(session: Session, delivery: RemoteReviewDelivery): Promise<void> {
     if (!session.journalReconciled || !this.matchesOrphanReceipt(session, delivery) || !session.channel)
       throw new RemoteReviewEnvironmentError("Orphan result identity is not authorized for acknowledgement");
-    await session.channel.send({
-      version: 1,
-      type: "result_ack",
-      attemptId: delivery.attemptId,
-      descriptorDigest: delivery.descriptorDigest,
-      resultDigest: delivery.resultDigest,
-    });
+    await this.writeResultAck(session, session.channel, delivery);
   }
   private matchesNegativeReceipt(session: Session, delivery: RemoteReviewDelivery): boolean {
     const receipt = this.options.readNegativeResult(delivery.attemptId);
@@ -2223,13 +2249,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     if (!session.journalReconciled || !this.matchesNegativeReceipt(session, delivery) || !session.channel)
       throw new RemoteReviewEnvironmentError("Negative result identity is not authorized for acknowledgement");
     // Transport retirement only: unlike accepted success this cannot authorize custody release.
-    await session.channel.send({
-      version: 1,
-      type: "result_ack",
-      attemptId: delivery.attemptId,
-      descriptorDigest: delivery.descriptorDigest,
-      resultDigest: delivery.resultDigest,
-    });
+    await this.writeResultAck(session, session.channel, delivery);
   }
   private matchesAcceptedReceipt(session: Session, delivery: RemoteReviewDelivery): boolean {
     const receipt = this.options.readAcceptedResult(delivery.attemptId);
@@ -2281,13 +2301,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
   private async sendAcceptedAck(session: Session, delivery: RemoteReviewDelivery): Promise<void> {
     if (!session.journalReconciled || !this.matchesAcceptedReceipt(session, delivery) || !session.channel)
       throw new RemoteReviewEnvironmentError("Retained result identity is not authorized for acknowledgement");
-    await session.channel.send({
-      version: 1,
-      type: "result_ack",
-      attemptId: delivery.attemptId,
-      descriptorDigest: delivery.descriptorDigest,
-      resultDigest: delivery.resultDigest,
-    });
+    await this.writeResultAck(session, session.channel, delivery);
     this.queueAutomaticRelease(session, delivery.attemptId);
   }
   private queueAutomaticRelease(session: Session, attemptId: string): void {
@@ -2739,6 +2753,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       session.blocked = true;
     if (session.blocked) status = "blocked";
     if (status === "blocked") delete session.replayAttemptsLeft;
+    delete session.replayUntil;
     // A held local writer blocks admission, not authenticated custody transport.
     session.blocked ||= status === "blocked" && !(sourceHeld && sourceDrainFailure);
     const previousBlock = session.admissionBlock;
