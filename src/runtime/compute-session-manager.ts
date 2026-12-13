@@ -924,7 +924,6 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       session.peerTarget = target;
       session.peerTargetBinding = { target, revision: current.revision };
       this.flushPeerContact(session);
-      this.observe(session, "reconciling", "Connecting and reconciling agent journal");
     }
     if (environment.pinnedHostKey === null) {
       const candidates = await (this.options.discoverHostKeys ?? discoverComputeSshHostKeys)(endpoint, {
@@ -1063,7 +1062,8 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     if (session.channel === channel) session.failures = 0;
   }
   private notePeerContact(session: Session, target: string, at: string): void {
-    if (session.peerTarget !== target) return;
+    if (session.peerTarget !== target || (session.peerContact?.target === target && session.peerContact.at >= at))
+      return;
     session.peerContact = { target, revision: session.environment.revision, at };
     queueMicrotask(() => this.flushPeerContact(session));
   }
@@ -1170,7 +1170,6 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     ]);
     if (message.type !== "reconcile_ack") throw new Error("Missing journal reconciliation");
     if (this.stopped || session.channel !== channel) return;
-    this.noteReconcileContact(session, message, inventory);
     if (message.attempts.some((entry) => entry.terminalUnknown === true))
       throw new Error("Unrequested terminal unknown receipt");
     // Fence only operator-selected attempts, never unrelated inventory entries.
@@ -1196,7 +1195,6 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         unknownResponse,
       ]);
       if (unknown.type !== "reconcile_ack") throw new Error("Missing terminal unknown reconciliation");
-      if (!this.stopped && session.channel === channel) this.noteReconcileContact(session, unknown, unknownTargets);
       const requested = new Map(unknownTargets.map((row) => [row.claimToken, row.descriptorDigest]));
       for (const entry of unknown.attempts) {
         if (entry.terminalUnknown !== true) continue;
@@ -1204,6 +1202,8 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           throw new Error("Unexpected terminal unknown receipt");
         fenced.set(entry.attemptId, entry);
       }
+      if (!this.stopped && session.channel === channel && unknown.attempts.length === unknownTargets.length)
+        this.noteReconcileContact(session, unknown, unknownTargets);
     }
     if (
       !session.hello.capabilities.includes("operator-requeue-v1") &&
@@ -1212,6 +1212,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       )
     )
       throw new Error("Unnegotiated operator requeue receipt");
+    if (!this.stopped && session.channel === channel) this.noteReconcileContact(session, message, inventory);
     let reconciled = true;
     const seen = new Set<string>();
     for (const inventoryEntry of message.attempts) {

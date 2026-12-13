@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { chmod, lstat, mkdtemp, readdir, rm } from "node:fs/promises";
 import { connect } from "node:net";
@@ -274,6 +275,9 @@ class TransportFixture implements ComputeSshSession {
   }
   emit(message: ReviewAgentMessage) {
     if (!this.ended) this.controller.enqueue(encodeReviewAgentFrame(message));
+  }
+  emitBatch(messages: readonly ReviewAgentMessage[]) {
+    if (!this.ended) this.controller.enqueue(Buffer.concat(messages.map(encodeReviewAgentFrame)));
   }
   async write(bytes: Uint8Array) {
     if (this.ended || this.failWrites) throw new Error("Disconnected fixture");
@@ -3085,6 +3089,153 @@ test("resolving a changed SSH alias clears contact before a failed reconnect", a
   } finally {
     await f.manager.stop();
     binding.mockRestore();
+    clock.mockRestore();
+  }
+});
+
+test("a real writer lock acquired during resolution does not block the landing probe", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-contact-writer-"));
+  roots.push(root);
+  const path = join(root, "controller.sqlite");
+  const database = new ParangDatabase(path);
+  const repositories = seedControllerAttempt(database);
+  const writer = new Database(path);
+  const entered = Promise.withResolvers<void>();
+  const releaseProbe = Promise.withResolvers<void>();
+  let locked = false;
+  const f = fixture({
+    options: {
+      ...controllerCallbacks(repositories),
+      resolveEndpoint: async (endpoint) => {
+        writer.exec("BEGIN IMMEDIATE");
+        locked = true;
+        return endpoint;
+      },
+      probeLanding: async () => {
+        entered.resolve();
+        await releaseProbe.promise;
+        return { landing: native, unavailableDistributions: [] };
+      },
+    },
+  });
+  try {
+    await f.manager.poll();
+    const reached = await Promise.race([entered.promise.then(() => true), Bun.sleep(500).then(() => false)]);
+    expect(reached).toBeTrue();
+  } finally {
+    if (locked) writer.exec("ROLLBACK");
+    releaseProbe.resolve();
+    await f.manager.stop();
+    writer.close();
+    database.close();
+  }
+});
+
+for (const selectiveExtra of [false, true]) {
+  test(`regular orphan rows are valid contact, selective extras are ${selectiveExtra ? "rejected" : "absent"}`, async () => {
+    const start = 1_800_000_000_000;
+    const clock = spyOn(Date, "now").mockReturnValue(start);
+    const registry = new RegistryFixture();
+    registry.reserve("contact-attempt", "RUNNING", descriptorDigest);
+    const subscribe = ComputeAgentChannel.prototype.subscribe;
+    let replies = 0;
+    const subscription = spyOn(ComputeAgentChannel.prototype, "subscribe").mockImplementation(function (
+      this: ComputeAgentChannel,
+      listener,
+    ) {
+      return subscribe.call(this, (message, matched) => {
+        if (message.type === "reconcile_ack") clock.mockReturnValue(start + ++replies * 1_000);
+        listener(message, matched);
+      });
+    });
+    const selectiveSent = Promise.withResolvers<void>();
+    const f = fixture({
+      registry,
+      hello: { ...hello, capabilities: [...hello.capabilities, "terminal-unknown-v1"] },
+      options: { isCheckingEnvironmentRequeue: (token) => token === "contact-attempt" },
+      onMessage: (message, transport) => {
+        if (message.type !== "reconcile") return;
+        const requested = message.attempts.map((item) => ({ ...item, state: "unknown" as const, resultDigest: null }));
+        const orphan = {
+          attemptId: "orphan",
+          descriptorDigest: "c".repeat(64),
+          state: "unknown" as const,
+          resultDigest: null,
+        };
+        transport.emit({
+          version: 1,
+          type: "reconcile_ack",
+          attempts: [...requested, ...(!message.terminalUnknown || selectiveExtra ? [orphan] : [])],
+        });
+        if (message.terminalUnknown) selectiveSent.resolve();
+      },
+    });
+    try {
+      await f.manager.poll();
+      await selectiveSent.promise;
+      await until(
+        () => registry.environment.lastContact === new Date(start + (selectiveExtra ? 1_000 : 2_000)).toISOString(),
+      );
+      expect(registry.environment.lastContact).toBe(new Date(start + (selectiveExtra ? 1_000 : 2_000)).toISOString());
+    } finally {
+      await f.manager.stop();
+      subscription.mockRestore();
+      clock.mockRestore();
+    }
+  });
+}
+
+test("busy contact persistence retains the newer frame over deferred reconciliation", async () => {
+  const start = 1_800_000_000_000;
+  const clock = spyOn(Date, "now").mockReturnValue(start);
+  const registry = new RegistryFixture();
+  registry.reserve("contact-attempt", "RUNNING", descriptorDigest);
+  let busy = true;
+  const record = registry.recordPeerContact.bind(registry);
+  const writes = spyOn(registry, "recordPeerContact").mockImplementation((id, revision, target, at) =>
+    busy ? false : record(id, revision, target, at),
+  );
+  const subscribe = ComputeAgentChannel.prototype.subscribe;
+  const subscription = spyOn(ComputeAgentChannel.prototype, "subscribe").mockImplementation(function (
+    this: ComputeAgentChannel,
+    listener,
+  ) {
+    return subscribe.call(this, (message, matched) => {
+      if (message.type === "reconcile_ack") clock.mockReturnValue(start + 1_000);
+      if (message.type === "progress") clock.mockReturnValue(start + 2_000);
+      listener(message, matched);
+    });
+  });
+  const sent = Promise.withResolvers<void>();
+  const f = fixture({
+    registry,
+    onMessage: (message, transport) => {
+      if (message.type !== "reconcile") return;
+      transport.emitBatch([
+        {
+          version: 1,
+          type: "reconcile_ack",
+          attempts: message.attempts.map((item) => ({ ...item, state: "running", resultDigest: null })),
+        },
+        { version: 1, type: "progress", attemptId: "contact-attempt", descriptorDigest, message: "working" },
+      ]);
+      sent.resolve();
+    },
+  });
+  try {
+    await f.manager.poll();
+    await sent.promise;
+    await until(() => writes.mock.calls.some((call) => call[3] === new Date(start + 2_000).toISOString()));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(registry.environment.lastContact).toBeNull();
+    busy = false;
+    await f.manager.poll();
+    expect(registry.environment.lastContact).toBe(new Date(start + 2_000).toISOString());
+  } finally {
+    await f.manager.stop();
+    subscription.mockRestore();
+    writes.mockRestore();
     clock.mockRestore();
   }
 });
