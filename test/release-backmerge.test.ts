@@ -329,8 +329,11 @@ test("droppedLines lists a lost entry also when an older section has the same li
   const develop = `## [Unreleased]\n\n- Kept.\n- Reworded.\n- Same.\n\n${older}`;
   const source = `## [Unreleased]\n\n- Released.\n\n${older}`;
   const sync = `## [Unreleased]\n\n- Kept.\n\n## [0.2.0]\n\n- Released.\n\n${older}`;
-  expect(droppedLines(develop, source, sync)).toEqual(["- Reworded.", "- Same."]);
-  expect(droppedLines(develop, source, develop)).toEqual([]);
+  expect(droppedLines(develop, source, sync, "0.2.0")).toEqual(["- Reworded.", "- Same."]);
+  expect(droppedLines(develop, source, develop, "0.2.0")).toEqual([]);
+  // The released copy of a line does not stand for a later one.
+  const twice = develop.replace("- Same.", "- Released.\n- Released.");
+  expect(droppedLines(twice, source, sync, "0.2.0")).toEqual(["- Reworded.", "- Released."]);
 });
 
 test("syncChangelog keeps develop's own edits elsewhere and drops groups that the release emptied", () => {

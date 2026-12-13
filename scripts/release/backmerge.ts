@@ -99,7 +99,7 @@ export function droppedBy(git: Git, sync: string, develop: string, promotion: Pr
   const [before, source, after] = [develop, promotion.candidate.manifest.source, sync].map((commit) =>
     read(git, commit, "CHANGELOG.md"),
   );
-  return droppedLines(before!, source!, after!);
+  return droppedLines(before!, source!, after!, promotion.candidate.manifest.version);
 }
 
 function printDropped(git: Git, sync: string, develop: string, promotion: Promotion): void {
