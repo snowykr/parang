@@ -74,6 +74,15 @@ test(
     expect(develop(r)).toBe(before);
     expect(r.remote("show", "-s", "--format=%P", sync)).toBe(`${before} ${commit}`);
     expect(r.remote("rev-parse", `${sync}^{tree}`)).toBe(r.remote("rev-parse", `${commit}^{tree}`));
+    // Main tested this tree, which does not settle a finding about the sync itself.
+    const { number } = pullOf(r)[0]!;
+    r.update((state) => {
+      state.reviews[number] = [r.review(sync, "REQUEST_CHANGES")];
+    });
+    refused(r.release("backmerge", "0.2.0", "--apply", sync), "Parang review action_required");
+    r.update((state) => {
+      state.reviews[number] = [];
+    });
     const prepared = r.snapshot();
     expect(ok(r.release("backmerge", "0.2.0", "--apply", sync, "--dry-run")).stdout).toContain("would fast-forward");
     expect(r.snapshot()).toBe(prepared);
@@ -150,6 +159,9 @@ test(
       // GitHub moves the pull request's head with its branch.
       state.pulls.at(-1)!.headSha = first;
     });
+    // An update by the workflow would leave the pull request without a CI run.
+    expect(ok(r.workflow("backmerge", "0.2.0")).stdout).toContain("Run backmerge 0.2.0 with your own login");
+    expect(branch(r)).toBe(first);
     r.remote("config", "receive.denyNonFastForwards", "true");
     ok(r.release("backmerge", "0.2.0"));
     const second = branch(r);
@@ -228,6 +240,9 @@ test(
       refused(r.release("backmerge", "0.2.0", "--apply", foreign), problem);
       expect(branch(r)).toBe(foreign);
     }
+    const unrelated = r.local("commit-tree", "develop^{tree}", "-p", "develop", "-p", "develop~1", "-m", "Not v0.2.0");
+    r.local("push", "-q", "-f", "origin", `${unrelated}:refs/heads/backmerge/0.2.0`);
+    refused(r.release("backmerge", "0.2.0"), "does not contain v0.2.0");
     const merged = push(resolved);
     ok(r.release("backmerge", "0.2.0"));
     r.passGates(pullOf(r)[0]!.number);
@@ -291,4 +306,11 @@ test("syncChangelog keeps develop's own edits elsewhere and drops groups that th
   );
   expect(syncChangelog({ ...input, source, develop: released("\n- Later\n") })).toBe(released("\n- Later\n"));
   expect(() => syncChangelog({ ...input, source, develop: text("\n### Added\n\n- A\n") })).toThrow('"  wrapped"');
+  for (const gap of ["\n", "\n\n"])
+    expect(() =>
+      syncChangelog({ ...input, source: text("\n- A\n"), develop: text(`\n- A${gap}  More about A.\n`) }),
+    ).toThrow('"  More about A."');
+  expect(() => syncChangelog({ ...input, source, develop: released("").replace("Notes.", "Other.") })).toThrow(
+    "has another [0.2.0] section",
+  );
 });

@@ -105,16 +105,24 @@ export function syncChangelog(input: {
   const released = (changelogSection(source, "Unreleased") ?? "").split("\n").filter((line) => hasEntries(line));
   const unreleased = changelogSection(develop, "Unreleased");
   if (unreleased === undefined) throw new Refusal("develop's CHANGELOG.md has no ## [Unreleased] section");
-  let next = 0;
-  const later = unreleased.split("\n").filter((line) => {
-    if (next === released.length || line !== released[next]) return true;
-    next += 1;
-    return false;
-  });
-  if (next < released.length)
-    throw new Refusal(
-      `develop changed an [Unreleased] entry that ${version} released: ${JSON.stringify(released[next])}; resolve CHANGELOG.md by hand`,
+  const changed = (line: string) =>
+    new Refusal(
+      `develop changed an [Unreleased] entry that ${version} released: ${JSON.stringify(line)}; resolve CHANGELOG.md by hand`,
     );
+  let next = 0;
+  let continued = false;
+  const later = unreleased.split("\n").filter((line) => {
+    if (next < released.length && line === released[next]) {
+      next += 1;
+      continued = true;
+      return false;
+    }
+    // Indented text belongs to the entry above it; without that entry it would be a fragment.
+    if (continued && /^\s+\S/.test(line)) throw changed(line);
+    if (line.trim() !== "") continued = false;
+    return true;
+  });
+  if (next < released.length) throw changed(released[next]!);
   return releaseChangelog(develop, version, date, notes, withoutEmptyGroups(later));
 }
 

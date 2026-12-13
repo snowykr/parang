@@ -57,6 +57,7 @@ export class DisposableRepository {
       issues: {},
       pulls: [],
       reviews: {},
+      pullComments: {},
       checks: {},
       runs: [],
       closing: {},

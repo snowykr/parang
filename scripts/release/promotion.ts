@@ -94,6 +94,13 @@ function preview(candidate: Candidate): string {
   ].join("\n\n");
 }
 
+function requireCurrentBase({ manifest }: Candidate, mainBase: string): void {
+  if (manifest.mainBase !== mainBase)
+    throw new Refusal(
+      `main moved to ${mainBase} after ${branchName(manifest.version)} was prepared; delete the branch and prepare again`,
+    );
+}
+
 export function prepare(options: PrepareOptions): void {
   const { version, dryRun } = options;
   withRepository(dryRun, (git, github, refs) => {
@@ -103,6 +110,7 @@ export function prepare(options: PrepareOptions): void {
     const source = existing?.manifest.source ?? pins.source;
     const date = existing?.manifest.date ?? today();
     const branch = branchName(version);
+    if (existing !== undefined) requireCurrentBase(existing, pins.mainBase);
     if (existing !== undefined && options.scope === undefined && options.notes === undefined) {
       console.log(`${branch} already holds the verified candidate ${existing.commit}.\n\n${preview(existing)}`);
       return;
@@ -194,16 +202,16 @@ function reportPromotion(github: GitHub, candidate: Candidate, pull: PullRequest
     );
   const gates = promotionGates(github, pull);
   console.log(`\nGates of ${pull.url} at ${pull.headSha}:\n${describeGates(gates)}`);
+  for (const { disclose } of gates)
+    if (disclose !== undefined)
+      console.log(
+        `\nDisclose what was not verified:\n  ${show(["gh", "pr", "comment", `${pull.number}`, "--repo", github.repository, "--body", disclose])}`,
+      );
   if (gates.some((gate) => gate.state !== "verified")) {
     console.log(`\nNot ready to merge. Run this again when the gates have moved.`);
     return;
   }
   const squash = squashMessage(manifest, pull.number);
-  for (const { disclose } of gates)
-    if (disclose !== undefined)
-      console.log(
-        `\nNot every gate verified something. Disclose it before merging:\n  ${show(["gh", "pr", "comment", `${pull.number}`, "--repo", github.repository, "--body", disclose])}`,
-      );
   console.log(`\nNo gate is open. This command merges nothing; after your own approval run:
   ${show([
     "gh",
@@ -236,8 +244,7 @@ export function promote(options: { readonly version: string; readonly dryRun: bo
     const candidate = existingCandidate(git, refs, version, source);
     const branch = branchName(version);
     if (candidate === undefined) throw new Refusal(`There is no ${branch}; run prepare ${version} first`);
-    if (candidate.manifest.mainBase !== mainBase)
-      throw new Refusal(`main moved to ${mainBase} after ${branch} was prepared; delete the branch and prepare again`);
+    requireCurrentBase(candidate, mainBase);
     const title = promotionTitle(version);
     const body = promotionBody(candidate);
     const pushed = refs.heads.has(branch);

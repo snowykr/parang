@@ -112,6 +112,21 @@ export function referencedNumbers(message: string, repository: string): Set<numb
   return numbers;
 }
 
+/**
+ * Whether a merge changed only what a release sync changes: the released version, the released
+ * manifest, and the changelog, whose text ships nowhere but in the notes written for a release.
+ */
+function changesOnlyReleaseMetadata(git: Git, commit: string, first: string, merged: readonly string[]): boolean {
+  return git.changedPaths(first, commit).every((path) => {
+    if (path === "CHANGELOG.md") return true;
+    const content = git.file(commit, path);
+    if (/^releases\/.+\.json$/.test(path)) return merged.some((parent) => git.file(parent, path) === content);
+    if (path !== "package.json") return false;
+    const before = git.file(first, path)!;
+    return merged.some((parent) => packageWithVersion(before, packageVersion(git.file(parent, path)!)) === content);
+  });
+}
+
 /** develop's own commits since the previous release's source, without syncs of main. */
 export function developRange(
   git: Git,
@@ -129,9 +144,7 @@ export function developRange(
       // also one that carries an edit of its own, is reviewed like a direct commit.
       return (
         git.text(["rev-list", "--no-merges", ...merged, `^${first}`, `^${pins.mainBase}`]) !== "" ||
-        git
-          .changedPaths(first!, commit)
-          .some((path) => !/^(package\.json|CHANGELOG\.md|releases\/.+\.json)$/.test(path))
+        !changesOnlyReleaseMetadata(git, commit, first!, merged)
       );
     })
     .map((commit) => {
@@ -167,7 +180,9 @@ export function inventory(github: GitHub, range: readonly RangeCommit[]): Invent
       pullRequests.push({ number: pull.number, title: pull.title, commit });
       if (revert) needsReview.push({ commit, subject, why: "revert" });
     }
-    for (const number of referencedNumbers(message, github.repository)) {
+    // The squash message is written when merging and may say less, or more, than the pull request.
+    const text = pull === undefined ? message : `${message}\n${pull.title}\n${pull.body}`;
+    for (const number of referencedNumbers(text, github.repository)) {
       if (number === pull?.number) continue;
       const from = mentioned.get(number) ?? new Set();
       if (pull !== undefined) from.add(pull.number);

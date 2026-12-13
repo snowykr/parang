@@ -163,7 +163,7 @@ test(
 test(
   "closed, held, reopened, reverted and transferred issues are left alone, each for itself",
   () => {
-    const { r, pulls, scope } = create(1, 2, 3, 4, 5, 6, 10);
+    const { r, pulls, scope } = create(1, 2, 3, 4, 5, 6, 10, 11, 12);
     const { commit } = r.ship("0.2.0", scope);
     const event = (created_at: string) => ({ event: "reopened", created_at });
     change(r, 1, (issue) => {
@@ -188,6 +188,16 @@ test(
     r.land('Revert "fix: thing 10"', `Reverts\nfixture/parang#${pulls[6]!.number}`, () =>
       rmSync(join(r.clone, "src/10.ts")),
     );
+    // Neither names a pull request of this release.
+    const other = pulls[5]!.number;
+    r.land("Undo others", `Reverts elsewhere/parang#${other}\n\nReverts #${other}0`, () =>
+      r.write({ "src/u.ts": "\n" }),
+    );
+    r.update((state) => {
+      delete state.issues[11];
+      delete state.issues[12];
+      state.pulls.push({ ...state.pulls.at(-1)!, number: 12, state: "open", mergeCommit: null });
+    });
     const merged = ok(r.workflow("issues", "--merged", commit)).stdout;
     r.publish("0.2.0");
     const output = ok(r.workflow("issues", "0.2.0")).stdout;
@@ -197,7 +207,9 @@ test(
       expect(text).toContain("left  #3 was reopened after the promotion");
       expect(text).toContain(`left  #4 #${pulls[3]!.number} was reverted on develop after 0.2.0 was prepared`);
       expect(text).toContain(`left  #10 #${pulls[6]!.number} was reverted`);
-      expect(text).toContain("left  #5 is not an issue of this repository any more");
+      for (const number of [5, 11])
+        expect(text).toContain(`left  #${number} is not an issue of this repository any more`);
+      expect(text).toContain("left  #12 is a pull request");
     }
     for (const number of [1, 2, 3, 4, 5, 10]) expect(issueOf(r, number).comments).toEqual([]);
     for (const number of [2, 3, 4, 5, 10]) expect(issueOf(r, number).state).toBe("open");
@@ -264,6 +276,14 @@ test(
     }
     r.update((state) => {
       state.releases = good;
+    });
+    const tag = r.remote("rev-parse", "v0.2.0");
+    r.remote("tag", "-d", "v0.2.0");
+    expect(ok(r.workflow("issues", "0.2.0")).stdout).toContain("not released yet");
+    expect(issueOf(r, 7).state).toBe("open");
+    r.remote("update-ref", "refs/tags/v0.2.0", tag);
+    change(r, 7, (issue) => {
+      issue.comments = [];
     });
     r.env.GITHUB_REPOSITORY = "someone/fork";
     expect(r.workflow("issues", "0.2.0").stderr).toContain("someone/fork is not fixture/parang; no issue is touched");

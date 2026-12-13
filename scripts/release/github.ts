@@ -31,6 +31,7 @@ export interface PullRequest {
 
 export interface Review {
   readonly login: string;
+  readonly dismissed: boolean;
   readonly commit: string;
   readonly body: string;
   readonly submittedAt: string;
@@ -138,7 +139,8 @@ export class GitHub {
   private readOptional(path: string): any {
     const result = this.call([`repos/${this.repository}/${path}`]);
     if (result.code === 0) return JSON.parse(result.stdout);
-    if (/HTTP 404/.test(result.stderr)) return undefined;
+    // 410 is what GitHub answers for a deleted issue.
+    if (/HTTP 4(04|10)/.test(result.stderr)) return undefined;
     throw new Unavailable(`Cannot read ${path} from GitHub: ${result.stderr.trim()}`);
   }
 
@@ -162,13 +164,6 @@ export class GitHub {
       isPullRequest: data.pull_request !== undefined,
       labels: data.labels.map((label: { name: string }) => label.name),
     };
-  }
-
-  comments(number: number): Comment[] {
-    return this.list(`issues/${number}/comments`).map((comment) => ({
-      login: comment.user?.login ?? "",
-      body: (comment.body ?? "").replaceAll("\r\n", "\n"),
-    }));
   }
 
   reopenedAfter(number: number, time: string): boolean {
@@ -205,9 +200,17 @@ export class GitHub {
       .filter((pull) => pull.headRef === branch && pull.base === base);
   }
 
+  comments(number: number): Comment[] {
+    return this.list(`issues/${number}/comments`).map((comment) => ({
+      login: comment.user?.login ?? "",
+      body: (comment.body ?? "").replaceAll("\r\n", "\n"),
+    }));
+  }
+
   reviews(number: number): Review[] {
     return this.list(`pulls/${number}/reviews`).map((review) => ({
       login: review.user?.login ?? "",
+      dismissed: review.state === "DISMISSED",
       commit: review.commit_id ?? "",
       body: review.body ?? "",
       submittedAt: review.submitted_at ?? "",
