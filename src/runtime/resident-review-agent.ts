@@ -5,6 +5,7 @@ import { createServer, type Server, type Socket } from "node:net";
 import { dirname, isAbsolute, join, parse, resolve } from "node:path";
 import type { AgentReviewExecutor } from "./agent-review-execution.js";
 import { AgentWorktreeCustody } from "./agent-worktree-custody.js";
+import { hostPreparationPermitPath } from "./compute-wsl.js";
 import {
   ExecutionAuthorizationExpired,
   HostPreparationPermits,
@@ -209,6 +210,10 @@ export class ResidentReviewAgent {
       ...(this.options.workspaceRoot === undefined ? {} : { workspaceRoot: this.options.workspaceRoot }),
       ...(this.options.cacheRoot === undefined ? {} : { cacheRoot: this.options.cacheRoot }),
     });
+    const permitPath =
+      this.options.prepareDirectSource && this.options.capabilities.includes("direct-source-v1")
+        ? (this.options.hostPermitPath ?? (await hostPreparationPermitPath()))
+        : undefined;
     this.journal = new ReviewAgentJournal(join(this.options.runtimeRoot, "attempts.sqlite"));
     this.custody = new AgentWorktreeCustody({
       runtimeRoot: this.options.runtimeRoot,
@@ -288,12 +293,8 @@ export class ResidentReviewAgent {
           await this.discardPreparation(attempt).catch(() => {});
       } else await this.reclaimSource(attempt).catch(() => {});
     }
-    if (this.options.prepareDirectSource && this.options.capabilities.includes("direct-source-v1")) {
-      this.permits = new HostPreparationPermits(
-        this.options.hostPermitPath ?? "/var/lib/parang-agent/preparation.sqlite",
-        this.options.runtimeRoot,
-        this.options.agentId,
-      );
+    if (permitPath !== undefined) {
+      this.permits = new HostPreparationPermits(permitPath, this.options.runtimeRoot, this.options.agentId);
       this.permits.reconcile(this.journal);
     }
     // Caller owns the singleton flock; never unlink a socket before acquiring it.

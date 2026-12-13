@@ -1,5 +1,6 @@
 import { constants } from "node:fs";
 import { lstat, mkdir, open, readFile, realpath } from "node:fs/promises";
+import { release } from "node:os";
 import { posix } from "node:path";
 
 export type ComputeExecutionMode = "auto" | "native-linux" | "wsl";
@@ -392,6 +393,37 @@ export async function prepareComputeAgentRoots(
     await validateComputeLinuxRoot(await ensurePrivateComputeDirectory(root));
   }
   return { runtimeRoot, workspaceRoot, cacheRoot, temporaryRoot };
+}
+
+const sharedWslPermits = "/mnt/wsl/parang-agent";
+
+export function verifyWslPermitMount(mountId: number, mountInfo: string): void {
+  const mount = verifyResolvedComputeMount({ resolvedPath: sharedWslPermits, mountId, mountInfo });
+  const entries = mountInfo
+    .trim()
+    .split("\n")
+    .map((line) => line.split(" - ")[0]!.split(" "));
+  const shared = (fields: string[]) => fields.slice(6).some((value) => /^shared:[1-9]\d*$/u.test(value));
+  const parents = entries.filter((fields) => fields[4] === "/mnt/wsl");
+  const children = entries.filter((fields) => fields[4] === sharedWslPermits);
+  if (
+    mount.mountPoint !== sharedWslPermits ||
+    parents.length !== 1 ||
+    children.length !== 1 ||
+    children[0]![1] !== parents[0]![0] ||
+    !shared(parents[0]!) ||
+    !shared(children[0]!)
+  )
+    throw new Error("Direct preparation requires one shared durable WSL host mount at /mnt/wsl/parang-agent");
+}
+
+export async function hostPreparationPermitPath(): Promise<string> {
+  const wsl = /microsoft|wsl/iu.test(release()) || process.env.WSL_DISTRO_NAME !== undefined;
+  const path = wsl ? sharedWslPermits : "/var/lib/parang-agent";
+  const { resolvedPath, mount } = await validateComputeLinuxRoot(path);
+  if (resolvedPath !== path) throw new Error("Host permit directory cannot be redirected");
+  if (wsl) verifyWslPermitMount(mount.mountId, await readFile("/proc/self/mountinfo", "utf8"));
+  return posix.join(path, "preparation.sqlite");
 }
 
 export async function validateComputeLinuxRoot(

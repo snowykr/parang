@@ -34,6 +34,7 @@ import {
   validateComputeLinuxRoot,
   validateProvisionedComputeAgentDirectory,
   verifyResolvedComputeMount,
+  verifyWslPermitMount,
 } from "../src/runtime/compute-wsl.js";
 import { startReviewTerminalHandoff } from "../src/runtime/review-terminal-handoff.js";
 
@@ -270,6 +271,25 @@ test("WSL arguments reject option injection, controls and unsafe root traversal 
   }
   for (const path of ["parang", "/", "/home/../parang", "/home/./parang", "/home/parang\0", "/dev/shm/parang"]) {
     expect(() => assertComputeLinuxPath(path)).toThrow();
+  }
+});
+
+test("WSL host permits require a shared durable mount, never distribution-local roots", () => {
+  const parent = "12 10 0:55 / /mnt/wsl rw shared:2 - tmpfs tmpfs rw";
+  const shared = "13 12 8:9 /var/lib/parang-agent /mnt/wsl/parang-agent rw shared:3 - ext4 /dev/sdb rw";
+  for (const device of ["8:1", "8:2"]) {
+    const local = `10 1 ${device} / / rw - ext4 /dev/sda rw\n${parent}`;
+    expect(() => verifyWslPermitMount(10, local)).toThrow("shared durable");
+    expect(() => verifyWslPermitMount(12, local)).toThrow("durable storage");
+    const mounted = `${local}\n${shared}`;
+    expect(() => verifyWslPermitMount(13, mounted)).not.toThrow();
+    for (const invalid of [
+      mounted.replace(" shared:2", ""),
+      mounted.replace(" shared:3", ""),
+      mounted.replace("13 12", "13 10"),
+      mounted.replace("ext4 /dev/sdb", "9p C:"),
+    ])
+      expect(() => verifyWslPermitMount(13, invalid)).toThrow();
   }
 });
 
