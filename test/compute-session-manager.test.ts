@@ -5163,13 +5163,17 @@ test.each([
   "immediate",
   "transient",
   "disabled",
+  "disabled-queued",
+  "disabled-split",
   "exhausted",
 ])("a restored admission block permits lost negative ACK replay after physical release without placement: %s", async (mode) => {
   const registry = new RegistryFixture();
   registry.reserve("attempt", "RELEASED", descriptorDigest);
   const diagnostic = "SSH prerequisite unavailable";
   registry.readAdmissionBlock = () => ({ diagnostic, heartbeatAt: new Date().toISOString() });
-  if (mode === "disabled") registry.environment = { ...registry.environment, enabled: false };
+  const stalled = mode === "disabled-queued" || mode === "disabled-split";
+  const release = Promise.withResolvers<void>();
+  if (mode.startsWith("disabled")) registry.environment = { ...registry.environment, enabled: false };
   let connects = 0;
   const negative = {
     category: "analysis_process_failed" as const,
@@ -5202,7 +5206,14 @@ test.each([
     onMessage: (message, transport) => {
       if (message.type !== "reconcile") return;
       transport.emit({ version: 1, type: "reconcile_ack", attempts: [] });
-      if (mode === "disabled") return;
+      if (stalled) {
+        const write = transport.write.bind(transport);
+        transport.write = async (bytes) => {
+          await write(bytes);
+          await release.promise;
+        };
+      }
+      if (mode === "disabled" || mode === "disabled-split") return;
       transport.emit({
         version: 1,
         type: "result",
@@ -5228,7 +5239,7 @@ test.each([
     return;
   }
   expect(connects).toBe(mode === "transient" ? 2 : 1);
-  if (mode === "disabled") {
+  if (mode === "disabled" || mode === "disabled-split") {
     await until(() => f.transports[0]?.messages.some((m) => m.type === "reconcile") === true);
     await Bun.sleep(5);
     await f.manager.poll();
@@ -5256,14 +5267,22 @@ test.each([
   expect(registry.renewals).toContain(diagnostic);
   expect(registry.reservations[0]?.state).toBe("RELEASED");
   expect(f.heartbeats).toEqual([]);
-  if (mode === "disabled") {
-    const clock = spyOn(performance, "now").mockReturnValue(performance.now() + 2000);
+  if (mode.startsWith("disabled")) {
+    const now = performance.now();
+    const clock = spyOn(performance, "now");
     try {
+      if (stalled) {
+        clock.mockReturnValue(now + 750);
+        await f.manager.poll();
+        expect(f.transports[0]!.ended).toBeFalse();
+      }
+      clock.mockReturnValue(now + 2000);
       await f.manager.poll();
       await f.manager.poll();
       expect(f.transports[0]!.ended).toBeTrue();
       expect(connects).toBe(1);
     } finally {
+      release.resolve();
       clock.mockRestore();
     }
   }

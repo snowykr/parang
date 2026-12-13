@@ -547,6 +547,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         }
         if (
           session.channel !== undefined &&
+          !(replayOnly.has(key) && session.replayUntil !== undefined) &&
           performance.now() - session.channel.lastReceivedAt > this.livenessTimeoutMs
         ) {
           await this.detach(
@@ -1581,6 +1582,9 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     if (reservations.some((row) => !seen.has(row.claimToken)))
       throw new Error("Incomplete agent journal reconciliation");
     if (session.channel !== channel) throw new Error("Attachment changed during reconciliation");
+    // Arm before awaiting coalesced ACK writes. The resident can also replay
+    // results separately after the snapshot. Periodic polls never extend it.
+    if (session.replayAttemptsLeft !== undefined) session.replayUntil ??= performance.now() + this.responseTimeoutMs;
     session.journalReconciled = true;
     for (const delivery of session.retainedAcks.values()) await this.sendAcceptedAck(session, delivery);
     session.retainedAcks.clear();
@@ -1589,10 +1593,6 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     for (const delivery of session.retainedOrphanAcks.values()) await this.sendOrphanAck(session, delivery);
     session.retainedOrphanAcks.clear();
     if (this.stopped || session.channel !== channel) return;
-    // The resident streams retained results separately after reconcile_ack.
-    // Do not extend the window on periodic reconciliations or peer traffic.
-    if (reconciled && session.replayAttemptsLeft !== undefined)
-      session.replayUntil ??= performance.now() + this.responseTimeoutMs;
     const sourceHeld = this.sourceHeld(session.environment.id);
     if (
       session.admissionBlock &&
