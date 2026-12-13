@@ -4292,6 +4292,117 @@ test("write admission rechecks preparation and authorization after the lock wait
   }
 });
 
+test("executor elapsed diagnostics use the admission monotonic sample on return and rejection", async () => {
+  for (const reject of [false, true]) {
+    let clock = 100;
+    let finish!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    const f = await fixture(
+      async () => {
+        await gate;
+        if (reject) throw new Error("not recorded");
+        return { result: failedResult, drainProof: { waitpidEchild: true, outputEof: true } };
+      },
+      { now: () => clock },
+    );
+    const d = descriptor();
+    const id = await transfer(f.peer, d);
+    const target = f.resident as unknown as { send: (socket: Socket, message: ReviewAgentMessage) => void };
+    const send = target.send.bind(f.resident);
+    const sendSpy = spyOn(target, "send").mockImplementation((socket, message) => {
+      send(socket, message);
+      if (message.type === "start_ack") clock = 125;
+    });
+    const db = new Database(join(f.runtimeRoot, "attempts.sqlite"), { readonly: true });
+    try {
+      f.peer.send({ version: 1, type: "start", descriptor: d, descriptorDigest: id.descriptorDigest });
+      await f.peer.next("start_ack");
+      expect(db.query("SELECT * FROM agent_executor_elapsed").all()).toEqual([]);
+      clock = 180;
+      finish();
+      if (!reject) await f.peer.next("cancel_ack");
+      else {
+        // Reconcile is serialized after the executor's rejection continuation.
+        await f.resident["running"].get(d.attemptId)!.promise;
+      }
+      expect(db.query("SELECT * FROM agent_executor_elapsed").all()).toEqual([
+        {
+          attempt_id: d.attemptId,
+          descriptor_digest: id.descriptorDigest,
+          entry_elapsed_ms: 25,
+          exit_elapsed_ms: 80,
+        },
+      ]);
+    } finally {
+      finish();
+      db.close();
+      sendSpy.mockRestore();
+      await f.close();
+    }
+  }
+});
+
+test("executor elapsed write failure does not affect result or drain", async () => {
+  const f = await fixture(
+    async () => ({
+      result: failedResult,
+      drainProof: { waitpidEchild: true, outputEof: true },
+    }),
+    { now: () => 100 },
+  );
+  const d = descriptor();
+  const id = await transfer(f.peer, d);
+  const db = new Database(join(f.runtimeRoot, "attempts.sqlite"));
+  db.exec(`CREATE TRIGGER reject_executor_elapsed BEFORE INSERT ON agent_executor_elapsed
+    BEGIN SELECT RAISE(ABORT, 'diagnostic failure'); END`);
+  try {
+    f.peer.send({ version: 1, type: "start", descriptor: d, descriptorDigest: id.descriptorDigest });
+    await f.peer.next("start_ack");
+    expect(await f.peer.next("result")).toMatchObject({ ...id, result: failedResult });
+    expect(await f.peer.next("cancel_ack")).toMatchObject({ ...id, state: "drained" });
+    expect(db.query("SELECT * FROM agent_executor_elapsed").all()).toEqual([]);
+  } finally {
+    db.close();
+    await f.close();
+  }
+});
+
+test("cancelled before executor entry records no elapsed diagnostics", async () => {
+  let launches = 0;
+  const f = await fixture(
+    async () => {
+      launches++;
+      throw new Error("unexpected launch");
+    },
+    { now: () => 100 },
+  );
+  const d = descriptor();
+  const id = await transfer(f.peer, d);
+  const target = f.resident as unknown as { send: (socket: Socket, message: ReviewAgentMessage) => void };
+  const send = target.send.bind(f.resident);
+  const sendSpy = spyOn(target, "send").mockImplementation((socket, message) => {
+    send(socket, message);
+    if (message.type === "start_ack") f.resident["running"].get(d.attemptId)!.abort.abort();
+  });
+  const db = new Database(join(f.runtimeRoot, "attempts.sqlite"), { readonly: true });
+  try {
+    f.peer.send({ version: 1, type: "start", descriptor: d, descriptorDigest: id.descriptorDigest });
+    await f.peer.next("start_ack");
+    f.peer.send({ version: 1, type: "reconcile", attempts: [id] });
+    const entry = (await f.peer.next("reconcile_ack")).attempts[0]!;
+    expect(entry.state).not.toBe("drained");
+    expect(entry.drainReceipt).toBeUndefined();
+    expect(launches).toBe(0);
+    expect(db.query("SELECT * FROM agent_executor_elapsed").all()).toEqual([]);
+  } finally {
+    db.close();
+    sendSpy.mockRestore();
+    await f.close();
+  }
+});
+
 test("expiry after commit or just before executor preserves custody without launching", async () => {
   for (const edge of ["commit", "executor"] as const) {
     for (const expiry of ["preparation", "authorization", "execution"] as const) {

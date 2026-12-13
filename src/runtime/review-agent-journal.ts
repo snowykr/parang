@@ -254,6 +254,16 @@ export class ReviewAgentJournal {
       CREATE TRIGGER IF NOT EXISTS agent_execution_clock_immutable_delete
         BEFORE DELETE ON agent_execution_clocks
         BEGIN SELECT RAISE(ABORT, 'execution clock is immutable'); END;`);
+      try {
+        this.sqlite.exec(`CREATE TABLE IF NOT EXISTS agent_executor_elapsed (
+          attempt_id TEXT PRIMARY KEY REFERENCES agent_attempts(attempt_id),
+          descriptor_digest TEXT NOT NULL,
+          entry_elapsed_ms REAL NOT NULL CHECK(entry_elapsed_ms >= 0),
+          exit_elapsed_ms REAL NOT NULL CHECK(exit_elapsed_ms >= entry_elapsed_ms)
+        ) STRICT;`);
+      } catch {
+        // The optional diagnostic table is never required for journal authority.
+      }
       this.sqlite.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;");
     } catch (error) {
       this.sqlite.close();
@@ -316,6 +326,18 @@ export class ReviewAgentJournal {
       supervisorSequence: row.supervisor_sequence,
       authorizationRemainingMs: row.authorization_remaining_ms,
     };
+  }
+
+  /** Elapsed monotonic diagnostics are independent of execution and drain authority. */
+  recordExecutorElapsed(attemptId: string, descriptorDigest: string, entryMs: number, exitMs: number): void {
+    if (!Number.isFinite(entryMs) || !Number.isFinite(exitMs) || entryMs < 0 || exitMs < entryMs) return;
+    this.sqlite
+      .query(`INSERT INTO agent_executor_elapsed
+      SELECT attempt_id, descriptor_digest, ?, ? FROM agent_attempts
+      WHERE attempt_id=? AND descriptor_digest=?
+        AND EXISTS (SELECT 1 FROM agent_execution_clocks WHERE attempt_id=agent_attempts.attempt_id)
+      ON CONFLICT(attempt_id) DO NOTHING`)
+      .run(entryMs, exitMs, attemptId, descriptorDigest);
   }
 
   /** Host-local diagnostic only; no authority or result state is changed. */

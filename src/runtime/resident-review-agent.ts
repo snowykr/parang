@@ -906,26 +906,41 @@ export class ResidentReviewAgent {
           this.journal.recordResult(envelope);
           return envelope;
         };
+        let entryElapsed: number | undefined;
+        let exitElapsed: number | undefined;
         run.promise = Promise.resolve()
-          .then(() => {
+          .then(async () => {
             try {
               checkLaunch();
             } catch (error) {
               this.failPreparation(run, descriptor.attemptId, message.descriptorDigest);
               throw error;
             }
+            try {
+              entryElapsed = this.now() - admittedAt;
+            } catch {
+              // Diagnostic sampling must not prevent executor invocation.
+            }
             run.executorEntered = true;
-            return this.options.execute({
-              descriptor,
-              bundlePath: source.path,
-              signal: run.abort.signal,
-              retainResult,
-              retainOperatorStopped: (proof) => {
-                if (!(run.abort.signal.reason instanceof OperatorRequeueAbort))
-                  throw new Error("No-result completion lacks operator stop authority");
-                this.markDrained(descriptor.attemptId, message.descriptorDigest, proof, true);
-              },
-            });
+            try {
+              return await this.options.execute({
+                descriptor,
+                bundlePath: source.path,
+                signal: run.abort.signal,
+                retainResult,
+                retainOperatorStopped: (proof) => {
+                  if (!(run.abort.signal.reason instanceof OperatorRequeueAbort))
+                    throw new Error("No-result completion lacks operator stop authority");
+                  this.markDrained(descriptor.attemptId, message.descriptorDigest, proof, true);
+                },
+              });
+            } finally {
+              try {
+                exitElapsed = this.now() - admittedAt;
+              } catch {
+                // Diagnostics cannot affect result settlement or drain.
+              }
+            }
           })
           .then(async ({ result, drainProof }) => {
             // Also covers injected executors; an early executor commit is an
@@ -961,6 +976,18 @@ export class ResidentReviewAgent {
               this.settledExecutors.add(descriptor.attemptId);
             if (run.executorEntered) this.running.delete(descriptor.attemptId);
             else this.settlePreparation(descriptor.attemptId, run);
+            if (entryElapsed !== undefined && exitElapsed !== undefined) {
+              try {
+                this.journal.recordExecutorElapsed(
+                  descriptor.attemptId,
+                  message.descriptorDigest,
+                  entryElapsed,
+                  exitElapsed,
+                );
+              } catch {
+                // Timing is optional and never participates in admission or settlement.
+              }
+            }
           });
         return;
       }
