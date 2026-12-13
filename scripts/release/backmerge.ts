@@ -7,6 +7,7 @@ import type { GitHub, PullRequest } from "./github.js";
 import { releaseOf } from "./issues.js";
 import { manifestPath } from "./manifest.js";
 import { findPromotion, type Promotion } from "./promoted.js";
+import { printDisclosures } from "./promotion.js";
 import { withRepository } from "./repository.js";
 
 export function backmergeBranch(version: string): string {
@@ -246,8 +247,10 @@ function proposeSync(
       body: pullRequestBody(promotion.candidate, promotion.commit),
     });
   if (pull !== undefined) console.log(`Review: ${pull.url}`);
-  console.log(`\n${describeGates(backmergeGates(git, github, promotion, head, pull))}
-
+  const gates = backmergeGates(git, github, promotion, head, pull);
+  console.log(`\n${describeGates(gates)}`);
+  if (pull !== undefined) printDisclosures(github, pull, gates);
+  console.log(`
 After reviewing the diff, and once these hold, move develop to exactly this commit:
   bun scripts/release.ts backmerge ${version} --apply ${head}`);
 }

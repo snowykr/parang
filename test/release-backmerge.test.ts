@@ -133,7 +133,12 @@ test(
     refused(r.release("backmerge", "0.2.0", "--apply", sync), "Check failed");
     r.passGates(pull!.number, { verdict: "REQUEST_CHANGES" });
     refused(r.release("backmerge", "0.2.0", "--apply", sync), "Parang review action_required");
-    r.passGates(pull!.number);
+    r.passGates(pull!.number, { gitGuardian: "neutral" });
+    refused(r.release("backmerge", "0.2.0", "--apply", sync), "GitGuardian Security Checks action_required");
+    const disclose = /gh pr comment \d+ .*--body '([^']+)'/.exec(ok(r.release("backmerge", "0.2.0")).stdout)![1]!;
+    r.update((state) => {
+      state.pullComments[pull!.number] = [{ login: "fixture", body: disclose }];
+    });
     refused(r.release("backmerge", "0.2.0", "--apply", before), `not at the approved ${before}`);
     ok(r.release("backmerge", "0.2.0", "--apply", sync));
     expect(develop(r)).toBe(sync);

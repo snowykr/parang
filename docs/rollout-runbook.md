@@ -1183,6 +1183,7 @@ repository, names the first unfinished step, and tells these apart:
 |---|---|---|
 | `pending` (exit 6) | A check, a review or a workflow is running. | `watch X.Y.Z --wait 30`. |
 | `action_required` with a command (exit 5) | The step is your decision. | Run the command it shows. |
+| `action_required` at `Parang review` (exit 5) | The review of this head asks for changes. | Fix them on `develop` and prepare the candidate again, or have the same head reviewed again. |
 | `action_required`, `resume would ...` (exit 5) | A step stopped halfway and needs no new decision. | `resume X.Y.Z`. |
 | `failed`, `resume would ...` (exit 1) | A workflow ended red and what it makes is missing. | Read the linked run, then `resume X.Y.Z`. |
 | `failed` without a next command (exit 1) | A check is red, or a tag, release or branch contradicts the record. | Nothing is retried. Use the table below. |
@@ -1242,6 +1243,7 @@ To resolve a conflict by hand, make the merge yourself and let the tool check it
 ```sh
 git fetch origin --tags
 git switch -c backmerge/X.Y.Z origin/develop
+# When origin already has backmerge/X.Y.Z, merge origin/backmerge/X.Y.Z instead of the tag.
 git merge --no-ff --no-commit vX.Y.Z   # keep develop's side of every file except the three below
 # package.json: develop's text with the released version
 # CHANGELOG.md: the released [X.Y.Z] section unchanged, later entries under [Unreleased]

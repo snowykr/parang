@@ -56,6 +56,14 @@ function worst(gates: readonly Gate[]): GateState {
   return order.find((state) => gates.some((gate) => gate.state === state)) ?? "verified";
 }
 
+/** The command to run when all that is left to decide is a comment that a gate waits for. */
+function disclosure(gates: readonly Gate[], command: string): Pick<Step, "action"> {
+  const waits = gates.filter((gate) => gate.state === "action_required");
+  return waits.length > 0 && waits.every((gate) => gate.disclose !== undefined)
+    ? { action: `${command} prints the comment that discloses the missing scan` }
+    : {};
+}
+
 function gateItems(gates: readonly Gate[]): NonNullable<Step["items"]> {
   return gates.map(({ name, state, detail, url }) => ({ name, state, detail, ...(url === undefined ? {} : { url }) }));
 }
@@ -173,7 +181,14 @@ export function evaluateRelease(git: Git, github: GitHub, refs: RemoteRefs, vers
     });
     if (gates === undefined) return result();
     const state = worst(gates);
-    steps.push({ id: "promotion", state, detail: `#${number} is open`, url, items: gateItems(gates) });
+    steps.push({
+      id: "promotion",
+      state,
+      detail: `#${number} is open`,
+      url,
+      items: gateItems(gates),
+      ...disclosure(gates, `promote ${version}`),
+    });
     if (state === "verified")
       steps.push({
         id: "merge",
@@ -213,7 +228,12 @@ export function evaluateRelease(git: Git, github: GitHub, refs: RemoteRefs, vers
     const gates = observe("main-ci", () => publicationGates(github, promotion));
     if (gates === undefined) return result();
     const state = worst(gates);
-    steps.push({ id: "main-ci", state, detail: "the promotion's gates and main's own CI", items: gateItems(gates) });
+    steps.push({
+      id: "main-ci",
+      state,
+      detail: "the promotion's gates and main's own CI",
+      items: gateItems(gates),
+    });
     if (state !== "verified") return result();
   }
   if (tagged!.there) {
@@ -291,6 +311,8 @@ function developStep(git: Git, github: GitHub, refs: RemoteRefs, promotion: Prom
     detail: `${branch} is ${sync.head}`,
     url: pull.url,
     items: gateItems(gates),
-    ...(state === "verified" ? { action: `backmerge ${version} --apply ${sync.head}` } : {}),
+    ...(state === "verified"
+      ? { action: `backmerge ${version} --apply ${sync.head}` }
+      : disclosure(gates, `backmerge ${version}`)),
   };
 }

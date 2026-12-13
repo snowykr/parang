@@ -85,6 +85,9 @@ test(
     });
     expect(look(r)).toMatchObject({ code: 6, next: "promotion", step: { state: "pending" } });
 
+    r.passGates(number, { gitGuardian: "neutral" });
+    expect(look(r)).toMatchObject({ code: 5, next: "promotion", step: { state: "action_required" } });
+    expect(look(r).step.action).toBe("promote 0.2.0 prints the comment that discloses the missing scan");
     r.passGates(number);
     const gated = look(r);
     expect(gated).toMatchObject({ code: 5, next: "merge", identity: { promotion: number } });
