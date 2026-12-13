@@ -552,6 +552,164 @@ test.each([
   }
 });
 
+test("direct running renewals accept grants delayed past the next heartbeat without renewing from receipt", async () => {
+  let clock = 0;
+  let executionSignal: AbortSignal | undefined;
+  const entered = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  const { resident, peer } = await fixture(
+    async ({ signal }) => {
+      executionSignal = signal;
+      entered.resolve();
+      await finish.promise;
+      return { result: failedResult, drainProof: { notStarted: true } };
+    },
+    {
+      now: () => clock,
+      capabilities: ["ready", "execution-clock-v1", "direct-source-v1"],
+      supervisorAlive: () => true,
+      prepareDirectSource: async () => {},
+    },
+  );
+  const d = directDescriptor("delayed-running-grants");
+  const id = { attemptId: d.attemptId, descriptorDigest: reviewAttemptDescriptorDigest(d) };
+  const sync = async () => {
+    peer.send({ version: 1, type: "reconcile", attempts: [id] });
+    await peer.next("reconcile_ack");
+  };
+  try {
+    peer.send({ version: 1, type: "direct_prepare", descriptor: d, descriptorDigest: id.descriptorDigest });
+    await peer.next("direct_ready");
+    peer.send({ version: 1, type: "direct_start", descriptor: d, descriptorDigest: id.descriptorDigest });
+    await entered.promise;
+    let previous: number | undefined;
+    let redeemed: number | undefined;
+    for (clock = 1000; clock <= 12000; clock += 1000) {
+      resident.tick();
+      expect(executionSignal?.aborted).toBeFalse();
+      const heartbeat = await peer.next("heartbeat");
+      if (previous !== undefined) {
+        peer.send({
+          version: 1,
+          type: "authorize",
+          ...id,
+          agentIncarnation: d.agentIncarnation,
+          authorizationMs: 10000,
+          supervisorSequence: previous,
+        });
+        await sync();
+        redeemed = previous;
+      }
+      expect(executionSignal?.aborted).toBeFalse();
+      previous = heartbeat.supervisorSequence;
+    }
+    // An unknown, already redeemed, or expired sample cannot be used to extend the lease.
+    clock = 13000;
+    for (const sequence of [999999, redeemed!, previous!]) {
+      peer.send({
+        version: 1,
+        type: "authorize",
+        ...id,
+        agentIncarnation: d.agentIncarnation,
+        authorizationMs: sequence === previous ? 1 : 300000,
+        supervisorSequence: sequence,
+      });
+    }
+    await sync();
+    peer.send({
+      version: 1,
+      type: "authorize",
+      ...id,
+      agentIncarnation: d.agentIncarnation,
+      authorizationMs: 300000,
+      supervisorSequence: previous!,
+    });
+    await sync();
+    clock = 20999;
+    resident.tick();
+    expect(executionSignal?.aborted).toBeFalse();
+    clock = 21000;
+    resident.tick();
+    expect(executionSignal?.aborted).toBeTrue();
+  } finally {
+    finish.resolve();
+    await resident.close();
+  }
+});
+
+test("direct admission clears preparation samples and bounds outstanding running samples", async () => {
+  let clock = 0;
+  let progress: (() => void) | undefined;
+  const preparationEntered = Promise.withResolvers<void>();
+  const finishPreparation = Promise.withResolvers<void>();
+  const executionEntered = Promise.withResolvers<void>();
+  const finishExecution = Promise.withResolvers<void>();
+  const { resident, peer } = await fixture(
+    async () => {
+      executionEntered.resolve();
+      await finishExecution.promise;
+      return { result: failedResult, drainProof: { notStarted: true } };
+    },
+    {
+      now: () => clock,
+      capabilities: ["ready", "execution-clock-v1", "direct-source-v1"],
+      supervisorAlive: () => true,
+      prepareDirectSource: async (_descriptor, _signal, onProgress) => {
+        progress = onProgress;
+        preparationEntered.resolve();
+        await finishPreparation.promise;
+      },
+    },
+  );
+  const d = directDescriptor("bounded-running-grants");
+  const id = { attemptId: d.attemptId, descriptorDigest: reviewAttemptDescriptorDigest(d) };
+  const sync = async () => {
+    peer.send({ version: 1, type: "reconcile", attempts: [id] });
+    await peer.next("reconcile_ack");
+  };
+  const grant = (supervisorSequence: number) => {
+    peer.send({
+      version: 1,
+      type: "authorize",
+      ...id,
+      agentIncarnation: d.agentIncarnation,
+      authorizationMs: 300000,
+      supervisorSequence,
+    });
+  };
+  try {
+    peer.send({ version: 1, type: "direct_prepare", descriptor: d, descriptorDigest: id.descriptorDigest });
+    await preparationEntered.promise;
+    progress!();
+    resident.tick();
+    const preparationHeartbeat = await peer.next("heartbeat");
+    finishPreparation.resolve();
+    await peer.next("direct_ready");
+    peer.send({ version: 1, type: "direct_start", descriptor: d, descriptorDigest: id.descriptorDigest });
+    await executionEntered.promise;
+    const run = resident["running"].get(d.attemptId)!;
+    grant(preparationHeartbeat.supervisorSequence);
+    await sync();
+    expect(run.authorizedUntil).toBe(10000);
+    for (clock = 1; clock <= 301; clock++) resident.tick();
+    expect(run.directGrantOrigins.size).toBe(300);
+    grant(preparationHeartbeat.supervisorSequence + 1);
+    await sync();
+    expect(run.authorizedUntil).toBe(10000);
+    grant(preparationHeartbeat.supervisorSequence + 3);
+    await sync();
+    expect(run.authorizedUntil).toBe(300003);
+    grant(preparationHeartbeat.supervisorSequence + 2);
+    await sync();
+    expect(run.authorizedUntil).toBe(300003);
+    expect(run.directGrantOrigins.has(preparationHeartbeat.supervisorSequence + 2)).toBeFalse();
+  } finally {
+    finishPreparation.resolve();
+    finishExecution.resolve();
+    await resident.close();
+  }
+});
+
 test("direct wire joins preparation replays and launches only once after start", async () => {
   let releasePreparation!: () => void;
   let preparationEntered!: () => void;

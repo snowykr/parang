@@ -95,7 +95,7 @@ interface Running {
   deadline: number;
   sequence: number;
   directProgressAt?: number;
-  directGrantOrigin?: number;
+  directGrantOrigins: Map<number, number>;
   executionAdmitted: boolean;
   executorEntered: boolean;
   inventory?: readonly string[];
@@ -490,6 +490,7 @@ export class ResidentReviewAgent {
         Math.min(REVIEW_AGENT_MAX_PREPARATION_MS, descriptor.deadlineMs - this.projectedWall(now)) -
         (descriptor.sourceIdentity ? DIRECT_PREPARATION_DRAIN_MARGIN_MS : 0),
       sequence: 0,
+      directGrantOrigins: new Map(),
       executionAdmitted: false,
       executorEntered: false,
       enteredPreparation: false,
@@ -945,7 +946,7 @@ export class ResidentReviewAgent {
         // Git heartbeats during preparation must never substitute for it.
         run.executionAdmitted = true;
         delete run.directProgressAt;
-        delete run.directGrantOrigin;
+        run.directGrantOrigins.clear();
         this.running.set(descriptor.attemptId, run);
         const checkLaunch = () => {
           const now = this.checkAuthorization(run);
@@ -1079,11 +1080,19 @@ export class ResidentReviewAgent {
           return;
         }
         if (attempt.descriptor.sourceIdentity) {
-          // A delayed or replayed response must never restart a lease. Only
-          // the latest unconsumed supervised sample can extend authority.
-          if (message.supervisorSequence !== run.sequence || run.directGrantOrigin === undefined) return;
-          run.authorizedUntil = Math.max(run.authorizedUntil, run.directGrantOrigin + message.authorizationMs);
-          delete run.directGrantOrigin;
+          // Grant authority from the correlated local sample, never receipt time.
+          if (message.supervisorSequence === undefined) return;
+          const origin = run.directGrantOrigins.get(message.supervisorSequence);
+          if (origin === undefined) return;
+          const until = origin + message.authorizationMs;
+          if (until <= this.now()) {
+            run.directGrantOrigins.delete(message.supervisorSequence);
+            return;
+          }
+          for (const sequence of run.directGrantOrigins.keys()) {
+            if (sequence <= message.supervisorSequence) run.directGrantOrigins.delete(sequence);
+          }
+          run.authorizedUntil = Math.max(run.authorizedUntil, until);
         } else run.authorizedUntil = this.now() + message.authorizationMs;
         return;
       }
@@ -1424,9 +1433,12 @@ export class ResidentReviewAgent {
           supervisorSequence: ++run.sequence,
           authorizationRemainingMs: remaining,
         };
+        const sampledAt = directPreparation ? run.directProgressAt! : this.now();
         this.journal.heartbeat(heartbeat);
         if (attempt.descriptor.sourceIdentity) {
-          run.directGrantOrigin = directPreparation ? run.directProgressAt! : this.now();
+          run.directGrantOrigins.set(heartbeat.supervisorSequence, sampledAt);
+          if (run.directGrantOrigins.size > 300)
+            run.directGrantOrigins.delete(run.directGrantOrigins.keys().next().value!);
           delete run.directProgressAt;
         }
         this.broadcast(heartbeat);
