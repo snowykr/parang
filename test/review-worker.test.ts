@@ -1148,6 +1148,103 @@ await running;
   }
 }, 15_000);
 
+test("worker cleanup succeeds silently with only supported shared workspace children", async () => {
+  const f = fixture();
+  try {
+    const workspaceRoot = join(f.directory, "workspaces");
+    for (const name of [".gjc", ".repository-cache", ".review-diagnostics", ".review-evidence/attempt-1"]) {
+      mkdirSync(join(workspaceRoot, name), { recursive: true, mode: 0o700 });
+    }
+    setLocalLaneLimit(f.control, 0);
+    const config = join(f.directory, "config.toml");
+    await writeFile(config, "[providers.github]\n");
+    const portPath = join(f.directory, "metrics-port");
+    const source = new URL("../src/", import.meta.url).href;
+    const child = Bun.spawn(
+      [
+        process.execPath,
+        "-e",
+        `
+      import { runReviewWorker } from "${source}cli/review-worker.ts";
+      import { createProductionReviewWorkerRuntime } from "${source}runtime/production.ts";
+      import { createGhGateway } from "${source}github-user/gh-gateway.ts";
+      import { ParangDatabase } from "${source}storage/database.ts";
+      import { Repositories } from "${source}storage/repositories.ts";
+      import { renameSync, writeFileSync } from "node:fs";
+      const db = new ParangDatabase(process.env.PARANG_DATABASE_PATH);
+      const gateway = createGhGateway({ kind: "github_user", token: "fixture" }, async ({ command, args }) => {
+        if (command !== "gh" || args[0] !== "api" || args[1] !== "user") throw new Error("unexpected command");
+        return { exitCode: 0, stdout: JSON.stringify({ login: "reviewer", id: 101 }), stderr: "" };
+      });
+      const runtime = await createProductionReviewWorkerRuntime({
+        config: { providers: { github: {} } }, repositories: new Repositories(db),
+        executionDatabasePath: process.env.PARANG_DATABASE_PATH,
+        environment: { PARANG_GITHUB_USER_TOKEN: "fixture", PARANG_WORKSPACE_ROOT: process.env.PARANG_WORKSPACE_ROOT, PARANG_GJC_AGENT_DIR: process.env.AGENT_DIR },
+        seams: { gateway },
+      });
+      const serve = Bun.serve;
+      Bun.serve = options => {
+        const server = serve({ ...options, port: 0 });
+        writeFileSync(process.env.PORT_PATH + ".tmp", String(server.port));
+        renameSync(process.env.PORT_PATH + ".tmp", process.env.PORT_PATH);
+        return server;
+      };
+      try { await runReviewWorker(process.env.CONFIG, runtime); } finally { db.close(); }
+    `,
+      ],
+      {
+        env: {
+          ...process.env,
+          CONFIG: config,
+          PORT_PATH: portPath,
+          AGENT_DIR: f.directory,
+          PARANG_DATABASE_PATH: f.path,
+          PARANG_WORKSPACE_ROOT: workspaceRoot,
+          PARANG_WORKER_METRICS_PORT: "8789",
+          PARANG_CLEANUP_MAX_AGE_MS: "0",
+        },
+        stdout: "ignore",
+        stderr: "pipe",
+      },
+    );
+    const output = new Response(child.stderr).text();
+    let metrics = "";
+    try {
+      for (let i = 0; i < 200 && child.exitCode === null; i++) {
+        if (!existsSync(portPath)) {
+          await Bun.sleep(10);
+          continue;
+        }
+        const port = readFileSync(portPath, "utf8");
+        metrics = await fetch(`http://127.0.0.1:${port}/metrics`)
+          .then((r) => r.text())
+          .catch(() => "");
+        if (metrics.includes('parang_cleanup_total{outcome="success"} 1')) break;
+        await Bun.sleep(10);
+      }
+    } finally {
+      if (child.exitCode === null) child.kill("SIGTERM");
+      try {
+        await barrier(child.exited, 10_000);
+      } finally {
+        if (child.exitCode === null) child.kill("SIGKILL");
+        await child.exited;
+      }
+    }
+    const stderr = await output;
+    expect(child.exitCode, stderr).toBe(0);
+    expect(metrics).toContain('parang_cleanup_total{outcome="success"} 1');
+    expect(metrics).not.toMatch(/parang_cleanup_total\{outcome="failure"\} [1-9]/);
+    expect(stderr).not.toContain("skipping unknown workspace child");
+    expect(stderr).not.toContain("production review worker failed");
+    expect(existsSync(join(workspaceRoot, ".review-evidence/attempt-1"))).toBeTrue();
+  } finally {
+    f.workerDb.close();
+    f.controlDb.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+}, 15_000);
+
 test.skipIf(process.getuid?.() === 0)(
   "live cleanup logs per-record EACCES details when the runtime diagnostic sink throws",
   async () => {

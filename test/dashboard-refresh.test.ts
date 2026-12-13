@@ -822,6 +822,231 @@ test.each([false, true])("overlapping per-card reloads honor each intent (new ed
   expect(workerField(latestLocal!, "laneLimit").value).toBe("3");
 });
 
+test("an older worker refresh cannot complete a newer probe", async () => {
+  const { refresh, requests, node } = await makeWorkerHarness();
+  const initial = refresh();
+  requests[0]!.resolve(workerSnapshot([sshWorker]));
+  await initial;
+  const card = node("environments").children[0]!;
+  const oldRefresh = refresh(true);
+  const testProbe = workerAction(card, "test").onclick!();
+  requests[2]!.resolve({ status: "requested", probeGeneration: 7, probeRevision: 2 });
+  await Promise.resolve();
+  const probe = {
+    generation: 7,
+    kind: "test" as const,
+    requestedAt: "2026-01-01T00:00:00Z",
+    state: "pending" as const,
+  };
+  requests[3]!.resolve(workerSnapshot([{ ...sshWorker, probe }]));
+  await testProbe;
+  requests[1]!.resolve(workerSnapshot([{ ...sshWorker, probe: { ...probe, state: "succeeded" } }]));
+  await oldRefresh;
+  expect(workerStatus(card, "worker-feedback").textContent).toContain("checking");
+  const completed = refresh(true);
+  requests[4]!.resolve(workerSnapshot([{ ...sshWorker, probe: { ...probe, state: "succeeded" } }]));
+  await completed;
+  expect(workerStatus(card, "worker-feedback").textContent).toContain("succeeded");
+});
+
+test("a delayed probe acknowledgement cannot revive feedback for an edited worker", async () => {
+  const { refresh, requests, node } = await makeWorkerHarness();
+  const initial = refresh();
+  requests[0]!.resolve(workerSnapshot([sshWorker]));
+  await initial;
+  const card = node("environments").children[0]!;
+  const action = workerAction(card, "test").onclick!();
+  const newer = refresh(true);
+  requests[2]!.resolve(workerSnapshot([{ ...sshWorker, revision: 3 }]));
+  await newer;
+  requests[1]!.resolve({ status: "requested", probeGeneration: 1, probeRevision: 2 });
+  await Promise.resolve();
+  expect(workerStatus(card, "worker-feedback").textContent).toContain("superseded");
+  requests[3]!.resolve(workerSnapshot([{ ...sshWorker, revision: 3 }]));
+  await action;
+  expect(workerStatus(card, "worker-feedback").textContent).not.toContain("checking");
+});
+
+test("a stale completion cannot overwrite a newer revision", async () => {
+  const { refresh, requests, node } = await makeWorkerHarness();
+  const initial = refresh();
+  requests[0]!.resolve(workerSnapshot([sshWorker]));
+  await initial;
+  const card = node("environments").children[0]!;
+  const action = workerAction(card, "test").onclick!();
+  requests[1]!.resolve({ status: "requested", probeGeneration: 1, probeRevision: 2 });
+  await Promise.resolve();
+  const probe = {
+    generation: 1,
+    kind: "test" as const,
+    requestedAt: "2026-01-01T00:00:00Z",
+    state: "pending" as const,
+  };
+  requests[2]!.resolve(workerSnapshot([{ ...sshWorker, probe }]));
+  await action;
+  const stale = refresh(true);
+  const newer = refresh(true);
+  requests[4]!.resolve(workerSnapshot([{ ...sshWorker, revision: 3 }]));
+  await newer;
+  requests[3]!.resolve(workerSnapshot([{ ...sshWorker, probe: { ...probe, state: "succeeded" } }]));
+  await stale;
+  expect(workerStatus(card, "worker-feedback").textContent).toContain("superseded");
+  expect(workerStatus(card, "worker-feedback").textContent).not.toContain("succeeded");
+});
+
+test("completed probe feedback is invalidated by an external endpoint edit", async () => {
+  const { refresh, requests, node } = await makeWorkerHarness();
+  const initial = refresh();
+  requests[0]!.resolve(workerSnapshot([sshWorker]));
+  await initial;
+  const card = node("environments").children[0]!;
+  const action = workerAction(card, "test").onclick!();
+  requests[1]!.resolve({ status: "requested", probeGeneration: 1, probeRevision: 2 });
+  await Promise.resolve();
+  const probe = {
+    generation: 1,
+    kind: "test" as const,
+    requestedAt: "2026-01-01T00:00:00Z",
+    state: "succeeded" as const,
+  };
+  requests[2]!.resolve(workerSnapshot([{ ...sshWorker, probe }]));
+  await action;
+  expect(workerStatus(card, "worker-feedback").textContent).toContain("succeeded");
+  const newer = refresh(true);
+  requests[3]!.resolve(workerSnapshot([{ ...sshWorker, revision: 3, connection: { host: "new-host" } }]));
+  await newer;
+  expect(workerStatus(card, "worker-feedback").textContent).not.toContain("succeeded");
+});
+
+test("a newer generation clears completed probe feedback without clearing unrelated feedback", async () => {
+  const { refresh, requests, node } = await makeWorkerHarness();
+  const initial = refresh();
+  requests[0]!.resolve(workerSnapshot([sshWorker]));
+  await initial;
+  const card = node("environments").children[0]!;
+  const action = workerAction(card, "test").onclick!();
+  requests[1]!.resolve({ status: "requested", probeGeneration: 1, probeRevision: 2 });
+  await Promise.resolve();
+  const probe = {
+    generation: 1,
+    kind: "test" as const,
+    requestedAt: "2026-01-01T00:00:00Z",
+    state: "succeeded" as const,
+  };
+  requests[2]!.resolve(workerSnapshot([{ ...sshWorker, probe: { ...probe, state: "pending" } }]));
+  await action;
+  const form = workerForm(card);
+  await submitWorkerForm(form);
+  expect(workerStatus(card, "worker-feedback").textContent).toContain("checking");
+  const completed = refresh(true);
+  requests[3]!.resolve(workerSnapshot([{ ...sshWorker, probe }]));
+  await completed;
+  expect(workerStatus(card, "worker-feedback").textContent).toContain("succeeded");
+  await submitWorkerForm(form);
+  expect(workerStatus(card, "worker-feedback").textContent).toBe("No settings changed.");
+  const newer = refresh(true);
+  requests[4]!.resolve(workerSnapshot([{ ...sshWorker, probe: { ...probe, generation: 2, state: "pending" } }]));
+  await newer;
+  expect(workerStatus(card, "worker-feedback").textContent).toBe("No settings changed.");
+});
+
+test("probe completion retains a rejected endpoint edit until a later action", async () => {
+  const { refresh, requests, node } = await makeWorkerHarness();
+  const initial = refresh();
+  requests[0]!.resolve(workerSnapshot([sshWorker]));
+  await initial;
+  const card = node("environments").children[0]!;
+  const action = workerAction(card, "test").onclick!();
+  requests[1]!.resolve({ status: "requested", probeGeneration: 1, probeRevision: 2 });
+  await Promise.resolve();
+  const probe = {
+    generation: 1,
+    kind: "test" as const,
+    requestedAt: "2026-01-01T00:00:00Z",
+    state: "pending" as const,
+  };
+  requests[2]!.resolve(workerSnapshot([{ ...sshWorker, probe }]));
+  await action;
+  const form = workerForm(card);
+  editWorkerField(form, "host", "new-host");
+  const save = submitWorkerForm(form);
+  const reason = "Drain held worktrees before changing the endpoint.";
+  requests[3]!.reject(Object.assign(new Error(reason), { code: "environment_busy" }));
+  await save;
+  const poll = refresh(true);
+  requests[4]!.resolve(workerSnapshot([{ ...sshWorker, probe: { ...probe, state: "succeeded" } }]));
+  await poll;
+  const feedback = workerStatus(card, "worker-feedback");
+  expect(feedback.textContent).toContain(reason);
+  expect(feedback.textContent).toContain("succeeded");
+  expect(feedback.classList.contains("error")).toBeTrue();
+  const newer = refresh(true);
+  requests[5]!.resolve(workerSnapshot([{ ...sshWorker, probe: { ...probe, generation: 2 } }]));
+  await newer;
+  expect(feedback.textContent).toBe(reason);
+});
+
+test("save acknowledgement releases pending probe even when subsequent refresh fails", async () => {
+  const { refresh, requests, node } = await makeWorkerHarness();
+  const initial = refresh();
+  requests[0]!.resolve(workerSnapshot([sshWorker]));
+  await initial;
+  const card = node("environments").children[0]!;
+  const action = workerAction(card, "test").onclick!();
+  requests[1]!.resolve({ status: "requested", probeGeneration: 1, probeRevision: 2 });
+  await Promise.resolve();
+  requests[2]!.resolve(
+    workerSnapshot([
+      { ...sshWorker, probe: { generation: 1, kind: "test", requestedAt: "2026-01-01T00:00:00Z", state: "pending" } },
+    ]),
+  );
+  await action;
+  const form = workerForm(card);
+  editWorkerField(form, "laneLimit", "6");
+  const save = submitWorkerForm(form);
+  requests[3]!.resolve({ status: "updated", environment: { ...sshWorker, revision: 3, laneLimit: 6 } });
+  await Promise.resolve();
+  requests[4]!.reject(new Error("list failed"));
+  await save;
+  expect(workerStatus(card, "worker-feedback").textContent).toContain("saved");
+  expect(workerAction(card, "test").disabled).toBeFalse();
+  expect(workerAction(card, "retry").disabled).toBeFalse();
+});
+
+test("reload works while the post-acknowledgement list is stalled", async () => {
+  const { refresh, requests, node } = await makeWorkerHarness();
+  const initial = refresh();
+  requests[0]!.resolve(workerSnapshot([sshWorker]));
+  await initial;
+  const card = node("environments").children[0]!;
+  const action = workerAction(card, "test").onclick!();
+  requests[1]!.resolve({ status: "requested", probeGeneration: 1, probeRevision: 2 });
+  await Promise.resolve();
+  const reload = workerAction(card, "reload").onclick!();
+  expect(requests[3]?.method).toBe("GET");
+  requests[3]!.resolve(workerSnapshot([sshWorker]));
+  await reload;
+  expect(workerStatus(card, "worker-feedback").textContent).toContain("reloaded");
+  expect(workerAction(card, "test").disabled).toBeFalse();
+  requests[2]!.resolve(workerSnapshot([sshWorker]));
+  await action;
+  expect(workerStatus(card, "worker-feedback").textContent).toContain("reloaded");
+});
+
+test.each([undefined, 3])("probe acknowledgement rejects revision %s", async (revision) => {
+  const { refresh, requests, node } = await makeWorkerHarness();
+  const initial = refresh();
+  requests[0]!.resolve(workerSnapshot([sshWorker]));
+  await initial;
+  const card = node("environments").children[0]!;
+  const action = workerAction(card, "test").onclick!();
+  requests[1]!.resolve({ status: "requested", probeGeneration: 1, probeRevision: revision });
+  await action;
+  expect(workerStatus(card, "worker-feedback").textContent).toContain("not confirmed");
+  expect(workerAction(card, "retry").disabled).toBeFalse();
+  expect(requests).toHaveLength(2);
+});
+
 test("a failed forced list and another worker's mutation preserve a confirmed reload", async () => {
   const { refresh, requests, node } = await makeWorkerHarness();
   const initial = refresh();
@@ -837,7 +1062,7 @@ test("a failed forced list and another worker's mutation preserve a confirmed re
   await force;
   expect(workerField(local!, "laneLimit").value).toBe("4");
   const test = workerAction(remote!, "test").onclick!();
-  requests[3]!.resolve({ status: "requested" });
+  requests[3]!.resolve({ status: "requested", probeGeneration: 1, probeRevision: 2 });
   await Promise.resolve();
   requests[4]!.resolve(workerSnapshot([{ ...localWorker, laneLimit: 6, revision: 3 }, sshWorker]));
   await test;
@@ -1011,7 +1236,7 @@ test.each(["focused", "dirty"])("a removed %s worker is read-only until explicit
   const replacementCard = root.children.find((child) => child !== card)!;
   const test = workerAction(replacementCard, "test").onclick!();
   expect(requests[2]!.body).toEqual({ action: "test", id: "another", expectedRevision: 1 });
-  requests[2]!.resolve({ status: "requested" });
+  requests[2]!.resolve({ status: "requested", probeGeneration: 1, probeRevision: 1 });
   await Promise.resolve();
   requests[3]!.resolve(workerSnapshot([replacement]));
   await test;
@@ -1025,6 +1250,37 @@ test.each(["focused", "dirty"])("a removed %s worker is read-only until explicit
   expect(confirmations).toHaveLength(dirty ? 1 : 0);
   expect(document.activeElement).toBe(node("refresh-environments"));
   expect(requests).toHaveLength(4);
+});
+
+test("polling retains an admission block reason and replaces it when the coordinator is unavailable", async () => {
+  const { refresh, requests, node } = await makeWorkerHarness();
+  const blocked = {
+    ...sshWorker,
+    status: "blocked" as const,
+    diagnostic: "Prerequisite missing",
+    onlineLanes: 0,
+    availableLanes: 0,
+  };
+  const first = refresh();
+  requests[0]!.resolve(workerSnapshot([blocked]));
+  await first;
+  const card = node("environments").children[0]!;
+  expect(workerNodes(card).some((element) => element.textContent === "Prerequisite missing")).toBeTrue();
+  const next = refresh();
+  requests[1]!.resolve(workerSnapshot([{ ...blocked }]));
+  await next;
+  expect(workerNodes(card).some((element) => element.textContent === "Prerequisite missing")).toBeTrue();
+  const stopped = refresh();
+  requests[2]!.resolve(
+    workerSnapshot([
+      { ...blocked, status: "offline", diagnostic: "Executor heartbeat expired or configuration changed" },
+    ]),
+  );
+  await stopped;
+  expect(workerNodes(card).some((element) => element.textContent === "Prerequisite missing")).toBeFalse();
+  expect(
+    workerNodes(card).some((element) => element.textContent === "Executor heartbeat expired or configuration changed"),
+  ).toBeTrue();
 });
 
 test.each(["dirty input", "Test connection button"])("polling updates a worker with a focused %s", async (focus) => {

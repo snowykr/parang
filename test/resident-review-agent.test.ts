@@ -3338,6 +3338,7 @@ test.skipIf(process.platform !== "linux")(
         ...identity,
         state: "drained",
         resultDigest,
+        executionClock: journal.executionClock(d.attemptId, identity.descriptorDigest)!,
         drainReceipt: drainReceipt(original),
       });
       const result = await recovered.peer.next("result");
@@ -3574,6 +3575,7 @@ for (const checkpoint of [
           ...identity,
           state: "drained",
           resultDigest,
+          executionClock: journal.executionClock(d.attemptId, identity.descriptorDigest)!,
           drainReceipt: proof,
         });
         expect(journal.get(d.attemptId)?.result).toEqual(result);
@@ -4021,6 +4023,515 @@ test("running custody keeps conditional success policy through result ACK, recon
   ).toBe(agentWorktreeMarker(d.environmentId, d.attemptId, id.descriptorDigest));
 });
 
+for (const progress of [false, true]) {
+  test(`cold retry at 204s: ${progress ? "completed source progress" : "stalled source"} does not renew a retained attachment at 300s`, async () => {
+    let clock = 0;
+    let imports = 0;
+    let executions = 0;
+    const { runtimeRoot, resident, peer } = await fixture(
+      async () => {
+        executions++;
+        return { result: failedResult, drainProof: { waitpidEchild: true, outputEof: true } };
+      },
+      {
+        now: () => clock,
+        supervisorAlive: () => false,
+        sourceInventory: async () => [],
+        prepareSource: async () => {
+          imports++;
+          if (imports === 1) {
+            const error = new Error("controlled cold retry");
+            error.name = "ComputeSourceColdRequiredError";
+            throw error;
+          }
+        },
+        recoverDrainProof: (attempt) => drainReceipt(attempt),
+      },
+    );
+    const base = descriptor();
+    const d = {
+      ...base,
+      deadlineMs: Date.now() + 900_000,
+      limits: { ...base.limits, timeoutMs: 3_600_000, authorizationMs: 300_000 },
+    };
+    const identity = sendInventory(peer, d);
+    await peer.next("source_inventory_ack");
+    clock = 204_000;
+    resident.tick();
+    sendBundle(peer, d);
+    expect((await peer.next("source_retry")).reason).toBe("cold_required");
+    expect(imports).toBe(1);
+
+    // The same socket carries the fallback. Even a complete accepted transfer is
+    // not supervisor liveness and does not renew its 96-second remaining lease.
+    clock = 299_999;
+    if (progress) {
+      sendBundle(peer, d);
+      await peer.next("source_ack");
+    } else {
+      peer.send({ version: 1, type: "source_begin", ...identity, bytes: 3, sha256: sha256Hex("abc") });
+      await waitForFile(join(runtimeRoot, "transfers", `${d.attemptId}.bundle`), true);
+    }
+    resident.tick();
+    const journal = new ReviewAgentJournal(join(runtimeRoot, "attempts.sqlite"));
+    try {
+      expect(journal.get(d.attemptId)).toMatchObject({ state: "preparing", supervisorSequence: 0 });
+      expect(peer.socket.destroyed).toBe(false);
+      clock = 300_000;
+      resident.tick();
+      expect((await peer.next("cancel_ack")).state).toBe("drained");
+      expect(journal.get(d.attemptId)).toMatchObject({ state: "drained", supervisorSequence: 0 });
+      clock = 301_000;
+      resident.tick();
+      expect(journal.get(d.attemptId)?.state).toBe("drained");
+      expect(executions).toBe(0);
+      expect(imports).toBe(progress ? 2 : 1);
+      expect(peer.socket.destroyed).toBe(false);
+    } finally {
+      journal.close();
+    }
+  });
+}
+
+test("execution cutoff starts at first admission and duplicate start and reconcile cannot extend it", async () => {
+  let clock = 0;
+  const finish = Promise.withResolvers<void>();
+  let launches = 0;
+  let execution: AbortSignal | undefined;
+  const { resident, peer } = await fixture(
+    async ({ signal }) => {
+      launches++;
+      execution = signal;
+      await finish.promise;
+      return { result: failedResult, drainProof: { waitpidEchild: true, outputEof: true } };
+    },
+    { now: () => clock, supervisorAlive: () => true },
+  );
+  try {
+    const source = descriptor();
+    const d = { ...source, limits: { ...source.limits, timeoutMs: 60000, authorizationMs: 120000 } };
+    const id = await transfer(peer, d);
+    clock = 30000;
+    const start = { version: 1, type: "start", descriptor: d, descriptorDigest: id.descriptorDigest } as const;
+    peer.send(start);
+    const first = await peer.next("start_ack");
+    expect(first.executionClock?.durationMs).toBe(60000);
+    expect(first.executionClock!.deadlineMs - first.executionClock!.startedAtMs).toBe(60000);
+    clock = 60001;
+    resident.tick();
+    expect(execution?.aborted).toBeFalse();
+    peer.send(start);
+    expect((await peer.next("start_ack")).executionClock).toEqual(first.executionClock);
+    peer.send({ version: 1, type: "reconcile", attempts: [id] });
+    expect((await peer.next("reconcile_ack")).attempts[0]?.executionClock).toEqual(first.executionClock);
+    clock = 89999;
+    resident.tick();
+    expect(execution?.aborted).toBeFalse();
+    clock++;
+    resident.tick();
+    expect(execution?.aborted).toBeTrue();
+    expect(launches).toBe(1);
+  } finally {
+    finish.resolve();
+  }
+});
+
+test("a supervised 324-second preparation leaves the entire hour for execution", async () => {
+  let clock = 0;
+  const finish = Promise.withResolvers<void>();
+  const entered = Promise.withResolvers<void>();
+  const prepared = Promise.withResolvers<void>();
+  let execution: AbortSignal | undefined;
+  let launches = 0;
+  const { resident, peer } = await fixture(
+    async ({ signal }) => {
+      execution = signal;
+      launches++;
+      await finish.promise;
+      return { result: failedResult, drainProof: { waitpidEchild: true, outputEof: true } };
+    },
+    {
+      now: () => clock,
+      supervisorAlive: () => true,
+      sourceInventory: async () => [],
+      prepareSource: async () => {
+        entered.resolve();
+        await prepared.promise;
+      },
+    },
+  );
+  const base = descriptor();
+  const d = {
+    ...base,
+    deadlineMs: Date.now() + 900_000,
+    limits: { ...base.limits, timeoutMs: 3_600_000, authorizationMs: 300_000 },
+  };
+  const id = sendInventory(peer, d);
+  const renew = async (at: number) => {
+    clock = at;
+    resident.tick();
+    const heartbeat = await peer.next("heartbeat");
+    expect(heartbeat.attemptId).toBe(d.attemptId);
+    expect(heartbeat.descriptorDigest).toBe(id.descriptorDigest);
+    peer.send({ version: 1, type: "authorize", ...id, agentIncarnation: d.agentIncarnation, authorizationMs: 300_000 });
+    peer.send({ version: 1, type: "reconcile", attempts: [id] });
+    return (await peer.next("reconcile_ack")).attempts[0];
+  };
+  try {
+    await peer.next("source_inventory_ack");
+    sendBundle(peer, d);
+    await entered.promise;
+    expect((await renew(240_000))?.state).toBe("preparing");
+    clock = 324_000;
+    prepared.resolve();
+    await peer.next("source_ack");
+    peer.send({ version: 1, type: "start", descriptor: d, descriptorDigest: id.descriptorDigest });
+    const first = await peer.next("start_ack");
+    expect(first.executionClock!.deadlineMs - first.executionClock!.startedAtMs).toBe(3_600_000);
+    for (let at = 480_000; at < 3_924_000; at += 240_000) {
+      const receipt = await renew(at);
+      expect(receipt?.state).toBe("running");
+      expect(receipt?.executionClock).toEqual(first.executionClock);
+    }
+    clock = 3_923_999;
+    resident.tick();
+    expect(execution?.aborted).toBeFalse();
+    clock++;
+    resident.tick();
+    expect(execution?.aborted).toBeTrue();
+    expect(launches).toBe(1);
+  } finally {
+    prepared.resolve();
+    finish.resolve();
+  }
+});
+
+test("hello and durable admission use one monotonic wall projection across wall steps and replay", async () => {
+  let clock = 100;
+  let wall = 1_700_000_000_000;
+  const wallSpy = spyOn(Date, "now").mockImplementation(() => wall);
+  const finish = Promise.withResolvers<void>();
+  try {
+    const f = await fixture(
+      async () => {
+        await finish.promise;
+        return { result: failedResult, drainProof: { waitpidEchild: true, outputEof: true } };
+      },
+      { now: () => clock, capabilities: ["ready", "execution-clock-v1"] },
+    );
+    const peer = new Peer(f.resident.socketPath);
+    const hello = await peer.next("hello");
+    expect(hello.clockSampleMs).toBe(wall);
+    const d = descriptor();
+    wall += 3_600_000;
+    const id = await transfer(peer, d);
+    clock += 1_000;
+    const start = { version: 1, type: "start", descriptor: d, descriptorDigest: id.descriptorDigest } as const;
+    peer.send(start);
+    const first = await peer.next("start_ack");
+    expect(first.executionClock?.startedAtMs).toBe(hello.clockSampleMs! + 1_000);
+    clock += 3_000;
+    wall -= 7_200_000;
+    const replay = new Peer(f.resident.socketPath);
+    expect((await replay.next("hello")).clockSampleMs).toBe(hello.clockSampleMs! + 4_000);
+    replay.send(start);
+    expect((await replay.next("start_ack")).executionClock).toEqual(first.executionClock);
+    replay.send({ version: 1, type: "reconcile", attempts: [id] });
+    expect((await replay.next("reconcile_ack")).attempts[0]?.executionClock).toEqual(first.executionClock);
+  } finally {
+    finish.resolve();
+    wallSpy.mockRestore();
+  }
+});
+
+test("write admission rechecks preparation and authorization after the lock wait", async () => {
+  for (const expiry of ["preparation", "authorization"] as const) {
+    let clock = 0;
+    let launches = 0;
+    const f = await fixture(
+      async () => {
+        launches++;
+        throw new Error("unexpected launch");
+      },
+      { now: () => clock },
+    );
+    const base = descriptor();
+    const d = {
+      ...base,
+      deadlineMs: f.resident["projectedWall"]() + (expiry === "preparation" ? 1_000 : 60_000),
+      limits: { ...base.limits, authorizationMs: expiry === "authorization" ? 1_000 : 10_000 },
+    };
+    const id = await transfer(f.peer, d);
+    const journal = (f.resident as unknown as { journal: ReviewAgentJournal }).journal;
+    const start = journal.start.bind(journal);
+    const spy = spyOn(journal, "start").mockImplementation((descriptor, limit, sample, owner) =>
+      start(
+        descriptor,
+        limit,
+        typeof sample === "function"
+          ? () => {
+              clock = 1_000;
+              return sample();
+            }
+          : sample,
+        owner,
+      ),
+    );
+    try {
+      f.peer.send({ version: 1, type: "start", descriptor: d, descriptorDigest: id.descriptorDigest });
+      const ack = await f.peer.next("cancel_ack");
+      expect(ack.state).not.toBe("drained");
+      expect(ack.drainReceipt).toBeUndefined();
+      expect(journal.executionClock(d.attemptId, id.descriptorDigest)).toBeNull();
+      expect(launches).toBe(0);
+      expect(f.peer.socket.destroyed).toBe(false);
+    } finally {
+      spy.mockRestore();
+      await f.close();
+    }
+  }
+});
+
+test("executor elapsed diagnostics use the admission monotonic sample on return and rejection", async () => {
+  for (const reject of [false, true]) {
+    let clock = 100;
+    let finish!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    const f = await fixture(
+      async () => {
+        await gate;
+        if (reject) throw new Error("not recorded");
+        return { result: failedResult, drainProof: { waitpidEchild: true, outputEof: true } };
+      },
+      { now: () => clock },
+    );
+    const d = descriptor();
+    const id = await transfer(f.peer, d);
+    const target = f.resident as unknown as { send: (socket: Socket, message: ReviewAgentMessage) => void };
+    const send = target.send.bind(f.resident);
+    const sendSpy = spyOn(target, "send").mockImplementation((socket, message) => {
+      send(socket, message);
+      if (message.type === "start_ack") clock = 125;
+    });
+    const db = new Database(join(f.runtimeRoot, "attempts.sqlite"), { readonly: true });
+    try {
+      f.peer.send({ version: 1, type: "start", descriptor: d, descriptorDigest: id.descriptorDigest });
+      await f.peer.next("start_ack");
+      expect(db.query("SELECT * FROM agent_executor_elapsed").all()).toEqual([]);
+      clock = 180;
+      finish();
+      if (!reject) await f.peer.next("cancel_ack");
+      else {
+        // Reconcile is serialized after the executor's rejection continuation.
+        await f.resident["running"].get(d.attemptId)!.promise;
+      }
+      expect(db.query("SELECT * FROM agent_executor_elapsed").all()).toEqual([
+        {
+          attempt_id: d.attemptId,
+          descriptor_digest: id.descriptorDigest,
+          entry_elapsed_ms: 25,
+          exit_elapsed_ms: 80,
+        },
+      ]);
+    } finally {
+      finish();
+      db.close();
+      sendSpy.mockRestore();
+      await f.close();
+    }
+  }
+});
+
+test("executor elapsed write failure does not affect result or drain", async () => {
+  const f = await fixture(
+    async () => ({
+      result: failedResult,
+      drainProof: { waitpidEchild: true, outputEof: true },
+    }),
+    { now: () => 100 },
+  );
+  const d = descriptor();
+  const id = await transfer(f.peer, d);
+  const db = new Database(join(f.runtimeRoot, "attempts.sqlite"));
+  db.exec(`CREATE TRIGGER reject_executor_elapsed BEFORE INSERT ON agent_executor_elapsed
+    BEGIN SELECT RAISE(ABORT, 'diagnostic failure'); END`);
+  try {
+    f.peer.send({ version: 1, type: "start", descriptor: d, descriptorDigest: id.descriptorDigest });
+    await f.peer.next("start_ack");
+    expect(await f.peer.next("result")).toMatchObject({ ...id, result: failedResult });
+    expect(await f.peer.next("cancel_ack")).toMatchObject({ ...id, state: "drained" });
+    expect(db.query("SELECT * FROM agent_executor_elapsed").all()).toEqual([]);
+  } finally {
+    db.close();
+    await f.close();
+  }
+});
+
+test("cancelled before executor entry records no elapsed diagnostics", async () => {
+  let launches = 0;
+  const f = await fixture(
+    async () => {
+      launches++;
+      throw new Error("unexpected launch");
+    },
+    { now: () => 100 },
+  );
+  const d = descriptor();
+  const id = await transfer(f.peer, d);
+  const target = f.resident as unknown as { send: (socket: Socket, message: ReviewAgentMessage) => void };
+  const send = target.send.bind(f.resident);
+  const sendSpy = spyOn(target, "send").mockImplementation((socket, message) => {
+    send(socket, message);
+    if (message.type === "start_ack") f.resident["running"].get(d.attemptId)!.abort.abort();
+  });
+  const db = new Database(join(f.runtimeRoot, "attempts.sqlite"), { readonly: true });
+  try {
+    f.peer.send({ version: 1, type: "start", descriptor: d, descriptorDigest: id.descriptorDigest });
+    await f.peer.next("start_ack");
+    f.peer.send({ version: 1, type: "reconcile", attempts: [id] });
+    const entry = (await f.peer.next("reconcile_ack")).attempts[0]!;
+    expect(entry.state).not.toBe("drained");
+    expect(entry.drainReceipt).toBeUndefined();
+    expect(launches).toBe(0);
+    expect(db.query("SELECT * FROM agent_executor_elapsed").all()).toEqual([]);
+  } finally {
+    db.close();
+    sendSpy.mockRestore();
+    await f.close();
+  }
+});
+
+test("expiry after commit or just before executor preserves custody without launching", async () => {
+  for (const edge of ["commit", "executor"] as const) {
+    for (const expiry of ["preparation", "authorization", "execution"] as const) {
+      let clock = 0;
+      let launches = 0;
+      const f = await fixture(
+        async () => {
+          launches++;
+          throw new Error("unexpected launch");
+        },
+        { now: () => clock },
+      );
+      const base = descriptor();
+      const d = {
+        ...base,
+        deadlineMs: f.resident["projectedWall"]() + (expiry === "preparation" ? 1_000 : 60_000),
+        limits: {
+          ...base.limits,
+          authorizationMs: expiry === "authorization" ? 1_000 : 10_000,
+          timeoutMs: expiry === "execution" ? 1_000 : 60_000,
+        },
+      };
+      const id = await transfer(f.peer, d);
+      const journal = (f.resident as unknown as { journal: ReviewAgentJournal }).journal;
+      const start = journal.start.bind(journal);
+      const startSpy = spyOn(journal, "start").mockImplementation((...args) => {
+        const result = start(...args);
+        if (edge === "commit") clock = 1_000;
+        return result;
+      });
+      const target = f.resident as unknown as { send: (socket: Socket, message: ReviewAgentMessage) => void };
+      const send = target.send.bind(f.resident);
+      const sendSpy = spyOn(target, "send").mockImplementation((socket, message) => {
+        send(socket, message);
+        if (edge === "executor" && message.type === "start_ack") clock = 1_000;
+      });
+      try {
+        f.peer.send({ version: 1, type: "start", descriptor: d, descriptorDigest: id.descriptorDigest });
+        if (edge === "commit") await f.peer.next("cancel_ack");
+        else await f.peer.next("start_ack");
+        f.peer.send({ version: 1, type: "reconcile", attempts: [id] });
+        const entry = (await f.peer.next("reconcile_ack")).attempts[0]!;
+        expect(entry.state).not.toBe("drained");
+        expect(entry.drainReceipt).toBeUndefined();
+        expect(entry.executionClock).toEqual(journal.executionClock(d.attemptId, id.descriptorDigest)!);
+        expect(launches).toBe(0);
+        expect(f.peer.socket.destroyed).toBe(false);
+      } finally {
+        startSpy.mockRestore();
+        sendSpy.mockRestore();
+        await f.close();
+      }
+    }
+  }
+});
+
+test.skipIf(process.platform !== "linux")(
+  "post-admission expiry requires the exact native fence to release capacity",
+  async () => {
+    const { acquireNativeFileLock } = await import("../src/runtime/native-child-process.js");
+    const { createAgentReviewExecutor } = await import("../src/runtime/agent-review-execution.js");
+    for (const edge of ["commit", "executor"] as const) {
+      for (const available of [true, false]) {
+        let clock = 0;
+        let launches = 0;
+        const f = await fixture(
+          async () => {
+            launches++;
+            throw new Error("unexpected executor");
+          },
+          { now: () => clock },
+        );
+        const lock = await acquireNativeFileLock(join(f.root, "native.lock"), 0);
+        const backend = createAgentReviewExecutor({
+          runtimeRoot: f.runtimeRoot,
+          agentId: "agent-1",
+          agentDir: join(f.root, "provider"),
+          lockFd: lock.fd,
+        });
+        Object.assign(f.resident.options, {
+          sourceInventory: backend.sourceInventory,
+          prepareSource: async () => {},
+          fenceNoStart: available ? backend.fenceNoStart : () => null,
+        });
+        const d = { ...descriptor(), limits: { ...descriptor().limits, timeoutMs: 1_000 } };
+        const id = sendInventory(f.peer, d);
+        await f.peer.next("source_inventory_ack");
+        await transfer(f.peer, d);
+        const journal = (f.resident as unknown as { journal: ReviewAgentJournal }).journal;
+        const start = journal.start.bind(journal);
+        const startSpy = spyOn(journal, "start").mockImplementation((...args) => {
+          const result = start(...args);
+          if (edge === "commit") clock = 1_000;
+          return result;
+        });
+        const target = f.resident as unknown as { send: (socket: Socket, message: ReviewAgentMessage) => void };
+        const send = target.send.bind(f.resident);
+        const sendSpy = spyOn(target, "send").mockImplementation((socket, message) => {
+          send(socket, message);
+          if (edge === "executor" && message.type === "start_ack") clock = 1_000;
+        });
+        try {
+          f.peer.send({ version: 1, type: "start", descriptor: d, descriptorDigest: id.descriptorDigest });
+          if (edge === "commit") await f.peer.next("cancel_ack");
+          else await f.peer.next("start_ack");
+          f.peer.send({ version: 1, type: "reconcile", attempts: [id] });
+          const entry = (await f.peer.next("reconcile_ack")).attempts[0]!;
+          expect(entry.state).toBe(available ? "drained" : "cancelling");
+          expect(entry.drainReceipt).toEqual(
+            available ? drainReceipt(journal.get(d.attemptId)!, "not_started") : undefined,
+          );
+          expect(entry.executionClock).toEqual(journal.executionClock(d.attemptId, id.descriptorDigest)!);
+          expect(journal.occupied(d.environmentId)).toBe(available ? 0 : 1);
+          expect(backend.recoverNoStartFence(journal.get(d.attemptId)!)).toEqual(
+            available ? entry.drainReceipt! : null,
+          );
+          expect(launches).toBe(0);
+        } finally {
+          startSpy.mockRestore();
+          sendSpy.mockRestore();
+          await f.close();
+          backend.close();
+          lock();
+        }
+      }
+    }
+  },
+);
+
 test("monotonic authorization expires despite attachment, and no timer manufactures drain", async () => {
   let clock = 100;
   let aborted = false;
@@ -4298,6 +4809,7 @@ test.skipIf(process.platform !== "linux")(
     const digest = reviewAttemptDescriptorDigest(d);
     const journal = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
     const original = journal.start(d, 1).attempt;
+    const executionClock = journal.executionClock(d.attemptId, original.descriptorDigest)!;
     journal.close();
     await f.close();
     const lock = await acquireNativeFileLock(join(f.root, "native.lock"), 0);
@@ -4388,6 +4900,7 @@ test.skipIf(process.platform !== "linux")(
         descriptorDigest: digest,
         state: "drained",
         resultDigest: null,
+        executionClock,
         drainReceipt: drainReceipt(original),
       });
       await restarted.close();
@@ -4443,6 +4956,15 @@ test.skipIf(process.platform !== "linux")(
 );
 
 for (const scenario of [
+  "diagnostic-success",
+  "diagnostic-session-failure",
+  "diagnostic-parse-failure",
+  "checkpoint-session-write",
+  "checkpoint-session-fsync",
+  "checkpoint-parse-write",
+  "checkpoint-parse-fsync",
+  "checkpoint-stop-session-write",
+  "checkpoint-stop-session-fsync",
   "operator-stop",
   "sandbox-stop",
   "sandbox-partial-socket",
@@ -4491,15 +5013,30 @@ for (const scenario of [
         transferId: "full",
       });
       const marker = join(f.root, "analysis-barrier");
-      const analysis =
-        scenario === "failure-races-stop"
+      const checkpointScenario = scenario.startsWith("checkpoint-");
+      const operatorStop = scenario === "operator-stop" || scenario.startsWith("checkpoint-stop-");
+      const diagnosticScenario = scenario.startsWith("diagnostic-") || (checkpointScenario && !operatorStop);
+      const diagnosticChild = `
+        import { writeFileSync } from 'node:fs';
+        import { ReviewDiagnosticsObserver } from ${JSON.stringify(fileURLToPath(new URL("../src/runtime/gjc-review-diagnostics.ts", import.meta.url)))};
+        import { sendReviewTerminalAnalysis } from ${JSON.stringify(fileURLToPath(new URL("../src/runtime/review-terminal-handoff.ts", import.meta.url)))};
+        const observer = new ReviewDiagnosticsObserver((snapshot) => writeFileSync(process.env.PARANG_REVIEW_DIAGNOSTIC_PATH, JSON.stringify(snapshot)));
+        observer.finish(${JSON.stringify(scenario === "diagnostic-session-failure" ? "error" : "completed")}, ${scenario !== "diagnostic-session-failure"});
+        if (${scenario !== "diagnostic-session-failure"}) await sendReviewTerminalAnalysis(process.env.PARANG_REVIEW_TERMINAL_SOCKET, ${JSON.stringify(scenario === "diagnostic-parse-failure" ? "{}" : JSON.stringify({ schemaVersion: 1, headSha, baseSha, summary: "Reviewed", findings: [], verification: [], limitations: [], axes: Object.fromEntries(["A1", "A2", "A3", "A4", "A5"].map((axis) => [axis, { coverage: "fixture" }])) }))});
+        process.exit(${scenario === "diagnostic-session-failure" ? 1 : 0});
+      `;
+      const analysis = diagnosticScenario
+        ? diagnosticChild
+        : scenario === "failure-races-stop"
           ? `process.stdout.write('x'.repeat(200000)); setInterval(() => {}, 1000);`
           : scenario === "partial-socket"
             ? `import { writeFileSync } from 'node:fs'; import { createConnection } from 'node:net'; const s = createConnection(process.env.PARANG_REVIEW_TERMINAL_SOCKET); s.on('error', () => {}); s.on('connect', () => s.end(Buffer.from([0, 0]))); s.on('close', () => { writeFileSync(${JSON.stringify(marker)}, 'partial socket received'); }); setInterval(() => {}, 1000);`
-            : `import { writeFileSync, writeSync } from 'node:fs'; ${scenario === "partial-stdout" ? "writeSync(1, 'partial output');" : ""} writeFileSync(${JSON.stringify(marker)}, 'running'); setInterval(() => {}, 1000);`;
+            : `import { writeFileSync, writeSync } from 'node:fs'; ${operatorStop ? `const { ReviewDiagnosticsObserver } = await import(${JSON.stringify(fileURLToPath(new URL("../src/runtime/gjc-review-diagnostics.ts", import.meta.url)))}); const observer = new ReviewDiagnosticsObserver((snapshot) => writeFileSync(process.env.PARANG_REVIEW_DIAGNOSTIC_PATH, JSON.stringify(snapshot))); observer.finish('aborted');` : ""} ${scenario === "partial-stdout" ? "writeSync(1, 'partial output');" : ""} writeFileSync(${JSON.stringify(marker)}, 'running'); setInterval(() => {}, 1000);`;
       const script = `
-      import { mock } from 'bun:test';
+      import { mock, spyOn } from 'bun:test';
+      import * as fs from 'node:fs';
       import { join } from 'node:path';
+      import { createHash } from 'node:crypto';
       import { writeFile, access } from 'node:fs/promises';
       import { createConnection } from 'node:net';
       const options = JSON.parse(process.env.RESIDENT_OPTIONS);
@@ -4530,7 +5067,49 @@ for (const scenario of [
       const lock = await acquireNativeFileLock(join(options.runtimeRoot, 'native.lock'), 0);
       const backend = createAgentReviewExecutor({ runtimeRoot: options.runtimeRoot, agentId: options.agentId,
         agentDir: join(options.runtimeRoot, 'provider'), lockFd: lock.fd });
-      const resident = new ResidentReviewAgent({ ...options, ...backend });
+      const execute = async (input) => {
+        if (!process.env.CHECKPOINT_STAGE) return backend.execute(input);
+        const temporary = join(options.runtimeRoot, 'workspaces', '.review-diagnostics',
+          createHash('sha256').update(input.descriptor.attemptId).digest('hex') + '.json.tmp');
+        const originalOpen = fs.openSync, originalWrite = fs.writeFileSync, originalSync = fs.fsyncSync, originalClose = fs.closeSync;
+        let temporaryFd, targetFd, injected = false;
+        const open = spyOn(fs, 'openSync').mockImplementation((path, flags, mode) => {
+          const fd = originalOpen(path, flags, mode);
+          if (path === temporary) temporaryFd = fd;
+          return fd;
+        });
+        const write = spyOn(fs, 'writeFileSync').mockImplementation((...args) => {
+          if (!injected && args[0] === temporaryFd && typeof args[1] === 'string') {
+            const record = JSON.parse(args[1]);
+            if (record.stage === process.env.CHECKPOINT_STAGE && record.outcome === 'running') {
+              if (process.env.CHECKPOINT_FAILURE === 'write') {
+                originalWrite(args[0], args[1].slice(0, 12));
+                injected = true;
+                originalWrite(process.env.INJECTION_MARKER, 'write');
+                throw new Error('injected checkpoint write failure');
+              }
+              targetFd = args[0];
+            }
+          }
+          return originalWrite(...args);
+        });
+        const sync = spyOn(fs, 'fsyncSync').mockImplementation((fd) => {
+          if (!injected && fd === targetFd) {
+            injected = true;
+            originalWrite(process.env.INJECTION_MARKER, 'fsync');
+            throw new Error('injected checkpoint fsync failure');
+          }
+          return originalSync(fd);
+        });
+        const close = spyOn(fs, 'closeSync').mockImplementation((fd) => {
+          if (fd === temporaryFd) temporaryFd = undefined;
+          if (fd === targetFd) targetFd = undefined;
+          return originalClose(fd);
+        });
+        try { return await backend.execute(input); }
+        finally { close.mockRestore(); sync.mockRestore(); write.mockRestore(); open.mockRestore(); }
+      };
+      const resident = new ResidentReviewAgent({ ...options, ...backend, execute });
       await resident.listen(); console.log('ready');
     `;
       const child = Bun.spawn([process.execPath, "--eval", script], {
@@ -4549,6 +5128,9 @@ for (const scenario of [
           SANDBOX_ERROR: scenario === "sandbox-independent-error" ? "1" : "0",
           BARRIER_PATH: marker,
           RELEASE_PATH: join(f.root, "release"),
+          CHECKPOINT_STAGE: checkpointScenario ? (scenario.includes("-parse-") ? "parse" : "session") : "",
+          CHECKPOINT_FAILURE: scenario.endsWith("-fsync") ? "fsync" : "write",
+          INJECTION_MARKER: join(f.root, "checkpoint-injected"),
         },
       });
       cleanups.push(async () => {
@@ -4567,6 +5149,54 @@ for (const scenario of [
       await peer.next("source_ack", 15_000);
       peer.send({ version: 1, type: "start", descriptor: d, descriptorDigest: identity.descriptorDigest });
       expect((await peer.next("start_ack")).state).toBe("running");
+      if (diagnosticScenario) {
+        const result = await peer.next("result", 15_000);
+        expect(result.result.category).toBe(
+          scenario === "diagnostic-success" || checkpointScenario ? "analysis_completed" : "analysis_process_failed",
+        );
+        const diagnosticPath = join(
+          f.runtimeRoot,
+          "workspaces",
+          ".review-diagnostics",
+          `${sha256Hex(d.attemptId)}.json`,
+        );
+        const diagnostic = JSON.parse(await readFile(diagnosticPath, "utf8"));
+        expect(diagnostic).toMatchObject({
+          stage: scenario === "diagnostic-session-failure" ? "session" : "parse",
+          outcome: scenario === "diagnostic-success" || checkpointScenario ? "completed" : "failed",
+          execution: {
+            stage: "terminal",
+            outcome: scenario === "diagnostic-session-failure" ? "error" : "completed",
+            terminalAssistantAccepted: scenario !== "diagnostic-session-failure",
+          },
+        });
+        if (checkpointScenario) {
+          expect(await readFile(join(f.root, "checkpoint-injected"), "utf8")).toBe(
+            scenario.endsWith("-fsync") ? "fsync" : "write",
+          );
+          expect(await Bun.file(`${diagnosticPath}.tmp`).exists()).toBeFalse();
+          expect(result.result.analysis).toBe(
+            JSON.stringify({
+              schemaVersion: 1,
+              headSha,
+              baseSha,
+              summary: "Reviewed",
+              findings: [],
+              verification: [],
+              limitations: [],
+              axes: Object.fromEntries(["A1", "A2", "A3", "A4", "A5"].map((axis) => [axis, { coverage: "fixture" }])),
+            }),
+          );
+          expect(result.resultDigest).toBe(reviewAgentResultDigest(result.result));
+        }
+        const journal = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
+        try {
+          expect(journal.get(d.attemptId)?.result).toEqual(result.result);
+        } finally {
+          journal.close();
+        }
+        return;
+      }
       const barrierDeadline = performance.now() + 15_000;
       while (!(await Bun.file(marker).exists())) {
         if (performance.now() >= barrierDeadline) throw new Error(`Analysis barrier not reached: ${scenario}`);
@@ -4607,7 +5237,7 @@ for (const scenario of [
         await peer.next("cancel_ack");
         if (scenario === "failure-races-stop" || scenario.startsWith("sandbox-"))
           await writeFile(join(f.root, "release"), "continue");
-        if (scenario !== "operator-stop" && scenario !== "sandbox-stop") {
+        if (!operatorStop && scenario !== "sandbox-stop") {
           observedResult = await peer.next("result");
           expect(observedResult.result.category).not.toBe("analysis_completed");
         }
@@ -4646,12 +5276,40 @@ for (const scenario of [
         agentIncarnation: "boot-1",
         evidence: "supervisor_drained",
       });
-      if (scenario === "operator-stop" || scenario === "sandbox-stop") {
+      if (operatorStop || scenario === "sandbox-stop") {
         expect(entry.resultDigest).toBeNull();
         expect(entry.admissionReceipt).toMatchObject({ decision: "admitted", closedNoResult: true });
       } else {
         expect(entry.resultDigest).not.toBeNull();
         expect(entry.admissionReceipt?.closedNoResult).toBe(false);
+      }
+      if (operatorStop) {
+        const diagnosticPath = join(
+          f.runtimeRoot,
+          "workspaces",
+          ".review-diagnostics",
+          `${sha256Hex(d.attemptId)}.json`,
+        );
+        const diagnostic = JSON.parse(await readFile(diagnosticPath, "utf8"));
+        expect(diagnostic).toMatchObject({
+          stage: "session",
+          outcome: "cancelled",
+          execution: { stage: "terminal", outcome: "aborted", terminalAssistantAccepted: false },
+        });
+        if (checkpointScenario) {
+          expect(await readFile(join(f.root, "checkpoint-injected"), "utf8")).toBe(
+            scenario.endsWith("-fsync") ? "fsync" : "write",
+          );
+          expect(await Bun.file(`${diagnosticPath}.tmp`).exists()).toBeFalse();
+          const journal = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
+          try {
+            expect(journal.get(d.attemptId)?.state).toBe("drained");
+            expect(journal.get(d.attemptId)?.result).toBeNull();
+          } finally {
+            journal.close();
+          }
+          expect(connected.messages.some((message) => message.type === "result")).toBeFalse();
+        }
       }
       const ledger = new Database(join(f.runtimeRoot, "supervisors.sqlite"), { readonly: true });
       try {

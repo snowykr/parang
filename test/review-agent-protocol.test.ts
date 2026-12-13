@@ -78,6 +78,32 @@ test("direct source identity binds the approved repo, PR and exact commits witho
     parseReviewAgentMessage({ version: 1, type: "start", descriptor: direct, descriptorDigest: digest }),
   ).toThrow();
 });
+test("execution clocks are immutable admission facts, never preparation or cancellation authority", () => {
+  const d = descriptor();
+  const identity = { attemptId: d.attemptId, descriptorDigest: reviewAttemptDescriptorDigest(d) };
+  const clock = { startedAtMs: 1800000000000, durationMs: 60000, deadlineMs: 1800000060000 };
+  const start = { version: 1, type: "start_ack", ...identity, state: "running", executionClock: clock } as const;
+  const entry = { ...identity, state: "running", resultDigest: null, executionClock: clock } as const;
+  const reply = { version: 1, type: "reconcile_ack", attempts: [entry] as const } as const;
+  expect(parseReviewAgentMessage(start)).toEqual(start);
+  expect(parseReviewAgentMessage(reply)).toEqual(reply);
+  for (const change of [
+    { durationMs: 0 },
+    { durationMs: 86400001, deadlineMs: clock.startedAtMs + 86400001 },
+    { deadlineMs: clock.deadlineMs + 1 },
+    { startedAtMs: -1 },
+    { startedAtMs: 1.5 },
+    { extension: true },
+  ]) {
+    const executionClock = { ...clock, ...change };
+    expect(() => parseReviewAgentMessage({ ...start, executionClock })).toThrow();
+    expect(() => parseReviewAgentMessage({ ...reply, attempts: [{ ...entry, executionClock }] })).toThrow();
+  }
+  expect(() => parseReviewAgentMessage({ ...start, type: "cancel_ack" })).toThrow();
+  expect(() => parseReviewAgentMessage({ ...start, state: "preparing" })).toThrow();
+  for (const state of ["unknown", "preparing"])
+    expect(() => parseReviewAgentMessage({ ...reply, attempts: [{ ...entry, state }] })).toThrow();
+});
 function result(): ReviewAgentResult {
   return {
     category: "analysis_completed",
