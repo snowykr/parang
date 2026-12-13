@@ -1170,6 +1170,13 @@ release that does not record the promotion. GitHub starts no workflow for a tag
 that another workflow pushed with the default Actions token, so the tag has to
 come from the operator.
 
+A tag cannot change while the workflow publishes it, or later. The active
+repository rule `Release tags are immutable` forbids updating and deleting `v*`
+tags and has no bypass, not even for administrators. A second rule lets only
+administrators create them. Keep both: the workflow checks the tag once and then
+relies on them. The repository is public, so the jobs that only read need no
+credentials for git.
+
 The record of a release survives the release branch. The manifest
 `releases/X.Y.Z.json` is in the commit on `main`. The tag message names the
 promotion, the candidate, its `develop` source and the tree. The GitHub release
@@ -1239,7 +1246,7 @@ the update reports `left ~/.local/bin/parang alone` and completes; remove it and
 run `update` again to install the launcher. The examples below write
 `parang update`. It reads the deployment from
 `~/.config/parang/parang.env` (`--env-file` for another file), not from the
-shell, and uses `gh` with that user's login, since the repository is private.
+shell, and uses `gh` with that user's login.
 
 For a custom deployment file, set `PARANG_ENV_FILE` to the same path before
 every launcher invocation, including rollback. `update --env-file <path>`
