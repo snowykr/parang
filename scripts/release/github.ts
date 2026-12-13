@@ -8,6 +8,11 @@ export interface GitHubIssue {
   readonly isPullRequest: boolean;
 }
 
+export interface Comment {
+  readonly login: string;
+  readonly body: string;
+}
+
 export interface PullRequest {
   readonly number: number;
   readonly title: string;
@@ -24,6 +29,7 @@ export interface PullRequest {
 
 export interface Review {
   readonly login: string;
+  readonly dismissed: boolean;
   readonly commit: string;
   readonly body: string;
   readonly submittedAt: string;
@@ -126,9 +132,17 @@ export class GitHub {
       .filter((pull) => pull.headRef === branch && pull.base === base);
   }
 
+  comments(number: number): Comment[] {
+    return this.list(`issues/${number}/comments`).map((comment) => ({
+      login: comment.user?.login ?? "",
+      body: (comment.body ?? "").replaceAll("\r\n", "\n"),
+    }));
+  }
+
   reviews(number: number): Review[] {
     return this.list(`pulls/${number}/reviews`).map((review) => ({
       login: review.user?.login ?? "",
+      dismissed: review.state === "DISMISSED",
       commit: review.commit_id ?? "",
       body: review.body ?? "",
       submittedAt: review.submitted_at ?? "",
