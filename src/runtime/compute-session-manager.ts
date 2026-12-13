@@ -462,6 +462,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
             { connection: session.environment.connection, pinnedHostKey: session.environment.pinnedHostKey },
             session.admissionBlock.diagnostic,
             new Date(Date.now() + this.livenessTimeoutMs).toISOString(),
+            session.admissionBlock.heartbeatAt,
           );
         }
         // Refresh scheduling readiness without consuming an explicit journal probe.
@@ -929,6 +930,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
               { connection: session.environment.connection, pinnedHostKey: session.environment.pinnedHostKey },
               latched.diagnostic,
               recorded.expiresAt,
+              latched.heartbeatAt,
             )
           : this.options.store.completeProbe(session.environment.id, probeGeneration, recorded);
       if (recordedSuccessfully) delete session.capabilityProbe;
@@ -1535,11 +1537,11 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       if (previousIncompatibility) session.admissionIncompatibility = previousIncompatibility;
       else delete session.admissionIncompatibility;
     }
-    // A superseded probe cannot grant admission or revoke a healthy attachment's existing admission.
+    // Scheduling edits and superseded probes can race publication. Keep only
+    // existing admission on this healthy attachment; never clear a latch here.
     session.ready =
       ready &&
-      (published ||
-        (session.ready && probeGeneration !== undefined && !previousQuarantine && !previousIncompatibility));
+      (published || (session.ready && !session.admissionBlock && !previousQuarantine && !previousIncompatibility));
     session.lastReconcile = performance.now();
     await this.sendReleases(session);
   }

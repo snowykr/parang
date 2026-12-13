@@ -2955,6 +2955,142 @@ function fixture(
   return { manager, registry, transports, connections, heartbeats };
 }
 
+test("#311 real store completes a probe requested before the first failed attachment and latches its block", async () => {
+  const database = new ParangDatabase(":memory:");
+  const store = new Repositories(database).computeEnvironments;
+  const remote = store.add({ label: "Remote", connection: { host: "worker" }, laneLimit: 2 });
+  const failure = new ComputeSshPrerequisiteError("/usr/bin/ssh", new Error("private"));
+  let calls = 0;
+  const f = fixture({
+    options: {
+      store,
+      resolveEndpoint: async () => {
+        calls++;
+        throw failure;
+      },
+    },
+  });
+  try {
+    store.requestProbe(remote.id, remote.revision, "retry");
+    expect(store.pendingProbes()).toHaveLength(1);
+    await f.manager.poll();
+    await until(() => store.pendingProbes().length === 0 && store.get(remote.id)?.status === "blocked");
+    expect(store.get(remote.id)).toMatchObject({
+      status: "blocked",
+      diagnostic: failure.message,
+      onlineLanes: 0,
+      availableLanes: 0,
+    });
+    for (let i = 0; i < 3; i++) await f.manager.poll();
+    expect(calls).toBe(1);
+    expect(store.pendingProbes()).toHaveLength(0);
+    expect(store.get(remote.id)).toMatchObject({ status: "blocked", diagnostic: failure.message });
+  } finally {
+    await f.manager.stop();
+    database.close();
+  }
+});
+
+test("#311 real store restores a first-attachment block after a concurrent scheduling edit", async () => {
+  const database = new ParangDatabase(":memory:");
+  const store = new Repositories(database).computeEnvironments;
+  const remote = store.add({ label: "Remote", connection: { host: "worker" }, laneLimit: 2 });
+  const failure = new ComputeSshPrerequisiteError("/usr/bin/ssh", new Error("private"));
+  let rejectEndpoint!: (error: Error) => void;
+  const endpoint = new Promise<never>((_resolve, reject) => {
+    rejectEndpoint = reject;
+  });
+  void endpoint.catch(() => {});
+  let calls = 0;
+  const recorded = spyOn(store, "recordAdmissionBlock");
+  const f = fixture({
+    options: {
+      store,
+      resolveEndpoint: async () => {
+        calls++;
+        return endpoint;
+      },
+    },
+  });
+  try {
+    await f.manager.poll();
+    await until(() => calls === 1);
+    store.update(remote.id, remote.revision, { priority: 7 });
+    rejectEndpoint(failure);
+    await until(() => recorded.mock.calls.length === 1);
+    await f.manager.poll();
+    expect(store.get(remote.id)).toMatchObject({
+      status: "blocked",
+      diagnostic: failure.message,
+      priority: 7,
+      onlineLanes: 0,
+      availableLanes: 0,
+    });
+    await f.manager.poll();
+    expect(calls).toBe(1);
+  } finally {
+    rejectEndpoint(failure);
+    await f.manager.stop();
+    recorded.mockRestore();
+    database.close();
+  }
+});
+
+test("#311 real store restores ready on the next poll after a scheduling edit races periodic reconciliation", async () => {
+  const database = new ParangDatabase(":memory:");
+  const store = new Repositories(database).computeEnvironments;
+  const remote = store.add({
+    label: "Remote",
+    connection: { host: "worker", entrypoint: "/opt/parang/bin/parang" },
+    laneLimit: 2,
+  });
+  database.sqlite
+    .query("UPDATE compute_environments SET pinned_host_key_json=? WHERE id=?")
+    .run(JSON.stringify(environments.pinnedHostKey), remote.id);
+  const now = performance.now.bind(performance);
+  let offset = 0;
+  const clock = spyOn(performance, "now").mockImplementation(() => now() + offset);
+  const recorded = spyOn(store, "recordObservation");
+  let channel!: TransportFixture;
+  let reconciles = 0;
+  const f = fixture({
+    options: {
+      store,
+      livenessTimeoutMs: 100_000,
+      connect: async () => {
+        channel = new TransportFixture((message, transport) => {
+          if (message.type !== "reconcile") return;
+          reconciles++;
+          if (reconciles === 1) transport.emit({ version: 1, type: "reconcile_ack", attempts: [] });
+        });
+        queueMicrotask(() => channel.emit({ ...hello, environmentId: remote.id }));
+        return channel;
+      },
+    },
+  });
+  try {
+    await f.manager.poll();
+    await until(() => store.get(remote.id)?.status === "ready");
+    expect(store.get(remote.id)?.availableLanes).toBe(2);
+    offset = 11_000;
+    await f.manager.poll();
+    await until(() => reconciles === 2);
+    const observationsBeforeAck = recorded.mock.calls.length;
+    store.update(remote.id, remote.revision, { priority: 7 });
+    channel.emit({ version: 1, type: "reconcile_ack", attempts: [] });
+    await until(() => recorded.mock.calls.length > observationsBeforeAck);
+    await f.manager.poll();
+    expect(store.get(remote.id)).toMatchObject({ status: "ready", priority: 7, availableLanes: 2 });
+    expect(reconciles).toBe(2);
+    expect(store.pendingProbes()).toHaveLength(0);
+  } finally {
+    await f.manager.stop();
+    recorded.mockRestore();
+    clock.mockRestore();
+    database.close();
+  }
+});
+
 test("real store retains a latched prerequisite block across regular polls beyond two TTLs", async () => {
   const start = Date.now();
   const ttl = 45_000;

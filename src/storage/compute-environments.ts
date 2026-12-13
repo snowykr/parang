@@ -633,6 +633,7 @@ export class ComputeEnvironmentStore {
     configuration: ComputeEnvironmentConfiguration,
     diagnostic: string,
     expiresAt: string,
+    observedAt: string,
   ): boolean {
     return this.database.transaction(() => {
       const row = this.row(id);
@@ -648,9 +649,12 @@ export class ComputeEnvironmentStore {
       // retry displaced the display decision while this coordinator was paused.
       return (
         this.database.sqlite
-          .query(`UPDATE compute_environment_observations SET configuration_revision=?,
-        status='blocked',ready=0,reconciled=0,diagnostic=?,expires_at=?,coordinator_block=1 WHERE environment_id=?`)
-          .run(revision, diagnostic, expiresAt, id).changes === 1
+          .query(`INSERT INTO compute_environment_observations
+          (environment_id,configuration_revision,agent_incarnation,status,ready,compatible,reconciled,heartbeat_at,expires_at,diagnostic,coordinator_block)
+          VALUES (?,?,'unverified','blocked',0,0,0,?,?,?,1)
+          ON CONFLICT(environment_id) DO UPDATE SET configuration_revision=excluded.configuration_revision,
+          status='blocked',ready=0,reconciled=0,diagnostic=excluded.diagnostic,expires_at=excluded.expires_at,coordinator_block=1`)
+          .run(id, revision, observedAt, expiresAt, diagnostic).changes === 1
       );
     });
   }
@@ -668,6 +672,7 @@ export class ComputeEnvironmentStore {
         configuration,
         observation.diagnostic!,
         observation.expiresAt,
+        observation.heartbeatAt,
       );
     });
   }
@@ -747,13 +752,15 @@ export class ComputeEnvironmentStore {
     configuration: ComputeEnvironmentConfiguration,
     diagnostic: string,
     expiresAt: string,
+    observedAt: string,
   ): boolean {
     return this.database.transaction(() => {
       const request = this.pendingProbes().find(
         (probe) =>
           probe.environmentId === id && probe.configurationRevision === revision && probe.generation === generation,
       );
-      if (!request || !this.renewAdmissionBlock(id, revision, configuration, diagnostic, expiresAt)) return false;
+      if (!request || !this.renewAdmissionBlock(id, revision, configuration, diagnostic, expiresAt, observedAt))
+        return false;
       return (
         this.database.sqlite
           .query(
