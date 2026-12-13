@@ -906,7 +906,10 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       status = "blocked";
     }
     const observation = this.observation(session, status, diagnostic);
-    const latched = session.admissionBlock;
+    // A matching successful reconciliation supersedes the transport latch,
+    // even when the current preset independently keeps placement blocked.
+    const revalidated = status === "ready" && probeGeneration != null;
+    const latched = revalidated ? undefined : session.admissionBlock;
     const recorded =
       latched && !this.stopped && observation.status !== "ready"
         ? {
@@ -941,7 +944,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         recorded,
       );
     } else recordedSuccessfully = this.options.store.recordObservation(session.environment.id, recorded);
-    if (recordedSuccessfully && observation.status === "ready") delete session.admissionBlock;
+    if (recordedSuccessfully && revalidated) delete session.admissionBlock;
     return recordedSuccessfully;
   }
   private async attach(session: Session, probeQuarantine: boolean, probeGeneration?: number): Promise<void> {
