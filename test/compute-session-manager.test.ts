@@ -3333,6 +3333,39 @@ test("a superseding request at atomic completion cannot publish ready or clear t
   spy.mockRestore();
 });
 
+test("a superseded ordinary probe keeps refreshes on the already Ready attachment", async () => {
+  let requests = 0;
+  const f = fixture({
+    onMessage(message, transport) {
+      if (message.type === "reconcile" && ++requests === 1)
+        transport.emit({ version: 1, type: "reconcile_ack", attempts: [] });
+    },
+  });
+  await f.manager.poll();
+  await until(() => f.registry.environment.status === "ready");
+  const request = (generation: number) => ({
+    environmentId: "remote",
+    configurationRevision: 2,
+    generation,
+    kind: "test" as const,
+    requestedAt: new Date().toISOString(),
+  });
+  f.registry.probes = [request(1)];
+  await f.manager.poll();
+  await until(() => requests === 2);
+  const before = f.registry.observations.length;
+  f.registry.probes = [request(2)];
+  f.transports[0]!.emit({ version: 1, type: "reconcile_ack", attempts: [] });
+  await Bun.sleep(5);
+  expect(f.registry.observations).toHaveLength(before);
+  await f.manager.poll();
+  await until(() => requests === 3);
+  expect(f.registry.observations.slice(before).map((row) => row.status)).toEqual(["ready"]);
+  expect(f.registry.probes.map((row) => row.generation)).toEqual([2]);
+  f.transports[0]!.emit({ version: 1, type: "reconcile_ack", attempts: [] });
+  await until(() => f.registry.probes.length === 0);
+});
+
 test("a superseded successful reconciliation cannot clear the block or complete a newer probe", async () => {
   const failure = new ComputeSshPrerequisiteError("/usr/bin/ssh", new Error("private"));
   let calls = 0;

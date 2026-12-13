@@ -1535,7 +1535,11 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       if (previousIncompatibility) session.admissionIncompatibility = previousIncompatibility;
       else delete session.admissionIncompatibility;
     }
-    session.ready = ready && published;
+    // A superseded probe cannot grant admission or revoke a healthy attachment's existing admission.
+    session.ready =
+      ready &&
+      (published ||
+        (session.ready && probeGeneration !== undefined && !previousQuarantine && !previousIncompatibility));
     session.lastReconcile = performance.now();
     await this.sendReleases(session);
   }
