@@ -147,6 +147,132 @@ test("direct source reuses copied objects, reserves attempts, and survives cache
   }
 });
 
+test.each([
+  "reachable tree",
+  "cached tip",
+] as const)("direct recovery from missing %s cold-fetches into a clean repository", async (missingObject) => {
+  const f = await fixture();
+  try {
+    await prepareDirectComputeSource(directInput(f, "recovery-seed"));
+    const cache = join(f.cacheRoot, (await cacheDirectories(f.cacheRoot))[0]!);
+    const object =
+      missingObject === "reachable tree" ? await git(f.source, "rev-parse", `${f.headSha}^{tree}`) : f.headSha;
+    await rm(join(cache, "objects", object.slice(0, 2), object.slice(2)));
+    if (missingObject === "reachable tree") {
+      await runReviewObjectGit(cache, "cat-file", "-e", `${f.headSha}^{commit}`);
+      await runReviewObjectGit(cache, "cat-file", "-e", `${f.baseSha}^{commit}`);
+    }
+    let coldFetches = 0;
+    const input = directInput(f, "recovery-attempt");
+    const result = await prepareDirectComputeSource({
+      ...input,
+      fetch: async (target) => {
+        let hasTips = true;
+        try {
+          await runReviewObjectGit(target, "cat-file", "-e", `${f.headSha}^{commit}`);
+          await runReviewObjectGit(target, "cat-file", "-e", `${f.baseSha}^{commit}`);
+        } catch {
+          hasTips = false;
+        }
+        if (hasTips) return;
+        const objects = await readdir(join(target, "objects"));
+        expect(objects.filter((entry) => /^[a-f0-9]{2}$/.test(entry))).toEqual([]);
+        expect(await readdir(join(target, "objects", "pack"))).toEqual([]);
+        coldFetches += 1;
+        await input.fetch(target);
+      },
+    });
+    expect(coldFetches).toBe(1);
+    expect(
+      (await verifyReviewObjectGraph({ gitDir: result.gitDir, headSha: f.headSha, baseSha: f.baseSha })).headSha,
+    ).toBe(f.headSha);
+  } finally {
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test.each([
+  "overlapping guard",
+  "ordinary staging failure",
+] as const)("direct recovery preserves verified source after %s", async (failure) => {
+  const f = await fixture();
+  try {
+    const input = directInput(f, "refresh-attempt");
+    const guard = join(f.cacheRoot, "parang-source-cache-active");
+    let injected = false;
+    const result = await prepareDirectComputeSource({
+      ...input,
+      fetch: async (target) => {
+        await input.fetch(target);
+        if (failure === "overlapping guard") {
+          await writeFile(guard, "overlapping custody\n", { flag: "wx" });
+          injected = true;
+        }
+      },
+      git: async (gitDir, ...args) => {
+        if (failure === "ordinary staging failure" && gitDir.includes("/.incoming-") && args[0] === "init") {
+          injected = true;
+          throw new Error("injected drained staging failure");
+        }
+        return runReviewObjectGit(gitDir, ...args);
+      },
+    });
+    expect(injected).toBe(true);
+    expect(
+      (await verifyReviewObjectGraph({ gitDir: result.gitDir, headSha: f.headSha, baseSha: f.baseSha })).headSha,
+    ).toBe(f.headSha);
+    if (failure === "overlapping guard") expect(await readFile(guard, "utf8")).toBe("overlapping custody\n");
+  } finally {
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test("direct recovery stops Git operations when abort occurs during the first cat-file", async () => {
+  const f = await fixture();
+  const controller = new AbortController();
+  let entered!: () => void;
+  let release!: () => void;
+  const started = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  const blocked = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const afterAbort: string[] = [];
+  const input = directInput(f, "abort-at-cat-file");
+  const pending = prepareDirectComputeSource({
+    ...input,
+    signal: controller.signal,
+    git: async (gitDir, ...args) => {
+      if (controller.signal.aborted) afterAbort.push(args[0]!);
+      if (args[0] === "cat-file") {
+        const output = await runReviewObjectGit(gitDir, ...args);
+        entered();
+        await blocked;
+        return output;
+      }
+      return runReviewObjectGit(gitDir, ...args);
+    },
+  });
+  const settled = pending.then(
+    () => undefined,
+    (error: unknown) => error,
+  );
+  try {
+    const reachedCatFile = await Promise.race([started.then(() => true), settled.then(() => false)]);
+    expect(reachedCatFile).toBe(true);
+    controller.abort();
+    release();
+    expect(await settled).toBe(controller.signal.reason);
+    expect(afterAbort).toEqual([]);
+    expect(await readdir(f.evidenceRoot)).toEqual([]);
+  } finally {
+    release();
+    await settled;
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
 test("direct source rejects missing reachable objects and cancelled fetches", async () => {
   const f = await fixture();
   try {

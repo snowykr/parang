@@ -341,47 +341,96 @@ export async function prepareDirectComputeSource(
   const evidenceRoot = await ensureReviewObjectRoot(input.evidenceRoot);
   const attempt = join(evidenceRoot, input.attemptId);
   const gitDir = join(attempt, "repository.git");
-  // Exclusive reservation ensures a collision can never delete another attempt.
-  await mkdir(attempt, { mode: 0o700 });
-  let unresolved = false;
-  let succeeded = false;
-  try {
-    await input.git(
-      gitDir,
+  const git: ReviewObjectGit = async (dir, ...args) => {
+    input.signal.throwIfAborted();
+    const output = await input.git(dir, ...args);
+    input.signal.throwIfAborted();
+    return output;
+  };
+  const requireDrained = (error: unknown) => {
+    if (isReviewObjectDrainUnresolved(error)) throw error;
+    input.signal.throwIfAborted();
+  };
+  const init = (dir: string) =>
+    git(
+      dir,
       "init",
       "--bare",
       "--quiet",
       "--template=",
       `--object-format=${identity.headSha.length === 64 ? "sha256" : "sha1"}`,
-      gitDir,
+      dir,
     );
-    input.signal.throwIfAborted();
-    await withCache(
-      location,
-      async () => {},
-      async (_root, directory) => {
-        const cached = await metadata(directory).catch((error: unknown) => {
-          if (missing(error)) return undefined;
-          throw error;
-        });
-        if (cached) {
-          if (cached.repositoryId !== repositoryId) throw new Error("Source cache identity mismatch");
-          await linkReviewObjectFiles(directory, gitDir, input.git, input.signal, "copy");
-          await input.git(gitDir, "update-ref", "refs/parang/cache/head", cached.headSha);
-          await input.git(gitDir, "update-ref", "refs/parang/cache/base", cached.baseSha);
-        }
-      },
-    );
-    input.signal.throwIfAborted();
-    await input.fetch(gitDir);
-    input.signal.throwIfAborted();
-    const graph = await verifyReviewObjectGraph({
+  const verify = () =>
+    verifyReviewObjectGraph({
       gitDir,
       headSha: identity.headSha,
       baseSha: identity.baseSha,
-      git: input.git,
+      git,
       signal: input.signal,
     });
+  // Exclusive reservation ensures a collision can never delete another attempt.
+  await mkdir(attempt, { mode: 0o700 });
+  let unresolved = false;
+  let succeeded = false;
+  try {
+    await init(gitDir);
+    let seeded = false;
+    const generation = async (directory: string) => {
+      const { dev, ino, ctimeNs } = await lstat(directory, { bigint: true });
+      return `${dev}:${ino}:${ctimeNs}`;
+    };
+    let seedGeneration: string | undefined;
+    const resetSeed = async (error: unknown) => {
+      requireDrained(error);
+      // Never remove a newer generation published while verifying this copy.
+      if (seedGeneration !== undefined)
+        await withCache(
+          location,
+          async () => {},
+          async (_root, directory) => {
+            if ((await generation(directory)) === seedGeneration) await rm(directory, { recursive: true, force: true });
+          },
+        ).catch(requireDrained);
+      await rm(gitDir, { recursive: true, force: true });
+      await init(gitDir);
+      seeded = false;
+    };
+    try {
+      await withCache(
+        location,
+        async () => {},
+        async (_root, directory) => {
+          const cached = await metadata(directory).catch((error: unknown) => {
+            if (missing(error)) return undefined;
+            throw error;
+          });
+          if (!cached) return;
+          if (cached.repositoryId !== repositoryId) throw new Error("Source cache identity mismatch");
+          seedGeneration = await generation(directory);
+          await linkReviewObjectFiles(directory, gitDir, git, input.signal, "copy");
+          await git(gitDir, "update-ref", "refs/parang/cache/head", cached.headSha);
+          await git(gitDir, "update-ref", "refs/parang/cache/base", cached.baseSha);
+          seeded = true;
+        },
+      );
+    } catch (error) {
+      if (seedGeneration !== undefined) await resetSeed(error);
+      else requireDrained(error);
+    }
+    input.signal.throwIfAborted();
+    await input.fetch(gitDir);
+    let graph: ReviewObjectGraph;
+    try {
+      graph = await verify();
+    } catch (error) {
+      if (!seeded) throw error;
+      // A cached commit can resolve despite missing trees or blobs. Retry
+      // verification once from an empty repository, never on the damaged copy.
+      await resetSeed(error);
+      await input.fetch(gitDir);
+      graph = await verify();
+    }
     input.signal.throwIfAborted();
     await withCache(
       location,
@@ -391,18 +440,10 @@ export async function prepareDirectComputeSource(
         await mkdir(staging, { mode: 0o700 });
         let stagingUnresolved = false;
         try {
-          await input.git(
-            staging,
-            "init",
-            "--bare",
-            "--quiet",
-            "--template=",
-            `--object-format=${identity.headSha.length === 64 ? "sha256" : "sha1"}`,
-            staging,
-          );
-          await linkReviewObjectFiles(gitDir, staging, input.git, input.signal, "copy");
-          await input.git(staging, "update-ref", "refs/parang/head", graph.headSha);
-          await input.git(staging, "update-ref", "refs/parang/base", graph.baseSha);
+          await init(staging);
+          await linkReviewObjectFiles(gitDir, staging, git, input.signal, "copy");
+          await git(staging, "update-ref", "refs/parang/head", graph.headSha);
+          await git(staging, "update-ref", "refs/parang/base", graph.baseSha);
           await writeFile(join(staging, metadataName), JSON.stringify({ ...graph, repositoryId, usedAt: Date.now() }), {
             mode: 0o600,
             flag: "wx",
@@ -418,7 +459,7 @@ export async function prepareDirectComputeSource(
           if (!stagingUnresolved) await rm(staging, { recursive: true, force: true });
         }
       },
-    );
+    ).catch(requireDrained);
     input.signal.throwIfAborted();
     succeeded = true;
     return { gitDir, graph };

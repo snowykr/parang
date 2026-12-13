@@ -184,6 +184,29 @@ test("falls back only on explicit unavailable exact objects and still requires e
   await expect(fetchReviewSource(missing.input)).rejects.toThrow("Exact review source object is unavailable");
 });
 
+test.each([
+  true,
+  false,
+])("unadvertised-object rejection falls back only for the requested OID: match=%s", async (match) => {
+  const f = fixture();
+  f.objects.add(identity.baseSha);
+  f.setFetch((ref) => {
+    if (ref === identity.headSha)
+      return {
+        exitCode: 1,
+        stdout: "",
+        stderr: `error: Server does not allow request for unadvertised object ${match ? ref : identity.baseSha}`,
+      };
+    f.objects.add(identity.headSha);
+    return ok();
+  });
+  if (match) await fetchReviewSource(f.input);
+  else await expect(fetchReviewSource(f.input)).rejects.toThrow("Unable to fetch review source object");
+  expect(f.calls.filter((call) => call.command === "git").map((call) => call.args.at(-1))).toEqual(
+    match ? [identity.headSha, "refs/pull/42/head"] : [identity.headSha],
+  );
+});
+
 test("rejects authentication errors without fallback or leaking output", async () => {
   const f = fixture();
   f.setFetch(() => ({ exitCode: 1, stdout: "secret", stderr: "secret authentication failure" }));

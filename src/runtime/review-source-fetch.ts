@@ -155,7 +155,7 @@ export async function fetchReviewSource(input: {
       // Fall back only when the server explicitly says this exact object is
       // unavailable, never for authentication, transport or policy failures.
       const unavailable =
-        /^(?:fatal: )?(?:remote error: )?(?:upload-pack: )?(?:not our ref|unadvertised object) ([a-f0-9]{40,64})\s*$/im.exec(
+        /^(?:fatal: )?(?:remote error: )?(?:upload-pack: )?(?:not our ref|(?:error: Server does not allow request for )?unadvertised object) ([a-f0-9]{40,64})\s*$/im.exec(
           result.stderr,
         );
       if (unavailable?.[1] !== oid) throw new Error("Unable to fetch review source object");
