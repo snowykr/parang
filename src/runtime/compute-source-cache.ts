@@ -3,14 +3,11 @@ import { lstat, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/
 import { join } from "node:path";
 import { acquireNativeFileLock, NativeFileLockUnavailableError } from "./native-child-process.js";
 import {
-  acceptReviewObjectBundle,
-  createReviewObjectBundle,
   ensureReviewObjectRoot,
   isReviewObjectDrainUnresolved,
   linkReviewObjectFiles,
   type ReviewObjectGit,
   type ReviewObjectGraph,
-  runReviewObjectGit,
   validateReviewObjectId,
   validateReviewTransferId,
   verifyReviewObjectGraph,
@@ -36,14 +33,6 @@ interface CacheLocation {
 interface CacheMetadata extends ReviewObjectGraph {
   readonly repositoryId: string;
   readonly usedAt: number;
-}
-
-/** A negotiation miss, not an authorization to start with incomplete history. */
-export class ComputeSourceColdRequiredError extends Error {
-  constructor() {
-    super("Source prerequisites are unavailable; a complete verified bundle is required");
-    this.name = "ComputeSourceColdRequiredError";
-  }
 }
 
 function cacheKey(repositoryId: string): string {
@@ -205,119 +194,6 @@ async function prune(root: string, input: CacheLocation): Promise<void> {
     await rm(entry.directory, { recursive: true, force: true });
     total -= entry.bytes;
   }
-}
-
-/** Advertise tips only after freshly proving their entire reachable graph. */
-export async function readComputeSourceInventory(input: CacheLocation): Promise<readonly string[]> {
-  return withCache<readonly string[]>(
-    input,
-    async () => [],
-    async (_root, directory) => {
-      try {
-        const value = await metadata(directory);
-        if (value.repositoryId !== input.repositoryId) throw new Error("Source cache identity mismatch");
-        const graph = await verifyReviewObjectGraph({
-          gitDir: directory,
-          headSha: value.headSha,
-          baseSha: value.baseSha,
-          ...(input.git === undefined ? {} : { git: input.git }),
-        });
-        await writeFile(join(directory, metadataName), JSON.stringify({ ...value, usedAt: Date.now() }), {
-          mode: 0o600,
-        });
-        return [...new Set([graph.headSha, graph.baseSha])];
-      } catch (error) {
-        if (isReviewObjectDrainUnresolved(error)) throw error;
-        input.signal?.throwIfAborted();
-        if (!missing(error)) await rm(directory, { recursive: true, force: true });
-        return [];
-      }
-    },
-  );
-}
-
-/**
- * Keep prerequisites pinned under the cache lock during import. When the
- * cache is busy, verify only standalone bundles into independent evidence.
- */
-export async function acceptComputeSourceBundle(
-  input: CacheLocation & {
-    readonly bundlePath: string;
-    readonly evidenceRoot: string;
-    readonly attemptId: string;
-    readonly headSha: string;
-    readonly baseSha: string;
-  },
-): Promise<{ readonly gitDir: string; readonly graph: ReviewObjectGraph }> {
-  const git = input.git ?? runReviewObjectGit;
-  const accept = async (prerequisiteGitDir?: string) => {
-    input.signal?.throwIfAborted();
-    try {
-      return await acceptReviewObjectBundle({
-        bundlePath: input.bundlePath,
-        evidenceRoot: input.evidenceRoot,
-        attemptId: input.attemptId,
-        headSha: input.headSha,
-        baseSha: input.baseSha,
-        git,
-        ...(prerequisiteGitDir === undefined ? {} : { prerequisiteGitDir }),
-      });
-    } catch (error) {
-      if (isReviewObjectDrainUnresolved(error)) throw error;
-      input.signal?.throwIfAborted();
-      // The transport retries once with no exclusions. Never acknowledge an
-      // incremental payload whose prerequisites are temporarily unavailable.
-      throw new ComputeSourceColdRequiredError();
-    }
-  };
-  return withCache(input, accept, async (root, directory) => {
-    let prerequisiteGitDir: string | undefined;
-    try {
-      const value = await metadata(directory);
-      if (value.repositoryId !== input.repositoryId) throw new Error("Source cache identity mismatch");
-      await verifyReviewObjectGraph({ gitDir: directory, headSha: value.headSha, baseSha: value.baseSha, git });
-      prerequisiteGitDir = directory;
-    } catch (error) {
-      if (isReviewObjectDrainUnresolved(error)) throw error;
-      input.signal?.throwIfAborted();
-      if (!missing(error)) await rm(directory, { recursive: true, force: true });
-    }
-    const accepted = await accept(prerequisiteGitDir);
-    const staging = join(root, `.incoming-${randomUUID()}`);
-    let unresolvedDrain = false;
-    try {
-      await mkdir(staging, { mode: 0o700 });
-      await git(
-        staging,
-        "init",
-        "--bare",
-        "--quiet",
-        `--object-format=${input.headSha.length === 64 ? "sha256" : "sha1"}`,
-        staging,
-      );
-      await linkReviewObjectFiles(accepted.gitDir, staging, git);
-      await git(staging, "update-ref", "refs/parang/head", input.headSha);
-      await git(staging, "update-ref", "refs/parang/base", input.baseSha);
-      // Pack only this repository's current reachable graph, not abandoned tips
-      // carried by the previous cache generation or per-attempt evidence.
-      await git(staging, "gc", "--prune=now", "--quiet");
-      await verifyReviewObjectGraph({ gitDir: staging, headSha: input.headSha, baseSha: input.baseSha, git });
-      await writeFile(
-        join(staging, metadataName),
-        JSON.stringify({ ...accepted.graph, repositoryId: input.repositoryId, usedAt: Date.now() }),
-        { mode: 0o600, flag: "wx" },
-      );
-      await rm(directory, { recursive: true, force: true });
-      await rename(staging, directory);
-      await prune(root, input);
-    } catch (error) {
-      unresolvedDrain = isReviewObjectDrainUnresolved(error);
-      throw error;
-    } finally {
-      if (!unresolvedDrain) await rm(staging, { recursive: true, force: true });
-    }
-    return accepted;
-  });
 }
 
 /** Prepare an attempt-owned repository without holding the cache lock during fetch or graph verification. */
@@ -486,32 +362,4 @@ export async function prepareDirectComputeSource(
   } finally {
     if (!unresolved && !succeeded) await rm(attempt, { recursive: true, force: true });
   }
-}
-
-/** Filter untrusted advertised tips against controller evidence; fall back cold if none apply. */
-export async function createComputeSourceBundle(input: Parameters<typeof createReviewObjectBundle>[0]): Promise<{
-  readonly bundlePath: string;
-  readonly graph: ReviewObjectGraph;
-  readonly prerequisiteShas: readonly string[];
-}> {
-  const git = input.git ?? runReviewObjectGit;
-  if ((input.prerequisiteShas?.length ?? 0) > 2) throw new TypeError("Too many source cache tips");
-  const graph = await verifyReviewObjectGraph(input);
-  const prerequisiteShas: string[] = [];
-  for (const sha of new Set(input.prerequisiteShas ?? [])) {
-    validateReviewObjectId(sha);
-    try {
-      await verifyReviewObjectGraph({ gitDir: input.gitDir, headSha: sha, baseSha: sha, git });
-      // Excluding both requested tips would produce an empty Git bundle. Keep
-      // same-tip retries cold rather than inventing a history-less transfer.
-      if (sha === graph.headSha) continue;
-      await git(input.gitDir, "merge-base", "--is-ancestor", sha, graph.headSha);
-      prerequisiteShas.push(sha);
-    } catch (error) {
-      if (isReviewObjectDrainUnresolved(error)) throw error;
-      /* A remote tip absent from the controller is not a prerequisite. */
-    }
-  }
-  const bundle = await createReviewObjectBundle({ ...input, prerequisiteShas });
-  return { ...bundle, prerequisiteShas };
 }

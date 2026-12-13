@@ -392,7 +392,6 @@ test.each([
         reject: async () => {
           throw new Error("no completed delivery to reject");
         },
-        waitForAttemptPreparation: async () => {},
       },
       seams: {
         reviewSessionTimeoutMs: 20,
@@ -674,8 +673,6 @@ test.each([
         expect(database.sqlite.query("SELECT * FROM review_publication_intents").all()).toEqual([]);
         if (scenario === "citation_ack_lost") throw new Error("Lost negative ACK");
       },
-      // This fixture creates no controller source subprocesses.
-      waitForAttemptPreparation: async () => {},
       execute: async (input) => {
         expect(input).toMatchObject({
           environmentId: environment.id,

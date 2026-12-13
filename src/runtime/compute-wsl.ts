@@ -375,7 +375,7 @@ export async function prepareComputeAgentRoots(
   for (const root of [workspaceRoot, cacheRoot]) {
     if (
       contains(root, runtimeRoot) ||
-      ["tmp", "transfers", "evidence", "diagnostics"].some((name) => overlaps(root, posix.join(runtimeRoot, name)))
+      ["tmp", "evidence", "diagnostics"].some((name) => overlaps(root, posix.join(runtimeRoot, name)))
     )
       throw new Error("Workspace/cache roots must not overlap private agent state");
   }
@@ -387,7 +387,7 @@ export async function prepareComputeAgentRoots(
   for (const root of [
     temporaryRoot,
     posix.join(workspaceRoot, ".review-diagnostics"),
-    ...["transfers", "evidence", "diagnostics"].map((name) => posix.join(runtimeRoot, name)),
+    ...["evidence", "diagnostics"].map((name) => posix.join(runtimeRoot, name)),
   ]) {
     await validateComputeLinuxRoot(await ensurePrivateComputeDirectory(root));
   }

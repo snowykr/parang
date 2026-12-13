@@ -6,11 +6,7 @@ import { join } from "node:path";
 import { canonicalizeJson, sha256Hex } from "../contracts/canonical.js";
 import type { CommandRunner } from "../github-user/types.js";
 import { nativeAnalysisDigest, parseNativeReviewAnalysis, ReviewResultError } from "../review/analysis.js";
-import {
-  acceptComputeSourceBundle,
-  prepareDirectComputeSource,
-  readComputeSourceInventory,
-} from "./compute-source-cache.js";
+import { prepareDirectComputeSource } from "./compute-source-cache.js";
 import { CheckoutPolicyBlockedError, GjcReviewSessionExitError, runGjcReviewSession } from "./gjc-review-session.js";
 import {
   CommandExecutionError,
@@ -35,13 +31,12 @@ import {
   reviewAttemptDescriptorDigest,
 } from "./review-agent-protocol.js";
 import { createReviewDiagnosticStore } from "./review-diagnostic-store.js";
-import { acceptReviewObjectBundle, linkReviewObjectFiles } from "./review-object-transfer.js";
+import { linkReviewObjectFiles } from "./review-object-transfer.js";
 
 import { fetchReviewSource } from "./review-source-fetch.js";
 
 export interface AgentReviewExecutionInput {
   readonly descriptor: ReviewAttemptDescriptor;
-  readonly bundlePath?: string;
   readonly signal: AbortSignal;
   /** Synchronously journal the classified result before return or diagnostic cleanup. */
   readonly retainResult?: (result: ReviewAgentResult) => void;
@@ -68,8 +63,6 @@ export function createAgentReviewExecutor(options: {
   execute: AgentReviewExecutor;
   prepareDirectSource(descriptor: ReviewAttemptDescriptor, signal: AbortSignal, onProgress?: () => void): Promise<void>;
   discardPreparedSource(descriptor: ReviewAttemptDescriptor): Promise<void>;
-  sourceInventory(descriptor: ReviewAttemptDescriptor, signal: AbortSignal): Promise<readonly string[]>;
-  prepareSource(descriptor: ReviewAttemptDescriptor, bundlePath: string, signal: AbortSignal): Promise<void>;
   supervisorAlive(attemptId: string, descriptorDigest: string, agentIncarnation: string): boolean;
   recoverDrainProof(attempt: ReviewAgentAttempt): ReviewAgentDrainReceipt | null;
   recoverNoStartFence(attempt: ReviewAgentAttempt): ReviewAgentDrainReceipt | null;
@@ -171,7 +164,7 @@ export function createAgentReviewExecutor(options: {
   };
   const prepared = new Map<
     string,
-    { descriptorDigest: string; evidence: Awaited<ReturnType<typeof acceptComputeSourceBundle>> }
+    { descriptorDigest: string; evidence: Awaited<ReturnType<typeof prepareDirectComputeSource>> }
   >();
   const context = (descriptor: ReviewAttemptDescriptor, signal: AbortSignal, onProgress?: () => void) => {
     const descriptorDigest = reviewAttemptDescriptorDigest(descriptor);
@@ -432,58 +425,6 @@ export function createAgentReviewExecutor(options: {
             }),
         });
         prepared.set(descriptor.attemptId, { descriptorDigest, evidence });
-      } finally {
-        live.delete(descriptor.attemptId);
-      }
-    },
-    sourceInventory: async (descriptor, signal) => {
-      if (descriptor.sourceIdentity) throw new Error("Direct source cannot use bundle inventory");
-      const { git } = context(descriptor, signal);
-      try {
-        return await readComputeSourceInventory({
-          ...sourceCache,
-          repositoryId: descriptor.repositoryId,
-          git,
-          signal,
-        });
-      } finally {
-        live.delete(descriptor.attemptId);
-      }
-    },
-    prepareSource: async (descriptor, bundlePath, signal) => {
-      if (descriptor.sourceIdentity) throw new Error("Direct source cannot accept a bundle");
-      const descriptorDigest = reviewAttemptDescriptorDigest(descriptor);
-      const existing = prepared.get(descriptor.attemptId);
-      if (existing && existing.descriptorDigest !== descriptorDigest) throw new Error("Conflicting prepared source");
-      const { git } = context(descriptor, signal);
-      const evidenceAttemptId = existing ? randomUUID() : descriptor.attemptId;
-      try {
-        const evidence = await acceptComputeSourceBundle({
-          ...sourceCache,
-          repositoryId: descriptor.repositoryId,
-          bundlePath,
-          evidenceRoot: join(options.runtimeRoot, "evidence"),
-          attemptId: evidenceAttemptId,
-          headSha: descriptor.headSha,
-          baseSha: descriptor.baseSha,
-          git,
-          signal,
-        });
-        if (existing) {
-          if (
-            evidence.graph.headSha !== existing.evidence.graph.headSha ||
-            evidence.graph.baseSha !== existing.evidence.graph.baseSha ||
-            evidence.graph.mergeBaseSha !== existing.evidence.graph.mergeBaseSha
-          )
-            throw new Error("Replayed source graph conflicts");
-          const open = ledger
-            .query<{ count: number }, [string]>(
-              "SELECT count(*) AS count FROM controller_worktree_executions_v1 WHERE attempt_id=? AND state NOT IN ('DRAINED','NOT_STARTED')",
-            )
-            .get(descriptor.attemptId)!.count;
-          if (open) throw new Error("Source verification drain is unresolved");
-          await rm(join(options.runtimeRoot, "evidence", evidenceAttemptId), { recursive: true });
-        } else prepared.set(descriptor.attemptId, { descriptorDigest, evidence });
       } finally {
         live.delete(descriptor.attemptId);
       }
@@ -824,7 +765,7 @@ export function createAgentReviewExecutor(options: {
         [...owner.checks].some((alive) => alive())
       );
     },
-    execute: async ({ descriptor, bundlePath, signal, retainResult, retainOperatorStopped }) => {
+    execute: async ({ descriptor, signal, retainResult, retainOperatorStopped }) => {
       const descriptorDigest = reviewAttemptDescriptorDigest(descriptor);
       const { runner, git: evidenceGit } = context(descriptor, signal);
       let result: ReviewAgentResult | null;
@@ -834,21 +775,8 @@ export function createAgentReviewExecutor(options: {
       try {
         signal.throwIfAborted();
         const source = prepared.get(descriptor.attemptId);
-        if (descriptor.sourceIdentity && !source) throw new Error("Missing prepared direct source");
-        if (source && source.descriptorDigest !== descriptorDigest)
-          throw new Error("Prepared source identity mismatch");
-        let accepted = source?.evidence;
-        if (!accepted) {
-          if (!bundlePath) throw new Error("Missing review source");
-          accepted = await acceptReviewObjectBundle({
-            bundlePath,
-            evidenceRoot: join(options.runtimeRoot, "evidence"),
-            attemptId: descriptor.attemptId,
-            headSha: descriptor.headSha,
-            baseSha: descriptor.baseSha,
-            git: evidenceGit,
-          });
-        }
+        if (!source) throw new Error("Missing prepared direct source");
+        if (source.descriptorDigest !== descriptorDigest) throw new Error("Prepared source identity mismatch");
         signal.throwIfAborted();
         const checkout = join(options.workspaceRoot ?? join(options.runtimeRoot, "workspaces"), descriptor.attemptId);
         for (const directory of ["workspaces", "diagnostics"]) {
@@ -884,7 +812,7 @@ export function createAgentReviewExecutor(options: {
           `--object-format=${descriptor.headSha.length === 64 ? "sha256" : "sha1"}`,
           ".",
         );
-        await linkReviewObjectFiles(accepted.gitDir, join(checkout, ".git"), evidenceGit);
+        await linkReviewObjectFiles(source.evidence.gitDir, join(checkout, ".git"), evidenceGit);
         await git("update-ref", "refs/parang/head", descriptor.headSha);
         await git("update-ref", "refs/parang/base", descriptor.baseSha);
         await git("checkout", "--detach", "--force", descriptor.headSha);
@@ -972,9 +900,9 @@ export function createAgentReviewExecutor(options: {
           diagnostic: "",
           sourceDigest: sha256Hex(
             canonicalizeJson({
-              headSha: accepted.graph.headSha,
-              baseSha: accepted.graph.baseSha,
-              mergeBaseSha: accepted.graph.mergeBaseSha,
+              headSha: source.evidence.graph.headSha,
+              baseSha: source.evidence.graph.baseSha,
+              mergeBaseSha: source.evidence.graph.mergeBaseSha,
             }),
           ),
           synthesisDigest: nativeAnalysisDigest(parsed),

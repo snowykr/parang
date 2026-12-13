@@ -168,7 +168,7 @@ async function prepare(roots: AgentRoots & { temporaryRoot: string }, lockFd: nu
     roots.cacheRoot,
     roots.temporaryRoot,
     join(roots.workspaceRoot, ".review-diagnostics"),
-    ...["transfers", "evidence", "diagnostics"].map((name) => join(roots.runtimeRoot, name)),
+    ...["evidence", "diagnostics"].map((name) => join(roots.runtimeRoot, name)),
   ]) {
     const disk = await statfs(root);
     if (disk.bavail * disk.bsize < 1_073_741_824)
@@ -397,8 +397,6 @@ export async function runReviewAgent(args: readonly string[]): Promise<number> {
       cacheRoot,
       discardPreparedSource: backend.discardPreparedSource,
       prepareDirectSource: backend.prepareDirectSource,
-      sourceInventory: backend.sourceInventory,
-      prepareSource: backend.prepareSource,
       environmentId: settings.environmentId,
       agentId,
       agentIncarnation: randomUUID(),

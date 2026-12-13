@@ -321,7 +321,6 @@ test("three stalled controller preparations hold back neither sibling heads nor 
       reject: async () => {
         throw new Error("Fixture returned valid exact-head analysis");
       },
-      waitForAttemptPreparation: async () => {}, // No fixture transport source writers.
     };
     const gateway: GhGateway = {
       verifyUser: async () => ({ id: "101", login: "reviewer" }),
@@ -633,7 +632,6 @@ test.each([
         },
         acknowledge: remoteExecute,
         reject: remoteExecute,
-        waitForAttemptPreparation: remoteExecute,
       },
       environment: { PARANG_GITHUB_USER_TOKEN: "fixture-token", PARANG_WORKSPACE_ROOT: workspace },
       seams: { gateway },
@@ -813,7 +811,6 @@ test("a cache quarantined by an unresolved drain defers later same-repository jo
       reject: async () => {
         throw new Error("Fixture returned valid exact-head analysis");
       },
-      waitForAttemptPreparation: async () => {}, // No fixture transport source writers.
     };
     const gateway: GhGateway = {
       verifyUser: async () => ({ id: "101", login: "reviewer" }),

@@ -3834,10 +3834,6 @@ async function createProductionRoleRuntime(
         } finally {
           try {
             if (remoteEvidence !== undefined && remotePolicyEvidenceDrained) {
-              // An aborted transport promise is not controller Git drain proof.
-              // Leave the durable generation pin intact when preparation cannot
-              // prove native descendant/output drain.
-              await options.remoteReviewCompute!.waitForAttemptPreparation(attemptId);
               await releaseRepositoryEvidence({
                 workspaceRoot,
                 host: identityHost,

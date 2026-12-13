@@ -11,8 +11,6 @@ export const REVIEW_AGENT_MAX_AUTHORIZATION_MS = DEFAULT_LEASE_MS;
 export const REVIEW_AGENT_MAX_RECONCILE_ATTEMPTS = 256;
 export const DIRECT_HOST_PREPARATIONS = 4;
 export const DIRECT_REPOSITORY_PREPARATIONS = 2;
-export const REVIEW_AGENT_MAX_SOURCE_BYTES = 512 * 1_048_576;
-export const REVIEW_AGENT_MAX_SOURCE_CHUNK_BYTES = 65_536;
 
 /** Immutable host marker bytes; shared with controller validation without host filesystem imports. */
 export function agentWorktreeMarker(environmentId: string, attemptId: string, descriptorDigest: string): string {
@@ -172,20 +170,6 @@ export type ReviewAgentMessage =
   | Versioned<{ type: "direct_start"; descriptor: ReviewAttemptDescriptor; descriptorDigest: string }>
   | Versioned<AttemptIdentity & { type: "direct_ready" }>
   | Versioned<AttemptIdentity & { type: "direct_busy" }>
-  | Versioned<{ type: "source_inventory"; descriptor: ReviewAttemptDescriptor; descriptorDigest: string }>
-  | Versioned<
-      AttemptIdentity & {
-        type: "source_inventory_ack";
-        prerequisiteShas: readonly string[];
-        preparedSha256: string | null;
-      }
-    >
-  | Versioned<AttemptIdentity & { type: "source_retry"; reason: "cold_required" }>
-  | Versioned<AttemptIdentity & { type: "source_begin"; bytes: number; sha256: string }>
-  | Versioned<AttemptIdentity & { type: "source_chunk"; offset: number; dataBase64: string }>
-  | Versioned<AttemptIdentity & { type: "source_end" }>
-  | Versioned<AttemptIdentity & { type: "source_ack"; sha256: string }>
-  | Versioned<{ type: "start"; descriptor: ReviewAttemptDescriptor; descriptorDigest: string }>
   | Versioned<
       AttemptIdentity & {
         type: "start_ack";
@@ -532,66 +516,6 @@ export function parseReviewAgentMessage(value: unknown): ReviewAgentMessage {
     case "direct_busy":
     case "direct_ready":
       scoped([]);
-      break;
-    case "source_inventory":
-      object(record, [...base, "descriptor", "descriptorDigest"]);
-      digest(record.descriptorDigest);
-      if (parseReviewAttemptDescriptor(record.descriptor).sourceIdentity)
-        fail("Direct source cannot use bundle protocol");
-      if (reviewAttemptDescriptorDigest(record.descriptor as ReviewAttemptDescriptor) !== record.descriptorDigest)
-        fail("Source inventory descriptor digest mismatch");
-      break;
-    case "source_inventory_ack": {
-      scoped(["prerequisiteShas", "preparedSha256"]);
-      if (record.preparedSha256 !== null) digest(record.preparedSha256);
-      if (!Array.isArray(record.prerequisiteShas) || record.prerequisiteShas.length > 2)
-        fail("Invalid source inventory size");
-      for (const sha of record.prerequisiteShas)
-        if (typeof sha !== "string" || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(sha))
-          fail("Invalid source prerequisite identity");
-      if (new Set(record.prerequisiteShas).size !== record.prerequisiteShas.length)
-        fail("Duplicate source prerequisite identity");
-      break;
-    }
-    case "source_retry":
-      scoped(["reason"]);
-      member(record.reason, ["cold_required"]);
-      break;
-    case "source_begin":
-      scoped(["bytes", "sha256"]);
-      integer(record.bytes, 1, REVIEW_AGENT_MAX_SOURCE_BYTES);
-      digest(record.sha256);
-      break;
-    case "source_chunk": {
-      scoped(["offset", "dataBase64"]);
-      integer(record.offset, 0, REVIEW_AGENT_MAX_SOURCE_BYTES - 1);
-      text(record.dataBase64, 4 * Math.ceil(REVIEW_AGENT_MAX_SOURCE_CHUNK_BYTES / 3));
-      if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(record.dataBase64))
-        fail("Invalid source chunk encoding");
-      const bytes = Buffer.from(record.dataBase64, "base64");
-      if (
-        !bytes.length ||
-        bytes.length > REVIEW_AGENT_MAX_SOURCE_CHUNK_BYTES ||
-        bytes.toString("base64") !== record.dataBase64 ||
-        record.offset + bytes.length > REVIEW_AGENT_MAX_SOURCE_BYTES
-      )
-        fail("Oversized or noncanonical source chunk");
-      break;
-    }
-    case "source_end":
-      scoped([]);
-      break;
-    case "source_ack":
-      scoped(["sha256"]);
-      digest(record.sha256);
-      break;
-    case "start":
-      object(record, [...base, "descriptor", "descriptorDigest"]);
-      digest(record.descriptorDigest);
-      if (parseReviewAttemptDescriptor(record.descriptor).sourceIdentity)
-        fail("Direct source cannot use bundle protocol");
-      if (reviewAttemptDescriptorDigest(record.descriptor as ReviewAttemptDescriptor) !== record.descriptorDigest)
-        fail("Attempt descriptor digest mismatch");
       break;
     case "start_ack":
     case "cancel_ack": {

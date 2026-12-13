@@ -530,7 +530,6 @@ test.skipIf(process.platform !== "linux")(
         defaults.cacheRoot,
         defaults.temporaryRoot,
         join(defaults.workspaceRoot, ".review-diagnostics"),
-        join(root, "transfers"),
         join(root, "evidence"),
         join(root, "diagnostics"),
       ]) {
@@ -548,7 +547,7 @@ test.skipIf(process.platform !== "linux")(
         overrides.cacheRoot,
         defaults.temporaryRoot,
         join(overrides.workspaceRoot, ".review-diagnostics"),
-        join(root, "transfers"),
+        join(root, "evidence"),
       ]) {
         await chmod(path, 0o755);
         await expect(prepareComputeAgentRoots(overrides)).rejects.toThrow("private");

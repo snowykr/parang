@@ -11809,6 +11809,38 @@ test("first failure rejects local and superseded runs", () => {
   }
 });
 
+test("migration 120 keeps released first failures and records direct preparation failures", () => {
+  const database = new ParangDatabase(":memory:");
+  const migration = (version: number) => migrations.find((row) => row.version === version)!.sql;
+  const rows = () => database.sqlite.query("SELECT run_id,stage,reason FROM remote_attempt_first_failures").all();
+  try {
+    const { repositories, job } = claimRemoteDrainFixture(database);
+    const record = (stage: string) =>
+      repositories.recordRemoteAttemptFirstFailure(job.id, job.claimToken, stage, "source_response_timeout");
+    const restoreReleasedTable = () => {
+      database.sqlite.exec("DROP TABLE remote_attempt_first_failures");
+      database.sqlite.exec(migration(113));
+    };
+    restoreReleasedTable();
+    expect(() => record("direct_prepare")).toThrow("CHECK constraint failed");
+    expect(record("inventory")).toBeTrue();
+    const released = rows();
+    database.sqlite.exec(migration(120));
+    expect(rows()).toEqual(released);
+    expect(() => database.sqlite.query("DELETE FROM remote_attempt_first_failures").run()).toThrow("immutable");
+    expect(() => database.sqlite.query("UPDATE remote_attempt_first_failures SET stage='running'").run()).toThrow(
+      "immutable",
+    );
+    restoreReleasedTable();
+    database.sqlite.exec(migration(120));
+    expect(record("direct_prepare")).toBeTrue();
+    expect(rows()).toEqual([{ run_id: job.claimToken, stage: "direct_prepare", reason: "source_response_timeout" }]);
+    expect(database.sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
+  } finally {
+    database.close();
+  }
+});
+
 test("remote first failure does not persist arbitrary diagnostics", () => {
   const database = new ParangDatabase(":memory:");
   try {

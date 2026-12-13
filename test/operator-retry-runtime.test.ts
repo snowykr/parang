@@ -505,8 +505,6 @@ async function makeWorld(
       reject: async () => {
         throw new Error("Remote fixture result was unexpectedly rejected");
       },
-      // The fixture creates no controller Git subprocesses.
-      waitForAttemptPreparation: async () => {},
     };
   }
   const pin = options.loginPin === undefined ? {} : { PARANG_GITHUB_USER_LOGIN: options.loginPin };

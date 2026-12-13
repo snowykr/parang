@@ -285,40 +285,6 @@ export async function runReviewWorker(configPath: string, runtime?: ReviewWorker
           repositories.settleEnvironmentRequeue(operationId, target, proof, options),
         readOrphanResult: (claimToken) => repositories.readOrphanComputeResult(claimToken),
         recordOrphanResult: (receipt) => repositories.recordOrphanComputeResult(receipt),
-        sourceGit: async (gitDir, args, signal) => {
-          const result = await supervisedRunner({
-            command: "git",
-            args: [
-              "--no-replace-objects",
-              "-c",
-              "protocol.allow=never",
-              "-c",
-              "core.hooksPath=/dev/null",
-              "-c",
-              "core.fsmonitor=false",
-              ...args,
-            ],
-            cwd: "/",
-            env: {
-              PATH: process.env.PATH,
-              HOME: "/dev/null",
-              LC_ALL: "C",
-              GIT_DIR: gitDir,
-              GIT_CONFIG_NOSYSTEM: "1",
-              GIT_CONFIG_SYSTEM: "/dev/null",
-              GIT_CONFIG_GLOBAL: "/dev/null",
-              GIT_NO_LAZY_FETCH: "1",
-              GIT_TERMINAL_PROMPT: "0",
-              GIT_OPTIONAL_LOCKS: "0",
-            },
-            timeoutMs: 60_000,
-            maxStdoutBytes: 1_048_576,
-            maxStderrBytes: 1_048_576,
-            signal,
-          });
-          if (result.exitCode !== 0) throw new Error("Controller immutable source preparation failed");
-          return result.stdout.trim();
-        },
       });
       computeSessions.start();
     }
