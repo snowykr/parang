@@ -2,6 +2,8 @@ import { afterAll, expect, test } from "bun:test";
 import { chmodSync, mkdtempSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { isRevert, referencedNumbers } from "../scripts/release/candidate.js";
+import { promotionBody } from "../scripts/release/render.js";
 import { ReleaseRepository, type Result } from "./fixtures/release-repository.js";
 
 const scratch = mkdtempSync(join(tmpdir(), "parang-promotion-"));
@@ -138,6 +140,7 @@ test(
     r.git(other, "push", "-q", "origin", "develop");
     const elsewhere = r.git(other, "rev-parse", "HEAD");
 
+    rmSync(join(r.clone, ".git", "FETCH_HEAD"), { force: true });
     const before = r.snapshot();
     const listed = ok(r.release("prepare", "0.2.0", "--dry-run")).stdout;
     expect(listed).toContain(`${elsewhere} Elsewhere, for #7 (no pull request merged as this commit)`);
@@ -179,6 +182,11 @@ test(
     r.local("commit", "-q", "-m", "Pushed directly");
     r.local("push", "-q", "origin", "develop");
     const direct = r.local("rev-parse", "HEAD");
+    // An open pull request that contains the pushed commit did not merge it.
+    r.update((state) => {
+      const merged = state.pulls.find((pull) => pull.number === fix.number)!;
+      state.pulls.push({ ...merged, number: 5, headSha: direct, state: "open", mergeCommit: null });
+    });
     const reviewedCommits = [
       { commit: revert.commit, note: "Takes the fix back." },
       { commit: direct, note: "Harmless." },
@@ -454,3 +462,104 @@ test(
   },
   timeout,
 );
+
+test(
+  "an upper layer of a merged stack belongs to the release although its base is not develop",
+  () => {
+    const r = create();
+    r.issue(7, "Broken thing");
+    const lower = r.land("feat: lower", "Text.", () => r.write({ "src/lower.ts": "\n" }));
+    const upper = r.land("fix: upper", `For #7, after #${lower.number}`, () => r.write({ "src/upper.ts": "\n" }));
+    r.update((state) => {
+      state.pulls.find((pull) => pull.number === upper.number)!.base = "feature-lower";
+    });
+    ok(r.release("prepare", "0.2.0", ...inputs(r, { resolved: [{ number: 7, kind: "fix" }] })));
+    const manifest = manifestOf(r, "release/0.2.0", "0.2.0");
+    expect(manifest.pullRequests.map((pull: { number: number }) => pull.number)).toEqual([lower.number, upper.number]);
+    expect(manifest.issues.resolved[0].pullRequests).toEqual([upper.number]);
+  },
+  timeout,
+);
+
+test(
+  "a sync that carries an edit of its own is reviewed, and a candidate made before another release is not promoted",
+  () => {
+    const r = create();
+    r.land("feat: one", "Text.", () => r.write({ "src/one.ts": "1\n" }));
+    ok(r.release("prepare", "0.3.0", ...inputs(r)));
+    const { number } = promoted(r, "0.2.0");
+    const commit = r.mergePromotion(number);
+    r.remote("tag", "-a", "v0.2.0", "-m", "parang v0.2.0", commit);
+    r.local("fetch", "-q", "origin", "--tags");
+    r.local("checkout", "-q", "develop");
+    r.local("merge", "-q", "--no-ff", "--no-commit", "v0.2.0");
+    r.write({ "src/smuggled.ts": "\n" });
+    r.local("add", "-A");
+    r.local("commit", "-q", "-m", "chore: sync main after 0.2.0");
+    r.local("push", "-q", "origin", "develop");
+    refused(r.release("promote", "0.3.0"), `main moved to ${commit} after release/0.3.0 was prepared`);
+    r.local("branch", "-D", "release/0.3.0");
+    refused(
+      r.release("prepare", "0.3.0", ...inputs(r)),
+      `no reviewedCommits entry for ${r.local("rev-parse", "develop")} "chore: sync main after 0.2.0"`,
+    );
+  },
+  timeout,
+);
+
+test(
+  "release notes that would end their own changelog section are refused by name",
+  () => {
+    const r = create();
+    for (const line of ["## Highlights", "[docs]: https://example.invalid"])
+      refused(r.release("prepare", "0.2.0", ...inputs(r, {}, `- A fix.\n\n${line}\n`)), JSON.stringify(line));
+  },
+  timeout,
+);
+
+test("references are found in every form GitHub links, and only those of this repository", () => {
+  const found = (text: string) => [...referencedNumbers(text, "own/repo")];
+  expect(found("Fixes #160/#161, (#2) and #3.")).toEqual([160, 161, 2, 3]);
+  expect(found("https://github.com/own/repo/issues/7#issuecomment-1 https://github.com/Own/Repo/pull/8")).toEqual([
+    7, 8,
+  ]);
+  expect(found("own/repo#9 GH-10")).toEqual([9, 10]);
+  expect(found("other/repo#1 https://github.com/other/repo/issues/2 &#39; word#4 #5th")).toEqual([]);
+});
+
+test("reverts are recognized by title, by commit across a line break, and by GitHub's button", () => {
+  for (const message of [
+    'Revert "x" (#3)',
+    "Undo x\n\nThis reverts\ncommit 0123456789abcdef.",
+    "Undo x\n\nReverts own/repo#12",
+    "Undo x\n\nReverts #12",
+  ])
+    expect(isRevert(message)).toBe(true);
+  expect(isRevert("Keep the reverts page\n\nIt reverts to the default on #blur.")).toBe(false);
+});
+
+test("a promotion quotes pull request titles without closing anything, and refuses closing words written for it", () => {
+  const sha = "a".repeat(40);
+  const body = (title: string, compatibility = "None.") =>
+    promotionBody({
+      commit: sha,
+      tree: sha,
+      notes: "Notes.",
+      manifest: {
+        schema: 1,
+        repository: "own/repo",
+        version: "0.2.0",
+        date: "2026-12-13",
+        previous: { tag: "v0.1.0", commit: sha, source: sha },
+        mainBase: sha,
+        source: sha,
+        pullRequests: [{ number: 3, title, commit: sha }],
+        reviewedCommits: [],
+        issues: { resolved: [], related: [] },
+        compatibility,
+      },
+    });
+  expect(body("Fixes #7 for good")).toContain("- #3 Fixes `#7` for good");
+  for (const text of ["closes #7", "Resolved: own/repo#7", "fix https://github.com/own/repo/issues/7", "Fixes GH-7"])
+    expect(() => body("Title", text)).toThrow("would make GitHub close issues");
+});

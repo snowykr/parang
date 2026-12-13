@@ -6,13 +6,17 @@ interface Section {
   readonly body: readonly string[];
 }
 
+function endsSection(line: string): boolean {
+  return line.startsWith("## ") || /^\[[^\]]+\]: /.test(line);
+}
+
 /** The lines of the `## [name]` section, up to the next `## ` heading or a link-reference footer. */
 function findSection(lines: readonly string[], name: string): Section | undefined {
   const heading = `## [${name}]`;
   const start = lines.findIndex((line) => line === heading || line.startsWith(`${heading} `));
   if (start === -1) return undefined;
   let end = start + 1;
-  while (end < lines.length && !lines[end]!.startsWith("## ") && !/^\[[^\]]+\]: /.test(lines[end]!)) end += 1;
+  while (end < lines.length && !endsSection(lines[end]!)) end += 1;
   return { start, end, body: lines.slice(start + 1, end) };
 }
 
@@ -47,6 +51,12 @@ export function releaseChangelog(
   if (findSection(lines, version) !== undefined) throw new Refusal(`CHANGELOG.md already has a [${version}] section`);
   const unreleased = findSection(lines, "Unreleased");
   if (unreleased === undefined) throw new Refusal("CHANGELOG.md has no ## [Unreleased] section");
+  const section = trimBlankLines(notes.split("\n"));
+  const ends = section.find((line) => endsSection(line));
+  if (ends !== undefined)
+    throw new Refusal(
+      `The release notes contain ${JSON.stringify(ends)}, which ends their CHANGELOG section; use ### headings and inline links`,
+    );
   return [
     ...lines.slice(0, unreleased.start),
     "## [Unreleased]",
@@ -54,7 +64,7 @@ export function releaseChangelog(
     ...(remaining === "" ? [] : [remaining, ""]),
     `## [${version}] - ${date}`,
     "",
-    ...trimBlankLines(notes.split("\n")),
+    ...section,
     "",
     ...lines.slice(unreleased.end),
   ].join("\n");
