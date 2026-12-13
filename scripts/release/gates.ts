@@ -7,7 +7,7 @@ export interface Gate {
   readonly state: GateState;
   readonly detail: string;
   readonly url?: string;
-  /** GitHub accepts the check although it verified nothing; this has to be disclosed before merging. */
+  /** What to say on the pull request before this gate holds. */
   readonly disclose?: string;
 }
 
@@ -40,18 +40,23 @@ export function ciGates(github: GitHub, sha: string, event: "pull_request" | "pu
   );
 }
 
-export function gitGuardianGate(github: GitHub, sha: string): Gate {
+export function gitGuardianGate(github: GitHub, sha: string, pullRequest: number): Gate {
   const check = github.checkRuns(sha).find((run) => run.name === gitGuardian.name && run.appId === gitGuardian.appId);
   const gate = checkGate(gitGuardian.name, check);
-  // GitGuardian skips a diff that is too large. GitHub accepts that; it is still no scan.
-  return check?.conclusion === "neutral"
-    ? {
+  if (check?.conclusion !== "neutral") return gate;
+  // GitGuardian skips a diff that is too large. GitHub accepts that; it is still no scan, and the
+  // pull request has to say so.
+  const disclosed = github
+    .comments(pullRequest)
+    .some(({ login, body }) => login === github.owner && body.includes(sha) && /\bnot scanned\b/i.test(body));
+  return disclosed
+    ? { ...gate, state: "verified", detail: "neutral, NOT scanned, disclosed on the pull request" }
+    : {
         ...gate,
-        state: "verified",
-        detail: "neutral, NOT scanned",
+        state: "action_required",
+        detail: "neutral, NOT scanned, and the pull request does not say so",
         disclose: `GitGuardian reported NEUTRAL for the combined change of ${sha}: it was not scanned. This is not a passing scan; rely on the scans of the included pull requests.`,
-      }
-    : gate;
+      };
 }
 
 /** Parang posts with the owner's login and states its verdict only in the body. */
@@ -61,6 +66,7 @@ export function parangGate(owner: string, reviews: readonly Review[], head: stri
     .filter(
       (review) =>
         review.login === owner &&
+        !review.dismissed &&
         review.commit === head &&
         (review.body.match(/<!-- parang:/g) ?? []).length === 1 &&
         /<!-- parang:pub\.v2:[0-9a-f]{64} -->/.test(review.body),
@@ -75,7 +81,7 @@ export function parangGate(owner: string, reviews: readonly Review[], head: stri
 export function promotionGates(github: GitHub, pull: PullRequest): Gate[] {
   return [
     ...ciGates(github, pull.headSha, "pull_request", pull.headRef),
-    gitGuardianGate(github, pull.headSha),
+    gitGuardianGate(github, pull.headSha, pull.number),
     parangGate(github.owner, github.reviews(pull.number), pull.headSha),
   ];
 }

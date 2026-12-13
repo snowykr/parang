@@ -209,6 +209,9 @@ test(
   () => {
     const r = create();
     r.ship("0.2.0");
+    // GitHub would make a lightweight tag for a release whose tag is missing.
+    refused(r.workflow("publish-release", "0.2.0"), "v0.2.0 is not on origin; run publish 0.2.0 first");
+    expect(published(r, "0.2.0")).toEqual([]);
     ok(r.release("publish", "0.2.0"));
     const existing = {
       id: 1,
@@ -232,6 +235,10 @@ test(
       expect(r.writes()).toHaveLength(writes);
       expect(r.state().releases).toEqual([{ ...existing, ...change }]);
     }
+    r.update((state) => {
+      state.releases = [existing, { ...existing, id: 2 }];
+    });
+    refused(r.workflow("publish-release", "0.2.0"), "v0.2.0 has 2 GitHub releases");
   },
   timeout,
 );
