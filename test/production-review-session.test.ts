@@ -564,6 +564,10 @@ test.each([
   "environment_fault",
   "unavailable",
   "deadline",
+  "stalled_admission",
+  "admission_before_cap",
+  "expired_receipt",
+  "expired_admission",
   "closed",
   "receipt_rejected",
   "result_digest",
@@ -582,7 +586,7 @@ test.each([
     expect(job.environmentId).toBe(environment.id);
     const { claimToken, environmentIncarnation, preparationDeadline } = job;
     const descriptorDigest = "d".repeat(64);
-    const executionTimeoutMs = scenario === "deadline" ? 20 : 5_000;
+    const executionTimeoutMs = scenario === "deadline" ? 120 : 5_000;
     const graph = { headSha, baseSha, mergeBaseSha: baseSha };
     const citationScenario = scenario.startsWith("citation_");
     const stdout =
@@ -632,6 +636,8 @@ test.each([
     let rejections = 0;
     let posts = 0;
     let cancelled = false;
+    let cancellationTime = 0;
+    let admittedDeadline = 0;
     let prepareCalls = 0;
     const compute: RemoteReviewCompute = {
       reject: async (rejected) => {
@@ -681,8 +687,44 @@ test.each([
             descriptorDigest,
           }),
         ).toBeTrue();
-        input.onPreparationDispatched?.(Date.now() + executionTimeoutMs);
+        input.onPreparationDispatched?.(
+          scenario === "stalled_admission" || scenario === "admission_before_cap" ? 25 : 60_000,
+        );
+        if (scenario === "stalled_admission") {
+          await new Promise<void>((resolve) => input.signal.addEventListener("abort", () => resolve(), { once: true }));
+          input.signal.throwIfAborted();
+        }
+        // Descriptor dispatch does not admit execution; the resident may be delayed
+        // longer than the execution budget before its first durable execution clock.
+        if (scenario === "deadline") {
+          await Bun.sleep(executionTimeoutMs * 2);
+          expect(input.signal.aborted).toBeFalse();
+        }
         expect(repositories.computeEnvironments.transitionReservation(claimToken, "DISPATCHING", "RUNNING")).toBeTrue();
+        const executionDeadline = Date.now() + executionTimeoutMs;
+        admittedDeadline = executionDeadline;
+        if (scenario === "expired_receipt") {
+          input.onExecutionExpired?.();
+          expect(input.signal.aborted).toBeTrue();
+          return { kind: "pr_checkout_rejected", reason: "Late negative result" };
+        }
+        if (scenario === "expired_admission") {
+          input.onExecutionAdmitted?.(0);
+          expect(input.signal.aborted).toBeTrue();
+          return { kind: "analysis_completed", stdout, result, delivery };
+        }
+        input.onExecutionAdmitted?.(executionTimeoutMs);
+        if (scenario === "admission_before_cap") {
+          await Bun.sleep(75);
+          expect(input.signal.aborted).toBeFalse();
+          return { kind: "analysis_process_failed", reason: "GJC exited 1" };
+        }
+        if (scenario === "deadline") {
+          input.onExecutionAdmitted?.(-1);
+          input.onExecutionAdmitted?.(executionTimeoutMs + 5_000);
+          await Bun.sleep(25);
+          expect(input.signal.aborted).toBeFalse();
+        }
         launches += 1;
         if (scenario === "deadline" || scenario === "closed") {
           await new Promise<void>((resolve) => {
@@ -690,6 +732,7 @@ test.each([
               "abort",
               () => {
                 cancelled = true;
+                cancellationTime = Date.now();
                 resolve();
               },
               { once: true },
@@ -801,7 +844,7 @@ test.each([
       },
     });
     if (
-      ["provenance", "environment_fault", "unavailable", "result_digest"].includes(scenario) ||
+      ["provenance", "environment_fault", "unavailable", "result_digest", "stalled_admission"].includes(scenario) ||
       scenario.startsWith("blocked_")
     ) {
       const execution = runtime.executeReview(job);
@@ -814,6 +857,10 @@ test.each([
       } else {
         await expect(execution).rejects.toBeInstanceOf(RemoteReviewEnvironmentError);
       }
+      if (scenario === "stalled_admission") {
+        await expect(execution).rejects.toThrow("Remote preparation deadline exceeded after dispatch");
+        expect(repositories.computeEnvironments.listReservations(environment.id)[0]?.state).toBe("DISPATCHING");
+      }
       expect(database.sqlite.query("SELECT * FROM review_checkout_policy_blocks_v1").all()).toEqual([]);
       expect(database.sqlite.query("SELECT * FROM review_checkout_policy_notices_v1").all()).toEqual([]);
       expect(database.sqlite.query("SELECT * FROM review_publication_intents").all()).toEqual([]);
@@ -824,13 +871,16 @@ test.each([
       const expectedCode =
         scenario === "ack_lost"
           ? "publication_prepost_transient"
-          : scenario === "malformed" || scenario === "process_failed" || citationScenario
+          : scenario === "malformed" ||
+              scenario === "process_failed" ||
+              scenario === "admission_before_cap" ||
+              citationScenario
             ? "review_analysis_failed"
             : scenario === "rejected"
               ? "pr_checkout_rejected"
               : scenario === "blocked"
                 ? "checkout_policy_blocked"
-                : scenario === "deadline"
+                : scenario === "deadline" || scenario === "expired_receipt" || scenario === "expired_admission"
                   ? "review_session_stale"
                   : scenario === "closed"
                     ? "pull_request_closed"
@@ -844,7 +894,18 @@ test.each([
       }
     }
     expect(prepareCalls).toBe(scenario === "unavailable" ? 0 : 1);
-    expect(launches).toBe(scenario === "unavailable" ? 0 : 1);
+    expect(launches).toBe(
+      scenario === "unavailable" ||
+        scenario === "stalled_admission" ||
+        scenario === "admission_before_cap" ||
+        scenario.startsWith("expired_")
+        ? 0
+        : 1,
+    );
+    if (scenario.startsWith("expired_")) {
+      expect(repositories.readAcceptedComputeResult(claimToken)).toBeNull();
+      expect(database.sqlite.query("SELECT * FROM review_publication_intents").all()).toEqual([]);
+    }
     expect(rejections).toBe(scenario === "citation_mismatch" || scenario === "citation_ack_lost" ? 1 : 0);
     if (citationScenario) {
       expect(repositories.readNegativeComputeResult(job.claimToken!) !== null).toBe(
@@ -858,6 +919,10 @@ test.each([
     expect(posts).toBe(scenario === "success" ? 1 : 0);
     if (scenario === "deadline" || scenario === "closed") {
       expect(cancelled).toBeTrue();
+      if (scenario === "deadline") {
+        expect(cancellationTime).toBeGreaterThanOrEqual(admittedDeadline);
+        expect(cancellationTime).toBeLessThan(admittedDeadline + 1_000);
+      }
       expect(prReads).toBeGreaterThan(1);
     }
     if (scenario === "ack_lost") {

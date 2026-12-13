@@ -9,6 +9,7 @@ import {
   readdir,
   readFile,
   realpath,
+  rename,
   rm,
   symlink,
   truncate,
@@ -134,6 +135,7 @@ async function fixture(
       | "supervisorAlive"
       | "sourceInventory"
       | "prepareSource"
+      | "prepareDirectSource"
       | "recoverDrainProof"
       | "cancelUnknown"
       | "operatorCancelUnknown"
@@ -195,6 +197,661 @@ async function transfer(peer: Peer, d: ReviewAttemptDescriptor) {
   expect((await peer.next("source_ack")).sha256).toBe(sha256);
   return identity;
 }
+
+function directDescriptor(attemptId: string): ReviewAttemptDescriptor {
+  const d = { ...descriptor(), attemptId, jobId: `job-${attemptId}` };
+  return {
+    ...d,
+    sourceIdentity: {
+      host: "github.example",
+      owner: "acme",
+      name: "widgets",
+      repositoryNodeId: "R_123",
+      pullRequestNumber: 23,
+      headSha: d.headSha,
+      baseSha: d.baseSha,
+    },
+  };
+}
+
+async function directRecoveryFixture() {
+  const { acquireNativeFileLock } = await import("../src/runtime/native-child-process.js");
+  const { createAgentReviewExecutor } = await import("../src/runtime/agent-review-execution.js");
+  const f = await fixture(async () => {
+    throw new Error("unused");
+  });
+  await f.close();
+  const source = join(f.root, "source");
+  const bin = join(f.root, "bin");
+  const home = join(f.root, "home");
+  await mkdir(source);
+  await mkdir(bin);
+  await mkdir(home);
+  const git = async (...args: string[]) => {
+    const child = Bun.spawn(["/usr/bin/git", ...args], {
+      cwd: source,
+      env: { PATH: "/usr/bin:/bin", HOME: home, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, code] = await Promise.all([
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+      child.exited,
+    ]);
+    if (code !== 0) throw new Error(`fixture git failed: ${stderr}`);
+    return stdout.trim();
+  };
+  await git("init", "--quiet");
+  await git("config", "user.name", "Fixture");
+  await git("config", "user.email", "fixture@example.invalid");
+  await writeFile(join(source, "file"), "base\n");
+  await git("add", "file");
+  await git("commit", "--quiet", "-m", "base");
+  const baseSha = await git("rev-parse", "HEAD");
+  await writeFile(join(source, "file"), "head\n");
+  await git("commit", "--quiet", "-am", "head");
+  const headSha = await git("rev-parse", "HEAD");
+  const original = directDescriptor("direct-recovery");
+  const d: ReviewAttemptDescriptor = {
+    ...original,
+    headSha,
+    baseSha,
+    sourceIdentity: { ...original.sourceIdentity!, headSha, baseSha },
+  };
+  const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+  const log = join(f.root, "commands.log");
+  await writeFile(log, "");
+  const metadata = JSON.stringify({
+    number: 23,
+    state: "open",
+    head: { sha: headSha },
+    base: { sha: baseSha, ref: "main", repo: { full_name: "acme/widgets", node_id: "R_123" } },
+  });
+  await writeFile(
+    join(bin, "gh"),
+    `#!/bin/sh\nprintf 'gh\\n' >> ${quote(log)}\n[ "$*" = 'api repos/acme/widgets/pulls/23 --method GET --hostname github.example' ] || exit 1\nprintf '%s\\n' ${quote(metadata)}\n`,
+    { mode: 0o700 },
+  );
+  await writeFile(
+    join(bin, "git"),
+    `#!/bin/sh\nprintf 'git\\n' >> ${quote(log)}\ngitdir=\nfetch=\nurl=\nfor arg do\n  case "$arg" in\n    --git-dir=*) gitdir="\${arg#--git-dir=}" ;;\n    fetch) fetch=1 ;;\n    https://*) url="$arg" ;;\n  esac\ndone\nif [ -n "$fetch" ]; then\n  [ "$url" = 'https://github.example/acme/widgets.git' ] && [ -n "$gitdir" ] || exit 1\n  exec /bin/cp -R ${quote(join(source, ".git", "objects"))}/. "$gitdir/objects/"\nfi\n[ -z "$url" ] || exit 1\nexec /usr/bin/git "$@"\n`,
+    { mode: 0o700 },
+  );
+  const originalPath = process.env.PATH;
+  process.env.PATH = `${bin}:/usr/bin:/bin`;
+  cleanups.push(async () => {
+    if (originalPath === undefined) delete process.env.PATH;
+    else process.env.PATH = originalPath;
+  });
+  const lock = await acquireNativeFileLock(join(f.root, "native.lock"), 0);
+  cleanups.push(async () => {
+    lock();
+  });
+  const backendOptions = {
+    runtimeRoot: f.runtimeRoot,
+    agentId: "agent-1",
+    agentDir: join(f.root, "provider"),
+    lockFd: lock.fd,
+    approvedSourceHost: "github.example",
+    environment: { PATH: `${bin}:/usr/bin:/bin`, HOME: home },
+  };
+  let backend = createAgentReviewExecutor(backendOptions);
+  cleanups.push(async () => {
+    backend.close();
+  });
+  const reopenBackend = () => {
+    backend.close();
+    backend = createAgentReviewExecutor(backendOptions);
+    return backend;
+  };
+  const resident = await restart(f, {
+    ...backend,
+    agentIncarnation: "boot-1",
+    laneLimit: 1,
+    capabilities: ["ready", "execution-clock-v1", "direct-source-v1", "admission-fence-v1"],
+  });
+  return { f, resident, reopenBackend, d, log };
+}
+
+test.skipIf(process.platform !== "linux")(
+  "direct recovery wire drains a wrong host and admits a healthy preparation on the same socket",
+  async () => {
+    const { f, resident, d, log } = await directRecoveryFixture();
+    const wrong: ReviewAttemptDescriptor = {
+      ...d,
+      attemptId: "wrong-host",
+      jobId: "wrong-host-job",
+      pullRequestUrl: "https://other.example/acme/widgets/pull/23",
+      sourceIdentity: { ...d.sourceIdentity!, host: "other.example" },
+    };
+    const wrongId = { attemptId: wrong.attemptId, descriptorDigest: reviewAttemptDescriptorDigest(wrong) };
+    const id = { attemptId: d.attemptId, descriptorDigest: reviewAttemptDescriptorDigest(d) };
+    resident.peer.send({
+      version: 1,
+      type: "direct_prepare",
+      descriptor: wrong,
+      descriptorDigest: wrongId.descriptorDigest,
+    });
+    const deadline = performance.now() + 3000;
+    let ack = await resident.peer.next("cancel_ack");
+    while (ack.state !== "drained") {
+      if (performance.now() >= deadline) throw new Error("Wrong-host preparation did not drain");
+      ack = await resident.peer.next("cancel_ack", Math.max(1, deadline - performance.now()));
+    }
+    expect(ack).toMatchObject(wrongId);
+    expect(await readFile(log, "utf8")).toBe("");
+    resident.peer.send({ version: 1, type: "direct_prepare", descriptor: d, descriptorDigest: id.descriptorDigest });
+    expect(await resident.peer.next("direct_ready", 10000)).toEqual({ version: 1, type: "direct_ready", ...id });
+    expect(resident.peer.socket.destroyed).toBe(false);
+    expect(await readFile(log, "utf8")).not.toBe("");
+    expect(await Bun.file(join(f.runtimeRoot, "transfers", `${wrong.attemptId}.bundle`)).exists()).toBe(false);
+  },
+);
+
+test.skipIf(process.platform !== "linux")(
+  "direct recovery wire restart closes never-admit and discards a ready snapshot without operator intent",
+  async () => {
+    const { f, resident, reopenBackend, d } = await directRecoveryFixture();
+    const id = { attemptId: d.attemptId, descriptorDigest: reviewAttemptDescriptorDigest(d) };
+    resident.peer.send({ version: 1, type: "direct_prepare", descriptor: d, descriptorDigest: id.descriptorDigest });
+    await resident.peer.next("direct_ready", 10000);
+    const evidence = join(f.runtimeRoot, "evidence", d.attemptId);
+    expect((await lstat(evidence)).isDirectory()).toBe(true);
+    const journal = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
+    try {
+      const attempt = journal.get(d.attemptId)!;
+      expect(attempt.state).toBe("preparing");
+    } finally {
+      journal.close();
+    }
+    // Simulate process loss without graceful shutdown recording a cancellation.
+    resident.resident["running"].delete(d.attemptId);
+    await resident.close();
+    const backend = reopenBackend();
+    const attemptJournal = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
+    try {
+      expect(backend.recoverDrainProof(attemptJournal.get(d.attemptId)!)).toMatchObject({
+        ...id,
+        environmentId: d.environmentId,
+        agentId: "agent-1",
+        agentIncarnation: d.agentIncarnation,
+        evidence: "supervisor_drained",
+      });
+    } finally {
+      attemptJournal.close();
+    }
+    const recovered = await restart(f, {
+      ...backend,
+      capabilities: ["ready", "execution-clock-v1", "direct-source-v1", "admission-fence-v1"],
+    });
+    recovered.peer.send({ version: 1, type: "reconcile", attempts: [id], admissionFence: true });
+    expect((await recovered.peer.next("reconcile_ack")).attempts[0]).toMatchObject({
+      ...id,
+      state: "drained",
+      admissionReceipt: {
+        ...id,
+        environmentId: d.environmentId,
+        agentId: "agent-1",
+        agentIncarnation: d.agentIncarnation,
+        decision: "never_admit",
+        closedNoResult: true,
+      },
+    });
+    await expect(lstat(evidence)).rejects.toThrow();
+  },
+);
+
+test("direct recovery wire rejects an orphan spool collision before journaling and retains bytes", async () => {
+  let preparations = 0;
+  const f = await fixture(
+    async () => {
+      throw new Error("unused");
+    },
+    {
+      capabilities: ["ready", "execution-clock-v1", "direct-source-v1"],
+      prepareDirectSource: async () => {
+        preparations++;
+      },
+    },
+  );
+  await f.close();
+  const d = { ...directDescriptor("orphan-direct"), agentIncarnation: "boot-2" };
+  const bytes = Buffer.from("retained orphan bundle bytes");
+  const path = join(f.runtimeRoot, "transfers", `${d.attemptId}.bundle`);
+  await writeFile(path, bytes, { mode: 0o600 });
+  const recovered = await restart(f);
+  const id = { attemptId: d.attemptId, descriptorDigest: reviewAttemptDescriptorDigest(d) };
+  expect(recovered.resident["sourceSpool"].get(d.attemptId)).toBe(bytes.length);
+  const closed = new Promise<void>((resolve) => recovered.peer.socket.once("close", () => resolve()));
+  recovered.peer.send({ version: 1, type: "direct_prepare", descriptor: d, descriptorDigest: id.descriptorDigest });
+  await Promise.race([
+    closed,
+    Bun.sleep(3000).then(() => {
+      throw new Error("Orphan collision was not rejected");
+    }),
+  ]);
+  const journal = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
+  try {
+    expect(journal.get(d.attemptId)).toBeNull();
+  } finally {
+    journal.close();
+  }
+  expect(preparations).toBe(0);
+  expect(recovered.peer.received.some((message) => message.type === "direct_ready")).toBe(false);
+  expect(await readFile(path)).toEqual(bytes);
+  expect(recovered.resident["sourceSpool"].get(d.attemptId)).toBe(bytes.length);
+});
+
+test.each([
+  "stalled",
+  "progress",
+  "wrong-sequence",
+  "lookup-expiry",
+  "drain-margin",
+])("direct preparation renewal observes only fresh command progress: %s", async (mode) => {
+  let clock = 0;
+  const entered = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  let progress: (() => void) | undefined;
+  let preparation: AbortSignal | undefined;
+  const { resident, peer } = await fixture(
+    async () => {
+      throw new Error("unexpected launch");
+    },
+    {
+      now: () => clock,
+      capabilities: ["ready", "execution-clock-v1", "direct-source-v1"],
+      supervisorAlive: () => true,
+      prepareDirectSource: async (_descriptor, signal, onProgress) => {
+        progress = onProgress;
+        preparation = signal;
+        entered.resolve();
+        await finish.promise;
+      },
+    },
+  );
+  const base = directDescriptor("renew-" + mode);
+  const d = {
+    ...base,
+    deadlineMs: resident["projectedWall"]() + 900_000,
+    limits: { ...base.limits, authorizationMs: 300_000 },
+  };
+  const id = { attemptId: d.attemptId, descriptorDigest: reviewAttemptDescriptorDigest(d) };
+  const sync = async () => {
+    peer.send({ version: 1, type: "reconcile", attempts: [id] });
+    await peer.next("reconcile_ack");
+  };
+  try {
+    peer.send({ version: 1, type: "direct_prepare", descriptor: d, descriptorDigest: id.descriptorDigest });
+    await entered.promise;
+    clock = 204000;
+    resident.tick();
+    await sync();
+    expect(peer.received.some((m) => m.type === "heartbeat")).toBeFalse();
+    if (mode === "stalled") {
+      clock = 300000;
+      resident.tick();
+      expect(preparation?.aborted).toBeTrue();
+      return;
+    }
+    progress!();
+    resident.tick();
+    const hb = await peer.next("heartbeat");
+    const grant = {
+      version: 1 as const,
+      type: "authorize" as const,
+      ...id,
+      agentIncarnation: d.agentIncarnation,
+      authorizationMs: 300000,
+      supervisorSequence: hb.supervisorSequence,
+    };
+    clock = 215000;
+    if (mode === "lookup-expiry") {
+      const run = resident["running"].get(id.attemptId)!;
+      const origins = run.directGrantOrigins;
+      const get = origins.get.bind(origins);
+      clock = 299_999;
+      const hook = spyOn(origins, "get").mockImplementationOnce((sequence) => {
+        clock = 300_000;
+        return get(sequence);
+      });
+      try {
+        peer.send(grant);
+        await sync();
+        expect(hook).toHaveBeenCalledTimes(1);
+        expect(run.authorizedUntil).toBe(300_000);
+        expect(preparation?.aborted).toBeTrue();
+      } finally {
+        hook.mockRestore();
+      }
+      return;
+    }
+    if (mode === "wrong-sequence") {
+      peer.send({ ...grant, supervisorSequence: hb.supervisorSequence + 1 });
+      await sync();
+      clock = 300_000;
+      resident.tick();
+      expect(preparation?.aborted).toBeTrue();
+      return;
+    }
+    peer.send(grant);
+    await sync();
+    clock = 324000;
+    resident.tick();
+    await sync();
+    expect(preparation?.aborted).toBeFalse();
+    expect(peer.received.filter((m) => m.type === "heartbeat")).toHaveLength(1);
+    peer.send(grant);
+    await sync();
+    if (mode === "drain-margin") {
+      for (const at of [400_000, 600_000, 800_000]) {
+        clock = at;
+        progress!();
+        resident.tick();
+        const next = await peer.next("heartbeat");
+        peer.send({ ...grant, supervisorSequence: next.supervisorSequence });
+        await sync();
+      }
+      clock = 884_999;
+      resident.tick();
+      expect(preparation?.aborted).toBeFalse();
+      clock = 885_000;
+      resident.tick();
+      expect(preparation?.aborted).toBeTrue();
+      return;
+    }
+    clock = 503999;
+    resident.tick();
+    expect(preparation?.aborted).toBeFalse();
+    clock = 504000;
+    resident.tick();
+    expect(preparation?.aborted).toBeTrue();
+  } finally {
+    finish.resolve();
+    await resident.close();
+  }
+});
+
+test("direct running renewals accept grants delayed past the next heartbeat without renewing from receipt", async () => {
+  let clock = 0;
+  let executionSignal: AbortSignal | undefined;
+  const entered = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  const { resident, peer } = await fixture(
+    async ({ signal }) => {
+      executionSignal = signal;
+      entered.resolve();
+      await finish.promise;
+      return { result: failedResult, drainProof: { notStarted: true } };
+    },
+    {
+      now: () => clock,
+      capabilities: ["ready", "execution-clock-v1", "direct-source-v1"],
+      supervisorAlive: () => true,
+      prepareDirectSource: async () => {},
+    },
+  );
+  const d = directDescriptor("delayed-running-grants");
+  const id = { attemptId: d.attemptId, descriptorDigest: reviewAttemptDescriptorDigest(d) };
+  const sync = async () => {
+    peer.send({ version: 1, type: "reconcile", attempts: [id] });
+    await peer.next("reconcile_ack");
+  };
+  try {
+    peer.send({ version: 1, type: "direct_prepare", descriptor: d, descriptorDigest: id.descriptorDigest });
+    await peer.next("direct_ready");
+    peer.send({ version: 1, type: "direct_start", descriptor: d, descriptorDigest: id.descriptorDigest });
+    await entered.promise;
+    let previous: number | undefined;
+    let redeemed: number | undefined;
+    for (clock = 1000; clock <= 12000; clock += 1000) {
+      resident.tick();
+      expect(executionSignal?.aborted).toBeFalse();
+      const heartbeat = await peer.next("heartbeat");
+      if (previous !== undefined) {
+        peer.send({
+          version: 1,
+          type: "authorize",
+          ...id,
+          agentIncarnation: d.agentIncarnation,
+          authorizationMs: 10000,
+          supervisorSequence: previous,
+        });
+        await sync();
+        redeemed = previous;
+      }
+      expect(executionSignal?.aborted).toBeFalse();
+      previous = heartbeat.supervisorSequence;
+    }
+    // An unknown, already redeemed, or expired sample cannot be used to extend the lease.
+    clock = 13000;
+    for (const sequence of [999999, redeemed!, previous!]) {
+      peer.send({
+        version: 1,
+        type: "authorize",
+        ...id,
+        agentIncarnation: d.agentIncarnation,
+        authorizationMs: sequence === previous ? 1 : 300000,
+        supervisorSequence: sequence,
+      });
+    }
+    await sync();
+    peer.send({
+      version: 1,
+      type: "authorize",
+      ...id,
+      agentIncarnation: d.agentIncarnation,
+      authorizationMs: 300000,
+      supervisorSequence: previous!,
+    });
+    await sync();
+    clock = 20999;
+    resident.tick();
+    expect(executionSignal?.aborted).toBeFalse();
+    clock = 21000;
+    resident.tick();
+    expect(executionSignal?.aborted).toBeTrue();
+  } finally {
+    finish.resolve();
+    await resident.close();
+  }
+});
+
+test("direct admission clears preparation samples and bounds outstanding running samples", async () => {
+  let clock = 0;
+  let progress: (() => void) | undefined;
+  const preparationEntered = Promise.withResolvers<void>();
+  const finishPreparation = Promise.withResolvers<void>();
+  const executionEntered = Promise.withResolvers<void>();
+  const finishExecution = Promise.withResolvers<void>();
+  const { resident, peer } = await fixture(
+    async () => {
+      executionEntered.resolve();
+      await finishExecution.promise;
+      return { result: failedResult, drainProof: { notStarted: true } };
+    },
+    {
+      now: () => clock,
+      capabilities: ["ready", "execution-clock-v1", "direct-source-v1"],
+      supervisorAlive: () => true,
+      prepareDirectSource: async (_descriptor, _signal, onProgress) => {
+        progress = onProgress;
+        preparationEntered.resolve();
+        await finishPreparation.promise;
+      },
+    },
+  );
+  const d = directDescriptor("bounded-running-grants");
+  const id = { attemptId: d.attemptId, descriptorDigest: reviewAttemptDescriptorDigest(d) };
+  const sync = async () => {
+    peer.send({ version: 1, type: "reconcile", attempts: [id] });
+    await peer.next("reconcile_ack");
+  };
+  const grant = (supervisorSequence: number) => {
+    peer.send({
+      version: 1,
+      type: "authorize",
+      ...id,
+      agentIncarnation: d.agentIncarnation,
+      authorizationMs: 300000,
+      supervisorSequence,
+    });
+  };
+  try {
+    peer.send({ version: 1, type: "direct_prepare", descriptor: d, descriptorDigest: id.descriptorDigest });
+    await preparationEntered.promise;
+    progress!();
+    resident.tick();
+    const preparationHeartbeat = await peer.next("heartbeat");
+    finishPreparation.resolve();
+    await peer.next("direct_ready");
+    peer.send({ version: 1, type: "direct_start", descriptor: d, descriptorDigest: id.descriptorDigest });
+    await executionEntered.promise;
+    const run = resident["running"].get(d.attemptId)!;
+    grant(preparationHeartbeat.supervisorSequence);
+    await sync();
+    expect(run.authorizedUntil).toBe(10000);
+    for (clock = 1; clock <= 301; clock++) resident.tick();
+    expect(run.directGrantOrigins.size).toBe(300);
+    grant(preparationHeartbeat.supervisorSequence + 1);
+    await sync();
+    expect(run.authorizedUntil).toBe(10000);
+    grant(preparationHeartbeat.supervisorSequence + 3);
+    await sync();
+    expect(run.authorizedUntil).toBe(300003);
+    grant(preparationHeartbeat.supervisorSequence + 2);
+    await sync();
+    expect(run.authorizedUntil).toBe(300003);
+    expect(run.directGrantOrigins.has(preparationHeartbeat.supervisorSequence + 2)).toBeFalse();
+  } finally {
+    finishPreparation.resolve();
+    finishExecution.resolve();
+    await resident.close();
+  }
+});
+
+test("direct wire joins preparation replays and launches only once after start", async () => {
+  let releasePreparation!: () => void;
+  let preparationEntered!: () => void;
+  let releaseExecution!: () => void;
+  const entered = new Promise<void>((resolve) => {
+    preparationEntered = resolve;
+  });
+  const preparation = new Promise<void>((resolve) => {
+    releasePreparation = resolve;
+  });
+  const execution = new Promise<void>((resolve) => {
+    releaseExecution = resolve;
+  });
+  let preparations = 0;
+  let executions = 0;
+  const d = directDescriptor("direct-join");
+  const identity = { attemptId: d.attemptId, descriptorDigest: reviewAttemptDescriptorDigest(d) };
+  const f = await fixture(
+    async ({ descriptor: actual, bundlePath }) => {
+      executions++;
+      expect(actual).toEqual(d);
+      expect(bundlePath).toBeUndefined();
+      await execution;
+      return { result: failedResult, drainProof: { notStarted: true } };
+    },
+    {
+      capabilities: ["ready", "execution-clock-v1", "direct-source-v1"],
+      prepareDirectSource: async (actual, signal) => {
+        preparations++;
+        expect(actual).toEqual(d);
+        expect(signal.aborted).toBe(false);
+        preparationEntered();
+        await preparation;
+      },
+    },
+  );
+  const prepare = {
+    version: 1 as const,
+    type: "direct_prepare" as const,
+    descriptor: d,
+    descriptorDigest: identity.descriptorDigest,
+  };
+  const start = { ...prepare, type: "direct_start" as const };
+  try {
+    f.peer.send(prepare);
+    await entered;
+    f.peer.send(prepare);
+    const second = new Peer(f.resident.socketPath);
+    expect((await second.next("hello")).capabilities).toEqual(["ready", "execution-clock-v1", "direct-source-v1"]);
+    second.send(prepare);
+    second.send({ version: 1, type: "reconcile", attempts: [identity] });
+    expect((await second.next("reconcile_ack")).attempts[0]?.state).toBe("preparing");
+    expect(preparations).toBe(1);
+    expect(executions).toBe(0);
+    expect(f.peer.received.some((message) => message.type === "direct_ready")).toBe(false);
+    expect(second.received.some((message) => message.type === "direct_ready")).toBe(false);
+    releasePreparation();
+    expect(await f.peer.next("direct_ready")).toEqual({ version: 1, type: "direct_ready", ...identity });
+    expect(await f.peer.next("direct_ready")).toEqual({ version: 1, type: "direct_ready", ...identity });
+    expect(await second.next("direct_ready")).toEqual({ version: 1, type: "direct_ready", ...identity });
+    expect(executions).toBe(0);
+    second.send(start);
+    const startAck = await second.next("start_ack");
+    expect(startAck.state).toBe("running");
+    expect(startAck.executionClock).toBeDefined();
+    f.peer.send(start);
+    expect((await f.peer.next("start_ack")).state).toBe("running");
+    expect(preparations).toBe(1);
+    expect(executions).toBe(1);
+    expect(f.resident["transfers"].size).toBe(0);
+    expect(f.resident["sourceSpool"].size).toBe(0);
+    expect(await readdir(join(f.runtimeRoot, "transfers"))).toEqual([]);
+  } finally {
+    releasePreparation();
+    releaseExecution();
+  }
+});
+
+test("direct wire preparation failure preserves a healthy sibling attachment", async () => {
+  const healthy = directDescriptor("direct-healthy");
+  const broken = directDescriptor("direct-broken");
+  const healthyId = { attemptId: healthy.attemptId, descriptorDigest: reviewAttemptDescriptorDigest(healthy) };
+  const brokenId = { attemptId: broken.attemptId, descriptorDigest: reviewAttemptDescriptorDigest(broken) };
+  const launches: string[] = [];
+  const f = await fixture(
+    async ({ descriptor: actual, bundlePath }) => {
+      launches.push(actual.attemptId);
+      expect(bundlePath).toBeUndefined();
+      return { result: failedResult, drainProof: { notStarted: true } };
+    },
+    {
+      laneLimit: 2,
+      capabilities: ["ready", "execution-clock-v1", "direct-source-v1"],
+      prepareDirectSource: async (actual) => {
+        if (actual.attemptId === broken.attemptId) throw new Error("controlled preparation failure");
+      },
+    },
+  );
+  f.peer.send({
+    version: 1,
+    type: "direct_prepare",
+    descriptor: healthy,
+    descriptorDigest: healthyId.descriptorDigest,
+  });
+  expect(await f.peer.next("direct_ready")).toEqual({ version: 1, type: "direct_ready", ...healthyId });
+  f.peer.send({ version: 1, type: "direct_prepare", descriptor: broken, descriptorDigest: brokenId.descriptorDigest });
+  expect(await f.peer.next("cancel_ack")).toMatchObject(brokenId);
+  f.peer.send({ version: 1, type: "reconcile", attempts: [healthyId, brokenId] });
+  await f.peer.next("reconcile_ack");
+  expect(f.peer.socket.destroyed).toBe(false);
+  expect(
+    f.peer.received.some((message) => message.type === "direct_ready" && message.attemptId === broken.attemptId),
+  ).toBe(false);
+  expect(launches).toEqual([]);
+  f.peer.send({ version: 1, type: "direct_start", descriptor: healthy, descriptorDigest: healthyId.descriptorDigest });
+  await f.peer.next("start_ack");
+  expect(launches).toEqual([healthy.attemptId]);
+  expect(f.resident["transfers"].size).toBe(0);
+  expect(f.resident["sourceSpool"].size).toBe(0);
+  expect(await readdir(join(f.runtimeRoot, "transfers"))).toEqual([]);
+});
 
 test("resident replays explicit operator unknown closure after restart", async () => {
   const f = await fixture(
@@ -2804,6 +3461,7 @@ test("verified source ACK waits for graph acceptance and prepared receipts recon
   const { resident, peer } = await fixture(
     async ({ bundlePath }) => {
       executions++;
+      if (!bundlePath) throw new Error("Legacy bundle input requires a bundle path");
       expect(await readFile(bundlePath, "utf8")).toBe("abc");
       return { result: failedResult, drainProof: { notStarted: true } };
     },
@@ -3338,6 +3996,7 @@ test.skipIf(process.platform !== "linux")(
         ...identity,
         state: "drained",
         resultDigest,
+        executionClock: journal.executionClock(d.attemptId, identity.descriptorDigest)!,
         drainReceipt: drainReceipt(original),
       });
       const result = await recovered.peer.next("result");
@@ -3574,6 +4233,7 @@ for (const checkpoint of [
           ...identity,
           state: "drained",
           resultDigest,
+          executionClock: journal.executionClock(d.attemptId, identity.descriptorDigest)!,
           drainReceipt: proof,
         });
         expect(journal.get(d.attemptId)?.result).toEqual(result);
@@ -3768,6 +4428,7 @@ test("retained bundle cannot be replaced while execution still owns its path", a
       pending,
       new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true })),
     ]);
+    if (!bundlePath) throw new Error("Legacy bundle input requires a bundle path");
     expect(await readFile(bundlePath, "utf8")).toBe("abc");
     return { result: failedResult, drainProof: { waitpidEchild: true, outputEof: true } };
   });
@@ -4020,6 +4681,543 @@ test("running custody keeps conditional success policy through result ACK, recon
     await readFile(join(completed.workspaceRoot, completed.checkoutName, ".git", agentWorktreeMarkerName), "utf8"),
   ).toBe(agentWorktreeMarker(d.environmentId, d.attemptId, id.descriptorDigest));
 });
+
+for (const progress of [false, true]) {
+  test(`cold retry at 204s: ${progress ? "completed source progress" : "stalled source"} does not renew a retained attachment at 300s`, async () => {
+    let clock = 0;
+    let imports = 0;
+    let executions = 0;
+    const { runtimeRoot, resident, peer } = await fixture(
+      async () => {
+        executions++;
+        return { result: failedResult, drainProof: { waitpidEchild: true, outputEof: true } };
+      },
+      {
+        now: () => clock,
+        supervisorAlive: () => false,
+        sourceInventory: async () => [],
+        prepareSource: async () => {
+          imports++;
+          if (imports === 1) {
+            const error = new Error("controlled cold retry");
+            error.name = "ComputeSourceColdRequiredError";
+            throw error;
+          }
+        },
+        recoverDrainProof: (attempt) => drainReceipt(attempt),
+      },
+    );
+    const base = descriptor();
+    const d = {
+      ...base,
+      deadlineMs: Date.now() + 900_000,
+      limits: { ...base.limits, timeoutMs: 3_600_000, authorizationMs: 300_000 },
+    };
+    const identity = sendInventory(peer, d);
+    await peer.next("source_inventory_ack");
+    clock = 204_000;
+    resident.tick();
+    sendBundle(peer, d);
+    expect((await peer.next("source_retry")).reason).toBe("cold_required");
+    expect(imports).toBe(1);
+
+    // The same socket carries the fallback. Even a complete accepted transfer is
+    // not supervisor liveness and does not renew its 96-second remaining lease.
+    clock = 299_999;
+    if (progress) {
+      sendBundle(peer, d);
+      await peer.next("source_ack");
+    } else {
+      peer.send({ version: 1, type: "source_begin", ...identity, bytes: 3, sha256: sha256Hex("abc") });
+      await waitForFile(join(runtimeRoot, "transfers", `${d.attemptId}.bundle`), true);
+    }
+    resident.tick();
+    const journal = new ReviewAgentJournal(join(runtimeRoot, "attempts.sqlite"));
+    try {
+      expect(journal.get(d.attemptId)).toMatchObject({ state: "preparing", supervisorSequence: 0 });
+      expect(peer.socket.destroyed).toBe(false);
+      clock = 300_000;
+      resident.tick();
+      expect((await peer.next("cancel_ack")).state).toBe("drained");
+      expect(journal.get(d.attemptId)).toMatchObject({ state: "drained", supervisorSequence: 0 });
+      clock = 301_000;
+      resident.tick();
+      expect(journal.get(d.attemptId)?.state).toBe("drained");
+      expect(executions).toBe(0);
+      expect(imports).toBe(progress ? 2 : 1);
+      expect(peer.socket.destroyed).toBe(false);
+    } finally {
+      journal.close();
+    }
+  });
+}
+
+test("execution cutoff starts at first admission and duplicate start and reconcile cannot extend it", async () => {
+  let clock = 0;
+  const finish = Promise.withResolvers<void>();
+  let launches = 0;
+  let execution: AbortSignal | undefined;
+  const { resident, peer } = await fixture(
+    async ({ signal }) => {
+      launches++;
+      execution = signal;
+      await finish.promise;
+      return { result: failedResult, drainProof: { waitpidEchild: true, outputEof: true } };
+    },
+    { now: () => clock, supervisorAlive: () => true },
+  );
+  try {
+    const source = descriptor();
+    const d = { ...source, limits: { ...source.limits, timeoutMs: 60000, authorizationMs: 120000 } };
+    const id = await transfer(peer, d);
+    clock = 30000;
+    const start = { version: 1, type: "start", descriptor: d, descriptorDigest: id.descriptorDigest } as const;
+    peer.send(start);
+    const first = await peer.next("start_ack");
+    expect(first.executionClock?.durationMs).toBe(60000);
+    expect(first.executionClock!.deadlineMs - first.executionClock!.startedAtMs).toBe(60000);
+    clock = 60001;
+    resident.tick();
+    expect(execution?.aborted).toBeFalse();
+    peer.send(start);
+    expect((await peer.next("start_ack")).executionClock).toEqual(first.executionClock);
+    peer.send({ version: 1, type: "reconcile", attempts: [id] });
+    expect((await peer.next("reconcile_ack")).attempts[0]?.executionClock).toEqual(first.executionClock);
+    clock = 89999;
+    resident.tick();
+    expect(execution?.aborted).toBeFalse();
+    clock++;
+    resident.tick();
+    expect(execution?.aborted).toBeTrue();
+    expect(launches).toBe(1);
+  } finally {
+    finish.resolve();
+  }
+});
+
+test("a supervised 324-second preparation leaves the entire hour for execution", async () => {
+  let clock = 0;
+  const finish = Promise.withResolvers<void>();
+  const entered = Promise.withResolvers<void>();
+  const prepared = Promise.withResolvers<void>();
+  let execution: AbortSignal | undefined;
+  let launches = 0;
+  const { resident, peer } = await fixture(
+    async ({ signal }) => {
+      execution = signal;
+      launches++;
+      await finish.promise;
+      return { result: failedResult, drainProof: { waitpidEchild: true, outputEof: true } };
+    },
+    {
+      now: () => clock,
+      supervisorAlive: () => true,
+      sourceInventory: async () => [],
+      prepareSource: async () => {
+        entered.resolve();
+        await prepared.promise;
+      },
+    },
+  );
+  const base = descriptor();
+  const d = {
+    ...base,
+    deadlineMs: Date.now() + 900_000,
+    limits: { ...base.limits, timeoutMs: 3_600_000, authorizationMs: 300_000 },
+  };
+  const id = sendInventory(peer, d);
+  const renew = async (at: number) => {
+    clock = at;
+    resident.tick();
+    const heartbeat = await peer.next("heartbeat");
+    expect(heartbeat.attemptId).toBe(d.attemptId);
+    expect(heartbeat.descriptorDigest).toBe(id.descriptorDigest);
+    peer.send({ version: 1, type: "authorize", ...id, agentIncarnation: d.agentIncarnation, authorizationMs: 300_000 });
+    peer.send({ version: 1, type: "reconcile", attempts: [id] });
+    return (await peer.next("reconcile_ack")).attempts[0];
+  };
+  try {
+    await peer.next("source_inventory_ack");
+    sendBundle(peer, d);
+    await entered.promise;
+    expect((await renew(240_000))?.state).toBe("preparing");
+    clock = 324_000;
+    prepared.resolve();
+    await peer.next("source_ack");
+    peer.send({ version: 1, type: "start", descriptor: d, descriptorDigest: id.descriptorDigest });
+    const first = await peer.next("start_ack");
+    expect(first.executionClock!.deadlineMs - first.executionClock!.startedAtMs).toBe(3_600_000);
+    for (let at = 480_000; at < 3_924_000; at += 240_000) {
+      const receipt = await renew(at);
+      expect(receipt?.state).toBe("running");
+      expect(receipt?.executionClock).toEqual(first.executionClock);
+    }
+    clock = 3_923_999;
+    resident.tick();
+    expect(execution?.aborted).toBeFalse();
+    clock++;
+    resident.tick();
+    expect(execution?.aborted).toBeTrue();
+    expect(launches).toBe(1);
+  } finally {
+    prepared.resolve();
+    finish.resolve();
+  }
+});
+
+test("hello and durable admission use one monotonic wall projection across wall steps and replay", async () => {
+  let clock = 100;
+  let wall = 1_700_000_000_000;
+  const wallSpy = spyOn(Date, "now").mockImplementation(() => wall);
+  const finish = Promise.withResolvers<void>();
+  try {
+    const f = await fixture(
+      async () => {
+        await finish.promise;
+        return { result: failedResult, drainProof: { waitpidEchild: true, outputEof: true } };
+      },
+      { now: () => clock, capabilities: ["ready", "execution-clock-v1"] },
+    );
+    const peer = new Peer(f.resident.socketPath);
+    const hello = await peer.next("hello");
+    expect(hello.clockSampleMs).toBe(wall);
+    const d = descriptor();
+    wall += 3_600_000;
+    const id = await transfer(peer, d);
+    clock += 1_000;
+    const start = { version: 1, type: "start", descriptor: d, descriptorDigest: id.descriptorDigest } as const;
+    peer.send(start);
+    const first = await peer.next("start_ack");
+    expect(first.executionClock?.startedAtMs).toBe(hello.clockSampleMs! + 1_000);
+    clock += 3_000;
+    wall -= 7_200_000;
+    const replay = new Peer(f.resident.socketPath);
+    expect((await replay.next("hello")).clockSampleMs).toBe(hello.clockSampleMs! + 4_000);
+    replay.send(start);
+    expect((await replay.next("start_ack")).executionClock).toEqual(first.executionClock);
+    replay.send({ version: 1, type: "reconcile", attempts: [id] });
+    expect((await replay.next("reconcile_ack")).attempts[0]?.executionClock).toEqual(first.executionClock);
+  } finally {
+    finish.resolve();
+    wallSpy.mockRestore();
+  }
+});
+
+test("write admission rechecks preparation and authorization after the lock wait", async () => {
+  for (const expiry of ["preparation", "authorization"] as const) {
+    let clock = 0;
+    let launches = 0;
+    const f = await fixture(
+      async () => {
+        launches++;
+        throw new Error("unexpected launch");
+      },
+      { now: () => clock },
+    );
+    const base = descriptor();
+    const d = {
+      ...base,
+      deadlineMs: f.resident["projectedWall"]() + (expiry === "preparation" ? 1_000 : 60_000),
+      limits: { ...base.limits, authorizationMs: expiry === "authorization" ? 1_000 : 10_000 },
+    };
+    const id = await transfer(f.peer, d);
+    const journal = (f.resident as unknown as { journal: ReviewAgentJournal }).journal;
+    const start = journal.start.bind(journal);
+    const spy = spyOn(journal, "start").mockImplementation((descriptor, limit, sample, owner) =>
+      start(
+        descriptor,
+        limit,
+        typeof sample === "function"
+          ? () => {
+              clock = 1_000;
+              return sample();
+            }
+          : sample,
+        owner,
+      ),
+    );
+    try {
+      f.peer.send({ version: 1, type: "start", descriptor: d, descriptorDigest: id.descriptorDigest });
+      const ack = await f.peer.next("cancel_ack");
+      expect(ack.state).not.toBe("drained");
+      expect(ack.drainReceipt).toBeUndefined();
+      expect(journal.executionClock(d.attemptId, id.descriptorDigest)).toBeNull();
+      expect(launches).toBe(0);
+      expect(f.peer.socket.destroyed).toBe(false);
+    } finally {
+      spy.mockRestore();
+      await f.close();
+    }
+  }
+});
+
+test("executor elapsed diagnostics use the admission monotonic sample on return and rejection", async () => {
+  for (const reject of [false, true]) {
+    let clock = 100;
+    let finish!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    const f = await fixture(
+      async () => {
+        await gate;
+        if (reject) throw new Error("not recorded");
+        return { result: failedResult, drainProof: { waitpidEchild: true, outputEof: true } };
+      },
+      { now: () => clock },
+    );
+    const d = descriptor();
+    const id = await transfer(f.peer, d);
+    const target = f.resident as unknown as { send: (socket: Socket, message: ReviewAgentMessage) => void };
+    const send = target.send.bind(f.resident);
+    const sendSpy = spyOn(target, "send").mockImplementation((socket, message) => {
+      send(socket, message);
+      if (message.type === "start_ack") clock = 125;
+    });
+    const db = new Database(join(f.runtimeRoot, "attempts.sqlite"), { readonly: true });
+    try {
+      f.peer.send({ version: 1, type: "start", descriptor: d, descriptorDigest: id.descriptorDigest });
+      await f.peer.next("start_ack");
+      expect(db.query("SELECT * FROM agent_executor_elapsed").all()).toEqual([]);
+      clock = 180;
+      finish();
+      if (!reject) await f.peer.next("cancel_ack");
+      else {
+        // Reconcile is serialized after the executor's rejection continuation.
+        await f.resident["running"].get(d.attemptId)!.promise;
+      }
+      expect(db.query("SELECT * FROM agent_executor_elapsed").all()).toEqual([
+        {
+          attempt_id: d.attemptId,
+          descriptor_digest: id.descriptorDigest,
+          entry_elapsed_ms: 25,
+          exit_elapsed_ms: 80,
+        },
+      ]);
+    } finally {
+      finish();
+      db.close();
+      sendSpy.mockRestore();
+      await f.close();
+    }
+  }
+});
+
+test("executor elapsed insert skips a contended journal without changing authority busy timeout", async () => {
+  const f = await fixture(async () => ({ result: failedResult, drainProof: { waitpidEchild: true, outputEof: true } }));
+  const d = descriptor();
+  const id = await transfer(f.peer, d);
+  const journal = f.resident["journal"];
+  const db = new Database(join(f.runtimeRoot, "attempts.sqlite"));
+  try {
+    f.peer.send({ version: 1, type: "start", descriptor: d, descriptorDigest: id.descriptorDigest });
+    await f.peer.next("cancel_ack");
+    db.exec("DELETE FROM agent_executor_elapsed;BEGIN IMMEDIATE");
+    const before = performance.now();
+    try {
+      journal.recordExecutorElapsed(d.attemptId, id.descriptorDigest, 1, 2);
+    } catch (error) {
+      expect((error as { code: string }).code).toBe("SQLITE_BUSY");
+    }
+    expect(performance.now() - before).toBeLessThan(500);
+    expect(journal["sqlite"].query("PRAGMA busy_timeout").get()).toEqual({ timeout: 5000 });
+    db.exec("ROLLBACK");
+    journal.recordExecutorElapsed(d.attemptId, id.descriptorDigest, 1, 2);
+    expect(db.query("SELECT entry_elapsed_ms FROM agent_executor_elapsed").get()).toEqual({ entry_elapsed_ms: 1 });
+  } finally {
+    db.close();
+    await f.close();
+  }
+});
+
+test("executor elapsed write failure does not affect result or drain", async () => {
+  const f = await fixture(
+    async () => ({
+      result: failedResult,
+      drainProof: { waitpidEchild: true, outputEof: true },
+    }),
+    { now: () => 100 },
+  );
+  const d = descriptor();
+  const id = await transfer(f.peer, d);
+  const db = new Database(join(f.runtimeRoot, "attempts.sqlite"));
+  db.exec(`CREATE TRIGGER reject_executor_elapsed BEFORE INSERT ON agent_executor_elapsed
+    BEGIN SELECT RAISE(ABORT, 'diagnostic failure'); END`);
+  try {
+    f.peer.send({ version: 1, type: "start", descriptor: d, descriptorDigest: id.descriptorDigest });
+    await f.peer.next("start_ack");
+    expect(await f.peer.next("result")).toMatchObject({ ...id, result: failedResult });
+    expect(await f.peer.next("cancel_ack")).toMatchObject({ ...id, state: "drained" });
+    expect(db.query("SELECT * FROM agent_executor_elapsed").all()).toEqual([]);
+  } finally {
+    db.close();
+    await f.close();
+  }
+});
+
+test("cancelled before executor entry records no elapsed diagnostics", async () => {
+  let launches = 0;
+  const f = await fixture(
+    async () => {
+      launches++;
+      throw new Error("unexpected launch");
+    },
+    { now: () => 100 },
+  );
+  const d = descriptor();
+  const id = await transfer(f.peer, d);
+  const target = f.resident as unknown as { send: (socket: Socket, message: ReviewAgentMessage) => void };
+  const send = target.send.bind(f.resident);
+  const sendSpy = spyOn(target, "send").mockImplementation((socket, message) => {
+    send(socket, message);
+    if (message.type === "start_ack") f.resident["running"].get(d.attemptId)!.abort.abort();
+  });
+  const db = new Database(join(f.runtimeRoot, "attempts.sqlite"), { readonly: true });
+  try {
+    f.peer.send({ version: 1, type: "start", descriptor: d, descriptorDigest: id.descriptorDigest });
+    await f.peer.next("start_ack");
+    f.peer.send({ version: 1, type: "reconcile", attempts: [id] });
+    const entry = (await f.peer.next("reconcile_ack")).attempts[0]!;
+    expect(entry.state).not.toBe("drained");
+    expect(entry.drainReceipt).toBeUndefined();
+    expect(launches).toBe(0);
+    expect(db.query("SELECT * FROM agent_executor_elapsed").all()).toEqual([]);
+  } finally {
+    db.close();
+    sendSpy.mockRestore();
+    await f.close();
+  }
+});
+
+test("expiry after commit or just before executor preserves custody without launching", async () => {
+  for (const edge of ["commit", "executor"] as const) {
+    for (const expiry of ["preparation", "authorization", "execution"] as const) {
+      let clock = 0;
+      let launches = 0;
+      const f = await fixture(
+        async () => {
+          launches++;
+          throw new Error("unexpected launch");
+        },
+        { now: () => clock },
+      );
+      const base = descriptor();
+      const d = {
+        ...base,
+        deadlineMs: f.resident["projectedWall"]() + (expiry === "preparation" ? 1_000 : 60_000),
+        limits: {
+          ...base.limits,
+          authorizationMs: expiry === "authorization" ? 1_000 : 10_000,
+          timeoutMs: expiry === "execution" ? 1_000 : 60_000,
+        },
+      };
+      const id = await transfer(f.peer, d);
+      const journal = (f.resident as unknown as { journal: ReviewAgentJournal }).journal;
+      const start = journal.start.bind(journal);
+      const startSpy = spyOn(journal, "start").mockImplementation((...args) => {
+        const result = start(...args);
+        if (edge === "commit") clock = 1_000;
+        return result;
+      });
+      const target = f.resident as unknown as { send: (socket: Socket, message: ReviewAgentMessage) => void };
+      const send = target.send.bind(f.resident);
+      const sendSpy = spyOn(target, "send").mockImplementation((socket, message) => {
+        send(socket, message);
+        if (edge === "executor" && message.type === "start_ack") clock = 1_000;
+      });
+      try {
+        f.peer.send({ version: 1, type: "start", descriptor: d, descriptorDigest: id.descriptorDigest });
+        if (edge === "commit") await f.peer.next("cancel_ack");
+        else await f.peer.next("start_ack");
+        f.peer.send({ version: 1, type: "reconcile", attempts: [id] });
+        const entry = (await f.peer.next("reconcile_ack")).attempts[0]!;
+        expect(entry.state).not.toBe("drained");
+        expect(entry.drainReceipt).toBeUndefined();
+        expect(entry.executionClock).toEqual(journal.executionClock(d.attemptId, id.descriptorDigest)!);
+        expect(journal["sqlite"].query("SELECT * FROM agent_executor_elapsed").all()).toEqual([]);
+        expect(launches).toBe(0);
+        expect(f.peer.socket.destroyed).toBe(false);
+      } finally {
+        startSpy.mockRestore();
+        sendSpy.mockRestore();
+        await f.close();
+      }
+    }
+  }
+});
+
+test.skipIf(process.platform !== "linux")(
+  "post-admission expiry requires the exact native fence to release capacity",
+  async () => {
+    const { acquireNativeFileLock } = await import("../src/runtime/native-child-process.js");
+    const { createAgentReviewExecutor } = await import("../src/runtime/agent-review-execution.js");
+    for (const edge of ["commit", "executor"] as const) {
+      for (const available of [true, false]) {
+        let clock = 0;
+        let launches = 0;
+        const f = await fixture(
+          async () => {
+            launches++;
+            throw new Error("unexpected executor");
+          },
+          { now: () => clock },
+        );
+        const lock = await acquireNativeFileLock(join(f.root, "native.lock"), 0);
+        const backend = createAgentReviewExecutor({
+          runtimeRoot: f.runtimeRoot,
+          agentId: "agent-1",
+          agentDir: join(f.root, "provider"),
+          lockFd: lock.fd,
+        });
+        Object.assign(f.resident.options, {
+          sourceInventory: backend.sourceInventory,
+          prepareSource: async () => {},
+          fenceNoStart: available ? backend.fenceNoStart : () => null,
+        });
+        const d = { ...descriptor(), limits: { ...descriptor().limits, timeoutMs: 1_000 } };
+        const id = sendInventory(f.peer, d);
+        await f.peer.next("source_inventory_ack");
+        await transfer(f.peer, d);
+        const journal = (f.resident as unknown as { journal: ReviewAgentJournal }).journal;
+        const start = journal.start.bind(journal);
+        const startSpy = spyOn(journal, "start").mockImplementation((...args) => {
+          const result = start(...args);
+          if (edge === "commit") clock = 1_000;
+          return result;
+        });
+        const target = f.resident as unknown as { send: (socket: Socket, message: ReviewAgentMessage) => void };
+        const send = target.send.bind(f.resident);
+        const sendSpy = spyOn(target, "send").mockImplementation((socket, message) => {
+          send(socket, message);
+          if (edge === "executor" && message.type === "start_ack") clock = 1_000;
+        });
+        try {
+          f.peer.send({ version: 1, type: "start", descriptor: d, descriptorDigest: id.descriptorDigest });
+          if (edge === "commit") await f.peer.next("cancel_ack");
+          else await f.peer.next("start_ack");
+          f.peer.send({ version: 1, type: "reconcile", attempts: [id] });
+          const entry = (await f.peer.next("reconcile_ack")).attempts[0]!;
+          expect(entry.state).toBe(available ? "drained" : "cancelling");
+          expect(entry.drainReceipt).toEqual(
+            available ? drainReceipt(journal.get(d.attemptId)!, "not_started") : undefined,
+          );
+          expect(entry.executionClock).toEqual(journal.executionClock(d.attemptId, id.descriptorDigest)!);
+          expect(journal.occupied(d.environmentId)).toBe(available ? 0 : 1);
+          expect(backend.recoverNoStartFence(journal.get(d.attemptId)!)).toEqual(
+            available ? entry.drainReceipt! : null,
+          );
+          expect(launches).toBe(0);
+        } finally {
+          startSpy.mockRestore();
+          sendSpy.mockRestore();
+          await f.close();
+          backend.close();
+          lock();
+        }
+      }
+    }
+  },
+);
 
 test("monotonic authorization expires despite attachment, and no timer manufactures drain", async () => {
   let clock = 100;
@@ -4298,6 +5496,7 @@ test.skipIf(process.platform !== "linux")(
     const digest = reviewAttemptDescriptorDigest(d);
     const journal = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
     const original = journal.start(d, 1).attempt;
+    const executionClock = journal.executionClock(d.attemptId, original.descriptorDigest)!;
     journal.close();
     await f.close();
     const lock = await acquireNativeFileLock(join(f.root, "native.lock"), 0);
@@ -4388,6 +5587,7 @@ test.skipIf(process.platform !== "linux")(
         descriptorDigest: digest,
         state: "drained",
         resultDigest: null,
+        executionClock,
         drainReceipt: drainReceipt(original),
       });
       await restarted.close();
@@ -4443,6 +5643,15 @@ test.skipIf(process.platform !== "linux")(
 );
 
 for (const scenario of [
+  "diagnostic-success",
+  "diagnostic-session-failure",
+  "diagnostic-parse-failure",
+  "checkpoint-session-write",
+  "checkpoint-session-fsync",
+  "checkpoint-parse-write",
+  "checkpoint-parse-fsync",
+  "checkpoint-stop-session-write",
+  "checkpoint-stop-session-fsync",
   "operator-stop",
   "sandbox-stop",
   "sandbox-partial-socket",
@@ -4491,15 +5700,30 @@ for (const scenario of [
         transferId: "full",
       });
       const marker = join(f.root, "analysis-barrier");
-      const analysis =
-        scenario === "failure-races-stop"
+      const checkpointScenario = scenario.startsWith("checkpoint-");
+      const operatorStop = scenario === "operator-stop" || scenario.startsWith("checkpoint-stop-");
+      const diagnosticScenario = scenario.startsWith("diagnostic-") || (checkpointScenario && !operatorStop);
+      const diagnosticChild = `
+        import { writeFileSync } from 'node:fs';
+        import { ReviewDiagnosticsObserver } from ${JSON.stringify(fileURLToPath(new URL("../src/runtime/gjc-review-diagnostics.ts", import.meta.url)))};
+        import { sendReviewTerminalAnalysis } from ${JSON.stringify(fileURLToPath(new URL("../src/runtime/review-terminal-handoff.ts", import.meta.url)))};
+        const observer = new ReviewDiagnosticsObserver((snapshot) => writeFileSync(process.env.PARANG_REVIEW_DIAGNOSTIC_PATH, JSON.stringify(snapshot)));
+        observer.finish(${JSON.stringify(scenario === "diagnostic-session-failure" ? "error" : "completed")}, ${scenario !== "diagnostic-session-failure"});
+        if (${scenario !== "diagnostic-session-failure"}) await sendReviewTerminalAnalysis(process.env.PARANG_REVIEW_TERMINAL_SOCKET, ${JSON.stringify(scenario === "diagnostic-parse-failure" ? "{}" : JSON.stringify({ schemaVersion: 1, headSha, baseSha, summary: "Reviewed", findings: [], verification: [], limitations: [], axes: Object.fromEntries(["A1", "A2", "A3", "A4", "A5"].map((axis) => [axis, { coverage: "fixture" }])) }))});
+        process.exit(${scenario === "diagnostic-session-failure" ? 1 : 0});
+      `;
+      const analysis = diagnosticScenario
+        ? diagnosticChild
+        : scenario === "failure-races-stop"
           ? `process.stdout.write('x'.repeat(200000)); setInterval(() => {}, 1000);`
           : scenario === "partial-socket"
             ? `import { writeFileSync } from 'node:fs'; import { createConnection } from 'node:net'; const s = createConnection(process.env.PARANG_REVIEW_TERMINAL_SOCKET); s.on('error', () => {}); s.on('connect', () => s.end(Buffer.from([0, 0]))); s.on('close', () => { writeFileSync(${JSON.stringify(marker)}, 'partial socket received'); }); setInterval(() => {}, 1000);`
-            : `import { writeFileSync, writeSync } from 'node:fs'; ${scenario === "partial-stdout" ? "writeSync(1, 'partial output');" : ""} writeFileSync(${JSON.stringify(marker)}, 'running'); setInterval(() => {}, 1000);`;
+            : `import { writeFileSync, writeSync } from 'node:fs'; ${operatorStop ? `const { ReviewDiagnosticsObserver } = await import(${JSON.stringify(fileURLToPath(new URL("../src/runtime/gjc-review-diagnostics.ts", import.meta.url)))}); const observer = new ReviewDiagnosticsObserver((snapshot) => writeFileSync(process.env.PARANG_REVIEW_DIAGNOSTIC_PATH, JSON.stringify(snapshot))); observer.finish('aborted');` : ""} ${scenario === "partial-stdout" ? "writeSync(1, 'partial output');" : ""} writeFileSync(${JSON.stringify(marker)}, 'running'); setInterval(() => {}, 1000);`;
       const script = `
-      import { mock } from 'bun:test';
+      import { mock, spyOn } from 'bun:test';
+      import * as fs from 'node:fs';
       import { join } from 'node:path';
+      import { createHash } from 'node:crypto';
       import { writeFile, access } from 'node:fs/promises';
       import { createConnection } from 'node:net';
       const options = JSON.parse(process.env.RESIDENT_OPTIONS);
@@ -4530,7 +5754,49 @@ for (const scenario of [
       const lock = await acquireNativeFileLock(join(options.runtimeRoot, 'native.lock'), 0);
       const backend = createAgentReviewExecutor({ runtimeRoot: options.runtimeRoot, agentId: options.agentId,
         agentDir: join(options.runtimeRoot, 'provider'), lockFd: lock.fd });
-      const resident = new ResidentReviewAgent({ ...options, ...backend });
+      const execute = async (input) => {
+        if (!process.env.CHECKPOINT_STAGE) return backend.execute(input);
+        const temporary = join(options.runtimeRoot, 'workspaces', '.review-diagnostics',
+          createHash('sha256').update(input.descriptor.attemptId).digest('hex') + '.json.tmp');
+        const originalOpen = fs.openSync, originalWrite = fs.writeFileSync, originalSync = fs.fsyncSync, originalClose = fs.closeSync;
+        let temporaryFd, targetFd, injected = false;
+        const open = spyOn(fs, 'openSync').mockImplementation((path, flags, mode) => {
+          const fd = originalOpen(path, flags, mode);
+          if (path === temporary) temporaryFd = fd;
+          return fd;
+        });
+        const write = spyOn(fs, 'writeFileSync').mockImplementation((...args) => {
+          if (!injected && args[0] === temporaryFd && typeof args[1] === 'string') {
+            const record = JSON.parse(args[1]);
+            if (record.stage === process.env.CHECKPOINT_STAGE && record.outcome === 'running') {
+              if (process.env.CHECKPOINT_FAILURE === 'write') {
+                originalWrite(args[0], args[1].slice(0, 12));
+                injected = true;
+                originalWrite(process.env.INJECTION_MARKER, 'write');
+                throw new Error('injected checkpoint write failure');
+              }
+              targetFd = args[0];
+            }
+          }
+          return originalWrite(...args);
+        });
+        const sync = spyOn(fs, 'fsyncSync').mockImplementation((fd) => {
+          if (!injected && fd === targetFd) {
+            injected = true;
+            originalWrite(process.env.INJECTION_MARKER, 'fsync');
+            throw new Error('injected checkpoint fsync failure');
+          }
+          return originalSync(fd);
+        });
+        const close = spyOn(fs, 'closeSync').mockImplementation((fd) => {
+          if (fd === temporaryFd) temporaryFd = undefined;
+          if (fd === targetFd) targetFd = undefined;
+          return originalClose(fd);
+        });
+        try { return await backend.execute(input); }
+        finally { close.mockRestore(); sync.mockRestore(); write.mockRestore(); open.mockRestore(); }
+      };
+      const resident = new ResidentReviewAgent({ ...options, ...backend, execute });
       await resident.listen(); console.log('ready');
     `;
       const child = Bun.spawn([process.execPath, "--eval", script], {
@@ -4549,6 +5815,9 @@ for (const scenario of [
           SANDBOX_ERROR: scenario === "sandbox-independent-error" ? "1" : "0",
           BARRIER_PATH: marker,
           RELEASE_PATH: join(f.root, "release"),
+          CHECKPOINT_STAGE: checkpointScenario ? (scenario.includes("-parse-") ? "parse" : "session") : "",
+          CHECKPOINT_FAILURE: scenario.endsWith("-fsync") ? "fsync" : "write",
+          INJECTION_MARKER: join(f.root, "checkpoint-injected"),
         },
       });
       cleanups.push(async () => {
@@ -4567,6 +5836,54 @@ for (const scenario of [
       await peer.next("source_ack", 15_000);
       peer.send({ version: 1, type: "start", descriptor: d, descriptorDigest: identity.descriptorDigest });
       expect((await peer.next("start_ack")).state).toBe("running");
+      if (diagnosticScenario) {
+        const result = await peer.next("result", 15_000);
+        expect(result.result.category).toBe(
+          scenario === "diagnostic-success" || checkpointScenario ? "analysis_completed" : "analysis_process_failed",
+        );
+        const diagnosticPath = join(
+          f.runtimeRoot,
+          "workspaces",
+          ".review-diagnostics",
+          `${sha256Hex(d.attemptId)}.json`,
+        );
+        const diagnostic = JSON.parse(await readFile(diagnosticPath, "utf8"));
+        expect(diagnostic).toMatchObject({
+          stage: scenario === "diagnostic-session-failure" ? "session" : "parse",
+          outcome: scenario === "diagnostic-success" || checkpointScenario ? "completed" : "failed",
+          execution: {
+            stage: "terminal",
+            outcome: scenario === "diagnostic-session-failure" ? "error" : "completed",
+            terminalAssistantAccepted: scenario !== "diagnostic-session-failure",
+          },
+        });
+        if (checkpointScenario) {
+          expect(await readFile(join(f.root, "checkpoint-injected"), "utf8")).toBe(
+            scenario.endsWith("-fsync") ? "fsync" : "write",
+          );
+          expect(await Bun.file(`${diagnosticPath}.tmp`).exists()).toBeFalse();
+          expect(result.result.analysis).toBe(
+            JSON.stringify({
+              schemaVersion: 1,
+              headSha,
+              baseSha,
+              summary: "Reviewed",
+              findings: [],
+              verification: [],
+              limitations: [],
+              axes: Object.fromEntries(["A1", "A2", "A3", "A4", "A5"].map((axis) => [axis, { coverage: "fixture" }])),
+            }),
+          );
+          expect(result.resultDigest).toBe(reviewAgentResultDigest(result.result));
+        }
+        const journal = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
+        try {
+          expect(journal.get(d.attemptId)?.result).toEqual(result.result);
+        } finally {
+          journal.close();
+        }
+        return;
+      }
       const barrierDeadline = performance.now() + 15_000;
       while (!(await Bun.file(marker).exists())) {
         if (performance.now() >= barrierDeadline) throw new Error(`Analysis barrier not reached: ${scenario}`);
@@ -4607,7 +5924,7 @@ for (const scenario of [
         await peer.next("cancel_ack");
         if (scenario === "failure-races-stop" || scenario.startsWith("sandbox-"))
           await writeFile(join(f.root, "release"), "continue");
-        if (scenario !== "operator-stop" && scenario !== "sandbox-stop") {
+        if (!operatorStop && scenario !== "sandbox-stop") {
           observedResult = await peer.next("result");
           expect(observedResult.result.category).not.toBe("analysis_completed");
         }
@@ -4646,12 +5963,40 @@ for (const scenario of [
         agentIncarnation: "boot-1",
         evidence: "supervisor_drained",
       });
-      if (scenario === "operator-stop" || scenario === "sandbox-stop") {
+      if (operatorStop || scenario === "sandbox-stop") {
         expect(entry.resultDigest).toBeNull();
         expect(entry.admissionReceipt).toMatchObject({ decision: "admitted", closedNoResult: true });
       } else {
         expect(entry.resultDigest).not.toBeNull();
         expect(entry.admissionReceipt?.closedNoResult).toBe(false);
+      }
+      if (operatorStop) {
+        const diagnosticPath = join(
+          f.runtimeRoot,
+          "workspaces",
+          ".review-diagnostics",
+          `${sha256Hex(d.attemptId)}.json`,
+        );
+        const diagnostic = JSON.parse(await readFile(diagnosticPath, "utf8"));
+        expect(diagnostic).toMatchObject({
+          stage: "session",
+          outcome: "cancelled",
+          execution: { stage: "terminal", outcome: "aborted", terminalAssistantAccepted: false },
+        });
+        if (checkpointScenario) {
+          expect(await readFile(join(f.root, "checkpoint-injected"), "utf8")).toBe(
+            scenario.endsWith("-fsync") ? "fsync" : "write",
+          );
+          expect(await Bun.file(`${diagnosticPath}.tmp`).exists()).toBeFalse();
+          const journal = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
+          try {
+            expect(journal.get(d.attemptId)?.state).toBe("drained");
+            expect(journal.get(d.attemptId)?.result).toBeNull();
+          } finally {
+            journal.close();
+          }
+          expect(connected.messages.some((message) => message.type === "result")).toBeFalse();
+        }
       }
       const ledger = new Database(join(f.runtimeRoot, "supervisors.sqlite"), { readonly: true });
       try {
@@ -4753,6 +6098,225 @@ test.skipIf(process.platform !== "linux")(
       lock();
     }
   },
+);
+
+test.skipIf(process.platform !== "linux")(
+  "direct backend prepares exact local evidence, replays, rejects another host, and discards custody",
+  async () => {
+    const { acquireNativeFileLock } = await import("../src/runtime/native-child-process.js");
+    const { createAgentReviewExecutor } = await import("../src/runtime/agent-review-execution.js");
+    const { verifyReviewObjectGraph } = await import("../src/runtime/review-object-transfer.js");
+    const f = await fixture(async () => {
+      throw new Error("unused");
+    });
+    await f.close();
+    const source = join(f.root, "source");
+    const bin = join(f.root, "bin");
+    const home = join(f.root, "home");
+    await mkdir(source);
+    await mkdir(bin);
+    await mkdir(home);
+    const git = async (...args: string[]) => {
+      const child = Bun.spawn(["/usr/bin/git", ...args], {
+        cwd: source,
+        env: { PATH: "/usr/bin:/bin", HOME: home, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, code] = await Promise.all([
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+        child.exited,
+      ]);
+      if (code !== 0) throw new Error(`fixture git failed: ${stderr}`);
+      return stdout.trim();
+    };
+    await git("init", "--quiet");
+    await git("config", "user.name", "Fixture");
+    await git("config", "user.email", "fixture@example.invalid");
+    await writeFile(join(source, "file"), "common\n");
+    await git("add", "file");
+    await git("commit", "--quiet", "-m", "common");
+    const mergeBaseSha = await git("rev-parse", "HEAD");
+    await writeFile(join(source, "file"), "head\n");
+    await git("commit", "--quiet", "-am", "head");
+    const headSha = await git("rev-parse", "HEAD");
+    await git("checkout", "--quiet", "--detach", mergeBaseSha);
+    await writeFile(join(source, "base"), "base\n");
+    await git("add", "base");
+    await git("commit", "--quiet", "-m", "base");
+    const baseSha = await git("rev-parse", "HEAD");
+    const d: ReviewAttemptDescriptor = {
+      ...descriptor(),
+      headSha,
+      baseSha,
+      sourceIdentity: {
+        host: "github.example",
+        owner: "acme",
+        name: "widgets",
+        repositoryNodeId: "R_fixture123",
+        pullRequestNumber: 23,
+        headSha,
+        baseSha,
+      },
+    };
+    const metadata = JSON.stringify({
+      number: 23,
+      state: "open",
+      head: { sha: headSha },
+      base: { sha: baseSha, ref: "main", repo: { full_name: "acme/widgets", node_id: "R_fixture123" } },
+    });
+    const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+    const ghLog = join(f.root, "gh.log");
+    const fetchLog = join(f.root, "fetch.log");
+    await writeFile(ghLog, "");
+    await writeFile(fetchLog, "");
+    await writeFile(
+      join(bin, "gh"),
+      `#!/bin/sh\n[ "$*" = 'api repos/acme/widgets/pulls/23 --method GET --hostname github.example' ] || exit 1\nprintf 'metadata\\n' >> ${quote(ghLog)}\nprintf '%s\\n' ${quote(metadata)}\n`,
+      { mode: 0o700 },
+    );
+    await writeFile(
+      join(bin, "git"),
+      `#!/bin/sh\ngitdir=\nfetch=\nurl=\nfor arg do\n  case "$arg" in\n    --git-dir=*) gitdir="\${arg#--git-dir=}" ;;\n    fetch) fetch=1 ;;\n    https://*) url="$arg" ;;\n  esac\ndone\nif [ -n "$fetch" ]; then\n  [ "$url" = 'https://github.example/acme/widgets.git' ] && [ -n "$gitdir" ] || exit 1\n  printf 'fetch\\n' >> ${quote(fetchLog)}\n  exec /bin/cp -R ${quote(join(source, ".git", "objects"))}/. "$gitdir/objects/"\nfi\n[ -z "$url" ] || exit 1\nexec /usr/bin/git "$@"\n`,
+      { mode: 0o700 },
+    );
+    const lock = await acquireNativeFileLock(join(f.root, "native.lock"), 0);
+    const options = {
+      runtimeRoot: f.runtimeRoot,
+      agentId: "agent-1",
+      agentDir: join(f.root, "provider"),
+      lockFd: lock.fd,
+      approvedSourceHost: "github.example",
+      environment: { PATH: `${bin}:/usr/bin:/bin`, HOME: home },
+    };
+    let backend = createAgentReviewExecutor(options);
+    const signal = new AbortController().signal;
+    const evidenceDir = join(f.runtimeRoot, "evidence", d.attemptId);
+    const bundlePath = join(f.root, "never-created.bundle");
+    // The native helper resolves executables on its inherited service PATH.
+    const originalPath = process.env.PATH;
+    try {
+      process.env.PATH = `${bin}:/usr/bin:/bin`;
+      await backend.prepareDirectSource(d, signal);
+      expect(await verifyReviewObjectGraph({ gitDir: join(evidenceDir, "repository.git"), headSha, baseSha })).toEqual({
+        headSha,
+        baseSha,
+        mergeBaseSha,
+      });
+      const firstFetches = await readFile(fetchLog, "utf8");
+      const firstMetadata = await readFile(ghLog, "utf8");
+      expect(firstFetches).toBe("fetch\n");
+      expect(firstMetadata).toBe("metadata\nmetadata\n");
+      await backend.prepareDirectSource(d, signal);
+      expect(await readFile(fetchLog, "utf8")).toBe(firstFetches);
+      expect(await readFile(ghLog, "utf8")).toBe(firstMetadata);
+      const otherHost: ReviewAttemptDescriptor = {
+        ...d,
+        attemptId: "other-host",
+        pullRequestUrl: "https://other.example/acme/widgets/pull/23",
+        sourceIdentity: { ...d.sourceIdentity!, host: "other.example" },
+      };
+      await expect(backend.prepareDirectSource(otherHost, signal)).rejects.toThrow();
+      expect(await readFile(fetchLog, "utf8")).toBe(firstFetches);
+      expect(await readFile(ghLog, "utf8")).toBe(firstMetadata);
+      await expect(backend.sourceInventory(d, signal)).rejects.toThrow();
+      await expect(backend.prepareSource(d, bundlePath, signal)).rejects.toThrow();
+      await expect(lstat(bundlePath)).rejects.toThrow();
+      await expect(lstat(join(f.runtimeRoot, "evidence", otherHost.attemptId))).rejects.toThrow();
+      const ledger = new Database(join(f.runtimeRoot, "supervisors.sqlite"), { readonly: true });
+      try {
+        expect(
+          ledger
+            .query(
+              "SELECT count(*) AS count FROM controller_worktree_executions_v1 WHERE attempt_id=? AND state='DRAINED'",
+            )
+            .get(d.attemptId),
+        ).not.toEqual({ count: 0 });
+        expect(
+          ledger
+            .query(
+              "SELECT count(*) AS count FROM controller_worktree_executions_v1 WHERE attempt_id=? AND state NOT IN ('DRAINED','NOT_STARTED')",
+            )
+            .get(d.attemptId),
+        ).toEqual({ count: 0 });
+      } finally {
+        ledger.close();
+      }
+      expect(backend.supervisorAlive(d.attemptId, reviewAttemptDescriptorDigest(d), d.agentIncarnation)).toBe(false);
+      backend.close();
+      backend = createAgentReviewExecutor(options);
+      const custody = new Database(join(f.runtimeRoot, "supervisors.sqlite"));
+      try {
+        const before = { ...d, attemptId: "reserved-before-command" };
+        const beforeDir = join(f.runtimeRoot, "evidence", before.attemptId);
+        const digest = reviewAttemptDescriptorDigest(before);
+        const journal = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
+        try {
+          const attempt = journal.prepare(before, 1, options.agentId).attempt;
+          custody
+            .query("INSERT INTO agent_execution_owners VALUES (?,?,?,?,?)")
+            .run(before.attemptId, before.environmentId, options.agentId, before.agentIncarnation, digest);
+          expect(backend.fenceRecoveredPreparation(attempt, "new-incarnation")).toBeNull();
+          const nonce = crypto.randomUUID();
+          await mkdir(beforeDir, { mode: 0o700 });
+          await writeFile(join(beforeDir, ".direct-owner"), nonce, { mode: 0o600 });
+          custody
+            .query("INSERT INTO agent_direct_evidence(attempt_id,nonce) VALUES (?,?)")
+            .run(before.attemptId, nonce);
+          await expect(backend.discardPreparedSource(before)).rejects.toThrow("supervisor custody");
+          expect(backend.fenceRecoveredPreparation(attempt, "new-incarnation")?.evidence).toBe("not_started");
+          const stat = await lstat(beforeDir, { bigint: true });
+          custody
+            .query("UPDATE agent_direct_evidence SET release_identity=? WHERE attempt_id=?")
+            .run(`${stat.dev}:${stat.ino}:${stat.birthtimeNs}`, before.attemptId);
+          const quarantine = join(f.runtimeRoot, "evidence", `.discard-${nonce}`);
+          await rename(beforeDir, quarantine);
+          await rm(join(quarantine, ".direct-owner"));
+          await writeFile(beforeDir, "new");
+          backend.close();
+          backend = createAgentReviewExecutor(options);
+          await backend.discardPreparedSource(before);
+          await expect(lstat(quarantine)).rejects.toThrow();
+          expect(await readFile(beforeDir, "utf8")).toBe("new");
+          await rm(beforeDir);
+          // Restore the persisted state immediately after unlink and before finalization.
+          custody
+            .query("INSERT INTO agent_direct_evidence(attempt_id,nonce,release_identity) VALUES (?,?,?)")
+            .run(before.attemptId, nonce, `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`);
+          backend.close();
+          backend = createAgentReviewExecutor(options);
+          await backend.discardPreparedSource(before);
+          expect(
+            custody.query("SELECT nonce FROM agent_direct_evidence WHERE attempt_id=?").get(before.attemptId),
+          ).toBeNull();
+        } finally {
+          journal.close();
+        }
+        custody.query("INSERT INTO controller_worktree_executions_v1 VALUES ('pending',?,'OPEN')").run(d.attemptId);
+        await expect(backend.discardPreparedSource(d)).rejects.toThrow("supervisor custody");
+        expect((await lstat(evidenceDir)).isDirectory()).toBeTrue();
+        custody.exec("UPDATE controller_worktree_executions_v1 SET state='DRAINED' WHERE id='pending'");
+      } finally {
+        custody.close();
+      }
+      await expect(backend.discardPreparedSource({ ...d, jobId: "other" })).rejects.toThrow();
+      const discard = backend.discardPreparedSource(d);
+      await expect(backend.execute({ descriptor: d, bundlePath, signal })).rejects.toThrow();
+      await discard;
+      await expect(lstat(evidenceDir)).rejects.toThrow();
+      await mkdir(evidenceDir, { mode: 0o700 });
+      await writeFile(join(evidenceDir, "foreign"), "untouched");
+      await expect(backend.discardPreparedSource(d)).rejects.toThrow();
+      expect(await readFile(join(evidenceDir, "foreign"), "utf8")).toBe("untouched");
+    } finally {
+      if (originalPath === undefined) delete process.env.PATH;
+      else process.env.PATH = originalPath;
+      backend.close();
+      lock();
+    }
+  },
+  30_000,
 );
 
 test.skipIf(process.platform !== "linux")(

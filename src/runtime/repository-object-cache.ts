@@ -8,6 +8,7 @@ import {
   linkReviewObjectFiles,
   type ReviewObjectGraph,
   runReviewObjectGit,
+  validateReviewObjectId,
   validateReviewTransferId,
   verifyReviewObjectGraph,
 } from "./review-object-transfer.js";
@@ -304,7 +305,7 @@ interface RepositoryEvidenceLocation {
 
 /**
  * Retain an immutable bare snapshot under controller custody. Both attempt refs
- * and the independent hard-linked repository survive gc; the snapshot also
+ * and the independent object copies survive gc; the snapshot also
  * survives loss of the entire cache. Fetch first, then retain before dispatch.
  */
 export async function retainRepositoryEvidence(
@@ -316,9 +317,16 @@ export async function retainRepositoryEvidence(
     },
 ): Promise<RetainedRepositoryEvidence> {
   validateReviewTransferId(input.attemptId);
+  validateReviewObjectId(input.headSha);
+  validateReviewObjectId(input.baseSha);
+  if (input.headSha.length !== input.baseSha.length) throw new TypeError("Mixed Git object formats are forbidden");
   const { cache, lock } = await cachePaths(input);
   preparationStage(input, "retain_lock_wait");
-  const release = await lockCache(lock, preparationLockTimeout(input), input.signal);
+  let release: ((unresolvedDrain?: boolean) => void) | undefined = await lockCache(
+    lock,
+    preparationLockTimeout(input),
+    input.signal,
+  );
   const runGit = (gitDir: string, args: readonly string[], signal?: AbortSignal): Promise<string> =>
     input.git === undefined ? runReviewObjectGit(gitDir, ...args) : input.git(gitDir, args, signal);
   const git: RepositoryCacheGit = async (gitDir, ...args) => {
@@ -328,15 +336,14 @@ export async function retainRepositoryEvidence(
     return output;
   };
   let staging: string | undefined;
+  let generationId: string | undefined;
   let pinned = false;
   let unresolvedDrain = false;
   try {
     preparationStage(input, "retain_lock_acquired");
     if (!(await isMarkedCache(cache))) throw new Error("Repository cache has no parang marker");
     preparationStage(input, "verify_pin");
-    const graph = await verifyReviewObjectGraph({ ...input, gitDir: cache, git });
     const generationPath = join(cache, cacheGenerationName);
-    let generationId: string;
     try {
       generationId = (await readFile(generationPath, "utf8")).trim();
     } catch (error) {
@@ -353,24 +360,29 @@ export async function retainRepositoryEvidence(
     assertPreparationCurrent(input);
     await mkdir(gitDir, { mode: 0o700 });
     staging = gitDir;
-    const pins = await ensureReviewObjectRoot(join(cache, evidencePinsDirectoryName));
-    const pin = join(pins, input.attemptId);
-    await writeFile(pin, `${generationId}\n`, { flag: "wx", mode: 0o600 });
-    pinned = true;
-    await git(cache, "update-ref", `refs/parang/attempts/${input.attemptId}/head`, graph.headSha);
-    await git(cache, "update-ref", `refs/parang/attempts/${input.attemptId}/base`, graph.baseSha);
     await git(
       gitDir,
       "init",
       "--bare",
       "--quiet",
-      `--object-format=${graph.headSha.length === 64 ? "sha256" : "sha1"}`,
+      `--object-format=${input.headSha.length === 64 ? "sha256" : "sha1"}`,
       gitDir,
     );
-    await linkReviewObjectFiles(cache, gitDir, git, input.signal);
-    await git(gitDir, "update-ref", "refs/parang/head", graph.headSha);
-    await git(gitDir, "update-ref", "refs/parang/base", graph.baseSha);
-    await verifyReviewObjectGraph({ ...input, gitDir, git });
+    // Validate cache isolation before modifying refs. The lock prevents GC while copying.
+    await linkReviewObjectFiles(cache, gitDir, git, input.signal, "copy");
+    const pins = await ensureReviewObjectRoot(join(cache, evidencePinsDirectoryName));
+    const pin = join(pins, input.attemptId);
+    await writeFile(pin, `${generationId}\n`, { flag: "wx", mode: 0o600 });
+    pinned = true;
+    await git(cache, "update-ref", `refs/parang/attempts/${input.attemptId}/head`, input.headSha);
+    await git(cache, "update-ref", `refs/parang/attempts/${input.attemptId}/base`, input.baseSha);
+    await git(gitDir, "update-ref", "refs/parang/head", input.headSha);
+    await git(gitDir, "update-ref", "refs/parang/base", input.baseSha);
+    // The pinned cache generation and independent snapshot are now stable.
+    // Full graph verification must not hold up another cache preparation.
+    release();
+    release = undefined;
+    const graph = await verifyReviewObjectGraph({ ...input, gitDir, git });
     assertPreparationCurrent(input);
     const evidence = { attemptId: input.attemptId, generationId, gitDir, graph };
     await writeFile(
@@ -388,11 +400,20 @@ export async function retainRepositoryEvidence(
     unresolvedDrain = isReviewObjectDrainUnresolved(error);
     if (unresolvedDrain) throw error;
     try {
-      // Roll back under the lock, after the cancelled command has drained.
+      // Roll back only our generation, under the lock and after the command
+      // has drained. The cache may have been replaced while verification ran.
       if (pinned) {
-        await runGit(cache, ["update-ref", "-d", `refs/parang/attempts/${input.attemptId}/head`]);
-        await runGit(cache, ["update-ref", "-d", `refs/parang/attempts/${input.attemptId}/base`]);
-        await rm(join(cache, evidencePinsDirectoryName, input.attemptId));
+        if (release === undefined) release = await lockCache(lock, lockTimeoutMs);
+        const currentGeneration = await readFile(join(cache, cacheGenerationName), "utf8").catch((failure: unknown) => {
+          if (isMissing(failure) || (failure instanceof Error && "code" in failure && failure.code === "ENOTDIR"))
+            return undefined;
+          throw failure;
+        });
+        if (currentGeneration?.trim() === generationId) {
+          await runGit(cache, ["update-ref", "-d", `refs/parang/attempts/${input.attemptId}/head`]);
+          await runGit(cache, ["update-ref", "-d", `refs/parang/attempts/${input.attemptId}/base`]);
+          await rm(join(cache, evidencePinsDirectoryName, input.attemptId), { force: true });
+        }
       }
       if (staging !== undefined) await rm(staging, { recursive: true, force: true });
     } catch (cleanupError) {
@@ -401,7 +422,7 @@ export async function retainRepositoryEvidence(
     }
     throw error;
   } finally {
-    release(unresolvedDrain);
+    release?.(unresolvedDrain);
   }
 }
 
