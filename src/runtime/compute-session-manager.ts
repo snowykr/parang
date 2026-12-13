@@ -1371,7 +1371,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         this.awaitingDrainInventory.delete(remote.attemptId);
         if (recoveredClock && completed && remote.resultDigest) {
           completed.terminalResultDigest = remote.resultDigest;
-          this.adoptExecutionClock(completed, remote.executionClock);
+          this.adoptExecutionClock(session, completed, remote.executionClock, "drained");
         }
         if (remote.resultDigest !== null) {
           if (!completed?.executionExpired && !receipt && !this.validationTask(reservation))
@@ -1454,8 +1454,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           continue;
         }
         if (task) {
-          this.adoptExecutionClock(task, remote.executionClock);
-          this.tracePhase(session, task, "running");
+          this.adoptExecutionClock(session, task, remote.executionClock, "running");
           delete task.disconnectedAt;
         }
       } else reconciled = false;
@@ -1806,8 +1805,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         descriptorDigest: message.descriptorDigest,
       })
     ) {
-      this.adoptExecutionClock(task, message.executionClock);
-      this.tracePhase(session, task, "running");
+      this.adoptExecutionClock(session, task, message.executionClock, "running");
       delete task.disconnectedAt;
     }
     if (message.type === "heartbeat" && message.agentIncarnation === session.hello.agentIncarnation) {
@@ -2424,6 +2422,15 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         );
         const [, accepted] = await Promise.all([channel.send({ ...identity, type: "source_end" }, signal), acceptance]);
         if (accepted.type === "source_ack") break;
+        if (accepted.type === "source_retry")
+          this.options.logAttemptEvent?.("compute_attempt_source_retry", {
+            attemptId: task.input.attemptId,
+            environmentId: task.input.environmentId,
+            attachment: session.attachment,
+            transferOrdinal: task.transferOrdinal,
+            retryCategory: accepted.reason,
+            preparationRemainingMs: Math.max(0, this.remainingMs(task)),
+          });
         if (transfer === 1) throw new Error("Cold source graph acceptance failed");
       }
       if (!this.hasDispatchAuthority(session, channel, task)) return;
@@ -2504,8 +2511,17 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     task.reject(new RemoteReviewEnvironmentError("Remote execution deadline expired"));
     void this.cancel(task.input.attemptId, "deadline", { local: true }).catch(() => {});
   }
-  private adoptExecutionClock(task: Attempt, clock: ReviewExecutionClock | undefined): void {
-    if (!clock || task.executionClock || task.settled) return;
+  private adoptExecutionClock(
+    session: Session,
+    task: Attempt,
+    clock: ReviewExecutionClock | undefined,
+    state: "running" | "drained",
+  ): void {
+    if (task.settled) return;
+    // Replaying a buffered terminal result can retire the task synchronously.
+    // Log admission first; a drained snapshot is not a live executor.
+    if (state === "running" || (clock && !task.executionClock)) this.tracePhase(session, task, "running", state);
+    if (!clock || task.executionClock) return;
     task.executionClock = clock;
     task.input.onExecutionAdmitted?.(this.remainingMs(task));
     const pending = task.pendingResult;
@@ -2529,7 +2545,12 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     // resolves. The local task alone no longer permits a start frame.
     return reservation?.state === "DISPATCHING" && this.validationTask(reservation) === task;
   }
-  private tracePhase(session: Session, task: Attempt, phase: NonNullable<Attempt["phase"]>): void {
+  private tracePhase(
+    session: Session,
+    task: Attempt,
+    phase: NonNullable<Attempt["phase"]>,
+    executorState?: "running" | "drained",
+  ): void {
     // Inventory is also an operation boundary on same-attachment replay.
     if (phase !== "inventory" && task.phase === phase && task.phaseAttachment === session.attachment) return;
     const now = this.monotonicNow();
@@ -2546,6 +2567,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       phase,
       previousPhase,
       previousPhaseMs,
+      executorState,
       elapsedMs: now - task.firstInventoryAt,
       transferOrdinal: task.transferOrdinal,
       retryCategory: task.transferOrdinal === 2 ? "cold_required" : undefined,
