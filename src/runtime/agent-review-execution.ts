@@ -744,6 +744,10 @@ export function createAgentReviewExecutor(options: {
           environment: cleanEnvironment,
         });
         let analysis: string | undefined;
+        // Operator-only checkpoints must not change execution or cancellation.
+        try {
+          diagnostics.stage("session");
+        } catch {}
         analysisStarted = true;
         await runGjcReviewSession({
           runner,
@@ -794,6 +798,9 @@ export function createAgentReviewExecutor(options: {
         });
         if (analysis === undefined || Buffer.byteLength(analysis) > descriptor.limits.outputBytes)
           throw new GjcReviewSessionExitError("Analysis exceeded admitted output budget or terminal payload missing");
+        try {
+          diagnostics.stage("parse");
+        } catch {}
         const parsed = parseNativeReviewAnalysis(analysis, descriptor.headSha, descriptor.baseSha);
         result = {
           category: "analysis_completed",

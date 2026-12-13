@@ -4443,6 +4443,9 @@ test.skipIf(process.platform !== "linux")(
 );
 
 for (const scenario of [
+  "diagnostic-success",
+  "diagnostic-session-failure",
+  "diagnostic-parse-failure",
   "operator-stop",
   "sandbox-stop",
   "sandbox-partial-socket",
@@ -4491,12 +4494,23 @@ for (const scenario of [
         transferId: "full",
       });
       const marker = join(f.root, "analysis-barrier");
-      const analysis =
-        scenario === "failure-races-stop"
+      const diagnosticScenario = scenario.startsWith("diagnostic-");
+      const diagnosticChild = `
+        import { writeFileSync } from 'node:fs';
+        import { ReviewDiagnosticsObserver } from ${JSON.stringify(fileURLToPath(new URL("../src/runtime/gjc-review-diagnostics.ts", import.meta.url)))};
+        import { sendReviewTerminalAnalysis } from ${JSON.stringify(fileURLToPath(new URL("../src/runtime/review-terminal-handoff.ts", import.meta.url)))};
+        const observer = new ReviewDiagnosticsObserver((snapshot) => writeFileSync(process.env.PARANG_REVIEW_DIAGNOSTIC_PATH, JSON.stringify(snapshot)));
+        observer.finish(${JSON.stringify(scenario === "diagnostic-session-failure" ? "error" : "completed")}, ${scenario !== "diagnostic-session-failure"});
+        if (${scenario !== "diagnostic-session-failure"}) await sendReviewTerminalAnalysis(process.env.PARANG_REVIEW_TERMINAL_SOCKET, ${JSON.stringify(scenario === "diagnostic-parse-failure" ? "{}" : JSON.stringify({ schemaVersion: 1, headSha, baseSha, summary: "Reviewed", findings: [], verification: [], limitations: [], axes: Object.fromEntries(["A1", "A2", "A3", "A4", "A5"].map((axis) => [axis, { coverage: "fixture" }])) }))});
+        process.exit(${scenario === "diagnostic-session-failure" ? 1 : 0});
+      `;
+      const analysis = diagnosticScenario
+        ? diagnosticChild
+        : scenario === "failure-races-stop"
           ? `process.stdout.write('x'.repeat(200000)); setInterval(() => {}, 1000);`
           : scenario === "partial-socket"
             ? `import { writeFileSync } from 'node:fs'; import { createConnection } from 'node:net'; const s = createConnection(process.env.PARANG_REVIEW_TERMINAL_SOCKET); s.on('error', () => {}); s.on('connect', () => s.end(Buffer.from([0, 0]))); s.on('close', () => { writeFileSync(${JSON.stringify(marker)}, 'partial socket received'); }); setInterval(() => {}, 1000);`
-            : `import { writeFileSync, writeSync } from 'node:fs'; ${scenario === "partial-stdout" ? "writeSync(1, 'partial output');" : ""} writeFileSync(${JSON.stringify(marker)}, 'running'); setInterval(() => {}, 1000);`;
+            : `import { writeFileSync, writeSync } from 'node:fs'; ${scenario === "operator-stop" ? `const { ReviewDiagnosticsObserver } = await import(${JSON.stringify(fileURLToPath(new URL("../src/runtime/gjc-review-diagnostics.ts", import.meta.url)))}); const observer = new ReviewDiagnosticsObserver((snapshot) => writeFileSync(process.env.PARANG_REVIEW_DIAGNOSTIC_PATH, JSON.stringify(snapshot))); observer.finish('aborted');` : ""} ${scenario === "partial-stdout" ? "writeSync(1, 'partial output');" : ""} writeFileSync(${JSON.stringify(marker)}, 'running'); setInterval(() => {}, 1000);`;
       const script = `
       import { mock } from 'bun:test';
       import { join } from 'node:path';
@@ -4567,6 +4581,35 @@ for (const scenario of [
       await peer.next("source_ack", 15_000);
       peer.send({ version: 1, type: "start", descriptor: d, descriptorDigest: identity.descriptorDigest });
       expect((await peer.next("start_ack")).state).toBe("running");
+      if (diagnosticScenario) {
+        const result = await peer.next("result", 15_000);
+        expect(result.result.category).toBe(
+          scenario === "diagnostic-success" ? "analysis_completed" : "analysis_process_failed",
+        );
+        const diagnosticPath = join(
+          f.runtimeRoot,
+          "workspaces",
+          ".review-diagnostics",
+          `${sha256Hex(d.attemptId)}.json`,
+        );
+        const diagnostic = JSON.parse(await readFile(diagnosticPath, "utf8"));
+        expect(diagnostic).toMatchObject({
+          stage: scenario === "diagnostic-session-failure" ? "session" : "parse",
+          outcome: scenario === "diagnostic-success" ? "completed" : "failed",
+          execution: {
+            stage: "terminal",
+            outcome: scenario === "diagnostic-session-failure" ? "error" : "completed",
+            terminalAssistantAccepted: scenario !== "diagnostic-session-failure",
+          },
+        });
+        const journal = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
+        try {
+          expect(journal.get(d.attemptId)?.result).toEqual(result.result);
+        } finally {
+          journal.close();
+        }
+        return;
+      }
       const barrierDeadline = performance.now() + 15_000;
       while (!(await Bun.file(marker).exists())) {
         if (performance.now() >= barrierDeadline) throw new Error(`Analysis barrier not reached: ${scenario}`);
@@ -4652,6 +4695,20 @@ for (const scenario of [
       } else {
         expect(entry.resultDigest).not.toBeNull();
         expect(entry.admissionReceipt?.closedNoResult).toBe(false);
+      }
+      if (scenario === "operator-stop") {
+        const diagnosticPath = join(
+          f.runtimeRoot,
+          "workspaces",
+          ".review-diagnostics",
+          `${sha256Hex(d.attemptId)}.json`,
+        );
+        const diagnostic = JSON.parse(await readFile(diagnosticPath, "utf8"));
+        expect(diagnostic).toMatchObject({
+          stage: "session",
+          outcome: "cancelled",
+          execution: { stage: "terminal", outcome: "aborted", terminalAssistantAccepted: false },
+        });
       }
       const ledger = new Database(join(f.runtimeRoot, "supervisors.sqlite"), { readonly: true });
       try {
