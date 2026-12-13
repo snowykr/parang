@@ -76,12 +76,12 @@ test("SSH probe requests return their generation and reject stale revisions", as
       id: row.id,
       expectedRevision: row.revision,
     });
-    expect(first).toEqual({ status: "requested", probeGeneration: 1 });
+    expect(first).toEqual({ status: "requested", probeGeneration: 1, probeRevision: row.revision });
     const second = await executeEnvironmentOperation(controls, "env.retry", {
       id: row.id,
       expectedRevision: row.revision,
     });
-    expect(second).toEqual({ status: "requested", probeGeneration: 2 });
+    expect(second).toEqual({ status: "requested", probeGeneration: 2, probeRevision: row.revision });
     await expect(
       executeEnvironmentOperation(controls, "env.test", { id: row.id, expectedRevision: row.revision + 1 }),
     ).rejects.toMatchObject({ code: "CONFLICT" });

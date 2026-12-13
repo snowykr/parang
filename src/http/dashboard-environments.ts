@@ -354,6 +354,7 @@ const environmentResponses={
 async function environmentMutation(value,id,feedback,apply){
   if(environmentPending.has(id))return;
   environmentPending.add(id);environmentReloads.delete(id);environmentSequence++;
+  let ownsPending=true;
   const record=environmentCards.get(id);
   record?.syncAdmission();
   const [expected,saved]=environmentResponses[value.action];
@@ -369,7 +370,7 @@ async function environmentMutation(value,id,feedback,apply){
       const returnsWorker=['update','confirm-local','approve-host-key'].includes(value.action);
       const isProbe=value.action==='test'||value.action==='retry';
       if(result?.status!==expected||(returnsWorker&&result.environment?.id!==id)||
-          (isProbe&&(!Number.isSafeInteger(result.probeGeneration)||result.probeGeneration<1))){
+          (isProbe&&(!Number.isSafeInteger(result.probeGeneration)||result.probeGeneration<1||result.probeRevision!==value.expectedRevision))){
         throw new Error('Worker action was not confirmed. Reload saved settings before retrying.');
       }
     }catch(error){
@@ -393,8 +394,11 @@ async function environmentMutation(value,id,feedback,apply){
     }
     // Invalidate reads started before the acknowledgement. The drain banner lives in Overview status.
     if(updatesAdmission)void refreshWorkerActivity();
+    if(value.action==='test'||value.action==='retry'){
+      environmentPending.delete(id);ownsPending=false;record?.syncAdmission();
+    }
     await refreshEnvironments(true,id);
-  }finally{environmentPending.delete(id);record?.syncAdmission();}
+  }finally{if(ownsPending){environmentPending.delete(id);record?.syncAdmission();}}
 }
 function discardEnvironmentCard(id,card){
   if(card.contains(document.activeElement))$('refresh-environments').focus({preventScroll:true});
@@ -687,6 +691,7 @@ function renderEnvironment(row,hold){
     availability(admission,!live||hasStaleSettings()||environmentPending.has(row.id)||environmentDirty.has(row.id));
   }
   function updateStatus(current){
+    reconcileProbe(current);
     if(live&&live.revision!==current.revision)showRequeueCount(null);
     live=current;
     if(titleLabel.textContent!==live.label){
@@ -719,8 +724,8 @@ function renderEnvironment(row,hold){
     environmentMessage(staleSettings,stale?'Saved settings changed. Reload saved settings before taking worker actions.':'');
     availability(save,stale);
     if(approve){
-      availability(testConnection,stale||!!trackedProbe);
-      availability(retry,stale||!!trackedProbe);
+      availability(testConnection,stale||trackedProbe?.pending===true);
+      availability(retry,stale||trackedProbe?.pending===true);
       availability(approve,stale||!live.hostKeyCandidate,!live.hostKeyCandidate);
       availability(remove,stale||occupied()>0);
     }
@@ -748,7 +753,7 @@ function renderEnvironment(row,hold){
     if(resume&&!localConfirmation)availability(resume,false,!resume.checked,resumeLabel);
   };
   function mutate(action,extra,apply){
-    if(!live||hasStaleSettings()||((action==='test'||action==='retry')&&trackedProbe))return;
+    if(!live||hasStaleSettings()||((action==='test'||action==='retry')&&trackedProbe?.pending))return;
     return environmentMutation({action,id:row.id,expectedRevision:row.revision,...extra},row.id,feedback,result=>{
       if(!live)return;
       if(result.environment?.id===row.id){
@@ -862,11 +867,14 @@ function renderEnvironment(row,hold){
     if(trackedProbe){
       const probe=current.probe;
       if(current.revision!==trackedProbe.revision||(probe&&probe.generation>trackedProbe.generation)){
-        trackedProbe=null;
-        environmentMessage(feedback,'Connection request superseded by newer settings or another request.',true);
-      }else if(probe&&probe.generation===trackedProbe.generation&&probe.kind===trackedProbe.kind&&probe.state!=='pending'){
-        const kind=trackedProbe.kind;trackedProbe=null;
-        environmentMessage(feedback,'Connection '+(kind==='test'?'test':'retry')+' '+(probe.state==='succeeded'?'succeeded.':'failed.'),probe.state==='failed');
+        const owned=feedback.textContent===trackedProbe.message;
+        const pending=trackedProbe.pending;trackedProbe=null;
+        if(owned)environmentMessage(feedback,pending?'Connection request superseded by newer settings or another request.':'',pending);
+      }else if(trackedProbe.pending&&probe&&probe.generation===trackedProbe.generation&&probe.kind===trackedProbe.kind&&probe.state!=='pending'){
+        const owned=feedback.textContent===trackedProbe.message;
+        trackedProbe.pending=false;
+        trackedProbe.message='Connection '+(trackedProbe.kind==='test'?'test':'retry')+' '+(probe.state==='succeeded'?'succeeded.':'failed.');
+        if(owned)environmentMessage(feedback,trackedProbe.message,probe.state==='failed');
       }
     }
   }
@@ -896,8 +904,9 @@ function renderEnvironment(row,hold){
   }
   update(row,hold,false);
   return {card,update,markRemoved,syncAdmission,refreshRequeues,trackProbe(kind,revision,generation){
-      trackedProbe={kind,revision,generation};
-      environmentMessage(feedback,'Connection '+(kind==='test'?'test':'retry')+' requested; checking saved settings… If this takes too long, use Reload saved settings to allow another request; it does not cancel this one.');
+      const message='Connection '+(kind==='test'?'test':'retry')+' requested; checking saved settings… If this takes too long, use Reload saved settings to allow another request; it does not cancel this one.';
+      trackedProbe={kind,revision,generation,pending:true,message};
+      environmentMessage(feedback,message);
       if(live){reconcileProbe(live);updateStatus(live);}
     },markSettingsConflict(){settingsConflict=true;updateStatus(live);},
     get confirming(){return confirming;},get removed(){return !live;}};

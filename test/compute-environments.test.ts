@@ -457,6 +457,51 @@ test("probe outcomes belong to the current SSH revision and generation, independ
   });
 });
 
+test("probe completion requires a current request-relative observation, including same-millisecond completion", () => {
+  withStore((store) => {
+    const remote = readyRemote(store);
+    const old = observation(remote.revision, {
+      heartbeatAt: new Date(Date.now() - 60_000).toISOString(),
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    });
+    const generation = store.requestProbe(remote.id, remote.revision, "test");
+    const request = store.pendingProbes().find((item) => item.environmentId === remote.id)!;
+    expect(store.completeProbe(remote.id, generation, old)).toBeFalse();
+    expect(
+      store.completeProbe(
+        remote.id,
+        generation,
+        observation(remote.revision, {
+          heartbeatAt: new Date(Date.now() + 60_000).toISOString(),
+          expiresAt: new Date(Date.now() + 120_000).toISOString(),
+        }),
+      ),
+    ).toBeFalse();
+    expect(
+      store.completeProbe(
+        remote.id,
+        generation,
+        observation(remote.revision, {
+          heartbeatAt: request.requestedAt,
+          expiresAt: request.requestedAt,
+        }),
+      ),
+    ).toBeFalse();
+    expect(store.get(remote.id)?.probe).toMatchObject({ generation, state: "pending" });
+    expect(
+      store.completeProbe(
+        remote.id,
+        generation,
+        observation(remote.revision, {
+          heartbeatAt: request.requestedAt,
+          expiresAt: new Date(Date.now() + 60_000).toISOString(),
+        }),
+      ),
+    ).toBeTrue();
+    expect(store.get(remote.id)?.probe).toMatchObject({ generation, state: "succeeded" });
+  });
+});
+
 test("physical drain proof atomically releases only its exact original reservation and survives incarnation changes", () => {
   withStore((store, database) => {
     const remote = readyRemote(store);

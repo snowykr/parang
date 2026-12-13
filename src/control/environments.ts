@@ -73,6 +73,7 @@ export function createEnvironmentControls(store: ComputeEnvironmentStore): Requi
             return {
               status: "requested",
               probeGeneration: store.requestProbe(current.id, mutation.expectedRevision, mutation.action),
+              probeRevision: mutation.expectedRevision,
             };
         }
       } catch (error) {

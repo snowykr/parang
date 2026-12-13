@@ -665,7 +665,7 @@ export function createDashboardPreview(): DashboardPreview {
         Object.assign(environment, {
           probe: { generation, kind: mutation.action, requestedAt: new Date().toISOString(), state: "pending" },
         });
-        return { status: "requested", probeGeneration: generation };
+        return { status: "requested", probeGeneration: generation, probeRevision: mutation.expectedRevision };
       }
       if (mutation.action === "approve-host-key") {
         const approved = { ...environment, pinnedHostKey: environment.hostKeyCandidate, hostKeyCandidate: null };

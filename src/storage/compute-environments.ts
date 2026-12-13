@@ -697,7 +697,21 @@ export class ComputeEnvironmentStore {
           row.generation === generation &&
           row.configurationRevision === observation.configurationRevision,
       );
-      if (request === undefined || !this.recordObservation(id, observation)) return false;
+      if (request === undefined) return false;
+      const heartbeat = Date.parse(observation.heartbeatAt);
+      const expires = Date.parse(observation.expiresAt);
+      const requested = Date.parse(request.requestedAt);
+      const at = Date.now();
+      if (
+        !Number.isFinite(heartbeat) ||
+        !Number.isFinite(expires) ||
+        !Number.isFinite(requested) ||
+        heartbeat < requested ||
+        heartbeat > at ||
+        expires <= at
+      )
+        return false;
+      if (!this.recordObservation(id, observation)) return false;
       this.database.sqlite
         .query(
           "UPDATE compute_environment_probe_requests SET completed_generation=?,outcome=? WHERE environment_id=? AND generation=?",

@@ -837,6 +837,7 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
           status?: unknown;
           environment?: DashboardComputeEnvironment;
           probeGeneration?: unknown;
+          probeRevision?: unknown;
         } | null;
         return json({
           status: typeof result?.status === "string" ? result.status : "saved",
@@ -844,8 +845,11 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
           (mutation.action === "test" || mutation.action === "retry") &&
           typeof result.probeGeneration === "number" &&
           Number.isSafeInteger(result.probeGeneration) &&
-          result.probeGeneration > 0
-            ? { probeGeneration: result.probeGeneration }
+          result.probeGeneration > 0 &&
+          typeof result.probeRevision === "number" &&
+          Number.isSafeInteger(result.probeRevision) &&
+          result.probeRevision === mutation.expectedRevision
+            ? { probeGeneration: result.probeGeneration, probeRevision: result.probeRevision }
             : {}),
           ...(result?.environment === undefined ? {} : { environment: projectComputeEnvironment(result.environment) }),
         });
