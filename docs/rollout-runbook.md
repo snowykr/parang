@@ -1182,11 +1182,29 @@ text; keep that line when editing the notes.
 | `publish` lost its connection while pushing | Run `publish` again. It finds the tag, or pushes it if it never arrived. |
 | The tag is on origin and there is no release | `gh workflow run release.yml --ref main -f version=X.Y.Z -f dry_run=false`. This also works after `main` moved on, and an older version does not become the latest release. |
 | The workflow failed after the release was created | Run it again; it finds the release and changes nothing. |
+| The `Issues` job or the `Release issues` workflow failed, or lists an issue as `fail` | The release is not affected. `gh workflow run release-issues.yml --ref main -f version=X.Y.Z -f dry_run=false` continues with what is missing. Comments already there are not repeated. |
 | The tag is at another commit, or a draft, prerelease or foreign release is in the way | Nothing is replaced. Find out where it came from and resolve it by hand, or release the next version. |
 
 To rehearse, start the workflow from `main` with `dry_run` left on. It runs every
 check with read-only access and prints the release it would create. Locally,
 `publish-release X.Y.Z --dry-run` does the same.
+
+**Issues.** An issue is concerned only when the scope file given to `prepare`
+lists it under `resolved`; list partial, superseded or still unverified work
+under `related` with the reason. To change that before the merge, prepare the
+candidate again. After the merge the manifest is fixed, and a label withdraws an
+issue until its release is published:
+
+```sh
+gh label create release-hold --description "Keep open when its release is published"   # once
+gh issue edit <number> --add-label release-hold
+```
+
+A held issue is listed as `left`. Take the label off and run the workflow again
+to continue, or comment and close by hand. The workflow recognizes its own
+comments by a hidden `parang:release-issue.v1` line and the `github-actions[bot]`
+author, so text can be edited as long as that line stays. An issue that is
+reopened after the promotion is never closed again by a rerun.
 
 **Cutover.** The first release that contains `.github/workflows/release.yml`
 publishes itself: a tag push runs the workflow file of the tagged commit. The

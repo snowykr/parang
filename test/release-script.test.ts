@@ -17,10 +17,12 @@ test("the release script rejects usage errors with exit code 2 and prints every 
     ["publish"],
     ["publish", "--dry-run"],
     ["publish-release"],
+    ["issues"],
+    ["issues", "--merged", "main"],
   ]) {
     const result = Bun.spawnSync([process.execPath, script, ...args], { stdout: "pipe", stderr: "pipe" });
     expect(result.exitCode).toBe(2);
-    for (const command of ["prepare", "promote", "publish", "publish-release"])
+    for (const command of ["prepare", "promote", "publish", "publish-release", "issues"])
       expect(result.stderr.toString()).toContain(`bun scripts/release.ts ${command} <X.Y.Z>`);
   }
 });

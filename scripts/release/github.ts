@@ -6,6 +6,12 @@ export interface GitHubIssue {
   readonly title: string;
   readonly state: string;
   readonly isPullRequest: boolean;
+  readonly labels: readonly string[];
+}
+
+export interface Comment {
+  readonly login: string;
+  readonly body: string;
 }
 
 export interface PullRequest {
@@ -15,6 +21,7 @@ export interface PullRequest {
   readonly url: string;
   readonly state: string;
   readonly merged: boolean;
+  readonly mergedAt: string | undefined;
   readonly mergeCommit: string | undefined;
   readonly base: string;
   readonly headRef: string;
@@ -68,6 +75,7 @@ function pullRequest(data: Json): PullRequest {
     url: data.html_url,
     state: data.state,
     merged: typeof data.merged_at === "string",
+    mergedAt: data.merged_at ?? undefined,
     mergeCommit: data.merge_commit_sha ?? undefined,
     base: data.base.ref,
     headRef: data.head.ref,
@@ -128,8 +136,43 @@ export class GitHub {
 
   issue(number: number): GitHubIssue | undefined {
     const data = this.readOptional(`issues/${number}`);
-    if (data === undefined) return undefined;
-    return { number, title: data.title, state: data.state, isPullRequest: data.pull_request !== undefined };
+    // GitHub answers for a transferred issue with the one in the other repository.
+    if (data === undefined || data.number !== number || !data.repository_url.endsWith(`/repos/${this.repository}`))
+      return undefined;
+    return {
+      number,
+      title: data.title,
+      state: data.state,
+      isPullRequest: data.pull_request !== undefined,
+      labels: data.labels.map((label: { name: string }) => label.name),
+    };
+  }
+
+  comments(number: number): Comment[] {
+    return this.list(`issues/${number}/comments`).map((comment) => ({
+      login: comment.user?.login ?? "",
+      body: (comment.body ?? "").replaceAll("\r\n", "\n"),
+    }));
+  }
+
+  reopenedAfter(number: number, time: string): boolean {
+    return this.list(`issues/${number}/events`).some(
+      (event) => event.event === "reopened" && Date.parse(event.created_at) > Date.parse(time),
+    );
+  }
+
+  /** Like every write here: the reason it failed, or undefined. A failure does not prove that nothing happened. */
+  createComment(number: number, body: string): string | undefined {
+    return this.write("POST", `issues/${number}/comments`, { body });
+  }
+
+  closeIssue(number: number): string | undefined {
+    return this.write("PATCH", `issues/${number}`, { state: "closed", state_reason: "completed" });
+  }
+
+  private write(method: string, path: string, body: unknown): string | undefined {
+    const result = this.call(["--method", method, `repos/${this.repository}/${path}`], body);
+    return result.code === 0 ? undefined : result.stderr.trim();
   }
 
   pullRequest(number: number): PullRequest {
@@ -220,7 +263,7 @@ export class GitHub {
 
   /** The reason it failed, or undefined. A failure does not prove that nothing was created. */
   createRelease(input: { tag: string; title: string; body: string; latest: boolean }): string | undefined {
-    const result = this.call(["--method", "POST", `repos/${this.repository}/releases`], {
+    return this.write("POST", "releases", {
       tag_name: input.tag,
       name: input.title,
       body: input.body,
@@ -228,7 +271,6 @@ export class GitHub {
       prerelease: false,
       make_latest: input.latest ? "true" : "false",
     });
-    return result.code === 0 ? undefined : result.stderr.trim();
   }
 
   createPullRequest(input: { head: string; base: string; title: string; body: string }): PullRequest {

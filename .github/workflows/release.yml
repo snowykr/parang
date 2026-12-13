@@ -80,3 +80,17 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: bun scripts/release.ts publish-release "${RELEASE#v}"
+
+  # Called from here: GitHub starts no workflow for a release made with the
+  # Actions token. A failure leaves the publication as it is.
+  issues:
+    name: Issues
+    needs: publish
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: read
+    uses: ./.github/workflows/release-issues.yml
+    with:
+      version: ${{ github.event_name == 'push' && github.ref_name || format('v{0}', inputs.version) }}
+      dry_run: false

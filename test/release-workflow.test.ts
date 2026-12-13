@@ -4,7 +4,7 @@ type Job = {
   if?: string;
   needs?: string | string[];
   permissions: Record<string, string>;
-  steps: { uses?: string; run?: string; env?: Record<string, string>; with?: Record<string, unknown> }[];
+  steps?: { uses?: string; run?: string; env?: Record<string, string>; with?: Record<string, unknown> }[];
 };
 type Workflow = {
   on: Record<string, any>;
@@ -17,6 +17,8 @@ type Workflow = {
 const read = async (name: string) =>
   Bun.YAML.parse(await Bun.file(new URL(`../.github/workflows/${name}`, import.meta.url)).text()) as Workflow;
 const release = await read("release.yml");
+const issues = await read("release-issues.yml");
+const version = `\${{ github.event_name == 'push' && github.ref_name || format('v{0}', inputs.version) }}`;
 
 test("only a version tag or a dispatch for one version publishes, serialized per version and never cancelled", async () => {
   expect(release.on).toEqual({
@@ -30,7 +32,6 @@ test("only a version tag or a dispatch for one version publishes, serialized per
   });
   expect(release.concurrency["cancel-in-progress"]).toBe(false);
   // Both triggers of one version share the group.
-  const version = `\${{ github.event_name == 'push' && github.ref_name || format('v{0}', inputs.version) }}`;
   expect(release.concurrency.group).toBe(`release-${version}`);
   expect(release.env.RELEASE).toBe(version);
   // A dispatch runs main's scripts, not those of any branch it is started from.
@@ -49,17 +50,36 @@ test("verification has no write access and publication waits for it", () => {
     ["contents", "write"],
   ]);
   const command = 'bun scripts/release.ts publish-release "$' + '{RELEASE#v}"';
-  expect(verify!.steps.at(-1)!.run).toBe(`${command} --dry-run`);
-  expect(publish!.steps.at(-1)!.run).toBe(command);
+  expect(verify!.steps!.at(-1)!.run).toBe(`${command} --dry-run`);
+  expect(publish!.steps!.at(-1)!.run).toBe(command);
 });
 
 test("jobs run only checked-in code with pinned actions, and no expression reaches a shell", () => {
-  for (const job of Object.values(release.jobs))
-    for (const step of job.steps) {
+  for (const job of [...Object.values(release.jobs), ...Object.values(issues.jobs)])
+    for (const step of job.steps ?? []) {
       if (step.uses !== undefined) expect(step.uses).toMatch(/@[0-9a-f]{40}$/);
       if (step.uses?.startsWith("actions/checkout@")) {
         expect(step.with).toEqual({ "fetch-depth": 0, "persist-credentials": false });
       }
       expect(step.run ?? "").not.toContain(`\${{`);
     }
+});
+
+test("issues follow a push to main, a publication or a dispatch, one run at a time, and write nothing else", () => {
+  expect(Object.keys(issues.on).sort()).toEqual(["push", "workflow_call", "workflow_dispatch"]);
+  expect(issues.on.push).toEqual({ branches: ["main"] });
+  expect(issues.on.workflow_dispatch.inputs.dry_run.default).toBe(true);
+  expect(issues.permissions).toEqual({});
+  const { reconcile } = issues.jobs;
+  expect(reconcile!.permissions).toEqual({ contents: "read", issues: "write", "pull-requests": "read" });
+  expect(reconcile).toMatchObject({ concurrency: { group: "release-issues", "cancel-in-progress": false } });
+  expect(reconcile!.if).toBe("github.event_name == 'push' || github.ref == 'refs/heads/main'");
+
+  // The release calls it directly, after the publication and with no more access than it needs.
+  expect(release.jobs.issues).toMatchObject({
+    needs: "publish",
+    uses: "./.github/workflows/release-issues.yml",
+    with: { version, dry_run: false },
+    permissions: reconcile!.permissions,
+  });
 });
