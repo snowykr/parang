@@ -105,7 +105,10 @@ function answer(state: FakeGitHubState, method: string, path: string, body: any)
   }
   match = /^commits\/(\w+)\/pulls$/.exec(route);
   if (match !== null)
-    return state.pulls.filter((pull) => pull.mergeCommit === match![1]).map((pull) => pullJson(state, pull));
+    // GitHub also answers with pull requests that only contain the commit.
+    return state.pulls
+      .filter((pull) => [pull.mergeCommit, pull.headSha].includes(match![1]!))
+      .map((pull) => pullJson(state, pull));
   match = /^commits\/(\w+)\/check-runs$/.exec(route);
   if (match !== null)
     return {
