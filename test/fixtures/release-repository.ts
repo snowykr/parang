@@ -62,6 +62,7 @@ export class ReleaseRepository {
       issues: {},
       pulls: [],
       reviews: {},
+      pullComments: {},
       checks: {},
       runs: [],
       closing: {},

@@ -28,7 +28,9 @@ export interface FakeGitHubState {
     state: string;
     mergeCommit: string | null;
   }[];
-  reviews: Record<number, { login: string; commit: string; body: string; submittedAt: string }[]>;
+  reviews: Record<number, { login: string; commit: string; body: string; submittedAt: string; state?: string }[]>;
+  /** What was said on a pull request. */
+  pullComments: Record<number, { login: string; body: string }[]>;
   checks: Record<string, { name: string; appId: number; status: string; conclusion: string | null }[]>;
   runs: {
     id: number;
@@ -174,7 +176,7 @@ function answer(state: FakeGitHubState, method: string, path: string, body: any)
     if (pull !== undefined)
       return { number, title: pull.title, state: pull.state, pull_request: {}, labels: [], repository_url };
     const issue = state.issues[number];
-    if (issue === undefined) throw new Reject("HTTP 404");
+    if (issue === undefined) throw new Reject("HTTP 410: This issue was deleted");
     return {
       number,
       title: issue.title,
@@ -185,7 +187,9 @@ function answer(state: FakeGitHubState, method: string, path: string, body: any)
   }
   match = /^issues\/(\d+)\/(comments|events)$/.exec(route);
   if (match !== null) {
-    const issue = state.issues[Number(match[1])]!;
+    const issue = state.issues[Number(match[1])];
+    if (issue === undefined)
+      return (state.pullComments[Number(match[1])] ?? []).map(({ login, body }) => ({ user: { login }, body }));
     return match[2] === "events"
       ? issue.events
       : issue.comments.map((comment) => ({ user: { login: comment.login }, body: comment.body }));
@@ -217,6 +221,7 @@ function answer(state: FakeGitHubState, method: string, path: string, body: any)
       user: { login: review.login },
       commit_id: review.commit,
       body: review.body,
+      state: review.state ?? "COMMENTED",
       submitted_at: review.submittedAt,
       html_url: `https://github.test/review/${review.submittedAt}`,
     }));
