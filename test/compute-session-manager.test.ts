@@ -117,7 +117,7 @@ class RegistryFixture {
   environment = { ...environments };
   observations: ComputeEnvironmentObservation[] = [];
   renewals: string[] = [];
-  readAdmissionBlock() {
+  readAdmissionBlock(): { diagnostic: string; heartbeatAt: string } | null {
     return null;
   }
   renewAdmissionBlock(_id: string, _revision: number, _configuration: unknown, diagnostic: string, _expiresAt: string) {
@@ -5704,6 +5704,62 @@ for (const scenario of [
     }
   });
 }
+
+test("a restored admission block permits lost negative ACK replay after physical release without placement", async () => {
+  const registry = new RegistryFixture();
+  registry.reserve("attempt", "RELEASED", descriptorDigest);
+  const diagnostic = "SSH prerequisite unavailable";
+  registry.readAdmissionBlock = () => ({ diagnostic, heartbeatAt: new Date().toISOString() });
+  const negative = {
+    category: "analysis_process_failed" as const,
+    analysis: null,
+    diagnostic: "failed",
+    sourceDigest: null,
+    synthesisDigest: null,
+  };
+  const resultDigest = reviewAgentResultDigest(negative);
+  registry.negatives.set("attempt", {
+    claimToken: "attempt",
+    jobId: "job",
+    environmentId: "remote",
+    agentId: "agent",
+    agentIncarnation: "incarnation",
+    descriptorDigest,
+    resultDigest,
+    outcome: { kind: "analysis_process_failed", reason: "Remote analysis process failed" },
+  });
+  const f = fixture({
+    registry,
+    options: { hasLiveClaim: () => false },
+    onMessage: (message, transport) => {
+      if (message.type !== "reconcile") return;
+      transport.emit({ version: 1, type: "reconcile_ack", attempts: [] });
+      transport.emit({
+        version: 1,
+        type: "result",
+        attemptId: "attempt",
+        descriptorDigest,
+        agentIncarnation: "incarnation",
+        result: negative,
+        resultDigest,
+      });
+    },
+  });
+  await f.manager.poll();
+  await until(() => f.transports[0]?.messages.some((m) => m.type === "result_ack") === true);
+  expect(f.transports).toHaveLength(1);
+  expect(f.transports[0]!.messages).toContainEqual({
+    version: 1,
+    type: "result_ack",
+    attemptId: "attempt",
+    descriptorDigest,
+    resultDigest,
+  });
+  expect(registry.observations.some((o) => o.status === "ready")).toBeFalse();
+  expect(registry.renewals).toContain(diagnostic);
+  expect(registry.reservations[0]?.state).toBe("RELEASED");
+  expect(f.heartbeats).toEqual([]);
+});
 
 test("lost negative ACK survives controller restart and retires only exact remote spool", async () => {
   const registry = new RegistryFixture();
