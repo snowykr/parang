@@ -14,11 +14,6 @@ export interface Comment {
   readonly body: string;
 }
 
-export interface Comment {
-  readonly login: string;
-  readonly body: string;
-}
-
 export interface PullRequest {
   readonly number: number;
   readonly title: string;
@@ -128,7 +123,8 @@ export class GitHub {
   private readOptional(path: string): any {
     const result = this.call([`repos/${this.repository}/${path}`]);
     if (result.code === 0) return JSON.parse(result.stdout);
-    if (/HTTP 404/.test(result.stderr)) return undefined;
+    // 410 is what GitHub answers for a deleted issue.
+    if (/HTTP 4(04|10)/.test(result.stderr)) return undefined;
     throw new Unavailable(`Cannot read ${path} from GitHub: ${result.stderr.trim()}`);
   }
 
@@ -152,13 +148,6 @@ export class GitHub {
       isPullRequest: data.pull_request !== undefined,
       labels: data.labels.map((label: { name: string }) => label.name),
     };
-  }
-
-  comments(number: number): Comment[] {
-    return this.list(`issues/${number}/comments`).map((comment) => ({
-      login: comment.user?.login ?? "",
-      body: (comment.body ?? "").replaceAll("\r\n", "\n"),
-    }));
   }
 
   reopenedAfter(number: number, time: string): boolean {
