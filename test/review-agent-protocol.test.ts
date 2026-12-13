@@ -40,6 +40,44 @@ function descriptor(): ReviewAttemptDescriptor {
     limits: { timeoutMs: 60_000, outputBytes: 131_072, authorizationMs: 60_000 },
   };
 }
+test("direct source identity binds the approved repo, PR and exact commits without changing old journal digests", () => {
+  const legacy = descriptor();
+  const sourceIdentity = {
+    host: "github.example",
+    owner: "acme",
+    name: "widgets",
+    repositoryNodeId: "R_123",
+    pullRequestNumber: 23,
+    headSha: legacy.headSha,
+    baseSha: legacy.baseSha,
+  };
+  const direct = { ...legacy, sourceIdentity };
+  const digest = reviewAttemptDescriptorDigest(direct);
+  expect(digest).not.toBe(reviewAttemptDescriptorDigest(legacy));
+  expect(
+    reviewAttemptDescriptorDigest({ ...direct, sourceIdentity: { ...sourceIdentity, repositoryNodeId: "R_124" } }),
+  ).not.toBe(digest);
+  for (const change of [
+    { host: "other.example" },
+    { owner: "another" },
+    { name: "another" },
+    { pullRequestNumber: 24 },
+    { headSha: legacy.baseSha },
+    { baseSha: legacy.headSha },
+    { repositoryNodeId: "" },
+    { cloneUrl: "https://example.invalid" },
+  ]) {
+    expect(() =>
+      parseReviewAttemptDescriptor({ ...direct, sourceIdentity: { ...sourceIdentity, ...change } }),
+    ).toThrow();
+  }
+  expect(() =>
+    parseReviewAgentMessage({ version: 1, type: "source_inventory", descriptor: direct, descriptorDigest: digest }),
+  ).toThrow();
+  expect(() =>
+    parseReviewAgentMessage({ version: 1, type: "start", descriptor: direct, descriptorDigest: digest }),
+  ).toThrow();
+});
 function result(): ReviewAgentResult {
   return {
     category: "analysis_completed",
