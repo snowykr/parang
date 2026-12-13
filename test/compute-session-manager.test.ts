@@ -3570,6 +3570,59 @@ test("a revision edit during endpoint resolution binds contact to the current re
   }
 });
 
+test("contact waiting on a busy writer survives a revision edit during the next endpoint resolution", async () => {
+  const registry = new RegistryFixture();
+  const record = registry.recordPeerContact.bind(registry);
+  let busy = true;
+  const writes = spyOn(registry, "recordPeerContact").mockImplementation((id, revision, target, at) =>
+    busy ? false : record(id, revision, target, at),
+  );
+  const entered = Promise.withResolvers<void>();
+  const resolving = Promise.withResolvers<void>();
+  const refused = Promise.withResolvers<void>();
+  let reconnecting = false;
+  const f = fixture({
+    registry,
+    options: {
+      resolveEndpoint: async (endpoint) => {
+        if (reconnecting) {
+          entered.resolve();
+          await resolving.promise;
+        }
+        return endpoint;
+      },
+    },
+    beforeConnect: async () => {
+      if (!reconnecting) return;
+      refused.resolve();
+      throw new Error("unreachable");
+    },
+  });
+  try {
+    await f.manager.poll();
+    await until(() => registry.environment.status === "ready" && writes.mock.calls.length > 0);
+    reconnecting = true;
+    await f.transports[0]!.close();
+    await until(() => registry.environment.status === "offline");
+    const received = writes.mock.calls.at(-1)![3];
+    expect(registry.environment.lastContact).toBeNull();
+    await Bun.sleep(5);
+    await f.manager.poll();
+    await entered.promise;
+    registry.environment = { ...registry.environment, revision: 3, label: "renamed" };
+    busy = false;
+    resolving.resolve();
+    await refused.promise;
+    await f.manager.poll();
+    // No further frame arrived: this is the receipt from before the edit.
+    expect(registry.environment.lastContact).toBe(received);
+  } finally {
+    resolving.resolve();
+    await f.manager.stop();
+    writes.mockRestore();
+  }
+});
+
 test("busy target binding never prevents attachment and retries before writing contact", async () => {
   const clock = spyOn(Date, "now").mockReturnValue(1_800_000_000_000);
   const registry = new RegistryFixture();
