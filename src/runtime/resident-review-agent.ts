@@ -212,7 +212,9 @@ export class ResidentReviewAgent {
     });
     const permitPath =
       this.options.prepareDirectSource && this.options.capabilities.includes("direct-source-v1")
-        ? (this.options.hostPermitPath ?? (await hostPreparationPermitPath()))
+        ? this.options.hostPermitPath === undefined
+          ? await hostPreparationPermitPath()
+          : { path: this.options.hostPermitPath }
         : undefined;
     this.journal = new ReviewAgentJournal(join(this.options.runtimeRoot, "attempts.sqlite"));
     this.custody = new AgentWorktreeCustody({
@@ -294,7 +296,12 @@ export class ResidentReviewAgent {
       } else await this.reclaimSource(attempt).catch(() => {});
     }
     if (permitPath !== undefined) {
-      this.permits = new HostPreparationPermits(permitPath, this.options.runtimeRoot, this.options.agentId);
+      this.permits = new HostPreparationPermits(
+        permitPath.path,
+        this.options.runtimeRoot,
+        this.options.agentId,
+        permitPath.pin,
+      );
       this.permits.reconcile(this.journal);
     }
     // Caller owns the singleton flock; never unlink a socket before acquiring it.

@@ -1,4 +1,4 @@
-import { Database } from "bun:sqlite";
+import { Database, constants as sqliteConstants } from "bun:sqlite";
 import { closeSync, constants, lstatSync, openSync, realpathSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { canonicalizeJson, type JsonValue } from "../contracts/canonical.js";
@@ -90,7 +90,7 @@ function privateFile(path: string): void {
   )
     throw new TypeError("Agent journal must be a private, owned regular file");
 }
-function preparePath(path: string): string {
+function preparePath(path: string, create = true): string {
   if (path === ":memory:") throw new TypeError("Agent journals must be durable host-local files");
   const absolute = resolve(path);
   const parent = dirname(absolute);
@@ -103,16 +103,17 @@ function preparePath(path: string): string {
     realpathSync(parent) !== parent
   )
     throw new TypeError("Agent journal directory must be private, owned, and free of symlinks");
-  try {
-    const fd = openSync(
-      absolute,
-      constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW,
-      0o600,
-    );
-    closeSync(fd);
-  } catch (error) {
-    if (!(error instanceof Error) || !("code" in error) || error.code !== "EEXIST") throw error;
-  }
+  if (create)
+    try {
+      const fd = openSync(
+        absolute,
+        constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW,
+        0o600,
+      );
+      closeSync(fd);
+    } catch (error) {
+      if (!(error instanceof Error) || !("code" in error) || error.code !== "EEXIST") throw error;
+    }
   privateFile(absolute);
   for (const suffix of ["-wal", "-shm", "-journal"]) {
     try {
@@ -139,9 +140,11 @@ export class HostPreparationPermits {
     path: string,
     private readonly root: string,
     private readonly agentId: string,
+    private readonly pin?: { dev: bigint; ino: bigint },
   ) {
-    this.db = new Database(preparePath(path), { create: false, readwrite: true, strict: true });
+    this.db = new Database(preparePath(path, !pin), { create: false, readwrite: true, strict: true });
     try {
+      this.verifyBacking();
       this.db.exec("PRAGMA busy_timeout=1000; PRAGMA synchronous=FULL; BEGIN IMMEDIATE");
       const id = this.db.query<{ application_id: number }, []>("PRAGMA application_id").get()!.application_id;
       if (id === 0 && !this.db.query("SELECT 1 FROM sqlite_master").get()) {
@@ -154,7 +157,22 @@ export class HostPreparationPermits {
       throw error;
     }
   }
+  private verifyBacking(): void {
+    if (!this.pin) return;
+    const actual = lstatSync(this.db.filename, { bigint: true });
+    // Ask the SQLite VFS whether its open handle still names this inode.
+    const moved = new Int32Array([1, 0]); // Bun requires at least pointer-sized storage.
+    if (
+      actual.dev !== this.pin.dev ||
+      actual.ino !== this.pin.ino ||
+      !actual.isFile() ||
+      this.db.fileControl("main", sqliteConstants.SQLITE_FCNTL_HAS_MOVED, moved) !== 0 ||
+      moved[0] !== 0
+    )
+      throw new Error("Preparation database identity changed");
+  }
   acquire(attempt: ReviewAgentAttempt): boolean {
+    this.verifyBacking();
     const { attemptId, sourceIdentity: source } = attempt.descriptor;
     if (!source || attempt.state !== "preparing") return false;
     try {

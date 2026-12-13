@@ -423,7 +423,7 @@ export function verifyWslPermitMount(
     throw new Error("Preparation database does not match Windows host pin");
 }
 
-export async function hostPreparationPermitPath(): Promise<string> {
+export async function hostPreparationPermitPath(): Promise<{ path: string; pin?: { dev: bigint; ino: bigint } }> {
   const wsl = /microsoft|wsl/iu.test(release()) || process.env.WSL_DISTRO_NAME !== undefined;
   const path = wsl ? sharedWslPermits : "/var/lib/parang-agent";
   const { resolvedPath, mount } = await validateComputeLinuxRoot(path);
@@ -454,11 +454,12 @@ export async function hostPreparationPermitPath(): Promise<string> {
       if (!db.isFile() || db.dev !== (await lstat(path, { bigint: true })).dev)
         throw new Error("Invalid Windows host permit database");
       verifyWslPermitMount(mount.mountId, info, { inode: db.ino, witness: await witness.readFile("utf8") });
+      return { path: database, pin: { dev: db.dev, ino: db.ino } };
     } finally {
       await witness.close();
     }
   }
-  return database;
+  return { path: database };
 }
 
 export async function validateComputeLinuxRoot(
