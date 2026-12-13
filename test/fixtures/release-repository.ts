@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { DisposableRepository, type Result } from "../../scripts/release/disposable.js";
 
@@ -127,6 +127,12 @@ export class ReleaseRepository extends DisposableRepository {
     this.local("merge", "-q", "--ff-only", commit);
     this.local("push", "-q", "origin", "develop");
     return commit;
+  }
+
+  /** A new checkout of origin, as on another machine. */
+  reclone(): void {
+    rmSync(this.clone, { recursive: true, force: true });
+    this.git(this.base, "clone", "-q", "-b", "develop", this.origin, this.clone);
   }
 
   /** Runs the same command several times at once. */

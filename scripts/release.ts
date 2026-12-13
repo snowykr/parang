@@ -143,7 +143,7 @@ function watchCommand(input: readonly string[]): number {
   return watch({ version: takeVersion("watch", args), json, waitSeconds, intervalSeconds });
 }
 
-const commands: Record<string, (args: readonly string[]) => number | void> = {
+const commands: Record<string, (args: readonly string[]) => unknown> = {
   prepare: prepareCommand,
   promote: versionCommand("promote", promote),
   publish: versionCommand("publish", publish),
