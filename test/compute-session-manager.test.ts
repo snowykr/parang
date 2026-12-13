@@ -3101,6 +3101,54 @@ test("stale attachment and wrong incarnation frames cannot advance peer contact"
   }
 });
 
+test("a late frame from a replaced attachment is not contact for the same target", async () => {
+  const start = 1_800_000_000_000;
+  const clock = spyOn(Date, "now").mockReturnValue(start);
+  const listeners: ((message: ReviewAgentMessage, matchedWaiter: boolean) => void)[] = [];
+  const subscribe = ComputeAgentChannel.prototype.subscribe;
+  const spy = spyOn(ComputeAgentChannel.prototype, "subscribe").mockImplementation(function (
+    this: ComputeAgentChannel,
+    listener,
+  ) {
+    listeners.push(listener);
+    return subscribe.call(this, listener);
+  });
+  const registry = new RegistryFixture();
+  const f = fixture({ registry });
+  const progress = {
+    version: 1,
+    type: "progress",
+    attemptId: "contact-attempt",
+    descriptorDigest,
+    message: "late",
+  } as const;
+  try {
+    await f.manager.poll();
+    await until(() => registry.environment.status === "ready" && registry.environment.lastContact !== null);
+    await f.transports[0]!.close();
+    await until(() => registry.environment.status === "offline");
+    await Bun.sleep(5);
+    clock.mockReturnValue(start + 1_000);
+    await f.manager.poll();
+    const reconnected = new Date(start + 1_000).toISOString();
+    await until(() => registry.environment.status === "ready" && registry.environment.lastContact === reconnected);
+    expect(f.transports).toHaveLength(2);
+
+    registry.reserve("contact-attempt", "RUNNING", descriptorDigest);
+    clock.mockReturnValue(start + 2_000);
+    listeners[0]!(progress, false);
+    await Bun.sleep(5);
+    expect(registry.environment.lastContact).toBe(reconnected);
+    // The same frame on the current attachment is contact, so only its origin was refused.
+    f.transports[1]!.emit(progress);
+    await until(() => registry.environment.lastContact === new Date(start + 2_000).toISOString());
+  } finally {
+    await f.manager.stop();
+    spy.mockRestore();
+    clock.mockRestore();
+  }
+});
+
 test("resolving a changed SSH alias clears contact before a failed reconnect", async () => {
   const clock = spyOn(Date, "now").mockReturnValue(1_800_000_000_000);
   let host = "first-host";
