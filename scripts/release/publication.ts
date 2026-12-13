@@ -85,6 +85,14 @@ export function tagIsPublished(refs: RemoteRefs, version: string, commit: string
   return true;
 }
 
+/** A commit without its tag can only get one while it is main's tip. */
+export function requireMainTip(refs: RemoteRefs, version: string, commit: string): void {
+  if (refs.heads.get("main") !== commit)
+    throw new Refusal(
+      `main moved past ${commit} before ${tagName(version)} existed; a new tag is only made at main's tip`,
+    );
+}
+
 /** Pushes the annotated tag. The release itself is made by the workflow that the tag starts. */
 export function publish(options: { readonly version: string; readonly dryRun: boolean }): void {
   const { version, dryRun } = options;
@@ -98,8 +106,7 @@ If it did not run or failed, start it again for this version: gh workflow run re
       console.log(`${tag} is already on origin at ${commit}; nothing to push.\n${follow}`);
       return;
     }
-    if (refs.heads.get("main") !== commit)
-      throw new Refusal(`main moved past ${commit} before ${tag} existed; a new tag is only made at main's tip`);
+    requireMainTip(refs, version, commit);
     const newer = [...refs.tags.keys()].find(
       (name) => semverPattern.test(name.slice(1)) && Bun.semver.order(name.slice(1), version) > 0,
     );
@@ -125,10 +132,12 @@ If it did not run or failed, start it again for this version: gh workflow run re
     if (pushed.code !== 0) {
       // The push may have arrived although its answer did not.
       const now = git.remoteRefs();
-      if (!tagIsPublished(now, version, commit))
+      if (!tagIsPublished(now, version, commit)) {
+        requireMainTip(now, version, commit);
         throw new PartialFailure(
           `Pushing ${tag} failed and origin does not have it: ${pushed.stderr.trim()}\nRun publish ${version} again.`,
         );
+      }
     }
     console.log(`Pushed ${tag} at ${commit}.\n${follow}`);
   });
