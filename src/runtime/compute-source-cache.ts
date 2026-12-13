@@ -375,7 +375,7 @@ export async function prepareDirectComputeSource(
   let succeeded = false;
   try {
     await init(gitDir);
-    let seeded = false;
+    let seed: CacheMetadata | undefined;
     const generation = async (directory: string) => {
       const { dev, ino, ctimeNs } = await lstat(directory, { bigint: true });
       return `${dev}:${ino}:${ctimeNs}`;
@@ -394,7 +394,7 @@ export async function prepareDirectComputeSource(
         ).catch(requireDrained);
       await rm(gitDir, { recursive: true, force: true });
       await init(gitDir);
-      seeded = false;
+      seed = undefined;
     };
     try {
       await withCache(
@@ -411,7 +411,7 @@ export async function prepareDirectComputeSource(
           await linkReviewObjectFiles(directory, gitDir, git, input.signal, "copy");
           await git(gitDir, "update-ref", "refs/parang/cache/head", cached.headSha);
           await git(gitDir, "update-ref", "refs/parang/cache/base", cached.baseSha);
-          seeded = true;
+          seed = cached;
         },
       );
     } catch (error) {
@@ -419,14 +419,29 @@ export async function prepareDirectComputeSource(
       else requireDrained(error);
     }
     input.signal.throwIfAborted();
-    await input.fetch(gitDir);
     let graph: ReviewObjectGraph;
     try {
+      await input.fetch(gitDir);
       graph = await verify();
     } catch (error) {
-      if (!seeded) throw error;
-      // A cached commit can resolve despite missing trees or blobs. Retry
-      // verification once from an empty repository, never on the damaged copy.
+      requireDrained(error);
+      if (!seed) throw error;
+      // A missing delta base can break fetch itself. Check the copied seed's
+      // original tips before attributing any fetch or validation error to it.
+      let corrupt = false;
+      try {
+        await verifyReviewObjectGraph({
+          gitDir,
+          headSha: seed.headSha,
+          baseSha: seed.baseSha,
+          git,
+          signal: input.signal,
+        });
+      } catch (seedError) {
+        requireDrained(seedError);
+        corrupt = true;
+      }
+      if (!corrupt) throw error;
       await resetSeed(error);
       await input.fetch(gitDir);
       graph = await verify();

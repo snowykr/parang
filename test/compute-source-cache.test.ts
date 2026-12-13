@@ -273,6 +273,39 @@ test("direct recovery stops Git operations when abort occurs during the first ca
   }
 });
 
+test.each([
+  true,
+  false,
+])("direct recovery retries a failed warm fetch only for a corrupt seed: corrupt=%s", async (corrupt) => {
+  const f = await fixture();
+  try {
+    await prepareDirectComputeSource(directInput(f, "seed"));
+    if (corrupt) {
+      const cache = join(f.cacheRoot, (await cacheDirectories(f.cacheRoot))[0]!);
+      const tree = await git(f.source, "rev-parse", `${f.headSha}^{tree}`);
+      await rm(join(cache, "objects", tree.slice(0, 2), tree.slice(2)));
+    }
+    const input = directInput(f, "warm");
+    let attempts = 0;
+    const failed = new Error("fetch failed");
+    const result = prepareDirectComputeSource({
+      ...input,
+      fetch: async (target) => {
+        if (++attempts === 1) {
+          expect(await runReviewObjectGit(target, "rev-parse", "refs/parang/cache/head")).toBe(f.headSha);
+          throw failed;
+        }
+        await input.fetch(target);
+      },
+    });
+    if (corrupt) expect((await result).graph.headSha).toBe(f.headSha);
+    else await expect(result).rejects.toBe(failed);
+    expect(attempts).toBe(corrupt ? 2 : 1);
+  } finally {
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
 test("direct source rejects missing reachable objects and cancelled fetches", async () => {
   const f = await fixture();
   try {
