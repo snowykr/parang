@@ -2,7 +2,7 @@ import { afterAll, expect, test } from "bun:test";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { syncChangelog } from "../scripts/release/changelog.js";
+import { droppedLines, syncChangelog } from "../scripts/release/changelog.js";
 import { ReleaseRepository, type Result } from "./fixtures/release-repository.js";
 
 const scratch = mkdtempSync(join(tmpdir(), "parang-backmerge-"));
@@ -274,6 +274,18 @@ test(
     refused(r.release("backmerge", "0.2.0"), problem);
     refused(r.release("backmerge", "0.2.0", "--apply", lossy), problem);
     expect(develop(r)).toBe(before);
+
+    // Blank lines are no difference.
+    r.remote("update-ref", "-d", "refs/heads/backmerge/0.2.0");
+    ok(r.release("backmerge", "0.2.0"));
+    r.local("fetch", "-q", "origin");
+    r.local("checkout", "-q", "--detach", "origin/backmerge/0.2.0");
+    r.write({ "CHANGELOG.md": changelog(r).replace("- Two.\n", "- Two.\n\n") });
+    r.local("add", "-A");
+    const spaced = r.local("commit-tree", r.local("write-tree"), "-p", before, "-p", commit, "-m", "By hand");
+    r.local("reset", "-q", "--hard");
+    r.local("push", "-q", "-f", "origin", `${spaced}:refs/heads/backmerge/0.2.0`);
+    expect(ok(r.release("backmerge", "0.2.0")).stdout).toContain(`holds the sync ${spaced}`);
   },
   timeout,
 );
@@ -311,6 +323,15 @@ test(
   },
   timeout,
 );
+
+test("droppedLines lists a lost entry also when an older section has the same line", () => {
+  const older = "## [0.1.0]\n\n- Same.\n";
+  const develop = `## [Unreleased]\n\n- Kept.\n- Reworded.\n- Same.\n\n${older}`;
+  const source = `## [Unreleased]\n\n- Released.\n\n${older}`;
+  const sync = `## [Unreleased]\n\n- Kept.\n\n## [0.2.0]\n\n- Released.\n\n${older}`;
+  expect(droppedLines(develop, source, sync)).toEqual(["- Reworded.", "- Same."]);
+  expect(droppedLines(develop, source, develop)).toEqual([]);
+});
 
 test("syncChangelog keeps develop's own edits elsewhere and drops groups that the release emptied", () => {
   const text = (unreleased: string, older = "Old.") =>

@@ -1,5 +1,12 @@
 import type { Candidate } from "./candidate.js";
-import { changelogSection, droppedLines, packageVersion, packageWithVersion, syncChangelog } from "./changelog.js";
+import {
+  changelogSection,
+  droppedLines,
+  packageVersion,
+  packageWithVersion,
+  sameChangelog,
+  syncChangelog,
+} from "./changelog.js";
 import { PartialFailure, Refusal } from "./errors.js";
 import { ciGates, describeGates, type Gate, gitGuardianGate, parangGate } from "./gates.js";
 import type { Git, RemoteRefs } from "./git.js";
@@ -80,19 +87,23 @@ function syncProblem(git: Git, sync: string, base: string, promotion: Promotion)
   try {
     expected = syncedChangelog(git, base, promotion);
   } catch (error) {
-    // Only a person can resolve this one; printDropped shows what the resolution leaves out.
+    // Only a person can resolve this one; droppedBy shows what the resolution leaves out.
     if (error instanceof Refusal) return undefined;
     throw error;
   }
-  return changelog === expected ? undefined : "does not keep the rest of develop's CHANGELOG.md as it is";
+  return sameChangelog(changelog, expected) ? undefined : "does not keep the rest of develop's CHANGELOG.md as it is";
 }
 
 /** A resolution by hand may leave out a reworded entry. Whether it left out more is for the reviewer to see. */
-function printDropped(git: Git, sync: string, develop: string, promotion: Promotion): void {
+export function droppedBy(git: Git, sync: string, develop: string, promotion: Promotion): string[] {
   const [before, source, after] = [develop, promotion.candidate.manifest.source, sync].map((commit) =>
     read(git, commit, "CHANGELOG.md"),
   );
-  const dropped = droppedLines(before!, source!, after!);
+  return droppedLines(before!, source!, after!);
+}
+
+function printDropped(git: Git, sync: string, develop: string, promotion: Promotion): void {
+  const dropped = droppedBy(git, sync, develop, promotion);
   if (dropped.length > 0)
     console.log(`The resolution by hand leaves out these lines of develop's CHANGELOG.md:\n${dropped.join("\n")}\n`);
 }
