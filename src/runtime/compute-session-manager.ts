@@ -384,6 +384,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       }
       const held = this.options.custody?.listHeld() ?? [];
       const wanted = new Map<string, ComputeEnvironment>();
+      const startupReplay = !this.startupReplayScanned;
       const replayOnly = new Set<string>();
       const hasReleasedReceipt = (key: string, environment: ComputeEnvironment) =>
         environment.pinnedHostKey !== null &&
@@ -425,6 +426,14 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           existing?.replayUntil !== undefined &&
           performance.now() >= existing.replayUntil + (existing.pendingReplayWrites ? this.responseTimeoutMs : 0)
         ) {
+          // The current key confirms the saved transport still matches. Retry the
+          // original receipt once before expiry can remove this session.
+          if (existing.environment.revision !== environment.revision) {
+            existing.environment = environment;
+            if (existing.peerTargetBinding) existing.peerTargetBinding.revision = environment.revision;
+            if (existing.peerContact) existing.peerContact.revision = environment.revision;
+          }
+          this.flushPeerContact(existing);
           delete existing.replayAttemptsLeft;
           delete existing.replayUntil;
         }
@@ -438,7 +447,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         else if (
           (existing?.replayAttemptsLeft !== undefined &&
             (existing.replayAttemptsLeft > 0 || existing.connecting || existing.replayUntil !== undefined)) ||
-          (!this.startupReplayScanned && hasReleasedReceipt(currentKey, environment))
+          (startupReplay && hasReleasedReceipt(currentKey, environment))
         ) {
           replayOnly.add(currentKey);
           wanted.set(currentKey, environment);
@@ -478,7 +487,8 @@ export class ComputeSessionManager implements RemoteReviewCompute {
             const discovery = environment.pinnedHostKey === null && block.diagnostic === HOST_KEY_APPROVAL_DIAGNOSTIC;
             session.admissionBlock = discovery ? { ...block, awaitingHostKey: true } : block;
             // A restored admission block must not prevent custody reconciliation.
-            if (replayOnly.has(key) || hasReleasedReceipt(key, environment)) session.replayAttemptsLeft = 3;
+            if (startupReplay && (replayOnly.has(key) || hasReleasedReceipt(key, environment)))
+              session.replayAttemptsLeft = 3;
             session.blocked =
               !discovery &&
               !session.replayAttemptsLeft &&
@@ -576,6 +586,15 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           session.connecting = true;
           if (session.replayAttemptsLeft) session.replayAttemptsLeft--;
           const probeGeneration = probe?.generation;
+          // A manual probe may receive a split result on its own attachment.
+          // Zero arms only the response window, never another connection.
+          if (
+            probeGeneration !== undefined &&
+            !environment.enabled &&
+            session.replayAttemptsLeft === undefined &&
+            hasReleasedReceipt(key, environment)
+          )
+            session.replayAttemptsLeft = 0;
           if (capabilityProbe) capabilityProbe.started = true;
           session.operation = this.attach(session, probeQuarantine, probeGeneration)
             .catch(async (error: unknown) => {
