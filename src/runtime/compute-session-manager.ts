@@ -979,15 +979,12 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           a.fingerprint.localeCompare(b.fingerprint),
       )[0];
       if (candidate) this.options.store.recordHostKeyCandidate(environment.id, environment.revision, candidate);
-      if (session.admissionBlock)
-        session.admissionBlock.diagnostic =
-          "Verify and explicitly approve the observed SSH host key fingerprint; discovery is unauthenticated";
-      this.observe(
-        session,
-        "blocked",
-        "Verify and explicitly approve the observed SSH host key fingerprint; discovery is unauthenticated",
-        probeGeneration ?? null,
-      );
+      // Keep the approval reason visible between discoveries, even if a
+      // scheduling edit invalidates the candidate. Never approve it here.
+      const diagnostic =
+        "Verify and explicitly approve the observed SSH host key fingerprint; discovery is unauthenticated";
+      session.admissionBlock = { diagnostic, heartbeatAt: new Date().toISOString() };
+      this.observe(session, "blocked", diagnostic, probeGeneration ?? null);
       session.nextConnect = performance.now() + (this.options.reconnectMaxMs ?? 30_000);
       return;
     }
