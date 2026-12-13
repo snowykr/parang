@@ -1170,7 +1170,7 @@ test("worker cleanup succeeds silently with only supported shared workspace chil
       import { createGhGateway } from "${source}github-user/gh-gateway.ts";
       import { ParangDatabase } from "${source}storage/database.ts";
       import { Repositories } from "${source}storage/repositories.ts";
-      import { writeFileSync } from "node:fs";
+      import { renameSync, writeFileSync } from "node:fs";
       const db = new ParangDatabase(process.env.PARANG_DATABASE_PATH);
       const gateway = createGhGateway({ kind: "github_user", token: "fixture" }, async ({ command, args }) => {
         if (command !== "gh" || args[0] !== "api" || args[1] !== "user") throw new Error("unexpected command");
@@ -1185,7 +1185,8 @@ test("worker cleanup succeeds silently with only supported shared workspace chil
       const serve = Bun.serve;
       Bun.serve = options => {
         const server = serve({ ...options, port: 0 });
-        writeFileSync(process.env.PORT_PATH, String(server.port));
+        writeFileSync(process.env.PORT_PATH + ".tmp", String(server.port));
+        renameSync(process.env.PORT_PATH + ".tmp", process.env.PORT_PATH);
         return server;
       };
       try { await runReviewWorker(process.env.CONFIG, runtime); } finally { db.close(); }
@@ -1215,7 +1216,6 @@ test("worker cleanup succeeds silently with only supported shared workspace chil
           continue;
         }
         const port = readFileSync(portPath, "utf8");
-        if (!port) continue;
         metrics = await fetch(`http://127.0.0.1:${port}/metrics`)
           .then((r) => r.text())
           .catch(() => "");
