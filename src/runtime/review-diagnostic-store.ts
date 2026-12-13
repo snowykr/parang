@@ -93,18 +93,18 @@ function atomicWrite(path: string, bytes: string, maximum: number): void {
     0o600,
   );
   try {
-    writeFileSync(fd, bytes);
-    fsyncSync(fd);
-  } finally {
-    closeSync(fd);
-  }
-  try {
+    try {
+      writeFileSync(fd, bytes);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
     renameSync(temporary, path);
-    syncDirectory(dirname(path));
   } catch (error) {
     unlinkSync(temporary);
     throw error;
   }
+  syncDirectory(dirname(path));
 }
 
 /** Fixed-size checkpoint; no event payload or transcript is accepted by the caller. */
