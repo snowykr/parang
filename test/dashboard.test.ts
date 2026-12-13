@@ -328,6 +328,13 @@ test("environment projection withholds keys, authority and noisy errors", async 
       diagnostic: "Provider sk-provider-secret unavailable",
       journal: "private journal",
       claimToken: "secret claim",
+      probe: {
+        generation: 3,
+        kind: "test" as const,
+        requestedAt: "2026-01-01T00:00:00.000Z",
+        state: "failed" as const,
+        output: "private probe output",
+      },
     };
     const dashboard = handler({
       listComputeEnvironments: () => ({ environments: [row], admissionHold: { held: true, reasons: ["update"] } }),
@@ -339,6 +346,8 @@ test("environment projection withholds keys, authority and noisy errors", async 
     const text = await response.text();
     for (const secret of ["ssh-key secret", "candidate bytes", "private journal", "secret claim", "sk-provider-secret"])
       expect(text).not.toContain(secret);
+    const { output: _output, ...probe } = row.probe;
+    expect(JSON.parse(text).environments[0].probe).toEqual(probe);
     expect(JSON.parse(text).environments[0]).toMatchObject({
       pinnedHostKey: { fingerprint: "SHA256:pinned" },
       hostKeyCandidate: { fingerprint: "SHA256:candidate" },

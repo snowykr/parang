@@ -962,6 +962,8 @@ export class ComputeSessionManager implements RemoteReviewCompute {
   ): boolean {
     const reconciling = status === "reconciling";
     if (this.stopped && status !== "offline") return false;
+    // Stopping interrupts the attachment. The worker did not fail; the next coordinator answers the probe.
+    if (this.stopped) probeGeneration = null;
     if (probeGeneration != null && this.pendingProbe(session)?.generation !== probeGeneration) return false;
     if (session.admissionBlock && status !== "ready" && !this.stopped) {
       diagnostic = session.admissionBlock.diagnostic;

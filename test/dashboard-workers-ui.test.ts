@@ -1840,6 +1840,8 @@ test("disabled draining worker can recover a long pending probe with reload", as
   retry.click();
   await app.settle();
   Object.assign(worker, { probe: { ...worker.probe!, requestedAt: "2020-01-01T00:00:00Z" } });
+  await app.client.refreshEnvironments(true);
+  expect(feedback.textContent).toContain("checking");
   let unavailable = true;
   app.hooks.push((path, init) =>
     path === "/dashboard/api/environments" && init.method === "GET" && unavailable
@@ -1858,6 +1860,50 @@ test("disabled draining worker can recover a long pending probe with reload", as
   retry.click();
   await app.settle();
   expect(feedback.textContent).toContain("checking");
+});
+
+test.each(["test", "retry"] as const)("a focused %s button submits one request of its own kind", async (kind) => {
+  const { app, cards } = await workers();
+  const card = workerCard(cards, "Remote GPU");
+  const worker = app.preview.state.environments.find((row) => row.id === "remote-gpu")!;
+  const posts: unknown[] = [];
+  app.hooks.push((path, init) => {
+    if (path === "/dashboard/api/environments" && init.method === "POST") posts.push(JSON.parse(String(init.body)));
+    return undefined;
+  });
+  const button = card.querySelector<HTMLButtonElement>(`[data-worker-action='${kind}']`)!;
+  button.focus();
+  button.click();
+  await app.settle();
+  expect(button.disabled).toBeFalse();
+  expect(button.getAttribute("aria-disabled")).toBe("true");
+  button.click();
+  await app.settle();
+  expect(posts).toEqual([{ action: kind, id: "remote-gpu", expectedRevision: worker.revision }]);
+  Object.assign(worker, { probe: { ...worker.probe!, state: "failed" } });
+  await app.client.refreshEnvironments(true);
+  const feedback = card.querySelector<HTMLElement>(".worker-feedback")!;
+  expect(feedback.textContent).toBe(`Connection ${kind} failed.`);
+  expect(feedback.classList.contains("error")).toBeTrue();
+  button.click();
+  await app.settle();
+  expect(posts).toHaveLength(2);
+  expect(feedback.classList.contains("error")).toBeFalse();
+});
+
+test("a disabled idle worker reports its own probe result", async () => {
+  const { app, cards } = await workers();
+  const card = workerCard(cards, "Remote GPU");
+  const worker = app.preview.state.environments.find((row) => row.id === "remote-gpu")!;
+  Object.assign(worker, { enabled: false, running: 0, reserved: 0, unresolved: 0 });
+  await app.client.refreshEnvironments(true);
+  expect(card.querySelector(".worker-state")!.textContent).toBe("Disabled");
+  card.querySelector<HTMLButtonElement>("[data-worker-action='test']")!.click();
+  await app.settle();
+  Object.assign(worker, { probe: { ...worker.probe!, state: "succeeded" } });
+  await app.client.refreshEnvironments(true);
+  expect(card.querySelector(".worker-feedback")!.textContent).toBe("Connection test succeeded.");
+  expect(card.querySelector(".worker-state")!.textContent).toBe("Disabled");
 });
 
 test("removed worker clears pending probe feedback", async () => {
