@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 117;
+export const SCHEMA_VERSION = 118;
 
 export const REMOTE_FAILURE_STAGES = ["unknown", "inventory", "bundle", "source_ack", "start_ack", "running"] as const;
 export const REMOTE_FAILURE_REASONS = [
@@ -4548,6 +4548,10 @@ BEGIN SELECT RAISE(ABORT, 'invalid local result handoff transition'); END;
   },
   {
     version: 117,
+    sql: `ALTER TABLE compute_environment_observations ADD COLUMN coordinator_block INTEGER NOT NULL DEFAULT 0 CHECK (coordinator_block IN (0,1));`,
+  },
+  {
+    version: 118,
     sql: `
 ALTER TABLE compute_environment_observations ADD COLUMN peer_contact_at TEXT;
 ALTER TABLE compute_environment_observations ADD COLUMN peer_target TEXT;

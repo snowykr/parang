@@ -359,6 +359,7 @@ export class ComputeEnvironmentStore {
       effectiveWslDistribution: observed?.effective_wsl_distribution ?? null,
     };
     const identity = executionConfigurationIdentity(configuration);
+    const transportIdentity = computeEnvironmentConfigurationIdentity(configuration);
     // Revision changes include label/limits/priority edits, which must not
     // drain an unchanged executor. Compare immutable execution identity, not
     // the revision or JSON object insertion order, while counting every slot.
@@ -368,12 +369,13 @@ export class ComputeEnvironmentStore {
        UNION ALL SELECT configuration_json FROM remote_worktree_custody WHERE environment_id=? AND state<>'RECLAIMED'`,
       )
       .all(row.id, row.id)
-      .some(
-        (reservation) =>
-          executionConfigurationIdentity(
-            JSON.parse(reservation.configuration_json) as ComputeEnvironmentConfiguration,
-          ) !== identity,
-      );
+      .some((reservation) => {
+        const retained = JSON.parse(reservation.configuration_json) as ComputeEnvironmentConfiguration;
+        if (computeEnvironmentConfigurationIdentity(retained) !== transportIdentity) return true;
+        // Unknown mode in a non-ready report is not evidence of a mode change.
+        if (!fresh || observed.status !== "ready") return false;
+        return executionConfigurationIdentity(retained) !== identity;
+      });
     const candidate = this.database.sqlite
       .query<{ public_key: string; fingerprint: string }, [string, number]>(
         "SELECT public_key,fingerprint FROM compute_environment_host_key_candidates WHERE environment_id=? AND configuration_revision=?",
@@ -507,6 +509,12 @@ export class ComputeEnvironmentStore {
           new Date().toISOString(),
           id,
         );
+      if (!endpointChanged && old.kind === "ssh") {
+        this.database.sqlite
+          .query(`UPDATE compute_environment_observations SET configuration_revision=?
+          WHERE environment_id=? AND configuration_revision=? AND coordinator_block=1 AND status='blocked'`)
+          .run(old.revision + 1, id, old.revision);
+      }
       return this.get(id)!;
     });
   }
@@ -641,6 +649,72 @@ export class ComputeEnvironmentStore {
       ) ?? false
     );
   }
+  /** Withdraw a carried block without touching a replacement transport or inventing contact. */
+  invalidateAdmissionBlock(id: string, configuration: ComputeEnvironmentConfiguration): boolean {
+    return this.database.transaction(() => {
+      const row = this.row(id);
+      if (row === null || row.kind !== "ssh") return false;
+      const current = {
+        connection: row.connection_json === null ? null : (JSON.parse(row.connection_json) as SSHConnection),
+        pinnedHostKey:
+          row.pinned_host_key_json === null ? null : (JSON.parse(row.pinned_host_key_json) as PinnedHostKey),
+      };
+      if (computeEnvironmentConfigurationIdentity(current) !== computeEnvironmentConfigurationIdentity(configuration))
+        return false;
+      return (
+        this.database.sqlite
+          .query(`UPDATE compute_environment_observations
+        SET status='offline',ready=0,reconciled=0,diagnostic='Compute coordinator stopped',coordinator_block=0
+        WHERE environment_id=? AND configuration_revision=? AND coordinator_block=1`)
+          .run(id, row.revision).changes === 1
+      );
+    });
+  }
+  /** Renew only the coordinator's exact latched block, without claiming peer contact. */
+  renewAdmissionBlock(
+    id: string,
+    revision: number,
+    configuration: ComputeEnvironmentConfiguration,
+    diagnostic: string,
+    expiresAt: string,
+  ): boolean {
+    return this.database.transaction(() => {
+      const row = this.row(id);
+      if (row === null || row.kind !== "ssh" || row.revision !== revision) return false;
+      const current = {
+        connection: row.connection_json === null ? null : (JSON.parse(row.connection_json) as SSHConnection),
+        pinnedHostKey:
+          row.pinned_host_key_json === null ? null : (JSON.parse(row.pinned_host_key_json) as PinnedHostKey),
+      };
+      if (computeEnvironmentConfigurationIdentity(current) !== computeEnvironmentConfigurationIdentity(configuration))
+        return false;
+      // Preserve the latest actual observation's identity and contact, even if a
+      // retry displaced the display decision while this coordinator was paused.
+      return (
+        this.database.sqlite
+          .query(`UPDATE compute_environment_observations SET configuration_revision=?,
+        status='blocked',ready=0,reconciled=0,diagnostic=?,expires_at=?,coordinator_block=1 WHERE environment_id=?`)
+          .run(revision, diagnostic, expiresAt, id).changes === 1
+      );
+    });
+  }
+  /** Publish the observation and its coordinator ownership as one atomic write. */
+  recordAdmissionBlock(
+    id: string,
+    configuration: ComputeEnvironmentConfiguration,
+    observation: ComputeEnvironmentObservation,
+  ): boolean {
+    return this.database.transaction(() => {
+      this.recordObservation(id, observation);
+      return this.renewAdmissionBlock(
+        id,
+        observation.configurationRevision,
+        configuration,
+        observation.diagnostic!,
+        observation.expiresAt,
+      );
+    });
+  }
   recordObservation(id: string, observation: ComputeEnvironmentObservation): boolean {
     text(observation.agentIncarnation, "agent incarnation", 255);
     if (observation.agentId !== undefined && observation.agentId !== null)
@@ -669,6 +743,7 @@ export class ComputeEnvironmentStore {
       .query(`INSERT INTO compute_environment_observations(environment_id,configuration_revision,agent_id,agent_incarnation,status,ready,compatible,reconciled,heartbeat_at,expires_at,diagnostic,effective_execution_mode,effective_wsl_distribution,peer_target)
       SELECT id,?,?,?,?,?,?,?,?,?,?,?,?,? FROM compute_environments WHERE id=? AND revision=? AND removed_at IS NULL
       ON CONFLICT(environment_id) DO UPDATE SET configuration_revision=excluded.configuration_revision,agent_id=excluded.agent_id,agent_incarnation=excluded.agent_incarnation,status=excluded.status,ready=excluded.ready,compatible=excluded.compatible,reconciled=excluded.reconciled,heartbeat_at=excluded.heartbeat_at,expires_at=excluded.expires_at,diagnostic=excluded.diagnostic,effective_execution_mode=excluded.effective_execution_mode,effective_wsl_distribution=excluded.effective_wsl_distribution,peer_contact_at=CASE WHEN excluded.peer_target IS NULL OR excluded.peer_target IS compute_environment_observations.peer_target THEN compute_environment_observations.peer_contact_at ELSE NULL END,peer_target=coalesce(excluded.peer_target,compute_environment_observations.peer_target)
+      ,coordinator_block=0
       WHERE julianday(excluded.heartbeat_at)>=julianday(compute_environment_observations.heartbeat_at)`)
       .run(
         observation.configurationRevision,
@@ -710,6 +785,29 @@ export class ComputeEnvironmentStore {
       >(`SELECT p.environment_id AS environmentId,p.configuration_revision AS configurationRevision,p.generation,p.kind,p.requested_at AS requestedAt
       FROM compute_environment_probe_requests p JOIN compute_environments e ON e.id=p.environment_id AND e.revision=p.configuration_revision AND e.removed_at IS NULL WHERE p.completed_generation<p.generation ORDER BY p.requested_at,p.environment_id`)
       .all();
+  }
+  completeAdmissionBlockProbe(
+    id: string,
+    revision: number,
+    generation: number,
+    configuration: ComputeEnvironmentConfiguration,
+    diagnostic: string,
+    expiresAt: string,
+  ): boolean {
+    return this.database.transaction(() => {
+      const request = this.pendingProbes().find(
+        (probe) =>
+          probe.environmentId === id && probe.configurationRevision === revision && probe.generation === generation,
+      );
+      if (!request || !this.renewAdmissionBlock(id, revision, configuration, diagnostic, expiresAt)) return false;
+      return (
+        this.database.sqlite
+          .query(
+            "UPDATE compute_environment_probe_requests SET completed_generation=? WHERE environment_id=? AND generation=? AND configuration_revision=?",
+          )
+          .run(generation, id, generation, revision).changes === 1
+      );
+    });
   }
   completeProbe(id: string, generation: number, observation: ComputeEnvironmentObservation): boolean {
     return this.database.transaction(() => {

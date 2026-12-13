@@ -266,6 +266,20 @@ export function buildComputeSshInvocation(config: ComputeSshConfig, knownHostsPa
   return { command: "/usr/bin/ssh", args, env: sshEnvironment() };
 }
 
+export class ComputeSshHostKeyError extends Error {
+  constructor() {
+    super("SSH host key changed or failed pinned verification; explicit operator approval is required");
+    this.name = "ComputeSshHostKeyError";
+  }
+}
+
+function isPinnedHostKeyFailure(result: CommandResult): boolean {
+  return (
+    result.exitCode === 255 &&
+    /host key verification failed|remote host identification has changed|host key.*mismatch/i.test(result.stderr)
+  );
+}
+
 export class ComputeSshPrerequisiteError extends Error {
   constructor(command: "/usr/bin/ssh" | "/usr/bin/ssh-keyscan", cause: unknown) {
     super(
@@ -502,7 +516,10 @@ export async function probeComputeSshLanding(
         maxStderrBytes: 16_384,
       });
       controller.signal.throwIfAborted();
-      if (result.exitCode === 255) throw new Error("Pinned SSH transport failed during environment detection");
+      if (result.exitCode === 255) {
+        if (isPinnedHostKeyFailure(result)) throw new ComputeSshHostKeyError();
+        throw new Error("Pinned SSH transport failed during environment detection");
+      }
       if (Buffer.byteLength(result.stdout) > 131_072 || Buffer.byteLength(result.stderr) > 16_384)
         throw new Error("SSH probe output exceeded its byte limit");
       return result;
@@ -591,6 +608,7 @@ export async function discoverComputeSshEntrypoint(
       maxStderrBytes: 16_384,
       ...(options.signal === undefined ? {} : { signal: options.signal }),
     });
+    if (isPinnedHostKeyFailure(result)) throw new ComputeSshHostKeyError();
     if (result.exitCode !== 0)
       throw new Error("Existing Parang executable discovery failed in the selected Linux environment");
     if (Buffer.byteLength(result.stdout) > 16_384 || Buffer.byteLength(result.stderr) > 16_384)

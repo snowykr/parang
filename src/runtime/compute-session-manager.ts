@@ -29,6 +29,7 @@ import {
 import { createComputeSourceBundle } from "./compute-source-cache.js";
 import {
   type ComputeSshConfig,
+  ComputeSshHostKeyError,
   ComputeSshPrerequisiteError,
   type ComputeSshSession,
   discoverComputeSshEntrypoint,
@@ -167,10 +168,12 @@ interface Session {
   readonly abort: AbortController;
   channel?: ComputeAgentChannel;
   attachment?: number;
+  attachmentProbeGeneration?: number | undefined;
   hello?: Hello;
   execution?: ComputeSshConfig["execution"];
   ready: boolean;
   blocked: boolean;
+  admissionBlock?: { diagnostic: string; heartbeatAt: string };
   connecting: boolean;
   failures: number;
   nextConnect: number;
@@ -280,6 +283,10 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       task.abort.abort();
     }
     for (const session of this.sessions.values()) {
+      this.options.store.invalidateAdmissionBlock(session.environment.id, {
+        connection: session.environment.connection,
+        pinnedHostKey: session.environment.pinnedHostKey,
+      });
       this.observe(session, "offline", "Compute coordinator stopped");
       session.abort.abort();
     }
@@ -455,8 +462,21 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         )
           delete session.admissionIncompatibility;
         this.flushPeerContact(session);
+        // The coordinator can maintain its own admission decision, but this is not peer contact.
+        if (session.admissionBlock) {
+          this.options.store.renewAdmissionBlock(
+            environment.id,
+            environment.revision,
+            { connection: session.environment.connection, pinnedHostKey: session.environment.pinnedHostKey },
+            session.admissionBlock.diagnostic,
+            new Date(Date.now() + this.livenessTimeoutMs).toISOString(),
+          );
+        }
         // Refresh scheduling readiness without consuming an explicit journal probe.
-        if (session.ready) this.options.store.recordObservation(environment.id, this.observation(session, "ready"));
+        if (session.ready) {
+          if (session.admissionBlock) this.observe(session, "ready", undefined, null);
+          else this.options.store.recordObservation(environment.id, this.observation(session, "ready"));
+        }
         const capabilityProbe =
           probe !== undefined && !session.admissionQuarantined ? session.capabilityProbe : undefined;
         const canReplaceAttachment =
@@ -475,6 +495,9 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           await this.detach(session, "Revalidating executor admission", "reconciling", "operator_probe");
         const immediateProbe = probe !== undefined && capabilityProbe === undefined;
         if ((immediateProbe || startCapabilityProbe) && session.channel === undefined && !session.connecting) {
+          // A capability retry must report actual custody transport and reconciliation
+          // status; its independent incompatibility fence still prevents placement.
+          if (startCapabilityProbe) delete session.admissionBlock;
           session.nextConnect = 0;
           session.blocked = false;
         }
@@ -482,7 +505,13 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           session.channel !== undefined &&
           performance.now() - session.channel.lastReceivedAt > this.livenessTimeoutMs
         ) {
-          await this.detach(session, "Compute protocol liveness expired", "offline", "attachment_liveness_timeout");
+          await this.detach(
+            session,
+            "Compute protocol liveness expired",
+            "offline",
+            "attachment_liveness_timeout",
+            session.capabilityProbe ? null : (session.attachmentProbeGeneration ?? null),
+          );
         }
         if (this.stopped) break;
         if (
@@ -492,11 +521,15 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           performance.now() >= session.nextConnect
         ) {
           session.connecting = true;
-          const generation = capabilityProbe?.generation;
           const probeGeneration = probe?.generation;
           if (capabilityProbe) capabilityProbe.started = true;
           session.operation = this.attach(session, probeQuarantine, probeGeneration)
             .catch(async (error: unknown) => {
+              if (this.stopped || session!.abort.signal.aborted || this.sessions.get(session!.key) !== session) return;
+              if (error instanceof ComputeSshHostKeyError) {
+                await this.detach(session!, error.message, "blocked", "host_key_rejected", probeGeneration ?? null);
+                return;
+              }
               if (error instanceof ComputeSshPrerequisiteError) {
                 await this.detach(session!, error.message, "blocked", undefined, probeGeneration ?? null);
                 return;
@@ -506,7 +539,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
                 "Compute connection, compatibility, or reconciliation failed",
                 "offline",
                 "attachment_setup_failed",
-                generation,
+                probeGeneration ?? null,
               );
             })
             .finally(() => {
@@ -523,14 +556,16 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           // Only the attachment established for this probe can finish it at normal reconciliation cadence.
           const generation =
             capabilityProbe?.attachment === session.attachment ? capabilityProbe?.generation : undefined;
-          session.operation = this.reconcile(session, false, generation)
+          const probeGeneration = immediateProbe ? probe?.generation : generation;
+          session.attachmentProbeGeneration = probeGeneration;
+          session.operation = this.reconcile(session, false, generation, probeGeneration)
             .catch(async () => {
               await this.detach(
                 session!,
                 "Compute journal reconciliation failed",
                 "offline",
                 "journal_reconcile_failed",
-                generation,
+                probeGeneration ?? null,
               );
             })
             .finally(() => {
@@ -817,7 +852,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     diagnostic?: string,
   ): ComputeEnvironmentObservation {
     const heldSource = this.heldSourceRoots.get(session.environment.id);
-    if (heldSource !== undefined) {
+    if (heldSource !== undefined && !this.stopped) {
       status = "blocked";
       diagnostic = `${SOURCE_DRAIN_DIAGNOSTIC} ${heldSource}`;
     } else if (status === "ready" && session.admissionIncompatibility !== undefined) {
@@ -870,19 +905,51 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     status: ComputeEnvironmentObservation["status"],
     diagnostic?: string,
     probeGeneration?: number | null,
-  ): void {
+  ): boolean {
+    const reconciling = status === "reconciling";
+    if (this.stopped && status !== "offline") return false;
+    if (probeGeneration != null && this.pendingProbe(session)?.generation !== probeGeneration) return false;
+    if (session.admissionBlock && status !== "ready" && !this.stopped) {
+      diagnostic = session.admissionBlock.diagnostic;
+      status = "blocked";
+    }
     const observation = this.observation(session, status, diagnostic);
-    this.options.store.recordObservation(session.environment.id, observation);
-    // Null is an observation without an applicable probe; undefined retains ordinary probe handling.
-    if (status === "reconciling" || probeGeneration === null) return;
-    if (probeGeneration === undefined && this.sourceHeld(session.environment.id)) return;
-    const probe = this.pendingProbe(session);
-    if (probe === undefined) return;
-    if (probeGeneration !== undefined) {
-      if (probe.generation !== probeGeneration) return;
-    } else if (!session.admissionQuarantined && session.capabilityProbe) return;
-    if (this.options.store.completeProbe(session.environment.id, probe.generation, observation))
-      delete session.capabilityProbe;
+    const latched = session.admissionBlock;
+    const recorded =
+      latched && !this.stopped && observation.status !== "ready"
+        ? {
+            ...observation,
+            status: "blocked" as const,
+            ready: false,
+            reconciled: false,
+            diagnostic: latched.diagnostic,
+            heartbeatAt: session.channel && session.hello ? observation.heartbeatAt : latched.heartbeatAt,
+          }
+        : observation;
+    let recordedSuccessfully: boolean;
+    if (!reconciling && probeGeneration != null) {
+      // The generation-fenced transaction is the only terminal publication.
+      recordedSuccessfully =
+        latched && recorded.status === "blocked"
+          ? this.options.store.completeAdmissionBlockProbe(
+              session.environment.id,
+              session.environment.revision,
+              probeGeneration,
+              { connection: session.environment.connection, pinnedHostKey: session.environment.pinnedHostKey },
+              latched.diagnostic,
+              recorded.expiresAt,
+            )
+          : this.options.store.completeProbe(session.environment.id, probeGeneration, recorded);
+      if (recordedSuccessfully) delete session.capabilityProbe;
+    } else if (latched && !this.stopped && recorded.status === "blocked") {
+      recordedSuccessfully = this.options.store.recordAdmissionBlock(
+        session.environment.id,
+        { connection: session.environment.connection, pinnedHostKey: session.environment.pinnedHostKey },
+        recorded,
+      );
+    } else recordedSuccessfully = this.options.store.recordObservation(session.environment.id, recorded);
+    if (recordedSuccessfully && observation.status === "ready") delete session.admissionBlock;
+    return recordedSuccessfully;
   }
   private flushPeerContact(session: Session): void {
     if (session.abort.signal.aborted || this.sessions.get(session.key) !== session) return;
@@ -907,7 +974,10 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       !session.admissionQuarantined && session.capabilityProbe?.generation === probeGeneration
         ? probeGeneration
         : undefined;
-    const canAttach = () => !this.stopped && !session.abort.signal.aborted;
+    const canAttach = () =>
+      !this.stopped &&
+      !session.abort.signal.aborted &&
+      (probeGeneration === undefined || this.pendingProbe(session)?.generation === probeGeneration);
     const environment = session.environment;
     const connection = environment.connection;
     if (!connection) throw new Error("Missing SSH connection");
@@ -943,6 +1013,9 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           a.fingerprint.localeCompare(b.fingerprint),
       )[0];
       if (candidate) this.options.store.recordHostKeyCandidate(environment.id, environment.revision, candidate);
+      if (session.admissionBlock)
+        session.admissionBlock.diagnostic =
+          "Verify and explicitly approve the observed SSH host key fingerprint; discovery is unauthenticated";
       this.observe(
         session,
         "blocked",
@@ -998,6 +1071,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     const channel = new ComputeAgentChannel(transport);
     session.channel = channel;
     session.attachment = ++this.nextAttachment;
+    session.attachmentProbeGeneration = probeGeneration;
     if (session.capabilityProbe && session.capabilityProbe.generation === capabilityProbeGeneration)
       session.capabilityProbe.attachment = session.attachment;
     session.seenSequences.clear();
@@ -1040,11 +1114,27 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       else this.receive(session, message, matchedWaiter, () => this.notePeerContact(session, target, receivedAt));
     });
     void channel.closed.then((error) => {
-      if (session.channel === channel)
-        void this.detach(session, "Compute transport disconnected", "offline", this.attachmentFailure(error));
+      if (!this.stopped && session.channel === channel)
+        void this.detach(
+          session,
+          "Compute transport disconnected",
+          "offline",
+          this.attachmentFailure(error),
+          session.capabilityProbe ? null : (session.attachmentProbeGeneration ?? null),
+        );
     });
     const hello = await helloPromise;
-    if (session.channel !== channel || !canAttach()) return;
+    if (session.channel !== channel) return;
+    if (!canAttach()) {
+      await this.detach(
+        session,
+        "Superseded probe attachment",
+        "offline",
+        "attachment_removed",
+        probeGeneration ?? null,
+      );
+      return;
+    }
     if (hello.type !== "hello") throw new Error("Missing agent hello");
     if (!validHello(hello)) {
       await this.detach(
@@ -1058,7 +1148,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     }
     session.hello = hello;
     this.observe(session, "reconciling", "Reconciling authenticated agent journal");
-    await this.reconcile(session, probeQuarantine, capabilityProbeGeneration);
+    await this.reconcile(session, probeQuarantine, capabilityProbeGeneration, probeGeneration);
     if (session.channel === channel) session.failures = 0;
   }
   private notePeerContact(session: Session, target: string, at: string): void {
@@ -1120,6 +1210,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     session: Session,
     probeQuarantine = false,
     capabilityProbeGeneration?: number,
+    probeGeneration?: number,
   ): Promise<void> {
     const channel = session.channel;
     if (!channel || !session.hello) throw new Error("Agent is detached");
@@ -1490,6 +1581,17 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     session.retainedOrphanAcks.clear();
     if (this.stopped || session.channel !== channel) return;
     const sourceHeld = this.sourceHeld(session.environment.id);
+    if (
+      session.admissionBlock &&
+      (probeGeneration === undefined || this.pendingProbe(session)?.generation !== probeGeneration)
+    ) {
+      session.ready = false;
+      session.lastReconcile = performance.now();
+      await this.sendReleases(session);
+      return;
+    }
+    const previousQuarantine = session.admissionQuarantined;
+    const previousIncompatibility = session.admissionIncompatibility;
     if (reconciled && !sourceHeld) {
       if (probeQuarantine) delete session.admissionQuarantined;
       if (
@@ -1501,17 +1603,29 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       )
         delete session.admissionIncompatibility;
     }
-    session.ready = reconciled && !sourceHeld && !session.admissionQuarantined;
+    const ready = reconciled && !sourceHeld && !session.admissionQuarantined;
+    const published = sourceHeld
+      ? this.observe(session, "blocked", undefined, null)
+      : session.admissionQuarantined
+        ? this.observe(session, "blocked", ENVIRONMENT_FAULT_DIAGNOSTIC, probeGeneration ?? null)
+        : this.observe(
+            session,
+            reconciled ? "ready" : "reconciling",
+            reconciled ? undefined : "Waiting for unresolved executions to drain",
+            probeGeneration ?? capabilityProbeGeneration,
+          );
+    if (!published) {
+      if (previousQuarantine) session.admissionQuarantined = previousQuarantine;
+      else delete session.admissionQuarantined;
+      if (previousIncompatibility) session.admissionIncompatibility = previousIncompatibility;
+      else delete session.admissionIncompatibility;
+    }
+    // A superseded probe cannot grant admission or revoke a healthy attachment's existing admission.
+    session.ready =
+      ready &&
+      (published ||
+        (session.ready && probeGeneration !== undefined && !previousQuarantine && !previousIncompatibility));
     session.lastReconcile = performance.now();
-    if (sourceHeld) this.observe(session, "blocked", undefined, null);
-    else if (session.admissionQuarantined) this.observe(session, "blocked", ENVIRONMENT_FAULT_DIAGNOSTIC);
-    else
-      this.observe(
-        session,
-        reconciled ? "ready" : "reconciling",
-        reconciled ? undefined : "Waiting for unresolved executions to drain",
-        capabilityProbeGeneration,
-      );
     await this.sendReleases(session);
   }
   private async cancelUnknown(
@@ -1730,7 +1844,13 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         this.queueAutomaticRelease(session, message.attemptId);
         void this.sendReleases(session).catch(() => {
           if (session.channel === channel)
-            return this.detach(session, "Custody release dispatch interrupted", "offline", "custody_release_failed");
+            return this.detach(
+              session,
+              "Custody release dispatch interrupted",
+              "offline",
+              "custody_release_failed",
+              null,
+            );
         });
       }
       return;
@@ -1870,7 +1990,13 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       session.seenSequences.set(message.attemptId, message.supervisorSequence);
       void this.sendReleases(session).catch(() => {
         if (session.channel === channel)
-          return this.detach(session, "Custody release dispatch interrupted", "offline", "custody_release_failed");
+          return this.detach(
+            session,
+            "Custody release dispatch interrupted",
+            "offline",
+            "custody_release_failed",
+            null,
+          );
       });
       const result = this.options.heartbeat(reservation.jobId, reservation.claimToken, {
         environmentId: reservation.environmentId,
@@ -1891,7 +2017,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           })
           .catch(() => {
             if (session.channel === channel)
-              return this.detach(session, "Authorization write failed", "offline", "authorization_write_failed");
+              return this.detach(session, "Authorization write failed", "offline", "authorization_write_failed", null);
           });
       } else if (result !== "stale") {
         this.traceAttemptFailure(task, result === "expired" ? "heartbeat_lease_expired" : "heartbeat_revoked");
@@ -2275,7 +2401,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           await this.cancel(task.input.attemptId, "claim_revoked", { local: true });
         } else {
           this.traceAttemptFailure(task, "dispatch_failed");
-          await this.detach(session, "Compute dispatch interrupted", "offline", "dispatch_failed");
+          await this.detach(session, "Compute dispatch interrupted", "offline", "dispatch_failed", null);
         }
       }
     });
@@ -2589,6 +2715,11 @@ export class ComputeSessionManager implements RemoteReviewCompute {
   ): Promise<void> {
     const channel = session.channel;
     const sourceHeld = this.sourceHeld(session.environment.id);
+    const staleProbe = probeGeneration != null && this.pendingProbe(session)?.generation !== probeGeneration;
+    if (staleProbe) {
+      status = "offline";
+      probeGeneration = null;
+    }
     const sourceDrainFailure = reason === "source_native_drain_unresolved";
     if (sourceHeld && !sourceDrainFailure) probeGeneration = null;
     // A hard block may arrive after the probe's attach returns with an unresolved journal.
@@ -2600,11 +2731,29 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     if (channel) this.traceAttachmentDetach(session, reason);
     session.pendingOrphanResults.clear();
     delete session.channel;
+    delete session.attachmentProbeGeneration;
     session.ready = false;
     session.journalReconciled = false;
+    // A failed ordinary probe does not lift the prerequisite latch. Never block
+    // a missing custody transport from reconnecting to a retained attempt.
+    const heldCustody = (this.options.custody?.listHeld() ?? []).some(
+      (row) =>
+        row.environmentId === session.environment.id && this.key(row.environmentId, row.configuration) === session.key,
+    );
+    if (session.admissionBlock && status === "offline" && !this.reservations(session).length && !heldCustody)
+      session.blocked = true;
     if (session.blocked) status = "blocked";
     // A held local writer blocks admission, not authenticated custody transport.
     session.blocked ||= status === "blocked" && !(sourceHeld && sourceDrainFailure);
+    if (
+      session.blocked &&
+      (!session.admissionBlock ||
+        reason === "agent_incompatible" ||
+        reason === "manager_detach" ||
+        reason === "host_key_rejected")
+    ) {
+      session.admissionBlock = { diagnostic, heartbeatAt: new Date().toISOString() };
+    }
     this.observe(
       session,
       status === "offline" && session.admissionQuarantined ? "blocked" : status,
