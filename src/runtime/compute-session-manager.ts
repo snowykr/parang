@@ -433,7 +433,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
             retainedOrphanAcks: new Map(),
             pendingOrphanResults: new Map(),
           };
-          const block = this.options.store.readAdmissionBlock(environment.id, environment.revision);
+          const block = this.options.store.readAdmissionBlock(environment.id, environment);
           if (block) {
             const discovery = environment.pinnedHostKey === null && block.diagnostic === HOST_KEY_APPROVAL_DIAGNOSTIC;
             session.admissionBlock = discovery ? { ...block, awaitingHostKey: true } : block;

@@ -3173,6 +3173,69 @@ test("#311 real store restores ready on the next poll after a scheduling edit ra
   }
 });
 
+test("#311 restart hydration retains a block carried concurrently by a second writer", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-block-hydration-"));
+  roots.push(root);
+  const path = join(root, "controller.sqlite");
+  const database = new ParangDatabase(path);
+  const other = new ParangDatabase(path);
+  const store = new Repositories(database).computeEnvironments;
+  const writer = new Repositories(other).computeEnvironments;
+  const remote = store.add({ label: "Remote", connection: { host: "worker" } });
+  const reason = "SSH prerequisite unavailable";
+  const at = new Date().toISOString();
+  expect(
+    store.renewAdmissionBlock(
+      remote.id,
+      remote.revision,
+      remote,
+      reason,
+      new Date(Date.now() + 45000).toISOString(),
+      at,
+    ),
+  ).toBeTrue();
+  const read = store.readAdmissionBlock.bind(store);
+  const hook = spyOn(store, "readAdmissionBlock").mockImplementationOnce((...args) => {
+    writer.update(remote.id, remote.revision, { priority: 9 });
+    return read(...args);
+  });
+  const gate = Promise.withResolvers<void>();
+  let calls = 0;
+  const restarted = fixture({
+    options: {
+      store,
+      resolveEndpoint: async () => {
+        calls++;
+        await gate.promise;
+        throw new Error("temporary");
+      },
+    },
+  });
+  try {
+    await restarted.manager.poll();
+    await restarted.manager.poll();
+    gate.resolve();
+    if (calls) await until(() => store.get(remote.id)?.status === "offline");
+    expect(
+      store.readAdmissionBlock(remote.id, { connection: { host: "replacement" }, pinnedHostKey: null }),
+    ).toBeNull();
+    expect(hook).toHaveBeenCalled();
+    expect(store.get(remote.id)).toMatchObject({
+      revision: remote.revision + 1,
+      status: "blocked",
+      diagnostic: reason,
+      availableLanes: 0,
+    });
+    expect(calls).toBe(0);
+  } finally {
+    gate.resolve();
+    hook.mockRestore();
+    await restarted.manager.stop();
+    other.close();
+    database.close();
+  }
+});
+
 test("#311 abrupt restart preserves the exact admission block through a failed retry", async () => {
   const database = new ParangDatabase(":memory:");
   const store = new Repositories(database).computeEnvironments;
@@ -3227,7 +3290,7 @@ test("#311 abrupt restart preserves the exact admission block through a failed r
     await restarted.manager.poll();
     await until(() => store.pendingProbes().length === 0);
     expect(store.get(remote.id)).toMatchObject({ status: "ready", availableLanes: 2 });
-    expect(store.readAdmissionBlock(remote.id, edited.revision)).toBeNull();
+    expect(store.readAdmissionBlock(remote.id, edited)).toBeNull();
   } finally {
     await restarted.manager.stop();
     await original.manager.stop();
