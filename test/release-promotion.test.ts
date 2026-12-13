@@ -207,6 +207,10 @@ test(
     refused(resolve(7), "lists #7 twice");
     refused(resolve(fix.number), `#${fix.number} is a pull request, not an issue`);
     refused(resolve(999), "#999 does not exist");
+    const relate = (number: number) =>
+      attempt({ related: [...related, { number, reason: "Typed wrong." }], reviewedCommits });
+    refused(relate(fix.number), `#${fix.number} is a pull request, not an issue`);
+    refused(relate(999), "#999 does not exist");
     r.issue(12, "Not mentioned");
     refused(resolve(12), "No included pull request mentions #12");
     refused(resolve(12, { pullRequests: [5] }), "#12 names #5, which is not in this release");

@@ -227,10 +227,15 @@ export function buildManifest(
   if (notes.size > 0)
     throw new Refusal(`reviewedCommits names commits that need no review: ${[...notes.keys()].join(", ")}`);
   const included = new Set(found.pullRequests.map((pull) => pull.number));
-  const resolved = scope.resolved.map(({ number, kind, pullRequests }) => {
+  const issueOf = (number: number) => {
     const issue = github.issue(number);
     if (issue === undefined) throw new Refusal(`#${number} does not exist in ${github.repository}`);
     if (issue.isPullRequest) throw new Refusal(`#${number} is a pull request, not an issue`);
+    return issue;
+  };
+  for (const { number } of scope.related) issueOf(number);
+  const resolved = scope.resolved.map(({ number, kind, pullRequests }) => {
+    const issue = issueOf(number);
     const via = pullRequests ?? found.mentions.find((mention) => mention.number === number)?.pullRequests ?? [];
     const outside = via.find((pull) => !included.has(pull));
     if (outside !== undefined) throw new Refusal(`#${number} names #${outside}, which is not in this release`);
