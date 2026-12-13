@@ -3427,6 +3427,72 @@ test("expired disabled replay flushes pending verified contact after writer cont
   }
 });
 
+test("a replay that expires during writer contention still clears the previous target's contact", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-replay-target-"));
+  roots.push(root);
+  const path = join(root, "controller.sqlite");
+  const database = new ParangDatabase(path);
+  const store = seedControllerAttempt(database).computeEnvironments;
+  store.recordObservation("remote", {
+    configurationRevision: 2,
+    agentIncarnation: "incarnation",
+    status: "offline",
+    ready: false,
+    compatible: false,
+    reconciled: false,
+    heartbeatAt: "2020-01-01T00:00:00.000Z",
+    expiresAt: "2020-01-01T00:01:00.000Z",
+  });
+  const previousContact = "2020-01-01T00:00:00.000Z";
+  const previousTarget = JSON.stringify(["previous.example", null, null]);
+  expect(store.bindPeerTarget("remote", 2, previousTarget)).toBeTrue();
+  expect(store.recordPeerContact("remote", 2, previousTarget, previousContact)).toBeTrue();
+  const writer = new Database(path);
+  const registry = new RegistryFixture();
+  registry.environment = { ...registry.environment, enabled: false };
+  registry.reserve("attempt", "RELEASED", descriptorDigest);
+  registry.negatives.set("attempt", {
+    claimToken: "attempt",
+    jobId: "job",
+    environmentId: "remote",
+    agentId: "agent",
+    agentIncarnation: "incarnation",
+    descriptorDigest,
+    resultDigest: reviewAgentResultDigest(result),
+    outcome: { kind: "analysis_process_failed", reason: "Remote analysis process failed" },
+  });
+  registry.readAdmissionBlock = () => ({
+    diagnostic: "SSH prerequisite unavailable",
+    heartbeatAt: new Date().toISOString(),
+  });
+  registry.bindPeerTarget = store.bindPeerTarget.bind(store);
+  registry.recordPeerContact = store.recordPeerContact.bind(store);
+  const f = fixture({ registry, options: { hasLiveClaim: () => false } });
+  writer.exec("BEGIN IMMEDIATE");
+  let locked = true;
+  let monotonic: ReturnType<typeof spyOn<Performance, "now">> | undefined;
+  try {
+    await f.manager.poll();
+    await until(() => f.transports[0]?.messages.some((message) => message.type === "reconcile") === true);
+    await Bun.sleep(10);
+    expect(store.get("remote")!.lastContact).toBe(previousContact);
+    monotonic = spyOn(performance, "now").mockReturnValue(performance.now() + 2_000);
+    await f.manager.poll();
+    expect(f.transports[0]!.ended).toBeTrue();
+    writer.exec("ROLLBACK");
+    locked = false;
+    await f.manager.poll();
+    expect(f.transports).toHaveLength(1);
+    expect(store.get("remote")!.lastContact).toBeNull();
+  } finally {
+    monotonic?.mockRestore();
+    if (locked) writer.exec("ROLLBACK");
+    await f.manager.stop();
+    writer.close();
+    database.close();
+  }
+});
+
 test("channel reports only actual matching response waiters to listeners", async () => {
   const transport = new TransportFixture();
   const channel = new ComputeAgentChannel(transport);
