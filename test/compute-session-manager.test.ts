@@ -7144,9 +7144,15 @@ test.each([
   const source = await evidence();
   let wallStep = 0;
   const clockSpy = spyOn(Date, "now").mockImplementation(() => clock + wallStep);
+  const phases: Readonly<Record<string, unknown>>[] = [];
   const f = fixture({
     registry,
-    options: { monotonicNow: () => clock },
+    options: {
+      monotonicNow: () => clock,
+      logAttemptEvent: (event, fields) => {
+        if (event === "compute_attempt_phase") phases.push(fields);
+      },
+    },
     hello: { ...hello, clockSampleMs: clock + offset },
     onMessage: (message, transport) => {
       if (message.type === "reconcile") transport.emit({ version: 1, type: "reconcile_ack", attempts: [] });
@@ -7224,6 +7230,18 @@ test.each([
     expect(f.transports[0]!.messages.filter((message) => message.type === "source_inventory")).toHaveLength(1);
     expect(f.transports[0]!.messages.filter((message) => message.type === "start")).toHaveLength(1);
     expect(startAt - fencedAt).toBe(301_000);
+    expect(phases.filter((f) => f.phase === "bundle")).toMatchObject([
+      { transferOrdinal: 1, elapsedMs: 0 },
+      {
+        transferOrdinal: 2,
+        retryCategory: "cold_required",
+        previousPhase: "source_ack",
+        previousPhaseMs: 204_000,
+        elapsedMs: 204_000,
+      },
+    ]);
+    expect(phases.find((f) => f.phase === "start_ack")).toMatchObject({ previousPhaseMs: 97_000, elapsedMs: 301_000 });
+    expect(phases.find((f) => f.phase === "running")).toMatchObject({ previousPhaseMs: 1250, elapsedMs: 302_250 });
     expect(admitted).toEqual([3_600_000 - 1250]);
     expect(dispatchedDeadline).toBe(15 * 60_000);
     expect(startDeadline).toBe(fencedAt + dispatchedDeadline + offset);

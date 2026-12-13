@@ -205,6 +205,9 @@ interface Attempt {
   dispatching?: ComputeAgentChannel;
   phase?: "inventory" | "bundle" | "source_ack" | "start_ack" | "running";
   phaseAttachment?: number;
+  firstInventoryAt?: number;
+  phaseStartedAt?: number;
+  transferOrdinal?: number;
   firstFailure?: true;
   firstDetach?: true;
   executionClock?: ReviewExecutionClock;
@@ -2310,6 +2313,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       }
       if (!this.hasDispatchAuthority(session, channel, task)) return;
       const identity = { version: 1 as const, attemptId: task.input.attemptId, descriptorDigest: task.digest };
+      delete task.transferOrdinal;
       this.tracePhase(session, task, "inventory");
       const inventoryResponse = channel.waitFor(
         (message) =>
@@ -2351,6 +2355,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           );
           if (!this.hasDispatchAuthority(session, channel, task)) return;
         }
+        task.transferOrdinal = transfer + 1;
         this.tracePhase(session, task, "bundle");
         const transferRoot = root;
         const bundle = await localSourceOperation(() =>
@@ -2527,6 +2532,11 @@ export class ComputeSessionManager implements RemoteReviewCompute {
   private tracePhase(session: Session, task: Attempt, phase: NonNullable<Attempt["phase"]>): void {
     // Inventory is also an operation boundary on same-attachment replay.
     if (phase !== "inventory" && task.phase === phase && task.phaseAttachment === session.attachment) return;
+    const now = this.monotonicNow();
+    task.firstInventoryAt ??= now;
+    const previousPhase = task.phase;
+    const previousPhaseMs = now - (task.phaseStartedAt ?? now);
+    task.phaseStartedAt = now;
     task.phase = phase;
     if (session.attachment !== undefined) task.phaseAttachment = session.attachment;
     this.options.logAttemptEvent?.("compute_attempt_phase", {
@@ -2534,6 +2544,11 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       environmentId: task.input.environmentId,
       attachment: session.attachment,
       phase,
+      previousPhase,
+      previousPhaseMs,
+      elapsedMs: now - task.firstInventoryAt,
+      transferOrdinal: task.transferOrdinal,
+      retryCategory: task.transferOrdinal === 2 ? "cold_required" : undefined,
     });
   }
   private traceAttemptFailure(task: Attempt, reason: string): void {
@@ -2585,6 +2600,8 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         environmentId: task.input.environmentId,
         attachment: session?.attachment ?? task.phaseAttachment,
         phase: task.phase,
+        elapsedMs: task.firstInventoryAt === undefined ? undefined : this.monotonicNow() - task.firstInventoryAt,
+        transferOrdinal: task.transferOrdinal,
         reason,
       });
     }
