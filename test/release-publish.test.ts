@@ -44,6 +44,11 @@ test(
     expect(ok(r.release("publish-release", "0.2.0", "--dry-run")).stdout).toContain("as the latest");
     expect(r.snapshot()).toBe(before);
 
+    // Neither a tag nor a release of another form is a newer version.
+    r.remote("tag", "x9.9.9", `${commit}^`);
+    r.update((state) => {
+      state.releases.push({ ...state.releases[0]!, id: 999, tag: "x9.9.9", latest: false });
+    });
     const writes = r.writes().length;
     ok(r.release("publish", "0.2.0"));
     expect(r.writes()).toHaveLength(writes);
