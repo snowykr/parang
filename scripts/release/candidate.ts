@@ -8,8 +8,8 @@ import {
   parseManifest,
   type ReviewedCommit,
   type Scope,
-  semverPattern,
   serializeManifest,
+  taggedVersion,
 } from "./manifest.js";
 import { candidateMessage } from "./render.js";
 
@@ -44,8 +44,8 @@ export function branchName(version: string): string {
 function latestStable(refs: RemoteRefs): { tag: string; version: string; commit: string } {
   let latest: { tag: string; version: string; commit: string } | undefined;
   for (const [tag, { commit }] of refs.tags) {
-    const version = tag.slice(1);
-    if (!semverPattern.test(version)) continue;
+    const version = taggedVersion(tag);
+    if (version === undefined) continue;
     if (latest === undefined || Bun.semver.order(version, latest.version) > 0) latest = { tag, version, commit };
   }
   if (latest === undefined) throw new Refusal("origin has no stable release tag to continue from");
