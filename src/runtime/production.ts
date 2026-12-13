@@ -2882,21 +2882,24 @@ async function createProductionRoleRuntime(
         };
         const executionTimeoutMs = options.seams?.reviewSessionTimeoutMs ?? reviewDeadlineMinutes * 60_000;
         let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+        let remotePreparationTimer: ReturnType<typeof setTimeout> | undefined;
         let timedOut = false;
         const timeout = Promise.withResolvers<{ readonly kind: "timeout" }>();
         let executionClockStarted = false;
+        const expireExecution = (): void => {
+          if (timedOut) return;
+          timedOut = true;
+          diagnosticOutcome = "timeout";
+          timeout.resolve({ kind: "timeout" });
+          reviewAborter.abort(new DOMException("review execution deadline exceeded", "AbortError"));
+        };
         const startExecutionClock = (deadlineMs: number): void => {
           if (executionClockStarted) return;
           executionClockStarted = true;
-          timeoutTimer = setTimeout(
-            () => {
-              timedOut = true;
-              diagnosticOutcome = "timeout";
-              reviewAborter.abort(new DOMException("review execution deadline exceeded", "AbortError"));
-              timeout.resolve({ kind: "timeout" });
-            },
-            Math.max(0, deadlineMs - Date.now()),
-          );
+          clearTimeout(remotePreparationTimer);
+          const remainingMs = deadlineMs - Date.now();
+          if (remainingMs <= 0) expireExecution();
+          else timeoutTimer = setTimeout(expireExecution, remainingMs);
         };
         if (!remote || sealed !== null) startExecutionClock(Date.now() + executionTimeoutMs);
         try {
@@ -2931,6 +2934,7 @@ async function createProductionRoleRuntime(
             });
             const runRemote = async (): Promise<{ readonly stdout: string }> => {
               let preparationDispatched = false;
+              let remoteSettled = false;
               const result = await untilAborted(reviewAborter.signal, () => {
                 const execution = options.remoteReviewCompute!.execute({
                   jobId: job.id,
@@ -2951,19 +2955,38 @@ async function createProductionRoleRuntime(
                   executionTimeoutMs,
                   preparationSignal: reviewAborter.signal,
                   onPreparationStage,
-                  onPreparationDispatched: () => {
-                    if (pollingSignal.aborted || reviewAborter.signal.aborted || preparationDispatched) return;
+                  onPreparationDispatched: (deadlineMs) => {
+                    if (remoteSettled || pollingSignal.aborted || reviewAborter.signal.aborted || preparationDispatched)
+                      return;
                     preparationDispatched = true;
                     onPreparationDispatched();
-                    startClosureMonitor();
+                    const expirePreparation = (): void => {
+                      if (remoteSettled || executionClockStarted || reviewAborter.signal.aborted) return;
+                      reviewAborter.abort(
+                        new RemoteReviewEnvironmentError("Remote preparation deadline exceeded after dispatch"),
+                      );
+                    };
+                    const remainingMs = deadlineMs - Date.now();
+                    if (remainingMs <= 0) expirePreparation();
+                    else remotePreparationTimer = setTimeout(expirePreparation, remainingMs);
+                    if (!reviewAborter.signal.aborted) startClosureMonitor();
+                  },
+                  onExecutionExpired: () => {
+                    if (remoteSettled || pollingSignal.aborted || reviewAborter.signal.aborted) return;
+                    clearTimeout(remotePreparationTimer);
+                    expireExecution();
                   },
                   onExecutionAdmitted: (deadlineMs) => {
-                    if (pollingSignal.aborted || reviewAborter.signal.aborted) return;
+                    if (remoteSettled || pollingSignal.aborted || reviewAborter.signal.aborted) return;
                     startExecutionClock(deadlineMs);
                   },
                   signal: reviewAborter.signal,
                 });
-                return execution.finally(() => pollingAborter.abort());
+                return execution.finally(() => {
+                  remoteSettled = true;
+                  clearTimeout(remotePreparationTimer);
+                  pollingAborter.abort();
+                });
               }).catch((error: unknown) => {
                 reviewAborter.signal.throwIfAborted();
                 if (error instanceof RemoteReviewPreparationError) {
@@ -3616,6 +3639,7 @@ async function createProductionRoleRuntime(
           throw error;
         } finally {
           clearTimeout(timeoutTimer);
+          clearTimeout(remotePreparationTimer);
           pollingAborter.abort();
           jobSignal?.removeEventListener("abort", abortReview);
         }

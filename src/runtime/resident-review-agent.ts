@@ -307,6 +307,7 @@ export class ResidentReviewAgent {
       policyDigest,
       presets,
       capabilities,
+      ...(capabilities.includes("execution-clock-v1") ? { clockSampleMs: Date.now() } : {}),
     });
     const decoder = new ReviewAgentFrameDecoder();
     let pending = 0;
@@ -822,6 +823,8 @@ export class ResidentReviewAgent {
         )
           throw new Error("Attempt is not authorized for this ready agent");
         const run = preparation ?? this.newRun(descriptor);
+        if (!previous) this.journal.prepare(descriptor, this.options.laneLimit, this.options.agentId);
+        this.running.set(descriptor.attemptId, run);
         try {
           this.checkAuthorization(run);
         } catch {
@@ -829,9 +832,31 @@ export class ResidentReviewAgent {
           this.sendPreparationFailure(socket, descriptor.attemptId, message.descriptorDigest);
           return;
         }
-        const admittedAt = this.now();
-        if (this.journal.start(descriptor, this.options.laneLimit, Date.now(), this.options.agentId).replayed)
-          throw new Error("Attempt execution admission is closed");
+        const preparationDeadline = run.deadline;
+        let admittedAt = 0;
+        try {
+          if (
+            this.journal.start(
+              descriptor,
+              this.options.laneLimit,
+              () => {
+                run.abort.signal.throwIfAborted();
+                admittedAt = this.now();
+                if (admittedAt >= Math.min(run.authorizedUntil, preparationDeadline))
+                  throw new ExecutionAuthorizationExpired("Execution authorization expired");
+                return Date.now();
+              },
+              this.options.agentId,
+            ).replayed
+          )
+            throw new Error("Attempt execution admission is closed");
+        } catch (error) {
+          if (!(error instanceof ExecutionAuthorizationExpired)) throw error;
+          this.running.set(descriptor.attemptId, run);
+          this.failPreparation(run, descriptor.attemptId, message.descriptorDigest);
+          this.sendPreparationFailure(socket, descriptor.attemptId, message.descriptorDigest);
+          return;
+        }
         const executionClock = this.journal.executionClock(descriptor.attemptId, message.descriptorDigest);
         if (!executionClock) throw new Error("Missing durable execution clock");
         // Keep the shorter authorization lease intact. Wall-clock changes and ACK replays
@@ -841,6 +866,18 @@ export class ResidentReviewAgent {
         // Git heartbeats during preparation must never substitute for it.
         run.executionAdmitted = true;
         this.running.set(descriptor.attemptId, run);
+        const checkLaunch = () => {
+          this.checkAuthorization(run);
+          if (this.now() >= preparationDeadline)
+            throw new ExecutionAuthorizationExpired("Execution authorization expired");
+        };
+        try {
+          checkLaunch();
+        } catch {
+          this.failPreparation(run, descriptor.attemptId, message.descriptorDigest);
+          this.sendPreparationFailure(socket, descriptor.attemptId, message.descriptorDigest);
+          return;
+        }
         this.send(socket, {
           version: 1,
           type: "start_ack",
@@ -863,8 +900,14 @@ export class ResidentReviewAgent {
           return envelope;
         };
         run.promise = Promise.resolve()
-          .then(() =>
-            this.options.execute({
+          .then(() => {
+            try {
+              checkLaunch();
+            } catch (error) {
+              this.failPreparation(run, descriptor.attemptId, message.descriptorDigest);
+              throw error;
+            }
+            return this.options.execute({
               descriptor,
               bundlePath: source.path,
               signal: run.abort.signal,
@@ -874,8 +917,8 @@ export class ResidentReviewAgent {
                   throw new Error("No-result completion lacks operator stop authority");
                 this.markDrained(descriptor.attemptId, message.descriptorDigest, proof, true);
               },
-            }),
-          )
+            });
+          })
           .then(async ({ result, drainProof }) => {
             // Also covers injected executors; an early executor commit is an
             // exact idempotent replay, never authority to overwrite its result.

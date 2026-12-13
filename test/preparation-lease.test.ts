@@ -306,7 +306,7 @@ test("three cold-fetch and warm retain-lock expiries do not strand eight same-re
         input.onPreparationStage?.("descriptor");
         expect(store.transitionReservation(input.attemptId, "RESERVED", "DISPATCHING", remote)).toBeTrue();
         expect(jobState(database, input.jobId)?.lease_expires_at).toBe(iso(Date.now() + executionMs));
-        input.onPreparationDispatched?.(Date.now() + executionMs);
+        input.onPreparationDispatched?.(Date.now() + 60_000);
         expect(store.transitionReservation(input.attemptId, "DISPATCHING", "RUNNING")).toBeTrue();
         input.onExecutionAdmitted?.(Date.now() + executionMs);
         starts.push(input.headSha);
@@ -824,7 +824,7 @@ test("a cache quarantined by an unresolved drain defers later same-repository jo
         expect(
           worker.computeEnvironments.transitionReservation(input.attemptId, "RESERVED", "DISPATCHING", remote),
         ).toBeTrue();
-        input.onPreparationDispatched?.(Date.now() + executionMs);
+        input.onPreparationDispatched?.(Date.now() + 60_000);
         expect(worker.computeEnvironments.transitionReservation(input.attemptId, "DISPATCHING", "RUNNING")).toBeTrue();
         input.onExecutionAdmitted?.(Date.now() + executionMs);
         starts.push(input.headSha);

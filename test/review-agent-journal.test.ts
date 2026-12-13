@@ -142,6 +142,45 @@ test("execution clocks record only first admission and survive replay, skew, clo
   }
 });
 
+test("admission samples under the write lock only for the first authorized owner", () => {
+  const f = fixture();
+  const d = descriptor();
+  const digest = reviewAttemptDescriptorDigest(d);
+  const other = new Database(f.path);
+  other.exec("PRAGMA busy_timeout=0");
+  let calls = 0;
+  try {
+    f.journal.prepare(d, 1, "agent-1", 100);
+    const sample = () => {
+      calls++;
+      expect(() => other.exec("BEGIN IMMEDIATE")).toThrow();
+      return 200;
+    };
+    expectCode(() => f.journal.start(d, 1, sample, "other"), "state");
+    expect(calls).toBe(0);
+    expect(f.journal.start(d, 1, sample, "agent-1").replayed).toBe(false);
+    expect(calls).toBe(1);
+    expect(
+      f.journal.start(
+        d,
+        1,
+        () => {
+          throw new Error("replay sampled");
+        },
+        "agent-1",
+      ).replayed,
+    ).toBe(true);
+    expect(f.journal.executionClock(d.attemptId, digest)).toEqual({
+      startedAtMs: 200,
+      durationMs: 60_000,
+      deadlineMs: 60_200,
+    });
+  } finally {
+    other.close();
+    f.cleanup();
+  }
+});
+
 test("execution clock insertion failure and invalid deadlines roll back admission", () => {
   const f = fixture();
   const prepared = descriptor("prepared");

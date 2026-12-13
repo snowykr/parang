@@ -4136,6 +4136,110 @@ test("execution cutoff starts at first admission and duplicate start and reconci
   }
 });
 
+test("write admission rechecks preparation and authorization after the lock wait", async () => {
+  for (const expiry of ["preparation", "authorization"] as const) {
+    let clock = 0;
+    let launches = 0;
+    const f = await fixture(
+      async () => {
+        launches++;
+        throw new Error("unexpected launch");
+      },
+      { now: () => clock },
+    );
+    const base = descriptor();
+    const d = {
+      ...base,
+      deadlineMs: Date.now() + (expiry === "preparation" ? 1_000 : 60_000),
+      limits: { ...base.limits, authorizationMs: expiry === "authorization" ? 1_000 : 10_000 },
+    };
+    const id = await transfer(f.peer, d);
+    const journal = (f.resident as unknown as { journal: ReviewAgentJournal }).journal;
+    const start = journal.start.bind(journal);
+    const spy = spyOn(journal, "start").mockImplementation((descriptor, limit, sample, owner) =>
+      start(
+        descriptor,
+        limit,
+        typeof sample === "function"
+          ? () => {
+              clock = 1_000;
+              return sample();
+            }
+          : sample,
+        owner,
+      ),
+    );
+    try {
+      f.peer.send({ version: 1, type: "start", descriptor: d, descriptorDigest: id.descriptorDigest });
+      const ack = await f.peer.next("cancel_ack");
+      expect(ack.state).not.toBe("drained");
+      expect(ack.drainReceipt).toBeUndefined();
+      expect(journal.executionClock(d.attemptId, id.descriptorDigest)).toBeNull();
+      expect(launches).toBe(0);
+      expect(f.peer.socket.destroyed).toBe(false);
+    } finally {
+      spy.mockRestore();
+      await f.close();
+    }
+  }
+});
+
+test("expiry after commit or just before executor preserves custody without launching", async () => {
+  for (const edge of ["commit", "executor"] as const) {
+    for (const expiry of ["preparation", "authorization", "execution"] as const) {
+      let clock = 0;
+      let launches = 0;
+      const f = await fixture(
+        async () => {
+          launches++;
+          throw new Error("unexpected launch");
+        },
+        { now: () => clock },
+      );
+      const base = descriptor();
+      const d = {
+        ...base,
+        deadlineMs: Date.now() + (expiry === "preparation" ? 1_000 : 60_000),
+        limits: {
+          ...base.limits,
+          authorizationMs: expiry === "authorization" ? 1_000 : 10_000,
+          timeoutMs: expiry === "execution" ? 1_000 : 60_000,
+        },
+      };
+      const id = await transfer(f.peer, d);
+      const journal = (f.resident as unknown as { journal: ReviewAgentJournal }).journal;
+      const start = journal.start.bind(journal);
+      const startSpy = spyOn(journal, "start").mockImplementation((...args) => {
+        const result = start(...args);
+        if (edge === "commit") clock = 1_000;
+        return result;
+      });
+      const target = f.resident as unknown as { send: (socket: Socket, message: ReviewAgentMessage) => void };
+      const send = target.send.bind(f.resident);
+      const sendSpy = spyOn(target, "send").mockImplementation((socket, message) => {
+        send(socket, message);
+        if (edge === "executor" && message.type === "start_ack") clock = 1_000;
+      });
+      try {
+        f.peer.send({ version: 1, type: "start", descriptor: d, descriptorDigest: id.descriptorDigest });
+        if (edge === "commit") await f.peer.next("cancel_ack");
+        else await f.peer.next("start_ack");
+        f.peer.send({ version: 1, type: "reconcile", attempts: [id] });
+        const entry = (await f.peer.next("reconcile_ack")).attempts[0]!;
+        expect(entry.state).not.toBe("drained");
+        expect(entry.drainReceipt).toBeUndefined();
+        expect(entry.executionClock).toEqual(journal.executionClock(d.attemptId, id.descriptorDigest)!);
+        expect(launches).toBe(0);
+        expect(f.peer.socket.destroyed).toBe(false);
+      } finally {
+        startSpy.mockRestore();
+        sendSpy.mockRestore();
+        await f.close();
+      }
+    }
+  }
+});
+
 test("monotonic authorization expires despite attachment, and no timer manufactures drain", async () => {
   let clock = 100;
   let aborted = false;

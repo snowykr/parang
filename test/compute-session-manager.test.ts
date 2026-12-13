@@ -2898,7 +2898,7 @@ function fixture(
           });
       });
       transports.push(transport);
-      queueMicrotask(() => transport.emit(input.hello ?? hello));
+      queueMicrotask(() => transport.emit({ clockSampleMs: Date.now(), ...(input.hello ?? hello) }));
       return transport;
     },
     responseTimeoutMs: 500,
@@ -5047,7 +5047,7 @@ test.each([
   }
   const inventory = transport.messages.find((frame) => frame.type === "source_inventory");
   expect(deadline).toBe(fenceTime + 15 * 60_000);
-  expect(inventory?.descriptor.deadlineMs).toBe(deadline);
+  expect(Math.abs(inventory!.descriptor.deadlineMs - deadline!)).toBeLessThan(100);
   expect(inventory?.descriptor.limits.timeoutMs).toBe(Math.min(executionTimeoutMs, 86_400_000));
   expect(preparation.signal.aborted).toBe(true);
   expect(f.registry.reservations[0]).toMatchObject({
@@ -5125,7 +5125,7 @@ test.each([
       await Promise.race([settled, until(() => transport.messages.some((frame) => frame.type === "source_inventory"))]);
       const inventory = transport.messages.find((frame) => frame.type === "source_inventory");
       expect(publishedDeadline).toBe(fenceTime + 15 * 60_000);
-      expect(inventory?.descriptor.deadlineMs).toBe(publishedDeadline);
+      expect(Math.abs(inventory!.descriptor.deadlineMs - publishedDeadline!)).toBeLessThan(100);
       expect(inventory?.descriptorDigest).toBe(reviewAttemptDescriptorDigest(inventory!.descriptor));
       expect(store.listReservations("remote")[0]).toMatchObject({
         state: "DISPATCHING",
@@ -6035,7 +6035,10 @@ test("agents without a durable execution clock cannot admit new remote work", as
   expect(f.registry.environment.status).not.toBe("ready");
 });
 
-test("lost start ACK reconciles existing execution without duplicate start or source transfer", async () => {
+test.each([
+  "running",
+  "drained",
+] as const)("lost start ACK reconciles existing %s execution without duplicate start or source transfer", async (state) => {
   const deadlines: number[] = [];
   let startedAtMs = 0;
   const registry = new RegistryFixture();
@@ -6051,10 +6054,31 @@ test("lost start ACK reconciles existing execution without duplicate start or so
           type: "reconcile_ack",
           attempts: message.attempts.map((item) => ({
             ...item,
-            state: "running",
-            resultDigest: null,
+            state,
+            ...(state === "drained"
+              ? {
+                  drainReceipt: {
+                    ...item,
+                    agentId: hello.agentId,
+                    environmentId: hello.environmentId,
+                    agentIncarnation: hello.agentIncarnation,
+                    evidence: "supervisor_drained" as const,
+                  },
+                }
+              : {}),
+            resultDigest: reviewAgentResultDigest(result),
             executionClock: { startedAtMs, durationMs: 60000, deadlineMs: startedAtMs + 60000 },
           })),
+        });
+      if (message.type === "reconcile" && message.attempts.length)
+        transport.emit({
+          version: 1,
+          type: "result",
+          attemptId: "attempt",
+          descriptorDigest: digest,
+          agentIncarnation: "incarnation",
+          result,
+          resultDigest: reviewAgentResultDigest(result),
         });
       if (message.type === "source_inventory")
         transport.emit({
@@ -6093,21 +6117,14 @@ test("lost start ACK reconciles existing execution without duplicate start or so
   await Bun.sleep(3);
   await f.manager.poll();
   await until(() => f.transports.length === 2 && registry.environment.status === "ready");
-  expect(registry.reservations[0]!.state).toBe("RUNNING");
+  expect(registry.reservations[0]!.state).toBe(state === "running" ? "RUNNING" : "RELEASED");
   expect(starts).toBe(1);
-  expect(deadlines).toEqual([startedAtMs + 60_000]);
+  expect(deadlines).toHaveLength(1);
+  expect(deadlines[0]!).toBeLessThanOrEqual(startedAtMs + 60_000);
+  expect(deadlines[0]!).toBeGreaterThan(startedAtMs + 59_900);
   expect(f.transports[1]!.messages.some((message) => message.type === "source_begin" || message.type === "start")).toBe(
     false,
   );
-  f.transports[1]!.emit({
-    version: 1,
-    type: "result",
-    attemptId: "attempt",
-    descriptorDigest: digest,
-    agentIncarnation: "incarnation",
-    result,
-    resultDigest: reviewAgentResultDigest(result),
-  });
   expect((await completion).kind).toBe("analysis_completed");
   expect(f.transports[1]!.messages.some((message) => message.type === "result_ack")).toBe(false);
 });
@@ -6987,7 +7004,9 @@ test("lost source ACK reuses verified prepared receipt and starts exactly once",
   expect(f.transports[1]!.messages.some((message) => message.type === "source_begin")).toBe(false);
 });
 
-test("cold retry consumes 301 seconds of preparation but preserves the full first admission budget", async () => {
+test.each([
+  -600_000, 0, 600_000,
+])("cold retry consumes 301 seconds of preparation but preserves the full first admission budget under %i skew", async (offset) => {
   const admitted: number[] = [];
   const registry = new RegistryFixture();
   let clock = Date.now();
@@ -6997,8 +7016,11 @@ test("cold retry consumes 301 seconds of preparation but preserves the full firs
   let startDeadline = 0;
   let sourceHash = "";
   let transfers = 0;
+  const source = await evidence();
+  const clockSpy = spyOn(Date, "now").mockImplementation(() => clock);
   const f = fixture({
     registry,
+    hello: { ...hello, clockSampleMs: clock + offset },
     onMessage: (message, transport) => {
       if (message.type === "reconcile") transport.emit({ version: 1, type: "reconcile_ack", attempts: [] });
       if (message.type === "source_inventory") {
@@ -7027,7 +7049,11 @@ test("cold retry consumes 301 seconds of preparation but preserves the full firs
       if (message.type === "start") {
         startAt = clock;
         startDeadline = message.descriptor.deadlineMs;
-        const executionClock = { startedAtMs: clock, durationMs: 3600000, deadlineMs: clock + 3600000 };
+        const executionClock = {
+          startedAtMs: clock + offset,
+          durationMs: 3600000,
+          deadlineMs: clock + offset + 3600000,
+        };
         clock += 1250;
         transport.emit({
           executionClock,
@@ -7052,9 +7078,6 @@ test("cold retry consumes 301 seconds of preparation but preserves the full firs
   await f.manager.poll();
   await until(() => registry.environment.status === "ready");
   registry.reserve();
-  const source = await evidence();
-  clock = Date.now();
-  const clockSpy = spyOn(Date, "now").mockImplementation(() => clock);
   try {
     const completion = f.manager.execute({
       ...computeInput(source),
@@ -7072,11 +7095,84 @@ test("cold retry consumes 301 seconds of preparation but preserves the full firs
     expect(startAt - fencedAt).toBe(301_000);
     expect(admitted).toEqual([startAt + 3_600_000]);
     expect(dispatchedDeadline).toBe(fencedAt + 15 * 60_000);
-    expect(startDeadline).toBe(dispatchedDeadline);
+    expect(startDeadline).toBe(dispatchedDeadline + offset);
   } finally {
     clockSpy.mockRestore();
   }
 });
+
+for (const variant of ["expired", "missing", "wrong-duration"] as const) {
+  test(`a first execution clock that is ${variant} cannot authorize a coalesced result`, async () => {
+    const source = await evidence();
+    const registry = new RegistryFixture();
+    const delivered = Promise.withResolvers<void>();
+    const cancel = new AbortController();
+    let admitted = 0,
+      expired = 0,
+      now = Date.now();
+    const spy = spyOn(Date, "now").mockImplementation(() => now);
+    try {
+      const f = fixture({
+        registry,
+        onMessage: (frame, transport) => {
+          if (frame.type === "reconcile") transport.emit({ version: 1, type: "reconcile_ack", attempts: [] });
+          if (frame.type === "source_inventory")
+            transport.emit({
+              version: 1,
+              type: "source_inventory_ack",
+              attemptId: frame.descriptor.attemptId,
+              descriptorDigest: frame.descriptorDigest,
+              preparedSha256: "1".repeat(64),
+              prerequisiteShas: [],
+            });
+          if (frame.type !== "start") return;
+          const id = { attemptId: frame.descriptor.attemptId, descriptorDigest: frame.descriptorDigest };
+          const durationMs = variant === "wrong-duration" ? 60001 : 60000;
+          const executionClock = { startedAtMs: now, durationMs, deadlineMs: now + durationMs };
+          if (variant === "expired") now += durationMs;
+          transport.emit({
+            version: 1,
+            type: "start_ack",
+            state: "running",
+            ...id,
+            ...(variant === "missing" ? {} : { executionClock }),
+          });
+          transport.emit({
+            version: 1,
+            type: "result",
+            ...id,
+            agentIncarnation: "incarnation",
+            result,
+            resultDigest: reviewAgentResultDigest(result),
+          });
+          delivered.resolve();
+        },
+      });
+      await f.manager.poll();
+      await until(() => registry.environment.status === "ready");
+      registry.reserve();
+      const outcome = f.manager
+        .execute({
+          ...computeInput(source, cancel.signal),
+          executionTimeoutMs: 60_000,
+          onExecutionAdmitted: () => admitted++,
+          onExecutionExpired: () => expired++,
+        })
+        .catch((error: unknown) => error);
+      await delivered.promise;
+      await Bun.sleep(10);
+      expect(admitted).toBe(0);
+      expect(expired).toBe(variant === "expired" ? 1 : 0);
+      expect(registry.reservations[0]!.state).not.toBe("RUNNING");
+      cancel.abort();
+      expect(await outcome).toBeInstanceOf(RemoteReviewEnvironmentError);
+      expect(registry.negatives.size).toBe(0);
+      expect(f.transports[0]!.messages.some((message) => message.type === "result_ack")).toBeFalse();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+}
 
 test("failed incremental acceptance gets one explicit cold retry before start", async () => {
   const registry = new RegistryFixture();

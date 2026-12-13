@@ -468,7 +468,7 @@ async function makeWorld(
           }),
         ).toBeTrue();
         if (input.executionTimeoutMs === undefined) throw new Error("Expected the remote execution budget");
-        input.onPreparationDispatched?.(Date.now() + input.executionTimeoutMs);
+        input.onPreparationDispatched?.(Date.now() + 15 * 60_000);
         expect(store.transitionReservation(attemptId, "DISPATCHING", "RUNNING")).toBeTrue();
         input.onExecutionAdmitted?.(Date.now() + input.executionTimeoutMs);
         counts.launches += 1;

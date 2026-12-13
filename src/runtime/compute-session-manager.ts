@@ -170,6 +170,7 @@ interface Session {
   channel?: ComputeAgentChannel;
   attachment?: number;
   hello?: Hello;
+  clockBounds?: { min: number; max: number };
   execution?: ComputeSshConfig["execution"];
   ready: boolean;
   blocked: boolean;
@@ -206,6 +207,12 @@ interface Attempt {
   firstFailure?: true;
   firstDetach?: true;
   executionClock?: ReviewExecutionClock;
+  clockBounds?: { min: number; max: number };
+  pendingResult?: {
+    session: Session;
+    channel: ComputeAgentChannel;
+    message: Extract<ReviewAgentMessage, { type: "result" }>;
+  };
   dispatchFenced: boolean;
   settled: boolean;
 }
@@ -559,7 +566,11 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           continue;
         }
         if (!attempt.dispatchFenced && attempt.input.executionTimeoutMs !== undefined) continue;
-        const deadline = attempt.executionClock?.deadlineMs ?? attempt.descriptor.deadlineMs;
+        const deadline = this.localDeadline(attempt);
+        if (attempt.executionClock && Date.now() >= deadline) {
+          this.expireExecution(attempt);
+          continue;
+        }
         if (
           Date.now() >= deadline ||
           (attempt.disconnectedAt !== undefined && performance.now() - attempt.disconnectedAt >= this.reconnectGraceMs)
@@ -955,6 +966,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     if (!canAttach()) return;
     delete session.hello;
     session.journalReconciled = false;
+    const connectingAt = Date.now();
     const transport = await (this.options.connect ?? openComputeSshSession)(
       { ...config, entrypoint, execution: session.execution },
       { signal: session.abort.signal },
@@ -1012,6 +1024,14 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         probeGeneration ?? null,
       );
       return;
+    }
+    // The hello was sampled after connect began and before delivery. Use the
+    // conservative end of each bound; retries never change a fenced attempt's offsets.
+    delete session.clockBounds;
+    if (hello.clockSampleMs !== undefined) {
+      const receivedAt = Date.now();
+      if (receivedAt < connectingAt) throw new Error("Controller clock moved backwards during attachment");
+      session.clockBounds = { min: hello.clockSampleMs - receivedAt, max: hello.clockSampleMs - connectingAt };
     }
     session.hello = hello;
     this.observe(session, "reconciling", "Reconciling authenticated agent journal");
@@ -1292,6 +1312,31 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         continue;
       }
       if (remote.state === "drained") {
+        const completed = this.validationTask(reservation);
+        // A lost start ACK may leave the first authenticated admission in the
+        // final snapshot. Record that admission before releasing physical occupancy.
+        const recoveredClock =
+          completed &&
+          !completed.settled &&
+          remote.resultDigest &&
+          remote.executionClock &&
+          remote.drainReceipt?.evidence === "supervisor_drained" &&
+          remote.drainReceipt.agentId === session.hello.agentId &&
+          remote.drainReceipt.environmentId === reservation.environmentId &&
+          remote.drainReceipt.agentIncarnation === reservation.agentIncarnation &&
+          reservation.agentIncarnation === session.hello.agentIncarnation &&
+          !this.isCheckingRequeue(reservation.claimToken) &&
+          this.options.hasLiveClaim(reservation.jobId, reservation.claimToken) &&
+          (completed.pendingResult === undefined ||
+            completed.pendingResult.message.resultDigest === remote.resultDigest) &&
+          this.validExecutionClock(completed, remote.executionClock) &&
+          (reservation.startedAt !== null ||
+            ((reservation.state === "DISPATCHING" || reservation.state === "UNRESOLVED") &&
+              this.options.store.transitionReservation(reservation.claimToken, reservation.state, "RUNNING", {
+                agentId: session.hello.agentId,
+                agentIncarnation: session.hello.agentIncarnation,
+                descriptorDigest: remote.descriptorDigest,
+              })));
         // An exact typed receipt plus the matching durable journal snapshot
         // can settle no-result. A physical ACK alone cannot.
         if (
@@ -1317,6 +1362,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           continue;
         }
         this.awaitingDrainInventory.delete(remote.attemptId);
+        if (recoveredClock && completed) this.adoptExecutionClock(completed, remote.executionClock);
         if (remote.resultDigest !== null) {
           if (!receipt && !this.validationTask(reservation)) await this.cancelUnrestored(reservation);
           this.retireOrphanResult(session, reservation, {
@@ -1809,6 +1855,17 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     }
     if (message.type !== "result" || message.agentIncarnation !== session.hello.agentIncarnation) return;
     if (!task || task.settled || !this.options.hasLiveClaim(reservation.jobId, reservation.claimToken)) return;
+    if (task.input.executionTimeoutMs !== undefined && !task.executionClock) {
+      // A coalesced result may arrive before the reconcile continuation. Keep
+      // one frame per active attempt only; the resident retains the unACKed spool.
+      if (task.pendingResult?.channel !== channel) task.pendingResult = { session, channel, message };
+      session.lastReconcile = -Infinity;
+      return;
+    }
+    if (task.executionClock && Date.now() >= this.localDeadline(task)) {
+      this.expireExecution(task);
+      return;
+    }
     const result = message.result;
     if (result.category === "analysis_completed" && result.analysis !== null) {
       task.completedDelivery = {
@@ -2213,13 +2270,21 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         if (session.channel !== channel || !hello) throw new RemoteReviewPreparationError("assignment_unavailable");
         const reservation = this.reservations(session).find((row) => row.claimToken === task.input.attemptId);
         if (reservation?.state !== "RESERVED") throw new RemoteReviewPreparationError("descriptor_fence_lost");
+        if (task.input.executionTimeoutMs !== undefined) {
+          if (!session.clockBounds) throw new RemoteReviewPreparationError("assignment_incompatible");
+          task.clockBounds = session.clockBounds;
+        }
         const committed = this.options.store.fenceReservationDispatch(reservation.claimToken, (fencedAtMs) => {
           const timeoutMs = task.input.executionTimeoutMs;
           const descriptor =
             timeoutMs === undefined
               ? task.descriptor
-              : { ...task.descriptor, deadlineMs: fencedAtMs + REVIEW_AGENT_MAX_PREPARATION_MS };
-          if (fencedAtMs >= descriptor.deadlineMs) throw new RemoteReviewPreparationError("descriptor_failed");
+              : {
+                  ...task.descriptor,
+                  deadlineMs: fencedAtMs + REVIEW_AGENT_MAX_PREPARATION_MS + (task.clockBounds?.min ?? 0),
+                };
+          if (fencedAtMs + (task.clockBounds?.max ?? 0) >= descriptor.deadlineMs)
+            throw new RemoteReviewPreparationError("descriptor_failed");
           return {
             agentIncarnation: task.input.agentIncarnation,
             agentId: hello.agentId,
@@ -2231,7 +2296,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         task.descriptor = committed.descriptor;
         task.digest = committed.descriptorDigest;
         task.dispatchFenced = true;
-        task.input.onPreparationDispatched?.(task.descriptor.deadlineMs);
+        task.input.onPreparationDispatched?.(this.localDeadline(task));
       }
       if (!this.hasDispatchAuthority(session, channel, task)) return;
       const identity = { version: 1 as const, attemptId: task.input.attemptId, descriptorDigest: task.digest };
@@ -2384,17 +2449,41 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     if (!clock) return task.input.executionTimeoutMs === undefined && task.executionClock === undefined;
     if (clock.durationMs !== task.descriptor.limits.timeoutMs || clock.startedAtMs >= task.descriptor.deadlineMs)
       return false;
-    if (task.executionClock) return task.executionClock.deadlineMs === clock.deadlineMs;
-    return (
-      clock.startedAtMs <= Date.now() &&
-      (task.input.executionTimeoutMs === undefined ||
-        clock.startedAtMs >= task.descriptor.deadlineMs - REVIEW_AGENT_MAX_PREPARATION_MS)
-    );
+    if (task.executionClock && task.executionClock.deadlineMs !== clock.deadlineMs) return false;
+    const latestRemoteNow = Date.now() + (task.clockBounds?.max ?? 0);
+    if (
+      clock.startedAtMs > latestRemoteNow ||
+      (task.clockBounds && clock.startedAtMs < task.descriptor.deadlineMs - REVIEW_AGENT_MAX_PREPARATION_MS)
+    )
+      return false;
+    if (clock.deadlineMs <= latestRemoteNow) {
+      this.expireExecution(task);
+      return false;
+    }
+    return true;
+  }
+  private localDeadline(task: Attempt): number {
+    return task.executionClock
+      ? task.executionClock.deadlineMs - (task.clockBounds?.max ?? 0)
+      : task.descriptor.deadlineMs - (task.clockBounds?.min ?? 0);
+  }
+  private expireExecution(task: Attempt): void {
+    if (task.settled) return;
+    task.input.onExecutionExpired?.();
+    if (task.settled || task.abort.signal.aborted) return;
+    this.retireAttempt(task, "attempt_deadline");
+    task.abort.abort();
+    task.reject(new RemoteReviewEnvironmentError("Remote execution deadline expired"));
+    void this.cancel(task.input.attemptId, "deadline", { local: true }).catch(() => {});
   }
   private adoptExecutionClock(task: Attempt, clock: ReviewExecutionClock | undefined): void {
     if (!clock || task.executionClock || task.settled) return;
     task.executionClock = clock;
-    task.input.onExecutionAdmitted?.(clock.deadlineMs);
+    task.input.onExecutionAdmitted?.(this.localDeadline(task));
+    const pending = task.pendingResult;
+    delete task.pendingResult;
+    if (pending && !this.stopped && pending.session.channel === pending.channel && !task.settled)
+      this.receive(pending.session, pending.message);
   }
   private hasDispatchAuthority(session: Session, channel: ComputeAgentChannel, task: Attempt): boolean {
     if (
@@ -2402,7 +2491,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       session.channel !== channel ||
       this.sourceHeld(session.environment.id) ||
       task.settled ||
-      Date.now() >= task.descriptor.deadlineMs ||
+      Date.now() >= this.localDeadline(task) ||
       this.isCheckingRequeue(task.input.attemptId) ||
       !this.options.hasLiveClaim(task.input.jobId, task.input.attemptId)
     )

@@ -156,6 +156,7 @@ export type ReviewAgentMessage =
       agentIncarnation: string;
       runtimeVersion: string;
       sdkVersion: string;
+      clockSampleMs?: number;
       policyDigest: string;
       presets: readonly string[];
       capabilities: readonly string[];
@@ -424,7 +425,9 @@ export function parseReviewAgentMessage(value: unknown): ReviewAgentMessage {
         "policyDigest",
         "presets",
         "capabilities",
+        ...(Object.hasOwn(record, "clockSampleMs") ? ["clockSampleMs"] : []),
       ]);
+      if (Object.hasOwn(record, "clockSampleMs")) integer(record.clockSampleMs, 1, Number.MAX_SAFE_INTEGER);
       for (const key of ["environmentId", "agentId", "agentIncarnation"]) identity(record[key]);
       for (const key of ["runtimeVersion", "sdkVersion"]) {
         text(record[key], 128);

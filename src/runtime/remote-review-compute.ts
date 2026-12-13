@@ -40,6 +40,7 @@ export interface RemoteReviewComputeInput {
   readonly onPreparationStage?: (stage: "descriptor") => void;
   readonly onPreparationDispatched?: (preparationDeadlineMs: number) => void;
   readonly onExecutionAdmitted?: (deadlineMs: number) => void;
+  readonly onExecutionExpired?: () => void;
 }
 
 /** Digest covers the canonical protocol result payload, not merely the analysis synthesis. */

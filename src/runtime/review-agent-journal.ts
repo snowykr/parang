@@ -416,7 +416,7 @@ export class ReviewAgentJournal {
   start(
     descriptor: ReviewAttemptDescriptor,
     limit: number,
-    now = Date.now(),
+    now: number | (() => number) = Date.now,
     agentId?: string,
   ): { replayed: boolean; attempt: ReviewAgentAttempt } {
     return this.admit(descriptor, limit, now, undefined, agentId);
@@ -424,14 +424,14 @@ export class ReviewAgentJournal {
   private admit(
     descriptor: ReviewAttemptDescriptor,
     limit: number,
-    now: number,
+    now: number | (() => number),
     queuedAgentId?: string,
     startAgentId?: string,
   ): { replayed: boolean; attempt: ReviewAgentAttempt } {
     const state = queuedAgentId === undefined ? "running" : "preparing";
     const descriptorDigest = reviewAttemptDescriptorDigest(descriptor);
     laneLimit(limit);
-    timestamp(now);
+    if (typeof now === "number") timestamp(now);
     return this.transaction(() => {
       if (this.unknownFence(descriptor.attemptId))
         throw new ReviewAgentJournalError("state", "Attempt launch admission is permanently closed");
@@ -449,6 +449,8 @@ export class ReviewAgentJournal {
             (decision.decision !== "open" || (startAgentId !== undefined && decision.agent_id !== startAgentId))
           )
             throw new ReviewAgentJournalError("state", "Execution admission is closed or has a different owner");
+          const admittedAt = typeof now === "function" ? now() : now;
+          timestamp(admittedAt);
           if (decision)
             this.sqlite
               .query("UPDATE agent_admission_decisions SET decision='admitted' WHERE attempt_id=?")
@@ -459,20 +461,22 @@ export class ReviewAgentJournal {
               .run(descriptor.attemptId).changes !== 1
           )
             throw new ReviewAgentJournalError("state", "Preparation predates execution clock ownership");
-          this.insertExecutionClock(descriptor, now);
+          this.insertExecutionClock(descriptor, admittedAt);
           this.sqlite.query("DELETE FROM agent_queued_preparations WHERE attempt_id=?").run(descriptor.attemptId);
           this.sqlite.query("UPDATE agent_attempts SET state='running' WHERE attempt_id=?").run(descriptor.attemptId);
           return { replayed: false, attempt: this.snapshot(this.require(descriptor.attemptId, descriptorDigest)) };
         }
         return { replayed: true, attempt: this.snapshot(existing) };
       }
+      const admittedAt = typeof now === "function" ? now() : now;
+      timestamp(admittedAt);
       // Never evict an unacknowledged payload to make room or because time elapsed.
       // Expiry blocks new starts until the controller reconciles/acknowledges it.
       const expired = this.sqlite
         .query<{ n: number }, [number]>(
           "SELECT count(*) AS n FROM agent_attempts WHERE result_json IS NOT NULL AND result_at <= ?",
         )
-        .get(now - REVIEW_AGENT_RESULT_RETENTION_MS)!.n;
+        .get(admittedAt - REVIEW_AGENT_RESULT_RETENTION_MS)!.n;
       if (expired)
         throw new ReviewAgentJournalError("spool_expired", "Retained results require controller reconciliation");
       const spool = this.sqlite
@@ -521,7 +525,7 @@ export class ReviewAgentJournal {
           .run(descriptor.attemptId, queuedAgentId);
         this.sqlite.query("INSERT INTO agent_execution_clock_preparations VALUES (?)").run(descriptor.attemptId);
       } else {
-        this.insertExecutionClock(descriptor, now);
+        this.insertExecutionClock(descriptor, admittedAt);
       }
       return { replayed: false, attempt: this.snapshot(this.require(descriptor.attemptId, descriptorDigest)) };
     });
