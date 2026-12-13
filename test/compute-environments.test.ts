@@ -237,6 +237,7 @@ test("a maintained admission block survives scheduling edits without inventing c
         configuration,
         "Prerequisite missing",
         new Date(start + 1000).toISOString(),
+        contact,
       ),
     ).toBeTrue();
     remote = store.update(remote.id, remote.revision, { priority: 5 });
@@ -249,6 +250,7 @@ test("a maintained admission block survives scheduling edits without inventing c
         configuration,
         "Prerequisite missing",
         new Date(start + 3000).toISOString(),
+        contact,
       ),
     ).toBeTrue();
     expect(store.get(remote.id, new Date(start + 2500).toISOString())).toMatchObject({
@@ -267,6 +269,7 @@ test("a maintained admission block survives scheduling edits without inventing c
         configuration,
         "Prerequisite missing",
         new Date(start + 5000).toISOString(),
+        contact,
       ),
     ).toBeFalse();
   });
@@ -353,6 +356,31 @@ test("a superseded successful probe cannot write readiness", () => {
   });
 });
 
+test("a generation-fenced hard block can be the first observation", () => {
+  withStore((store) => {
+    const remote = store.add({ label: "Remote", connection: { host: "worker" } });
+    const generation = store.requestProbe(remote.id, remote.revision, "test");
+    const observedAt = Date.now();
+    expect(
+      store.completeAdmissionBlockProbe(
+        remote.id,
+        remote.revision,
+        generation,
+        { connection: remote.connection, pinnedHostKey: remote.pinnedHostKey },
+        "Prerequisite missing",
+        new Date(observedAt + 30000).toISOString(),
+        new Date(observedAt).toISOString(),
+      ),
+    ).toBeTrue();
+    expect(store.pendingProbes()).toHaveLength(0);
+    expect(store.get(remote.id)).toMatchObject({
+      status: "blocked",
+      diagnostic: "Prerequisite missing",
+      onlineLanes: 0,
+    });
+  });
+});
+
 test("matching failed probe completes without overwriting newer authenticated contact", () => {
   withStore((store) => {
     const remote = readyRemote(store);
@@ -383,6 +411,7 @@ test("matching failed probe completes without overwriting newer authenticated co
         configuration,
         "Prerequisite missing",
         new Date(start + 8000).toISOString(),
+        new Date(start).toISOString(),
       ),
     ).toBeFalse();
     expect(store.pendingProbes()).toHaveLength(1);
@@ -394,6 +423,7 @@ test("matching failed probe completes without overwriting newer authenticated co
         configuration,
         "Prerequisite missing",
         new Date(start + 8000).toISOString(),
+        new Date(start).toISOString(),
       ),
     ).toBeTrue();
     expect(store.pendingProbes()).toHaveLength(0);
@@ -434,6 +464,7 @@ test("reasserting an owned block preserves a newer authenticated identity and co
         { connection: remote.connection, pinnedHostKey: remote.pinnedHostKey },
         "Prerequisite missing",
         new Date(start + 10_000).toISOString(),
+        new Date(start).toISOString(),
       ),
     ).toBeTrue();
     expect(store.get(remote.id, new Date(start + 5000).toISOString())).toMatchObject({
