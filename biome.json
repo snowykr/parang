@@ -12,6 +12,7 @@
       "test/**/*.ts",
       "contracts/**/*.ts",
       "scripts/release.ts",
+      "scripts/release/**/*.ts",
       "*.json",
       "!node_modules/**/*",
       "!artifacts/**/*"

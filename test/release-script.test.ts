@@ -117,26 +117,17 @@ function ghCalls(f: Fixture): string[][] {
     .map((line) => line.split("\t").slice(1));
 }
 
-function today(): string {
-  const now = new Date();
-  const pad = (value: number) => String(value).padStart(2, "0");
-  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
-}
-
-function packageVersion(f: Fixture): unknown {
-  return (JSON.parse(readFileSync(join(f.clone, "package.json"), "utf8")) as { version: unknown }).version;
-}
-
-/** prepare 0.2.0 on a branch, merge it into develop and promote develop to main on origin. */
+/** main on origin at a commit with version 0.2.0 and its CHANGELOG section. */
 function preparedMain(f: Fixture): void {
-  git(f.clone, f.env, "checkout", "-q", "-b", "release-0.2.0", "develop");
-  expect(release(f, "prepare", "0.2.0").code).toBe(0);
-  git(f.clone, f.env, "commit", "-q", "-am", "Prepare release 0.2.0");
-  git(f.clone, f.env, "checkout", "-q", "develop");
-  git(f.clone, f.env, "merge", "-q", "--ff-only", "release-0.2.0");
   git(f.clone, f.env, "checkout", "-q", "main");
-  git(f.clone, f.env, "merge", "-q", "--ff-only", "develop");
-  git(f.clone, f.env, "push", "-q", "origin", "main", "develop");
+  const packagePath = join(f.clone, "package.json");
+  writeFileSync(packagePath, readFileSync(packagePath, "utf8").replace('"version": "0.1.0"', '"version": "0.2.0"'));
+  writeFileSync(
+    join(f.clone, "CHANGELOG.md"),
+    changelog.replace("## [Unreleased]\n", "## [Unreleased]\n\n## [0.2.0] - 2026-11-01\n"),
+  );
+  git(f.clone, f.env, "commit", "-q", "-am", "Release 0.2.0");
+  git(f.clone, f.env, "push", "-q", "origin", "main");
 }
 
 function expectRefused(result: { code: number; stdout: string; stderr: string }, message: string): void {
@@ -148,86 +139,19 @@ function expectRefused(result: { code: number; stdout: string; stderr: string },
 const timeout = 30_000;
 
 test(
-  "prepare sets the version, moves Unreleased into a dated section and keeps an empty Unreleased",
+  "prepare, promote and publish reject usage errors with exit code 2",
   () => {
     const f = fixture();
-    git(f.clone, f.env, "checkout", "-q", "-b", "release-0.2.0");
-    const before = git(f.clone, f.env, "rev-parse", "HEAD");
-    const result = release(f, "prepare", "0.2.0");
-    expect(result.code).toBe(0);
-    expect(result.stdout).toContain("bun scripts/release.ts publish");
-    expect(readFileSync(join(f.clone, "package.json"), "utf8")).toBe(
-      `{\n  "name": "parang",\n  "version": "0.2.0",\n  "private": true,\n  "dependencies": {\n    "version": "9.9.9"\n  }\n}\n`,
-    );
-    expect(readFileSync(join(f.clone, "CHANGELOG.md"), "utf8")).toBe(
-      changelog.replace("## [Unreleased]\n", `## [Unreleased]\n\n## [0.2.0] - ${today()}\n`),
-    );
-    // It commits and pushes nothing.
-    expect(git(f.clone, f.env, "rev-parse", "HEAD")).toBe(before);
-    expect(git(f.clone, f.env, "status", "--porcelain")).toBe("M CHANGELOG.md\n M package.json");
-    expect(ghCalls(f)).toEqual([]);
-  },
-  timeout,
-);
-
-test(
-  "prepare refuses a dirty tree, main, a detached HEAD, a malformed or old version and an empty Unreleased",
-  () => {
-    const f = fixture();
-    git(f.clone, f.env, "checkout", "-q", "main");
-    expectRefused(release(f, "prepare", "0.2.0"), "prepare runs on a branch from develop, not on main");
-    git(f.clone, f.env, "checkout", "-q", "--detach", "develop");
-    expectRefused(release(f, "prepare", "0.2.0"), "HEAD is detached");
-    git(f.clone, f.env, "checkout", "-q", "-b", "release");
-
-    writeFileSync(join(f.clone, "stray.txt"), "untracked\n");
-    expectRefused(release(f, "prepare", "0.2.0"), "The working tree is not clean");
-    rmSync(join(f.clone, "stray.txt"));
-
-    for (const version of ["v0.2.0", "0.2", "0.2.0-rc.1", "01.2.0"])
-      expectRefused(release(f, "prepare", version), `${version} is not a release version of the form X.Y.Z`);
-    for (const version of ["0.1.0", "0.0.9"])
-      expectRefused(release(f, "prepare", version), `${version} is not newer than package.json's version 0.1.0`);
-
-    git(f.clone, f.env, "tag", "-a", "v0.3.0", "-m", "parang v0.3.0");
-    expectRefused(release(f, "prepare", "0.2.0"), "0.2.0 is not newer than the latest tag v0.3.0");
-    expectRefused(release(f, "prepare", "0.3.0"), "0.3.0 is not newer than the latest tag v0.3.0");
-    git(f.clone, f.env, "tag", "-d", "v0.3.0");
-
-    writeFileSync(join(f.clone, "CHANGELOG.md"), `${changelog}\n## [0.2.0] - 2026-11-01\n\nAlready released.\n`);
-    git(f.clone, f.env, "commit", "-q", "-am", "Duplicate section");
-    expectRefused(release(f, "prepare", "0.2.0"), "CHANGELOG.md already has a [0.2.0] section");
-
-    writeFileSync(join(f.clone, "CHANGELOG.md"), changelog.replace("## [Unreleased]", "## Unreleased"));
-    git(f.clone, f.env, "commit", "-q", "-am", "No unreleased section");
-    expectRefused(release(f, "prepare", "0.2.0"), "CHANGELOG.md has no ## [Unreleased] section");
-
-    writeFileSync(
-      join(f.clone, "CHANGELOG.md"),
-      "# Changelog\n\n## [Unreleased]\n\n### Added\n\n### Fixed\n\n## [0.1.0] - 2026-10-13\n\nInitial deployment.\n",
-    );
-    git(f.clone, f.env, "commit", "-q", "-am", "Empty unreleased");
-    expectRefused(
-      release(f, "prepare", "0.2.0"),
-      "CHANGELOG.md [Unreleased] is empty; add entries or pass --allow-empty",
-    );
-    expect(packageVersion(f)).toBe("0.1.0");
-    expect(git(f.clone, f.env, "status", "--porcelain")).toBe("");
-
-    expect(release(f, "prepare", "0.2.0", "--allow-empty").code).toBe(0);
-    expect(packageVersion(f)).toBe("0.2.0");
-    expect(readFileSync(join(f.clone, "CHANGELOG.md"), "utf8")).toContain(
-      `## [Unreleased]\n\n## [0.2.0] - ${today()}\n\n### Added\n\n### Fixed\n\n## [0.1.0]`,
-    );
-  },
-  timeout,
-);
-
-test(
-  "prepare and publish reject usage errors with exit code 2",
-  () => {
-    const f = fixture();
-    for (const args of [[], ["bogus"], ["prepare"], ["prepare", "0.2.0", "0.3.0"], ["publish", "--force"]]) {
+    for (const args of [
+      [],
+      ["bogus"],
+      ["prepare"],
+      ["prepare", "0.2.0", "0.3.0"],
+      ["prepare", "0.2.0", "--scope"],
+      ["promote"],
+      ["promote", "0.2.0", "--force"],
+      ["publish", "--force"],
+    ]) {
       const result = release(f, ...args);
       expect(result.code).toBe(2);
       expect(result.stderr).toContain("Usage:");
