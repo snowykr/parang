@@ -933,7 +933,7 @@ test("both cleanup scans preserve retained review evidence and report only the u
     const manifest = join(attempt, "parang-evidence.json");
     await mkdir(attempt, { recursive: true });
     await writeFile(manifest, "retained");
-    await mkdir(join(root, ".review-evidence-other"));
+    const sibling = join(root, ".review-evidence-other");
     const old = new Date(0);
     await utimes(attempt, old, old);
     await utimes(evidence, old, old);
@@ -949,12 +949,17 @@ test("both cleanup scans preserve retained review evidence and report only the u
         },
         diagnose: (message: string) => diagnostics.push(message),
       };
-      const result = fallback
-        ? await cleanupStaleWorkspaces(options, (_name, error) => {
-            throw error;
-          })
-        : await cleanupStaleArtifacts(options);
-      expect(result.workspacesRemoved).toBe(0);
+      const scan = () =>
+        fallback
+          ? cleanupStaleWorkspaces(options, (_name, error) => {
+              throw error;
+            })
+          : cleanupStaleArtifacts(options);
+      expect((await scan()).workspacesRemoved).toBe(0);
+      expect(diagnostics).toEqual([]);
+      await mkdir(sibling);
+      expect((await scan()).workspacesRemoved).toBe(0);
+      await rm(sibling, { recursive: true });
       expect(reclaimed).toEqual([]);
       expect(await readFile(manifest, "utf8")).toBe("retained");
       expect(diagnostics).toEqual(["skipping unknown workspace child"]);

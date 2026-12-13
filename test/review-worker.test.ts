@@ -1158,28 +1158,48 @@ test("worker cleanup succeeds silently with only supported shared workspace chil
     setLocalLaneLimit(f.control, 0);
     const config = join(f.directory, "config.toml");
     await writeFile(config, "[providers.github]\n");
-    const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
-    const port = probe.port!;
-    probe.stop(true);
-    const workerEntry = new URL("../src/cli/review-worker.ts", import.meta.url).href;
+    const portPath = join(f.directory, "metrics-port");
+    const source = new URL("../src/", import.meta.url).href;
     const child = Bun.spawn(
       [
         process.execPath,
         "-e",
         `
-      import { runReviewWorker } from ${JSON.stringify(workerEntry)};
-      await runReviewWorker(process.env.CONFIG, {
-        executeReview: async () => { throw new Error("unexpected review"); },
+      import { runReviewWorker } from "${source}cli/review-worker.ts";
+      import { createProductionReviewWorkerRuntime } from "${source}runtime/production.ts";
+      import { createGhGateway } from "${source}github-user/gh-gateway.ts";
+      import { ParangDatabase } from "${source}storage/database.ts";
+      import { Repositories } from "${source}storage/repositories.ts";
+      import { writeFileSync } from "node:fs";
+      const db = new ParangDatabase(process.env.PARANG_DATABASE_PATH);
+      const gateway = createGhGateway({ kind: "github_user", token: "fixture" }, async ({ command, args }) => {
+        if (command !== "gh" || args[0] !== "api" || args[1] !== "user") throw new Error("unexpected command");
+        return { exitCode: 0, stdout: JSON.stringify({ login: "reviewer", id: 101 }), stderr: "" };
       });
+      const runtime = await createProductionReviewWorkerRuntime({
+        config: { providers: { github: {} } }, repositories: new Repositories(db),
+        executionDatabasePath: process.env.PARANG_DATABASE_PATH,
+        environment: { PARANG_GITHUB_USER_TOKEN: "fixture", PARANG_WORKSPACE_ROOT: process.env.PARANG_WORKSPACE_ROOT, PARANG_GJC_AGENT_DIR: process.env.AGENT_DIR },
+        seams: { gateway },
+      });
+      const serve = Bun.serve;
+      Bun.serve = options => {
+        const server = serve({ ...options, port: 0 });
+        writeFileSync(process.env.PORT_PATH, String(server.port));
+        return server;
+      };
+      try { await runReviewWorker(process.env.CONFIG, runtime); } finally { db.close(); }
     `,
       ],
       {
         env: {
           ...process.env,
           CONFIG: config,
+          PORT_PATH: portPath,
+          AGENT_DIR: f.directory,
           PARANG_DATABASE_PATH: f.path,
           PARANG_WORKSPACE_ROOT: workspaceRoot,
-          PARANG_WORKER_METRICS_PORT: String(port),
+          PARANG_WORKER_METRICS_PORT: "8789",
           PARANG_CLEANUP_MAX_AGE_MS: "0",
         },
         stdout: "ignore",
@@ -1190,6 +1210,12 @@ test("worker cleanup succeeds silently with only supported shared workspace chil
     let metrics = "";
     try {
       for (let i = 0; i < 200 && child.exitCode === null; i++) {
+        if (!existsSync(portPath)) {
+          await Bun.sleep(10);
+          continue;
+        }
+        const port = readFileSync(portPath, "utf8");
+        if (!port) continue;
         metrics = await fetch(`http://127.0.0.1:${port}/metrics`)
           .then((r) => r.text())
           .catch(() => "");
@@ -1198,7 +1224,12 @@ test("worker cleanup succeeds silently with only supported shared workspace chil
       }
     } finally {
       if (child.exitCode === null) child.kill("SIGTERM");
-      await barrier(child.exited, 10_000);
+      try {
+        await barrier(child.exited, 10_000);
+      } finally {
+        if (child.exitCode === null) child.kill("SIGKILL");
+        await child.exited;
+      }
     }
     const stderr = await output;
     expect(child.exitCode, stderr).toBe(0);
