@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 116;
+export const SCHEMA_VERSION = 119;
 
 export const REMOTE_FAILURE_STAGES = ["unknown", "inventory", "bundle", "source_ack", "start_ack", "running"] as const;
 export const REMOTE_FAILURE_REASONS = [
@@ -4544,6 +4544,23 @@ BEGIN SELECT RAISE(ABORT, 'local result handoff is durable'); END;
 CREATE TRIGGER local_result_handoffs_transition BEFORE UPDATE ON local_result_handoffs_v1
 WHEN OLD.state<>'OPEN' OR NEW.state NOT IN ('RESULT','CLOSED_NO_RESULT','CLOSED_UNKNOWN') OR NEW.claim_token<>OLD.claim_token OR NEW.job_id<>OLD.job_id OR NEW.attempt<>OLD.attempt
 BEGIN SELECT RAISE(ABORT, 'invalid local result handoff transition'); END;
+`,
+  },
+  {
+    version: 117,
+    sql: `ALTER TABLE compute_environment_observations ADD COLUMN coordinator_block INTEGER NOT NULL DEFAULT 0 CHECK (coordinator_block IN (0,1));`,
+  },
+  {
+    version: 118,
+    sql: `
+ALTER TABLE compute_environment_observations ADD COLUMN peer_contact_at TEXT;
+ALTER TABLE compute_environment_observations ADD COLUMN peer_target TEXT;
+`,
+  },
+  {
+    version: 119,
+    sql: `
+ALTER TABLE compute_environment_probe_requests ADD COLUMN outcome TEXT CHECK (outcome IS NULL OR outcome IN ('succeeded','failed'));
 `,
   },
 ];
