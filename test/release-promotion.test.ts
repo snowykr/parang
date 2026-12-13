@@ -364,7 +364,7 @@ test(
       state.runs.push(r.ciRun(candidate, "workflow_dispatch", pull.headRef, "success"));
       state.runs.push(r.ciRun(candidate, "push", pull.headRef, "success"));
       state.reviews[pull.number] = [
-        r.review(pull.headSha.replace(/^./, "0"), "APPROVED"),
+        r.review(r.remote("rev-parse", "develop"), "APPROVED"),
         r.review(candidate, "APPROVED", "stranger"),
       ];
     });
