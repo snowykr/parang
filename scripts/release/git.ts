@@ -166,6 +166,10 @@ export class Git {
     }
   }
 
+  changedPaths(from: string, to: string): string[] {
+    return this.text(["diff-tree", "-r", "-z", "--no-renames", "--name-only", from, to]).split("\0").filter(Boolean);
+  }
+
   commitTree(tree: string, parents: readonly string[], message: string): string {
     return this.text(["commit-tree", tree, ...parents.flatMap((parent) => ["-p", parent]), "-F", "-"], {
       input: `${message}\n`,
