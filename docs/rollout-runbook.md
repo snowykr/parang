@@ -1176,6 +1176,21 @@ promotion, the candidate, its `develop` source and the tree. The GitHub release
 carries the same values in a hidden `parang:release.v1` comment at the end of its
 text; keep that line when editing the notes.
 
+Start every recovery with `watch X.Y.Z`. It needs only a checkout of the
+repository, names the first unfinished step, and tells these apart:
+
+| `watch` says | Meaning | Next |
+|---|---|---|
+| `pending` (exit 6) | A check, a review or a workflow is running. | `watch X.Y.Z --wait 30`. |
+| `action_required` with a command (exit 5) | The step is your decision. | Run the command it shows. |
+| `action_required`, `resume would ...` (exit 5) | A step stopped halfway and needs no new decision. | `resume X.Y.Z`. |
+| `failed`, `resume would ...` (exit 1) | A workflow ended red and what it makes is missing. | Read the linked run, then `resume X.Y.Z`. |
+| `failed` without a next command (exit 1) | A check is red, or a tag, release or branch contradicts the record. | Nothing is retried. Use the table below. |
+| `unavailable` (exit 4) | GitHub or origin could not be read. This says nothing about the release. | Look again later. |
+
+`published` stays true while the issues or `develop` still need something; a new
+version is never the way to repair those.
+
 | What happened | What to do |
 |---|---|
 | `publish` exits 1 naming `main Check`, `main Test` or `main Test (arm64)` | Wait for the `CI` push run of the commit on `main`, or rerun its failed jobs, then `publish` again. |
@@ -1186,7 +1201,8 @@ text; keep that line when editing the notes.
 | The `Backmerge branch` job failed | The release is not affected. Run `backmerge X.Y.Z` with your own login. The Actions token may not push a branch whose workflow files differ from those on `main`. |
 | The tag is at another commit, or a draft, prerelease or foreign release is in the way | Nothing is replaced. Find out where it came from and resolve it by hand, or release the next version. |
 
-To rehearse, start the workflow from `main` with `dry_run` left on. It runs every
+To rehearse a release before it exists, use `rehearse X.Y.Z --scope <file>
+--notes <file>`. To check a pushed tag without publishing, start the workflow from `main` with `dry_run` left on. It runs every
 check with read-only access and prints the release it would create. Locally,
 `publish-release X.Y.Z --dry-run` does the same.
 

@@ -389,7 +389,20 @@ scope 파일에는 이 릴리스가 해결하는 이슈를 적습니다. 자동�
 
 `backmerge`는 현재의 `main`이 아니라 릴리스한 커밋을 `backmerge/X.Y.Z` 브랜치에서 지금의 `develop`에 병합합니다. 버전, 릴리스한 `CHANGELOG.md` 섹션, 매니페스트만 바꾸고, 새 `[Unreleased]` 항목을 포함해 그 사이 `develop`에 들어온 작업은 모두 유지합니다. PR은 리뷰만 하고 버튼으로 병합하지 마세요. squash하면 다음 `prepare`에 필요한 조상 관계가 사라집니다. `--apply <커밋>`은 그 커밋, 또는 `main`에 있는 동일한 릴리스 트리의 CI가 통과했을 때 리뷰한 커밋으로 `develop`을 fast-forward합니다. `develop`이 움직였으면 `backmerge`를 다시 실행하고 새 커밋을 리뷰하세요. sync가 빠지면 다음 `prepare`만 막히고, 이미 게시한 릴리스에는 영향이 없습니다.
 
-`--dry-run`은 가져온 객체까지 포함해 아무것도 쓰지 않습니다. 종료 코드: `0` 완료, `1` 거부(변경 없음), `2` 사용법 오류, `3` 도중 실패(마무리 방법을 메시지에 출력), `4` git 또는 GitHub를 읽을 수 없음.
+언제든 어느 체크아웃에서나 쓸 수 있습니다.
+
+```bash
+bun scripts/release.ts watch 0.5.5                  # 모든 단계와 링크, 끝나지 않은 첫 단계
+bun scripts/release.ts watch 0.5.5 --wait 30        # 기다리기만 하면 되는 동안 최대 30분까지 다시 확인
+bun scripts/release.ts watch 0.5.5 --json
+bun scripts/release.ts resume 0.5.5 --dry-run       # 다음에 할 일만 출력
+bun scripts/release.ts resume 0.5.5
+bun scripts/release.ts rehearse 0.5.6 --scope ~/release/scope.json --notes ~/release/notes.md
+```
+
+`watch`는 origin과 GitHub를 읽기만 합니다. 조회 실패는 릴리스 실패가 아니라 `unavailable`로 표시하며, 이슈나 `develop`에 할 일이 남아 있어도 릴리스는 `published`로 표시합니다. `resume`은 끝나지 않은 첫 단계가 따로 결정이 필요 없는 일일 때만 실행합니다. 빠진 승격 PR 열기, `Release` 또는 `Release issues` 워크플로 시작, backmerge 준비가 여기에 해당합니다. 후보 준비, 병합, 태그 push, `develop` 이동, 배포는 하지 않습니다. `rehearse`는 `develop`의 일회용 사본과 GitHub 대역을 상대로 실제 명령을 처음부터 끝까지 실행합니다. 후보, 노트, 이슈 댓글, 모든 ref를 보여 주고 실제로는 아무것도 쓰지 않습니다.
+
+`--dry-run`은 가져온 객체까지 포함해 아무것도 쓰지 않습니다. 종료 코드: `0` 완료, `1` 거부(변경 없음), `2` 사용법 오류, `3` 도중 실패(마무리 방법을 메시지에 출력), `4` git 또는 GitHub를 읽을 수 없음. `watch`와 `resume`은 모두 끝났으면 `0`, 단계가 실패했거나 기록과 모순되면 `1`, 읽을 수 없으면 `4`, 다음 단계에 사용자나 `resume`이 필요하면 `5`, 기다리는 중이면 `6`을 반환합니다.
 
 ## 개발
 
