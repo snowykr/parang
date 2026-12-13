@@ -179,11 +179,14 @@ class RegistryFixture {
     _configuration: unknown,
     diagnostic: string,
     expiresAt: string,
+    _observedAt: string,
+    candidate?: ComputeEnvironment["pinnedHostKey"],
   ) {
     const probe = this.probes.find(
       (row) => row.environmentId === id && row.configurationRevision === revision && row.generation === generation,
     );
     if (!probe) return false;
+    if (candidate) this.recordHostKeyCandidate(id, revision, candidate);
     const previous = this.observations.at(-1);
     if (!previous) return false;
     this.recordObservation(id, {
@@ -8140,6 +8143,64 @@ test("a scheduling edit at hard failure completion restores automatic key discov
     hook.mockRestore();
     steady.mockRestore();
     await f.manager.stop();
+    db.close();
+  }
+});
+
+test("superseded discovery publishes neither a candidate nor its approval latch", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-scan-generation-"));
+  roots.push(root);
+  const path = join(root, "controller.sqlite");
+  const db = new ParangDatabase(path);
+  const writer = new ParangDatabase(path);
+  const store = new Repositories(db).computeEnvironments;
+  const other = new Repositories(writer).computeEnvironments;
+  const remote = store.add({ label: "Remote", connection: { host: "worker" } });
+  const key = computeSshHostKey(
+    `ssh-ed25519 ${Buffer.concat([Buffer.from([0, 0, 0, 11]), Buffer.from("ssh-ed25519"), Buffer.from([0, 0, 0, 32]), Buffer.alloc(32)]).toString("base64")}`,
+  );
+  let scans = 0;
+  const failed = new ComputeSshPrerequisiteError("/usr/bin/ssh-keyscan", new Error("missing"));
+  const f = fixture({
+    options: {
+      store,
+      discoverHostKeys: async () => {
+        if (++scans === 1) throw failed;
+        if (scans === 2) return [key];
+        throw new Error("temporary");
+      },
+    },
+  });
+  const complete = store.completeAdmissionBlockProbe.bind(store);
+  const hook = spyOn(store, "completeAdmissionBlockProbe").mockImplementationOnce((...args) => {
+    other.requestProbe(remote.id, remote.revision, "test");
+    return complete(...args);
+  });
+  try {
+    await f.manager.poll();
+    await Bun.sleep(0);
+    expect(store.get(remote.id)?.diagnostic).toBe(failed.message);
+    store.requestProbe(remote.id, remote.revision, "test");
+    await f.manager.poll();
+    await Bun.sleep(0);
+    expect(hook).toHaveBeenCalledTimes(1);
+    expect(store.pendingProbes()[0]?.generation).toBe(2);
+    expect(store.get(remote.id)?.hostKeyCandidate).toBeNull();
+    await f.manager.poll();
+    await Bun.sleep(0);
+    expect(store.pendingProbes()).toHaveLength(0);
+    expect(store.get(remote.id)).toMatchObject({
+      status: "blocked",
+      diagnostic: failed.message,
+      hostKeyCandidate: null,
+      pinnedHostKey: null,
+      availableLanes: 0,
+    });
+    expect(f.connections).toHaveLength(0);
+  } finally {
+    hook.mockRestore();
+    await f.manager.stop();
+    writer.close();
     db.close();
   }
 });

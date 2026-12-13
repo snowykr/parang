@@ -753,14 +753,21 @@ export class ComputeEnvironmentStore {
     diagnostic: string,
     expiresAt: string,
     observedAt: string,
+    candidate?: PinnedHostKey,
   ): boolean {
     return this.database.transaction(() => {
       const request = this.pendingProbes().find(
         (probe) =>
           probe.environmentId === id && probe.configurationRevision === revision && probe.generation === generation,
       );
-      if (!request || !this.renewAdmissionBlock(id, revision, configuration, diagnostic, expiresAt, observedAt))
+      if (
+        !request ||
+        (candidate && configuration.pinnedHostKey !== null) ||
+        !this.renewAdmissionBlock(id, revision, configuration, diagnostic, expiresAt, observedAt)
+      )
         return false;
+      if (candidate && !this.recordHostKeyCandidate(id, revision, candidate))
+        throw new ComputeEnvironmentRevisionConflictError();
       return (
         this.database.sqlite
           .query(
