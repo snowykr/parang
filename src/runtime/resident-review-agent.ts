@@ -788,12 +788,14 @@ export class ResidentReviewAgent {
           throw new Error("Descriptor mismatch");
         if (previous && (!preparation || previous.state !== "preparing")) {
           this.exact(descriptor.attemptId, message.descriptorDigest);
+          const clock = this.journal.executionClock(descriptor.attemptId, message.descriptorDigest);
           this.send(socket, {
             version: 1,
             type: "start_ack",
             attemptId: descriptor.attemptId,
             descriptorDigest: message.descriptorDigest,
             state: previous.state,
+            ...(clock ? { executionClock: clock } : {}),
             ...this.drainEvidence(descriptor.attemptId, message.descriptorDigest),
           });
           const retained = this.journal
@@ -826,8 +828,14 @@ export class ResidentReviewAgent {
           this.sendPreparationFailure(socket, descriptor.attemptId, message.descriptorDigest);
           return;
         }
+        const admittedAt = this.now();
         if (this.journal.start(descriptor, this.options.laneLimit, Date.now(), this.options.agentId).replayed)
           throw new Error("Attempt execution admission is closed");
+        const executionClock = this.journal.executionClock(descriptor.attemptId, message.descriptorDigest);
+        if (!executionClock) throw new Error("Missing durable execution clock");
+        // Keep the shorter authorization lease intact. Wall-clock changes and ACK replays
+        // cannot extend this monotonic cutoff, including time spent committing the journal.
+        run.deadline = admittedAt + executionClock.durationMs;
         // This ACK records execution admission, not the start of a model child.
         // Git heartbeats during preparation must never substitute for it.
         run.executionAdmitted = true;
@@ -838,6 +846,7 @@ export class ResidentReviewAgent {
           attemptId: descriptor.attemptId,
           descriptorDigest: message.descriptorDigest,
           state: "running",
+          executionClock,
         });
         const retainResult = (result: import("./review-agent-protocol.js").ReviewAgentResult) => {
           const envelope: Extract<ReviewAgentMessage, { type: "result" }> = {

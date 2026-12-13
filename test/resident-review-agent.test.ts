@@ -3338,6 +3338,7 @@ test.skipIf(process.platform !== "linux")(
         ...identity,
         state: "drained",
         resultDigest,
+        executionClock: journal.executionClock(d.attemptId, identity.descriptorDigest)!,
         drainReceipt: drainReceipt(original),
       });
       const result = await recovered.peer.next("result");
@@ -3574,6 +3575,7 @@ for (const checkpoint of [
           ...identity,
           state: "drained",
           resultDigest,
+          executionClock: journal.executionClock(d.attemptId, identity.descriptorDigest)!,
           drainReceipt: proof,
         });
         expect(journal.get(d.attemptId)?.result).toEqual(result);
@@ -4087,6 +4089,49 @@ for (const progress of [false, true]) {
   });
 }
 
+test("execution cutoff starts at first admission and duplicate start and reconcile cannot extend it", async () => {
+  let clock = 0;
+  const finish = Promise.withResolvers<void>();
+  let launches = 0;
+  let execution: AbortSignal | undefined;
+  const { resident, peer } = await fixture(
+    async ({ signal }) => {
+      launches++;
+      execution = signal;
+      await finish.promise;
+      return { result: failedResult, drainProof: { waitpidEchild: true, outputEof: true } };
+    },
+    { now: () => clock, supervisorAlive: () => true },
+  );
+  try {
+    const source = descriptor();
+    const d = { ...source, limits: { ...source.limits, timeoutMs: 60000, authorizationMs: 120000 } };
+    const id = await transfer(peer, d);
+    clock = 30000;
+    const start = { version: 1, type: "start", descriptor: d, descriptorDigest: id.descriptorDigest } as const;
+    peer.send(start);
+    const first = await peer.next("start_ack");
+    expect(first.executionClock?.durationMs).toBe(60000);
+    expect(first.executionClock!.deadlineMs - first.executionClock!.startedAtMs).toBe(60000);
+    clock = 60001;
+    resident.tick();
+    expect(execution?.aborted).toBeFalse();
+    peer.send(start);
+    expect((await peer.next("start_ack")).executionClock).toEqual(first.executionClock);
+    peer.send({ version: 1, type: "reconcile", attempts: [id] });
+    expect((await peer.next("reconcile_ack")).attempts[0]?.executionClock).toEqual(first.executionClock);
+    clock = 89999;
+    resident.tick();
+    expect(execution?.aborted).toBeFalse();
+    clock++;
+    resident.tick();
+    expect(execution?.aborted).toBeTrue();
+    expect(launches).toBe(1);
+  } finally {
+    finish.resolve();
+  }
+});
+
 test("monotonic authorization expires despite attachment, and no timer manufactures drain", async () => {
   let clock = 100;
   let aborted = false;
@@ -4364,6 +4409,7 @@ test.skipIf(process.platform !== "linux")(
     const digest = reviewAttemptDescriptorDigest(d);
     const journal = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
     const original = journal.start(d, 1).attempt;
+    const executionClock = journal.executionClock(d.attemptId, original.descriptorDigest)!;
     journal.close();
     await f.close();
     const lock = await acquireNativeFileLock(join(f.root, "native.lock"), 0);
@@ -4454,6 +4500,7 @@ test.skipIf(process.platform !== "linux")(
         descriptorDigest: digest,
         state: "drained",
         resultDigest: null,
+        executionClock,
         drainReceipt: drainReceipt(original),
       });
       await restarted.close();

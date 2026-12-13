@@ -14,6 +14,7 @@ import {
   type ReviewAgentMessage,
   type ReviewAgentResult,
   type ReviewAttemptDescriptor,
+  type ReviewExecutionClock,
   reviewAttemptDescriptorDigest,
 } from "./review-agent-protocol.js";
 
@@ -237,6 +238,22 @@ export class ReviewAgentJournal {
         agent_id TEXT NOT NULL,
         agent_incarnation TEXT NOT NULL
       ) STRICT;`);
+      // A marker distinguishes new preparations from ambiguous pre-clock journal rows.
+      this.sqlite.exec(`CREATE TABLE IF NOT EXISTS agent_execution_clock_preparations (
+        attempt_id TEXT PRIMARY KEY REFERENCES agent_attempts(attempt_id)
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS agent_execution_clocks (
+        attempt_id TEXT PRIMARY KEY REFERENCES agent_attempts(attempt_id),
+        started_at_ms INTEGER NOT NULL CHECK(started_at_ms >= 0),
+        duration_ms INTEGER NOT NULL CHECK(duration_ms BETWEEN 1 AND 86400000),
+        deadline_ms INTEGER NOT NULL CHECK(deadline_ms = started_at_ms + duration_ms)
+      ) STRICT;
+      CREATE TRIGGER IF NOT EXISTS agent_execution_clock_immutable_update
+        BEFORE UPDATE ON agent_execution_clocks
+        BEGIN SELECT RAISE(ABORT, 'execution clock is immutable'); END;
+      CREATE TRIGGER IF NOT EXISTS agent_execution_clock_immutable_delete
+        BEFORE DELETE ON agent_execution_clocks
+        BEGIN SELECT RAISE(ABORT, 'execution clock is immutable'); END;`);
       this.sqlite.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;");
     } catch (error) {
       this.sqlite.close();
@@ -264,6 +281,29 @@ export class ReviewAgentJournal {
     if (row.descriptor_digest !== descriptorDigest)
       throw new ReviewAgentJournalError("identity_conflict", "Attempt descriptor conflicts with durable identity");
     return row;
+  }
+  executionClock(attemptId: string, descriptorDigest: string): ReviewExecutionClock | null {
+    this.require(attemptId, descriptorDigest);
+    const row = this.sqlite
+      .query<{ started_at_ms: number; duration_ms: number; deadline_ms: number }, [string]>(
+        "SELECT started_at_ms, duration_ms, deadline_ms FROM agent_execution_clocks WHERE attempt_id=?",
+      )
+      .get(attemptId);
+    return row === null
+      ? null
+      : {
+          startedAtMs: row.started_at_ms,
+          durationMs: row.duration_ms,
+          deadlineMs: row.deadline_ms,
+        };
+  }
+  private insertExecutionClock(descriptor: ReviewAttemptDescriptor, now: number): void {
+    const duration = descriptor.limits.timeoutMs;
+    const deadline = now + duration;
+    timestamp(deadline);
+    this.sqlite
+      .query("INSERT INTO agent_execution_clocks VALUES (?,?,?,?)")
+      .run(descriptor.attemptId, now, duration, deadline);
   }
   private snapshot(row: AttemptRow): ReviewAgentAttempt {
     return {
@@ -413,6 +453,13 @@ export class ReviewAgentJournal {
             this.sqlite
               .query("UPDATE agent_admission_decisions SET decision='admitted' WHERE attempt_id=?")
               .run(descriptor.attemptId);
+          if (
+            this.sqlite
+              .query("DELETE FROM agent_execution_clock_preparations WHERE attempt_id=?")
+              .run(descriptor.attemptId).changes !== 1
+          )
+            throw new ReviewAgentJournalError("state", "Preparation predates execution clock ownership");
+          this.insertExecutionClock(descriptor, now);
           this.sqlite.query("DELETE FROM agent_queued_preparations WHERE attempt_id=?").run(descriptor.attemptId);
           this.sqlite.query("UPDATE agent_attempts SET state='running' WHERE attempt_id=?").run(descriptor.attemptId);
           return { replayed: false, attempt: this.snapshot(this.require(descriptor.attemptId, descriptorDigest)) };
@@ -468,10 +515,14 @@ export class ReviewAgentJournal {
         this.sqlite
           .query("INSERT INTO agent_admission_decisions(attempt_id,agent_id,decision) VALUES (?,?,?)")
           .run(descriptor.attemptId, owner, state === "running" ? "admitted" : "open");
-      if (queuedAgentId !== undefined)
+      if (queuedAgentId !== undefined) {
         this.sqlite
           .query("INSERT INTO agent_queued_preparations VALUES (?,?)")
           .run(descriptor.attemptId, queuedAgentId);
+        this.sqlite.query("INSERT INTO agent_execution_clock_preparations VALUES (?)").run(descriptor.attemptId);
+      } else {
+        this.insertExecutionClock(descriptor, now);
+      }
       return { replayed: false, attempt: this.snapshot(this.require(descriptor.attemptId, descriptorDigest)) };
     });
   }
@@ -723,7 +774,7 @@ export class ReviewAgentJournal {
               }
             : { attemptId, descriptorDigest, state: "unknown" as const, resultDigest: null };
         }
-        this.require(attemptId, descriptorDigest);
+        const executionClock = this.executionClock(attemptId, descriptorDigest);
         const receipt = this.sqlite
           .query<{ receipt_json: string }, [string]>("SELECT receipt_json FROM agent_drain_receipts WHERE attempt_id=?")
           .get(attemptId);
@@ -736,6 +787,7 @@ export class ReviewAgentJournal {
         return {
           attemptId,
           descriptorDigest,
+          ...(executionClock ? { executionClock } : {}),
           ...(decision && decision.decision !== "open"
             ? {
                 admissionReceipt: {
