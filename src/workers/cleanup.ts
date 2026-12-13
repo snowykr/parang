@@ -8,7 +8,11 @@ import {
   readControllerWorktreeMarker,
   reclaimAuthorizedControllerWorktree,
 } from "../runtime/gjc-controller-worktree.js";
-import { evictInactiveRepositoryCaches, repositoryCacheDirectoryName } from "../runtime/repository-object-cache.js";
+import {
+  evictInactiveRepositoryCaches,
+  repositoryCacheDirectoryName,
+  repositoryEvidenceDirectoryName,
+} from "../runtime/repository-object-cache.js";
 import { pruneReviewDiagnostics, reviewDiagnosticsDirectoryName } from "../runtime/review-diagnostic-store.js";
 import type {
   AuthorizedControllerWorktreeReclaim,
@@ -37,6 +41,7 @@ export interface StaleArtifactCleanupResult {
 
 const sharedWorkspaceChildren: ReadonlySet<string> = new Set([
   repositoryCacheDirectoryName,
+  repositoryEvidenceDirectoryName,
   reviewDiagnosticsDirectoryName,
   ".gjc",
 ]);
@@ -109,9 +114,7 @@ async function removeStaleChild(
   // Native facts are reconciled with their durable tree by the custody worker.
   // Generic age-based cleanup has no tree authority and must leave them alone.
   if (isNativeFactsName) return 0;
-  // The shared object cache, the retained review diagnostics (pruned by their
-  // own retention) and the shared GJC directory are not review checkouts and
-  // have no custody.
+  // Shared roots have their own lifecycles. Only the evidence owner can release attempt pins.
   if (sharedWorkspaceChildren.has(entry.name)) return 0;
   if (!isControllerName && !isQuarantineName) {
     options.diagnose?.("skipping unknown workspace child");
