@@ -605,6 +605,27 @@ export class ComputeEnvironmentStore {
       return this.get(id)!;
     });
   }
+  /** Withdraw a carried block without touching a replacement transport or inventing contact. */
+  invalidateAdmissionBlock(id: string, configuration: ComputeEnvironmentConfiguration): boolean {
+    return this.database.transaction(() => {
+      const row = this.row(id);
+      if (row === null || row.kind !== "ssh") return false;
+      const current = {
+        connection: row.connection_json === null ? null : (JSON.parse(row.connection_json) as SSHConnection),
+        pinnedHostKey:
+          row.pinned_host_key_json === null ? null : (JSON.parse(row.pinned_host_key_json) as PinnedHostKey),
+      };
+      if (computeEnvironmentConfigurationIdentity(current) !== computeEnvironmentConfigurationIdentity(configuration))
+        return false;
+      return (
+        this.database.sqlite
+          .query(`UPDATE compute_environment_observations
+        SET status='offline',ready=0,reconciled=0,diagnostic='Compute coordinator stopped',coordinator_block=0
+        WHERE environment_id=? AND configuration_revision=? AND coordinator_block=1`)
+          .run(id, row.revision).changes === 1
+      );
+    });
+  }
   /** Renew only the coordinator's exact latched block, without claiming peer contact. */
   renewAdmissionBlock(
     id: string,

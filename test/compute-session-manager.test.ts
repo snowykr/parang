@@ -21,6 +21,8 @@ import {
   ComputeSshHostKeyError,
   ComputeSshPrerequisiteError,
   type ComputeSshSession,
+  computeSshHostKey,
+  discoverComputeSshEntrypoint,
 } from "../src/runtime/compute-ssh.js";
 import type { ComputeLanding } from "../src/runtime/compute-wsl.js";
 import { UndrainedCommandError } from "../src/runtime/native-child-process.js";
@@ -175,13 +177,24 @@ class RegistryFixture {
     revision: number,
     generation: number,
     _configuration: unknown,
-    _diagnostic: string,
-    _expiresAt: string,
+    diagnostic: string,
+    expiresAt: string,
   ) {
     const probe = this.probes.find(
       (row) => row.environmentId === id && row.configurationRevision === revision && row.generation === generation,
     );
     if (!probe) return false;
+    const previous = this.observations.at(-1);
+    if (!previous) return false;
+    this.recordObservation(id, {
+      ...previous,
+      configurationRevision: revision,
+      status: "blocked",
+      ready: false,
+      reconciled: false,
+      diagnostic,
+      expiresAt,
+    });
     this.probes = this.probes.filter((row) => row !== probe);
     return true;
   }
@@ -192,9 +205,12 @@ class RegistryFixture {
         row.generation === generation &&
         row.configurationRevision === observation.configurationRevision,
     );
-    if (!probe) return false;
+    if (!probe || !this.recordObservation(id, observation)) return false;
     this.probes = this.probes.filter((row) => row !== probe);
     return true;
+  }
+  invalidateAdmissionBlock(_id: string, _configuration: unknown) {
+    return false;
   }
   fenceReservationDispatch<T extends { descriptorDigest: string }>(token: string, describe: (fencedAtMs: number) => T) {
     const details = describe(Date.now());
@@ -3004,6 +3020,31 @@ test("real store retains a latched prerequisite block across regular polls beyon
   }
 });
 
+test("stop withdraws a carried block immediately after an edit without a poll", async () => {
+  const database = new ParangDatabase(":memory:");
+  const store = new Repositories(database).computeEnvironments;
+  let remote = store.add({ label: "Remote", connection: { host: "worker" } });
+  const f = fixture({
+    options: {
+      store,
+      resolveEndpoint: async () => {
+        throw new ComputeSshPrerequisiteError("/usr/bin/ssh", new Error("private"));
+      },
+    },
+  });
+  try {
+    await f.manager.poll();
+    await until(() => store.get(remote.id)?.status === "blocked");
+    remote = store.update(remote.id, remote.revision, { priority: 8 });
+    expect(remote.status).toBe("blocked");
+    await f.manager.stop();
+    expect(store.get(remote.id)).toMatchObject({ status: "offline", availableLanes: 0 });
+  } finally {
+    await f.manager.stop();
+    database.close();
+  }
+});
+
 test("endpoint replacement rejects a late failed probe from the old session", async () => {
   const database = new ParangDatabase(":memory:");
   const store = new Repositories(database).computeEnvironments;
@@ -3254,6 +3295,44 @@ test("authorization write failure cannot complete a superseding probe", async ()
   expect(f.registry.probes.map((probe) => probe.generation)).toEqual([2]);
 });
 
+test("a superseding request at atomic completion cannot publish ready or clear the latch", async () => {
+  const failure = new ComputeSshPrerequisiteError("/usr/bin/ssh", new Error("private"));
+  let calls = 0;
+  const f = fixture({
+    options: {
+      connect: async () => {
+        if (++calls === 1) throw failure;
+        const transport = new TransportFixture((message, channel) => {
+          if (message.type === "reconcile") channel.emit({ version: 1, type: "reconcile_ack", attempts: [] });
+        });
+        queueMicrotask(() => transport.emit(hello));
+        return transport;
+      },
+    },
+  });
+  await f.manager.poll();
+  await until(() => f.registry.environment.status === "blocked");
+  const request = (generation: number) => ({
+    environmentId: "remote",
+    configurationRevision: 2,
+    generation,
+    kind: "test" as const,
+    requestedAt: new Date().toISOString(),
+  });
+  f.registry.probes = [request(1)];
+  const original = f.registry.completeProbe.bind(f.registry);
+  const spy = spyOn(f.registry, "completeProbe").mockImplementation((id, generation, observation) => {
+    f.registry.probes = [request(2)];
+    return original(id, generation, observation);
+  });
+  await f.manager.poll();
+  await until(() => spy.mock.calls.length > 0);
+  expect(f.registry.probes.map((probe) => probe.generation)).toEqual([2]);
+  expect(f.registry.environment).toMatchObject({ status: "blocked", onlineLanes: 0 });
+  expect(f.registry.observations.at(-1)?.status).not.toBe("ready");
+  spy.mockRestore();
+});
+
 test("a superseded successful reconciliation cannot clear the block or complete a newer probe", async () => {
   const failure = new ComputeSshPrerequisiteError("/usr/bin/ssh", new Error("private"));
   let calls = 0;
@@ -3341,6 +3420,27 @@ test.each(["eof", "late hello"] as const)("superseded probe %s cannot complete i
   } finally {
     await f.manager.stop();
   }
+});
+
+test("executable preflight classifies pin rejection without exposing stderr", async () => {
+  const algorithm = Buffer.from("ssh-ed25519");
+  const prefix = Buffer.alloc(4);
+  prefix.writeUInt32BE(algorithm.length);
+  const keyLength = Buffer.alloc(4);
+  keyLength.writeUInt32BE(32);
+  const hostKey = computeSshHostKey(
+    `ssh-ed25519 ${Buffer.concat([prefix, algorithm, keyLength, Buffer.alloc(32)]).toString("base64")}`,
+  );
+  const config = { host: "worker", environmentId: "remote", hostKey };
+  const discover = (stderr: string) =>
+    discoverComputeSshEntrypoint(config, { runner: async () => ({ exitCode: 255, stdout: "", stderr }) });
+  await expect(discover("REMOTE HOST IDENTIFICATION HAS CHANGED private details")).rejects.toBeInstanceOf(
+    ComputeSshHostKeyError,
+  );
+  await expect(discover("REMOTE HOST IDENTIFICATION HAS CHANGED private details")).rejects.not.toThrow(
+    "private details",
+  );
+  await expect(discover("Connection refused private details")).rejects.toThrow("executable discovery failed");
 });
 
 test("pinned landing preflight rejection replaces the prerequisite reason without changing the pin", async () => {

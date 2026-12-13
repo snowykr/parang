@@ -279,6 +279,10 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       task.abort.abort();
     }
     for (const session of this.sessions.values()) {
+      this.options.store.invalidateAdmissionBlock(session.environment.id, {
+        connection: session.environment.connection,
+        pinnedHostKey: session.environment.pinnedHostKey,
+      });
       this.observe(session, "offline", "Compute coordinator stopped");
       session.abort.abort();
     }
@@ -892,10 +896,10 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     status: ComputeEnvironmentObservation["status"],
     diagnostic?: string,
     probeGeneration?: number | null,
-  ): void {
+  ): boolean {
     const reconciling = status === "reconciling";
-    if (this.stopped && status !== "offline") return;
-    if (probeGeneration != null && this.pendingProbe(session)?.generation !== probeGeneration) return;
+    if (this.stopped && status !== "offline") return false;
+    if (probeGeneration != null && this.pendingProbe(session)?.generation !== probeGeneration) return false;
     if (session.admissionBlock && status !== "ready" && !this.stopped) {
       diagnostic = session.admissionBlock.diagnostic;
       status = "blocked";
@@ -913,30 +917,30 @@ export class ComputeSessionManager implements RemoteReviewCompute {
             heartbeatAt: session.channel && session.hello ? observation.heartbeatAt : latched.heartbeatAt,
           }
         : observation;
-    if (latched && !this.stopped && recorded.status === "blocked") {
-      this.options.store.recordAdmissionBlock(
+    let recordedSuccessfully: boolean;
+    if (!reconciling && probeGeneration != null) {
+      // The generation-fenced transaction is the only terminal publication.
+      recordedSuccessfully =
+        latched && recorded.status === "blocked"
+          ? this.options.store.completeAdmissionBlockProbe(
+              session.environment.id,
+              session.environment.revision,
+              probeGeneration,
+              { connection: session.environment.connection, pinnedHostKey: session.environment.pinnedHostKey },
+              latched.diagnostic,
+              recorded.expiresAt,
+            )
+          : this.options.store.completeProbe(session.environment.id, probeGeneration, recorded);
+      if (recordedSuccessfully) delete session.capabilityProbe;
+    } else if (latched && !this.stopped && recorded.status === "blocked") {
+      recordedSuccessfully = this.options.store.recordAdmissionBlock(
         session.environment.id,
         { connection: session.environment.connection, pinnedHostKey: session.environment.pinnedHostKey },
         recorded,
       );
-    } else this.options.store.recordObservation(session.environment.id, recorded);
-    if (observation.status === "ready") delete session.admissionBlock;
-    // Only the operation that explicitly started a probe may complete it.
-    if (reconciling || probeGeneration == null) return;
-    const probe = this.pendingProbe(session);
-    if (probe === undefined || probe.generation !== probeGeneration) return;
-    const completed =
-      latched && recorded.status === "blocked"
-        ? this.options.store.completeAdmissionBlockProbe(
-            session.environment.id,
-            session.environment.revision,
-            probe.generation,
-            { connection: session.environment.connection, pinnedHostKey: session.environment.pinnedHostKey },
-            latched.diagnostic,
-            recorded.expiresAt,
-          )
-        : this.options.store.completeProbe(session.environment.id, probe.generation, recorded);
-    if (completed) delete session.capabilityProbe;
+    } else recordedSuccessfully = this.options.store.recordObservation(session.environment.id, recorded);
+    if (recordedSuccessfully && observation.status === "ready") delete session.admissionBlock;
+    return recordedSuccessfully;
   }
   private async attach(session: Session, probeQuarantine: boolean, probeGeneration?: number): Promise<void> {
     const capabilityProbeGeneration =
@@ -1501,6 +1505,8 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       await this.sendReleases(session);
       return;
     }
+    const previousQuarantine = session.admissionQuarantined;
+    const previousIncompatibility = session.admissionIncompatibility;
     if (reconciled && !sourceHeld) {
       if (probeQuarantine) delete session.admissionQuarantined;
       if (
@@ -1512,18 +1518,25 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       )
         delete session.admissionIncompatibility;
     }
-    session.ready = reconciled && !sourceHeld && !session.admissionQuarantined;
+    const ready = reconciled && !sourceHeld && !session.admissionQuarantined;
+    const published = sourceHeld
+      ? this.observe(session, "blocked", undefined, null)
+      : session.admissionQuarantined
+        ? this.observe(session, "blocked", ENVIRONMENT_FAULT_DIAGNOSTIC, probeGeneration ?? null)
+        : this.observe(
+            session,
+            reconciled ? "ready" : "reconciling",
+            reconciled ? undefined : "Waiting for unresolved executions to drain",
+            probeGeneration ?? capabilityProbeGeneration,
+          );
+    if (!published) {
+      if (previousQuarantine) session.admissionQuarantined = previousQuarantine;
+      else delete session.admissionQuarantined;
+      if (previousIncompatibility) session.admissionIncompatibility = previousIncompatibility;
+      else delete session.admissionIncompatibility;
+    }
+    session.ready = ready && published;
     session.lastReconcile = performance.now();
-    if (sourceHeld) this.observe(session, "blocked", undefined, null);
-    else if (session.admissionQuarantined)
-      this.observe(session, "blocked", ENVIRONMENT_FAULT_DIAGNOSTIC, probeGeneration ?? null);
-    else
-      this.observe(
-        session,
-        reconciled ? "ready" : "reconciling",
-        reconciled ? undefined : "Waiting for unresolved executions to drain",
-        probeGeneration ?? capabilityProbeGeneration,
-      );
     await this.sendReleases(session);
   }
   private async cancelUnknown(

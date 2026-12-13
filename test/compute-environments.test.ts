@@ -208,6 +208,25 @@ test("publishing an owned block atomically retains the marker through an immedia
   });
 });
 
+test("shutdown withdrawal is fenced by target identity after a scheduling edit", () => {
+  withStore((store) => {
+    let remote = store.add({ label: "Remote", connection: { host: "worker" } });
+    const configuration = { connection: remote.connection, pinnedHostKey: remote.pinnedHostKey };
+    const report = observation(remote.revision, {
+      status: "blocked",
+      ready: false,
+      reconciled: false,
+      diagnostic: "Prerequisite missing",
+    });
+    expect(store.recordAdmissionBlock(remote.id, configuration, report)).toBeTrue();
+    remote = store.update(remote.id, remote.revision, { priority: 3 });
+    expect(store.invalidateAdmissionBlock(remote.id, configuration)).toBeTrue();
+    expect(store.get(remote.id)).toMatchObject({ status: "offline", availableLanes: 0 });
+    remote = store.update(remote.id, remote.revision, { connection: { host: "replacement" } });
+    expect(store.invalidateAdmissionBlock(remote.id, configuration)).toBeFalse();
+  });
+});
+
 test("scheduling edits do not carry arbitrary blocked or ready observations", () => {
   withStore((store) => {
     let remote = store.add({ label: "Remote", connection: { host: "worker" } });
@@ -218,6 +237,34 @@ test("scheduling edits do not carry arbitrary blocked or ready observations", ()
       remote = store.update(remote.id, remote.revision, { priority: remote.priority + 1 });
       expect(remote.status).toBe("offline");
     }
+  });
+});
+
+test("a superseded successful probe cannot write readiness", () => {
+  withStore((store) => {
+    const remote = readyRemote(store);
+    const configuration = { connection: remote.connection, pinnedHostKey: remote.pinnedHostKey };
+    expect(
+      store.recordAdmissionBlock(
+        remote.id,
+        configuration,
+        observation(remote.revision, {
+          status: "blocked",
+          ready: false,
+          reconciled: false,
+          diagnostic: "Prerequisite missing",
+        }),
+      ),
+    ).toBeTrue();
+    const old = store.requestProbe(remote.id, remote.revision, "retry");
+    const current = store.requestProbe(remote.id, remote.revision, "retry");
+    expect(store.completeProbe(remote.id, old, observation(remote.revision))).toBeFalse();
+    expect(store.get(remote.id)).toMatchObject({
+      status: "blocked",
+      diagnostic: "Prerequisite missing",
+      availableLanes: 0,
+    });
+    expect(store.pendingProbes().map((request) => request.generation)).toEqual([current]);
   });
 });
 
