@@ -6963,6 +6963,92 @@ test("lost source ACK reuses verified prepared receipt and starts exactly once",
   expect(f.transports[1]!.messages.some((message) => message.type === "source_begin")).toBe(false);
 });
 
+test("cold retry consumes 301 seconds of the fence-based execution budget before start", async () => {
+  const registry = new RegistryFixture();
+  let clock = Date.now();
+  let fencedAt = 0;
+  let dispatchedDeadline = 0;
+  let startAt = 0;
+  let startDeadline = 0;
+  let sourceHash = "";
+  let transfers = 0;
+  const f = fixture({
+    registry,
+    onMessage: (message, transport) => {
+      if (message.type === "reconcile") transport.emit({ version: 1, type: "reconcile_ack", attempts: [] });
+      if (message.type === "source_inventory") {
+        fencedAt = clock;
+        transport.emit({
+          version: 1,
+          type: "source_inventory_ack",
+          attemptId: message.descriptor.attemptId,
+          descriptorDigest: message.descriptorDigest,
+          prerequisiteShas: [],
+          preparedSha256: null,
+        });
+      }
+      if (message.type === "source_begin") {
+        transfers++;
+        sourceHash = message.sha256;
+      }
+      if (message.type === "source_end") {
+        clock += transfers === 1 ? 204_000 : 97_000;
+        transport.emit(
+          transfers === 1
+            ? { ...message, type: "source_retry", reason: "cold_required" }
+            : { ...message, type: "source_ack", sha256: sourceHash },
+        );
+      }
+      if (message.type === "start") {
+        startAt = clock;
+        startDeadline = message.descriptor.deadlineMs;
+        transport.emit({
+          version: 1,
+          type: "start_ack",
+          attemptId: message.descriptor.attemptId,
+          descriptorDigest: message.descriptorDigest,
+          state: "running",
+        });
+        transport.emit({
+          version: 1,
+          type: "result",
+          attemptId: message.descriptor.attemptId,
+          descriptorDigest: message.descriptorDigest,
+          agentIncarnation: "incarnation",
+          result,
+          resultDigest: reviewAgentResultDigest(result),
+        });
+      }
+    },
+  });
+  await f.manager.poll();
+  await until(() => registry.environment.status === "ready");
+  registry.reserve();
+  const source = await evidence();
+  clock = Date.now();
+  const clockSpy = spyOn(Date, "now").mockImplementation(() => clock);
+  try {
+    const completion = f.manager.execute({
+      ...computeInput(source),
+      executionTimeoutMs: 3_600_000,
+      onPreparationDispatched: (deadline) => {
+        dispatchedDeadline = deadline;
+      },
+    });
+    expect((await completion).kind).toBe("analysis_completed");
+    expect(transfers).toBe(2);
+    expect(f.transports).toHaveLength(1);
+    expect(f.transports[0]!.messages.filter((message) => message.type === "source_inventory")).toHaveLength(1);
+    expect(f.transports[0]!.messages.filter((message) => message.type === "start")).toHaveLength(1);
+    expect(startAt - fencedAt).toBe(301_000);
+    expect(dispatchedDeadline).toBe(fencedAt + 3_600_000);
+    expect(startDeadline).toBe(dispatchedDeadline);
+    expect(startDeadline - startAt).toBe(3_299_000);
+  } finally {
+    clockSpy.mockRestore();
+  }
+});
+
 test("failed incremental acceptance gets one explicit cold retry before start", async () => {
   const registry = new RegistryFixture();
   let sourceHash = "";

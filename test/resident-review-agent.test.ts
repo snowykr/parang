@@ -4021,6 +4021,72 @@ test("running custody keeps conditional success policy through result ACK, recon
   ).toBe(agentWorktreeMarker(d.environmentId, d.attemptId, id.descriptorDigest));
 });
 
+for (const progress of [false, true]) {
+  test(`cold retry at 204s: ${progress ? "completed source progress" : "stalled source"} does not renew a retained attachment at 300s`, async () => {
+    let clock = 0;
+    let imports = 0;
+    let executions = 0;
+    const { runtimeRoot, resident, peer } = await fixture(
+      async () => {
+        executions++;
+        return { result: failedResult, drainProof: { waitpidEchild: true, outputEof: true } };
+      },
+      {
+        now: () => clock,
+        supervisorAlive: () => false,
+        sourceInventory: async () => [],
+        prepareSource: async () => {
+          imports++;
+          if (imports === 1) {
+            const error = new Error("controlled cold retry");
+            error.name = "ComputeSourceColdRequiredError";
+            throw error;
+          }
+        },
+        recoverDrainProof: (attempt) => drainReceipt(attempt),
+      },
+    );
+    const base = descriptor();
+    const d = { ...base, limits: { ...base.limits, timeoutMs: 3_600_000, authorizationMs: 300_000 } };
+    const identity = sendInventory(peer, d);
+    await peer.next("source_inventory_ack");
+    clock = 204_000;
+    resident.tick();
+    sendBundle(peer, d);
+    expect((await peer.next("source_retry")).reason).toBe("cold_required");
+    expect(imports).toBe(1);
+
+    // The same socket carries the fallback. Even a complete accepted transfer is
+    // not supervisor liveness and does not renew its 96-second remaining lease.
+    clock = 299_999;
+    if (progress) {
+      sendBundle(peer, d);
+      await peer.next("source_ack");
+    } else {
+      peer.send({ version: 1, type: "source_begin", ...identity, bytes: 3, sha256: sha256Hex("abc") });
+      await waitForFile(join(runtimeRoot, "transfers", `${d.attemptId}.bundle`), true);
+    }
+    resident.tick();
+    const journal = new ReviewAgentJournal(join(runtimeRoot, "attempts.sqlite"));
+    try {
+      expect(journal.get(d.attemptId)).toMatchObject({ state: "preparing", supervisorSequence: 0 });
+      expect(peer.socket.destroyed).toBe(false);
+      clock = 300_000;
+      resident.tick();
+      expect((await peer.next("cancel_ack")).state).toBe("drained");
+      expect(journal.get(d.attemptId)).toMatchObject({ state: "drained", supervisorSequence: 0 });
+      clock = 301_000;
+      resident.tick();
+      expect(journal.get(d.attemptId)?.state).toBe("drained");
+      expect(executions).toBe(0);
+      expect(imports).toBe(progress ? 2 : 1);
+      expect(peer.socket.destroyed).toBe(false);
+    } finally {
+      journal.close();
+    }
+  });
+}
+
 test("monotonic authorization expires despite attachment, and no timer manufactures drain", async () => {
   let clock = 100;
   let aborted = false;
