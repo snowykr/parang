@@ -498,6 +498,12 @@ export class ComputeEnvironmentStore {
           new Date().toISOString(),
           id,
         );
+      if (!endpointChanged && old.kind === "ssh") {
+        this.database.sqlite
+          .query(`UPDATE compute_environment_observations SET configuration_revision=?
+          WHERE environment_id=? AND configuration_revision=? AND coordinator_block=1 AND status='blocked'`)
+          .run(old.revision + 1, id, old.revision);
+      }
       return this.get(id)!;
     });
   }
@@ -620,7 +626,7 @@ export class ComputeEnvironmentStore {
       return (
         this.database.sqlite
           .query(`UPDATE compute_environment_observations SET configuration_revision=?,
-        status='blocked',ready=0,reconciled=0,diagnostic=?,expires_at=? WHERE environment_id=?`)
+        status='blocked',ready=0,reconciled=0,diagnostic=?,expires_at=?,coordinator_block=1 WHERE environment_id=?`)
           .run(revision, diagnostic, expiresAt, id).changes === 1
       );
     });
@@ -652,7 +658,7 @@ export class ComputeEnvironmentStore {
     const result = this.database.sqlite
       .query(`INSERT INTO compute_environment_observations(environment_id,configuration_revision,agent_id,agent_incarnation,status,ready,compatible,reconciled,heartbeat_at,expires_at,diagnostic,effective_execution_mode,effective_wsl_distribution)
       SELECT id,?,?,?,?,?,?,?,?,?,?,?,? FROM compute_environments WHERE id=? AND revision=? AND removed_at IS NULL
-      ON CONFLICT(environment_id) DO UPDATE SET configuration_revision=excluded.configuration_revision,agent_id=excluded.agent_id,agent_incarnation=excluded.agent_incarnation,status=excluded.status,ready=excluded.ready,compatible=excluded.compatible,reconciled=excluded.reconciled,heartbeat_at=excluded.heartbeat_at,expires_at=excluded.expires_at,diagnostic=excluded.diagnostic,effective_execution_mode=excluded.effective_execution_mode,effective_wsl_distribution=excluded.effective_wsl_distribution
+      ON CONFLICT(environment_id) DO UPDATE SET configuration_revision=excluded.configuration_revision,agent_id=excluded.agent_id,agent_incarnation=excluded.agent_incarnation,status=excluded.status,ready=excluded.ready,compatible=excluded.compatible,reconciled=excluded.reconciled,heartbeat_at=excluded.heartbeat_at,expires_at=excluded.expires_at,diagnostic=excluded.diagnostic,effective_execution_mode=excluded.effective_execution_mode,effective_wsl_distribution=excluded.effective_wsl_distribution,coordinator_block=0
       WHERE julianday(excluded.heartbeat_at)>=julianday(compute_environment_observations.heartbeat_at)`)
       .run(
         observation.configurationRevision,
@@ -693,6 +699,29 @@ export class ComputeEnvironmentStore {
       >(`SELECT p.environment_id AS environmentId,p.configuration_revision AS configurationRevision,p.generation,p.kind,p.requested_at AS requestedAt
       FROM compute_environment_probe_requests p JOIN compute_environments e ON e.id=p.environment_id AND e.revision=p.configuration_revision AND e.removed_at IS NULL WHERE p.completed_generation<p.generation ORDER BY p.requested_at,p.environment_id`)
       .all();
+  }
+  completeAdmissionBlockProbe(
+    id: string,
+    revision: number,
+    generation: number,
+    configuration: ComputeEnvironmentConfiguration,
+    diagnostic: string,
+    expiresAt: string,
+  ): boolean {
+    return this.database.transaction(() => {
+      const request = this.pendingProbes().find(
+        (probe) =>
+          probe.environmentId === id && probe.configurationRevision === revision && probe.generation === generation,
+      );
+      if (!request || !this.renewAdmissionBlock(id, revision, configuration, diagnostic, expiresAt)) return false;
+      return (
+        this.database.sqlite
+          .query(
+            "UPDATE compute_environment_probe_requests SET completed_generation=? WHERE environment_id=? AND generation=? AND configuration_revision=?",
+          )
+          .run(generation, id, generation, revision).changes === 1
+      );
+    });
   }
   completeProbe(id: string, generation: number, observation: ComputeEnvironmentObservation): boolean {
     return this.database.transaction(() => {

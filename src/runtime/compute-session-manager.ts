@@ -167,6 +167,7 @@ interface Session {
   readonly abort: AbortController;
   channel?: ComputeAgentChannel;
   attachment?: number;
+  attachmentProbeGeneration?: number | undefined;
   hello?: Hello;
   execution?: ComputeSshConfig["execution"];
   ready: boolean;
@@ -491,7 +492,13 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           session.channel !== undefined &&
           performance.now() - session.channel.lastReceivedAt > this.livenessTimeoutMs
         ) {
-          await this.detach(session, "Compute protocol liveness expired", "offline", "attachment_liveness_timeout");
+          await this.detach(
+            session,
+            "Compute protocol liveness expired",
+            "offline",
+            "attachment_liveness_timeout",
+            session.capabilityProbe ? null : (session.attachmentProbeGeneration ?? null),
+          );
         }
         if (this.stopped) break;
         if (
@@ -533,6 +540,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           const generation =
             capabilityProbe?.attachment === session.attachment ? capabilityProbe?.generation : undefined;
           const probeGeneration = immediateProbe ? probe?.generation : generation;
+          session.attachmentProbeGeneration = probeGeneration;
           session.operation = this.reconcile(session, false, generation, probeGeneration)
             .catch(async () => {
               await this.detach(
@@ -897,10 +905,19 @@ export class ComputeSessionManager implements RemoteReviewCompute {
             ready: false,
             reconciled: false,
             diagnostic: latched.diagnostic,
-            heartbeatAt: session.hello ? observation.heartbeatAt : latched.heartbeatAt,
+            heartbeatAt: session.channel && session.hello ? observation.heartbeatAt : latched.heartbeatAt,
           }
         : observation;
     this.options.store.recordObservation(session.environment.id, recorded);
+    if (latched && !this.stopped && recorded.status === "blocked") {
+      this.options.store.renewAdmissionBlock(
+        session.environment.id,
+        session.environment.revision,
+        { connection: session.environment.connection, pinnedHostKey: session.environment.pinnedHostKey },
+        latched.diagnostic,
+        recorded.expiresAt,
+      );
+    }
     if (observation.status === "ready") delete session.admissionBlock;
     // Null is an observation without an applicable probe; undefined retains ordinary probe handling.
     if (reconciling || probeGeneration === null) return;
@@ -910,8 +927,18 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     if (probeGeneration !== undefined) {
       if (probe.generation !== probeGeneration) return;
     } else if (!session.admissionQuarantined && session.capabilityProbe) return;
-    if (this.options.store.completeProbe(session.environment.id, probe.generation, recorded))
-      delete session.capabilityProbe;
+    const completed =
+      latched && recorded.status === "blocked"
+        ? this.options.store.completeAdmissionBlockProbe(
+            session.environment.id,
+            session.environment.revision,
+            probe.generation,
+            { connection: session.environment.connection, pinnedHostKey: session.environment.pinnedHostKey },
+            latched.diagnostic,
+            recorded.expiresAt,
+          )
+        : this.options.store.completeProbe(session.environment.id, probe.generation, recorded);
+    if (completed) delete session.capabilityProbe;
   }
   private async attach(session: Session, probeQuarantine: boolean, probeGeneration?: number): Promise<void> {
     const capabilityProbeGeneration =
@@ -1006,6 +1033,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     const channel = new ComputeAgentChannel(transport);
     session.channel = channel;
     session.attachment = ++this.nextAttachment;
+    session.attachmentProbeGeneration = probeGeneration;
     if (session.capabilityProbe && session.capabilityProbe.generation === capabilityProbeGeneration)
       session.capabilityProbe.attachment = session.attachment;
     session.seenSequences.clear();
@@ -1032,10 +1060,26 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     });
     void channel.closed.then((error) => {
       if (!this.stopped && session.channel === channel)
-        void this.detach(session, "Compute transport disconnected", "offline", this.attachmentFailure(error));
+        void this.detach(
+          session,
+          "Compute transport disconnected",
+          "offline",
+          this.attachmentFailure(error),
+          session.capabilityProbe ? null : (session.attachmentProbeGeneration ?? null),
+        );
     });
     const hello = await helloPromise;
-    if (session.channel !== channel || !canAttach()) return;
+    if (session.channel !== channel) return;
+    if (!canAttach()) {
+      await this.detach(
+        session,
+        "Superseded probe attachment",
+        "offline",
+        "attachment_removed",
+        probeGeneration ?? null,
+      );
+      return;
+    }
     if (hello.type !== "hello") throw new Error("Missing agent hello");
     if (
       hello.environmentId !== environment.id ||
@@ -2560,17 +2604,26 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     if (channel) this.traceAttachmentDetach(session, reason);
     session.pendingOrphanResults.clear();
     delete session.channel;
+    delete session.attachmentProbeGeneration;
     session.ready = false;
     session.journalReconciled = false;
     // A failed ordinary probe does not lift the prerequisite latch. Never block
     // a missing custody transport from reconnecting to a retained attempt.
-    if (session.admissionBlock && status === "offline" && !this.reservations(session).length) session.blocked = true;
+    const heldCustody = (this.options.custody?.listHeld() ?? []).some(
+      (row) =>
+        row.environmentId === session.environment.id && this.key(row.environmentId, row.configuration) === session.key,
+    );
+    if (session.admissionBlock && status === "offline" && !this.reservations(session).length && !heldCustody)
+      session.blocked = true;
     if (session.blocked) status = "blocked";
     // A held local writer blocks admission, not authenticated custody transport.
     session.blocked ||= status === "blocked" && !(sourceHeld && sourceDrainFailure);
     if (
       session.blocked &&
-      (!session.admissionBlock || reason === "agent_incompatible" || reason === "manager_detach")
+      (!session.admissionBlock ||
+        reason === "agent_incompatible" ||
+        reason === "manager_detach" ||
+        reason === "host_key_rejected")
     ) {
       session.admissionBlock = { diagnostic, heartbeatAt: new Date().toISOString() };
     }

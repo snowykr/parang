@@ -145,8 +145,18 @@ test("a maintained admission block survives scheduling edits without inventing c
       ),
     ).toBeTrue();
     const configuration = { connection: remote.connection, pinnedHostKey: remote.pinnedHostKey };
+    expect(
+      store.renewAdmissionBlock(
+        remote.id,
+        remote.revision,
+        configuration,
+        "Prerequisite missing",
+        new Date(start + 1000).toISOString(),
+      ),
+    ).toBeTrue();
     remote = store.update(remote.id, remote.revision, { priority: 5 });
-    expect(remote).toMatchObject({ status: "offline", onlineLanes: 0 });
+    expect(remote).toMatchObject({ status: "blocked", diagnostic: "Prerequisite missing", onlineLanes: 0 });
+    expect(store.list().find((row) => row.id === remote.id)?.status).toBe("blocked");
     expect(
       store.renewAdmissionBlock(
         remote.id,
@@ -174,6 +184,70 @@ test("a maintained admission block survives scheduling edits without inventing c
         new Date(start + 5000).toISOString(),
       ),
     ).toBeFalse();
+  });
+});
+
+test("scheduling edits do not carry arbitrary blocked or ready observations", () => {
+  withStore((store) => {
+    let remote = store.add({ label: "Remote", connection: { host: "worker" } });
+    for (const status of ["blocked", "ready"] as const) {
+      expect(
+        store.recordObservation(remote.id, observation(remote.revision, { status, ready: status === "ready" })),
+      ).toBeTrue();
+      remote = store.update(remote.id, remote.revision, { priority: remote.priority + 1 });
+      expect(remote.status).toBe("offline");
+    }
+  });
+});
+
+test("matching failed probe completes without overwriting newer authenticated contact", () => {
+  withStore((store) => {
+    const remote = store.add({ label: "Remote", connection: { host: "worker" } });
+    const start = Date.now();
+    const contact = new Date(start + 2000).toISOString();
+    const configuration = { connection: remote.connection, pinnedHostKey: remote.pinnedHostKey };
+    expect(
+      store.recordObservation(
+        remote.id,
+        observation(remote.revision, {
+          status: "blocked",
+          ready: false,
+          agentId: "agent",
+          agentIncarnation: "boot",
+          heartbeatAt: contact,
+          expiresAt: new Date(start + 5000).toISOString(),
+        }),
+      ),
+    ).toBeTrue();
+    const generation = store.requestProbe(remote.id, remote.revision, "retry");
+    expect(
+      store.completeAdmissionBlockProbe(
+        remote.id,
+        remote.revision,
+        generation + 1,
+        configuration,
+        "Prerequisite missing",
+        new Date(start + 8000).toISOString(),
+      ),
+    ).toBeFalse();
+    expect(store.pendingProbes()).toHaveLength(1);
+    expect(
+      store.completeAdmissionBlockProbe(
+        remote.id,
+        remote.revision,
+        generation,
+        configuration,
+        "Prerequisite missing",
+        new Date(start + 8000).toISOString(),
+      ),
+    ).toBeTrue();
+    expect(store.pendingProbes()).toHaveLength(0);
+    expect(store.get(remote.id, new Date(start + 3000).toISOString())).toMatchObject({
+      status: "blocked",
+      lastContact: contact,
+      diagnostic: "Prerequisite missing",
+      onlineLanes: 0,
+    });
   });
 });
 
