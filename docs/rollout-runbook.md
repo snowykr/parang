@@ -1186,6 +1186,7 @@ text; keep that line when editing the notes.
 | What happened | What to do |
 |---|---|
 | `publish` exits 1 naming `main Check`, `main Test` or `main Test (arm64)` | Wait for the `CI` push run of the commit on `main`, or rerun its failed jobs, then `publish` again. |
+| `publish` says that `main` moved past the commit | Nothing was tagged, and running it again does not help. Something other than a promotion wrote to `main`: look at what it was and decide what `main` should contain first. |
 | `publish` lost its connection while pushing | Run `publish` again. It finds the tag, or pushes it if it never arrived. |
 | The tag is on origin and there is no release | `gh workflow run release.yml --ref main -f version=X.Y.Z -f dry_run=false`. This also works after `main` moved on, and an older version does not become the latest release. |
 | The workflow failed after the release was created | Run it again; it finds the release and changes nothing. |
