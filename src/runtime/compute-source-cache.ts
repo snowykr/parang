@@ -12,8 +12,10 @@ import {
   type ReviewObjectGraph,
   runReviewObjectGit,
   validateReviewObjectId,
+  validateReviewTransferId,
   verifyReviewObjectGraph,
 } from "./review-object-transfer.js";
+import { parseReviewSourceIdentity, type ReviewSourceIdentity } from "./review-source-identity.js";
 
 const metadataName = "parang-source-cache.json";
 const defaultLimits = { maxRepositories: 16, maxBytes: 2 * 1024 ** 3, maxAgeMs: 14 * 24 * 60 * 60_000 };
@@ -45,7 +47,7 @@ export class ComputeSourceColdRequiredError extends Error {
 }
 
 function cacheKey(repositoryId: string): string {
-  if (!repositoryId || Buffer.byteLength(repositoryId) > 1024 || /[\u0000-\u001f\u007f]/.test(repositoryId))
+  if (!repositoryId || Buffer.byteLength(repositoryId) > 2048 || /[\u0000-\u001f\u007f]/.test(repositoryId))
     throw new TypeError("Invalid admitted source repository identity");
   return createHash("sha256").update(repositoryId).digest("hex");
 }
@@ -316,6 +318,116 @@ export async function acceptComputeSourceBundle(
     }
     return accepted;
   });
+}
+
+/** Prepare an attempt-owned repository without holding the cache lock during fetch or graph verification. */
+export async function prepareDirectComputeSource(
+  input: Omit<CacheLocation, "repositoryId" | "git" | "signal"> & {
+    readonly identity: ReviewSourceIdentity;
+    readonly approvedHost: string;
+    readonly evidenceRoot: string;
+    readonly attemptId: string;
+    readonly git: ReviewObjectGit;
+    readonly signal: AbortSignal;
+    readonly fetch: (gitDir: string) => Promise<void>;
+  },
+): Promise<{ readonly gitDir: string; readonly graph: ReviewObjectGraph }> {
+  const identity = parseReviewSourceIdentity(input.identity, input.approvedHost);
+  validateReviewTransferId(input.attemptId);
+  input.signal.throwIfAborted();
+  const repositoryId = JSON.stringify([identity.host, identity.repositoryNodeId]);
+  const location: CacheLocation = { ...input, repositoryId };
+  limits(location);
+  const evidenceRoot = await ensureReviewObjectRoot(input.evidenceRoot);
+  const attempt = join(evidenceRoot, input.attemptId);
+  const gitDir = join(attempt, "repository.git");
+  // Exclusive reservation ensures a collision can never delete another attempt.
+  await mkdir(attempt, { mode: 0o700 });
+  let unresolved = false;
+  let succeeded = false;
+  try {
+    await input.git(
+      gitDir,
+      "init",
+      "--bare",
+      "--quiet",
+      "--template=",
+      `--object-format=${identity.headSha.length === 64 ? "sha256" : "sha1"}`,
+      gitDir,
+    );
+    input.signal.throwIfAborted();
+    await withCache(
+      location,
+      async () => {},
+      async (_root, directory) => {
+        const cached = await metadata(directory).catch((error: unknown) => {
+          if (missing(error)) return undefined;
+          throw error;
+        });
+        if (cached) {
+          if (cached.repositoryId !== repositoryId) throw new Error("Source cache identity mismatch");
+          await linkReviewObjectFiles(directory, gitDir, input.git, input.signal, "copy");
+          await input.git(gitDir, "update-ref", "refs/parang/cache/head", cached.headSha);
+          await input.git(gitDir, "update-ref", "refs/parang/cache/base", cached.baseSha);
+        }
+      },
+    );
+    input.signal.throwIfAborted();
+    await input.fetch(gitDir);
+    input.signal.throwIfAborted();
+    const graph = await verifyReviewObjectGraph({
+      gitDir,
+      headSha: identity.headSha,
+      baseSha: identity.baseSha,
+      git: input.git,
+      signal: input.signal,
+    });
+    input.signal.throwIfAborted();
+    await withCache(
+      location,
+      async () => {},
+      async (root, directory) => {
+        const staging = join(root, `.incoming-${randomUUID()}`);
+        await mkdir(staging, { mode: 0o700 });
+        let stagingUnresolved = false;
+        try {
+          await input.git(
+            staging,
+            "init",
+            "--bare",
+            "--quiet",
+            "--template=",
+            `--object-format=${identity.headSha.length === 64 ? "sha256" : "sha1"}`,
+            staging,
+          );
+          await linkReviewObjectFiles(gitDir, staging, input.git, input.signal, "copy");
+          await input.git(staging, "update-ref", "refs/parang/head", graph.headSha);
+          await input.git(staging, "update-ref", "refs/parang/base", graph.baseSha);
+          await writeFile(join(staging, metadataName), JSON.stringify({ ...graph, repositoryId, usedAt: Date.now() }), {
+            mode: 0o600,
+            flag: "wx",
+          });
+          input.signal.throwIfAborted();
+          await rm(directory, { recursive: true, force: true });
+          await rename(staging, directory);
+          await prune(root, location);
+        } catch (error) {
+          stagingUnresolved = isReviewObjectDrainUnresolved(error);
+          throw error;
+        } finally {
+          if (!stagingUnresolved) await rm(staging, { recursive: true, force: true });
+        }
+      },
+    );
+    input.signal.throwIfAborted();
+    succeeded = true;
+    return { gitDir, graph };
+  } catch (error) {
+    unresolved = isReviewObjectDrainUnresolved(error);
+    throw error;
+  } finally {
+    if (!unresolved && !succeeded) await rm(attempt, { recursive: true, force: true });
+  }
 }
 
 /** Filter untrusted advertised tips against controller evidence; fall back cold if none apply. */
