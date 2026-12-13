@@ -3239,6 +3239,54 @@ test("stale attachment and wrong incarnation frames cannot advance peer contact"
   }
 });
 
+test("a late frame from a replaced attachment is not contact for the same target", async () => {
+  const start = 1_800_000_000_000;
+  const clock = spyOn(Date, "now").mockReturnValue(start);
+  const listeners: ((message: ReviewAgentMessage, matchedWaiter: boolean) => void)[] = [];
+  const subscribe = ComputeAgentChannel.prototype.subscribe;
+  const spy = spyOn(ComputeAgentChannel.prototype, "subscribe").mockImplementation(function (
+    this: ComputeAgentChannel,
+    listener,
+  ) {
+    listeners.push(listener);
+    return subscribe.call(this, listener);
+  });
+  const registry = new RegistryFixture();
+  const f = fixture({ registry });
+  const progress = {
+    version: 1,
+    type: "progress",
+    attemptId: "contact-attempt",
+    descriptorDigest,
+    message: "late",
+  } as const;
+  try {
+    await f.manager.poll();
+    await until(() => registry.environment.status === "ready" && registry.environment.lastContact !== null);
+    await f.transports[0]!.close();
+    await until(() => registry.environment.status === "offline");
+    await Bun.sleep(5);
+    clock.mockReturnValue(start + 1_000);
+    await f.manager.poll();
+    const reconnected = new Date(start + 1_000).toISOString();
+    await until(() => registry.environment.status === "ready" && registry.environment.lastContact === reconnected);
+    expect(f.transports).toHaveLength(2);
+
+    registry.reserve("contact-attempt", "RUNNING", descriptorDigest);
+    clock.mockReturnValue(start + 2_000);
+    listeners[0]!(progress, false);
+    await Bun.sleep(5);
+    expect(registry.environment.lastContact).toBe(reconnected);
+    // The same frame on the current attachment is contact, so only its origin was refused.
+    f.transports[1]!.emit(progress);
+    await until(() => registry.environment.lastContact === new Date(start + 2_000).toISOString());
+  } finally {
+    await f.manager.stop();
+    spy.mockRestore();
+    clock.mockRestore();
+  }
+});
+
 test("resolving a changed SSH alias clears contact before a failed reconnect", async () => {
   const clock = spyOn(Date, "now").mockReturnValue(1_800_000_000_000);
   let host = "first-host";
@@ -3705,6 +3753,83 @@ test("a revision edit during endpoint resolution binds contact to the current re
   } finally {
     resolving.resolve();
     await f.manager.stop();
+  }
+});
+
+test("contact waiting on a busy writer survives a revision edit during the next endpoint resolution", async () => {
+  const registry = new RegistryFixture();
+  const record = registry.recordPeerContact.bind(registry);
+  let busy = true;
+  const writes = spyOn(registry, "recordPeerContact").mockImplementation((id, revision, target, at) =>
+    busy ? false : record(id, revision, target, at),
+  );
+  const entered = Promise.withResolvers<void>();
+  const resolving = Promise.withResolvers<void>();
+  const refused = Promise.withResolvers<void>();
+  let reconnecting = false;
+  const f = fixture({
+    registry,
+    options: {
+      resolveEndpoint: async (endpoint) => {
+        if (reconnecting) {
+          entered.resolve();
+          await resolving.promise;
+        }
+        return endpoint;
+      },
+    },
+    beforeConnect: async () => {
+      if (!reconnecting) return;
+      refused.resolve();
+      throw new Error("unreachable");
+    },
+  });
+  try {
+    await f.manager.poll();
+    await until(() => registry.environment.status === "ready" && writes.mock.calls.length > 0);
+    reconnecting = true;
+    await f.transports[0]!.close();
+    await until(() => registry.environment.status === "offline");
+    const received = writes.mock.calls.at(-1)![3];
+    expect(registry.environment.lastContact).toBeNull();
+    await Bun.sleep(5);
+    await f.manager.poll();
+    await entered.promise;
+    registry.environment = { ...registry.environment, revision: 3, label: "renamed" };
+    busy = false;
+    resolving.resolve();
+    await refused.promise;
+    await f.manager.poll();
+    // No further frame arrived: this is the receipt from before the edit.
+    expect(registry.environment.lastContact).toBe(received);
+  } finally {
+    resolving.resolve();
+    await f.manager.stop();
+    writes.mockRestore();
+  }
+});
+
+test("disabling a worker keeps the contact that was still waiting for a busy writer", async () => {
+  const registry = new RegistryFixture();
+  const record = registry.recordPeerContact.bind(registry);
+  let busy = true;
+  const writes = spyOn(registry, "recordPeerContact").mockImplementation((id, revision, target, at) =>
+    busy ? false : record(id, revision, target, at),
+  );
+  const f = fixture({ registry });
+  try {
+    await f.manager.poll();
+    await until(() => registry.environment.status === "ready" && writes.mock.calls.length > 0);
+    expect(registry.environment.lastContact).toBeNull();
+    const received = writes.mock.calls.at(-1)![3];
+    registry.environment = { ...registry.environment, revision: 3, enabled: false };
+    busy = false;
+    await f.manager.poll();
+    expect(f.transports[0]!.ended).toBeTrue();
+    expect(registry.environment.lastContact).toBe(received);
+  } finally {
+    await f.manager.stop();
+    writes.mockRestore();
   }
 });
 

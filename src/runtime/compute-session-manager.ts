@@ -167,7 +167,7 @@ interface Session {
   failures: number;
   nextConnect: number;
   lastReconcile: number;
-  peerContact?: { target: string; revision: number; at: string };
+  peerContact?: { target: string; at: string };
   peerTarget?: string;
   reconcileReceipts: WeakMap<ReviewAgentMessage, string>;
   lastDrainInventoryClaim?: string;
@@ -417,17 +417,16 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         // Disabled environments may need a single bounded journal recovery at
         // startup. Never reconnect them for scheduling or poll historical rows forever.
         const existing = this.sessions.get(currentKey);
+        if (existing) {
+          // The current key confirms the saved transport still matches. Write any
+          // waiting contact before this pass can remove the session.
+          existing.environment = environment;
+          this.flushPeerContact(existing);
+        }
         if (
           existing?.replayUntil !== undefined &&
           performance.now() >= existing.replayUntil + (existing.pendingReplayWrites ? this.responseTimeoutMs : 0)
         ) {
-          // The current key confirms the saved transport still matches. Retry the
-          // original receipt once before expiry can remove this session.
-          if (existing.environment.revision !== environment.revision) {
-            existing.environment = environment;
-            if (existing.peerContact) existing.peerContact.revision = environment.revision;
-          }
-          this.flushPeerContact(existing);
           delete existing.replayAttemptsLeft;
           delete existing.replayUntil;
         }
@@ -503,10 +502,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
               );
           }
           this.sessions.set(key, session);
-        } else if (session.environment.revision !== environment.revision) {
-          session.environment = environment;
-          if (session.peerContact) session.peerContact.revision = environment.revision;
-        }
+        } else if (session.environment.revision !== environment.revision) session.environment = environment;
         const probe = this.pendingProbe(session);
         // A fresh read can confirm the same supported preset after a stale admitted assignment failed.
         if (
@@ -515,7 +511,6 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           session.hello?.presets.includes(this.preset)
         )
           delete session.admissionIncompatibility;
-        this.flushPeerContact(session);
         // The coordinator can maintain its own admission decision, but this is not peer contact.
         if (session.admissionBlock) {
           this.options.store.renewAdmissionBlock(
@@ -1031,7 +1026,12 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       if (!this.bindPeerTarget(session.environment.id, session.key, session.environment.revision)) return;
       if (
         pending &&
-        this.options.store.recordPeerContact(session.environment.id, pending.revision, pending.target, pending.at)
+        this.options.store.recordPeerContact(
+          session.environment.id,
+          session.environment.revision,
+          pending.target,
+          pending.at,
+        )
       )
         delete session.peerContact;
     } catch {
@@ -1251,7 +1251,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
   private notePeerContact(session: Session, target: string, at: string): void {
     if (session.peerTarget !== target || (session.peerContact?.target === target && session.peerContact.at >= at))
       return;
-    session.peerContact = { target, revision: session.environment.revision, at };
+    session.peerContact = { target, at };
     queueMicrotask(() => this.flushPeerContact(session));
   }
   private noteReconcileContact(
