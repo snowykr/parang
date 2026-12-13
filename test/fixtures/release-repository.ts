@@ -1,14 +1,13 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import type { FakeGitHubState } from "./release-gh.js";
+import { DisposableRepository, type Result } from "../../scripts/release/disposable.js";
 
-// A disposable bare origin, a clone of it and a fake `gh` first on PATH. The real repository and
-// GitHub are never used. The history starts at a published 0.1.0 whose manifest is on main.
+export type { Result } from "../../scripts/release/disposable.js";
 
 const script = join(import.meta.dir, "..", "..", "scripts", "release.ts");
-export const repository = "fixture/parang";
+const repository = "fixture/parang";
 
-export const initialChangelog = `# Changelog
+const initialChangelog = `# Changelog
 
 ## [Unreleased]
 
@@ -17,68 +16,20 @@ export const initialChangelog = `# Changelog
 Initial deployment.
 `;
 
-export interface Result {
-  readonly code: number;
-  readonly stdout: string;
-  readonly stderr: string;
-}
-
-export class ReleaseRepository {
-  readonly origin: string;
-  readonly clone: string;
-  readonly env: Record<string, string>;
-  private runId = 100;
-  private clock = 0;
-
-  constructor(private readonly base: string) {
-    const bin = join(base, "bin");
-    const home = join(base, "home");
-    for (const directory of [bin, home, join(base, "tmp")]) mkdirSync(directory, { recursive: true });
-    writeFileSync(
-      join(bin, "gh"),
-      `#!/bin/sh\nexec '${process.execPath}' '${join(import.meta.dir, "release-gh.ts")}' "$@"\n`,
-    );
-    chmodSync(join(bin, "gh"), 0o755);
-    this.origin = join(base, "origin.git");
-    this.clone = join(base, "clone");
-    this.env = {
-      PATH: `${bin}:${process.env.PATH ?? "/usr/bin:/bin"}`,
-      HOME: home,
-      TMPDIR: join(base, "tmp"),
-      TZ: "UTC",
-      GIT_CONFIG_GLOBAL: "/dev/null",
-      GIT_CONFIG_NOSYSTEM: "1",
-      GIT_AUTHOR_NAME: "Fixture",
-      GIT_AUTHOR_EMAIL: "fixture@example.invalid",
-      GIT_COMMITTER_NAME: "Fixture",
-      GIT_COMMITTER_EMAIL: "fixture@example.invalid",
-      FAKE_GH_STATE: join(base, "github.json"),
-      FAKE_GH_LOG: join(base, "gh.log"),
-    };
-    this.saveState({
-      repository,
-      origin: this.origin,
-      nextNumber: 100,
-      issues: {},
-      pulls: [],
-      reviews: {},
-      checks: {},
-      runs: [],
-      closing: {},
-      releases: [
-        {
-          id: 9000,
-          tag: "v0.1.0",
-          title: "parang v0.1.0",
-          body: "Initial deployment.",
-          draft: false,
-          prerelease: false,
-          latest: true,
-        },
-      ],
-      failures: [],
-    });
-    this.git(base, "init", "-q", "--bare", "-b", "main", this.origin);
+/** A disposable repository whose history starts at a published 0.1.0 with its manifest on main. */
+export class ReleaseRepository extends DisposableRepository {
+  constructor(base: string) {
+    super(base, repository, [
+      {
+        id: 9000,
+        tag: "v0.1.0",
+        title: "parang v0.1.0",
+        body: "Initial deployment.",
+        draft: false,
+        prerelease: false,
+        latest: true,
+      },
+    ]);
     this.git(base, "clone", "-q", this.origin, this.clone);
     this.local("symbolic-ref", "HEAD", "refs/heads/develop");
     this.write({
@@ -118,20 +69,6 @@ export class ReleaseRepository {
     this.sync("0.1.0");
   }
 
-  git(cwd: string, ...args: string[]): string {
-    const result = Bun.spawnSync(["git", ...args], { cwd, env: this.env, stdout: "pipe", stderr: "pipe" });
-    if (result.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${result.stderr.toString()}`);
-    return result.stdout.toString().trim();
-  }
-
-  local(...args: string[]): string {
-    return this.git(this.clone, ...args);
-  }
-
-  remote(...args: string[]): string {
-    return this.git(this.origin, ...args);
-  }
-
   write(files: Record<string, string>): void {
     for (const [path, content] of Object.entries(files)) {
       mkdirSync(dirname(join(this.clone, path)), { recursive: true });
@@ -144,34 +81,6 @@ export class ReleaseRepository {
     const path = join(this.base, name);
     writeFileSync(path, typeof content === "string" ? content : JSON.stringify(content));
     return path;
-  }
-
-  state(): FakeGitHubState {
-    return JSON.parse(readFileSync(this.env.FAKE_GH_STATE!, "utf8")) as FakeGitHubState;
-  }
-
-  private saveState(state: FakeGitHubState): void {
-    writeFileSync(this.env.FAKE_GH_STATE!, JSON.stringify(state));
-  }
-
-  update(change: (state: FakeGitHubState) => void): void {
-    const state = this.state();
-    change(state);
-    this.saveState(state);
-  }
-
-  issue(number: number, title: string): void {
-    this.update((state) => {
-      state.issues[number] = {
-        title,
-        state: "open",
-        reason: null,
-        labels: [],
-        comments: [],
-        events: [],
-        repository,
-      };
-    });
   }
 
   /** Commits on develop as GitHub squashes a pull request there; `change` edits the clone. */
@@ -220,84 +129,6 @@ export class ReleaseRepository {
     return commit;
   }
 
-  /** CI, GitGuardian and Parang all pass for the head of a promotion pull request. */
-  passGates(pull: number, options: { gitGuardian?: string; verdict?: string } = {}): void {
-    this.update((state) => {
-      const { headSha, headRef } = state.pulls.find((entry) => entry.number === pull)!;
-      state.runs.push(this.ciRun(headSha, "pull_request", headRef, "success"));
-      state.checks[headSha] = [
-        {
-          name: "GitGuardian Security Checks",
-          appId: 46505,
-          status: "completed",
-          conclusion: options.gitGuardian ?? "success",
-        },
-      ];
-      state.reviews[pull] = [...(state.reviews[pull] ?? []), this.review(headSha, options.verdict ?? "APPROVED")];
-    });
-  }
-
-  ciRun(headSha: string, event: string, branch: string, conclusion: string): FakeGitHubState["runs"][number] {
-    return {
-      id: ++this.runId,
-      path: ".github/workflows/ci.yml",
-      event,
-      branch,
-      headSha,
-      status: "completed",
-      conclusion,
-      jobs: ["Check", "Test", "Test (arm64)"].map((name) => ({ name, status: "completed", conclusion })),
-    };
-  }
-
-  review(commit: string, verdict: string, login = "fixture") {
-    return {
-      login,
-      commit,
-      body: `## Verdict\n\n**${verdict}**\n\n## Summary\n\nText.\n\n<!-- parang:pub.v2:${"a".repeat(64)} -->`,
-      submittedAt: `2026-12-13T00:00:${String(++this.clock).padStart(2, "0")}Z`,
-    };
-  }
-
-  /** Squash-merges an open promotion pull request, and deletes its branch as GitHub does. */
-  mergePromotion(pull: number, options: { tree?: string } = {}): string {
-    const { headRef, headSha } = this.state().pulls.find((entry) => entry.number === pull)!;
-    const commit = this.remote(
-      "commit-tree",
-      options.tree ?? `${headSha}^{tree}`,
-      "-p",
-      "main",
-      "-m",
-      `Release (#${pull})\n\nCo-authored-by: Someone <someone@example.invalid>`,
-    );
-    this.remote("update-ref", "refs/heads/main", commit);
-    this.remote("update-ref", "-d", `refs/heads/${headRef}`);
-    this.update((state) => {
-      Object.assign(state.pulls.find((entry) => entry.number === pull)!, { state: "closed", mergeCommit: commit });
-      state.runs.push(this.ciRun(commit, "push", "main", "success"));
-    });
-    return commit;
-  }
-
-  release(...args: string[]): Result {
-    return this.run(args, {});
-  }
-
-  /** The script as the Release workflow runs it. */
-  workflow(...args: string[]): Result {
-    return this.run(args, { GITHUB_ACTIONS: "true" });
-  }
-
-  private run(args: readonly string[], env: Record<string, string>): Result {
-    const result = Bun.spawnSync([process.execPath, script, ...args], {
-      cwd: this.clone,
-      env: { ...this.env, ...env },
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    return { code: result.exitCode, stdout: result.stdout.toString(), stderr: result.stderr.toString() };
-  }
-
   /** Runs the same command several times at once. */
   async concurrently(count: number, ...args: string[]): Promise<Result[]> {
     const processes = Array.from({ length: count }, () =>
@@ -344,15 +175,6 @@ export class ReleaseRepository {
   publish(version: string): void {
     for (const result of [this.release("publish", version), this.workflow("publish-release", version)])
       if (result.code !== 0) throw new Error(result.stderr);
-  }
-
-  /** Every write the script asked GitHub for. */
-  writes(): string[] {
-    const log = this.env.FAKE_GH_LOG!;
-    if (!existsSync(log)) return [];
-    return readFileSync(log, "utf8")
-      .split("\n")
-      .filter((line) => line !== "" && !line.startsWith("GET "));
   }
 
   /** Everything a dry run must leave alone: both repositories' refs, the object store, the tree and GitHub. */

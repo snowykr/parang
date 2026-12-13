@@ -47,6 +47,8 @@ export interface CheckRun {
 
 export interface WorkflowRun {
   readonly id: number;
+  /** The run name a workflow gives itself, or the pushed commit's subject. */
+  readonly title: string;
   readonly path: string;
   readonly event: string;
   readonly branch: string;
@@ -66,6 +68,20 @@ export interface GitHubRelease {
 }
 
 type Json = Record<string, any>;
+
+function workflowRun(data: Json): WorkflowRun {
+  return {
+    id: data.id,
+    title: data.display_title ?? "",
+    path: data.path,
+    event: data.event,
+    branch: data.head_branch,
+    headSha: data.head_sha,
+    status: data.status,
+    conclusion: data.conclusion,
+    url: data.html_url,
+  };
+}
 
 function pullRequest(data: Json): PullRequest {
   return {
@@ -210,16 +226,18 @@ export class GitHub {
   }
 
   workflowRuns(query: string): WorkflowRun[] {
-    return this.list(`actions/runs?${query}`, "workflow_runs").map((item) => ({
-      id: item.id,
-      path: item.path,
-      event: item.event,
-      branch: item.head_branch,
-      headSha: item.head_sha,
-      status: item.status,
-      conclusion: item.conclusion,
-      url: item.html_url,
-    }));
+    return this.list(`actions/runs?${query}`, "workflow_runs").map(workflowRun);
+  }
+
+  /** The newest runs of one workflow; none when GitHub does not know the workflow yet. */
+  recentRuns(workflow: string): WorkflowRun[] {
+    const data = this.readOptional(`actions/workflows/${workflow}/runs?per_page=100`);
+    return data === undefined ? [] : data.workflow_runs.map(workflowRun);
+  }
+
+  /** Starts a workflow with main's version of it. */
+  dispatchWorkflow(workflow: string, inputs: Record<string, string>): string | undefined {
+    return this.write("POST", `actions/workflows/${workflow}/dispatches`, { ref: "main", inputs });
   }
 
   /** The jobs of the latest attempt of a run. */
@@ -275,7 +293,12 @@ export class GitHub {
 
   createPullRequest(input: { head: string; base: string; title: string; body: string }): PullRequest {
     const result = this.call(["--method", "POST", `repos/${this.repository}/pulls`], input);
-    if (result.code !== 0) throw new PartialFailure(`Creating the pull request failed: ${result.stderr.trim()}`);
+    if (result.code !== 0) {
+      // It may exist although the answer was lost, or another run may have been faster.
+      const existing = this.pullRequestsFrom(input.head, input.base).find((pull) => pull.state === "open");
+      if (existing !== undefined) return existing;
+      throw new PartialFailure(`Creating the pull request failed: ${result.stderr.trim()}`);
+    }
     return pullRequest(JSON.parse(result.stdout));
   }
 }

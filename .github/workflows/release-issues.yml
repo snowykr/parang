@@ -1,4 +1,6 @@
 name: Release issues
+# `release.ts watch` and `resume` find the runs of a version by this name.
+run-name: Release issues ${{ inputs.version && format('v{0}', inputs.version) || github.sha }}${{ inputs.dry_run && ' (preview)' || '' }}
 
 # Comments on the issues a release resolves, and closes them after its GitHub
 # release is public. The issues come from the reviewed manifest on main, never

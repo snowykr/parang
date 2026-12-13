@@ -8,6 +8,9 @@
 //   bun scripts/release.ts publish-release <X.Y.Z> [--dry-run]   (the Release workflow)
 //   bun scripts/release.ts issues <X.Y.Z> [--dry-run]            (the Release issues workflow)
 //   bun scripts/release.ts backmerge <X.Y.Z> [--apply <commit>] [--dry-run]
+//   bun scripts/release.ts watch <X.Y.Z> [--json] [--wait <minutes>] [--interval <seconds>]
+//   bun scripts/release.ts resume <X.Y.Z> [--dry-run]
+//   bun scripts/release.ts rehearse <X.Y.Z> --scope <file> [--notes <file>]
 //
 // Exit codes: 0 done, 1 refused (nothing changed), 2 usage, 3 failed partway
 // (the message says what was done and how to finish), 4 git or GitHub unreadable.
@@ -18,6 +21,8 @@ import { reconcileIssues } from "./release/issues.js";
 import { semverPattern } from "./release/manifest.js";
 import { prepare, promote } from "./release/promotion.js";
 import { publish, publishRelease } from "./release/publication.js";
+import { rehearse } from "./release/rehearsal.js";
+import { resume, watch } from "./release/watch.js";
 
 const usage = `Usage:
   bun scripts/release.ts prepare <X.Y.Z> [--scope <file>] [--notes <file>] [--dry-run]
@@ -43,11 +48,22 @@ const usage = `Usage:
       After publication: make or update the branch backmerge/X.Y.Z, a merge of the released commit
       into the current develop that changes only the release metadata, and open a pull request for
       its review and CI. --apply moves develop to exactly that commit; nothing else does.
+  bun scripts/release.ts watch <X.Y.Z> [--json] [--wait <minutes>] [--interval <seconds>]
+      Show where the release stands, from the candidate to develop, with links and the first
+      unfinished step. Reads only. --wait looks again while there is nothing to do but wait.
+  bun scripts/release.ts resume <X.Y.Z> [--dry-run]
+      Do the first unfinished step if it needs no decision: open a missing promotion pull
+      request, start the Release or the Release issues workflow, or prepare the backmerge. It
+      never prepares a candidate, merges, pushes a tag or moves develop.
+  bun scripts/release.ts rehearse <X.Y.Z> --scope <file> [--notes <file>]
+      Run the whole release against disposable git remotes and a stand-in for GitHub, filled
+      from the real develop, pull requests and issues. The real ones are only read.
 
 --dry-run checks everything, prints what would happen and writes nothing.
 
 Exit codes: 0 done, 1 refused (nothing changed), 2 usage, 3 failed partway,
-4 git or GitHub could not be read.
+4 git or GitHub could not be read. For watch and resume: 0 everything is finished, 1 a step failed
+or contradicts the record, 4 unreadable, 5 the next step needs you or resume, 6 waiting.
 `;
 
 function takeOption(args: string[], name: string): string | undefined {
@@ -78,11 +94,11 @@ function prepareCommand(input: readonly string[]): void {
   prepare({ version: takeVersion("prepare", args), dryRun, scope, notes });
 }
 
-function versionCommand(command: string, action: (options: { version: string; dryRun: boolean }) => void) {
-  return (input: readonly string[]): void => {
+function versionCommand(command: string, action: (options: { version: string; dryRun: boolean }) => unknown) {
+  return (input: readonly string[]): unknown => {
     const args = [...input];
     const dryRun = takeFlag(args, "--dry-run");
-    action({ version: takeVersion(command, args), dryRun });
+    return action({ version: takeVersion(command, args), dryRun });
   };
 }
 
@@ -104,13 +120,39 @@ function backmergeCommand(input: readonly string[]): void {
   backmerge({ version: takeVersion("backmerge", args), dryRun, apply });
 }
 
-const commands: Record<string, (args: readonly string[]) => void> = {
+function rehearseCommand(input: readonly string[]): void {
+  const args = [...input];
+  const scope = takeOption(args, "--scope");
+  const notes = takeOption(args, "--notes");
+  if (scope === undefined) throw new UsageError("rehearse needs --scope; prepare --dry-run prints one to fill in");
+  rehearse({ version: takeVersion("rehearse", args), scope, notes });
+}
+
+function takeNumber(args: string[], name: string, fallback: number): number {
+  const value = takeOption(args, name);
+  if (value === undefined) return fallback;
+  if (!/^\d+$/.test(value)) throw new UsageError(`${name} takes a whole number`);
+  return Number(value);
+}
+
+function watchCommand(input: readonly string[]): number {
+  const args = [...input];
+  const json = takeFlag(args, "--json");
+  const waitSeconds = takeNumber(args, "--wait", 0) * 60;
+  const intervalSeconds = Math.max(1, takeNumber(args, "--interval", 30));
+  return watch({ version: takeVersion("watch", args), json, waitSeconds, intervalSeconds });
+}
+
+const commands: Record<string, (args: readonly string[]) => number | void> = {
   prepare: prepareCommand,
   promote: versionCommand("promote", promote),
   publish: versionCommand("publish", publish),
   "publish-release": versionCommand("publish-release", publishRelease),
   issues: issuesCommand,
   backmerge: backmergeCommand,
+  watch: watchCommand,
+  resume: versionCommand("resume", resume),
+  rehearse: rehearseCommand,
 };
 
 function main(argv: readonly string[]): number {
@@ -119,7 +161,11 @@ function main(argv: readonly string[]): number {
     if (command === "--help" || command === "-h" || command === "help") console.log(usage);
     else if (command === undefined) throw new UsageError("Missing command");
     else if (!Object.hasOwn(commands, command)) throw new UsageError(`Unknown command ${command}`);
-    else commands[command]!(args);
+    else {
+      // Only watch and resume have more to say than that they are done.
+      const code = commands[command]!(args);
+      return typeof code === "number" ? code : 0;
+    }
     return 0;
   } catch (error) {
     if (error instanceof UsageError) {

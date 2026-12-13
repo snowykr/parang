@@ -211,9 +211,14 @@ function proposeSync(
       return;
     }
     const pushed = git.try(["push", "origin", `${head}:refs/heads/${branch}`]);
-    if (pushed.code !== 0 && git.remoteRefs().heads.get(branch) !== head)
-      throw new PartialFailure(`Pushing ${branch} failed: ${pushed.stderr.trim()}\nRun backmerge ${version} again.`);
-    console.log(`Pushed ${head} to ${branch}.`);
+    if (pushed.code !== 0) {
+      // Another run may have pushed an equally good sync; its commit is the one to review then.
+      const now = inspectBackmerge(git, git.remoteRefs(), promotion);
+      if (now.state !== "ready")
+        throw new PartialFailure(`Pushing ${branch} failed: ${pushed.stderr.trim()}\nRun backmerge ${version} again.`);
+      head = now.head;
+    }
+    console.log(`${branch} is at ${head}.`);
   }
 
   let pull = backmergePullRequest(github, version);

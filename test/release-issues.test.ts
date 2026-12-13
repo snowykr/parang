@@ -2,7 +2,7 @@ import { afterAll, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { FakeIssue } from "./fixtures/release-gh.js";
+import type { FakeIssue } from "../scripts/release/rehearsal-gh.js";
 import { ReleaseRepository, type Result } from "./fixtures/release-repository.js";
 
 const scratch = mkdtempSync(join(tmpdir(), "parang-issues-"));

@@ -1,4 +1,6 @@
 name: Release
+# `release.ts watch` and `resume` find the runs of a version by this name.
+run-name: Release ${{ github.event_name == 'push' && github.ref_name || format('v{0}', inputs.version) }}${{ inputs.dry_run && ' (rehearsal)' || '' }}
 
 # Publishes the GitHub release of a version tag.
 # - Push of a vX.Y.Z tag: `bun scripts/release.ts publish X.Y.Z` pushes it with

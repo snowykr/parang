@@ -34,7 +34,7 @@ function today(): string {
   return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
 }
 
-function readInput(path: string): string {
+export function readInput(path: string): string {
   try {
     return readFileSync(path, "utf8");
   } catch (error) {
@@ -47,7 +47,7 @@ function show(command: readonly string[]): string {
 }
 
 /** The candidate on the local or the remote release branch; both must be the same commit. */
-function existingCandidate(git: Git, refs: RemoteRefs, version: string, develop: string): Candidate | undefined {
+export function existingCandidate(git: Git, refs: RemoteRefs, version: string, develop: string): Candidate | undefined {
   const branch = branchName(version);
   const local = git.localBranch(branch);
   const remote = refs.heads.get(branch);
@@ -163,7 +163,7 @@ Next: review and qualify exactly this commit, then
 }
 
 /** The promotion pull request of a candidate, or undefined before there is one. */
-function promotionPullRequest(github: GitHub, candidate: Candidate): PullRequest | undefined {
+export function promotionPullRequest(github: GitHub, candidate: Candidate): PullRequest | undefined {
   const { version } = candidate.manifest;
   const pulls = github
     .pullRequestsFrom(branchName(version), "main")
@@ -175,14 +175,19 @@ function promotionPullRequest(github: GitHub, candidate: Candidate): PullRequest
   return open[0];
 }
 
-function reportPromotion(github: GitHub, candidate: Candidate, pull: PullRequest): void {
-  const { manifest } = candidate;
+/** Refuses a pull request whose merge would close an issue before the release. */
+export function refuseEarlyClose(github: GitHub, pull: PullRequest): void {
   refuseClosingWords(`The title or body of ${pull.url}`, `${pull.title}\n${pull.body}`);
   const closes = github.closingIssues(pull.number);
   if (closes.length > 0)
     throw new Refusal(
       `Merging ${pull.url} would close ${closes.map((number) => `#${number}`).join(", ")} before the release; unlink them on the pull request`,
     );
+}
+
+function reportPromotion(github: GitHub, candidate: Candidate, pull: PullRequest): void {
+  const { manifest } = candidate;
+  refuseEarlyClose(github, pull);
   for (const { number, kind } of manifest.issues.resolved)
     console.log(
       `\n#${number} gets this comment after the merge, and a second one and the close after the release (issues ${manifest.version} --dry-run):\n  ${mainComment(kind, pull)}`,
