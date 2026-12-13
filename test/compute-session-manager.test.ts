@@ -5789,6 +5789,7 @@ test.each([
   "disabled",
   "disabled-queued",
   "disabled-split",
+  "disabled-exhausted",
   "exhausted",
 ])("a restored admission block permits lost negative ACK replay after physical release without placement: %s", async (mode) => {
   const registry = new RegistryFixture();
@@ -5823,7 +5824,7 @@ test.each([
       hasLiveClaim: () => false,
       resolveEndpoint: async (endpoint) => {
         connects++;
-        if (mode === "exhausted" || (mode === "transient" && connects === 1)) throw new Error("temporary");
+        if (mode.endsWith("exhausted") || (mode === "transient" && connects === 1)) throw new Error("temporary");
         return endpoint;
       },
     },
@@ -5850,14 +5851,30 @@ test.each([
     },
   });
   await f.manager.poll();
-  if (mode === "transient" || mode === "exhausted") {
+  if (mode === "transient" || mode.endsWith("exhausted")) {
     for (let i = 0; i < 4; i++) {
       await Bun.sleep(5);
       await f.manager.poll();
     }
   }
-  if (mode === "exhausted") {
+  if (mode.endsWith("exhausted")) {
     expect(connects).toBe(3);
+    if (mode === "disabled-exhausted") {
+      registry.probes.push({
+        environmentId: "remote",
+        configurationRevision: 2,
+        generation: 1,
+        kind: "test",
+        requestedAt: new Date().toISOString(),
+      });
+      await f.manager.poll();
+      await until(() => registry.probes.length === 0);
+      for (let i = 0; i < 3; i++) {
+        await Bun.sleep(5);
+        await f.manager.poll();
+      }
+      expect(connects).toBe(4);
+    }
     expect(f.transports).toHaveLength(0);
     expect(registry.observations.some((o) => o.status === "ready")).toBeFalse();
     return;

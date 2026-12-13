@@ -384,6 +384,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       }
       const held = this.options.custody?.listHeld() ?? [];
       const wanted = new Map<string, ComputeEnvironment>();
+      const startupReplay = !this.startupReplayScanned;
       const replayOnly = new Set<string>();
       const hasReleasedReceipt = (key: string, environment: ComputeEnvironment) =>
         environment.pinnedHostKey !== null &&
@@ -446,7 +447,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         else if (
           (existing?.replayAttemptsLeft !== undefined &&
             (existing.replayAttemptsLeft > 0 || existing.connecting || existing.replayUntil !== undefined)) ||
-          (!this.startupReplayScanned && hasReleasedReceipt(currentKey, environment))
+          (startupReplay && hasReleasedReceipt(currentKey, environment))
         ) {
           replayOnly.add(currentKey);
           wanted.set(currentKey, environment);
@@ -486,7 +487,8 @@ export class ComputeSessionManager implements RemoteReviewCompute {
             const discovery = environment.pinnedHostKey === null && block.diagnostic === HOST_KEY_APPROVAL_DIAGNOSTIC;
             session.admissionBlock = discovery ? { ...block, awaitingHostKey: true } : block;
             // A restored admission block must not prevent custody reconciliation.
-            if (replayOnly.has(key) || hasReleasedReceipt(key, environment)) session.replayAttemptsLeft = 3;
+            if (startupReplay && (replayOnly.has(key) || hasReleasedReceipt(key, environment)))
+              session.replayAttemptsLeft = 3;
             session.blocked =
               !discovery &&
               !session.replayAttemptsLeft &&
