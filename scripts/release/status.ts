@@ -1,4 +1,4 @@
-import { backmergeBranch, backmergeGates, backmergePullRequest, inspectBackmerge } from "./backmerge.js";
+import { backmergeBranch, backmergeGates, backmergePullRequest, droppedBy, inspectBackmerge } from "./backmerge.js";
 import { branchName, pinRelease } from "./candidate.js";
 import { Refusal, Unavailable } from "./errors.js";
 import { type Gate, type GateState, promotionGates } from "./gates.js";
@@ -312,10 +312,11 @@ function developStep(git: Git, github: GitHub, refs: RemoteRefs, promotion: Prom
   }
   const gates = backmergeGates(git, github, promotion, sync.head, pull);
   const state = worst(gates);
+  const dropped = droppedBy(git, sync.head, refs.heads.get("develop")!, promotion).length;
   return {
     id: "develop",
     state: state === "verified" ? "action_required" : state,
-    detail: `${branch} is ${sync.head}`,
+    detail: `${branch} is ${sync.head}${dropped === 0 ? "" : `, and leaves out ${dropped} ${dropped === 1 ? "line" : "lines"} of develop's CHANGELOG.md; backmerge ${version} lists them`}`,
     url: pull.url,
     items: gateItems(gates),
     ...(state === "verified"

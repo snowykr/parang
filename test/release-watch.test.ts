@@ -1,5 +1,5 @@
 import { afterAll, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ReleaseRepository, type Result } from "./fixtures/release-repository.js";
@@ -310,6 +310,27 @@ test(
     expect(look(r)).toMatchObject({ code: 1, published: true, next: "develop", step: { state: "failed" } });
     expect(r.release("resume", "0.2.0").code).toBe(1);
     expect(r.remote("rev-parse", "backmerge/0.2.0")).toBe(r.remote("rev-parse", "develop"));
+  },
+  timeout,
+);
+
+test(
+  "a resolution by hand that leaves out changelog lines says so before anyone applies it",
+  () => {
+    const r = create();
+    const changelog = () => readFileSync(join(r.clone, "CHANGELOG.md"), "utf8");
+    const entry = (from: string, to: string) => () => r.write({ "CHANGELOG.md": changelog().replace(from, to) });
+    r.land("feat: one", "Text.", entry("## [Unreleased]\n", "## [Unreleased]\n\n- One.\n"));
+    const { commit } = r.ship("0.2.0", scope);
+    r.land("docs: reword", "Text.", entry("- One.\n", "- One, reworded.\n- Two.\n"));
+    r.publish("0.2.0");
+    ok(r.workflow("issues", "0.2.0"));
+    const sync = r.remote("commit-tree", `${commit}^{tree}`, "-p", "develop", "-p", commit, "-m", "By hand");
+    r.remote("update-ref", "refs/heads/backmerge/0.2.0", sync);
+    ok(r.release("backmerge", "0.2.0"));
+    const { step } = look(r);
+    expect(step.action).toBe(`backmerge 0.2.0 --apply ${sync}`);
+    expect(step.detail).toContain("leaves out 2 lines of develop's CHANGELOG.md; backmerge 0.2.0 lists them");
   },
   timeout,
 );
