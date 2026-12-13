@@ -173,7 +173,7 @@ interface Session {
   execution?: ComputeSshConfig["execution"];
   ready: boolean;
   blocked: boolean;
-  admissionBlock?: { diagnostic: string; heartbeatAt: string };
+  admissionBlock?: { diagnostic: string; heartbeatAt: string; awaitingHostKey?: true };
   connecting: boolean;
   failures: number;
   nextConnect: number;
@@ -983,7 +983,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       // scheduling edit invalidates the candidate. Never approve it here.
       const diagnostic =
         "Verify and explicitly approve the observed SSH host key fingerprint; discovery is unauthenticated";
-      session.admissionBlock = { diagnostic, heartbeatAt: new Date().toISOString() };
+      session.admissionBlock = { diagnostic, heartbeatAt: new Date().toISOString(), awaitingHostKey: true };
       this.observe(session, "blocked", diagnostic, probeGeneration ?? null);
       session.nextConnect = performance.now() + (this.options.reconnectMaxMs ?? 30_000);
       return;
@@ -2640,7 +2640,14 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       (row) =>
         row.environmentId === session.environment.id && this.key(row.environmentId, row.configuration) === session.key,
     );
-    if (session.admissionBlock && status === "offline" && !this.reservations(session).length && !heldCustody)
+    // A transient discovery failure must not freeze an unpinned worker's next scan.
+    if (
+      session.admissionBlock &&
+      !session.admissionBlock.awaitingHostKey &&
+      status === "offline" &&
+      !this.reservations(session).length &&
+      !heldCustody
+    )
       session.blocked = true;
     if (session.blocked) status = "blocked";
     // A held local writer blocks admission, not authenticated custody transport.
