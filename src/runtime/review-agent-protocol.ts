@@ -164,6 +164,9 @@ export type ReviewAgentMessage =
       presets: readonly string[];
       capabilities: readonly string[];
     }>
+  | Versioned<{ type: "direct_prepare"; descriptor: ReviewAttemptDescriptor; descriptorDigest: string }>
+  | Versioned<{ type: "direct_start"; descriptor: ReviewAttemptDescriptor; descriptorDigest: string }>
+  | Versioned<AttemptIdentity & { type: "direct_ready" }>
   | Versioned<{ type: "source_inventory"; descriptor: ReviewAttemptDescriptor; descriptorDigest: string }>
   | Versioned<
       AttemptIdentity & {
@@ -505,6 +508,18 @@ export function parseReviewAgentMessage(value: unknown): ReviewAgentMessage {
       }
       break;
     }
+    case "direct_prepare":
+    case "direct_start": {
+      object(record, [...base, "descriptor", "descriptorDigest"]);
+      digest(record.descriptorDigest);
+      const descriptor = parseReviewAttemptDescriptor(record.descriptor);
+      if (!descriptor.sourceIdentity || reviewAttemptDescriptorDigest(descriptor) !== record.descriptorDigest)
+        fail("Invalid direct source descriptor");
+      break;
+    }
+    case "direct_ready":
+      scoped([]);
+      break;
     case "source_inventory":
       object(record, [...base, "descriptor", "descriptorDigest"]);
       digest(record.descriptorDigest);

@@ -135,6 +135,7 @@ async function fixture(
       | "supervisorAlive"
       | "sourceInventory"
       | "prepareSource"
+      | "prepareDirectSource"
       | "recoverDrainProof"
       | "cancelUnknown"
       | "operatorCancelUnknown"
@@ -196,6 +197,144 @@ async function transfer(peer: Peer, d: ReviewAttemptDescriptor) {
   expect((await peer.next("source_ack")).sha256).toBe(sha256);
   return identity;
 }
+
+function directDescriptor(attemptId: string): ReviewAttemptDescriptor {
+  const d = { ...descriptor(), attemptId, jobId: `job-${attemptId}` };
+  return {
+    ...d,
+    sourceIdentity: {
+      host: "github.example",
+      owner: "acme",
+      name: "widgets",
+      repositoryNodeId: "R_123",
+      pullRequestNumber: 23,
+      headSha: d.headSha,
+      baseSha: d.baseSha,
+    },
+  };
+}
+
+test("direct wire joins preparation replays and launches only once after start", async () => {
+  let releasePreparation!: () => void;
+  let preparationEntered!: () => void;
+  let releaseExecution!: () => void;
+  const entered = new Promise<void>((resolve) => {
+    preparationEntered = resolve;
+  });
+  const preparation = new Promise<void>((resolve) => {
+    releasePreparation = resolve;
+  });
+  const execution = new Promise<void>((resolve) => {
+    releaseExecution = resolve;
+  });
+  let preparations = 0;
+  let executions = 0;
+  const d = directDescriptor("direct-join");
+  const identity = { attemptId: d.attemptId, descriptorDigest: reviewAttemptDescriptorDigest(d) };
+  const f = await fixture(
+    async ({ descriptor: actual, bundlePath }) => {
+      executions++;
+      expect(actual).toEqual(d);
+      expect(bundlePath).toBeUndefined();
+      await execution;
+      return { result: failedResult, drainProof: { notStarted: true } };
+    },
+    {
+      capabilities: ["ready", "execution-clock-v1", "direct-source-v1"],
+      prepareDirectSource: async (actual, signal) => {
+        preparations++;
+        expect(actual).toEqual(d);
+        expect(signal.aborted).toBe(false);
+        preparationEntered();
+        await preparation;
+      },
+    },
+  );
+  const prepare = {
+    version: 1 as const,
+    type: "direct_prepare" as const,
+    descriptor: d,
+    descriptorDigest: identity.descriptorDigest,
+  };
+  const start = { ...prepare, type: "direct_start" as const };
+  try {
+    f.peer.send(prepare);
+    await entered;
+    f.peer.send(prepare);
+    const second = new Peer(f.resident.socketPath);
+    expect((await second.next("hello")).capabilities).toEqual(["ready", "execution-clock-v1", "direct-source-v1"]);
+    second.send(prepare);
+    second.send({ version: 1, type: "reconcile", attempts: [identity] });
+    expect((await second.next("reconcile_ack")).attempts[0]?.state).toBe("preparing");
+    expect(preparations).toBe(1);
+    expect(executions).toBe(0);
+    expect(f.peer.received.some((message) => message.type === "direct_ready")).toBe(false);
+    expect(second.received.some((message) => message.type === "direct_ready")).toBe(false);
+    releasePreparation();
+    expect(await f.peer.next("direct_ready")).toEqual({ version: 1, type: "direct_ready", ...identity });
+    expect(await f.peer.next("direct_ready")).toEqual({ version: 1, type: "direct_ready", ...identity });
+    expect(await second.next("direct_ready")).toEqual({ version: 1, type: "direct_ready", ...identity });
+    expect(executions).toBe(0);
+    second.send(start);
+    const startAck = await second.next("start_ack");
+    expect(startAck.state).toBe("running");
+    expect(startAck.executionClock).toBeDefined();
+    f.peer.send(start);
+    expect((await f.peer.next("start_ack")).state).toBe("running");
+    expect(preparations).toBe(1);
+    expect(executions).toBe(1);
+    expect(f.resident["transfers"].size).toBe(0);
+    expect(f.resident["sourceSpool"].size).toBe(0);
+    expect(await readdir(join(f.runtimeRoot, "transfers"))).toEqual([]);
+  } finally {
+    releasePreparation();
+    releaseExecution();
+  }
+});
+
+test("direct wire preparation failure preserves a healthy sibling attachment", async () => {
+  const healthy = directDescriptor("direct-healthy");
+  const broken = directDescriptor("direct-broken");
+  const healthyId = { attemptId: healthy.attemptId, descriptorDigest: reviewAttemptDescriptorDigest(healthy) };
+  const brokenId = { attemptId: broken.attemptId, descriptorDigest: reviewAttemptDescriptorDigest(broken) };
+  const launches: string[] = [];
+  const f = await fixture(
+    async ({ descriptor: actual, bundlePath }) => {
+      launches.push(actual.attemptId);
+      expect(bundlePath).toBeUndefined();
+      return { result: failedResult, drainProof: { notStarted: true } };
+    },
+    {
+      laneLimit: 2,
+      capabilities: ["ready", "execution-clock-v1", "direct-source-v1"],
+      prepareDirectSource: async (actual) => {
+        if (actual.attemptId === broken.attemptId) throw new Error("controlled preparation failure");
+      },
+    },
+  );
+  f.peer.send({
+    version: 1,
+    type: "direct_prepare",
+    descriptor: healthy,
+    descriptorDigest: healthyId.descriptorDigest,
+  });
+  expect(await f.peer.next("direct_ready")).toEqual({ version: 1, type: "direct_ready", ...healthyId });
+  f.peer.send({ version: 1, type: "direct_prepare", descriptor: broken, descriptorDigest: brokenId.descriptorDigest });
+  expect(await f.peer.next("cancel_ack")).toMatchObject(brokenId);
+  f.peer.send({ version: 1, type: "reconcile", attempts: [healthyId, brokenId] });
+  await f.peer.next("reconcile_ack");
+  expect(f.peer.socket.destroyed).toBe(false);
+  expect(
+    f.peer.received.some((message) => message.type === "direct_ready" && message.attemptId === broken.attemptId),
+  ).toBe(false);
+  expect(launches).toEqual([]);
+  f.peer.send({ version: 1, type: "direct_start", descriptor: healthy, descriptorDigest: healthyId.descriptorDigest });
+  await f.peer.next("start_ack");
+  expect(launches).toEqual([healthy.attemptId]);
+  expect(f.resident["transfers"].size).toBe(0);
+  expect(f.resident["sourceSpool"].size).toBe(0);
+  expect(await readdir(join(f.runtimeRoot, "transfers"))).toEqual([]);
+});
 
 test("resident replays explicit operator unknown closure after restart", async () => {
   const f = await fixture(
@@ -2805,6 +2944,7 @@ test("verified source ACK waits for graph acceptance and prepared receipts recon
   const { resident, peer } = await fixture(
     async ({ bundlePath }) => {
       executions++;
+      if (!bundlePath) throw new Error("Legacy bundle input requires a bundle path");
       expect(await readFile(bundlePath, "utf8")).toBe("abc");
       return { result: failedResult, drainProof: { notStarted: true } };
     },
@@ -3771,6 +3911,7 @@ test("retained bundle cannot be replaced while execution still owns its path", a
       pending,
       new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true })),
     ]);
+    if (!bundlePath) throw new Error("Legacy bundle input requires a bundle path");
     expect(await readFile(bundlePath, "utf8")).toBe("abc");
     return { result: failedResult, drainProof: { waitpidEchild: true, outputEof: true } };
   });

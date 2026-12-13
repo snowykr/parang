@@ -54,6 +54,24 @@ test("direct source identity binds the approved repo, PR and exact commits witho
   const direct = { ...legacy, sourceIdentity };
   const digest = reviewAttemptDescriptorDigest(direct);
   expect(digest).not.toBe(reviewAttemptDescriptorDigest(legacy));
+  for (const type of ["direct_prepare", "direct_start"] as const) {
+    const message = { version: 1 as const, type, descriptor: direct, descriptorDigest: digest };
+    expect(parseReviewAgentMessage(message)).toEqual(message);
+    expect(() =>
+      parseReviewAgentMessage({
+        ...message,
+        descriptor: legacy,
+        descriptorDigest: reviewAttemptDescriptorDigest(legacy),
+      }),
+    ).toThrow();
+    expect(() =>
+      parseReviewAgentMessage({ ...message, descriptorDigest: reviewAttemptDescriptorDigest(legacy) }),
+    ).toThrow();
+    expect(() => parseReviewAgentMessage({ ...message, bundlePath: "bundle" })).toThrow();
+  }
+  const ready = { version: 1, type: "direct_ready", attemptId: direct.attemptId, descriptorDigest: digest } as const;
+  expect(parseReviewAgentMessage(ready)).toEqual(ready);
+  expect(() => parseReviewAgentMessage({ ...ready, bytes: 1 })).toThrow();
   expect(
     reviewAttemptDescriptorDigest({ ...direct, sourceIdentity: { ...sourceIdentity, repositoryNodeId: "R_124" } }),
   ).not.toBe(digest);

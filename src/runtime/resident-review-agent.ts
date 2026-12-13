@@ -96,6 +96,7 @@ interface Running {
   executionAdmitted: boolean;
   executorEntered: boolean;
   inventory?: readonly string[];
+  directReady?: boolean;
   enteredPreparation: boolean;
   promise: Promise<void>;
 }
@@ -115,6 +116,7 @@ export interface ResidentReviewAgentOptions {
   laneLimit: number;
   execute: AgentReviewExecutor;
   discardPreparedSource?: (descriptor: import("./review-agent-protocol.js").ReviewAttemptDescriptor) => Promise<void>;
+  prepareDirectSource?: (descriptor: ReviewAttemptDescriptor, signal: AbortSignal) => Promise<void>;
   sourceInventory?: (
     descriptor: import("./review-agent-protocol.js").ReviewAttemptDescriptor,
     signal: AbortSignal,
@@ -265,7 +267,15 @@ export class ResidentReviewAgent {
       this.sourceSpool.set(name.slice(0, -".bundle".length), metadata.size);
     }
     // Recovery receipts may prove drain, but neither restart nor ACK alone does.
-    for (const attempt of this.journal.list()) await this.reclaimSource(attempt).catch(() => {});
+    for (const attempt of this.journal.list()) {
+      if (attempt.descriptor.sourceIdentity && attempt.state === "drained" && attempt.resultDigest === null) {
+        const receipt = this.journal.reconcile([
+          { attemptId: attempt.descriptor.attemptId, descriptorDigest: attempt.descriptorDigest },
+        ]).attempts[0]?.admissionReceipt;
+        if (receipt?.decision === "never_admit" && receipt.closedNoResult && receipt.agentId === this.options.agentId)
+          await this.discardPreparation(attempt).catch(() => {});
+      } else await this.reclaimSource(attempt).catch(() => {});
+    }
     // Caller owns the singleton flock; never unlink a socket before acquiring it.
     await rm(this.socketPath, { force: true });
     this.server = createServer((socket) => this.attach(socket));
@@ -321,6 +331,8 @@ export class ResidentReviewAgent {
       try {
         for (const message of decoder.push(typeof bytes === "string" ? Buffer.from(bytes) : bytes)) {
           switch (message.type) {
+            case "direct_prepare":
+            case "direct_start":
             case "source_inventory":
             case "source_begin":
             case "source_chunk":
@@ -552,6 +564,7 @@ export class ResidentReviewAgent {
   private async handle(socket: Socket, message: ReviewAgentMessage): Promise<void> {
     parseReviewAgentMessage(message);
     switch (message.type) {
+      case "direct_prepare":
       case "source_inventory": {
         const descriptor = message.descriptor;
         if (
@@ -564,7 +577,16 @@ export class ResidentReviewAgent {
           !this.options.capabilities.includes("ready")
         )
           throw new Error("Source preparation is not authorized");
-        if (!this.options.sourceInventory || !this.options.prepareSource)
+        const direct = message.type === "direct_prepare";
+        const prepareDirect = this.options.prepareDirectSource;
+        if (
+          direct
+            ? !prepareDirect ||
+              !this.options.capabilities.includes("direct-source-v1") ||
+              this.transfers.has(descriptor.attemptId) ||
+              this.sources.has(descriptor.attemptId)
+            : !this.options.sourceInventory || !this.options.prepareSource
+        )
           throw new Error("Verified source preparation is unavailable");
         const { attemptId } = descriptor;
         const { descriptorDigest } = message;
@@ -579,6 +601,34 @@ export class ResidentReviewAgent {
           this.sendPreparationFailure(socket, attemptId, descriptorDigest);
           return;
         }
+        if (direct && prepareDirect) {
+          if (run.executionAdmitted || admitted.attempt.state !== "preparing") {
+            this.sendPreparationFailure(socket, attemptId, descriptorDigest);
+            return;
+          }
+          try {
+            if (!run.directReady)
+              await this.runPreparation(
+                run,
+                admitted.attempt,
+                (signal) => prepareDirect(descriptor, signal),
+                () =>
+                  this.recordPreparationFailure(attemptId, descriptorDigest, {
+                    stage: "source_import",
+                    category: "operation_failed",
+                  }),
+              );
+            this.checkAuthorization(run);
+            run.directReady = true;
+          } catch {
+            this.failPreparation(run, attemptId, descriptorDigest);
+            this.sendPreparationFailure(socket, attemptId, descriptorDigest);
+            return;
+          }
+          this.send(socket, { version: 1, type: "direct_ready", attemptId, descriptorDigest });
+          return;
+        }
+        if (!inventory) throw new Error("Missing source inventory");
         const source = this.sources.get(attemptId);
         try {
           if (!run.inventory && !source)
@@ -613,6 +663,7 @@ export class ResidentReviewAgent {
         if (this.reclaimingSources.has(message.attemptId)) throw new Error("Source cleanup is in progress");
         const run = this.running.get(message.attemptId);
         const attempt = this.journal.get(message.attemptId);
+        if (attempt?.descriptor.sourceIdentity) throw new Error("Direct source rejects bundle transfer");
         const inCustody =
           run?.executionAdmitted ||
           run?.abort.signal.aborted ||
@@ -791,6 +842,7 @@ export class ResidentReviewAgent {
         this.send(socket, { ...message, type: "source_ack", sha256: transfer.sha256 });
         return;
       }
+      case "direct_start":
       case "start": {
         const descriptor = message.descriptor;
         const previous = this.journal.get(descriptor.attemptId);
@@ -820,9 +872,13 @@ export class ResidentReviewAgent {
         }
         const source = this.sources.get(descriptor.attemptId);
         if (
-          !source ||
+          (message.type === "direct_start"
+            ? !previous ||
+              !preparation?.directReady ||
+              !this.options.capabilities.includes("direct-source-v1") ||
+              !!source
+            : source?.descriptorDigest !== message.descriptorDigest) ||
           this.reclaimingSources.has(descriptor.attemptId) ||
-          source.descriptorDigest !== message.descriptorDigest ||
           descriptor.environmentId !== this.options.environmentId ||
           descriptor.agentIncarnation !== this.options.agentIncarnation ||
           descriptor.policyDigest !== this.options.policyDigest ||
@@ -922,7 +978,7 @@ export class ResidentReviewAgent {
             try {
               return await this.options.execute({
                 descriptor,
-                bundlePath: source.path,
+                ...(source ? { bundlePath: source.path } : {}),
                 signal: run.abort.signal,
                 retainResult,
                 retainOperatorStopped: (proof) => {

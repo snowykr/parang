@@ -396,6 +396,7 @@ export async function runReviewAgent(args: readonly string[]): Promise<number> {
       workspaceRoot,
       cacheRoot,
       discardPreparedSource: backend.discardPreparedSource,
+      prepareDirectSource: backend.prepareDirectSource,
       sourceInventory: backend.sourceInventory,
       prepareSource: backend.prepareSource,
       environmentId: settings.environmentId,

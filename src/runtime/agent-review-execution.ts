@@ -41,7 +41,7 @@ import { fetchReviewSource } from "./review-source-fetch.js";
 
 export interface AgentReviewExecutionInput {
   readonly descriptor: ReviewAttemptDescriptor;
-  readonly bundlePath: string;
+  readonly bundlePath?: string;
   readonly signal: AbortSignal;
   /** Synchronously journal the classified result before return or diagnostic cleanup. */
   readonly retainResult?: (result: ReviewAgentResult) => void;
@@ -833,16 +833,18 @@ export function createAgentReviewExecutor(options: {
         if (descriptor.sourceIdentity && !source) throw new Error("Missing prepared direct source");
         if (source && source.descriptorDigest !== descriptorDigest)
           throw new Error("Prepared source identity mismatch");
-        const accepted =
-          source?.evidence ??
-          (await acceptReviewObjectBundle({
+        let accepted = source?.evidence;
+        if (!accepted) {
+          if (!bundlePath) throw new Error("Missing review source");
+          accepted = await acceptReviewObjectBundle({
             bundlePath,
             evidenceRoot: join(options.runtimeRoot, "evidence"),
             attemptId: descriptor.attemptId,
             headSha: descriptor.headSha,
             baseSha: descriptor.baseSha,
             git: evidenceGit,
-          }));
+          });
+        }
         signal.throwIfAborted();
         const checkout = join(options.workspaceRoot ?? join(options.runtimeRoot, "workspaces"), descriptor.attemptId);
         for (const directory of ["workspaces", "diagnostics"]) {
