@@ -950,6 +950,42 @@ test("a newer generation clears completed probe feedback without clearing unrela
   expect(workerStatus(card, "worker-feedback").textContent).toBe("No settings changed.");
 });
 
+test("probe completion retains a rejected endpoint edit until a later action", async () => {
+  const { refresh, requests, node } = await makeWorkerHarness();
+  const initial = refresh();
+  requests[0]!.resolve(workerSnapshot([sshWorker]));
+  await initial;
+  const card = node("environments").children[0]!;
+  const action = workerAction(card, "test").onclick!();
+  requests[1]!.resolve({ status: "requested", probeGeneration: 1, probeRevision: 2 });
+  await Promise.resolve();
+  const probe = {
+    generation: 1,
+    kind: "test" as const,
+    requestedAt: "2026-01-01T00:00:00Z",
+    state: "pending" as const,
+  };
+  requests[2]!.resolve(workerSnapshot([{ ...sshWorker, probe }]));
+  await action;
+  const form = workerForm(card);
+  editWorkerField(form, "host", "new-host");
+  const save = submitWorkerForm(form);
+  const reason = "Drain held worktrees before changing the endpoint.";
+  requests[3]!.reject(Object.assign(new Error(reason), { code: "environment_busy" }));
+  await save;
+  const poll = refresh(true);
+  requests[4]!.resolve(workerSnapshot([{ ...sshWorker, probe: { ...probe, state: "succeeded" } }]));
+  await poll;
+  const feedback = workerStatus(card, "worker-feedback");
+  expect(feedback.textContent).toContain(reason);
+  expect(feedback.textContent).toContain("succeeded");
+  expect(feedback.classList.contains("error")).toBeTrue();
+  const newer = refresh(true);
+  requests[5]!.resolve(workerSnapshot([{ ...sshWorker, probe: { ...probe, generation: 2 } }]));
+  await newer;
+  expect(feedback.textContent).toBe(reason);
+});
+
 test("save acknowledgement releases pending probe even when subsequent refresh fails", async () => {
   const { refresh, requests, node } = await makeWorkerHarness();
   const initial = refresh();

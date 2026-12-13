@@ -868,12 +868,14 @@ function renderEnvironment(row,hold){
       const probe=current.probe;
       if(current.revision!==trackedProbe.revision||(probe&&probe.generation>trackedProbe.generation)){
         const owned=feedback.textContent===trackedProbe.message;
-        const pending=trackedProbe.pending;trackedProbe=null;
-        if(owned)environmentMessage(feedback,pending?'Connection request superseded by newer settings or another request.':'',pending);
+        const {pending,priorError}=trackedProbe;trackedProbe=null;
+        if(owned)environmentMessage(feedback,pending?'Connection request superseded by newer settings or another request.':priorError,pending||!!priorError);
       }else if(trackedProbe.pending&&probe&&probe.generation===trackedProbe.generation&&probe.kind===trackedProbe.kind&&probe.state!=='pending'){
         trackedProbe.pending=false;
-        trackedProbe.message='Connection '+(trackedProbe.kind==='test'?'test':'retry')+' '+(probe.state==='succeeded'?'succeeded.':'failed.');
-        environmentMessage(feedback,trackedProbe.message,probe.state==='failed');
+        const error=feedback.classList.contains('error')?feedback.textContent:'';
+        trackedProbe.priorError=error;
+        trackedProbe.message=(error?error+' ':'')+'Connection '+(trackedProbe.kind==='test'?'test':'retry')+' '+(probe.state==='succeeded'?'succeeded.':'failed.');
+        environmentMessage(feedback,trackedProbe.message,!!error||probe.state==='failed');
       }
     }
   }
@@ -904,7 +906,7 @@ function renderEnvironment(row,hold){
   update(row,hold,false);
   return {card,update,markRemoved,syncAdmission,refreshRequeues,trackProbe(kind,revision,generation){
       const message='Connection '+(kind==='test'?'test':'retry')+' requested; checking saved settings… If this takes too long, use Reload saved settings to allow another request; it does not cancel this one.';
-      trackedProbe={kind,revision,generation,pending:true,message};
+      trackedProbe={kind,revision,generation,pending:true,message,priorError:''};
       environmentMessage(feedback,message);
       if(live){reconcileProbe(live);updateStatus(live);}
     },markSettingsConflict(){settingsConflict=true;updateStatus(live);},
