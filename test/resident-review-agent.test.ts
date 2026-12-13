@@ -5615,13 +5615,23 @@ test.skipIf(process.platform !== "linux")(
           const quarantine = join(f.runtimeRoot, "evidence", `.discard-${nonce}`);
           await rename(beforeDir, quarantine);
           await rm(join(quarantine, ".direct-owner"));
-          await mkdir(beforeDir);
-          await writeFile(join(beforeDir, "foreign"), "new");
+          await writeFile(beforeDir, "new");
           backend.close();
           backend = createAgentReviewExecutor(options);
           await backend.discardPreparedSource(before);
           await expect(lstat(quarantine)).rejects.toThrow();
-          expect(await readFile(join(beforeDir, "foreign"), "utf8")).toBe("new");
+          expect(await readFile(beforeDir, "utf8")).toBe("new");
+          await rm(beforeDir);
+          // Restore the persisted state immediately after unlink and before finalization.
+          custody
+            .query("INSERT INTO agent_direct_evidence(attempt_id,nonce,release_identity) VALUES (?,?,?)")
+            .run(before.attemptId, nonce, `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`);
+          backend.close();
+          backend = createAgentReviewExecutor(options);
+          await backend.discardPreparedSource(before);
+          expect(
+            custody.query("SELECT nonce FROM agent_direct_evidence WHERE attempt_id=?").get(before.attemptId),
+          ).toBeNull();
         } finally {
           journal.close();
         }

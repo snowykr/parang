@@ -312,16 +312,23 @@ export function createAgentReviewExecutor(options: {
               throw error;
             }
           };
-          const original = await inspect(directory);
           if (!owner) {
-            if (!original && !source) return;
+            if (!source && !(await inspect(directory))) return;
             throw new Error("Prepared source cleanup identity mismatch");
           }
           const quarantine = join(options.runtimeRoot, "evidence", `.discard-${owner.nonce}`);
           const moved = await inspect(quarantine);
-          if (!original && !moved && !source) return;
           if (moved && moved !== owner.release_identity) throw new Error("Unowned direct source quarantine");
-          const identity = moved ?? original;
+          const identity = moved ?? (await inspect(directory));
+          if (!identity && owner.release_identity) {
+            // Unlink finished before the previous owner finalized the release.
+            ledger
+              .query("DELETE FROM agent_direct_evidence WHERE attempt_id=? AND nonce=? AND release_identity=?")
+              .run(attemptId, owner.nonce, owner.release_identity);
+            prepared.delete(attemptId);
+            return;
+          }
+          if (!identity && !source) return;
           if (!identity || (owner.release_identity && identity !== owner.release_identity))
             throw new Error("Prepared source cleanup identity mismatch");
           release = { nonce: owner.nonce, identity, quarantine, moved: !!moved };
