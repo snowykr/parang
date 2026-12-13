@@ -639,6 +639,8 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           session.attachmentProbeGeneration = probeGeneration;
           session.operation = this.reconcile(session, false, generation, probeGeneration)
             .catch(async () => {
+              // Stopping closes the channel. The worker did not fail; the next coordinator answers the probe.
+              if (this.stopped) return;
               await this.detach(
                 session!,
                 "Compute journal reconciliation failed",

@@ -3825,6 +3825,50 @@ test("#311 real store completes a probe requested before the first failed attach
   }
 });
 
+test("a coordinator stop leaves an unanswered probe for the next coordinator", async () => {
+  const database = new ParangDatabase(":memory:");
+  const store = new Repositories(database).computeEnvironments;
+  const remote = store.add({
+    label: "Remote",
+    connection: { host: "worker", entrypoint: "/opt/parang/bin/parang" },
+    laneLimit: 2,
+  });
+  database.sqlite
+    .query("UPDATE compute_environments SET pinned_host_key_json=? WHERE id=?")
+    .run(JSON.stringify(environments.pinnedHostKey), remote.id);
+  let answer = true;
+  let reconciles = 0;
+  const onMessage = (message: ReviewAgentMessage, transport: TransportFixture) => {
+    if (message.type !== "reconcile") return;
+    reconciles++;
+    if (answer) transport.emit({ version: 1, type: "reconcile_ack", attempts: [] });
+  };
+  const options = { store, livenessTimeoutMs: 100_000 };
+  const managerHello = { ...hello, environmentId: remote.id };
+  const first = fixture({ hello: managerHello, onMessage, options });
+  let next: ReturnType<typeof fixture> | undefined;
+  try {
+    await first.manager.poll();
+    await until(() => store.get(remote.id)?.status === "ready");
+    answer = false;
+    const before = reconciles;
+    const generation = store.requestProbe(remote.id, remote.revision, "test");
+    await first.manager.poll();
+    await until(() => reconciles > before);
+    await first.manager.stop();
+    expect(store.get(remote.id)!.probe).toMatchObject({ generation, state: "pending" });
+    answer = true;
+    next = fixture({ hello: managerHello, onMessage, options });
+    await next.manager.poll();
+    await until(() => store.pendingProbes().length === 0);
+    expect(store.get(remote.id)!.probe).toMatchObject({ generation, state: "succeeded" });
+  } finally {
+    await first.manager.stop();
+    await next?.manager.stop();
+    database.close();
+  }
+});
+
 test("#311 real store restores a first-attachment block after a concurrent scheduling edit", async () => {
   const database = new ParangDatabase(":memory:");
   const store = new Repositories(database).computeEnvironments;
