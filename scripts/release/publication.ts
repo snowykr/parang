@@ -2,7 +2,7 @@ import { PartialFailure, Refusal, Unavailable } from "./errors.js";
 import { ciGates, describeGates, type Gate, promotionGates } from "./gates.js";
 import type { Git, RemoteRefs } from "./git.js";
 import type { GitHub, GitHubRelease } from "./github.js";
-import { semverPattern } from "./manifest.js";
+import { taggedVersion } from "./manifest.js";
 import { findPromotion, type Promotion } from "./promoted.js";
 import { withRepository } from "./repository.js";
 
@@ -107,9 +107,7 @@ If it did not run or failed, start it again for this version: gh workflow run re
       return;
     }
     requireMainTip(refs, version, commit);
-    const newer = [...refs.tags.keys()].find(
-      (name) => semverPattern.test(name.slice(1)) && Bun.semver.order(name.slice(1), version) > 0,
-    );
+    const newer = [...refs.tags.keys()].find((name) => Bun.semver.order(taggedVersion(name) ?? version, version) > 0);
     if (newer !== undefined) throw new Refusal(`${version} is not newer than the existing tag ${newer}`);
     const message = tagMessage(promotion);
     if (dryRun) {
@@ -167,8 +165,8 @@ export function findRelease(github: GitHub, promotion: Promotion): GitHubRelease
 function isLatest(github: GitHub, version: string): boolean {
   return github
     .releases()
-    .filter((release) => !release.draft && !release.prerelease && semverPattern.test(release.tag.slice(1)))
-    .every((release) => Bun.semver.order(release.tag.slice(1), version) <= 0);
+    .filter((release) => !release.draft && !release.prerelease)
+    .every((release) => Bun.semver.order(taggedVersion(release.tag) ?? version, version) <= 0);
 }
 
 /** Reads the public release back the way `parang update` finds it. */

@@ -2,6 +2,12 @@ import { Refusal } from "./errors.js";
 
 export const semverPattern = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 
+/** The version of a release tag vX.Y.Z; undefined for any other tag. */
+export function taggedVersion(tag: string): string | undefined {
+  const version = tag.slice(1);
+  return tag.startsWith("v") && semverPattern.test(version) ? version : undefined;
+}
+
 export interface IncludedPullRequest {
   readonly number: number;
   readonly title: string;
