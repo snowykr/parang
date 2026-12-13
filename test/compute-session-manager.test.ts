@@ -8654,6 +8654,57 @@ test("first unpinned approval reason survives two TTLs and a scheduling edit wit
   }
 });
 
+test("a scheduling edit at hard failure completion restores automatic key discovery", async () => {
+  const db = new ParangDatabase(":memory:");
+  const store = new Repositories(db).computeEnvironments;
+  const remote = store.add({ label: "Remote", connection: { host: "worker" } });
+  const key = computeSshHostKey(
+    `ssh-ed25519 ${Buffer.concat([Buffer.from([0, 0, 0, 11]), Buffer.from("ssh-ed25519"), Buffer.from([0, 0, 0, 32]), Buffer.alloc(32)]).toString("base64")}`,
+  );
+  const steady = spyOn(performance, "now").mockReturnValue(0);
+  let scans = 0;
+  const f = fixture({
+    options: {
+      store,
+      discoverHostKeys: async () => {
+        if (++scans === 2) throw new ComputeSshPrerequisiteError("/usr/bin/ssh-keyscan", new Error("not available"));
+        return [key];
+      },
+    },
+  });
+  const complete = store.completeAdmissionBlockProbe.bind(store);
+  const hook = spyOn(store, "completeAdmissionBlockProbe").mockImplementationOnce((...args) => {
+    store.update(remote.id, remote.revision, { priority: 8 });
+    return complete(...args);
+  });
+  try {
+    await f.manager.poll();
+    await Bun.sleep(0);
+    expect(store.get(remote.id)?.hostKeyCandidate).toEqual(key);
+    store.requestProbe(remote.id, remote.revision, "test");
+    await f.manager.poll();
+    await Bun.sleep(0);
+    expect(hook).toHaveBeenCalledTimes(1);
+    expect(store.get(remote.id)?.hostKeyCandidate).toBeNull();
+    steady.mockReturnValue(90_000);
+    await f.manager.poll();
+    await Bun.sleep(0);
+    expect(scans).toBe(3);
+    expect(store.get(remote.id)).toMatchObject({
+      status: "blocked",
+      hostKeyCandidate: key,
+      pinnedHostKey: null,
+      availableLanes: 0,
+    });
+    expect(f.connections).toHaveLength(0);
+  } finally {
+    hook.mockRestore();
+    steady.mockRestore();
+    await f.manager.stop();
+    db.close();
+  }
+});
+
 test("ordinary Test finishes on incompatible hello without automatic reconnection", async () => {
   const f = fixture({ hello: { ...hello, runtimeVersion: "incompatible" } });
   f.registry.probes.push({
