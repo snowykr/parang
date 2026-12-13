@@ -3295,6 +3295,84 @@ test("busy contact persistence retains the newer frame over deferred reconciliat
   }
 });
 
+test("expired disabled replay flushes pending verified contact after writer contention clears", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-replay-contact-"));
+  roots.push(root);
+  const path = join(root, "controller.sqlite");
+  const database = new ParangDatabase(path);
+  const store = seedControllerAttempt(database).computeEnvironments;
+  store.recordObservation("remote", {
+    configurationRevision: 2,
+    agentIncarnation: "incarnation",
+    status: "offline",
+    ready: false,
+    compatible: false,
+    reconciled: false,
+    heartbeatAt: "2020-01-01T00:00:00.000Z",
+    expiresAt: "2020-01-01T00:01:00.000Z",
+  });
+  const writer = new Database(path);
+  const registry = new RegistryFixture();
+  registry.environment = { ...registry.environment, enabled: false };
+  registry.reserve("attempt", "RELEASED", descriptorDigest);
+  registry.negatives.set("attempt", {
+    claimToken: "attempt",
+    jobId: "job",
+    environmentId: "remote",
+    agentId: "agent",
+    agentIncarnation: "incarnation",
+    descriptorDigest,
+    resultDigest: reviewAgentResultDigest(result),
+    outcome: { kind: "analysis_process_failed", reason: "Remote analysis process failed" },
+  });
+  registry.readAdmissionBlock = () => ({
+    diagnostic: "SSH prerequisite unavailable",
+    heartbeatAt: new Date().toISOString(),
+  });
+  registry.bindPeerTarget = store.bindPeerTarget.bind(store);
+  registry.recordPeerContact = store.recordPeerContact.bind(store);
+  const writes = spyOn(registry, "recordPeerContact");
+  const start = 1_800_000_000_000;
+  const clock = spyOn(Date, "now").mockReturnValue(start);
+  let locked = false;
+  const f = fixture({
+    registry,
+    options: { hasLiveClaim: () => false },
+    onMessage: (message, transport) => {
+      if (message.type !== "reconcile") return;
+      writer.exec("BEGIN IMMEDIATE");
+      locked = true;
+      clock.mockReturnValue(start + 1_000);
+      transport.emit({ version: 1, type: "reconcile_ack", attempts: [] });
+    },
+  });
+  try {
+    await f.manager.poll();
+    const receipt = new Date(start + 1_000).toISOString();
+    await until(() => writes.mock.calls.some((call) => call[3] === receipt));
+    await Bun.sleep(10);
+    expect(store.get("remote")!.lastContact).not.toBe(receipt);
+    writer.exec("ROLLBACK");
+    locked = false;
+    const monotonic = spyOn(performance, "now").mockReturnValue(performance.now() + 2_000);
+    try {
+      clock.mockReturnValue(start + 10_000);
+      await f.manager.poll();
+      expect(store.get("remote")!.lastContact).toBe(receipt);
+      expect(f.transports[0]!.ended).toBeTrue();
+    } finally {
+      monotonic.mockRestore();
+    }
+  } finally {
+    if (locked) writer.exec("ROLLBACK");
+    await f.manager.stop();
+    writes.mockRestore();
+    clock.mockRestore();
+    writer.close();
+    database.close();
+  }
+});
+
 test("channel reports only actual matching response waiters to listeners", async () => {
   const transport = new TransportFixture();
   const channel = new ComputeAgentChannel(transport);
@@ -5712,12 +5790,15 @@ test.each([
   "disabled",
   "disabled-queued",
   "disabled-split",
+  "disabled-exhausted",
+  "disabled-manual-exhausted",
   "exhausted",
 ])("a restored admission block permits lost negative ACK replay after physical release without placement: %s", async (mode) => {
   const registry = new RegistryFixture();
   registry.reserve("attempt", "RELEASED", descriptorDigest);
   const diagnostic = "SSH prerequisite unavailable";
   registry.readAdmissionBlock = () => ({ diagnostic, heartbeatAt: new Date().toISOString() });
+  const manual = mode === "disabled-manual-exhausted";
   const stalled = mode === "disabled-queued" || mode === "disabled-split";
   const release = Promise.withResolvers<void>();
   if (mode.startsWith("disabled")) registry.environment = { ...registry.environment, enabled: false };
@@ -5746,7 +5827,8 @@ test.each([
       hasLiveClaim: () => false,
       resolveEndpoint: async (endpoint) => {
         connects++;
-        if (mode === "exhausted" || (mode === "transient" && connects === 1)) throw new Error("temporary");
+        if ((mode.endsWith("exhausted") && (!manual || connects <= 3)) || (mode === "transient" && connects === 1))
+          throw new Error("temporary");
         return endpoint;
       },
     },
@@ -5760,7 +5842,7 @@ test.each([
           await release.promise;
         };
       }
-      if (mode === "disabled" || mode === "disabled-split") return;
+      if (manual || mode === "disabled" || mode === "disabled-split") return;
       transport.emit({
         version: 1,
         type: "result",
@@ -5773,20 +5855,37 @@ test.each([
     },
   });
   await f.manager.poll();
-  if (mode === "transient" || mode === "exhausted") {
+  if (mode === "transient" || mode.endsWith("exhausted")) {
     for (let i = 0; i < 4; i++) {
       await Bun.sleep(5);
       await f.manager.poll();
     }
   }
-  if (mode === "exhausted") {
+  if (mode.endsWith("exhausted")) {
     expect(connects).toBe(3);
-    expect(f.transports).toHaveLength(0);
-    expect(registry.observations.some((o) => o.status === "ready")).toBeFalse();
-    return;
-  }
-  expect(connects).toBe(mode === "transient" ? 2 : 1);
-  if (mode === "disabled" || mode === "disabled-split") {
+    if (manual || mode === "disabled-exhausted") {
+      registry.probes.push({
+        environmentId: "remote",
+        configurationRevision: 2,
+        generation: 1,
+        kind: "test",
+        requestedAt: new Date().toISOString(),
+      });
+      await f.manager.poll();
+      await until(() => registry.probes.length === 0);
+      for (let i = 0; i < 3; i++) {
+        await Bun.sleep(5);
+        await f.manager.poll();
+      }
+      expect(connects).toBe(4);
+    }
+    if (!manual) {
+      expect(f.transports).toHaveLength(0);
+      expect(registry.observations.some((o) => o.status === "ready")).toBeFalse();
+      return;
+    }
+  } else expect(connects).toBe(mode === "transient" ? 2 : 1);
+  if (manual || mode === "disabled" || mode === "disabled-split") {
     await until(() => f.transports[0]?.messages.some((m) => m.type === "reconcile") === true);
     await Bun.sleep(5);
     await f.manager.poll();
@@ -5810,7 +5909,8 @@ test.each([
     descriptorDigest,
     resultDigest,
   });
-  expect(registry.observations.some((o) => o.status === "ready")).toBeFalse();
+  if (manual) expect(registry.environment.enabled).toBeFalse();
+  else expect(registry.observations.some((o) => o.status === "ready")).toBeFalse();
   expect(registry.renewals).toContain(diagnostic);
   expect(registry.reservations[0]?.state).toBe("RELEASED");
   expect(f.heartbeats).toEqual([]);
@@ -5827,7 +5927,7 @@ test.each([
       await f.manager.poll();
       await f.manager.poll();
       expect(f.transports[0]!.ended).toBeTrue();
-      expect(connects).toBe(1);
+      expect(connects).toBe(manual ? 4 : 1);
     } finally {
       release.resolve();
       clock.mockRestore();
