@@ -1,5 +1,5 @@
 import type { Candidate } from "./candidate.js";
-import { changelogSection, packageVersion, packageWithVersion, syncChangelog } from "./changelog.js";
+import { changelogSection, droppedLines, packageVersion, packageWithVersion, syncChangelog } from "./changelog.js";
 import { PartialFailure, Refusal } from "./errors.js";
 import { ciGates, describeGates, type Gate, gitGuardianGate, parangGate } from "./gates.js";
 import type { Git, RemoteRefs } from "./git.js";
@@ -20,13 +20,24 @@ function read(git: Git, commit: string, path: string): string {
   return text;
 }
 
+function syncedChangelog(git: Git, develop: string, promotion: Promotion): string {
+  const { manifest, notes } = promotion.candidate;
+  return syncChangelog({
+    develop: read(git, develop, "CHANGELOG.md"),
+    source: read(git, manifest.source, "CHANGELOG.md"),
+    version: manifest.version,
+    date: manifest.date,
+    notes,
+  });
+}
+
 /**
  * develop with the release's own metadata and nothing else. An ordinary merge starts from the
  * previous release, conflicts with every later edit of the same lines, and moves later
  * `[Unreleased]` entries into the published section without a conflict.
  */
 export function syncTree(git: Git, develop: string, promotion: Promotion): string {
-  const { manifest, notes, tree } = promotion.candidate;
+  const { manifest, tree } = promotion.candidate;
   const { version, source } = manifest;
   const path = manifestPath(version);
   const packageText = read(git, develop, "package.json");
@@ -41,16 +52,7 @@ export function syncTree(git: Git, develop: string, promotion: Promotion): strin
     develop,
     new Map([
       ["package.json", packageWithVersion(packageText, version)],
-      [
-        "CHANGELOG.md",
-        syncChangelog({
-          develop: read(git, develop, "CHANGELOG.md"),
-          source: read(git, source, "CHANGELOG.md"),
-          version,
-          date: manifest.date,
-          notes,
-        }),
-      ],
+      ["CHANGELOG.md", syncedChangelog(git, develop, promotion)],
       [path, released],
     ]),
   );
@@ -71,9 +73,28 @@ function syncProblem(git: Git, sync: string, base: string, promotion: Promotion)
   if (read(git, sync, "package.json") !== packageWithVersion(read(git, base, "package.json"), version))
     return `changes more of package.json than the version ${version}`;
   if (git.file(sync, path) !== read(git, promotion.commit, path)) return `does not have the released ${path}`;
-  if (changelogSection(read(git, sync, "CHANGELOG.md"), version) !== notes)
+  const changelog = read(git, sync, "CHANGELOG.md");
+  if (changelogSection(changelog, version) !== notes)
     return `does not have the released CHANGELOG section of ${version}`;
-  return undefined;
+  let expected: string;
+  try {
+    expected = syncedChangelog(git, base, promotion);
+  } catch (error) {
+    // Only a person can resolve this one; printDropped shows what the resolution leaves out.
+    if (error instanceof Refusal) return undefined;
+    throw error;
+  }
+  return changelog === expected ? undefined : "does not keep the rest of develop's CHANGELOG.md as it is";
+}
+
+/** A resolution by hand may leave out a reworded entry. Whether it left out more is for the reviewer to see. */
+function printDropped(git: Git, sync: string, develop: string, promotion: Promotion): void {
+  const [before, source, after] = [develop, promotion.candidate.manifest.source, sync].map((commit) =>
+    read(git, commit, "CHANGELOG.md"),
+  );
+  const dropped = droppedLines(before!, source!, after!);
+  if (dropped.length > 0)
+    console.log(`The resolution by hand leaves out these lines of develop's CHANGELOG.md:\n${dropped.join("\n")}\n`);
 }
 
 /** Git's own merge from the pinned source has to agree on every path except the changelog. */
@@ -203,6 +224,7 @@ function proposeSync(
   if (found.state === "ready") {
     head = found.head;
     console.log(`${branch} holds the sync ${head} for the current develop ${develop}.`);
+    printDropped(git, head, develop, promotion);
   } else {
     const tree = syncTree(git, develop, promotion);
     requireIndependentAgreement(git, develop, promotion, tree);
@@ -260,6 +282,7 @@ function applySync(
   if (found.head !== approved)
     throw new Refusal(`${backmergeBranch(version)} is at ${found.head}, not at the approved ${approved}; ${again}`);
   if (found.state === "stale") throw new Refusal(`develop moved to ${develop} after ${approved} was made; ${again}`);
+  printDropped(git, approved, develop, promotion);
   const gates = backmergeGates(git, github, promotion, approved, backmergePullRequest(github, version));
   console.log(describeGates(gates));
   const open = gates.filter((gate) => gate.state !== "verified");

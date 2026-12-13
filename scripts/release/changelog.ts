@@ -90,6 +90,8 @@ function withoutEmptyGroups(lines: readonly string[]): string {
 /**
  * develop's changelog after a release: the published section is added, and of `[Unreleased]` only what
  * was written after the release's source stays. Refused when a released entry was changed since.
+ * An entry reworded to B with a new copy of A below it is the same file as a new B above the old A;
+ * either way B stays, and A is published.
  */
 export function syncChangelog(input: {
   readonly develop: string;
@@ -124,6 +126,12 @@ export function syncChangelog(input: {
   });
   if (next < released.length) throw changed(released[next]!);
   return releaseChangelog(develop, version, date, notes, withoutEmptyGroups(later));
+}
+
+/** Lines of develop's changelog that a sync neither keeps nor has from the release's source. */
+export function droppedLines(develop: string, source: string, sync: string): string[] {
+  const known = new Set([...sync.split("\n"), ...(changelogSection(source, "Unreleased") ?? "").split("\n")]);
+  return develop.split("\n").filter((line) => hasEntries(line) && !known.has(line));
 }
 
 /** Replaces only the version value, so package.json keeps its formatting. */
