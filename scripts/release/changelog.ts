@@ -128,10 +128,25 @@ export function syncChangelog(input: {
   return releaseChangelog(develop, version, date, notes, withoutEmptyGroups(later));
 }
 
-/** Lines of develop's changelog that a sync neither keeps nor has from the release's source. */
+/** Lines of develop's changelog that a sync neither keeps nor has from the release's source, each as often as it is missing. */
 export function droppedLines(develop: string, source: string, sync: string): string[] {
-  const known = new Set([...sync.split("\n"), ...(changelogSection(source, "Unreleased") ?? "").split("\n")]);
-  return develop.split("\n").filter((line) => hasEntries(line) && !known.has(line));
+  const known = [...sync.split("\n"), ...(changelogSection(source, "Unreleased") ?? "").split("\n")];
+  return develop.split("\n").filter((line) => {
+    if (!hasEntries(line)) return false;
+    const found = known.indexOf(line);
+    if (found !== -1) known.splice(found, 1);
+    return found === -1;
+  });
+}
+
+/** Whether two changelogs differ in nothing but blank lines. */
+export function sameChangelog(left: string, right: string): boolean {
+  const text = (changelog: string) =>
+    changelog
+      .split("\n")
+      .filter((line) => line.trim() !== "")
+      .join("\n");
+  return text(left) === text(right);
 }
 
 /** Replaces only the version value, so package.json keeps its formatting. */

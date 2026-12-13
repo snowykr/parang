@@ -1225,7 +1225,7 @@ reopened after the promotion is never closed again by a rerun.
 `backmerge X.Y.Z --apply <commit>` moves `develop`, by an ordinary push of the
 commit you name. It is refused when `develop` moved since, when CI has not passed,
 or when Parang requested changes on that commit. Nothing is ever force-pushed.
-The command needs Git 2.38 or newer.
+The command needs Git 2.40 or newer.
 
 | What `backmerge` reports | What to do |
 |---|---|
@@ -1233,7 +1233,7 @@ The command needs Git 2.38 or newer.
 | `develop changed an [Unreleased] entry that X.Y.Z released` | Resolve by hand, see below. |
 | `backmerge/X.Y.Z ... is left as it is` | The branch is not a sync of this release. Find out whose it is; delete it only if nobody needs it, then run `backmerge` again. |
 | `The rules of develop do not allow this push` | Stop. The release stays published. Change the rule or this procedure deliberately; do not squash the branch instead. |
-| `backmerge/X.Y.Z ... does not keep the rest of develop's CHANGELOG.md as it is` | The merge on the branch lost or changed other entries. Delete the branch and run `backmerge` again; this changelog needs no resolution by hand. |
+| `backmerge/X.Y.Z ... does not keep the rest of develop's CHANGELOG.md as it is` | The merge on the branch lost or changed other entries. Delete the branch and run `backmerge` again. If that asks for a resolution by hand because of another file, the changelog must be `develop`'s with nothing but the released entries moved out of `[Unreleased]` into the released section. |
 | `The resolution by hand leaves out these lines` | Expected for the entry you resolved. Any other line listed is later work that would be lost: correct the merge before `--apply`. |
 | The branch was squash-merged by mistake | Run `backmerge X.Y.Z` again. The files are already there, and the new merge adds the missing ancestry. |
 
