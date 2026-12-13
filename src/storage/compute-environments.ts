@@ -826,6 +826,7 @@ export class ComputeEnvironmentStore {
     diagnostic: string,
     expiresAt: string,
     observedAt: string,
+    candidate?: PinnedHostKey,
     peerTarget?: string,
   ): boolean {
     return this.database.transaction(() => {
@@ -835,9 +836,12 @@ export class ComputeEnvironmentStore {
       );
       if (
         !request ||
+        (candidate && configuration.pinnedHostKey !== null) ||
         !this.renewAdmissionBlock(id, revision, configuration, diagnostic, expiresAt, observedAt, peerTarget)
       )
         return false;
+      if (candidate && !this.recordHostKeyCandidate(id, revision, candidate))
+        throw new ComputeEnvironmentRevisionConflictError();
       return (
         this.database.sqlite
           .query(
