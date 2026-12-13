@@ -125,6 +125,50 @@ async function withLegacy(saved: number | undefined, use: (path: string) => void
   }
 }
 
+test("a maintained admission block survives scheduling edits without inventing contact", () => {
+  withStore((store) => {
+    let remote = store.add({ label: "Linux", laneLimit: 1, connection: { host: "worker" } });
+    const start = Date.now();
+    const contact = new Date(start).toISOString();
+    expect(
+      store.recordObservation(
+        remote.id,
+        observation(remote.revision, {
+          status: "blocked",
+          ready: false,
+          compatible: false,
+          reconciled: false,
+          diagnostic: "Prerequisite missing",
+          heartbeatAt: contact,
+          expiresAt: new Date(start + 1000).toISOString(),
+        }),
+      ),
+    ).toBeTrue();
+    remote = store.update(remote.id, remote.revision, { priority: 5 });
+    expect(remote).toMatchObject({
+      status: "blocked",
+      diagnostic: "Prerequisite missing",
+      lastContact: contact,
+      onlineLanes: 0,
+    });
+    expect(
+      store.renewAdmissionBlock(remote.id, remote.revision, contact, new Date(start + 3000).toISOString()),
+    ).toBeTrue();
+    expect(store.get(remote.id, new Date(start + 2500).toISOString())).toMatchObject({
+      status: "blocked",
+      diagnostic: "Prerequisite missing",
+      lastContact: contact,
+      availableLanes: 0,
+    });
+    expect(store.get(remote.id, new Date(start + 3001).toISOString())?.status).toBe("offline");
+    remote = store.update(remote.id, remote.revision, { connection: { host: "replacement" } });
+    expect(remote.status).toBe("offline");
+    expect(
+      store.renewAdmissionBlock(remote.id, remote.revision, contact, new Date(start + 5000).toISOString()),
+    ).toBeFalse();
+  });
+});
+
 test("fresh local singleton is configured at three but HTTP/database availability is not executor readiness", () => {
   withStore((store, database) => {
     expect(store.list()).toMatchObject([

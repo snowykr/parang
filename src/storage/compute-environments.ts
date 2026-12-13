@@ -498,6 +498,14 @@ export class ComputeEnvironmentStore {
           new Date().toISOString(),
           id,
         );
+      if (!endpointChanged) {
+        // Scheduling changes do not invalidate a coordinator-owned admission block.
+        // Ready observations are deliberately not carried across revisions.
+        this.database.sqlite
+          .query(`UPDATE compute_environment_observations SET configuration_revision=?
+          WHERE environment_id=? AND configuration_revision=? AND status='blocked'`)
+          .run(old.revision + 1, id, old.revision);
+      }
       return this.get(id)!;
     });
   }
@@ -596,6 +604,17 @@ export class ComputeEnvironmentStore {
         .run(JSON.stringify(candidate), new Date().toISOString(), id);
       return this.get(id)!;
     });
+  }
+  /** Renew only the coordinator's exact latched block, without claiming peer contact. */
+  renewAdmissionBlock(id: string, revision: number, heartbeatAt: string, expiresAt: string): boolean {
+    return (
+      this.database.sqlite
+        .query(`UPDATE compute_environment_observations SET expires_at=?
+      WHERE environment_id=? AND configuration_revision=? AND status='blocked' AND heartbeat_at=?
+        AND expires_at>? AND EXISTS (SELECT 1 FROM compute_environments
+          WHERE id=? AND revision=? AND removed_at IS NULL)`)
+        .run(expiresAt, id, revision, heartbeatAt, new Date().toISOString(), id, revision).changes === 1
+    );
   }
   recordObservation(id: string, observation: ComputeEnvironmentObservation): boolean {
     text(observation.agentIncarnation, "agent incarnation", 255);

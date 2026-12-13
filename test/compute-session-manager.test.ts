@@ -1,4 +1,4 @@
-import { afterEach, expect, spyOn, test } from "bun:test";
+import { afterEach, expect, setSystemTime, spyOn, test } from "bun:test";
 import { chmod, lstat, mkdtemp, readdir, rm } from "node:fs/promises";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
@@ -109,6 +109,11 @@ const environments: ComputeEnvironment = {
 class RegistryFixture {
   environment = { ...environments };
   observations: ComputeEnvironmentObservation[] = [];
+  renewals: string[] = [];
+  renewAdmissionBlock(_id: string, _revision: number, heartbeatAt: string, _expiresAt: string) {
+    this.renewals.push(heartbeatAt);
+    return true;
+  }
   reservations: ComputeReservation[] = [];
   probes: ComputeProbeRequest[] = [];
   accepted = new Map<string, RemoteReviewDelivery & { claimToken: string; agentId: string | null }>();
@@ -2911,6 +2916,185 @@ function fixture(
   managers.push(manager);
   return { manager, registry, transports, connections, heartbeats };
 }
+
+test("real store retains a latched prerequisite block across regular polls beyond two TTLs", async () => {
+  const start = Date.now();
+  const ttl = 45_000;
+  setSystemTime(start);
+  const database = new ParangDatabase(":memory:");
+  const store = new Repositories(database).computeEnvironments;
+  const failure = new ComputeSshPrerequisiteError("/usr/bin/ssh", new Error("private details"));
+  let calls = 0;
+  let remote = store.add({ label: "Remote", connection: { host: "old-worker" }, laneLimit: 2 });
+  const f = fixture({
+    options: {
+      store,
+      livenessTimeoutMs: ttl,
+      resolveEndpoint: async () => {
+        calls++;
+        throw failure;
+      },
+    },
+  });
+  try {
+    await f.manager.poll();
+    await until(() => store.get(remote.id)?.status === "blocked");
+    const initial = store.get(remote.id)!;
+    expect(initial).toMatchObject({ diagnostic: failure.message, onlineLanes: 0, availableLanes: 0 });
+    expect(initial.diagnostic).not.toContain("private details");
+    expect(initial.lastContact).not.toBeNull();
+    for (let elapsed = 10_000; elapsed <= 100_000; elapsed += 10_000) {
+      setSystemTime(start + elapsed);
+      if (elapsed === 50_000) {
+        remote = store.update(remote.id, remote.revision, { priority: 7 });
+        expect(remote).toMatchObject({
+          status: "blocked",
+          diagnostic: failure.message,
+          lastContact: initial.lastContact,
+        });
+      }
+      await f.manager.poll();
+      expect(store.get(remote.id)).toMatchObject({
+        status: "blocked",
+        diagnostic: failure.message,
+        lastContact: initial.lastContact,
+        onlineLanes: 0,
+        availableLanes: 0,
+      });
+      expect(store.listEligible().some((environment) => environment.id === remote.id)).toBeFalse();
+    }
+    expect(calls).toBe(1);
+    await f.manager.stop();
+    expect(store.get(remote.id)).toMatchObject({ status: "offline", onlineLanes: 0, availableLanes: 0 });
+    setSystemTime(start + 100_000 + ttl + 1);
+    expect(store.get(remote.id)).toMatchObject({ status: "offline", onlineLanes: 0, availableLanes: 0 });
+  } finally {
+    await f.manager.stop();
+    database.close();
+    setSystemTime();
+  }
+});
+
+test("endpoint replacement rejects a late failed probe from the old session", async () => {
+  const database = new ParangDatabase(":memory:");
+  const store = new Repositories(database).computeEnvironments;
+  let remote = store.add({ label: "Remote", connection: { host: "old-worker" }, laneLimit: 2 });
+  const oldFailure = new ComputeSshPrerequisiteError("/usr/bin/ssh", new Error("old private details"));
+  const newFailure = new ComputeSshPrerequisiteError("/usr/bin/ssh-keyscan", new Error("new private details"));
+  let oldCalls = 0;
+  let rejectOld!: (error: Error) => void;
+  const delayedOld = new Promise<never>((_resolve, reject) => {
+    rejectOld = reject;
+  });
+  void delayedOld.catch(() => {});
+  const f = fixture({
+    options: {
+      store,
+      resolveEndpoint: async (endpoint) => {
+        if (endpoint.host === "old-worker") {
+          oldCalls++;
+          if (oldCalls === 1) throw oldFailure;
+          return delayedOld;
+        }
+        throw newFailure;
+      },
+    },
+  });
+  try {
+    await f.manager.poll();
+    await until(() => store.get(remote.id)?.diagnostic === oldFailure.message);
+    store.requestProbe(remote.id, remote.revision, "test");
+    await f.manager.poll();
+    await until(() => oldCalls === 2);
+    remote = store.update(remote.id, remote.revision, { connection: { host: "new-worker" } });
+    expect(remote).toMatchObject({ status: "offline", onlineLanes: 0, availableLanes: 0 });
+    expect(remote.diagnostic).not.toBe(oldFailure.message);
+    await f.manager.poll();
+    await until(() => store.get(remote.id)?.diagnostic === newFailure.message);
+    const replacement = store.get(remote.id)!;
+    rejectOld(oldFailure);
+    await Bun.sleep(5);
+    expect(store.get(remote.id)).toMatchObject({
+      revision: replacement.revision,
+      status: "blocked",
+      diagnostic: newFailure.message,
+      lastContact: replacement.lastContact,
+      onlineLanes: 0,
+      availableLanes: 0,
+    });
+    expect(store.listEligible().some((environment) => environment.id === remote.id)).toBeFalse();
+  } finally {
+    rejectOld(oldFailure);
+    await f.manager.stop();
+    database.close();
+  }
+});
+
+test("a latched prerequisite block is renewed without reconnecting or changing peer contact", async () => {
+  const failure = new ComputeSshPrerequisiteError("/usr/bin/ssh", new Error("private details"));
+  let calls = 0;
+  const f = fixture({
+    options: {
+      connect: async () => {
+        calls++;
+        throw failure;
+      },
+    },
+  });
+  await f.manager.poll();
+  await until(() => f.registry.environment.status === "blocked");
+  const original = f.registry.observations.at(-1)!;
+  await f.manager.poll();
+  await f.manager.poll();
+  expect(calls).toBe(1);
+  expect(f.registry.observations.at(-1)?.heartbeatAt).toBe(original.heartbeatAt);
+  expect(f.registry.environment.onlineLanes).toBe(0);
+  expect(f.registry.renewals.length).toBeGreaterThan(0);
+});
+
+test("a failed probe keeps the original block until a successful revalidation", async () => {
+  const failure = new ComputeSshPrerequisiteError("/usr/bin/ssh", new Error("private details"));
+  let calls = 0;
+  const f = fixture({
+    options: {
+      connect: async () => {
+        calls++;
+        if (calls === 1) throw failure;
+        if (calls === 2) throw new Error("private transport error");
+        const transport = new TransportFixture((message, channel) => {
+          if (message.type === "reconcile") channel.emit({ version: 1, type: "reconcile_ack", attempts: [] });
+        });
+        queueMicrotask(() => transport.emit(hello));
+        return transport;
+      },
+    },
+  });
+  await f.manager.poll();
+  await until(() => f.registry.environment.status === "blocked");
+  const contact = f.registry.observations.at(-1)!.heartbeatAt;
+  const probe = (generation: number) =>
+    f.registry.probes.push({
+      environmentId: "remote",
+      configurationRevision: 2,
+      generation,
+      kind: "test",
+      requestedAt: new Date().toISOString(),
+    });
+  probe(1);
+  await f.manager.poll();
+  await until(() => f.registry.probes.length === 0);
+  expect(f.registry.observations.at(-1)).toMatchObject({
+    status: "blocked",
+    diagnostic: failure.message,
+    heartbeatAt: contact,
+  });
+  await f.manager.poll();
+  expect(calls).toBe(2);
+  probe(2);
+  await f.manager.poll();
+  await until(() => f.registry.environment.status === "ready");
+  expect(calls).toBe(3);
+});
 
 test("SSH prerequisites remain actionable in observations without exposing other connection errors", async () => {
   for (const stage of [

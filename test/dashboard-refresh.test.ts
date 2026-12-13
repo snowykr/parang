@@ -1027,6 +1027,37 @@ test.each(["focused", "dirty"])("a removed %s worker is read-only until explicit
   expect(requests).toHaveLength(4);
 });
 
+test("polling retains an admission block reason and replaces it when the coordinator is unavailable", async () => {
+  const { refresh, requests, node } = await makeWorkerHarness();
+  const blocked = {
+    ...sshWorker,
+    status: "blocked" as const,
+    diagnostic: "Prerequisite missing",
+    onlineLanes: 0,
+    availableLanes: 0,
+  };
+  const first = refresh();
+  requests[0]!.resolve(workerSnapshot([blocked]));
+  await first;
+  const card = node("environments").children[0]!;
+  expect(workerNodes(card).some((element) => element.textContent === "Prerequisite missing")).toBeTrue();
+  const next = refresh();
+  requests[1]!.resolve(workerSnapshot([{ ...blocked }]));
+  await next;
+  expect(workerNodes(card).some((element) => element.textContent === "Prerequisite missing")).toBeTrue();
+  const stopped = refresh();
+  requests[2]!.resolve(
+    workerSnapshot([
+      { ...blocked, status: "offline", diagnostic: "Executor heartbeat expired or configuration changed" },
+    ]),
+  );
+  await stopped;
+  expect(workerNodes(card).some((element) => element.textContent === "Prerequisite missing")).toBeFalse();
+  expect(
+    workerNodes(card).some((element) => element.textContent === "Executor heartbeat expired or configuration changed"),
+  ).toBeTrue();
+});
+
 test.each(["dirty input", "Test connection button"])("polling updates a worker with a focused %s", async (focus) => {
   const { refresh, requests, node, document, confirmations } = await makeWorkerHarness();
   const initial = refresh();

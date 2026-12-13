@@ -171,6 +171,7 @@ interface Session {
   execution?: ComputeSshConfig["execution"];
   ready: boolean;
   blocked: boolean;
+  admissionBlock?: { diagnostic: string; heartbeatAt: string };
   connecting: boolean;
   failures: number;
   nextConnect: number;
@@ -447,8 +448,20 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           session.hello?.presets.includes(this.preset)
         )
           delete session.admissionIncompatibility;
+        // The coordinator can maintain its own admission decision, but this is not peer contact.
+        if (session.admissionBlock) {
+          this.options.store.renewAdmissionBlock(
+            environment.id,
+            environment.revision,
+            session.admissionBlock.heartbeatAt,
+            new Date(Date.now() + this.livenessTimeoutMs).toISOString(),
+          );
+        }
         // Refresh scheduling readiness without consuming an explicit journal probe.
-        if (session.ready) this.options.store.recordObservation(environment.id, this.observation(session, "ready"));
+        if (session.ready) {
+          if (session.admissionBlock) this.observe(session, "ready", undefined, null);
+          else this.options.store.recordObservation(environment.id, this.observation(session, "ready"));
+        }
         const capabilityProbe =
           probe !== undefined && !session.admissionQuarantined ? session.capabilityProbe : undefined;
         const canReplaceAttachment =
@@ -489,6 +502,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           if (capabilityProbe) capabilityProbe.started = true;
           session.operation = this.attach(session, probeQuarantine, probeGeneration)
             .catch(async (error: unknown) => {
+              if (this.stopped || session!.abort.signal.aborted || this.sessions.get(session!.key) !== session) return;
               if (error instanceof ComputeSshPrerequisiteError) {
                 await this.detach(session!, error.message, "blocked", undefined, probeGeneration ?? null);
                 return;
@@ -862,8 +876,28 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     diagnostic?: string,
     probeGeneration?: number | null,
   ): void {
+    if (session.admissionBlock && status !== "ready" && !this.stopped) {
+      // A probe is not revalidation until it reaches Ready. Do not erase the
+      // latched decision or fabricate a new contact while it is in flight.
+      if (status === "reconciling") return;
+      diagnostic = session.admissionBlock.diagnostic;
+      status = "blocked";
+    }
     const observation = this.observation(session, status, diagnostic);
-    this.options.store.recordObservation(session.environment.id, observation);
+    const latched = session.admissionBlock;
+    const recorded =
+      latched && !this.stopped && observation.status !== "ready"
+        ? {
+            ...observation,
+            status: "blocked" as const,
+            ready: false,
+            reconciled: false,
+            diagnostic: latched.diagnostic,
+            heartbeatAt: latched.heartbeatAt,
+          }
+        : observation;
+    this.options.store.recordObservation(session.environment.id, recorded);
+    if (observation.status === "ready") delete session.admissionBlock;
     // Null is an observation without an applicable probe; undefined retains ordinary probe handling.
     if (status === "reconciling" || probeGeneration === null) return;
     if (probeGeneration === undefined && this.sourceHeld(session.environment.id)) return;
@@ -872,7 +906,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     if (probeGeneration !== undefined) {
       if (probe.generation !== probeGeneration) return;
     } else if (!session.admissionQuarantined && session.capabilityProbe) return;
-    if (this.options.store.completeProbe(session.environment.id, probe.generation, observation))
+    if (this.options.store.completeProbe(session.environment.id, probe.generation, recorded))
       delete session.capabilityProbe;
   }
   private async attach(session: Session, probeQuarantine: boolean, probeGeneration?: number): Promise<void> {
@@ -2503,9 +2537,12 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     delete session.channel;
     session.ready = false;
     session.journalReconciled = false;
-    if (session.blocked) status = "blocked";
+    if (session.blocked || session.admissionBlock) status = "blocked";
     // A held local writer blocks admission, not authenticated custody transport.
     session.blocked ||= status === "blocked" && !(sourceHeld && sourceDrainFailure);
+    if (session.blocked && !session.admissionBlock) {
+      session.admissionBlock = { diagnostic, heartbeatAt: new Date().toISOString() };
+    }
     this.observe(
       session,
       status === "offline" && session.admissionQuarantined ? "blocked" : status,
