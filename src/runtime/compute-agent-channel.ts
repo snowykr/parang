@@ -33,7 +33,7 @@ export class ComputeAgentChannel {
   private readonly control: PendingWrite[] = [];
   private readonly bulk: PendingWrite[] = [];
   private readonly waiters = new Set<Waiter>();
-  private readonly listeners = new Set<(message: ReviewAgentMessage) => void>();
+  private readonly listeners = new Set<(message: ReviewAgentMessage, matchedWaiter: boolean) => void>();
   private pendingBytes = 0;
   private writing = false;
   private failure: Error | undefined;
@@ -54,7 +54,7 @@ export class ComputeAgentChannel {
   get lastReceivedAt(): number {
     return this.lastReceived;
   }
-  subscribe(listener: (message: ReviewAgentMessage) => void): () => void {
+  subscribe(listener: (message: ReviewAgentMessage, matchedWaiter: boolean) => void): () => void {
     this.listeners.add(listener);
     return () => {
       this.listeners.delete(listener);
@@ -139,8 +139,14 @@ export class ComputeAgentChannel {
       for await (const chunk of this.transport.stdout) {
         for (const message of decoder.push(chunk)) {
           this.lastReceived = performance.now();
-          for (const waiter of [...this.waiters]) if (waiter.matches(message)) waiter.resolve(message);
-          for (const listener of this.listeners) listener(message);
+          let matchedWaiter = false;
+          for (const waiter of [...this.waiters]) {
+            if (waiter.matches(message)) {
+              matchedWaiter = true;
+              waiter.resolve(message);
+            }
+          }
+          for (const listener of this.listeners) listener(message, matchedWaiter);
         }
       }
       decoder.finish();

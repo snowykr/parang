@@ -1784,6 +1784,27 @@ test("a worker that disappears from the registry stays read-only until explicitl
   ).toBeUndefined();
 });
 
+test("worker contact follows the peer timestamp, not refreshed status", async () => {
+  const { app, cards } = await workers();
+  const remote = workerCard(cards, "Remote GPU");
+  const row = app.preview.state.environments.find((worker) => worker.id === "remote-gpu")!;
+  const contact = async (lastContact: string | null, status: string) => {
+    Object.assign(row, { lastContact, status });
+    await app.client.refreshEnvironments(true);
+    await app.settle();
+  };
+  await contact(null, "reconciling");
+  expect(remote.textContent).not.toContain("Last contact:");
+  await contact("2026-12-12T01:23:45.000Z", "ready");
+  expect(remote.textContent).toContain("Last contact:");
+  const stamp = remote.querySelector('time[title="2026-12-12T01:23:45.000Z"]');
+  expect(stamp).not.toBeNull();
+  await contact("2026-12-12T01:23:45.000Z", "offline");
+  expect(remote.querySelector('time[title="2026-12-12T01:23:45.000Z"]')).toBe(stamp);
+  await contact(null, "offline");
+  expect(remote.textContent).not.toContain("Last contact:");
+});
+
 test("test connection keeps focus while a poll updates observed status", async () => {
   const { app, cards } = await workers();
   const remote = workerCard(cards, "Remote GPU");

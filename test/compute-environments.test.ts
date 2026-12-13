@@ -4,6 +4,7 @@ import { createHash, generateKeyPairSync } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { projectComputeEnvironment } from "../src/http/dashboard-environments.js";
 import {
   ComputeEnvironmentBusyError,
   type ComputeEnvironmentObservation,
@@ -125,6 +126,90 @@ async function withLegacy(saved: number | undefined, use: (path: string) => void
   }
 }
 
+test("SSH peer contact is independent of observations and fenced to the configured target", () => {
+  withStore((store) => {
+    let remote = readyRemote(store);
+    const original = '["worker","user",22]';
+    const first = "2026-01-01T00:00:01.000Z";
+    const second = "2026-01-01T00:00:02.000Z";
+    expect(remote.lastContact).toBeNull();
+    expect(store.bindPeerTarget(remote.id, remote.revision, original)).toBeTrue();
+    expect(store.recordPeerContact(remote.id, remote.revision, original, first)).toBeTrue();
+    expect(
+      store.recordObservation(remote.id, observation(remote.revision, { status: "offline", ready: false })),
+    ).toBeTrue();
+    expect(store.get(remote.id)!.lastContact).toBe(first);
+    expect(store.recordPeerContact(remote.id, remote.revision, original, second)).toBeTrue();
+    expect(store.recordPeerContact(remote.id, remote.revision, original, first)).toBeFalse();
+    remote = store.update(remote.id, remote.revision, { label: "Renamed" });
+    expect(projectComputeEnvironment(remote).lastContact).toBe(second);
+    expect(store.recordObservation(remote.id, observation(remote.revision))).toBeTrue();
+    expect(store.get(remote.id)!.onlineLanes).toBeGreaterThan(0);
+    remote = store.update(remote.id, remote.revision, { connection: { host: "different" } });
+    expect(projectComputeEnvironment(remote).lastContact).toBeNull();
+    expect(remote.availableLanes).toBe(0);
+    expect(store.recordPeerContact(remote.id, remote.revision, original, second)).toBeFalse();
+    expect(store.get(remote.id)!.lastContact).toBeNull();
+  });
+});
+
+test("contact cache writes do not wait for another SQLite writer", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "parang-contact-lock-"));
+  const path = join(directory, "state.sqlite");
+  const database = new ParangDatabase(path);
+  const locker = new Database(path);
+  try {
+    const store = new ComputeEnvironmentStore(database);
+    const remote = readyRemote(store);
+    expect(store.bindPeerTarget(remote.id, remote.revision, "target-a")).toBeTrue();
+    locker.exec("BEGIN IMMEDIATE");
+    const start = performance.now();
+    expect(store.recordPeerContact(remote.id, remote.revision, "target-a", "2026-01-01T00:00:01.000Z")).toBeFalse();
+    expect(store.bindPeerTarget(remote.id, remote.revision, "target-b")).toBeFalse();
+    expect(performance.now() - start).toBeLessThan(1000);
+    locker.exec("ROLLBACK");
+    expect(store.recordPeerContact(remote.id, remote.revision, "target-a", "2026-01-01T00:00:01.000Z")).toBeTrue();
+  } finally {
+    locker.close();
+    database.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("an observation atomically invalidates contact when a best-effort alias bind fails", () => {
+  withStore((store) => {
+    const remote = readyRemote(store);
+    expect(store.bindPeerTarget(remote.id, remote.revision, "target-a")).toBeTrue();
+    expect(store.recordPeerContact(remote.id, remote.revision, "target-a", "2026-01-01T00:00:01.000Z")).toBeTrue();
+    expect(
+      store.recordObservation(
+        remote.id,
+        observation(remote.revision, {
+          status: "offline",
+          ready: false,
+          peerTarget: "target-b",
+        }),
+      ),
+    ).toBeTrue();
+    expect(store.get(remote.id)!.lastContact).toBeNull();
+    expect(store.get(remote.id)!.onlineLanes).toBe(0);
+    expect(store.recordPeerContact(remote.id, remote.revision, "target-a", "2026-01-01T00:00:02.000Z")).toBeFalse();
+  });
+});
+
+test("resolved alias changes invalidate contact while same-target retries preserve it", () => {
+  withStore((store) => {
+    const remote = readyRemote(store);
+    expect(store.bindPeerTarget(remote.id, remote.revision, "target-a")).toBeTrue();
+    expect(store.recordPeerContact(remote.id, remote.revision, "target-a", "2026-01-01T00:00:01.000Z")).toBeTrue();
+    expect(store.bindPeerTarget(remote.id, remote.revision, "target-a")).toBeTrue();
+    expect(store.get(remote.id)!.lastContact).toBe("2026-01-01T00:00:01.000Z");
+    expect(store.bindPeerTarget(remote.id, remote.revision, "target-b")).toBeTrue();
+    expect(store.get(remote.id)!.lastContact).toBeNull();
+    expect(store.recordPeerContact(remote.id, remote.revision, "target-a", "2026-01-01T00:00:02.000Z")).toBeFalse();
+  });
+});
+
 test("a maintained admission block survives scheduling edits without inventing contact", () => {
   withStore((store) => {
     let remote = store.add({ label: "Linux", laneLimit: 1, connection: { host: "worker" } });
@@ -171,7 +256,7 @@ test("a maintained admission block survives scheduling edits without inventing c
     expect(store.get(remote.id, new Date(start + 2500).toISOString())).toMatchObject({
       status: "blocked",
       diagnostic: "Prerequisite missing",
-      lastContact: contact,
+      lastContact: null,
       availableLanes: 0,
     });
     expect(store.get(remote.id, new Date(start + 3001).toISOString())?.status).toBe("offline");
@@ -298,7 +383,7 @@ test("a generation-fenced hard block can be the first observation", () => {
 
 test("matching failed probe completes without overwriting newer authenticated contact", () => {
   withStore((store) => {
-    const remote = store.add({ label: "Remote", connection: { host: "worker" } });
+    const remote = readyRemote(store);
     const start = Date.now();
     const contact = new Date(start + 2000).toISOString();
     const configuration = { connection: remote.connection, pinnedHostKey: remote.pinnedHostKey };
@@ -315,6 +400,8 @@ test("matching failed probe completes without overwriting newer authenticated co
         }),
       ),
     ).toBeTrue();
+    expect(store.bindPeerTarget(remote.id, remote.revision, "target-a")).toBeTrue();
+    expect(store.recordPeerContact(remote.id, remote.revision, "target-a", contact)).toBeTrue();
     const generation = store.requestProbe(remote.id, remote.revision, "retry");
     expect(
       store.completeAdmissionBlockProbe(
@@ -351,7 +438,7 @@ test("matching failed probe completes without overwriting newer authenticated co
 
 test("reasserting an owned block preserves a newer authenticated identity and contact", () => {
   withStore((store) => {
-    const remote = store.add({ label: "Remote", connection: { host: "worker" } });
+    const remote = readyRemote(store);
     const start = Date.now();
     const contact = new Date(start + 2000).toISOString();
     expect(
@@ -367,6 +454,8 @@ test("reasserting an owned block preserves a newer authenticated identity and co
         }),
       ),
     ).toBeTrue();
+    expect(store.bindPeerTarget(remote.id, remote.revision, "target-a")).toBeTrue();
+    expect(store.recordPeerContact(remote.id, remote.revision, "target-a", contact)).toBeTrue();
     expect(
       store.renewAdmissionBlock(
         remote.id,

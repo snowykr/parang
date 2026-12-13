@@ -65,6 +65,8 @@ export interface ComputeEnvironmentObservation {
   readonly reconciled: boolean;
   readonly heartbeatAt: string;
   readonly expiresAt: string;
+  /** Resolved SSH target, when known; never inferred from heartbeat. */
+  readonly peerTarget?: string;
   readonly diagnostic?: string;
   readonly effectiveExecutionMode?: "native" | "wsl";
   readonly effectiveWslDistribution?: string;
@@ -328,6 +330,7 @@ export class ComputeEnvironmentStore {
           reconciled: number;
           heartbeat_at: string;
           expires_at: string;
+          peer_contact_at: string | null;
           diagnostic: string | null;
           effective_execution_mode: "native" | "wsl" | null;
           effective_wsl_distribution: string | null;
@@ -406,7 +409,7 @@ export class ComputeEnvironmentStore {
       reserved: counts.reserved,
       unresolved: counts.unresolved,
       status: materialConfigurationOccupied ? "reconciling" : fresh ? observed.status : "offline",
-      lastContact: observed?.heartbeat_at ?? null,
+      lastContact: (row.kind === "local" ? observed?.heartbeat_at : observed?.peer_contact_at) ?? null,
       diagnostic: materialConfigurationOccupied
         ? "Draining executions from the previous configuration"
         : fresh
@@ -484,6 +487,12 @@ export class ComputeEnvironmentStore {
           pinnedHostKey: null,
         });
       if (endpointChanged && this.hasCustody(id)) throw new ComputeEnvironmentBusyError();
+      if (endpointChanged)
+        this.database.sqlite
+          .query(
+            "UPDATE compute_environment_observations SET peer_contact_at=NULL,peer_target=NULL WHERE environment_id=?",
+          )
+          .run(id);
       // Reservations retain the exact old connection/key snapshot for recovery.
       // A new revision cannot receive work until separately reconciled and ready.
       this.database.sqlite
@@ -597,13 +606,48 @@ export class ComputeEnvironmentStore {
       )
         throw new ComputeEnvironmentValidationError("Approve the host key observed for this configuration");
       this.validateHostKey(candidate);
-      if (this.hasCustody(id) && JSON.stringify(candidate) !== JSON.stringify(this.get(id)!.pinnedHostKey))
-        throw new ComputeEnvironmentBusyError();
+      const keyChanged = JSON.stringify(candidate) !== JSON.stringify(this.get(id)!.pinnedHostKey);
+      if (this.hasCustody(id) && keyChanged) throw new ComputeEnvironmentBusyError();
+      if (keyChanged)
+        this.database.sqlite
+          .query(
+            "UPDATE compute_environment_observations SET peer_contact_at=NULL,peer_target=NULL WHERE environment_id=?",
+          )
+          .run(id);
       this.database.sqlite
         .query("UPDATE compute_environments SET pinned_host_key_json=?,revision=revision+1,updated_at=? WHERE id=?")
         .run(JSON.stringify(candidate), new Date().toISOString(), id);
       return this.get(id)!;
     });
+  }
+  /** Bind the contact cache to the resolved target before any connection attempt. */
+  bindPeerTarget(id: string, revision: number, target: string): boolean {
+    return (
+      this.database.tryWithoutBusyWait(
+        () =>
+          this.database.sqlite
+            .query(`UPDATE compute_environment_observations SET
+        peer_contact_at=CASE WHEN peer_target IS ? THEN peer_contact_at ELSE NULL END, peer_target=?
+        WHERE environment_id=? AND EXISTS (SELECT 1 FROM compute_environments
+          WHERE id=? AND revision=? AND kind='ssh' AND removed_at IS NULL)`)
+            .run(target, target, id, id, revision).changes === 1,
+      ) ?? false
+    );
+  }
+  /** Best-effort, no-wait cache write; never extends readiness or expiry. */
+  recordPeerContact(id: string, revision: number, target: string, at: string): boolean {
+    if (!Number.isFinite(Date.parse(at))) throw new ComputeEnvironmentValidationError("Invalid peer contact time");
+    return (
+      this.database.tryWithoutBusyWait(
+        () =>
+          this.database.sqlite
+            .query(`UPDATE compute_environment_observations SET peer_contact_at=?
+        WHERE environment_id=? AND peer_target=? AND (peer_contact_at IS NULL OR julianday(peer_contact_at)<=julianday(?))
+        AND EXISTS (SELECT 1 FROM compute_environments WHERE id=? AND revision=? AND kind='ssh'
+          AND pinned_host_key_json IS NOT NULL AND removed_at IS NULL)`)
+            .run(at, id, target, at, id, revision).changes === 1,
+      ) ?? false
+    );
   }
   /** A scheduling edit can carry the block between listing and session creation.
    * Read the current revision and its exact transport in one snapshot. */
@@ -656,6 +700,7 @@ export class ComputeEnvironmentStore {
     diagnostic: string,
     expiresAt: string,
     observedAt: string,
+    peerTarget?: string,
   ): boolean {
     return this.database.transaction(() => {
       const row = this.row(id);
@@ -667,16 +712,18 @@ export class ComputeEnvironmentStore {
       };
       if (computeEnvironmentConfigurationIdentity(current) !== computeEnvironmentConfigurationIdentity(configuration))
         return false;
-      // Preserve the latest actual observation's identity and contact, even if a
-      // retry displaced the display decision while this coordinator was paused.
+      // Preserve the latest actual observation's identity and same-target contact,
+      // even if a retry displaced the display decision while this coordinator was paused.
       return (
         this.database.sqlite
           .query(`INSERT INTO compute_environment_observations
-          (environment_id,configuration_revision,agent_incarnation,status,ready,compatible,reconciled,heartbeat_at,expires_at,diagnostic,coordinator_block)
-          VALUES (?,?,'unverified','blocked',0,0,0,?,?,?,1)
+          (environment_id,configuration_revision,agent_incarnation,status,ready,compatible,reconciled,heartbeat_at,expires_at,diagnostic,coordinator_block,peer_target)
+          VALUES (?,?,'unverified','blocked',0,0,0,?,?,?,1,?)
           ON CONFLICT(environment_id) DO UPDATE SET configuration_revision=excluded.configuration_revision,
-          status='blocked',ready=0,reconciled=0,diagnostic=excluded.diagnostic,expires_at=excluded.expires_at,coordinator_block=1`)
-          .run(id, revision, observedAt, expiresAt, diagnostic).changes === 1
+          status='blocked',ready=0,reconciled=0,diagnostic=excluded.diagnostic,expires_at=excluded.expires_at,coordinator_block=1,
+          peer_contact_at=CASE WHEN excluded.peer_target IS NULL OR excluded.peer_target IS compute_environment_observations.peer_target THEN compute_environment_observations.peer_contact_at ELSE NULL END,
+          peer_target=coalesce(excluded.peer_target,compute_environment_observations.peer_target)`)
+          .run(id, revision, observedAt, expiresAt, diagnostic, peerTarget ?? null).changes === 1
       );
     });
   }
@@ -695,6 +742,7 @@ export class ComputeEnvironmentStore {
         observation.diagnostic!,
         observation.expiresAt,
         observation.heartbeatAt,
+        observation.peerTarget,
       );
     });
   }
@@ -723,9 +771,10 @@ export class ComputeEnvironmentStore {
         throw new ComputeEnvironmentValidationError("Observed distribution requires WSL mode");
     }
     const result = this.database.sqlite
-      .query(`INSERT INTO compute_environment_observations(environment_id,configuration_revision,agent_id,agent_incarnation,status,ready,compatible,reconciled,heartbeat_at,expires_at,diagnostic,effective_execution_mode,effective_wsl_distribution)
-      SELECT id,?,?,?,?,?,?,?,?,?,?,?,? FROM compute_environments WHERE id=? AND revision=? AND removed_at IS NULL
-      ON CONFLICT(environment_id) DO UPDATE SET configuration_revision=excluded.configuration_revision,agent_id=excluded.agent_id,agent_incarnation=excluded.agent_incarnation,status=excluded.status,ready=excluded.ready,compatible=excluded.compatible,reconciled=excluded.reconciled,heartbeat_at=excluded.heartbeat_at,expires_at=excluded.expires_at,diagnostic=excluded.diagnostic,effective_execution_mode=excluded.effective_execution_mode,effective_wsl_distribution=excluded.effective_wsl_distribution,coordinator_block=0
+      .query(`INSERT INTO compute_environment_observations(environment_id,configuration_revision,agent_id,agent_incarnation,status,ready,compatible,reconciled,heartbeat_at,expires_at,diagnostic,effective_execution_mode,effective_wsl_distribution,peer_target)
+      SELECT id,?,?,?,?,?,?,?,?,?,?,?,?,? FROM compute_environments WHERE id=? AND revision=? AND removed_at IS NULL
+      ON CONFLICT(environment_id) DO UPDATE SET configuration_revision=excluded.configuration_revision,agent_id=excluded.agent_id,agent_incarnation=excluded.agent_incarnation,status=excluded.status,ready=excluded.ready,compatible=excluded.compatible,reconciled=excluded.reconciled,heartbeat_at=excluded.heartbeat_at,expires_at=excluded.expires_at,diagnostic=excluded.diagnostic,effective_execution_mode=excluded.effective_execution_mode,effective_wsl_distribution=excluded.effective_wsl_distribution,peer_contact_at=CASE WHEN excluded.peer_target IS NULL OR excluded.peer_target IS compute_environment_observations.peer_target THEN compute_environment_observations.peer_contact_at ELSE NULL END,peer_target=coalesce(excluded.peer_target,compute_environment_observations.peer_target)
+      ,coordinator_block=0
       WHERE julianday(excluded.heartbeat_at)>=julianday(compute_environment_observations.heartbeat_at)`)
       .run(
         observation.configurationRevision,
@@ -740,6 +789,7 @@ export class ComputeEnvironmentStore {
         observation.diagnostic ?? null,
         observation.effectiveExecutionMode ?? null,
         observation.effectiveWslDistribution ?? null,
+        observation.peerTarget ?? null,
         id,
         observation.configurationRevision,
       );
@@ -776,6 +826,7 @@ export class ComputeEnvironmentStore {
     expiresAt: string,
     observedAt: string,
     candidate?: PinnedHostKey,
+    peerTarget?: string,
   ): boolean {
     return this.database.transaction(() => {
       const request = this.pendingProbes().find(
@@ -785,7 +836,7 @@ export class ComputeEnvironmentStore {
       if (
         !request ||
         (candidate && configuration.pinnedHostKey !== null) ||
-        !this.renewAdmissionBlock(id, revision, configuration, diagnostic, expiresAt, observedAt)
+        !this.renewAdmissionBlock(id, revision, configuration, diagnostic, expiresAt, observedAt, peerTarget)
       )
         return false;
       if (candidate && !this.recordHostKeyCandidate(id, revision, candidate))
