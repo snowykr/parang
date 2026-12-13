@@ -45,6 +45,8 @@ export interface ReviewAttemptDescriptor {
   };
 }
 export const REVIEW_AGENT_MAX_PREPARATION_MS = 15 * 60_000;
+// Stop work before controller expiry. Time alone is never physical drain proof.
+export const DIRECT_PREPARATION_DRAIN_MARGIN_MS = 15_000;
 export interface ReviewExecutionClock {
   readonly startedAtMs: number;
   readonly durationMs: number;
@@ -213,7 +215,14 @@ export type ReviewAgentMessage =
         authorizationRemainingMs: number;
       }
     >
-  | Versioned<AttemptIdentity & { type: "authorize"; agentIncarnation: string; authorizationMs: number }>
+  | Versioned<
+      AttemptIdentity & {
+        type: "authorize";
+        agentIncarnation: string;
+        authorizationMs: number;
+        supervisorSequence?: number;
+      }
+    >
   | Versioned<AttemptIdentity & { type: "progress"; message: string }>
   | Versioned<
       AttemptIdentity & {
@@ -634,7 +643,12 @@ export function parseReviewAgentMessage(value: unknown): ReviewAgentMessage {
       integer(record.authorizationRemainingMs, 0, REVIEW_AGENT_MAX_AUTHORIZATION_MS);
       break;
     case "authorize":
-      scoped(["agentIncarnation", "authorizationMs"]);
+      scoped([
+        "agentIncarnation",
+        "authorizationMs",
+        ...("supervisorSequence" in record ? ["supervisorSequence"] : []),
+      ]);
+      if ("supervisorSequence" in record) integer(record.supervisorSequence, 1, Number.MAX_SAFE_INTEGER);
       identity(record.agentIncarnation);
       integer(record.authorizationMs, 1, REVIEW_AGENT_MAX_AUTHORIZATION_MS);
       break;

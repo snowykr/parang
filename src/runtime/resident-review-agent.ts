@@ -14,6 +14,7 @@ import {
   type ReviewAgentPreparationFailure,
 } from "./review-agent-journal.js";
 import {
+  DIRECT_PREPARATION_DRAIN_MARGIN_MS,
   encodeReviewAgentFrame,
   parseReviewAgentMessage,
   REVIEW_AGENT_MAX_AUTHORIZATION_MS,
@@ -93,6 +94,8 @@ interface Running {
   authorizedUntil: number;
   deadline: number;
   sequence: number;
+  directProgressAt?: number;
+  directGrantOrigin?: number;
   executionAdmitted: boolean;
   executorEntered: boolean;
   inventory?: readonly string[];
@@ -116,7 +119,11 @@ export interface ResidentReviewAgentOptions {
   laneLimit: number;
   execute: AgentReviewExecutor;
   discardPreparedSource?: (descriptor: import("./review-agent-protocol.js").ReviewAttemptDescriptor) => Promise<void>;
-  prepareDirectSource?: (descriptor: ReviewAttemptDescriptor, signal: AbortSignal) => Promise<void>;
+  prepareDirectSource?: (
+    descriptor: ReviewAttemptDescriptor,
+    signal: AbortSignal,
+    onProgress: () => void,
+  ) => Promise<void>;
   sourceInventory?: (
     descriptor: import("./review-agent-protocol.js").ReviewAttemptDescriptor,
     signal: AbortSignal,
@@ -478,7 +485,10 @@ export class ResidentReviewAgent {
     return {
       abort: new AbortController(),
       authorizedUntil: now + descriptor.limits.authorizationMs,
-      deadline: now + Math.min(REVIEW_AGENT_MAX_PREPARATION_MS, descriptor.deadlineMs - this.projectedWall(now)),
+      deadline:
+        now +
+        Math.min(REVIEW_AGENT_MAX_PREPARATION_MS, descriptor.deadlineMs - this.projectedWall(now)) -
+        (descriptor.sourceIdentity ? DIRECT_PREPARATION_DRAIN_MARGIN_MS : 0),
       sequence: 0,
       executionAdmitted: false,
       executorEntered: false,
@@ -612,7 +622,10 @@ export class ResidentReviewAgent {
               await this.runPreparation(
                 run,
                 admitted.attempt,
-                (signal) => prepareDirect(descriptor, signal),
+                (signal) =>
+                  prepareDirect(descriptor, signal, () => {
+                    if (!signal.aborted && !run.executionAdmitted) run.directProgressAt = this.now();
+                  }),
                 () =>
                   this.recordPreparationFailure(attemptId, descriptorDigest, {
                     stage: "source_import",
@@ -931,6 +944,8 @@ export class ResidentReviewAgent {
         // This ACK records execution admission, not the start of a model child.
         // Git heartbeats during preparation must never substitute for it.
         run.executionAdmitted = true;
+        delete run.directProgressAt;
+        delete run.directGrantOrigin;
         this.running.set(descriptor.attemptId, run);
         const checkLaunch = () => {
           const now = this.checkAuthorization(run);
@@ -1063,7 +1078,13 @@ export class ResidentReviewAgent {
           this.failPreparation(run, message.attemptId, message.descriptorDigest);
           return;
         }
-        run.authorizedUntil = this.now() + message.authorizationMs;
+        if (attempt.descriptor.sourceIdentity) {
+          // A delayed or replayed response must never restart a lease. Only
+          // the latest unconsumed supervised sample can extend authority.
+          if (message.supervisorSequence !== run.sequence || run.directGrantOrigin === undefined) return;
+          run.authorizedUntil = Math.max(run.authorizedUntil, run.directGrantOrigin + message.authorizationMs);
+          delete run.directGrantOrigin;
+        } else run.authorizedUntil = this.now() + message.authorizationMs;
         return;
       }
       case "cancel_unknown":
@@ -1387,10 +1408,12 @@ export class ResidentReviewAgent {
         run.abort.abort(new ExecutionAuthorizationExpired("Execution authorization expired"));
       }
       this.settlePreparation(attemptId, run);
+      if (run.abort.signal.aborted || (attempt.state !== "preparing" && attempt.state !== "running")) continue;
+      const directPreparation = attempt.descriptor.sourceIdentity && attempt.state === "preparing";
       if (
-        !run.abort.signal.aborted &&
-        (attempt.state === "preparing" || attempt.state === "running") &&
-        this.options.supervisorAlive?.(attemptId, attempt.descriptorDigest, this.options.agentIncarnation) === true
+        directPreparation
+          ? run.directProgressAt !== undefined
+          : this.options.supervisorAlive?.(attemptId, attempt.descriptorDigest, this.options.agentIncarnation) === true
       ) {
         const heartbeat: Extract<ReviewAgentMessage, { type: "heartbeat" }> = {
           version: 1,
@@ -1402,6 +1425,10 @@ export class ResidentReviewAgent {
           authorizationRemainingMs: remaining,
         };
         this.journal.heartbeat(heartbeat);
+        if (attempt.descriptor.sourceIdentity) {
+          run.directGrantOrigin = directPreparation ? run.directProgressAt! : this.now();
+          delete run.directProgressAt;
+        }
         this.broadcast(heartbeat);
       }
     }

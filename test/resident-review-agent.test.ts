@@ -443,6 +443,115 @@ test("direct recovery wire rejects an orphan spool collision before journaling a
   expect(recovered.resident["sourceSpool"].get(d.attemptId)).toBe(bytes.length);
 });
 
+test.each([
+  "stalled",
+  "progress",
+  "wrong-sequence",
+  "drain-margin",
+])("direct preparation renewal observes only fresh command progress: %s", async (mode) => {
+  let clock = 0;
+  const entered = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  let progress: (() => void) | undefined;
+  let preparation: AbortSignal | undefined;
+  const { resident, peer } = await fixture(
+    async () => {
+      throw new Error("unexpected launch");
+    },
+    {
+      now: () => clock,
+      capabilities: ["ready", "execution-clock-v1", "direct-source-v1"],
+      supervisorAlive: () => true,
+      prepareDirectSource: async (_descriptor, signal, onProgress) => {
+        progress = onProgress;
+        preparation = signal;
+        entered.resolve();
+        await finish.promise;
+      },
+    },
+  );
+  const base = directDescriptor("renew-" + mode);
+  const d = {
+    ...base,
+    deadlineMs: resident["projectedWall"]() + 900_000,
+    limits: { ...base.limits, authorizationMs: 300_000 },
+  };
+  const id = { attemptId: d.attemptId, descriptorDigest: reviewAttemptDescriptorDigest(d) };
+  const sync = async () => {
+    peer.send({ version: 1, type: "reconcile", attempts: [id] });
+    await peer.next("reconcile_ack");
+  };
+  try {
+    peer.send({ version: 1, type: "direct_prepare", descriptor: d, descriptorDigest: id.descriptorDigest });
+    await entered.promise;
+    clock = 204000;
+    resident.tick();
+    await sync();
+    expect(peer.received.some((m) => m.type === "heartbeat")).toBeFalse();
+    if (mode === "stalled") {
+      clock = 300000;
+      resident.tick();
+      expect(preparation?.aborted).toBeTrue();
+      return;
+    }
+    progress!();
+    resident.tick();
+    const hb = await peer.next("heartbeat");
+    const grant = {
+      version: 1 as const,
+      type: "authorize" as const,
+      ...id,
+      agentIncarnation: d.agentIncarnation,
+      authorizationMs: 300000,
+      supervisorSequence: hb.supervisorSequence,
+    };
+    clock = 215000;
+    if (mode === "wrong-sequence") {
+      peer.send({ ...grant, supervisorSequence: hb.supervisorSequence + 1 });
+      await sync();
+      clock = 300_000;
+      resident.tick();
+      expect(preparation?.aborted).toBeTrue();
+      return;
+    }
+    peer.send(grant);
+    await sync();
+    clock = 324000;
+    resident.tick();
+    await sync();
+    expect(preparation?.aborted).toBeFalse();
+    expect(peer.received.filter((m) => m.type === "heartbeat")).toHaveLength(1);
+    peer.send(grant);
+    await sync();
+    if (mode === "drain-margin") {
+      for (const at of [400_000, 600_000, 800_000]) {
+        clock = at;
+        progress!();
+        resident.tick();
+        const next = await peer.next("heartbeat");
+        peer.send({ ...grant, supervisorSequence: next.supervisorSequence });
+        await sync();
+      }
+      clock = 884_999;
+      resident.tick();
+      expect(preparation?.aborted).toBeFalse();
+      clock = 885_000;
+      resident.tick();
+      expect(preparation?.aborted).toBeTrue();
+      return;
+    }
+    clock = 503999;
+    resident.tick();
+    expect(preparation?.aborted).toBeFalse();
+    clock = 504000;
+    resident.tick();
+    expect(preparation?.aborted).toBeTrue();
+  } finally {
+    finish.resolve();
+    await resident.close();
+  }
+});
+
 test("direct wire joins preparation replays and launches only once after start", async () => {
   let releasePreparation!: () => void;
   let preparationEntered!: () => void;

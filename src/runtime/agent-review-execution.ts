@@ -66,7 +66,7 @@ export function createAgentReviewExecutor(options: {
   environment?: Readonly<Record<string, string | undefined>>;
 }): {
   execute: AgentReviewExecutor;
-  prepareDirectSource(descriptor: ReviewAttemptDescriptor, signal: AbortSignal): Promise<void>;
+  prepareDirectSource(descriptor: ReviewAttemptDescriptor, signal: AbortSignal, onProgress?: () => void): Promise<void>;
   discardPreparedSource(descriptor: ReviewAttemptDescriptor): Promise<void>;
   sourceInventory(descriptor: ReviewAttemptDescriptor, signal: AbortSignal): Promise<readonly string[]>;
   prepareSource(descriptor: ReviewAttemptDescriptor, bundlePath: string, signal: AbortSignal): Promise<void>;
@@ -173,7 +173,7 @@ export function createAgentReviewExecutor(options: {
     string,
     { descriptorDigest: string; evidence: Awaited<ReturnType<typeof acceptComputeSourceBundle>> }
   >();
-  const context = (descriptor: ReviewAttemptDescriptor, signal: AbortSignal) => {
+  const context = (descriptor: ReviewAttemptDescriptor, signal: AbortSignal, onProgress?: () => void) => {
     const descriptorDigest = reviewAttemptDescriptorDigest(descriptor);
     if (live.has(descriptor.attemptId) || discarding.has(descriptor.attemptId))
       throw new Error("Execution operation is still active");
@@ -237,11 +237,13 @@ export function createAgentReviewExecutor(options: {
       ledger.query("INSERT INTO controller_worktree_executions_v1 VALUES (?,?,'OPEN')").run(id, descriptor.attemptId);
       commandOwners.set(id, descriptor.attemptId);
       try {
-        return await supervised({
+        const result = await supervised({
           ...request,
           signal,
           executionCustody: { databasePath: ledgerPath, executionId: id },
         });
+        if (result.exitCode === 0 && !signal.aborted) onProgress?.();
+        return result;
       } catch (error) {
         if (error instanceof CommandNotStartedError)
           ledger.query("UPDATE controller_worktree_executions_v1 SET state='NOT_STARTED' WHERE id=?").run(id);
@@ -384,7 +386,7 @@ export function createAgentReviewExecutor(options: {
         discarding.delete(attemptId);
       }
     },
-    prepareDirectSource: async (descriptor, signal) => {
+    prepareDirectSource: async (descriptor, signal, onProgress) => {
       signal.throwIfAborted();
       const descriptorDigest = reviewAttemptDescriptorDigest(descriptor);
       const identity = descriptor.sourceIdentity;
@@ -392,7 +394,7 @@ export function createAgentReviewExecutor(options: {
       const home = environment.HOME;
       // The resident has released queued provenance. Install the exact native
       // owner before preflight can reject, without starting any command.
-      const { runner, git } = context(descriptor, signal);
+      const { runner, git } = context(descriptor, signal, onProgress);
       try {
         if (!identity || !approvedHost || identity.host !== approvedHost || !home?.startsWith("/"))
           throw new Error("Direct review source is not configured for this host");

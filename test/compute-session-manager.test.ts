@@ -6805,6 +6805,16 @@ test("direct controller binds source identity and starts exactly once after exac
     attemptId: input.attemptId,
     descriptorDigest: prepare.descriptorDigest,
   };
+  const heartbeat = {
+    ...ready,
+    type: "heartbeat" as const,
+    agentIncarnation: "incarnation",
+    supervisorSequence: 7,
+    authorizationRemainingMs: 96000,
+  };
+  transport.emitBatch([heartbeat, heartbeat]);
+  await until(() => transport.messages.some((m) => m.type === "authorize"));
+  expect(transport.messages.filter((m) => m.type === "authorize").map((m) => m.supervisorSequence)).toEqual([7]);
   transport.emit({ ...ready, descriptorDigest: "f".repeat(64) });
   transport.emit({ ...ready, attemptId: "stale-attempt" });
   await Bun.sleep(20);

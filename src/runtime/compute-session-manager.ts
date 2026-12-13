@@ -49,6 +49,7 @@ import {
   RemoteReviewPreparationError,
 } from "./remote-review-compute.js";
 import {
+  DIRECT_PREPARATION_DRAIN_MARGIN_MS,
   REVIEW_AGENT_MAX_ANALYSIS_BYTES,
   REVIEW_AGENT_MAX_AUTHORIZATION_MS,
   REVIEW_AGENT_MAX_PREPARATION_MS,
@@ -2233,6 +2234,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
             descriptorDigest: message.descriptorDigest,
             agentIncarnation: message.agentIncarnation,
             authorizationMs: REVIEW_AGENT_MAX_AUTHORIZATION_MS,
+            ...(task.descriptor.sourceIdentity ? { supervisorSequence: message.supervisorSequence } : {}),
           })
           .catch(() => {
             if (session.channel === channel)
@@ -2874,7 +2876,11 @@ export class ComputeSessionManager implements RemoteReviewCompute {
   }
   private validExecutionClock(task: Attempt, clock: ReviewExecutionClock | undefined): boolean {
     if (!clock) return task.input.executionTimeoutMs === undefined && task.executionClock === undefined;
-    if (clock.durationMs !== task.descriptor.limits.timeoutMs || clock.startedAtMs >= task.descriptor.deadlineMs)
+    const margin = task.descriptor.sourceIdentity ? DIRECT_PREPARATION_DRAIN_MARGIN_MS : 0;
+    if (
+      clock.durationMs !== task.descriptor.limits.timeoutMs ||
+      clock.startedAtMs >= task.descriptor.deadlineMs - margin
+    )
       return false;
     if (task.executionClock && task.executionClock.deadlineMs !== clock.deadlineMs) return false;
     const latestRemoteNow = task.clockBounds ? this.monotonicNow() + task.clockBounds.max : Date.now();
@@ -2932,7 +2938,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       session.channel !== channel ||
       this.sourceHeld(session.environment.id) ||
       task.settled ||
-      this.remainingMs(task) <= 0 ||
+      this.remainingMs(task) <= (task.descriptor.sourceIdentity ? DIRECT_PREPARATION_DRAIN_MARGIN_MS : 0) ||
       this.isCheckingRequeue(task.input.attemptId) ||
       !this.options.hasLiveClaim(task.input.jobId, task.input.attemptId)
     )
