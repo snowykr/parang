@@ -516,10 +516,12 @@ export class ResidentReviewAgent {
       for (const ready of this.preparationWaiters) ready();
     }
   }
-  private checkAuthorization(run: Running): void {
+  private checkAuthorization(run: Running): number {
     run.abort.signal.throwIfAborted();
-    if (this.now() >= Math.min(run.authorizedUntil, run.deadline))
+    const now = this.now();
+    if (now >= Math.min(run.authorizedUntil, run.deadline))
       throw new ExecutionAuthorizationExpired("Execution authorization expired");
+    return now;
   }
   private recordPreparationFailure(
     attemptId: string,
@@ -874,9 +876,9 @@ export class ResidentReviewAgent {
         run.executionAdmitted = true;
         this.running.set(descriptor.attemptId, run);
         const checkLaunch = () => {
-          this.checkAuthorization(run);
-          if (this.now() >= preparationDeadline)
-            throw new ExecutionAuthorizationExpired("Execution authorization expired");
+          const now = this.checkAuthorization(run);
+          if (now >= preparationDeadline) throw new ExecutionAuthorizationExpired("Execution authorization expired");
+          return now;
         };
         try {
           checkLaunch();
@@ -911,15 +913,10 @@ export class ResidentReviewAgent {
         run.promise = Promise.resolve()
           .then(async () => {
             try {
-              checkLaunch();
+              entryElapsed = checkLaunch() - admittedAt;
             } catch (error) {
               this.failPreparation(run, descriptor.attemptId, message.descriptorDigest);
               throw error;
-            }
-            try {
-              entryElapsed = this.now() - admittedAt;
-            } catch {
-              // Diagnostic sampling must not prevent executor invocation.
             }
             run.executorEntered = true;
             try {
