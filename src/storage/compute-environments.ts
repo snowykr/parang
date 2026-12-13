@@ -485,7 +485,9 @@ export class ComputeEnvironmentStore {
       if (endpointChanged && this.hasCustody(id)) throw new ComputeEnvironmentBusyError();
       if (endpointChanged)
         this.database.sqlite
-          .query("UPDATE compute_environment_observations SET peer_contact_at=NULL WHERE environment_id=?")
+          .query(
+            "UPDATE compute_environment_observations SET peer_contact_at=NULL,peer_target=NULL WHERE environment_id=?",
+          )
           .run(id);
       // Reservations retain the exact old connection/key snapshot for recovery.
       // A new revision cannot receive work until separately reconciled and ready.
@@ -598,7 +600,9 @@ export class ComputeEnvironmentStore {
       if (this.hasCustody(id) && keyChanged) throw new ComputeEnvironmentBusyError();
       if (keyChanged)
         this.database.sqlite
-          .query("UPDATE compute_environment_observations SET peer_contact_at=NULL WHERE environment_id=?")
+          .query(
+            "UPDATE compute_environment_observations SET peer_contact_at=NULL,peer_target=NULL WHERE environment_id=?",
+          )
           .run(id);
       this.database.sqlite
         .query("UPDATE compute_environments SET pinned_host_key_json=?,revision=revision+1,updated_at=? WHERE id=?")
@@ -606,29 +610,34 @@ export class ComputeEnvironmentStore {
       return this.get(id)!;
     });
   }
-  /** Record receipt only for the currently configured, authenticated transport identity. */
-  recordPeerContact(id: string, revision: number, configuration: ComputeEnvironmentConfiguration, at: string): boolean {
+  /** Bind the contact cache to the resolved target before any connection attempt. */
+  bindPeerTarget(id: string, revision: number, target: string): boolean {
+    return (
+      this.database.tryWithoutBusyWait(
+        () =>
+          this.database.sqlite
+            .query(`UPDATE compute_environment_observations SET
+        peer_contact_at=CASE WHEN peer_target IS ? THEN peer_contact_at ELSE NULL END, peer_target=?
+        WHERE environment_id=? AND EXISTS (SELECT 1 FROM compute_environments
+          WHERE id=? AND revision=? AND kind='ssh' AND removed_at IS NULL)`)
+            .run(target, target, id, id, revision).changes === 1,
+      ) ?? false
+    );
+  }
+  /** Best-effort, no-wait cache write; never extends readiness or expiry. */
+  recordPeerContact(id: string, revision: number, target: string, at: string): boolean {
     if (!Number.isFinite(Date.parse(at))) throw new ComputeEnvironmentValidationError("Invalid peer contact time");
-    return this.database.transaction(() => {
-      const row = this.row(id);
-      if (row === null || row.kind !== "ssh" || row.revision !== revision) return false;
-      const current: ComputeEnvironmentConfiguration = {
-        connection: row.connection_json === null ? null : (JSON.parse(row.connection_json) as SSHConnection),
-        pinnedHostKey:
-          row.pinned_host_key_json === null ? null : (JSON.parse(row.pinned_host_key_json) as PinnedHostKey),
-      };
-      if (
-        current.pinnedHostKey === null ||
-        computeEnvironmentConfigurationIdentity(current) !== computeEnvironmentConfigurationIdentity(configuration)
-      )
-        return false;
-      return (
-        this.database.sqlite
-          .query(`UPDATE compute_environment_observations SET peer_contact_at=?
-        WHERE environment_id=? AND (peer_contact_at IS NULL OR julianday(peer_contact_at)<=julianday(?))`)
-          .run(at, id, at).changes === 1
-      );
-    });
+    return (
+      this.database.tryWithoutBusyWait(
+        () =>
+          this.database.sqlite
+            .query(`UPDATE compute_environment_observations SET peer_contact_at=?
+        WHERE environment_id=? AND peer_target=? AND (peer_contact_at IS NULL OR julianday(peer_contact_at)<=julianday(?))
+        AND EXISTS (SELECT 1 FROM compute_environments WHERE id=? AND revision=? AND kind='ssh'
+          AND pinned_host_key_json IS NOT NULL AND removed_at IS NULL)`)
+            .run(at, id, target, at, id, revision).changes === 1,
+      ) ?? false
+    );
   }
   recordObservation(id: string, observation: ComputeEnvironmentObservation): boolean {
     text(observation.agentIncarnation, "agent incarnation", 255);

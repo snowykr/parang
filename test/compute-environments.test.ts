@@ -4,6 +4,7 @@ import { createHash, generateKeyPairSync } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { projectComputeEnvironment } from "../src/http/dashboard-environments.js";
 import {
   ComputeEnvironmentBusyError,
   type ComputeEnvironmentObservation,
@@ -128,10 +129,11 @@ async function withLegacy(saved: number | undefined, use: (path: string) => void
 test("SSH peer contact is independent of observations and fenced to the configured target", () => {
   withStore((store) => {
     let remote = readyRemote(store);
-    const original = { connection: remote.connection, pinnedHostKey: remote.pinnedHostKey };
+    const original = '["worker","user",22]';
     const first = "2026-01-01T00:00:01.000Z";
     const second = "2026-01-01T00:00:02.000Z";
     expect(remote.lastContact).toBeNull();
+    expect(store.bindPeerTarget(remote.id, remote.revision, original)).toBeTrue();
     expect(store.recordPeerContact(remote.id, remote.revision, original, first)).toBeTrue();
     expect(
       store.recordObservation(remote.id, observation(remote.revision, { status: "offline", ready: false })),
@@ -140,12 +142,50 @@ test("SSH peer contact is independent of observations and fenced to the configur
     expect(store.recordPeerContact(remote.id, remote.revision, original, second)).toBeTrue();
     expect(store.recordPeerContact(remote.id, remote.revision, original, first)).toBeFalse();
     remote = store.update(remote.id, remote.revision, { label: "Renamed" });
-    expect(remote.lastContact).toBe(second);
+    expect(projectComputeEnvironment(remote).lastContact).toBe(second);
+    expect(store.recordObservation(remote.id, observation(remote.revision))).toBeTrue();
+    expect(store.get(remote.id)!.onlineLanes).toBeGreaterThan(0);
     remote = store.update(remote.id, remote.revision, { connection: { host: "different" } });
-    expect(remote.lastContact).toBeNull();
+    expect(projectComputeEnvironment(remote).lastContact).toBeNull();
     expect(remote.availableLanes).toBe(0);
     expect(store.recordPeerContact(remote.id, remote.revision, original, second)).toBeFalse();
     expect(store.get(remote.id)!.lastContact).toBeNull();
+  });
+});
+
+test("contact cache writes do not wait for another SQLite writer", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "parang-contact-lock-"));
+  const path = join(directory, "state.sqlite");
+  const database = new ParangDatabase(path);
+  const locker = new Database(path);
+  try {
+    const store = new ComputeEnvironmentStore(database);
+    const remote = readyRemote(store);
+    expect(store.bindPeerTarget(remote.id, remote.revision, "target-a")).toBeTrue();
+    locker.exec("BEGIN IMMEDIATE");
+    const start = performance.now();
+    expect(store.recordPeerContact(remote.id, remote.revision, "target-a", "2026-01-01T00:00:01.000Z")).toBeFalse();
+    expect(store.bindPeerTarget(remote.id, remote.revision, "target-b")).toBeFalse();
+    expect(performance.now() - start).toBeLessThan(1000);
+    locker.exec("ROLLBACK");
+    expect(store.recordPeerContact(remote.id, remote.revision, "target-a", "2026-01-01T00:00:01.000Z")).toBeTrue();
+  } finally {
+    locker.close();
+    database.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("resolved alias changes invalidate contact while same-target retries preserve it", () => {
+  withStore((store) => {
+    const remote = readyRemote(store);
+    expect(store.bindPeerTarget(remote.id, remote.revision, "target-a")).toBeTrue();
+    expect(store.recordPeerContact(remote.id, remote.revision, "target-a", "2026-01-01T00:00:01.000Z")).toBeTrue();
+    expect(store.bindPeerTarget(remote.id, remote.revision, "target-a")).toBeTrue();
+    expect(store.get(remote.id)!.lastContact).toBe("2026-01-01T00:00:01.000Z");
+    expect(store.bindPeerTarget(remote.id, remote.revision, "target-b")).toBeTrue();
+    expect(store.get(remote.id)!.lastContact).toBeNull();
+    expect(store.recordPeerContact(remote.id, remote.revision, "target-a", "2026-01-01T00:00:02.000Z")).toBeFalse();
   });
 });
 

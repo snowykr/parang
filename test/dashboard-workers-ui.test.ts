@@ -1797,8 +1797,10 @@ test("worker contact follows the peer timestamp, not refreshed status", async ()
   expect(remote.textContent).not.toContain("Last contact:");
   await contact("2026-12-12T01:23:45.000Z", "ready");
   expect(remote.textContent).toContain("Last contact:");
+  const stamp = remote.querySelector('time[title="2026-12-12T01:23:45.000Z"]');
+  expect(stamp).not.toBeNull();
   await contact("2026-12-12T01:23:45.000Z", "offline");
-  expect(remote.textContent).toContain("Last contact:");
+  expect(remote.querySelector('time[title="2026-12-12T01:23:45.000Z"]')).toBe(stamp);
   await contact(null, "offline");
   expect(remote.textContent).not.toContain("Last contact:");
 });

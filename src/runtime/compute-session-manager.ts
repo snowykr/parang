@@ -175,6 +175,8 @@ interface Session {
   failures: number;
   nextConnect: number;
   lastReconcile: number;
+  peerContact?: { target: string; revision: number; at: string };
+  peerTargetBinding?: { target: string; revision: number };
   lastDrainInventoryClaim?: string;
   seenSequences: Map<string, number>;
   journalReconciled?: boolean;
@@ -427,6 +429,8 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           this.sessions.set(key, session);
         } else if (session.environment.revision !== environment.revision) {
           session.environment = environment;
+          if (session.peerTargetBinding) session.peerTargetBinding.revision = environment.revision;
+          if (session.peerContact) session.peerContact.revision = environment.revision;
         }
         const pending = this.pendingProbe(session);
         const sourceHeld = this.sourceHeld(environment.id);
@@ -447,6 +451,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           session.hello?.presets.includes(this.preset)
         )
           delete session.admissionIncompatibility;
+        this.flushPeerContact(session);
         // Refresh scheduling readiness without consuming an explicit journal probe.
         if (session.ready) this.options.store.recordObservation(environment.id, this.observation(session, "ready"));
         const capabilityProbe =
@@ -875,6 +880,24 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     if (this.options.store.completeProbe(session.environment.id, probe.generation, observation))
       delete session.capabilityProbe;
   }
+  private flushPeerContact(session: Session): void {
+    if (session.abort.signal.aborted || this.sessions.get(session.key) !== session) return;
+    const pending = session.peerContact;
+    try {
+      const binding = session.peerTargetBinding;
+      if (binding) {
+        if (!this.options.store.bindPeerTarget(session.environment.id, binding.revision, binding.target)) return;
+        delete session.peerTargetBinding;
+      }
+      if (
+        pending &&
+        this.options.store.recordPeerContact(session.environment.id, pending.revision, pending.target, pending.at)
+      )
+        delete session.peerContact;
+    } catch {
+      // Display cache failures must not interrupt the attachment.
+    }
+  }
   private async attach(session: Session, probeQuarantine: boolean, probeGeneration?: number): Promise<void> {
     const capabilityProbeGeneration =
       !session.admissionQuarantined && session.capabilityProbe?.generation === probeGeneration
@@ -889,6 +912,10 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       signal: session.abort.signal,
     });
     if (!canAttach()) return;
+    const target = JSON.stringify([endpoint.host, endpoint.user ?? null, endpoint.port ?? null]);
+    if (session.peerContact && session.peerContact.target !== target) delete session.peerContact;
+    session.peerTargetBinding = { target, revision: environment.revision };
+    this.flushPeerContact(session);
     if (environment.pinnedHostKey === null) {
       const candidates = await (this.options.discoverHostKeys ?? discoverComputeSshHostKeys)(endpoint, {
         signal: session.abort.signal,
@@ -991,42 +1018,26 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     let authenticatedHello: Hello | undefined;
     let sawHello = false;
     const helloPromise = channel.waitFor((message) => message.type === "hello", this.responseTimeoutMs);
-    channel.subscribe((message) => {
+    channel.subscribe((message, matchedWaiter) => {
       if (this.stopped || session.abort.signal.aborted || session.channel !== channel) return;
       if (message.type === "hello" && !sawHello) {
         sawHello = true;
         if (validHello(message)) authenticatedHello = message;
       }
-      const peerMessage =
-        message.type === "hello"
-          ? message === authenticatedHello
-          : authenticatedHello !== undefined &&
-            [
-              "source_inventory_ack",
-              "source_retry",
-              "source_ack",
-              "start_ack",
-              "cancel_ack",
-              "cancel_unknown_ack",
-              "heartbeat",
-              "progress",
-              "result",
-              "reconcile_ack",
-              "worktree_release_ack",
-            ].includes(message.type);
-      if (peerMessage) {
+      const receivedAt = new Date(Date.now()).toISOString();
+      let peerMessage = message.type === "hello" && message === authenticatedHello;
+      if (message.type !== "hello" && authenticatedHello !== undefined) {
         try {
-          this.options.store.recordPeerContact(
-            environment.id,
-            session.environment.revision,
-            environment,
-            new Date(Date.now()).toISOString(),
-          );
+          peerMessage = this.isPeerMessage(session, message, authenticatedHello, matchedWaiter);
         } catch {
-          // Display-only contact must not turn a storage failure into a shared channel disconnect.
+          // Failure to inspect display evidence must not affect protocol processing.
         }
       }
       this.receive(session, message);
+      if (peerMessage) {
+        session.peerContact = { target, revision: session.environment.revision, at: receivedAt };
+        queueMicrotask(() => this.flushPeerContact(session));
+      }
     });
     void channel.closed.then((error) => {
       if (session.channel === channel)
@@ -1049,6 +1060,86 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     this.observe(session, "reconciling", "Reconciling authenticated agent journal");
     await this.reconcile(session, probeQuarantine, capabilityProbeGeneration);
     if (session.channel === channel) session.failures = 0;
+  }
+  private isPeerMessage(session: Session, message: ReviewAgentMessage, hello: Hello, matchedWaiter: boolean): boolean {
+    if (message.type === "reconcile_ack") {
+      if (!matchedWaiter) return false;
+      return message.attempts.every((entry) =>
+        [entry.drainReceipt, entry.admissionReceipt].every(
+          (receipt) =>
+            receipt === undefined ||
+            (receipt.environmentId === session.environment.id &&
+              receipt.agentId === hello.agentId &&
+              receipt.agentIncarnation === hello.agentIncarnation &&
+              receipt.attemptId === entry.attemptId &&
+              receipt.descriptorDigest === entry.descriptorDigest),
+        ),
+      );
+    }
+    if (
+      ![
+        "source_inventory_ack",
+        "source_retry",
+        "source_ack",
+        "start_ack",
+        "cancel_ack",
+        "cancel_unknown_ack",
+        "heartbeat",
+        "progress",
+        "result",
+        "worktree_custody",
+        "worktree_release_ack",
+      ].includes(message.type) ||
+      !("attemptId" in message)
+    )
+      return false;
+    const reservation = this.options.store
+      .listReservations(session.environment.id)
+      .find(
+        (row) =>
+          this.key(row.environmentId, row.configuration) === session.key &&
+          row.claimToken === message.attemptId &&
+          row.descriptorDigest === message.descriptorDigest &&
+          row.agentId === hello.agentId &&
+          row.agentIncarnation === hello.agentIncarnation,
+      );
+    if (!reservation) return false;
+    if ("environmentId" in message && message.environmentId !== session.environment.id) return false;
+    if ("agentIncarnation" in message && message.agentIncarnation !== hello.agentIncarnation) return false;
+    if ("agentId" in message && message.agentId !== hello.agentId) return false;
+    if (
+      "drainReceipt" in message &&
+      message.drainReceipt &&
+      (message.drainReceipt.environmentId !== session.environment.id ||
+        message.drainReceipt.agentId !== hello.agentId ||
+        message.drainReceipt.agentIncarnation !== hello.agentIncarnation ||
+        message.drainReceipt.attemptId !== message.attemptId ||
+        message.drainReceipt.descriptorDigest !== message.descriptorDigest)
+    )
+      return false;
+    if (
+      message.type === "source_inventory_ack" ||
+      message.type === "source_retry" ||
+      message.type === "source_ack" ||
+      message.type === "cancel_unknown_ack"
+    ) {
+      if (!matchedWaiter) return false;
+    }
+    if (message.type === "worktree_release_ack")
+      return (
+        this.options.custody
+          ?.listHeld()
+          .some(
+            (row) =>
+              row.environmentId === message.environmentId &&
+              row.attemptId === message.attemptId &&
+              row.descriptorDigest === message.descriptorDigest &&
+              row.markerDigest === message.markerDigest &&
+              row.releaseRequestId === message.requestId &&
+              row.state === "RELEASE_REQUESTED",
+          ) ?? false
+      );
+    return true;
   }
   private reservations(session: Session, includeReleased = false): readonly ComputeReservation[] {
     return this.options.store
@@ -1503,16 +1594,14 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       agentId: reservation.agentId,
       agentIncarnation: reservation.agentIncarnation,
     };
-    const response = channel.waitFor(
-      (message) =>
-        message.type === "cancel_unknown_ack" &&
-        message.attemptId === identity.attemptId &&
-        message.descriptorDigest === identity.descriptorDigest &&
-        message.environmentId === identity.environmentId &&
-        message.agentId === identity.agentId &&
-        message.agentIncarnation === identity.agentIncarnation,
-      this.responseTimeoutMs,
-    );
+    const matchesContact = (message: ReviewAgentMessage) =>
+      message.type === "cancel_unknown_ack" &&
+      message.attemptId === identity.attemptId &&
+      message.descriptorDigest === identity.descriptorDigest &&
+      message.environmentId === identity.environmentId &&
+      message.agentId === identity.agentId &&
+      message.agentIncarnation === identity.agentIncarnation;
+    const response = channel.waitFor(matchesContact, this.responseTimeoutMs);
     const [, message] = await Promise.all([
       channel.send({
         version: 1,
@@ -2258,13 +2347,11 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       if (!this.hasDispatchAuthority(session, channel, task)) return;
       const identity = { version: 1 as const, attemptId: task.input.attemptId, descriptorDigest: task.digest };
       this.tracePhase(session, task, "inventory");
-      const inventoryResponse = channel.waitFor(
-        (message) =>
-          message.type === "source_inventory_ack" &&
-          message.attemptId === identity.attemptId &&
-          message.descriptorDigest === identity.descriptorDigest,
-        this.responseTimeoutMs,
-      );
+      const matchesInventory = (message: ReviewAgentMessage) =>
+        message.type === "source_inventory_ack" &&
+        message.attemptId === identity.attemptId &&
+        message.descriptorDigest === identity.descriptorDigest;
+      const inventoryResponse = channel.waitFor(matchesInventory, this.responseTimeoutMs);
       const [, inventory] = await Promise.all([
         channel.send({
           version: 1,
@@ -2351,13 +2438,11 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         }
         if (!this.hasDispatchAuthority(session, channel, task)) return;
         this.tracePhase(session, task, "source_ack");
-        const acceptance = channel.waitFor(
-          (message) =>
-            (message.type === "source_retry" || (message.type === "source_ack" && message.sha256 === sha256)) &&
-            message.attemptId === identity.attemptId &&
-            message.descriptorDigest === identity.descriptorDigest,
-          this.responseTimeoutMs,
-        );
+        const matchesAcceptance = (message: ReviewAgentMessage) =>
+          (message.type === "source_retry" || (message.type === "source_ack" && message.sha256 === sha256)) &&
+          message.attemptId === identity.attemptId &&
+          message.descriptorDigest === identity.descriptorDigest;
+        const acceptance = channel.waitFor(matchesAcceptance, this.responseTimeoutMs);
         const [, accepted] = await Promise.all([channel.send({ ...identity, type: "source_end" }), acceptance]);
         if (accepted.type === "source_ack") break;
         if (transfer === 1) throw new Error("Cold source graph acceptance failed");

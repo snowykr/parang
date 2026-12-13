@@ -4548,7 +4548,10 @@ BEGIN SELECT RAISE(ABORT, 'invalid local result handoff transition'); END;
   },
   {
     version: 117,
-    sql: `ALTER TABLE compute_environment_observations ADD COLUMN peer_contact_at TEXT;`,
+    sql: `
+ALTER TABLE compute_environment_observations ADD COLUMN peer_contact_at TEXT;
+ALTER TABLE compute_environment_observations ADD COLUMN peer_target TEXT;
+`,
   },
 ];
 /*

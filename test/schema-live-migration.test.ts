@@ -302,10 +302,10 @@ test("v116 observations retain their heartbeat without inventing SSH contact", (
       expect(
         current.sqlite
           .query(
-            "SELECT heartbeat_at,peer_contact_at FROM compute_environment_observations WHERE environment_id='remote'",
+            "SELECT heartbeat_at,peer_contact_at,peer_target FROM compute_environment_observations WHERE environment_id='remote'",
           )
           .get(),
-      ).toEqual({ heartbeat_at: timestamp, peer_contact_at: null });
+      ).toEqual({ heartbeat_at: timestamp, peer_contact_at: null, peer_target: null });
       expect(current.sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
     });
   } finally {
