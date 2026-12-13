@@ -7013,6 +7013,156 @@ test("direct controller reconnects before readiness then recovers a lost start A
   expect(sent.some((m) => m.type.startsWith("source_") || m.type === "start")).toBeFalse();
 });
 
+for (const refused of ["direct_prepare", "direct_start"] as const) {
+  test(`direct capacity refusal after ${refused} retries the fenced attempt only on ordinary reconciliation`, async () => {
+    const admitted: number[] = [];
+    let prepares = 0;
+    let starts = 0;
+    let busy = false;
+    const f = fixture({
+      hello: { ...hello, capabilities: [...hello.capabilities, "direct-source-v1"] },
+      options: { livenessTimeoutMs: 1_000, responseTimeoutMs: 2_000 },
+      onMessage: (message, transport) => {
+        if (message.type === "reconcile") {
+          transport.emit({
+            version: 1,
+            type: "reconcile_ack",
+            attempts: message.attempts.map((attempt) => ({
+              ...attempt,
+              state: refused === "direct_prepare" ? ("unknown" as const) : ("preparing" as const),
+              resultDigest: null,
+            })),
+          });
+        }
+        if (message.type === "direct_prepare") {
+          prepares++;
+          if (refused === "direct_prepare" && prepares === 1) {
+            busy = true;
+            transport.emit({
+              version: 1,
+              type: "direct_busy",
+              attemptId: message.descriptor.attemptId,
+              descriptorDigest: message.descriptorDigest,
+            });
+          } else {
+            transport.emit({
+              version: 1,
+              type: "direct_ready",
+              attemptId: message.descriptor.attemptId,
+              descriptorDigest: message.descriptorDigest,
+            });
+          }
+        }
+        if (message.type === "direct_start") {
+          starts++;
+          if (refused === "direct_start" && starts === 1) {
+            busy = true;
+            transport.emit({
+              version: 1,
+              type: "direct_busy",
+              attemptId: message.descriptor.attemptId,
+              descriptorDigest: message.descriptorDigest,
+            });
+          } else {
+            const startedAtMs = Date.now();
+            transport.emit({
+              version: 1,
+              type: "start_ack",
+              attemptId: message.descriptor.attemptId,
+              descriptorDigest: message.descriptorDigest,
+              state: "running",
+              executionClock: { startedAtMs, durationMs: 60_000, deadlineMs: startedAtMs + 60_000 },
+            });
+            transport.emit({
+              version: 1,
+              type: "result",
+              attemptId: message.descriptor.attemptId,
+              descriptorDigest: message.descriptorDigest,
+              agentIncarnation: "incarnation",
+              result,
+              resultDigest: reviewAgentResultDigest(result),
+            });
+          }
+        }
+      },
+    });
+    const input = computeInput(await evidence());
+    await f.manager.poll();
+    await until(() => f.registry.environment.status === "ready");
+    f.registry.reserve();
+    const completion = f.manager.execute({
+      ...input,
+      repositoryNodeId: "R_123",
+      executionTimeoutMs: 60_000,
+      onExecutionAdmitted: (remaining) => admitted.push(remaining),
+    });
+    let settled = false;
+    void completion.then(
+      () => {
+        settled = true;
+      },
+      () => {
+        settled = true;
+      },
+    );
+    const transport = f.transports[0]!;
+    await until(() => busy);
+    await Bun.sleep(20);
+    const prepare = transport.messages.find((message) => message.type === "direct_prepare");
+    if (!prepare || prepare.type !== "direct_prepare") throw new Error("Missing direct preparation");
+    const reservation = { ...f.registry.reservations[0]! };
+    expect(reservation.state).toBe("DISPATCHING");
+    expect(reservation.descriptorDigest).toBe(prepare.descriptorDigest);
+    expect(admitted).toEqual([]);
+    expect(settled).toBeFalse();
+    expect(retainedAttemptCount(f.manager)).toBe(1);
+    const reconciles = transport.messages.filter((message) => message.type === "reconcile").length;
+    await f.manager.poll();
+    await Bun.sleep(20);
+    expect(transport.messages.filter((message) => message.type === "reconcile")).toHaveLength(reconciles);
+    expect(prepares).toBe(1);
+    expect(starts).toBe(refused === "direct_start" ? 1 : 0);
+    expect(f.registry.reservations[0]).toEqual(reservation);
+    expect(settled).toBeFalse();
+    expect(admitted).toEqual([]);
+    expect(f.registry.environment.status).toBe("ready");
+    expect(f.transports).toHaveLength(1);
+    expect(transport.ended).toBeFalse();
+
+    // The fixture's ordinary reconcile cadence is half its liveness timeout.
+    await Bun.sleep(520);
+    await f.manager.poll();
+    const outcome = await completion;
+    expect(outcome.kind).toBe("analysis_completed");
+    const reconcileMessages = transport.messages.filter((message) => message.type === "reconcile");
+    expect(reconcileMessages).toHaveLength(reconciles + 1);
+    expect(reconcileMessages.at(-1)?.attempts).toEqual([
+      { attemptId: input.attemptId, descriptorDigest: prepare.descriptorDigest },
+    ]);
+    expect(transport.messages.filter((message) => message.type === "direct_prepare")).toEqual([prepare, prepare]);
+    expect(transport.messages.filter((message) => message.type === "direct_start")).toEqual(
+      Array(refused === "direct_start" ? 2 : 1).fill({ ...prepare, type: "direct_start" }),
+    );
+    expect(
+      transport.messages
+        .filter((message) => message.type === "direct_prepare" || message.type === "direct_start")
+        .map((message) => message.type),
+    ).toEqual(
+      refused === "direct_prepare"
+        ? ["direct_prepare", "direct_prepare", "direct_start"]
+        : ["direct_prepare", "direct_start", "direct_prepare", "direct_start"],
+    );
+    expect(admitted).toHaveLength(1);
+    expect(admitted[0]).toBeGreaterThan(0);
+    expect(f.transports).toHaveLength(1);
+    expect(transport.ended).toBeFalse();
+    expect(f.registry.negatives.size).toBe(0);
+    expect(
+      transport.messages.some((message) => message.type.startsWith("source_") || message.type === "start"),
+    ).toBeFalse();
+  });
+}
+
 test("direct controller ignores readiness after cancellation", async () => {
   const f = fixture({
     hello: { ...hello, capabilities: [...hello.capabilities, "direct-source-v1"] },

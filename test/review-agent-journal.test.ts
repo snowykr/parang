@@ -82,6 +82,96 @@ function expectCode(operation: () => unknown, code: ReviewAgentJournalError["cod
 }
 const drain = { waitpidEchild: true, outputEof: true } as const;
 
+function directAttempt(attemptId: string, repositoryNodeId = "R_A", environmentId = "ssh-1"): ReviewAttemptDescriptor {
+  const d = descriptor(attemptId, environmentId);
+  return {
+    ...d,
+    sourceIdentity: {
+      host: "github.example",
+      owner: "acme",
+      name: "widgets",
+      repositoryNodeId,
+      pullRequestNumber: 23,
+      headSha: d.headSha,
+      baseSha: d.baseSha,
+    },
+  };
+}
+
+test("direct permits survive cancellation and reopen, bounded by host and stable repository", () => {
+  const f = fixture();
+  const other = new ReviewAgentJournal(f.path);
+  try {
+    const a = directAttempt("a"),
+      b = directAttempt("b"),
+      c = directAttempt("c");
+    const digest = reviewAttemptDescriptorDigest(a);
+    expectCode(() => f.journal.prepare(a, 0, "worker"), "capacity");
+    f.journal.prepare(a, 1, "worker");
+    other.prepare(b, 1, "worker");
+    expect(f.journal.prepare(a, 1, "worker").replayed).toBeTrue();
+    expectCode(() => other.prepare(c, 1, "worker"), "capacity");
+    f.journal.cancel(a.attemptId, digest);
+    const reopened = new ReviewAgentJournal(f.path);
+    try {
+      expectCode(() => reopened.prepare(c, 1, "worker"), "capacity");
+      reopened.prepare(directAttempt("d", "R_B"), 1, "worker");
+      reopened.prepare(directAttempt("e", "R_B", "ssh-2"), 1, "worker");
+      expectCode(() => reopened.prepare(directAttempt("f", "R_C", "ssh-2"), 1, "worker"), "capacity");
+      expect(reopened.get("f")).toBeNull();
+      f.journal.markDrained(a.attemptId, digest, { notStarted: true });
+      expect(reopened.prepare(c, 1, "worker").replayed).toBeFalse();
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    other.close();
+    f.cleanup();
+  }
+});
+
+test("direct permits promote under the journal lock only when an execution lane is free", () => {
+  const f = fixture();
+  const other = new ReviewAgentJournal(f.path);
+  const a = directAttempt("running"),
+    b = directAttempt("waiting"),
+    c = directAttempt("future");
+  const digest = reviewAttemptDescriptorDigest(a);
+  try {
+    expectCode(() => f.journal.start(a, 1, 1, "worker"), "state");
+    f.journal.prepare(a, 1, "worker");
+    other.prepare(b, 1, "worker");
+    for (const d of [a, b]) f.journal.enterPreparation(d.attemptId, reviewAttemptDescriptorDigest(d), "worker");
+    expectCode(() => other.start(b, 0, 1, "worker"), "capacity");
+    f.journal.start(a, 1, 2, "worker");
+    expect(other.prepare(c, 1, "worker").replayed).toBeFalse();
+    let samples = 0;
+    const start = () =>
+      other.start(
+        b,
+        1,
+        () => {
+          samples++;
+          return 10;
+        },
+        "worker",
+      );
+    expectCode(start, "capacity");
+    expect(samples).toBe(0);
+    expect(other.executionClock(b.attemptId, reviewAttemptDescriptorDigest(b))).toBeNull();
+    expectCode(() => other.start(descriptor("legacy"), 1, 3, "worker"), "capacity");
+    f.journal.cancel(a.attemptId, digest);
+    expectCode(start, "capacity");
+    f.journal.markDrained(a.attemptId, digest, drain);
+    expect(start().replayed).toBeFalse();
+    expect(start().replayed).toBeTrue();
+    expect(samples).toBe(1);
+  } finally {
+    other.close();
+    f.cleanup();
+  }
+});
+
 test("execution clocks record only first admission and survive replay, skew, closure and reopen", () => {
   const f = fixture();
   const prepared = descriptor("prepared");

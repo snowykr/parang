@@ -6,11 +6,13 @@ import { dirname, isAbsolute, join, parse, resolve } from "node:path";
 import type { AgentReviewExecutor } from "./agent-review-execution.js";
 import { AgentWorktreeCustody } from "./agent-worktree-custody.js";
 import {
+  DIRECT_HOST_PREPARATIONS,
   ExecutionAuthorizationExpired,
   OperatorRequeueAbort,
   type ReviewAgentAttempt,
   type ReviewAgentDrainProof,
   ReviewAgentJournal,
+  ReviewAgentJournalError,
   type ReviewAgentPreparationFailure,
 } from "./review-agent-journal.js";
 import {
@@ -505,7 +507,8 @@ export class ResidentReviewAgent {
   ): Promise<T> {
     const signal = run.abort.signal;
     // Limit expensive Git import and inventory work independently of review lanes.
-    while (this.activePreparations >= 2) {
+    const preparationLimit = attempt.descriptor.sourceIdentity ? DIRECT_HOST_PREPARATIONS : 2;
+    while (this.activePreparations >= preparationLimit) {
       signal.throwIfAborted();
       await new Promise<void>((resolve) => {
         const ready = () => {
@@ -603,7 +606,19 @@ export class ResidentReviewAgent {
         const { attemptId } = descriptor;
         const { descriptorDigest } = message;
         const inventory = this.options.sourceInventory;
-        const admitted = this.journal.prepare(descriptor, this.options.laneLimit, this.options.agentId);
+        let admitted: ReturnType<ReviewAgentJournal["prepare"]>;
+        try {
+          admitted = this.journal.prepare(descriptor, this.options.laneLimit, this.options.agentId);
+        } catch (error) {
+          if (
+            !direct ||
+            !(error instanceof ReviewAgentJournalError) ||
+            !["capacity", "spool_capacity", "spool_expired"].includes(error.code)
+          )
+            throw error;
+          this.send(socket, { version: 1, type: "direct_busy", attemptId, descriptorDigest });
+          return;
+        }
         let run = this.running.get(attemptId);
         if (!admitted.replayed) {
           run = this.newRun(descriptor);
@@ -931,6 +946,20 @@ export class ResidentReviewAgent {
           )
             throw new Error("Attempt execution admission is closed");
         } catch (error) {
+          if (
+            message.type === "direct_start" &&
+            error instanceof ReviewAgentJournalError &&
+            error.code === "capacity"
+          ) {
+            // The immutable snapshot and permit remain with the original owner.
+            this.send(socket, {
+              version: 1,
+              type: "direct_busy",
+              attemptId: descriptor.attemptId,
+              descriptorDigest: message.descriptorDigest,
+            });
+            return;
+          }
           if (!(error instanceof ExecutionAuthorizationExpired)) throw error;
           this.running.set(descriptor.attemptId, run);
           this.failPreparation(run, descriptor.attemptId, message.descriptorDigest);

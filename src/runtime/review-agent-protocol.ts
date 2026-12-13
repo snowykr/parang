@@ -169,6 +169,7 @@ export type ReviewAgentMessage =
   | Versioned<{ type: "direct_prepare"; descriptor: ReviewAttemptDescriptor; descriptorDigest: string }>
   | Versioned<{ type: "direct_start"; descriptor: ReviewAttemptDescriptor; descriptorDigest: string }>
   | Versioned<AttemptIdentity & { type: "direct_ready" }>
+  | Versioned<AttemptIdentity & { type: "direct_busy" }>
   | Versioned<{ type: "source_inventory"; descriptor: ReviewAttemptDescriptor; descriptorDigest: string }>
   | Versioned<
       AttemptIdentity & {
@@ -526,6 +527,7 @@ export function parseReviewAgentMessage(value: unknown): ReviewAgentMessage {
         fail("Invalid direct source descriptor");
       break;
     }
+    case "direct_busy":
     case "direct_ready":
       scoped([]);
       break;

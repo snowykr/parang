@@ -2044,11 +2044,12 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           row.descriptorDigest === message.descriptorDigest,
       );
     if (!reservation || !session.hello) return;
-    if (message.type === "direct_ready") {
+    if (message.type === "direct_ready" || message.type === "direct_busy") {
       const task = this.attempts.get(message.attemptId);
       if (
         !task?.descriptor.sourceIdentity ||
-        task.awaitingDirectReady !== channel ||
+        (message.type === "direct_ready" && task.awaitingDirectReady !== channel) ||
+        task.executionClock !== undefined ||
         task.dispatching !== channel ||
         task.digest !== message.descriptorDigest ||
         !session.hello.capabilities.includes("direct-source-v1") ||
@@ -2057,8 +2058,15 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         !this.hasDispatchAuthority(session, channel, task)
       )
         return;
-      // Consume readiness synchronously. A duplicate or an old attachment cannot launch again.
       delete task.awaitingDirectReady;
+      if (message.type === "direct_busy") {
+        // Backpressure is neither a negative result nor drain proof. Only the
+        // next normal journal reconciliation can retry this fenced descriptor.
+        delete task.dispatching;
+        contact?.();
+        return;
+      }
+      // Consume readiness synchronously. A duplicate or an old attachment cannot launch again.
       this.tracePhase(session, task, "start_ack");
       contact?.();
       const signal = AbortSignal.any([task.input.signal, task.abort.signal, session.abort.signal]);

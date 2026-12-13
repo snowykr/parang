@@ -18,6 +18,8 @@ import {
   reviewAttemptDescriptorDigest,
 } from "./review-agent-protocol.js";
 
+export const DIRECT_HOST_PREPARATIONS = 4;
+const DIRECT_REPOSITORY_PREPARATIONS = 2;
 export const REVIEW_AGENT_MAX_SPOOL_BYTES = 64 * 1_048_576;
 export const REVIEW_AGENT_RESULT_RETENTION_MS = 7 * 24 * 60 * 60_000;
 const applicationId = 0x50524147; // PRAG: never open a controller database as an agent journal.
@@ -450,6 +452,30 @@ export class ReviewAgentJournal {
   ): { replayed: boolean; attempt: ReviewAgentAttempt } {
     return this.admit(descriptor, limit, now, undefined, agentId);
   }
+  // The clock-preparation marker survives cancellation and restart. Only
+  // admission consumes it; drain releases custody even for a never-started run.
+  private requireDirectPermit(source: NonNullable<ReviewAttemptDescriptor["sourceIdentity"]>, limit: number): void {
+    const usage = this.sqlite
+      .query<{ total: number; same_repository: number }, [string, string]>(`SELECT count(*) total,
+      count(*) FILTER(WHERE json_extract(a.descriptor_json,'$.sourceIdentity.host')=? AND
+        json_extract(a.descriptor_json,'$.sourceIdentity.repositoryNodeId')=?) same_repository
+      FROM agent_attempts a JOIN agent_execution_clock_preparations p USING(attempt_id)
+      WHERE a.state!='drained' AND json_type(a.descriptor_json,'$.sourceIdentity')='object'`)
+      .get(source.host, source.repositoryNodeId)!;
+    if (!limit || usage.total >= DIRECT_HOST_PREPARATIONS || usage.same_repository >= DIRECT_REPOSITORY_PREPARATIONS)
+      throw new ReviewAgentJournalError("capacity", "Direct preparation capacity exhausted");
+  }
+  private requireExecutionLane(environmentId: string, limit: number): void {
+    // Old and ambiguous owners must keep occupying a lane. A direct permit is
+    // the sole exception, including while its native preparation drains.
+    const occupied = this.sqlite
+      .query<{ n: number }, [string]>(`SELECT count(*) n FROM agent_attempts a
+      WHERE environment_id=? AND state!='drained' AND NOT EXISTS (
+        SELECT 1 FROM agent_execution_clock_preparations p WHERE p.attempt_id=a.attempt_id
+        AND json_type(a.descriptor_json,'$.sourceIdentity')='object')`)
+      .get(environmentId)!.n;
+    if (occupied >= limit) throw new ReviewAgentJournalError("capacity", "Agent environment has no free lane");
+  }
   private admit(
     descriptor: ReviewAttemptDescriptor,
     limit: number,
@@ -478,6 +504,15 @@ export class ReviewAgentJournal {
             (decision.decision !== "open" || (startAgentId !== undefined && decision.agent_id !== startAgentId))
           )
             throw new ReviewAgentJournalError("state", "Execution admission is closed or has a different owner");
+          if (descriptor.sourceIdentity) {
+            if (
+              !decision ||
+              decision.agent_id !== startAgentId ||
+              this.sqlite.query("SELECT 1 FROM agent_queued_preparations WHERE attempt_id=?").get(descriptor.attemptId)
+            )
+              throw new ReviewAgentJournalError("state", "Direct preparation has not entered its owner");
+            this.requireExecutionLane(descriptor.environmentId, limit);
+          }
           const admittedAt = typeof now === "function" ? now() : now;
           timestamp(admittedAt);
           if (decision)
@@ -497,6 +532,8 @@ export class ReviewAgentJournal {
         }
         return { replayed: true, attempt: this.snapshot(existing) };
       }
+      if (descriptor.sourceIdentity && state === "running")
+        throw new ReviewAgentJournalError("state", "Direct start requires its original preparation");
       const admittedAt = typeof now === "function" ? now() : now;
       timestamp(admittedAt);
       // Never evict an unacknowledged payload to make room or because time elapsed.
@@ -526,12 +563,8 @@ export class ReviewAgentJournal {
           "INSERT INTO agent_environments(environment_id,lane_limit) VALUES (?,?) ON CONFLICT(environment_id) DO UPDATE SET lane_limit=excluded.lane_limit",
         )
         .run(descriptor.environmentId, limit);
-      const occupied = this.sqlite
-        .query<{ n: number }, [string]>(
-          "SELECT count(*) AS n FROM agent_attempts WHERE environment_id = ? AND state != 'drained'",
-        )
-        .get(descriptor.environmentId)!.n;
-      if (occupied >= limit) throw new ReviewAgentJournalError("capacity", "Agent environment has no free lane");
+      if (descriptor.sourceIdentity) this.requireDirectPermit(descriptor.sourceIdentity, limit);
+      else this.requireExecutionLane(descriptor.environmentId, limit);
       this.sqlite
         .query(
           "INSERT INTO agent_attempts(attempt_id,environment_id,descriptor_json,descriptor_digest,state) VALUES (?,?,?,?,?)",

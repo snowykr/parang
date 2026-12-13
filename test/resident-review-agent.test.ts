@@ -809,6 +809,134 @@ test("direct wire joins preparation replays and launches only once after start",
   }
 });
 
+test("direct capacity bounds prepared snapshots independently of the execution lane", async () => {
+  let releaseExecution!: () => void;
+  const execution = new Promise<void>((resolve) => {
+    releaseExecution = resolve;
+  });
+  const preparations: string[] = [];
+  const executions: string[] = [];
+  const attempts = ["capacity-first", "capacity-second", "capacity-third"].map(directDescriptor);
+  const identities = attempts.map((d) => ({
+    attemptId: d.attemptId,
+    descriptorDigest: reviewAttemptDescriptorDigest(d),
+  }));
+  const f = await fixture(
+    async ({ descriptor: actual }) => {
+      executions.push(actual.attemptId);
+      await execution;
+      return { result: failedResult, drainProof: { notStarted: true } };
+    },
+    {
+      laneLimit: 1,
+      capabilities: ["ready", "execution-clock-v1", "direct-source-v1"],
+      prepareDirectSource: async (actual) => {
+        preparations.push(actual.attemptId);
+      },
+    },
+  );
+  const prepare = (index: number) =>
+    f.peer.send({
+      version: 1,
+      type: "direct_prepare",
+      descriptor: attempts[index]!,
+      descriptorDigest: identities[index]!.descriptorDigest,
+    });
+  try {
+    for (const index of [0, 1]) {
+      prepare(index);
+      expect(await f.peer.next("direct_ready")).toEqual({ version: 1, type: "direct_ready", ...identities[index]! });
+    }
+    expect(executions).toEqual([]);
+    prepare(2);
+    expect(await f.peer.next("direct_busy")).toEqual({ version: 1, type: "direct_busy", ...identities[2]! });
+    expect(f.peer.socket.destroyed).toBe(false);
+    expect(preparations).toEqual([attempts[0]!.attemptId, attempts[1]!.attemptId]);
+
+    f.peer.send({
+      version: 1,
+      type: "direct_start",
+      descriptor: attempts[0]!,
+      descriptorDigest: identities[0]!.descriptorDigest,
+    });
+    expect(await f.peer.next("start_ack")).toMatchObject({ ...identities[0], state: "running" });
+    prepare(2);
+    expect(await f.peer.next("direct_ready")).toEqual({ version: 1, type: "direct_ready", ...identities[2]! });
+    expect(preparations).toEqual(attempts.map((d) => d.attemptId));
+    expect(executions).toEqual([attempts[0]!.attemptId]);
+  } finally {
+    releaseExecution();
+  }
+});
+
+test("direct capacity busy start retains the prepared attempt for exactly-once replay after drain", async () => {
+  let releaseFirst!: () => void;
+  let releaseSecond!: () => void;
+  const firstExecution = new Promise<void>((resolve) => {
+    releaseFirst = resolve;
+  });
+  const secondExecution = new Promise<void>((resolve) => {
+    releaseSecond = resolve;
+  });
+  const attempts = ["capacity-running", "capacity-waiting"].map(directDescriptor);
+  const identities = attempts.map((d) => ({
+    attemptId: d.attemptId,
+    descriptorDigest: reviewAttemptDescriptorDigest(d),
+  }));
+  const signals = new Map<string, AbortSignal>();
+  const executions: string[] = [];
+  const f = await fixture(
+    async ({ descriptor: actual }) => {
+      executions.push(actual.attemptId);
+      await (actual.attemptId === attempts[0]!.attemptId ? firstExecution : secondExecution);
+      return { result: failedResult, drainProof: { notStarted: true } };
+    },
+    {
+      laneLimit: 1,
+      capabilities: ["ready", "execution-clock-v1", "direct-source-v1"],
+      prepareDirectSource: async (actual, signal) => {
+        signals.set(actual.attemptId, signal);
+      },
+    },
+  );
+  const start = (index: number) => ({
+    version: 1 as const,
+    type: "direct_start" as const,
+    descriptor: attempts[index]!,
+    descriptorDigest: identities[index]!.descriptorDigest,
+  });
+  try {
+    for (const index of [0, 1]) {
+      f.peer.send({ ...start(index), type: "direct_prepare" });
+      expect(await f.peer.next("direct_ready")).toEqual({ version: 1, type: "direct_ready", ...identities[index]! });
+    }
+    f.peer.send(start(0));
+    expect(await f.peer.next("start_ack")).toMatchObject({ ...identities[0], state: "running" });
+    f.peer.send(start(1));
+    expect(await f.peer.next("direct_busy")).toEqual({ version: 1, type: "direct_busy", ...identities[1]! });
+    expect(f.peer.socket.destroyed).toBe(false);
+    expect(signals.get(attempts[1]!.attemptId)?.aborted).toBe(false);
+    expect(executions).toEqual([attempts[0]!.attemptId]);
+    f.peer.send({ version: 1, type: "reconcile", attempts: identities });
+    const reconciled = await f.peer.next("reconcile_ack");
+    expect(reconciled.attempts.find((attempt) => attempt.attemptId === attempts[1]!.attemptId)?.state).toBe(
+      "preparing",
+    );
+
+    releaseFirst();
+    expect(await f.peer.next("cancel_ack")).toMatchObject({ ...identities[0], state: "drained" });
+    f.peer.send(start(1));
+    expect(await f.peer.next("start_ack")).toMatchObject({ ...identities[1], state: "running" });
+    f.peer.send(start(1));
+    expect(await f.peer.next("start_ack")).toMatchObject({ ...identities[1], state: "running" });
+    expect(executions).toEqual(attempts.map((d) => d.attemptId));
+    expect(signals.get(attempts[1]!.attemptId)?.aborted).toBe(false);
+  } finally {
+    releaseFirst();
+    releaseSecond();
+  }
+});
+
 test("direct wire preparation failure preserves a healthy sibling attachment", async () => {
   const healthy = directDescriptor("direct-healthy");
   const broken = directDescriptor("direct-broken");
