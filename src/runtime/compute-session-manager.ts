@@ -61,6 +61,8 @@ import {
 } from "./review-agent-protocol.js";
 import { isReviewObjectDrainUnresolved } from "./review-object-transfer.js";
 
+const HOST_KEY_APPROVAL_DIAGNOSTIC =
+  "Verify and explicitly approve the observed SSH host key fingerprint; discovery is unauthenticated";
 const ENVIRONMENT_FAULT_DIAGNOSTIC = "Executor reported an environment fault";
 const SOURCE_DRAIN_DIAGNOSTIC = "Controller source process drain is unresolved; staging retained:";
 // ReviewAgentJournal allows at most 32 occupied lanes per environment.
@@ -431,6 +433,18 @@ export class ComputeSessionManager implements RemoteReviewCompute {
             retainedOrphanAcks: new Map(),
             pendingOrphanResults: new Map(),
           };
+          const block = this.options.store.readAdmissionBlock(environment.id, environment.revision);
+          if (block) {
+            const discovery = environment.pinnedHostKey === null && block.diagnostic === HOST_KEY_APPROVAL_DIAGNOSTIC;
+            session.admissionBlock = discovery ? { ...block, awaitingHostKey: true } : block;
+            // A restored admission block must not prevent custody reconciliation.
+            session.blocked =
+              !discovery &&
+              !this.reservations(session).length &&
+              !held.some(
+                (row) => row.environmentId === environment.id && this.key(row.environmentId, row.configuration) === key,
+              );
+          }
           this.sessions.set(key, session);
         } else if (session.environment.revision !== environment.revision) {
           session.environment = environment;
@@ -983,8 +997,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       )[0];
       // Keep the approval reason visible between discoveries, even if a
       // scheduling edit invalidates the candidate. Never approve it here.
-      const diagnostic =
-        "Verify and explicitly approve the observed SSH host key fingerprint; discovery is unauthenticated";
+      const diagnostic = HOST_KEY_APPROVAL_DIAGNOSTIC;
       const now = Date.now();
       const heartbeatAt = new Date(now).toISOString();
       if (probeGeneration !== undefined) {

@@ -605,6 +605,19 @@ export class ComputeEnvironmentStore {
       return this.get(id)!;
     });
   }
+  /** Only the saved revision can own a carried block. Endpoint edits retire it. */
+  readAdmissionBlock(id: string, revision: number) {
+    return this.database.sqlite
+      .query<
+        { diagnostic: string; heartbeatAt: string },
+        [string, number]
+      >(`SELECT o.diagnostic, o.heartbeat_at AS heartbeatAt
+      FROM compute_environment_observations o JOIN compute_environments e ON e.id=o.environment_id
+      WHERE e.id=? AND e.revision=? AND e.kind='ssh' AND e.removed_at IS NULL
+        AND o.configuration_revision=e.revision AND o.coordinator_block=1 AND o.status='blocked'
+        AND o.diagnostic IS NOT NULL`)
+      .get(id, revision);
+  }
   /** Withdraw a carried block without touching a replacement transport or inventing contact. */
   invalidateAdmissionBlock(id: string, configuration: ComputeEnvironmentConfiguration): boolean {
     return this.database.transaction(() => {
