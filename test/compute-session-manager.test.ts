@@ -3362,7 +3362,10 @@ test("real store completes one failed retry after a newer authenticated observat
   }
 });
 
-test("a superseded probe failure cannot complete the newer request or clear its block", async () => {
+test.each([
+  "transport",
+  "host key",
+] as const)("a superseded %s probe failure cannot complete the newer request or replace its block", async (kind) => {
   const failure = new ComputeSshPrerequisiteError("/usr/bin/ssh", new Error("private"));
   let calls = 0;
   let rejectProbe!: (error: Error) => void;
@@ -3375,6 +3378,7 @@ test("a superseded probe failure cannot complete the newer request or clear its 
       connect: async () => {
         calls++;
         if (calls === 1) throw failure;
+        if (calls === 3) throw new Error("transient successor failure");
         return delayed;
       },
     },
@@ -3393,11 +3397,17 @@ test("a superseded probe failure cannot complete the newer request or clear its 
     await f.manager.poll();
     await until(() => calls === 2);
     f.registry.probes = [request(2)];
-    rejectProbe(new Error("late transport error"));
-    await Bun.sleep(5);
+    const before = f.registry.observations.length;
+    rejectProbe(kind === "host key" ? new ComputeSshHostKeyError() : new Error("late transport error"));
+    await until(() => f.registry.observations.length > before);
+    expect(f.registry.observations.at(-1)?.diagnostic).toBe(failure.message);
     expect(f.registry.probes.map((probe) => probe.generation)).toEqual([2]);
     expect(f.registry.environment.status).toBe("blocked");
     expect(f.registry.environment.onlineLanes).toBe(0);
+    await f.manager.poll();
+    await until(() => f.registry.probes.length === 0);
+    expect(calls).toBe(3);
+    expect(f.registry.observations.at(-1)?.diagnostic).toBe(failure.message);
   } finally {
     rejectProbe(new Error("cleanup"));
     await f.manager.stop();
