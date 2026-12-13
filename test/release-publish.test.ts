@@ -160,19 +160,21 @@ test(
     refused(r.release("publish", "0.2.0"), `main moved past ${commit}`);
     r.remote("update-ref", "refs/heads/main", commit);
 
-    // main moves after the checks and before the push.
+    // main moves after the checks and before the push. Only the lease stops a push over an earlier commit.
     const shim = join(r.clone, "..", "bin", "git");
-    writeFileSync(
-      shim,
-      `#!/bin/sh\n[ "$1" = push ] && '${Bun.which("git")}' --git-dir '${r.origin}' update-ref refs/heads/main ${later}\nexec '${Bun.which("git")}' "$@"\n`,
-    );
-    chmodSync(shim, 0o755);
-    const late = r.release("publish", "0.2.0");
-    rmSync(shim);
-    expect(late.code).toBe(3);
-    expect(late.stderr).toContain("origin does not have it");
-    expect(tags(r)).not.toContain("v0.2.0");
-    expect(r.remote("rev-parse", "main")).toBe(later);
+    for (const moved of [later, r.remote("rev-parse", `${commit}^`)]) {
+      r.remote("update-ref", "refs/heads/main", commit);
+      writeFileSync(
+        shim,
+        `#!/bin/sh\n[ "$1" = push ] && '${Bun.which("git")}' --git-dir '${r.origin}' update-ref refs/heads/main ${moved}\nexec '${Bun.which("git")}' "$@"\n`,
+      );
+      chmodSync(shim, 0o755);
+      const late = r.release("publish", "0.2.0");
+      rmSync(shim);
+      refused(late, `main moved past ${commit}`);
+      expect(tags(r)).not.toContain("v0.2.0");
+      expect(r.remote("rev-parse", "main")).toBe(moved);
+    }
     r.remote("update-ref", "refs/heads/main", commit);
 
     r.remote("tag", "-a", "v0.3.0", "-m", "parang v0.3.0", `${commit}^`);
