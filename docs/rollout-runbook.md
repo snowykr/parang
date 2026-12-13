@@ -1226,6 +1226,7 @@ To resolve a conflict by hand, make the merge yourself and let the tool check it
 ```sh
 git fetch origin --tags
 git switch -c backmerge/X.Y.Z origin/develop
+# When origin already has backmerge/X.Y.Z, merge origin/backmerge/X.Y.Z instead of the tag.
 git merge --no-ff --no-commit vX.Y.Z   # keep develop's side of every file except the three below
 # package.json: develop's text with the released version
 # CHANGELOG.md: the released [X.Y.Z] section unchanged, later entries under [Unreleased]
