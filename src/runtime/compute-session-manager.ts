@@ -589,7 +589,9 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           attempt.abort.abort();
           if (attempt.dispatchFenced) {
             attempt.reject(new RemoteReviewEnvironmentError("Compute reconnect grace or attempt deadline expired"));
-            await this.cancel(attemptId, "deadline", { local: true });
+            // The store records cancellation synchronously. A blocked transport
+            // must not hold the poll loop or imply that the attempt drained.
+            void this.cancel(attemptId, "deadline", { local: true }).catch(() => {});
           } else attempt.reject(new RemoteReviewPreparationError("descriptor_failed"));
         }
       }
@@ -2413,24 +2415,29 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         }
         if (!this.hasDispatchAuthority(session, channel, task)) return;
         this.tracePhase(session, task, "source_ack");
-        const acceptance = channel.waitFor(
-          (message) =>
-            (message.type === "source_retry" || (message.type === "source_ack" && message.sha256 === sha256)) &&
-            message.attemptId === identity.attemptId &&
-            message.descriptorDigest === identity.descriptorDigest,
-          this.responseTimeoutMs,
-        );
+        const acceptance = channel
+          .waitFor(
+            (message) =>
+              (message.type === "source_retry" || (message.type === "source_ack" && message.sha256 === sha256)) &&
+              message.attemptId === identity.attemptId &&
+              message.descriptorDigest === identity.descriptorDigest,
+            this.responseTimeoutMs,
+          )
+          .then((accepted) => {
+            // The receiver may reply before the local write promise settles.
+            if (accepted.type === "source_retry")
+              this.options.logAttemptEvent?.("compute_attempt_source_retry", {
+                attemptId: task.input.attemptId,
+                environmentId: task.input.environmentId,
+                attachment: session.attachment,
+                transferOrdinal: task.transferOrdinal,
+                retryCategory: accepted.reason,
+                preparationRemainingMs: Math.max(0, this.remainingMs(task)),
+              });
+            return accepted;
+          });
         const [, accepted] = await Promise.all([channel.send({ ...identity, type: "source_end" }, signal), acceptance]);
         if (accepted.type === "source_ack") break;
-        if (accepted.type === "source_retry")
-          this.options.logAttemptEvent?.("compute_attempt_source_retry", {
-            attemptId: task.input.attemptId,
-            environmentId: task.input.environmentId,
-            attachment: session.attachment,
-            transferOrdinal: task.transferOrdinal,
-            retryCategory: accepted.reason,
-            preparationRemainingMs: Math.max(0, this.remainingMs(task)),
-          });
         if (transfer === 1) throw new Error("Cold source graph acceptance failed");
       }
       if (!this.hasDispatchAuthority(session, channel, task)) return;

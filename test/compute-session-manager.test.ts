@@ -7185,18 +7185,30 @@ test("cold reply at preparation cutoff records the denial without a second trans
   await f.manager.poll();
   await until(() => registry.environment.status === "ready");
   registry.reserve();
+  const blocked = Promise.withResolvers<void>();
+  const transport = f.transports[0]!;
+  const write = transport.write.bind(transport);
+  transport.write = async (bytes) => {
+    await write(bytes);
+    if (transport.messages.at(-1)?.type === "source_end") await blocked.promise;
+  };
   const abort = new AbortController();
   const settled = f.manager
     .execute({ ...computeInput(await evidence(), abort.signal), executionTimeoutMs: 3600000 })
     .catch((error: unknown) => error);
   try {
-    await until(() => replies.length === 1);
+    await until(() => transport.messages.at(-1)?.type === "source_end");
+    const polled = await Promise.race([f.manager.poll().then(() => true), Bun.sleep(1000).then(() => false)]);
+    expect(polled).toBeTrue();
+    expect(registry.reservations[0]?.state).toBe("CANCELLING");
+    expect(await settled).toBeInstanceOf(RemoteReviewEnvironmentError);
+    expect(replies).toHaveLength(1);
     expect(replies[0]).toMatchObject({ transferOrdinal: 1, retryCategory: "cold_required", preparationRemainingMs: 0 });
-    await f.manager.poll();
     expect(f.transports[0]!.messages.filter((m) => m.type === "source_begin")).toHaveLength(1);
     expect(f.transports[0]!.messages.some((m) => m.type === "start")).toBeFalse();
   } finally {
     abort.abort();
+    blocked.resolve();
     await settled;
   }
 });
