@@ -163,7 +163,7 @@ test(
 test(
   "closed, held, reopened, reverted and transferred issues are left alone, each for itself",
   () => {
-    const { r, pulls, scope } = create(1, 2, 3, 4, 5, 6);
+    const { r, pulls, scope } = create(1, 2, 3, 4, 5, 6, 10);
     const { commit } = r.ship("0.2.0", scope);
     const event = (created_at: string) => ({ event: "reopened", created_at });
     change(r, 1, (issue) => {
@@ -185,6 +185,9 @@ test(
     r.land('Revert "fix: thing 4"', `This reverts commit ${pulls[3]!.commit}.`, () =>
       rmSync(join(r.clone, "src/4.ts")),
     );
+    r.land('Revert "fix: thing 10"', `Reverts\nfixture/parang#${pulls[6]!.number}`, () =>
+      rmSync(join(r.clone, "src/10.ts")),
+    );
     const merged = ok(r.workflow("issues", "--merged", commit)).stdout;
     r.publish("0.2.0");
     const output = ok(r.workflow("issues", "0.2.0")).stdout;
@@ -193,10 +196,11 @@ test(
       expect(text).toContain("left  #2 has the release-hold label");
       expect(text).toContain("left  #3 was reopened after the promotion");
       expect(text).toContain(`left  #4 #${pulls[3]!.number} was reverted on develop after 0.2.0 was prepared`);
+      expect(text).toContain(`left  #10 #${pulls[6]!.number} was reverted`);
       expect(text).toContain("left  #5 is not an issue of this repository any more");
     }
-    for (const number of [1, 2, 3, 4, 5]) expect(issueOf(r, number).comments).toEqual([]);
-    for (const number of [2, 3, 4, 5]) expect(issueOf(r, number).state).toBe("open");
+    for (const number of [1, 2, 3, 4, 5, 10]) expect(issueOf(r, number).comments).toEqual([]);
+    for (const number of [2, 3, 4, 5, 10]) expect(issueOf(r, number).state).toBe("open");
     expect(issueOf(r, 6).state).toBe("closed");
 
     // Reopened after the release closed it: a replay does not close it again.
