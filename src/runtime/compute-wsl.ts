@@ -397,7 +397,11 @@ export async function prepareComputeAgentRoots(
 
 const sharedWslPermits = "/mnt/wsl/parang-agent";
 
-export function verifyWslPermitMount(mountId: number, mountInfo: string): void {
+export function verifyWslPermitMount(
+  mountId: number,
+  mountInfo: string,
+  pin: { inode: bigint; witness: string },
+): void {
   const mount = verifyResolvedComputeMount({ resolvedPath: sharedWslPermits, mountId, mountInfo });
   const entries = mountInfo
     .trim()
@@ -415,6 +419,8 @@ export function verifyWslPermitMount(mountId: number, mountInfo: string): void {
     !shared(children[0]!)
   )
     throw new Error("Direct preparation requires one shared durable WSL host mount at /mnt/wsl/parang-agent");
+  if (pin.witness.trim() !== `${mount.device} ${children[0]![3]} ${pin.inode}`)
+    throw new Error("Preparation database does not match Windows host pin");
 }
 
 export async function hostPreparationPermitPath(): Promise<string> {
@@ -422,8 +428,37 @@ export async function hostPreparationPermitPath(): Promise<string> {
   const path = wsl ? sharedWslPermits : "/var/lib/parang-agent";
   const { resolvedPath, mount } = await validateComputeLinuxRoot(path);
   if (resolvedPath !== path) throw new Error("Host permit directory cannot be redirected");
-  if (wsl) verifyWslPermitMount(mount.mountId, await readFile("/proc/self/mountinfo", "utf8"));
-  return posix.join(path, "preparation.sqlite");
+  const database = posix.join(path, "preparation.sqlite");
+  if (wsl) {
+    // The pin is provisioned once on Windows, never by a distribution. The
+    // database itself stays on durable Linux storage, not a Windows drive.
+    const file = "/mnt/c/ProgramData/Parang/preparation.pin";
+    if ((await realpath(file)) !== file) throw new Error("Windows host pin cannot be redirected");
+    const witness = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const stat = await witness.stat();
+      const info = await readFile("/proc/self/mountinfo", "utf8");
+      const id = /^mnt_id:\s+(\d+)$/mu.exec(await readFile(`/proc/self/fdinfo/${witness.fd}`, "utf8"))?.[1];
+      const line = info.split("\n").find((line) => line.startsWith(`${id} `));
+      const drive = line?.split(" - ")[1]?.split(" ");
+      if (
+        !stat.isFile() ||
+        stat.size > 4096 ||
+        line?.split(" ")[4] !== "/mnt/c" ||
+        line.split(" ")[3] !== "/" ||
+        drive?.[0] !== "9p" ||
+        mountPath(drive[1] ?? "") !== "C:\\"
+      )
+        throw new Error("Expected the Windows host pin on the system drive");
+      const db = await lstat(database, { bigint: true });
+      if (!db.isFile() || db.dev !== (await lstat(path, { bigint: true })).dev)
+        throw new Error("Invalid Windows host permit database");
+      verifyWslPermitMount(mount.mountId, info, { inode: db.ino, witness: await witness.readFile("utf8") });
+    } finally {
+      await witness.close();
+    }
+  }
+  return database;
 }
 
 export async function validateComputeLinuxRoot(
