@@ -940,6 +940,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
               latched.diagnostic,
               recorded.expiresAt,
               latched.heartbeatAt,
+              undefined,
               recorded.peerTarget,
             )
           : this.options.store.completeProbe(session.environment.id, probeGeneration, recorded);
@@ -1015,13 +1016,36 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           preference.indexOf(a.publicKey.split(" ")[0]!) - preference.indexOf(b.publicKey.split(" ")[0]!) ||
           a.fingerprint.localeCompare(b.fingerprint),
       )[0];
-      if (candidate) this.options.store.recordHostKeyCandidate(environment.id, environment.revision, candidate);
       // Keep the approval reason visible between discoveries, even if a
       // scheduling edit invalidates the candidate. Never approve it here.
       const diagnostic =
         "Verify and explicitly approve the observed SSH host key fingerprint; discovery is unauthenticated";
-      session.admissionBlock = { diagnostic, heartbeatAt: new Date().toISOString(), awaitingHostKey: true };
-      this.observe(session, "blocked", diagnostic, probeGeneration ?? null);
+      const now = Date.now();
+      const heartbeatAt = new Date(now).toISOString();
+      if (probeGeneration !== undefined) {
+        // Discovery is asynchronous. Only the winning generation may publish
+        // a candidate or change the reason renewed by future polls.
+        if (
+          !this.options.store.completeAdmissionBlockProbe(
+            environment.id,
+            environment.revision,
+            probeGeneration,
+            { connection, pinnedHostKey: null },
+            diagnostic,
+            new Date(now + this.livenessTimeoutMs).toISOString(),
+            heartbeatAt,
+            candidate,
+          )
+        )
+          return;
+        delete session.capabilityProbe;
+      } else if (
+        candidate &&
+        !this.options.store.recordHostKeyCandidate(environment.id, environment.revision, candidate)
+      )
+        return;
+      session.admissionBlock = { diagnostic, heartbeatAt, awaitingHostKey: true };
+      if (probeGeneration === undefined) this.observe(session, "blocked", diagnostic, null);
       session.nextConnect = performance.now() + (this.options.reconnectMaxMs ?? 30_000);
       return;
     }
