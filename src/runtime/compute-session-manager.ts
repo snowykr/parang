@@ -207,6 +207,8 @@ interface Attempt {
   firstFailure?: true;
   firstDetach?: true;
   executionClock?: ReviewExecutionClock;
+  executionExpired?: boolean;
+  terminalResultDigest?: string;
   clockBounds?: { min: number; max: number };
   pendingResult?: {
     session: Session;
@@ -1327,8 +1329,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           reservation.agentIncarnation === session.hello.agentIncarnation &&
           !this.isCheckingRequeue(reservation.claimToken) &&
           this.options.hasLiveClaim(reservation.jobId, reservation.claimToken) &&
-          (completed.pendingResult === undefined ||
-            completed.pendingResult.message.resultDigest === remote.resultDigest) &&
+          (!completed.terminalResultDigest || completed.terminalResultDigest === remote.resultDigest) &&
           this.validExecutionClock(completed, remote.executionClock) &&
           (reservation.startedAt !== null ||
             ((reservation.state === "DISPATCHING" || reservation.state === "UNRESOLVED") &&
@@ -1362,9 +1363,13 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           continue;
         }
         this.awaitingDrainInventory.delete(remote.attemptId);
-        if (recoveredClock && completed) this.adoptExecutionClock(completed, remote.executionClock);
+        if (recoveredClock && completed && remote.resultDigest) {
+          completed.terminalResultDigest = remote.resultDigest;
+          this.adoptExecutionClock(completed, remote.executionClock);
+        }
         if (remote.resultDigest !== null) {
-          if (!receipt && !this.validationTask(reservation)) await this.cancelUnrestored(reservation);
+          if (!completed?.executionExpired && !receipt && !this.validationTask(reservation))
+            await this.cancelUnrestored(reservation);
           this.retireOrphanResult(session, reservation, {
             attemptId: remote.attemptId,
             environmentId: reservation.environmentId,
@@ -1427,7 +1432,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       } else if (remote.state === "running") {
         if (task && !this.validExecutionClock(task, remote.executionClock)) {
           reconciled = false;
-          await this.cancelUnrestored(reservation);
+          if (!task.executionExpired) await this.cancelUnrestored(reservation);
           continue;
         }
         if (
@@ -1855,6 +1860,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     }
     if (message.type !== "result" || message.agentIncarnation !== session.hello.agentIncarnation) return;
     if (!task || task.settled || !this.options.hasLiveClaim(reservation.jobId, reservation.claimToken)) return;
+    if (task.terminalResultDigest && task.terminalResultDigest !== message.resultDigest) return;
     if (task.input.executionTimeoutMs !== undefined && !task.executionClock) {
       // A coalesced result may arrive before the reconcile continuation. Keep
       // one frame per active attempt only; the resident retains the unACKed spool.
@@ -2309,12 +2315,15 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         this.responseTimeoutMs,
       );
       const [, inventory] = await Promise.all([
-        channel.send({
-          version: 1,
-          type: "source_inventory",
-          descriptor: task.descriptor,
-          descriptorDigest: task.digest,
-        }),
+        channel.send(
+          {
+            version: 1,
+            type: "source_inventory",
+            descriptor: task.descriptor,
+            descriptorDigest: task.digest,
+          },
+          signal,
+        ),
         inventoryResponse,
       ]);
       if (inventory.type !== "source_inventory_ack") throw new Error("Invalid source inventory response");
@@ -2361,7 +2370,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           return { size, sha256: hash.digest("hex") };
         });
         if (!this.hasDispatchAuthority(session, channel, task)) return;
-        await channel.send({ ...identity, type: "source_begin", bytes: size, sha256 });
+        await channel.send({ ...identity, type: "source_begin", bytes: size, sha256 }, signal);
         let offset = 0;
         const chunks = createReadStream(bundle.bundlePath, {
           highWaterMark: REVIEW_AGENT_MAX_SOURCE_CHUNK_BYTES,
@@ -2381,12 +2390,15 @@ export class ComputeSessionManager implements RemoteReviewCompute {
               this.isCheckingRequeue(task.input.attemptId)
             )
               return;
-            await channel.send({
-              ...identity,
-              type: "source_chunk",
-              offset,
-              dataBase64: Buffer.from(chunk).toString("base64"),
-            });
+            await channel.send(
+              {
+                ...identity,
+                type: "source_chunk",
+                offset,
+                dataBase64: Buffer.from(chunk).toString("base64"),
+              },
+              signal,
+            );
             offset += chunk.length;
           }
         } finally {
@@ -2401,13 +2413,16 @@ export class ComputeSessionManager implements RemoteReviewCompute {
             message.descriptorDigest === identity.descriptorDigest,
           this.responseTimeoutMs,
         );
-        const [, accepted] = await Promise.all([channel.send({ ...identity, type: "source_end" }), acceptance]);
+        const [, accepted] = await Promise.all([channel.send({ ...identity, type: "source_end" }, signal), acceptance]);
         if (accepted.type === "source_ack") break;
         if (transfer === 1) throw new Error("Cold source graph acceptance failed");
       }
       if (!this.hasDispatchAuthority(session, channel, task)) return;
       this.tracePhase(session, task, "start_ack");
-      await channel.send({ version: 1, type: "start", descriptor: task.descriptor, descriptorDigest: task.digest });
+      await channel.send(
+        { version: 1, type: "start", descriptor: task.descriptor, descriptorDigest: task.digest },
+        signal,
+      );
     } catch (error) {
       held = isReviewObjectDrainUnresolved(error);
       if (held && root !== undefined) this.retainSourceHold(session, root);
@@ -2469,6 +2484,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
   }
   private expireExecution(task: Attempt): void {
     if (task.settled) return;
+    task.executionExpired = true;
     task.input.onExecutionExpired?.();
     if (task.settled || task.abort.signal.aborted) return;
     this.retireAttempt(task, "attempt_deadline");

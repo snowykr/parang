@@ -94,6 +94,7 @@ interface Running {
   deadline: number;
   sequence: number;
   executionAdmitted: boolean;
+  executorEntered: boolean;
   inventory?: readonly string[];
   enteredPreparation: boolean;
   promise: Promise<void>;
@@ -178,8 +179,13 @@ export class ResidentReviewAgent {
   private closing = false;
   private closePromise: Promise<void> | undefined;
   private readonly now: () => number;
+  private readonly clockOrigin: { monotonic: number; wall: number };
   constructor(readonly options: ResidentReviewAgentOptions) {
     this.now = options.now ?? (() => performance.now());
+    this.clockOrigin = { monotonic: this.now(), wall: Date.now() };
+  }
+  private projectedWall(monotonic = this.now()): number {
+    return Math.floor(this.clockOrigin.wall + monotonic - this.clockOrigin.monotonic);
   }
   get socketPath(): string {
     return join(this.options.runtimeRoot, "agent.sock");
@@ -307,7 +313,7 @@ export class ResidentReviewAgent {
       policyDigest,
       presets,
       capabilities,
-      ...(capabilities.includes("execution-clock-v1") ? { clockSampleMs: Date.now() } : {}),
+      ...(capabilities.includes("execution-clock-v1") ? { clockSampleMs: this.projectedWall() } : {}),
     });
     const decoder = new ReviewAgentFrameDecoder();
     let pending = 0;
@@ -460,9 +466,10 @@ export class ResidentReviewAgent {
     return {
       abort: new AbortController(),
       authorizedUntil: now + descriptor.limits.authorizationMs,
-      deadline: now + Math.min(REVIEW_AGENT_MAX_PREPARATION_MS, descriptor.deadlineMs - Date.now()),
+      deadline: now + Math.min(REVIEW_AGENT_MAX_PREPARATION_MS, descriptor.deadlineMs - this.projectedWall(now)),
       sequence: 0,
       executionAdmitted: false,
+      executorEntered: false,
       enteredPreparation: false,
       promise: Promise.resolve(),
     };
@@ -844,7 +851,7 @@ export class ResidentReviewAgent {
                 admittedAt = this.now();
                 if (admittedAt >= Math.min(run.authorizedUntil, preparationDeadline))
                   throw new ExecutionAuthorizationExpired("Execution authorization expired");
-                return Date.now();
+                return this.projectedWall(admittedAt);
               },
               this.options.agentId,
             ).replayed
@@ -907,6 +914,7 @@ export class ResidentReviewAgent {
               this.failPreparation(run, descriptor.attemptId, message.descriptorDigest);
               throw error;
             }
+            run.executorEntered = true;
             return this.options.execute({
               descriptor,
               bundlePath: source.path,
@@ -943,7 +951,7 @@ export class ResidentReviewAgent {
             });
           })
           .catch(() => {
-            this.journal.markUnresolved(descriptor.attemptId, message.descriptorDigest);
+            if (run.executorEntered) this.journal.markUnresolved(descriptor.attemptId, message.descriptorDigest);
           })
           .finally(() => {
             const entry = this.journal.reconcile([
@@ -951,7 +959,8 @@ export class ResidentReviewAgent {
             ]).attempts[0];
             if (entry?.state === "drained" && entry.resultDigest === null && !entry.admissionReceipt?.closedNoResult)
               this.settledExecutors.add(descriptor.attemptId);
-            this.running.delete(descriptor.attemptId);
+            if (run.executorEntered) this.running.delete(descriptor.attemptId);
+            else this.settlePreparation(descriptor.attemptId, run);
           });
         return;
       }
@@ -1331,7 +1340,7 @@ export class ResidentReviewAgent {
     }
   }
   private settlePreparation(attemptId: string, run: Running): void {
-    if (!run.abort.signal.aborted || run.executionAdmitted || this.lanes.has(attemptId)) return;
+    if (!run.abort.signal.aborted || run.executorEntered || this.lanes.has(attemptId)) return;
     const attempt = this.journal.get(attemptId)!;
     let proof: ReviewAgentDrainReceipt | null | undefined;
     try {
@@ -1339,7 +1348,7 @@ export class ResidentReviewAgent {
       // Never turn a generic recovered drain into no-start authority.
       const fenced = this.journal.fenceAdmission(attemptId, attempt.descriptorDigest, this.options.agentId);
       let nativeFenced = false;
-      if (!run.enteredPreparation && this.options.cancelUnknown) {
+      if (!run.executionAdmitted && !run.enteredPreparation && this.options.cancelUnknown) {
         proof = this.fenceQueuedPreparation(attempt);
         nativeFenced = true;
       } else if (this.options.fenceNoStart) {

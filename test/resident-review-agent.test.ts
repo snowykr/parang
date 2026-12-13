@@ -4136,6 +4136,44 @@ test("execution cutoff starts at first admission and duplicate start and reconci
   }
 });
 
+test("hello and durable admission use one monotonic wall projection across wall steps and replay", async () => {
+  let clock = 100;
+  let wall = 1_700_000_000_000;
+  const wallSpy = spyOn(Date, "now").mockImplementation(() => wall);
+  const finish = Promise.withResolvers<void>();
+  try {
+    const f = await fixture(
+      async () => {
+        await finish.promise;
+        return { result: failedResult, drainProof: { waitpidEchild: true, outputEof: true } };
+      },
+      { now: () => clock, capabilities: ["ready", "execution-clock-v1"] },
+    );
+    const peer = new Peer(f.resident.socketPath);
+    const hello = await peer.next("hello");
+    expect(hello.clockSampleMs).toBe(wall);
+    const d = descriptor();
+    wall += 3_600_000;
+    const id = await transfer(peer, d);
+    clock += 1_000;
+    const start = { version: 1, type: "start", descriptor: d, descriptorDigest: id.descriptorDigest } as const;
+    peer.send(start);
+    const first = await peer.next("start_ack");
+    expect(first.executionClock?.startedAtMs).toBe(hello.clockSampleMs! + 1_000);
+    clock += 3_000;
+    wall -= 7_200_000;
+    const replay = new Peer(f.resident.socketPath);
+    expect((await replay.next("hello")).clockSampleMs).toBe(hello.clockSampleMs! + 4_000);
+    replay.send(start);
+    expect((await replay.next("start_ack")).executionClock).toEqual(first.executionClock);
+    replay.send({ version: 1, type: "reconcile", attempts: [id] });
+    expect((await replay.next("reconcile_ack")).attempts[0]?.executionClock).toEqual(first.executionClock);
+  } finally {
+    finish.resolve();
+    wallSpy.mockRestore();
+  }
+});
+
 test("write admission rechecks preparation and authorization after the lock wait", async () => {
   for (const expiry of ["preparation", "authorization"] as const) {
     let clock = 0;
@@ -4150,7 +4188,7 @@ test("write admission rechecks preparation and authorization after the lock wait
     const base = descriptor();
     const d = {
       ...base,
-      deadlineMs: Date.now() + (expiry === "preparation" ? 1_000 : 60_000),
+      deadlineMs: f.resident["projectedWall"]() + (expiry === "preparation" ? 1_000 : 60_000),
       limits: { ...base.limits, authorizationMs: expiry === "authorization" ? 1_000 : 10_000 },
     };
     const id = await transfer(f.peer, d);
@@ -4199,7 +4237,7 @@ test("expiry after commit or just before executor preserves custody without laun
       const base = descriptor();
       const d = {
         ...base,
-        deadlineMs: Date.now() + (expiry === "preparation" ? 1_000 : 60_000),
+        deadlineMs: f.resident["projectedWall"]() + (expiry === "preparation" ? 1_000 : 60_000),
         limits: {
           ...base.limits,
           authorizationMs: expiry === "authorization" ? 1_000 : 10_000,
@@ -4239,6 +4277,79 @@ test("expiry after commit or just before executor preserves custody without laun
     }
   }
 });
+
+test.skipIf(process.platform !== "linux")(
+  "post-admission expiry requires the exact native fence to release capacity",
+  async () => {
+    const { acquireNativeFileLock } = await import("../src/runtime/native-child-process.js");
+    const { createAgentReviewExecutor } = await import("../src/runtime/agent-review-execution.js");
+    for (const edge of ["commit", "executor"] as const) {
+      for (const available of [true, false]) {
+        let clock = 0;
+        let launches = 0;
+        const f = await fixture(
+          async () => {
+            launches++;
+            throw new Error("unexpected executor");
+          },
+          { now: () => clock },
+        );
+        const lock = await acquireNativeFileLock(join(f.root, "native.lock"), 0);
+        const backend = createAgentReviewExecutor({
+          runtimeRoot: f.runtimeRoot,
+          agentId: "agent-1",
+          agentDir: join(f.root, "provider"),
+          lockFd: lock.fd,
+        });
+        Object.assign(f.resident.options, {
+          sourceInventory: backend.sourceInventory,
+          prepareSource: async () => {},
+          fenceNoStart: available ? backend.fenceNoStart : () => null,
+        });
+        const d = { ...descriptor(), limits: { ...descriptor().limits, timeoutMs: 1_000 } };
+        const id = sendInventory(f.peer, d);
+        await f.peer.next("source_inventory_ack");
+        await transfer(f.peer, d);
+        const journal = (f.resident as unknown as { journal: ReviewAgentJournal }).journal;
+        const start = journal.start.bind(journal);
+        const startSpy = spyOn(journal, "start").mockImplementation((...args) => {
+          const result = start(...args);
+          if (edge === "commit") clock = 1_000;
+          return result;
+        });
+        const target = f.resident as unknown as { send: (socket: Socket, message: ReviewAgentMessage) => void };
+        const send = target.send.bind(f.resident);
+        const sendSpy = spyOn(target, "send").mockImplementation((socket, message) => {
+          send(socket, message);
+          if (edge === "executor" && message.type === "start_ack") clock = 1_000;
+        });
+        try {
+          f.peer.send({ version: 1, type: "start", descriptor: d, descriptorDigest: id.descriptorDigest });
+          if (edge === "commit") await f.peer.next("cancel_ack");
+          else await f.peer.next("start_ack");
+          f.peer.send({ version: 1, type: "reconcile", attempts: [id] });
+          const entry = (await f.peer.next("reconcile_ack")).attempts[0]!;
+          expect(entry.state).toBe(available ? "drained" : "cancelling");
+          expect(entry.drainReceipt).toEqual(
+            available ? drainReceipt(journal.get(d.attemptId)!, "not_started") : undefined,
+          );
+          expect(entry.executionClock).toEqual(journal.executionClock(d.attemptId, id.descriptorDigest)!);
+          expect(journal.occupied(d.environmentId)).toBe(available ? 0 : 1);
+          expect(backend.recoverNoStartFence(journal.get(d.attemptId)!)).toEqual(
+            available ? entry.drainReceipt! : null,
+          );
+          expect(launches).toBe(0);
+        } finally {
+          startSpy.mockRestore();
+          sendSpy.mockRestore();
+          await f.close();
+          backend.close();
+          lock();
+        }
+      }
+    }
+  },
+);
 
 test("monotonic authorization expires despite attachment, and no timer manufactures drain", async () => {
   let clock = 100;

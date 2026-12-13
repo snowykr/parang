@@ -6036,9 +6036,15 @@ test("agents without a durable execution clock cannot admit new remote work", as
 });
 
 test.each([
-  "running",
-  "drained",
-] as const)("lost start ACK reconciles existing %s execution without duplicate start or source transfer", async (state) => {
+  ["running", "coalesced"],
+  ["drained", "coalesced"],
+  ["drained", "split"],
+  ["running", "expired"],
+  ["drained", "expired"],
+] as const)("lost start ACK reconciles existing %s execution (%s) without duplicate start or source transfer", async (state, mode) => {
+  let expired = 0,
+    lost = 0;
+  const abort = new AbortController();
   const deadlines: number[] = [];
   let startedAtMs = 0;
   const registry = new RegistryFixture();
@@ -6047,6 +6053,12 @@ test.each([
   let starts = 0;
   const f = fixture({
     registry,
+    options: {
+      cancelUnrestoredAttempt: () => {
+        lost++;
+        return true;
+      },
+    },
     onMessage: (message, transport) => {
       if (message.type === "reconcile")
         transport.emit({
@@ -6070,7 +6082,7 @@ test.each([
             executionClock: { startedAtMs, durationMs: 60000, deadlineMs: startedAtMs + 60000 },
           })),
         });
-      if (message.type === "reconcile" && message.attempts.length)
+      if (message.type === "reconcile" && message.attempts.length && mode !== "split")
         transport.emit({
           version: 1,
           type: "result",
@@ -6104,8 +6116,12 @@ test.each([
   registry.reserve();
   const source = await evidence();
   const completion = f.manager.execute({
-    ...computeInput(source),
+    ...computeInput(source, abort.signal),
     executionTimeoutMs: 60_000,
+    onExecutionExpired: () => {
+      expired++;
+      abort.abort();
+    },
     onExecutionAdmitted: (deadline) => deadlines.push(deadline),
   });
   void completion.catch(() => {});
@@ -6115,9 +6131,41 @@ test.each([
   expect(starts).toBe(1);
   await until(() => registry.environment.status === "offline");
   await Bun.sleep(3);
+  if (mode === "expired") {
+    const clock = spyOn(Date, "now").mockReturnValue(startedAtMs + 60000);
+    try {
+      await f.manager.poll();
+      await expect(completion).rejects.toBeInstanceOf(RemoteReviewEnvironmentError);
+      await Bun.sleep(5);
+      expect(expired).toBe(1);
+      expect(lost).toBe(0);
+      expect(deadlines).toEqual([]);
+      expect(registry.negatives.size).toBe(0);
+      if (state === "drained") expect(registry.reservations[0]!.state).toBe("RELEASED");
+    } finally {
+      clock.mockRestore();
+    }
+    return;
+  }
   await f.manager.poll();
   await until(() => f.transports.length === 2 && registry.environment.status === "ready");
   expect(registry.reservations[0]!.state).toBe(state === "running" ? "RUNNING" : "RELEASED");
+  if (mode === "split") {
+    const deliver = (candidate: typeof result) =>
+      f.transports[1]!.emit({
+        version: 1,
+        type: "result",
+        attemptId: "attempt",
+        descriptorDigest: digest,
+        agentIncarnation: "incarnation",
+        result: candidate,
+        resultDigest: reviewAgentResultDigest(candidate),
+      });
+    deliver({ ...result, analysis: "different" });
+    await Bun.sleep(5);
+    deliver(result);
+    expect(await completion).toMatchObject({ kind: "analysis_completed", stdout: result.analysis });
+  }
   expect(starts).toBe(1);
   expect(deadlines).toHaveLength(1);
   expect(deadlines[0]!).toBeLessThanOrEqual(startedAtMs + 60_000);
@@ -6127,6 +6175,67 @@ test.each([
   );
   expect((await completion).kind).toBe("analysis_completed");
   expect(f.transports[1]!.messages.some((message) => message.type === "result_ack")).toBe(false);
+});
+
+test("post-fence cancellation frees the preparation wait during a stalled source write and manager poll", async () => {
+  const registry = new RegistryFixture();
+  const blocker = Promise.withResolvers<void>();
+  const polling = Promise.withResolvers<void>();
+  const controller = new AbortController();
+  let stall = false;
+  const f = fixture({
+    registry,
+    options: {
+      readPreset: async () => {
+        if (stall) {
+          polling.resolve();
+          await blocker.promise;
+        }
+        return "review-luna";
+      },
+    },
+    onMessage: (frame, transport) => {
+      if (frame.type === "reconcile") transport.emit({ version: 1, type: "reconcile_ack", attempts: [] });
+      if (frame.type === "source_inventory")
+        transport.emit({
+          version: 1,
+          type: "source_inventory_ack",
+          attemptId: frame.descriptor.attemptId,
+          descriptorDigest: frame.descriptorDigest,
+          preparedSha256: null,
+          prerequisiteShas: [],
+        });
+    },
+  });
+  await f.manager.poll();
+  await until(() => registry.environment.status === "ready");
+  const transport = f.transports[0]!;
+  const write = transport.write.bind(transport);
+  transport.write = async (bytes) => {
+    await write(bytes);
+    if (transport.messages.at(-1)?.type === "source_begin") await blocker.promise;
+  };
+  registry.reserve();
+  const completion = f.manager
+    .execute({ ...computeInput(await evidence(), controller.signal), executionTimeoutMs: 60_000 })
+    .catch((e: unknown) => e);
+  try {
+    await until(() => transport.messages.at(-1)?.type === "source_begin");
+    stall = true;
+    const poll = f.manager.poll();
+    await polling.promise;
+    controller.abort();
+    expect(await completion).toBeInstanceOf(RemoteReviewEnvironmentError);
+    await f.manager.waitForAttemptPreparation("attempt");
+    expect(registry.reservations[0]!.state).toBe("CANCELLING");
+    expect(transport.ended).toBeFalse();
+    expect(transport.messages.some((item) => item.type === "start")).toBeFalse();
+    blocker.resolve();
+    await poll;
+  } finally {
+    blocker.resolve();
+    await f.manager.stop();
+  }
 });
 
 test("one lane's source ACK timeout does not detach another lane and replay starts only once", async () => {
