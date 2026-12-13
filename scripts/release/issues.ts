@@ -83,12 +83,16 @@ export function nextIssueStep(
 
 /** Included pull requests whose develop commit a later develop commit reverts. */
 export function revertedPullRequests(git: Git, refs: RemoteRefs, manifest: Manifest): Set<number> {
-  const later = git.text(["log", "--format=%B", `${manifest.source}..${refs.heads.get("develop")}`]);
-  return new Set(
-    manifest.pullRequests
-      .filter((pull) => later.includes(`This reverts commit ${pull.commit}`))
-      .map((pull) => pull.number),
-  );
+  const later = git
+    .text(["log", "--format=%B", `${manifest.source}..${refs.heads.get("develop")}`])
+    .replace(/\s+/g, " ");
+  const reverted = new Set<number>();
+  for (const { number, commit } of manifest.pullRequests) {
+    // Git names the commit, GitHub's Revert button the pull request.
+    const button = new RegExp(`\\breverts (?:${RegExp.escape(manifest.repository)})?#${number}\\b`, "i");
+    if (later.includes(`This reverts commit ${commit}`) || button.test(later)) reverted.add(number);
+  }
+  return reverted;
 }
 
 /** The release only counts with its tag on the promoted commit. */

@@ -1,7 +1,7 @@
 import { Refusal } from "./errors.js";
 import { type Manifest, manifestPath } from "./manifest.js";
 
-const reference = String.raw`(?:(?:[\w.-]+\/[\w.-]+)?#\d+|https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/issues\/\d+)`;
+const reference = String.raw`(?:(?:[\w.-]+\/[\w.-]+)?#\d+|GH-\d+|https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/issues\/\d+)`;
 const closing = new RegExp(String.raw`\b(close[sd]?|fix(?:e[sd])?|resolve[sd]?)(:?\s+)(${reference})`, "gi");
 
 /** main is the default branch: GitHub closes an issue named after one of these words as soon as the merge lands. */
