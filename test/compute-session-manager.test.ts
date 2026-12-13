@@ -5706,11 +5706,22 @@ for (const scenario of [
   });
 }
 
-test("a restored admission block permits lost negative ACK replay after physical release without placement", async () => {
+test.each([
+  "immediate",
+  "transient",
+  "disabled",
+  "disabled-queued",
+  "disabled-split",
+  "exhausted",
+])("a restored admission block permits lost negative ACK replay after physical release without placement: %s", async (mode) => {
   const registry = new RegistryFixture();
   registry.reserve("attempt", "RELEASED", descriptorDigest);
   const diagnostic = "SSH prerequisite unavailable";
   registry.readAdmissionBlock = () => ({ diagnostic, heartbeatAt: new Date().toISOString() });
+  const stalled = mode === "disabled-queued" || mode === "disabled-split";
+  const release = Promise.withResolvers<void>();
+  if (mode.startsWith("disabled")) registry.environment = { ...registry.environment, enabled: false };
+  let connects = 0;
   const negative = {
     category: "analysis_process_failed" as const,
     analysis: null,
@@ -5731,10 +5742,25 @@ test("a restored admission block permits lost negative ACK replay after physical
   });
   const f = fixture({
     registry,
-    options: { hasLiveClaim: () => false },
+    options: {
+      hasLiveClaim: () => false,
+      resolveEndpoint: async (endpoint) => {
+        connects++;
+        if (mode === "exhausted" || (mode === "transient" && connects === 1)) throw new Error("temporary");
+        return endpoint;
+      },
+    },
     onMessage: (message, transport) => {
       if (message.type !== "reconcile") return;
       transport.emit({ version: 1, type: "reconcile_ack", attempts: [] });
+      if (stalled) {
+        const write = transport.write.bind(transport);
+        transport.write = async (bytes) => {
+          await write(bytes);
+          await release.promise;
+        };
+      }
+      if (mode === "disabled" || mode === "disabled-split") return;
       transport.emit({
         version: 1,
         type: "result",
@@ -5747,6 +5773,34 @@ test("a restored admission block permits lost negative ACK replay after physical
     },
   });
   await f.manager.poll();
+  if (mode === "transient" || mode === "exhausted") {
+    for (let i = 0; i < 4; i++) {
+      await Bun.sleep(5);
+      await f.manager.poll();
+    }
+  }
+  if (mode === "exhausted") {
+    expect(connects).toBe(3);
+    expect(f.transports).toHaveLength(0);
+    expect(registry.observations.some((o) => o.status === "ready")).toBeFalse();
+    return;
+  }
+  expect(connects).toBe(mode === "transient" ? 2 : 1);
+  if (mode === "disabled" || mode === "disabled-split") {
+    await until(() => f.transports[0]?.messages.some((m) => m.type === "reconcile") === true);
+    await Bun.sleep(5);
+    await f.manager.poll();
+    expect(f.transports[0]!.ended).toBeFalse();
+    f.transports[0]!.emit({
+      version: 1,
+      type: "result",
+      attemptId: "attempt",
+      descriptorDigest,
+      agentIncarnation: "incarnation",
+      result: negative,
+      resultDigest,
+    });
+  }
   await until(() => f.transports[0]?.messages.some((m) => m.type === "result_ack") === true);
   expect(f.transports).toHaveLength(1);
   expect(f.transports[0]!.messages).toContainEqual({
@@ -5760,6 +5814,25 @@ test("a restored admission block permits lost negative ACK replay after physical
   expect(registry.renewals).toContain(diagnostic);
   expect(registry.reservations[0]?.state).toBe("RELEASED");
   expect(f.heartbeats).toEqual([]);
+  if (mode.startsWith("disabled")) {
+    const now = performance.now();
+    const clock = spyOn(performance, "now");
+    try {
+      if (stalled) {
+        clock.mockReturnValue(now + 750);
+        await f.manager.poll();
+        expect(f.transports[0]!.ended).toBeFalse();
+      }
+      clock.mockReturnValue(now + 2000);
+      await f.manager.poll();
+      await f.manager.poll();
+      expect(f.transports[0]!.ended).toBeTrue();
+      expect(connects).toBe(1);
+    } finally {
+      release.resolve();
+      clock.mockRestore();
+    }
+  }
 });
 
 test("lost negative ACK survives controller restart and retires only exact remote spool", async () => {
