@@ -8491,6 +8491,7 @@ test("first unpinned approval reason survives two TTLs and a scheduling edit wit
   const ttl = 10_000;
   const start = Date.now();
   const clock = spyOn(Date, "now").mockReturnValue(start);
+  const steady = spyOn(performance, "now").mockReturnValue(0);
   const f = fixture({
     options: {
       store,
@@ -8498,6 +8499,7 @@ test("first unpinned approval reason survives two TTLs and a scheduling edit wit
       reconnectMaxMs: 60_000,
       discoverHostKeys: async () => {
         discoveries++;
+        if (discoveries === 2) throw new Error("transient discovery failure");
         const encoded = Buffer.concat([
           Buffer.from([0, 0, 0, 11]),
           Buffer.from("ssh-ed25519"),
@@ -8524,8 +8526,24 @@ test("first unpinned approval reason survives two TTLs and a scheduling edit wit
       pinnedHostKey: null,
     });
     expect(discoveries).toBe(1);
+    steady.mockReturnValue(60001);
+    await f.manager.poll();
+    await until(() => discoveries === 2);
+    await Bun.sleep(0);
+    expect(store.get(remote.id)).toMatchObject({
+      status: "blocked",
+      diagnostic,
+      availableLanes: 0,
+      hostKeyCandidate: null,
+    });
+    steady.mockReturnValue(120002);
+    await f.manager.poll();
+    await Bun.sleep(0);
+    expect(discoveries).toBe(3);
+    expect(store.get(remote.id)?.hostKeyCandidate).not.toBeNull();
     expect(f.connections).toHaveLength(0);
   } finally {
+    steady.mockRestore();
     clock.mockRestore();
     await f.manager.stop();
     db.close();
