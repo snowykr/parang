@@ -95,6 +95,7 @@ interface NegativeReceipt {
 }
 type OrphanReceipt = Omit<NegativeReceipt, "outcome">;
 export interface ComputeSessionManagerOptions {
+  readonly monotonicNow?: () => number;
   readonly store: ComputeEnvironmentStore;
   readonly custody?: RemoteWorktreeCustody;
   readonly policyDigest: string;
@@ -361,9 +362,11 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       );
       if (this.locallyCancelling.size > 0) {
         const active = new Set<string>();
-        for (const row of reservations) {
+        // The controller owns cancellation until claim settlement, even if
+        // physical drain arrives while the terminal PR probe is outstanding.
+        for (const row of allReservations) {
           if (
-            row.state === "CANCELLING" &&
+            (row.state === "CANCELLING" || row.state === "RELEASED") &&
             this.locallyCancelling.has(row.claimToken) &&
             this.options.hasLiveClaim(row.jobId, row.claimToken)
           )
@@ -568,16 +571,16 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           continue;
         }
         if (!attempt.dispatchFenced && attempt.input.executionTimeoutMs !== undefined) continue;
-        const deadline = this.localDeadline(attempt);
-        if (attempt.executionClock && Date.now() >= deadline) {
+        const expired = this.remainingMs(attempt) <= 0;
+        if (attempt.executionClock && expired) {
           this.expireExecution(attempt);
           continue;
         }
         if (
-          Date.now() >= deadline ||
+          expired ||
           (attempt.disconnectedAt !== undefined && performance.now() - attempt.disconnectedAt >= this.reconnectGraceMs)
         ) {
-          const reason = Date.now() >= deadline ? "attempt_deadline" : "reconnect_grace_expired";
+          const reason = expired ? "attempt_deadline" : "reconnect_grace_expired";
           this.traceAttemptFailure(attempt, reason);
           this.retireAttempt(attempt, reason);
           attempt.abort.abort();
@@ -968,7 +971,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     if (!canAttach()) return;
     delete session.hello;
     session.journalReconciled = false;
-    const connectingAt = Date.now();
+    const connectingAt = this.monotonicNow();
     const transport = await (this.options.connect ?? openComputeSshSession)(
       { ...config, entrypoint, execution: session.execution },
       { signal: session.abort.signal },
@@ -1031,7 +1034,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     // conservative end of each bound; retries never change a fenced attempt's offsets.
     delete session.clockBounds;
     if (hello.clockSampleMs !== undefined) {
-      const receivedAt = Date.now();
+      const receivedAt = this.monotonicNow();
       if (receivedAt < connectingAt) throw new Error("Controller clock moved backwards during attachment");
       session.clockBounds = { min: hello.clockSampleMs - receivedAt, max: hello.clockSampleMs - connectingAt };
     }
@@ -1868,7 +1871,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       session.lastReconcile = -Infinity;
       return;
     }
-    if (task.executionClock && Date.now() >= this.localDeadline(task)) {
+    if (task.executionClock && this.remainingMs(task) <= 0) {
       this.expireExecution(task);
       return;
     }
@@ -1962,7 +1965,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     return (
       reservation.environmentId !== "local" &&
       reservation.descriptorDigest !== null &&
-      !(reservation.state === "CANCELLING" && this.locallyCancelling.has(reservation.claimToken)) &&
+      !this.locallyCancelling.has(reservation.claimToken) &&
       !this.awaitingDrainInventory.has(reservation.claimToken) &&
       !this.validationTask(reservation) &&
       this.options.hasLiveClaim(reservation.jobId, reservation.claimToken) &&
@@ -2282,14 +2285,15 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         }
         const committed = this.options.store.fenceReservationDispatch(reservation.claimToken, (fencedAtMs) => {
           const timeoutMs = task.input.executionTimeoutMs;
+          const fence = task.clockBounds ? this.monotonicNow() : fencedAtMs;
           const descriptor =
             timeoutMs === undefined
               ? task.descriptor
               : {
                   ...task.descriptor,
-                  deadlineMs: fencedAtMs + REVIEW_AGENT_MAX_PREPARATION_MS + (task.clockBounds?.min ?? 0),
+                  deadlineMs: fence + REVIEW_AGENT_MAX_PREPARATION_MS + (task.clockBounds?.min ?? 0),
                 };
-          if (fencedAtMs + (task.clockBounds?.max ?? 0) >= descriptor.deadlineMs)
+          if (fence + (task.clockBounds?.max ?? 0) >= descriptor.deadlineMs)
             throw new RemoteReviewPreparationError("descriptor_failed");
           return {
             agentIncarnation: task.input.agentIncarnation,
@@ -2465,7 +2469,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     if (clock.durationMs !== task.descriptor.limits.timeoutMs || clock.startedAtMs >= task.descriptor.deadlineMs)
       return false;
     if (task.executionClock && task.executionClock.deadlineMs !== clock.deadlineMs) return false;
-    const latestRemoteNow = Date.now() + (task.clockBounds?.max ?? 0);
+    const latestRemoteNow = task.clockBounds ? this.monotonicNow() + task.clockBounds.max : Date.now();
     if (
       clock.startedAtMs > latestRemoteNow ||
       (task.clockBounds && clock.startedAtMs < task.descriptor.deadlineMs - REVIEW_AGENT_MAX_PREPARATION_MS)
@@ -2477,10 +2481,18 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     }
     return true;
   }
+  private monotonicNow(): number {
+    return Math.floor(this.options.monotonicNow?.() ?? performance.now());
+  }
+  private remainingMs(task: Attempt): number {
+    const deadline = task.executionClock?.deadlineMs ?? task.descriptor.deadlineMs;
+    if (!task.clockBounds) return deadline - Date.now();
+    return deadline - (task.executionClock ? task.clockBounds.max : task.clockBounds.min) - this.monotonicNow();
+  }
   private localDeadline(task: Attempt): number {
-    return task.executionClock
-      ? task.executionClock.deadlineMs - (task.clockBounds?.max ?? 0)
-      : task.descriptor.deadlineMs - (task.clockBounds?.min ?? 0);
+    // Only the callback ABI uses controller Unix time. Never compare a wall
+    // clock sampled after dispatch to the original attachment interval.
+    return Date.now() + this.remainingMs(task);
   }
   private expireExecution(task: Attempt): void {
     if (task.settled) return;
@@ -2507,7 +2519,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       session.channel !== channel ||
       this.sourceHeld(session.environment.id) ||
       task.settled ||
-      Date.now() >= this.localDeadline(task) ||
+      this.remainingMs(task) <= 0 ||
       this.isCheckingRequeue(task.input.attemptId) ||
       !this.options.hasLiveClaim(task.input.jobId, task.input.attemptId)
     )

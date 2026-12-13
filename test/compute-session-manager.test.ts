@@ -2868,6 +2868,7 @@ function fixture(
     store: registry as unknown as ComputeEnvironmentStore,
     policyDigest,
     readPreset: async () => "review-luna",
+    monotonicNow: () => Date.now(),
     runtimeVersion: "test-runtime",
     hasLiveClaim: () => true,
     hasCurrentClaim: () => true,
@@ -6137,6 +6138,7 @@ test.each([
       await f.manager.poll();
       await expect(completion).rejects.toBeInstanceOf(RemoteReviewEnvironmentError);
       await Bun.sleep(5);
+      await f.manager.poll();
       expect(expired).toBe(1);
       expect(lost).toBe(0);
       expect(deadlines).toEqual([]);
@@ -7126,9 +7128,11 @@ test.each([
   let sourceHash = "";
   let transfers = 0;
   const source = await evidence();
-  const clockSpy = spyOn(Date, "now").mockImplementation(() => clock);
+  let wallStep = 0;
+  const clockSpy = spyOn(Date, "now").mockImplementation(() => clock + wallStep);
   const f = fixture({
     registry,
+    options: { monotonicNow: () => clock },
     hello: { ...hello, clockSampleMs: clock + offset },
     onMessage: (message, transport) => {
       if (message.type === "reconcile") transport.emit({ version: 1, type: "reconcile_ack", attempts: [] });
@@ -7163,6 +7167,7 @@ test.each([
           durationMs: 3600000,
           deadlineMs: clock + offset + 3600000,
         };
+        wallStep = -Math.sign(offset) * 60_000;
         clock += 1250;
         transport.emit({
           executionClock,
@@ -7202,7 +7207,8 @@ test.each([
     expect(f.transports[0]!.messages.filter((message) => message.type === "source_inventory")).toHaveLength(1);
     expect(f.transports[0]!.messages.filter((message) => message.type === "start")).toHaveLength(1);
     expect(startAt - fencedAt).toBe(301_000);
-    expect(admitted).toEqual([startAt + 3_600_000]);
+    expect(admitted).toEqual([startAt + 3_600_000 + wallStep]);
+    expect(admitted[0]! - Date.now()).toBe(3_600_000 - 1250);
     expect(dispatchedDeadline).toBe(fencedAt + 15 * 60_000);
     expect(startDeadline).toBe(dispatchedDeadline + offset);
   } finally {
