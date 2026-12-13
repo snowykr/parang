@@ -947,7 +947,7 @@ test("reservation atomically checks claims, limits, holds, and unresolved occupa
   });
 });
 
-test("#258 baseline: one same-repository SSH reservation per descriptor fence leaves 20 lanes underused", () => {
+test("a host is assigned only as many unstarted same-repository reviews as it can prepare", () => {
   withStore((store, database) => {
     store.update("local", 1, { laneLimit: 0, enabled: false });
     const remote = readyRemote(store, 20);
@@ -968,19 +968,35 @@ test("#258 baseline: one same-repository SSH reservation per descriptor fence le
       }
     };
     const prs = Array.from({ length: 20 }, (_, index) => index + 1);
-    const beforeFence = prs.filter(reserve);
-    expect(beforeFence).toEqual([1]);
-    expect(store.get(remote.id)).toMatchObject({ reserved: 1, availableLanes: 19 });
-    expect(store.preparingRepositoryIds()).toEqual(["repo"]);
+    const preparing = prs.filter(reserve);
+    expect(preparing).toEqual([1, 2]);
+    expect(store.get(remote.id)).toMatchObject({ reserved: 2, availableLanes: 18 });
+    expect(store.remotePreparations().repositoryIds).toEqual(["repo"]);
+    expect(store.remotePreparations().hasRoom(remote.id, "repo")).toBeFalse();
+    expect(store.remotePreparations().hasRoom(remote.id, "other")).toBeTrue();
+    expect(store.remotePreparations().hasRoom("local", "repo")).toBeTrue();
 
     expect(
       store.transitionReservation("claim-1", "RESERVED", "DISPATCHING", { descriptorDigest: "a".repeat(64) }),
     ).toBeTrue();
-    expect(store.preparingRepositoryIds()).toEqual([]);
-    const afterFence = prs.slice(1).filter(reserve);
-    expect(afterFence).toEqual([2]);
-    expect(store.get(remote.id)).toMatchObject({ reserved: 2, availableLanes: 18 });
-    expect(store.preparingRepositoryIds()).toEqual(["repo"]);
+    // Dispatch alone frees nothing: the host is still preparing that source.
+    expect(prs.slice(2).filter(reserve)).toEqual([]);
+    expect(store.transitionReservation("claim-1", "DISPATCHING", "RUNNING")).toBeTrue();
+    const started = new Set(["claim-1"]);
+    while (started.size < 20) {
+      for (const { claimToken, state } of store.listReservations(remote.id)) {
+        if (state !== "RESERVED") continue;
+        expect(
+          store.transitionReservation(claimToken, "RESERVED", "DISPATCHING", { descriptorDigest: "a".repeat(64) }),
+        ).toBeTrue();
+        expect(store.transitionReservation(claimToken, "DISPATCHING", "RUNNING")).toBeTrue();
+        started.add(claimToken);
+      }
+      prs.filter((number) => !started.has(`claim-${number}`)).filter(reserve);
+      expect(store.listReservations(remote.id).filter((row) => row.startedAt === null).length).toBeLessThanOrEqual(2);
+    }
+    expect(store.get(remote.id)).toMatchObject({ running: 20, reserved: 0, availableLanes: 0 });
+    expect(store.remotePreparations().repositoryIds).toEqual([]);
   });
 });
 

@@ -32,7 +32,8 @@ export interface RemoteReviewComputeInput {
   readonly admissionDigest: string;
   readonly preset: string;
   readonly readonlyContext: string;
-  readonly source: RetainedRepositoryEvidence;
+  /** Only the bundle transport reads this; direct preparation never sends controller source. */
+  readonly source?: RetainedRepositoryEvidence;
   readonly deadline: string;
   /** Reserved duration; the first durable resident execution admission starts this budget. */
   readonly executionTimeoutMs?: number;

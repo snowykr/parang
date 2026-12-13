@@ -30,6 +30,7 @@ import {
   renderNativeReview,
   validateNativeReviewEvidence,
 } from "../review/analysis.js";
+import { DEFAULT_LEASE_MS, REMOTE_PREPARATION_LEASE_MS } from "../storage/lease.js";
 import type { CompletedReviewObservation, CompletedReviewState, Repositories } from "../storage/repositories.js";
 import {
   type CheckoutPolicyNoticeClaim,
@@ -63,6 +64,7 @@ import {
 } from "../workers/pull-request-notice.js";
 import { REVIEW_WORKER_SHUTDOWN } from "../workers/scheduler.js";
 import { BUN_UNTRUSTED_CWD_ARGS } from "./bun-untrusted-cwd.js";
+import { ControllerEvidenceSlots } from "./controller-evidence.js";
 import {
   ControllerWorktreeGitError,
   controllerWorktreeMarker,
@@ -108,9 +110,13 @@ import {
 import { type ReviewAgentResult, reviewAgentResultDigest } from "./review-agent-protocol.js";
 import { createReviewDiagnosticStore, type ReviewDiagnosticOutcome } from "./review-diagnostic-store.js";
 import { isReviewObjectDrainUnresolved } from "./review-object-transfer.js";
+import { readReviewSourceIdentity } from "./review-source-identity.js";
 
 export { makeAutoSelfReviewEpoch } from "../storage/repository-types.js";
 export { bunCommandRunner, MAX_COMMAND_STDIN_BYTES } from "./production-command.js";
+
+const isNativeDrainUnresolved = (error: unknown): boolean =>
+  error instanceof RemoteReviewPreparationError && error.reason === "native_drain_unresolved";
 
 /** Active analysis sessions observe PR closure, never remote publication success. */
 export const REMOTE_REVIEW_OBSERVATION_INTERVAL_MS = 120_000;
@@ -2202,6 +2208,7 @@ async function createProductionRoleRuntime(
     );
   const createWorker = (): ReviewWorkerRuntime => {
     const activeJobAborters = new Map<string, AbortController>();
+    const evidenceSlots = new ControllerEvidenceSlots();
     const pendingLocalSettlements = new Map<string, () => void>();
     const failedLocalSettlements = new Set<string>();
     const activeWorktreeNames = new Set<string>();
@@ -2631,7 +2638,10 @@ async function createProductionRoleRuntime(
       if (job.publicationOnly === true && sealed === null)
         throw new Error("Publication-only recovery is missing its durable sealed payload");
       const attemptId = job.claimToken;
+      let repositoryNodeId: string | undefined;
       let remoteEvidence: RetainedRepositoryEvidence | undefined;
+      let remoteEvidenceFailure: unknown;
+      let preparationDispatched = false;
       let remotePolicyEvidenceDrained = true;
       let remoteDelivery: RemoteReviewDelivery | undefined;
       let remoteResult: ReviewAgentResult | undefined;
@@ -2712,38 +2722,25 @@ async function createProductionRoleRuntime(
             throw new RemoteReviewPreparationError("assignment_unavailable");
           if (!job.environmentIncarnation) throw new RemoteReviewPreparationError("assignment_incompatible");
 
+          onPreparationStage("github_source_identity");
           try {
-            remoteEvidence = await (options.seams?.prepareRemoteEvidence ?? prepareRemoteReviewEvidence)({
-              workspaceRoot,
-              repository,
+            ({ repositoryNodeId } = await readReviewSourceIdentity(gateway, {
+              host: identityHost,
+              owner: repository.owner.toLowerCase(),
+              name: repository.name.toLowerCase(),
               pullRequestNumber: job.pullRequestNumber,
-              attemptId,
               headSha: job.headSha,
               baseSha: job.baseSha,
-              credential,
-              runner,
-              signal: reviewAborter.signal,
-              ...(job.preparationDeadline === undefined
-                ? {}
-                : { preparationDeadlineMs: Date.parse(job.preparationDeadline) }),
-              onPreparationStage,
-            });
+            }));
             reviewAborter.signal.throwIfAborted();
           } catch (error) {
             logRemotePreparationFailure(
-              "controller_source",
-              isReviewObjectDrainUnresolved(error)
-                ? "drain_unresolved"
-                : jobSignal?.aborted
-                  ? "claim_aborted"
-                  : reviewAborter.signal.aborted
-                    ? "deadline"
-                    : error instanceof RemoteReviewSourceFetchError
-                      ? "fetch_failed"
-                      : "preparation_failed",
+              "github_source_identity",
+              reviewAborter.signal.aborted ? "aborted" : "read_failed",
             );
-            if (isReviewObjectDrainUnresolved(error)) throw new RemoteReviewPreparationError("native_drain_unresolved");
-            if (jobSignal?.aborted) throw jobSignal.reason;
+            reviewAborter.signal.throwIfAborted();
+            const deferred = deferredGitHubRead(error);
+            if (deferred !== undefined) return deferred;
             throw error;
           }
         }
@@ -2886,6 +2883,7 @@ async function createProductionRoleRuntime(
         let timedOut = false;
         const timeout = Promise.withResolvers<{ readonly kind: "timeout" }>();
         let executionClockStarted = false;
+        let executionEndsAt: number | undefined;
         const expireExecution = (): void => {
           if (timedOut) return;
           timedOut = true;
@@ -2897,6 +2895,10 @@ async function createProductionRoleRuntime(
           if (executionClockStarted) return;
           executionClockStarted = true;
           clearTimeout(remotePreparationTimer);
+          runExecutionClock(remainingMs);
+        };
+        const runExecutionClock = (remainingMs: number): void => {
+          executionEndsAt = performance.now() + remainingMs;
           if (remainingMs <= 0) expireExecution();
           else timeoutTimer = setTimeout(expireExecution, remainingMs);
         };
@@ -2931,8 +2933,102 @@ async function createProductionRoleRuntime(
               },
               ...boundedReviewCheckContext(coherent.checks),
             });
+            // Fetch and verify the controller's own evidence beside the remote
+            // execution. A failure here ends that execution at once.
+            const prepareEvidence = async (signal: AbortSignal): Promise<RetainedRepositoryEvidence> => {
+              try {
+                const release = await evidenceSlots.acquire(repository.id, signal);
+                try {
+                  remoteEvidence = await (options.seams?.prepareRemoteEvidence ?? prepareRemoteReviewEvidence)({
+                    workspaceRoot,
+                    repository,
+                    pullRequestNumber: job.pullRequestNumber,
+                    attemptId,
+                    headSha: job.headSha,
+                    baseSha: job.baseSha,
+                    credential,
+                    runner,
+                    signal,
+                    preparationDeadlineMs: Date.now() + REMOTE_PREPARATION_LEASE_MS,
+                    onPreparationStage,
+                  });
+                } finally {
+                  release();
+                }
+                signal.throwIfAborted();
+                return remoteEvidence;
+              } catch (error) {
+                const unresolved = isReviewObjectDrainUnresolved(error);
+                logRemotePreparationFailure(
+                  "controller_source",
+                  unresolved
+                    ? "drain_unresolved"
+                    : jobSignal?.aborted
+                      ? "claim_aborted"
+                      : signal.aborted
+                        ? "execution_ended"
+                        : error instanceof RemoteReviewSourceFetchError
+                          ? "fetch_failed"
+                          : "preparation_failed",
+                );
+                const failure = unresolved ? new RemoteReviewPreparationError("native_drain_unresolved") : error;
+                if (!signal.aborted) {
+                  remoteEvidenceFailure = failure;
+                  reviewAborter.abort(failure);
+                }
+                throw failure;
+              }
+            };
+            // The result is already durable on the executor, so its execution
+            // budget stops while the controller finishes its own evidence.
+            const joinEvidence = async (
+              evidence: Promise<RetainedRepositoryEvidence>,
+              aborter: AbortController,
+            ): Promise<RetainedRepositoryEvidence> => {
+              if (remoteEvidence !== undefined) return remoteEvidence;
+              clearTimeout(timeoutTimer);
+              const remainingMs = executionEndsAt === undefined ? undefined : executionEndsAt - performance.now();
+              const renew = (): void => {
+                try {
+                  options.repositories.renewRemoteResultClaim(job.id, attemptId);
+                } catch {
+                  // The worker's claim check aborts this review if the lease really lapses.
+                }
+              };
+              renew();
+              const renewal = setInterval(renew, DEFAULT_LEASE_MS / 5);
+              const limit = setTimeout(() => {
+                remoteEvidenceFailure = new Error("Controller evidence did not finish after the remote result");
+                aborter.abort(remoteEvidenceFailure);
+              }, REMOTE_PREPARATION_LEASE_MS);
+              try {
+                return await evidence;
+              } catch (error) {
+                if (isNativeDrainUnresolved(error)) throw error;
+                throw remoteEvidenceFailure ?? error;
+              } finally {
+                clearInterval(renewal);
+                clearTimeout(limit);
+                if (remainingMs !== undefined && !reviewAborter.signal.aborted) runExecutionClock(remainingMs);
+              }
+            };
             const runRemote = async (): Promise<{ readonly stdout: string }> => {
-              let preparationDispatched = false;
+              const evidenceAborter = new AbortController();
+              const evidence = prepareEvidence(AbortSignal.any([reviewAborter.signal, evidenceAborter.signal]));
+              try {
+                return await executeRemote(() => joinEvidence(evidence, evidenceAborter));
+              } catch (error) {
+                evidenceAborter.abort(error);
+                // Nothing later may release or reuse the cache before its writer is known to have drained.
+                await evidence.catch((evidenceError: unknown) => {
+                  if (isNativeDrainUnresolved(evidenceError)) throw evidenceError;
+                });
+                throw error;
+              }
+            };
+            const executeRemote = async (
+              verifiedEvidence: () => Promise<RetainedRepositoryEvidence>,
+            ): Promise<{ readonly stdout: string }> => {
               let remoteSettled = false;
               const result = await untilAborted(reviewAborter.signal, () => {
                 const execution = options.remoteReviewCompute!.execute({
@@ -2941,6 +3037,7 @@ async function createProductionRoleRuntime(
                   environmentId: job.environmentId!,
                   agentIncarnation: job.environmentIncarnation!,
                   repository: { id: repository.id, host: identityHost, owner: repository.owner, name: repository.name },
+                  repositoryNodeId: repositoryNodeId!,
                   pullRequestNumber: job.pullRequestNumber,
                   pullRequestUrl,
                   headSha: job.headSha,
@@ -2949,7 +3046,6 @@ async function createProductionRoleRuntime(
                   admissionDigest: sha256Hex(canonicalizeJson(identityBase as unknown as JsonValue)),
                   preset,
                   readonlyContext,
-                  source: remoteEvidence!,
                   deadline: new Date(Date.now() + executionTimeoutMs).toISOString(),
                   executionTimeoutMs,
                   preparationSignal: reviewAborter.signal,
@@ -2995,13 +3091,14 @@ async function createProductionRoleRuntime(
                 throw new RemoteReviewEnvironmentError("Remote compute transport failed", { cause: error });
               });
               if (result.kind === "checkout_policy_blocked") {
+                const source = await verifiedEvidence();
                 let checkoutPolicyBlock: Awaited<ReturnType<typeof verifyRemoteCheckoutPolicyBlock>>;
                 try {
                   checkoutPolicyBlock = await verifyRemoteCheckoutPolicyBlock({
                     attemptId,
                     headSha: job.headSha,
                     baseSha: job.baseSha,
-                    source: remoteEvidence!,
+                    source,
                     block: result.checkoutPolicyBlock,
                     runner,
                     signal: reviewAborter.signal,
@@ -3028,6 +3125,7 @@ async function createProductionRoleRuntime(
                 reviewAgentResultDigest(result.result) !== delivery.resultDigest
               )
                 throw new RemoteReviewEnvironmentError("Remote result payload digest does not match its delivery");
+              await verifiedEvidence();
               remoteDelivery = delivery;
               remoteResult = result.result;
               return { stdout: result.stdout };
@@ -3092,7 +3190,8 @@ async function createProductionRoleRuntime(
                   "AbortError",
                 ),
               );
-              await session;
+              const ended = await session;
+              if (ended.kind === "failed" && isNativeDrainUnresolved(ended.error)) throw ended.error;
               if (jobSignal?.aborted) throw jobSignal.reason;
               // The review is aborted, so the reads allowed past it are bound to
               // the worker shutdown signal and a hard budget: they never start
@@ -3179,6 +3278,7 @@ async function createProductionRoleRuntime(
               diagnosticError = error;
               return deferredAnalysis(error);
             };
+            if (first.kind === "failed" && isNativeDrainUnresolved(first.error)) throw first.error;
             if (first.kind === "ended" || first.kind === "failed") {
               if (jobSignal?.aborted) throw jobSignal.reason;
               // A failed session reports its own error, never a read after it.
@@ -3616,6 +3716,7 @@ async function createProductionRoleRuntime(
           };
         } catch (error) {
           diagnosticError = error;
+          if (isNativeDrainUnresolved(error)) throw error;
           if (jobSignal?.aborted) diagnosticOutcome = "cancelled";
           else if (timedOut) diagnosticOutcome = "timeout";
           if (jobSignal?.aborted) throw jobSignal.reason;
@@ -3644,7 +3745,7 @@ async function createProductionRoleRuntime(
       } catch (error) {
         diagnosticError ??= error;
         // Cancellation ends authority; it does not prove the native cache writer drained.
-        if (error instanceof RemoteReviewPreparationError && error.reason === "native_drain_unresolved") throw error;
+        if (isNativeDrainUnresolved(error)) throw error;
         if (jobSignal?.aborted) {
           diagnosticOutcome = "cancelled";
           throw jobSignal.reason;
@@ -3672,6 +3773,22 @@ async function createProductionRoleRuntime(
               "controller",
               new Date(Date.now() + 60_000).toISOString(),
             ),
+          };
+        }
+        // Before dispatch the scheduler retries the preparation itself. A
+        // dispatched review whose evidence failed is deferred, never published.
+        if (preparationDispatched && remoteEvidenceFailure !== undefined && error === remoteEvidenceFailure) {
+          diagnosticOutcome = "deferred";
+          const fetchFailed = error instanceof RemoteReviewSourceFetchError;
+          const detail = {
+            phase: "controller",
+            code: fetchFailed ? "github_unavailable" : "controller_preparation_failed",
+            error: error instanceof Error ? error.message : String(error),
+            preset,
+          } as const;
+          return {
+            detail,
+            completion: executionCompletion(job, "runtime_failure", detail.code, detail, "defer", "controller"),
           };
         }
         throw error;

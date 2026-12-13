@@ -37,6 +37,7 @@ import { Repositories } from "../src/storage/repositories.js";
 import { type CiObservation, processCiObservation } from "../src/workers/ci-gate.js";
 import { runOneReview } from "../src/workers/scheduler.js";
 import { markLocalReady, setLocalLaneLimit } from "./fixtures/compute-environment.js";
+import { isPullRequestSourceRead, pullRequestSourceResponse } from "./fixtures/review-source.js";
 
 let workspaceRoot: string;
 beforeAll(async () => {
@@ -346,6 +347,8 @@ async function makeWorld(
     ],
     getPullRequestCommitShas: async () => [live.headSha],
     run: async (args: readonly string[], stdin?: string | Uint8Array) => {
+      if (isPullRequestSourceRead(args))
+        return pullRequestSourceResponse(args, { headRefOid: live.headSha, baseRefOid: BASE });
       if (!args.includes("POST"))
         return {
           exitCode: 0,

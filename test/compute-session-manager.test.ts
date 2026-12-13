@@ -33,6 +33,7 @@ import {
   RemoteReviewEnvironmentError,
   RemoteReviewPreparationError,
 } from "../src/runtime/remote-review-compute.js";
+import type { RetainedRepositoryEvidence } from "../src/runtime/repository-object-cache.js";
 import { ResidentReviewAgent } from "../src/runtime/resident-review-agent.js";
 import { REVIEW_AGENT_RESULT_RETENTION_MS, ReviewAgentJournal } from "../src/runtime/review-agent-journal.js";
 import {
@@ -6429,7 +6430,7 @@ test("result ACK requires exact durable acceptance and never authorizes drain", 
   expect(registry.reservations[0]!.state).toBe("RUNNING");
 });
 
-async function evidence(): Promise<RemoteReviewComputeInput["source"]> {
+async function evidence(): Promise<RetainedRepositoryEvidence> {
   const root = await mkdtemp(join(tmpdir(), "parang-session-test-"));
   roots.push(root);
   const gitDir = join(root, "repo.git");
@@ -6463,9 +6464,9 @@ async function evidence(): Promise<RemoteReviewComputeInput["source"]> {
 }
 
 function computeInput(
-  source: RemoteReviewComputeInput["source"],
+  source: RetainedRepositoryEvidence,
   signal = new AbortController().signal,
-): RemoteReviewComputeInput {
+): RemoteReviewComputeInput & { readonly source: RetainedRepositoryEvidence } {
   return {
     jobId: "job",
     attemptId: "attempt",
@@ -6511,7 +6512,7 @@ for (const scenario of ["missing_session", "incompatible", "invalid_descriptor"]
         },
       },
     });
-    const source: RemoteReviewComputeInput["source"] = {
+    const source: RetainedRepositoryEvidence = {
       attemptId: "attempt",
       generationId: "generation",
       gitDir: "/not-used",
@@ -6595,7 +6596,7 @@ test("early execute failure cannot persist against a replaced claim", async () =
       },
     },
   });
-  const source: RemoteReviewComputeInput["source"] = {
+  const source: RetainedRepositoryEvidence = {
     attemptId: "attempt",
     generationId: "generation",
     gitDir: "/not-used",
@@ -6849,7 +6850,7 @@ test("unaccepted completion remains for a live claim and retires only memory aft
 test("direct controller binds source identity and starts exactly once after exact readiness", async () => {
   const admitted: number[] = [];
   const f = fixture({
-    hello: { ...hello, capabilities: [...hello.capabilities, "direct-source-v1"] },
+    hello,
     onMessage: (message, transport) => {
       if (message.type === "reconcile") transport.emit({ version: 1, type: "reconcile_ack", attempts: [] });
       if (message.type === "direct_start") {
@@ -6943,7 +6944,7 @@ test("direct controller reconnects before readiness then recovers a lost start A
     startedAtMs = 0;
   const deadlines: number[] = [];
   const f = fixture({
-    hello: { ...hello, capabilities: [...hello.capabilities, "direct-source-v1"] },
+    hello,
     onMessage: (message, transport) => {
       if (message.type === "reconcile") {
         transport.emit({
@@ -7020,7 +7021,7 @@ for (const refused of ["direct_prepare", "direct_start"] as const) {
     let starts = 0;
     let busy = false;
     const f = fixture({
-      hello: { ...hello, capabilities: [...hello.capabilities, "direct-source-v1"] },
+      hello,
       options: { livenessTimeoutMs: 1_000, responseTimeoutMs: 2_000 },
       onMessage: (message, transport) => {
         if (message.type === "reconcile") {
@@ -7165,7 +7166,7 @@ for (const refused of ["direct_prepare", "direct_start"] as const) {
 
 test("direct controller ignores readiness after cancellation", async () => {
   const f = fixture({
-    hello: { ...hello, capabilities: [...hello.capabilities, "direct-source-v1"] },
+    hello,
     onMessage: (message, transport) => {
       if (message.type === "reconcile") transport.emit({ version: 1, type: "reconcile_ack", attempts: [] });
     },
@@ -7196,35 +7197,6 @@ test("direct controller ignores readiness after cancellation", async () => {
   await Bun.sleep(20);
   expect(
     transport.messages.some((message) => message.type === "direct_start" || message.type.startsWith("source_")),
-  ).toBe(false);
-});
-
-test("direct controller rejects missing capability before the descriptor fence without bundle fallback", async () => {
-  const f = fixture();
-  await f.manager.poll();
-  await until(() => f.registry.environment.status === "ready");
-  f.registry.reserve();
-  const reservation = { ...f.registry.reservations[0]! };
-  const stages: string[] = [];
-  const error = await f.manager
-    .execute({
-      ...computeInput(await evidence()),
-      repositoryNodeId: "R_123",
-      executionTimeoutMs: 60_000,
-      onPreparationStage: (stage) => stages.push(stage),
-    })
-    .catch((caught: unknown) => caught);
-  expect(error).toBeInstanceOf(Error);
-  expect(stages).not.toContain("descriptor");
-  expect(f.registry.reservations[0]).toEqual(reservation);
-  expect(
-    f.transports[0]!.messages.some(
-      (message) =>
-        message.type.startsWith("source_") ||
-        message.type === "direct_prepare" ||
-        message.type === "direct_start" ||
-        message.type === "start",
-    ),
   ).toBe(false);
 });
 
@@ -8283,9 +8255,12 @@ for (const conflict of ["agent", "descriptor", "result"] as const) {
   });
 }
 
-test("agents without a durable execution clock cannot admit new remote work", async () => {
+test.each([
+  "execution-clock-v1",
+  "direct-source-v1",
+])("agents without %s cannot admit new remote work", async (missing) => {
   const f = fixture({
-    hello: { ...hello, capabilities: hello.capabilities.filter((value) => value !== "execution-clock-v1") },
+    hello: { ...hello, capabilities: hello.capabilities.filter((value) => value !== missing) },
   });
   await f.manager.poll();
   await until(() => f.transports[0]?.ended === true);

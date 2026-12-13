@@ -2735,6 +2735,8 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         );
         return;
       }
+      const source = task.input.source;
+      if (source === undefined) throw new LocalSourcePreparationError("Bundle transport has no retained source");
       this.tracePhase(session, task, "inventory");
       const matchesInventory = (message: ReviewAgentMessage) =>
         message.type === "source_inventory_ack" &&
@@ -2766,8 +2768,8 @@ export class ComputeSessionManager implements RemoteReviewCompute {
                 attemptId: task.input.attemptId,
                 environmentId: task.input.environmentId,
                 descriptorDigest: task.digest,
-                sourceGitDir: task.input.source.gitDir,
-                generationId: task.input.source.generationId,
+                sourceGitDir: source.gitDir,
+                generationId: source.generationId,
               }),
               { mode: 0o600, flag: "wx" },
             ),
@@ -2779,7 +2781,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         const transferRoot = root;
         const bundle = await localSourceOperation(() =>
           createComputeSourceBundle({
-            gitDir: task.input.source.gitDir,
+            gitDir: source.gitDir,
             headSha: task.input.headSha,
             baseSha: task.input.baseSha,
             transferRoot,

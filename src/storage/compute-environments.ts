@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { canonicalizeJson } from "../contracts/canonical.js";
 import { assertComputeLinuxPath } from "../runtime/compute-wsl.js";
+import { DIRECT_HOST_PREPARATIONS, DIRECT_REPOSITORY_PREPARATIONS } from "../runtime/review-agent-protocol.js";
 import type { ParangDatabase } from "./database.js";
 import { DEFAULT_LEASE_MS, leaseExpiry, now } from "./lease.js";
 
@@ -12,6 +13,11 @@ export function undispatchedRemoteReservationSql(alias: string): string {
     AND ${alias}.attempt_heartbeat_at IS NULL AND ${alias}.attempt_supervisor_sequence IS NULL`;
 }
 
+export interface RemotePreparations {
+  readonly repositoryIds: readonly string[];
+  /** Without a repository, only the host-wide bound applies. */
+  readonly hasRoom: (environmentId: string, repositoryId?: string) => boolean;
+}
 export type AdmissionHoldReason = "local_confirmation" | "operator_pause" | "update";
 interface ReservationTransitionDetails {
   readonly agentId?: string;
@@ -911,13 +917,31 @@ export class ComputeEnvironmentStore {
       return true;
     });
   }
-  preparingRepositoryIds(): string[] {
-    return this.database.sqlite
-      .query<{ repository_id: string }, []>(`SELECT DISTINCT job.repository_id FROM review_jobs job
-        JOIN compute_environment_reservations r ON r.job_id=job.id AND r.claim_token=job.claim_token
-        WHERE job.state='RUNNING' AND ${undispatchedRemoteReservationSql("r")}`)
-      .all()
-      .map((row) => row.repository_id);
+  /**
+   * Remote attempts that have not started executing. A host prepares only a
+   * bounded number of sources at once, so assigning more would leave claims
+   * waiting there without a supervisor to renew them.
+   */
+  remotePreparations(): RemotePreparations {
+    const rows = this.database.sqlite
+      .query<{ environment_id: string; repository_id: string; count: number }, []>(`SELECT r.environment_id,
+        job.repository_id,count(*) AS count FROM compute_environment_reservations r JOIN review_jobs job ON job.id=r.job_id
+        WHERE r.environment_id<>'local' AND r.state<>'RELEASED' AND r.started_at IS NULL
+          -- An undispatched reservation whose claim ended never reached the host.
+          AND (r.state<>'RESERVED' OR (job.state='RUNNING' AND job.claim_token=r.claim_token))
+        GROUP BY r.environment_id,job.repository_id`)
+      .all();
+    const total = (environmentId: string): number =>
+      rows.reduce((sum, row) => (row.environment_id === environmentId ? sum + row.count : sum), 0);
+    return {
+      repositoryIds: [...new Set(rows.map((row) => row.repository_id))],
+      hasRoom: (environmentId, repositoryId) =>
+        environmentId === "local" ||
+        (total(environmentId) < DIRECT_HOST_PREPARATIONS &&
+          (repositoryId === undefined ||
+            (rows.find((row) => row.environment_id === environmentId && row.repository_id === repositoryId)?.count ??
+              0) < DIRECT_REPOSITORY_PREPARATIONS)),
+    };
   }
 
   reserve(input: {
@@ -955,8 +979,7 @@ export class ComputeEnvironmentStore {
           "SELECT repository_id FROM review_jobs WHERE id=? AND claim_token=? AND state='RUNNING' AND lease_expires_at>? AND EXISTS (SELECT 1 FROM review_runs run WHERE run.id=review_jobs.claim_token AND run.job_id=review_jobs.id AND run.state='RUNNING')",
         )
         .get(input.jobId, input.claimToken, at);
-      if (claim === null || (environment.id !== "local" && this.preparingRepositoryIds().includes(claim.repository_id)))
-        return false;
+      if (claim === null || !this.remotePreparations().hasRoom(environment.id, claim.repository_id)) return false;
       const observed = this.database.sqlite
         .query<{ agent_id: string | null; agent_incarnation: string }, [string]>(
           "SELECT agent_id,agent_incarnation FROM compute_environment_observations WHERE environment_id=?",

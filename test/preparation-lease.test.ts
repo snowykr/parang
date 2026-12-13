@@ -17,14 +17,14 @@ import {
 } from "../src/runtime/native-child-process.js";
 import { createProductionReviewWorkerRuntime } from "../src/runtime/production.js";
 import { bunCommandRunner } from "../src/runtime/production-command.js";
-import { prepareRemoteReviewEvidence, type RemoteReviewCompute } from "../src/runtime/remote-review-compute.js";
-import { releaseRepositoryEvidence, repositoryCacheDirectoryName } from "../src/runtime/repository-object-cache.js";
+import { type RemoteReviewCompute, RemoteReviewPreparationError } from "../src/runtime/remote-review-compute.js";
+import { repositoryCacheDirectoryName } from "../src/runtime/repository-object-cache.js";
 import { reviewAgentResultDigest } from "../src/runtime/review-agent-protocol.js";
-import { runReviewObjectGit } from "../src/runtime/review-object-transfer.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import { reconcileExpiredLeases } from "../src/workers/reconciler.js";
 import { runOneReview } from "../src/workers/scheduler.js";
+import { isPullRequestSourceRead, pullRequestSourceResponse } from "./fixtures/review-source.js";
 
 const executionMs = 5 * 60_000;
 const preparationMs = 15 * 60_000;
@@ -226,11 +226,11 @@ function analysisOutput(headSha: string, baseSha: string): string {
   });
 }
 
-function stall(kind: "cold" | "warm") {
-  return { kind, reached: Promise.withResolvers<string>(), release: undefined as Promise<() => void> | undefined };
+function stall() {
+  return { reached: Promise.withResolvers<string>(), release: Promise.withResolvers<void>() };
 }
 
-test("three cold-fetch and warm retain-lock expiries do not strand eight same-repository heads or block a ninth", async () => {
+test("three stalled controller preparations hold back neither sibling heads nor another repository", async () => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "parang-preparation-")));
   const path = join(root, "controller.sqlite");
   const database = new ParangDatabase(path);
@@ -266,26 +266,13 @@ test("three cold-fetch and warm retain-lock expiries do not strand eight same-re
     const blocked = reviews[0]!.job;
     const starts: string[] = [];
     const posts: number[] = [];
-    let stalledFetchRef: string | undefined;
+    const others = [2, 3, 4, 5, 6, 7, 8, 9];
     const workspace = join(root, "workspace");
     const busyCache = join(workspace, repositoryCacheDirectoryName, "github.com", "acme", "busy.git");
-    const busyLock = join(busyCache, "..", "busy.lock");
     const runner: CommandRunner = async (request) => {
       const gitDir = request.env.GIT_DIR ?? "";
       const args = request.args;
       const busyGit = gitDir === busyCache || gitDir === `${busyCache}.new`;
-      if (args[0] === "fetch" && busyGit && activeStall?.kind === "cold") {
-        stalledFetchRef = args.at(-1);
-        const claim = store
-          .listReservations()
-          .find((reservation) => reservation.jobId === blocked.id && reservation.state === "RESERVED");
-        if (!claim || !request.signal) throw new Error("Cold fetch must own a cancellable preparation claim");
-        activeStall.reached.resolve(claim.claimToken);
-        const signal = request.signal;
-        if (!signal.aborted)
-          await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
-        signal.throwIfAborted();
-      }
       return bunCommandRunner({
         ...request,
         args:
@@ -297,11 +284,7 @@ test("three cold-fetch and warm retain-lock expiries do not strand eight same-re
     const compute: RemoteReviewCompute = {
       execute: async (input) => {
         expect(input.environmentId).toBe(remote.environmentId);
-        expect(input.source.graph).toEqual({
-          headSha: input.headSha,
-          baseSha: input.baseSha,
-          mergeBaseSha: input.baseSha,
-        });
+        expect(input.repositoryNodeId).toBe("R_fixture");
         expect(input.executionTimeoutMs).toBe(executionMs);
         input.onPreparationStage?.("descriptor");
         expect(store.transitionReservation(input.attemptId, "RESERVED", "DISPATCHING", remote)).toBeTrue();
@@ -315,7 +298,9 @@ test("three cold-fetch and warm retain-lock expiries do not strand eight same-re
           category: "analysis_completed" as const,
           analysis: stdout,
           diagnostic: "controlled remote drained",
-          sourceDigest: sha256Hex(canonicalizeJson({ ...input.source.graph })),
+          sourceDigest: sha256Hex(
+            canonicalizeJson({ headSha: input.headSha, baseSha: input.baseSha, mergeBaseSha: input.baseSha }),
+          ),
           synthesisDigest: nativeAnalysisDigest(parseNativeReviewAnalysis(stdout, input.headSha, input.baseSha)),
         };
         return {
@@ -348,6 +333,18 @@ test("three cold-fetch and warm retain-lock expiries do not strand eight same-re
       getPullRequestChecks: async () => [],
       getPullRequestReviews: async () => [],
       run: async (args, stdin) => {
+        if (isPullRequestSourceRead(args)) {
+          const review = reviews[Number(args[1]!.split("/").at(-1)) - 1]!;
+          if (activeStall && review.job.id === blocked.id) {
+            const claim = store
+              .listReservations()
+              .find((reservation) => reservation.jobId === blocked.id && reservation.state === "RESERVED");
+            if (!claim) throw new Error("The source read must own a preparation claim");
+            activeStall.reached.resolve(claim.claimToken);
+            await activeStall.release.promise;
+          }
+          return pullRequestSourceResponse(args, review.pullRequest);
+        }
         if (!args.includes("POST")) return { exitCode: 0, stdout: "[]", stderr: "" };
         const number = Number(args[1]?.match(/^repos\/acme\/(?:busy|independent)\/pulls\/(\d+)\/reviews$/)?.[1]);
         const { commit_id, event } = JSON.parse(String(stdin));
@@ -370,19 +367,6 @@ test("three cold-fetch and warm retain-lock expiries do not strand eight same-re
       seams: {
         gateway,
         reviewSessionTimeoutMs: executionMs,
-        prepareRemoteEvidence: (input) =>
-          prepareRemoteReviewEvidence({
-            ...input,
-            onPreparationStage: (stage) => {
-              input.onPreparationStage?.(stage);
-              if (stage === "retain_lock_wait" && input.repository.name === busy.name && activeStall?.kind === "warm") {
-                // The nonblocking flock syscall runs before the lock helper first yields.
-                const current = activeStall;
-                current.release = acquireNativeFileLock(busyLock, 0, { closeOnExec: true });
-                void current.release.then(() => current.reached.resolve(input.attemptId), current.reached.reject);
-              }
-            },
-          }),
       },
     });
     runtime = worker;
@@ -393,58 +377,39 @@ test("three cold-fetch and warm retain-lock expiries do not strand eight same-re
     };
 
     for (const [index, delay] of retryDelays.entries()) {
-      activeStall = stall(index === 0 ? "cold" : "warm");
+      activeStall = stall();
       const current = activeStall;
       pending = work();
       const token = await Promise.race([
         current.reached.promise,
         pending.then(() => {
-          throw new Error(`Preparation settled before reaching ${current.kind} stall`);
+          throw new Error("Preparation settled before its source read stalled");
         }),
       ]);
       const claim = store.listReservations().find((reservation) => reservation.claimToken === token);
       expect(claim).toMatchObject({ jobId: blocked.id, state: "RESERVED", descriptorDigest: null, startedAt: null });
       expect(jobState(database, blocked.id)?.lease_expires_at).toBe(iso(clock + preparationMs));
       if (index === 0) {
-        expect(stalledFetchRef).toBe(`+${blocked.headSha}:refs/parang/head`);
-        // The other seven busy heads have higher priority than PR 9. Passing them
-        // proves real SQLite admission skipped the busy repository, not a full host.
-        expect(await work()).toBeTrue();
-        expect(posts).toEqual([9]);
-        expect(starts).toEqual([reviews[8]!.job.headSha]);
+        // Higher-priority sibling heads run past the stalled one, then the other repository.
+        for (let review = 2; review <= reviews.length; review++) expect(await work()).toBeTrue();
+        expect(posts).toEqual(others);
+        expect(starts).toEqual([...busySource.heads.slice(1), reviews[8]!.job.headSha]);
         expect(store.get(remote.environmentId)?.availableLanes).toBe(8);
         expect(observer.claimNextReviewJob()).toBeNull();
-        expect(
-          observerDatabase.sqlite
-            .query(
-              "SELECT state, count(*) AS count FROM review_jobs WHERE repository_id='busy' GROUP BY state ORDER BY state",
-            )
-            .all(),
-        ).toEqual([
-          { state: "QUEUED", count: 7 },
-          { state: "RUNNING", count: 1 },
-        ]);
-      } else {
-        expect(await runReviewObjectGit(busyCache, "rev-parse", "refs/parang/head", "refs/parang/base")).toBe(
-          `${blocked.headSha}\n${blocked.baseSha}`,
-        );
       }
       expect(stagesFor(token).map(({ stage }) => stage)).toEqual([
         "claim",
         "admission",
         "github_identity_or_pr",
         "github_snapshot",
-        "populate_lock_wait",
-        "populate_lock_acquired",
-        "fetch",
-        ...(index === 0 ? [] : ["verify_cache", "retain_lock_wait"]),
+        "github_source_identity",
       ]);
       for (const event of stagesFor(token))
         expect(event).toMatchObject({ jobId: blocked.id, remainingMs: preparationMs });
       advance(executionMs + 1);
       expect(reconcileExpiredLeases({ repositories: observer }).recoveredReviewJobs).toBe(0);
       expect(observer.hasLiveReviewClaim(blocked.id, token)).toBeTrue();
-      expect(posts).toEqual([9]);
+      expect(posts).toEqual(others);
       advance(preparationMs - executionMs - 1);
       expect(store.transitionReservation(token, "RESERVED", "DISPATCHING", remote)).toBeFalse();
       expect(reconcileExpiredLeases({ repositories: observer }).recoveredReviewJobs).toBe(1);
@@ -463,9 +428,9 @@ test("three cold-fetch and warm retain-lock expiries do not strand eight same-re
       expect(store.transitionReservation(token, "RESERVED", "DISPATCHING", remote)).toBeFalse();
       // Deliver the revocation the worker heartbeat timer would observe, without making the regression wait on wall time.
       worker.abortReviewJob?.(token, "review lease expired");
+      current.release.resolve();
       expect(await pending).toBeTrue();
       pending = undefined;
-      if (current.release) (await current.release)();
       activeStall = undefined;
       expect(stagesFor(token).at(-1)).toMatchObject({ stage: "claim_cancelled", remainingMs: 0 });
       expect(stagesFor(token).map(({ stage }) => stage)).not.toContain("descriptor");
@@ -473,63 +438,39 @@ test("three cold-fetch and warm retain-lock expiries do not strand eight same-re
       expect(store.get(remote.environmentId)?.status).toBe("ready");
       expect(observation(database, remote.environmentId)).toEqual(initialObservation);
       expect(failedNotifications(database)).toEqual([]);
-      expect(posts).toEqual([9]);
-      expect(starts).toEqual([reviews[8]!.job.headSha]);
+      expect(posts).toEqual(others);
+      expect(starts).not.toContain(blocked.headSha);
       advance(delay);
-      if (index === 0) {
-        // Populate and verify the exact head independently. Later attempts stall
-        // at retention, not an empty cache or a fetch that never delivered objects.
-        const warm = await prepareRemoteReviewEvidence({
-          workspaceRoot: workspace,
-          repository: busy,
-          pullRequestNumber: 1,
-          attemptId: "prime-warm-head",
-          headSha: blocked.headSha,
-          baseSha: blocked.baseSha,
-          credential: { kind: "github_user", token: "fixture-token" },
-          runner,
-          signal: new AbortController().signal,
-        });
-        expect(warm.graph).toMatchObject({ headSha: blocked.headSha, baseSha: blocked.baseSha });
-        await releaseRepositoryEvidence({
-          workspaceRoot: workspace,
-          host: "github.com",
-          repository: busy,
-          attemptId: warm.attemptId,
-          generationId: warm.generationId,
-        });
-      }
     }
 
     // A fourth attempt can wait past the entire old execution budget and
-    // still dispatch with a full, fresh runtime deadline when the lock opens.
-    const recovered = stall("warm");
+    // still dispatch with a full, fresh runtime deadline when GitHub answers.
+    const recovered = stall();
     activeStall = recovered;
     pending = work();
     const recoveredToken = await Promise.race([
       recovered.reached.promise,
       pending.then(() => {
-        throw new Error("Recovered attempt did not wait for retention");
+        throw new Error("Recovered attempt did not wait for its source read");
       }),
     ]);
     advance(executionMs + 1);
     expect(observer.hasLiveReviewClaim(blocked.id, recoveredToken)).toBeTrue();
-    expect(starts).toEqual([reviews[8]!.job.headSha]);
-    (await recovered.release!)();
+    expect(starts).not.toContain(blocked.headSha);
+    recovered.release.resolve();
     expect(await pending).toBeTrue();
     pending = undefined;
     activeStall = undefined;
-    expect(stagesFor(recoveredToken).at(-1)).toMatchObject({
-      stage: "descriptor",
+    expect(stagesFor(recoveredToken).find(({ stage }) => stage === "descriptor")).toMatchObject({
       remainingMs: preparationMs - executionMs - 1,
     });
-    for (let remaining = busySource.heads.length - 1; remaining > 0; remaining--) expect(await work()).toBeTrue();
     expect(await work()).toBeFalse();
-    expect(posts).toEqual([9, 1, 2, 3, 4, 5, 6, 7, 8]);
+    expect(posts).toEqual([...others, 1]);
     expect(
       database.sqlite.query("SELECT count(*) AS count FROM action_reservations WHERE state='CONFIRMED'").get(),
     ).toEqual({ count: 9 });
-    expect(starts).toEqual([reviews[8]!.job.headSha, ...busySource.heads]);
+    expect(starts.at(-1)).toBe(blocked.headSha);
+    expect(starts).toHaveLength(reviews.length);
     for (const { job } of reviews)
       expect(jobState(database, job.id)).toMatchObject({
         state: "COMPLETED",
@@ -544,7 +485,7 @@ test("three cold-fetch and warm retain-lock expiries do not strand eight same-re
     expect(observation(database, remote.environmentId)).toEqual(initialObservation);
   } finally {
     await runtime?.stopReviewRuntime?.();
-    if (activeStall?.release) (await activeStall.release.catch(() => undefined))?.();
+    activeStall?.release.resolve();
     await pending?.catch(() => {});
     logger.mockRestore();
     setSystemTime();
@@ -665,8 +606,9 @@ test.each([
       getCoherentPullRequestObservation: async () => ({ pullRequest, description, checks: [] }),
       getPullRequestChecks: async () => [],
       getPullRequestReviews: async () => [],
-      run: async () => {
-        throw new Error("No review publication expected");
+      run: async (args) => {
+        if (!isPullRequestSourceRead(args)) throw new Error("No review publication expected");
+        return pullRequestSourceResponse(args, pullRequest);
       },
     };
     const workspace = join(root, "workspace");
@@ -684,7 +626,11 @@ test.each([
         throw new UndrainedCommandError("native command details include late-drain-fixture-secret");
       },
       remoteReviewCompute: {
-        execute: remoteExecute,
+        // The descriptor never commits before the claim is lost.
+        execute: async ({ signal }) => {
+          await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+          throw signal.reason;
+        },
         acknowledge: remoteExecute,
         reject: remoteExecute,
         waitForAttemptPreparation: remoteExecute,
@@ -820,6 +766,14 @@ test("a cache quarantined by an unresolved drain defers later same-repository jo
     const compute: RemoteReviewCompute = {
       execute: async (input) => {
         expect(input.environmentId).toBe(remote.environmentId);
+        // A quarantined cache is found while the resident is still preparing.
+        if (heldSource.heads.includes(input.headSha)) {
+          if (!input.signal.aborted)
+            await new Promise<void>((resolve) =>
+              input.signal.addEventListener("abort", () => resolve(), { once: true }),
+            );
+          throw input.signal.reason;
+        }
         input.onPreparationStage?.("descriptor");
         expect(
           worker.computeEnvironments.transitionReservation(input.attemptId, "RESERVED", "DISPATCHING", remote),
@@ -833,7 +787,9 @@ test("a cache quarantined by an unresolved drain defers later same-repository jo
           category: "analysis_completed" as const,
           analysis: stdout,
           diagnostic: "controlled remote drained",
-          sourceDigest: sha256Hex(canonicalizeJson({ ...input.source.graph })),
+          sourceDigest: sha256Hex(
+            canonicalizeJson({ headSha: input.headSha, baseSha: input.baseSha, mergeBaseSha: input.baseSha }),
+          ),
           synthesisDigest: nativeAnalysisDigest(parseNativeReviewAnalysis(stdout, input.headSha, input.baseSha)),
         };
         return {
@@ -866,6 +822,8 @@ test("a cache quarantined by an unresolved drain defers later same-repository jo
       getPullRequestChecks: async () => [],
       getPullRequestReviews: async () => [],
       run: async (args, stdin) => {
+        if (isPullRequestSourceRead(args))
+          return pullRequestSourceResponse(args, fixtures.get(Number(args[1]!.split("/").at(-1)))!.pullRequest);
         if (!args.includes("POST")) return { exitCode: 0, stdout: "[]", stderr: "" };
         const number = Number(args[1]?.match(/^repos\/acme\/[^/]+\/pulls\/(\d+)\/reviews$/)?.[1]);
         const { commit_id, event } = JSON.parse(String(stdin));
@@ -940,6 +898,30 @@ test("a cache quarantined by an unresolved drain defers later same-repository jo
     await rm(root, { recursive: true, force: true });
   }
 }, 30_000);
+
+test("an unresolved native drain is terminal even after the remote execution was dispatched", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database, { notifyReviewFailures: true });
+    const remote = readyRemote(repositories);
+    const { job } = queue(repositories, repository(repositories, "drained"), 1, "a".repeat(40), "b".repeat(40));
+    const store = repositories.computeEnvironments;
+    const code = "controller_preparation_drain_unresolved";
+    expect(
+      await runOneReview(repositories, async ({ claimToken }) => {
+        expect(store.transitionReservation(claimToken!, "RESERVED", "DISPATCHING", remote)).toBeTrue();
+        expect(store.transitionReservation(claimToken!, "DISPATCHING", "RUNNING")).toBeTrue();
+        throw new RemoteReviewPreparationError("native_drain_unresolved");
+      }),
+    ).toBeTrue();
+    expect(jobState(database, job.id)).toMatchObject({ state: "FAILED", completion_code: code });
+    expect(failedNotifications(database)).toEqual([{ code }]);
+    // The host may still run this attempt, so its lane stays occupied.
+    expect(store.listReservations(remote.environmentId)).toMatchObject([{ state: "RUNNING" }]);
+  } finally {
+    database.close();
+  }
+});
 
 test("losing a dispatched supervisor still exhausts the remote fault budget without forgiving physical occupancy", () => {
   const database = new ParangDatabase(":memory:");

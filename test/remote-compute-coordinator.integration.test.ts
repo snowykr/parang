@@ -28,6 +28,7 @@ import {
   eventually,
   remoteComputeIntegrationFlag,
 } from "./fixtures/remote-compute-sshd.js";
+import { isPullRequestSourceRead, pullRequestSourceResponse } from "./fixtures/review-source.js";
 
 async function git(args: string[], cwd: string): Promise<string> {
   const child = Bun.spawn(["git", "-c", "core.hooksPath=/dev/null", ...args], {
@@ -229,6 +230,7 @@ if (process.env[remoteComputeIntegrationFlag] === "1") {
         getPullRequestReviews: async () => [],
         getPullRequestChecks: async () => [],
         run: async (args: readonly string[], stdin?: string) => {
+          if (isPullRequestSourceRead(args)) return pullRequestSourceResponse(args, pullRequest(0));
           if (!args.includes("POST")) throw new Error(`Unexpected fixture GitHub command: ${args.join(" ")}`);
           posts++;
           const payload = JSON.parse(String(stdin));
