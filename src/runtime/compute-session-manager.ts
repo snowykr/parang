@@ -212,7 +212,8 @@ interface Attempt {
   disconnectedAt?: number;
   completedDelivery?: RemoteReviewDelivery;
   dispatching?: ComputeAgentChannel;
-  phase?: "inventory" | "bundle" | "source_ack" | "start_ack" | "running";
+  awaitingDirectReady?: ComputeAgentChannel;
+  phase?: "direct_prepare" | "inventory" | "bundle" | "source_ack" | "start_ack" | "running";
   phaseAttachment?: number;
   firstInventoryAt?: number;
   phaseStartedAt?: number;
@@ -707,6 +708,11 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       }
       throw failure("assignment_incompatible", "Executor is incompatible with the admitted review configuration");
     }
+    if (
+      input.repositoryNodeId !== undefined &&
+      (!session.hello.capabilities.includes("direct-source-v1") || input.executionTimeoutMs === undefined)
+    )
+      throw failure("assignment_incompatible", "Executor cannot prepare direct review sources");
     const executionTimeoutMs = dispatched ? undefined : input.executionTimeoutMs;
     const now = Date.now();
     const deadlineMs = executionTimeoutMs === undefined ? Date.parse(input.deadline) : now + executionTimeoutMs;
@@ -719,6 +725,19 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       environmentId: input.environmentId,
       agentIncarnation: input.agentIncarnation,
       repositoryId: input.repository.id,
+      ...(input.repositoryNodeId === undefined
+        ? {}
+        : {
+            sourceIdentity: {
+              host: input.repository.host,
+              owner: input.repository.owner.toLowerCase(),
+              name: input.repository.name.toLowerCase(),
+              repositoryNodeId: input.repositoryNodeId,
+              pullRequestNumber: input.pullRequestNumber,
+              headSha: input.headSha,
+              baseSha: input.baseSha,
+            },
+          }),
       pullRequestUrl: input.pullRequestUrl,
       headSha: input.headSha,
       baseSha: input.baseSha,
@@ -1945,6 +1964,32 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           row.descriptorDigest === message.descriptorDigest,
       );
     if (!reservation || !session.hello) return;
+    if (message.type === "direct_ready") {
+      const task = this.attempts.get(message.attemptId);
+      if (
+        !task?.descriptor.sourceIdentity ||
+        task.awaitingDirectReady !== channel ||
+        task.dispatching !== channel ||
+        task.digest !== message.descriptorDigest ||
+        !session.hello.capabilities.includes("direct-source-v1") ||
+        reservation.agentId !== session.hello.agentId ||
+        reservation.agentIncarnation !== session.hello.agentIncarnation ||
+        !this.hasDispatchAuthority(session, channel, task)
+      )
+        return;
+      // Consume readiness synchronously. A duplicate or an old attachment cannot launch again.
+      delete task.awaitingDirectReady;
+      this.tracePhase(session, task, "start_ack");
+      contact?.();
+      const signal = AbortSignal.any([task.input.signal, task.abort.signal, session.abort.signal]);
+      void channel
+        .send({ version: 1, type: "direct_start", descriptor: task.descriptor, descriptorDigest: task.digest }, signal)
+        .catch(() => {
+          if (!signal.aborted && session.channel === channel && !task.settled)
+            return this.detach(session, "Direct start interrupted", "offline", "dispatch_failed", null);
+        });
+      return;
+    }
     if (
       message.type === "worktree_custody" &&
       reservation.agentId !== null &&
@@ -2588,6 +2633,17 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       if (!this.hasDispatchAuthority(session, channel, task)) return;
       const identity = { version: 1 as const, attemptId: task.input.attemptId, descriptorDigest: task.digest };
       delete task.transferOrdinal;
+      if (task.descriptor.sourceIdentity) {
+        if (!session.hello?.capabilities.includes("direct-source-v1"))
+          throw new LocalSourcePreparationError("Direct preparation unavailable");
+        task.awaitingDirectReady = channel;
+        this.tracePhase(session, task, "direct_prepare");
+        await channel.send(
+          { version: 1, type: "direct_prepare", descriptor: task.descriptor, descriptorDigest: task.digest },
+          signal,
+        );
+        return;
+      }
       this.tracePhase(session, task, "inventory");
       const matchesInventory = (message: ReviewAgentMessage) =>
         message.type === "source_inventory_ack" &&

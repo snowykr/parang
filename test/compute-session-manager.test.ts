@@ -6617,6 +6617,152 @@ test("unaccepted completion remains for a live claim and retires only memory aft
   ).toBeFalse();
 });
 
+test("direct controller binds source identity and starts exactly once after exact readiness", async () => {
+  const admitted: number[] = [];
+  const f = fixture({
+    hello: { ...hello, capabilities: [...hello.capabilities, "direct-source-v1"] },
+    onMessage: (message, transport) => {
+      if (message.type === "reconcile") transport.emit({ version: 1, type: "reconcile_ack", attempts: [] });
+      if (message.type === "direct_start") {
+        const startedAtMs = Date.now();
+        transport.emit({
+          version: 1,
+          type: "start_ack",
+          attemptId: message.descriptor.attemptId,
+          descriptorDigest: message.descriptorDigest,
+          state: "running",
+          executionClock: { startedAtMs, durationMs: 60_000, deadlineMs: startedAtMs + 60_000 },
+        });
+        transport.emit({
+          version: 1,
+          type: "result",
+          attemptId: message.descriptor.attemptId,
+          descriptorDigest: message.descriptorDigest,
+          agentIncarnation: "incarnation",
+          result,
+          resultDigest: reviewAgentResultDigest(result),
+        });
+      }
+    },
+  });
+  await f.manager.poll();
+  await until(() => f.registry.environment.status === "ready");
+  f.registry.reserve();
+  const input = computeInput(await evidence());
+  const completion = f.manager.execute({
+    ...input,
+    repositoryNodeId: "R_123",
+    executionTimeoutMs: 60_000,
+    onExecutionAdmitted: (remaining) => admitted.push(remaining),
+  });
+  void completion.catch(() => {});
+  const transport = f.transports[0]!;
+  await until(() => transport.messages.some((message) => message.type === "direct_prepare"));
+  const prepare = transport.messages.find((message) => message.type === "direct_prepare");
+  if (!prepare || prepare.type !== "direct_prepare") throw new Error("Missing direct preparation");
+  expect(prepare.descriptor.sourceIdentity).toEqual({
+    host: input.repository.host,
+    owner: input.repository.owner,
+    name: input.repository.name,
+    repositoryNodeId: "R_123",
+    pullRequestNumber: input.pullRequestNumber,
+    headSha: input.headSha,
+    baseSha: input.baseSha,
+  });
+  expect(prepare.descriptorDigest).toBe(reviewAttemptDescriptorDigest(prepare.descriptor));
+  const ready = {
+    version: 1 as const,
+    type: "direct_ready" as const,
+    attemptId: input.attemptId,
+    descriptorDigest: prepare.descriptorDigest,
+  };
+  transport.emit({ ...ready, descriptorDigest: "f".repeat(64) });
+  transport.emit({ ...ready, attemptId: "stale-attempt" });
+  await Bun.sleep(20);
+  expect(transport.messages.filter((message) => message.type === "direct_start")).toHaveLength(0);
+  transport.emitBatch([ready, ready]);
+  const outcome = await completion;
+  expect(outcome.kind).toBe("analysis_completed");
+  await Bun.sleep(20);
+  expect(transport.messages.filter((message) => message.type === "direct_start")).toEqual([
+    { ...prepare, type: "direct_start" },
+  ]);
+  expect(transport.messages.some((message) => message.type.startsWith("source_") || message.type === "start")).toBe(
+    false,
+  );
+  expect(admitted).toHaveLength(1);
+  expect(admitted[0]).toBeGreaterThan(0);
+  if (outcome.kind !== "analysis_completed") throw new Error("Expected completed analysis");
+  f.registry.accepted.set("attempt", { ...outcome.delivery, claimToken: "attempt", agentId: "agent" });
+  await f.manager.acknowledge(outcome.delivery);
+  expect(transport.messages.some((message) => message.type === "result_ack")).toBe(true);
+});
+
+test("direct controller ignores readiness after cancellation", async () => {
+  const f = fixture({
+    hello: { ...hello, capabilities: [...hello.capabilities, "direct-source-v1"] },
+    onMessage: (message, transport) => {
+      if (message.type === "reconcile") transport.emit({ version: 1, type: "reconcile_ack", attempts: [] });
+    },
+  });
+  await f.manager.poll();
+  await until(() => f.registry.environment.status === "ready");
+  f.registry.reserve();
+  const abort = new AbortController();
+  const completion = f.manager
+    .execute({
+      ...computeInput(await evidence(), abort.signal),
+      repositoryNodeId: "R_123",
+      executionTimeoutMs: 60_000,
+    })
+    .catch((error: unknown) => error);
+  const transport = f.transports[0]!;
+  await until(() => transport.messages.some((message) => message.type === "direct_prepare"));
+  const prepare = transport.messages.find((message) => message.type === "direct_prepare");
+  if (!prepare || prepare.type !== "direct_prepare") throw new Error("Missing direct preparation");
+  abort.abort();
+  await completion;
+  transport.emit({
+    version: 1,
+    type: "direct_ready",
+    attemptId: prepare.descriptor.attemptId,
+    descriptorDigest: prepare.descriptorDigest,
+  });
+  await Bun.sleep(20);
+  expect(
+    transport.messages.some((message) => message.type === "direct_start" || message.type.startsWith("source_")),
+  ).toBe(false);
+});
+
+test("direct controller rejects missing capability before the descriptor fence without bundle fallback", async () => {
+  const f = fixture();
+  await f.manager.poll();
+  await until(() => f.registry.environment.status === "ready");
+  f.registry.reserve();
+  const reservation = { ...f.registry.reservations[0]! };
+  const stages: string[] = [];
+  const error = await f.manager
+    .execute({
+      ...computeInput(await evidence()),
+      repositoryNodeId: "R_123",
+      executionTimeoutMs: 60_000,
+      onPreparationStage: (stage) => stages.push(stage),
+    })
+    .catch((caught: unknown) => caught);
+  expect(error).toBeInstanceOf(Error);
+  expect(stages).not.toContain("descriptor");
+  expect(f.registry.reservations[0]).toEqual(reservation);
+  expect(
+    f.transports[0]!.messages.some(
+      (message) =>
+        message.type.startsWith("source_") ||
+        message.type === "direct_prepare" ||
+        message.type === "direct_start" ||
+        message.type === "start",
+    ),
+  ).toBe(false);
+});
+
 test("cancellation at the descriptor fence leaves the undispatched reservation for controller settlement", async () => {
   const f = fixture();
   await f.manager.poll();
