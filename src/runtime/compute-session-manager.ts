@@ -1172,6 +1172,14 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     if (this.stopped || session.channel !== channel) return;
     if (message.attempts.some((entry) => entry.terminalUnknown === true))
       throw new Error("Unrequested terminal unknown receipt");
+    if (
+      !session.hello.capabilities.includes("operator-requeue-v1") &&
+      message.attempts.some(
+        (entry) => entry.admissionReceipt?.decision === "admitted" && entry.admissionReceipt.closedNoResult,
+      )
+    )
+      throw new Error("Unnegotiated operator requeue receipt");
+    this.noteReconcileContact(session, message, inventory);
     // Fence only operator-selected attempts, never unrelated inventory entries.
     const unknownTargets = reservations.filter((row) => this.isCheckingRequeue(row.claimToken));
     const fenced = new Map<string, (typeof message.attempts)[number]>();
@@ -1205,14 +1213,6 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       if (!this.stopped && session.channel === channel && unknown.attempts.length === unknownTargets.length)
         this.noteReconcileContact(session, unknown, unknownTargets);
     }
-    if (
-      !session.hello.capabilities.includes("operator-requeue-v1") &&
-      message.attempts.some(
-        (entry) => entry.admissionReceipt?.decision === "admitted" && entry.admissionReceipt.closedNoResult,
-      )
-    )
-      throw new Error("Unnegotiated operator requeue receipt");
-    if (!this.stopped && session.channel === channel) this.noteReconcileContact(session, message, inventory);
     let reconciled = true;
     const seen = new Set<string>();
     for (const inventoryEntry of message.attempts) {

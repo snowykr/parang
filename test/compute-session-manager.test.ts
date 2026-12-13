@@ -3131,8 +3131,8 @@ test("a real writer lock acquired during resolution does not block the landing p
   }
 });
 
-for (const selectiveExtra of [false, true]) {
-  test(`regular orphan rows are valid contact, selective extras are ${selectiveExtra ? "rejected" : "absent"}`, async () => {
+for (const selective of ["matched", "extra", "silent"] as const) {
+  test(`regular orphan rows are valid contact, selective response: ${selective}`, async () => {
     const start = 1_800_000_000_000;
     const clock = spyOn(Date, "now").mockReturnValue(start);
     const registry = new RegistryFixture();
@@ -3162,10 +3162,11 @@ for (const selectiveExtra of [false, true]) {
           state: "unknown" as const,
           resultDigest: null,
         };
+        if (message.terminalUnknown && selective === "silent") return selectiveSent.resolve();
         transport.emit({
           version: 1,
           type: "reconcile_ack",
-          attempts: [...requested, ...(!message.terminalUnknown || selectiveExtra ? [orphan] : [])],
+          attempts: [...requested, ...(!message.terminalUnknown || selective === "extra" ? [orphan] : [])],
         });
         if (message.terminalUnknown) selectiveSent.resolve();
       },
@@ -3173,10 +3174,12 @@ for (const selectiveExtra of [false, true]) {
     try {
       await f.manager.poll();
       await selectiveSent.promise;
-      await until(
-        () => registry.environment.lastContact === new Date(start + (selectiveExtra ? 1_000 : 2_000)).toISOString(),
+      if (selective === "silent") await until(() => f.transports[0]!.ended);
+      else await until(() => replies === 2);
+      await Bun.sleep(5);
+      expect(registry.environment.lastContact).toBe(
+        new Date(start + (selective === "matched" ? 2_000 : 1_000)).toISOString(),
       );
-      expect(registry.environment.lastContact).toBe(new Date(start + (selectiveExtra ? 1_000 : 2_000)).toISOString());
     } finally {
       await f.manager.stop();
       subscription.mockRestore();
