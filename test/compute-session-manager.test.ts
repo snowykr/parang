@@ -6698,6 +6698,82 @@ test("direct controller binds source identity and starts exactly once after exac
   expect(transport.messages.some((message) => message.type === "result_ack")).toBe(true);
 });
 
+test("direct controller reconnects before readiness then recovers a lost start ACK without a second launch", async () => {
+  let prepares = 0,
+    starts = 0,
+    startedAtMs = 0;
+  const deadlines: number[] = [];
+  const f = fixture({
+    hello: { ...hello, capabilities: [...hello.capabilities, "direct-source-v1"] },
+    onMessage: (message, transport) => {
+      if (message.type === "reconcile") {
+        transport.emit({
+          version: 1,
+          type: "reconcile_ack",
+          attempts: message.attempts.map((item) =>
+            startedAtMs
+              ? {
+                  ...item,
+                  state: "running" as const,
+                  resultDigest: reviewAgentResultDigest(result),
+                  executionClock: { startedAtMs, durationMs: 60000, deadlineMs: startedAtMs + 60000 },
+                }
+              : { ...item, state: "preparing" as const, resultDigest: null },
+          ),
+        });
+        if (startedAtMs && message.attempts[0])
+          transport.emit({
+            version: 1,
+            type: "result",
+            ...message.attempts[0],
+            agentIncarnation: hello.agentIncarnation,
+            result,
+            resultDigest: reviewAgentResultDigest(result),
+          });
+      }
+      if (message.type === "direct_prepare") {
+        if (++prepares === 1) void transport.close();
+        else
+          transport.emit({
+            version: 1,
+            type: "direct_ready",
+            attemptId: message.descriptor.attemptId,
+            descriptorDigest: message.descriptorDigest,
+          });
+      }
+      if (message.type === "direct_start") {
+        starts++;
+        startedAtMs = Date.now();
+        void transport.close();
+      }
+    },
+  });
+  await f.manager.poll();
+  await until(() => f.registry.environment.status === "ready");
+  f.registry.reserve();
+  const completion = f.manager.execute({
+    ...computeInput(await evidence()),
+    repositoryNodeId: "R_123",
+    executionTimeoutMs: 60000,
+    onExecutionAdmitted: (remaining) => deadlines.push(remaining),
+  });
+  void completion.catch(() => {});
+  for (const number of [1, 2]) {
+    await until(() => f.transports.length === number && f.registry.environment.status === "offline");
+    expect(deadlines).toEqual([]);
+    await Bun.sleep(5);
+    await f.manager.poll();
+  }
+  expect((await completion).kind).toBe("analysis_completed");
+  expect(deadlines).toHaveLength(1);
+  expect(starts).toBe(1);
+  expect(prepares).toBe(2);
+  const sent = f.transports.flatMap((t) => t.messages);
+  const requests = sent.filter((m) => m.type === "direct_prepare");
+  expect(requests[1]).toEqual(requests[0]);
+  expect(sent.some((m) => m.type.startsWith("source_") || m.type === "start")).toBeFalse();
+});
+
 test("direct controller ignores readiness after cancellation", async () => {
   const f = fixture({
     hello: { ...hello, capabilities: [...hello.capabilities, "direct-source-v1"] },
