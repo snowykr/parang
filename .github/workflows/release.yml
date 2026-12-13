@@ -64,6 +64,10 @@ jobs:
     name: Publish
     needs: verify
     if: github.event_name == 'push' || !inputs.dry_run
+    # Across versions: which release is the latest is decided and written in this job.
+    concurrency:
+      group: release-publication
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

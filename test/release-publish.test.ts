@@ -1,5 +1,5 @@
 import { afterAll, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { lookupRelease, prepareSourceTree, sourceVersion } from "../src/cli/update/source-tree.js";
@@ -158,6 +158,21 @@ test(
     const later = r.remote("commit-tree", `${commit}^{tree}`, "-p", commit, "-m", "Later");
     r.remote("update-ref", "refs/heads/main", later);
     refused(r.release("publish", "0.2.0"), `main moved past ${commit}`);
+    r.remote("update-ref", "refs/heads/main", commit);
+
+    // main moves after the checks and before the push.
+    const shim = join(r.clone, "..", "bin", "git");
+    writeFileSync(
+      shim,
+      `#!/bin/sh\n[ "$1" = push ] && '${Bun.which("git")}' --git-dir '${r.origin}' update-ref refs/heads/main ${later}\nexec '${Bun.which("git")}' "$@"\n`,
+    );
+    chmodSync(shim, 0o755);
+    const late = r.release("publish", "0.2.0");
+    rmSync(shim);
+    expect(late.code).toBe(3);
+    expect(late.stderr).toContain("origin does not have it");
+    expect(tags(r)).not.toContain("v0.2.0");
+    expect(r.remote("rev-parse", "main")).toBe(later);
     r.remote("update-ref", "refs/heads/main", commit);
 
     r.remote("tag", "-a", "v0.3.0", "-m", "parang v0.3.0", `${commit}^`);
