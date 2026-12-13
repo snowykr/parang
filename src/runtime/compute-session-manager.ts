@@ -570,6 +570,15 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           session.connecting = true;
           if (session.replayAttemptsLeft) session.replayAttemptsLeft--;
           const probeGeneration = probe?.generation;
+          // A manual probe may receive a split result on its own attachment.
+          // Zero arms only the response window, never another connection.
+          if (
+            probeGeneration !== undefined &&
+            !environment.enabled &&
+            session.replayAttemptsLeft === undefined &&
+            hasReleasedReceipt(key, environment)
+          )
+            session.replayAttemptsLeft = 0;
           if (capabilityProbe) capabilityProbe.started = true;
           session.operation = this.attach(session, probeQuarantine, probeGeneration)
             .catch(async (error: unknown) => {
