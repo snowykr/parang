@@ -1148,6 +1148,72 @@ await running;
   }
 }, 15_000);
 
+test("worker cleanup succeeds silently with only supported shared workspace children", async () => {
+  const f = fixture();
+  try {
+    const workspaceRoot = join(f.directory, "workspaces");
+    for (const name of [".gjc", ".repository-cache", ".review-diagnostics", ".review-evidence/attempt-1"]) {
+      mkdirSync(join(workspaceRoot, name), { recursive: true, mode: 0o700 });
+    }
+    setLocalLaneLimit(f.control, 0);
+    const config = join(f.directory, "config.toml");
+    await writeFile(config, "[providers.github]\n");
+    const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+    const port = probe.port!;
+    probe.stop(true);
+    const workerEntry = new URL("../src/cli/review-worker.ts", import.meta.url).href;
+    const child = Bun.spawn(
+      [
+        process.execPath,
+        "-e",
+        `
+      import { runReviewWorker } from ${JSON.stringify(workerEntry)};
+      await runReviewWorker(process.env.CONFIG, {
+        executeReview: async () => { throw new Error("unexpected review"); },
+      });
+    `,
+      ],
+      {
+        env: {
+          ...process.env,
+          CONFIG: config,
+          PARANG_DATABASE_PATH: f.path,
+          PARANG_WORKSPACE_ROOT: workspaceRoot,
+          PARANG_WORKER_METRICS_PORT: String(port),
+          PARANG_CLEANUP_MAX_AGE_MS: "0",
+        },
+        stdout: "ignore",
+        stderr: "pipe",
+      },
+    );
+    const output = new Response(child.stderr).text();
+    let metrics = "";
+    try {
+      for (let i = 0; i < 200 && child.exitCode === null; i++) {
+        metrics = await fetch(`http://127.0.0.1:${port}/metrics`)
+          .then((r) => r.text())
+          .catch(() => "");
+        if (metrics.includes('parang_cleanup_total{outcome="success"} 1')) break;
+        await Bun.sleep(10);
+      }
+    } finally {
+      if (child.exitCode === null) child.kill("SIGTERM");
+      await barrier(child.exited, 10_000);
+    }
+    const stderr = await output;
+    expect(child.exitCode, stderr).toBe(0);
+    expect(metrics).toContain('parang_cleanup_total{outcome="success"} 1');
+    expect(metrics).not.toMatch(/parang_cleanup_total\{outcome="failure"\} [1-9]/);
+    expect(stderr).not.toContain("skipping unknown workspace child");
+    expect(stderr).not.toContain("production review worker failed");
+    expect(existsSync(join(workspaceRoot, ".review-evidence/attempt-1"))).toBeTrue();
+  } finally {
+    f.workerDb.close();
+    f.controlDb.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+}, 15_000);
+
 test.skipIf(process.getuid?.() === 0)(
   "live cleanup logs per-record EACCES details when the runtime diagnostic sink throws",
   async () => {

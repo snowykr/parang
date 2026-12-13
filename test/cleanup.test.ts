@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { chmod, lstat, mkdir, mkdtemp, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readFile, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { canonicalizeJson, sha256Hex } from "../src/contracts/canonical.js";
@@ -920,6 +920,45 @@ test("workspace-only scan continues after a candidate fails and retries without 
     expect(await cleanupStaleWorkspaces(options, report)).toEqual({ workspacesRemoved: 2 });
     await expect(lstat(join(root, failed))).rejects.toThrow();
     expect(await lstat(join(root, active))).toBeDefined();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("both cleanup scans preserve retained review evidence and report only the unrelated sibling", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-cleanup-evidence-"));
+  try {
+    const evidence = join(root, ".review-evidence");
+    const attempt = join(evidence, "attempt-1");
+    const manifest = join(attempt, "parang-evidence.json");
+    await mkdir(attempt, { recursive: true });
+    await writeFile(manifest, "retained");
+    await mkdir(join(root, ".review-evidence-other"));
+    const old = new Date(0);
+    await utimes(attempt, old, old);
+    await utimes(evidence, old, old);
+    for (const fallback of [false, true]) {
+      const diagnostics: string[] = [];
+      const reclaimed: string[] = [];
+      const options = {
+        workspaceRoot: root,
+        maxAgeMs: 1,
+        reclaim: async (name: string) => {
+          reclaimed.push(name);
+          return "refused" as const;
+        },
+        diagnose: (message: string) => diagnostics.push(message),
+      };
+      const result = fallback
+        ? await cleanupStaleWorkspaces(options, (_name, error) => {
+            throw error;
+          })
+        : await cleanupStaleArtifacts(options);
+      expect(result.workspacesRemoved).toBe(0);
+      expect(reclaimed).toEqual([]);
+      expect(await readFile(manifest, "utf8")).toBe("retained");
+      expect(diagnostics).toEqual(["skipping unknown workspace child"]);
+    }
   } finally {
     await rm(root, { recursive: true, force: true });
   }
