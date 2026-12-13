@@ -1252,6 +1252,7 @@ The command needs Git 2.40 or newer.
 | `The rules of develop do not allow this push` | Stop. The release stays published. Change the rule or this procedure deliberately; do not squash the branch instead. |
 | `backmerge/X.Y.Z ... does not keep the rest of develop's CHANGELOG.md as it is` | The merge on the branch lost or changed other entries. Delete the branch and run `backmerge` again. If that asks for a resolution by hand because of another file, the changelog must be `develop`'s with nothing but the released entries moved out of `[Unreleased]` into the released section, and without the group headings this leaves empty. |
 | `The resolution by hand leaves out these lines` | Expected for the entry you resolved. Any other line listed is later work that would be lost: correct the merge before `--apply`. |
+| `backmerge/X.Y.Z ... merges <commit>, which ...` | The merge on the branch brings other commits with it. Make it again from the tag alone, or delete the branch and run `backmerge`. |
 | The branch was squash-merged by mistake | Run `backmerge X.Y.Z` again. The files are already there, and the new merge adds the missing ancestry. |
 
 To resolve a conflict by hand, make the merge yourself and let the tool check it:

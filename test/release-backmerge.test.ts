@@ -275,9 +275,24 @@ test(
     refused(r.release("backmerge", "0.2.0", "--apply", lossy), problem);
     expect(develop(r)).toBe(before);
 
-    // Blank lines are no difference.
     r.remote("update-ref", "-d", "refs/heads/backmerge/0.2.0");
     ok(r.release("backmerge", "0.2.0"));
+    // The right files, and unrelated history behind the release whose changes develop would never get.
+    const stray = r.remote("commit-tree", "develop~1^{tree}", "-p", commit, "-m", "feat: unrelated");
+    const tree = `${branch(r)}^{tree}`;
+    const own = branch(r);
+    for (const [merged, found] of [
+      [stray, `merges ${stray}, which is not one merge on top of develop`],
+      [r.remote("commit-tree", tree, "-p", before, "-p", stray, "-m", "By hand"), `merges ${stray}, which is not`],
+    ] as const) {
+      const sync = r.remote("commit-tree", tree, "-p", before, "-p", merged, "-m", "By hand");
+      r.remote("update-ref", "refs/heads/backmerge/0.2.0", sync);
+      refused(r.release("backmerge", "0.2.0", "--apply", sync), found);
+    }
+    r.remote("update-ref", "refs/heads/backmerge/0.2.0", own);
+    expect(develop(r)).toBe(before);
+
+    // Blank lines are no difference.
     r.local("fetch", "-q", "origin");
     r.local("checkout", "-q", "--detach", "origin/backmerge/0.2.0");
     r.write({ "CHANGELOG.md": changelog(r).replace("- Two.\n", "- Two.\n\n") });

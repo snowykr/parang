@@ -133,13 +133,19 @@ export function inspectBackmerge(git: Git, refs: RemoteRefs, promotion: Promotio
   const head = refs.heads.get(branch);
   if (head === undefined) return { state: "absent" };
   git.fetch([`refs/heads/${branch}`], [head]);
-  const [base, ...merged] = git.parents(head);
-  const problem =
-    base === undefined || merged.length !== 1 || !git.isAncestor(base, develop)
-      ? "is not one merge on top of develop"
-      : syncProblem(git, head, base, promotion);
-  if (problem !== undefined) return { state: "foreign", head, problem };
-  return { state: base === develop ? "ready" : "stale", head };
+  // An updated branch merges its earlier sync. Anything else behind the release would enter develop's
+  // history without its changes, and a later merge would then leave them out.
+  for (let commit = head; commit !== promotion.commit; ) {
+    const [base, merged, ...more] = git.parents(commit);
+    const problem =
+      base === undefined || merged === undefined || more.length > 0 || !git.isAncestor(base, develop)
+        ? "is not one merge on top of develop"
+        : syncProblem(git, commit, base, promotion);
+    if (problem !== undefined)
+      return { state: "foreign", head, problem: commit === head ? problem : `merges ${commit}, which ${problem}` };
+    commit = merged!;
+  }
+  return { state: git.parents(head)[0] === develop ? "ready" : "stale", head };
 }
 
 /** The evidence for one sync commit. Identical to the released tree, it was already tested on main. */
