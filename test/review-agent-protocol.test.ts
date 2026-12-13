@@ -109,6 +109,14 @@ function messages(): ReviewAgentMessage[] {
     },
     {
       version: 1,
+      type: "operator_cancel_unknown",
+      ...attempt,
+      environmentId: "ssh-1",
+      agentId: "agent-1",
+      agentIncarnation: "boot-1",
+    },
+    {
+      version: 1,
       type: "cancel_unknown_ack",
       ...attempt,
       environmentId: "ssh-1",

@@ -1,5 +1,9 @@
 # Parang service rollout and recovery
 
+## Dashboard display cache (schema 115)
+
+The service account needs a writable directory beside the controller database. The hidden `.<SHA-256 of database path>.dashboard-heads` directory holds per-PR display epochs and confirmation revocation markers, not review or publication authority. Obsolete confirmation markers are pruned on subsequent fenced reads and revocations; projection checks the active confirmation through an independent read-only connection, reused for the lifetime of each database owner with a fresh autocommit query for each check, so an older WAL snapshot cannot revive revoked or pruned evidence. Cleanup is best-effort for the touched PR only and requires the database and directory to remain accessible. If the read-only connection fails to open, that owner withholds confirmations until it is restarted. Stop all database users before upgrading to this marker cleanup protocol. With **all database users stopped**, the entire cache for that database may be discarded. Do not remove individual markers or restore an old cache alongside a newer database. Missing epochs suppress failure and conflict badges until fresh authenticated reads confirm the current heads.
+
 ## Service setup
 
 Create the dedicated `parang` account (not covered here), then install the unit
@@ -36,6 +40,18 @@ with `parang repo ...` and `parang env ...` on the host (with
 file still has `[[repositories]]` or `maxConcurrentReviews`, the daemon logs a
 warning and ignores them; the dashboard's repository list (or
 `parang repo list --json`) shows what the database holds.
+### Stop and requeue work on a disabled worker
+
+Drain admitted reviews before upgrading. Update SSH residents together with the controller and worker. A resident must advertise `operator-requeue-v1` even if its runtime and SDK versions match. Without it, the worker blocks the connection before reconciliation or new placement. Preserve the original resident's private state and verify a successful handshake and journal reconciliation before restoring capacity.
+
+Use HTTPS or localhost for Web Locks. Do not use this action to recover a crashed or disconnected worker. Reconnect the original worker and reconcile its journal first. While termination is being checked, no other review of that PR can start, even on a new commit. Lost termination evidence can block the PR indefinitely.
+
+In dashboard **Overview → Manage workers**, disable the worker with its admission switch. This alone prevents new admissions; it neither stops nor requeues running work. For an explicit stop, choose **Stop and requeue reviews** on the disabled worker. The confirmation lists the snapshot of PRs, jobs and exact attempts and warns that progress will be lost. Confirm **Stop and requeue** only after checking the list; cancelling sends no requeue request. Later or unlisted attempts are not included. Reload changed settings before trying again; an empty target list does not open a confirmation.
+
+Check the worker card's operation results per attempt. `checking` means recovery is still pending, not that it was requeued; `excluded` means it was not requeued, including when it became stale or a result or publication owns it; `requeued` means the job returned to the queue. The operation and its recovery are durable, but an attempt can remain checking while required termination and result evidence is unavailable. A lost claim or connection alone is not evidence of physical exit. Do not assume immediate reassignment, execution or publication after requeue: normal scheduling and safeguards still apply. This explicit worker-wide operation is not the ordinary individual-review **Retry**, which requests a fresh attempt at the PR's current head and refuses queued or running reviews.
+
+### Notifications
+
 Notification targets come from `parang.env` (`PARANG_DISCORD_WEBHOOK_URL`,
 `PARANG_SLACK_WEBHOOK_URL`, `PARANG_TELEGRAM_BOT_TOKEN` with
 `PARANG_TELEGRAM_CHAT_ID`); a `[notifications]` table in the file is ignored with
@@ -2077,7 +2093,7 @@ Schema 100 adds `pull_request_mergeability_display_v1`, a purpose-specific displ
 observation/tombstone with its own cursor CAS, separate from the CI snapshot cursor.
 It does not rewrite CI evidence or add an admission or execution gate. A fresh final
 authenticated positive `CONFLICTING` read for the exact head/base may give a waiting
-PR one accessible red **Queued / CONFLICTING** card, retaining existing action
+PR one accessible red **Inactive / CONFLICTING** card, retaining existing action
 controls but omitting explanatory and secondary CI-status text. CI fields remain
 in the status data. Running, completed, BLOCKED and publication states take precedence; a
 queued job's public state remains `QUEUED`. Normal review coverage, publication

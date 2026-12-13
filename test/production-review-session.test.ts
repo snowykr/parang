@@ -3,10 +3,12 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import { readFileSync } from "node:fs";
 import { access, lstat, mkdir, mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { dispatchDaemonWebhook, startDaemonLifecycle } from "../src/cli/daemon/lifecycle.js";
+import { startReviewWorkerLifecycle } from "../src/cli/daemon/review-worker.js";
 import { createProductionPassedReviewDispatcher, reconcileRepositoryPolicies } from "../src/cli/daemon/run.js";
 import { policyReviewConfigId } from "../src/cli/policy-identity.js";
 import { createProductionRepositoryCliApi, policyRepository } from "../src/cli/repository-api.js";
@@ -44,6 +46,7 @@ import {
 import {
   bunCommandRunner,
   createSupervisedCommandRunner,
+  DrainedReviewAbortError,
   UndrainedCommandError,
 } from "../src/runtime/production-command.js";
 import {
@@ -54,6 +57,7 @@ import {
   verifyRemoteCheckoutPolicyBlock,
 } from "../src/runtime/remote-review-compute.js";
 import { type ReviewAgentResult, reviewAgentResultDigest } from "../src/runtime/review-agent-protocol.js";
+import { sendReviewTerminalAnalysis, startReviewTerminalHandoff } from "../src/runtime/review-terminal-handoff.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories, type RepositoryInput, type ReviewJob } from "../src/storage/repositories.js";
 import {
@@ -2062,6 +2066,41 @@ const descriptionEditOutcomes = (database: ParangDatabase) =>
 /** Makes the deferred pre-POST retry due now. */
 const elapseAutoSelfRetry = (database: ParangDatabase) =>
   database.sqlite.exec("UPDATE review_jobs SET retry_not_before = '2000-01-01T00:00:00.000Z' WHERE state = 'QUEUED'");
+
+test.each(["replaced", "expired"] as const)("#160 stale edit writes no audit after its claim is %s", async (mode) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    markLocalReady(repositories);
+    const harness = await autoSelfDescriptionEditHarness(database, repositories);
+    await admitAutoSelfD0(repositories, harness);
+    const older = await harness.startPausedEdited();
+    harness.live.body = "D1 description";
+    await harness.dispatchEdited();
+    await deferD1AndSwitchOff(repositories, harness, "hidden");
+    const before = autoSelfEditState(database);
+    const audit = descriptionEditOutcomes(database);
+    if (mode === "replaced")
+      database.sqlite
+        .query("UPDATE webhook_deliveries SET claim_token = ? WHERE delivery_id = ?")
+        .run("successor", "edited-1");
+    else
+      database.sqlite
+        .query("UPDATE webhook_deliveries SET claim_expires_at = ? WHERE delivery_id = ?")
+        .run("2000-01-01T00:00:00.000Z", "edited-1");
+    older.release();
+    await expect(older.handler).rejects.toThrow();
+    expect(autoSelfEditState(database)).toEqual(before);
+    expect(descriptionEditOutcomes(database)).toEqual(audit);
+    expect(
+      database.sqlite
+        .query<{ state: string }, [string]>("SELECT state FROM webhook_deliveries WHERE delivery_id = ?")
+        .get("edited-1")?.state,
+    ).toBe("CLAIMED");
+  } finally {
+    database.close();
+  }
+});
 
 for (const visibility of ["visible", "hidden"] as const) {
   test(`#160: an in-flight older description observation cannot cancel a newer deferred auto-self job after OFF (${visibility} request)`, async () => {
@@ -7664,10 +7703,15 @@ async function waitingDisplayFixture(mode: "request-only" | "manual" | "optional
   let failure: unknown;
   let passed = false;
   let duringRead = () => {};
+  let duringPullRequestRead = async () => {};
   let reads = 0;
   const gateway = nativeGateway({
     verifyUser: async () => ({ id: "101", login: "reviewer" }),
-    getPullRequest: async () => ({ ...pullRequest, mergeable, headRefOid: remoteHeadSha, baseRefOid: remoteBaseSha }),
+    getPullRequest: async () => {
+      const result = { ...pullRequest, mergeable, headRefOid: remoteHeadSha, baseRefOid: remoteBaseSha };
+      await duringPullRequestRead();
+      return result;
+    },
     getPullRequestReviewRequests: async () => [{ login: "reviewer", requestedAt: "2026-12-01T00:00:00.000Z" }],
     getPullRequestReviews: async () => [],
     getCoherentPullRequestObservation: async () => {
@@ -7735,6 +7779,9 @@ async function waitingDisplayFixture(mode: "request-only" | "manual" | "optional
     },
     duringRead: (callback: () => void) => {
       duringRead = callback;
+    },
+    duringPullRequestRead: (callback: () => Promise<void>) => {
+      duringPullRequestRead = callback;
     },
     reads: () => reads,
   };
@@ -7816,7 +7863,7 @@ test("waiting mergeability production carries a fresh authenticated conflict thr
     expect(fixture.display()).toMatchObject({ mergeability: "CONFLICTING", head_sha: headSha, base_sha: baseSha });
     expect(fixture.database.sqlite.query("SELECT status FROM ci_snapshots").all()).toEqual([{ status: "PENDING" }]);
     expect(fixture.database.sqlite.query("SELECT COUNT(*) AS count FROM review_jobs").get()).toEqual({ count: 0 });
-    expect(fixture.repositories.dashboardStatus().cards[0]).toMatchObject({ kind: "CONFLICTING", lane: "Queued" });
+    expect(fixture.repositories.dashboardStatus().cards[0]).toMatchObject({ kind: "CONFLICTING", lane: "Inactive" });
   } finally {
     fixture.database.close();
   }
@@ -8162,6 +8209,52 @@ test("waiting mergeability production refuses its old display capture after its 
     expect(fixture.database.sqlite.query("SELECT state FROM review_jobs").all()).toEqual([{ state: "QUEUED" }]);
     expect(fixture.display()?.mergeability ?? null).toBeNull();
   } finally {
+    fixture.database.close();
+  }
+});
+
+test("waiting mergeability display-only reads fence delayed heads while failed CI is backed off", async () => {
+  const fixture = await waitingDisplayFixture();
+  let release = () => {};
+  try {
+    fixture.setMergeable("UNKNOWN");
+    fixture.repositories.recordCiSnapshot(repository.id, 7, headSha, "FAILED", undefined, false, undefined, {
+      ...fixture.configured,
+      displayCiObservedAt: new Date().toISOString(),
+    });
+    const authority = fixture.repositories.captureWaitingMergeabilityAuthority(repository.id, 7, headSha);
+    if (!authority) throw new Error("expected waiting display authority");
+    await fixture.runtime.refreshWaitingMergeability!(fixture.configured, authority);
+    const card = () => fixture.repositories.dashboardStatus().cards[0];
+    expect(card()).toMatchObject({ kind: "CI_BLOCKED", lane: "Inactive", headSha });
+    const beforeCi = fixture.database.sqlite.query("SELECT * FROM ci_snapshots").all();
+    const beforeJobs = fixture.database.sqlite.query("SELECT * FROM review_jobs").all();
+
+    let started = () => {};
+    const readStarted = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const delayed = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    fixture.duringPullRequestRead(async () => {
+      started();
+      await delayed;
+    });
+    const oldRead = fixture.runtime.refreshWaitingMergeability!(fixture.configured, authority);
+    await readStarted;
+    fixture.duringPullRequestRead(async () => {});
+    fixture.setRemoteHead("b".repeat(40));
+    await fixture.runtime.refreshWaitingMergeability!(fixture.configured, authority);
+    expect(card()).toMatchObject({ kind: "REQUESTED_AWAITING_CI", lane: "Queued" });
+    release();
+    await oldRead;
+    expect(card()).toMatchObject({ kind: "REQUESTED_AWAITING_CI", lane: "Queued" });
+    expect(fixture.database.sqlite.query("SELECT * FROM ci_snapshots").all()).toEqual(beforeCi);
+    expect(fixture.database.sqlite.query("SELECT * FROM review_jobs").all()).toEqual(beforeJobs);
+    expect(fixture.reads()).toBe(0);
+  } finally {
+    release();
     fixture.database.close();
   }
 });
@@ -9092,7 +9185,17 @@ test("production pending CI batch skips only the ineligible fallback list and ma
       timeline: [7],
       reviews: [8, 7],
     });
+    const batchStarted = Date.now();
     const batch = await runtime.refreshCiBatch!(configured, pending);
+    const batchEnded = Date.now();
+    for (const [id, single] of baseline) {
+      const observed = batch.get(id)?.displayCiObservedAt;
+      if (!single?.displayCiObservedAt || !observed) throw new Error("Missing authenticated CI observation time");
+      expect(Date.parse(single.displayCiObservedAt)).toBeLessThanOrEqual(batchStarted);
+      expect(Date.parse(observed)).toBeGreaterThanOrEqual(batchStarted);
+      expect(Date.parse(observed)).toBeLessThanOrEqual(batchEnded);
+      baseline.set(id, { ...single, displayCiObservedAt: observed });
+    }
     expect([...batch]).toEqual([...baseline]);
     expect(batch.get(key(9))).toMatchObject({ status: "PENDING" });
     expect(batch.get(key(9))?.requestAuthority).toBeUndefined();
@@ -9112,7 +9215,11 @@ test("production pending CI batch skips only the ineligible fallback list and ma
       reviews: [8, 7, 8, 7],
     });
 
-    expect(await runtime.refreshCi(configured, 7, headSha)).toEqual(batch.get(key(7)));
+    const refreshed = await runtime.refreshCi(configured, 7, headSha);
+    const batched = batch.get(key(7));
+    if (!refreshed?.displayCiObservedAt || !batched) throw new Error("Missing repeated CI observation");
+    expect(Date.parse(refreshed.displayCiObservedAt)).toBeGreaterThanOrEqual(batchEnded);
+    expect(refreshed).toEqual({ ...batched, displayCiObservedAt: refreshed.displayCiObservedAt });
     expect(reads.listings).toBe(6);
     expect(await runtime.automaticReviewEligibility!(configured, 7, headSha)).toEqual({
       requested: true,
@@ -9833,6 +9940,2256 @@ test("a 403 through the review-path gateway blocks the worker startup gate", asy
   }
 }, 15_000);
 
+test("terminal result handoff distinguishes retained, empty, partial and failed persistence", async () => {
+  const empty = await startReviewTerminalHandoff(
+    () => {},
+    () => {},
+  );
+  expect(await empty.close()).toBe("empty");
+  let retained = "";
+  const successful = await startReviewTerminalHandoff(
+    (value) => {
+      retained = value;
+    },
+    () => {},
+  );
+  await sendReviewTerminalAnalysis(successful.path, "result");
+  expect(retained).toBe("result");
+  expect(await successful.close()).toBe("retained");
+  const partial = await startReviewTerminalHandoff(
+    () => {},
+    () => {},
+  );
+  await new Promise<void>((resolve, reject) => {
+    const socket = createConnection(partial.path);
+    socket.on("error", reject);
+    socket.on("connect", () => socket.end(Buffer.from([0, 0])));
+    socket.on("close", () => resolve());
+  });
+  expect(await partial.close()).toBe("unknown");
+  const rejected = await startReviewTerminalHandoff(
+    () => {
+      throw new Error("storage rejected");
+    },
+    () => {},
+  );
+  await expect(sendReviewTerminalAnalysis(rejected.path, "result")).rejects.toThrow();
+  expect(await rejected.close()).toBe("unknown");
+});
+
+for (const output of ["", "partial"] as const) {
+  test.skipIf(process.platform !== "linux")(
+    `supervised review abort preserves complete stdout: ${output || "empty"}`,
+    async () => {
+      const root = await mkdtemp(join(tmpdir(), "parang-result-abort-"));
+      const lock = await acquireNativeFileLock(join(root, "lock"), 0);
+      const controller = new AbortController();
+      try {
+        const ready = join(root, "ready");
+        const runner = createSupervisedCommandRunner(lock.fd);
+        const pending = runner({
+          command: process.execPath,
+          args: [
+            "-e",
+            `process.stdout.write(${JSON.stringify(output)}); require("node:fs").writeFileSync(${JSON.stringify(ready)}, "ready"); setInterval(() => {}, 1000);`,
+          ],
+          env: { ...process.env, PARANG_REVIEW_TERMINAL_SOCKET: join(root, "socket") },
+          signal: controller.signal,
+        });
+        const deadline = Date.now() + 10_000;
+        while (!fs.existsSync(ready)) {
+          if (Date.now() > deadline) throw new Error("producer did not start");
+          await Bun.sleep(5);
+        }
+        controller.abort(new DOMException("environment requeue requested", "AbortError"));
+        const error = await pending.then(
+          () => null,
+          (reason: unknown) => reason,
+        );
+        expect(error).toBeInstanceOf(DrainedReviewAbortError);
+        expect((error as DrainedReviewAbortError).stdout).toBe(output);
+      } finally {
+        lock();
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+    30_000,
+  );
+}
+
+// #250: the local worker must retire a publication winner only after its real
+// checkout supervisor has drained. The model is a deterministic child, but it
+// uses the production terminal handoff and the real execution custody runner.
+for (const outcome of [
+  "success",
+  "lost-response",
+  "abort-empty",
+  "abort-empty-handoff-retry",
+  "abort-partial",
+  "abort-result",
+  "shutdown-result",
+  "shutdown-no-operation",
+  "abort-distinct-error",
+  "abort-distinct-error-no-operation",
+  "abort-distinct-error-late-confirmation",
+  "abort-distinct-error-late-confirmation-retry",
+  "abort-late-no-result",
+  "abort-late-result",
+  "abort-overflow",
+  "abort-overflow-no-operation",
+  "abort-nonzero-empty",
+  "post-analysis-rate-limit",
+  "post-analysis-rate-limit-no-operation",
+] as const) {
+  test.skipIf(process.platform !== "linux")(
+    `local stop-and-requeue settles a supervised publication winner: ${outcome}`,
+    async () => {
+      const root = await mkdtemp(join(tmpdir(), "parang-requeue-publication-"));
+      const databasePath = join(root, "parang.sqlite");
+      const database = new ParangDatabase(databasePath);
+      const lock = await acquireNativeFileLock(databasePath, 0);
+      let releasePreflight = () => {};
+      let releaseSeal = () => {};
+      let releasePost = () => {};
+      let stop: ReturnType<typeof startReviewWorkerLifecycle> | undefined;
+      try {
+        const repositories = new Repositories(database);
+        setLocalLaneLimit(repositories, 1);
+        repositories.upsertRepository({ ...repository, githubHost: "github.com" });
+        const source = join(root, "source");
+        const remote = join(root, "remote.git");
+        const agentDir = join(root, "agent");
+        await mkdir(source);
+        await mkdir(agentDir);
+        await runGit(["init", "--quiet"], source);
+        await runGit(["config", "user.email", "test@example.invalid"], source);
+        await runGit(["config", "user.name", "Test"], source);
+        await writeFile(join(source, "review.txt"), "first\n");
+        await runGit(["add", "."], source);
+        await runGit(["commit", "--quiet", "-m", "first"], source);
+        const firstHead = await runGit(["rev-parse", "HEAD"], source);
+        await writeFile(join(source, "review.txt"), "second\n");
+        await runGit(["commit", "--quiet", "-am", "second"], source);
+        const secondHead = await runGit(["rev-parse", "HEAD"], source);
+        await runGit(["clone", "--bare", "--quiet", source, remote], root);
+        let liveHead = firstHead;
+        const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
+        const enqueue = (head: string) => {
+          repositories.insertOrGetReviewDescriptionSnapshot({
+            repositoryId: repository.id,
+            pullRequestNumber: 7,
+            headSha: head,
+            baseSha: firstHead,
+            observedDescriptionDigest: description.observedDescriptionDigest,
+            projectionDigest: description.projection.projectionDigest,
+            projection: description.projection,
+          });
+          repositories.recordCiSnapshot(repository.id, 7, head, "PASSED");
+          const job = repositories.enqueueReviewForPassedHead(
+            repository.id,
+            7,
+            head,
+            { ...reviewJob(description), baseSha: firstHead, requestEpoch: new Date().toISOString() },
+            undefined,
+            true,
+            0,
+            "manual",
+          );
+          if (!job) throw new Error("fixture job was not enqueued");
+          return job;
+        };
+        const original = enqueue(firstHead);
+        const realGateway =
+          outcome === "abort-partial" ||
+          outcome === "shutdown-no-operation" ||
+          outcome.startsWith("abort-distinct-error") ||
+          outcome.startsWith("abort-overflow");
+        const abortModel =
+          outcome.startsWith("abort-") || outcome === "shutdown-result" || outcome === "shutdown-no-operation";
+        const modelReady = join(root, "model-ready");
+        let sessionStarts = 0;
+        let heldPreflight = false;
+        let heldSeal = false;
+        let checkingHeartbeats = 0;
+        let settlementAttempts = 0;
+        let settlementSuccesses = 0;
+        let settlementFailures = 0;
+        const settleEnvironmentRequeue = repositories.settleEnvironmentRequeue.bind(repositories);
+        repositories.settleEnvironmentRequeue = (...args) => {
+          settlementAttempts += 1;
+          try {
+            const result = settleEnvironmentRequeue(...args);
+            settlementSuccesses += 1;
+            return result;
+          } catch (error) {
+            settlementFailures += 1;
+            throw error;
+          }
+        };
+        const shouldAbort = repositories.shouldAbortLocalEnvironmentRequeue.bind(repositories);
+        repositories.shouldAbortLocalEnvironmentRequeue = (jobId, claimToken) => {
+          if (repositories.isCheckingEnvironmentRequeue(claimToken)) checkingHeartbeats += 1;
+          return shouldAbort(jobId, claimToken);
+        };
+        let postEntered = false;
+        let firstBody = "";
+        const posts: string[] = [];
+        const preflightGate = new Promise<void>((resolve) => {
+          releasePreflight = resolve;
+        });
+        const sealGate = new Promise<void>((resolve) => {
+          releaseSeal = resolve;
+        });
+        const postGate = new Promise<void>((resolve) => {
+          releasePost = resolve;
+        });
+        const live = () => ({ ...pullRequest, headRefOid: liveHead, baseRefOid: firstHead });
+        const gateway = nativeGateway({
+          verifyUser: async () => {
+            if (sessionStarts === 1 && !heldPreflight) {
+              heldPreflight = true;
+              await preflightGate;
+              if (outcome.startsWith("post-analysis-rate-limit"))
+                throw new GhRateLimitedError("rest_primary", Date.now() + 60_000);
+            }
+            if (
+              !heldSeal &&
+              database.sqlite.query("SELECT 1 FROM action_reservations WHERE owner_job_id=?").get(original.id)
+            ) {
+              heldSeal = true;
+              await sealGate;
+            }
+            return { login: "reviewer", id: "101" };
+          },
+          getPullRequest: async () => live(),
+          getCoherentPullRequestObservation: async () => ({ pullRequest: live(), checks: [], description }),
+          getPullRequestReviews: async () => [],
+          run: async (args: readonly string[], stdin?: string | Uint8Array) => {
+            if (args.includes("POST")) {
+              const payload = JSON.parse(String(stdin));
+              posts.push(payload.commit_id);
+              if (posts.length === 1) {
+                firstBody = payload.body;
+                postEntered = true;
+                await postGate;
+                if (outcome === "lost-response") throw new Error("fixture lost POST response");
+              }
+              return { exitCode: 0, stdout: JSON.stringify({ submitted_at: new Date().toISOString() }), stderr: "" };
+            }
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify([
+                [
+                  {
+                    id: 456,
+                    body: firstBody,
+                    user: { id: 101, login: "reviewer" },
+                    state: "APPROVED",
+                    commit_id: firstHead,
+                    submitted_at: new Date().toISOString(),
+                  },
+                ],
+              ]),
+              stderr: "",
+            };
+          },
+        } as unknown as GhGateway);
+        const runner = createSupervisedCommandRunner(lock.fd, (request) => {
+          if (realGateway && request.command === "gh") {
+            const response = cannedHeldReadResponse(
+              request.args,
+              heldReviewPullRequestJson({ headRefOid: firstHead, baseRefOid: firstHead }),
+            );
+            if (response === undefined) throw new Error(`unexpected supervised GitHub read: ${request.args.join(" ")}`);
+            return {
+              ...request,
+              command: process.execPath,
+              args: ["-e", `process.stdout.write(${JSON.stringify(response)});`],
+            };
+          }
+          if (request.command === "git" && request.args[0] === "remote" && request.args[1] === "add")
+            return { ...request, args: [...request.args.slice(0, 3), remote] };
+          if (request.command.endsWith("bwrap")) {
+            sessionStarts += 1;
+            const output = analysisOutput({ headSha: liveHead, baseSha: firstHead });
+            return {
+              ...request,
+              command: process.execPath,
+              args: [
+                "-e",
+                abortModel
+                  ? `await Bun.stdin.text(); if (!process.env.PARANG_REVIEW_TERMINAL_SOCKET) throw new Error("missing production terminal socket"); ${outcome === "abort-result" || outcome === "shutdown-result" || outcome === "abort-late-result" ? `const { sendReviewTerminalAnalysis } = await import(${JSON.stringify(new URL("../src/runtime/review-terminal-handoff.ts", import.meta.url).href)}); await sendReviewTerminalAnalysis(process.env.PARANG_REVIEW_TERMINAL_SOCKET, ${JSON.stringify(output)});` : ""} ${outcome === "abort-partial" ? 'process.stdout.write("partial");' : ""} const fs = require("node:fs"); fs.writeFileSync(${JSON.stringify(modelReady)}, "ready"); ${outcome.startsWith("abort-distinct-error") || outcome.startsWith("abort-overflow") || outcome === "abort-nonzero-empty" || outcome === "abort-result" ? `while (!fs.existsSync(${JSON.stringify(join(root, "model-release"))})) await Bun.sleep(5); ${outcome === "abort-nonzero-empty" ? "process.exit(1);" : outcome.startsWith("abort-overflow") ? 'process.stdout.write("x".repeat(70000));' : outcome === "abort-result" ? `process.stdout.write(${JSON.stringify(output)});` : ""}` : "setInterval(() => {}, 1000);"}`
+                  : `await Bun.stdin.text(); const { sendReviewTerminalAnalysis } = await import(${JSON.stringify(new URL("../src/runtime/review-terminal-handoff.ts", import.meta.url).href)}); await sendReviewTerminalAnalysis(process.env.PARANG_REVIEW_TERMINAL_SOCKET, ${JSON.stringify(output)}); process.stdout.write(${JSON.stringify(output)});`,
+              ],
+            };
+          }
+          return request;
+        });
+        const options = {
+          config: { providers: { github: {} } },
+          repositories,
+          runner,
+          executionDatabasePath: databasePath,
+          environment: {
+            PARANG_GITHUB_USER_TOKEN: "token",
+            PARANG_WORKSPACE_ROOT: join(root, "workspaces"),
+            PARANG_GJC_AGENT_DIR: agentDir,
+            PATH: process.env.PATH,
+          },
+          seams: { ...(realGateway ? {} : { gateway }), remoteObservationIntervalMs: 60_000 },
+        };
+        let closureFailures = 0;
+        if (outcome === "abort-empty-handoff-retry") {
+          const close = repositories.closeLocalResultNoResult.bind(repositories);
+          repositories.closeLocalResultNoResult = (...args) => {
+            try {
+              return close(...args);
+            } catch (error) {
+              closureFailures++;
+              throw error;
+            }
+          };
+          database.sqlite.exec(`CREATE TRIGGER fail_empty_closure BEFORE UPDATE OF state ON local_result_handoffs_v1
+            WHEN OLD.state='OPEN' AND NEW.state='CLOSED_NO_RESULT'
+            BEGIN SELECT RAISE(ABORT, 'injected handoff transaction failure'); END`);
+        }
+        const runtime = await createProductionReviewWorkerRuntime(options);
+        const control = await createProductionControlRuntime(options);
+        const { probeLocalReadiness: _probeLocalReadiness, ...workerRuntime } = runtime;
+        stop = startReviewWorkerLifecycle(repositories, {
+          ...workerRuntime,
+          executeReview: async (job, registered) => {
+            try {
+              return await workerRuntime.executeReview(job, registered);
+            } catch (error) {
+              if (outcome.startsWith("abort-distinct-error-late-confirmation") || outcome.startsWith("abort-late-")) {
+                expect(error).toBeInstanceOf(Error);
+                if (outcome.startsWith("abort-distinct-error-late-confirmation"))
+                  expect((error as Error).message).toBe("Review terminal evidence was not acknowledged");
+                else
+                  expect(
+                    database.sqlite.query("SELECT state FROM local_result_handoffs_v1 WHERE job_id=?").get(job.id),
+                  ).toEqual({ state: outcome === "abort-late-result" ? "RESULT" : "CLOSED_NO_RESULT" });
+                if (outcome !== "abort-distinct-error-late-confirmation-retry") {
+                  const local = repositories.computeEnvironments.get("local")!;
+                  const targets = repositories.listEnvironmentRequeueTargets("local");
+                  expect(targets).toEqual([{ jobId: job.id, attempt: 1, pullRequestNumber: 7 }]);
+                  expect(
+                    repositories.beginEnvironmentRequeue("publication-winner", "local", local.revision, targets)
+                      .items[0]?.state,
+                  ).toBe("checking");
+                }
+              }
+              throw error;
+            }
+          },
+          reviewPollIntervalMs: 10,
+          reviewHeartbeatIntervalMs:
+            outcome === "success" ||
+            outcome === "lost-response" ||
+            (abortModel &&
+              !outcome.startsWith("abort-distinct-error") &&
+              !outcome.startsWith("abort-overflow") &&
+              outcome !== "abort-nonzero-empty" &&
+              !outcome.startsWith("abort-late-") &&
+              outcome !== "shutdown-result")
+              ? 20
+              : 10_000,
+        });
+        const until = async (condition: () => boolean) => {
+          const deadline = Date.now() + 30_000;
+          while (!condition()) {
+            if (Date.now() > deadline) throw new Error("fixture condition timed out");
+            await Bun.sleep(5);
+          }
+        };
+        await stop.startupReady;
+        await until(() => (abortModel ? fs.existsSync(modelReady) : heldPreflight));
+        expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(original.id)).toEqual({
+          state: "RUNNING",
+        });
+        if (outcome === "shutdown-no-operation") {
+          // The supervised model is running with the production diagnostics socket;
+          // no operator requeue operation is created.
+          await stop();
+          expect(repositories.getEnvironmentRequeue("publication-winner")).toBeNull();
+          expect(
+            database.sqlite.query("SELECT state,completion_code FROM review_jobs WHERE id=?").get(original.id),
+          ).toEqual({ state: "QUEUED", completion_code: null });
+          expect(
+            database.sqlite.query("SELECT state,outcome_code FROM review_runs WHERE job_id=?").get(original.id),
+          ).toEqual({ state: "CANCELLED", outcome_code: "claim_cancelled" });
+          expect(
+            database.sqlite.query("SELECT state FROM local_command_attempts_v1 WHERE job_id=?").get(original.id),
+          ).toEqual({ state: "CLOSED" });
+          expect(
+            database.sqlite.query("SELECT state FROM local_command_executions_v1 WHERE state='DRAINED'").all().length,
+          ).toBeGreaterThan(0);
+          expect(
+            database.sqlite.query("SELECT state FROM controller_worktree_executions_v1 WHERE state='DRAINED'").all()
+              .length,
+          ).toBeGreaterThan(0);
+          expect(
+            database.sqlite
+              .query("SELECT state FROM controller_worktree_executions_v1 WHERE state NOT IN ('DRAINED','NOT_STARTED')")
+              .all(),
+          ).toEqual([]);
+          expect(repositories.computeEnvironments.get("local")).toMatchObject({ running: 0, reserved: 0 });
+          expect(database.sqlite.query("SELECT * FROM action_reservations").all()).toEqual([]);
+          expect(posts).toEqual([]);
+          return;
+        }
+        const local = repositories.computeEnvironments.get("local")!;
+        repositories.computeEnvironments.update("local", local.revision, { enabled: false });
+        const revision = repositories.computeEnvironments.get("local")!.revision;
+        const targets = repositories.listEnvironmentRequeueTargets("local");
+        expect(targets).toEqual([{ jobId: original.id, attempt: 1, pullRequestNumber: 7 }]);
+        if (
+          outcome !== "post-analysis-rate-limit-no-operation" &&
+          outcome !== "abort-distinct-error-no-operation" &&
+          outcome !== "abort-overflow-no-operation" &&
+          (outcome === "abort-distinct-error-late-confirmation-retry" ||
+            !outcome.startsWith("abort-distinct-error-late-confirmation")) &&
+          !outcome.startsWith("abort-late-")
+        )
+          expect(
+            repositories.beginEnvironmentRequeue("publication-winner", "local", revision, targets).items[0]?.state,
+          ).toBe("checking");
+        if (outcome === "abort-distinct-error-late-confirmation-retry") {
+          database.sqlite.exec(`CREATE TRIGGER fail_local_settlement BEFORE UPDATE OF state ON environment_requeue_items
+            WHEN OLD.state='checking' AND NEW.state <> 'checking'
+            BEGIN SELECT RAISE(ABORT, 'injected settlement transaction failure'); END`);
+          await Bun.sleep(60);
+          expect(settlementAttempts).toBe(0);
+          expect(repositories.getEnvironmentRequeue("publication-winner")?.items[0]?.state).toBe("checking");
+        }
+        if (outcome.startsWith("post-analysis-rate-limit")) {
+          releasePreflight();
+          await until(
+            () =>
+              database.sqlite
+                .query<{ state: string }, [string]>("SELECT state FROM review_runs WHERE job_id=?")
+                .get(original.id)?.state !== "RUNNING",
+          );
+          await stop();
+          expect(
+            database.sqlite.query("SELECT state FROM local_result_handoffs_v1 WHERE job_id=?").get(original.id),
+          ).toEqual({ state: "RESULT" });
+          expect(
+            database.sqlite.query("SELECT state FROM local_command_attempts_v1 WHERE job_id=?").get(original.id),
+          ).toEqual({ state: "CLOSED" });
+          expect(
+            database.sqlite
+              .query("SELECT state FROM controller_worktree_executions_v1 WHERE state NOT IN ('DRAINED','NOT_STARTED')")
+              .all(),
+          ).toEqual([]);
+          expect(
+            database.sqlite.query("SELECT state FROM controller_worktree_executions_v1 WHERE state='DRAINED'").all()
+              .length,
+          ).toBeGreaterThan(0);
+          expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(original.id)).toEqual({
+            state: outcome === "post-analysis-rate-limit" ? "CANCELLED" : "QUEUED",
+          });
+          expect(
+            database.sqlite.query("SELECT state,outcome_code FROM review_runs WHERE job_id=?").get(original.id),
+          ).toEqual({
+            state: "CANCELLED",
+            outcome_code:
+              outcome === "post-analysis-rate-limit" ? "operator_result_not_replayed" : "github_rate_limited",
+          });
+          if (outcome === "post-analysis-rate-limit")
+            expect(repositories.getEnvironmentRequeue("publication-winner")?.items[0]?.state).toBe("excluded");
+          expect(repositories.computeEnvironments.get("local")).toMatchObject({ running: 0, reserved: 0 });
+          expect(database.sqlite.query("SELECT * FROM action_reservations").all()).toEqual([]);
+          expect(posts).toEqual([]);
+          expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(original.id)).toEqual([
+            { attempt: 1 },
+          ]);
+          return;
+        }
+        if (abortModel && outcome !== "abort-result") {
+          if (outcome === "shutdown-result") {
+            expect(
+              database.sqlite.query("SELECT state FROM local_result_handoffs_v1 WHERE job_id=?").get(original.id),
+            ).toEqual({ state: "RESULT" });
+            await stop();
+            expect(repositories.getEnvironmentRequeue("publication-winner")?.items[0]?.state).toBe("excluded");
+            expect(repositories.computeEnvironments.get("local")).toMatchObject({ running: 0, reserved: 0 });
+            expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(original.id)).not.toEqual({
+              state: "QUEUED",
+            });
+            const disabled = repositories.computeEnvironments.get("local")!;
+            repositories.computeEnvironments.update("local", disabled.revision, { enabled: true });
+            markLocalReady(repositories);
+            expect(repositories.claimNextReviewJob()).toBeNull();
+            expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(original.id)).toEqual([
+              { attempt: 1 },
+            ]);
+            expect(posts).toEqual([]);
+            return;
+          }
+          // Exit zero without a handoff makes the session reject with its own
+          // error after confirmation but before the next heartbeat abort.
+          if (outcome.startsWith("abort-late-")) {
+            const running = database.sqlite
+              .query<{ claim_token: string }, [string]>("SELECT claim_token FROM review_jobs WHERE id=?")
+              .get(original.id)!;
+            runtime.abortReviewJob!(running.claim_token, "review lease lost");
+          } else if (
+            outcome.startsWith("abort-distinct-error") ||
+            outcome.startsWith("abort-overflow") ||
+            outcome === "abort-nonzero-empty"
+          )
+            await writeFile(join(root, "model-release"), "release");
+          if (outcome === "abort-empty-handoff-retry") {
+            await until(() => closureFailures >= 2);
+            expect(repositories.getEnvironmentRequeue("publication-winner")?.items[0]?.state).toBe("checking");
+            expect(
+              database.sqlite.query("SELECT state FROM local_result_handoffs_v1 WHERE job_id=?").get(original.id),
+            ).toEqual({ state: "OPEN" });
+            database.sqlite.exec("DROP TRIGGER fail_empty_closure");
+            await until(() => repositories.getEnvironmentRequeue("publication-winner")?.items[0]?.state === "requeued");
+            expect(
+              database.sqlite.query("SELECT state FROM local_result_handoffs_v1 WHERE job_id=?").get(original.id),
+            ).toEqual({ state: "CLOSED_NO_RESULT" });
+            expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(original.id)).toEqual([
+              { attempt: 1 },
+            ]);
+            expect(settlementSuccesses).toBe(1);
+          }
+          if (outcome === "abort-distinct-error-late-confirmation-retry") {
+            await until(() => settlementFailures > 0);
+            expect(repositories.getEnvironmentRequeue("publication-winner")?.items[0]?.state).toBe("checking");
+            expect(settlementSuccesses).toBe(0);
+            expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(original.id)).toEqual([
+              { attempt: 1 },
+            ]);
+            database.sqlite.exec("DROP TRIGGER fail_local_settlement");
+            await until(() => repositories.getEnvironmentRequeue("publication-winner")?.items[0]?.state === "excluded");
+            const attemptsAfterRecovery = settlementAttempts;
+            expect(settlementSuccesses).toBe(1);
+            await Bun.sleep(60);
+            expect(settlementAttempts).toBe(attemptsAfterRecovery);
+            expect(settlementSuccesses).toBe(1);
+          }
+          await until(
+            () =>
+              database.sqlite
+                .query<{ state: string }, [string]>("SELECT state FROM local_command_attempts_v1 WHERE job_id=?")
+                .get(original.id)?.state === "CLOSED",
+          );
+          await until(
+            () =>
+              database.sqlite
+                .query<{ count: number }, []>(
+                  "SELECT COUNT(*) AS count FROM controller_worktree_executions_v1 WHERE state='OPEN'",
+                )
+                .get()!.count === 0,
+          );
+          if (outcome.startsWith("abort-late-")) {
+            const expected = outcome === "abort-late-result" ? "excluded" : "requeued";
+            expect(repositories.getEnvironmentRequeue("publication-winner")?.items[0]).toMatchObject({
+              state: expected,
+            });
+            expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(original.id)).toEqual({
+              state: outcome === "abort-late-result" ? "CANCELLED" : "QUEUED",
+            });
+            expect(repositories.computeEnvironments.get("local")).toMatchObject({ running: 0, reserved: 0 });
+            expect(database.sqlite.query("SELECT * FROM action_reservations").all()).toEqual([]);
+          } else if (outcome === "abort-distinct-error-no-operation" || outcome === "abort-overflow-no-operation") {
+            await until(
+              () =>
+                database.sqlite
+                  .query<{ state: string }, [string]>("SELECT state FROM review_runs WHERE job_id=?")
+                  .get(original.id)?.state !== "RUNNING",
+            );
+            expect(repositories.getEnvironmentRequeue("publication-winner")).toBeNull();
+            expect(
+              database.sqlite.query("SELECT state FROM local_result_handoffs_v1 WHERE job_id=?").get(original.id),
+            ).toEqual({ state: "OPEN" });
+            expect(
+              database.sqlite.query("SELECT state,completion_code FROM review_jobs WHERE id=?").get(original.id),
+            ).toEqual(
+              outcome === "abort-overflow-no-operation"
+                ? { state: "QUEUED", completion_code: "review_analysis_failed" }
+                : { state: "FAILED", completion_code: "runtime_failure" },
+            );
+            expect(repositories.computeEnvironments.get("local")).toMatchObject({ running: 0, reserved: 0 });
+          } else if (outcome.startsWith("abort-empty") || outcome === "abort-nonzero-empty") {
+            await until(() => repositories.getEnvironmentRequeue("publication-winner")?.items[0]?.state === "requeued");
+            expect(repositories.computeEnvironments.get("local")).toMatchObject({ running: 0, reserved: 0 });
+          } else {
+            await until(() => repositories.getEnvironmentRequeue("publication-winner")?.items[0]?.state === "excluded");
+            expect(repositories.getEnvironmentRequeue("publication-winner")?.items[0]).toMatchObject({
+              state: "excluded",
+              reason: "result_unknown",
+            });
+            expect(
+              database.sqlite.query("SELECT state FROM local_result_handoffs_v1 WHERE job_id=?").get(original.id),
+            ).toEqual({ state: "CLOSED_UNKNOWN" });
+            expect(
+              database.sqlite.query("SELECT state,completion_code FROM review_jobs WHERE id=?").get(original.id),
+            ).toEqual({ state: "FAILED", completion_code: "result_unknown" });
+            expect(
+              database.sqlite.query("SELECT state,outcome_code FROM review_runs WHERE job_id=?").get(original.id),
+            ).toEqual({ state: "FAILED", outcome_code: "result_unknown" });
+            expect(repositories.computeEnvironments.get("local")).toMatchObject({ running: 0, reserved: 0 });
+            expect(
+              database.sqlite.query("SELECT state FROM controller_worktree_executions_v1 WHERE state='DRAINED'").all()
+                .length,
+            ).toBeGreaterThan(0);
+            expect(database.sqlite.query("SELECT * FROM action_reservations").all()).toEqual([]);
+            expect(
+              database.sqlite.query("SELECT state FROM local_command_executions_v1 WHERE state='DRAINED'").all().length,
+            ).toBeGreaterThan(0);
+            expect(
+              database.sqlite
+                .query("SELECT state FROM local_command_executions_v1 WHERE state NOT IN ('DRAINED','NOT_STARTED')")
+                .all(),
+            ).toEqual([]);
+            const disabled = repositories.computeEnvironments.get("local")!;
+            repositories.computeEnvironments.update("local", disabled.revision, { enabled: true });
+            markLocalReady(repositories);
+            expect(repositories.claimNextReviewJob()).toBeNull();
+          }
+          expect(posts).toEqual([]);
+          expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(original.id)).toEqual([
+            { attempt: 1 },
+          ]);
+          return;
+        }
+        if (outcome === "abort-result") {
+          expect(
+            database.sqlite.query("SELECT state FROM local_result_handoffs_v1 WHERE job_id=?").get(original.id),
+          ).toEqual({ state: "RESULT" });
+          const beforeResultHeartbeat = checkingHeartbeats;
+          await until(() => checkingHeartbeats > beforeResultHeartbeat);
+          expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(original.id)).toEqual({
+            state: "RUNNING",
+          });
+          await writeFile(join(root, "model-release"), "release");
+          await until(() => heldPreflight);
+        }
+        const beforePreflightHeartbeat = checkingHeartbeats;
+        await until(() => checkingHeartbeats > beforePreflightHeartbeat);
+        releasePreflight();
+        await until(() => heldSeal);
+        const beforeSealHeartbeat = checkingHeartbeats;
+        await until(() => checkingHeartbeats > beforeSealHeartbeat);
+        expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(original.id)).toEqual({
+          state: "RUNNING",
+        });
+        releaseSeal();
+        await until(() => postEntered);
+        const beforePostHeartbeat = checkingHeartbeats;
+        await until(() => checkingHeartbeats > beforePostHeartbeat);
+        expect(posts).toEqual([firstHead]);
+        expect(repositories.getEnvironmentRequeue("publication-winner")?.items[0]?.state).toBe("checking");
+        expect(repositories.computeEnvironments.get("local")).toMatchObject({ running: 1 });
+        // A fenced live original still owns the unique live-job slot. A newer
+        // head cannot be queued until the publication owner terminalizes.
+        liveHead = secondHead;
+        repositories.insertOrGetReviewDescriptionSnapshot({
+          repositoryId: repository.id,
+          pullRequestNumber: 7,
+          headSha: secondHead,
+          baseSha: firstHead,
+          observedDescriptionDigest: description.observedDescriptionDigest,
+          projectionDigest: description.projection.projectionDigest,
+          projection: description.projection,
+        });
+        repositories.recordCiSnapshot(repository.id, 7, secondHead, "PASSED");
+        expect(
+          repositories.enqueueReviewForPassedHead(
+            repository.id,
+            7,
+            secondHead,
+            { ...reviewJob(description), baseSha: firstHead, requestEpoch: new Date().toISOString() },
+            undefined,
+            true,
+            0,
+            "manual",
+          ),
+        ).toBeNull();
+        const disabled = repositories.computeEnvironments.get("local")!;
+        repositories.computeEnvironments.update("local", disabled.revision, { enabled: true });
+        markLocalReady(repositories);
+        expect(repositories.claimNextReviewJob()).toBeNull();
+        expect(
+          database.sqlite.query("SELECT COUNT(*) AS count FROM review_jobs WHERE head_sha=?").get(secondHead),
+        ).toEqual({ count: 0 });
+        const enabled = repositories.computeEnvironments.get("local")!;
+        repositories.computeEnvironments.update("local", enabled.revision, { enabled: false });
+        releasePost();
+        await until(() => repositories.getEnvironmentRequeue("publication-winner")?.items[0]?.state !== "checking");
+        expect(repositories.getEnvironmentRequeue("publication-winner")?.items[0]).toMatchObject({
+          state: "excluded",
+          reason: outcome === "lost-response" ? "publication_pending" : "completed_or_publication_owned",
+        });
+        expect(
+          database.sqlite
+            .query("SELECT state FROM controller_worktree_executions_v1 WHERE state NOT IN ('DRAINED','NOT_STARTED')")
+            .all(),
+        ).toEqual([]);
+        expect(
+          database.sqlite.query("SELECT state FROM controller_worktree_executions_v1 WHERE state='DRAINED'").all()
+            .length,
+        ).toBeGreaterThan(0);
+        expect(repositories.computeEnvironments.get("local")).toMatchObject({ running: 0, reserved: 0 });
+        if (outcome === "lost-response") await control.reconcilePublications!();
+        expect(
+          database.sqlite.query("SELECT state FROM action_reservations WHERE owner_job_id=?").get(original.id),
+        ).toEqual({ state: "CONFIRMED" });
+        expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(original.id)).toEqual({
+          state: "COMPLETED",
+        });
+        expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(original.id)).toEqual([
+          { attempt: 1 },
+        ]);
+        const successor = enqueue(secondHead);
+        const stoppedLocal = repositories.computeEnvironments.get("local")!;
+        repositories.computeEnvironments.update("local", stoppedLocal.revision, { enabled: true });
+        markLocalReady(repositories);
+        await until(
+          () =>
+            database.sqlite
+              .query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id=?")
+              .get(successor.id)?.state === "COMPLETED",
+        );
+        expect(posts).toEqual([firstHead, secondHead]);
+        expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(successor.id)).toEqual([
+          { attempt: 1 },
+        ]);
+      } finally {
+        releasePreflight();
+        releaseSeal();
+        releasePost();
+        await stop?.();
+        lock();
+        database.close();
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+    90_000,
+  );
+}
+
+async function runRestartRecoveryStartup(root: string, databasePath: string): Promise<void> {
+  const configPath = join(root, "restart-config.toml");
+  const workspaceRoot = join(root, "restart-workspaces");
+  await mkdir(workspaceRoot, { recursive: true });
+  await writeFile(configPath, "[providers.github]\n");
+  const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("probe") });
+  const port = probe.port;
+  probe.stop(true);
+  const script = join(root, "restart-worker.ts");
+  await writeFile(
+    script,
+    `
+import { runReviewWorker } from ${JSON.stringify(new URL("../src/cli/review-worker.ts", import.meta.url).href)};
+const running = runReviewWorker(process.env.CONFIG, {
+  executeReview: async (job) => {
+    if (job.publicationOnly) {
+      const { appendFileSync } = await import('node:fs');
+      appendFileSync(${JSON.stringify(join(root, "restart-publications"))}, JSON.stringify({ id: job.id, token: job.claimToken }) + '\\n');
+      throw new Error('fixture stops before publication');
+    }
+    throw new Error("disabled worker must not claim");
+  },
+  isWorktreeReclaimable: () => true,
+});
+const ready = (async () => {
+  for (let i = 0; i < 1000; i++) {
+    try { if ((await fetch("http://127.0.0.1:" + process.env.PARANG_WORKER_METRICS_PORT + "/metrics")).ok) {
+      process.kill(process.pid, "SIGTERM"); return;
+    } } catch {}
+    await Bun.sleep(10);
+  }
+  throw new Error("restart worker did not become ready");
+})();
+await Promise.race([running, ready]);
+await running;
+`,
+  );
+  const child = Bun.spawn([process.execPath, script], {
+    env: {
+      ...process.env,
+      CONFIG: configPath,
+      PARANG_DATABASE_PATH: databasePath,
+      PARANG_WORKSPACE_ROOT: workspaceRoot,
+      PARANG_WORKER_METRICS_PORT: String(port),
+    },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, code] = await Promise.all([
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+    child.exited,
+  ]);
+  if (code !== 0) throw new Error(`restart worker failed (${code}): ${stdout} ${stderr}`);
+}
+
+for (const superseded of [false, true])
+  test.skipIf(process.platform !== "linux")(
+    `worker startup recovers a ${superseded ? "superseded" : "current"} local reservation after predispatch worker death`,
+    async () => {
+      const root = await mkdtemp(join(tmpdir(), "parang-reserved-restart-"));
+      const databasePath = join(root, "parang.sqlite");
+      const database = new ParangDatabase(databasePath);
+      let child: ReturnType<typeof Bun.spawn> | undefined;
+      try {
+        const repositories = new Repositories(database);
+        setLocalLaneLimit(repositories, 1);
+        const configured = { ...repository, reviewConfigId: policyReviewConfigId(repository, "github.com") };
+        const job = admitNativeJob(repositories, configured, new Date().toISOString(), false);
+        const script = join(root, "claim-worker.ts");
+        await writeFile(
+          script,
+          `
+import { writeFile } from "node:fs/promises";
+import { ParangDatabase } from ${JSON.stringify(new URL("../src/storage/database.ts", import.meta.url).href)};
+import { Repositories } from ${JSON.stringify(new URL("../src/storage/repositories.ts", import.meta.url).href)};
+import { acquireNativeFileLock } from ${JSON.stringify(new URL("../src/runtime/native-child-process.ts", import.meta.url).href)};
+const lock = await acquireNativeFileLock(process.env.DATABASE, 0);
+const database = new ParangDatabase(process.env.DATABASE);
+const repositories = new Repositories(database);
+const job = repositories.claimNextReviewJob();
+if (!job || !job.claimToken) throw new Error("fixture claim failed");
+await writeFile(process.env.CLAIMED, job.claimToken);
+await new Promise(() => { setInterval(() => {}, 1000); });
+`,
+        );
+        const marker = join(root, "claimed");
+        child = Bun.spawn([process.execPath, script], {
+          env: { ...process.env, DATABASE: databasePath, CLAIMED: marker },
+          stdout: "inherit",
+          stderr: "inherit",
+        });
+        const deadline = Date.now() + 30_000;
+        while (!fs.existsSync(marker)) {
+          if (Date.now() > deadline || child.exitCode !== null) throw new Error("fixture claim did not start");
+          await Bun.sleep(5);
+        }
+        const claimToken = await Bun.file(marker).text();
+        expect(
+          database.sqlite
+            .query("SELECT state FROM compute_environment_reservations WHERE claim_token=?")
+            .get(claimToken),
+        ).toEqual({ state: "RESERVED" });
+        const local = repositories.computeEnvironments.get("local")!;
+        repositories.computeEnvironments.update("local", local.revision, { enabled: false });
+        const targets = repositories.listEnvironmentRequeueTargets("local");
+        expect(targets).toEqual([{ jobId: job.id, attempt: 1, pullRequestNumber: 7 }]);
+        const revision = repositories.computeEnvironments.get("local")!.revision;
+        expect(
+          repositories.beginEnvironmentRequeue("reserved-restart", "local", revision, targets).items[0]?.state,
+        ).toBe("checking");
+        let successor: ReviewJob | null = null;
+        if (superseded) {
+          const nextHead = "d".repeat(40);
+          const requestedAt = new Date().toISOString();
+          repositories.upsertReviewRequest({
+            requestAuthority: "assignment",
+            repositoryId: repository.id,
+            pullRequestNumber: 7,
+            headSha,
+            source: "poll",
+            requestedAt,
+          });
+          repositories.upsertReviewRequest({
+            requestAuthority: "assignment",
+            repositoryId: repository.id,
+            pullRequestNumber: 7,
+            headSha: nextHead,
+            source: "poll",
+            requestedAt,
+          });
+          const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
+          repositories.insertOrGetReviewDescriptionSnapshot({
+            repositoryId: repository.id,
+            pullRequestNumber: 7,
+            headSha: nextHead,
+            baseSha,
+            observedDescriptionDigest: description.observedDescriptionDigest,
+            projectionDigest: description.projection.projectionDigest,
+            projection: description.projection,
+          });
+          repositories.recordCiSnapshot(repository.id, 7, nextHead, "PASSED");
+          successor = repositories.enqueueReviewForPassedHead(
+            repository.id,
+            7,
+            nextHead,
+            { ...reviewJob(description, configured), requestEpoch: requestedAt },
+            undefined,
+            true,
+            0,
+            "manual",
+          );
+          expect(successor).not.toBeNull();
+          expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(job.id)).toEqual({
+            state: "CANCELLED",
+          });
+          expect(repositories.getEnvironmentRequeue("reserved-restart")?.items[0]?.state).toBe("checking");
+        }
+        process.kill(child.pid, "SIGKILL");
+        await child.exited;
+        expect(child.signalCode).toBe("SIGKILL");
+        expect(database.sqlite.query("SELECT * FROM local_command_attempts_v1").all()).toEqual([]);
+        expect(database.sqlite.query("SELECT * FROM controller_worktree_custody_v1").all()).toEqual([]);
+        await runRestartRecoveryStartup(root, databasePath);
+        expect(repositories.getEnvironmentRequeue("reserved-restart")?.items[0]?.state).toBe(
+          superseded ? "excluded" : "requeued",
+        );
+        expect(
+          database.sqlite
+            .query("SELECT state FROM compute_environment_reservations WHERE claim_token=?")
+            .get(claimToken),
+        ).toEqual({ state: "RELEASED" });
+        expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(job.id)).toEqual({
+          state: superseded ? "CANCELLED" : "QUEUED",
+        });
+        await runRestartRecoveryStartup(root, databasePath);
+        expect(repositories.getEnvironmentRequeue("reserved-restart")?.items[0]?.state).toBe(
+          superseded ? "excluded" : "requeued",
+        );
+        expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(job.id)).toEqual([
+          { attempt: 1 },
+        ]);
+        expect(database.sqlite.query("SELECT * FROM action_reservations").all()).toEqual([]);
+        const disabled = repositories.computeEnvironments.get("local")!;
+        repositories.computeEnvironments.update("local", disabled.revision, { enabled: true });
+        markLocalReady(repositories);
+        expect(repositories.claimNextReviewJob()).toMatchObject({ id: superseded ? successor!.id : job.id });
+        expect(repositories.claimNextReviewJob()).toBeNull();
+        expect(
+          database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=? ORDER BY attempt").all(job.id),
+        ).toEqual(superseded ? [{ attempt: 1 }] : [{ attempt: 1 }, { attempt: 2 }]);
+        if (superseded)
+          expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(successor!.id)).toEqual([
+            { attempt: 1 },
+          ]);
+      } finally {
+        if (child && child.exitCode === null && child.signalCode === null) child.kill();
+        await child?.exited;
+        database.close();
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+    90_000,
+  );
+
+// A separate process is essential here: a stopped lifecycle or a dropped
+// callback does not prove recovery after the original worker actually dies.
+for (const outcome of [
+  "success",
+  "lost-response",
+  "lost-response-independent-lane",
+  "fenced-worker-death",
+  "fenced-worker-death-absent",
+  "orphaned-gateway",
+  "orphaned-admission",
+  "drained-admission",
+  "live-admission",
+  "changed-base-admission",
+  "changed-base-crash-before-callback",
+  "cached-identity-rate-limit",
+  "cached-identity-rate-limit-no-operation",
+  "cached-identity-rate-limit-late-confirmation",
+  "drained-worktree",
+  "unknown-drained-worktree",
+  "unknown-drained-worktree-new-head",
+  "unknown-drained-worktree-new-base",
+  "unknown-drained-worktree-cancelled-successor",
+  "unknown-drained-worktree-dashboard-stop",
+  "unknown-drained-worktree-chat-stop",
+  "unknown-drained-worktree-late-confirmation-policy-rotation",
+  "sealed-worktree",
+  "superseded-sealed-worktree",
+  "superseded-base-sealed-worktree",
+  "cancelled-successor-sealed-worktree",
+  "policy-rotation-sealed-worktree",
+  "superseded-worktree",
+] as const) {
+  test.skipIf(process.platform !== "linux")(
+    `local publication recovery after worker SIGKILL: ${outcome}`,
+    async () => {
+      const root = await mkdtemp(join(tmpdir(), "parang-requeue-restart-"));
+      const databasePath = join(root, "parang.sqlite");
+      const database = new ParangDatabase(databasePath);
+      let child: ReturnType<typeof Bun.spawn> | undefined;
+      let stop: ReturnType<typeof startReviewWorkerLifecycle> | undefined;
+      let lock: Awaited<ReturnType<typeof acquireNativeFileLock>> | undefined;
+      let orphanPid: number | undefined;
+      try {
+        const repositories = new Repositories(database);
+        setLocalLaneLimit(repositories, 1);
+        const configured =
+          outcome === "drained-admission" ||
+          outcome === "drained-worktree" ||
+          outcome.startsWith("unknown-drained-worktree") ||
+          outcome.endsWith("sealed-worktree") ||
+          outcome === "superseded-worktree" ||
+          outcome === "changed-base-crash-before-callback"
+            ? { ...repository, reviewConfigId: policyReviewConfigId(repository, "github.com") }
+            : repository;
+        repositories.upsertRepository({ ...configured, githubHost: "github.com" });
+        const source = join(root, "source");
+        const remote = join(root, "remote.git");
+        const agentDir = join(root, "agent");
+        await mkdir(source);
+        await mkdir(agentDir);
+        await runGit(["init", "--quiet"], source);
+        await runGit(["config", "user.email", "test@example.invalid"], source);
+        await runGit(["config", "user.name", "Test"], source);
+        await writeFile(join(source, "review.txt"), "first\n");
+        await runGit(["add", "."], source);
+        await runGit(["commit", "--quiet", "-m", "first"], source);
+        const firstHead = await runGit(["rev-parse", "HEAD"], source);
+        await writeFile(join(source, "review.txt"), "second\n");
+        await runGit(["commit", "--quiet", "-am", "second"], source);
+        const secondHead = await runGit(["rev-parse", "HEAD"], source);
+        await runGit(["clone", "--bare", "--quiet", source, remote], root);
+        const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
+        const enqueue = (head: string, base = firstHead) => {
+          repositories.insertOrGetReviewDescriptionSnapshot({
+            repositoryId: repository.id,
+            pullRequestNumber: 7,
+            headSha: head,
+            baseSha: base,
+            observedDescriptionDigest: description.observedDescriptionDigest,
+            projectionDigest: description.projection.projectionDigest,
+            projection: description.projection,
+          });
+          repositories.recordCiSnapshot(repository.id, 7, head, "PASSED");
+          const job = repositories.enqueueReviewForPassedHead(
+            repository.id,
+            7,
+            head,
+            { ...reviewJob(description, configured), baseSha: base, requestEpoch: new Date().toISOString() },
+            undefined,
+            true,
+            0,
+            "manual",
+          );
+          if (!job) throw new Error("fixture job was not enqueued");
+          return job;
+        };
+        const original = enqueue(firstHead);
+        const moduleUrl = (path: string) => new URL(path, import.meta.url).href;
+        const prView = heldReviewPullRequestJson({ headRefOid: firstHead, baseRefOid: firstHead });
+        const config = {
+          root,
+          databasePath,
+          remote,
+          agentDir,
+          firstHead,
+          prView,
+          rollup: emptyPullRequestRollup(prView),
+          outcome: outcome === "lost-response-independent-lane" ? "lost-response" : outcome,
+        };
+        const script = join(root, "worker.ts");
+        await writeFile(
+          script,
+          `
+import { writeFile, appendFile, access } from "node:fs/promises";
+import { join } from "node:path";
+import { ParangDatabase } from ${JSON.stringify(moduleUrl("../src/storage/database.ts"))};
+import { Repositories } from ${JSON.stringify(moduleUrl("../src/storage/repositories.ts"))};
+import { acquireNativeFileLock } from ${JSON.stringify(moduleUrl("../src/runtime/native-child-process.ts"))};
+import { createSupervisedCommandRunner } from ${JSON.stringify(moduleUrl("../src/runtime/production-command.ts"))};
+import { createProductionReviewWorkerRuntime } from ${JSON.stringify(moduleUrl("../src/runtime/production.ts"))};
+import { startReviewWorkerLifecycle } from ${JSON.stringify(moduleUrl("../src/cli/daemon/review-worker.ts"))};
+const c = ${JSON.stringify(config)};
+const db = new ParangDatabase(c.databasePath);
+const repositories = new Repositories(db);
+const lock = await acquireNativeFileLock(c.databasePath, 0);
+if (c.outcome.endsWith("sealed-worktree")) {
+  const materialize = repositories.materializePublicationIntentV2.bind(repositories);
+  repositories.materializePublicationIntentV2 = (...args) => {
+    const local = repositories.computeEnvironments.get("local");
+    repositories.computeEnvironments.update("local", local.revision, { enabled: false });
+    const revision = repositories.computeEnvironments.get("local").revision;
+    repositories.beginEnvironmentRequeue("restart-winner", "local", revision, repositories.listEnvironmentRequeueTargets("local"));
+    const seal = materialize(...args);
+    require("node:fs").writeFileSync(join(c.root, "sealed-barrier"), "ready");
+    process.kill(process.pid, "SIGSTOP");
+    return seal;
+  };
+}
+if (c.outcome.startsWith("cached-identity-rate-limit")) repositories.recordGitHubIdentity("github.com", "reviewer");
+let launched = false, held = false, startupIdentity = false;
+const runner = createSupervisedCommandRunner(lock.fd, request => {
+  if (request.command === "gh") {
+    const args = request.args;
+    const cachedIdentity = c.outcome.startsWith("cached-identity-rate-limit") && args[0] === "api" && args[1] === "user";
+    const startupFailure = cachedIdentity && !startupIdentity;
+    if (startupFailure) startupIdentity = true;
+    const preflight = (c.outcome.endsWith("sealed-worktree")) ? false : cachedIdentity && !startupFailure && !held ? true : !held && ((c.outcome === "orphaned-admission" || c.outcome === "drained-admission" || c.outcome === "live-admission" || c.outcome === "changed-base-admission" || c.outcome === "changed-base-crash-before-callback")
+      ? args[0] === "pr" && args[1] === "view" && request.executionCustody !== undefined
+      : launched && args[0] === "api" && args[1] === "user");
+    if (preflight) held = true;
+    const post = args.includes("POST");
+    const response = args[0] === "api" && args[1] === "user" ? JSON.stringify({ login: "reviewer", id: 101 })
+      : args[0] === "pr" && args[1] === "view" ? (preflight && (c.outcome === "changed-base-admission" || c.outcome === "changed-base-crash-before-callback") ? JSON.stringify({ ...JSON.parse(c.prView), baseRefOid: "d".repeat(40) }) : c.prView)
+      : args[0] === "api" && args[1] === "graphql" ? c.rollup
+      : args.some(arg => arg.includes("/reviews?") || arg.includes("/timeline?")) ? "[]" : undefined;
+    if (!post && response === undefined) throw new Error("unexpected gh command: " + args.join(" "));
+    const program = \`
+      const fs = require("node:fs");
+      const root = process.env.FIXTURE_ROOT;
+      const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+      if (process.env.STARTUP_FAILURE === "1") { process.stderr.write("HTTP 403: API rate limit exceeded"); process.exit(1); }
+      if (process.env.PREFLIGHT === "1") {
+        fs.writeFileSync(root + "/preflight", "ready");
+        while (!fs.existsSync(root + "/release")) await sleep(5);
+        if (process.env.OUTCOME === "orphaned-admission") {
+          fs.writeFileSync(root + "/orphan.json.tmp", JSON.stringify({ pid: process.pid, supervisor: process.ppid }));
+          fs.renameSync(root + "/orphan.json.tmp", root + "/orphan.json");
+          await new Promise(() => { setInterval(() => {}, 1000); });
+        }
+      }
+      if (process.env.PREFLIGHT === "1" && process.env.OUTCOME.startsWith("cached-identity-rate-limit")) { process.stderr.write("HTTP 403: API rate limit exceeded"); process.exit(1); }
+      if (process.env.POST === "1") {
+        const payload = JSON.parse(await Bun.stdin.text());
+        fs.appendFileSync(root + "/post-count", "post;");
+        fs.writeFileSync(root + "/post.json", JSON.stringify(payload));
+        if (process.env.OUTCOME === "orphaned-gateway" || process.env.OUTCOME.startsWith("fenced-worker-death")) {
+          fs.writeFileSync(root + "/orphan.json.tmp", JSON.stringify({ pid: process.pid, supervisor: process.ppid }));
+          fs.renameSync(root + "/orphan.json.tmp", root + "/orphan.json");
+          await new Promise(() => { setInterval(() => {}, 1000); });
+        }
+        if (process.env.OUTCOME === "lost-response") process.exit(1);
+        process.stdout.write(JSON.stringify({ id: 123, commit_id: payload.commit_id, state: "APPROVED", submitted_at: new Date().toISOString() }));
+      } else process.stdout.write(process.env.RESPONSE);
+    \`;
+    return { ...request, command: process.execPath, args: ["-e", program], env: { ...request.env,
+      FIXTURE_ROOT: c.root, PREFLIGHT: preflight ? "1" : "0", POST: post ? "1" : "0", STARTUP_FAILURE: startupFailure ? "1" : "0", OUTCOME: c.outcome, RESPONSE: response ?? "" } };
+  }
+  if (request.command === "git" && request.args[0] === "remote" && request.args[1] === "add")
+    return { ...request, args: [...request.args.slice(0, 3), c.remote] };
+  if (request.command.endsWith("bwrap")) {
+    require("node:fs").writeFileSync(join(c.root, "model-started"), "started");
+    launched = true;
+    return { ...request, env: { ...request.env, FIXTURE_ROOT: c.root }, command: process.execPath, args: ["-e", c.outcome.startsWith("unknown-drained-worktree") ? ${JSON.stringify(`await Bun.stdin.text(); const fs = require("node:fs"); fs.writeFileSync(process.env.FIXTURE_ROOT + "/unknown-barrier", "ready"); while (!fs.existsSync(process.env.FIXTURE_ROOT + "/release-model")) await Bun.sleep(5);`)} : ${JSON.stringify(`await Bun.stdin.text(); const { sendReviewTerminalAnalysis } = await import(${JSON.stringify(moduleUrl("../src/runtime/review-terminal-handoff.ts"))}); await sendReviewTerminalAnalysis(process.env.PARANG_REVIEW_TERMINAL_SOCKET, ${JSON.stringify(analysisOutput({ headSha: firstHead, baseSha: firstHead }))}); process.stdout.write(${JSON.stringify(analysisOutput({ headSha: firstHead, baseSha: firstHead }))});`)}] };
+  }
+  return request;
+});
+const runtime = await createProductionReviewWorkerRuntime({ config: { providers: { github: {} } }, repositories, runner,
+  executionDatabasePath: c.databasePath, environment: { PARANG_GITHUB_USER_TOKEN: "token", PARANG_WORKSPACE_ROOT: join(c.root, "workspaces"), PARANG_GJC_AGENT_DIR: c.agentDir, PATH: process.env.PATH },
+  seams: { remoteObservationIntervalMs: 60000 } });
+if (c.outcome.startsWith("cached-identity-rate-limit")) runtime.rateLimitGate.recordSuccess(runtime.rateLimitGate.generation());
+const { probeLocalReadiness, ...worker } = runtime;
+startReviewWorkerLifecycle(repositories, { ...worker, reviewPollIntervalMs: 10, reviewHeartbeatIntervalMs: c.outcome === "live-admission" ? 20 : 10000,
+  executeReview: async (job, registered) => {
+    const result = await worker.executeReview(job, registered);
+    if (c.outcome === "cached-identity-rate-limit-late-confirmation") {
+      const env = repositories.computeEnvironments.get("local");
+      const targets = repositories.listEnvironmentRequeueTargets("local");
+      if (targets.length !== 1 || targets[0].jobId !== job.id) throw new Error("wrong late confirmation target");
+      repositories.beginEnvironmentRequeue("restart-winner", "local", env.revision, targets);
+    }
+    return result;
+  },
+  afterReviewSettlement: job => {
+    if (c.outcome === "changed-base-admission" || c.outcome.startsWith("cached-identity-rate-limit")) worker.afterReviewSettlement?.(job);
+    process.kill(process.pid, "SIGKILL");
+  } });
+await new Promise(() => {});
+`,
+        );
+        child = Bun.spawn([process.execPath, script], { stdout: "inherit", stderr: "inherit" });
+        const until = async (condition: () => boolean) => {
+          const deadline = Date.now() + 30_000;
+          while (!condition()) {
+            if (Date.now() > deadline) throw new Error("fixture condition timed out");
+            await Bun.sleep(5);
+          }
+        };
+        const sealedWorktree = outcome.endsWith("sealed-worktree");
+        await until(() =>
+          fs.existsSync(
+            join(
+              root,
+              sealedWorktree
+                ? "sealed-barrier"
+                : outcome.startsWith("unknown-drained-worktree")
+                  ? "unknown-barrier"
+                  : "preflight",
+            ),
+          ),
+        );
+        // Cached identity recovery holds the first tracked read; other paths
+        // have already drained an earlier tracked identity read.
+        if (!outcome.startsWith("cached-identity-rate-limit"))
+          expect(
+            database.sqlite.query("SELECT state FROM local_command_executions_v1 WHERE state='DRAINED'").all().length,
+          ).toBeGreaterThan(0);
+        if (!sealedWorktree && !outcome.startsWith("unknown-drained-worktree"))
+          expect(
+            database.sqlite.query("SELECT state FROM local_command_executions_v1 WHERE state='OPEN'").all().length,
+          ).toBeGreaterThan(0);
+        if (outcome.startsWith("unknown-drained-worktree")) {
+          process.kill(child.pid, "SIGSTOP");
+          await until(() => /^State:\s+T/m.test(readFileSync(`/proc/${child!.pid}/status`, "utf8")));
+        }
+        const local = repositories.computeEnvironments.get("local")!;
+        if (!sealedWorktree) repositories.computeEnvironments.update("local", local.revision, { enabled: false });
+        const targets = [{ jobId: original.id, attempt: 1, pullRequestNumber: 7 }];
+        // Sealed fixtures confirmed this exact snapshot inside materialization.
+        // It is replayable, but no longer offered to a second operation.
+        expect(repositories.listEnvironmentRequeueTargets("local")).toEqual(sealedWorktree ? [] : targets);
+        const revision = repositories.computeEnvironments.get("local")!.revision;
+        if (
+          outcome !== "cached-identity-rate-limit-no-operation" &&
+          outcome !== "cached-identity-rate-limit-late-confirmation" &&
+          outcome !== "unknown-drained-worktree-late-confirmation-policy-rotation"
+        )
+          expect(
+            repositories.beginEnvironmentRequeue("restart-winner", "local", revision, targets).items[0]?.state,
+          ).toBe("checking");
+        if (outcome.startsWith("unknown-drained-worktree")) {
+          const claim = database.sqlite
+            .query<{ claim_token: string }, [string]>("SELECT claim_token FROM review_jobs WHERE id=?")
+            .get(original.id)!.claim_token;
+          expect(
+            database.sqlite.query("SELECT state FROM local_result_handoffs_v1 WHERE claim_token=?").get(claim),
+          ).toEqual({ state: "OPEN" });
+          await writeFile(join(root, "release-model"), "release");
+          await until(
+            () =>
+              database.sqlite
+                .query("SELECT 1 FROM controller_worktree_executions_v1 WHERE claim_token=? AND state='OPEN'")
+                .get(claim) === null,
+          );
+          process.kill(child.pid, "SIGKILL");
+          await child.exited;
+          expect(child.signalCode).toBe("SIGKILL");
+          if (outcome === "unknown-drained-worktree-late-confirmation-policy-rotation") {
+            // Match the startup ordering: capture old owners and scan before a
+            // control-plane confirmation arrives; polling retains that capture.
+            lock = await acquireNativeFileLock(databasePath, 10_000);
+            const previousClaims = repositories.capturePreviousLocalClaims();
+            expect(previousClaims.has(claim)).toBeTrue();
+            expect(repositories.recoverLocalPublicationRequeues()).toBe(0);
+            expect(
+              repositories.beginEnvironmentRequeue("restart-winner", "local", revision, targets).items[0]?.state,
+            ).toBe("checking");
+            const rotated = { ...configured, requirePassedCi: !configured.requirePassedCi };
+            const nextReviewConfigId = policyReviewConfigId(rotated, "github.com");
+            expect(nextReviewConfigId).not.toBe(configured.reviewConfigId);
+            expect(
+              repositories.applyRepositoryPolicy(repository.id, (current) => ({
+                input: { ...current, requirePassedCi: rotated.requirePassedCi },
+                nextReviewConfigId,
+                webhookIntent: undefined,
+              })),
+            ).toEqual({ reviewsRequeued: true });
+            expect(
+              database.sqlite.query("SELECT state,completion_code FROM review_jobs WHERE id=?").get(original.id),
+            ).toEqual({
+              state: "CANCELLED",
+              completion_code: "superseded_evidence_epoch",
+            });
+            const successor = database.sqlite
+              .query<{ id: string }, [string, string]>(
+                "SELECT id FROM review_jobs WHERE repository_id=? AND review_config_id=? AND state='QUEUED'",
+              )
+              .get(repository.id, nextReviewConfigId);
+            expect(successor).not.toBeNull();
+            expect(successor!.id).not.toBe(original.id);
+            const successorSnapshot = database.sqlite.query("SELECT * FROM review_jobs WHERE id=?").get(successor!.id);
+            const originalSnapshot = database.sqlite.query("SELECT * FROM review_jobs WHERE id=?").get(original.id);
+            const originalRunSnapshot = database.sqlite.query("SELECT * FROM review_runs WHERE id=?").get(claim);
+            expect(repositories.recoverLocalPublicationRequeues(previousClaims)).toBe(1);
+            expect(repositories.recoverLocalPublicationRequeues(previousClaims)).toBe(0);
+            expect(repositories.getEnvironmentRequeue("restart-winner")?.items[0]).toMatchObject({
+              state: "excluded",
+              reason: "result_unknown",
+            });
+            expect(
+              database.sqlite.query("SELECT state FROM local_result_handoffs_v1 WHERE claim_token=?").get(claim),
+            ).toEqual({
+              state: "CLOSED_UNKNOWN",
+            });
+            expect(repositories.computeEnvironments.get("local")).toMatchObject({ running: 0, reserved: 0 });
+            expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id=?").get(successor!.id)).toEqual(
+              successorSnapshot,
+            );
+            expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id=?").get(original.id)).toEqual(
+              originalSnapshot,
+            );
+            expect(database.sqlite.query("SELECT * FROM review_runs WHERE id=?").get(claim)).toEqual(
+              originalRunSnapshot,
+            );
+            expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(original.id)).toEqual([
+              { attempt: 1 },
+            ]);
+            expect(database.sqlite.query("SELECT * FROM review_runs WHERE job_id=?").all(successor!.id)).toEqual([]);
+            expect(fs.existsSync(join(root, "restart-publications"))).toBeFalse();
+            expect(fs.existsSync(join(root, "post-count"))).toBeFalse();
+            return;
+          }
+          if (
+            outcome === "unknown-drained-worktree-dashboard-stop" ||
+            outcome === "unknown-drained-worktree-chat-stop"
+          ) {
+            lock = await acquireNativeFileLock(databasePath, 10_000);
+            const previousClaims = repositories.capturePreviousLocalClaims();
+            const dashboard = outcome === "unknown-drained-worktree-dashboard-stop";
+            const stopped = dashboard
+              ? repositories.cancelDashboardExecution(original.id, "cancelled_by_dashboard", 1)
+              : repositories.cancelDashboardJob(original.id, "cancelled_by_chat");
+            expect(stopped.outcome).toBe("cancelled");
+            const reason = dashboard ? "cancelled_by_dashboard" : "cancelled_by_chat";
+            const job = () => database.sqlite.query("SELECT * FROM review_jobs WHERE id=?").get(original.id);
+            const run = () => database.sqlite.query("SELECT * FROM review_runs WHERE id=?").get(claim);
+            const before = { job: job(), run: run() };
+            expect(before.job).toMatchObject({ state: "CANCELLED", completion_code: reason });
+            expect(before.run).toMatchObject({
+              state: "CANCELLED",
+              outcome_kind: "claim_cancelled",
+              outcome_code: reason,
+            });
+            expect(repositories.recoverLocalPublicationRequeues(previousClaims)).toBe(1);
+            expect(repositories.recoverLocalPublicationRequeues()).toBe(0);
+            expect({ job: job(), run: run() }).toEqual(before);
+            expect(repositories.getEnvironmentRequeue("restart-winner")?.items[0]).toMatchObject({
+              state: "excluded",
+              reason: "result_unknown",
+            });
+            expect(
+              database.sqlite.query("SELECT state FROM local_result_handoffs_v1 WHERE claim_token=?").get(claim),
+            ).toEqual({ state: "CLOSED_UNKNOWN" });
+            expect(
+              database.sqlite
+                .query(
+                  "SELECT head_sha FROM active_local_unknown_result_holds_v1 WHERE repository_id=? AND pull_request_number=7",
+                )
+                .all(repository.id),
+            ).toEqual([{ head_sha: firstHead }]);
+            expect(repositories.computeEnvironments.get("local")).toMatchObject({ running: 0, reserved: 0 });
+            expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(original.id)).toEqual([
+              { attempt: 1 },
+            ]);
+            expect(fs.existsSync(join(root, "post-count"))).toBeFalse();
+            return;
+          }
+          if (outcome === "unknown-drained-worktree-cancelled-successor") {
+            const cancelled = enqueue(secondHead);
+            repositories.cancelDashboardQueuedJob(cancelled.id, "cancelled_by_dashboard", cancelled.requestedAt, 0);
+            expect(
+              database.sqlite.query("SELECT state,completion_code FROM review_jobs WHERE id=?").get(original.id),
+            ).toEqual({ state: "CANCELLED", completion_code: "head_changed" });
+            expect(database.sqlite.query("SELECT 1 FROM review_jobs WHERE state='QUEUED'").get()).toBeNull();
+          }
+          const successorBeforeRestart =
+            outcome === "unknown-drained-worktree-new-head"
+              ? enqueue(secondHead)
+              : outcome === "unknown-drained-worktree-new-base"
+                ? enqueue(firstHead, secondHead)
+                : null;
+          const successorSnapshot =
+            successorBeforeRestart &&
+            database.sqlite.query("SELECT * FROM review_jobs WHERE id=?").get(successorBeforeRestart.id);
+          if (successorBeforeRestart) {
+            expect(
+              database.sqlite.query("SELECT state,completion_code FROM review_jobs WHERE id=?").get(original.id),
+            ).toEqual({ state: "CANCELLED", completion_code: "head_changed" });
+            expect(successorBeforeRestart.id).not.toBe(original.id);
+          }
+          lock = await acquireNativeFileLock(databasePath, 10_000);
+          for (const table of ["local_command_executions_v1", "controller_worktree_executions_v1"]) {
+            const receipts = database.sqlite
+              .query<{ id: string }, [string]>(`SELECT id FROM ${table} WHERE claim_token=? AND state='DRAINED'`)
+              .all(claim);
+            expect(receipts.length).toBeGreaterThan(0);
+            for (const receipt of receipts)
+              database.sqlite.query(`UPDATE ${table} SET state='NOT_STARTED' WHERE id=?`).run(receipt.id);
+            expect(repositories.recoverLocalPublicationRequeues()).toBe(0);
+            expect(repositories.getEnvironmentRequeue("restart-winner")?.items[0]?.state).toBe("checking");
+            expect(
+              database.sqlite.query("SELECT state FROM local_result_handoffs_v1 WHERE claim_token=?").get(claim),
+            ).toEqual({ state: "OPEN" });
+            for (const receipt of receipts)
+              database.sqlite.query(`UPDATE ${table} SET state='DRAINED' WHERE id=?`).run(receipt.id);
+          }
+          lock();
+          lock = undefined;
+          await runRestartRecoveryStartup(root, databasePath);
+          expect(repositories.getEnvironmentRequeue("restart-winner")?.items[0]).toMatchObject({
+            state: "excluded",
+            reason: "result_unknown",
+          });
+          expect(
+            database.sqlite.query("SELECT state FROM local_result_handoffs_v1 WHERE claim_token=?").get(claim),
+          ).toEqual({ state: "CLOSED_UNKNOWN" });
+          expect(repositories.computeEnvironments.get("local")).toMatchObject({ running: 0, reserved: 0 });
+          await runRestartRecoveryStartup(root, databasePath);
+          expect(fs.existsSync(join(root, "restart-publications"))).toBeFalse();
+          expect(fs.existsSync(join(root, "post-count"))).toBeFalse();
+          if (successorBeforeRestart) {
+            expect(
+              database.sqlite.query("SELECT * FROM review_jobs WHERE id=?").get(successorBeforeRestart.id),
+            ).toEqual(successorSnapshot);
+            expect(
+              database.sqlite.query("SELECT state,completion_code FROM review_jobs WHERE id=?").get(original.id),
+            ).toEqual({ state: "CANCELLED", completion_code: "head_changed" });
+          }
+          expect(
+            database.sqlite
+              .query(
+                "SELECT head_sha FROM active_local_unknown_result_holds_v1 WHERE repository_id=? AND pull_request_number=?",
+              )
+              .get(repository.id, 7),
+          ).toEqual({ head_sha: firstHead });
+          expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(original.id)).toEqual([
+            { attempt: 1 },
+          ]);
+          const successor =
+            successorBeforeRestart ??
+            enqueue(outcome === "unknown-drained-worktree-cancelled-successor" ? "d".repeat(40) : secondHead);
+          const disabled = repositories.computeEnvironments.get("local")!;
+          repositories.computeEnvironments.update("local", disabled.revision, { enabled: true });
+          markLocalReady(repositories);
+          if (outcome === "unknown-drained-worktree-new-base") expect(repositories.claimNextReviewJob()).toBeNull();
+          else expect(repositories.claimNextReviewJob()).toMatchObject({ id: successor.id });
+          return;
+        }
+        if (sealedWorktree) {
+          const claim = database.sqlite
+            .query<{ claim_token: string }, [string]>("SELECT claim_token FROM review_jobs WHERE id=?")
+            .get(original.id)!.claim_token;
+          expect(
+            database.sqlite.query("SELECT state FROM local_result_handoffs_v1 WHERE claim_token=?").get(claim),
+          ).toEqual({ state: "RESULT" });
+          expect(
+            database.sqlite.query("SELECT state FROM action_reservations WHERE owner_job_id=?").get(original.id),
+          ).toMatchObject({ state: "PENDING" });
+          expect(fs.existsSync(join(root, "post-count"))).toBeFalse();
+          let successor: Pick<ReviewJob, "id"> | null = null;
+          let successorBeforeRecovery: unknown;
+          let actionBeforeRecovery: unknown;
+          let intentBeforeRecovery: unknown;
+          if (outcome !== "sealed-worktree") {
+            const rotated = outcome === "policy-rotation-sealed-worktree";
+            if (rotated) {
+              const input = { ...configured, requirePassedCi: !configured.requirePassedCi };
+              const nextReviewConfigId = policyReviewConfigId(input, "github.com");
+              expect(
+                repositories.applyRepositoryPolicy(repository.id, (current) => ({
+                  input: { ...current, requirePassedCi: input.requirePassedCi },
+                  nextReviewConfigId,
+                  webhookIntent: undefined,
+                })),
+              ).toEqual({ reviewsRequeued: true });
+              successor = database.sqlite
+                .query<{ id: string }, [string, string]>(
+                  "SELECT id FROM review_jobs WHERE repository_id=? AND review_config_id=? AND state='QUEUED'",
+                )
+                .get(repository.id, nextReviewConfigId)!;
+            } else {
+              const next =
+                outcome === "superseded-base-sealed-worktree" ? enqueue(firstHead, secondHead) : enqueue(secondHead);
+              if (outcome === "superseded-base-sealed-worktree") {
+                expect(next.headSha).toBe(original.headSha);
+                expect(next.baseSha).not.toBe(original.baseSha);
+              }
+              if (outcome === "cancelled-successor-sealed-worktree") {
+                expect(repositories.cancelDashboardJob(next.id, "cancelled_by_dashboard").outcome).toBe("cancelled");
+              }
+              successor = next;
+            }
+            expect(successor.id).not.toBe(original.id);
+            expect(
+              database.sqlite.query("SELECT state,completion_code FROM review_jobs WHERE id=?").get(original.id),
+            ).toEqual({ state: "CANCELLED", completion_code: rotated ? "superseded_evidence_epoch" : "head_changed" });
+            expect(repositories.getEnvironmentRequeue("restart-winner")?.items[0]?.state).toBe("checking");
+            successorBeforeRecovery = database.sqlite.query("SELECT * FROM review_jobs WHERE id=?").get(successor.id);
+            actionBeforeRecovery = database.sqlite
+              .query("SELECT * FROM action_reservations WHERE owner_job_id=?")
+              .get(original.id);
+            intentBeforeRecovery = database.sqlite.query("SELECT * FROM review_publication_intents").get();
+          }
+          process.kill(child.pid, "SIGKILL");
+          await child.exited;
+          expect(child.signalCode).toBe("SIGKILL");
+          await runRestartRecoveryStartup(root, databasePath);
+          if (successor) {
+            expect(repositories.getEnvironmentRequeue("restart-winner")?.items[0]).toMatchObject({
+              state: "excluded",
+              reason: "superseded",
+            });
+            expect(
+              database.sqlite
+                .query("SELECT state FROM compute_environment_reservations WHERE claim_token=?")
+                .get(claim),
+            ).toEqual({ state: "RELEASED" });
+            expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(original.id)).toEqual({
+              state: "CANCELLED",
+            });
+            expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id=?").get(successor.id)).toEqual(
+              successorBeforeRecovery,
+            );
+            expect(
+              database.sqlite.query("SELECT * FROM action_reservations WHERE owner_job_id=?").get(original.id),
+            ).toEqual(actionBeforeRecovery);
+            expect(database.sqlite.query("SELECT * FROM review_publication_intents").get()).toEqual(
+              intentBeforeRecovery,
+            );
+            await runRestartRecoveryStartup(root, databasePath);
+            expect(fs.existsSync(join(root, "restart-publications"))).toBeFalse();
+            expect(fs.existsSync(join(root, "post-count"))).toBeFalse();
+            const disabled = repositories.computeEnvironments.get("local")!;
+            repositories.computeEnvironments.update("local", disabled.revision, { enabled: true });
+            markLocalReady(repositories);
+            if (outcome === "cancelled-successor-sealed-worktree") expect(repositories.claimNextReviewJob()).toBeNull();
+            else expect(repositories.claimNextReviewJob()).toMatchObject({ id: successor.id });
+            expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(original.id)).toEqual([
+              { attempt: 1 },
+            ]);
+            return;
+          }
+          expect(repositories.getEnvironmentRequeue("restart-winner")?.items[0]).toMatchObject({
+            state: "excluded",
+            reason: "completed_or_publication_owned",
+          });
+          expect(
+            database.sqlite.query("SELECT state FROM compute_environment_reservations WHERE claim_token=?").get(claim),
+          ).toEqual({ state: "RELEASED" });
+          expect(
+            database.sqlite.query("SELECT state FROM local_result_handoffs_v1 WHERE claim_token=?").get(claim),
+          ).toEqual({ state: "RESULT" });
+          await runRestartRecoveryStartup(root, databasePath);
+          // The restarted worker claims the sealed payload even with all compute disabled.
+          const records = (await Bun.file(join(root, "restart-publications")).text()).trim().split("\n");
+          expect(records).toHaveLength(1);
+          const publication = JSON.parse(records[0]!);
+          expect(publication.id).toBe(original.id);
+          expect(publication.token).not.toBe(claim);
+          expect(
+            database.sqlite
+              .query("SELECT * FROM compute_environment_reservations WHERE claim_token=?")
+              .get(publication.token),
+          ).toBeNull();
+          expect(repositories.claimNextReviewJob()).toBeNull();
+          expect(fs.existsSync(join(root, "post-count"))).toBeFalse();
+          expect(
+            database.sqlite.query("SELECT id FROM review_runs WHERE job_id=? ORDER BY attempt").all(original.id),
+          ).toEqual([{ id: claim }, { id: publication.token }]);
+          return;
+        }
+        if (outcome.startsWith("cached-identity-rate-limit")) {
+          await writeFile(join(root, "release"), "release");
+          await child.exited;
+          expect(child.signalCode).toBe("SIGKILL");
+          expect(
+            database.sqlite.query("SELECT state FROM local_command_attempts_v1 WHERE job_id=?").get(original.id),
+          ).toEqual({ state: "CLOSED" });
+          expect(
+            database.sqlite
+              .query("SELECT state FROM local_command_executions_v1 WHERE state NOT IN ('DRAINED','NOT_STARTED')")
+              .all(),
+          ).toEqual([]);
+          expect(
+            database.sqlite.query("SELECT state FROM local_command_executions_v1 WHERE state='DRAINED'").all().length,
+          ).toBeGreaterThan(0);
+          expect(
+            database.sqlite.query("SELECT state FROM local_result_handoffs_v1 WHERE job_id=?").get(original.id),
+          ).toEqual({ state: "CLOSED_NO_RESULT" });
+          expect(
+            database.sqlite.query("SELECT state,completion_code FROM review_jobs WHERE id=?").get(original.id),
+          ).toEqual({
+            state: "QUEUED",
+            completion_code:
+              outcome === "cached-identity-rate-limit-no-operation" ? "github_identity_unavailable" : null,
+          });
+          if (outcome !== "cached-identity-rate-limit-no-operation")
+            expect(repositories.getEnvironmentRequeue("restart-winner")?.items[0]?.state).toBe("requeued");
+          else expect(repositories.getEnvironmentRequeue("restart-winner")).toBeNull();
+          expect(repositories.computeEnvironments.get("local")).toMatchObject({ running: 0, reserved: 0 });
+          expect(database.sqlite.query("SELECT * FROM controller_worktree_custody_v1").all()).toEqual([]);
+          expect(database.sqlite.query("SELECT * FROM action_reservations").all()).toEqual([]);
+          expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(original.id)).toEqual([
+            { attempt: 1 },
+          ]);
+          expect(fs.existsSync(join(root, "post-count"))).toBeFalse();
+          return;
+        }
+        if (outcome === "changed-base-admission" || outcome === "changed-base-crash-before-callback") {
+          await writeFile(join(root, "release"), "release");
+          await child.exited;
+          expect(child.signalCode).toBe("SIGKILL");
+          expect(
+            database.sqlite.query("SELECT state FROM local_result_handoffs_v1 WHERE job_id=?").get(original.id),
+          ).toEqual({ state: "CLOSED_NO_RESULT" });
+          expect(
+            database.sqlite.query("SELECT state FROM local_command_attempts_v1 WHERE job_id=?").get(original.id),
+          ).toEqual({ state: "CLOSED" });
+          expect(
+            database.sqlite
+              .query("SELECT state FROM local_command_executions_v1 WHERE state NOT IN ('DRAINED','NOT_STARTED')")
+              .all(),
+          ).toEqual([]);
+          expect(
+            database.sqlite.query("SELECT state FROM local_command_executions_v1 WHERE state='DRAINED'").all().length,
+          ).toBeGreaterThan(0);
+          expect(database.sqlite.query("SELECT * FROM controller_worktree_custody_v1").all()).toEqual([]);
+          expect(database.sqlite.query("SELECT * FROM action_reservations").all()).toEqual([]);
+          expect(
+            database.sqlite.query("SELECT state,completion_code FROM review_jobs WHERE id=?").get(original.id),
+          ).toMatchObject({ state: "CANCELLED", completion_code: "head_changed" });
+          if (outcome === "changed-base-crash-before-callback") {
+            expect(repositories.getEnvironmentRequeue("restart-winner")?.items[0]?.state).toBe("checking");
+            expect(repositories.computeEnvironments.get("local")).toMatchObject({ running: 1 });
+            await runRestartRecoveryStartup(root, databasePath);
+          }
+          expect(repositories.getEnvironmentRequeue("restart-winner")?.items[0]?.state).toBe("excluded");
+          expect(repositories.computeEnvironments.get("local")).toMatchObject({ running: 0, reserved: 0 });
+          expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(original.id)).toEqual([
+            { attempt: 1 },
+          ]);
+          expect(fs.existsSync(join(root, "post-count"))).toBeFalse();
+          return;
+        }
+        if (outcome === "live-admission") {
+          await child.exited;
+          expect(child.signalCode).toBe("SIGKILL");
+          expect(repositories.getEnvironmentRequeue("restart-winner")?.items[0]?.state).toBe("requeued");
+          expect(
+            database.sqlite.query("SELECT state FROM local_result_handoffs_v1 WHERE job_id=?").get(original.id),
+          ).toEqual({ state: "CLOSED_NO_RESULT" });
+          expect(
+            database.sqlite.query("SELECT state FROM local_command_executions_v1 WHERE state='OPEN'").all(),
+          ).toEqual([]);
+          expect(
+            database.sqlite.query("SELECT state FROM local_command_executions_v1 WHERE state='DRAINED'").all().length,
+          ).toBeGreaterThan(1);
+          expect(database.sqlite.query("SELECT * FROM controller_worktree_custody_v1").all()).toEqual([]);
+          expect(database.sqlite.query("SELECT * FROM action_reservations").all()).toEqual([]);
+          expect(repositories.computeEnvironments.get("local")).toMatchObject({ running: 0, reserved: 0 });
+          const disabled = repositories.computeEnvironments.get("local")!;
+          repositories.computeEnvironments.update("local", disabled.revision, { enabled: true });
+          markLocalReady(repositories);
+          expect(repositories.claimNextReviewJob()).toMatchObject({ id: original.id });
+          expect(repositories.claimNextReviewJob()).toBeNull();
+          expect(
+            database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=? ORDER BY attempt").all(original.id),
+          ).toEqual([{ attempt: 1 }, { attempt: 2 }]);
+          expect(fs.existsSync(join(root, "post-count"))).toBeFalse();
+          return;
+        }
+        if (outcome === "drained-admission" || outcome === "drained-worktree" || outcome === "superseded-worktree") {
+          const originalClaim = database.sqlite
+            .query<{ claim_token: string }, [string]>("SELECT claim_token FROM review_jobs WHERE id=?")
+            .get(original.id)!.claim_token;
+          let successor: ReviewJob | null = null;
+          if (outcome === "superseded-worktree") {
+            const requestedAt = new Date().toISOString();
+            repositories.upsertReviewRequest({
+              requestAuthority: "assignment",
+              repositoryId: repository.id,
+              pullRequestNumber: 7,
+              headSha: firstHead,
+              source: "poll",
+              requestedAt,
+            });
+            repositories.upsertReviewRequest({
+              requestAuthority: "assignment",
+              repositoryId: repository.id,
+              pullRequestNumber: 7,
+              headSha: secondHead,
+              source: "poll",
+              requestedAt,
+            });
+            successor = enqueue(secondHead);
+            expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(original.id)).toEqual({
+              state: "CANCELLED",
+            });
+            expect(repositories.getEnvironmentRequeue("restart-winner")?.items[0]?.state).toBe("checking");
+          }
+          // Only the worker dies. Its independently owned supervisor observes
+          // the closed control pipe, terminates the held read and records drain.
+          process.kill(child.pid, "SIGKILL");
+          await child.exited;
+          expect(child.signalCode).toBe("SIGKILL");
+          lock = await acquireNativeFileLock(databasePath, 10_000);
+          expect(
+            database.sqlite.query("SELECT state FROM local_command_executions_v1 WHERE state='OPEN'").all(),
+          ).toEqual([]);
+          expect(
+            database.sqlite.query("SELECT state FROM local_command_executions_v1 WHERE state='DRAINED'").all().length,
+          ).toBeGreaterThan(1);
+          if (outcome === "drained-admission") {
+            expect(
+              database.sqlite
+                .query("SELECT state FROM local_command_executions_v1 WHERE claim_token=? AND job_id=?")
+                .all(originalClaim, original.id).length,
+            ).toBeGreaterThan(0);
+            expect(
+              database.sqlite
+                .query(
+                  "SELECT * FROM local_command_executions_v1 WHERE claim_token=? AND (job_id<>? OR state NOT IN ('DRAINED','NOT_STARTED'))",
+                )
+                .all(originalClaim, original.id),
+            ).toEqual([]);
+            expect(fs.existsSync(join(root, "model-started"))).toBeFalse();
+            expect(fs.existsSync(join(root, "post-count"))).toBeFalse();
+            expect(database.sqlite.query("SELECT * FROM controller_worktree_custody_v1").all()).toEqual([]);
+          } else {
+            expect(
+              database.sqlite.query("SELECT state FROM controller_worktree_executions_v1 WHERE state='DRAINED'").all()
+                .length,
+            ).toBeGreaterThan(0);
+            expect(
+              database.sqlite
+                .query(
+                  "SELECT state FROM controller_worktree_executions_v1 WHERE state NOT IN ('DRAINED','NOT_STARTED')",
+                )
+                .all(),
+            ).toEqual([]);
+            expect(
+              database.sqlite
+                .query("SELECT claim_token FROM controller_worktree_custody_v1 WHERE job_id=?")
+                .all(original.id),
+            ).toEqual([{ claim_token: originalClaim }]);
+            expect(
+              database.sqlite
+                .query("SELECT claim_token FROM local_command_attempts_v1 WHERE job_id=?")
+                .all(original.id),
+            ).toEqual([{ claim_token: originalClaim }]);
+          }
+          expect(database.sqlite.query("SELECT * FROM action_reservations").all()).toEqual([]);
+          expect(repositories.getEnvironmentRequeue("restart-winner")?.items[0]?.state).toBe("checking");
+          lock();
+          lock = undefined;
+          // Worktree cases have an acknowledged RESULT; the admission case
+          // has not reached controller custody or started a result producer.
+          expect(
+            database.sqlite.query("SELECT state FROM local_result_handoffs_v1 WHERE job_id=?").get(original.id),
+          ).toEqual({ state: outcome === "drained-admission" ? "OPEN" : "RESULT" });
+          expect(
+            database.sqlite.query("SELECT state FROM local_command_attempts_v1 WHERE job_id=?").get(original.id),
+          ).toEqual({ state: "OPEN" });
+          await runRestartRecoveryStartup(root, databasePath);
+          if (outcome === "drained-admission") {
+            expect(repositories.getEnvironmentRequeue("restart-winner")?.items[0]?.state).toBe("requeued");
+            expect(repositories.computeEnvironments.get("local")).toMatchObject({
+              enabled: false,
+              running: 0,
+              reserved: 0,
+            });
+            expect(
+              database.sqlite
+                .query("SELECT state FROM local_command_attempts_v1 WHERE claim_token=?")
+                .get(originalClaim),
+            ).toEqual({ state: "CLOSED" });
+            expect(
+              database.sqlite
+                .query("SELECT state FROM local_result_handoffs_v1 WHERE claim_token=?")
+                .get(originalClaim),
+            ).toEqual({ state: "CLOSED_NO_RESULT" });
+            expect(database.sqlite.query("SELECT state FROM review_runs WHERE id=?").get(originalClaim)).toEqual({
+              state: "CANCELLED",
+            });
+            expect(
+              database.sqlite
+                .query("SELECT state FROM compute_environment_reservations WHERE claim_token=?")
+                .get(originalClaim),
+            ).toEqual({ state: "RELEASED" });
+            expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(original.id)).toEqual({
+              state: "QUEUED",
+            });
+            expect(fs.existsSync(join(root, "post-count"))).toBeFalse();
+            await runRestartRecoveryStartup(root, databasePath);
+            expect(
+              repositories.beginEnvironmentRequeue("restart-winner", "local", revision, targets).items[0]?.state,
+            ).toBe("requeued");
+            expect(repositories.reserveLocalExecution(original.id, originalClaim, "a".repeat(64))).toBeFalse();
+            expect(repositories.registerLocalCommandCustody(original.id, originalClaim)).toBeFalse();
+            expect(() => repositories.beginLocalCommandCustody(original.id, originalClaim)).toThrow();
+            expect(repositories.openLocalResultHandoff(original.id, originalClaim)).toBeFalse();
+            expect(repositories.recordLocalResult(original.id, originalClaim)).toBeFalse();
+            const disabled = repositories.computeEnvironments.get("local")!;
+            repositories.computeEnvironments.update("local", disabled.revision, { enabled: true });
+            markLocalReady(repositories);
+            expect(repositories.claimNextReviewJob()).toMatchObject({ id: original.id });
+            expect(repositories.claimNextReviewJob()).toBeNull();
+            expect(
+              database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=? ORDER BY attempt").all(original.id),
+            ).toEqual([{ attempt: 1 }, { attempt: 2 }]);
+            return;
+          }
+          expect(repositories.getEnvironmentRequeue("restart-winner")?.items[0]?.state).toBe("excluded");
+          expect(repositories.computeEnvironments.get("local")).toMatchObject({
+            enabled: false,
+            running: 0,
+            reserved: 0,
+          });
+          expect(
+            database.sqlite.query("SELECT state FROM local_command_attempts_v1 WHERE claim_token=?").get(originalClaim),
+          ).toEqual({ state: "CLOSED" });
+          expect(
+            database.sqlite.query("SELECT state FROM local_result_handoffs_v1 WHERE claim_token=?").get(originalClaim),
+          ).toEqual({ state: "RESULT" });
+          expect(
+            database.sqlite
+              .query("SELECT state FROM compute_environment_reservations WHERE claim_token=?")
+              .get(originalClaim),
+          ).toEqual({ state: "RELEASED" });
+          expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(original.id)).toEqual({
+            state: "CANCELLED",
+          });
+          expect(database.sqlite.query("SELECT state FROM review_runs WHERE id=?").get(originalClaim)).toEqual({
+            state: "CANCELLED",
+          });
+          await runRestartRecoveryStartup(root, databasePath);
+          expect(repositories.getEnvironmentRequeue("restart-winner")?.items[0]?.state).toBe("excluded");
+          expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(original.id)).toEqual([
+            { attempt: 1 },
+          ]);
+          expect(fs.existsSync(join(root, "post-count"))).toBeFalse();
+          if (!successor) {
+            repositories.insertOrGetReviewDescriptionSnapshot({
+              repositoryId: repository.id,
+              pullRequestNumber: 8,
+              headSha: secondHead,
+              baseSha: firstHead,
+              observedDescriptionDigest: description.observedDescriptionDigest,
+              projectionDigest: description.projection.projectionDigest,
+              projection: description.projection,
+            });
+            repositories.recordCiSnapshot(repository.id, 8, secondHead, "PASSED");
+            successor = repositories.enqueueReviewForPassedHead(
+              repository.id,
+              8,
+              secondHead,
+              { ...reviewJob(description, configured), baseSha: firstHead, requestEpoch: new Date().toISOString() },
+              undefined,
+              true,
+              0,
+              "manual",
+            );
+          }
+          expect(successor).not.toBeNull();
+          expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(successor!.id)).toEqual({
+            state: "QUEUED",
+          });
+          const disabled = repositories.computeEnvironments.get("local")!;
+          repositories.computeEnvironments.update("local", disabled.revision, { enabled: true });
+          markLocalReady(repositories);
+          expect(repositories.claimNextReviewJob()).toMatchObject({ id: successor!.id });
+          expect(repositories.claimNextReviewJob()).toBeNull();
+          expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(original.id)).toEqual([
+            { attempt: 1 },
+          ]);
+          expect(fs.existsSync(join(root, "post-count"))).toBeFalse();
+          return;
+        }
+        await writeFile(join(root, "release"), "release");
+        if (outcome === "orphaned-gateway" || outcome === "orphaned-admission") {
+          await until(() => fs.existsSync(join(root, "orphan.json")));
+          const orphan = JSON.parse(await Bun.file(join(root, "orphan.json")).text());
+          orphanPid = orphan.pid;
+          // Freeze the worker before killing the supervisor so it cannot observe
+          // the failed status pipe and settle before the simulated crash.
+          process.kill(child.pid, "SIGSTOP");
+          await until(() => {
+            const status = readFileSync(`/proc/${child!.pid}/status`, "utf8");
+            return /^State:\s+T/m.test(status);
+          });
+          process.kill(orphan.supervisor, "SIGKILL");
+          process.kill(child.pid, "SIGKILL");
+          await child.exited;
+          expect(child.signalCode).toBe("SIGKILL");
+          // Waiting for the worker alone does not wait for its supervisor to
+          // release inherited descriptors. The orphan itself must stay alive.
+          await until(() => {
+            try {
+              return /^State:\s+Z/m.test(readFileSync(`/proc/${orphan.supervisor}/status`, "utf8"));
+            } catch (error) {
+              const code = (error as NodeJS.ErrnoException).code;
+              // Linux can reap the supervisor between open and read. Reopen
+              // on the next poll; ESRCH itself is not proof of termination.
+              if (code === "ESRCH") return false;
+              if (code === "ENOENT") return true;
+              throw error;
+            }
+          });
+          // Process status is not a lock-release notification. Require actual
+          // acquisition while the orphan is still alive, as on worker restart.
+          lock = await acquireNativeFileLock(databasePath, 1_000);
+          expect(fs.existsSync(`/proc/${orphan.pid}`)).toBeTrue();
+          expect(
+            database.sqlite.query("SELECT state FROM local_command_executions_v1 WHERE state='OPEN'").all(),
+          ).toHaveLength(1);
+          expect(
+            database.sqlite.query("SELECT state FROM local_command_executions_v1 WHERE state='DRAINED'").all().length,
+          ).toBeGreaterThan(0);
+          expect(
+            database.sqlite.query("SELECT state FROM action_reservations WHERE owner_job_id=?").get(original.id),
+          ).toEqual(outcome === "orphaned-gateway" ? { state: "POST_FENCED" } : null);
+          expect(repositories.recoverLocalPublicationRequeues()).toBe(0);
+          expect(repositories.getEnvironmentRequeue("restart-winner")?.items[0]?.state).toBe("checking");
+          expect(repositories.computeEnvironments.get("local")).toMatchObject({ running: 1 });
+          if (outcome === "orphaned-gateway") {
+            // Its fenced, still-live original prevents successor admission.
+            expect(() => enqueue(secondHead)).toThrow("fixture job was not enqueued");
+            expect(
+              database.sqlite.query("SELECT COUNT(*) AS count FROM review_jobs WHERE head_sha=?").get(secondHead),
+            ).toEqual({ count: 0 });
+          } else {
+            const successor = enqueue(secondHead);
+            const disabled = repositories.computeEnvironments.get("local")!;
+            repositories.computeEnvironments.update("local", disabled.revision, { enabled: true });
+            markLocalReady(repositories);
+            expect(repositories.claimNextReviewJob()).toBeNull();
+            expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(successor.id)).toEqual({
+              state: "QUEUED",
+            });
+            expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(successor.id)).toEqual(
+              [],
+            );
+          }
+          return;
+        }
+        if (outcome.startsWith("fenced-worker-death")) {
+          await until(() => fs.existsSync(join(root, "orphan.json")));
+          process.kill(child.pid, "SIGKILL");
+        }
+        await child.exited;
+        expect(child.signalCode).toBe("SIGKILL");
+        if (outcome.startsWith("fenced-worker-death")) lock = await acquireNativeFileLock(databasePath, 10_000);
+        expect(repositories.getEnvironmentRequeue("restart-winner")?.items[0]?.state).toBe("checking");
+        expect(repositories.computeEnvironments.get("local")).toMatchObject({ running: 1 });
+        expect(
+          database.sqlite
+            .query("SELECT state FROM controller_worktree_executions_v1 WHERE state NOT IN ('DRAINED','NOT_STARTED')")
+            .all(),
+        ).toEqual([]);
+        expect(
+          database.sqlite.query("SELECT state FROM controller_worktree_executions_v1 WHERE state='DRAINED'").all()
+            .length,
+        ).toBeGreaterThan(0);
+        const firstPost = JSON.parse(await Bun.file(join(root, "post.json")).text());
+        expect(await Bun.file(join(root, "post-count")).text()).toBe("post;");
+        expect(firstPost.commit_id).toBe(firstHead);
+        expect(
+          database.sqlite.query("SELECT state FROM action_reservations WHERE owner_job_id=?").get(original.id),
+        ).toEqual({
+          state:
+            outcome === "success"
+              ? "CONFIRMED"
+              : outcome.startsWith("fenced-worker-death")
+                ? "POST_FENCED"
+                : "AMBIGUOUS",
+        });
+        // A POST_FENCED owner is still RUNNING and blocks new admission;
+        // completed/ambiguous scheduler outcomes can admit a queued successor.
+        const successor =
+          outcome.startsWith("fenced-worker-death") || outcome === "lost-response-independent-lane"
+            ? null
+            : enqueue(secondHead);
+        if (outcome.startsWith("fenced-worker-death")) {
+          expect(() => enqueue(secondHead)).toThrow("fixture job was not enqueued");
+          expect(
+            database.sqlite.query("SELECT COUNT(*) AS count FROM review_jobs WHERE head_sha=?").get(secondHead),
+          ).toEqual({ count: 0 });
+        }
+        const disabled = repositories.computeEnvironments.get("local")!;
+        repositories.computeEnvironments.update("local", disabled.revision, { enabled: true });
+        markLocalReady(repositories);
+        expect(repositories.claimNextReviewJob()).toBeNull();
+        if (successor) {
+          expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(successor.id)).toEqual({
+            state: "QUEUED",
+          });
+          expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(successor.id)).toEqual([]);
+        }
+        const posts: string[] = [];
+        const live = { ...pullRequest, headRefOid: secondHead, baseRefOid: firstHead };
+        const gateway = nativeGateway({
+          verifyUser: async () => ({ login: "reviewer", id: "101" }),
+          getPullRequest: async () => live,
+          getCoherentPullRequestObservation: async () => ({ pullRequest: live, checks: [], description }),
+          getPullRequestReviews: async () => [],
+          run: async (args: readonly string[], stdin?: string | Uint8Array) => {
+            if (args.includes("POST")) {
+              const payload = JSON.parse(String(stdin));
+              posts.push(payload.commit_id);
+              return { exitCode: 0, stdout: JSON.stringify({ submitted_at: new Date().toISOString() }), stderr: "" };
+            }
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify([
+                outcome === "fenced-worker-death-absent"
+                  ? []
+                  : [
+                      {
+                        id: 456,
+                        body: firstPost.body,
+                        user: { id: 101, login: "reviewer" },
+                        state: "APPROVED",
+                        commit_id: firstHead,
+                        submitted_at: new Date().toISOString(),
+                      },
+                    ],
+              ]),
+              stderr: "",
+            };
+          },
+        } as unknown as GhGateway);
+        lock ??= await acquireNativeFileLock(databasePath, 0);
+        const runner = createSupervisedCommandRunner(lock.fd, (request) => {
+          if (request.command === "git" && request.args[0] === "remote" && request.args[1] === "add")
+            return { ...request, args: [...request.args.slice(0, 3), remote] };
+          if (request.command.endsWith("bwrap")) {
+            const output = analysisOutput({ headSha: secondHead, baseSha: firstHead });
+            return {
+              ...request,
+              command: process.execPath,
+              args: [
+                "-e",
+                `await Bun.stdin.text(); const { sendReviewTerminalAnalysis } = await import(${JSON.stringify(moduleUrl("../src/runtime/review-terminal-handoff.ts"))}); await sendReviewTerminalAnalysis(process.env.PARANG_REVIEW_TERMINAL_SOCKET, ${JSON.stringify(output)}); process.stdout.write(${JSON.stringify(output)});`,
+              ],
+            };
+          }
+          return request;
+        });
+        const options = {
+          config: { providers: { github: {} } },
+          repositories,
+          runner,
+          executionDatabasePath: databasePath,
+          environment: {
+            PARANG_GITHUB_USER_TOKEN: "token",
+            PARANG_WORKSPACE_ROOT: join(root, "workspaces"),
+            PARANG_GJC_AGENT_DIR: agentDir,
+            PATH: process.env.PATH,
+          },
+          seams: { gateway, remoteObservationIntervalMs: 60_000 },
+        };
+        // Lock ownership authorizes recovery, but terminal gateway and worktree
+        // ledger entries independently prove physical drain.
+        expect(
+          database.sqlite.query("SELECT state FROM local_command_executions_v1 WHERE state='DRAINED'").all().length,
+        ).toBeGreaterThan(0);
+        expect(
+          database.sqlite
+            .query("SELECT state FROM local_command_executions_v1 WHERE state NOT IN ('DRAINED','NOT_STARTED')")
+            .all(),
+        ).toEqual([]);
+        const claim = database.sqlite
+          .query<{ claim_token: string }, [string]>("SELECT claim_token FROM environment_requeue_items WHERE job_id=?")
+          .get(original.id)!.claim_token;
+        expect(
+          database.sqlite
+            .query("SELECT state FROM local_result_handoffs_v1 WHERE job_id=? AND claim_token=?")
+            .get(original.id, claim),
+        ).toEqual({ state: "RESULT" });
+        if (outcome.startsWith("fenced-worker-death")) {
+          // Reacquisition fences admission; both durable receipt sets prove
+          // physical drain independently of the still-fenced publication.
+          expect(
+            database.sqlite
+              .query("SELECT state FROM local_command_attempts_v1 WHERE job_id=? AND claim_token=?")
+              .get(original.id, claim),
+          ).toEqual({ state: "OPEN" });
+          expect(repositories.recoverLocalPublicationRequeues()).toBe(1);
+          expect(repositories.recoverLocalPublicationRequeues()).toBe(0);
+          expect(repositories.getEnvironmentRequeue("restart-winner")?.items[0]).toMatchObject({
+            state: "excluded",
+            reason: "publication_pending",
+          });
+          expect(repositories.computeEnvironments.get("local")).toMatchObject({ running: 0, reserved: 0 });
+          expect(
+            database.sqlite.query("SELECT state FROM local_command_attempts_v1 WHERE claim_token=?").get(claim),
+          ).toEqual({ state: "CLOSED" });
+          expect(
+            database.sqlite.query("SELECT state FROM local_result_handoffs_v1 WHERE claim_token=?").get(claim),
+          ).toEqual({ state: "RESULT" });
+          expect(
+            database.sqlite
+              .query("SELECT state FROM action_reservations WHERE owner_job_id=? AND owner_claim_token=?")
+              .get(original.id, claim),
+          ).toEqual({ state: "POST_FENCED" });
+          expect(
+            database.sqlite.query("SELECT state FROM review_jobs WHERE id=? AND claim_token=?").get(original.id, claim),
+          ).toEqual({ state: "RUNNING" });
+          expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(original.id)).toEqual([
+            { attempt: 1 },
+          ]);
+          expect(await Bun.file(join(root, "post-count")).text()).toBe("post;");
+          expect(posts).toEqual([]);
+          repositories.insertOrGetReviewDescriptionSnapshot({
+            repositoryId: repository.id,
+            pullRequestNumber: 8,
+            headSha: secondHead,
+            baseSha: firstHead,
+            observedDescriptionDigest: description.observedDescriptionDigest,
+            projectionDigest: description.projection.projectionDigest,
+            projection: description.projection,
+          });
+          repositories.recordCiSnapshot(repository.id, 8, secondHead, "PASSED");
+          const unrelated = repositories.enqueueReviewForPassedHead(
+            repository.id,
+            8,
+            secondHead,
+            { ...reviewJob(description, configured), baseSha: firstHead, requestEpoch: new Date().toISOString() },
+            undefined,
+            true,
+            0,
+            "manual",
+          );
+          expect(unrelated).not.toBeNull();
+          expect(repositories.claimNextReviewJob()).toMatchObject({ id: unrelated!.id });
+          expect(repositories.claimNextReviewJob()).toBeNull();
+          const control = await createProductionControlRuntime(options);
+          await control.reconcilePublications!();
+          expect(
+            database.sqlite.query("SELECT state FROM action_reservations WHERE owner_job_id=?").get(original.id),
+          ).toEqual({ state: "POST_FENCED" });
+          // Lease reconciliation promotes a fenced POST only after its
+          // quiescence window, independent of the physical reservation release.
+          repositories.reconcileExpiredLeases(new Date(Date.now() + 16 * 60_000).toISOString());
+          expect(
+            database.sqlite.query("SELECT state FROM action_reservations WHERE owner_job_id=?").get(original.id),
+          ).toEqual({ state: "AMBIGUOUS" });
+          await control.reconcilePublications!();
+          if (outcome === "fenced-worker-death-absent") {
+            expect(
+              database.sqlite.query("SELECT state FROM action_reservations WHERE owner_job_id=?").get(original.id),
+            ).toEqual({ state: "AMBIGUOUS" });
+            await control.reconcilePublications!();
+            expect(
+              database.sqlite.query("SELECT state FROM action_reservations WHERE owner_job_id=?").get(original.id),
+            ).toEqual({ state: "AMBIGUOUS" });
+            database.sqlite
+              .query("UPDATE action_reservations SET updated_at='2000-01-01T00:00:00.000Z' WHERE owner_job_id=?")
+              .run(original.id);
+            await control.reconcilePublications!();
+            expect(
+              database.sqlite.query("SELECT state FROM action_reservations WHERE owner_job_id=?").get(original.id),
+            ).toEqual({ state: "ABSENT" });
+          } else {
+            expect(
+              database.sqlite.query("SELECT state FROM action_reservations WHERE owner_job_id=?").get(original.id),
+            ).toEqual({ state: "CONFIRMED" });
+          }
+          expect(await Bun.file(join(root, "post-count")).text()).toBe("post;");
+          expect(posts).toEqual([]);
+          return;
+        }
+        expect(
+          database.sqlite
+            .query("SELECT state FROM local_command_attempts_v1 WHERE job_id=? AND claim_token=?")
+            .get(original.id, claim),
+        ).toEqual({ state: "CLOSED" });
+        expect(repositories.recoverLocalPublicationRequeues()).toBe(1);
+        expect(repositories.getEnvironmentRequeue("restart-winner")?.items[0]).toMatchObject({
+          state: "excluded",
+          ...(outcome !== "success" ? { reason: "publication_pending" } : {}),
+        });
+        expect(repositories.computeEnvironments.get("local")).toMatchObject({ running: 0, reserved: 0 });
+        if (outcome === "lost-response-independent-lane") {
+          expect(
+            database.sqlite
+              .query("SELECT state FROM action_reservations WHERE owner_job_id=? AND owner_claim_token=?")
+              .get(original.id, claim),
+          ).toEqual({ state: "AMBIGUOUS" });
+          repositories.insertOrGetReviewDescriptionSnapshot({
+            repositoryId: repository.id,
+            pullRequestNumber: 8,
+            headSha: secondHead,
+            baseSha: firstHead,
+            observedDescriptionDigest: description.observedDescriptionDigest,
+            projectionDigest: description.projection.projectionDigest,
+            projection: description.projection,
+          });
+          repositories.recordCiSnapshot(repository.id, 8, secondHead, "PASSED");
+          const unrelated = repositories.enqueueReviewForPassedHead(
+            repository.id,
+            8,
+            secondHead,
+            { ...reviewJob(description), baseSha: firstHead, requestEpoch: new Date().toISOString() },
+            undefined,
+            true,
+            0,
+            "manual",
+          );
+          expect(unrelated).not.toBeNull();
+          expect(repositories.claimNextReviewJob()).toMatchObject({ id: unrelated!.id, pullRequestNumber: 8 });
+          expect(repositories.claimNextReviewJob()).toBeNull();
+          expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(unrelated!.id)).toEqual([
+            { attempt: 1 },
+          ]);
+          expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(original.id)).toEqual([
+            { attempt: 1 },
+          ]);
+          expect(
+            database.sqlite.query("SELECT state FROM action_reservations WHERE owner_job_id=?").get(original.id),
+          ).toEqual({ state: "AMBIGUOUS" });
+          expect(await Bun.file(join(root, "post-count")).text()).toBe("post;");
+          expect(posts).toEqual([]);
+          return;
+        }
+        if (outcome === "lost-response") {
+          expect(
+            database.sqlite.query("SELECT state FROM action_reservations WHERE owner_job_id=?").get(original.id),
+          ).toEqual({ state: "AMBIGUOUS" });
+          const control = await createProductionControlRuntime(options);
+          await control.reconcilePublications!();
+        }
+        expect(
+          database.sqlite.query("SELECT state FROM action_reservations WHERE owner_job_id=?").get(original.id),
+        ).toEqual({ state: "CONFIRMED" });
+        expect(repositories.getEnvironmentRequeue("restart-winner")?.items[0]?.state).toBe("excluded");
+        expect(repositories.computeEnvironments.get("local")).toMatchObject({ running: 0, reserved: 0 });
+        if (successor === null) throw new Error("terminal publication must have an admitted successor");
+        const runtime = await createProductionReviewWorkerRuntime(options);
+        const { probeLocalReadiness: _probeLocalReadiness, ...workerRuntime } = runtime;
+        stop = startReviewWorkerLifecycle(repositories, {
+          ...workerRuntime,
+          reviewPollIntervalMs: 10,
+          reviewHeartbeatIntervalMs: 10_000,
+        });
+        await stop.startupReady;
+        expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(original.id)).toEqual({
+          state: "COMPLETED",
+        });
+        expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(original.id)).toEqual([
+          { attempt: 1 },
+        ]);
+        await until(
+          () =>
+            database.sqlite
+              .query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id=?")
+              .get(successor.id)?.state === "COMPLETED",
+        );
+        expect(posts).toEqual([secondHead]);
+        expect(database.sqlite.query("SELECT attempt FROM review_runs WHERE job_id=?").all(successor.id)).toEqual([
+          { attempt: 1 },
+        ]);
+      } finally {
+        if (orphanPid !== undefined) {
+          try {
+            process.kill(orphanPid, "SIGKILL");
+          } catch {}
+        }
+        // A failed assertion can leave this fixture suspended at its SIGSTOP barrier.
+        // SIGTERM stays pending in that state, so awaiting exit would hang teardown.
+        if (child && child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+        await child?.exited;
+        await stop?.();
+        lock?.();
+        database.close();
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+    90_000,
+  );
+}
+
 // #73 head-first: the admitted head is the content identity; live assignment
 // only decides whether that same analysis is published formally or commented.
 interface HeadFirstAuthority {
@@ -9846,6 +12203,9 @@ interface HeadFirstAuthority {
   afterCoherentRead?: () => void;
   /** Runs after each plain live PR read has been answered. */
   afterPullRequestRead?: () => void;
+  afterVerifyUser?: () => Promise<void>;
+  afterReviewsRead?: () => void;
+  authorLogin?: string;
   /** Live PR description body; the fixture body when absent. */
   body?: string;
   /** Reviews GitHub lists for the PR; none when absent. */
@@ -9873,6 +12233,7 @@ async function headFirstReviewHarness(
 ): Promise<{
   readonly runtime: Awaited<ReturnType<typeof createProductionReviewWorkerRuntime>>;
   readonly control: Awaited<ReturnType<typeof createProductionControlRuntime>>;
+  readonly gateway: GhGateway;
   readonly posts: readonly HeadFirstPost[];
   readonly launches: () => number;
 }> {
@@ -9882,6 +12243,7 @@ async function headFirstReviewHarness(
   const livePullRequest = () => ({
     ...pullRequest,
     body: authority.body ?? pullRequest.body,
+    authorLogin: authority.authorLogin ?? pullRequest.authorLogin,
     headRefOid: authority.headSha,
     requestedReviewers: authority.requested ? ["reviewer"] : [],
     state: authority.state ?? pullRequest.state,
@@ -9889,6 +12251,7 @@ async function headFirstReviewHarness(
   const gateway = nativeGateway({
     verifyUser: async () => {
       if (authority.failLiveAuthority === true) publicationPreflight = true;
+      await authority.afterVerifyUser?.();
       return { login: "reviewer" };
     },
     getPullRequest: async () => {
@@ -9908,24 +12271,41 @@ async function headFirstReviewHarness(
       return observation;
     },
     listOpenPullRequests: async () =>
-      authority.requested
+      authority.requested || authority.authorLogin === "reviewer"
         ? [
             {
               number: pullRequest.number,
               headSha: authority.headSha,
               baseSha,
-              requestedReviewers: ["reviewer"],
+              authorLogin: authority.authorLogin,
+              requestedReviewers: authority.requested ? ["reviewer"] : [],
             },
           ]
         : [],
     getPullRequestReviewRequests: async () =>
       authority.requested ? [{ login: "reviewer", requestedAt: authority.requestedAt }] : [],
-    getPullRequestReviews: async () => authority.reviews ?? [],
+    getPullRequestReviews: async () => {
+      const reviews = authority.reviews ?? [];
+      authority.afterReviewsRead?.();
+      return reviews;
+    },
     run: async (args: readonly string[], stdin?: string | Uint8Array) => {
       if (!args.includes("POST")) throw new Error(`unexpected gateway invocation: ${args.join(" ")}`);
-      const post = JSON.parse(String(stdin)) as HeadFirstPost;
-      posts.push(post);
-      authority.onPost?.(post);
+      const post: unknown = JSON.parse(String(stdin));
+      if (
+        typeof post !== "object" ||
+        post === null ||
+        !("event" in post) ||
+        typeof post.event !== "string" ||
+        !("commit_id" in post) ||
+        typeof post.commit_id !== "string" ||
+        !("body" in post) ||
+        typeof post.body !== "string"
+      )
+        throw new Error("review POST payload is missing event, commit_id, or body");
+      const payload = { event: post.event, commit_id: post.commit_id, body: post.body };
+      posts.push(payload);
+      authority.onPost?.(payload);
       return {
         exitCode: 0,
         stdout: JSON.stringify({ submitted_at: "2026-09-03T00:30:00.000Z" }),
@@ -9957,7 +12337,7 @@ async function headFirstReviewHarness(
       },
     },
   });
-  return { runtime, control, posts, launches: () => launches };
+  return { runtime, control, gateway, posts, launches: () => launches };
 }
 
 async function admitHeadFirstAssignedJob(
@@ -9987,6 +12367,80 @@ async function admitHeadFirstAssignedJob(
   });
   return admitted.job;
 }
+
+test.each([
+  "after claim",
+  "during execution",
+] as const)("paused repository preserves claimed publication identity and event %s", async (pausePoint) => {
+  for (const event of ["APPROVE", "COMMENT"] as const) {
+    const results = [];
+    for (const paused of [false, true]) {
+      const database = new ParangDatabase(":memory:");
+      try {
+        const repositories = new Repositories(database);
+        markLocalReady(repositories);
+        const epoch = "2026-09-03T00:00:00.000Z";
+        const authority: HeadFirstAuthority = { headSha, requested: true, requestedAt: epoch };
+        const harness = await headFirstReviewHarness(repositories, authority, () => {
+          if (event === "COMMENT") {
+            authority.requested = false;
+            repositories.clearReviewRequest(repository.id, 7, "reviewer removed", headSha);
+          }
+          if (paused && pausePoint === "during execution") {
+            expect(repositories.setRepositoryManaged(repository.id, false, 0)).toMatchObject({ kind: "updated" });
+          }
+        });
+        const job = await admitHeadFirstAssignedJob(repositories, harness.control, epoch);
+        expect(
+          await runOneReview(repositories, async (claimed) => {
+            expect(claimed.id).toBe(job.id);
+            if (paused && pausePoint === "after claim") {
+              expect(repositories.setRepositoryManaged(repository.id, false, 0)).toMatchObject({ kind: "updated" });
+            }
+            return harness.runtime.executeReview(claimed);
+          }),
+        ).toBeTrue();
+        expect(harness.launches()).toBe(1);
+        expect(harness.posts).toHaveLength(1);
+        expect(harness.posts[0]).toMatchObject({ event, commit_id: headSha });
+        expect(
+          database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(job.id),
+        ).toEqual({
+          state: "COMPLETED",
+          completion_code: "completed_publication",
+        });
+        const intent = database.sqlite
+          .query<{ identity_digest: string; action_key: string; marker: string; state: string }, []>(
+            "SELECT identity_digest, action_key, marker, state FROM review_publication_intents",
+          )
+          .get();
+        expect(intent).not.toBeNull();
+        expect(intent!.state).toBe("CONFIRMED");
+        expect(harness.posts[0]!.body).toContain(intent!.marker);
+        expect(
+          database.sqlite
+            .query("SELECT identity_digest, action_key, publication_target, state FROM action_reservations")
+            .get(),
+        ).toMatchObject({
+          identity_digest: intent!.identity_digest,
+          action_key: intent!.action_key,
+          publication_target: event === "APPROVE" ? "formal_review" : "pr_comment",
+          state: "CONFIRMED",
+        });
+        results.push({
+          identityDigest: intent!.identity_digest,
+          actionKey: intent!.action_key,
+          marker: intent!.marker,
+          event: harness.posts[0]!.event,
+          commitId: harness.posts[0]!.commit_id,
+        });
+      } finally {
+        database.close();
+      }
+    }
+    expect(results[1]).toEqual(results[0]);
+  }
+});
 
 test("#73 head-first: a manual attempt admitted without a request publishes the same analysis formally once the reviewer is assigned", async () => {
   const database = new ParangDatabase(":memory:");
@@ -10421,6 +12875,74 @@ test.each([
   }
 });
 
+test("inner CI confirmation drift remains a worker read failure without admitting a replacement", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    markLocalReady(repositories);
+    const epoch = "2026-09-03T00:00:00.000Z",
+      advanced = "f".repeat(40);
+    const authority: HeadFirstAuthority = { headSha, requested: true, requestedAt: epoch };
+    const harness = await headFirstReviewHarness(repositories, authority);
+    const job = await admitHeadFirstAssignedJob(repositories, harness.control, epoch);
+    let prReads = 0;
+    const concrete = createGhGateway({ kind: "github_user", token: "token" }, async ({ args }) => {
+      let result: unknown;
+      if (args[0] === "pr" && args[1] === "view") {
+        prReads += 1;
+        result = {
+          ...pullRequest,
+          author: { login: pullRequest.authorLogin },
+          reviewRequests: [],
+          headRefOid: prReads === 1 ? headSha : advanced,
+        };
+      } else if (args[0] === "api" && args[1] === "graphql") {
+        result = {
+          data: {
+            repository: {
+              pullRequest: {
+                headRefOid: headSha,
+                baseRefOid: baseSha,
+                commits: {
+                  nodes: [
+                    {
+                      commit: {
+                        id: "commit",
+                        oid: headSha,
+                        statusCheckRollup: {
+                          contexts: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+                        },
+                      },
+                    },
+                  ],
+                },
+              },
+            },
+          },
+        };
+      } else throw new Error(`unexpected gh invocation: ${args.join(" ")}`);
+      return { exitCode: 0, stdout: JSON.stringify(result), stderr: "" };
+    });
+    Object.assign(harness.gateway, {
+      getCoherentPullRequestObservation: concrete.getCoherentPullRequestObservation,
+      getPullRequestRestChecks: concrete.getPullRequestRestChecks,
+    });
+    await expect(runOneReview(repositories, harness.runtime.executeReview)).rejects.toThrow("head or base changed");
+    expect(prReads).toBe(2);
+    expect(harness.launches()).toBe(0);
+    expect(harness.posts).toEqual([]);
+    expect(
+      database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(job.id),
+    ).toMatchObject({ state: "FAILED", completion_code: "runtime_failure" });
+    expect(database.sqlite.query("SELECT count(*) AS count FROM review_jobs WHERE head_sha = ?").get(advanced)).toEqual(
+      { count: 0 },
+    );
+    expect(repositories.listOpenReviewRequests(repository.id)).toMatchObject([{ headSha }]);
+  } finally {
+    database.close();
+  }
+});
+
 test("#73 head-first: typed coherent admission drift queues the latest head without analyzing the stale one", async () => {
   const database = new ParangDatabase(":memory:");
   try {
@@ -10442,6 +12964,270 @@ test("#73 head-first: typed coherent admission drift queues the latest head with
     expect(activeReviewJobs(database, repositories, repository.id)).toEqual([
       expect.objectContaining({ headSha: advancedHead, state: "QUEUED" }),
     ]);
+  } finally {
+    database.close();
+  }
+});
+
+test.each([false, true])("head-drift replacement admission respects withdrawal generation (%s)", async (withdraw) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    markLocalReady(repositories);
+    const epoch = "2026-09-03T00:00:00.000Z";
+    const advancedHead = "f".repeat(40);
+    const authority: HeadFirstAuthority = { headSha, requested: true, requestedAt: epoch };
+    const harness = await headFirstReviewHarness(repositories, authority);
+    await admitHeadFirstAssignedJob(repositories, harness.control, epoch);
+    authority.afterCoherentRead = () => {
+      delete authority.afterCoherentRead;
+      authority.headSha = advancedHead;
+      authority.afterPullRequestRead = () => {
+        delete authority.afterPullRequestRead;
+        if (withdraw) repositories.advanceAssignmentMutationGeneration(repository.id, 7);
+      };
+      throw new CoherentPullRequestObservationError("head_drift");
+    };
+    expect(await runOneReview(repositories, harness.runtime.executeReview)).toBeTrue();
+    expect(harness.posts).toEqual([]);
+    expect(activeReviewJobs(database, repositories, repository.id).some((job) => job.headSha === advancedHead)).toBe(
+      !withdraw,
+    );
+    expect(repositories.listOpenReviewRequests().some((request) => request.headSha === advancedHead)).toBe(!withdraw);
+  } finally {
+    database.close();
+  }
+});
+
+test.each([
+  "paused",
+  "pause-resume-during-read",
+] as const)("head-drift replacement discovery respects %s management revision", async (mode) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    markLocalReady(repositories);
+    const sealedEpoch = "2026-09-03T00:00:00.000Z";
+    const advancedHead = "f".repeat(40);
+    const authority: HeadFirstAuthority = { headSha, requested: true, requestedAt: sealedEpoch };
+    const harness = await headFirstReviewHarness(repositories, authority);
+    await admitHeadFirstAssignedJob(repositories, harness.control, sealedEpoch);
+    let staleCoherentReads = 0;
+    authority.afterCoherentRead = () => {
+      delete authority.afterCoherentRead;
+      authority.headSha = advancedHead;
+      if (mode === "paused") repositories.setRepositoryManaged(repository.id, false, 0);
+      else
+        authority.afterPullRequestRead = () => {
+          delete authority.afterPullRequestRead;
+          repositories.setRepositoryManaged(repository.id, false, 0);
+          repositories.setRepositoryManaged(repository.id, true, 1);
+          authority.afterCoherentRead = () => {
+            staleCoherentReads += 1;
+          };
+        };
+      throw new CoherentPullRequestObservationError("head_drift");
+    };
+    expect(await runOneReview(repositories, harness.runtime.executeReview)).toBeTrue();
+    expect(harness.posts).toEqual([]);
+    expect(staleCoherentReads).toBe(0);
+    expect(repositories.listOpenReviewRequests().some((request) => request.headSha === advancedHead)).toBeFalse();
+    expect(
+      database.sqlite.query("SELECT COUNT(*) AS count FROM review_jobs WHERE head_sha = ?").get(advancedHead),
+    ).toEqual({ count: 0 });
+  } finally {
+    database.close();
+  }
+});
+
+test.each([
+  "current",
+  "pause-resume",
+  "withdraw",
+  "request-replaced",
+] as const)("replacement self-review completion retains only current negative evidence (%s)", async (mode) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    markLocalReady(repositories);
+    const epoch = "2026-09-03T00:00:00.000Z";
+    const advanced = "f".repeat(40);
+    const configured = { ...repository, autoSelfReview: true };
+    const authority: HeadFirstAuthority = { headSha, requested: true, requestedAt: epoch };
+    const harness = await headFirstReviewHarness(repositories, authority);
+    await admitHeadFirstAssignedJob(repositories, harness.control, epoch, configured);
+    authority.afterCoherentRead = () => {
+      delete authority.afterCoherentRead;
+      authority.headSha = advanced;
+      authority.requested = false;
+      authority.authorLogin = "reviewer";
+      authority.reviews = [
+        {
+          id: 999,
+          login: "reviewer",
+          state: "COMMENTED",
+          commitId: advanced,
+          submittedAt: "2026-09-03T00:05:00.000Z",
+          body: `Reviewed the exact remote head: \`${advanced}\`\n<!-- parang:pub.v2:${"d".repeat(64)} -->`,
+        },
+      ];
+      authority.afterReviewsRead = () => {
+        delete authority.afterReviewsRead;
+        if (mode === "pause-resume") {
+          repositories.setRepositoryManaged(repository.id, false, 0);
+          repositories.setRepositoryManaged(repository.id, true, 1);
+        } else if (mode === "withdraw") repositories.advanceAssignmentMutationGeneration(repository.id, 7);
+        else if (mode === "request-replaced")
+          repositories.upsertReviewRequest({
+            repositoryId: repository.id,
+            pullRequestNumber: 7,
+            headSha,
+            source: "poll",
+            requestAuthority: "assignment",
+            requestedAt: "2026-09-03T00:10:00.000Z",
+          });
+      };
+      throw new CoherentPullRequestObservationError("head_drift");
+    };
+    expect(await runOneReview(repositories, harness.runtime.executeReview)).toBeTrue();
+    expect(harness.posts).toEqual([]);
+    expect(
+      repositories.hasAutoSelfReviewCoverage(repository.id, 7, advanced, { host: "github.com", userId: "101" }),
+    ).toBe(mode === "current");
+    expect(activeReviewJobs(database, repositories, repository.id).some((job) => job.headSha === advanced)).toBeFalse();
+    expect(repositories.listOpenReviewRequests().some((request) => request.headSha === advanced)).toBeFalse();
+    expect(
+      database.sqlite
+        .query("SELECT author_login FROM pull_request_metadata WHERE repository_id = ? AND pull_request_number = 7")
+        .get(repository.id),
+    ).toEqual({ author_login: "contributor" });
+  } finally {
+    database.close();
+  }
+});
+
+test.each([
+  "current",
+  "pause-resume",
+  "withdraw",
+  "request-replaced",
+] as const)("replacement coherent failure preserves prior queued CI authority (%s)", async (mode) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    markLocalReady(repositories);
+    const epoch = "2026-09-03T00:00:00.000Z";
+    const advanced = "f".repeat(40);
+    const configured = { ...repository, requirePassedCi: true, requiredCiChecks: ["CI"] };
+    const authority: HeadFirstAuthority = {
+      headSha,
+      requested: true,
+      requestedAt: epoch,
+      checks: [{ name: "CI", state: "success", bucket: "pass", link: null, running: false }],
+    };
+    let replacementReadFailed = false;
+    const advancedJobs = () =>
+      database.sqlite
+        .query<{ id: string; state: string }, [string, string]>(
+          "SELECT id,state FROM review_jobs WHERE repository_id=? AND head_sha=? ORDER BY id",
+        )
+        .all(repository.id, advanced);
+    let beforeFailedRead: ReturnType<typeof advancedJobs> = [];
+    const harness = await headFirstReviewHarness(repositories, authority);
+    await admitHeadFirstAssignedJob(repositories, harness.control, epoch, configured);
+    authority.headSha = advanced;
+    const observation = await harness.control.refreshCi(configured, 7, advanced);
+    authority.headSha = headSha;
+    authority.afterCoherentRead = () => {
+      delete authority.afterCoherentRead;
+      repositories.upsertReviewRequest({
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha: advanced,
+        source: "poll",
+        requestAuthority: "assignment",
+        requestedAt: epoch,
+      });
+      expect(processCiObservation(repositories, observation!).job).toMatchObject({
+        headSha: advanced,
+        state: "QUEUED",
+      });
+      expect(
+        repositories.captureQueuedCiRefreshAuthority({
+          repositoryId: repository.id,
+          pullRequestNumber: 7,
+          headSha: advanced,
+          reviewConfigId,
+          policyDigest: gjcReviewPolicyDigest(),
+        }),
+      ).toBeDefined();
+      authority.headSha = advanced;
+      authority.afterCoherentRead = () => {
+        delete authority.afterCoherentRead;
+        if (mode === "pause-resume") {
+          repositories.setRepositoryManaged(repository.id, false, 0);
+          repositories.setRepositoryManaged(repository.id, true, 1);
+        } else if (mode === "withdraw") repositories.advanceAssignmentMutationGeneration(repository.id, 7);
+        else if (mode === "request-replaced")
+          repositories.upsertReviewRequest({
+            repositoryId: repository.id,
+            pullRequestNumber: 7,
+            headSha,
+            source: "poll",
+            requestAuthority: "assignment",
+            requestedAt: "2026-09-03T00:10:00.000Z",
+          });
+        beforeFailedRead = advancedJobs();
+        replacementReadFailed = true;
+        throw new Error("replacement CI unavailable");
+      };
+      throw new CoherentPullRequestObservationError("head_drift");
+    };
+    expect(await runOneReview(repositories, harness.runtime.executeReview)).toBeTrue();
+    expect(harness.posts).toEqual([]);
+    expect(replacementReadFailed).toBeTrue();
+    const latest = database.sqlite
+      .query<{ status: string }, [string]>(
+        "SELECT status FROM ci_snapshots WHERE repository_id = ? AND pull_request_number = 7 ORDER BY rowid DESC LIMIT 1",
+      )
+      .get(repository.id);
+    // Replacement discovery buffers all CI effects until admission; a failed
+    // read must not revoke CI already admitted independently for this head.
+    expect(latest?.status).toBe("PASSED");
+    expect(beforeFailedRead).toHaveLength(1);
+    expect(advancedJobs()).toEqual(beforeFailedRead);
+    if (mode !== "request-replaced") expect(beforeFailedRead[0]?.state).toBe("QUEUED");
+  } finally {
+    database.close();
+  }
+});
+
+test.each([false, true])("head-drift identity read revoked by pause%s starts no later PR read", async (resume) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    markLocalReady(repositories);
+    const epoch = "2026-09-03T00:00:00.000Z";
+    const authority: HeadFirstAuthority = { headSha, requested: true, requestedAt: epoch };
+    const harness = await headFirstReviewHarness(repositories, authority);
+    await admitHeadFirstAssignedJob(repositories, harness.control, epoch);
+    let subsequentPullReads = 0;
+    authority.afterCoherentRead = () => {
+      delete authority.afterCoherentRead;
+      authority.headSha = "f".repeat(40);
+      authority.afterPullRequestRead = () => {
+        subsequentPullReads += 1;
+      };
+      authority.afterVerifyUser = async () => {
+        delete authority.afterVerifyUser;
+        repositories.setRepositoryManaged(repository.id, false, 0);
+        if (resume) repositories.setRepositoryManaged(repository.id, true, 1);
+      };
+      throw new CoherentPullRequestObservationError("head_drift");
+    };
+    expect(await runOneReview(repositories, harness.runtime.executeReview)).toBeTrue();
+    expect(subsequentPullReads).toBe(0);
+    expect(repositories.listOpenReviewRequests().some((request) => request.headSha === authority.headSha)).toBeFalse();
   } finally {
     database.close();
   }
@@ -10925,6 +13711,55 @@ const elapseReconciliationQuiescence = (database: ParangDatabase): void => {
     "UPDATE action_reservations SET updated_at = '2000-01-01T00:00:00.000Z' WHERE state IN ('AMBIGUOUS','RECONCILING')",
   );
 };
+
+test("paused repository reconciles an ambiguous landed publication without another POST", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    markLocalReady(repositories);
+    const requestedAt = "2026-09-03T00:00:00.000Z";
+    const harness = await unresolvedPostHarness(repositories, requestedAt);
+    await admitHeadFirstAssignedJob(repositories, harness.control, requestedAt);
+    expect(await harness.workerPass()).toBeTrue();
+    const ambiguous = unresolvedPostState(database);
+    expect(ambiguous.actions).toEqual(["AMBIGUOUS"]);
+    const identity = database.sqlite
+      .query("SELECT identity_digest, action_key, marker FROM review_publication_intents")
+      .get();
+    expect(repositories.setRepositoryManaged(repository.id, false, 0)).toMatchObject({ kind: "updated" });
+    harness.live.remoteReviews = [
+      {
+        id: 456,
+        body: harness.postedBodies[0],
+        user: { id: 101, login: "reviewer" },
+        state: "APPROVED",
+        commit_id: headSha,
+        submitted_at: "2026-09-03T00:20:00.000Z",
+      },
+    ];
+    elapseReconciliationQuiescence(database);
+    await harness.controlPass();
+    expect(harness.counts).toMatchObject({ launches: 1, posts: 1, reconciliationReads: 1 });
+    expect(unresolvedPostState(database)).toEqual({
+      jobs: [
+        {
+          state: "COMPLETED",
+          completion_code: "completed_publication",
+          evidence_epoch: ambiguous.jobs[0]!.evidence_epoch,
+        },
+      ],
+      actions: ["CONFIRMED"],
+    });
+    expect(
+      database.sqlite.query("SELECT identity_digest, action_key, marker FROM review_publication_intents").get(),
+    ).toEqual(identity);
+    await harness.controlPass();
+    expect(await harness.workerPass()).toBeFalse();
+    expect(harness.counts).toMatchObject({ launches: 1, posts: 1 });
+  } finally {
+    database.close();
+  }
+});
 
 test.each([
   "MATCH",
@@ -11506,3 +14341,436 @@ test("a review process that refuses its configuration fails at once instead of r
     await rm(root, { recursive: true, force: true });
   }
 }, 60_000);
+
+for (const scenario of [
+  "accepted",
+  "denied",
+  "superseded",
+  "capture unavailable",
+  "retained assignment",
+  "assignment stale",
+] as const)
+  test(`deferred synchronize head read preserves display authority when ${scenario}`, async () => {
+    const database = new ParangDatabase(":memory:");
+    const reached = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    try {
+      const repositories = new Repositories(database);
+      markLocalReady(repositories);
+      const configured = { ...repository, requirePassedCi: true, githubHost: "github.com", useWebhook: true };
+      repositories.upsertRepository(configured);
+      const requestedAt = new Date().toISOString();
+      repositories.upsertReviewRequest({
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha,
+        source: "poll",
+        requestAuthority: "assignment",
+        requestedAt,
+        requestEpoch: requestedAt,
+      });
+      repositories.recordCiSnapshot(repository.id, 7, headSha, "FAILED", undefined, false, undefined, {
+        ...configured,
+        displayCiObservedAt: new Date().toISOString(),
+      });
+      const generation = repositories.captureDashboardHeadRead(repository.id, 7);
+      expect(repositories.commitDashboardHeadRead(repository.id, 7, generation, headSha)).toBeTrue();
+      const card = () => repositories.dashboardStatus().cards.find((item) => item.pullRequestNumber === 7);
+      expect(card()).toMatchObject({ kind: "CI_BLOCKED", headSha });
+      const row = () =>
+        database.sqlite
+          .query("SELECT * FROM dashboard_current_heads WHERE repository_id = ? AND pull_request_number = 7")
+          .get(repository.id);
+      const before = row();
+      if (scenario === "capture unavailable")
+        spyOn(repositories, "captureDeferredDashboardHeadRead").mockReturnValue(undefined);
+      const assigned = scenario === "retained assignment" || scenario === "assignment stale";
+      let reads = 0;
+      const gateway = nativeGateway({
+        verifyUser: async () => ({ login: "reviewer" }),
+        listOpenPullRequests: async () =>
+          assigned ? [{ number: 7, headSha, baseSha, requestedReviewers: ["reviewer"] }] : [],
+        getPullRequestReviewRequests: async () => [{ login: "reviewer", requestedAt }],
+        getPullRequestReviews: async () => [],
+        getPullRequest: async () => {
+          if (assigned && ++reads === 1) return { ...pullRequest, requestedReviewers: ["reviewer"] };
+          reached.resolve();
+          await release.promise;
+          return { ...pullRequest, headRefOid: "b".repeat(40) };
+        },
+      } as unknown as GhGateway);
+      const control = await createProductionControlRuntime({
+        config: { providers: { github: {} } },
+        repositories,
+        environment: { PARANG_GITHUB_USER_TOKEN: "token" },
+        seams: { gateway },
+      });
+      const handler = dispatchDaemonWebhook(repositories, control, {
+        deliveryId: `deferred-head-${scenario}`,
+        event: "pull_request",
+        payload: {
+          action: "synchronize",
+          number: 7,
+          repository: { full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
+          pull_request: { number: 7, head: { sha: headSha }, base: { sha: baseSha } },
+        },
+      } as never);
+      await reached.promise;
+      expect(row()).toEqual(before);
+      if (scenario === "denied")
+        database.sqlite
+          .query("UPDATE webhook_deliveries SET claim_token = ? WHERE delivery_id = ?")
+          .run("successor", `deferred-head-${scenario}`);
+      if (scenario === "assignment stale") repositories.advanceAssignmentMutationGeneration(repository.id, 7);
+      if (scenario === "superseded") {
+        const newer = repositories.captureDashboardHeadRead(repository.id, 7);
+        expect(repositories.commitDashboardHeadRead(repository.id, 7, newer, headSha)).toBeTrue();
+      }
+      const priorSettlement = row();
+      const requestBefore = repositories.listOpenReviewRequests(repository.id);
+      const ciBefore = database.sqlite.query("SELECT * FROM ci_snapshots").all();
+      const jobsBefore = database.sqlite.query("SELECT * FROM review_jobs").all();
+      release.resolve();
+      if (scenario === "denied") await expect(handler).rejects.toThrow();
+      else await handler;
+      if (scenario === "accepted" || assigned) {
+        expect(row()).toMatchObject({ head_sha: headSha, confirmed_at: null });
+        expect(card()?.kind).not.toBe("CI_BLOCKED");
+        expect(database.sqlite.query("SELECT * FROM ci_snapshots").all()).toEqual(ciBefore);
+        expect(database.sqlite.query("SELECT * FROM review_jobs").all()).toEqual(jobsBefore);
+        if (scenario === "assignment stale")
+          expect(repositories.listOpenReviewRequests(repository.id)).toEqual(requestBefore);
+        expect(
+          database.sqlite
+            .query("SELECT state FROM webhook_deliveries WHERE delivery_id = ?")
+            .get(`deferred-head-${scenario}`),
+        ).toEqual({ state: "PROCESSED" });
+      } else {
+        expect(row()).toEqual(priorSettlement);
+        expect(card()).toMatchObject({ kind: "CI_BLOCKED", headSha });
+      }
+    } finally {
+      release.resolve();
+      database.close();
+    }
+  });
+
+for (const cold of [true, false])
+  test(
+    cold
+      ? "accepted webhook drift fences an older unconfirmed ordinary read"
+      : "failed provisional webhook head cannot supersede an earlier differing ordinary read",
+    async () => {
+      const database = new ParangDatabase(":memory:");
+      const ordinaryStarted = Promise.withResolvers<void>();
+      const releaseOrdinary = Promise.withResolvers<void>();
+      let ordinary: Promise<void> | undefined;
+      try {
+        const repositories = new Repositories(database);
+        markLocalReady(repositories);
+        const configured = { ...repository, requirePassedCi: true, githubHost: "github.com", useWebhook: true };
+        repositories.upsertRepository(configured);
+        const requestedAt = new Date().toISOString();
+        repositories.upsertReviewRequest({
+          repositoryId: repository.id,
+          pullRequestNumber: 7,
+          headSha,
+          source: "poll",
+          requestAuthority: "assignment",
+          requestedAt,
+          requestEpoch: requestedAt,
+        });
+        repositories.recordCiSnapshot(repository.id, 7, headSha, "FAILED", undefined, false, undefined, {
+          ...configured,
+          displayCiObservedAt: new Date().toISOString(),
+        });
+        if (!cold) {
+          const generation = repositories.captureDashboardHeadRead(repository.id, 7);
+          expect(repositories.commitDashboardHeadRead(repository.id, 7, generation, headSha)).toBeTrue();
+        }
+        const card = () => repositories.dashboardStatus().cards.find((item) => item.pullRequestNumber === 7);
+        if (cold) expect(card()?.kind).not.toBe("CI_BLOCKED");
+        else expect(card()).toMatchObject({ kind: "CI_BLOCKED", headSha });
+        const ciBefore = database.sqlite.query("SELECT * FROM ci_snapshots").all();
+        const jobsBefore = database.sqlite.query("SELECT * FROM review_jobs").all();
+        const requestsBefore = repositories.listOpenReviewRequests(repository.id);
+        let reads = 0;
+        const gateway = nativeGateway({
+          verifyUser: async () => ({ login: "reviewer" }),
+          listOpenPullRequests: async () => [],
+          getPullRequest: async () => {
+            if (++reads === 1) {
+              ordinaryStarted.resolve();
+              await releaseOrdinary.promise;
+              return cold ? pullRequest : { ...pullRequest, headRefOid: "e".repeat(40) };
+            }
+            return cold ? { ...pullRequest, headRefOid: "e".repeat(40) } : pullRequest;
+          },
+          getCoherentPullRequestObservation: async () => {
+            throw new Error("coherent read failed before head");
+          },
+        } as unknown as GhGateway);
+        const control = await createProductionControlRuntime({
+          config: { providers: { github: {} } },
+          repositories,
+          environment: { PARANG_GITHUB_USER_TOKEN: "token" },
+          seams: { gateway },
+        });
+        const authority = repositories.captureWaitingMergeabilityAuthority(repository.id, 7, headSha);
+        if (!authority) throw new Error("expected waiting display authority");
+        ordinary = control.refreshWaitingMergeability!(configured, authority);
+        await ordinaryStarted.promise;
+        const delivery = dispatchDaemonWebhook(repositories, control, {
+          deliveryId: "failed-provisional-head",
+          event: "pull_request",
+          payload: {
+            action: "synchronize",
+            number: 7,
+            repository: { full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
+            pull_request: { number: 7, head: { sha: headSha }, base: { sha: baseSha } },
+          },
+        } as never);
+        if (cold) await delivery;
+        else await expect(delivery).rejects.toThrow("coherent read failed before head");
+        expect(reads).toBe(2);
+        expect(database.sqlite.query("SELECT * FROM ci_snapshots").all()).toEqual(ciBefore);
+        expect(database.sqlite.query("SELECT * FROM review_jobs").all()).toEqual(jobsBefore);
+        expect(repositories.listOpenReviewRequests(repository.id)).toEqual(requestsBefore);
+        releaseOrdinary.resolve();
+        await ordinary;
+        expect(card()?.kind).not.toBe("CI_BLOCKED");
+        // A failed same-head preflight allows ordinary H2; accepted drift fences ordinary H1.
+        expect(
+          database.sqlite
+            .query(
+              "SELECT head_sha FROM dashboard_current_heads WHERE repository_id = ? AND pull_request_number = 7 AND confirmed_at IS NOT NULL AND committed_generation = generation",
+            )
+            .get(repository.id),
+        ).toEqual(cold ? null : { head_sha: "e".repeat(40) });
+        expect(database.sqlite.query("SELECT * FROM ci_snapshots").all()).toEqual(ciBefore);
+        expect(database.sqlite.query("SELECT * FROM review_jobs").all()).toEqual(jobsBefore);
+        expect(repositories.listOpenReviewRequests(repository.id)).toEqual(requestsBefore);
+      } finally {
+        releaseOrdinary.resolve();
+        if (ordinary) await ordinary.catch(() => {});
+        database.close();
+      }
+    },
+  );
+
+for (const source of ["coherent", "checks"] as const)
+  test(`cold ordinary head is fenced by nested webhook ${source} drift`, async () => {
+    const database = new ParangDatabase(":memory:");
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let ordinary: Promise<void> | undefined;
+    try {
+      const repositories = new Repositories(database);
+      markLocalReady(repositories);
+      const configured = { ...repository, requirePassedCi: true, githubHost: "github.com", useWebhook: true };
+      repositories.upsertRepository(configured);
+      const requestedAt = new Date().toISOString();
+      repositories.upsertReviewRequest({
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha,
+        source: "poll",
+        requestAuthority: "assignment",
+        requestedAt,
+        requestEpoch: requestedAt,
+      });
+      repositories.recordCiSnapshot(repository.id, 7, headSha, "FAILED", undefined, false, undefined, {
+        ...configured,
+        displayCiObservedAt: requestedAt,
+      });
+      const ciBefore = database.sqlite.query("SELECT * FROM ci_snapshots").all();
+      const jobsBefore = database.sqlite.query("SELECT * FROM review_jobs").all();
+      const requestsBefore = repositories.listOpenReviewRequests(repository.id);
+      let reads = 0;
+      const gateway = nativeGateway({
+        verifyUser: async () => ({ login: "reviewer" }),
+        listOpenPullRequests: async () => [],
+        getPullRequest: async () => {
+          if (++reads === 1) {
+            started.resolve();
+            await release.promise;
+          }
+          return pullRequest;
+        },
+        getPullRequestChecks: (async (_pr, _expected, onHeadRead) => {
+          onHeadRead?.("e".repeat(40));
+          throw new Error("nested head drift");
+        }) satisfies GhGateway["getPullRequestChecks"],
+        getCoherentPullRequestObservation: (async (pr, expected, observe, _base, onHeadRead) => {
+          onHeadRead?.(headSha);
+          if (source === "checks") await observe(pr, expected);
+          else onHeadRead?.("e".repeat(40));
+          throw new Error("nested head drift");
+        }) satisfies NonNullable<GhGateway["getCoherentPullRequestObservation"]>,
+      } as unknown as GhGateway);
+      const control = await createProductionControlRuntime({
+        config: { providers: { github: {} } },
+        repositories,
+        environment: { PARANG_GITHUB_USER_TOKEN: "token" },
+        seams: { gateway },
+      });
+      const authority = repositories.captureWaitingMergeabilityAuthority(repository.id, 7, headSha);
+      if (!authority) throw new Error("expected waiting display authority");
+      ordinary = control.refreshWaitingMergeability!(configured, authority);
+      await started.promise;
+      await expect(
+        dispatchDaemonWebhook(repositories, control, {
+          deliveryId: `nested-drift-${source}`,
+          event: "pull_request",
+          payload: {
+            action: "synchronize",
+            number: 7,
+            repository: { full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
+            pull_request: { number: 7, head: { sha: headSha }, base: { sha: baseSha } },
+          },
+        } as never),
+      ).rejects.toThrow("nested head drift");
+      release.resolve();
+      await ordinary;
+      expect(
+        database.sqlite
+          .query(
+            "SELECT 1 FROM dashboard_current_heads WHERE repository_id=? AND pull_request_number=7 AND confirmed_at IS NOT NULL AND committed_generation=generation AND head_sha=?",
+          )
+          .get(repository.id, headSha),
+      ).toBeNull();
+      expect(repositories.dashboardStatus().cards.find((item) => item.pullRequestNumber === 7)?.kind).not.toBe(
+        "CI_BLOCKED",
+      );
+      expect(database.sqlite.query("SELECT * FROM ci_snapshots").all()).toEqual(ciBefore);
+      expect(database.sqlite.query("SELECT * FROM review_jobs").all()).toEqual(jobsBefore);
+      expect(repositories.listOpenReviewRequests(repository.id)).toEqual(requestsBefore);
+    } finally {
+      release.resolve();
+      if (ordinary) await ordinary.catch(() => {});
+      database.close();
+    }
+  });
+
+test("edited assignment revalidation revokes a confirmed head after authenticated drift", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    markLocalReady(repositories);
+    const configured = { ...repository, requirePassedCi: true, githubHost: "github.com", useWebhook: true };
+    repositories.upsertRepository(configured);
+    const requestedAt = new Date().toISOString();
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha,
+      source: "poll",
+      requestAuthority: "assignment",
+      requestedAt,
+      requestEpoch: requestedAt,
+    });
+    repositories.recordCiSnapshot(repository.id, 7, headSha, "FAILED", undefined, false, undefined, {
+      ...configured,
+      displayCiObservedAt: new Date().toISOString(),
+    });
+    const generation = repositories.captureDashboardHeadRead(repository.id, 7);
+    expect(repositories.commitDashboardHeadRead(repository.id, 7, generation, headSha)).toBeTrue();
+    expect(repositories.dashboardStatus().cards.find((item) => item.pullRequestNumber === 7)).toMatchObject({
+      kind: "CI_BLOCKED",
+    });
+    const ciBefore = database.sqlite.query("SELECT * FROM ci_snapshots").all();
+    const jobsBefore = database.sqlite.query("SELECT * FROM review_jobs").all();
+    const requestsBefore = repositories.listOpenReviewRequests(repository.id);
+    let reads = 0;
+    const gateway = nativeGateway({
+      verifyUser: async () => ({ login: "reviewer" }),
+      listOpenPullRequests: async () => [{ number: 7, headSha, baseSha, requestedReviewers: ["reviewer"] }],
+      getPullRequestReviewRequests: async () => [{ login: "reviewer", requestedAt }],
+      getPullRequestReviews: async () => [],
+      getPullRequest: async () => ({
+        ...pullRequest,
+        requestedReviewers: ["reviewer"],
+        headRefOid: ++reads === 3 ? "e".repeat(40) : headSha,
+      }),
+      getCoherentPullRequestObservation: async () => ({
+        pullRequest,
+        checks: [],
+        description: createDescriptionObservationV1(pullRequest),
+      }),
+    } as unknown as GhGateway);
+    const control = await createProductionControlRuntime({
+      config: { providers: { github: {} } },
+      repositories,
+      environment: { PARANG_GITHUB_USER_TOKEN: "token" },
+      seams: { gateway },
+    });
+    await dispatchDaemonWebhook(repositories, control, {
+      deliveryId: "edited-assignment-drift",
+      event: "pull_request",
+      payload: {
+        action: "edited",
+        number: 7,
+        repository: { full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
+        pull_request: { number: 7, head: { sha: headSha }, base: { sha: baseSha } },
+      },
+    } as never);
+    expect(reads).toBe(3);
+    expect(repositories.dashboardStatus().cards.find((item) => item.pullRequestNumber === 7)?.kind).not.toBe(
+      "CI_BLOCKED",
+    );
+    expect(database.sqlite.query("SELECT * FROM ci_snapshots").all()).toEqual(ciBefore);
+    expect(database.sqlite.query("SELECT * FROM review_jobs").all()).toEqual(jobsBefore);
+    expect(repositories.listOpenReviewRequests(repository.id)).toEqual(requestsBefore);
+  } finally {
+    database.close();
+  }
+});
+
+test("one accepted deferred read batch settles only its latest observed head", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    markLocalReady(repositories);
+    const configured = { ...repository, githubHost: "github.com" };
+    repositories.upsertRepository(configured);
+    const generation = repositories.captureDashboardHeadRead(repository.id, 7);
+    expect(repositories.commitDashboardHeadRead(repository.id, 7, generation, headSha)).toBeTrue();
+    let currentHead = headSha;
+    const gateway = nativeGateway({
+      verifyUser: async () => ({ login: "reviewer" }),
+      getPullRequest: async () => ({ ...pullRequest, headRefOid: currentHead }),
+      getCoherentPullRequestObservation: async () => ({
+        pullRequest: { ...pullRequest, headRefOid: currentHead },
+        checks: [],
+        description: createDescriptionObservationV1(pullRequest),
+      }),
+    } as unknown as GhGateway);
+    const runtime = await createProductionControlRuntime({
+      config: { providers: { github: {} } },
+      repositories,
+      environment: { PARANG_GITHUB_USER_TOKEN: "token" },
+      seams: { gateway },
+    });
+    const effects: Array<() => void> = [];
+    const deferEffect = (effect: () => void) => effects.push(effect);
+    await runtime.refreshCi(configured, 7, headSha, false, { readOnly: true, deferEffect });
+    currentHead = "b".repeat(40);
+    await runtime.refreshCi(configured, 7, headSha, false, { readOnly: true, deferEffect });
+    // A newer rejected claim has its own buffer and must not suppress this batch.
+    const rejectedEffects: Array<() => void> = [];
+    currentHead = headSha;
+    await runtime.refreshCi(configured, 7, headSha, false, {
+      readOnly: true,
+      deferEffect: (effect) => rejectedEffects.push(effect),
+    });
+    expect(rejectedEffects.length).toBeGreaterThan(0);
+    for (const effect of effects) effect();
+    expect(
+      database.sqlite
+        .query("SELECT confirmed_at FROM dashboard_current_heads WHERE repository_id = ? AND pull_request_number = 7")
+        .get(repository.id),
+    ).toEqual({ confirmed_at: null });
+  } finally {
+    database.close();
+  }
+});

@@ -3,6 +3,43 @@ import { redactCredentialMaterial } from "../review/renderer.js";
 
 export type Provider = "github";
 
+export interface EnvironmentRequeueTarget {
+  readonly jobId: string;
+  readonly attempt: number;
+}
+
+export interface EnvironmentRequeueConfirmationTarget extends EnvironmentRequeueTarget {
+  readonly pullRequestNumber: number;
+}
+
+export interface LocalReviewDrainConvergence {
+  readonly kind: "local_supervisor_drained";
+  readonly resultObserved: boolean;
+  readonly jobId: string;
+  readonly claimToken: string;
+  readonly workspaceRoot: string;
+  readonly checkoutName: string;
+}
+
+export interface LocalReviewNotStarted {
+  readonly kind: "local_not_started";
+  readonly resultObserved: boolean;
+  readonly jobId: string;
+  readonly claimToken: string;
+  readonly workspaceRoot: string;
+  readonly checkoutName: string;
+}
+
+export interface EnvironmentRequeueOperation {
+  readonly id: string;
+  readonly environmentId: string;
+  readonly environmentRevision: number;
+  readonly items: readonly (EnvironmentRequeueConfirmationTarget & {
+    readonly state: "checking" | "requeued" | "excluded";
+    readonly reason: string | null;
+  })[];
+}
+
 /** Stable implicit request identity, not an event timestamp or a sortable time. */
 export function makeAutoSelfReviewEpoch(identity: {
   readonly host: string;
@@ -406,6 +443,10 @@ export interface RemoteReviewDrainConvergence {
     readonly decision: "admitted" | "never_admit";
     readonly closedNoResult: boolean;
   };
+  /** Authenticated resident fenced late results after the executor ended without a result or closure. */
+  readonly terminalUnknown?: boolean;
+  /** Digest delivered with this exact authenticated drained inventory entry. */
+  readonly retainedResultDigest?: string;
   /** Explicit retained-result absence from drained inventory or a durable unknown-attempt fence. */
   readonly noResult: boolean;
 }
@@ -810,6 +851,11 @@ export const LEGACY_PUBLICATION_STALE_ERROR = "Formal review publication became 
 
 export type RequestedReviewCiDisposition = "awaiting_ci" | "awaiting_admission";
 
+export type RepositoryManagementUpdate =
+  | { readonly kind: "updated"; readonly managed: boolean; readonly revision: number }
+  | { readonly kind: "conflict"; readonly managed: boolean; readonly revision: number }
+  | { readonly kind: "not_found" };
+
 export interface RepositoryInput {
   readonly id: string;
   readonly provider: Provider;
@@ -817,6 +863,9 @@ export interface RepositoryInput {
   readonly owner: string;
   readonly name: string;
   readonly defaultBranch: string;
+  /** Independent durable management state, returned by repository reads. */
+  readonly managed?: boolean;
+  readonly managementRevision?: number;
   /** Automatic reviews on; only automatic admission paths read it. */
   readonly enabled?: boolean;
   /** Shown in the repository list (default true); manual reviews of unlisted rows still run. */
@@ -917,6 +966,8 @@ export interface DashboardFirstFailure {
 }
 /** Public per-attempt execution history; no claim or controller-session authority. */
 export interface DashboardReviewExecution {
+  /** Latest observed PR author, when metadata is available. */
+  readonly authorLogin?: string;
   readonly jobId: string;
   readonly environmentId?: string;
   readonly environmentLabel?: string;
@@ -1170,6 +1221,7 @@ export interface WaitingMergeabilityAuthority {
   readonly requestAuthority: "assignment" | "auto_self" | "manual";
   readonly authorityDigest: string;
   readonly expectedDisplayCursor: string | null;
+  readonly conflictRevocation?: string;
 }
 
 export interface WaitingMergeabilityObservation {
@@ -1186,7 +1238,7 @@ export interface WaitingMergeabilityObservation {
 
 export interface DashboardConflictingCard extends DashboardCardBase {
   readonly kind: "CONFLICTING";
-  readonly lane: "Queued";
+  readonly lane: "Inactive";
   readonly tag: "CONFLICTING";
   readonly copy: "Pull request has merge conflicts.";
   readonly baseSha: string;
@@ -1223,7 +1275,7 @@ export interface DashboardRequestedAwaitingAdmissionCard extends DashboardCardBa
 
 export interface DashboardCiBlockedCard extends DashboardCardBase {
   readonly kind: "CI_BLOCKED";
-  readonly lane: "Queued";
+  readonly lane: "Queued" | "Inactive";
   readonly tag: "CI BLOCKED";
   readonly copy: "CI checks are not authorized for review.";
   readonly ciStatus: Exclude<CiStatus, "PASSED" | "PENDING">;
@@ -1271,7 +1323,7 @@ export type DashboardQueuedGate =
 
 export interface DashboardQueuedCard extends DashboardCardBase {
   readonly kind: "QUEUED";
-  readonly lane: "Queued";
+  readonly lane: "Queued" | "Inactive";
   readonly gate: DashboardQueuedGate;
   /** Explicit admission bypass for a known manual queue, never inferred from missing CI evidence. */
   readonly ciBypass?: true;
@@ -1337,6 +1389,7 @@ export interface DashboardCompletedCard extends DashboardCardBase {
   readonly copy: "Review completed." | "Merged without a fix.";
   readonly reviewState: CompletedReviewState;
   readonly submittedAt: string;
+  readonly dismissalEpoch: string;
   readonly mergedWithoutFix?: boolean;
   /** Whether completion is locally observed before remote verification or marker-verified. */
   readonly completionSource?: DashboardCompletionSource;
@@ -1399,7 +1452,15 @@ export interface DashboardRequestedReview {
 export type DismissMergedReviewOutcome = "dismissed" | "not_found" | "conflict";
 /** Dashboard-only completed-card presentation dismissal; it never changes PR or review lifecycle state. */
 export type DismissCompletedCardOutcome = "dismissed" | "not_found" | "conflict";
+export class RepositoryPausedError extends Error {
+  constructor(readonly repositoryId: string) {
+    super(`Repository ${repositoryId} is paused`);
+    this.name = "RepositoryPausedError";
+  }
+}
+
 export type RetryReviewOutcome =
+  | "paused"
   | "requeued"
   | "not_found"
   /** The review is queued or running: there is nothing to retry. */

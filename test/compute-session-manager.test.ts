@@ -4,6 +4,7 @@ import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { sha256Hex } from "../src/contracts/canonical.js";
+import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import {
   nativeAnalysisDigest,
   parseNativeReviewAnalysis,
@@ -13,6 +14,7 @@ import {
   COMPUTE_REQUIRED_CAPABILITIES,
   COMPUTE_SDK_VERSION,
   ComputeAgentChannel,
+  computeRuntimeDigest,
 } from "../src/runtime/compute-agent-channel.js";
 import { ComputeSessionManager, type ComputeSessionManagerOptions } from "../src/runtime/compute-session-manager.js";
 import { ComputeSshPrerequisiteError, type ComputeSshSession } from "../src/runtime/compute-ssh.js";
@@ -28,6 +30,7 @@ import { ResidentReviewAgent } from "../src/runtime/resident-review-agent.js";
 import { REVIEW_AGENT_RESULT_RETENTION_MS, ReviewAgentJournal } from "../src/runtime/review-agent-journal.js";
 import {
   encodeReviewAgentFrame,
+  expiredWithoutAnalysisResult,
   REVIEW_AGENT_MAX_RECONCILE_ATTEMPTS,
   type ReviewAgentDrainReceipt,
   ReviewAgentFrameDecoder,
@@ -47,8 +50,13 @@ import type {
 import { ParangDatabase } from "../src/storage/database.js";
 import { DEFAULT_LEASE_MS } from "../src/storage/lease.js";
 import { RemoteWorktreeCustody } from "../src/storage/remote-worktree-custody.js";
-import { Repositories } from "../src/storage/repositories.js";
-import { CHECKOUT_POLICY_DIGEST } from "../src/storage/repository-types.js";
+import { makeDescriptionSnapshotKey, Repositories } from "../src/storage/repositories.js";
+import {
+  CHECKOUT_POLICY_DIGEST,
+  publicationBodyDigestV2,
+  publicationMarkerV2,
+} from "../src/storage/repository-types.js";
+import { setLocalLaneLimit } from "./fixtures/compute-environment.js";
 
 const policyDigest = "a".repeat(64);
 const descriptorDigest = "b".repeat(64);
@@ -270,6 +278,7 @@ function seedControllerAttempt(
   digest = descriptorDigest,
   startAcknowledged = true,
   agentId: string | null = "agent",
+  reserveAfterReady = false,
 ) {
   const repositories = new Repositories(database);
   const at = new Date().toISOString();
@@ -295,14 +304,16 @@ function seedControllerAttempt(
     .query(`INSERT INTO review_runs (id,job_id,attempt,state,started_at,environment_id)
     VALUES ('attempt','job',1,'RUNNING',?,'remote')`)
     .run(at);
+  if (reserveAfterReady) return repositories;
   database.sqlite
     .query(`INSERT INTO compute_environment_reservations
     (claim_token,job_id,environment_id,configuration_revision,configuration_json,state,agent_id,agent_incarnation,descriptor_digest,started_at,reserved_at,updated_at)
-    VALUES ('attempt','job','remote',2,?,?,?,'incarnation',?,?,?,?)`)
+    VALUES ('attempt','job','remote',2,?,?,?,?,?,?,?,?)`)
     .run(
       JSON.stringify({ connection: environments.connection, pinnedHostKey: environments.pinnedHostKey }),
       startAcknowledged ? "RUNNING" : "DISPATCHING",
       agentId,
+      "incarnation",
       digest,
       startAcknowledged ? at : null,
       at,
@@ -326,6 +337,658 @@ function controllerCallbacks(repositories: Repositories): Partial<ComputeSession
     recordOrphanResult: (receipt) => repositories.recordOrphanComputeResult(receipt),
   };
 }
+
+test.each([
+  "generic",
+  "generic-not-started",
+  "analysis",
+  "wrong-descriptor",
+  "expired",
+])("reconnect requeues only proven drained expiry: %s", async (mode) => {
+  const retainedResult =
+    mode === "analysis"
+      ? result
+      : mode === "generic" || mode === "generic-not-started"
+        ? {
+            category: "environment_fault" as const,
+            analysis: null,
+            diagnostic: "Review execution environment_fault",
+            sourceDigest: null,
+            synthesisDigest: null,
+          }
+        : expiredWithoutAnalysisResult(mode === "expired" ? descriptorDigest : "e".repeat(64));
+  const database = new ParangDatabase(":memory:");
+  const repositories = seedControllerAttempt(database);
+  const target = { jobId: "job", attempt: 1, pullRequestNumber: 1 };
+  repositories.computeEnvironments.update("remote", 2, { enabled: false });
+  const revision = repositories.computeEnvironments.get("remote")!.revision;
+  expect(repositories.beginEnvironmentRequeue("op", "remote", revision, [target]).items[0]?.state).toBe("checking");
+  const digest = reviewAgentResultDigest(retainedResult);
+  const controller = fixture({
+    options: {
+      ...controllerCallbacks(repositories),
+      listCheckingEnvironmentRequeues: (limit, after) => repositories.listCheckingEnvironmentRequeues(limit, after),
+      isCheckingEnvironmentRequeue: (token) => repositories.isCheckingEnvironmentRequeue(token),
+      getCheckingEnvironmentRequeue: (token) => repositories.getCheckingEnvironmentRequeue(token),
+      recordEnvironmentRequeueResult: (receipt) => repositories.recordEnvironmentRequeueResult(receipt),
+      settleEnvironmentRequeue: (id, item, proof, opts) => repositories.settleEnvironmentRequeue(id, item, proof, opts),
+    },
+    onMessage: (message, transport) => {
+      if (message.type === "reconcile")
+        transport.emit({
+          version: 1,
+          type: "reconcile_ack",
+          attempts: [
+            {
+              attemptId: "attempt",
+              descriptorDigest,
+              state: "drained",
+              resultDigest: digest,
+              drainReceipt: {
+                environmentId: "remote",
+                agentId: "agent",
+                agentIncarnation: "incarnation",
+                attemptId: "attempt",
+                descriptorDigest,
+                evidence: mode === "generic-not-started" ? "not_started" : "supervisor_drained",
+              },
+            },
+          ],
+        });
+    },
+  });
+  try {
+    await controller.manager.poll();
+    await until(() => repositories.getEnvironmentRequeue("op")?.items[0]?.state !== "checking");
+    if (mode === "expired") {
+      expect(repositories.getEnvironmentRequeue("op")?.items[0]?.state).toBe("requeued");
+      await controller.manager.poll();
+      expect(repositories.beginEnvironmentRequeue("op", "remote", revision, [target]).items[0]?.state).toBe("requeued");
+      expect(database.sqlite.query("SELECT state,claim_token FROM review_jobs WHERE id='job'").get()).toEqual({
+        state: "QUEUED",
+        claim_token: null,
+      });
+      expect(database.sqlite.query("SELECT state FROM review_runs WHERE job_id='job'").all()).toEqual([
+        { state: "CANCELLED" },
+      ]);
+      expect(
+        database.sqlite.query("SELECT state FROM compute_environment_reservations WHERE claim_token='attempt'").get(),
+      ).toEqual({ state: "RELEASED" });
+      expect(database.sqlite.query("SELECT * FROM review_publication_intents").all()).toEqual([]);
+      return;
+    }
+    expect(repositories.getEnvironmentRequeue("op")?.items[0]?.reason).toBe("completed_or_publication_owned");
+    expect(database.sqlite.query("SELECT state,completion_code FROM review_jobs WHERE id='job'").get()).toEqual({
+      state: "FAILED",
+      completion_code: "retained_result_recovery",
+    });
+    expect(database.sqlite.query("SELECT * FROM review_publication_intents").all()).toEqual([]);
+  } finally {
+    await controller.manager.stop();
+    database.close();
+  }
+});
+
+test("reconnected resident settles admitted not-started operator stop", async () => {
+  const original = await runningAttempt();
+  const start = original.transports[0]!.messages.find((message) => message.type === "start");
+  if (start?.type !== "start") throw new Error("Missing descriptor");
+  await original.manager.stop();
+  const root = await mkdtemp(join(tmpdir(), "parang-admitted-not-started-"));
+  roots.push(root);
+  const capabilities = [...COMPUTE_REQUIRED_CAPABILITIES, "admission-fence-v1"];
+  const options = {
+    runtimeRoot: join(root, "agent"),
+    environmentId: "remote",
+    agentId: "agent",
+    agentIncarnation: "incarnation",
+    runtimeVersion: hello.runtimeVersion,
+    sdkVersion: hello.sdkVersion,
+    policyDigest,
+    runtimeDigest: start.descriptor.runtimeDigest,
+    presets: ["review-luna"],
+    capabilities,
+    laneLimit: 3,
+    execute: async () => {
+      throw new Error("Unexpected execution");
+    },
+  };
+  const initial = new ResidentReviewAgent(options);
+  await initial.listen();
+  await initial.close();
+  const journal = new ReviewAgentJournal(join(options.runtimeRoot, "attempts.sqlite"));
+  journal.start(start.descriptor, 3, Date.now(), "agent");
+  journal.requestOperatorRequeue("attempt", start.descriptorDigest, "agent");
+  journal.markDrained(
+    "attempt",
+    start.descriptorDigest,
+    { notStarted: true },
+    {
+      attemptId: "attempt",
+      descriptorDigest: start.descriptorDigest,
+      environmentId: "remote",
+      agentId: "agent",
+      agentIncarnation: "incarnation",
+      evidence: "not_started",
+    },
+    true,
+  );
+  journal.close();
+  const resident = new ResidentReviewAgent(options);
+  await resident.listen();
+  const socket = connect(resident.socketPath);
+  socket.on("error", () => {});
+  const decoder = new ReviewAgentFrameDecoder();
+  const emitted: ReviewAgentMessage[] = [];
+  let transport: TransportFixture | undefined;
+  socket.on("data", (bytes) => {
+    for (const frame of decoder.push(typeof bytes === "string" ? Buffer.from(bytes) : bytes)) {
+      emitted.push(frame);
+      if (frame.type !== "hello" && transport && !transport.ended) transport.emit(frame);
+    }
+  });
+  const database = new ParangDatabase(join(root, "controller.sqlite"));
+  const repositories = seedControllerAttempt(database, start.descriptorDigest);
+  database.sqlite.exec("UPDATE compute_environments SET enabled=0 WHERE id='remote'");
+  const target = { jobId: "job", attempt: 1, pullRequestNumber: 1 };
+  expect(repositories.beginEnvironmentRequeue("op", "remote", 2, [target]).items[0]?.state).toBe("checking");
+  const controller = fixture({
+    hello: { ...hello, capabilities },
+    options: {
+      ...controllerCallbacks(repositories),
+      listCheckingEnvironmentRequeues: (limit, after) => repositories.listCheckingEnvironmentRequeues(limit, after),
+      isCheckingEnvironmentRequeue: (token) => repositories.isCheckingEnvironmentRequeue(token),
+      getCheckingEnvironmentRequeue: (token) => repositories.getCheckingEnvironmentRequeue(token),
+      settleEnvironmentRequeue: (id, item, proof, opts) => repositories.settleEnvironmentRequeue(id, item, proof, opts),
+    },
+    onMessage: (message, connection) => {
+      transport = connection;
+      socket.write(encodeReviewAgentFrame(message));
+    },
+  });
+  try {
+    await until(() => emitted.some((frame) => frame.type === "hello"));
+    await controller.manager.poll();
+    await until(() => repositories.getEnvironmentRequeue("op")?.items[0]?.state === "requeued");
+    expect(repositories.computeEnvironments.listReservations()[0]?.state).toBe("RELEASED");
+    expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id='job'").get()).toEqual({ state: "QUEUED" });
+    expect(
+      emitted.some(
+        (frame) =>
+          frame.type === "reconcile_ack" &&
+          frame.attempts.some(
+            (entry) =>
+              entry.drainReceipt?.evidence === "not_started" &&
+              entry.admissionReceipt?.decision === "admitted" &&
+              entry.admissionReceipt.closedNoResult,
+          ),
+      ),
+    ).toBeTrue();
+  } finally {
+    await controller.manager.stop();
+    socket.destroy();
+    await resident.close();
+    database.close();
+  }
+});
+
+test.each([
+  false,
+  true,
+])("reconnected resident settles fenced terminal unknown with fresh head prequeued=%s", async (prequeued) => {
+  const original = await runningAttempt();
+  const start = original.transports[0]!.messages.find((message) => message.type === "start");
+  if (start?.type !== "start") throw new Error("Missing descriptor");
+  await original.manager.stop();
+  const root = await mkdtemp(join(tmpdir(), "parang-terminal-unknown-"));
+  roots.push(root);
+  const capabilities = [...COMPUTE_REQUIRED_CAPABILITIES, "admission-fence-v1", "terminal-unknown-v1"];
+  const options = {
+    runtimeRoot: join(root, "agent"),
+    environmentId: "remote",
+    agentId: "agent",
+    agentIncarnation: "incarnation",
+    runtimeVersion: hello.runtimeVersion,
+    sdkVersion: hello.sdkVersion,
+    policyDigest,
+    runtimeDigest: start.descriptor.runtimeDigest,
+    presets: ["review-luna"],
+    capabilities,
+    laneLimit: 3,
+    execute: async () => {
+      throw new Error("Unexpected execution");
+    },
+  };
+  const initial = new ResidentReviewAgent(options);
+  await initial.listen();
+  await initial.close();
+  const journalPath = join(options.runtimeRoot, "attempts.sqlite");
+  let journal = new ReviewAgentJournal(journalPath);
+  journal.start(start.descriptor, 3, Date.now(), "agent");
+  journal.markDrained(
+    "attempt",
+    start.descriptorDigest,
+    { waitpidEchild: true, outputEof: true },
+    {
+      attemptId: "attempt",
+      descriptorDigest: start.descriptorDigest,
+      environmentId: "remote",
+      agentId: "agent",
+      agentIncarnation: "incarnation",
+      evidence: "supervisor_drained",
+    },
+  );
+  journal.close();
+  const resident = new ResidentReviewAgent({
+    ...options,
+    agentIncarnation: "restarted",
+    recoverDrainProof: () => ({
+      attemptId: "attempt",
+      descriptorDigest: start.descriptorDigest,
+      environmentId: "remote",
+      agentId: "agent",
+      agentIncarnation: "incarnation",
+      evidence: "supervisor_drained" as const,
+    }),
+  });
+  await resident.listen();
+  const socket = connect(resident.socketPath);
+  socket.on("error", () => {});
+  const decoder = new ReviewAgentFrameDecoder();
+  const emitted: ReviewAgentMessage[] = [];
+  let transport: TransportFixture | undefined;
+  socket.on("data", (bytes) => {
+    for (const frame of decoder.push(typeof bytes === "string" ? Buffer.from(bytes) : bytes)) {
+      emitted.push(frame);
+      if (frame.type !== "hello" && transport && !transport.ended) transport.emit(frame);
+    }
+  });
+  const database = new ParangDatabase(join(root, "controller.sqlite"));
+  const repositories = seedControllerAttempt(database, start.descriptorDigest);
+  database.sqlite.exec("UPDATE compute_environments SET enabled=0 WHERE id='remote'");
+  const target = { jobId: "job", attempt: 1, pullRequestNumber: 1 };
+  expect(repositories.beginEnvironmentRequeue("op", "remote", 2, [target]).items[0]?.state).toBe("checking");
+  repositories.upsertRepository({
+    id: "repo",
+    provider: "github",
+    externalId: "owner/repo",
+    owner: "owner",
+    name: "repo",
+    defaultBranch: "main",
+    enabled: true,
+    requirePassedCi: false,
+    reviewConfigId: "c".repeat(64),
+    policyDigest,
+  });
+  setLocalLaneLimit(repositories, 1);
+  const enqueueFresh = () =>
+    repositories.recordCiAndEnqueue("repo", 1, "3".repeat(40), "PASSED", undefined, {
+      baseSha: "2".repeat(40),
+      reviewConfigId: "c".repeat(64),
+      policyDigest,
+      observedDescriptionDigest: "d".repeat(64),
+      projectionDigest: "e".repeat(64),
+    });
+  let fresh = prequeued ? enqueueFresh() : null;
+  if (prequeued) {
+    expect(fresh).toMatchObject({ state: "QUEUED", headSha: "3".repeat(40) });
+    expect(database.sqlite.query("SELECT state,completion_code FROM review_jobs WHERE id='job'").get()).toEqual({
+      state: "CANCELLED",
+      completion_code: "head_changed",
+    });
+    expect(repositories.getEnvironmentRequeue("op")?.items[0]?.state).toBe("checking");
+    expect(repositories.computeEnvironments.listReservations()[0]).toMatchObject({
+      claimToken: "attempt",
+      state: "RUNNING",
+    });
+    expect(database.sqlite.query("SELECT * FROM active_local_unknown_result_holds_v1").all()).toEqual([]);
+    expect(repositories.claimNextReviewJob()).toBeNull();
+  }
+  const controller = fixture({
+    hello: { ...hello, agentIncarnation: "restarted", capabilities },
+    options: {
+      ...controllerCallbacks(repositories),
+      listCheckingEnvironmentRequeues: (limit, after) => repositories.listCheckingEnvironmentRequeues(limit, after),
+      isCheckingEnvironmentRequeue: (token) => repositories.isCheckingEnvironmentRequeue(token),
+      getCheckingEnvironmentRequeue: (token) => repositories.getCheckingEnvironmentRequeue(token),
+      settleEnvironmentRequeue: (id, item, proof, opts) => repositories.settleEnvironmentRequeue(id, item, proof, opts),
+    },
+    onMessage: (message, connection) => {
+      transport = connection;
+      socket.write(encodeReviewAgentFrame(message));
+    },
+  });
+  try {
+    await until(() => emitted.some((frame) => frame.type === "hello"));
+    await controller.manager.poll();
+    await until(() => repositories.getEnvironmentRequeue("op")?.items[0]?.reason === "result_unknown");
+    expect(repositories.computeEnvironments.listReservations()[0]).toMatchObject({
+      claimToken: "attempt",
+      state: "RELEASED",
+    });
+    expect(
+      database.sqlite
+        .query(
+          "SELECT claim_token,repository_id,pull_request_number,head_sha FROM active_local_unknown_result_holds_v1",
+        )
+        .all(),
+    ).toEqual([{ claim_token: "attempt", repository_id: "repo", pull_request_number: 1, head_sha: "1".repeat(40) }]);
+    expect(database.sqlite.query("SELECT state,completion_code FROM review_jobs WHERE id='job'").get()).toEqual(
+      prequeued
+        ? { state: "CANCELLED", completion_code: "head_changed" }
+        : { state: "FAILED", completion_code: "result_unknown" },
+    );
+    expect(database.sqlite.query("SELECT * FROM action_reservations").all()).toEqual([]);
+    expect(database.sqlite.query("SELECT * FROM review_publication_intents").all()).toEqual([]);
+    expect(
+      controller.transports.flatMap((t) => t.messages).some((m) => m.type === "start" || m.type === "authorize"),
+    ).toBeFalse();
+    journal = new ReviewAgentJournal(journalPath);
+    try {
+      expect(() =>
+        journal.recordResult({
+          version: 1,
+          type: "result",
+          attemptId: "attempt",
+          descriptorDigest: start.descriptorDigest,
+          agentIncarnation: "incarnation",
+          result,
+          resultDigest: reviewAgentResultDigest(result),
+        }),
+      ).toThrow();
+    } finally {
+      journal.close();
+    }
+    fresh ??= enqueueFresh();
+    expect(fresh).not.toBeNull();
+    expect(repositories.claimNextReviewJob()).toMatchObject({ id: fresh!.id, headSha: "3".repeat(40) });
+  } finally {
+    await controller.manager.stop();
+    socket.destroy();
+    await resident.close();
+    database.close();
+  }
+});
+
+test("selective unknown probe preserves another revision's live executor and does not replay the result spool", async () => {
+  const original = await runningAttempt();
+  const start = original.transports[0]!.messages.find((message) => message.type === "start");
+  if (start?.type !== "start") throw new Error("Missing descriptor");
+  await original.manager.stop();
+  const root = await mkdtemp(join(tmpdir(), "parang-mixed-terminal-"));
+  roots.push(root);
+  const capabilities = [...COMPUTE_REQUIRED_CAPABILITIES, "admission-fence-v1", "terminal-unknown-v1"];
+  let aborted = false;
+  let finish!: () => void;
+  const finished = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  let running = false;
+  const options = {
+    runtimeRoot: join(root, "agent"),
+    environmentId: "remote",
+    agentId: "agent",
+    agentIncarnation: "incarnation",
+    runtimeVersion: hello.runtimeVersion,
+    sdkVersion: hello.sdkVersion,
+    policyDigest,
+    runtimeDigest: start.descriptor.runtimeDigest,
+    presets: ["review-luna"],
+    capabilities,
+    laneLimit: 3,
+    execute: async ({ signal }: { signal: AbortSignal }) => {
+      running = true;
+      signal.addEventListener("abort", () => {
+        aborted = true;
+      });
+      await finished;
+      return { result, drainProof: { waitpidEchild: true as const, outputEof: true as const } };
+    },
+  };
+  const initial = new ResidentReviewAgent(options);
+  await initial.listen();
+  await initial.close();
+  const journalPath = join(options.runtimeRoot, "attempts.sqlite");
+  const journal = new ReviewAgentJournal(journalPath);
+  const receipt = {
+    attemptId: "attempt",
+    descriptorDigest: start.descriptorDigest,
+    environmentId: "remote",
+    agentId: "agent",
+    agentIncarnation: "incarnation",
+    evidence: "supervisor_drained" as const,
+  };
+  const retainedDescriptor = { ...start.descriptor, attemptId: "retained" };
+  const retainedDigest = reviewAttemptDescriptorDigest(retainedDescriptor);
+  journal.start(start.descriptor, 3, Date.now(), "agent");
+  journal.markDrained("attempt", start.descriptorDigest, { waitpidEchild: true, outputEof: true }, receipt);
+  journal.start(retainedDescriptor, 3, Date.now(), "agent");
+  journal.recordResult({
+    version: 1,
+    type: "result",
+    attemptId: "retained",
+    descriptorDigest: retainedDigest,
+    agentIncarnation: "incarnation",
+    result,
+    resultDigest: reviewAgentResultDigest(result),
+  });
+  journal.markDrained(
+    "retained",
+    retainedDigest,
+    { waitpidEchild: true, outputEof: true },
+    { ...receipt, attemptId: "retained", descriptorDigest: retainedDigest },
+  );
+  journal.close();
+  const resident = new ResidentReviewAgent({
+    ...options,
+    agentIncarnation: "restarted",
+    recoverDrainProof: () => receipt,
+  });
+  await resident.listen();
+  const socket = connect(resident.socketPath);
+  socket.on("error", () => {});
+  const decoder = new ReviewAgentFrameDecoder();
+  const emitted: ReviewAgentMessage[] = [];
+  let transport: TransportFixture | undefined;
+  socket.on("data", (bytes) => {
+    for (const frame of decoder.push(typeof bytes === "string" ? Buffer.from(bytes) : bytes)) {
+      emitted.push(frame);
+      if (frame.type !== "hello" && transport && !transport.ended) transport.emit(frame);
+    }
+  });
+  const send = (message: ReviewAgentMessage) => socket.write(encodeReviewAgentFrame(message));
+  const registry = new RegistryFixture();
+  registry.environment = {
+    ...registry.environment,
+    revision: 1,
+    connection: { host: "other-revision", entrypoint: "/opt/parang/bin/parang" },
+  };
+  let settled = false;
+  let bridging = false;
+  let acceptedReads = 0;
+  const controller = fixture({
+    registry,
+    hello: { ...hello, agentIncarnation: "restarted", capabilities },
+    options: {
+      reconnectBaseMs: 60_000,
+      reconnectMaxMs: 60_000,
+      isCheckingEnvironmentRequeue: (token) => token === "attempt" && !settled,
+      getCheckingEnvironmentRequeue: (token) =>
+        token === "attempt" && !settled ? { operationId: "op", jobId: "job", attempt: 1 } : null,
+      listCheckingEnvironmentRequeues: () =>
+        settled
+          ? []
+          : [
+              {
+                cursor: 1,
+                operationId: "op",
+                environmentId: "remote",
+                jobId: "job",
+                attempt: 1,
+                claimToken: "attempt",
+              },
+            ],
+      settleEnvironmentRequeue: (_id, _target, proof) => {
+        if (proof?.terminalUnknown) {
+          settled = true;
+          registry.recordReservationDrain("attempt", proof);
+        }
+        return {
+          id: "op",
+          environmentId: "remote",
+          environmentRevision: 2,
+          items: [
+            {
+              jobId: "job",
+              attempt: 1,
+              pullRequestNumber: 1,
+              state: settled ? "excluded" : "checking",
+              reason: settled ? "result_unknown" : null,
+            },
+          ],
+        };
+      },
+      readAcceptedResult: (token) => {
+        if (token === "retained") acceptedReads++;
+        return null;
+      },
+    },
+    onMessage: (message, connection) => {
+      if (bridging) {
+        transport = connection;
+        send(message);
+        return;
+      }
+      if (message.type === "reconcile") connection.emit({ version: 1, type: "reconcile_ack", attempts: [] });
+      if (message.type === "source_inventory")
+        connection.emit({
+          version: 1,
+          type: "source_inventory_ack",
+          attemptId: message.descriptor.attemptId,
+          descriptorDigest: message.descriptorDigest,
+          prerequisiteShas: [],
+          preparedSha256: "f".repeat(64),
+        });
+      if (message.type === "start")
+        connection.emit({
+          version: 1,
+          type: "start_ack",
+          attemptId: "sibling",
+          descriptorDigest: message.descriptorDigest,
+          state: "running",
+        });
+    },
+  });
+  const abort = new AbortController();
+  try {
+    await until(() => emitted.some((frame) => frame.type === "hello"));
+    await controller.manager.poll();
+    await until(() => registry.environment.status === "ready");
+    registry.reserve("sibling", "RESERVED", null, 1);
+    const source = await evidence();
+    const completion = controller.manager.execute({
+      ...computeInput({ ...source, attemptId: "sibling" }, abort.signal),
+      attemptId: "sibling",
+      agentIncarnation: "restarted",
+    });
+    void completion.catch(() => {});
+    await until(() => controller.transports[0]!.messages.some((message) => message.type === "start"));
+    const siblingStart = controller.transports[0]!.messages.find((message) => message.type === "start");
+    if (siblingStart?.type !== "start") throw new Error("Missing sibling start");
+    const sibling = siblingStart.descriptor;
+    const siblingDigest = siblingStart.descriptorDigest;
+    const identity = { attemptId: "sibling", descriptorDigest: siblingDigest };
+    await until(() => registry.reservations[0]?.state === "RUNNING");
+    send({ version: 1, type: "source_begin", ...identity, bytes: 3, sha256: sha256Hex("abc") });
+    send({
+      version: 1,
+      type: "source_chunk",
+      ...identity,
+      offset: 0,
+      dataBase64: Buffer.from("abc").toString("base64"),
+    });
+    send({ version: 1, type: "source_end", ...identity });
+    await until(() => emitted.some((frame) => frame.type === "source_ack" && frame.attemptId === "sibling"));
+    send({ version: 1, type: "start", descriptor: sibling, descriptorDigest: siblingDigest });
+    await until(() => running);
+    registry.environment = { ...registry.environment, ...environments, enabled: false };
+    registry.reserve("attempt", "RUNNING", start.descriptorDigest);
+    registry.reserve("retained", "RELEASED", retainedDigest);
+    bridging = true;
+    await controller.manager.poll();
+    await until(() => settled);
+    await until(() => acceptedReads > 0);
+    const frames = controller.transports.flatMap((t) => t.messages).filter((m) => m.type === "reconcile");
+    const full = frames.find(
+      (m) => m.type === "reconcile" && !m.terminalUnknown && m.attempts.some((entry) => entry.attemptId === "attempt"),
+    );
+    const probe = frames.find((m) => m.type === "reconcile" && m.terminalUnknown);
+    expect(full?.attempts.map((entry) => entry.attemptId)).toContain("sibling");
+    expect(full?.attempts.map((entry) => entry.attemptId)).toContain("attempt");
+    expect(probe?.attempts).toEqual([{ attemptId: "attempt", descriptorDigest: start.descriptorDigest }]);
+    expect(emitted.filter((frame) => frame.type === "result" && frame.attemptId === "retained")).toHaveLength(1);
+    expect(aborted).toBeFalse();
+    const verificationJournal = new ReviewAgentJournal(journalPath);
+    try {
+      expect(verificationJournal.get("sibling")?.state).toBe("running");
+      expect(verificationJournal.pendingResults().map((entry) => entry.attemptId)).toContain("retained");
+    } finally {
+      verificationJournal.close();
+    }
+    expect(registry.reservations.find((row) => row.claimToken === "sibling")?.state).toBe("RUNNING");
+    expect(registry.reservations.find((row) => row.claimToken === "attempt")?.state).toBe("RELEASED");
+    expect(
+      controller.transports
+        .flatMap((t) => t.messages)
+        .some(
+          (m) =>
+            (m.type === "cancel" && m.attemptId === "sibling") ||
+            ((m.type === "start" || m.type === "authorize") &&
+              (m.type === "start" ? m.descriptor.attemptId : m.attemptId) === "attempt"),
+        ),
+    ).toBeFalse();
+  } finally {
+    finish();
+    abort.abort();
+    await controller.manager.stop();
+    socket.destroy();
+    await resident.close();
+  }
+});
+
+test("unknown remote settlement requires the original terminal fence, not physical drain alone", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = seedControllerAttempt(database);
+    database.sqlite.exec("UPDATE compute_environments SET enabled=0 WHERE id='remote'");
+    const target = { jobId: "job", attempt: 1, pullRequestNumber: 1 };
+    repositories.beginEnvironmentRequeue("op", "remote", 2, [target]);
+    const proof = {
+      claimToken: "attempt",
+      jobId: "job",
+      attemptId: "attempt",
+      environmentId: "remote",
+      agentId: "agent",
+      agentIncarnation: "incarnation",
+      descriptorDigest,
+      evidence: "supervisor_drained" as const,
+      noResult: true,
+    };
+    for (const invalid of [
+      proof,
+      { ...proof, terminalUnknown: true, agentId: "replacement" },
+      { ...proof, terminalUnknown: true, agentIncarnation: "replacement" },
+      { ...proof, terminalUnknown: true, descriptorDigest: "f".repeat(64) },
+      { ...proof, terminalUnknown: true, noResult: false },
+    ]) {
+      expect(repositories.settleEnvironmentRequeue("op", target, invalid)?.items[0]?.state).toBe("checking");
+      expect(repositories.computeEnvironments.listReservations()[0]?.state).toBe("RUNNING");
+      expect(database.sqlite.query("SELECT * FROM remote_unknown_result_receipts_v1").all()).toEqual([]);
+    }
+  } finally {
+    database.close();
+  }
+});
 
 test("physical drain receipt exact replay is immutable and conflicting evidence cannot change occupancy", () => {
   const database = new ParangDatabase(":memory:");
@@ -791,6 +1454,581 @@ test.skipIf(process.platform !== "linux")(
     }
   },
 );
+
+test("live ready session reconciles operator stop after drained ACK without reconnect", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-live-operator-stop-"));
+  roots.push(root);
+  const capabilities = [...COMPUTE_REQUIRED_CAPABILITIES, "admission-fence-v1"];
+  const finish = Promise.withResolvers<void>();
+  let executions = 0;
+  let aborted = false;
+  const resident = new ResidentReviewAgent({
+    runtimeRoot: join(root, "agent"),
+    environmentId: "remote",
+    agentId: "agent",
+    agentIncarnation: "incarnation",
+    runtimeVersion: hello.runtimeVersion,
+    sdkVersion: hello.sdkVersion,
+    policyDigest,
+    runtimeDigest: computeRuntimeDigest(hello.runtimeVersion, hello.sdkVersion),
+    presets: ["review-luna"],
+    capabilities,
+    laneLimit: 3,
+    sourceInventory: async () => [],
+    prepareSource: async () => {},
+    execute: async ({ signal }) => {
+      executions++;
+      signal.addEventListener(
+        "abort",
+        () => {
+          aborted = true;
+        },
+        { once: true },
+      );
+      await finish.promise;
+      return { result: null, drainProof: { waitpidEchild: true, outputEof: true } };
+    },
+  });
+  await resident.listen();
+  const socket = connect(resident.socketPath);
+  socket.on("error", () => {});
+  const decoder = new ReviewAgentFrameDecoder();
+  const emitted: ReviewAgentMessage[] = [];
+  let transport: TransportFixture | undefined;
+  socket.on("data", (bytes) => {
+    for (const frame of decoder.push(typeof bytes === "string" ? Buffer.from(bytes) : bytes)) {
+      emitted.push(frame);
+      if (frame.type !== "hello" && transport && !transport.ended) transport.emit(frame);
+    }
+  });
+  const database = new ParangDatabase(":memory:");
+  const repositories = seedControllerAttempt(database, descriptorDigest, true, "agent", true);
+  const controller = fixture({
+    hello: { ...hello, capabilities },
+    options: {
+      ...controllerCallbacks(repositories),
+      livenessTimeoutMs: 60_000,
+      listCheckingEnvironmentRequeues: (limit, after) => repositories.listCheckingEnvironmentRequeues(limit, after),
+      isCheckingEnvironmentRequeue: (token) => repositories.isCheckingEnvironmentRequeue(token),
+      getCheckingEnvironmentRequeue: (token) => repositories.getCheckingEnvironmentRequeue(token),
+      settleEnvironmentRequeue: (id, item, proof, opts) => repositories.settleEnvironmentRequeue(id, item, proof, opts),
+    },
+    onMessage: (message, connection) => {
+      transport = connection;
+      socket.write(encodeReviewAgentFrame(message));
+    },
+  });
+  try {
+    await until(() => emitted.some((frame) => frame.type === "hello"));
+    await controller.manager.poll();
+    await until(() => repositories.computeEnvironments.get("remote")?.status === "ready");
+    expect(
+      repositories.computeEnvironments.reserve({
+        jobId: "job",
+        claimToken: "attempt",
+        environmentId: "remote",
+        configurationRevision: 2,
+      }),
+    ).toBeTrue();
+    const completion = controller.manager.execute(computeInput(await evidence()));
+    void completion.catch(() => {});
+    await until(() => executions === 1 && repositories.computeEnvironments.listReservations()[0]?.state === "RUNNING");
+    const start = controller.transports[0]!.messages.find((frame) => frame.type === "start");
+    if (start?.type !== "start") throw new Error("Missing live start");
+    const target = { jobId: "job", attempt: 1, pullRequestNumber: 1 };
+    database.sqlite.exec("UPDATE compute_environments SET enabled=0 WHERE id='remote'");
+    expect(repositories.beginEnvironmentRequeue("live-stop", "remote", 2, [target]).items[0]?.state).toBe("checking");
+    await controller.manager.poll();
+    await until(() => aborted);
+    expect(repositories.getEnvironmentRequeue("live-stop")?.items[0]?.state).toBe("checking");
+    expect(repositories.computeEnvironments.listReservations()[0]?.state).not.toBe("RELEASED");
+    expect(database.sqlite.query("SELECT * FROM compute_reservation_drains").all()).toEqual([]);
+    const priorReconciles = controller.transports[0]!.messages.filter((frame) => frame.type === "reconcile").length;
+    finish.resolve();
+    await until(() => emitted.some((frame) => frame.type === "cancel_ack" && frame.state === "drained"));
+    await until(() =>
+      (controller.manager as unknown as { awaitingDrainInventory: Set<string> }).awaitingDrainInventory.has("attempt"),
+    );
+    expect(repositories.getEnvironmentRequeue("live-stop")?.items[0]?.state).toBe("checking");
+    expect(repositories.computeEnvironments.listReservations()[0]?.state).not.toBe("RELEASED");
+    await controller.manager.poll();
+    await until(() => repositories.getEnvironmentRequeue("live-stop")?.items[0]?.state === "requeued");
+    const reconciles = controller.transports[0]!.messages.filter((frame) => frame.type === "reconcile");
+    expect(reconciles.length).toBeGreaterThan(priorReconciles);
+    expect(reconciles.at(-1)).toMatchObject({
+      attempts: [{ attemptId: "attempt", descriptorDigest: start.descriptorDigest }],
+    });
+    expect(
+      emitted.some(
+        (frame) =>
+          frame.type === "reconcile_ack" &&
+          frame.attempts.some(
+            (entry) =>
+              entry.attemptId === "attempt" &&
+              entry.descriptorDigest === start.descriptorDigest &&
+              entry.state === "drained" &&
+              entry.resultDigest === null &&
+              entry.admissionReceipt?.decision === "admitted" &&
+              entry.admissionReceipt.closedNoResult,
+          ),
+      ),
+    ).toBeTrue();
+    expect(repositories.computeEnvironments.listReservations()[0]?.state).toBe("RELEASED");
+    expect(database.sqlite.query("SELECT state,claim_token FROM review_jobs WHERE id='job'").get()).toEqual({
+      state: "QUEUED",
+      claim_token: null,
+    });
+    expect(executions).toBe(1);
+    expect(controller.connections).toHaveLength(1);
+    expect(controller.transports[0]!.ended).toBeFalse();
+  } finally {
+    finish.resolve();
+    await controller.manager.stop();
+    socket.destroy();
+    await resident.close();
+    database.close();
+  }
+});
+
+for (const disposition of [
+  "sealed",
+  "defer",
+  "shutdown",
+  "expiry",
+  "unaccepted-expiry",
+  "unaccepted-shutdown",
+] as const) {
+  test(`live remote result and drain after Stop: ${disposition}`, async () => {
+    const root = await mkdtemp(join(tmpdir(), "parang-live-operator-result-"));
+    roots.push(root);
+    const capabilities = [...COMPUTE_REQUIRED_CAPABILITIES, "admission-fence-v1"];
+    const finish = Promise.withResolvers<void>();
+    let executions = 0;
+    let aborted = false;
+    const resident = new ResidentReviewAgent({
+      runtimeRoot: join(root, "agent"),
+      environmentId: "remote",
+      agentId: "agent",
+      agentIncarnation: "incarnation",
+      runtimeVersion: hello.runtimeVersion,
+      sdkVersion: hello.sdkVersion,
+      policyDigest,
+      runtimeDigest: computeRuntimeDigest(hello.runtimeVersion, hello.sdkVersion),
+      presets: ["review-luna"],
+      capabilities,
+      laneLimit: 3,
+      sourceInventory: async () => [],
+      prepareSource: async () => {},
+      execute: async ({ signal }) => {
+        executions++;
+        signal.addEventListener(
+          "abort",
+          () => {
+            aborted = true;
+          },
+          { once: true },
+        );
+        await finish.promise;
+        return { result, drainProof: { waitpidEchild: true, outputEof: true } };
+      },
+    });
+    await resident.listen();
+    const socket = connect(resident.socketPath);
+    socket.on("error", () => {});
+    const decoder = new ReviewAgentFrameDecoder();
+    const emitted: ReviewAgentMessage[] = [];
+    let transport: TransportFixture | undefined;
+    let heldDrain: ReviewAgentMessage | undefined;
+    socket.on("data", (bytes) => {
+      for (const frame of decoder.push(typeof bytes === "string" ? Buffer.from(bytes) : bytes)) {
+        emitted.push(frame);
+        if (frame.type === "cancel_ack" && frame.state === "drained") heldDrain = frame;
+        else if (frame.type !== "hello" && transport && !transport.ended) transport.emit(frame);
+      }
+    });
+    const database = new ParangDatabase(":memory:");
+    const repositories = seedControllerAttempt(database, descriptorDigest, true, "agent", true);
+    database.sqlite.exec("UPDATE repositories SET github_host='github.com' WHERE id='repo'");
+    const description = createDescriptionObservationV1({ title: "Review", body: "Result before stop" });
+    const snapshot = {
+      repositoryId: "repo",
+      pullRequestNumber: 1,
+      headSha: "1".repeat(40),
+      baseSha: "2".repeat(40),
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+      projection: description.projection,
+    };
+    repositories.insertOrGetReviewDescriptionSnapshot(snapshot);
+    const epoch = "f".repeat(64);
+    database.sqlite
+      .query(
+        `UPDATE review_jobs SET evidence_epoch=?,policy_digest=?,observed_description_digest=?,projection_digest=? WHERE id='job'`,
+      )
+      .run(epoch, policyDigest, snapshot.observedDescriptionDigest, snapshot.projectionDigest);
+    database.sqlite.query("UPDATE review_runs SET evidence_epoch=? WHERE id='attempt'").run(epoch);
+    const identity = {
+      channel: "review" as const,
+      repositoryId: "repo",
+      pullRequestNumber: 1,
+      headSha: snapshot.headSha,
+      baseSha: snapshot.baseSha,
+      reviewConfigId: "c".repeat(64),
+      policyDigest,
+      observedDescriptionDigest: snapshot.observedDescriptionDigest,
+      projectionDigest: snapshot.projectionDigest,
+      evidenceEpoch: epoch,
+      verdict: "APPROVED" as const,
+      descriptionSnapshotKey: makeDescriptionSnapshotKey(snapshot),
+    };
+    const controller = fixture({
+      hello: { ...hello, capabilities },
+      options: {
+        ...controllerCallbacks(repositories),
+        livenessTimeoutMs: 60_000,
+        listCheckingEnvironmentRequeues: (limit, after) => repositories.listCheckingEnvironmentRequeues(limit, after),
+        isCheckingEnvironmentRequeue: (token) => repositories.isCheckingEnvironmentRequeue(token),
+        getCheckingEnvironmentRequeue: (token) => repositories.getCheckingEnvironmentRequeue(token),
+        recordEnvironmentRequeueResult: (receipt) => repositories.recordEnvironmentRequeueResult(receipt),
+        settleEnvironmentRequeue: (id, item, proof, opts) =>
+          repositories.settleEnvironmentRequeue(id, item, proof, opts),
+      },
+      onMessage: (message, connection) => {
+        transport = connection;
+        socket.write(encodeReviewAgentFrame(message));
+      },
+    });
+    try {
+      await until(() => emitted.some((frame) => frame.type === "hello"));
+      await controller.manager.poll();
+      await until(() => repositories.computeEnvironments.get("remote")?.status === "ready");
+      expect(
+        repositories.computeEnvironments.reserve({
+          jobId: "job",
+          claimToken: "attempt",
+          environmentId: "remote",
+          configurationRevision: 2,
+        }),
+      ).toBeTrue();
+      const completion = controller.manager.execute(computeInput(await evidence()));
+      await until(
+        () => executions === 1 && repositories.computeEnvironments.listReservations()[0]?.state === "RUNNING",
+      );
+      const target = { jobId: "job", attempt: 1, pullRequestNumber: 1 };
+      database.sqlite.exec("UPDATE compute_environments SET enabled=0 WHERE id='remote'");
+      expect(repositories.beginEnvironmentRequeue("live-result", "remote", 2, [target]).items[0]?.state).toBe(
+        "checking",
+      );
+      await controller.manager.poll();
+      await until(() => aborted);
+      finish.resolve();
+      const outcome = await completion;
+      if (outcome.kind !== "analysis_completed") throw new Error("Expected live analysis result");
+      await until(() => heldDrain !== undefined);
+      const materialize = () => {
+        const body = `Accepted review\n${publicationMarkerV2(identity)}`;
+        return repositories.materializePublicationIntentV2({
+          ...identity,
+          body,
+          publisherHost: "github.com",
+          publisherUserId: "101",
+          publisherLogin: "reviewer",
+          nativeAuthority: {
+            jobId: "job",
+            jobClaimToken: "attempt",
+            sourceSnapshotDigest: "2".repeat(64),
+            acceptedSynthesisDigest: "3".repeat(64),
+            bodyDigest: publicationBodyDigestV2(body),
+          },
+        });
+      };
+      if (disposition !== "sealed") {
+        // The validator can be interrupted either before sealing or between
+        // materialization and the separate compute-acceptance transaction.
+        if (disposition.startsWith("unaccepted-")) materialize();
+        transport!.emit(heldDrain!);
+        await until(() =>
+          (controller.manager as unknown as { awaitingDrainInventory: Set<string> }).awaitingDrainInventory.has(
+            "attempt",
+          ),
+        );
+        await controller.manager.poll();
+        await until(() => repositories.getEnvironmentRequeue("live-result")?.items[0]?.state === "excluded");
+        expect(repositories.computeEnvironments.listReservations()[0]?.state).toBe("RELEASED");
+        if (disposition === "defer") {
+          expect(
+            repositories.deferReviewJob("job", "attempt", {
+              kind: "runtime_failure",
+              code: "github_rate_limited",
+              detail: { phase: "controller" },
+              retry: "defer",
+              phase: "controller",
+            }),
+          ).toBeTrue();
+        } else if (disposition.endsWith("shutdown")) {
+          expect(repositories.requeueInterruptedReviewJob("job", "attempt", { reason: "shutdown" })).toBeTrue();
+        } else {
+          database.sqlite
+            .query("UPDATE review_jobs SET lease_expires_at=? WHERE id='job'")
+            .run(new Date(0).toISOString());
+          repositories.reconcileExpiredLeases();
+        }
+        expect(
+          database.sqlite.query("SELECT state,claim_token,completion_code FROM review_jobs WHERE id='job'").get(),
+        ).toEqual({ state: "CANCELLED", claim_token: null, completion_code: "operator_result_not_replayed" });
+        expect(database.sqlite.query("SELECT state,outcome_code FROM review_runs WHERE id='attempt'").get()).toEqual({
+          state: "CANCELLED",
+          outcome_code: "operator_result_not_replayed",
+        });
+        expect(database.sqlite.query("SELECT count(*) AS count FROM review_runs WHERE job_id='job'").get()).toEqual({
+          count: 1,
+        });
+        expect(executions).toBe(1);
+        return;
+      }
+      const seal = materialize();
+      expect(
+        repositories.acceptComputeResult({
+          claimToken: "attempt",
+          environmentId: outcome.delivery.environmentId,
+          agentIncarnation: outcome.delivery.agentIncarnation,
+          descriptorDigest: outcome.delivery.descriptorDigest,
+          resultDigest: outcome.delivery.resultDigest,
+          sealIdentityDigest: seal.identityDigest,
+        }),
+      ).toBeTrue();
+      await controller.manager.acknowledge(outcome.delivery);
+      expect(repositories.getEnvironmentRequeue("live-result")?.items[0]?.state).toBe("checking");
+      expect(repositories.computeEnvironments.listReservations()[0]?.state).not.toBe("RELEASED");
+      expect(database.sqlite.query("SELECT * FROM compute_reservation_drains").all()).toEqual([]);
+      const priorReconciles = controller.transports[0]!.messages.filter((frame) => frame.type === "reconcile").length;
+      transport!.emit(heldDrain!);
+      await until(() =>
+        (controller.manager as unknown as { awaitingDrainInventory: Set<string> }).awaitingDrainInventory.has(
+          "attempt",
+        ),
+      );
+      expect(repositories.computeEnvironments.listReservations()[0]?.state).not.toBe("RELEASED");
+      await controller.manager.poll();
+      await until(() => repositories.getEnvironmentRequeue("live-result")?.items[0]?.state === "excluded");
+      expect(repositories.computeEnvironments.listReservations()[0]?.state).toBe("RELEASED");
+      const reconciles = controller.transports[0]!.messages.filter((frame) => frame.type === "reconcile");
+      expect(reconciles.length).toBeGreaterThan(priorReconciles);
+      expect(reconciles.at(-1)).toMatchObject({
+        attempts: [{ attemptId: "attempt", descriptorDigest: outcome.delivery.descriptorDigest }],
+      });
+      expect(
+        emitted.some(
+          (frame) =>
+            frame.type === "reconcile_ack" &&
+            frame.attempts.some(
+              (entry) =>
+                entry.attemptId === "attempt" &&
+                entry.state === "drained" &&
+                entry.resultDigest === outcome.delivery.resultDigest &&
+                entry.drainReceipt?.evidence === "supervisor_drained",
+            ),
+        ),
+      ).toBeTrue();
+      expect(database.sqlite.query("SELECT count(*) AS count FROM review_publication_intents").get()).toEqual({
+        count: 1,
+      });
+      expect(emitted.filter((frame) => frame.type === "result" && frame.attemptId === "attempt")).toHaveLength(1);
+      expect(executions).toBe(1);
+      expect(controller.connections).toHaveLength(1);
+      expect(controller.transports[0]!.ended).toBeFalse();
+    } finally {
+      finish.resolve();
+      await controller.manager.stop();
+      socket.destroy();
+      await resident.close();
+      database.close();
+    }
+  });
+}
+
+for (const provenance of [
+  "operator",
+  "legacy",
+  "legacy after resident restart",
+  "queued before Stop delivery",
+  "native preparation before Stop delivery",
+] as const) {
+  test.skipIf(process.platform !== "linux")(
+    `operator unknown fence reconnect checks provenance: ${provenance}`,
+    async () => {
+      const { acquireNativeFileLock } = await import("../src/runtime/native-child-process.js");
+      const { createAgentReviewExecutor } = await import("../src/runtime/agent-review-execution.js");
+      const prepared = provenance === "native preparation before Stop delivery";
+      const queued = provenance === "queued before Stop delivery" || prepared;
+      const original = queued ? await runningAttempt({}, false) : undefined;
+      const start = original?.transports[0]?.messages.find((frame) => frame.type === "start");
+      await original?.manager.stop();
+      if (queued && !start) throw new Error("Expected preparation descriptor");
+      const descriptorDigest = start?.descriptorDigest ?? "b".repeat(64);
+      const root = await mkdtemp(join(tmpdir(), "parang-operator-unknown-"));
+      roots.push(root);
+      const path = join(root, "controller.sqlite");
+      let database = new ParangDatabase(path);
+      let repositories = seedControllerAttempt(database, descriptorDigest, false);
+      database.sqlite.exec("UPDATE compute_environments SET enabled=0 WHERE id='remote'");
+      const target = { jobId: "job", attempt: 1, pullRequestNumber: 1 };
+      expect(repositories.beginEnvironmentRequeue("op", "remote", 2, [target]).items[0]?.state).toBe("checking");
+      const capabilities = [...COMPUTE_REQUIRED_CAPABILITIES, "admission-fence-v1", "operator-unknown-fence-v1"];
+      let resident = new ResidentReviewAgent({
+        runtimeRoot: join(root, "agent"),
+        environmentId: "remote",
+        agentId: "agent",
+        agentIncarnation: "incarnation",
+        runtimeVersion: hello.runtimeVersion,
+        sdkVersion: hello.sdkVersion,
+        policyDigest,
+        runtimeDigest: "e".repeat(64),
+        presets: ["review-luna"],
+        capabilities,
+        laneLimit: 3,
+        execute: async () => {
+          throw new Error("Must never execute");
+        },
+      });
+      await resident.listen();
+      const lock = await acquireNativeFileLock(join(root, "native.lock"), 0);
+      const executorOptions = {
+        runtimeRoot: resident.options.runtimeRoot,
+        agentId: "agent",
+        agentDir: join(root, "provider"),
+        lockFd: lock.fd,
+      };
+      let backend = createAgentReviewExecutor(executorOptions);
+      Object.assign(resident.options, backend);
+      if (provenance !== "operator") {
+        const identity = {
+          attemptId: "attempt",
+          descriptorDigest,
+          environmentId: "remote",
+          agentId: "agent",
+          agentIncarnation: "incarnation",
+        };
+        const journal = new ReviewAgentJournal(join(resident.options.runtimeRoot, "attempts.sqlite"));
+        try {
+          if (start) {
+            journal.prepare(start.descriptor, 3, "agent");
+            if (prepared) {
+              journal.enterPreparation("attempt", descriptorDigest, "agent");
+              const bundle = join(root, "invalid.bundle");
+              await Bun.write(bundle, "invalid source");
+              await expect(
+                backend.prepareSource(start.descriptor, bundle, new AbortController().signal),
+              ).rejects.toThrow();
+              expect(backend.recoverDrainProof(journal.get("attempt")!)?.evidence).toBe("supervisor_drained");
+            }
+          } else expect(journal.cancelUnknown(identity, () => backend.cancelUnknown(identity))).not.toBeNull();
+        } finally {
+          journal.close();
+        }
+        if (provenance === "legacy after resident restart" || queued) {
+          await resident.close();
+          backend.close();
+          backend = createAgentReviewExecutor(executorOptions);
+          resident = new ResidentReviewAgent({ ...resident.options, ...backend, agentIncarnation: "restarted" });
+          await resident.listen();
+        }
+      }
+      const socket = connect(resident.socketPath);
+      socket.on("error", () => {});
+      const decoder = new ReviewAgentFrameDecoder();
+      const emitted: ReviewAgentMessage[] = [];
+      let transport: TransportFixture | undefined;
+      socket.on("data", (bytes) => {
+        for (const frame of decoder.push(typeof bytes === "string" ? Buffer.from(bytes) : bytes)) {
+          emitted.push(frame);
+          if (frame.type !== "hello" && transport && !transport.ended) transport.emit(frame);
+        }
+      });
+      const create = () =>
+        fixture({
+          hello: { ...hello, capabilities, agentIncarnation: resident.options.agentIncarnation },
+          options: {
+            ...controllerCallbacks(repositories),
+            listCheckingEnvironmentRequeues: (limit, after) =>
+              repositories.listCheckingEnvironmentRequeues(limit, after),
+            isCheckingEnvironmentRequeue: (token) => repositories.isCheckingEnvironmentRequeue(token),
+            getCheckingEnvironmentRequeue: (token) => repositories.getCheckingEnvironmentRequeue(token),
+            settleEnvironmentRequeue: (id, item, proof, options) =>
+              repositories.settleEnvironmentRequeue(id, item, proof, options),
+          },
+          onMessage: (message, connection) => {
+            transport = connection;
+            socket.write(encodeReviewAgentFrame(message));
+          },
+        });
+      let controller: ReturnType<typeof create> | undefined;
+      try {
+        await until(() => emitted.some((frame) => frame.type === "hello"));
+        controller = create();
+        await controller.manager.poll();
+        await until(() => emitted.some((frame) => frame.type === (prepared ? "reconcile_ack" : "cancel_unknown_ack")));
+        if (queued) {
+          await controller.manager.poll();
+          await until(() => emitted.some((frame) => frame.type === "cancel_ack"));
+          expect(controller.transports[0]!.messages).toContainEqual(
+            expect.objectContaining({
+              type: "cancel",
+              attemptId: "attempt",
+              descriptorDigest,
+              reason: "operator_requeue",
+            }),
+          );
+        }
+        const unknownProbe = controller.transports[0]!.messages.find(
+          (frame) => frame.type === "operator_cancel_unknown",
+        );
+        if (prepared) expect(unknownProbe).toBeUndefined();
+        else
+          expect(unknownProbe).toMatchObject({
+            attemptId: "attempt",
+            descriptorDigest,
+            agentIncarnation: "incarnation",
+            agentId: "agent",
+            environmentId: "remote",
+          });
+        expect(repositories.getEnvironmentRequeue("op")?.items[0]?.state).toBe("checking");
+        await controller.manager.stop();
+        database.close();
+        database = new ParangDatabase(path);
+        repositories = new Repositories(database);
+        controller = create();
+        await controller.manager.poll();
+        await until(() => repositories.getEnvironmentRequeue("op")?.items[0]?.state === "requeued");
+        expect(
+          database.sqlite.query("SELECT state FROM compute_environment_reservations WHERE claim_token='attempt'").get(),
+        ).toEqual({ state: "RELEASED" });
+        expect(database.sqlite.query("SELECT state FROM review_runs WHERE job_id='job'").all()).toEqual([
+          { state: "CANCELLED" },
+        ]);
+        expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id='job'").get()).toEqual({
+          state: "QUEUED",
+        });
+        expect(
+          emitted.some(
+            (frame) =>
+              frame.type === "reconcile_ack" &&
+              frame.attempts.some(
+                (entry) => entry.admissionReceipt?.decision === "never_admit" && entry.admissionReceipt.closedNoResult,
+              ),
+          ),
+        ).toBeTrue();
+      } finally {
+        await controller?.manager.stop();
+        socket.destroy();
+        await resident.close();
+        backend.close();
+        lock();
+        database.close();
+      }
+    },
+  );
+}
 
 test.each([
   "proof",
@@ -1812,6 +3050,25 @@ test("preset reload withdraws old-only capacity without detaching running attemp
   await f.manager.poll();
   await until(() => f.transports.length === 2);
   await until(() => f.registry.environment.status === "ready");
+});
+
+test("same-version resident without operator cancellation cannot reconcile or receive work", async () => {
+  const f = fixture({
+    hello: {
+      ...hello,
+      capabilities: [
+        ...hello.capabilities.filter((capability) => capability !== "operator-requeue-v1"),
+        "admission-fence-v1",
+      ],
+    },
+  });
+  await f.manager.poll();
+  await until(() => ["ready", "blocked"].includes(f.registry.environment.status));
+  expect(f.registry.environment.status).toBe("blocked");
+  expect(f.registry.environment.onlineLanes).toBe(0);
+  expect(
+    f.transports[0]!.messages.some((message) => message.type === "reconcile" || message.type === "start"),
+  ).toBeFalse();
 });
 
 for (const mismatch of ["policy", "preset"] as const) {
@@ -5966,4 +7223,379 @@ test("bounded channel reserves control priority over queued source bytes", async
   expect(writes.slice(0, 3)).toEqual(["source_chunk", "cancel", "source_chunk"]);
   expect((await Promise.all(overflow)).includes("bounded")).toBe(true);
   await channel.close();
+});
+
+test("operator requeue does not settle unknown native drain without journal admission proof", async () => {
+  const registry = new RegistryFixture();
+  registry.environment = { ...registry.environment, enabled: false };
+  registry.reserve("attempt", "RUNNING", descriptorDigest);
+  const target = {
+    cursor: 1,
+    operationId: "operation",
+    environmentId: "remote",
+    jobId: "job",
+    attempt: 1,
+    claimToken: "attempt",
+  };
+  let physicalProofCalls = 0;
+  const f = fixture({
+    registry,
+    hello: { ...hello, capabilities: [...hello.capabilities, "admission-fence-v1"] },
+    options: {
+      listCheckingEnvironmentRequeues: () => [target],
+      isCheckingEnvironmentRequeue: () => true,
+      settleEnvironmentRequeue: (_id, _target, proof) => {
+        if (proof) physicalProofCalls++;
+        return {
+          id: "operation",
+          environmentId: "remote",
+          environmentRevision: 2,
+          items: [{ jobId: "job", attempt: 1, pullRequestNumber: 1, state: "checking", reason: null }],
+        };
+      },
+    },
+    onMessage: (message, transport) => {
+      if (message.type === "reconcile")
+        transport.emit({
+          version: 1,
+          type: "reconcile_ack",
+          attempts: message.attempts.map((identity) => ({
+            ...identity,
+            state: "drained",
+            resultDigest: null,
+            drainReceipt: {
+              ...identity,
+              environmentId: "remote",
+              agentId: "agent",
+              agentIncarnation: "incarnation",
+              evidence: "not_started",
+            },
+          })),
+        });
+    },
+  });
+  await f.manager.poll();
+  await until(() => f.transports[0]?.messages.some((message) => message.type === "reconcile") === true);
+  await Bun.sleep(20);
+  expect(physicalProofCalls).toBe(0);
+  expect(registry.reservations[0]?.state).toBe("RUNNING");
+});
+
+for (const upgraded of [false, true]) {
+  test(`never-admit operator closure requires upgraded provenance capability: ${upgraded}`, async () => {
+    const registry = new RegistryFixture();
+    registry.environment = { ...registry.environment, enabled: false };
+    registry.reserve("attempt", "RUNNING", descriptorDigest);
+    const target = {
+      cursor: 1,
+      operationId: "operation",
+      environmentId: "remote",
+      jobId: "job",
+      attempt: 1,
+      claimToken: "attempt",
+    };
+    let proofSeen = false;
+    const f = fixture({
+      registry,
+      hello: {
+        ...hello,
+        capabilities: [...hello.capabilities, "admission-fence-v1", ...(upgraded ? ["operator-unknown-fence-v1"] : [])],
+      },
+      options: {
+        listCheckingEnvironmentRequeues: () => [target],
+        isCheckingEnvironmentRequeue: () => true,
+        settleEnvironmentRequeue: (_id, _target, proof) => {
+          proofSeen ||= proof !== undefined;
+          return {
+            id: "operation",
+            environmentId: "remote",
+            environmentRevision: 2,
+            items: [{ jobId: "job", attempt: 1, pullRequestNumber: 1, state: "checking", reason: null }],
+          };
+        },
+      },
+      onMessage: (message, transport) => {
+        if (message.type === "reconcile")
+          transport.emit({
+            version: 1,
+            type: "reconcile_ack",
+            attempts: message.attempts.map((identity) => {
+              const owner = { ...identity, environmentId: "remote", agentId: "agent", agentIncarnation: "incarnation" };
+              return {
+                ...identity,
+                state: "drained",
+                resultDigest: null,
+                drainReceipt: { ...owner, evidence: "supervisor_drained" },
+                admissionReceipt: { ...owner, decision: "never_admit", closedNoResult: true },
+              };
+            }),
+          });
+      },
+    });
+    await f.manager.poll();
+    await until(() => f.transports[0]?.messages.some((message) => message.type === "reconcile") === true);
+    if (upgraded) await until(() => proofSeen);
+    else await Bun.sleep(30);
+    expect(proofSeen).toBe(upgraded);
+  });
+}
+
+test.each([
+  "supervisor_drained",
+  "not_started",
+] as const)("operator requeue explicitly cancels and waits for original closed-no-result %s journal evidence", async (evidence) => {
+  const registry = new RegistryFixture();
+  registry.environment = { ...registry.environment, enabled: false };
+  registry.reserve("attempt", "RUNNING", descriptorDigest);
+  let settled = false;
+  let closed = false;
+  let cancellations = 0;
+  const target = {
+    cursor: 1,
+    operationId: "operation",
+    environmentId: "remote",
+    jobId: "job",
+    attempt: 1,
+    claimToken: "attempt",
+  };
+  const operation = () => ({
+    id: "operation",
+    environmentId: "remote",
+    environmentRevision: 2,
+    items: [
+      {
+        jobId: "job",
+        attempt: 1,
+        pullRequestNumber: 1,
+        state: settled ? ("requeued" as const) : ("checking" as const),
+        reason: null,
+      },
+    ],
+  });
+  const f = fixture({
+    registry,
+    hello: { ...hello, capabilities: [...hello.capabilities, "admission-fence-v1"] },
+    options: {
+      listCheckingEnvironmentRequeues: () => (settled ? [] : [target]),
+      isCheckingEnvironmentRequeue: () => !settled,
+      settleEnvironmentRequeue: (_id, _target, proof) => {
+        if (proof?.admissionReceipt?.closedNoResult) settled = true;
+        return operation();
+      },
+      cancelUnrestoredAttempt: () => {
+        throw new Error("must not discard original claim");
+      },
+      livenessTimeoutMs: 200,
+    },
+    onMessage: (message, transport) => {
+      if (message.type === "cancel") cancellations++;
+      if (message.type === "reconcile")
+        transport.emit({
+          version: 1,
+          type: "reconcile_ack",
+          attempts: message.attempts.map((item) => ({
+            ...item,
+            state: "drained",
+            resultDigest: null,
+            drainReceipt: {
+              ...item,
+              environmentId: "remote",
+              agentId: "agent",
+              agentIncarnation: "incarnation",
+              evidence,
+            },
+            admissionReceipt: {
+              ...item,
+              environmentId: "remote",
+              agentId: "agent",
+              agentIncarnation: "incarnation",
+              decision: "admitted",
+              closedNoResult: closed,
+            },
+          })),
+        });
+    },
+  });
+  await f.manager.poll();
+  await until(() => f.transports[0]?.messages.some((message) => message.type === "reconcile") === true);
+  await f.manager.poll();
+  expect(cancellations).toBeGreaterThan(0);
+  expect(settled).toBe(false);
+  expect(registry.reservations[0]?.state).toBe("RUNNING");
+  closed = true;
+  await Bun.sleep(120);
+  await f.manager.poll();
+  await until(() => settled);
+});
+
+for (const agentId of ["agent", "replacement"] as const) {
+  test(`requeue result replay trusts only original stable agent: ${agentId}`, async () => {
+    const registry = new RegistryFixture();
+    registry.environment = { ...registry.environment, enabled: false };
+    registry.reserve("attempt", "RUNNING", descriptorDigest);
+    let results = 0;
+    let proof = false;
+    const f = fixture({
+      registry,
+      hello: {
+        ...hello,
+        agentId,
+        agentIncarnation: "restarted",
+        capabilities: [...hello.capabilities, "admission-fence-v1"],
+      },
+      options: {
+        listCheckingEnvironmentRequeues: () => [],
+        isCheckingEnvironmentRequeue: () => true,
+        getCheckingEnvironmentRequeue: () => ({ operationId: "op", jobId: "job", attempt: 1 }),
+        recordEnvironmentRequeueResult: () => {
+          results++;
+          return true;
+        },
+        settleEnvironmentRequeue: (_id, _target, evidence) => {
+          proof ||= evidence?.noResult === false;
+          return null;
+        },
+      },
+      onMessage: (message, transport) => {
+        if (message.type === "reconcile")
+          transport.emit({
+            version: 1,
+            type: "reconcile_ack",
+            attempts: message.attempts.map((item) => ({
+              ...item,
+              state: "drained",
+              resultDigest: reviewAgentResultDigest(result),
+              drainReceipt: {
+                ...item,
+                environmentId: "remote",
+                agentId: "agent",
+                agentIncarnation: "incarnation",
+                evidence: "supervisor_drained",
+              },
+            })),
+          });
+      },
+    });
+    await f.manager.poll();
+    await until(() =>
+      f.registry.observations.some((entry) => entry.status === "ready" || entry.status === "reconciling"),
+    );
+    await Bun.sleep(20);
+    expect(results > 0).toBe(agentId === "agent");
+    expect(proof).toBe(agentId === "agent");
+  });
+}
+
+test("incompatible resident cannot reconcile a checking attempt or manufacture termination proof", async () => {
+  const registry = new RegistryFixture();
+  registry.environment = { ...registry.environment, enabled: false };
+  registry.reserve("attempt", "RUNNING", descriptorDigest);
+  const target = {
+    cursor: 1,
+    operationId: "operation",
+    environmentId: "remote",
+    jobId: "job",
+    attempt: 1,
+    claimToken: "attempt",
+  };
+  let proof = false;
+  const f = fixture({
+    registry,
+    hello: {
+      ...hello,
+      capabilities: [...hello.capabilities.filter((value) => value !== "operator-requeue-v1"), "admission-fence-v1"],
+    },
+    options: {
+      listCheckingEnvironmentRequeues: () => [target],
+      isCheckingEnvironmentRequeue: () => true,
+      settleEnvironmentRequeue: (_id, _target, evidence) => {
+        proof ||= evidence !== undefined;
+        return {
+          id: "operation",
+          environmentId: "remote",
+          environmentRevision: 2,
+          items: [{ jobId: "job", attempt: 1, pullRequestNumber: 1, state: "checking", reason: null }],
+        };
+      },
+    },
+  });
+  await f.manager.poll();
+  await until(() => f.transports[0]?.ended === true);
+  expect(f.transports[0]!.messages).toEqual([]);
+  expect(registry.reservations[0]!.state).not.toBe("RELEASED");
+  expect(proof).toBe(false);
+});
+
+test("checking Stop cancels rather than renewing a live validator on heartbeat", async () => {
+  let checking = false;
+  const f = await runningAttempt({ isCheckingEnvironmentRequeue: () => checking });
+  checking = true;
+  const reservation = f.registry.reservations[0]!;
+  f.transports[0]!.emit({
+    version: 1,
+    type: "heartbeat",
+    attemptId: reservation.claimToken,
+    descriptorDigest: reservation.descriptorDigest!,
+    agentIncarnation: "incarnation",
+    supervisorSequence: 1,
+    authorizationRemainingMs: 1000,
+  });
+  await until(() =>
+    f.transports[0]!.messages.some((message) => message.type === "cancel" && message.reason === "operator_requeue"),
+  );
+  expect(f.heartbeats).not.toContain(reservation.claimToken);
+  expect(f.transports[0]!.messages.some((message) => message.type === "authorize")).toBeFalse();
+  f.abort.abort();
+  await f.completion.catch(() => {});
+});
+
+test("admitted no-result closure requires exact durable original drain and fences late results", async () => {
+  const f = await runningAttempt();
+  const start = f.transports[0]!.messages.find((message) => message.type === "start");
+  if (start?.type !== "start") throw new Error("missing descriptor");
+  const root = await mkdtemp(join(tmpdir(), "parang-requeue-journal-"));
+  roots.push(root);
+  await chmod(root, 0o700);
+  const journal = new ReviewAgentJournal(join(root, "journal.sqlite"));
+  const id = start.descriptor.attemptId;
+  const digest = start.descriptorDigest;
+  try {
+    journal.start(start.descriptor, 3, Date.now(), "agent");
+    journal.requestOperatorRequeue(id, digest, "agent");
+    expect(
+      journal.reconcile([{ attemptId: id, descriptorDigest: digest }]).attempts[0]?.admissionReceipt?.closedNoResult,
+    ).toBe(false);
+    journal.markDrained(
+      id,
+      digest,
+      { waitpidEchild: true, outputEof: true },
+      {
+        attemptId: id,
+        descriptorDigest: digest,
+        environmentId: "remote",
+        agentId: "agent",
+        agentIncarnation: "incarnation",
+        evidence: "supervisor_drained",
+      },
+      true,
+    );
+    const snapshot = journal.reconcile([{ attemptId: id, descriptorDigest: digest }]);
+    expect(snapshot.attempts[0]?.admissionReceipt?.closedNoResult).toBe(true);
+    expect(() => encodeReviewAgentFrame(snapshot)).not.toThrow();
+    expect(() =>
+      journal.recordResult({
+        version: 1,
+        type: "result",
+        attemptId: id,
+        descriptorDigest: digest,
+        agentIncarnation: "incarnation",
+        result,
+        resultDigest: reviewAgentResultDigest(result),
+      }),
+    ).toThrow();
+  } finally {
+    journal.close();
+    f.abort.abort();
+    await f.completion.catch(() => {});
+  }
 });

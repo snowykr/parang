@@ -21,6 +21,10 @@ export interface CiCheckFailure {
   readonly link?: string;
 }
 export interface CiObservation {
+  /** Conservative time before the authenticated CI read; display freshness only. */
+  readonly displayCiObservedAt?: string;
+  /** Display only: covers the unchanged-failure backoff and a delayed refresh. */
+  readonly displayCiLifetimeMs?: number;
   /** PR-wide CI row captured before refresh; undefined is direct input, null is no row. */
   readonly ciSnapshotCursor?: string | null;
   /** A fresh exact-target authenticated display read was handled, not proof of a durable write. */
@@ -277,6 +281,6 @@ export function processCiObservation(
       ? { endedPullRequest: observation.endedPullRequest }
       : {}),
   });
-  if (!result.stale) persistWaitingMergeability(repositories, observation);
+  if (!result.stale && !result.paused) persistWaitingMergeability(repositories, observation);
   return { job: result.job };
 }

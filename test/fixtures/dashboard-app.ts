@@ -63,8 +63,14 @@ class FormDataStub {
   }
 }
 
-export async function createDashboardApp(): Promise<DashboardApp> {
-  const preview = createDashboardPreview();
+export async function createDashboardApp(
+  storageOverride?: Pick<Storage, "getItem" | "setItem" | "removeItem">,
+  preview = createDashboardPreview(),
+  locks: {
+    request: (name: string, options: { mode: "exclusive" }, callback: () => unknown) => Promise<unknown>;
+  } | null = { request: async (_name, _options, callback) => callback() },
+  initialHook?: DashboardApp["hooks"][number],
+): Promise<DashboardApp> {
   const response = await preview.handler(
     new Request("http://localhost/dashboard", { headers: { authorization: preview.auth } }),
   );
@@ -116,6 +122,15 @@ export async function createDashboardApp(): Promise<DashboardApp> {
   proto.getBoundingClientRect = () => ({ width: 100, height: 20, top: 0, left: 0, right: 100, bottom: 20, x: 0, y: 0 });
   proto.scrollIntoView = () => {};
   (document.documentElement as HTMLElement).scrollIntoView = () => {};
+  Object.defineProperty(window.HTMLInputElement.prototype, "required", {
+    configurable: true,
+    get(this: HTMLInputElement) {
+      return this.hasAttribute("required");
+    },
+    set(this: HTMLInputElement, value: boolean) {
+      this.toggleAttribute("required", value);
+    },
+  });
   Object.defineProperty(window.HTMLInputElement.prototype, "valueAsNumber", {
     configurable: true,
     get(this: HTMLInputElement) {
@@ -160,7 +175,7 @@ export async function createDashboardApp(): Promise<DashboardApp> {
   };
 
   const requests: string[] = [];
-  const hooks: Array<(path: string, init: RequestInit) => Promise<Response> | undefined> = [];
+  const hooks: DashboardApp["hooks"] = initialHook ? [initialHook] : [];
   const fetchStub = async (path: string, init: RequestInit = {}) => {
     for (const hook of hooks) {
       const response = hook(path, init);
@@ -234,12 +249,14 @@ return {refresh,drawCards,renderExecutionHistory,refreshSessions,refreshReposito
     };
   }
   const client = factory(
-    window,
+    new Proxy(window, {
+      get: (target, property) => (property === "navigator" ? { locks } : Reflect.get(target, property)),
+    }),
     document,
     fetchStub,
     location,
     history,
-    localStorage,
+    storageOverride ?? localStorage,
     window.matchMedia,
     () => 0,
     () => {},

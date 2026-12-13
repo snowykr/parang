@@ -6,6 +6,8 @@ import { dirname, isAbsolute, join, parse, resolve } from "node:path";
 import type { AgentReviewExecutor } from "./agent-review-execution.js";
 import { AgentWorktreeCustody } from "./agent-worktree-custody.js";
 import {
+  ExecutionAuthorizationExpired,
+  OperatorRequeueAbort,
   type ReviewAgentAttempt,
   type ReviewAgentDrainProof,
   ReviewAgentJournal,
@@ -124,9 +126,23 @@ export interface ResidentReviewAgentOptions {
   recoverDrainProof?: (attempt: ReviewAgentAttempt) => ReviewAgentDrainReceipt | null;
   /** Replays an exact durable native launch fence, not merely physical drain. */
   recoverNoStartFence?: (attempt: ReviewAgentAttempt) => ReviewAgentDrainReceipt | null;
+  /** Fence a prior incarnation using its exact positive native execution ledger. */
+  fenceRecoveredPreparation?: (
+    attempt: ReviewAgentAttempt,
+    currentIncarnation: string,
+  ) => ReviewAgentDrainReceipt | null;
   /** Original live executor only: durably and irrevocably close native launch admission. */
   fenceNoStart?: (attempt: ReviewAgentAttempt) => ReviewAgentDrainReceipt | null;
   cancelUnknown?: (identity: ReviewAgentCancelUnknownIdentity) => ReviewAgentDrainReceipt | null;
+  operatorCancelUnknown?: (
+    identity: ReviewAgentCancelUnknownIdentity,
+    requireExisting: boolean,
+  ) => ReviewAgentDrainReceipt | null;
+  recoverOperatorUnknown?: (
+    attemptId: string,
+    descriptorDigest: string,
+    environmentId: string,
+  ) => ReviewAgentDrainReceipt | null;
   /** Monotonic test clock; never derived from peer wall clocks. */
   now?: () => number;
 }
@@ -136,6 +152,7 @@ export class ResidentReviewAgent {
   private journal!: ReviewAgentJournal;
   private custody!: AgentWorktreeCustody;
   private readonly reportedCustody = new Map<string, string>();
+  private readonly settledExecutors = new Set<string>();
   private server: Server | undefined;
   private timer: ReturnType<typeof setInterval> | undefined;
   private readonly sockets = new Set<Socket>();
@@ -150,6 +167,7 @@ export class ResidentReviewAgent {
   private readonly reclaimingSources = new Set<string>();
   private readonly running = new Map<string, Running>();
   private readonly lanes = new Map<string, Promise<void>>();
+  private readonly stoppedPendingLanes = new Set<string>();
   private readonly preparationWaiters = new Set<() => void>();
   private activePreparations = 0;
   private pendingLaneCommands = 0;
@@ -179,6 +197,7 @@ export class ResidentReviewAgent {
     });
     for (const attempt of this.journal.list()) {
       const { attemptId } = attempt.descriptor;
+      if (this.closeRecoveredPreparation(attempt)) continue;
       const entry = this.journal.reconcile([{ attemptId, descriptorDigest: attempt.descriptorDigest }]).attempts[0];
       if (entry?.admissionReceipt?.decision === "never_admit" && !entry.admissionReceipt.closedNoResult) {
         try {
@@ -193,25 +212,37 @@ export class ResidentReviewAgent {
       }
       if (attempt.state !== "drained") {
         const physicalDrain = this.options.recoverDrainProof?.(attempt);
-        const queuedFence = physicalDrain ? null : this.fenceQueuedPreparation(attempt);
-        const proof = physicalDrain ?? queuedFence;
+        const stoppedQueued = this.journal.isStoppedPreparationQueued(
+          attemptId,
+          attempt.descriptorDigest,
+          this.options.agentId,
+        );
+        // A generic physical drain cannot complete a prior never-admit decision.
+        // Revalidate queued provenance separately only for an open or stopped preparation.
+        const queuedFence =
+          !physicalDrain || stoppedQueued || !entry?.admissionReceipt ? this.fenceQueuedPreparation(attempt) : null;
+        const proof = stoppedQueued ? queuedFence : (queuedFence ?? physicalDrain);
         if (proof && proof.agentId === this.options.agentId) {
           // Only the journal contains a classified result. The raw terminal
           // checkpoint predates native exit/schema validation and cannot be
           // promoted to success by a drain receipt (which has no exit status).
+          const closedStoppedQueued = queuedFence !== null && this.journal.fenceStoppedQueuedAdmission(queuedFence);
           this.recordRecoveredDrain(
             attempt,
             proof,
-            queuedFence !== null &&
-              entry?.admissionReceipt?.decision === "never_admit" &&
-              entry.admissionReceipt.agentId === this.options.agentId,
+            closedStoppedQueued ||
+              (queuedFence !== null &&
+                entry?.admissionReceipt?.decision === "never_admit" &&
+                entry.admissionReceipt.agentId === this.options.agentId),
+            queuedFence !== null,
           );
           if (attempt.resultDigest !== null)
             await rm(join(this.options.runtimeRoot, "diagnostics", `${attempt.descriptor.attemptId}.analysis.json`), {
               force: true,
             });
-        } else this.journal.markUnresolved(attempt.descriptor.attemptId, attempt.descriptorDigest);
+        } else if (!stoppedQueued) this.journal.markUnresolved(attempt.descriptor.attemptId, attempt.descriptorDigest);
       }
+      this.journal.closeOperatorNoResult(attemptId, attempt.descriptorDigest, this.options.agentId);
     }
     for (const name of await readdir(join(this.options.runtimeRoot, "transfers"))) {
       const metadata = await lstat(join(this.options.runtimeRoot, "transfers", name));
@@ -295,7 +326,8 @@ export class ResidentReviewAgent {
               // joins already-running preparation and other lanes can progress.
               const task = (this.lanes.get(attemptId) ?? Promise.resolve())
                 .then(() => {
-                  if (!socket.destroyed) return this.dispatch(socket, message);
+                  if (!socket.destroyed && !this.stoppedPendingLanes.has(attemptId))
+                    return this.dispatch(socket, message);
                 })
                 .catch(() => {
                   socket.destroy();
@@ -305,6 +337,7 @@ export class ResidentReviewAgent {
                   this.pendingLaneCommands--;
                   if (this.lanes.get(attemptId) !== task) return;
                   this.lanes.delete(attemptId);
+                  this.stoppedPendingLanes.delete(attemptId);
                   const run = this.running.get(attemptId);
                   if (run) this.settlePreparation(attemptId, run);
                 });
@@ -364,6 +397,7 @@ export class ResidentReviewAgent {
     attempt: ReviewAgentAttempt,
     receipt: ReviewAgentDrainReceipt,
     closeNoResult = false,
+    preserveQueued = false,
   ): void {
     this.journal.markDrained(
       attempt.descriptor.attemptId,
@@ -371,20 +405,32 @@ export class ResidentReviewAgent {
       receipt.evidence === "not_started" ? { notStarted: true } : { waitpidEchild: true, outputEof: true },
       receipt,
       closeNoResult,
+      preserveQueued,
     );
   }
-  private markDrained(attemptId: string, descriptorDigest: string, proof: ReviewAgentDrainProof): void {
+  private markDrained(
+    attemptId: string,
+    descriptorDigest: string,
+    proof: ReviewAgentDrainProof,
+    closeNoResult = false,
+  ): void {
     const attempt = this.exact(attemptId, descriptorDigest);
     if (attempt.descriptor.agentIncarnation !== this.options.agentIncarnation)
       throw new Error("Cannot relabel an original drain owner");
-    this.journal.markDrained(attemptId, descriptorDigest, proof, {
+    this.journal.markDrained(
       attemptId,
       descriptorDigest,
-      environmentId: attempt.descriptor.environmentId,
-      agentId: this.options.agentId,
-      agentIncarnation: attempt.descriptor.agentIncarnation,
-      evidence: "notStarted" in proof ? "not_started" : "supervisor_drained",
-    });
+      proof,
+      {
+        attemptId,
+        descriptorDigest,
+        environmentId: attempt.descriptor.environmentId,
+        agentId: this.options.agentId,
+        agentIncarnation: attempt.descriptor.agentIncarnation,
+        evidence: "notStarted" in proof ? "not_started" : "supervisor_drained",
+      },
+      closeNoResult,
+    );
   }
   private drainEvidence(attemptId: string, descriptorDigest: string): { drainReceipt?: ReviewAgentDrainReceipt } {
     // Reuse the immutable original receipt, including after incarnation recovery.
@@ -463,7 +509,8 @@ export class ResidentReviewAgent {
   }
   private checkAuthorization(run: Running): void {
     run.abort.signal.throwIfAborted();
-    if (this.now() >= Math.min(run.authorizedUntil, run.deadline)) throw new Error("Execution authorization expired");
+    if (this.now() >= Math.min(run.authorizedUntil, run.deadline))
+      throw new ExecutionAuthorizationExpired("Execution authorization expired");
   }
   private recordPreparationFailure(
     attemptId: string,
@@ -807,20 +854,32 @@ export class ResidentReviewAgent {
         };
         run.promise = Promise.resolve()
           .then(() =>
-            this.options.execute({ descriptor, bundlePath: source.path, signal: run.abort.signal, retainResult }),
+            this.options.execute({
+              descriptor,
+              bundlePath: source.path,
+              signal: run.abort.signal,
+              retainResult,
+              retainOperatorStopped: (proof) => {
+                if (!(run.abort.signal.reason instanceof OperatorRequeueAbort))
+                  throw new Error("No-result completion lacks operator stop authority");
+                this.markDrained(descriptor.attemptId, message.descriptorDigest, proof, true);
+              },
+            }),
           )
           .then(async ({ result, drainProof }) => {
             // Also covers injected executors; an early executor commit is an
             // exact idempotent replay, never authority to overwrite its result.
-            const envelope = retainResult(result);
-            this.markDrained(descriptor.attemptId, message.descriptorDigest, drainProof);
+            if (result === null && !(run.abort.signal.reason instanceof OperatorRequeueAbort))
+              throw new Error("No-result completion lacks operator stop authority");
+            const envelope = result === null ? null : retainResult(result);
+            this.markDrained(descriptor.attemptId, message.descriptorDigest, drainProof, result === null);
             // The durable bounded result journal now owns these bytes; the local
             // terminal checkpoint is disposable only after positive process drain.
             await rm(join(this.options.runtimeRoot, "diagnostics", `${descriptor.attemptId}.analysis.json`), {
               force: true,
             });
             this.publishCustody(undefined, true);
-            this.broadcast(envelope);
+            if (envelope) this.broadcast(envelope);
             this.broadcast({
               version: 1,
               type: "cancel_ack",
@@ -834,6 +893,11 @@ export class ResidentReviewAgent {
             this.journal.markUnresolved(descriptor.attemptId, message.descriptorDigest);
           })
           .finally(() => {
+            const entry = this.journal.reconcile([
+              { attemptId: descriptor.attemptId, descriptorDigest: message.descriptorDigest },
+            ]).attempts[0];
+            if (entry?.state === "drained" && entry.resultDigest === null && !entry.admissionReceipt?.closedNoResult)
+              this.settledExecutors.add(descriptor.attemptId);
             this.running.delete(descriptor.attemptId);
           });
         return;
@@ -859,20 +923,38 @@ export class ResidentReviewAgent {
         run.authorizedUntil = this.now() + message.authorizationMs;
         return;
       }
-      case "cancel_unknown": {
+      case "cancel_unknown":
+      case "operator_cancel_unknown": {
+        if (
+          message.type === "operator_cancel_unknown" &&
+          !this.options.capabilities.includes("operator-unknown-fence-v1")
+        )
+          throw new Error("Operator unknown fence is not supported");
         if (
           message.environmentId !== this.options.environmentId ||
           message.agentId !== this.options.agentId ||
-          message.agentIncarnation !== this.options.agentIncarnation
+          (message.agentIncarnation !== this.options.agentIncarnation && message.type !== "operator_cancel_unknown")
         )
           throw new Error("Cancel-unknown is not addressed to the original resident incarnation");
         const { attemptId, descriptorDigest, environmentId, agentId, agentIncarnation } = message;
         const identity = { attemptId, descriptorDigest, environmentId, agentId, agentIncarnation };
-        const drainReceipt = this.journal.cancelUnknown(identity, () => this.options.cancelUnknown?.(identity) ?? null);
+        const drainReceipt =
+          message.type === "operator_cancel_unknown"
+            ? this.journal.operatorCancelUnknown(
+                identity,
+                (requireExisting) =>
+                  message.agentIncarnation !== this.options.agentIncarnation && !requireExisting
+                    ? null
+                    : (this.options.operatorCancelUnknown?.(identity, requireExisting) ?? null),
+                message.agentIncarnation !== this.options.agentIncarnation,
+              )
+            : this.journal.cancelUnknown(identity, () => this.options.cancelUnknown?.(identity) ?? null);
         this.send(socket, { version: 1, type: "cancel_unknown_ack", ...identity, drainReceipt });
         return;
       }
       case "cancel": {
+        if (message.reason === "operator_requeue" && !this.options.capabilities.includes("operator-requeue-v1"))
+          throw new Error("Operator requeue is not supported");
         if (!this.journal.get(message.attemptId)) {
           // A generic cancel cannot prove that an unknown attempt never started.
           this.send(socket, {
@@ -885,8 +967,50 @@ export class ResidentReviewAgent {
           return;
         }
         this.exact(message.attemptId, message.descriptorDigest);
-        const attempt = this.journal.cancel(message.attemptId, message.descriptorDigest);
-        this.running.get(message.attemptId)?.abort.abort(new Error("Execution authorization cancelled"));
+        if (message.reason === "operator_requeue" && this.lanes.has(message.attemptId))
+          this.stoppedPendingLanes.add(message.attemptId);
+        const attempt =
+          message.reason === "operator_requeue"
+            ? this.journal.requestOperatorRequeue(message.attemptId, message.descriptorDigest, this.options.agentId)
+            : this.journal.cancel(message.attemptId, message.descriptorDigest);
+        if (message.reason === "operator_requeue") {
+          this.closeRecoveredPreparation(attempt);
+          if (
+            attempt.state === "drained" &&
+            this.journal.isPreparationQueued(message.attemptId, message.descriptorDigest, this.options.agentId)
+          ) {
+            const { descriptor, descriptorDigest } = attempt;
+            const identity = {
+              attemptId: descriptor.attemptId,
+              descriptorDigest,
+              environmentId: descriptor.environmentId,
+              agentId: this.options.agentId,
+              agentIncarnation: descriptor.agentIncarnation,
+            };
+            try {
+              const receipt = this.options.operatorCancelUnknown?.(identity, true);
+              if (
+                receipt?.evidence === "not_started" &&
+                receipt.attemptId === identity.attemptId &&
+                receipt.descriptorDigest === identity.descriptorDigest &&
+                receipt.environmentId === identity.environmentId &&
+                receipt.agentId === identity.agentId &&
+                receipt.agentIncarnation === identity.agentIncarnation
+              )
+                this.journal.fenceStoppedQueuedAdmission(receipt);
+            } catch {
+              // Missing or conflicting original native evidence cannot close admission.
+            }
+          }
+          this.journal.closeOperatorNoResult(message.attemptId, message.descriptorDigest, this.options.agentId);
+        }
+        this.running
+          .get(message.attemptId)
+          ?.abort.abort(
+            message.reason === "operator_requeue"
+              ? new OperatorRequeueAbort("Operator requested exact-attempt requeue")
+              : new Error("Execution authorization cancelled"),
+          );
         this.send(socket, {
           version: 1,
           type: "cancel_ack",
@@ -898,31 +1022,125 @@ export class ResidentReviewAgent {
         return;
       }
       case "reconcile": {
-        const known = new Set(message.attempts.map((item) => item.attemptId));
-        for (const attempt of this.journal.list(this.options.environmentId))
-          if (attempt.state !== "drained" && !known.has(attempt.descriptor.attemptId)) {
-            this.journal.cancel(attempt.descriptor.attemptId, attempt.descriptorDigest);
-            this.running.get(attempt.descriptor.attemptId)?.abort.abort(new Error("Unknown controller attempt"));
-          }
+        const selective = message.terminalUnknown === true;
+        if (selective && !this.options.capabilities.includes("terminal-unknown-v1"))
+          throw new Error("Terminal unknown is not supported");
+        if (selective && message.operatorRequeue && !this.options.capabilities.includes("operator-requeue-v1"))
+          throw new Error("Operator requeue is not supported");
         const identities = [...message.attempts];
-        for (const attempt of this.journal.list(this.options.environmentId))
-          if (attempt.state !== "drained" && !known.has(attempt.descriptor.attemptId))
-            identities.push({ attemptId: attempt.descriptor.attemptId, descriptorDigest: attempt.descriptorDigest });
+        if (!selective) {
+          const known = new Set(message.attempts.map((item) => item.attemptId));
+          for (const attempt of this.journal.list(this.options.environmentId))
+            if (attempt.state !== "drained" && !known.has(attempt.descriptor.attemptId)) {
+              this.journal.cancel(attempt.descriptor.attemptId, attempt.descriptorDigest);
+              this.running.get(attempt.descriptor.attemptId)?.abort.abort(new Error("Unknown controller attempt"));
+              identities.push({ attemptId: attempt.descriptor.attemptId, descriptorDigest: attempt.descriptorDigest });
+            }
+        }
         if (identities.length > 256) throw new Error("Reconciliation snapshot exceeds bound");
+        // Recover only already-tagged native fences for requested identities. The
+        // recovery callback cannot create or relabel an old-incarnation fence.
+        if (!selective && message.operatorRequeue && this.options.capabilities.includes("operator-unknown-fence-v1")) {
+          for (const identity of message.attempts) {
+            if (this.journal.get(identity.attemptId)) continue;
+            const receipt = this.options.recoverOperatorUnknown?.(
+              identity.attemptId,
+              identity.descriptorDigest,
+              this.options.environmentId,
+            );
+            if (
+              receipt &&
+              receipt.agentId === this.options.agentId &&
+              receipt.environmentId === this.options.environmentId &&
+              receipt.attemptId === identity.attemptId &&
+              receipt.descriptorDigest === identity.descriptorDigest &&
+              receipt.evidence === "not_started"
+            ) {
+              const { evidence: _evidence, ...owner } = receipt;
+              this.journal.recoverOperatorUnknown(
+                owner,
+                () =>
+                  this.options.recoverOperatorUnknown?.(
+                    identity.attemptId,
+                    identity.descriptorDigest,
+                    this.options.environmentId,
+                  ) ?? null,
+              );
+            }
+          }
+        }
+        const terminalUnknown = new Set<string>();
+        if (message.terminalUnknown) {
+          for (const identity of message.attempts) {
+            const attempt = this.journal.get(identity.attemptId);
+            if (
+              !attempt ||
+              attempt.descriptorDigest !== identity.descriptorDigest ||
+              attempt.descriptor.environmentId !== this.options.environmentId ||
+              this.running.has(identity.attemptId)
+            )
+              continue;
+            let safe =
+              this.journal.hasTerminalUnknownFence(identity.attemptId, identity.descriptorDigest) ||
+              this.settledExecutors.has(identity.attemptId);
+            if (!safe && attempt.descriptor.agentIncarnation !== this.options.agentIncarnation) {
+              // listen() is entered only under the caller's singleton native ownership.
+              // A recovered native receipt must independently match the original drain.
+              const original = this.journal.reconcile([identity]).attempts[0]?.drainReceipt;
+              const recovered = this.options.recoverDrainProof?.(attempt);
+              safe =
+                !!original &&
+                !!recovered &&
+                original.evidence === "supervisor_drained" &&
+                original.attemptId === recovered.attemptId &&
+                original.descriptorDigest === recovered.descriptorDigest &&
+                original.environmentId === recovered.environmentId &&
+                original.agentId === recovered.agentId &&
+                original.agentIncarnation === recovered.agentIncarnation &&
+                original.evidence === recovered.evidence;
+            }
+            if (
+              safe &&
+              this.journal.fenceTerminalUnknown(identity.attemptId, identity.descriptorDigest, this.options.agentId)
+            ) {
+              terminalUnknown.add(identity.attemptId);
+              this.settledExecutors.delete(identity.attemptId);
+            }
+          }
+        }
         // A durable negative receipt can settle directly from reconcile_ack,
         // before result replay. Send custody first so the controller can persist it.
-        this.publishCustody(socket);
-        const snapshot = this.journal.reconcile(identities);
+        if (!selective) this.publishCustody(socket);
+        const reconciled = this.journal.reconcile(identities);
+        const snapshot = {
+          ...reconciled,
+          attempts: reconciled.attempts.map((entry) =>
+            terminalUnknown.has(entry.attemptId) ? { ...entry, terminalUnknown: true as const } : entry,
+          ),
+        };
+        if (!selective && message.operatorRequeue && !this.options.capabilities.includes("operator-requeue-v1"))
+          throw new Error("Operator requeue is not supported");
+        const compatible = message.operatorRequeue
+          ? snapshot
+          : {
+              ...snapshot,
+              attempts: snapshot.attempts.map((entry) =>
+                entry.admissionReceipt?.decision === "admitted" && entry.admissionReceipt.closedNoResult
+                  ? { ...entry, admissionReceipt: { ...entry.admissionReceipt, closedNoResult: false } }
+                  : entry,
+              ),
+            };
         this.send(
           socket,
           message.admissionFence === true && this.options.capabilities.includes("admission-fence-v1")
-            ? snapshot
+            ? compatible
             : {
-                ...snapshot,
-                attempts: snapshot.attempts.map(({ admissionReceipt: _receipt, ...entry }) => entry),
+                ...compatible,
+                attempts: compatible.attempts.map(({ admissionReceipt: _receipt, ...entry }) => entry),
               },
         );
-        for (const result of this.journal.pendingResults(this.options.environmentId)) this.send(socket, result);
+        if (!selective)
+          for (const result of this.journal.pendingResults(this.options.environmentId)) this.send(socket, result);
         return;
       }
       case "worktree_release": {
@@ -1022,7 +1240,7 @@ export class ResidentReviewAgent {
       const remaining = Math.max(0, Math.ceil(run.authorizedUntil - this.now()));
       if (!run.abort.signal.aborted && (remaining === 0 || this.now() >= run.deadline)) {
         this.journal.cancel(attemptId, attempt.descriptorDigest);
-        run.abort.abort(new Error("Execution authorization expired"));
+        run.abort.abort(new ExecutionAuthorizationExpired("Execution authorization expired"));
       }
       this.settlePreparation(attemptId, run);
       if (
@@ -1042,6 +1260,21 @@ export class ResidentReviewAgent {
         this.journal.heartbeat(heartbeat);
         this.broadcast(heartbeat);
       }
+    }
+  }
+  private closeRecoveredPreparation(attempt: ReviewAgentAttempt): boolean {
+    if (!this.options.fenceRecoveredPreparation) return false;
+    try {
+      return this.journal.closeRecoveredPreparation(
+        attempt.descriptor.attemptId,
+        attempt.descriptorDigest,
+        this.options.agentId,
+        this.options.agentIncarnation,
+        this.options.fenceRecoveredPreparation,
+      );
+    } catch {
+      // Missing or conflicting original custody leaves the attempt unresolved.
+      return false;
     }
   }
   private settlePreparation(attemptId: string, run: Running): void {

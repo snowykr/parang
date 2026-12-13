@@ -24,6 +24,11 @@ export interface ExactHeadReviewRequest {
   readonly baseSha: string;
   readonly presetId: string;
   readonly pullRequestUrl: string;
+  /** Management revision captured before authenticated reads, fenced again in admission. */
+  readonly managementRevision?: number;
+  /** Pre-read request projection used to fence automatic assignment admission. */
+  readonly requestAuthoritySnapshot?: string | null;
+  readonly assignmentMutationGeneration?: number;
   /** Authenticated, bounded PR-description identity captured with this exact head. */
   readonly observedDescriptionDigest: string;
   readonly projectionDigest: string;
@@ -33,9 +38,16 @@ export interface ExactHeadReviewRequest {
   readonly requestAuthority?: "assignment" | "manual";
 }
 
+export interface ReviewResolutionContext {
+  readonly deferEffect: (effect: () => void) => void;
+}
+
 export interface ReviewIntentResolver {
   /** `"closed"` when the pull request is closed or merged; `undefined` when no exact head could be resolved. */
-  resolve(intent: ReviewRequestIntent): Promise<ExactHeadReviewRequest | "closed" | undefined>;
+  resolve(
+    intent: ReviewRequestIntent,
+    context?: ReviewResolutionContext,
+  ): Promise<ExactHeadReviewRequest | "closed" | undefined>;
 }
 
 /**

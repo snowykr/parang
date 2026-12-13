@@ -34,6 +34,31 @@ import { createDashboardPreview, emptyDashboardStatus } from "./fixtures/dashboa
 import { deferClaimedReview, recordCurrentCiSnapshot, seedRepositories } from "./fixtures/repositories.js";
 
 const auth = `Basic ${Buffer.from("operator:secret").toString("base64")}`;
+test("requeue lookup distinguishes absent operation from invalid, unauthorized and failed reads", async () => {
+  const calls: string[] = [];
+  const dashboard = handler({
+    getEnvironmentRequeue(id) {
+      calls.push(id);
+      if (id === "broken") throw new Error("private diagnostic");
+      return null;
+    },
+  });
+  const get = (query: string, headers: HeadersInit = { authorization: auth }) =>
+    dashboard(new Request(`http://localhost/dashboard/api/environment-requeue?${query}`, { headers }));
+  expect((await get("operationId=missing", {})).status).toBe(401);
+  expect((await get("operationId=missing", { authorization: auth, origin: "https://example.org" })).status).toBe(403);
+  for (const query of ["operationId=", "operationId=x&operationId=y", "operationId=x&environmentId=local"]) {
+    expect((await get(query)).status).toBe(400);
+  }
+  const missing = await get("operationId=missing");
+  expect(missing.status).toBe(200);
+  expect(await missing.json()).toEqual({ operation: null });
+  const failed = await get("operationId=broken");
+  expect(failed.status).toBe(503);
+  expect(await failed.json()).toEqual({ error: "Unable to read requeue operation" });
+  expect(calls).toEqual(["missing", "broken"]);
+});
+
 const reviewDescriptionIdentity = {
   observedDescriptionDigest: "d".repeat(64),
   projectionDigest: "e".repeat(64),
@@ -406,7 +431,7 @@ test("dashboard starts with navigation and renders only metric titles and values
     .on(".metrics .metric-note", { element: () => void noteCount++ });
   await rewriter.transform(new Response(page)).text();
   expect(metricCount).toBe(4);
-  expect(noteCount).toBe(4);
+  expect(noteCount).toBe(0);
   expect(titles).toEqual(["Active reviews", "Queued", "Completed", "Inactive"]);
   expect(values).toEqual([
     { id: "metric-active", text: "—" },
@@ -424,7 +449,8 @@ test("dashboard uses visible board labels and the three-to-two-to-one policy gri
   expect(labels.every((label) => !label.classList.contains("sr-only"))).toBe(true);
   expect(dashboardStyles).toContain(".form-grid,.policy-grid{");
   expect(dashboardStyles).toContain("grid-template-columns:repeat(auto-fit,minmax(min(100%,max(245px,");
-  expect(dashboardStyles).toContain(".execution-table .card-identity{flex:0 1 auto}");
+  expect(dashboardStyles).toContain(".card-identity{min-width:0;flex:1}");
+  expect(dashboardStyles).not.toContain(".execution-table .card-identity{flex:0 1 auto}");
   expect(dashboardStyles).toContain("details > summary{min-height:44px}");
   expect(dashboardStyles).toContain(".policy-grid .ui-switch{min-height:44px}");
   expect(dashboardStyles).not.toContain(".table-wrap");
@@ -481,7 +507,29 @@ test("Settings renders repository controls and discovery errors without queue co
     "Remove",
   ])
     expect(first.textContent).toContain(label);
-  expect(first.querySelectorAll('input[type="checkbox"][role="switch"]')).toHaveLength(5);
+  const switches = [...first.querySelectorAll<HTMLInputElement>('input[type="checkbox"][role="switch"]')];
+  expect(switches.map((input) => input.getAttribute("aria-label"))).toEqual([
+    "Managed for acme/api",
+    "Automatic reviews for acme/api",
+    "Require passed CI for acme/api",
+    "Webhook for acme/api",
+    "Auto self-review for acme/api",
+    "PR notices for acme/api",
+  ]);
+  const managed = switches[0]!;
+  const automatic = switches[1]!;
+  expect(managed.getAttribute("aria-disabled")).toBe("false");
+  expect(managed.checked).toBe(true);
+  expect(automatic.checked).toBe(true);
+  managed.checked = false;
+  managed.dispatchEvent(new app.window.Event("change", { bubbles: true }));
+  await app.settle();
+  expect(managed.checked).toBe(false);
+  expect(automatic.checked).toBe(true);
+  const repository = app.preview.state.repositories.find((item) => item.id === "repo-acme-api")!;
+  expect(repository.managed).toBe(false);
+  expect(repository.enabled).toBe(true);
+  expect(app.requests).toContain("POST /dashboard/api/repositories/management");
   expect(first.querySelectorAll("select")).toHaveLength(1);
   expect(first.querySelectorAll("textarea")).toHaveLength(1);
 });
@@ -589,7 +637,7 @@ test("dashboard retires global concurrency and retains priority validation", asy
 });
 
 test("dashboard retry enforces auth, origin, exact body, and blocked outcomes", async () => {
-  let outcome: "requeued" | "not_found" | "blocked_stale" = "requeued";
+  let outcome: "requeued" | "not_found" | "blocked_stale" | "paused" = "requeued";
   const dashboard = handler({ retry: async () => outcome });
   const request = (body: unknown, origin?: string) =>
     new Request("http://localhost/dashboard/api/retry", {
@@ -615,6 +663,14 @@ test("dashboard retry enforces auth, origin, exact body, and blocked outcomes", 
   expect((await dashboard(request({ jobId: "job" }))).status).toBe(404);
   outcome = "blocked_stale";
   expect((await dashboard(request({ jobId: "job" }))).status).toBe(409);
+  outcome = "paused";
+  const paused = await dashboard(request({ jobId: "job" }));
+  expect(paused.status).toBe(409);
+  expect(await paused.json()).toEqual({
+    code: "paused",
+    error:
+      "Repository management is paused; no review was queued for job job. Resume management in Settings, then retry.",
+  });
   // A failure to record the confirmed unresolved POST as absent is reported with its own cause.
   const settleFails = handler({
     retry: async () => {
@@ -708,6 +764,8 @@ test("dashboard stopped hide requires an observed stop token and waits for durab
   expect(hide?.getAttribute("aria-label")).toContain("Hide stopped card for acme/cli #119");
   expect(hide?.getAttribute("aria-label")).not.toContain("undefined");
   await app.click('#board .card [aria-label="Hide stopped card for acme/cli #119"]');
+  expect(app.preview.state.writes).toEqual([]);
+  await app.click('dialog[aria-labelledby="confirm-dialog-title"] .btn-danger');
   expect(app.preview.state.writes).toContain("hide-stopped:job-stopped-cli-119:stop-token-119");
   expect(app.document.querySelector(overviewPrLink("acme/cli", 119))).toBeNull();
   expect([...app.document.querySelectorAll("#board .card")].some((card) => card.textContent?.includes("STOPPED"))).toBe(
@@ -722,6 +780,299 @@ test("dashboard stopped hide requires an observed stop token and waits for durab
   await app.settle();
   expect(app.document.querySelector("[aria-label^='Hide stopped card']")).toBeNull();
 });
+test("Overview hide confirmations preserve identity, focus, and cancel without writes", async () => {
+  for (const [label, identity, endpoint] of [
+    ["Hide completed card for acme/api #308", "acme/api #308", "/dashboard/api/dismiss-completed"],
+    ["Hide stopped card for acme/cli #119", "acme/cli #119", "/dashboard/api/dismiss-stopped"],
+  ] as const) {
+    const app = await createDashboardApp();
+    const trigger = app.document.querySelector<HTMLButtonElement>(`[aria-label="${label}"]`)!;
+    const selector = 'dialog[aria-labelledby="confirm-dialog-title"]';
+    trigger.focus();
+    trigger.click();
+    await app.settle();
+    const dialog = app.document.querySelector<HTMLDialogElement>(selector)!;
+    expect(dialog.textContent).toContain(identity);
+    expect(dialog.textContent).toContain("does not delete the pull request or review, or stop or requeue anything");
+    expect(app.document.activeElement?.textContent).toBe("Keep visible");
+    expect(app.requests.filter((request) => request === `POST ${endpoint}`)).toEqual([]);
+    await app.click(`${selector} .dialog-actions button:first-child`);
+    expect(app.document.activeElement).toBe(trigger);
+    trigger.click();
+    await app.settle();
+    app.document.querySelector(selector)!.dispatchEvent(new app.window.Event("cancel", { cancelable: true }));
+    await app.settle();
+    expect(app.document.activeElement).toBe(trigger);
+    expect(app.requests.filter((request) => request === `POST ${endpoint}`)).toEqual([]);
+    expect(trigger.isConnected).toBeTrue();
+  }
+  expect(dashboardStyles).toContain(".dialog-actions{flex-direction:column-reverse}");
+  expect(dashboardStyles).toContain(".dialog-actions .btn{width:100%}");
+});
+
+test("Overview hide restores only the same action after a redraw", async () => {
+  for (const kind of ["completed", "stopped"] as const) {
+    for (const close of ["cancel", "escape"] as const) {
+      const app = await createDashboardApp();
+      const label =
+        kind === "completed" ? "Hide completed card for acme/api #308" : "Hide stopped card for acme/cli #119";
+      const selector = `[aria-label="${label}"]`;
+      const trigger = app.document.querySelector<HTMLButtonElement>(selector)!;
+      trigger.click();
+      await app.settle();
+      await app.client.refresh(true);
+      const replacement = app.document.querySelector<HTMLButtonElement>(selector)!;
+      expect(replacement).not.toBe(trigger);
+      if (close === "cancel")
+        await app.click('dialog[aria-labelledby="confirm-dialog-title"] .dialog-actions button:first-child');
+      else
+        app.document
+          .querySelector('dialog[aria-labelledby="confirm-dialog-title"]')!
+          .dispatchEvent(new app.window.Event("cancel", { cancelable: true }));
+      await app.settle();
+      expect(app.document.activeElement).toBe(replacement);
+      expect(app.preview.state.writes).toEqual([]);
+    }
+    for (const change of ["removed", "head", ...(kind === "stopped" ? ["token"] : [])]) {
+      const app = await createDashboardApp();
+      const original = app.preview.state.cards.find((card) =>
+        kind === "completed"
+          ? card.kind === "COMPLETED" && card.pullRequestNumber === 308
+          : card.kind === "INACTIVE" && card.tag === "STOPPED" && card.pullRequestNumber === 119,
+      )!;
+      const label =
+        kind === "completed" ? "Hide completed card for acme/api #308" : "Hide stopped card for acme/cli #119";
+      await app.click(`[aria-label="${label}"]`);
+      const index = app.preview.state.cards.indexOf(original);
+      if (change === "removed") app.preview.state.cards.splice(index, 1);
+      else
+        app.preview.state.cards.splice(index, 1, {
+          ...original,
+          ...(change === "head" ? { headSha: "e".repeat(40) } : { stopToken: "secret-new-token" }),
+        } as DashboardCard);
+      await app.client.refresh(true);
+      expect(app.document.querySelector("#board")?.outerHTML).not.toContain("secret-new-token");
+      await app.click('dialog[aria-labelledby="confirm-dialog-title"] .dialog-actions button:first-child');
+      expect(app.document.activeElement?.id).toBe("board-sort-trigger");
+      expect(app.preview.state.writes).toEqual([]);
+    }
+  }
+});
+
+test("Overview deferred poll never refocuses a superseding stopped action", async () => {
+  const app = await createDashboardApp();
+  const selector = '[aria-label="Hide stopped card for acme/cli #119"]';
+  await app.click(selector);
+  const cards = app.preview.state.cards;
+  const index = cards.findIndex(
+    (card) => card.kind === "INACTIVE" && card.tag === "STOPPED" && card.pullRequestNumber === 119,
+  );
+  cards.splice(index, 1, { ...cards[index]!, stopToken: "replacement-stop-token" } as DashboardCard);
+  await app.client.refresh();
+  expect(app.client.state.refreshPending).toBeTrue();
+  await app.click('dialog[aria-labelledby="confirm-dialog-title"] .dialog-actions button:first-child');
+  await app.settle();
+  expect(app.document.querySelector(selector)).not.toBeNull();
+  expect(app.document.activeElement?.id).toBe("board-sort-trigger");
+  expect(app.document.querySelector("#board")?.outerHTML).not.toContain("replacement-stop-token");
+  expect(app.requests.filter((request) => request.startsWith("POST "))).toEqual([]);
+});
+
+test("Overview hide reports errors before reconciliation and allows another action", async () => {
+  const app = await createDashboardApp();
+  let releaseStatus!: (response: Response) => void;
+  let statusRequested = false;
+  app.hooks.push((path) => {
+    if (path === "/dashboard/api/dismiss-completed")
+      return Promise.resolve(Response.json({ error: "first hide failed" }, { status: 409 }));
+    if (path === "/dashboard/api/status" && !statusRequested) {
+      statusRequested = true;
+      return new Promise<Response>((resolve) => {
+        releaseStatus = resolve;
+      });
+    }
+    return undefined;
+  });
+  await app.click('[aria-label="Hide completed card for acme/api #308"]');
+  await app.click('dialog[aria-labelledby="confirm-dialog-title"] .btn-danger');
+  expect(statusRequested).toBeTrue();
+  expect(app.document.querySelector("#message")?.textContent).toBe("first hide failed");
+  await app.click('[aria-label="Hide stopped card for acme/cli #119"]');
+  expect(app.document.querySelector('dialog[aria-labelledby="confirm-dialog-title"][open]')).not.toBeNull();
+  await app.click('dialog[aria-labelledby="confirm-dialog-title"] .dialog-actions button:first-child');
+  const original = app.preview.state.cards.find((card) => card.pullRequestNumber === 308)!;
+  const index = app.preview.state.cards.indexOf(original);
+  app.preview.state.cards.splice(index, 1);
+  const status = await app.preview.handler(
+    new Request("http://localhost/dashboard/api/status", { headers: { authorization: app.preview.auth } }),
+  );
+  releaseStatus(status);
+  await app.settle();
+  expect(app.document.querySelector("#message")?.textContent).toBe("first hide failed");
+  expect(app.document.querySelector('[aria-label="Hide completed card for acme/api #308"]')).toBeNull();
+});
+
+test("Overview late reconciliation cannot overwrite a newer hide error", async () => {
+  const app = await createDashboardApp();
+  let releaseStatus!: (response: Response) => void;
+  let statusRequested = false;
+  app.hooks.push((path) => {
+    if (path === "/dashboard/api/dismiss-completed")
+      return Promise.resolve(Response.json({ error: "first failure" }, { status: 409 }));
+    if (path === "/dashboard/api/dismiss-stopped")
+      return Promise.resolve(Response.json({ error: "newer failure" }, { status: 409 }));
+    if (path === "/dashboard/api/status" && !statusRequested) {
+      statusRequested = true;
+      return new Promise<Response>((resolve) => {
+        releaseStatus = resolve;
+      });
+    }
+    return undefined;
+  });
+  await app.click('[aria-label="Hide completed card for acme/api #308"]');
+  await app.click('dialog[aria-labelledby="confirm-dialog-title"] .btn-danger');
+  await app.click('[aria-label="Hide stopped card for acme/cli #119"]');
+  await app.click('dialog[aria-labelledby="confirm-dialog-title"] .btn-danger');
+  expect(app.document.querySelector("#message")?.textContent).toBe("newer failure");
+  releaseStatus(Response.json({ error: "late status failure" }, { status: 500 }));
+  await app.settle();
+  expect(app.document.querySelector("#message")?.textContent).toBe("newer failure");
+});
+
+test("Overview hide leaves the card visible while its successful POST is pending", async () => {
+  const app = await createDashboardApp();
+  let releasePost!: (response: Response) => void;
+  app.hooks.push((path) =>
+    path === "/dashboard/api/dismiss-completed"
+      ? new Promise<Response>((resolve) => {
+          releasePost = resolve;
+        })
+      : undefined,
+  );
+  await app.click('[aria-label="Hide completed card for acme/api #308"]');
+  await app.click('dialog[aria-labelledby="confirm-dialog-title"] .btn-danger');
+  expect(app.document.querySelector(overviewPrLink("acme/api", 308))).not.toBeNull();
+  const index = app.preview.state.cards.findIndex((card) => card.pullRequestNumber === 308);
+  app.preview.state.cards.splice(index, 1);
+  releasePost(Response.json({ ok: true }));
+  await app.settle();
+  expect(app.document.querySelector(overviewPrLink("acme/api", 308))).toBeNull();
+});
+
+test("Overview hide dialog exposes a long repository identity and both choices", async () => {
+  const app = await createDashboardApp();
+  Object.defineProperty(app.window, "innerWidth", { configurable: true, value: 320 });
+  const card = app.preview.state.cards.find((item) => item.kind === "COMPLETED" && item.pullRequestNumber === 308)!;
+  const repository = `acme/${"a".repeat(100)}`;
+  app.client.drawCards({ ...emptyDashboardStatus, cards: [{ ...card, repositoryLabel: repository }] });
+  await app.click(`[aria-label="Hide completed card for ${repository} #308"]`);
+  const dialog = app.document.querySelector('dialog[aria-labelledby="confirm-dialog-title"]')!;
+  expect(dialog.querySelector("h2")?.textContent).toBe(`Hide card for ${repository} #308?`);
+  expect([...dialog.querySelectorAll(".dialog-actions button")].map((button) => button.textContent)).toEqual([
+    "Keep visible",
+    "Hide card",
+  ]);
+  expect(app.document.activeElement?.textContent).toBe("Keep visible");
+  expect(dashboardStyles).toContain(".dialog-inner h2{font-size:17px;margin:0 0 6px;overflow-wrap:anywhere}");
+});
+
+test("Overview completed hide confirms exactly once and removes only after success", async () => {
+  const app = await createDashboardApp();
+  const card = app.preview.state.cards.find((item) => item.kind === "COMPLETED" && item.pullRequestNumber === 308)!;
+  await app.click('[aria-label="Hide completed card for acme/api #308"]');
+  expect(app.document.querySelector(overviewPrLink("acme/api", 308))).not.toBeNull();
+  expect(app.preview.state.writes).toEqual([]);
+  const confirm = app.document.querySelector<HTMLButtonElement>(
+    'dialog[aria-labelledby="confirm-dialog-title"] .btn-danger',
+  )!;
+  confirm.click();
+  confirm.click();
+  await app.settle();
+  expect(app.preview.state.writes).toEqual([
+    `hide-completed:${card.repositoryId}:${card.pullRequestNumber}:${card.headSha}:${card.kind === "COMPLETED" ? card.submittedAt : ""}:${card.kind === "COMPLETED" ? card.dismissalEpoch : ""}`,
+  ]);
+  expect(app.document.querySelector(overviewPrLink("acme/api", 308))).toBeNull();
+  expect(app.document.activeElement?.id).toBe("board-sort-trigger");
+});
+
+test("Overview hide submits the captured identity after refresh and reconciles mutation errors", async () => {
+  for (const kind of ["completed", "stopped"] as const) {
+    const app = await createDashboardApp();
+    const original = app.preview.state.cards.find((card) =>
+      kind === "completed"
+        ? card.kind === "COMPLETED" && card.pullRequestNumber === 308
+        : card.kind === "INACTIVE" && card.tag === "STOPPED" && card.pullRequestNumber === 119,
+    )!;
+    const label =
+      kind === "completed" ? "Hide completed card for acme/api #308" : "Hide stopped card for acme/cli #119";
+    const endpoint = `/dashboard/api/dismiss-${kind}`;
+    const requests: unknown[] = [];
+    app.hooks.push((path, init) => {
+      if (path !== endpoint) return undefined;
+      requests.push(JSON.parse(String(init.body)));
+      return Promise.resolve(Response.json({ error: "stale card" }, { status: 409 }));
+    });
+    const trigger = app.document.querySelector<HTMLButtonElement>(`[aria-label="${label}"]`)!;
+    trigger.click();
+    await app.settle();
+    const replacement =
+      kind === "completed" ? { ...original, headSha: "b".repeat(40) } : { ...original, stopToken: "new-token" };
+    const index = app.preview.state.cards.indexOf(original);
+    app.preview.state.cards.splice(index, 1, replacement as DashboardCard);
+    await app.client.refresh();
+    expect(app.client.state.refreshPending).toBeTrue();
+    await app.client.refresh(true);
+    const confirm = app.document.querySelector<HTMLButtonElement>(
+      'dialog[aria-labelledby="confirm-dialog-title"] .btn-danger',
+    )!;
+    confirm.click();
+    confirm.click();
+    await app.settle();
+    expect(requests).toEqual([
+      kind === "completed"
+        ? {
+            repositoryId: original.repositoryId,
+            pullRequestNumber: original.pullRequestNumber,
+            headSha: original.headSha,
+            submittedAt: original.kind === "COMPLETED" ? original.submittedAt : undefined,
+            dismissalEpoch: original.kind === "COMPLETED" ? original.dismissalEpoch : undefined,
+          }
+        : { jobId: original.jobId, stopToken: original.kind === "INACTIVE" ? original.stopToken : undefined },
+    ]);
+    expect(app.document.querySelector("#message")?.textContent).toContain("stale card");
+    expect(app.document.querySelector(`[aria-label="${label}"]`)).not.toBeNull();
+    expect(app.document.activeElement?.id).toBe("board-sort-trigger");
+  }
+});
+
+test("Overview merged dismissal retains its single warning and exact identity", async () => {
+  const app = await createDashboardApp();
+  const card = app.preview.state.cards.find((item) => item.kind === "COMPLETED" && item.pullRequestNumber === 305)!;
+  const trigger = app.document.querySelector<HTMLButtonElement>(
+    '[aria-label="Dismiss merged review for acme/cli #305"]',
+  )!;
+  trigger.focus();
+  trigger.click();
+  await app.settle();
+  expect(app.document.querySelector("#dismiss-copy")?.textContent).toContain(
+    "this exact merged evidence epoch until GitHub records new evidence",
+  );
+  expect(app.document.activeElement?.id).toBe("dismiss-close");
+  expect(app.preview.state.writes).toEqual([]);
+  app.document.querySelector("#dismiss-dialog")!.dispatchEvent(new app.window.Event("cancel", { cancelable: true }));
+  await app.settle();
+  expect(app.document.activeElement).toBe(trigger);
+  expect(app.preview.state.writes).toEqual([]);
+  trigger.click();
+  await app.settle();
+  await app.click("#dismiss-close");
+  expect(app.preview.state.writes).toEqual([]);
+  trigger.click();
+  await app.settle();
+  await app.click("#dismiss-confirm");
+  expect(app.preview.state.writes).toEqual([`dismiss:${card.repositoryId}:${card.pullRequestNumber}:${card.headSha}`]);
+});
+
 test("dashboard conflicting cards keep only the accessible red status tag and queued job actions", async () => {
   const app = await createDashboardApp();
   const conflicts = [...app.document.querySelectorAll("#board .card")].filter((card) =>
@@ -729,7 +1080,7 @@ test("dashboard conflicting cards keep only the accessible red status tag and qu
   );
   expect(conflicts).toHaveLength(1);
   const card = overviewCard(app.document, "acme/api", 80);
-  expect(card.closest(".lane")?.querySelector("h3")?.textContent).toBe("Queued");
+  expect(card.closest(".lane")?.querySelector("h3")?.textContent).toBe("Inactive");
   expect(card.querySelector(".badge.tone-danger")?.textContent).toBe("CONFLICTING");
   expect(card.querySelector(".badge.tone-danger")?.className).not.toContain("verdict-");
   expect(card.textContent).not.toContain("Changes requested");
@@ -838,7 +1189,7 @@ test("Overview omits routine queue and publication descriptions, keeping badges 
       item: {
         ...overviewTestIdentity(9),
         kind: "CI_BLOCKED",
-        lane: "Queued",
+        lane: "Inactive",
         tag: "CI BLOCKED",
         copy: "CI checks are not authorized for review.",
         ciStatus: "FAILED",
@@ -851,7 +1202,7 @@ test("Overview omits routine queue and publication descriptions, keeping badges 
   );
   app.preview.state.cards.splice(0, app.preview.state.cards.length, ...items);
   await app.client.refresh(true);
-  await app.click('#board button[aria-label="Show 2 more in Queued"]');
+  await app.click('#board button[aria-label="Show 1 more in Queued"]');
 
   for (const { item, badge, retryAt } of cases) {
     const card = overviewCard(app.document, "acme/overview", item.pullRequestNumber);
@@ -1081,11 +1432,19 @@ test("dashboard merged-review dismissal enforces auth, origin, body, and outcome
 
 test("dashboard completed-card dismissal enforces auth, origin, body, and outcomes", async () => {
   const headSha = "a".repeat(40);
-  const calls: Array<{ repositoryId: string; pullRequestNumber: number; headSha: string }> = [];
+  const submittedAt = "2026-08-20T00:01:00.123+09:00";
+  const dismissalEpoch = "2026-08-19T23:02:00.456+09:00";
+  const calls: Array<{
+    repositoryId: string;
+    pullRequestNumber: number;
+    headSha: string;
+    submittedAt: string;
+    dismissalEpoch: string;
+  }> = [];
   let outcome: "dismissed" | "not_found" | "conflict" = "dismissed";
   const dashboard = handler({
-    dismissCompleted: (repositoryId, pullRequestNumber, headSha) => {
-      calls.push({ repositoryId, pullRequestNumber, headSha });
+    dismissCompleted: (repositoryId, pullRequestNumber, headSha, submittedAt, dismissalEpoch) => {
+      calls.push({ repositoryId, pullRequestNumber, headSha, submittedAt, dismissalEpoch });
       return outcome;
     },
   });
@@ -1106,24 +1465,32 @@ test("dashboard completed-card dismissal enforces auth, origin, body, and outcom
       )
     ).status,
   ).toBe(401);
+  const identity = { repositoryId: "repo", pullRequestNumber: 7, headSha, submittedAt, dismissalEpoch };
+  expect((await dashboard(request(identity, "https://attacker.example"))).status).toBe(403);
+  expect((await dashboard(request({ ...identity, extra: true }))).status).toBe(400);
+  expect((await dashboard(request({ repositoryId: "repo", pullRequestNumber: 7, headSha }))).status).toBe(400);
   expect(
-    (await dashboard(request({ repositoryId: "repo", pullRequestNumber: 7, headSha }, "https://attacker.example")))
-      .status,
-  ).toBe(403);
-  expect((await dashboard(request({ repositoryId: "repo", pullRequestNumber: 7, headSha, extra: true }))).status).toBe(
+    (await dashboard(request({ repositoryId: "repo", pullRequestNumber: 7, headSha, dismissalEpoch }))).status,
+  ).toBe(400);
+  expect((await dashboard(request({ repositoryId: "repo", pullRequestNumber: 7, headSha, submittedAt }))).status).toBe(
     400,
   );
-  expect(await (await dashboard(request({ repositoryId: "repo", pullRequestNumber: 7, headSha }))).json()).toEqual({
+  for (const field of ["submittedAt", "dismissalEpoch"]) {
+    for (const value of ["", null, 1, true, {}, []]) {
+      expect((await dashboard(request({ ...identity, [field]: value }))).status).toBe(400);
+    }
+  }
+  expect(await (await dashboard(request(identity))).json()).toEqual({
     status: "dismissed",
     repositoryId: "repo",
     pullRequestNumber: 7,
     headSha,
   });
   outcome = "not_found";
-  expect((await dashboard(request({ repositoryId: "repo", pullRequestNumber: 7, headSha }))).status).toBe(404);
+  expect((await dashboard(request(identity))).status).toBe(404);
   outcome = "conflict";
-  expect((await dashboard(request({ repositoryId: "repo", pullRequestNumber: 7, headSha }))).status).toBe(409);
-  expect(calls).toHaveLength(3);
+  expect((await dashboard(request(identity))).status).toBe(409);
+  expect(calls).toEqual([identity, identity, identity]);
   expect(
     (
       await dashboard(
@@ -1311,7 +1678,13 @@ test("completed-card dismissal is local and a later review request supersedes it
       )
       .get(repository.id, 7);
     expect(repositories.listOpenReviewRequests(repository.id)).toEqual([]);
-    expect(repositories.dismissCompletedCard(repository.id, 7, headSha)).toBe("dismissed");
+    const card = repositories
+      .dashboardStatus()
+      .cards.find((item) => item.kind === "COMPLETED" && item.pullRequestNumber === 7);
+    if (!card || card.kind !== "COMPLETED") throw new Error("expected completed card");
+    expect(repositories.dismissCompletedCard(repository.id, 7, headSha, card.submittedAt, card.dismissalEpoch)).toBe(
+      "dismissed",
+    );
     expect(repositories.dashboardStatus().completedReviews).toEqual([]);
     expect(
       database.sqlite
@@ -1378,7 +1751,11 @@ test("completed-card dismissal hides a local provisional completion without remo
     expect(repositories.dashboardStatus().cards).toMatchObject([
       { kind: "COMPLETED", repositoryId: repository.id, pullRequestNumber: 8, headSha },
     ]);
-    expect(repositories.dismissCompletedCard(repository.id, 8, headSha)).toBe("dismissed");
+    const card = repositories.dashboardStatus().cards[0];
+    if (card?.kind !== "COMPLETED") throw new Error("expected local completion");
+    expect(repositories.dismissCompletedCard(repository.id, 8, headSha, card.submittedAt, card.dismissalEpoch)).toBe(
+      "dismissed",
+    );
     expect(
       repositories
         .dashboardStatus()
@@ -1826,7 +2203,7 @@ test("dashboard exposes strict administration controls and renders the PR card U
   expect(page.indexOf('id="metric-queued"')).toBeLessThan(page.indexOf('id="metric-completed"'));
   expect(page.indexOf('id="metric-completed"')).toBeLessThan(page.indexOf('id="metric-inactive"'));
   expect(page).toContain('id="disabled-environment-drain" role="status" hidden');
-  expect(page).toContain("lane === 'Inactive'");
+  expect(page).toContain("['Inactive', []]");
   expect(page).toContain("state.refreshPending");
   expect(page).toContain("renderTypedCard");
   expect(page).toContain("item.mergedWithoutFix");
@@ -2342,6 +2719,48 @@ test("dashboard auto self-review control saves only scheduling, reloads OFF, and
     expect(control("autoSelfReview").checked).toBe(false);
   }
 });
+test("dashboard management route validates CAS and reports stale revisions explicitly", async () => {
+  const calls: unknown[] = [];
+  const dashboard = handler({
+    repositories: {
+      list: () => [],
+      status: () => [],
+      add: () => undefined,
+      remove: () => false,
+      setManaged: (id, managed, revision) => {
+        calls.push({ id, managed, revision });
+        if (id === "missing") return { kind: "not_found" };
+        if (revision !== 3) return { kind: "conflict", managed: true, revision: 3 };
+        return { kind: "updated", managed, revision: 4 };
+      },
+    },
+  });
+  const request = (body: unknown, method = "POST") =>
+    dashboard(
+      new Request("http://localhost/dashboard/api/repositories/management", {
+        method,
+        headers: { authorization: auth, "content-type": "application/json" },
+        ...(method === "POST" ? { body: JSON.stringify(body) } : {}),
+      }),
+    );
+  expect((await request({}, "GET")).status).toBe(405);
+  for (const body of [
+    {},
+    { repositoryId: "repo", managed: false, expectedRevision: -1 },
+    { repositoryId: "repo", managed: false, expectedRevision: 1.5 },
+    { repositoryId: "repo", managed: false, expectedRevision: 3, extra: true },
+  ])
+    expect((await request(body)).status).toBe(400);
+  expect(calls).toEqual([]);
+  expect((await request({ repositoryId: "missing", managed: false, expectedRevision: 3 })).status).toBe(404);
+  const stale = await request({ repositoryId: "repo", managed: false, expectedRevision: 2 });
+  expect(stale.status).toBe(409);
+  expect(await stale.json()).toMatchObject({ code: "management_conflict", managed: true, revision: 3 });
+  const updated = await request({ repositoryId: "repo", managed: false, expectedRevision: 3 });
+  expect(updated.status).toBe(200);
+  expect(await updated.json()).toEqual({ status: "updated", managed: false, revision: 4 });
+});
+
 test("dashboard settings route saves the PR notice switch", async () => {
   const patches: unknown[] = [];
   const dashboard = handler({
@@ -2722,7 +3141,7 @@ test("worker patches distinguish blank capacity, explicit zero, and cleared SSH 
   expect(patch(sshFields, { ...sshRow, connection: { host: "worker", executionMode: "auto" } })).toEqual({});
 });
 
-test("dashboard refresh keeps capacity read-only and activity independent of the displayed cards", async () => {
+test("dashboard refresh keeps capacity read-only while tiles follow displayed cards", async () => {
   const app = await createDashboardApp();
   expect(app.document.querySelector("#board .board-controls input")).toBeNull();
   expect(app.document.querySelector("#concurrency-status")).toBeNull();
@@ -2731,12 +3150,16 @@ test("dashboard refresh keeps capacity read-only and activity independent of the
   const summary = app.document.querySelector("#environment-summary")!;
   const before = summary.textContent;
   expect(before).toContain("Review lanes");
-  expect(app.document.querySelector("#metric-active")?.textContent).toBe("5");
-  expect(app.document.querySelector("#metric-queued")?.textContent).toBe("2");
+  expect(app.document.querySelector("#metric-active")?.textContent).toBe("2");
+  expect(app.document.querySelector("#metric-queued")?.textContent).toBe("3");
   const queueLane = [...app.document.querySelectorAll("#board .lane")].find(
     (lane) => lane.querySelector("h3")?.textContent === "Queued",
   );
-  expect(queueLane?.querySelector(".lane-count")?.textContent).toBe("4");
+  expect(queueLane?.querySelector(".lane-count")?.textContent).toBe("3");
+  const conflict = [...app.document.querySelectorAll("#board .card")].find((card) =>
+    card.querySelector('a[href="https://github.com/acme/api/pull/80"]'),
+  );
+  expect(conflict?.closest(".lane")?.querySelector("h3")?.textContent).toBe("Inactive");
 
   app.preview.state.cards.splice(
     0,
@@ -2745,15 +3168,24 @@ test("dashboard refresh keeps capacity read-only and activity independent of the
   );
   await app.client.refresh(true);
   await app.settle();
-  expect(app.document.querySelector("#metric-active")?.textContent).toBe("5");
+  expect(app.document.querySelector("#metric-active")?.textContent).toBe("0");
+  // Filtering by kind excludes the REQUESTED_AWAITING_CI card from the Queued lane.
+  expect(app.document.querySelector("#metric-queued")?.textContent).toBe("2");
   expect(summary.textContent).toBe(before);
 
   app.preview.state.cards.splice(0, app.preview.state.cards.length);
   await app.client.refresh(true);
   await app.settle();
-  expect(app.document.querySelector("#metric-active")?.textContent).toBe("5");
+  expect(app.document.querySelector("#metric-active")?.textContent).toBe("0");
   expect(app.document.querySelector("#metric-queued")?.textContent).toBe("0");
   expect(app.document.querySelector("#message")?.textContent).toBe("");
+  // A nonempty scheduler queue does not add cards to the visible lane.
+  app.client.drawCards({ ...emptyDashboardStatus, queueDepth: 2, cards: [] });
+  expect(app.document.querySelector("#metric-queued")?.textContent).toBe("0");
+  const emptyQueueLane = [...app.document.querySelectorAll("#board .lane")].find(
+    (lane) => lane.querySelector("h3")?.textContent === "Queued",
+  );
+  expect(emptyQueueLane?.querySelector(".lane-count")?.textContent).toBe("0");
 });
 test("overview separates six active reviews from five queued retries and clears WSL's drain banner", async () => {
   const database = new ParangDatabase(":memory:");
@@ -2882,6 +3314,10 @@ test("overview separates six active reviews from five queued retries and clears 
       path === "/dashboard/api/status" || path === "/dashboard/api/environments" ? request(path, init) : undefined,
     );
     const metric = (id: string) => app.document.querySelector(`#metric-${id}`)?.textContent;
+    const laneCount = (name: string) =>
+      [...app.document.querySelectorAll("#board .lane")]
+        .find((lane) => lane.querySelector("h3")?.textContent === name)
+        ?.querySelector(".lane-count")?.textContent;
     const banner = app.document.querySelector<HTMLElement>("#disabled-environment-drain")!;
     const refresh = () => app.client.refresh(true);
     await refresh();
@@ -2929,15 +3365,16 @@ test("overview separates six active reviews from five queued retries and clears 
     expect(status.cards.find((card: { jobId?: string }) => card.jobId === retry.id)?.kind).toBe("QUEUED");
     await refresh();
     expect(metric("active")).toBe("6");
-    expect(metric("active-note")).toBe("4 on enabled workers + 2 continuing on disabled workers");
+    expect(app.document.querySelector("#metric-active-note")).toBeNull();
     expect(metric("queued")).toBe("5");
 
     for (const [index, job] of existing.entries()) {
       if (index === 0) {
         expect(environment.transitionReservation(job.claimToken, "RUNNING", "RESULT_ACCEPTED")).toBeTrue();
+        const finishing = await (await request("/dashboard/api/status")).json();
+        expect(finishing.reviewActivity.finishing).toBe(1);
         await refresh();
-        expect(metric("active")).toBe("5");
-        expect(metric("active-note")).toContain("Not counted: 1 finishing after execution");
+        expect(metric("active")).toBe(laneCount("In progress"));
       }
       expect(
         environment.recordReservationDrain(job.claimToken, {
@@ -2950,8 +3387,8 @@ test("overview separates six active reviews from five queued retries and clears 
       ).toBeTrue();
       repositories.completeReviewJob(job.id, job.claimToken, "APPROVED", {});
       await refresh();
-      expect(metric("active")).toBe(String(5 - index));
-      expect(metric("queued")).toBe("5");
+      expect(metric("active")).toBe(laneCount("In progress"));
+      expect(metric("queued")).toBe(laneCount("Queued"));
       expect(banner.hidden).toBe(index === 1);
       expect(banner.querySelector("p")?.textContent).toBe(
         index === 0 ? "WSL disabled · No new reviews will be assigned. 1 existing review is still running." : "",
@@ -2967,14 +3404,16 @@ test("overview separates six active reviews from five queued retries and clears 
     repositories.completeReviewJob(drained.id, drained.claimToken, "APPROVED", {});
     const claimedRetry = claim(7, "local");
     expect(claimedRetry.id).toBe(retry.id);
+    const starting = await (await request("/dashboard/api/status")).json();
+    expect(starting.reviewActivity.starting).toBe(1);
     await refresh();
-    expect(metric("active")).toBe("3");
-    expect(metric("active-note")).toContain("Not counted: 1 starting");
+    expect(metric("active")).toBe("4");
+    expect(metric("active")).toBe(laneCount("In progress"));
     expect(metric("queued")).toBe("4");
     start(claimedRetry);
     await refresh();
-    expect(metric("active")).toBe("4");
-    expect(metric("queued")).toBe("4");
+    expect(metric("active")).toBe(laneCount("In progress"));
+    expect(metric("queued")).toBe(laneCount("Queued"));
   } finally {
     database.close();
   }
@@ -3308,8 +3747,97 @@ test("attempt-less public cancellation cannot stop a newer retry", async () => {
   }
 });
 
+test("execution history joins authors by repository and PR without changing ordering or limit", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const first: RepositoryConfig = {
+      id: "first",
+      provider: "github",
+      externalId: "acme/first",
+      owner: "acme",
+      name: "first",
+      defaultBranch: "main",
+      enabled: true,
+    };
+    const second: RepositoryConfig = {
+      ...first,
+      id: "second",
+      externalId: "other/second",
+      owner: "other",
+      name: "second",
+    };
+    seedRepositories(repositories, [first, second]);
+    for (const [repository, number] of [
+      [first, 7],
+      [second, 7],
+      [first, 8],
+    ] as const) {
+      repositories.recordCiAndEnqueue(
+        repository.id,
+        number,
+        "a".repeat(40),
+        "PASSED",
+        undefined,
+        reviewJobIdentity("b".repeat(40), repository),
+      );
+    }
+    const jobs = database.sqlite
+      .query<{ id: string; repository_id: string; pull_request_number: number }, []>(
+        "SELECT id, repository_id, pull_request_number FROM review_jobs",
+      )
+      .all();
+    const job = (repository: string, number: number) => {
+      const found = jobs.find((item) => item.repository_id === repository && item.pull_request_number === number);
+      if (!found) throw new Error("Missing execution fixture job");
+      return found.id;
+    };
+    const insert = database.sqlite.query(
+      "INSERT INTO review_runs (id, job_id, attempt, state, started_at) VALUES (?, ?, ?, ?, ?)",
+    );
+    insert.run("running", job("first", 7), 1, "RUNNING", "2026-09-03T00:00:00Z");
+    insert.run("history", job("first", 7), 2, "FAILED", "2026-09-02T00:00:00Z");
+    insert.run("other", job("second", 7), 1, "FAILED", "2026-09-01T00:00:00Z");
+    insert.run("unknown", job("first", 8), 1, "FAILED", "2026-08-31T00:00:00Z");
+    for (let attempt = 3; attempt <= 202; attempt++) {
+      insert.run(`old-${attempt}`, job("first", 7), attempt, "FAILED", "2020-01-01T00:00:00Z");
+    }
+    const before = repositories.dashboardReviewExecutions();
+    repositories.recordPullRequestAuthor("first", 7, "alice");
+    repositories.recordPullRequestAuthor("second", 7, "bob");
+    const after = repositories.dashboardReviewExecutions();
+    expect(after).toHaveLength(200);
+    expect(after.map(({ authorLogin: _authorLogin, ...rest }) => rest)).toEqual([...before]);
+    expect(
+      after.slice(0, 4).map(({ repositoryId, pullRequestNumber, attempt, state, authorLogin }) => ({
+        repositoryId,
+        pullRequestNumber,
+        attempt,
+        state,
+        authorLogin,
+      })),
+    ).toEqual([
+      { repositoryId: "first", pullRequestNumber: 7, attempt: 1, state: "RUNNING", authorLogin: "alice" },
+      { repositoryId: "first", pullRequestNumber: 7, attempt: 2, state: "FAILED", authorLogin: "alice" },
+      { repositoryId: "second", pullRequestNumber: 7, attempt: 1, state: "FAILED", authorLogin: "bob" },
+      { repositoryId: "first", pullRequestNumber: 8, attempt: 1, state: "FAILED", authorLogin: undefined },
+    ]);
+    expect(after[3]).not.toHaveProperty("authorLogin");
+    repositories.recordPullRequestAuthor("first", 7, "renamed");
+    expect(
+      repositories
+        .dashboardReviewExecutions()
+        .slice(0, 2)
+        .map((item) => item.authorLogin),
+    ).toEqual(["renamed", "renamed"]);
+  } finally {
+    database.close();
+  }
+});
+
 test("dashboard execution API allowlists results and timestamps without exposing runtime authority", async () => {
   const execution = {
+    authorLogin: "alice",
     jobId: "job-1",
     repositoryId: "repo",
     repositoryLabel: "acme/widget",
@@ -3367,6 +3895,36 @@ test("dashboard renders the merged-without-fix exception in Inactive", async () 
   expect(dashboardStyles).toContain("--merged:");
   expect(app.document.querySelector("#stop-dialog")).not.toBeNull();
 });
+test("dashboard Queue review reports paused admission as a 409", async () => {
+  const message = "The repository is paused; no review was queued.";
+  const dashboard = handler({
+    submitReview: () => ({
+      status: "paused",
+      message,
+      repositoryId: "repo",
+      repositoryHost: "github.com",
+      pullRequestNumber: 7,
+    }),
+  });
+  const response = await dashboard(
+    new Request("http://localhost/dashboard/api/reviews", {
+      method: "POST",
+      headers: { authorization: auth, "content-type": "application/json" },
+      body: JSON.stringify({ pullRequestUrl: "https://github.com/acme/widget/pull/7" }),
+    }),
+  );
+  expect(response.status).toBe(409);
+  expect(await response.json()).toEqual({
+    status: "paused",
+    code: "paused",
+    message,
+    error: message,
+    repositoryId: "repo",
+    repositoryHost: "github.com",
+    pullRequestNumber: 7,
+  });
+});
+
 test("dashboard separates invalid review requests from upstream failures", async () => {
   const request = (body: unknown) =>
     new Request("http://localhost/dashboard/api/reviews", {
@@ -3482,7 +4040,7 @@ test("dashboard distinguishes observed terminal CI from an unobserved request", 
       cards: [
         {
           kind: "CI_BLOCKED",
-          lane: "Queued",
+          lane: "Inactive",
           tag: "CI BLOCKED",
           copy: "CI checks are not authorized for review.",
           ciStatus: "FAILED",

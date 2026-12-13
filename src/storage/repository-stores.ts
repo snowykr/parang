@@ -281,6 +281,26 @@ function checkoutNoticeTimestamp(value: string): void {
 export class Repositories extends RepositoryWork {
   readonly controllerWorktrees = new ControllerWorktreeCustody(this.database);
 
+  /** Only a checking, exact local attempt with an open, unowned result may be interrupted. */
+  shouldAbortLocalEnvironmentRequeue(jobId: string, claimToken: string): boolean {
+    return (
+      this.database.sqlite
+        .query(`SELECT 1 FROM environment_requeue_items i
+      JOIN environment_requeue_operations o ON o.id=i.operation_id AND o.environment_id='local'
+      JOIN review_jobs j ON j.id=i.job_id AND j.state='RUNNING' AND j.claim_token=i.claim_token
+      JOIN review_runs run ON run.id=i.claim_token AND run.job_id=i.job_id AND run.attempt=i.attempt AND run.state='RUNNING'
+      JOIN local_result_handoffs_v1 h ON h.claim_token=run.id AND h.job_id=run.job_id AND h.attempt=run.attempt AND h.state='OPEN'
+      JOIN compute_environment_reservations r ON r.claim_token=run.id AND r.job_id=run.job_id AND r.environment_id='local'
+      WHERE i.job_id=? AND i.claim_token=? AND i.state='checking'
+        AND r.accepted_at IS NULL AND r.result_digest IS NULL AND r.seal_identity_digest IS NULL
+        AND NOT EXISTS (SELECT 1 FROM action_reservations a WHERE
+          (a.owner_job_id=j.id AND a.owner_job_epoch IS j.evidence_epoch) OR
+          (a.repository_id=j.repository_id AND a.pull_request_number=j.pull_request_number
+            AND lower(a.head_sha)=lower(j.head_sha) AND a.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED')))`)
+        .get(jobId, claimToken) !== null
+    );
+  }
+
   private readCheckoutPolicyNotice(id: string): CheckoutNoticeRow | null {
     return this.database.sqlite
       .query<CheckoutNoticeRow, [string]>(`${checkoutNoticeSelectSql} WHERE notices.id = ?`)
@@ -397,7 +417,9 @@ export class Repositories extends RepositoryWork {
     const timestamp = now();
     return this.database.sqlite
       .query<CheckoutNoticeRow, [string, string, number]>(`${checkoutNoticeSelectSql}
-      WHERE notices.post_fenced_at IS NULL AND (
+      WHERE notices.post_fenced_at IS NULL
+        AND EXISTS (SELECT 1 FROM repositories WHERE repositories.id = notices.repository_id AND repositories.managed = 1)
+        AND (
         (notices.state IN ('PENDING','DEFERRED') AND (notices.retry_not_before IS NULL OR notices.retry_not_before <= ?))
         OR (notices.state = 'RESERVED' AND notices.lease_expires_at <= ?)) ORDER BY notices.created_at, notices.id LIMIT ?`)
       .all(timestamp, timestamp, limit)
@@ -431,6 +453,7 @@ export class Repositories extends RepositoryWork {
       )
         return null;
       checkoutNoticeSeal(row);
+      if (this.getRepository(row.repository_id)?.managed === false) return null;
       if (!this.checkoutPolicyNoticeAuthorityCurrent(row)) {
         this.stopRevokedCheckoutPolicyNotice(row);
         return null;
@@ -529,6 +552,7 @@ export class Repositories extends RepositoryWork {
       const row = this.matchCheckoutPolicyNoticeClaim(claim);
       if (!row || claim.claimKind !== "delivery" || row.state !== "RESERVED" || row.post_fenced_at !== null)
         return false;
+      if (this.getRepository(row.repository_id)?.managed === false) return false;
       if (!this.checkoutPolicyNoticeAuthorityCurrent(row)) {
         this.stopRevokedCheckoutPolicyNotice(row);
         return false;
@@ -2134,6 +2158,7 @@ export class Repositories extends RepositoryWork {
         });
         this.settleRequestProjectionAnsweredAtFence(input.actionId, input.intentId, timestamp);
       }
+      this.settleRecoveredLocalPublicationRequeues();
       return true;
     });
   }
@@ -2666,6 +2691,7 @@ export class Repositories extends RepositoryWork {
           });
           this.settleRequestProjectionAnsweredAtFence(input.actionId, input.intentId, timestamp);
         }
+        this.settleRecoveredLocalPublicationRequeues();
       }
       return input.observation === "MATCH"
         ? "confirmed"
@@ -2802,6 +2828,8 @@ export class Repositories extends RepositoryWork {
         .query<{ id: string }, [string]>(`SELECT stale.id
         FROM review_jobs AS stale
         WHERE stale.state = 'RUNNING' AND NOT EXISTS (
+          SELECT 1 FROM environment_requeue_items pending WHERE pending.job_id=stale.id AND pending.state='checking'
+        ) AND NOT EXISTS (
           SELECT 1 FROM action_reservations AS actions WHERE actions.owner_job_id = stale.id
             AND actions.owner_job_epoch = stale.evidence_epoch
             AND actions.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED','ABSENT')
@@ -2821,7 +2849,7 @@ export class Repositories extends RepositoryWork {
         .query(`UPDATE review_jobs SET state = 'FAILED', finished_at = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL, error = ?, completion_code = 'publication_reconciliation' WHERE state = 'RUNNING' AND EXISTS (
         SELECT 1 FROM action_reservations AS actions WHERE actions.owner_job_id = review_jobs.id
           AND actions.owner_job_epoch = review_jobs.evidence_epoch AND actions.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED','ABSENT')
-      ) AND (${leaseCondition})`)
+      ) AND NOT EXISTS (SELECT 1 FROM environment_requeue_items pending WHERE pending.job_id=review_jobs.id AND pending.state='checking') AND (${leaseCondition})`)
         .run(at, "publication_reconciliation", ...leaseParameters);
       this.database.sqlite
         .query(
@@ -2847,11 +2875,18 @@ export class Repositories extends RepositoryWork {
         >(`SELECT j.id,j.claim_token,r.environment_id,r.state AS reservation_state,r.configuration_revision,r.agent_incarnation,
           r.descriptor_digest, (${undispatchedRemoteReservationSql("r")}) AS undispatched
         FROM review_jobs j LEFT JOIN compute_environment_reservations r ON r.claim_token=j.claim_token AND r.job_id=j.id
-        WHERE j.state='RUNNING' AND (j.lease_expires_at IS NULL OR j.lease_expires_at<=?)`)
+        WHERE j.state='RUNNING' AND (j.lease_expires_at IS NULL OR j.lease_expires_at<=?)
+          AND NOT EXISTS (SELECT 1 FROM environment_requeue_items pending WHERE pending.job_id=j.id AND pending.state='checking')
+          AND NOT EXISTS (SELECT 1 FROM active_local_unknown_result_holds_v1 h WHERE h.repository_id=j.repository_id
+            AND h.pull_request_number=j.pull_request_number AND lower(h.head_sha)=lower(j.head_sha))`)
         .all(at);
       let resumedReviewJobs = 0;
       for (const job of recoverable) {
         const sealed = this.hasRecoverableSealedReview(job.id);
+        if (!sealed && this.retireExcludedResult(job.id, job.claim_token, false)) {
+          resumedReviewJobs += 1;
+          continue;
+        }
         if (!sealed && job.undispatched === 1 && this.finishRemotePreparationFailure(job.id, job.claim_token, at)) {
           resumedReviewJobs += 1;
           continue;
@@ -2935,7 +2970,7 @@ export class Repositories extends RepositoryWork {
       this.releaseUndispatchedComputeReservations(at);
       this.database.sqlite
         .query(
-          `UPDATE review_runs SET state = 'FAILED', finished_at = ?, error = ?, detail_json = ?, outcome_kind = 'retryable_lane_runtime_failure', outcome_code = 'runtime_recovery', phase = 'controller' WHERE state = 'RUNNING' AND job_id IN (SELECT id FROM review_jobs WHERE state = 'RUNNING' AND (${leaseCondition}))`,
+          `UPDATE review_runs SET state = 'FAILED', finished_at = ?, error = ?, detail_json = ?, outcome_kind = 'retryable_lane_runtime_failure', outcome_code = 'runtime_recovery', phase = 'controller' WHERE state = 'RUNNING' AND job_id IN (SELECT id FROM review_jobs WHERE state = 'RUNNING' AND (${leaseCondition}) AND NOT EXISTS (SELECT 1 FROM environment_requeue_items pending WHERE pending.job_id=review_jobs.id AND pending.state='checking'))`,
         )
         .run(
           at,
@@ -2944,12 +2979,14 @@ export class Repositories extends RepositoryWork {
           ...leaseParameters,
         );
       const abandoned = this.database.sqlite
-        .query<{ id: string }, string[]>(`SELECT id FROM review_jobs WHERE state = 'RUNNING' AND (${leaseCondition})`)
+        .query<{ id: string }, string[]>(
+          `SELECT id FROM review_jobs WHERE state = 'RUNNING' AND (${leaseCondition}) AND NOT EXISTS (SELECT 1 FROM environment_requeue_items pending WHERE pending.job_id=review_jobs.id AND pending.state='checking')`,
+        )
         .all(...leaseParameters);
       const recoveredReviewJobs =
         this.database.sqlite
           .query<{ id: string }, string[]>(
-            `UPDATE review_jobs SET state = 'FAILED', finished_at = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL, error = 'runtime_recovery', completion_code = 'runtime_recovery' WHERE state = 'RUNNING' AND (${leaseCondition}) RETURNING id`,
+            `UPDATE review_jobs SET state = 'FAILED', finished_at = ?, heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL, error = 'runtime_recovery', completion_code = 'runtime_recovery' WHERE state = 'RUNNING' AND (${leaseCondition}) AND NOT EXISTS (SELECT 1 FROM environment_requeue_items pending WHERE pending.job_id=review_jobs.id AND pending.state='checking') RETURNING id`,
           )
           .all(at, ...leaseParameters).length + resumedReviewJobs;
       for (const job of abandoned) this.notifyReviewFailed(job.id, "runtime_recovery", at);

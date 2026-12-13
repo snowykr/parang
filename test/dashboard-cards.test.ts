@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { policyReviewConfigId } from "../src/cli/policy-identity.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { createDashboardHandler } from "../src/http/dashboard.js";
+import { dashboardStyles } from "../src/http/dashboard-styles.js";
 import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { ciAuthorizationFingerprint } from "../src/runtime/production-command.js";
 import { ParangDatabase } from "../src/storage/database.js";
@@ -14,6 +15,7 @@ import {
   type PublicationIntentV2Identity,
   publicationMarkerV2,
   type ReviewCompletion,
+  WAITING_MERGEABILITY_MAX_AGE_MS,
 } from "../src/storage/repository-types.js";
 import { runOneReview } from "../src/workers/scheduler.js";
 import { markLocalReady, setLocalLaneLimit } from "./fixtures/compute-environment.js";
@@ -53,6 +55,14 @@ function fixture(requirePassedCi = true): { database: ParangDatabase; repositori
 function cards(repositories: Repositories): readonly DashboardCard[] {
   return repositories.dashboardStatus().cards ?? [];
 }
+function dismissalEpoch(database: ParangDatabase, number: number, submittedAt: string): string {
+  const request = database.sqlite
+    .query<{ request_epoch: string | null; observed_at: string }, [string, number]>(
+      "SELECT request_epoch, observed_at FROM review_requests WHERE repository_id = ? AND pull_request_number = ?",
+    )
+    .get(repository.id, number);
+  return request?.request_epoch ?? request?.observed_at ?? submittedAt;
+}
 function overviewCard(document: Document, pullRequestUrl: string): Element {
   const card = document.querySelector(`#board a.pr-link[href="${pullRequestUrl}"]`)?.closest(".card");
   if (!card) throw new Error(`Missing Overview card for ${pullRequestUrl}`);
@@ -76,6 +86,168 @@ function stopTokenOf(repositories: Repositories, jobId: string): string | undefi
 function completion(code: string): ReviewCompletion {
   return { kind: "runtime_failure", code, retry: "defer", phase: "admission", detail: { phase: "admission", code } };
 }
+test("Overview counts cards independently of worker activity and preserves drain notices", async () => {
+  const app = await createDashboardApp();
+  const active = app.document.querySelector<HTMLElement>("#metric-active")!;
+  const drain = app.document.querySelector<HTMLElement>("#disabled-environment-drain")!;
+  const base = emptyDashboardStatus.reviewActivity;
+  const draw = (activity: typeof base) => app.client.drawCards({ ...emptyDashboardStatus, reviewActivity: activity });
+
+  draw(base);
+  expect(active.textContent).toBe("0");
+  expect(drain.hidden).toBeTrue();
+
+  draw({ ...base, runningOnEnabled: 3 });
+  expect(active.textContent).toBe("0");
+  expect(drain.hidden).toBeTrue();
+
+  draw({
+    ...base,
+    runningOnEnabled: 2,
+    runningOnDisabled: [{ environmentId: "worker-1", label: "Worker one", count: 1 }],
+  });
+  expect(active.textContent).toBe("0");
+  expect(drain.hidden).toBeFalse();
+  expect(drain.textContent).toContain(
+    "Worker one disabled · No new reviews will be assigned. 1 existing review is still running.",
+  );
+
+  draw({ ...base, starting: 1, unresolved: 2, finishing: 3, publicationRecovery: 4, unplaced: 5 });
+  expect(active.textContent).toBe("0");
+  expect(drain.hidden).toBeTrue();
+
+  draw({ ...base, runningOnEnabled: -1 });
+  expect(active.textContent).toBe("0");
+  expect(drain.hidden).toBeFalse();
+  expect(drain.textContent).toContain("Current drain status is unknown.");
+
+  draw(base);
+  expect(drain.hidden).toBeTrue();
+});
+
+test("Overview tiles follow the full filtered board snapshot through controls and refreshes", async () => {
+  const app = await createDashboardApp();
+  const fixture = (lane: DashboardCard["lane"]) => {
+    const item = app.preview.state.cards.find((card) => card.lane === lane);
+    if (!item) throw new Error(`Missing ${lane} fixture`);
+    return item;
+  };
+  const running = fixture("In progress");
+  const queued = fixture("Queued");
+  const completed = fixture("Completed");
+  const inactive = fixture("Inactive");
+  const make = (item: DashboardCard, number: number, repositoryId: string) => ({
+    ...item,
+    repositoryId,
+    repositoryLabel: repositoryId,
+    pullRequestNumber: number,
+    pullRequestUrl: `https://github.com/test/${repositoryId}/pull/${number}`,
+  });
+  const board = [
+    ...Array.from({ length: 6 }, (_, i) => make(running, i + 1, i < 4 ? "alpha" : "beta")),
+    // A starting claim is already an In progress card, but is not counted as a running worker.
+    make(running, 7, "alpha"),
+    {
+      ...make(queued, 8, "alpha"),
+      gate: { kind: "CI_RUNNING", tag: "CI RUNNING", copy: "Waiting for CI checks to finish." },
+    },
+    {
+      ...make(queued, 9, "beta"),
+      gate: { kind: "NONE", tag: "QUEUED", copy: "Queued for review." },
+      ciObservation: { status: "FAILED", running: false, requirePassedCi: true, policyCurrent: true },
+    },
+    make(completed, 10, "alpha"),
+    make(completed, 11, "beta"),
+    make(inactive, 12, "beta"),
+  ];
+  let status: unknown = {
+    ...emptyDashboardStatus,
+    cards: board,
+    queueDepth: 0,
+    reviewActivity: { ...emptyDashboardStatus.reviewActivity, runningOnEnabled: 6, starting: 1 },
+  };
+  app.hooks.push((path) =>
+    path === "/dashboard/api/status"
+      ? Promise.resolve(new Response(JSON.stringify(status), { headers: { "content-type": "application/json" } }))
+      : undefined,
+  );
+  const check = (expected: string[]) => {
+    const ids = ["active", "queued", "completed", "inactive"];
+    const tiles = [...app.document.querySelectorAll(".metrics > .metric")];
+    expect(tiles.map((tile) => tile.children.length)).toEqual([2, 2, 2, 2]);
+    expect(app.document.querySelectorAll(".metrics .metric-note")).toHaveLength(0);
+    expect(ids.map((id) => app.document.querySelector(`#metric-${id}`)?.textContent)).toEqual(expected);
+    expect(
+      [...app.document.querySelectorAll("#board .lane")].map(
+        (lane) =>
+          lane.querySelector(".lane-count .match")?.textContent ?? lane.querySelector(".lane-count")?.textContent,
+      ),
+    ).toEqual(expected);
+  };
+  await app.client.refresh(true);
+  check(["7", "2", "2", "1"]);
+  expect(app.document.querySelectorAll("#board .lane:first-child .card")).toHaveLength(5);
+  expect(app.document.querySelectorAll("#board .lane")[1]?.textContent).toContain("CI in progress");
+  expect(app.document.querySelectorAll("#board .lane")[1]?.textContent).toContain("CI failed");
+  await app.click("#board .lane:first-child .lane-more");
+  check(["7", "2", "2", "1"]);
+  await app.click("#board-show .ui-select-trigger");
+  await app.click("#board-show .ui-select-option[data-value='all']");
+  await app.click("#board-sort .ui-select-trigger");
+  await app.click("#board-sort .ui-select-option[data-value='asc']");
+  check(["7", "2", "2", "1"]);
+  await app.click("#board-repository-trigger");
+  await app.click("#board-repository-filter .ui-select-option[data-value='alpha']");
+  check(["5", "1", "1", "0"]);
+  status = { ...emptyDashboardStatus, cards: board.slice(1), queueDepth: 0, reviewActivity: null };
+  await app.client.refresh();
+  check(["4", "1", "1", "0"]);
+  expect(app.document.querySelector("#disabled-environment-drain")?.textContent).toContain(
+    "Current drain status is unknown.",
+  );
+  const saved = status;
+  status = {
+    ...emptyDashboardStatus,
+    cards: [{ ...make(queued, 13, "alpha"), kind: "QUEUED", gate: undefined }, make(inactive, 14, "beta")],
+  };
+  const firstLoad = await createDashboardApp(undefined, undefined, undefined, (path) =>
+    path === "/dashboard/api/status" ? Promise.resolve(Response.json(status)) : undefined,
+  );
+  expect(firstLoad.document.querySelectorAll("#board .lane")).toHaveLength(0);
+  expect([...firstLoad.document.querySelectorAll(".metrics .metric-value")].map((node) => node.textContent)).toEqual([
+    "—",
+    "—",
+    "—",
+    "—",
+  ]);
+  expect(firstLoad.document.querySelector("#message")?.textContent).not.toBe("");
+  await app.client.refresh(true);
+  check(["4", "1", "1", "0"]);
+  expect(app.document.querySelector("#message")?.textContent).toContain("Displayed reviews may be out of date.");
+  status = null;
+  await app.client.refresh(true);
+  check(["4", "1", "1", "0"]);
+  expect(app.document.querySelector("#message")?.textContent).toContain("Displayed reviews may be out of date.");
+  expect(app.document.querySelector("#disabled-environment-drain")?.textContent).toContain(
+    "Could not refresh worker activity. Current drain status is unknown.",
+  );
+  status = saved;
+  await app.click("#board-repository-trigger");
+  await app.click("#board-repository-filter .ui-select-option[data-value='beta']");
+  check(["2", "1", "1", "1"]);
+  const clear = [...app.document.querySelectorAll<HTMLButtonElement>(".board-controls button")].find(
+    (button) => button.textContent === "Clear filters",
+  )!;
+  clear.click();
+  check(["6", "2", "2", "1"]);
+  status = { ...emptyDashboardStatus, cards: [make(inactive, 9, "beta"), ...board.slice(0, 8)], queueDepth: 0 };
+  await app.client.refresh(true);
+  check(["7", "1", "0", "1"]);
+  status = { ...emptyDashboardStatus, cards: [], queueDepth: 0 };
+  await app.client.refresh(true);
+  check(["0", "0", "0", "0"]);
+});
+
 test("confirmed checkout-policy notices keep a same-PR receipt under a disclosure", async () => {
   const app = await createDashboardApp();
   const item = app.preview.state.cards.find((card) => card.kind === "INACTIVE" && card.tag === "BLOCKED");
@@ -138,7 +310,14 @@ test("Overview renders the observed author for each lane through filtering and r
       );
       expect(card?.querySelector(".author")?.textContent).toBe("@" + logins[index]!.replace(/^@+/, ""));
       expect(card?.querySelector(".author")?.children.length).toBe(0);
-      expect(card?.querySelector(".pr-link")?.textContent).toContain(`#${item.pullRequestNumber}`);
+      const link = card?.querySelector("a.pr-link");
+      const identity = `${item.repositoryLabel} #${item.pullRequestNumber}`;
+      expect(link?.textContent).toBe(identity);
+      expect(link?.children.length).toBe(0);
+      expect(link?.getAttribute("href")).toBe(item.pullRequestUrl);
+      expect(link?.getAttribute("target")).toBe("_blank");
+      expect(link?.getAttribute("rel")).toBe("noopener noreferrer");
+      expect(link?.getAttribute("aria-label")).toBe(`Open pull request ${identity} in a new tab`);
       const summary = card?.querySelector(".overview-card-summary");
       expect(summary?.children[0]?.className).toBe("card-identity");
       expect(summary?.children[1]?.className).toBe("card-state");
@@ -159,6 +338,7 @@ test("Overview renders the observed author for each lane through filtering and r
       expect(noAuthor).toBeDefined();
       expect(noAuthor?.querySelector(".author")).toBeNull();
       expect(noAuthor?.querySelector(".card-identity")?.children.length).toBe(1);
+      expect(noAuthor?.querySelector("a.pr-link")?.children.length).toBe(0);
     }
   };
   check();
@@ -173,6 +353,58 @@ test("Overview renders the observed author for each lane through filtering and r
   await app.client.refresh(true);
   expect(app.requests).toEqual(["GET /dashboard/api/status"]);
   check();
+});
+
+test("Overview mobile controls align independently of desktop and other toolbars", async () => {
+  const mobileRules = dashboardStyles.split("@media (max-width:767px){")[1]!.split("@media")[0]!;
+  expect(mobileRules).toContain("#manage-workers{margin-left:auto}");
+  expect(mobileRules).toContain(".board-controls{width:100%;margin-left:0;flex-direction:column;align-items:flex-end}");
+  expect(mobileRules).toContain(".board-controls .field-group{width:100%;justify-content:flex-end}");
+  expect(mobileRules).toContain(".board-controls .field-group > div{flex:0 1 200px;min-width:0}");
+  expect(mobileRules).toContain(".board-controls .btn{max-width:100%}");
+
+  const app = await createDashboardApp();
+  await app.client.refresh(true);
+  const controls = app.document.querySelector(".board-controls")!;
+  const triggers = [...controls.querySelectorAll<HTMLButtonElement>(".ui-select-trigger")];
+  expect(triggers.map((trigger) => trigger.getAttribute("aria-label"))).toEqual([
+    "Repository",
+    "Sort pull requests",
+    "Show cards per lane",
+  ]);
+  const clear = controls.querySelector<HTMLButtonElement>(".btn")!;
+  expect(clear.hidden).toBeTrue();
+  triggers[0]!.click();
+  const option = controls.querySelector<HTMLButtonElement>('.ui-select-option[data-value]:not([data-value=""])');
+  expect(option).not.toBeNull();
+  option!.click();
+  expect(clear.hidden).toBeFalse();
+  clear.click();
+  expect(clear.hidden).toBeTrue();
+  expect(app.document.activeElement).toBe(triggers[0]!);
+});
+
+test("mobile Overview repository values and options retain distinguishable long names", async () => {
+  const mobileRules = dashboardStyles.split("@media (max-width:767px){")[1]!.split("@media")[0]!;
+  expect(mobileRules).toContain(
+    "#board-repository-filter .ui-select-label,#board-repository-filter .option-label{min-width:0;overflow:visible;white-space:normal;overflow-wrap:anywhere}",
+  );
+  const app = await createDashboardApp();
+  const card = app.preview.state.cards[0]!;
+  const prefix = "owner/" + "unbroken-common-prefix".repeat(4);
+  const labels = [prefix + "-alpha", prefix + "-beta"];
+  app.preview.state.cards.splice(
+    0,
+    app.preview.state.cards.length,
+    ...labels.map((repositoryLabel, index) => ({ ...card, repositoryId: `long-${index}`, repositoryLabel })),
+  );
+  await app.client.refresh(true);
+  const filter = app.document.querySelector("#board-repository-filter")!;
+  filter.querySelector<HTMLButtonElement>(".ui-select-trigger")!.click();
+  const options = [...filter.querySelectorAll<HTMLElement>(".ui-select-option .option-label")];
+  expect(options.map((option) => option.textContent)).toEqual(["All repositories", ...labels]);
+  options[1]!.closest<HTMLButtonElement>(".ui-select-option")!.click();
+  expect(filter.querySelector(".ui-select-label")?.textContent).toBe(labels[0]!);
 });
 
 test("dashboard preview mutations do not leak to another fixture", () => {
@@ -260,6 +492,162 @@ test("card status uses repository metadata casing and hyphens without changing d
     database.close();
   }
 });
+test.each([
+  [false, "FAILED"],
+  [true, "FAILED"],
+  [false, "CANCELLED"],
+  [true, "CANCELLED"],
+] as const)("settled CI with queued job=%s status=%s requires a confirmed matching head", async (hasJob, ciStatus) => {
+  const app = await createDashboardApp();
+  const { database, repositories } = fixture();
+  try {
+    const sha = head("a");
+    const requestEpoch = "2026-12-03T11:00:00.000Z";
+    repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
+      repositoryId: repository.id,
+      pullRequestNumber: 620,
+      headSha: sha,
+      source: "poll",
+      requestedAt: requestEpoch,
+      requestEpoch,
+    });
+    const description = createDescriptionObservationV1({ title: "Waiting PR", body: "Exact description" });
+    repositories.insertOrGetReviewDescriptionSnapshot({
+      repositoryId: repository.id,
+      pullRequestNumber: 620,
+      headSha: sha,
+      baseSha,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+      projection: description.projection,
+    });
+    const jobIdentity = {
+      ...identity,
+      requestEpoch,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+    };
+    const job = hasJob
+      ? repositories.recordCiAndEnqueue(repository.id, 620, sha, "PASSED", undefined, jobIdentity)
+      : null;
+    if (hasJob && !job) throw new Error("Expected a queued job");
+    recordCurrentCiSnapshot(repositories, repository.id, 620, sha, ciStatus, undefined, false, undefined, {
+      ...repository,
+      displayCiObservedAt: new Date().toISOString(),
+    });
+    const card = () => cards(repositories).find((item) => item.pullRequestNumber === 620)!;
+    const actions = () => {
+      const item = card();
+      return {
+        jobId: item.jobId,
+        cancellable: item.cancellable,
+        cancellation: item.cancellation,
+        retryable: item.retryable,
+        unresolvedPost: item.unresolvedPost,
+      };
+    };
+    const render = () => {
+      const status = repositories.dashboardStatus();
+      app.client.drawCards({ ...status, cards: status.cards.filter((item) => item.pullRequestNumber === 620) });
+      return overviewCard(app.document, "https://github.com/acme/cards/pull/620");
+    };
+    const actionLabels = (element: Element) =>
+      ["Stop review", "Retry review", "Dismiss", "Hide"].map((label) =>
+        Boolean(element.querySelector(`[aria-label^="${label}"]`)),
+      );
+    const confirm = (observed: string) => {
+      const generation = repositories.captureDashboardHeadRead(repository.id, 620);
+      expect(repositories.commitDashboardHeadRead(repository.id, 620, generation, observed)).toBe(true);
+    };
+    const expectUnconfirmed = () => {
+      expect(card()).toMatchObject({
+        kind: hasJob ? "QUEUED" : "REQUESTED_AWAITING_CI",
+        lane: "Queued",
+        headSha: sha,
+      });
+      expect(card()).not.toHaveProperty("ciObservation");
+      expect(card()).not.toHaveProperty("ciStatus");
+      const element = render();
+      expect(element.closest(".lane")?.querySelector("h3")?.textContent).toBe("Queued");
+      expect(element.querySelector(".badge")?.textContent).toBe("Review requested");
+      if (job) expect(card()).toMatchObject({ jobId: job.id, cancellable: true });
+    };
+    expectUnconfirmed();
+    const originalActions = actions();
+    const originalLabels = actionLabels(render());
+    expect(originalLabels[0]).toBe(hasJob);
+    repositories.captureDashboardHeadRead(repository.id, 620);
+    expectUnconfirmed();
+    confirm(head("c"));
+    expectUnconfirmed();
+    expect(actions()).toEqual(originalActions);
+    expect(actionLabels(render())).toEqual(originalLabels);
+    confirm(sha.toUpperCase());
+    expect(card()).toMatchObject({ kind: hasJob ? "QUEUED" : "CI_BLOCKED", lane: "Inactive", headSha: sha });
+    expect(actions()).toEqual(originalActions);
+    const confirmed = render();
+    expect(confirmed.closest(".lane")?.querySelector("h3")?.textContent).toBe("Inactive");
+    expect(confirmed.querySelector(".badge")?.textContent).toBe("CI failed");
+    expect(actionLabels(confirmed)).toEqual(originalLabels);
+    if (job) expect(card()).toMatchObject({ jobId: job.id, cancellable: true });
+    const expired = new Date(Date.now() - WAITING_MERGEABILITY_MAX_AGE_MS - 1).toISOString();
+    database.sqlite
+      .query(
+        "UPDATE dashboard_current_heads SET confirmed_at = ? WHERE repository_id = ? AND pull_request_number = 620",
+      )
+      .run(expired, repository.id);
+    expectUnconfirmed();
+    expect(actions()).toEqual(originalActions);
+    confirm(sha);
+    database.sqlite
+      .query("UPDATE ci_snapshots SET display_ci_observed_at = ? WHERE repository_id = ? AND pull_request_number = 620")
+      .run(expired, repository.id);
+    expectUnconfirmed();
+    expect(actionLabels(render())).toEqual(originalLabels);
+  } finally {
+    database.close();
+  }
+});
+
+test("deferred display revocation follows read start across independently accepted claims", () => {
+  const { database, repositories } = fixture();
+  try {
+    const capture = () => repositories.captureDashboardHeadRead(repository.id, 620);
+    const confirm = (generation = capture()) =>
+      expect(repositories.commitDashboardHeadRead(repository.id, 620, generation, head("a"))).toBeTrue();
+    const snapshot = () => repositories.captureDeferredDashboardHeadRead(repository.id, 620)!;
+    const confirmed = () =>
+      database.sqlite
+        .query(
+          "SELECT 1 FROM dashboard_current_heads WHERE repository_id=? AND pull_request_number=620 AND confirmed_at IS NOT NULL AND committed_generation=generation",
+        )
+        .get(repository.id) !== null;
+    confirm();
+    const older = snapshot();
+    const newer = snapshot();
+    expect(repositories.settleDeferredDashboardHeadRead(older, head("a"))).toBeTrue();
+    expect(repositories.settleDeferredDashboardHeadRead(newer, head("b"))).toBeTrue();
+    expect(confirmed()).toBeFalse();
+    confirm();
+    const stale = snapshot();
+    expect(repositories.settleDeferredDashboardHeadRead(snapshot(), head("a"))).toBeTrue();
+    expect(repositories.settleDeferredDashboardHeadRead(stale, head("b"))).toBeFalse();
+    expect(confirmed()).toBeTrue();
+    const earlierGet = capture();
+    const mismatch = snapshot();
+    confirm(earlierGet);
+    expect(repositories.settleDeferredDashboardHeadRead(mismatch, head("b"))).toBeTrue();
+    expect(confirmed()).toBeFalse();
+    const beforeLaterGet = snapshot();
+    confirm();
+    expect(repositories.settleDeferredDashboardHeadRead(beforeLaterGet, head("b"))).toBeFalse();
+    expect(confirmed()).toBeTrue();
+  } finally {
+    database.close();
+  }
+});
+
 test("same-head CI readiness requires the policy that evaluated the observation", () => {
   const { database, repositories } = fixture();
   try {
@@ -415,7 +803,8 @@ test("a fresh policy-bound observation updates readiness and the CI change times
   }
 });
 
-test("late old-policy CI keeps queued controls and deferral history without claiming readiness", () => {
+test("late old-policy CI keeps queued controls and deferral history without claiming readiness", async () => {
+  const app = await createDashboardApp();
   const { database, repositories } = fixture();
   try {
     const sha = head("d");
@@ -447,11 +836,49 @@ test("late old-policy CI keeps queued controls and deferral history without clai
       gate: { kind: "RETRYING", tag: "RETRYING", copy: "Runs again after its retry time.", retryNotBefore },
       ciObservation: { status: "PASSED", running: false, requirePassedCi: true, policyCurrent: true },
     });
+    const before = repositories.dashboardStatus();
+    const beforeCard = before.cards.find((card) => card.pullRequestNumber === 623);
+    expect(beforeCard).toMatchObject({ kind: "QUEUED", lane: "Queued", jobId: queued.id, retryable: true });
+    expect(repositories.operatorRetryDisposition(queued.id).outcome).toBe("retryable");
+    app.client.drawCards(before);
+    const beforeRendered = overviewCard(app.document, "https://github.com/acme/cards/pull/623");
+    expect(beforeRendered.querySelector('[aria-label^="Stop review"]')).not.toBeNull();
+    expect(beforeRendered.querySelector('[aria-label^="Retry review"]')).not.toBeNull();
+    expect(beforeRendered.querySelector('[aria-label^="Dismiss"], [aria-label^="Hide"]')).toBeNull();
+    recordCurrentCiSnapshot(repositories, repository.id, 623, sha, "FAILED", undefined, false, undefined, {
+      reviewConfigId,
+      policyDigest: gjcReviewPolicyDigest(),
+      displayCiObservedAt: new Date().toISOString(),
+    });
+    const confirmed = repositories.captureDashboardHeadRead(repository.id, 623);
+    expect(repositories.commitDashboardHeadRead(repository.id, 623, confirmed, sha)).toBe(true);
+    const status = repositories.dashboardStatus();
+    expect(status.cards.find((card) => card.pullRequestNumber === 623)).toMatchObject({
+      kind: "QUEUED",
+      lane: "Inactive",
+      jobId: queued.id,
+      cancellable: true,
+      retryable: true,
+      retryNotBefore,
+      gate: { kind: "RETRYING", retryNotBefore },
+      ciObservation: { status: "FAILED", running: false, requirePassedCi: true, policyCurrent: true },
+    });
+    app.client.drawCards(status);
+    const rendered = overviewCard(app.document, "https://github.com/acme/cards/pull/623");
+    expect(rendered.closest(".lane")?.querySelector("h3")?.textContent).toBe("Inactive");
+    expect(rendered.querySelector(".badge")?.textContent).toBe("CI failed");
+    expect(rendered.textContent).toContain("Retry after");
+    expect(rendered.querySelector('[aria-label^="Stop review"]')).not.toBeNull();
+    expect(rendered.querySelector('[aria-label^="Retry review"]')).not.toBeNull();
+    expect(rendered.querySelector('[aria-label^="Dismiss"], [aria-label^="Hide"]')).toBeNull();
+    expect(repositories.operatorRetryDisposition(queued.id).outcome).toBe("retryable");
     expect(
       database.sqlite
-        .query<{ completion_code: string }, [string]>("SELECT completion_code FROM review_jobs WHERE id = ?")
-        .get(queued.id)?.completion_code,
-    ).toBe("review_session_stale");
+        .query<{ completion_code: string; state: string }, [string]>(
+          "SELECT completion_code, state FROM review_jobs WHERE id = ?",
+        )
+        .get(queued.id),
+    ).toEqual({ completion_code: "review_session_stale", state: "QUEUED" });
   } finally {
     database.close();
   }
@@ -803,7 +1230,8 @@ test("dashboard emits one queued CI-running card for a deferred row", async () =
   }
 });
 
-test("fresh queued CI overrides historical-free gates, while optional and manual reviews retain admission", () => {
+test("fresh queued CI overrides historical-free gates, while optional and manual reviews retain admission", async () => {
+  const app = await createDashboardApp();
   const { database, repositories } = fixture();
   try {
     const sha = head("c");
@@ -811,9 +1239,13 @@ test("fresh queued CI overrides historical-free gates, while optional and manual
     recordCurrentCiSnapshot(repositories, repository.id, 610, sha, "FAILED", undefined, false, undefined, {
       reviewConfigId,
       policyDigest: gjcReviewPolicyDigest(),
+      displayCiObservedAt: new Date().toISOString(),
     });
+    const confirmed = repositories.captureDashboardHeadRead(repository.id, 610);
+    expect(repositories.commitDashboardHeadRead(repository.id, 610, confirmed, sha)).toBe(true);
     expect(cards(repositories).find((card) => card.pullRequestNumber === 610)).toMatchObject({
       kind: "QUEUED",
+      lane: "Inactive",
       jobId: queued.id,
       gate: { kind: "NONE" },
       ciObservation: { status: "FAILED", running: false, requirePassedCi: true, policyCurrent: true },
@@ -825,9 +1257,11 @@ test("fresh queued CI overrides historical-free gates, while optional and manual
     recordCurrentCiSnapshot(repositories, repository.id, 611, optionalSha, "CANCELLED", undefined, false, undefined, {
       reviewConfigId,
       policyDigest: gjcReviewPolicyDigest(),
+      displayCiObservedAt: new Date().toISOString(),
     });
     expect(cards(repositories).find((card) => card.pullRequestNumber === 611)).toMatchObject({
       kind: "QUEUED",
+      lane: "Queued",
       jobId: optionalJob.id,
       ciObservation: { status: "CANCELLED", running: false, requirePassedCi: false, policyCurrent: true },
     });
@@ -852,7 +1286,33 @@ test("fresh queued CI overrides historical-free gates, while optional and manual
       gate: { kind: "NONE" },
       ciBypass: true,
     });
-    expect(cards(repositories).find((card) => card.pullRequestNumber === 612)).not.toHaveProperty("ciObservation");
+    const beforeFailure = repositories.dashboardStatus().cards.find((card) => card.pullRequestNumber === 612)!;
+    expect(beforeFailure).toMatchObject({ kind: "QUEUED", lane: "Queued", jobId: manualJob!.id, ciBypass: true });
+    const actions = (card: DashboardCard) => ({
+      jobId: card.jobId,
+      cancellable: card.cancellable,
+      cancellation: card.cancellation,
+      retryable: card.retryable,
+      unresolvedPost: card.unresolvedPost,
+    });
+    const retryBefore = repositories.operatorRetryDisposition(manualJob!.id);
+    recordCurrentCiSnapshot(repositories, repository.id, 612, manualSha, "FAILED");
+    const status = repositories.dashboardStatus();
+    const manualCard = status.cards.find((card) => card.pullRequestNumber === 612)!;
+    expect(manualCard).toMatchObject({ kind: "QUEUED", lane: "Queued", ciBypass: true });
+    expect(manualCard).not.toHaveProperty("ciObservation");
+    expect(actions(manualCard)).toEqual(actions(beforeFailure));
+    expect(repositories.operatorRetryDisposition(manualJob!.id)).toEqual(retryBefore);
+    app.client.drawCards({ ...status, cards: [manualCard] });
+    const rendered = overviewCard(app.document, "https://github.com/acme/cards/pull/612");
+    expect(rendered.closest(".lane")?.querySelector("h3")?.textContent).toBe("Queued");
+    expect(rendered.querySelector(".badge")?.textContent).toBe("Ready");
+    expect(rendered.querySelector('[aria-label^="Stop review"]')).not.toBeNull();
+    expect(
+      database.sqlite
+        .query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?")
+        .get(manualJob!.id)?.state,
+    ).toBe("QUEUED");
   } finally {
     database.close();
   }
@@ -1159,7 +1619,8 @@ test("deferred automatic publication cannot borrow a same-ID manual replacement 
   }
 });
 
-test("ownerless pending automatic publications retain only fresh exact-head CI and current-policy evidence", () => {
+test("ownerless pending automatic publications retain only fresh exact-head CI and current-policy evidence", async () => {
+  const app = await createDashboardApp();
   const cases: readonly {
     readonly name: string;
     readonly status?: "PASSED" | "FAILED" | "CANCELLED" | "PENDING";
@@ -1168,6 +1629,7 @@ test("ownerless pending automatic publications retain only fresh exact-head CI a
     readonly policyDigest?: string;
     readonly wrongHead?: boolean;
     readonly nearbyManual?: boolean;
+    readonly lane?: "Queued" | "Inactive";
     readonly expected?: {
       readonly status: "PASSED" | "FAILED" | "CANCELLED" | "PENDING";
       readonly running: boolean;
@@ -1185,6 +1647,7 @@ test("ownerless pending automatic publications retain only fresh exact-head CI a
       name: "required failed CI",
       status: "FAILED",
       running: false,
+      lane: "Inactive",
       expected: { status: "FAILED", running: false, requirePassedCi: true, policyCurrent: true },
     },
     {
@@ -1201,6 +1664,7 @@ test("ownerless pending automatic publications retain only fresh exact-head CI a
       status: "FAILED",
       running: false,
       nearbyManual: true,
+      lane: "Inactive",
       expected: { status: "FAILED", running: false, requirePassedCi: true, policyCurrent: true },
     },
     { name: "latest CI is for another head", status: "PASSED", wrongHead: true },
@@ -1290,16 +1754,21 @@ test("ownerless pending automatic publications retain only fresh exact-head CI a
           {
             reviewConfigId: scenario.reviewConfigId ?? reviewConfigId,
             policyDigest: scenario.policyDigest ?? gjcReviewPolicyDigest(),
+            displayCiObservedAt: new Date().toISOString(),
           },
         );
       }
 
+      if (scenario.lane === "Inactive") {
+        const confirmed = repositories.captureDashboardHeadRead(repository.id, pullRequestNumber);
+        expect(repositories.commitDashboardHeadRead(repository.id, pullRequestNumber, confirmed, sha)).toBe(true);
+      }
       const projected = cards(repositories).filter((candidate) => candidate.pullRequestNumber === pullRequestNumber);
       expect(projected).toHaveLength(1);
       const card = projected[0];
       expect(card).toMatchObject({
         kind: "QUEUED",
-        lane: "Queued",
+        lane: scenario.lane ?? "Queued",
         gate: { kind: "NONE" },
         publicationState: "PENDING",
         headSha: sha,
@@ -1307,6 +1776,18 @@ test("ownerless pending automatic publications retain only fresh exact-head CI a
       expect(card).not.toHaveProperty("ciBypass");
       if (scenario.expected) expect(card).toMatchObject({ ciObservation: scenario.expected });
       else expect(card).not.toHaveProperty("ciObservation");
+      if (scenario.lane === "Inactive") {
+        expect(card).not.toHaveProperty("jobId");
+        expect(card).not.toHaveProperty("retryable");
+        expect(card).not.toHaveProperty("unresolvedPost");
+        app.client.drawCards({ ...repositories.dashboardStatus(), cards: projected });
+        const rendered = overviewCard(app.document, `https://github.com/acme/cards/pull/${pullRequestNumber}`);
+        expect(rendered.closest(".lane")?.querySelector("h3")?.textContent).toBe("Inactive");
+        expect(rendered.querySelector(".badge")?.textContent).toBe("CI failed");
+        expect(rendered.querySelector('[aria-label^="Stop review"]')).toBeNull();
+        expect(rendered.querySelector('[aria-label^="Retry review"]')).toBeNull();
+        expect(rendered.querySelector('[aria-label^="Dismiss"], [aria-label^="Hide"]')).toBeNull();
+      }
     } finally {
       database.close();
     }
@@ -1333,6 +1814,8 @@ test("pending publication changes follow exact-head CI boundaries without pollin
     );
     repositories.cancelReviewJobById(claimed.id, "fixture_ownerless_publication");
     repositories.clearReviewRequest(repository.id, pullRequestNumber, "review_request_removed", sha);
+    const confirmed = repositories.captureDashboardHeadRead(repository.id, pullRequestNumber);
+    expect(repositories.commitDashboardHeadRead(repository.id, pullRequestNumber, confirmed, sha)).toBe(true);
     const initial = cards(repositories).find((card) => card.pullRequestNumber === pullRequestNumber);
     await Bun.sleep(5);
     const snapshotId = recordCurrentCiSnapshot(
@@ -1347,6 +1830,7 @@ test("pending publication changes follow exact-head CI boundaries without pollin
       {
         reviewConfigId,
         policyDigest: gjcReviewPolicyDigest(),
+        displayCiObservedAt: new Date().toISOString(),
       },
     );
     const observation = database.sqlite
@@ -1369,6 +1853,7 @@ test("pending publication changes follow exact-head CI boundaries without pollin
       {
         reviewConfigId,
         policyDigest: gjcReviewPolicyDigest(),
+        displayCiObservedAt: new Date().toISOString(),
       },
     );
     expect(cards(repositories).find((card) => card.pullRequestNumber === pullRequestNumber)?.updatedAt).toBe(
@@ -1519,6 +2004,7 @@ test("only an exact owner binding retains pending manual CI bypass apart from de
       {
         reviewConfigId,
         policyDigest: gjcReviewPolicyDigest(),
+        displayCiObservedAt: new Date().toISOString(),
       },
     );
     expect(cards(repositories).find((candidate) => candidate.pullRequestNumber === pullRequestNumber)?.updatedAt).toBe(
@@ -1541,6 +2027,8 @@ test("only an exact owner binding retains pending manual CI bypass apart from de
     );
     expect(replacement?.id).toBe(queued.id);
     expect(replacement?.evidenceEpoch).not.toBe(claimed.evidenceEpoch);
+    const confirmed = repositories.captureDashboardHeadRead(repository.id, pullRequestNumber);
+    expect(repositories.commitDashboardHeadRead(repository.id, pullRequestNumber, confirmed, sha)).toBe(true);
     const mismatched = cards(repositories).find((candidate) => candidate.pullRequestNumber === pullRequestNumber);
     expect(mismatched).toMatchObject({
       kind: "QUEUED",
@@ -1692,7 +2180,15 @@ test("a same-head manual rereview remains In progress over rediscovered completi
       reviewState: "APPROVED",
       submittedAt: "2026-08-30T00:00:00.000Z",
     });
-    expect(repositories.dismissCompletedCard(repository.id, 90, sha)).toBe("dismissed");
+    expect(
+      repositories.dismissCompletedCard(
+        repository.id,
+        90,
+        sha,
+        "2026-08-30T00:00:00.000Z",
+        dismissalEpoch(database, 90, "2026-08-30T00:00:00.000Z"),
+      ),
+    ).toBe("dismissed");
 
     const status = repositories.dashboardStatus();
     expect(status.cards.filter((card) => card.pullRequestNumber === 90)).toMatchObject([
@@ -2327,6 +2823,10 @@ test("a live local reservation consumes lane capacity after CI changes until com
     const claimed = repositories.claimNextReviewJob();
     if (!first || !claimed?.claimToken || claimed.id !== first.id) throw new Error("expected first live claim");
     recordCurrentCiSnapshot(repositories, repository.id, 85, head("5"), "FAILED");
+    expect(cards(repositories).find((card) => card.pullRequestNumber === 85)).toMatchObject({
+      kind: "RUNNING",
+      lane: "In progress",
+    });
 
     const second = repositories.recordCiAndEnqueue(repository.id, 86, head("6"), "PASSED", undefined, identity);
     expect(repositories.hasLiveReviewClaim(claimed.id, claimed.claimToken)).toBeTrue();
@@ -2578,7 +3078,12 @@ test("same-head failed CI is a typed blocked queue card, never an Inactive dupli
       headSha: sha,
       source: "poll",
     });
-    recordCurrentCiSnapshot(repositories, repository.id, 14, sha, "FAILED");
+    recordCurrentCiSnapshot(repositories, repository.id, 14, sha, "FAILED", undefined, false, undefined, {
+      ...repository,
+      displayCiObservedAt: new Date().toISOString(),
+    });
+    const confirmed = repositories.captureDashboardHeadRead(repository.id, 14);
+    expect(repositories.commitDashboardHeadRead(repository.id, 14, confirmed, sha)).toBe(true);
     const projected = cards(repositories).filter((card) => card.pullRequestNumber === 14);
     expect(projected).toHaveLength(1);
     expect(projected[0]).toMatchObject({ kind: "CI_BLOCKED", tag: "CI BLOCKED", ciStatus: "FAILED" });
@@ -2885,13 +3390,14 @@ for (const reviewState of ["APPROVED", "CHANGES_REQUESTED"] as const) {
         staleReason: "stale_head",
       });
       expect(cards(repositories)).toHaveLength(0);
+      const submittedAt = new Date().toISOString();
       repositories.recordCompletedReviewSnapshot({
         repositoryId: repository.id,
         pullRequestNumber: 40,
         headSha: currentHead,
         status: "RESOLVED",
         reviewState,
-        submittedAt: new Date().toISOString(),
+        submittedAt,
       });
       expect(cards(repositories)).toMatchObject([
         {
@@ -2905,7 +3411,15 @@ for (const reviewState of ["APPROVED", "CHANGES_REQUESTED"] as const) {
       expect(cards(repositories)).toHaveLength(1);
       recordCurrentCiSnapshot(repositories, repository.id, 40, currentHead, "PENDING", undefined, true);
       expect(cards(repositories)).toMatchObject([{ kind: "COMPLETED", headSha: currentHead, reviewState }]);
-      expect(repositories.dismissCompletedCard(repository.id, 40, currentHead)).toBe("dismissed");
+      expect(
+        repositories.dismissCompletedCard(
+          repository.id,
+          40,
+          currentHead,
+          submittedAt,
+          dismissalEpoch(database, 40, submittedAt),
+        ),
+      ).toBe("dismissed");
       expect(cards(repositories)).toHaveLength(0);
     } finally {
       database.close();
@@ -2988,7 +3502,15 @@ for (const scenario of [
         .completedReviews.find((review) => review.pullRequestNumber === number);
       if (!completion) throw new Error("expected verified manual completion");
       expect(completion).toMatchObject({ headSha: completedHead, reviewState: "COMMENTED", submittedAt });
-      expect(repositories.dismissCompletedCard(repository.id, number, completedHead)).toBe("dismissed");
+      expect(
+        repositories.dismissCompletedCard(
+          repository.id,
+          number,
+          completedHead,
+          submittedAt,
+          dismissalEpoch(database, number, submittedAt),
+        ),
+      ).toBe("dismissed");
       const visible = () =>
         repositories.dashboardStatus().completedReviews.filter((review) => review.pullRequestNumber === number);
       expect(visible()).toEqual([]);
@@ -3021,7 +3543,15 @@ for (const scenario of [
       expect(visible()).toEqual(scenario === "older timestamp" || scenario === "equal timestamp" ? [] : [completion]);
       // Re-observing an unchanged identity never reopens a newly dismissed completion.
       if (scenario !== "older timestamp" && scenario !== "equal timestamp") {
-        expect(repositories.dismissCompletedCard(repository.id, number, completedHead)).toBe("dismissed");
+        expect(
+          repositories.dismissCompletedCard(
+            repository.id,
+            number,
+            completedHead,
+            submittedAt,
+            dismissalEpoch(database, number, submittedAt),
+          ),
+        ).toBe("dismissed");
         const request = repositories.listOpenReviewRequests(repository.id)[0]!;
         await Bun.sleep(2);
         repositories.upsertReviewRequest(request);
@@ -3033,6 +3563,248 @@ for (const scenario of [
   });
 }
 
+test("completed-card dismissal fences same-head request epochs and preserves exact retries", () => {
+  const { database, repositories } = fixture(false);
+  try {
+    const number = 353;
+    const sha = head("7");
+    const firstEpoch = "2026-08-20T00:00:00.000Z";
+    const submittedAt = "2026-08-21T00:00:00.000Z";
+    const nextEpoch = "2026-08-22T00:00:00.000Z";
+    const request = (requestedAt: string) =>
+      repositories.upsertReviewRequest({
+        requestAuthority: "assignment",
+        repositoryId: repository.id,
+        pullRequestNumber: number,
+        headSha: sha,
+        source: "webhook",
+        requestedAt,
+      });
+    request(firstEpoch);
+    repositories.recordCompletedReviewSnapshot({
+      repositoryId: repository.id,
+      pullRequestNumber: number,
+      headSha: sha,
+      status: "RESOLVED",
+      reviewState: "APPROVED",
+      requestEpoch: firstEpoch,
+      submittedAt,
+    });
+    const card = cards(repositories).find((item) => item.kind === "COMPLETED" && item.pullRequestNumber === number);
+    if (!card || card.kind !== "COMPLETED") throw new Error("expected completed card");
+    expect(card.dismissalEpoch).toBe(firstEpoch);
+    const row = () =>
+      database.sqlite
+        .query<{ request_epoch: string; dismissed_at: string }, [string, number]>(
+          "SELECT request_epoch, dismissed_at FROM completed_review_card_dismissals WHERE repository_id = ? AND pull_request_number = ?",
+        )
+        .get(repository.id, number);
+    expect(repositories.dismissCompletedCard(repository.id, number, sha, submittedAt, card.dismissalEpoch)).toBe(
+      "dismissed",
+    );
+    const firstDismissal = row();
+    expect(firstDismissal?.request_epoch).toBe(firstEpoch);
+    expect(repositories.dismissCompletedCard(repository.id, number, sha, submittedAt, card.dismissalEpoch)).toBe(
+      "dismissed",
+    );
+    expect(row()).toEqual(firstDismissal);
+    request(nextEpoch);
+    expect(
+      repositories.dashboardStatus().completedReviews.some((review) => review.pullRequestNumber === number),
+    ).toBeTrue();
+    expect(repositories.dismissCompletedCard(repository.id, number, sha, submittedAt, card.dismissalEpoch)).toBe(
+      "conflict",
+    );
+    expect(row()).toEqual(firstDismissal);
+    expect(
+      repositories.dashboardStatus().completedReviews.some((review) => review.pullRequestNumber === number),
+    ).toBeTrue();
+    expect(repositories.dismissCompletedCard(repository.id, number, sha, submittedAt, nextEpoch)).toBe("dismissed");
+    const freshDismissal = row();
+    expect(freshDismissal?.request_epoch).toBe(nextEpoch);
+    expect(repositories.dismissCompletedCard(repository.id, number, sha, submittedAt, nextEpoch)).toBe("dismissed");
+    expect(row()).toEqual(freshDismissal);
+  } finally {
+    database.close();
+  }
+});
+
+for (const hideBeforeMerge of [false, true]) {
+  test(`completed hide ${hideBeforeMerge ? "before" : "after"} a same-identity merge cannot hide merged evidence`, () => {
+    const { database, repositories } = fixture(false);
+    try {
+      const number = 354;
+      const sha = head("8");
+      const requestEpoch = "2026-08-20T00:00:00.000Z";
+      const submittedAt = "2026-08-21T00:00:00.000Z";
+      repositories.upsertReviewRequest({
+        requestAuthority: "assignment",
+        repositoryId: repository.id,
+        pullRequestNumber: number,
+        headSha: sha,
+        source: "webhook",
+        requestedAt: requestEpoch,
+      });
+      const snapshot = {
+        repositoryId: repository.id,
+        pullRequestNumber: number,
+        headSha: sha,
+        reviewState: "CHANGES_REQUESTED" as const,
+        requestEpoch,
+        submittedAt,
+      };
+      repositories.recordCompletedReviewSnapshot({ ...snapshot, status: "RESOLVED" });
+      const card = cards(repositories).find((item) => item.kind === "COMPLETED" && item.pullRequestNumber === number);
+      if (!card || card.kind !== "COMPLETED") throw new Error("expected completed card");
+      expect(card.dismissalEpoch).toBe(requestEpoch);
+      const hide = () =>
+        repositories.dismissCompletedCard(repository.id, number, sha, submittedAt, card.dismissalEpoch);
+      if (hideBeforeMerge) {
+        expect(hide()).toBe("dismissed");
+        expect(hide()).toBe("dismissed");
+        expect(cards(repositories).filter((item) => item.pullRequestNumber === number)).toEqual([]);
+      }
+      repositories.recordCompletedReviewSnapshot({ ...snapshot, status: "MERGED" });
+      expect(hide()).toBe("conflict");
+      expect(cards(repositories).filter((item) => item.pullRequestNumber === number)).toMatchObject([
+        { kind: "COMPLETED", lane: "Inactive", tag: "MERGED WITHOUT FIX", headSha: sha, submittedAt },
+      ]);
+      expect(
+        repositories.dashboardStatus().completedReviews.filter((item) => item.pullRequestNumber === number),
+      ).toMatchObject([{ tag: "MERGED WITHOUT FIX", headSha: sha, submittedAt }]);
+      expect(repositories.dismissMergedCompletedReview(repository.id, number, sha)).toBe("dismissed");
+      expect(repositories.dismissMergedCompletedReview(repository.id, number, sha)).toBe("dismissed");
+      expect(cards(repositories).filter((item) => item.pullRequestNumber === number)).toEqual([]);
+      // Even after explicit merged dismissal, the historical snapshot cannot authorize a stale completed hide.
+      expect(hide()).toBe("conflict");
+    } finally {
+      database.close();
+    }
+  });
+}
+
+test("a completed hide cannot mask merged evidence backed by a local formal publication", () => {
+  const { database, repositories } = fixture(false);
+  try {
+    const number = 355;
+    const sha = head("8");
+    const publication = materialize(
+      repositories,
+      publicationIdentity(number, sha, "5", "CHANGES_REQUESTED"),
+      "formal verdict",
+    );
+    setPublicationState(database, publication.action, "CONFIRMED");
+    const current = () => cards(repositories).find((card) => card.pullRequestNumber === number);
+    const local = current();
+    if (local?.kind !== "COMPLETED") throw new Error("expected local completion");
+    expect(local.completionSource).toBe("LOCAL_VERIFIED");
+    const snapshot = {
+      repositoryId: repository.id,
+      pullRequestNumber: number,
+      headSha: sha,
+      reviewState: "CHANGES_REQUESTED" as const,
+      submittedAt: new Date(Date.parse(local.submittedAt) - 1000).toISOString(),
+    };
+    repositories.recordCompletedReviewSnapshot({ ...snapshot, status: "RESOLVED" });
+    const completed = current();
+    if (completed?.kind !== "COMPLETED") throw new Error("expected resolved completion");
+    expect(
+      repositories.dismissCompletedCard(repository.id, number, sha, completed.submittedAt, completed.dismissalEpoch),
+    ).toBe("dismissed");
+    expect(current()).toBeUndefined();
+    repositories.recordCompletedReviewSnapshot({ ...snapshot, status: "MERGED" });
+    expect(repositories.dismissCompletedCard(repository.id, number, sha, local.submittedAt, local.dismissalEpoch)).toBe(
+      "conflict",
+    );
+    expect(current()).toMatchObject({ kind: "COMPLETED", lane: "Inactive", tag: "MERGED WITHOUT FIX" });
+    expect(repositories.dismissMergedCompletedReview(repository.id, number, sha)).toBe("dismissed");
+    expect(current()).toBeUndefined();
+  } finally {
+    database.close();
+  }
+});
+
+test("a merged review outside the completed feed cannot resurrect a local hide action", () => {
+  const { database, repositories } = fixture(false);
+  try {
+    const sha = head("8");
+    const publication = materialize(
+      repositories,
+      publicationIdentity(355, sha, "5", "CHANGES_REQUESTED"),
+      "formal verdict",
+    );
+    setPublicationState(database, publication.action, "CONFIRMED");
+    const current = () => cards(repositories).find((card) => card.pullRequestNumber === 355);
+    expect(current()).toMatchObject({ kind: "COMPLETED", completionSource: "LOCAL_VERIFIED" });
+    const snapshot = {
+      repositoryId: repository.id,
+      pullRequestNumber: 355,
+      headSha: sha,
+      reviewState: "CHANGES_REQUESTED" as const,
+      submittedAt: new Date(Date.now() - 1000).toISOString(),
+    };
+    repositories.recordCompletedReviewSnapshot({ ...snapshot, status: "MERGED" });
+    expect(current()).toMatchObject({ lane: "Inactive", tag: "MERGED WITHOUT FIX" });
+    for (let i = 0; i < 200; i++)
+      repositories.recordCompletedReviewSnapshot({ ...snapshot, pullRequestNumber: 1000 + i, status: "RESOLVED" });
+    const feed = repositories.dashboardStatus().completedReviews;
+    expect(feed).toHaveLength(200);
+    expect(feed.some((row) => row.pullRequestNumber === 355)).toBeFalse();
+    expect(current()).toBeUndefined();
+  } finally {
+    database.close();
+  }
+});
+
+test("completed-card dismissal rejects a stale same-head completion identity", () => {
+  const { database, repositories } = fixture(false);
+  try {
+    const sha = head("4");
+    const oldSubmittedAt = "2026-08-22T00:33:00.000Z";
+    const newSubmittedAt = "2026-08-22T00:34:00.000Z";
+    const recordCompletion = (submittedAt: string) =>
+      repositories.recordCompletedReviewSnapshot({
+        repositoryId: repository.id,
+        pullRequestNumber: 352,
+        headSha: sha,
+        status: "RESOLVED",
+        reviewState: "APPROVED",
+        submittedAt,
+      });
+    recordCompletion(oldSubmittedAt);
+    expect(repositories.dismissCompletedCard(repository.id, 352, sha, oldSubmittedAt, oldSubmittedAt)).toBe(
+      "dismissed",
+    );
+    expect(repositories.dismissCompletedCard(repository.id, 352, sha, oldSubmittedAt, oldSubmittedAt)).toBe(
+      "dismissed",
+    );
+    recordCompletion(newSubmittedAt);
+    expect(cards(repositories).filter((card) => card.pullRequestNumber === 352)).toMatchObject([
+      { kind: "COMPLETED", headSha: sha, submittedAt: newSubmittedAt },
+    ]);
+    expect(repositories.dismissCompletedCard(repository.id, 352, sha, oldSubmittedAt, oldSubmittedAt)).toBe("conflict");
+    expect(
+      database.sqlite
+        .query<{ submitted_at: string }, [string, number]>(
+          "SELECT submitted_at FROM completed_review_card_dismissals WHERE repository_id = ? AND pull_request_number = ? ORDER BY submitted_at",
+        )
+        .all(repository.id, 352),
+    ).toEqual([{ submitted_at: oldSubmittedAt }]);
+    expect(cards(repositories).filter((card) => card.pullRequestNumber === 352)).toMatchObject([
+      { kind: "COMPLETED", headSha: sha, submittedAt: newSubmittedAt },
+    ]);
+    expect(repositories.dismissCompletedCard(repository.id, 352, sha, newSubmittedAt, newSubmittedAt)).toBe(
+      "dismissed",
+    );
+    expect(cards(repositories).some((card) => card.pullRequestNumber === 352)).toBeFalse();
+    expect(repositories.dismissCompletedCard(repository.id, 352, sha, newSubmittedAt, newSubmittedAt)).toBe(
+      "dismissed",
+    );
+  } finally {
+    database.close();
+  }
+});
+
 test("completed-card dismissal targets the exact locally verified projection", () => {
   const { database, repositories } = fixture(false);
   try {
@@ -3043,9 +3815,39 @@ test("completed-card dismissal targets the exact locally verified projection", (
       { kind: "COMPLETED", completionSource: "LOCAL_VERIFIED", headSha: sha },
     ]);
 
-    expect(repositories.dismissCompletedCard(repository.id, 35, sha)).toBe("dismissed");
+    const completion = cards(repositories).find((card) => card.pullRequestNumber === 35);
+    if (completion?.kind !== "COMPLETED") throw new Error("expected completed card");
+    expect(
+      repositories.dismissCompletedCard(repository.id, 35, sha, completion.submittedAt, completion.dismissalEpoch),
+    ).toBe("dismissed");
     expect(cards(repositories).some((card) => card.pullRequestNumber === 35)).toBeFalse();
-    expect(repositories.dismissCompletedCard(repository.id, 35, sha)).toBe("dismissed");
+    expect(
+      repositories.dismissCompletedCard(repository.id, 35, sha, completion.submittedAt, completion.dismissalEpoch),
+    ).toBe("dismissed");
+  } finally {
+    database.close();
+  }
+});
+
+test("pending publication preserves its card but hides CI from a superseded head", () => {
+  const { database, repositories } = fixture();
+  try {
+    const a = head("9"),
+      b = head("8"),
+      number = 40;
+    materialize(repositories, publicationIdentity(number, a, "4"), "pending 40");
+    repositories.recordCiSnapshot(repository.id, number, a, "FAILED", undefined, false, undefined, {
+      ...identity,
+      displayCiObservedAt: new Date().toISOString(),
+    });
+    const card = () => cards(repositories).find((item) => item.pullRequestNumber === number)!;
+    const confirmed = repositories.captureDashboardHeadRead(repository.id, number);
+    expect(repositories.commitDashboardHeadRead(repository.id, number, confirmed, a)).toBe(true);
+    expect(card()).toMatchObject({ kind: "QUEUED", lane: "Inactive", publicationState: "PENDING" });
+    const read = repositories.captureDashboardHeadRead(repository.id, number);
+    expect(repositories.commitDashboardHeadRead(repository.id, number, read, b)).toBeTrue();
+    expect(card()).toMatchObject({ kind: "QUEUED", lane: "Queued", publicationState: "PENDING", headSha: a });
+    expect(card()).not.toHaveProperty("ciObservation");
   } finally {
     database.close();
   }
@@ -3888,6 +4690,300 @@ test("long unchanged CI histories resolve the current change boundary without qu
   }
 }, 5000);
 
+test("current CI moves request and queued cards between lanes without changing their jobs or actions", async () => {
+  const app = await createDashboardApp();
+  const { database, repositories } = fixture();
+  try {
+    const sha = head("b");
+    const queued = queueAutomaticJob(database, repositories, 623, sha);
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: 624,
+      headSha: sha,
+      source: "poll",
+      requestAuthority: "assignment",
+    });
+    const record = (status: "PASSED" | "FAILED" | "PENDING", running = false, current = true) => {
+      for (const number of [623, 624])
+        repositories.recordCiSnapshot(repository.id, number, sha, status, undefined, running, undefined, {
+          ...identity,
+          ...(current ? {} : { reviewConfigId: "1".repeat(64) }),
+          displayCiObservedAt: new Date().toISOString(),
+        });
+    };
+    const check = (lane: string, queuedKind: string, requestedKind: string, badge: string) => {
+      const status = repositories.dashboardStatus();
+      const selected = status.cards.filter((card) => card.pullRequestNumber === 623 || card.pullRequestNumber === 624);
+      expect(selected).toHaveLength(2);
+      expect(selected.find((card) => card.pullRequestNumber === 623)).toMatchObject({
+        kind: queuedKind,
+        lane,
+        jobId: queued.id,
+        cancellable: true,
+      });
+      expect(selected.find((card) => card.pullRequestNumber === 624)).toMatchObject({ kind: requestedKind, lane });
+      expect(selected.find((card) => card.pullRequestNumber === 624)).not.toHaveProperty("retryable");
+      expect(selected.find((card) => card.pullRequestNumber === 624)).not.toHaveProperty("unresolvedPost");
+      app.client.drawCards({ ...status, cards: selected });
+      const renderedLane = [...app.document.querySelectorAll("#board .lane")].find(
+        (node) => node.querySelector("h3")?.textContent === lane,
+      )!;
+      expect(renderedLane.querySelector(".lane-count")?.textContent).toBe("2");
+      expect(renderedLane.querySelectorAll(".card")).toHaveLength(2);
+      for (const number of [623, 624]) {
+        const rendered = overviewCard(app.document, `https://github.com/acme/cards/pull/${number}`);
+        expect(rendered.closest(".lane")?.querySelector("h3")?.textContent).toBe(lane);
+        expect(rendered.querySelector(".badge")?.textContent).toBe(badge);
+      }
+      expect(
+        overviewCard(app.document, `https://github.com/acme/cards/pull/623`).querySelector(
+          '[aria-label^="Stop review"]',
+        ),
+      ).not.toBeNull();
+      const requestCard = overviewCard(app.document, `https://github.com/acme/cards/pull/624`);
+      expect(requestCard.querySelector('[aria-label^="Retry review"]')).toBeNull();
+      expect(requestCard.querySelector('[aria-label^="Dismiss"], [aria-label^="Hide"]')).toBeNull();
+      expect(
+        database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(queued.id)
+          ?.state,
+      ).toBe("QUEUED");
+    };
+    record("PASSED");
+    check("Queued", "QUEUED", "REQUESTED_AWAITING_ADMISSION", "Ready");
+    record("FAILED");
+    for (const number of [623, 624]) {
+      const confirmed = repositories.captureDashboardHeadRead(repository.id, number);
+      expect(repositories.commitDashboardHeadRead(repository.id, number, confirmed, sha)).toBe(true);
+    }
+    check("Inactive", "QUEUED", "CI_BLOCKED", "CI failed");
+    record("PENDING", true);
+    check("Queued", "QUEUED", "QUEUED", "CI in progress");
+    record("PASSED");
+    check("Queued", "QUEUED", "REQUESTED_AWAITING_ADMISSION", "Ready");
+    record("FAILED", false, false);
+    check("Queued", "QUEUED", "REQUESTED_AWAITING_CI", "Review requested");
+  } finally {
+    database.close();
+  }
+});
+
+test.each([false, true])("historical completion rows cannot establish a newer head for queued job=%s", (hasJob) => {
+  const { database, repositories } = fixture();
+  try {
+    const sha = head("a");
+    const job = hasJob ? queueAutomaticJob(database, repositories, 623, sha) : undefined;
+    if (!hasJob)
+      repositories.upsertReviewRequest({
+        repositoryId: repository.id,
+        pullRequestNumber: 623,
+        headSha: sha,
+        source: "poll",
+        requestAuthority: "assignment",
+      });
+    repositories.recordCiSnapshot(repository.id, 623, sha, "FAILED", undefined, false, undefined, {
+      ...identity,
+      displayCiObservedAt: new Date().toISOString(),
+    });
+    const observedAt = new Date(Date.now() - 30_000).toISOString();
+    database.sqlite.query("UPDATE review_requests SET observed_at = ? WHERE pull_request_number = 623").run(observedAt);
+    database.sqlite.query("UPDATE ci_snapshots SET observed_at = ? WHERE pull_request_number = 623").run(observedAt);
+    expect(cards(repositories).filter((card) => card.pullRequestNumber === 623)).toMatchObject([{ lane: "Queued" }]);
+    const currentRead = repositories.captureDashboardHeadRead(repository.id, 623);
+    expect(repositories.commitDashboardHeadRead(repository.id, 623, currentRead, sha)).toBe(true);
+    expect(cards(repositories).filter((card) => card.pullRequestNumber === 623)).toMatchObject([{ lane: "Inactive" }]);
+    // A live completed-review scan and a delayed review webhook both write this
+    // shape. The insertion timestamp does not prove which source supplied it.
+    for (const snapshot of [
+      { status: "STALE" as const, staleReason: "not_resolved" },
+      { status: "RESOLVED" as const, reviewState: "APPROVED" as const, submittedAt: "2025-12-01T00:00:00.000Z" },
+    ]) {
+      repositories.recordCompletedReviewSnapshot({
+        repositoryId: repository.id,
+        pullRequestNumber: 623,
+        headSha: head("c"),
+        ...snapshot,
+        observedAt: new Date().toISOString(),
+      });
+      expect(cards(repositories).filter((card) => card.pullRequestNumber === 623)).toMatchObject([
+        { kind: hasJob ? "QUEUED" : "CI_BLOCKED", lane: "Inactive", headSha: sha },
+      ]);
+    }
+    if (job)
+      expect(
+        database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(job.id)
+          ?.state,
+      ).toBe("QUEUED");
+  } finally {
+    database.close();
+  }
+});
+
+test.each([false, true])("confirmed current PR reads fence historical CI for queued job=%s", async (hasJob) => {
+  const app = await createDashboardApp();
+  const { database, repositories } = fixture();
+  try {
+    const number = 623;
+    const a = head("a"),
+      b = head("b");
+    const job = hasJob ? queueAutomaticJob(database, repositories, number, a) : undefined;
+    if (!hasJob)
+      repositories.upsertReviewRequest({
+        repositoryId: repository.id,
+        pullRequestNumber: number,
+        headSha: a,
+        source: "poll",
+        requestAuthority: "assignment",
+      });
+    repositories.recordCiSnapshot(repository.id, number, a, "FAILED", undefined, false, undefined, {
+      ...identity,
+      displayCiObservedAt: new Date().toISOString(),
+    });
+    const card = () => cards(repositories).find((item) => item.pullRequestNumber === number)!;
+    const readA = repositories.captureDashboardHeadRead(repository.id, number);
+    expect(repositories.commitDashboardHeadRead(repository.id, number, readA, a)).toBe(true);
+    expect(card().lane).toBe("Inactive");
+    const beforeCard = card();
+    const retryBefore = job === undefined ? undefined : repositories.operatorRetryDisposition(job.id);
+    const actions = (item: DashboardCard) => ({
+      jobId: item.jobId,
+      cancellable: item.cancellable,
+      cancellation: item.cancellation,
+      retryable: item.retryable,
+      unresolvedPost: item.unresolvedPost,
+    });
+    const render = () => {
+      const status = repositories.dashboardStatus();
+      app.client.drawCards({ ...status, cards: status.cards.filter((item) => item.pullRequestNumber === number) });
+      return overviewCard(app.document, `https://github.com/acme/cards/pull/${number}`);
+    };
+    const beforeRendered = render();
+    expect(beforeRendered.closest(".lane")?.querySelector("h3")?.textContent).toBe("Inactive");
+    expect(beforeRendered.querySelector(".badge")?.textContent).toBe("CI failed");
+    expect(Boolean(beforeRendered.querySelector('[aria-label^="Stop review"]'))).toBe(hasJob);
+    const ciCursor = repositories.captureCiObservationCursor(repository.id, number);
+    const displayCiObservedAt = new Date().toISOString();
+    const readB = repositories.captureDashboardHeadRead(repository.id, number);
+    expect(repositories.commitDashboardHeadRead(repository.id, number, readB, b)).toBe(true);
+    expect(card()).toMatchObject({ lane: "Queued", kind: hasJob ? "QUEUED" : "REQUESTED_AWAITING_CI" });
+    expect(actions(card())).toEqual(actions(beforeCard));
+    expect(job === undefined ? undefined : repositories.operatorRetryDisposition(job.id)).toEqual(retryBefore);
+    expect(card()).not.toHaveProperty("ciObservation");
+    expect(card()).not.toHaveProperty("ciStatus");
+    const movedRendered = render();
+    expect(Boolean(movedRendered.querySelector('[aria-label^="Stop review"]'))).toBe(hasJob);
+    expect(movedRendered.closest(".lane")?.querySelector("h3")?.textContent).toBe("Queued");
+    expect(movedRendered.querySelector(".badge")?.textContent).toBe("Review requested");
+    for (const label of ["Stop review", "Retry review", "Dismiss", "Hide"]) {
+      expect(Boolean(movedRendered.querySelector(`[aria-label^="${label}"]`))).toBe(
+        Boolean(beforeRendered.querySelector(`[aria-label^="${label}"]`)),
+      );
+    }
+    repositories.recordCompletedReviewSnapshot({
+      repositoryId: repository.id,
+      pullRequestNumber: number,
+      headSha: a,
+      status: "STALE",
+      staleReason: "not_resolved",
+    });
+    expect(card()).toMatchObject({ lane: "Queued", kind: hasJob ? "QUEUED" : "REQUESTED_AWAITING_CI" });
+    // The older CI read can still pass its own cursor CAS, but cannot replace a current GET.
+    expect(
+      repositories.recordCiSnapshotIfCurrent({
+        repositoryId: repository.id,
+        pullRequestNumber: number,
+        headSha: a,
+        status: "FAILED",
+        running: false,
+        observationPolicy: { ...identity, displayCiObservedAt },
+        ciSnapshotCursor: ciCursor,
+      }),
+    ).toBeDefined();
+    expect(card()).toMatchObject({ lane: "Queued", kind: hasJob ? "QUEUED" : "REQUESTED_AWAITING_CI" });
+    if (job) expect(card()).toMatchObject({ jobId: job.id, cancellable: true });
+    repositories.recordCiSnapshot(repository.id, number, a, "FAILED", undefined, false, undefined, {
+      ...identity,
+      reviewConfigId: "1".repeat(64),
+      displayCiObservedAt: new Date().toISOString(),
+    });
+    expect(card().lane).toBe("Queued");
+    repositories.recordCiSnapshot(repository.id, number, a, "FAILED", undefined, false, undefined, {
+      ...identity,
+      displayCiObservedAt: new Date().toISOString(),
+    });
+    const returnToA = repositories.captureDashboardHeadRead(repository.id, number);
+    expect(repositories.commitDashboardHeadRead(repository.id, number, returnToA, a)).toBe(true);
+    expect(card().lane).toBe("Inactive");
+    if (job)
+      expect(
+        database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(job.id)
+          ?.state,
+      ).toBe("QUEUED");
+  } finally {
+    database.close();
+  }
+});
+
+test("current PR read generations fence overlap and intervening A to B to A authority", () => {
+  const { database, repositories } = fixture();
+  try {
+    const number = 624,
+      a = head("a"),
+      b = head("b");
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: number,
+      headSha: a,
+      source: "poll",
+      requestAuthority: "assignment",
+    });
+    repositories.recordCiSnapshot(repository.id, number, a, "FAILED", undefined, false, undefined, {
+      ...identity,
+      displayCiObservedAt: new Date().toISOString(),
+    });
+    const lane = () => cards(repositories).find((item) => item.pullRequestNumber === number)!.lane;
+    const old = repositories.captureDashboardHeadRead(repository.id, number);
+    const newer = repositories.captureDashboardHeadRead(repository.id, number);
+    expect(repositories.commitDashboardHeadRead(repository.id, number, newer, b)).toBe(true);
+    expect(repositories.commitDashboardHeadRead(repository.id, number, old, a)).toBe(false);
+    expect(repositories.commitDashboardHeadRead(repository.id, number, newer, a)).toBe(false);
+    expect(lane()).toBe("Queued");
+    const delayed = repositories.captureDashboardHeadRead(repository.id, number);
+    repositories.recordCiSnapshot(repository.id, number, b, "FAILED", undefined, false, undefined, {
+      ...identity,
+      displayCiObservedAt: new Date().toISOString(),
+    });
+    repositories.recordCiSnapshot(repository.id, number, a, "FAILED", undefined, false, undefined, {
+      ...identity,
+      displayCiObservedAt: new Date().toISOString(),
+    });
+    expect(repositories.commitDashboardHeadRead(repository.id, number, delayed, b)).toBe(false);
+    expect(lane()).toBe("Queued");
+    const delayedRequest = repositories.captureDashboardHeadRead(repository.id, number);
+    for (const sha of [b, a])
+      repositories.upsertReviewRequest({
+        repositoryId: repository.id,
+        pullRequestNumber: number,
+        headSha: sha,
+        source: "poll",
+        requestAuthority: "assignment",
+      });
+    expect(repositories.commitDashboardHeadRead(repository.id, number, delayedRequest, b)).toBe(false);
+    expect(lane()).toBe("Queued");
+    const firstA = repositories.captureDashboardHeadRead(repository.id, number);
+    expect(repositories.commitDashboardHeadRead(repository.id, number, firstA, a)).toBe(true);
+    const currentB = repositories.captureDashboardHeadRead(repository.id, number);
+    expect(repositories.commitDashboardHeadRead(repository.id, number, currentB, b)).toBe(true);
+    expect(lane()).toBe("Queued");
+    const staleB = repositories.captureDashboardHeadRead(repository.id, number);
+    const currentA = repositories.captureDashboardHeadRead(repository.id, number);
+    expect(repositories.commitDashboardHeadRead(repository.id, number, currentA, a)).toBe(true);
+    expect(repositories.commitDashboardHeadRead(repository.id, number, staleB, b)).toBe(false);
+    expect(lane()).toBe("Inactive");
+  } finally {
+    database.close();
+  }
+});
+
 test.each([false, true])("Overview renders queued CI badges from stored running=%s", async (running) => {
   const app = await createDashboardApp();
   const { database, repositories } = fixture();
@@ -4002,7 +5098,7 @@ test("requested CI awaiting workflow approval is tagged CI APPROVAL WAITING unti
         undefined,
         running,
         undefined,
-        identity,
+        { ...identity, displayCiObservedAt: new Date().toISOString() },
         approvalWaiting,
       );
 
@@ -4045,6 +5141,8 @@ test("requested CI awaiting workflow approval is tagged CI APPROVAL WAITING unti
     record("PENDING");
     expect(card()).toMatchObject({ kind: "REQUESTED_AWAITING_CI", tag: "REVIEW REQUESTED" });
     record("FAILED");
+    const confirmed = repositories.captureDashboardHeadRead(repository.id, 625);
+    expect(repositories.commitDashboardHeadRead(repository.id, 625, confirmed, sha)).toBe(true);
     expect(card()).toMatchObject({ kind: "CI_BLOCKED", tag: "CI BLOCKED" });
     record("PASSED");
     expect(card()).toMatchObject({ kind: "REQUESTED_AWAITING_ADMISSION", tag: "CI OBSERVED" });
@@ -4168,7 +5266,10 @@ test.each(["PASSED", "FAILED"] as const)("non-running optional %s CI is observed
       headSha: sha,
       source: "poll",
     });
-    recordCurrentCiSnapshot(repositories, repository.id, 416, sha, status);
+    recordCurrentCiSnapshot(repositories, repository.id, 416, sha, status, undefined, false, undefined, {
+      ...repository,
+      displayCiObservedAt: new Date().toISOString(),
+    });
     expect(cards(repositories)).toMatchObject([
       { kind: "REQUESTED_AWAITING_ADMISSION", ciStatus: status, ciRunning: false },
     ]);
@@ -4232,7 +5333,8 @@ test("request and displayed CI changes have stable first-observed times across u
       source: "poll" as const,
     };
     repositories.upsertReviewRequest(request);
-    const requestedAt = "2026-08-22T00:01:00.000Z";
+    const start = Date.now() - 60_000;
+    const requestedAt = new Date(start).toISOString();
     database.sqlite
       .query("UPDATE review_requests SET observed_at = ? WHERE pull_request_number = 402")
       .run(requestedAt);
@@ -4240,6 +5342,8 @@ test("request and displayed CI changes have stable first-observed times across u
     repositories.upsertReviewRequest(request);
     expect(cards(repositories)).toMatchObject([{ updatedAt: requestedAt }]);
 
+    const confirmed = repositories.captureDashboardHeadRead(repository.id, 402);
+    expect(repositories.commitDashboardHeadRead(repository.id, 402, confirmed, sha)).toBe(true);
     const observations = [
       { status: "PENDING", running: false, kind: "REQUESTED_AWAITING_CI" },
       { status: "FAILED", running: false, kind: "CI_BLOCKED" },
@@ -4248,7 +5352,7 @@ test("request and displayed CI changes have stable first-observed times across u
       { status: "FAILED", running: false, kind: "CI_BLOCKED" },
     ] as const;
     for (const [index, observation] of observations.entries()) {
-      const changedAt = `2026-08-22T00:0${index + 2}:00.000Z`;
+      const changedAt = new Date(start + (index + 1) * 10_000).toISOString();
       const snapshot = recordCurrentCiSnapshot(
         repositories,
         repository.id,
@@ -4258,7 +5362,7 @@ test("request and displayed CI changes have stable first-observed times across u
         undefined,
         observation.running,
         undefined,
-        { reviewConfigId, policyDigest: repository.policyDigest },
+        { reviewConfigId, policyDigest: repository.policyDigest, displayCiObservedAt: new Date().toISOString() },
       );
       database.sqlite.query("UPDATE ci_snapshots SET observed_at = ? WHERE id = ?").run(changedAt, snapshot);
       expect(cards(repositories)).toMatchObject([{ kind: observation.kind, updatedAt: changedAt }]);
@@ -4271,7 +5375,7 @@ test("request and displayed CI changes have stable first-observed times across u
         "https://example.com/check",
         observation.running,
         "f".repeat(64),
-        { reviewConfigId, policyDigest: repository.policyDigest },
+        { reviewConfigId, policyDigest: repository.policyDigest, displayCiObservedAt: new Date().toISOString() },
       );
       repositories.upsertReviewRequest(request);
       expect(cards(repositories)).toMatchObject([{ kind: observation.kind, updatedAt: changedAt }]);
@@ -4543,7 +5647,6 @@ test("dashboard renderer consumes the typed card projection", async () => {
   expect(renderer.indexOf("addAction('stop'")).toBeLessThan(renderer.indexOf("addAction('retry'"));
   expect(renderer.indexOf("addAction('retry'")).toBeLessThan(renderer.indexOf("addAction('dismiss'"));
   expect(renderer.indexOf("addAction('dismiss'")).toBeLessThan(renderer.indexOf("addAction('hide-completed'"));
-  expect(renderer).toContain("iconSvg('external', 13)");
   expect(renderer).not.toMatch(/textContent='(?:Stop|Retry|Restart|Dismiss)'/);
   expect(html).not.toContain("priorityLabels");
   expect(html).not.toContain("jobsFrom(status)");

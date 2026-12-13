@@ -863,7 +863,11 @@ export class ComputeEnvironmentStore {
         { job_id: string; environment_id: string },
         (string | number | null)[]
       >(`UPDATE compute_environment_reservations SET state=?,agent_id=coalesce(agent_id,?),agent_incarnation=coalesce(agent_incarnation,?),descriptor_digest=coalesce(descriptor_digest,?),started_at=CASE WHEN ?='RUNNING' THEN coalesce(started_at,?) ELSE started_at END,updated_at=? WHERE claim_token=? AND state=? AND (? IS NULL OR agent_id=? OR (agent_id IS NULL AND started_at IS NULL AND accepted_at IS NULL)) AND (? IS NULL OR descriptor_digest IS NULL OR descriptor_digest=?) AND (? IS NULL OR agent_incarnation IS NULL OR agent_incarnation=?) AND (?=0 OR (started_at IS NULL AND descriptor_digest=? AND agent_incarnation=?))
-        AND (state<>'RESERVED' OR (descriptor_digest IS NULL AND EXISTS (
+        AND (? <> 'DISPATCHING' OR NOT EXISTS (SELECT 1 FROM environment_requeue_items pending
+          WHERE pending.claim_token=compute_environment_reservations.claim_token AND pending.state='checking'))
+        AND (state<>'RESERVED' OR (descriptor_digest IS NULL AND NOT EXISTS (
+          SELECT 1 FROM environment_requeue_items pending WHERE pending.claim_token=compute_environment_reservations.claim_token AND pending.state='checking'
+        ) AND EXISTS (
           SELECT 1 FROM review_jobs j JOIN review_runs run ON run.id=j.claim_token AND run.job_id=j.id
           WHERE j.id=compute_environment_reservations.job_id AND j.claim_token=compute_environment_reservations.claim_token
             AND j.state='RUNNING' AND run.state='RUNNING' AND j.lease_expires_at>?)))
@@ -887,6 +891,7 @@ export class ComputeEnvironmentStore {
         preparingReplay ? 1 : 0,
         details.descriptorDigest ?? null,
         details.agentIncarnation ?? null,
+        to,
         timestamp,
       );
   }
@@ -963,6 +968,17 @@ export class ComputeEnvironmentStore {
       return true;
     });
   }
+  /** Release normal local execution only while no operator owns this exact attempt. */
+  releaseLocalReservationUnlessChecking(claimToken: string): boolean {
+    return (
+      this.database.sqlite
+        .query(`UPDATE compute_environment_reservations SET state='RELEASED',updated_at=?
+          WHERE claim_token=? AND environment_id='local' AND state<>'RELEASED'
+            AND NOT EXISTS (SELECT 1 FROM environment_requeue_items i
+              WHERE i.claim_token=compute_environment_reservations.claim_token AND i.state='checking')`)
+        .run(new Date().toISOString(), claimToken).changes === 1
+    );
+  }
   /** 'drained' is accepted only from coordinator-verified agent/native drain
    * evidence; a timeout, disconnect or expired central lease is never proof. */
   releaseReservation(claimToken: string, proof: "not_dispatched" | "drained"): boolean {
@@ -971,7 +987,10 @@ export class ComputeEnvironmentStore {
     return (
       this.database.sqlite
         .query(
-          "UPDATE compute_environment_reservations SET state='RELEASED',updated_at=? WHERE claim_token=? AND state<>'RELEASED' AND (?='drained' OR (state='RESERVED' AND descriptor_digest IS NULL))",
+          `UPDATE compute_environment_reservations SET state='RELEASED',updated_at=? WHERE claim_token=? AND state<>'RELEASED'
+          AND (?='drained' OR (state='RESERVED' AND descriptor_digest IS NULL AND NOT EXISTS (
+            SELECT 1 FROM environment_requeue_items i WHERE i.claim_token=compute_environment_reservations.claim_token AND i.state='checking'
+          )))`,
         )
         .run(new Date().toISOString(), claimToken, proof).changes === 1
     );

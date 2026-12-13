@@ -39,15 +39,15 @@ test("an unavailable activity projection does not stop cards or version refreshi
   await app.client.refresh(true);
   expect(node("parang-version").textContent).toBe(version);
   expect(node("metric-completed").textContent).toBe("0");
-  expect(node("metric-queued").textContent).toBe("2");
-  expect(node("metric-active").textContent).toBe("—");
+  expect(node("metric-queued").textContent).toBe("0");
+  expect(node("metric-active").textContent).toBe("0");
   expect(node("disabled-environment-drain").textContent).not.toContain("No new reviews will be assigned");
   expect(node("disabled-environment-drain").textContent).toContain("Current drain status is unknown");
 
   status = { ...status, queueDepth: 3, reviewActivity: { ...activity, runningOnEnabled: -1 } };
   await app.client.refresh(true);
-  expect(node("metric-queued").textContent).toBe("3");
-  expect(node("metric-active").textContent).toBe("—");
+  expect(node("metric-queued").textContent).toBe("0");
+  expect(node("metric-active").textContent).toBe("0");
   expect(node("disabled-environment-drain").textContent).toContain("Current drain status is unknown");
 
   for (const worker of [
@@ -56,7 +56,7 @@ test("an unavailable activity projection does not stop cards or version refreshi
   ]) {
     status = { ...status, reviewActivity: { ...activity, runningOnDisabled: [worker] } };
     await app.client.refresh(true);
-    expect(node("metric-active").textContent).toBe("—");
+    expect(node("metric-active").textContent).toBe("0");
     expect(node("disabled-environment-drain").textContent).not.toContain("No new reviews will be assigned");
     expect(node("disabled-environment-drain").textContent).toContain("Current drain status is unknown");
   }

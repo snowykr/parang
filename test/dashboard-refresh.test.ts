@@ -1,7 +1,161 @@
 import { expect, test } from "bun:test";
 import { createDashboardHandler, type DashboardControl, type DashboardStatus } from "../src/http/dashboard.js";
 import type { DashboardComputeEnvironment } from "../src/http/dashboard-environments.js";
+import { createDashboardApp } from "./fixtures/dashboard-app.js";
 import { emptyDashboardStatus } from "./fixtures/dashboard-ui.js";
+
+test("preview management uses durable CAS through the real dashboard handler", async () => {
+  const app = await createDashboardApp();
+  const repo = app.preview.state.repositories.find((item) => item.id === "repo-acme-api")!;
+  const preferences = { enabled: repo.enabled, requiredCiChecks: [...(repo.requiredCiChecks ?? [])] };
+  await app.click("[data-tab=repositories]");
+  const input = app.document.querySelector<HTMLInputElement>(
+    'input[data-managed][data-repository-id="repo-acme-api"]',
+  )!;
+  expect(input.checked).toBe(true);
+  expect(input.getAttribute("aria-disabled")).toBe("false");
+  input.checked = false;
+  input.dispatchEvent(new app.window.Event("change", { bubbles: true }));
+  await app.settle();
+  expect(input.checked).toBe(false);
+  expect(repo.managed).toBe(false);
+  expect(repo.managementRevision).toBe(1);
+  expect(app.requests).toContain("POST /dashboard/api/repositories/management");
+  expect({ enabled: repo.enabled, requiredCiChecks: repo.requiredCiChecks }).toEqual(preferences);
+  const request = (id: string, managed: boolean, revision: number) =>
+    app.preview.handler(
+      new Request("http://localhost/dashboard/api/repositories/management", {
+        method: "POST",
+        headers: { authorization: app.preview.auth, "content-type": "application/json" },
+        body: JSON.stringify({ repositoryId: id, managed, expectedRevision: revision }),
+      }),
+    );
+  const stale = await request(repo.id, true, 0);
+  expect(stale.status).toBe(409);
+  expect(await stale.json()).toMatchObject({ code: "management_conflict", managed: false, revision: 1 });
+  expect(repo.managed).toBe(false);
+  expect((await request("missing", true, 0)).status).toBe(404);
+  const unchanged = await request(repo.id, false, 1);
+  expect(await unchanged.json()).toEqual({ status: "updated", managed: false, revision: 1 });
+  input.checked = true;
+  input.dispatchEvent(new app.window.Event("change", { bubbles: true }));
+  await app.settle();
+  expect(input.checked).toBe(true);
+  expect(repo.managementRevision).toBe(2);
+  expect({ enabled: repo.enabled, requiredCiChecks: repo.requiredCiChecks }).toEqual(preferences);
+});
+
+test.each([
+  "submission",
+  "request epoch",
+] as const)("completed hide keeps a newer same-head %s visible after a stale confirmation", async (change) => {
+  const app = await createDashboardApp();
+  const fixture = app.preview.state.cards.find((card) => card.kind === "COMPLETED" && card.pullRequestNumber === 308);
+  if (!fixture || fixture.kind !== "COMPLETED") throw new Error("completed fixture missing");
+  const original = {
+    ...fixture,
+    submittedAt: "2026-08-20T00:01:00.123+09:00",
+    dismissalEpoch: "2026-08-19T23:00:00.456+09:00",
+  };
+  const index = app.preview.state.cards.indexOf(fixture);
+  app.preview.state.cards.splice(index, 1, original);
+  await app.client.refresh(true);
+  const label = '[aria-label="Hide completed card for acme/api #308"]';
+  const requests: unknown[] = [];
+  const statuses: number[] = [];
+  app.hooks.push((path, init) => {
+    if (path !== "/dashboard/api/dismiss-completed") return undefined;
+    requests.push(JSON.parse(String(init.body)));
+    const headers = new Headers(init.headers);
+    headers.set("authorization", app.preview.auth);
+    return app.preview
+      .handler(new Request(new URL(path, "http://localhost"), { ...init, headers }))
+      .then((response) => {
+        statuses.push(response.status);
+        return response;
+      });
+  });
+  await app.click(label);
+  const replacement =
+    change === "submission"
+      ? { ...original, submittedAt: "2026-08-20T00:01:01.123+09:00" }
+      : { ...original, dismissalEpoch: "2026-08-20T23:00:00.456+09:00" };
+  app.preview.state.cards.splice(index, 1, replacement);
+  await app.client.refresh(true);
+  const confirm = app.document.querySelector<HTMLButtonElement>(
+    'dialog[aria-labelledby="confirm-dialog-title"] .btn-danger',
+  )!;
+  confirm.click();
+  confirm.click();
+  await app.settle();
+  expect(requests).toEqual([
+    {
+      repositoryId: original.repositoryId,
+      pullRequestNumber: original.pullRequestNumber,
+      headSha: original.headSha,
+      submittedAt: original.submittedAt,
+      dismissalEpoch: original.dismissalEpoch,
+    },
+  ]);
+  expect(statuses).toEqual([409]);
+  expect(app.preview.state.cards).toContain(replacement);
+  expect(app.document.querySelector(label)).not.toBeNull();
+  expect(app.document.activeElement?.id).toBe("board-sort-trigger");
+});
+
+test("repository management waits for acknowledgement and reloads after a stale CAS", async () => {
+  const app = await createDashboardApp();
+  const repo = app.preview.state.repositories.find(
+    (item) => item.id === "repo-acme-api",
+  )! as (typeof app.preview.state.repositories)[number] & { managed: boolean; managementRevision: number };
+  repo.managed = true;
+  repo.managementRevision = 1;
+  await app.click("[data-tab=repositories]");
+  const input = app.document.querySelector<HTMLInputElement>(
+    'input[data-managed][data-repository-id="repo-acme-api"]',
+  )!;
+  const card = input.closest("details")!;
+  card.open = true;
+  const auto = card.querySelector<HTMLInputElement>("input[data-enabled]")!;
+  const originalAuto = auto.checked;
+  const pending = deferred<Response>();
+  const requests: unknown[] = [];
+  app.hooks.push((path, init) => {
+    if (path !== "/dashboard/api/repositories/management") return undefined;
+    requests.push(JSON.parse(String(init.body)));
+    return pending.promise;
+  });
+  input.focus();
+  input.checked = false;
+  input.dispatchEvent(new app.window.Event("change", { bubbles: true }));
+  expect(input.checked).toBe(true);
+  expect(input.getAttribute("aria-busy")).toBe("true");
+  expect(requests).toEqual([{ repositoryId: repo.id, managed: false, expectedRevision: 1 }]);
+  repo.managed = false;
+  repo.managementRevision = 2;
+  pending.resolve(Response.json({ status: "updated", managed: false, revision: 2 }));
+  await app.settle();
+  expect(input.checked).toBe(false);
+  expect(auto.checked).toBe(originalAuto);
+  expect(app.document.activeElement).toBe(input);
+  expect(card.textContent).toContain("publication may continue to drain");
+  app.hooks.length = 0;
+  app.hooks.push((path) =>
+    path === "/dashboard/api/repositories/management"
+      ? Promise.resolve(
+          Response.json({ error: "Repository management changed.", code: "management_conflict" }, { status: 409 }),
+        )
+      : undefined,
+  );
+  repo.managed = true;
+  repo.managementRevision = 3;
+  input.checked = true;
+  input.dispatchEvent(new app.window.Event("change", { bubbles: true }));
+  await app.settle();
+  expect(input.checked).toBe(true);
+  expect(app.document.querySelector("#repository-message")?.textContent).toContain("Repository management changed.");
+  expect(auto.checked).toBe(originalAuto);
+});
 
 type Deferred<T> = {
   promise: Promise<T>;
@@ -296,6 +450,7 @@ async function makeWorkerHarness() {
     createElement: (name: string) => new WorkerElement(name, document),
   };
   const confirmations: string[] = [];
+  const storage = new Map<string, string>();
   let workerActivityRefreshes = 0;
   const nodes = new Map<string, WorkerElement>();
   const node = (id: string) => {
@@ -369,11 +524,18 @@ async function makeWorkerHarness() {
     "uiSwitch",
     "confirmDialog",
     "refreshWorkerActivity",
+    "localStorage",
     `${script.slice(say, call)}${script.slice(json, busy)}${script.slice(start, end)};return refreshEnvironments;`,
   )(
     document,
-    {},
+    {
+      navigator: {
+        locks: { request: async (_name: string, _options: unknown, callback: () => unknown) => callback() },
+      },
+    },
     (path: string, options: { method: string; body?: string }) => {
+      if (path.startsWith("/dashboard/api/environment-requeue?"))
+        return Promise.resolve({ targets: [], operations: [] });
       expect(path).toBe("/dashboard/api/environments");
       const request = deferred<unknown>();
       requests.push({ ...request, method: options.method, body: options.body && JSON.parse(options.body) });
@@ -387,6 +549,11 @@ async function makeWorkerHarness() {
     confirmDialog,
     () => {
       workerActivityRefreshes++;
+    },
+    {
+      getItem: (key: string) => storage.get(key) ?? null,
+      setItem: (key: string, value: string) => storage.set(key, value),
+      removeItem: (key: string) => storage.delete(key),
     },
   ) as Refresh;
   return {

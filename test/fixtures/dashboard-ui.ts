@@ -9,7 +9,11 @@ import type {
   DashboardComputeEnvironment,
   DashboardComputeEnvironmentList,
 } from "../../src/http/dashboard-environments.js";
-import type { DashboardCard, DashboardReviewExecution } from "../../src/storage/repository-types.js";
+import type {
+  DashboardCard,
+  DashboardReviewExecution,
+  EnvironmentRequeueOperation,
+} from "../../src/storage/repository-types.js";
 
 /**
  * Sanitized, deterministic dashboard fixture: mixed lanes, long identifiers,
@@ -21,9 +25,13 @@ const now = new Date();
 const ago = (minutes: number): string => new Date(now.getTime() - minutes * minute).toISOString();
 const head = (digit: string): string => digit.repeat(40);
 
-const repositories: RepositoryConfig[] = [
+type PreviewRepository = RepositoryConfig & { managed: boolean; managementRevision: number };
+
+const repositories: PreviewRepository[] = [
   {
     id: "repo-acme-api",
+    managed: true,
+    managementRevision: 0,
     provider: "github",
     externalId: "acme/api",
     owner: "acme",
@@ -39,6 +47,8 @@ const repositories: RepositoryConfig[] = [
   },
   {
     id: "repo-acme-cli",
+    managed: true,
+    managementRevision: 0,
     provider: "github",
     externalId: "acme/cli",
     owner: "acme",
@@ -54,6 +64,8 @@ const repositories: RepositoryConfig[] = [
   },
   {
     id: "repo-long",
+    managed: true,
+    managementRevision: 0,
     provider: "github",
     externalId: "snowykr/kadai-calendar-with-an-unusually-long-repository-name",
     owner: "snowykr",
@@ -148,7 +160,7 @@ function cards(): DashboardCard[] {
     {
       ...base(api, api, 80, 11),
       kind: "CONFLICTING",
-      lane: "Queued",
+      lane: "Inactive",
       tag: "CONFLICTING",
       copy: "Pull request has merge conflicts.",
       baseSha: head("b"),
@@ -175,6 +187,7 @@ function cards(): DashboardCard[] {
       copy: "Review completed.",
       reviewState: "APPROVED",
       submittedAt: ago(18),
+      dismissalEpoch: ago(18),
     },
     {
       ...base(api, api, 120, 26, { submittedAt: ago(26) }),
@@ -184,6 +197,7 @@ function cards(): DashboardCard[] {
       copy: "Review completed.",
       reviewState: "CHANGES_REQUESTED",
       submittedAt: ago(26),
+      dismissalEpoch: ago(26),
     },
     {
       ...base(cli, cli, 305, 31, { submittedAt: ago(31) }),
@@ -193,6 +207,7 @@ function cards(): DashboardCard[] {
       copy: "Merged without a fix.",
       reviewState: "COMMENTED",
       submittedAt: ago(31),
+      dismissalEpoch: ago(31),
       mergedWithoutFix: true,
     },
     {
@@ -382,13 +397,14 @@ export interface DashboardPreview {
     readonly cards: DashboardCard[];
     readonly sessions: DashboardReviewExecution[];
     readonly environments: DashboardComputeEnvironment[];
-    readonly repositories: RepositoryConfig[];
+    readonly repositories: PreviewRepository[];
     readonly writes: string[];
     failRepositoryUpdate: boolean;
     failRepositoryRefresh: boolean;
     failCancel: boolean;
     failEnvironmentMutation: boolean;
     environmentMutations: unknown[];
+    readonly requeueOperations: EnvironmentRequeueOperation[];
     readonly updateHold: DashboardStatus["updateHold"];
   };
 }
@@ -424,6 +440,7 @@ export function createDashboardPreview(): DashboardPreview {
     failCancel: false,
     failEnvironmentMutation: false,
     environmentMutations: [] as unknown[],
+    requeueOperations: [] as EnvironmentRequeueOperation[],
     updateHold: {
       id: "update-42",
       kind: "update" as const,
@@ -486,14 +503,31 @@ export function createDashboardPreview(): DashboardPreview {
           card.headSha === headSha,
       );
     },
-    dismissCompleted: (repositoryId: string, pullRequestNumber: number, headSha: string) => {
-      state.writes.push(`hide-completed:${repositoryId}:${pullRequestNumber}:${headSha}`);
-      return removeCard(
-        (card) =>
-          card.repositoryId === repositoryId &&
-          card.pullRequestNumber === pullRequestNumber &&
-          card.headSha === headSha,
+    dismissCompleted: (
+      repositoryId: string,
+      pullRequestNumber: number,
+      headSha: string,
+      submittedAt: string,
+      dismissalEpoch: string,
+    ) => {
+      state.writes.push(
+        `hide-completed:${repositoryId}:${pullRequestNumber}:${headSha}:${submittedAt}:${dismissalEpoch}`,
       );
+      const card = state.cards.find(
+        (candidate) =>
+          candidate.kind === "COMPLETED" &&
+          candidate.repositoryId === repositoryId &&
+          candidate.pullRequestNumber === pullRequestNumber,
+      );
+      if (!card) return "not_found";
+      if (
+        card.kind !== "COMPLETED" ||
+        card.headSha !== headSha ||
+        card.submittedAt !== submittedAt ||
+        card.dismissalEpoch !== dismissalEpoch
+      )
+        return "conflict";
+      return removeCard((candidate) => candidate === card);
     },
     dismissStopped: (jobId: string, stopToken: string) => {
       state.writes.push(`hide-stopped:${jobId}:${stopToken}`);
@@ -530,8 +564,9 @@ export function createDashboardPreview(): DashboardPreview {
       ],
       add: (repository: RepositoryConfig) => {
         state.writes.push(`repository:add:${repository.externalId}`);
-        state.repositories.push(repository);
-        return repository;
+        const stored = { ...repository, managed: true, managementRevision: 0 };
+        state.repositories.push(stored);
+        return stored;
       },
       update: async (id: string, patch: Record<string, unknown>) => {
         state.writes.push(`repository:update:${id}:${JSON.stringify(patch)}`);
@@ -539,6 +574,18 @@ export function createDashboardPreview(): DashboardPreview {
         const repository = state.repositories.find((candidate) => candidate.id === id)!;
         Object.assign(repository, patch);
         return { repository, outcome: "updated" as const, reviewsRequeued: false };
+      },
+      setManaged: (id, managed, expectedRevision) => {
+        const repository = state.repositories.find((candidate) => candidate.id === id);
+        if (!repository) return { kind: "not_found" };
+        if (repository.managementRevision !== expectedRevision)
+          return { kind: "conflict", managed: repository.managed, revision: repository.managementRevision };
+        if (repository.managed !== managed) {
+          repository.managed = managed;
+          repository.managementRevision++;
+          state.writes.push(`repository:management:${id}:${managed}:${repository.managementRevision}`);
+        }
+        return { kind: "updated", managed: repository.managed, revision: repository.managementRevision };
       },
       remove: (id: string) => {
         state.writes.push(`repository:remove:${id}`);
@@ -555,6 +602,41 @@ export function createDashboardPreview(): DashboardPreview {
       },
     },
     listComputeEnvironments: environmentList,
+    listEnvironmentRequeueTargets: (environmentId) =>
+      environmentId === "wsl"
+        ? [
+            { jobId: "preview-review-128", attempt: 1, pullRequestNumber: 128 },
+            { jobId: "preview-review-129", attempt: 2, pullRequestNumber: 129 },
+          ]
+        : [],
+    getEnvironmentRequeue: (id) => state.requeueOperations.find((operation) => operation.id === id) ?? null,
+    listEnvironmentRequeues: (environmentId) =>
+      state.requeueOperations.filter((operation) => operation.environmentId === environmentId),
+    beginEnvironmentRequeue: (id, environmentId, revision, targets) => {
+      const existing = state.requeueOperations.find((operation) => operation.id === id);
+      if (existing) {
+        if (
+          existing.environmentId !== environmentId ||
+          existing.environmentRevision !== revision ||
+          JSON.stringify(
+            existing.items.map(({ jobId, attempt, pullRequestNumber }) => ({ jobId, attempt, pullRequestNumber })),
+          ) !== JSON.stringify(targets)
+        )
+          throw new TypeError("Conflicting preview operation");
+        return existing;
+      }
+      const environment = state.environments.find((row) => row.id === environmentId);
+      if (!environment || environment.enabled || environment.revision !== revision)
+        throw new TypeError("Stale preview environment");
+      const operation: EnvironmentRequeueOperation = {
+        id,
+        environmentId,
+        environmentRevision: revision,
+        items: targets.map((target) => ({ ...target, state: "checking", reason: null })),
+      };
+      state.requeueOperations.unshift(operation);
+      return operation;
+    },
     mutateComputeEnvironment: (mutation) => {
       state.writes.push(`environment:${mutation.action}:${"id" in mutation ? mutation.id : "add"}`);
       state.environmentMutations.push(structuredClone(mutation));

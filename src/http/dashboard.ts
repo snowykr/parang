@@ -13,6 +13,7 @@ import {
   type DashboardCard,
   type DashboardReviewActivity,
   type DashboardReviewExecution,
+  type RepositoryManagementUpdate,
   type RetryReviewOutcome,
   UnresolvedPostSettleError,
 } from "../storage/repository-types.js";
@@ -136,6 +137,11 @@ export interface DashboardRepositories {
     readonly outcome: "updated" | "pending";
     readonly reviewsRequeued?: boolean;
   }>;
+  readonly setManaged?: (
+    id: string,
+    managed: boolean,
+    expectedRevision: number,
+  ) => Promise<RepositoryManagementUpdate> | RepositoryManagementUpdate;
   readonly remove: (id: string) => Promise<boolean> | boolean;
   readonly setUseWebhook?: (
     repositoryId: string,
@@ -163,7 +169,11 @@ export interface DashboardControl {
     afterAttempt: number,
   ) => Promise<"cancelled" | "not_found" | "terminal">;
   /** `unresolvedPostHead`: the operator confirms the unresolved review POST of that head was not posted. */
-  readonly retry?: (jobId: string, unresolvedPostHead?: string) => Promise<RetryReviewOutcome> | RetryReviewOutcome;
+  readonly retry?: (
+    jobId: string,
+    unresolvedPostHead?: string,
+    unknownResult?: { readonly headSha: string; readonly attempt: number },
+  ) => Promise<RetryReviewOutcome> | RetryReviewOutcome;
   readonly dismissMerged: (
     repositoryId: string,
     pullRequestNumber: number,
@@ -173,10 +183,27 @@ export interface DashboardControl {
     repositoryId: string,
     pullRequestNumber: number,
     headSha: string,
+    submittedAt: string,
+    dismissalEpoch: string,
   ) => "dismissed" | "not_found" | "conflict";
   readonly dismissStopped?: (jobId: string, stopToken: string) => "dismissed" | "not_found" | "conflict";
   readonly listComputeEnvironments?: () => DashboardComputeEnvironmentList | Promise<DashboardComputeEnvironmentList>;
   readonly mutateComputeEnvironment?: (mutation: ComputeEnvironmentMutation) => unknown | Promise<unknown>;
+  readonly listEnvironmentRequeueTargets?: (
+    environmentId: string,
+  ) => readonly { jobId: string; attempt: number; pullRequestNumber: number }[];
+  readonly getEnvironmentRequeue?: (
+    id: string,
+  ) => import("../storage/repository-types.js").EnvironmentRequeueOperation | null;
+  readonly listEnvironmentRequeues?: (
+    environmentId: string,
+  ) => readonly import("../storage/repository-types.js").EnvironmentRequeueOperation[];
+  readonly beginEnvironmentRequeue?: (
+    id: string,
+    environmentId: string,
+    revision: number,
+    targets: readonly { jobId: string; attempt: number; pullRequestNumber: number }[],
+  ) => import("../storage/repository-types.js").EnvironmentRequeueOperation;
   readonly submitReview?: (pullRequestUrl: string) => Promise<DashboardReviewResult> | DashboardReviewResult;
   readonly repositories?: DashboardRepositories;
   readonly sessions?: DashboardSessions;
@@ -208,6 +235,8 @@ const reviewLogger = new StructuredLogger();
 /** Why a review retry queued nothing, in the operator's terms; the dashboard and the CLI show the same sentence. */
 export function retryRefusalMessage(jobId: string, outcome: Exclude<RetryReviewOutcome, "requeued">): string {
   switch (outcome) {
+    case "paused":
+      return `Repository management is paused; no review was queued for job ${jobId}. Resume management in Settings, then retry.`;
     case "not_found":
       return `Review job ${jobId} was not found`;
     case "terminal":
@@ -493,6 +522,7 @@ function projectDashboardExecution(session: DashboardReviewExecution): Dashboard
     ...(session.environmentLabel === undefined ? {} : { environmentLabel: session.environmentLabel }),
     repositoryId: session.repositoryId,
     ...(session.repositoryLabel === undefined ? {} : { repositoryLabel: session.repositoryLabel }),
+    ...(session.authorLogin?.trim() ? { authorLogin: session.authorLogin.trim() } : {}),
     pullRequestNumber: session.pullRequestNumber,
     pullRequestUrl: session.pullRequestUrl,
     headSha: session.headSha,
@@ -541,10 +571,10 @@ function renderDashboard(): string {
 <section class="tab-panel active" id="panel-overview" data-panel="overview" role="tabpanel" aria-labelledby="tab-overview">
 <div class="page-head"><div><h1>Review overview</h1></div><span class="updated" id="updated-at"></span></div>
 <div class="metrics">
-<div class="metric"><div class="metric-label">Active reviews</div><div class="metric-value num" id="metric-active">—</div><div class="metric-note" id="metric-active-note"></div></div>
-<div class="metric"><div class="metric-label">Queued</div><div class="metric-value num" id="metric-queued">—</div><div class="metric-note" id="metric-queued-note"></div></div>
-<div class="metric"><div class="metric-label">Completed</div><div class="metric-value num" id="metric-completed">—</div><div class="metric-note" id="metric-completed-note"></div></div>
-<div class="metric"><div class="metric-label">Inactive</div><div class="metric-value num" id="metric-inactive">—</div><div class="metric-note" id="metric-inactive-note"></div></div>
+<div class="metric"><div class="metric-label">Active reviews</div><div class="metric-value num" id="metric-active">—</div></div>
+<div class="metric"><div class="metric-label">Queued</div><div class="metric-value num" id="metric-queued">—</div></div>
+<div class="metric"><div class="metric-label">Completed</div><div class="metric-value num" id="metric-completed">—</div></div>
+<div class="metric"><div class="metric-label">Inactive</div><div class="metric-value num" id="metric-inactive">—</div></div>
 </div>
 <div class="notice" id="update-hold" role="status" hidden><span class="notice-icon" aria-hidden="true">!</span><p></p></div>
 <div class="section-head"><div><h2>Pull requests</h2><div class="section-meta" id="environment-summary" role="status">Review capacity loading…</div></div><a class="btn" id="manage-workers" href="#repositories/review-compute-environments">Manage workers</a></div>
@@ -629,6 +659,42 @@ ${dashboardEnvironmentsScript}
 ${dashboardAppearanceScript}
 ${dashboardBootScript}</script></body></html>`;
 }
+type DashboardRequeueReason =
+  | "stale_or_publication_owned"
+  | "completed_or_publication_owned"
+  | "publication_pending"
+  | "result_unknown"
+  | "superseded_or_result"
+  | "superseded"
+  | "other";
+function projectRequeueReason(reason: string | null): DashboardRequeueReason | null {
+  switch (reason) {
+    case null:
+    case "stale_or_publication_owned":
+    case "completed_or_publication_owned":
+    case "publication_pending":
+    case "result_unknown":
+    case "superseded_or_result":
+    case "superseded":
+      return reason;
+    default:
+      return "other";
+  }
+}
+function projectEnvironmentRequeue(operation: import("../storage/repository-types.js").EnvironmentRequeueOperation) {
+  return {
+    id: operation.id,
+    environmentId: operation.environmentId,
+    environmentRevision: operation.environmentRevision,
+    items: operation.items.map(({ jobId, attempt, pullRequestNumber, state, reason }) => ({
+      jobId,
+      attempt,
+      pullRequestNumber,
+      state,
+      reason: projectRequeueReason(reason),
+    })),
+  };
+}
 export function createDashboardHandler(options: DashboardHandlerOptions): DashboardHandler {
   const suppliedAuth =
     options.auth ??
@@ -658,6 +724,91 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
       // Only this route carries the version: the shared status operation keeps its shape.
       const status = options.controls.status();
       return json(version === undefined ? status : { ...status, version });
+    }
+    if (path === "/dashboard/api/environment-requeue") {
+      if (request.method !== "GET" && request.method !== "POST") return apiMethodNotAllowed("GET, POST");
+      if (!sameOrigin(request)) return json({ error: "Origin is not allowed" }, 403);
+      const controls = options.controls;
+      if (request.method === "GET" && url.searchParams.has("operationId")) {
+        const ids = url.searchParams.getAll("operationId");
+        const id = ids[0];
+        if (ids.length !== 1 || !id || id.length > 255 || url.searchParams.has("environmentId"))
+          return json({ error: "Invalid operation lookup" }, 400);
+        if (!controls.getEnvironmentRequeue) return json({ error: "environment_adapter_unavailable" }, 503);
+        try {
+          const operation = controls.getEnvironmentRequeue(id);
+          return json({ operation: operation === null ? null : projectEnvironmentRequeue(operation) });
+        } catch {
+          return json({ error: "Unable to read requeue operation" }, 503);
+        }
+      }
+      if (
+        !controls.listEnvironmentRequeueTargets ||
+        !controls.listEnvironmentRequeues ||
+        !controls.beginEnvironmentRequeue
+      )
+        return json({ error: "environment_adapter_unavailable" }, 503);
+      if (request.method === "GET") {
+        const id = url.searchParams.get("environmentId");
+        if (!id || id.length > 255) return json({ error: "Invalid environment" }, 400);
+        try {
+          return json({
+            targets: controls
+              .listEnvironmentRequeueTargets(id)
+              .map(({ jobId, attempt, pullRequestNumber }) => ({ jobId, attempt, pullRequestNumber })),
+            operations: controls.listEnvironmentRequeues(id).map(projectEnvironmentRequeue),
+          });
+        } catch {
+          return json({ error: "Unable to read requeue operations" }, 503);
+        }
+      }
+      const body = (await readJson(request, maximum)) as Record<string, unknown> | null;
+      if (
+        !body ||
+        Object.keys(body).sort().join(",") !== "environmentId,id,revision,targets" ||
+        typeof body.id !== "string" ||
+        !body.id ||
+        body.id.length > 255 ||
+        typeof body.environmentId !== "string" ||
+        !body.environmentId ||
+        body.environmentId.length > 255 ||
+        !Number.isSafeInteger(body.revision) ||
+        (body.revision as number) < 1 ||
+        !Array.isArray(body.targets) ||
+        body.targets.length > 1000 ||
+        body.targets.some(
+          (target: unknown) =>
+            !target ||
+            typeof target !== "object" ||
+            Object.keys(target).sort().join(",") !== "attempt,jobId,pullRequestNumber" ||
+            typeof (target as { jobId?: unknown }).jobId !== "string" ||
+            !(target as { jobId: string }).jobId ||
+            (target as { jobId: string }).jobId.length > 255 ||
+            !Number.isSafeInteger((target as { attempt?: unknown }).attempt) ||
+            (target as { attempt: number }).attempt < 1 ||
+            !Number.isSafeInteger((target as { pullRequestNumber?: unknown }).pullRequestNumber) ||
+            (target as { pullRequestNumber: number }).pullRequestNumber < 1,
+        )
+      )
+        return json({ error: "Invalid requeue confirmation" }, 400);
+      try {
+        return json(
+          projectEnvironmentRequeue(
+            controls.beginEnvironmentRequeue(body.id, body.environmentId, body.revision as number, body.targets),
+          ),
+          202,
+        );
+      } catch (error) {
+        return error instanceof TypeError
+          ? json(
+              {
+                error: "The confirmation is stale or conflicts with an existing operation",
+                code: "environment_requeue_rejected",
+              },
+              409,
+            )
+          : json({ error: "Unable to start requeue operation" }, 503);
+      }
     }
     if (path === "/dashboard/api/environments") {
       if (request.method !== "GET" && request.method !== "POST") return apiMethodNotAllowed("GET, POST");
@@ -733,6 +884,8 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
         : json(await options.controls.repositories.status());
     }
     if (path === "/dashboard/api/repositories/settings" && request.method !== "POST")
+      return apiMethodNotAllowed("POST");
+    if (path === "/dashboard/api/repositories/management" && request.method !== "POST")
       return apiMethodNotAllowed("POST");
     if (path === "/dashboard/api/repositories/use-webhook" && request.method !== "POST")
       return apiMethodNotAllowed("POST");
@@ -856,7 +1009,9 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
       if (options.controls.dismissCompleted === undefined)
         return json({ error: "completed_dismissal_adapter_unavailable" }, 503);
       if (
-        !exactKeys(body, ["repositoryId", "pullRequestNumber", "headSha"]) ||
+        !exactKeys(body, ["repositoryId", "pullRequestNumber", "headSha", "submittedAt", "dismissalEpoch"]) ||
+        !validText(body.dismissalEpoch) ||
+        !validText(body.submittedAt, 64) ||
         !validId(body.repositoryId) ||
         typeof body.pullRequestNumber !== "number" ||
         !Number.isSafeInteger(body.pullRequestNumber) ||
@@ -864,9 +1019,18 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
         typeof body.headSha !== "string" ||
         !/^[0-9a-f]{40}$/i.test(body.headSha)
       ) {
-        return json({ error: "repositoryId, pullRequestNumber and headSha are required" }, 400);
+        return json(
+          { error: "repositoryId, pullRequestNumber, headSha, submittedAt and dismissalEpoch are required" },
+          400,
+        );
       }
-      const result = options.controls.dismissCompleted(body.repositoryId, body.pullRequestNumber, body.headSha);
+      const result = options.controls.dismissCompleted(
+        body.repositoryId,
+        body.pullRequestNumber,
+        body.headSha,
+        body.submittedAt,
+        body.dismissalEpoch,
+      );
       return result === "dismissed"
         ? json({
             status: result,
@@ -953,6 +1117,32 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
           error instanceof ControlError && error.code === "USAGE" ? 400 : 422,
         );
       }
+    }
+    if (path === "/dashboard/api/repositories/management") {
+      const setManaged = options.controls.repositories?.setManaged;
+      if (setManaged === undefined) return json({ error: "repository_management_adapter_unavailable" }, 503);
+      if (
+        !exactKeys(body, ["repositoryId", "managed", "expectedRevision"]) ||
+        !validId(body.repositoryId) ||
+        typeof body.managed !== "boolean" ||
+        typeof body.expectedRevision !== "number" ||
+        !Number.isSafeInteger(body.expectedRevision) ||
+        body.expectedRevision < 0
+      )
+        return json({ error: "repositoryId, managed and expectedRevision are required" }, 400);
+      const result = await setManaged(body.repositoryId, body.managed, body.expectedRevision);
+      if (result.kind === "not_found") return json({ error: "not_found" }, 404);
+      if (result.kind === "conflict")
+        return json(
+          {
+            error: "Repository management changed. Refresh the latest state and review it before trying again.",
+            code: "management_conflict",
+            managed: result.managed,
+            revision: result.revision,
+          },
+          409,
+        );
+      return json({ status: "updated", managed: result.managed, revision: result.revision });
     }
     if (path === "/dashboard/api/repositories/use-webhook") {
       const setUseWebhook = options.controls.repositories?.setUseWebhook;

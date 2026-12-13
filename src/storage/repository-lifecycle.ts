@@ -2,7 +2,12 @@ import { createHash, randomUUID } from "node:crypto";
 import { canonicalizeJson } from "../contracts/canonical.js";
 import type { ParangDatabase } from "./database.js";
 import { DEFAULT_LEASE_MS, leaseExpiry, now } from "./lease.js";
-import { DeliverySecurityError, type Provider, type RepositoryInput } from "./repository-types.js";
+import {
+  DeliverySecurityError,
+  type Provider,
+  type RepositoryInput,
+  type RepositoryManagementUpdate,
+} from "./repository-types.js";
 import type { DiscoveryFailureKind, DiscoveryHealthComponent } from "./repository-work.js";
 
 const bool = (value: boolean | undefined): number => (value === false ? 0 : 1);
@@ -735,6 +740,8 @@ export class RepositoryLifecycle {
           default_branch: string;
           enabled: number;
           listed: number;
+          managed: number;
+          management_revision: number;
           use_webhook: number;
           ci_source: "rest_check_runs" | "graphql_status_check_rollup";
           require_passed_ci: number;
@@ -753,7 +760,7 @@ export class RepositoryLifecycle {
         },
         []
       >(
-        "SELECT id, provider, external_id, owner, name, default_branch, enabled, listed, use_webhook, ci_source, require_passed_ci, required_ci_checks, auto_self_review, pr_notices, review_config_id, policy_digest, github_host, webhook_url, webhook_id, webhook_state, webhook_last_error, webhook_attempts, webhook_next_attempt_at FROM repositories ORDER BY id",
+        "SELECT id, provider, external_id, owner, name, default_branch, enabled, listed, managed, management_revision, use_webhook, ci_source, require_passed_ci, required_ci_checks, auto_self_review, pr_notices, review_config_id, policy_digest, github_host, webhook_url, webhook_id, webhook_state, webhook_last_error, webhook_attempts, webhook_next_attempt_at FROM repositories ORDER BY id",
       )
       .all();
     return rows.map((row) => ({
@@ -765,6 +772,8 @@ export class RepositoryLifecycle {
       defaultBranch: row.default_branch,
       enabled: row.enabled === 1,
       listed: row.listed === 1,
+      managed: row.managed === 1,
+      managementRevision: row.management_revision,
       requirePassedCi: row.require_passed_ci === 1,
       requiredCiChecks: parseCiChecks(row.required_ci_checks),
       autoSelfReview: row.auto_self_review === 1,
@@ -781,6 +790,45 @@ export class RepositoryLifecycle {
       webhookAttempts: row.webhook_attempts,
       ...(row.webhook_next_attempt_at === null ? {} : { webhookNextAttemptAt: row.webhook_next_attempt_at }),
     }));
+  }
+  /** Compare-and-set independent management state without changing saved policy. */
+  setRepositoryManaged(id: string, managed: boolean, expectedRevision: number): RepositoryManagementUpdate {
+    if (typeof managed !== "boolean" || !Number.isSafeInteger(expectedRevision) || expectedRevision < 0)
+      throw new TypeError("Invalid repository management state or revision");
+    return this.database.transaction(() => {
+      const current = this.database.sqlite
+        .query<{ managed: number; management_revision: number }, [string]>(
+          "SELECT managed, management_revision FROM repositories WHERE id = ?",
+        )
+        .get(id);
+      if (!current) return { kind: "not_found" };
+      if (current.management_revision !== expectedRevision)
+        return { kind: "conflict", managed: current.managed === 1, revision: current.management_revision };
+      if (current.managed === Number(managed))
+        return { kind: "updated", managed, revision: current.management_revision };
+      if (current.management_revision >= Number.MAX_SAFE_INTEGER)
+        throw new Error("Repository management revision exhausted");
+      this.database.sqlite
+        .query(
+          "UPDATE repositories SET managed = ?, management_revision = management_revision + 1, updated_at = ? WHERE id = ?",
+        )
+        .run(Number(managed), now(), id);
+      if (!managed) {
+        // Invalidate even expired unfenced claims at the pause boundary. Resume
+        // must not mistake a parked claim for a failed delivery attempt.
+        this.database.sqlite
+          .query(`UPDATE review_checkout_policy_notices_v1
+          SET state = 'PENDING', claim_token = NULL, lease_expires_at = NULL,
+              retry_not_before = NULL, updated_at = ?
+          WHERE repository_id = ? AND state = 'RESERVED' AND post_fenced_at IS NULL`)
+          .run(now(), id);
+      }
+      this.appendWebhookAudit(id, "repository.management_changed", {
+        managed,
+        revision: current.management_revision + 1,
+      });
+      return { kind: "updated", managed, revision: current.management_revision + 1 };
+    });
   }
   /** Repositories in the list with automatic reviews on; only automatic paths filter by this. */
   listEnabledRepositories(): readonly RepositoryInput[] {
@@ -940,19 +988,85 @@ export class RepositoryLifecycle {
     if (result.changes !== 1) throw new Error(`Webhook delivery ${deliveryId} claim is no longer current`);
   }
   heartbeatWebhookDeliveryClaim(deliveryId: string, claimToken: string, leaseMs = DEFAULT_LEASE_MS): void {
-    const result = this.database.sqlite
-      .query(
-        "UPDATE webhook_deliveries SET claim_expires_at = ? WHERE delivery_id = ? AND state = 'CLAIMED' AND claim_token = ?",
+    this.database.transaction(() => {
+      const timestamp = now();
+      const result = this.database.sqlite
+        .query(
+          "UPDATE webhook_deliveries SET claim_expires_at = ? WHERE delivery_id = ? AND state = 'CLAIMED' AND claim_token = ? AND claim_expires_at > ?",
+        )
+        .run(leaseExpiry(leaseMs, Date.parse(timestamp)), deliveryId, claimToken, timestamp);
+      if (result.changes !== 1) throw new Error(`Webhook delivery ${deliveryId} cannot be heartbeated`);
+    });
+  }
+  /** Apply synchronous webhook effects only while the original delivery and management generation remain live. */
+  withLiveWebhookClaim<T>(
+    deliveryId: string,
+    claimToken: string,
+    repositoryId: string,
+    revision: number | undefined,
+    apply: () => T,
+  ): { readonly applied: true; readonly value: T } | { readonly applied: false } {
+    return this.database.transaction(() => {
+      const claimed = this.database.sqlite
+        .query<{ state: string }, [string, string, string]>(
+          "SELECT state FROM webhook_deliveries WHERE delivery_id = ? AND state = 'CLAIMED' AND claim_token = ? AND claim_expires_at > ?",
+        )
+        .get(deliveryId, claimToken, now());
+      const repository = this.getEnabledRepository(repositoryId);
+      if (
+        !claimed ||
+        !repository ||
+        repository.managed === false ||
+        repository.useWebhook !== true ||
+        repository.managementRevision !== revision
       )
-      .run(leaseExpiry(leaseMs), deliveryId, claimToken);
-    if (result.changes !== 1) throw new Error(`Webhook delivery ${deliveryId} cannot be heartbeated`);
+        return { applied: false };
+      return { applied: true, value: apply() };
+    });
+  }
+  /** Settle a failed delivery atomically against its management generation and live claim. */
+  settleFailedWebhookDelivery(
+    deliveryId: string,
+    claimToken: string,
+    authority?: { readonly id: string; readonly revision: number },
+  ): "processed" | "released" | "lost" {
+    return this.database.transaction(() => {
+      const timestamp = now();
+      const claimed = this.database.sqlite
+        .query<{ state: string }, [string, string, string]>(
+          "SELECT state FROM webhook_deliveries WHERE delivery_id = ? AND state = 'CLAIMED' AND claim_token = ? AND claim_expires_at > ?",
+        )
+        .get(deliveryId, claimToken, timestamp);
+      if (!claimed) return "lost";
+      const repository = authority === undefined ? undefined : this.getRepository(authority.id);
+      const revoked =
+        repository !== undefined &&
+        (repository.managed === false || repository.managementRevision !== authority!.revision);
+      if (revoked) {
+        this.database.sqlite
+          .query(
+            "UPDATE webhook_deliveries SET state = 'PROCESSED', processed_at = ?, claim_expires_at = NULL, claim_token = NULL WHERE delivery_id = ? AND state = 'CLAIMED' AND claim_token = ?",
+          )
+          .run(timestamp, deliveryId, claimToken);
+        return "processed";
+      }
+      this.database.sqlite
+        .query(
+          "UPDATE webhook_deliveries SET state = 'RECORDED', claimed_at = NULL, claim_expires_at = NULL, claim_token = NULL WHERE delivery_id = ? AND state = 'CLAIMED' AND claim_token = ?",
+        )
+        .run(deliveryId, claimToken);
+      return "released";
+    });
   }
   markWebhookProcessed(deliveryId: string, claimToken: string): void {
-    const result = this.database.sqlite
-      .query(
-        "UPDATE webhook_deliveries SET state = 'PROCESSED', processed_at = ?, claim_expires_at = NULL, claim_token = NULL WHERE delivery_id = ? AND state = 'CLAIMED' AND claim_token = ?",
-      )
-      .run(now(), deliveryId, claimToken);
-    if (result.changes !== 1) throw new Error(`Webhook delivery ${deliveryId} cannot transition to PROCESSED`);
+    this.database.transaction(() => {
+      const timestamp = now();
+      const result = this.database.sqlite
+        .query(
+          "UPDATE webhook_deliveries SET state = 'PROCESSED', processed_at = ?, claim_expires_at = NULL, claim_token = NULL WHERE delivery_id = ? AND state = 'CLAIMED' AND claim_token = ? AND claim_expires_at > ?",
+        )
+        .run(timestamp, deliveryId, claimToken, timestamp);
+      if (result.changes !== 1) throw new Error(`Webhook delivery ${deliveryId} cannot transition to PROCESSED`);
+    });
   }
 }

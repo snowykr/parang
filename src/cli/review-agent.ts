@@ -357,7 +357,12 @@ export async function runReviewAgent(args: readonly string[]): Promise<number> {
     const settings = await prepare(roots, release.fd);
     const agentId = await identity(runtimeRoot);
     const runtimeVersion = parangVersion();
-    const capabilities = [...COMPUTE_REQUIRED_CAPABILITIES, "admission-fence-v1"];
+    const capabilities = [
+      ...COMPUTE_REQUIRED_CAPABILITIES,
+      "admission-fence-v1",
+      "operator-unknown-fence-v1",
+      "terminal-unknown-v1",
+    ];
     if (command !== "serve") {
       process.stdout.write(
         `${JSON.stringify({
@@ -406,8 +411,11 @@ export async function runReviewAgent(args: readonly string[]): Promise<number> {
       supervisorAlive: backend.supervisorAlive,
       recoverDrainProof: backend.recoverDrainProof,
       recoverNoStartFence: backend.recoverNoStartFence,
+      fenceRecoveredPreparation: backend.fenceRecoveredPreparation,
       fenceNoStart: backend.fenceNoStart,
       cancelUnknown: backend.cancelUnknown,
+      operatorCancelUnknown: backend.operatorCancelUnknown,
+      recoverOperatorUnknown: backend.recoverOperatorUnknown,
     });
     await resident.listen();
     try {

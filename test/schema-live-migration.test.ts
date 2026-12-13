@@ -18,6 +18,7 @@ import {
   publicationMarkerV2,
 } from "../src/storage/repository-types.js";
 import { migrations, SCHEMA_VERSION } from "../src/storage/schema.js";
+import { createDashboardApp } from "./fixtures/dashboard-app.js";
 
 const repositoryId = "v37-repo";
 const headSha = "a".repeat(40);
@@ -36,9 +37,14 @@ function historicalDatabase(path: string, version: number): ParangDatabase {
     sqlite.exec("PRAGMA journal_mode = WAL; BEGIN IMMEDIATE;");
     sqlite.exec("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);");
     for (const migration of migrations.filter((candidate) => candidate.version <= version)) {
-      if (migration.version === 72) sqlite.exec("PRAGMA legacy_alter_table = ON");
+      // Production runs both schema rewrites with foreign keys disabled and
+      // legacy rename semantics; this fixture's connection starts with them off.
+      const rewritesSchema = migration.version === 72 || migration.version === 108;
+      if (rewritesSchema) sqlite.exec("PRAGMA legacy_alter_table = ON");
       sqlite.exec(migration.sql);
-      if (migration.version === 72) sqlite.exec("PRAGMA legacy_alter_table = OFF");
+      if (migration.version === 108 && sqlite.query("PRAGMA foreign_key_check").all().length !== 0)
+        throw new Error("Remote checkout block migration violated foreign key integrity");
+      if (rewritesSchema) sqlite.exec("PRAGMA legacy_alter_table = OFF");
       sqlite.query("INSERT INTO schema_migrations VALUES (?, ?)").run(migration.version, timestamp);
     }
     sqlite.exec("COMMIT; PRAGMA foreign_keys = ON;");
@@ -69,6 +75,147 @@ function withCurrentReaderSchema<T>(database: ParangDatabase, read: (current: Pa
     rmSync(root, { recursive: true, force: true });
   }
 }
+
+test.each([113, 114, 115])("released v%i upgrade installs local command custody with the requeue schema", (version) => {
+  const old = historicalDatabase(":memory:", version);
+  try {
+    withCurrentReaderSchema(old, (current) => {
+      expect(current.sqlite.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
+        version: 116,
+      });
+      expect(
+        current.sqlite
+          .query(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('local_command_attempts_v1','local_command_executions_v1') ORDER BY name",
+          )
+          .all(),
+      ).toEqual([{ name: "local_command_attempts_v1" }, { name: "local_command_executions_v1" }]);
+      expect(current.sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    });
+  } finally {
+    old.close();
+  }
+});
+
+test("v115 does not treat a delayed legacy FAILED persistence as a fresh CI read", () => {
+  const root = mkdtempSync(join(tmpdir(), "parang-v115-legacy-ci-"));
+  const path = join(root, "db.sqlite");
+  const readStart = Date.parse("2026-08-20T23:50:00.000Z");
+  const persistedAt = Date.parse("2026-08-21T00:00:00.000Z");
+  setSystemTime(persistedAt);
+  try {
+    const legacy = historicalDatabase(path, 114);
+    try {
+      legacy.sqlite
+        .query(`INSERT INTO repositories (id, provider, external_id, owner, name, default_branch, enabled,
+          require_passed_ci, github_host, review_config_id, policy_digest, created_at, updated_at)
+          VALUES (?, 'github', 'acme/legacy-ci', 'acme', 'legacy-ci', 'main', 1, 1, 'github.com', ?, ?, ?, ?)`)
+        .run(repositoryId, reviewConfigId, "f".repeat(64), timestamp, timestamp);
+      // The old FAILED read started before checks passed, but persisted much later on the same head.
+      expect(persistedAt - readStart).toBeGreaterThan(120_000);
+      legacy.sqlite
+        .query(`INSERT INTO ci_snapshots (id, repository_id, pull_request_number, head_sha, status, observed_at,
+          running, review_config_id, policy_digest) VALUES ('delayed-failed', ?, 7, ?, 'FAILED', ?, 0, ?, ?)`)
+        .run(repositoryId, headSha, timestamp, reviewConfigId, "f".repeat(64));
+    } finally {
+      legacy.close();
+    }
+    const migrated = new ParangDatabase(path);
+    try {
+      const repositories = new Repositories(migrated);
+      repositories.upsertReviewRequest({
+        repositoryId,
+        pullRequestNumber: 7,
+        headSha,
+        source: "poll",
+        requestAuthority: "assignment",
+      });
+      const generation = repositories.captureDashboardHeadRead(repositoryId, 7);
+      expect(repositories.commitDashboardHeadRead(repositoryId, 7, generation, headSha)).toBeTrue();
+      const card = () => repositories.dashboardStatus().cards.find((candidate) => candidate.pullRequestNumber === 7);
+      const raw = () =>
+        migrated.sqlite
+          .query("SELECT status, observed_at, display_ci_observed_at FROM ci_snapshots WHERE id = 'delayed-failed'")
+          .get();
+      expect(raw()).toEqual({ status: "FAILED", observed_at: timestamp, display_ci_observed_at: null });
+      expect(repositories.captureCiObservationCursor(repositoryId, 7)).toBe("delayed-failed");
+      expect(card()).toMatchObject({ kind: "REQUESTED_AWAITING_CI", lane: "Queued" });
+      // An inconclusive refresh persists no new CI result; another head GET is not a CI read.
+      const retryGeneration = repositories.captureDashboardHeadRead(repositoryId, 7);
+      expect(repositories.commitDashboardHeadRead(repositoryId, 7, retryGeneration, headSha)).toBeTrue();
+      expect(card()).toMatchObject({ kind: "REQUESTED_AWAITING_CI", lane: "Queued" });
+      expect(raw()).toEqual({ status: "FAILED", observed_at: timestamp, display_ci_observed_at: null });
+      repositories.recordCiSnapshot(repositoryId, 7, headSha, "FAILED", undefined, false, undefined, {
+        reviewConfigId,
+        policyDigest: "f".repeat(64),
+        displayCiObservedAt: new Date(persistedAt).toISOString(),
+      });
+      expect(card()).toMatchObject({ kind: "CI_BLOCKED", lane: "Inactive" });
+      expect(migrated.sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    } finally {
+      migrated.close();
+    }
+  } finally {
+    setSystemTime();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("v113 to v116 preserves repository preferences and defaults managed", () => {
+  const root = mkdtempSync(join(tmpdir(), "parang-management-v113-"));
+  const path = join(root, "db.sqlite");
+  const sqlite = new Database(path, { create: true, strict: true });
+  sqlite.exec(
+    "PRAGMA foreign_keys = OFF; CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)",
+  );
+  for (const migration of migrations.filter(({ version }) => version <= 113)) {
+    if (migration.version === 72 || migration.version === 108) sqlite.exec("PRAGMA legacy_alter_table = ON");
+    sqlite.exec(migration.sql);
+    if (migration.version === 72 || migration.version === 108) sqlite.exec("PRAGMA legacy_alter_table = OFF");
+    sqlite.query("INSERT INTO schema_migrations VALUES (?, ?)").run(migration.version, timestamp);
+  }
+  const legacy = new ParangDatabase(path, sqlite);
+  try {
+    legacy.sqlite
+      .query(`INSERT INTO repositories (id, provider, external_id, owner, name, default_branch, enabled, use_webhook, created_at, updated_at)
+      VALUES (?, 'github', ?, 'acme', 'widget', 'main', ?, ?, ?, ?)`)
+      .run("enabled", "one", 1, 1, timestamp, timestamp);
+    legacy.sqlite
+      .query(`INSERT INTO repositories (id, provider, external_id, owner, name, default_branch, enabled, use_webhook, created_at, updated_at)
+      VALUES (?, 'github', ?, 'acme', 'other', 'main', ?, ?, ?, ?)`)
+      .run("disabled", "two", 0, 0, timestamp, timestamp);
+    legacy.close();
+    const migrated = new ParangDatabase(path);
+    try {
+      expect(
+        migrated.sqlite.query("SELECT version FROM schema_migrations WHERE version >= 113 ORDER BY version").all(),
+      ).toEqual([{ version: 113 }, { version: 114 }, { version: 115 }, { version: 116 }]);
+      expect(migrated.sqlite.query("SELECT * FROM dashboard_current_heads").all()).toEqual([]);
+      const repositories = new Repositories(migrated);
+      expect(repositories.getRepository("enabled")).toMatchObject({
+        managed: true,
+        managementRevision: 0,
+        enabled: true,
+        useWebhook: true,
+      });
+      expect(repositories.getRepository("disabled")).toMatchObject({
+        managed: true,
+        managementRevision: 0,
+        enabled: false,
+        useWebhook: false,
+      });
+      expect(repositories.setRepositoryManaged("enabled", false, 0)).toEqual({
+        kind: "updated",
+        managed: false,
+        revision: 1,
+      });
+    } finally {
+      migrated.close();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 for (const failure of ["none", "migration", "reader"] as const) {
   test(`current reader schema preserves fixture data, pragmas and caller savepoints after ${failure === "none" ? "success" : `${failure} failure`}`, () => {
@@ -137,6 +284,208 @@ const UNDO_V104_SQL = [
   }),
   "ALTER TABLE pull_request_mergeability_display_v1 DROP COLUMN expires_at;",
 ].join("\n");
+
+test("v116 opens fresh databases and upgrades v113 through the normal constructor", () => {
+  const fresh = new ParangDatabase(":memory:");
+  try {
+    expect(SCHEMA_VERSION).toBe(116);
+    expect(fresh.sqlite.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({ version: 116 });
+    expect(fresh.sqlite.query("SELECT count(*) AS count FROM dashboard_current_heads").get()).toEqual({ count: 0 });
+  } finally {
+    fresh.close();
+  }
+  const root = mkdtempSync(join(tmpdir(), "parang-v116-"));
+  const path = join(root, "database.sqlite");
+  try {
+    const old = historicalDatabase(path, 113);
+    old.close();
+    const upgraded = new ParangDatabase(path);
+    try {
+      expect(upgraded.sqlite.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
+        version: 116,
+      });
+      expect(
+        upgraded.sqlite.query("SELECT version FROM schema_migrations WHERE version >= 113 ORDER BY version").all(),
+      ).toEqual([{ version: 113 }, { version: 114 }, { version: 115 }, { version: 116 }]);
+      expect(upgraded.sqlite.query("SELECT count(*) AS count FROM dashboard_current_heads").get()).toEqual({
+        count: 0,
+      });
+      expect(upgraded.sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    } finally {
+      upgraded.close();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("v114 to v116 preserves paused repositories and mutation generations without inventing heads", () => {
+  const root = mkdtempSync(join(tmpdir(), "parang-v114-populated-"));
+  const path = join(root, "database.sqlite");
+  try {
+    const old = historicalDatabase(path, 114);
+    try {
+      old.sqlite
+        .query(`INSERT INTO repositories
+        (id, provider, external_id, owner, name, default_branch, enabled, use_webhook, created_at, updated_at, managed, management_revision)
+        VALUES (?, 'github', ?, 'acme', 'widget', 'main', 1, 1, ?, ?, 0, 7)`)
+        .run(repositoryId, "123", timestamp, timestamp);
+      old.sqlite.query("INSERT INTO assignment_mutation_generations VALUES (?, ?, ?)").run(repositoryId, 7, 3);
+    } finally {
+      old.close();
+    }
+    const upgraded = new ParangDatabase(path);
+    try {
+      expect(
+        upgraded.sqlite.query("SELECT managed, management_revision FROM repositories WHERE id = ?").get(repositoryId),
+      ).toEqual({ managed: 0, management_revision: 7 });
+      expect(upgraded.sqlite.query("SELECT * FROM assignment_mutation_generations").all()).toEqual([
+        { repository_id: repositoryId, pull_request_number: 7, generation: 3 },
+      ]);
+      expect(
+        upgraded.sqlite.query("SELECT version FROM schema_migrations WHERE version >= 114 ORDER BY version").all(),
+      ).toEqual([{ version: 114 }, { version: 115 }, { version: 116 }]);
+      expect(upgraded.sqlite.query("SELECT * FROM dashboard_current_heads").all()).toEqual([]);
+      expect(upgraded.sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    } finally {
+      upgraded.close();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("v113 populated failed CI stays neutral after matching head confirmation until a genuine CI read", async () => {
+  const root = mkdtempSync(join(tmpdir(), "parang-v113-failed-ci-"));
+  const path = join(root, "database.sqlite");
+  const policyDigest = "d".repeat(64);
+  const tables = ["repositories", "review_requests", "ci_snapshots"] as const;
+  const rows = (database: ParangDatabase) =>
+    Object.fromEntries(
+      tables.map((table) => [
+        table,
+        database.sqlite.query<Record<string, unknown>, []>(`SELECT * FROM ${table}`).all(),
+      ]),
+    );
+  try {
+    const old = historicalDatabase(path, 113);
+    let before: ReturnType<typeof rows>;
+    try {
+      const repositories = new Repositories(old);
+      repositories.upsertRepository({
+        id: repositoryId,
+        provider: "github",
+        externalId: "123",
+        owner: "acme",
+        name: "widget",
+        defaultBranch: "main",
+        enabled: true,
+        githubHost: "github.com",
+        reviewConfigId,
+        policyDigest,
+        requirePassedCi: true,
+      });
+      repositories.upsertReviewRequest({
+        repositoryId,
+        pullRequestNumber: 7,
+        headSha,
+        source: "poll",
+        requestAuthority: "assignment",
+        requestedAt: timestamp,
+        requestEpoch: timestamp,
+      });
+      old.sqlite
+        .query(`INSERT INTO ci_snapshots
+          (id, repository_id, pull_request_number, head_sha, status, observed_at, running, review_config_id, policy_digest)
+          VALUES ('v113-failed', ?, 7, ?, 'FAILED', ?, 0, ?, ?)`)
+        .run(repositoryId, headSha, new Date().toISOString(), reviewConfigId, policyDigest);
+      before = rows(old);
+      expect(before.repositories).toMatchObject([
+        { id: repositoryId, require_passed_ci: 1, review_config_id: reviewConfigId, policy_digest: policyDigest },
+      ]);
+      expect(before.review_requests).toMatchObject([
+        {
+          repository_id: repositoryId,
+          pull_request_number: 7,
+          head_sha: headSha,
+          request_authority: "assignment",
+          request_epoch: timestamp,
+          cleared_at: null,
+        },
+      ]);
+      expect(before.ci_snapshots).toMatchObject([
+        {
+          repository_id: repositoryId,
+          pull_request_number: 7,
+          head_sha: headSha,
+          status: "FAILED",
+          running: 0,
+          review_config_id: reviewConfigId,
+          policy_digest: policyDigest,
+        },
+      ]);
+    } finally {
+      old.close();
+    }
+    const upgraded = new ParangDatabase(path);
+    try {
+      expect(upgraded.sqlite.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
+        version: SCHEMA_VERSION,
+      });
+      const expectedRows = {
+        ...before,
+        repositories: before.repositories!.map((row) => ({ ...row, managed: 1, management_revision: 0 })),
+        ci_snapshots: before.ci_snapshots!.map((row) => ({
+          ...row,
+          display_ci_observed_at: null,
+          display_ci_lifetime_ms: null,
+        })),
+      };
+      expect(rows(upgraded)).toEqual(expectedRows);
+      expect(upgraded.sqlite.query("SELECT * FROM dashboard_current_heads").all()).toEqual([]);
+      const repositories = new Repositories(upgraded);
+      const app = await createDashboardApp();
+      const render = () => {
+        const status = repositories.dashboardStatus();
+        expect(status.cards).toHaveLength(1);
+        app.client.drawCards(status);
+        const card = app.document
+          .querySelector('#board a.pr-link[href="https://github.com/acme/widget/pull/7"]')
+          ?.closest(".card");
+        if (!card) throw new Error("Missing migrated review request card");
+        return { projected: status.cards[0]!, card };
+      };
+      const unconfirmed = render();
+      expect(unconfirmed.projected).toMatchObject({ kind: "REQUESTED_AWAITING_CI", lane: "Queued" });
+      expect(unconfirmed.card.closest(".lane")?.querySelector("h3")?.textContent).toBe("Queued");
+      expect(unconfirmed.card.querySelector(".badge")?.textContent).toBe("Review requested");
+      expect(rows(upgraded)).toEqual(expectedRows);
+
+      // Confirming the head does not establish when the legacy CI read started.
+      const generation = repositories.captureDashboardHeadRead(repositoryId, 7);
+      expect(repositories.commitDashboardHeadRead(repositoryId, 7, generation, headSha)).toBe(true);
+      const confirmed = render();
+      expect(confirmed.projected).toMatchObject({ kind: "REQUESTED_AWAITING_CI", lane: "Queued" });
+      expect(confirmed.card.closest(".lane")?.querySelector("h3")?.textContent).toBe("Queued");
+      expect(confirmed.card.querySelector(".badge")?.textContent).toBe("Review requested");
+      expect(rows(upgraded)).toEqual(expectedRows);
+      repositories.recordCiSnapshot(repositoryId, 7, headSha, "FAILED", undefined, false, undefined, {
+        reviewConfigId,
+        policyDigest,
+        displayCiObservedAt: new Date().toISOString(),
+      });
+      const refreshed = render();
+      expect(refreshed.projected).toMatchObject({ kind: "CI_BLOCKED", lane: "Inactive", ciStatus: "FAILED" });
+      expect(refreshed.card.closest(".lane")?.querySelector("h3")?.textContent).toBe("Inactive");
+      expect(refreshed.card.querySelector(".badge")?.textContent).toBe("CI failed");
+      expect(upgraded.sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    } finally {
+      upgraded.close();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test("latest schema has no independent self-review comment permission", () => {
   const database = new ParangDatabase(":memory:");
@@ -485,27 +834,24 @@ test("v94-v96 enable existing rows without admission and preserve native jobs an
         migrated.sqlite.exec("UPDATE review_jobs SET request_authority='invalid' WHERE id='manual'"),
       ).toThrow();
       expect(() => migrated.sqlite.exec("UPDATE repositories SET auto_self_review=2 WHERE id='listed'")).toThrow();
-      // Today's repository code also reads v103's switch; it is dropped again before the upgrade below.
-      migrated.sqlite.exec("ALTER TABLE repositories ADD COLUMN pr_notices INTEGER NOT NULL DEFAULT 1");
-      const repositories = new Repositories(migrated);
-      const listed = repositories.getRepository("listed")!;
-      repositories.upsertRepository({ ...listed, autoSelfReview: false });
-      expect(repositories.getRepository("listed")?.autoSelfReview).toBe(false);
-      const { autoSelfReview: _storedAuto, ...metadataOnly } = repositories.getRepository("listed")!;
-      repositories.upsertRepository({ ...metadataOnly, defaultBranch: "trunk" });
-      expect(repositories.getRepository("listed")).toMatchObject({ autoSelfReview: false, defaultBranch: "trunk" });
+      // Apply v96 scheduling and metadata writes without current-schema APIs.
+      migrated.sqlite.query("UPDATE repositories SET auto_self_review = 0 WHERE id = 'listed'").run();
+      expect(migrated.sqlite.query("SELECT auto_self_review FROM repositories WHERE id = 'listed'").get()).toEqual({
+        auto_self_review: 0,
+      });
+      migrated.sqlite.query("UPDATE repositories SET default_branch = 'trunk' WHERE id = 'listed'").run();
       expect(
-        repositories.createRepository({
-          id: "new",
-          provider: "github",
-          externalId: "new",
-          owner: "acme",
-          name: "new",
-          defaultBranch: "main",
-        }),
-      ).toBe(true);
-      expect(repositories.getRepository("new")?.autoSelfReview).toBe(true);
-      migrated.sqlite.exec("ALTER TABLE repositories DROP COLUMN pr_notices");
+        migrated.sqlite.query("SELECT auto_self_review, default_branch FROM repositories WHERE id = 'listed'").get(),
+      ).toEqual({ auto_self_review: 0, default_branch: "trunk" });
+      expect(
+        migrated.sqlite
+          .query(`INSERT INTO repositories (id,provider,external_id,owner,name,default_branch,created_at,updated_at)
+        VALUES ('new','github','new','acme','new','main',?,?)`)
+          .run(timestamp, timestamp).changes,
+      ).toBe(1);
+      expect(migrated.sqlite.query("SELECT auto_self_review FROM repositories WHERE id = 'new'").get()).toEqual({
+        auto_self_review: 1,
+      });
       jobsBeforeLatest = migrated.sqlite.query("SELECT rowid, * FROM review_jobs ORDER BY id").all();
     } finally {
       migrated.close();
@@ -1747,6 +2093,8 @@ test("v83 preserves legacy CI evidence without attributing the current repositor
         policy_digest: null,
         ci_approval_waiting: 0,
         failed_checks_json: null,
+        display_ci_observed_at: null,
+        display_ci_lifetime_ms: null,
       });
       const repositories = new Repositories(migrated);
       repositories.upsertReviewRequest({
@@ -1833,6 +2181,8 @@ test("v102 adds a display-only CI approval flag that existing CI snapshots read 
           ...(row as Record<string, unknown>),
           ci_approval_waiting: 0,
           failed_checks_json: null,
+          display_ci_observed_at: null,
+          display_ci_lifetime_ms: null,
         })),
       );
       const repositories = new Repositories(migrated);
@@ -2227,19 +2577,24 @@ test("v101 keeps only the first and last row of each run of identical completed-
     let expected: unknown[] = [];
     const seeded = historicalDatabase(path, 105);
     try {
-      const repositories = new Repositories(seeded);
-      repositories.upsertRepository(repository);
-      const finishedJob = (number: number, head: string, requestedAt: string) => {
-        const job = repositories.recordCiAndEnqueue(repository.id, number, head, "PASSED", undefined, {
-          baseSha,
+      seeded.sqlite
+        .query(`INSERT INTO repositories (id,provider,external_id,owner,name,default_branch,enabled,require_passed_ci,review_config_id,created_at,updated_at)
+        VALUES (?, 'github', ?, ?, ?, ?, 1, 0, ?, ?, ?)`)
+        .run(
+          repository.id,
+          repository.externalId,
+          repository.owner,
+          repository.name,
+          repository.defaultBranch,
           reviewConfigId,
-        });
-        if (!job) throw new Error(`expected a review job for ${number}`);
+          timestamp,
+          timestamp,
+        );
+      const finishedJob = (number: number, head: string, requestedAt: string) => {
         seeded.sqlite
-          .query(
-            "UPDATE review_jobs SET state = 'COMPLETED', completion_code = 'completed_publication', requested_at = ?, finished_at = ? WHERE id = ?",
-          )
-          .run(requestedAt, requestedAt, job.id);
+          .query(`INSERT INTO review_jobs (id,repository_id,pull_request_number,head_sha,base_sha,review_config_id,state,priority,requested_at,finished_at,completion_code)
+          VALUES (?,?,?, ?,?,?,'COMPLETED',0,?,?,'completed_publication')`)
+          .run(`v101-job-${number}`, repository.id, number, head, baseSha, reviewConfigId, requestedAt, requestedAt);
       };
       finishedJob(12, sha("2"), "2026-10-31T12:00:00.000Z");
       // Requested between the first and the last closed observation: the latest row still covers it.
@@ -2366,7 +2721,19 @@ test("v101 keeps an observation that differs in one field from its neighbours an
   try {
     const seeded = historicalDatabase(path, 105);
     try {
-      new Repositories(seeded).upsertRepository(repository);
+      seeded.sqlite
+        .query(`INSERT INTO repositories (id,provider,external_id,owner,name,default_branch,enabled,review_config_id,created_at,updated_at)
+        VALUES (?, 'github', ?, ?, ?, ?, 1, ?, ?, ?)`)
+        .run(
+          repository.id,
+          repository.externalId,
+          repository.owner,
+          repository.name,
+          repository.defaultBranch,
+          reviewConfigId,
+          timestamp,
+          timestamp,
+        );
       const insert = seeded.sqlite.query(
         `INSERT INTO completed_review_snapshots (id, repository_id, pull_request_number, observed_at, head_sha, status,
           review_state, stale_reason, submitted_at, verified_comment_review, request_epoch, publisher_user_id, github_host)
@@ -2585,11 +2952,15 @@ test("v104 leaves existing display rows without an expiry and makes only the com
       expect(parts(triggersBefore.get(deleteTrigger)).condition).toBeUndefined();
 
       // The row a v103 daemon committed has no expiry: it stays current for the commit freshness.
-      const repositories = new Repositories(migrated);
       const kind = () =>
-        withCurrentReaderSchema(migrated, (current) =>
-          new Repositories(current).dashboardStatus().cards.map((card) => card.kind),
-        );
+        withCurrentReaderSchema(migrated, (current) => {
+          const reader = new Repositories(current);
+          // The historical conflict alone does not confirm the PR's current head.
+          expect(reader.dashboardStatus().cards.map((card) => card.kind)).toEqual(["REQUESTED_AWAITING_CI"]);
+          const read = reader.captureDashboardHeadRead(repositoryId, 7);
+          expect(reader.commitDashboardHeadRead(repositoryId, 7, read, headSha)).toBeTrue();
+          return reader.dashboardStatus().cards.map((card) => card.kind);
+        });
       expect(kind()).toEqual(["CONFLICTING"]);
       setSystemTime(new Date(Date.parse(observedAt) + 120_000 - 1));
       expect(kind()).toEqual(["CONFLICTING"]);
@@ -2599,20 +2970,9 @@ test("v104 leaves existing display rows without an expiry and makes only the com
 
       // An identical observation and its compaction no longer touch the row; a differing one does.
       const committed = display(sqlite);
-      repositories.recordCompletedReviewSnapshot({
-        repositoryId,
-        pullRequestNumber: 7,
-        headSha,
-        status: "STALE",
-        staleReason: "not_resolved",
-      });
-      repositories.recordCompletedReviewSnapshot({
-        repositoryId,
-        pullRequestNumber: 7,
-        headSha,
-        status: "STALE",
-        staleReason: "not_resolved",
-      });
+      notReviewed(sqlite, "v104-identical-middle");
+      notReviewed(sqlite, "v104-identical-latest");
+      sqlite.query("DELETE FROM completed_review_snapshots WHERE id = ?").run("v104-identical-middle");
       expect(sqlite.query("SELECT COUNT(*) AS rows FROM completed_review_snapshots").get()).toEqual({ rows: 2 });
       expect(display(sqlite)).toEqual(committed);
       // Today's writer consults the current dashboard schema. Keep the historical
