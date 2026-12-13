@@ -390,10 +390,12 @@ export function createAgentReviewExecutor(options: {
       const identity = descriptor.sourceIdentity;
       const approvedHost = options.approvedSourceHost;
       const home = environment.HOME;
-      if (!identity || !approvedHost || identity.host !== approvedHost || !home?.startsWith("/"))
-        throw new Error("Direct review source is not configured for this host");
+      // The resident has released queued provenance. Install the exact native
+      // owner before preflight can reject, without starting any command.
       const { runner, git } = context(descriptor, signal);
       try {
+        if (!identity || !approvedHost || identity.host !== approvedHost || !home?.startsWith("/"))
+          throw new Error("Direct review source is not configured for this host");
         const existing = prepared.get(descriptor.attemptId);
         if (existing) {
           if (existing.descriptorDigest !== descriptorDigest) throw new Error("Conflicting prepared source");

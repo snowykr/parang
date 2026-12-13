@@ -214,6 +214,235 @@ function directDescriptor(attemptId: string): ReviewAttemptDescriptor {
   };
 }
 
+async function directRecoveryFixture() {
+  const { acquireNativeFileLock } = await import("../src/runtime/native-child-process.js");
+  const { createAgentReviewExecutor } = await import("../src/runtime/agent-review-execution.js");
+  const f = await fixture(async () => {
+    throw new Error("unused");
+  });
+  await f.close();
+  const source = join(f.root, "source");
+  const bin = join(f.root, "bin");
+  const home = join(f.root, "home");
+  await mkdir(source);
+  await mkdir(bin);
+  await mkdir(home);
+  const git = async (...args: string[]) => {
+    const child = Bun.spawn(["/usr/bin/git", ...args], {
+      cwd: source,
+      env: { PATH: "/usr/bin:/bin", HOME: home, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, code] = await Promise.all([
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+      child.exited,
+    ]);
+    if (code !== 0) throw new Error(`fixture git failed: ${stderr}`);
+    return stdout.trim();
+  };
+  await git("init", "--quiet");
+  await git("config", "user.name", "Fixture");
+  await git("config", "user.email", "fixture@example.invalid");
+  await writeFile(join(source, "file"), "base\n");
+  await git("add", "file");
+  await git("commit", "--quiet", "-m", "base");
+  const baseSha = await git("rev-parse", "HEAD");
+  await writeFile(join(source, "file"), "head\n");
+  await git("commit", "--quiet", "-am", "head");
+  const headSha = await git("rev-parse", "HEAD");
+  const original = directDescriptor("direct-recovery");
+  const d: ReviewAttemptDescriptor = {
+    ...original,
+    headSha,
+    baseSha,
+    sourceIdentity: { ...original.sourceIdentity!, headSha, baseSha },
+  };
+  const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+  const log = join(f.root, "commands.log");
+  await writeFile(log, "");
+  const metadata = JSON.stringify({
+    number: 23,
+    state: "open",
+    head: { sha: headSha },
+    base: { sha: baseSha, ref: "main", repo: { full_name: "acme/widgets", node_id: "R_123" } },
+  });
+  await writeFile(
+    join(bin, "gh"),
+    `#!/bin/sh\nprintf 'gh\\n' >> ${quote(log)}\n[ "$*" = 'api repos/acme/widgets/pulls/23 --method GET --hostname github.example' ] || exit 1\nprintf '%s\\n' ${quote(metadata)}\n`,
+    { mode: 0o700 },
+  );
+  await writeFile(
+    join(bin, "git"),
+    `#!/bin/sh\nprintf 'git\\n' >> ${quote(log)}\ngitdir=\nfetch=\nurl=\nfor arg do\n  case "$arg" in\n    --git-dir=*) gitdir="\${arg#--git-dir=}" ;;\n    fetch) fetch=1 ;;\n    https://*) url="$arg" ;;\n  esac\ndone\nif [ -n "$fetch" ]; then\n  [ "$url" = 'https://github.example/acme/widgets.git' ] && [ -n "$gitdir" ] || exit 1\n  exec /bin/cp -R ${quote(join(source, ".git", "objects"))}/. "$gitdir/objects/"\nfi\n[ -z "$url" ] || exit 1\nexec /usr/bin/git "$@"\n`,
+    { mode: 0o700 },
+  );
+  const originalPath = process.env.PATH;
+  process.env.PATH = `${bin}:/usr/bin:/bin`;
+  cleanups.push(async () => {
+    if (originalPath === undefined) delete process.env.PATH;
+    else process.env.PATH = originalPath;
+  });
+  const lock = await acquireNativeFileLock(join(f.root, "native.lock"), 0);
+  cleanups.push(async () => {
+    lock();
+  });
+  const backendOptions = {
+    runtimeRoot: f.runtimeRoot,
+    agentId: "agent-1",
+    agentDir: join(f.root, "provider"),
+    lockFd: lock.fd,
+    approvedSourceHost: "github.example",
+    environment: { PATH: `${bin}:/usr/bin:/bin`, HOME: home },
+  };
+  let backend = createAgentReviewExecutor(backendOptions);
+  cleanups.push(async () => {
+    backend.close();
+  });
+  const reopenBackend = () => {
+    backend.close();
+    backend = createAgentReviewExecutor(backendOptions);
+    return backend;
+  };
+  const resident = await restart(f, {
+    ...backend,
+    agentIncarnation: "boot-1",
+    laneLimit: 1,
+    capabilities: ["ready", "execution-clock-v1", "direct-source-v1", "admission-fence-v1"],
+  });
+  return { f, resident, reopenBackend, d, log };
+}
+
+test.skipIf(process.platform !== "linux")(
+  "direct recovery wire drains a wrong host and admits a healthy preparation on the same socket",
+  async () => {
+    const { f, resident, d, log } = await directRecoveryFixture();
+    const wrong: ReviewAttemptDescriptor = {
+      ...d,
+      attemptId: "wrong-host",
+      jobId: "wrong-host-job",
+      pullRequestUrl: "https://other.example/acme/widgets/pull/23",
+      sourceIdentity: { ...d.sourceIdentity!, host: "other.example" },
+    };
+    const wrongId = { attemptId: wrong.attemptId, descriptorDigest: reviewAttemptDescriptorDigest(wrong) };
+    const id = { attemptId: d.attemptId, descriptorDigest: reviewAttemptDescriptorDigest(d) };
+    resident.peer.send({
+      version: 1,
+      type: "direct_prepare",
+      descriptor: wrong,
+      descriptorDigest: wrongId.descriptorDigest,
+    });
+    const deadline = performance.now() + 3000;
+    let ack = await resident.peer.next("cancel_ack");
+    while (ack.state !== "drained") {
+      if (performance.now() >= deadline) throw new Error("Wrong-host preparation did not drain");
+      ack = await resident.peer.next("cancel_ack", Math.max(1, deadline - performance.now()));
+    }
+    expect(ack).toMatchObject(wrongId);
+    expect(await readFile(log, "utf8")).toBe("");
+    resident.peer.send({ version: 1, type: "direct_prepare", descriptor: d, descriptorDigest: id.descriptorDigest });
+    expect(await resident.peer.next("direct_ready", 10000)).toEqual({ version: 1, type: "direct_ready", ...id });
+    expect(resident.peer.socket.destroyed).toBe(false);
+    expect(await readFile(log, "utf8")).not.toBe("");
+    expect(await Bun.file(join(f.runtimeRoot, "transfers", `${wrong.attemptId}.bundle`)).exists()).toBe(false);
+  },
+);
+
+test.skipIf(process.platform !== "linux")(
+  "direct recovery wire restart closes never-admit and discards a ready snapshot without operator intent",
+  async () => {
+    const { f, resident, reopenBackend, d } = await directRecoveryFixture();
+    const id = { attemptId: d.attemptId, descriptorDigest: reviewAttemptDescriptorDigest(d) };
+    resident.peer.send({ version: 1, type: "direct_prepare", descriptor: d, descriptorDigest: id.descriptorDigest });
+    await resident.peer.next("direct_ready", 10000);
+    const evidence = join(f.runtimeRoot, "evidence", d.attemptId);
+    expect((await lstat(evidence)).isDirectory()).toBe(true);
+    const journal = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
+    try {
+      const attempt = journal.get(d.attemptId)!;
+      expect(attempt.state).toBe("preparing");
+    } finally {
+      journal.close();
+    }
+    // Simulate process loss without graceful shutdown recording a cancellation.
+    resident.resident["running"].delete(d.attemptId);
+    await resident.close();
+    const backend = reopenBackend();
+    const attemptJournal = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
+    try {
+      expect(backend.recoverDrainProof(attemptJournal.get(d.attemptId)!)).toMatchObject({
+        ...id,
+        environmentId: d.environmentId,
+        agentId: "agent-1",
+        agentIncarnation: d.agentIncarnation,
+        evidence: "supervisor_drained",
+      });
+    } finally {
+      attemptJournal.close();
+    }
+    const recovered = await restart(f, {
+      ...backend,
+      capabilities: ["ready", "execution-clock-v1", "direct-source-v1", "admission-fence-v1"],
+    });
+    recovered.peer.send({ version: 1, type: "reconcile", attempts: [id], admissionFence: true });
+    expect((await recovered.peer.next("reconcile_ack")).attempts[0]).toMatchObject({
+      ...id,
+      state: "drained",
+      admissionReceipt: {
+        ...id,
+        environmentId: d.environmentId,
+        agentId: "agent-1",
+        agentIncarnation: d.agentIncarnation,
+        decision: "never_admit",
+        closedNoResult: true,
+      },
+    });
+    await expect(lstat(evidence)).rejects.toThrow();
+  },
+);
+
+test("direct recovery wire rejects an orphan spool collision before journaling and retains bytes", async () => {
+  let preparations = 0;
+  const f = await fixture(
+    async () => {
+      throw new Error("unused");
+    },
+    {
+      capabilities: ["ready", "execution-clock-v1", "direct-source-v1"],
+      prepareDirectSource: async () => {
+        preparations++;
+      },
+    },
+  );
+  await f.close();
+  const d = { ...directDescriptor("orphan-direct"), agentIncarnation: "boot-2" };
+  const bytes = Buffer.from("retained orphan bundle bytes");
+  const path = join(f.runtimeRoot, "transfers", `${d.attemptId}.bundle`);
+  await writeFile(path, bytes, { mode: 0o600 });
+  const recovered = await restart(f);
+  const id = { attemptId: d.attemptId, descriptorDigest: reviewAttemptDescriptorDigest(d) };
+  expect(recovered.resident["sourceSpool"].get(d.attemptId)).toBe(bytes.length);
+  const closed = new Promise<void>((resolve) => recovered.peer.socket.once("close", () => resolve()));
+  recovered.peer.send({ version: 1, type: "direct_prepare", descriptor: d, descriptorDigest: id.descriptorDigest });
+  await Promise.race([
+    closed,
+    Bun.sleep(3000).then(() => {
+      throw new Error("Orphan collision was not rejected");
+    }),
+  ]);
+  const journal = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
+  try {
+    expect(journal.get(d.attemptId)).toBeNull();
+  } finally {
+    journal.close();
+  }
+  expect(preparations).toBe(0);
+  expect(recovered.peer.received.some((message) => message.type === "direct_ready")).toBe(false);
+  expect(await readFile(path)).toEqual(bytes);
+  expect(recovered.resident["sourceSpool"].get(d.attemptId)).toBe(bytes.length);
+});
+
 test("direct wire joins preparation replays and launches only once after start", async () => {
   let releasePreparation!: () => void;
   let preparationEntered!: () => void;

@@ -583,6 +583,7 @@ export class ResidentReviewAgent {
           direct
             ? !prepareDirect ||
               !this.options.capabilities.includes("direct-source-v1") ||
+              this.sourceSpool.has(descriptor.attemptId) ||
               this.transfers.has(descriptor.attemptId) ||
               this.sources.has(descriptor.attemptId)
             : !this.options.sourceInventory || !this.options.prepareSource
@@ -1340,6 +1341,7 @@ export class ResidentReviewAgent {
     if (
       attempt.state !== "drained" ||
       (attempt.resultDigest !== null && !attempt.resultAcknowledged) ||
+      attempt.descriptor.sourceIdentity !== undefined ||
       !this.sourceSpool.has(attemptId) ||
       this.reclaimingSources.has(attemptId)
     )

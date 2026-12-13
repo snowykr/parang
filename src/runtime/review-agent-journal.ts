@@ -898,19 +898,28 @@ export class ReviewAgentJournal {
           "SELECT agent_id,decision,closed_no_result FROM agent_admission_decisions WHERE attempt_id=?",
         )
         .get(attemptId);
+      // A pre-admission direct snapshot cannot survive a resident incarnation.
+      // Only the original durable preparation marker plus an exact native fence
+      // may close it without an operator requeue request.
+      const directPreparation =
+        descriptor.sourceIdentity !== undefined &&
+        !!this.sqlite.query("SELECT 1 FROM agent_execution_clock_preparations WHERE attempt_id=?").get(attemptId) &&
+        this.executionClock(attemptId, descriptorDigest) === null;
       if (
         descriptor.agentIncarnation === currentIncarnation ||
-        !["cancelling", "unresolved", "drained"].includes(row.state) ||
+        (!(directPreparation && row.state === "preparing") &&
+          !["cancelling", "unresolved", "drained"].includes(row.state)) ||
         row.result_digest !== null ||
         row.result_json !== null ||
         !decision ||
         decision.agent_id !== agentId ||
         decision.closed_no_result !== 0 ||
         !["open", "never_admit"].includes(decision.decision) ||
-        !this.sqlite
-          .query(`SELECT 1 FROM agent_operator_requeue_intents
+        (!directPreparation &&
+          !this.sqlite
+            .query(`SELECT 1 FROM agent_operator_requeue_intents
           WHERE attempt_id=? AND descriptor_digest=? AND agent_id=? AND agent_incarnation=?`)
-          .get(attemptId, descriptorDigest, agentId, descriptor.agentIncarnation) ||
+            .get(attemptId, descriptorDigest, agentId, descriptor.agentIncarnation)) ||
         this.sqlite.query("SELECT 1 FROM agent_terminal_unknown_fences WHERE attempt_id=?").get(attemptId)
       )
         return false;
