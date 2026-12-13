@@ -3492,6 +3492,82 @@ test("#311 real store restores a first-attachment block after a concurrent sched
   }
 });
 
+test.each([
+  "missing preset",
+  "config read failure",
+  "disconnect",
+] as const)("#311 verified reconnect replaces a prerequisite latch with current config: %s", async (scenario) => {
+  const database = new ParangDatabase(":memory:");
+  const store = new Repositories(database).computeEnvironments;
+  const remote = store.add({
+    label: "Remote",
+    connection: { host: "worker", entrypoint: "/opt/parang/bin/parang" },
+    laneLimit: 2,
+  });
+  database.sqlite
+    .query("UPDATE compute_environments SET pinned_host_key_json=? WHERE id=?")
+    .run(JSON.stringify(environments.pinnedHostKey), remote.id);
+  const now = performance.now.bind(performance);
+  let offset = 0;
+  const clock = spyOn(performance, "now").mockImplementation(() => now() + offset);
+  let repaired = false;
+  let connects = 0;
+  let reconciles = 0;
+  let channel!: TransportFixture;
+  const failure = new ComputeSshPrerequisiteError("/usr/bin/ssh", new Error("private"));
+  const f = fixture({
+    options: {
+      store,
+      livenessTimeoutMs: 100_000,
+      readPreset: async () => {
+        if (repaired) return "review-luna";
+        if (scenario === "config read failure") throw new Error("private config");
+        return "missing";
+      },
+      connect: async () => {
+        if (++connects === 1) throw failure;
+        channel = new TransportFixture((message, transport) => {
+          if (message.type === "reconcile") {
+            reconciles++;
+            transport.emit({ version: 1, type: "reconcile_ack", attempts: [] });
+          }
+        });
+        queueMicrotask(() => channel.emit({ ...hello, environmentId: remote.id }));
+        return channel;
+      },
+    },
+  });
+  try {
+    await f.manager.poll();
+    await until(() => store.get(remote.id)?.diagnostic === failure.message);
+    store.requestProbe(remote.id, remote.revision, "retry");
+    await f.manager.poll();
+    await until(() => store.pendingProbes().length === 0);
+    expect(store.get(remote.id)).toMatchObject({ status: "blocked", availableLanes: 0 });
+    expect(store.get(remote.id)?.diagnostic).toContain(
+      scenario === "config read failure" ? "could not be reloaded" : "configured review preset",
+    );
+    offset = 11_000;
+    await f.manager.poll();
+    await until(() => reconciles === 2);
+    await Bun.sleep(0);
+    if (scenario === "disconnect") {
+      await channel.close();
+      await until(() => store.get(remote.id)?.status === "offline");
+      offset += 35_000;
+    }
+    repaired = true;
+    await f.manager.poll();
+    await until(() => store.get(remote.id)?.status === "ready");
+    expect(store.get(remote.id)?.availableLanes).toBe(2);
+    expect(connects).toBe(scenario === "disconnect" ? 3 : 2);
+  } finally {
+    await f.manager.stop();
+    clock.mockRestore();
+    database.close();
+  }
+});
+
 test("#311 real store restores ready on the next poll after a scheduling edit races periodic reconciliation", async () => {
   const database = new ParangDatabase(":memory:");
   const store = new Repositories(database).computeEnvironments;
