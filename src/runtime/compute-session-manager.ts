@@ -184,7 +184,6 @@ interface Session {
   nextConnect: number;
   lastReconcile: number;
   peerContact?: { target: string; revision: number; at: string };
-  peerTargetBinding?: { target: string; revision: number };
   peerTarget?: string;
   reconcileReceipts: WeakMap<ReviewAgentMessage, string>;
   lastDrainInventoryClaim?: string;
@@ -239,6 +238,9 @@ export class ComputeSessionManager implements RemoteReviewCompute {
   // A live drained ACK proves physical drain, but only the journal can
   // distinguish no result from a retained result whose frame is still in flight.
   private awaitingDrainInventory = new Set<string>();
+  // A resolved target whose write lost to another writer outlives its session; until it
+  // lands, the stored contact still belongs to the previous target.
+  private readonly unboundPeerTargets = new Map<string, { key: string; target: string }>();
   private nextAttachment = 0;
   private readonly preparation = new Map<string, Promise<void>>();
   private preset?: string;
@@ -430,7 +432,6 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           // original receipt once before expiry can remove this session.
           if (existing.environment.revision !== environment.revision) {
             existing.environment = environment;
-            if (existing.peerTargetBinding) existing.peerTargetBinding.revision = environment.revision;
             if (existing.peerContact) existing.peerContact.revision = environment.revision;
           }
           this.flushPeerContact(existing);
@@ -454,6 +455,17 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         }
       }
       this.startupReplayScanned = true;
+      for (const [id, { key }] of this.unboundPeerTargets) {
+        const environment = desired.find((candidate) => candidate.id === id);
+        if (!environment || this.key(id, environment) !== key) this.unboundPeerTargets.delete(id);
+        else if (!wanted.has(key)) {
+          try {
+            this.bindPeerTarget(id, key, environment.revision);
+          } catch {
+            // Display cache failures must not interrupt scheduling.
+          }
+        }
+      }
       for (const [key, session] of this.sessions) {
         if (wanted.has(key)) continue;
         if (session.channel) this.traceAttachmentDetach(session, "attachment_removed");
@@ -500,7 +512,6 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           this.sessions.set(key, session);
         } else if (session.environment.revision !== environment.revision) {
           session.environment = environment;
-          if (session.peerTargetBinding) session.peerTargetBinding.revision = environment.revision;
           if (session.peerContact) session.peerContact.revision = environment.revision;
         }
         const pending = this.pendingProbe(session);
@@ -1030,15 +1041,19 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     if (recordedSuccessfully && revalidated) delete session.admissionBlock;
     return recordedSuccessfully;
   }
+  /** False while the resolved target is still unrecorded, so contact must not be recorded for it yet. */
+  private bindPeerTarget(id: string, key: string, revision: number): boolean {
+    const unbound = this.unboundPeerTargets.get(id);
+    if (!unbound) return true;
+    if (unbound.key !== key || !this.options.store.bindPeerTarget(id, revision, unbound.target)) return false;
+    this.unboundPeerTargets.delete(id);
+    return true;
+  }
   private flushPeerContact(session: Session): void {
     if (session.abort.signal.aborted || this.sessions.get(session.key) !== session) return;
     const pending = session.peerContact;
     try {
-      const binding = session.peerTargetBinding;
-      if (binding) {
-        if (!this.options.store.bindPeerTarget(session.environment.id, binding.revision, binding.target)) return;
-        delete session.peerTargetBinding;
-      }
+      if (!this.bindPeerTarget(session.environment.id, session.key, session.environment.revision)) return;
       if (
         pending &&
         this.options.store.recordPeerContact(session.environment.id, pending.revision, pending.target, pending.at)
@@ -1071,7 +1086,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     if (current && this.key(current.id, current) === session.key) {
       session.environment = current;
       session.peerTarget = target;
-      session.peerTargetBinding = { target, revision: current.revision };
+      this.unboundPeerTargets.set(current.id, { key: session.key, target });
       this.flushPeerContact(session);
     }
     if (environment.pinnedHostKey === null) {
