@@ -88,6 +88,18 @@ test(
     r.passGates(number, { gitGuardian: "neutral" });
     expect(look(r)).toMatchObject({ code: 5, next: "promotion", step: { state: "action_required" } });
     expect(look(r).step.action).toBe("promote 0.2.0 prints the comment that discloses the missing scan");
+    // The comment does not repair a red check, and is not all that a requested change needs.
+    const gates = r.state();
+    r.update((state) => {
+      state.runs.at(-1)!.jobs[0]!.conclusion = "failure";
+    });
+    expect(look(r)).toMatchObject({ code: 1, next: "promotion", step: { state: "failed" } });
+    expect(look(r).step.action).toBeUndefined();
+    r.update((state) => Object.assign(state, gates));
+    r.passGates(number, { gitGuardian: "neutral", verdict: "CHANGES_REQUESTED" });
+    expect(look(r)).toMatchObject({ code: 5, next: "promotion", step: { state: "action_required" } });
+    expect(look(r).step.action).toBeUndefined();
+    r.update((state) => Object.assign(state, gates));
     r.passGates(number);
     const gated = look(r);
     expect(gated).toMatchObject({ code: 5, next: "merge", identity: { promotion: number } });
@@ -109,6 +121,10 @@ test(
     r.update((state) => {
       state.runs = ci;
     });
+    const beyond = r.remote("commit-tree", `${commit}^{tree}`, "-p", commit, "-m", "Beyond");
+    r.remote("update-ref", "refs/heads/main", beyond);
+    expect(look(r)).toMatchObject({ code: 1, next: "tag", published: false, step: { state: "failed" } });
+    r.remote("update-ref", "refs/heads/main", commit);
     // Neither is a first publication.
     expect(look(r)).toMatchObject({ code: 5, next: "tag", step: { action: "publish 0.2.0" } });
     expect(r.release("resume", "0.2.0").code).toBe(5);
@@ -286,6 +302,9 @@ test(
     const pulls = () => r.state().pulls.filter((pull) => pull.headRef === "backmerge/0.2.0");
     expect(pulls()).toHaveLength(1);
     expect(look(r)).toMatchObject({ code: 6, published: true, next: "develop" });
+    r.passGates(pulls()[0]!.number, { gitGuardian: "neutral" });
+    const disclose = "backmerge 0.2.0 prints the comment that discloses the missing scan";
+    expect(look(r)).toMatchObject({ code: 5, next: "develop", step: { action: disclose } });
 
     r.remote("update-ref", "refs/heads/backmerge/0.2.0", "develop");
     expect(look(r)).toMatchObject({ code: 1, published: true, next: "develop", step: { state: "failed" } });

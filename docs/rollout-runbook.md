@@ -1183,7 +1183,7 @@ repository, names the first unfinished step, and tells these apart:
 |---|---|---|
 | `pending` (exit 6) | A check, a review or a workflow is running. | `watch X.Y.Z --wait 30`. |
 | `action_required` with a command (exit 5) | The step is your decision. | Run the command it shows. |
-| `action_required` at `Parang review` (exit 5) | The review of this head asks for changes. | Fix them on `develop` and prepare the candidate again, or have the same head reviewed again. |
+| `action_required` at `Parang review` (exit 5) | The review of this head asks for changes. | Before the merge: fix them on `develop` and prepare the candidate again, or have the same head reviewed again. At the `develop` step, after publication, only another review of the same head. |
 | `action_required`, `resume would ...` (exit 5) | A step stopped halfway and needs no new decision. | `resume X.Y.Z`. |
 | `failed`, `resume would ...` (exit 1) | A workflow ended red and what it makes is missing. | Read the linked run, then `resume X.Y.Z`. |
 | `failed` without a next command (exit 1) | A check is red, or a tag, release or branch contradicts the record. | Nothing is retried. Use the table below. |
@@ -1195,6 +1195,7 @@ version is never the way to repair those.
 | What happened | What to do |
 |---|---|
 | `publish` exits 1 naming `main Check`, `main Test` or `main Test (arm64)` | Wait for the `CI` push run of the commit on `main`, or rerun its failed jobs, then `publish` again. |
+| `publish` or `watch` says that `main` moved past the commit | Nothing was tagged, and running it again does not help. Something other than a promotion wrote to `main`: look at what it was and decide what `main` should contain first. |
 | `publish` lost its connection while pushing | Run `publish` again. It finds the tag, or pushes it if it never arrived. |
 | The tag is on origin and there is no release | `gh workflow run release.yml --ref main -f version=X.Y.Z -f dry_run=false`. This also works after `main` moved on, and an older version does not become the latest release. |
 | The workflow failed after the release was created | Run it again; it finds the release and changes nothing. |

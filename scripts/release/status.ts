@@ -7,7 +7,7 @@ import type { GitHub, GitHubRelease, WorkflowRun } from "./github.js";
 import { nextIssueStep, releaseOf, revertedPullRequests } from "./issues.js";
 import { findPromotion, type Promotion } from "./promoted.js";
 import { existingCandidate, promotionPullRequest, refuseEarlyClose, requireCurrentBase } from "./promotion.js";
-import { publicationGates, tagIsPublished } from "./publication.js";
+import { publicationGates, requireMainTip, tagIsPublished } from "./publication.js";
 
 /** `unavailable` says only that git or GitHub could not be read, never that the release failed. */
 export type StepState = GateState | "unavailable";
@@ -59,7 +59,7 @@ function worst(gates: readonly Gate[]): GateState {
 /** The command to run when all that is left to decide is a comment that a gate waits for. */
 function disclosure(gates: readonly Gate[], command: string): Pick<Step, "action"> {
   const waits = gates.filter((gate) => gate.state === "action_required");
-  return waits.length > 0 && waits.every((gate) => gate.disclose !== undefined)
+  return worst(gates) === "action_required" && waits.every((gate) => gate.disclose !== undefined)
     ? { action: `${command} prints the comment that discloses the missing scan` }
     : {};
 }
@@ -212,6 +212,13 @@ export function evaluateRelease(git: Git, github: GitHub, refs: RemoteRefs, vers
   steps.push({ id: "merge", state: "verified", detail: `#${pull.number} is ${commit} on main`, url: pull.url });
 
   const tagged = observe("tag", () => ({ there: tagIsPublished(refs, version, commit) }));
+  if (tagged?.there === false) {
+    const atTip = observe("tag", () => {
+      requireMainTip(refs, version, commit);
+      return true;
+    });
+    if (atTip === undefined) return result();
+  }
   const found =
     tagged?.there === true
       ? observe("release", () => ({ release: releaseOf(github, refs, promotion) }))
