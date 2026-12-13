@@ -153,6 +153,35 @@ test("SSH peer contact is independent of observations and fenced to the configur
   });
 });
 
+test("contact neither extends readiness nor survives approval of a different host key", () => {
+  withStore((store, database) => {
+    let remote = readyRemote(store);
+    const expiry = () =>
+      database.sqlite
+        .query("SELECT expires_at FROM compute_environment_observations WHERE environment_id=?")
+        .get(remote.id);
+    const before = expiry();
+    const at = new Date(Date.now() + 30_000).toISOString();
+    expect(store.bindPeerTarget(remote.id, remote.revision, "target")).toBeTrue();
+    expect(store.recordPeerContact(remote.id, remote.revision, "target", at)).toBeTrue();
+    expect(expiry()).toEqual(before);
+    const key = hostKey();
+    expect(store.recordHostKeyCandidate(remote.id, remote.revision, key)).toBeTrue();
+    expect(store.get(remote.id)!.lastContact).toBe(at);
+    remote = store.approveHostKey(remote.id, remote.revision, key.fingerprint);
+    expect(remote.lastContact).toBeNull();
+  });
+});
+
+test("Local reports its executor heartbeat as last contact", () => {
+  withStore((store) => {
+    const local = store.get("local")!;
+    const heartbeatAt = new Date().toISOString();
+    expect(store.recordObservation("local", observation(local.revision, { heartbeatAt }))).toBeTrue();
+    expect(projectComputeEnvironment(store.get("local")!).lastContact).toBe(heartbeatAt);
+  });
+});
+
 test("contact cache writes do not wait for another SQLite writer", async () => {
   const directory = await mkdtemp(join(tmpdir(), "parang-contact-lock-"));
   const path = join(directory, "state.sqlite");

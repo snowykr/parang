@@ -3737,6 +3737,58 @@ test("an incompatible or wrong-environment hello is not peer contact", async () 
   }
 });
 
+test("a frame batched behind a rejected hello cannot borrow the previous attachment's identity", async () => {
+  const start = 1_800_000_000_000;
+  const clock = spyOn(Date, "now").mockReturnValue(start);
+  const registry = new RegistryFixture();
+  const transports: TransportFixture[] = [];
+  const f = fixture({
+    registry,
+    options: {
+      connect: async () => {
+        const first = transports.length === 0;
+        const transport = new TransportFixture((message, session) => {
+          if (message.type === "reconcile") session.emit({ version: 1, type: "reconcile_ack", attempts: [] });
+        });
+        transports.push(transport);
+        queueMicrotask(() =>
+          transport.emitBatch(
+            first
+              ? [hello]
+              : [
+                  { ...hello, policyDigest: "f".repeat(64) },
+                  {
+                    version: 1,
+                    type: "progress",
+                    attemptId: "contact-attempt",
+                    descriptorDigest,
+                    message: "unverified",
+                  },
+                ],
+          ),
+        );
+        return transport;
+      },
+    },
+  });
+  try {
+    await f.manager.poll();
+    await until(() => registry.environment.status === "ready" && registry.environment.lastContact !== null);
+    await transports[0]!.close();
+    await until(() => registry.environment.status === "offline");
+    registry.reserve("contact-attempt", "RUNNING", descriptorDigest);
+    await Bun.sleep(5);
+    clock.mockReturnValue(start + 1_000);
+    await f.manager.poll();
+    await until(() => registry.environment.status === "blocked");
+    expect(transports).toHaveLength(2);
+    expect(registry.environment.lastContact).toBe(new Date(start).toISOString());
+  } finally {
+    await f.manager.stop();
+    clock.mockRestore();
+  }
+});
+
 test("#311 real store completes a probe requested before the first failed attachment and latches its block", async () => {
   const database = new ParangDatabase(":memory:");
   const store = new Repositories(database).computeEnvironments;
