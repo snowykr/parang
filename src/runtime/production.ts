@@ -2884,7 +2884,10 @@ async function createProductionRoleRuntime(
         let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
         let timedOut = false;
         const timeout = Promise.withResolvers<{ readonly kind: "timeout" }>();
+        let executionClockStarted = false;
         const startExecutionClock = (deadlineMs: number): void => {
+          if (executionClockStarted) return;
+          executionClockStarted = true;
           timeoutTimer = setTimeout(
             () => {
               timedOut = true;
@@ -2927,6 +2930,7 @@ async function createProductionRoleRuntime(
               ...boundedReviewCheckContext(coherent.checks),
             });
             const runRemote = async (): Promise<{ readonly stdout: string }> => {
+              let preparationDispatched = false;
               const result = await untilAborted(reviewAborter.signal, () => {
                 const execution = options.remoteReviewCompute!.execute({
                   jobId: job.id,
@@ -2947,10 +2951,15 @@ async function createProductionRoleRuntime(
                   executionTimeoutMs,
                   preparationSignal: reviewAborter.signal,
                   onPreparationStage,
-                  onPreparationDispatched: (deadlineMs) => {
+                  onPreparationDispatched: () => {
+                    if (pollingSignal.aborted || reviewAborter.signal.aborted || preparationDispatched) return;
+                    preparationDispatched = true;
                     onPreparationDispatched();
-                    startExecutionClock(deadlineMs);
                     startClosureMonitor();
+                  },
+                  onExecutionAdmitted: (deadlineMs) => {
+                    if (pollingSignal.aborted || reviewAborter.signal.aborted) return;
+                    startExecutionClock(deadlineMs);
                   },
                   signal: reviewAborter.signal,
                 });

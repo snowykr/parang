@@ -17,6 +17,7 @@ import {
   encodeReviewAgentFrame,
   parseReviewAgentMessage,
   REVIEW_AGENT_MAX_AUTHORIZATION_MS,
+  REVIEW_AGENT_MAX_PREPARATION_MS,
   REVIEW_AGENT_MAX_SOURCE_BYTES,
   type ReviewAgentCancelUnknownIdentity,
   type ReviewAgentDrainReceipt,
@@ -458,7 +459,7 @@ export class ResidentReviewAgent {
     return {
       abort: new AbortController(),
       authorizedUntil: now + descriptor.limits.authorizationMs,
-      deadline: now + descriptor.limits.timeoutMs,
+      deadline: now + Math.min(REVIEW_AGENT_MAX_PREPARATION_MS, descriptor.deadlineMs - Date.now()),
       sequence: 0,
       executionAdmitted: false,
       enteredPreparation: false,

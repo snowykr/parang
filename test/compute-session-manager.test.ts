@@ -5009,7 +5009,7 @@ test("cancellation at the descriptor fence leaves the undispatched reservation f
 test.each([
   60_000,
   1_441 * 60_000,
-])("the descriptor fence starts the %d ms execution budget after admission and only execution can cancel it", async (executionTimeoutMs) => {
+])("the descriptor fence sets a separate preparation cap for a %d ms execution budget", async (executionTimeoutMs) => {
   const f = fixture();
   await f.manager.poll();
   await until(() => f.registry.environment.status === "ready");
@@ -5046,7 +5046,7 @@ test.each([
     restoreClock?.();
   }
   const inventory = transport.messages.find((frame) => frame.type === "source_inventory");
-  expect(deadline).toBe(fenceTime + executionTimeoutMs);
+  expect(deadline).toBe(fenceTime + 15 * 60_000);
   expect(inventory?.descriptor.deadlineMs).toBe(deadline);
   expect(inventory?.descriptor.limits.timeoutMs).toBe(Math.min(executionTimeoutMs, 86_400_000));
   expect(preparation.signal.aborted).toBe(true);
@@ -5124,7 +5124,7 @@ test.each([
       }
       await Promise.race([settled, until(() => transport.messages.some((frame) => frame.type === "source_inventory"))]);
       const inventory = transport.messages.find((frame) => frame.type === "source_inventory");
-      expect(publishedDeadline).toBe(fenceTime + executionTimeoutMs);
+      expect(publishedDeadline).toBe(fenceTime + 15 * 60_000);
       expect(inventory?.descriptor.deadlineMs).toBe(publishedDeadline);
       expect(inventory?.descriptorDigest).toBe(reviewAttemptDescriptorDigest(inventory!.descriptor));
       expect(store.listReservations("remote")[0]).toMatchObject({
@@ -6025,7 +6025,19 @@ for (const conflict of ["agent", "descriptor", "result"] as const) {
   });
 }
 
+test("agents without a durable execution clock cannot admit new remote work", async () => {
+  const f = fixture({
+    hello: { ...hello, capabilities: hello.capabilities.filter((value) => value !== "execution-clock-v1") },
+  });
+  await f.manager.poll();
+  await until(() => f.transports[0]?.ended === true);
+  expect(f.transports[0]!.messages).toEqual([]);
+  expect(f.registry.environment.status).not.toBe("ready");
+});
+
 test("lost start ACK reconciles existing execution without duplicate start or source transfer", async () => {
+  const deadlines: number[] = [];
+  let startedAtMs = 0;
   const registry = new RegistryFixture();
   let digest = "";
   let sourceHash = "";
@@ -6037,7 +6049,12 @@ test("lost start ACK reconciles existing execution without duplicate start or so
         transport.emit({
           version: 1,
           type: "reconcile_ack",
-          attempts: message.attempts.map((item) => ({ ...item, state: "running", resultDigest: null })),
+          attempts: message.attempts.map((item) => ({
+            ...item,
+            state: "running",
+            resultDigest: null,
+            executionClock: { startedAtMs, durationMs: 60000, deadlineMs: startedAtMs + 60000 },
+          })),
         });
       if (message.type === "source_inventory")
         transport.emit({
@@ -6051,6 +6068,7 @@ test("lost start ACK reconciles existing execution without duplicate start or so
       if (message.type === "source_begin") sourceHash = message.sha256;
       if (message.type === "source_end") transport.emit({ ...message, type: "source_ack", sha256: sourceHash });
       if (message.type === "start") {
+        startedAtMs = Date.now();
         digest = message.descriptorDigest;
         starts++;
         void transport.close();
@@ -6061,9 +6079,14 @@ test("lost start ACK reconciles existing execution without duplicate start or so
   await until(() => registry.environment.status === "ready");
   registry.reserve();
   const source = await evidence();
-  const completion = f.manager.execute(computeInput(source));
+  const completion = f.manager.execute({
+    ...computeInput(source),
+    executionTimeoutMs: 60_000,
+    onExecutionAdmitted: (deadline) => deadlines.push(deadline),
+  });
   void completion.catch(() => {});
   await until(() => starts === 1 || registry.environment.status === "offline");
+  expect(deadlines).toEqual([]);
   expect(f.transports[0]!.messages.map((message) => message.type)).toContain("start");
   expect(starts).toBe(1);
   await until(() => registry.environment.status === "offline");
@@ -6072,6 +6095,7 @@ test("lost start ACK reconciles existing execution without duplicate start or so
   await until(() => f.transports.length === 2 && registry.environment.status === "ready");
   expect(registry.reservations[0]!.state).toBe("RUNNING");
   expect(starts).toBe(1);
+  expect(deadlines).toEqual([startedAtMs + 60_000]);
   expect(f.transports[1]!.messages.some((message) => message.type === "source_begin" || message.type === "start")).toBe(
     false,
   );
@@ -6963,7 +6987,8 @@ test("lost source ACK reuses verified prepared receipt and starts exactly once",
   expect(f.transports[1]!.messages.some((message) => message.type === "source_begin")).toBe(false);
 });
 
-test("cold retry consumes 301 seconds of the fence-based execution budget before start", async () => {
+test("cold retry consumes 301 seconds of preparation but preserves the full first admission budget", async () => {
+  const admitted: number[] = [];
   const registry = new RegistryFixture();
   let clock = Date.now();
   let fencedAt = 0;
@@ -7002,7 +7027,10 @@ test("cold retry consumes 301 seconds of the fence-based execution budget before
       if (message.type === "start") {
         startAt = clock;
         startDeadline = message.descriptor.deadlineMs;
+        const executionClock = { startedAtMs: clock, durationMs: 3600000, deadlineMs: clock + 3600000 };
+        clock += 1250;
         transport.emit({
+          executionClock,
           version: 1,
           type: "start_ack",
           attemptId: message.descriptor.attemptId,
@@ -7031,6 +7059,7 @@ test("cold retry consumes 301 seconds of the fence-based execution budget before
     const completion = f.manager.execute({
       ...computeInput(source),
       executionTimeoutMs: 3_600_000,
+      onExecutionAdmitted: (deadline) => admitted.push(deadline),
       onPreparationDispatched: (deadline) => {
         dispatchedDeadline = deadline;
       },
@@ -7041,9 +7070,9 @@ test("cold retry consumes 301 seconds of the fence-based execution budget before
     expect(f.transports[0]!.messages.filter((message) => message.type === "source_inventory")).toHaveLength(1);
     expect(f.transports[0]!.messages.filter((message) => message.type === "start")).toHaveLength(1);
     expect(startAt - fencedAt).toBe(301_000);
-    expect(dispatchedDeadline).toBe(fencedAt + 3_600_000);
+    expect(admitted).toEqual([startAt + 3_600_000]);
+    expect(dispatchedDeadline).toBe(fencedAt + 15 * 60_000);
     expect(startDeadline).toBe(dispatchedDeadline);
-    expect(startDeadline - startAt).toBe(3_299_000);
   } finally {
     clockSpy.mockRestore();
   }

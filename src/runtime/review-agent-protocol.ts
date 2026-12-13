@@ -33,6 +33,7 @@ export interface ReviewAttemptDescriptor {
   readonly policyDigest: string;
   readonly runtimeDigest: string;
   readonly preset: string;
+  /** Absolute last instant for remote preparation; never the analysis cutoff. */
   readonly deadlineMs: number;
   readonly limits: {
     readonly timeoutMs: number;
@@ -40,6 +41,7 @@ export interface ReviewAttemptDescriptor {
     readonly authorizationMs: number;
   };
 }
+export const REVIEW_AGENT_MAX_PREPARATION_MS = 15 * 60_000;
 export interface ReviewExecutionClock {
   readonly startedAtMs: number;
   readonly durationMs: number;

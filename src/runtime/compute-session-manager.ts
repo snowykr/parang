@@ -50,12 +50,14 @@ import {
 import {
   REVIEW_AGENT_MAX_ANALYSIS_BYTES,
   REVIEW_AGENT_MAX_AUTHORIZATION_MS,
+  REVIEW_AGENT_MAX_PREPARATION_MS,
   REVIEW_AGENT_MAX_RECONCILE_ATTEMPTS,
   REVIEW_AGENT_MAX_SOURCE_BYTES,
   REVIEW_AGENT_MAX_SOURCE_CHUNK_BYTES,
   type ReviewAgentDrainReceipt,
   type ReviewAgentMessage,
   type ReviewAttemptDescriptor,
+  type ReviewExecutionClock,
   reviewAttemptDescriptorDigest,
 } from "./review-agent-protocol.js";
 import { isReviewObjectDrainUnresolved } from "./review-object-transfer.js";
@@ -203,6 +205,7 @@ interface Attempt {
   phaseAttachment?: number;
   firstFailure?: true;
   firstDetach?: true;
+  executionClock?: ReviewExecutionClock;
   dispatchFenced: boolean;
   settled: boolean;
 }
@@ -556,11 +559,12 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           continue;
         }
         if (!attempt.dispatchFenced && attempt.input.executionTimeoutMs !== undefined) continue;
+        const deadline = attempt.executionClock?.deadlineMs ?? attempt.descriptor.deadlineMs;
         if (
-          Date.now() >= attempt.descriptor.deadlineMs ||
+          Date.now() >= deadline ||
           (attempt.disconnectedAt !== undefined && performance.now() - attempt.disconnectedAt >= this.reconnectGraceMs)
         ) {
-          const reason = Date.now() >= attempt.descriptor.deadlineMs ? "attempt_deadline" : "reconnect_grace_expired";
+          const reason = Date.now() >= deadline ? "attempt_deadline" : "reconnect_grace_expired";
           this.traceAttemptFailure(attempt, reason);
           this.retireAttempt(attempt, reason);
           attempt.abort.abort();
@@ -1375,6 +1379,11 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         delete task.disconnectedAt;
         this.launchDispatch(session, task);
       } else if (remote.state === "running") {
+        if (task && !this.validExecutionClock(task, remote.executionClock)) {
+          reconciled = false;
+          await this.cancelUnrestored(reservation);
+          continue;
+        }
         if (
           (reservation.state === "DISPATCHING" || reservation.state === "UNRESOLVED") &&
           (!task ||
@@ -1388,6 +1397,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           continue;
         }
         if (task) {
+          this.adoptExecutionClock(task, remote.executionClock);
           this.tracePhase(session, task, "running");
           delete task.disconnectedAt;
         }
@@ -1730,6 +1740,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       message.type === "start_ack" &&
       message.state === "running" &&
       task &&
+      this.validExecutionClock(task, message.executionClock) &&
       this.options.hasLiveClaim(reservation.jobId, reservation.claimToken) &&
       (reservation.state === "DISPATCHING" || reservation.state === "UNRESOLVED") &&
       this.options.store.transitionReservation(reservation.claimToken, reservation.state, "RUNNING", {
@@ -1738,6 +1749,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         descriptorDigest: message.descriptorDigest,
       })
     ) {
+      this.adoptExecutionClock(task, message.executionClock);
       this.tracePhase(session, task, "running");
       delete task.disconnectedAt;
     }
@@ -2204,7 +2216,9 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         const committed = this.options.store.fenceReservationDispatch(reservation.claimToken, (fencedAtMs) => {
           const timeoutMs = task.input.executionTimeoutMs;
           const descriptor =
-            timeoutMs === undefined ? task.descriptor : { ...task.descriptor, deadlineMs: fencedAtMs + timeoutMs };
+            timeoutMs === undefined
+              ? task.descriptor
+              : { ...task.descriptor, deadlineMs: fencedAtMs + REVIEW_AGENT_MAX_PREPARATION_MS };
           if (fencedAtMs >= descriptor.deadlineMs) throw new RemoteReviewPreparationError("descriptor_failed");
           return {
             agentIncarnation: task.input.agentIncarnation,
@@ -2366,12 +2380,29 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       ...(current ? {} : { agentId: null, agentIncarnation: "unverified", compatible: false }),
     });
   }
+  private validExecutionClock(task: Attempt, clock: ReviewExecutionClock | undefined): boolean {
+    if (!clock) return task.input.executionTimeoutMs === undefined && task.executionClock === undefined;
+    if (clock.durationMs !== task.descriptor.limits.timeoutMs || clock.startedAtMs >= task.descriptor.deadlineMs)
+      return false;
+    if (task.executionClock) return task.executionClock.deadlineMs === clock.deadlineMs;
+    return (
+      clock.startedAtMs <= Date.now() &&
+      (task.input.executionTimeoutMs === undefined ||
+        clock.startedAtMs >= task.descriptor.deadlineMs - REVIEW_AGENT_MAX_PREPARATION_MS)
+    );
+  }
+  private adoptExecutionClock(task: Attempt, clock: ReviewExecutionClock | undefined): void {
+    if (!clock || task.executionClock || task.settled) return;
+    task.executionClock = clock;
+    task.input.onExecutionAdmitted?.(clock.deadlineMs);
+  }
   private hasDispatchAuthority(session: Session, channel: ComputeAgentChannel, task: Attempt): boolean {
     if (
       this.stopped ||
       session.channel !== channel ||
       this.sourceHeld(session.environment.id) ||
       task.settled ||
+      Date.now() >= task.descriptor.deadlineMs ||
       this.isCheckingRequeue(task.input.attemptId) ||
       !this.options.hasLiveClaim(task.input.jobId, task.input.attemptId)
     )

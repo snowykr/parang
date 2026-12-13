@@ -582,7 +582,7 @@ test.each([
     expect(job.environmentId).toBe(environment.id);
     const { claimToken, environmentIncarnation, preparationDeadline } = job;
     const descriptorDigest = "d".repeat(64);
-    const executionTimeoutMs = scenario === "deadline" ? 20 : 5_000;
+    const executionTimeoutMs = scenario === "deadline" ? 120 : 5_000;
     const graph = { headSha, baseSha, mergeBaseSha: baseSha };
     const citationScenario = scenario.startsWith("citation_");
     const stdout =
@@ -632,6 +632,8 @@ test.each([
     let rejections = 0;
     let posts = 0;
     let cancelled = false;
+    let cancellationTime = 0;
+    let admittedDeadline = 0;
     let prepareCalls = 0;
     const compute: RemoteReviewCompute = {
       reject: async (rejected) => {
@@ -682,7 +684,22 @@ test.each([
           }),
         ).toBeTrue();
         input.onPreparationDispatched?.(Date.now() + executionTimeoutMs);
+        // Descriptor dispatch does not admit execution; the resident may be delayed
+        // longer than the execution budget before its first durable execution clock.
+        if (scenario === "deadline") {
+          await Bun.sleep(executionTimeoutMs * 2);
+          expect(input.signal.aborted).toBeFalse();
+        }
         expect(repositories.computeEnvironments.transitionReservation(claimToken, "DISPATCHING", "RUNNING")).toBeTrue();
+        const executionDeadline = Date.now() + executionTimeoutMs;
+        admittedDeadline = executionDeadline;
+        input.onExecutionAdmitted?.(executionDeadline);
+        if (scenario === "deadline") {
+          input.onExecutionAdmitted?.(Date.now() - 1);
+          input.onExecutionAdmitted?.(executionDeadline + 5_000);
+          await Bun.sleep(25);
+          expect(input.signal.aborted).toBeFalse();
+        }
         launches += 1;
         if (scenario === "deadline" || scenario === "closed") {
           await new Promise<void>((resolve) => {
@@ -690,6 +707,7 @@ test.each([
               "abort",
               () => {
                 cancelled = true;
+                cancellationTime = Date.now();
                 resolve();
               },
               { once: true },
@@ -858,6 +876,10 @@ test.each([
     expect(posts).toBe(scenario === "success" ? 1 : 0);
     if (scenario === "deadline" || scenario === "closed") {
       expect(cancelled).toBeTrue();
+      if (scenario === "deadline") {
+        expect(cancellationTime).toBeGreaterThanOrEqual(admittedDeadline);
+        expect(cancellationTime).toBeLessThan(admittedDeadline + 1_000);
+      }
       expect(prReads).toBeGreaterThan(1);
     }
     if (scenario === "ack_lost") {

@@ -4049,7 +4049,11 @@ for (const progress of [false, true]) {
       },
     );
     const base = descriptor();
-    const d = { ...base, limits: { ...base.limits, timeoutMs: 3_600_000, authorizationMs: 300_000 } };
+    const d = {
+      ...base,
+      deadlineMs: Date.now() + 900_000,
+      limits: { ...base.limits, timeoutMs: 3_600_000, authorizationMs: 300_000 },
+    };
     const identity = sendInventory(peer, d);
     await peer.next("source_inventory_ack");
     clock = 204_000;

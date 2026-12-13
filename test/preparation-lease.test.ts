@@ -308,6 +308,7 @@ test("three cold-fetch and warm retain-lock expiries do not strand eight same-re
         expect(jobState(database, input.jobId)?.lease_expires_at).toBe(iso(Date.now() + executionMs));
         input.onPreparationDispatched?.(Date.now() + executionMs);
         expect(store.transitionReservation(input.attemptId, "DISPATCHING", "RUNNING")).toBeTrue();
+        input.onExecutionAdmitted?.(Date.now() + executionMs);
         starts.push(input.headSha);
         const stdout = analysisOutput(input.headSha, input.baseSha);
         const result = {
@@ -825,6 +826,7 @@ test("a cache quarantined by an unresolved drain defers later same-repository jo
         ).toBeTrue();
         input.onPreparationDispatched?.(Date.now() + executionMs);
         expect(worker.computeEnvironments.transitionReservation(input.attemptId, "DISPATCHING", "RUNNING")).toBeTrue();
+        input.onExecutionAdmitted?.(Date.now() + executionMs);
         starts.push(input.headSha);
         const stdout = analysisOutput(input.headSha, input.baseSha);
         const result = {
