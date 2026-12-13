@@ -9,6 +9,7 @@ import {
   readdir,
   readFile,
   realpath,
+  rename,
   rm,
   symlink,
   truncate,
@@ -5589,6 +5590,41 @@ test.skipIf(process.platform !== "linux")(
       backend = createAgentReviewExecutor(options);
       const custody = new Database(join(f.runtimeRoot, "supervisors.sqlite"));
       try {
+        const before = { ...d, attemptId: "reserved-before-command" };
+        const beforeDir = join(f.runtimeRoot, "evidence", before.attemptId);
+        const digest = reviewAttemptDescriptorDigest(before);
+        const journal = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
+        try {
+          const attempt = journal.prepare(before, 1, options.agentId).attempt;
+          custody
+            .query("INSERT INTO agent_execution_owners VALUES (?,?,?,?,?)")
+            .run(before.attemptId, before.environmentId, options.agentId, before.agentIncarnation, digest);
+          expect(backend.fenceRecoveredPreparation(attempt, "new-incarnation")).toBeNull();
+          const nonce = crypto.randomUUID();
+          await mkdir(beforeDir, { mode: 0o700 });
+          await writeFile(join(beforeDir, ".direct-owner"), nonce, { mode: 0o600 });
+          custody
+            .query("INSERT INTO agent_direct_evidence(attempt_id,nonce) VALUES (?,?)")
+            .run(before.attemptId, nonce);
+          await expect(backend.discardPreparedSource(before)).rejects.toThrow("supervisor custody");
+          expect(backend.fenceRecoveredPreparation(attempt, "new-incarnation")?.evidence).toBe("not_started");
+          const stat = await lstat(beforeDir, { bigint: true });
+          custody
+            .query("UPDATE agent_direct_evidence SET release_identity=? WHERE attempt_id=?")
+            .run(`${stat.dev}:${stat.ino}:${stat.birthtimeNs}`, before.attemptId);
+          const quarantine = join(f.runtimeRoot, "evidence", `.discard-${nonce}`);
+          await rename(beforeDir, quarantine);
+          await rm(join(quarantine, ".direct-owner"));
+          await mkdir(beforeDir);
+          await writeFile(join(beforeDir, "foreign"), "new");
+          backend.close();
+          backend = createAgentReviewExecutor(options);
+          await backend.discardPreparedSource(before);
+          await expect(lstat(quarantine)).rejects.toThrow();
+          expect(await readFile(join(beforeDir, "foreign"), "utf8")).toBe("new");
+        } finally {
+          journal.close();
+        }
         custody.query("INSERT INTO controller_worktree_executions_v1 VALUES ('pending',?,'OPEN')").run(d.attemptId);
         await expect(backend.discardPreparedSource(d)).rejects.toThrow("supervisor custody");
         expect((await lstat(evidenceDir)).isDirectory()).toBeTrue();

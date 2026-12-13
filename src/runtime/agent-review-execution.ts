@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import { closeSync, constants, fsyncSync, lstatSync, openSync, writeFileSync } from "node:fs";
-import { lstat, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { canonicalizeJson, sha256Hex } from "../contracts/canonical.js";
 import type { CommandRunner } from "../github-user/types.js";
@@ -132,8 +132,11 @@ export function createAgentReviewExecutor(options: {
   const originalOwners = new Set<string>();
   ledger.exec(`CREATE TABLE IF NOT EXISTS agent_direct_evidence (
     attempt_id TEXT PRIMARY KEY REFERENCES agent_execution_owners(attempt_id),
-    nonce TEXT NOT NULL
-  ) STRICT;`);
+    nonce TEXT NOT NULL, native_started INTEGER NOT NULL DEFAULT 0,
+    release_identity TEXT
+  ) STRICT;
+  CREATE TRIGGER IF NOT EXISTS direct_native_admission AFTER INSERT ON controller_worktree_executions_v1
+  BEGIN UPDATE agent_direct_evidence SET native_started=1 WHERE attempt_id=NEW.attempt_id AND native_started=0; END;`);
   const discarding = new Set<string>();
   const live = new Map<string, { descriptorDigest: string; agentIncarnation: string; checks: Set<() => boolean> }>();
   const commandOwners = new Map<string, string>();
@@ -177,7 +180,12 @@ export function createAgentReviewExecutor(options: {
     let originalOwner = false;
     ledger.exec("BEGIN IMMEDIATE");
     try {
-      if (ledger.query("SELECT 1 FROM agent_execution_no_start_fences WHERE attempt_id=?").get(descriptor.attemptId))
+      if (
+        ledger.query("SELECT 1 FROM agent_execution_no_start_fences WHERE attempt_id=?").get(descriptor.attemptId) ||
+        ledger
+          .query("SELECT 1 FROM agent_direct_evidence WHERE attempt_id=? AND release_identity IS NOT NULL")
+          .get(descriptor.attemptId)
+      )
         throw new Error("Execution launch admission is closed");
       const owner = ledger
         .query<
@@ -285,38 +293,54 @@ export function createAgentReviewExecutor(options: {
       discarding.add(attemptId);
       try {
         const directory = join(options.runtimeRoot, "evidence", attemptId);
+        let release: { nonce: string; identity: string; quarantine: string; moved: boolean } | undefined;
         if (descriptor.sourceIdentity) {
-          let stat: import("node:fs").Stats;
-          try {
-            stat = await lstat(directory);
-          } catch (error) {
-            if ((error as NodeJS.ErrnoException).code === "ENOENT" && !source) return;
-            throw error;
-          }
           const owner = ledger
             .query<
-              { nonce: string },
+              { nonce: string; release_identity: string | null },
               [string, string, string, string, string]
-            >(`SELECT nonce FROM agent_direct_evidence JOIN agent_execution_owners USING(attempt_id)
+            >(`SELECT nonce,release_identity FROM agent_direct_evidence JOIN agent_execution_owners USING(attempt_id)
           WHERE attempt_id=? AND descriptor_digest=? AND agent_id=? AND environment_id=? AND agent_incarnation=?`)
             .get(attemptId, digest, options.agentId, descriptor.environmentId, descriptor.agentIncarnation);
-          if (!owner || !stat.isDirectory() || stat.isSymbolicLink())
+          const inspect = async (path: string) => {
+            try {
+              const stat = await lstat(path, { bigint: true });
+              if (!stat.isDirectory()) throw new Error("Prepared source cleanup identity mismatch");
+              return `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`;
+            } catch (error) {
+              if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+              throw error;
+            }
+          };
+          const original = await inspect(directory);
+          if (!owner) {
+            if (!original && !source) return;
             throw new Error("Prepared source cleanup identity mismatch");
-          const marker = join(directory, ".direct-owner");
-          const markerStat = await lstat(marker);
-          if (
-            !markerStat.isFile() ||
-            markerStat.nlink !== 1 ||
-            markerStat.size !== owner.nonce.length ||
-            (await readFile(marker, "utf8")) !== owner.nonce
-          )
+          }
+          const quarantine = join(options.runtimeRoot, "evidence", `.discard-${owner.nonce}`);
+          const moved = await inspect(quarantine);
+          if (!original && !moved && !source) return;
+          if (moved && moved !== owner.release_identity) throw new Error("Unowned direct source quarantine");
+          const identity = moved ?? original;
+          if (!identity || (owner.release_identity && identity !== owner.release_identity))
             throw new Error("Prepared source cleanup identity mismatch");
+          release = { nonce: owner.nonce, identity, quarantine, moved: !!moved };
+          if (!moved) {
+            const marker = join(directory, ".direct-owner");
+            const markerStat = await lstat(marker);
+            if (
+              !markerStat.isFile() ||
+              markerStat.nlink !== 1 ||
+              markerStat.size !== owner.nonce.length ||
+              (await readFile(marker, "utf8")) !== owner.nonce
+            )
+              throw new Error("Prepared source cleanup identity mismatch");
+          }
           if (
             !ledger
-              .query(
-                "SELECT 1 FROM controller_worktree_executions_v1 WHERE attempt_id=? AND state IN ('DRAINED','NOT_STARTED') LIMIT 1",
-              )
-              .get(attemptId)
+              .query(`SELECT 1 FROM controller_worktree_executions_v1 WHERE attempt_id=? AND state IN ('DRAINED','NOT_STARTED')
+             UNION ALL SELECT 1 FROM agent_execution_no_start_fences WHERE attempt_id=? LIMIT 1`)
+              .get(attemptId, attemptId)
           )
             throw new Error("Missing supervisor custody proof");
         }
@@ -334,7 +358,18 @@ export function createAgentReviewExecutor(options: {
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
         }
-        await rm(directory, { recursive: true });
+        if (release && !release.moved) {
+          // Keep authorization outside the recursive deletion. A restart can
+          // resume only the exact directory moved to this private quarantine.
+          if (
+            ledger
+              .query("UPDATE agent_direct_evidence SET release_identity=? WHERE attempt_id=? AND nonce=?")
+              .run(release.identity, attemptId, release.nonce).changes !== 1
+          )
+            throw new Error("Lost direct source reservation");
+          await rename(directory, release.quarantine);
+        }
+        await rm(release?.quarantine ?? directory, { recursive: true });
         prepared.delete(attemptId);
         if (descriptor.sourceIdentity)
           ledger.query("DELETE FROM agent_direct_evidence WHERE attempt_id=?").run(attemptId);
@@ -369,7 +404,9 @@ export function createAgentReviewExecutor(options: {
             const nonce = randomUUID();
             const marker = join(directory, ".direct-owner");
             writeFileSync(marker, nonce, { flag: "wx", mode: 0o600, flush: true });
-            ledger.query("INSERT OR REPLACE INTO agent_direct_evidence VALUES (?,?)").run(descriptor.attemptId, nonce);
+            ledger
+              .query("INSERT OR REPLACE INTO agent_direct_evidence(attempt_id,nonce) VALUES (?,?)")
+              .run(descriptor.attemptId, nonce);
           },
           fetch: (gitDir) =>
             fetchReviewSource({
@@ -708,7 +745,13 @@ export function createAgentReviewExecutor(options: {
           owner.agent_id === options.agentId &&
           owner.agent_incarnation === descriptor.agentIncarnation &&
           owner.descriptor_digest === descriptorDigest &&
-          rows.length > 0 &&
+          (rows.length > 0 ||
+            (descriptor.sourceIdentity &&
+              ledger
+                .query(
+                  "SELECT 1 FROM agent_direct_evidence WHERE attempt_id=? AND native_started=0 AND release_identity IS NULL",
+                )
+                .get(descriptor.attemptId))) &&
           rows.every((row) => row.state === "DRAINED" || row.state === "NOT_STARTED");
         if (valid)
           ledger.query("INSERT OR IGNORE INTO agent_execution_no_start_fences VALUES (?)").run(descriptor.attemptId);
