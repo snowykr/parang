@@ -334,6 +334,10 @@ test("droppedLines lists a lost entry also when an older section has the same li
   // The released copy of a line does not stand for a later one.
   const twice = develop.replace("- Same.", "- Released.\n- Released.");
   expect(droppedLines(twice, source, sync, "0.2.0")).toEqual(["- Reworded.", "- Released."]);
+  // develop already has the section after a squash merge by mistake, and something was added to it.
+  expect(droppedLines(sync.replace("- Released.", "- Released.\n- Later."), source, sync, "0.2.0")).toEqual([
+    "- Later.",
+  ]);
 });
 
 test("syncChangelog keeps develop's own edits elsewhere and drops groups that the release emptied", () => {
