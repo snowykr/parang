@@ -4344,6 +4344,33 @@ test("executor elapsed diagnostics use the admission monotonic sample on return 
   }
 });
 
+test("executor elapsed insert skips a contended journal without changing authority busy timeout", async () => {
+  const f = await fixture(async () => ({ result: failedResult, drainProof: { waitpidEchild: true, outputEof: true } }));
+  const d = descriptor();
+  const id = await transfer(f.peer, d);
+  const journal = f.resident["journal"];
+  const db = new Database(join(f.runtimeRoot, "attempts.sqlite"));
+  try {
+    f.peer.send({ version: 1, type: "start", descriptor: d, descriptorDigest: id.descriptorDigest });
+    await f.peer.next("cancel_ack");
+    db.exec("DELETE FROM agent_executor_elapsed;BEGIN IMMEDIATE");
+    const before = performance.now();
+    try {
+      journal.recordExecutorElapsed(d.attemptId, id.descriptorDigest, 1, 2);
+    } catch (error) {
+      expect((error as { code: string }).code).toBe("SQLITE_BUSY");
+    }
+    expect(performance.now() - before).toBeLessThan(500);
+    expect(journal["sqlite"].query("PRAGMA busy_timeout").get()).toEqual({ timeout: 5000 });
+    db.exec("ROLLBACK");
+    journal.recordExecutorElapsed(d.attemptId, id.descriptorDigest, 1, 2);
+    expect(db.query("SELECT entry_elapsed_ms FROM agent_executor_elapsed").get()).toEqual({ entry_elapsed_ms: 1 });
+  } finally {
+    db.close();
+    await f.close();
+  }
+});
+
 test("executor elapsed write failure does not affect result or drain", async () => {
   const f = await fixture(
     async () => ({
@@ -4448,6 +4475,7 @@ test("expiry after commit or just before executor preserves custody without laun
         expect(entry.state).not.toBe("drained");
         expect(entry.drainReceipt).toBeUndefined();
         expect(entry.executionClock).toEqual(journal.executionClock(d.attemptId, id.descriptorDigest)!);
+        expect(journal["sqlite"].query("SELECT * FROM agent_executor_elapsed").all()).toEqual([]);
         expect(launches).toBe(0);
         expect(f.peer.socket.destroyed).toBe(false);
       } finally {

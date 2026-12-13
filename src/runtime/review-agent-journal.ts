@@ -331,13 +331,20 @@ export class ReviewAgentJournal {
   /** Elapsed monotonic diagnostics are independent of execution and drain authority. */
   recordExecutorElapsed(attemptId: string, descriptorDigest: string, entryMs: number, exitMs: number): void {
     if (!Number.isFinite(entryMs) || !Number.isFinite(exitMs) || entryMs < 0 || exitMs < entryMs) return;
-    this.sqlite
-      .query(`INSERT INTO agent_executor_elapsed
+    // This section is synchronous. Never wait behind an authority writer for telemetry.
+    const { timeout } = this.sqlite.query<{ timeout: number }, []>("PRAGMA busy_timeout").get()!;
+    this.sqlite.exec("PRAGMA busy_timeout=0");
+    try {
+      this.sqlite
+        .query(`INSERT INTO agent_executor_elapsed
       SELECT attempt_id, descriptor_digest, ?, ? FROM agent_attempts
       WHERE attempt_id=? AND descriptor_digest=?
         AND EXISTS (SELECT 1 FROM agent_execution_clocks WHERE attempt_id=agent_attempts.attempt_id)
       ON CONFLICT(attempt_id) DO NOTHING`)
-      .run(entryMs, exitMs, attemptId, descriptorDigest);
+        .run(entryMs, exitMs, attemptId, descriptorDigest);
+    } finally {
+      this.sqlite.exec(`PRAGMA busy_timeout=${timeout}`);
+    }
   }
 
   /** Host-local diagnostic only; no authority or result state is changed. */
