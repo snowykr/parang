@@ -464,7 +464,12 @@ export class ComputeSessionManager implements RemoteReviewCompute {
             // A restored admission block must not prevent custody reconciliation.
             session.blocked =
               !discovery &&
-              !this.reservations(session).length &&
+              !allReservations.some(
+                (row) =>
+                  row.environmentId === environment.id &&
+                  this.key(row.environmentId, row.configuration) === key &&
+                  (row.state !== "RELEASED" || this.mayNeedResultReplay(row)),
+              ) &&
               !held.some(
                 (row) => row.environmentId === environment.id && this.key(row.environmentId, row.configuration) === key,
               );
@@ -1287,6 +1292,24 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           this.key(row.environmentId, row.configuration) === session.key &&
           (includeReleased || row.state !== "RELEASED"),
       );
+  }
+  // Physical release does not prove delivery of result_ack. Allow one startup
+  // reconciliation for this transport; the latch still forbids placement and
+  // the normal receipt checks must authenticate any replay before ACK.
+  private mayNeedResultReplay(row: ComputeReservation): boolean {
+    if (!row.descriptorDigest || !row.agentId || !row.agentIncarnation) return false;
+    const receipt =
+      this.options.readAcceptedResult(row.claimToken) ??
+      this.options.readNegativeResult(row.claimToken) ??
+      this.options.readOrphanResult(row.claimToken);
+    return (
+      !!receipt &&
+      receipt.claimToken === row.claimToken &&
+      receipt.environmentId === row.environmentId &&
+      receipt.agentId === row.agentId &&
+      receipt.agentIncarnation === row.agentIncarnation &&
+      receipt.descriptorDigest === row.descriptorDigest
+    );
   }
   private needsDrainInventory(row: ComputeReservation): boolean {
     return (
