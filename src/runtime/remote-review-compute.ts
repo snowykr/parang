@@ -38,8 +38,9 @@ export interface RemoteReviewComputeInput {
   /** Revokes controller-only preparation; ignored once the descriptor fence commits. */
   readonly preparationSignal?: AbortSignal;
   readonly onPreparationStage?: (stage: "descriptor") => void;
-  readonly onPreparationDispatched?: (preparationDeadlineMs: number) => void;
-  readonly onExecutionAdmitted?: (deadlineMs: number) => void;
+  /** Remaining monotonic budgets at handoff, never Unix timestamps. */
+  readonly onPreparationDispatched?: (remainingMs: number) => void;
+  readonly onExecutionAdmitted?: (remainingMs: number) => void;
   readonly onExecutionExpired?: () => void;
 }
 

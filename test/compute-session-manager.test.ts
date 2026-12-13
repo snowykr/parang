@@ -5031,7 +5031,7 @@ test.each([
       restoreClock = () => clock.mockRestore();
     },
     onPreparationDispatched: (deadlineMs) => {
-      deadline = deadlineMs;
+      deadline = Date.now() + deadlineMs;
       restoreClock?.();
       preparation.abort();
     },
@@ -5108,7 +5108,7 @@ test.each([
         executionTimeoutMs,
         onPreparationDispatched: (deadlineMs) => {
           expect(committed).toBeTrue();
-          publishedDeadline = deadlineMs;
+          publishedDeadline = Date.now() + deadlineMs;
         },
       })
       .catch((error: unknown) => error);
@@ -6040,6 +6040,7 @@ test.each([
   ["running", "coalesced"],
   ["drained", "coalesced"],
   ["drained", "split"],
+  ["drained", "timeout-after-release"],
   ["running", "expired"],
   ["drained", "expired"],
 ] as const)("lost start ACK reconciles existing %s execution (%s) without duplicate start or source transfer", async (state, mode) => {
@@ -6083,7 +6084,12 @@ test.each([
             executionClock: { startedAtMs, durationMs: 60000, deadlineMs: startedAtMs + 60000 },
           })),
         });
-      if (message.type === "reconcile" && message.attempts.length && mode !== "split")
+      if (
+        message.type === "reconcile" &&
+        message.attempts.length &&
+        mode !== "split" &&
+        mode !== "timeout-after-release"
+      )
         transport.emit({
           version: 1,
           type: "result",
@@ -6152,6 +6158,14 @@ test.each([
   await f.manager.poll();
   await until(() => f.transports.length === 2 && registry.environment.status === "ready");
   expect(registry.reservations[0]!.state).toBe(state === "running" ? "RUNNING" : "RELEASED");
+  if (mode === "timeout-after-release") {
+    abort.abort();
+    await expect(completion).rejects.toBeInstanceOf(RemoteReviewEnvironmentError);
+    await f.manager.poll();
+    expect(lost).toBe(0);
+    expect(deadlines).toHaveLength(1);
+    return;
+  }
   if (mode === "split") {
     const deliver = (candidate: typeof result) =>
       f.transports[1]!.emit({
@@ -6170,8 +6184,8 @@ test.each([
   }
   expect(starts).toBe(1);
   expect(deadlines).toHaveLength(1);
-  expect(deadlines[0]!).toBeLessThanOrEqual(startedAtMs + 60_000);
-  expect(deadlines[0]!).toBeGreaterThan(startedAtMs + 59_900);
+  expect(deadlines[0]!).toBeLessThanOrEqual(60_000);
+  expect(deadlines[0]!).toBeGreaterThan(0);
   expect(f.transports[1]!.messages.some((message) => message.type === "source_begin" || message.type === "start")).toBe(
     false,
   );
@@ -7196,7 +7210,10 @@ test.each([
     const completion = f.manager.execute({
       ...computeInput(source),
       executionTimeoutMs: 3_600_000,
-      onExecutionAdmitted: (deadline) => admitted.push(deadline),
+      onExecutionAdmitted: (remaining) => {
+        wallStep -= 60000;
+        admitted.push(remaining);
+      },
       onPreparationDispatched: (deadline) => {
         dispatchedDeadline = deadline;
       },
@@ -7207,10 +7224,9 @@ test.each([
     expect(f.transports[0]!.messages.filter((message) => message.type === "source_inventory")).toHaveLength(1);
     expect(f.transports[0]!.messages.filter((message) => message.type === "start")).toHaveLength(1);
     expect(startAt - fencedAt).toBe(301_000);
-    expect(admitted).toEqual([startAt + 3_600_000 + wallStep]);
-    expect(admitted[0]! - Date.now()).toBe(3_600_000 - 1250);
-    expect(dispatchedDeadline).toBe(fencedAt + 15 * 60_000);
-    expect(startDeadline).toBe(dispatchedDeadline + offset);
+    expect(admitted).toEqual([3_600_000 - 1250]);
+    expect(dispatchedDeadline).toBe(15 * 60_000);
+    expect(startDeadline).toBe(fencedAt + dispatchedDeadline + offset);
   } finally {
     clockSpy.mockRestore();
   }

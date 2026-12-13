@@ -2306,7 +2306,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         task.descriptor = committed.descriptor;
         task.digest = committed.descriptorDigest;
         task.dispatchFenced = true;
-        task.input.onPreparationDispatched?.(this.localDeadline(task));
+        task.input.onPreparationDispatched?.(this.remainingMs(task));
       }
       if (!this.hasDispatchAuthority(session, channel, task)) return;
       const identity = { version: 1 as const, attemptId: task.input.attemptId, descriptorDigest: task.digest };
@@ -2489,11 +2489,6 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     if (!task.clockBounds) return deadline - Date.now();
     return deadline - (task.executionClock ? task.clockBounds.max : task.clockBounds.min) - this.monotonicNow();
   }
-  private localDeadline(task: Attempt): number {
-    // Only the callback ABI uses controller Unix time. Never compare a wall
-    // clock sampled after dispatch to the original attachment interval.
-    return Date.now() + this.remainingMs(task);
-  }
   private expireExecution(task: Attempt): void {
     if (task.settled) return;
     task.executionExpired = true;
@@ -2507,7 +2502,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
   private adoptExecutionClock(task: Attempt, clock: ReviewExecutionClock | undefined): void {
     if (!clock || task.executionClock || task.settled) return;
     task.executionClock = clock;
-    task.input.onExecutionAdmitted?.(this.localDeadline(task));
+    task.input.onExecutionAdmitted?.(this.remainingMs(task));
     const pending = task.pendingResult;
     delete task.pendingResult;
     if (pending && !this.stopped && pending.session.channel === pending.channel && !task.settled)
@@ -2605,7 +2600,12 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     { send = true, local = false }: { send?: boolean; local?: boolean } = {},
   ): Promise<void> {
     const reservation = this.options.store.listReservations().find((row) => row.claimToken === attemptId);
-    if (!reservation || reservation.state === "RELEASED") return;
+    if (!reservation) return;
+    if (reservation.state === "RELEASED") {
+      // Physical release may precede a late result or controller timeout.
+      if (local && reservation.descriptorDigest !== null) this.locallyCancelling.add(attemptId);
+      return;
+    }
     const session = this.findSession(reservation.environmentId, attemptId);
     if (reservation.state === "RESERVED") {
       this.options.store.releaseReservation(attemptId, "not_dispatched");

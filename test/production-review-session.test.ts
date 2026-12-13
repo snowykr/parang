@@ -688,7 +688,7 @@ test.each([
           }),
         ).toBeTrue();
         input.onPreparationDispatched?.(
-          Date.now() + (scenario === "stalled_admission" || scenario === "admission_before_cap" ? 25 : 60_000),
+          scenario === "stalled_admission" || scenario === "admission_before_cap" ? 25 : 60_000,
         );
         if (scenario === "stalled_admission") {
           await new Promise<void>((resolve) => input.signal.addEventListener("abort", () => resolve(), { once: true }));
@@ -709,19 +709,19 @@ test.each([
           return { kind: "pr_checkout_rejected", reason: "Late negative result" };
         }
         if (scenario === "expired_admission") {
-          input.onExecutionAdmitted?.(Date.now());
+          input.onExecutionAdmitted?.(0);
           expect(input.signal.aborted).toBeTrue();
           return { kind: "analysis_completed", stdout, result, delivery };
         }
-        input.onExecutionAdmitted?.(executionDeadline);
+        input.onExecutionAdmitted?.(executionTimeoutMs);
         if (scenario === "admission_before_cap") {
           await Bun.sleep(75);
           expect(input.signal.aborted).toBeFalse();
           return { kind: "analysis_process_failed", reason: "GJC exited 1" };
         }
         if (scenario === "deadline") {
-          input.onExecutionAdmitted?.(Date.now() - 1);
-          input.onExecutionAdmitted?.(executionDeadline + 5_000);
+          input.onExecutionAdmitted?.(-1);
+          input.onExecutionAdmitted?.(executionTimeoutMs + 5_000);
           await Bun.sleep(25);
           expect(input.signal.aborted).toBeFalse();
         }
