@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, expect, setSystemTime, spyOn, test } from "bun:test";
-import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -399,7 +399,7 @@ function controllerCallbacks(repositories: Repositories): Partial<ComputeSession
     hasLiveClaim: (job, token) => repositories.hasLiveReviewClaim(job, token),
     hasCurrentClaim: (job, token) => repositories.hasCurrentReviewClaim(job, token),
     cancelUnrestoredAttempt: (job, token) => repositories.cancelUnrestoredComputeAttempt(job, token),
-    convergeRemoteReviewDrain: (proof) => repositories.convergeRemoteReviewDrain(proof),
+    convergeRemoteReviewDrain: (proof, phase) => repositories.convergeRemoteReviewDrain(proof, phase),
     heartbeat: (job, token, evidence) => repositories.heartbeatRemoteReviewJob(job, token, evidence),
     readAcceptedResult: (token) => repositories.readAcceptedComputeResult(token),
     readNegativeResult: (token) => repositories.readNegativeComputeResult(token),
@@ -2823,6 +2823,141 @@ test.skipIf(process.platform !== "linux").each([
       backend.close();
       lock();
       database.close();
+    }
+  },
+);
+
+test.skipIf(process.platform !== "linux")(
+  "a source fetch that ran and failed requeues the live review as infrastructure, with its first failure kept",
+  async () => {
+    const { acquireNativeFileLock } = await import("../src/runtime/native-child-process.js");
+    const { createAgentReviewExecutor } = await import("../src/runtime/agent-review-execution.js");
+    const root = await mkdtemp(join(tmpdir(), "parang-fetch-failure-"));
+    roots.push(root);
+    const bin = join(root, "bin");
+    await mkdir(bin);
+    await writeFile(join(bin, "gh"), `#!/bin/sh\necho run >> '${join(root, "gh-runs")}'\nexit 1\n`, { mode: 0o700 });
+    const inheritedPath = process.env.PATH;
+    process.env.PATH = `${bin}:/usr/bin:/bin`;
+    const capabilities = [...COMPUTE_REQUIRED_CAPABILITIES, "admission-fence-v1"];
+    let executions = 0;
+    const resident = new ResidentReviewAgent({
+      runtimeRoot: join(root, "agent"),
+      environmentId: "remote",
+      agentId: "agent",
+      agentIncarnation: "incarnation",
+      runtimeVersion: hello.runtimeVersion,
+      sdkVersion: hello.sdkVersion,
+      policyDigest,
+      runtimeDigest: computeRuntimeDigest(hello.runtimeVersion, hello.sdkVersion),
+      presets: ["review-luna"],
+      capabilities,
+      laneLimit: 3,
+      execute: async () => {
+        throw new Error("replaced below");
+      },
+    });
+    await resident.listen();
+    const lock = await acquireNativeFileLock(join(root, "native.lock"), 0);
+    const backend = createAgentReviewExecutor({
+      runtimeRoot: resident.options.runtimeRoot,
+      agentId: "agent",
+      agentDir: join(root, "provider"),
+      lockFd: lock.fd,
+      approvedSourceHost: "github.com",
+      environment: { PATH: process.env.PATH, HOME: root },
+    });
+    Object.assign(resident.options, backend, {
+      execute: async () => {
+        executions++;
+        throw new Error("Must not execute");
+      },
+    });
+    const socket = connect(resident.socketPath);
+    socket.on("error", () => {});
+    const decoder = new ReviewAgentFrameDecoder();
+    let transport: TransportFixture | undefined;
+    socket.on("data", (bytes) => {
+      for (const message of decoder.push(typeof bytes === "string" ? Buffer.from(bytes) : bytes))
+        if (message.type !== "hello" && transport && !transport.ended) transport.emit(message);
+    });
+    const database = new ParangDatabase(":memory:");
+    const repositories = seedControllerAttempt(database, descriptorDigest, false);
+    database.sqlite.exec(`UPDATE compute_environment_reservations SET state='RESERVED',descriptor_digest=NULL,
+      configuration_json=json_set(configuration_json,'$.effectiveExecutionMode','native')`);
+    const reviewConfigId = "c".repeat(64);
+    database.sqlite
+      .query("UPDATE repositories SET review_config_id=?,policy_digest=? WHERE id='repo'")
+      .run(reviewConfigId, policyDigest);
+    const ciId = repositories.recordCiSnapshot("repo", 1, "1".repeat(40), "PASSED", undefined, false, undefined, {
+      reviewConfigId,
+      policyDigest,
+    });
+    const { fingerprint } = database.sqlite
+      .query<{ fingerprint: string }, [string]>(
+        "SELECT authorization_fingerprint AS fingerprint FROM ci_snapshots WHERE id=?",
+      )
+      .get(ciId)!;
+    database.sqlite
+      .query(
+        "UPDATE review_jobs SET review_config_id=?,policy_digest=?,ci_fingerprint=?,ci_snapshot_id=? WHERE id='job'",
+      )
+      .run(reviewConfigId, policyDigest, fingerprint, ciId);
+    database.sqlite.query("UPDATE review_runs SET ci_fingerprint=? WHERE id='attempt'").run(fingerprint);
+    const controller = fixture({
+      hello: { ...hello, capabilities },
+      options: controllerCallbacks(repositories),
+      onMessage: (message, connection) => {
+        transport = connection;
+        socket.write(encodeReviewAgentFrame(message));
+      },
+    });
+    try {
+      await controller.manager.poll();
+      await until(() => repositories.computeEnvironments.get("remote")?.status === "ready");
+      const completion = controller.manager.execute(
+        computeInput({
+          attemptId: "attempt",
+          generationId: "generation",
+          gitDir: "/not-used",
+          graph: { headSha: "1".repeat(40), baseSha: "2".repeat(40), mergeBaseSha: "1".repeat(40) },
+        }),
+      );
+      void completion.catch(() => {});
+      const job = () =>
+        database.sqlite
+          .query<{ state: string; completion_code: string | null; retry_not_before: string | null }, []>(
+            "SELECT state,completion_code,retry_not_before FROM review_jobs WHERE id='job'",
+          )
+          .get()!;
+      for (let index = 0; index < 100 && job().state === "RUNNING"; index++) {
+        await controller.manager.poll();
+        await Bun.sleep(20);
+      }
+      expect(job()).toMatchObject({ state: "QUEUED", retry_not_before: expect.any(String) });
+      await expect(completion).rejects.toThrow("drained without a result");
+      expect((await readFile(join(root, "gh-runs"), "utf8")).trim()).toBe("run");
+      expect(executions).toBe(0);
+      expect(database.sqlite.query("SELECT * FROM remote_prestart_admission_receipts").all()).toHaveLength(1);
+      expect(database.sqlite.query("SELECT stage,reason FROM remote_attempt_first_failures").all()).toEqual([
+        { stage: "direct_prepare", reason: "remote_no_result" },
+      ]);
+      expect(database.sqlite.query("SELECT evidence FROM compute_reservation_drains").all()).toEqual([
+        { evidence: "supervisor_drained" },
+      ]);
+      // The lane is free, but the retry waits out its infrastructure backoff.
+      expect(repositories.computeEnvironments.listReservations("remote")[0]?.state).toBe("RELEASED");
+      expect(repositories.claimNextReviewJob()).toBeNull();
+      expect(controller.transports).toHaveLength(1);
+    } finally {
+      await controller.manager.stop();
+      socket.destroy();
+      await resident.close();
+      backend.close();
+      lock();
+      database.close();
+      if (inheritedPath === undefined) delete process.env.PATH;
+      else process.env.PATH = inheritedPath;
     }
   },
 );
