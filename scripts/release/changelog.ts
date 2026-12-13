@@ -35,8 +35,14 @@ export function changelogSection(changelog: string, name: string): string | unde
   return section === undefined ? undefined : trimBlankLines(section.body).join("\n");
 }
 
-/** Empties `[Unreleased]` and puts `notes` under a dated `[version]` section below it. */
-export function releaseChangelog(changelog: string, version: string, date: string, notes: string): string {
+/** Puts `notes` under a dated `[version]` section and leaves `unreleased` above it. */
+export function releaseChangelog(
+  changelog: string,
+  version: string,
+  date: string,
+  notes: string,
+  remaining = "",
+): string {
   const lines = changelog.split("\n");
   if (findSection(lines, version) !== undefined) throw new Refusal(`CHANGELOG.md already has a [${version}] section`);
   const unreleased = findSection(lines, "Unreleased");
@@ -45,12 +51,61 @@ export function releaseChangelog(changelog: string, version: string, date: strin
     ...lines.slice(0, unreleased.start),
     "## [Unreleased]",
     "",
+    ...(remaining === "" ? [] : [remaining, ""]),
     `## [${version}] - ${date}`,
     "",
     ...trimBlankLines(notes.split("\n")),
     "",
     ...lines.slice(unreleased.end),
   ].join("\n");
+}
+
+/** Drops `###` headings without entries and repeated blank lines. */
+function withoutEmptyGroups(lines: readonly string[]): string {
+  const groups: string[][] = [[]];
+  for (const line of lines) {
+    if (/^###\s/.test(line)) groups.push([]);
+    groups.at(-1)!.push(line);
+  }
+  return groups
+    .map((group) =>
+      trimBlankLines(group)
+        .join("\n")
+        .replace(/\n{3,}/g, "\n\n"),
+    )
+    .filter(hasEntries)
+    .join("\n\n");
+}
+
+/**
+ * develop's changelog after a release: the published section is added, and of `[Unreleased]` only what
+ * was written after the release's source stays. Refused when a released entry was changed since.
+ */
+export function syncChangelog(input: {
+  readonly develop: string;
+  readonly source: string;
+  readonly version: string;
+  readonly date: string;
+  readonly notes: string;
+}): string {
+  const { develop, source, version, date, notes } = input;
+  const present = changelogSection(develop, version);
+  if (present === notes) return develop;
+  if (present !== undefined) throw new Refusal(`develop's CHANGELOG.md has another [${version}] section`);
+  const released = (changelogSection(source, "Unreleased") ?? "").split("\n").filter((line) => hasEntries(line));
+  const unreleased = changelogSection(develop, "Unreleased");
+  if (unreleased === undefined) throw new Refusal("develop's CHANGELOG.md has no ## [Unreleased] section");
+  let next = 0;
+  const later = unreleased.split("\n").filter((line) => {
+    if (next === released.length || line !== released[next]) return true;
+    next += 1;
+    return false;
+  });
+  if (next < released.length)
+    throw new Refusal(
+      `develop changed an [Unreleased] entry that ${version} released: ${JSON.stringify(released[next])}; resolve CHANGELOG.md by hand`,
+    );
+  return releaseChangelog(develop, version, date, notes, withoutEmptyGroups(later));
 }
 
 /** Replaces only the version value, so package.json keeps its formatting. */

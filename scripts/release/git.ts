@@ -166,6 +166,17 @@ export class Git {
     }
   }
 
+  changedPaths(from: string, to: string): string[] {
+    return this.text(["diff-tree", "-r", "-z", "--no-renames", "--name-only", from, to]).split("\0").filter(Boolean);
+  }
+
+  /** The tree of git's own three-way merge; a conflicting file holds its conflict markers. */
+  mergeTree(base: string, ours: string, theirs: string): string {
+    const result = this.try(["merge-tree", "--write-tree", `--merge-base=${base}`, ours, theirs]);
+    if (result.code > 1) throw new Refusal(`git merge-tree failed: ${result.stderr.trim()}`);
+    return result.stdout.split("\n", 1)[0]!;
+  }
+
   commitTree(tree: string, parents: readonly string[], message: string): string {
     return this.text(["commit-tree", tree, ...parents.flatMap((parent) => ["-p", parent]), "-F", "-"], {
       input: `${message}\n`,

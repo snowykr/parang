@@ -7,10 +7,12 @@
 //   bun scripts/release.ts publish <X.Y.Z> [--dry-run]
 //   bun scripts/release.ts publish-release <X.Y.Z> [--dry-run]   (the Release workflow)
 //   bun scripts/release.ts issues <X.Y.Z> [--dry-run]            (the Release issues workflow)
+//   bun scripts/release.ts backmerge <X.Y.Z> [--apply <commit>] [--dry-run]
 //
 // Exit codes: 0 done, 1 refused (nothing changed), 2 usage, 3 failed partway
 // (the message says what was done and how to finish), 4 git or GitHub unreadable.
 
+import { backmerge } from "./release/backmerge.js";
 import { PartialFailure, Refusal, Unavailable, UsageError } from "./release/errors.js";
 import { reconcileIssues } from "./release/issues.js";
 import { semverPattern } from "./release/manifest.js";
@@ -37,6 +39,10 @@ const usage = `Usage:
       What the Release issues workflow runs: comment on the issues the release resolves once it is
       on main, and comment again and close them once its GitHub release is public. Outside the
       workflow only --dry-run works; it prints every target and the exact text.
+  bun scripts/release.ts backmerge <X.Y.Z> [--apply <commit>] [--dry-run]
+      After publication: make or update the branch backmerge/X.Y.Z, a merge of the released commit
+      into the current develop that changes only the release metadata, and open a pull request for
+      its review and CI. --apply moves develop to exactly that commit; nothing else does.
 
 --dry-run checks everything, prints what would happen and writes nothing.
 
@@ -90,12 +96,21 @@ function issuesCommand(input: readonly string[]): void {
   else reconcileIssues({ target: { commit }, dryRun });
 }
 
+function backmergeCommand(input: readonly string[]): void {
+  const args = [...input];
+  const dryRun = takeFlag(args, "--dry-run");
+  const apply = takeOption(args, "--apply");
+  if (apply !== undefined && !/^[0-9a-f]{40}$/.test(apply)) throw new UsageError("--apply takes a full commit SHA");
+  backmerge({ version: takeVersion("backmerge", args), dryRun, apply });
+}
+
 const commands: Record<string, (args: readonly string[]) => void> = {
   prepare: prepareCommand,
   promote: versionCommand("promote", promote),
   publish: versionCommand("publish", publish),
   "publish-release": versionCommand("publish-release", publishRelease),
   issues: issuesCommand,
+  backmerge: backmergeCommand,
 };
 
 function main(argv: readonly string[]): number {

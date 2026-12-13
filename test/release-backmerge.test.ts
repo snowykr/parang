@@ -1,0 +1,294 @@
+import { afterAll, expect, test } from "bun:test";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { syncChangelog } from "../scripts/release/changelog.js";
+import { ReleaseRepository, type Result } from "./fixtures/release-repository.js";
+
+const scratch = mkdtempSync(join(tmpdir(), "parang-backmerge-"));
+afterAll(() => rmSync(scratch, { recursive: true, force: true }));
+const timeout = 90_000;
+
+let repositories = 0;
+
+/** 0.2.0 is published from one pull request; `later` lands on develop before the sync. */
+function create(later?: (r: ReleaseRepository) => void) {
+  const r = new ReleaseRepository(join(scratch, `r${++repositories}`));
+  r.land("feat: one", "Text.", () =>
+    r.write({
+      "src/one.ts": "1\n",
+      "CHANGELOG.md": changelog(r).replace("## [Unreleased]\n", "## [Unreleased]\n\n### Added\n\n- One.\n"),
+    }),
+  );
+  const { commit } = r.ship("0.2.0");
+  later?.(r);
+  r.publish("0.2.0");
+  return { r, commit };
+}
+
+const changelog = (r: ReleaseRepository) => readFileSync(join(r.clone, "CHANGELOG.md"), "utf8");
+const develop = (r: ReleaseRepository) => r.remote("rev-parse", "develop");
+const branch = (r: ReleaseRepository) => r.remote("rev-parse", "backmerge/0.2.0");
+const contains = (r: ReleaseRepository, ancestor: string, commit: string) =>
+  r.remote("merge-base", ancestor, commit) === r.remote("rev-parse", ancestor);
+
+function ok(result: Result): Result {
+  expect(result.stderr).toBe("");
+  expect(result.code).toBe(0);
+  return result;
+}
+
+function refused(result: Result, message: string): void {
+  expect(result.stderr).toContain(message);
+  expect(result.stderr).toStartWith("release: refused: ");
+  expect(result.code).toBe(1);
+}
+
+function pullOf(r: ReleaseRepository) {
+  return r.state().pulls.filter((pull) => pull.headRef === "backmerge/0.2.0");
+}
+
+const laterWork = (r: ReleaseRepository) => {
+  r.land("feat: later", "Text.", () => {
+    r.write({
+      // The release contains this file too: a merge from the previous release would conflict here.
+      "src/one.ts": "1 and more\n",
+      "src/later.ts": "2\n",
+      "CHANGELOG.md": changelog(r).replace("- One.\n", "- One.\n- Two.\n\n### Fixed\n\n- Three.\n"),
+    });
+  });
+};
+
+test(
+  "without later work the sync is the released tree, tested on main, and the next release starts after it",
+  () => {
+    const { r, commit } = create();
+    const before = develop(r);
+    const idle = r.snapshot();
+    expect(ok(r.release("backmerge", "0.2.0", "--dry-run")).stdout).toContain("(the released tree)");
+    expect(r.snapshot()).toBe(idle);
+    refused(r.release("prepare", "0.3.0"), "develop does not contain v0.2.0; run backmerge 0.2.0 first");
+
+    ok(r.release("backmerge", "0.2.0"));
+    const sync = branch(r);
+    expect(develop(r)).toBe(before);
+    expect(r.remote("show", "-s", "--format=%P", sync)).toBe(`${before} ${commit}`);
+    expect(r.remote("rev-parse", `${sync}^{tree}`)).toBe(r.remote("rev-parse", `${commit}^{tree}`));
+    const prepared = r.snapshot();
+    expect(ok(r.release("backmerge", "0.2.0", "--apply", sync, "--dry-run")).stdout).toContain("would fast-forward");
+    expect(r.snapshot()).toBe(prepared);
+    ok(r.release("backmerge", "0.2.0", "--apply", sync));
+    expect(develop(r)).toBe(sync);
+    const done = r.snapshot();
+    for (const extra of [[], ["--apply", sync]])
+      expect(ok(r.release("backmerge", "0.2.0", ...extra)).stdout).toContain("already contains v0.2.0");
+    expect(r.snapshot()).toBe(done);
+
+    r.local("fetch", "-q", "origin");
+    r.local("checkout", "-q", "develop");
+    r.local("merge", "-q", "--ff-only", "origin/develop");
+    const next = r.land("feat: next", "Text.", () => r.write({ "src/next.ts": "\n" }));
+    r.ship("0.3.0");
+    const manifest = JSON.parse(r.remote("show", "main:releases/0.3.0.json"));
+    expect(manifest.pullRequests.map((pull: { number: number }) => pull.number)).toEqual([next.number]);
+    expect(manifest.reviewedCommits).toEqual([]);
+  },
+  timeout,
+);
+
+test(
+  "later work survives: only release metadata changes, and later changelog entries stay unreleased",
+  () => {
+    const { r, commit } = create(laterWork);
+    const before = develop(r);
+    ok(r.release("backmerge", "0.2.0"));
+    const sync = branch(r);
+    expect(r.remote("diff", "--name-only", before, sync).split("\n")).toEqual([
+      "CHANGELOG.md",
+      "package.json",
+      "releases/0.2.0.json",
+    ]);
+    expect(r.remote("show", `${sync}:CHANGELOG.md`)).toContain(
+      "## [Unreleased]\n\n### Added\n\n- Two.\n\n### Fixed\n\n- Three.\n\n## [0.2.0] - ",
+    );
+    expect(r.remote("show", `${sync}:CHANGELOG.md`)).toContain("### Fixed\n\n- Fixed in 0.2.0.\n\n## [0.1.0]");
+
+    // This tree was never tested, so main's CI does not count for it.
+    const [pull] = pullOf(r);
+    expect(pull).toMatchObject({ base: "develop", headSha: sync });
+    expect(pull!.body).toContain("Do not merge this with the button");
+    refused(r.release("backmerge", "0.2.0", "--apply", sync), "Check pending, Test pending");
+    r.update((state) => {
+      state.runs.push(r.ciRun(sync, "pull_request", "backmerge/0.2.0", "failure"));
+    });
+    refused(r.release("backmerge", "0.2.0", "--apply", sync), "Check failed");
+    r.passGates(pull!.number, { verdict: "REQUEST_CHANGES" });
+    refused(r.release("backmerge", "0.2.0", "--apply", sync), "Parang review action_required");
+    r.passGates(pull!.number);
+    refused(r.release("backmerge", "0.2.0", "--apply", before), `not at the approved ${before}`);
+    ok(r.release("backmerge", "0.2.0", "--apply", sync));
+    expect(develop(r)).toBe(sync);
+    expect(contains(r, commit, "develop") && contains(r, before, "develop")).toBe(true);
+    expect(pullOf(r)).toHaveLength(1);
+  },
+  timeout,
+);
+
+test(
+  "when develop moves, the approval is void and the branch is updated without a forced push",
+  () => {
+    const { r, commit } = create(laterWork);
+    ok(r.release("backmerge", "0.2.0"));
+    const first = branch(r);
+    r.passGates(pullOf(r)[0]!.number);
+    r.land("feat: meanwhile", "Text.", () => r.write({ "src/meanwhile.ts": "\n" }));
+    const moved = develop(r);
+    refused(r.release("backmerge", "0.2.0", "--apply", first), `develop moved to ${moved}`);
+    expect(develop(r)).toBe(moved);
+
+    r.update((state) => {
+      // GitHub moves the pull request's head with its branch.
+      state.pulls.at(-1)!.headSha = first;
+    });
+    r.remote("config", "receive.denyNonFastForwards", "true");
+    ok(r.release("backmerge", "0.2.0"));
+    const second = branch(r);
+    expect(r.remote("show", "-s", "--format=%P", second)).toBe(`${moved} ${first}`);
+    expect(r.remote("diff", "--name-only", moved, second).split("\n")).toHaveLength(3);
+    refused(r.release("backmerge", "0.2.0", "--apply", second), "Check pending");
+    r.update((state) => {
+      state.pulls.find((pull) => pull.headRef === "backmerge/0.2.0")!.headSha = second;
+    });
+    r.passGates(pullOf(r)[0]!.number);
+    ok(r.release("backmerge", "0.2.0", "--apply", second));
+    expect(contains(r, commit, "develop") && contains(r, moved, "develop")).toBe(true);
+
+    // The updated sync is still no work of its own for the next release.
+    r.local("fetch", "-q", "origin");
+    r.local("checkout", "-q", "-B", "develop", "origin/develop");
+    const listed = ok(r.release("prepare", "0.3.0", "--dry-run")).stdout;
+    expect(listed).toContain("feat: meanwhile");
+    expect(listed).not.toContain("Commits to review one by one");
+  },
+  timeout,
+);
+
+test(
+  "a squash merge of the sync leaves the ancestry missing, and the sync can still be completed",
+  () => {
+    const { r, commit } = create();
+    ok(r.release("backmerge", "0.2.0"));
+    const squash = r.remote("commit-tree", `${commit}^{tree}`, "-p", "develop", "-m", "chore: sync main after 0.2.0");
+    r.remote("update-ref", "refs/heads/develop", squash);
+    expect(r.remote("rev-parse", "develop^{tree}")).toBe(r.remote("rev-parse", `${commit}^{tree}`));
+    refused(r.release("prepare", "0.3.0"), "develop does not contain v0.2.0");
+    ok(r.release("backmerge", "0.2.0"));
+    ok(r.release("backmerge", "0.2.0", "--apply", branch(r)));
+    expect(contains(r, commit, "develop") && contains(r, squash, "develop")).toBe(true);
+    expect(r.remote("rev-parse", "develop^{tree}")).toBe(r.remote("rev-parse", `${commit}^{tree}`));
+  },
+  timeout,
+);
+
+test(
+  "conflicts and foreign branches stop the sync, and a resolution by hand is accepted when it touches metadata only",
+  () => {
+    const { r, commit } = create((r) =>
+      r.land("docs: reword", "Text.", () =>
+        r.write({ "CHANGELOG.md": changelog(r).replace("- One.", "- One, reworded.") }),
+      ),
+    );
+    refused(r.release("backmerge", "0.2.0"), 'develop changed an [Unreleased] entry that 0.2.0 released: "- One."');
+    expect(r.remote("for-each-ref", "refs/heads/backmerge")).toBe("");
+
+    r.local("fetch", "-q", "origin", "main");
+    const push = (files: Record<string, string>) => {
+      r.local("checkout", "-q", "--detach", "develop");
+      r.write(files);
+      r.local("add", "-A");
+      const merged = r.local("commit-tree", r.local("write-tree"), "-p", "develop", "-p", commit, "-m", "By hand");
+      r.local("reset", "-q", "--hard");
+      r.local("checkout", "-q", "develop");
+      r.local("push", "-q", "-f", "origin", `${merged}:refs/heads/backmerge/0.2.0`);
+      return merged;
+    };
+    const resolved = {
+      "package.json": `${r.remote("show", `${commit}:package.json`)}\n`,
+      "releases/0.2.0.json": `${r.remote("show", `${commit}:releases/0.2.0.json`)}\n`,
+      "CHANGELOG.md": `${r.remote("show", `${commit}:CHANGELOG.md`)}\n`,
+    };
+    for (const [files, problem] of [
+      [{ ...resolved, "src/one.ts": "lost\n" }, "changes more than the release metadata: src/one.ts"],
+      [{ ...resolved, "CHANGELOG.md": changelog(r) }, "does not have the released CHANGELOG section"],
+      [{ ...resolved, "releases/0.2.0.json": "{}\n" }, "does not have the released releases/0.2.0.json"],
+      [{ ...resolved, "package.json": resolved["package.json"].replace("0.2.0", "0.1.0") }, "more of package.json"],
+    ] as const) {
+      const foreign = push(files);
+      refused(r.release("backmerge", "0.2.0"), problem);
+      refused(r.release("backmerge", "0.2.0", "--apply", foreign), problem);
+      expect(branch(r)).toBe(foreign);
+    }
+    const merged = push(resolved);
+    ok(r.release("backmerge", "0.2.0"));
+    r.passGates(pullOf(r)[0]!.number);
+    ok(r.release("backmerge", "0.2.0", "--apply", merged));
+    expect(develop(r)).toBe(merged);
+  },
+  timeout,
+);
+
+test(
+  "only a published release is synced, the workflow only pushes the branch, and a refused or lost push is read back",
+  () => {
+    const r = new ReleaseRepository(join(scratch, `r${++repositories}`));
+    r.land("feat: one", "Text.", () => r.write({ "src/one.ts": "1\n" }));
+    r.ship("0.2.0");
+    ok(r.release("publish", "0.2.0"));
+    refused(r.release("backmerge", "0.2.0"), "0.2.0 is not published yet");
+    ok(r.workflow("publish-release", "0.2.0"));
+    const before = develop(r);
+    expect(ok(r.workflow("backmerge", "0.2.0")).stdout).toContain("with your own login to open its pull request");
+    expect(pullOf(r)).toEqual([]);
+    const sync = branch(r);
+    ok(r.release("backmerge", "0.2.0"));
+    expect(branch(r)).toBe(sync);
+    expect(pullOf(r)).toHaveLength(1);
+
+    const hook = join(r.origin, "hooks", "update");
+    const install = (body: string) => {
+      writeFileSync(hook, `#!/bin/sh\n${body}\n`);
+      chmodSync(hook, 0o755);
+    };
+    install('echo "GH013: Repository rule violations found" >&2; exit 1');
+    refused(r.release("backmerge", "0.2.0", "--apply", sync), "The rules of develop do not allow this push");
+    expect(develop(r)).toBe(before);
+    expect(r.state().releases.some((release) => release.tag === "v0.2.0")).toBe(true);
+    // The update arrives although git reports a failure.
+    install(`git update-ref "$1" "$3"; exit 1`);
+    ok(r.release("backmerge", "0.2.0", "--apply", sync));
+    expect(develop(r)).toBe(sync);
+  },
+  timeout,
+);
+
+test("syncChangelog keeps develop's own edits elsewhere and drops groups that the release emptied", () => {
+  const text = (unreleased: string, older = "Old.") =>
+    `# Changelog\n\n## [Unreleased]\n${unreleased}\n## [0.1.0] - 2026-10-13\n\n${older}\n`;
+  const input = { version: "0.2.0", date: "2026-12-13", notes: "Notes." };
+  const released = (unreleased: string, older = "Old.") =>
+    text(`${unreleased}\n## [0.2.0] - 2026-12-13\n\nNotes.\n`, older);
+  const source = text("\n### Added\n\n- A\n  wrapped\n\n### Fixed\n\n- B\n");
+  expect(syncChangelog({ ...input, source, develop: source })).toBe(released(""));
+  expect(
+    syncChangelog({
+      ...input,
+      source,
+      develop: text("\n### Added\n\n- New\n- A\n  wrapped\n\n### Fixed\n\n- B\n\n### Removed\n\n- C\n", "Typo fixed."),
+    }),
+  ).toBe(released("\n### Added\n\n- New\n\n### Removed\n\n- C\n", "Typo fixed."));
+  expect(syncChangelog({ ...input, source: text(""), develop: text("\n- Only later\n") })).toBe(
+    released("\n- Only later\n"),
+  );
+  expect(syncChangelog({ ...input, source, develop: released("\n- Later\n") })).toBe(released("\n- Later\n"));
+  expect(() => syncChangelog({ ...input, source, develop: text("\n### Added\n\n- A\n") })).toThrow('"  wrapped"');
+});
