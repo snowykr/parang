@@ -138,7 +138,7 @@ async function identity(root: string): Promise<string> {
   }
 }
 async function prepare(roots: AgentRoots & { temporaryRoot: string }, lockFd: number) {
-  const { loadConfigFile } = await import("../config/load.js");
+  const { configuredGitHubHost, loadConfigFile } = await import("../config/load.js");
   const { validateConfiguredGjcPreset } = await import("../runtime/gjc-profiles.js");
   const { buildGjcReviewSandbox } = await import("../runtime/gjc-review-sandbox.js");
   const { acquireReviewAuthBroker } = await import("../runtime/review-auth-broker.js");
@@ -223,7 +223,7 @@ async function prepare(roots: AgentRoots & { temporaryRoot: string }, lockFd: nu
   } finally {
     if (safeToCleanup) await rm(probe, { recursive: true, force: true });
   }
-  return { environmentId, agentDir, preset };
+  return { environmentId, agentDir, preset, approvedSourceHost: configuredGitHubHost(config) ?? "github.com" };
 }
 export async function runReviewAgent(args: readonly string[]): Promise<number> {
   const parsed = parseReviewAgentArguments(args);
@@ -387,6 +387,7 @@ export async function runReviewAgent(args: readonly string[]): Promise<number> {
       workspaceRoot,
       cacheRoot,
       agentDir: settings.agentDir,
+      approvedSourceHost: settings.approvedSourceHost,
       lockFd: release.fd,
     });
     await recordReviewAgentRootManifest(roots);

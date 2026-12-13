@@ -6,7 +6,11 @@ import { join } from "node:path";
 import { canonicalizeJson, sha256Hex } from "../contracts/canonical.js";
 import type { CommandRunner } from "../github-user/types.js";
 import { nativeAnalysisDigest, parseNativeReviewAnalysis, ReviewResultError } from "../review/analysis.js";
-import { acceptComputeSourceBundle, readComputeSourceInventory } from "./compute-source-cache.js";
+import {
+  acceptComputeSourceBundle,
+  prepareDirectComputeSource,
+  readComputeSourceInventory,
+} from "./compute-source-cache.js";
 import { CheckoutPolicyBlockedError, GjcReviewSessionExitError, runGjcReviewSession } from "./gjc-review-session.js";
 import {
   CommandExecutionError,
@@ -33,6 +37,8 @@ import {
 import { createReviewDiagnosticStore } from "./review-diagnostic-store.js";
 import { acceptReviewObjectBundle, linkReviewObjectFiles } from "./review-object-transfer.js";
 
+import { fetchReviewSource } from "./review-source-fetch.js";
+
 export interface AgentReviewExecutionInput {
   readonly descriptor: ReviewAttemptDescriptor;
   readonly bundlePath: string;
@@ -55,10 +61,12 @@ export function createAgentReviewExecutor(options: {
   workspaceRoot?: string;
   cacheRoot?: string;
   agentDir: string;
+  approvedSourceHost?: string;
   lockFd: number;
   environment?: Readonly<Record<string, string | undefined>>;
 }): {
   execute: AgentReviewExecutor;
+  prepareDirectSource(descriptor: ReviewAttemptDescriptor, signal: AbortSignal): Promise<void>;
   discardPreparedSource(descriptor: ReviewAttemptDescriptor): Promise<void>;
   sourceInventory(descriptor: ReviewAttemptDescriptor, signal: AbortSignal): Promise<readonly string[]>;
   prepareSource(descriptor: ReviewAttemptDescriptor, bundlePath: string, signal: AbortSignal): Promise<void>;
@@ -283,7 +291,48 @@ export function createAgentReviewExecutor(options: {
       await rm(join(options.runtimeRoot, "evidence", descriptor.attemptId), { recursive: true });
       prepared.delete(descriptor.attemptId);
     },
+    prepareDirectSource: async (descriptor, signal) => {
+      signal.throwIfAborted();
+      const descriptorDigest = reviewAttemptDescriptorDigest(descriptor);
+      const identity = descriptor.sourceIdentity;
+      const approvedHost = options.approvedSourceHost;
+      const home = environment.HOME;
+      if (!identity || !approvedHost || identity.host !== approvedHost || !home?.startsWith("/"))
+        throw new Error("Direct review source is not configured for this host");
+      const { runner, git } = context(descriptor, signal);
+      try {
+        const existing = prepared.get(descriptor.attemptId);
+        if (existing) {
+          if (existing.descriptorDigest !== descriptorDigest) throw new Error("Conflicting prepared source");
+          return;
+        }
+        const evidence = await prepareDirectComputeSource({
+          ...sourceCache,
+          identity,
+          approvedHost,
+          git,
+          signal,
+          attemptId: descriptor.attemptId,
+          evidenceRoot: join(options.runtimeRoot, "evidence"),
+          fetch: (gitDir) =>
+            fetchReviewSource({
+              identity,
+              approvedHost,
+              gitDir,
+              runner,
+              git,
+              signal,
+              home,
+              path: environment.PATH ?? "/usr/bin:/bin",
+            }),
+        });
+        prepared.set(descriptor.attemptId, { descriptorDigest, evidence });
+      } finally {
+        live.delete(descriptor.attemptId);
+      }
+    },
     sourceInventory: async (descriptor, signal) => {
+      if (descriptor.sourceIdentity) throw new Error("Direct source cannot use bundle inventory");
       const { git } = context(descriptor, signal);
       try {
         return await readComputeSourceInventory({
@@ -297,6 +346,7 @@ export function createAgentReviewExecutor(options: {
       }
     },
     prepareSource: async (descriptor, bundlePath, signal) => {
+      if (descriptor.sourceIdentity) throw new Error("Direct source cannot accept a bundle");
       const descriptorDigest = reviewAttemptDescriptorDigest(descriptor);
       const existing = prepared.get(descriptor.attemptId);
       if (existing && existing.descriptorDigest !== descriptorDigest) throw new Error("Conflicting prepared source");
@@ -673,6 +723,7 @@ export function createAgentReviewExecutor(options: {
       try {
         signal.throwIfAborted();
         const source = prepared.get(descriptor.attemptId);
+        if (descriptor.sourceIdentity && !source) throw new Error("Missing prepared direct source");
         if (source && source.descriptorDigest !== descriptorDigest)
           throw new Error("Prepared source identity mismatch");
         const accepted =

@@ -5442,6 +5442,161 @@ test.skipIf(process.platform !== "linux")(
 );
 
 test.skipIf(process.platform !== "linux")(
+  "direct backend prepares exact local evidence, replays, rejects another host, and discards custody",
+  async () => {
+    const { acquireNativeFileLock } = await import("../src/runtime/native-child-process.js");
+    const { createAgentReviewExecutor } = await import("../src/runtime/agent-review-execution.js");
+    const { verifyReviewObjectGraph } = await import("../src/runtime/review-object-transfer.js");
+    const f = await fixture(async () => {
+      throw new Error("unused");
+    });
+    await f.close();
+    const source = join(f.root, "source");
+    const bin = join(f.root, "bin");
+    const home = join(f.root, "home");
+    await mkdir(source);
+    await mkdir(bin);
+    await mkdir(home);
+    const git = async (...args: string[]) => {
+      const child = Bun.spawn(["/usr/bin/git", ...args], {
+        cwd: source,
+        env: { PATH: "/usr/bin:/bin", HOME: home, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, code] = await Promise.all([
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+        child.exited,
+      ]);
+      if (code !== 0) throw new Error(`fixture git failed: ${stderr}`);
+      return stdout.trim();
+    };
+    await git("init", "--quiet");
+    await git("config", "user.name", "Fixture");
+    await git("config", "user.email", "fixture@example.invalid");
+    await writeFile(join(source, "file"), "common\n");
+    await git("add", "file");
+    await git("commit", "--quiet", "-m", "common");
+    const mergeBaseSha = await git("rev-parse", "HEAD");
+    await writeFile(join(source, "file"), "head\n");
+    await git("commit", "--quiet", "-am", "head");
+    const headSha = await git("rev-parse", "HEAD");
+    await git("checkout", "--quiet", "--detach", mergeBaseSha);
+    await writeFile(join(source, "base"), "base\n");
+    await git("add", "base");
+    await git("commit", "--quiet", "-m", "base");
+    const baseSha = await git("rev-parse", "HEAD");
+    const d: ReviewAttemptDescriptor = {
+      ...descriptor(),
+      headSha,
+      baseSha,
+      sourceIdentity: {
+        host: "github.example",
+        owner: "acme",
+        name: "widgets",
+        repositoryNodeId: "R_fixture123",
+        pullRequestNumber: 23,
+        headSha,
+        baseSha,
+      },
+    };
+    const metadata = JSON.stringify({
+      number: 23,
+      state: "open",
+      head: { sha: headSha },
+      base: { sha: baseSha, ref: "main", repo: { full_name: "acme/widgets", node_id: "R_fixture123" } },
+    });
+    const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+    const ghLog = join(f.root, "gh.log");
+    const fetchLog = join(f.root, "fetch.log");
+    await writeFile(ghLog, "");
+    await writeFile(fetchLog, "");
+    await writeFile(
+      join(bin, "gh"),
+      `#!/bin/sh\n[ "$*" = 'api repos/acme/widgets/pulls/23 --method GET --hostname github.example' ] || exit 1\nprintf 'metadata\\n' >> ${quote(ghLog)}\nprintf '%s\\n' ${quote(metadata)}\n`,
+      { mode: 0o700 },
+    );
+    await writeFile(
+      join(bin, "git"),
+      `#!/bin/sh\ngitdir=\nfetch=\nurl=\nfor arg do\n  case "$arg" in\n    --git-dir=*) gitdir="\${arg#--git-dir=}" ;;\n    fetch) fetch=1 ;;\n    https://*) url="$arg" ;;\n  esac\ndone\nif [ -n "$fetch" ]; then\n  [ "$url" = 'https://github.example/acme/widgets.git' ] && [ -n "$gitdir" ] || exit 1\n  printf 'fetch\\n' >> ${quote(fetchLog)}\n  exec /bin/cp -R ${quote(join(source, ".git", "objects"))}/. "$gitdir/objects/"\nfi\n[ -z "$url" ] || exit 1\nexec /usr/bin/git "$@"\n`,
+      { mode: 0o700 },
+    );
+    const lock = await acquireNativeFileLock(join(f.root, "native.lock"), 0);
+    const backend = createAgentReviewExecutor({
+      runtimeRoot: f.runtimeRoot,
+      agentId: "agent-1",
+      agentDir: join(f.root, "provider"),
+      lockFd: lock.fd,
+      approvedSourceHost: "github.example",
+      environment: { PATH: `${bin}:/usr/bin:/bin`, HOME: home },
+    });
+    const signal = new AbortController().signal;
+    const evidenceDir = join(f.runtimeRoot, "evidence", d.attemptId);
+    const bundlePath = join(f.root, "never-created.bundle");
+    // The native helper resolves executables on its inherited service PATH.
+    const originalPath = process.env.PATH;
+    try {
+      process.env.PATH = `${bin}:/usr/bin:/bin`;
+      await backend.prepareDirectSource(d, signal);
+      expect(await verifyReviewObjectGraph({ gitDir: join(evidenceDir, "repository.git"), headSha, baseSha })).toEqual({
+        headSha,
+        baseSha,
+        mergeBaseSha,
+      });
+      const firstFetches = await readFile(fetchLog, "utf8");
+      const firstMetadata = await readFile(ghLog, "utf8");
+      expect(firstFetches).toBe("fetch\n");
+      expect(firstMetadata).toBe("metadata\nmetadata\n");
+      await backend.prepareDirectSource(d, signal);
+      expect(await readFile(fetchLog, "utf8")).toBe(firstFetches);
+      expect(await readFile(ghLog, "utf8")).toBe(firstMetadata);
+      const otherHost: ReviewAttemptDescriptor = {
+        ...d,
+        attemptId: "other-host",
+        pullRequestUrl: "https://other.example/acme/widgets/pull/23",
+        sourceIdentity: { ...d.sourceIdentity!, host: "other.example" },
+      };
+      await expect(backend.prepareDirectSource(otherHost, signal)).rejects.toThrow();
+      expect(await readFile(fetchLog, "utf8")).toBe(firstFetches);
+      expect(await readFile(ghLog, "utf8")).toBe(firstMetadata);
+      await expect(backend.sourceInventory(d, signal)).rejects.toThrow();
+      await expect(backend.prepareSource(d, bundlePath, signal)).rejects.toThrow();
+      await expect(lstat(bundlePath)).rejects.toThrow();
+      await expect(lstat(join(f.runtimeRoot, "evidence", otherHost.attemptId))).rejects.toThrow();
+      const ledger = new Database(join(f.runtimeRoot, "supervisors.sqlite"), { readonly: true });
+      try {
+        expect(
+          ledger
+            .query(
+              "SELECT count(*) AS count FROM controller_worktree_executions_v1 WHERE attempt_id=? AND state='DRAINED'",
+            )
+            .get(d.attemptId),
+        ).not.toEqual({ count: 0 });
+        expect(
+          ledger
+            .query(
+              "SELECT count(*) AS count FROM controller_worktree_executions_v1 WHERE attempt_id=? AND state NOT IN ('DRAINED','NOT_STARTED')",
+            )
+            .get(d.attemptId),
+        ).toEqual({ count: 0 });
+      } finally {
+        ledger.close();
+      }
+      expect(backend.supervisorAlive(d.attemptId, reviewAttemptDescriptorDigest(d), d.agentIncarnation)).toBe(false);
+      await backend.discardPreparedSource(d);
+      await expect(lstat(evidenceDir)).rejects.toThrow();
+    } finally {
+      if (originalPath === undefined) delete process.env.PATH;
+      else process.env.PATH = originalPath;
+      backend.close();
+      lock();
+    }
+  },
+  30_000,
+);
+
+test.skipIf(process.platform !== "linux")(
   "real backend verifies evidence under native supervision and distinguishes never-started cancellation",
   async () => {
     const { acquireNativeFileLock } = await import("../src/runtime/native-child-process.js");
