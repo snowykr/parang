@@ -770,7 +770,7 @@ function renderEnvironment(row,hold){
     event.preventDefault();
     if(!live||hasStaleSettings()||environmentPending.has(row.id))return;
     const patch=environmentPatch(fields,row);
-    if(!Object.keys(patch).length){environmentMessage(feedback,'No settings changed.');return;}
+    if(!Object.keys(patch).length){if(!trackedProbe?.pending)environmentMessage(feedback,'No settings changed.');return;}
     return mutate('update',{patch});
   };
   function changeAdmission(enabled){
@@ -871,10 +871,9 @@ function renderEnvironment(row,hold){
         const pending=trackedProbe.pending;trackedProbe=null;
         if(owned)environmentMessage(feedback,pending?'Connection request superseded by newer settings or another request.':'',pending);
       }else if(trackedProbe.pending&&probe&&probe.generation===trackedProbe.generation&&probe.kind===trackedProbe.kind&&probe.state!=='pending'){
-        const owned=feedback.textContent===trackedProbe.message;
         trackedProbe.pending=false;
         trackedProbe.message='Connection '+(trackedProbe.kind==='test'?'test':'retry')+' '+(probe.state==='succeeded'?'succeeded.':'failed.');
-        if(owned)environmentMessage(feedback,trackedProbe.message,probe.state==='failed');
+        environmentMessage(feedback,trackedProbe.message,probe.state==='failed');
       }
     }
   }

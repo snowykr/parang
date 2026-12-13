@@ -933,13 +933,19 @@ test("a newer generation clears completed probe feedback without clearing unrela
     requestedAt: "2026-01-01T00:00:00Z",
     state: "succeeded" as const,
   };
-  requests[2]!.resolve(workerSnapshot([{ ...sshWorker, probe }]));
+  requests[2]!.resolve(workerSnapshot([{ ...sshWorker, probe: { ...probe, state: "pending" } }]));
   await action;
   const form = workerForm(card);
   await submitWorkerForm(form);
+  expect(workerStatus(card, "worker-feedback").textContent).toContain("checking");
+  const completed = refresh(true);
+  requests[3]!.resolve(workerSnapshot([{ ...sshWorker, probe }]));
+  await completed;
+  expect(workerStatus(card, "worker-feedback").textContent).toContain("succeeded");
+  await submitWorkerForm(form);
   expect(workerStatus(card, "worker-feedback").textContent).toBe("No settings changed.");
   const newer = refresh(true);
-  requests[3]!.resolve(workerSnapshot([{ ...sshWorker, probe: { ...probe, generation: 2, state: "pending" } }]));
+  requests[4]!.resolve(workerSnapshot([{ ...sshWorker, probe: { ...probe, generation: 2, state: "pending" } }]));
   await newer;
   expect(workerStatus(card, "worker-feedback").textContent).toBe("No settings changed.");
 });

@@ -458,8 +458,11 @@ test("probe outcomes belong to the current SSH revision and generation, independ
 });
 
 test("probe completion requires a current request-relative observation, including same-millisecond completion", () => {
-  withStore((store) => {
+  withStore((store, database) => {
     const remote = readyRemote(store);
+    database.sqlite
+      .query("UPDATE compute_environment_observations SET heartbeat_at=? WHERE environment_id=?")
+      .run(new Date(Date.now() - 120_000).toISOString(), remote.id);
     const old = observation(remote.revision, {
       heartbeatAt: new Date(Date.now() - 60_000).toISOString(),
       expiresAt: new Date(Date.now() + 60_000).toISOString(),
