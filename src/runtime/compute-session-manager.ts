@@ -177,6 +177,8 @@ interface Session {
   lastReconcile: number;
   peerContact?: { target: string; revision: number; at: string };
   peerTargetBinding?: { target: string; revision: number };
+  peerTarget?: string;
+  reconcileReceipts: WeakMap<ReviewAgentMessage, string>;
   lastDrainInventoryClaim?: string;
   seenSequences: Map<string, number>;
   journalReconciled?: boolean;
@@ -420,6 +422,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
             failures: 0,
             nextConnect: 0,
             lastReconcile: 0,
+            reconcileReceipts: new WeakMap(),
             seenSequences: new Map(),
             retainedAcks: new Map(),
             retainedNegativeAcks: new Map(),
@@ -836,6 +839,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       ready: status === "ready",
       compatible: session.hello !== undefined,
       reconciled: status === "ready",
+      ...(session.peerTarget === undefined ? {} : { peerTarget: session.peerTarget }),
       heartbeatAt: new Date(at).toISOString(),
       expiresAt: new Date(at + this.livenessTimeoutMs).toISOString(),
       ...(diagnostic === undefined ? {} : { diagnostic }),
@@ -914,8 +918,14 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     if (!canAttach()) return;
     const target = JSON.stringify([endpoint.host, endpoint.user ?? null, endpoint.port ?? null]);
     if (session.peerContact && session.peerContact.target !== target) delete session.peerContact;
-    session.peerTargetBinding = { target, revision: environment.revision };
-    this.flushPeerContact(session);
+    const current = this.options.store.get(environment.id);
+    if (current && this.key(current.id, current) === session.key) {
+      session.environment = current;
+      session.peerTarget = target;
+      session.peerTargetBinding = { target, revision: current.revision };
+      this.flushPeerContact(session);
+      this.observe(session, "reconciling", "Connecting and reconciling agent journal");
+    }
     if (environment.pinnedHostKey === null) {
       const candidates = await (this.options.discoverHostKeys ?? discoverComputeSshHostKeys)(endpoint, {
         signal: session.abort.signal,
@@ -1025,19 +1035,10 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         if (validHello(message)) authenticatedHello = message;
       }
       const receivedAt = new Date(Date.now()).toISOString();
-      let peerMessage = message.type === "hello" && message === authenticatedHello;
-      if (message.type !== "hello" && authenticatedHello !== undefined) {
-        try {
-          peerMessage = this.isPeerMessage(session, message, authenticatedHello, matchedWaiter);
-        } catch {
-          // Failure to inspect display evidence must not affect protocol processing.
-        }
-      }
-      this.receive(session, message);
-      if (peerMessage) {
-        session.peerContact = { target, revision: session.environment.revision, at: receivedAt };
-        queueMicrotask(() => this.flushPeerContact(session));
-      }
+      if (message.type === "hello" && message === authenticatedHello) this.notePeerContact(session, target, receivedAt);
+      else if (message.type === "reconcile_ack" && matchedWaiter && authenticatedHello !== undefined)
+        session.reconcileReceipts.set(message, receivedAt);
+      else this.receive(session, message, matchedWaiter, () => this.notePeerContact(session, target, receivedAt));
     });
     void channel.closed.then((error) => {
       if (session.channel === channel)
@@ -1061,85 +1062,39 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     await this.reconcile(session, probeQuarantine, capabilityProbeGeneration);
     if (session.channel === channel) session.failures = 0;
   }
-  private isPeerMessage(session: Session, message: ReviewAgentMessage, hello: Hello, matchedWaiter: boolean): boolean {
-    if (message.type === "reconcile_ack") {
-      if (!matchedWaiter) return false;
-      return message.attempts.every((entry) =>
-        [entry.drainReceipt, entry.admissionReceipt].every(
-          (receipt) =>
-            receipt === undefined ||
-            (receipt.environmentId === session.environment.id &&
-              receipt.agentId === hello.agentId &&
-              receipt.agentIncarnation === hello.agentIncarnation &&
-              receipt.attemptId === entry.attemptId &&
-              receipt.descriptorDigest === entry.descriptorDigest),
-        ),
-      );
+  private notePeerContact(session: Session, target: string, at: string): void {
+    if (session.peerTarget !== target) return;
+    session.peerContact = { target, revision: session.environment.revision, at };
+    queueMicrotask(() => this.flushPeerContact(session));
+  }
+  private noteReconcileContact(
+    session: Session,
+    message: ReviewAgentMessage,
+    requested: readonly ComputeReservation[],
+  ): void {
+    if (message.type !== "reconcile_ack" || !session.peerTarget) return;
+    const at = session.reconcileReceipts.get(message);
+    if (!at) return;
+    const expected = new Map(requested.map((row) => [row.claimToken, row.descriptorDigest]));
+    const found = new Set<string>();
+    for (const entry of message.attempts) {
+      if (expected.has(entry.attemptId)) {
+        if (found.has(entry.attemptId) || expected.get(entry.attemptId) !== entry.descriptorDigest) return;
+        found.add(entry.attemptId);
+      }
+      for (const receipt of [entry.drainReceipt, entry.admissionReceipt]) {
+        if (
+          receipt &&
+          (receipt.environmentId !== session.environment.id ||
+            receipt.agentId !== session.hello?.agentId ||
+            receipt.agentIncarnation !== session.hello?.agentIncarnation ||
+            receipt.attemptId !== entry.attemptId ||
+            receipt.descriptorDigest !== entry.descriptorDigest)
+        )
+          return;
+      }
     }
-    if (
-      ![
-        "source_inventory_ack",
-        "source_retry",
-        "source_ack",
-        "start_ack",
-        "cancel_ack",
-        "cancel_unknown_ack",
-        "heartbeat",
-        "progress",
-        "result",
-        "worktree_custody",
-        "worktree_release_ack",
-      ].includes(message.type) ||
-      !("attemptId" in message)
-    )
-      return false;
-    const reservation = this.options.store
-      .listReservations(session.environment.id)
-      .find(
-        (row) =>
-          this.key(row.environmentId, row.configuration) === session.key &&
-          row.claimToken === message.attemptId &&
-          row.descriptorDigest === message.descriptorDigest &&
-          row.agentId === hello.agentId &&
-          row.agentIncarnation === hello.agentIncarnation,
-      );
-    if (!reservation) return false;
-    if ("environmentId" in message && message.environmentId !== session.environment.id) return false;
-    if ("agentIncarnation" in message && message.agentIncarnation !== hello.agentIncarnation) return false;
-    if ("agentId" in message && message.agentId !== hello.agentId) return false;
-    if (
-      "drainReceipt" in message &&
-      message.drainReceipt &&
-      (message.drainReceipt.environmentId !== session.environment.id ||
-        message.drainReceipt.agentId !== hello.agentId ||
-        message.drainReceipt.agentIncarnation !== hello.agentIncarnation ||
-        message.drainReceipt.attemptId !== message.attemptId ||
-        message.drainReceipt.descriptorDigest !== message.descriptorDigest)
-    )
-      return false;
-    if (
-      message.type === "source_inventory_ack" ||
-      message.type === "source_retry" ||
-      message.type === "source_ack" ||
-      message.type === "cancel_unknown_ack"
-    ) {
-      if (!matchedWaiter) return false;
-    }
-    if (message.type === "worktree_release_ack")
-      return (
-        this.options.custody
-          ?.listHeld()
-          .some(
-            (row) =>
-              row.environmentId === message.environmentId &&
-              row.attemptId === message.attemptId &&
-              row.descriptorDigest === message.descriptorDigest &&
-              row.markerDigest === message.markerDigest &&
-              row.releaseRequestId === message.requestId &&
-              row.state === "RELEASE_REQUESTED",
-          ) ?? false
-      );
-    return true;
+    if (found.size === expected.size) this.notePeerContact(session, session.peerTarget, at);
   }
   private reservations(session: Session, includeReleased = false): readonly ComputeReservation[] {
     return this.options.store
@@ -1215,6 +1170,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     ]);
     if (message.type !== "reconcile_ack") throw new Error("Missing journal reconciliation");
     if (this.stopped || session.channel !== channel) return;
+    this.noteReconcileContact(session, message, inventory);
     if (message.attempts.some((entry) => entry.terminalUnknown === true))
       throw new Error("Unrequested terminal unknown receipt");
     // Fence only operator-selected attempts, never unrelated inventory entries.
@@ -1240,6 +1196,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         unknownResponse,
       ]);
       if (unknown.type !== "reconcile_ack") throw new Error("Missing terminal unknown reconciliation");
+      if (!this.stopped && session.channel === channel) this.noteReconcileContact(session, unknown, unknownTargets);
       const requested = new Map(unknownTargets.map((row) => [row.claimToken, row.descriptorDigest]));
       for (const entry of unknown.attempts) {
         if (entry.terminalUnknown !== true) continue;
@@ -1748,7 +1705,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     }
     return recorded;
   }
-  private receive(session: Session, message: ReviewAgentMessage): void {
+  private receive(session: Session, message: ReviewAgentMessage, matchedWaiter: boolean, contact: () => void): void {
     const channel = session.channel;
     if (!channel || message.type === "hello" || message.type === "reconcile_ack" || !("attemptId" in message)) return;
     const reservation = this.options.store
@@ -1768,6 +1725,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       message.agentIncarnation === session.hello.agentIncarnation
     ) {
       if (this.options.custody?.recordHeld(message, reservation.claimToken, session.hello.agentIncarnation)) {
+        contact();
         this.queueAutomaticRelease(session, message.attemptId);
         void this.sendReleases(session).catch(() => {
           if (session.channel === channel)
@@ -1781,9 +1739,28 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       message.environmentId === session.environment.id &&
       message.agentIncarnation === session.hello.agentIncarnation
     ) {
-      this.options.custody?.acknowledgeRelease(message, session.hello.agentIncarnation, session.hello.agentId);
+      if (this.options.custody?.acknowledgeRelease(message, session.hello.agentIncarnation, session.hello.agentId))
+        contact();
       return;
     }
+    if (
+      reservation.agentId === session.hello.agentId &&
+      reservation.agentIncarnation === session.hello.agentIncarnation &&
+      (!("agentIncarnation" in message) || message.agentIncarnation === session.hello.agentIncarnation) &&
+      (!("environmentId" in message) || message.environmentId === session.environment.id) &&
+      (!("agentId" in message) || message.agentId === session.hello.agentId) &&
+      (!("drainReceipt" in message) ||
+        !message.drainReceipt ||
+        (message.drainReceipt.environmentId === session.environment.id &&
+          message.drainReceipt.agentId === session.hello.agentId &&
+          message.drainReceipt.agentIncarnation === session.hello.agentIncarnation &&
+          message.drainReceipt.attemptId === message.attemptId &&
+          message.drainReceipt.descriptorDigest === message.descriptorDigest)) &&
+      (["heartbeat", "progress", "result", "start_ack", "cancel_ack"].includes(message.type) ||
+        (matchedWaiter &&
+          ["source_inventory_ack", "source_retry", "source_ack", "cancel_unknown_ack"].includes(message.type)))
+    )
+      contact();
     if (
       message.type === "result" &&
       this.queueAcceptedAck(session, {

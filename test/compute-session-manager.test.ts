@@ -160,6 +160,10 @@ class RegistryFixture {
   recordObservation(_id: string, observation: ComputeEnvironmentObservation) {
     this.observations.push(observation);
     if (observation.configurationRevision === this.environment.revision) {
+      if (observation.peerTarget !== undefined && observation.peerTarget !== this.peerTarget) {
+        this.peerTarget = observation.peerTarget;
+        this.environment = { ...this.environment, lastContact: null };
+      }
       this.environment = {
         ...this.environment,
         status: observation.status,
@@ -3046,7 +3050,13 @@ test("resolving a changed SSH alias clears contact before a failed reconnect", a
   const clock = spyOn(Date, "now").mockReturnValue(1_800_000_000_000);
   let host = "first-host";
   let fail = false;
+  const registry = new RegistryFixture();
+  const bind = registry.bindPeerTarget.bind(registry);
+  const binding = spyOn(registry, "bindPeerTarget").mockImplementation((id, revision, target) =>
+    host === "second-host" ? false : bind(id, revision, target),
+  );
   const f = fixture({
+    registry,
     options: { resolveEndpoint: async () => ({ host, user: "worker", port: 22 }) },
     beforeConnect: async () => {
       if (fail) throw new Error("unreachable");
@@ -3074,6 +3084,7 @@ test("resolving a changed SSH alias clears contact before a failed reconnect", a
     expect(f.registry.environment.onlineLanes).toBe(0);
   } finally {
     await f.manager.stop();
+    binding.mockRestore();
     clock.mockRestore();
   }
 });
@@ -3093,6 +3104,66 @@ test("channel reports only actual matching response waiters to listeners", async
     expect(matched).toEqual([false, true, false]);
   } finally {
     await channel.close();
+  }
+});
+
+test("a reconcile reply with the wrong requested descriptor is not contact evidence", async () => {
+  const initial = 1_800_000_000_000;
+  const clock = spyOn(Date, "now").mockReturnValue(initial);
+  const registry = new RegistryFixture();
+  registry.reserve("contact-attempt", "RUNNING", descriptorDigest);
+  const replied = Promise.withResolvers<void>();
+  const f = fixture({
+    registry,
+    onMessage: (message, transport) => {
+      if (message.type === "reconcile") {
+        clock.mockReturnValue(initial + 1_000);
+        transport.emit({
+          version: 1,
+          type: "reconcile_ack",
+          attempts: [
+            { attemptId: "contact-attempt", descriptorDigest: "c".repeat(64), state: "unknown", resultDigest: null },
+          ],
+        });
+        replied.resolve();
+      }
+    },
+  });
+  try {
+    await f.manager.poll();
+    await replied.promise;
+    await until(() => registry.environment.lastContact !== null);
+    await Bun.sleep(5);
+    expect(registry.environment.lastContact).toBe(new Date(initial).toISOString());
+  } finally {
+    await f.manager.stop();
+    clock.mockRestore();
+  }
+});
+
+test("a revision edit during endpoint resolution binds contact to the current revision", async () => {
+  const resolving = Promise.withResolvers<void>();
+  const entered = Promise.withResolvers<void>();
+  const f = fixture({
+    options: {
+      resolveEndpoint: async (endpoint) => {
+        entered.resolve();
+        await resolving.promise;
+        return endpoint;
+      },
+    },
+  });
+  try {
+    await f.manager.poll();
+    await entered.promise;
+    f.registry.environment = { ...f.registry.environment, revision: 3, label: "renamed" };
+    await f.manager.poll();
+    resolving.resolve();
+    await until(() => f.registry.environment.status === "ready" && f.registry.environment.lastContact !== null);
+    expect(f.registry.observations.at(-1)?.configurationRevision).toBe(3);
+  } finally {
+    resolving.resolve();
+    await f.manager.stop();
   }
 });
 
@@ -4644,10 +4715,24 @@ for (const replayResult of [false, true]) {
           custodyDrain,
         );
         if (incarnation === "restarted-again") {
-          f.transports[0]!.emit({ ...releases[0]!, type: "worktree_release_ack", outcome: "reclaimed", drained: true });
-          await until(() => custody.listHeld().length === 0);
-          expect(custody.pendingReleases("remote", incarnation, hello.agentId)).toEqual([]);
-          expect(custody.queueAcceptedRelease("attempt")).toBeNull();
+          const receiptTime = Date.now() + 60_000;
+          const clock = spyOn(Date, "now").mockReturnValue(receiptTime);
+          try {
+            f.transports[0]!.emit({
+              ...releases[0]!,
+              type: "worktree_release_ack",
+              outcome: "reclaimed",
+              drained: true,
+            });
+            await until(() => custody.listHeld().length === 0);
+            await until(
+              () => repositories.computeEnvironments.get("remote")?.lastContact === new Date(receiptTime).toISOString(),
+            );
+            expect(custody.pendingReleases("remote", incarnation, hello.agentId)).toEqual([]);
+            expect(custody.queueAcceptedRelease("attempt")).toBeNull();
+          } finally {
+            clock.mockRestore();
+          }
         }
         await f.manager.stop();
         database.close();

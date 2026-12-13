@@ -65,6 +65,8 @@ export interface ComputeEnvironmentObservation {
   readonly reconciled: boolean;
   readonly heartbeatAt: string;
   readonly expiresAt: string;
+  /** Resolved SSH target, when known; never inferred from heartbeat. */
+  readonly peerTarget?: string;
   readonly diagnostic?: string;
   readonly effectiveExecutionMode?: "native" | "wsl";
   readonly effectiveWslDistribution?: string;
@@ -664,9 +666,9 @@ export class ComputeEnvironmentStore {
         throw new ComputeEnvironmentValidationError("Observed distribution requires WSL mode");
     }
     const result = this.database.sqlite
-      .query(`INSERT INTO compute_environment_observations(environment_id,configuration_revision,agent_id,agent_incarnation,status,ready,compatible,reconciled,heartbeat_at,expires_at,diagnostic,effective_execution_mode,effective_wsl_distribution)
-      SELECT id,?,?,?,?,?,?,?,?,?,?,?,? FROM compute_environments WHERE id=? AND revision=? AND removed_at IS NULL
-      ON CONFLICT(environment_id) DO UPDATE SET configuration_revision=excluded.configuration_revision,agent_id=excluded.agent_id,agent_incarnation=excluded.agent_incarnation,status=excluded.status,ready=excluded.ready,compatible=excluded.compatible,reconciled=excluded.reconciled,heartbeat_at=excluded.heartbeat_at,expires_at=excluded.expires_at,diagnostic=excluded.diagnostic,effective_execution_mode=excluded.effective_execution_mode,effective_wsl_distribution=excluded.effective_wsl_distribution
+      .query(`INSERT INTO compute_environment_observations(environment_id,configuration_revision,agent_id,agent_incarnation,status,ready,compatible,reconciled,heartbeat_at,expires_at,diagnostic,effective_execution_mode,effective_wsl_distribution,peer_target)
+      SELECT id,?,?,?,?,?,?,?,?,?,?,?,?,? FROM compute_environments WHERE id=? AND revision=? AND removed_at IS NULL
+      ON CONFLICT(environment_id) DO UPDATE SET configuration_revision=excluded.configuration_revision,agent_id=excluded.agent_id,agent_incarnation=excluded.agent_incarnation,status=excluded.status,ready=excluded.ready,compatible=excluded.compatible,reconciled=excluded.reconciled,heartbeat_at=excluded.heartbeat_at,expires_at=excluded.expires_at,diagnostic=excluded.diagnostic,effective_execution_mode=excluded.effective_execution_mode,effective_wsl_distribution=excluded.effective_wsl_distribution,peer_contact_at=CASE WHEN excluded.peer_target IS NULL OR excluded.peer_target IS compute_environment_observations.peer_target THEN compute_environment_observations.peer_contact_at ELSE NULL END,peer_target=coalesce(excluded.peer_target,compute_environment_observations.peer_target)
       WHERE julianday(excluded.heartbeat_at)>=julianday(compute_environment_observations.heartbeat_at)`)
       .run(
         observation.configurationRevision,
@@ -681,6 +683,7 @@ export class ComputeEnvironmentStore {
         observation.diagnostic ?? null,
         observation.effectiveExecutionMode ?? null,
         observation.effectiveWslDistribution ?? null,
+        observation.peerTarget ?? null,
         id,
         observation.configurationRevision,
       );

@@ -176,6 +176,27 @@ test("contact cache writes do not wait for another SQLite writer", async () => {
   }
 });
 
+test("an observation atomically invalidates contact when a best-effort alias bind fails", () => {
+  withStore((store) => {
+    const remote = readyRemote(store);
+    expect(store.bindPeerTarget(remote.id, remote.revision, "target-a")).toBeTrue();
+    expect(store.recordPeerContact(remote.id, remote.revision, "target-a", "2026-01-01T00:00:01.000Z")).toBeTrue();
+    expect(
+      store.recordObservation(
+        remote.id,
+        observation(remote.revision, {
+          status: "offline",
+          ready: false,
+          peerTarget: "target-b",
+        }),
+      ),
+    ).toBeTrue();
+    expect(store.get(remote.id)!.lastContact).toBeNull();
+    expect(store.get(remote.id)!.onlineLanes).toBe(0);
+    expect(store.recordPeerContact(remote.id, remote.revision, "target-a", "2026-01-01T00:00:02.000Z")).toBeFalse();
+  });
+});
+
 test("resolved alias changes invalidate contact while same-target retries preserve it", () => {
   withStore((store) => {
     const remote = readyRemote(store);
