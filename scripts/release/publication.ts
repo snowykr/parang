@@ -112,7 +112,16 @@ If it did not run or failed, start it again for this version: gh workflow run re
     const object = git.text(["mktag"], {
       input: `object ${commit}\ntype commit\ntag ${tag}\ntagger ${git.text(["var", "GIT_COMMITTER_IDENT"])}\n\n${message}\n`,
     });
-    const pushed = git.try(["push", "origin", `${object}:refs/tags/${tag}`]);
+    // Checking the gates took a while. With main still at the commit this sends only the tag, and
+    // with main elsewhere it sends nothing.
+    const pushed = git.try([
+      "push",
+      "--atomic",
+      `--force-with-lease=refs/heads/main:${commit}`,
+      "origin",
+      `${object}:refs/tags/${tag}`,
+      `${commit}:refs/heads/main`,
+    ]);
     if (pushed.code !== 0) {
       // The push may have arrived although its answer did not.
       const now = git.remoteRefs();
