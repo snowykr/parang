@@ -6,7 +6,6 @@ import { dirname, isAbsolute, join, parse, resolve } from "node:path";
 import type { AgentReviewExecutor } from "./agent-review-execution.js";
 import { AgentWorktreeCustody } from "./agent-worktree-custody.js";
 import {
-  DIRECT_HOST_PREPARATIONS,
   ExecutionAuthorizationExpired,
   OperatorRequeueAbort,
   type ReviewAgentAttempt,
@@ -16,6 +15,7 @@ import {
   type ReviewAgentPreparationFailure,
 } from "./review-agent-journal.js";
 import {
+  DIRECT_HOST_PREPARATIONS,
   DIRECT_PREPARATION_DRAIN_MARGIN_MS,
   encodeReviewAgentFrame,
   parseReviewAgentMessage,

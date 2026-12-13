@@ -3,6 +3,7 @@ import { closeSync, constants, lstatSync, openSync, realpathSync } from "node:fs
 import { dirname, resolve } from "node:path";
 import { canonicalizeJson, type JsonValue } from "../contracts/canonical.js";
 import {
+  DIRECT_HOST_PREPARATIONS,
   parseReviewAgentDrainReceipt,
   parseReviewAgentMessage,
   parseReviewAgentResult,
@@ -18,7 +19,6 @@ import {
   reviewAttemptDescriptorDigest,
 } from "./review-agent-protocol.js";
 
-export const DIRECT_HOST_PREPARATIONS = 4;
 const DIRECT_REPOSITORY_PREPARATIONS = 2;
 export const REVIEW_AGENT_MAX_SPOOL_BYTES = 64 * 1_048_576;
 export const REVIEW_AGENT_RESULT_RETENTION_MS = 7 * 24 * 60 * 60_000;

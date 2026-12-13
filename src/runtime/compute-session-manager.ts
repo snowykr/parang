@@ -49,6 +49,7 @@ import {
   RemoteReviewPreparationError,
 } from "./remote-review-compute.js";
 import {
+  DIRECT_HOST_PREPARATIONS,
   DIRECT_PREPARATION_DRAIN_MARGIN_MS,
   REVIEW_AGENT_MAX_ANALYSIS_BYTES,
   REVIEW_AGENT_MAX_AUTHORIZATION_MS,
@@ -68,8 +69,8 @@ const HOST_KEY_APPROVAL_DIAGNOSTIC =
   "Verify and explicitly approve the observed SSH host key fingerprint; discovery is unauthenticated";
 const ENVIRONMENT_FAULT_DIAGNOSTIC = "Executor reported an environment fault";
 const SOURCE_DRAIN_DIAGNOSTIC = "Controller source process drain is unresolved; staging retained:";
-// ReviewAgentJournal allows at most 32 occupied lanes per environment.
-const MAX_RESIDENT_ORPHANS = 32;
+// Unreported off-lane preparations also require inventory before cancellation.
+const MAX_RESIDENT_ORPHANS = 32 + DIRECT_HOST_PREPARATIONS;
 
 class LocalSourcePreparationError extends Error {}
 

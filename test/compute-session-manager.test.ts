@@ -9258,12 +9258,33 @@ test("released follow-ups leave room for a resident to report every occupied orp
       journal.prepare({ ...descriptor, attemptId }, orphanCount, hello.agentId);
       orphans.add(attemptId);
     }
+    for (let index = 0; index < 4; index++) {
+      const attemptId = `direct-orphan-${index}`;
+      journal.prepare(
+        {
+          ...descriptor,
+          attemptId,
+          sourceIdentity: {
+            host: "github.example",
+            owner: "acme",
+            name: "widgets",
+            repositoryNodeId: index < 2 ? "R_A" : "R_B",
+            pullRequestNumber: 23,
+            headSha: descriptor.headSha,
+            baseSha: descriptor.baseSha,
+          },
+        },
+        orphanCount,
+        hello.agentId,
+      );
+      orphans.add(attemptId);
+    }
     await f.manager.poll();
     await until(
       () =>
         remote.ended ||
         (registry.environment.status === "reconciling" &&
-          remote.messages.filter((message) => message.type === "cancel").length === orphanCount),
+          remote.messages.filter((message) => message.type === "cancel").length === orphans.size),
     );
     expect(siblingStatuses.at(-1)).toBe("ready");
     expect(siblingConnections).toBe(1);
@@ -9271,7 +9292,7 @@ test("released follow-ups leave room for a resident to report every occupied orp
     expect(registry.environment.status).toBe("reconciling");
     const request = remote.messages.filter((message) => message.type === "reconcile").at(-1)!;
     const ack = received.filter((message) => message.type === "reconcile_ack").at(-1)!;
-    expect(request.attempts).toHaveLength(REVIEW_AGENT_MAX_RECONCILE_ATTEMPTS - orphanCount);
+    expect(request.attempts).toHaveLength(REVIEW_AGENT_MAX_RECONCILE_ATTEMPTS - orphans.size);
     expect(ack.attempts).toHaveLength(REVIEW_AGENT_MAX_RECONCILE_ATTEMPTS);
     expect(converged).toEqual(new Set(request.attempts.map(({ attemptId }) => attemptId)));
     const discovered = ack.attempts.filter((attempt) => attempt.state === "cancelling");
@@ -9335,7 +9356,7 @@ test("reconciliation reserves wire capacity for physical owners and rotates rele
     await f.manager.poll();
     await until(() => f.registry.probes.length === 0);
     expect(f.registry.environment.status).toBe("ready");
-    expect(inventories[generation]).toHaveLength(REVIEW_AGENT_MAX_RECONCILE_ATTEMPTS - 32);
+    expect(inventories[generation]).toHaveLength(REVIEW_AGENT_MAX_RECONCILE_ATTEMPTS - 36);
     expect(inventories[generation]).toContain("attempt");
   }
   expect(new Set(inventories.slice(1).flat())).toEqual(new Set(["attempt", ...followups]));
