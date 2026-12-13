@@ -8483,6 +8483,72 @@ test("backoff excludes unavailable capacity; queued retry consumes one serialize
   expect(f.registry.probes).toHaveLength(0);
 });
 
+test("first unpinned approval reason survives two TTLs and a scheduling edit without another discovery", async () => {
+  const db = new ParangDatabase(":memory:");
+  const store = new Repositories(db).computeEnvironments;
+  const remote = store.add({ label: "Remote", connection: { host: "worker" } });
+  let discoveries = 0;
+  const ttl = 10_000;
+  const start = Date.now();
+  const clock = spyOn(Date, "now").mockReturnValue(start);
+  const f = fixture({
+    options: {
+      store,
+      livenessTimeoutMs: ttl,
+      reconnectMaxMs: 60_000,
+      discoverHostKeys: async () => {
+        discoveries++;
+        const encoded = Buffer.concat([
+          Buffer.from([0, 0, 0, 11]),
+          Buffer.from("ssh-ed25519"),
+          Buffer.from([0, 0, 0, 32]),
+          Buffer.alloc(32),
+        ]);
+        return [computeSshHostKey(`ssh-ed25519 ${encoded.toString("base64")}`)];
+      },
+    },
+  });
+  try {
+    await f.manager.poll();
+    await until(() => store.get(remote.id)?.status === "blocked");
+    const diagnostic = store.get(remote.id)!.diagnostic;
+    expect(diagnostic).toContain("explicitly approve");
+    store.update(remote.id, remote.revision, { priority: 5 });
+    clock.mockReturnValue(start + 2 * ttl + 1);
+    await f.manager.poll();
+    expect(store.get(remote.id, new Date(Date.now()).toISOString())).toMatchObject({
+      status: "blocked",
+      diagnostic,
+      priority: 5,
+      availableLanes: 0,
+      pinnedHostKey: null,
+    });
+    expect(discoveries).toBe(1);
+    expect(f.connections).toHaveLength(0);
+  } finally {
+    clock.mockRestore();
+    await f.manager.stop();
+    db.close();
+  }
+});
+
+test("ordinary Test finishes on incompatible hello without automatic reconnection", async () => {
+  const f = fixture({ hello: { ...hello, runtimeVersion: "incompatible" } });
+  f.registry.probes.push({
+    environmentId: "remote",
+    configurationRevision: 2,
+    generation: 1,
+    kind: "test",
+    requestedAt: new Date().toISOString(),
+  });
+  await f.manager.poll();
+  await until(() => f.registry.probes.length === 0 && f.transports[0]?.ended === true);
+  for (let i = 0; i < 3; i++) await f.manager.poll();
+  expect(f.connections).toHaveLength(1);
+  expect(f.registry.environment.status).toBe("blocked");
+  expect(f.registry.observations.at(-1)?.diagnostic).toContain("incompatible");
+});
+
 test("multi-key first-use chooses deterministic candidate but never authenticates or approves", async () => {
   const registry = new RegistryFixture();
   registry.environment = { ...registry.environment, pinnedHostKey: null };
