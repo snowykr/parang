@@ -1,13 +1,13 @@
 import { backmergeBranch, backmergeGates, backmergePullRequest, inspectBackmerge } from "./backmerge.js";
 import { branchName, pinRelease } from "./candidate.js";
 import { Refusal, Unavailable } from "./errors.js";
-import { ciGates, type Gate, type GateState, promotionGates } from "./gates.js";
+import { type Gate, type GateState, promotionGates } from "./gates.js";
 import type { Git, RemoteRefs } from "./git.js";
 import type { GitHub, GitHubRelease, WorkflowRun } from "./github.js";
 import { nextIssueStep, releaseOf, revertedPullRequests } from "./issues.js";
 import { findPromotion, type Promotion } from "./promoted.js";
-import { existingCandidate, promotionPullRequest, refuseEarlyClose } from "./promotion.js";
-import { tagIsPublished } from "./publication.js";
+import { existingCandidate, promotionPullRequest, refuseEarlyClose, requireCurrentBase } from "./promotion.js";
+import { publicationGates, tagIsPublished } from "./publication.js";
 
 /** `unavailable` says only that git or GitHub could not be read, never that the release failed. */
 export type StepState = GateState | "unavailable";
@@ -120,7 +120,9 @@ export function evaluateRelease(git: Git, github: GitHub, refs: RemoteRefs, vers
     }
     const open = observe("candidate", () => {
       const pins = pinRelease(git, refs, version);
-      return { candidate: existingCandidate(git, refs, version, pins.source) };
+      const candidate = existingCandidate(git, refs, version, pins.source);
+      if (candidate !== undefined) requireCurrentBase(candidate, pins.mainBase);
+      return { candidate };
     });
     if (open === undefined) return result();
     const { candidate } = open;
@@ -136,8 +138,23 @@ export function evaluateRelease(git: Git, github: GitHub, refs: RemoteRefs, vers
     }
     identity = { source: candidate.manifest.source, candidate: candidate.commit, tree: candidate.tree };
     steps.push({ id: "candidate", state: "verified", detail: `${candidate.commit} on ${branch}` });
-    const pull = observe("promotion", () => ({ open: promotionPullRequest(github, candidate) }));
+    const pull = observe("promotion", () => {
+      const open = promotionPullRequest(github, candidate);
+      const all = open === undefined ? github.pullRequestsFrom(branch, "main") : [];
+      return { open, closed: all.find((entry) => entry.headSha === candidate.commit) };
+    });
     if (pull === undefined) return result();
+    if (pull.closed !== undefined) {
+      const { number, url } = pull.closed;
+      steps.push({
+        id: "promotion",
+        state: "action_required",
+        detail: `#${number} was closed without a merge`,
+        url,
+        action: `promote ${version} opens a new pull request, or delete ${branch} to give the candidate up`,
+      });
+      return result();
+    }
     if (pull.open === undefined) {
       // Pushing the branch was the operator's decision; only its pull request may be missing.
       steps.push({
@@ -193,10 +210,7 @@ export function evaluateRelease(git: Git, github: GitHub, refs: RemoteRefs, vers
   const { release } = found;
   if (release === undefined) {
     // The gates decide about a publication only until it has happened.
-    const gates = observe("main-ci", () => [
-      ...promotionGates(github, pull),
-      ...ciGates(github, commit, "push", "main"),
-    ]);
+    const gates = observe("main-ci", () => publicationGates(github, promotion));
     if (gates === undefined) return result();
     const state = worst(gates);
     steps.push({ id: "main-ci", state, detail: "the promotion's gates and main's own CI", items: gateItems(gates) });
@@ -256,18 +270,19 @@ function developStep(git: Git, github: GitHub, refs: RemoteRefs, promotion: Prom
   if (sync.state === "foreign")
     return { id: "develop", state: "failed", detail: `${branch} (${sync.head}) ${sync.problem}` };
   const pull = backmergePullRequest(github, version);
-  if (sync.state !== "ready" || pull === undefined)
-    return {
-      id: "develop",
-      state: "action_required",
-      detail:
-        sync.state === "absent"
-          ? `does not contain v${version}, and there is no ${branch}`
-          : sync.state === "stale"
-            ? `moved after ${branch} was made`
-            : `${branch} has no pull request`,
-      retry: "prepare-backmerge",
-    };
+  if (sync.state !== "ready" || pull === undefined) {
+    const detail =
+      sync.state === "absent"
+        ? `does not contain v${version}, and there is no ${branch}`
+        : sync.state === "stale"
+          ? `moved after ${branch} was made`
+          : `${branch} has no pull request`;
+    // The release run makes the branch in its last job.
+    const run = newestRun(github, "release.yml", releaseRunTitle(version));
+    return sync.state === "absent" && run !== undefined && run.status !== "completed"
+      ? { id: "develop", state: "pending", detail: `${detail}; its workflow is ${run.status}`, url: run.url }
+      : { id: "develop", state: "action_required", detail, retry: "prepare-backmerge" };
+  }
   const gates = backmergeGates(git, github, promotion, sync.head, pull);
   const state = worst(gates);
   return {

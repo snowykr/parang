@@ -118,13 +118,17 @@ export function resume(options: { readonly version: string; readonly dryRun: boo
   if (step?.retry === undefined) return statusCode(status);
   const { retry } = step;
   console.log(`\n${dryRun ? "Dry run: would" : "Resuming: will"} ${retries[retry](version)}.\n`);
-  if (retry === "open-promotion") promote({ version, dryRun });
+  if (retry === "open-promotion") promote({ version, dryRun, anyTree: true });
   else if (retry === "prepare-backmerge") backmerge({ version, dryRun, apply: undefined });
   else if (!dryRun)
-    withRepository(false, (_git, github) => {
-      if (retry === "dispatch-release") dispatch(github, "release.yml", releaseRunTitle(version), version);
-      else dispatch(github, "release-issues.yml", issuesRunTitle(version), version);
-    });
+    withRepository(
+      false,
+      (_git, github) => {
+        if (retry === "dispatch-release") dispatch(github, "release.yml", releaseRunTitle(version), version);
+        else dispatch(github, "release-issues.yml", issuesRunTitle(version), version);
+      },
+      { anyTree: true },
+    );
   if (dryRun) return statusCode(status);
   const now = observe(version);
   console.log(`\n${renderStatus(now)}`);

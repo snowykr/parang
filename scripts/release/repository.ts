@@ -2,7 +2,10 @@ import { Refusal } from "./errors.js";
 import { Git, type RemoteRefs } from "./git.js";
 import { GitHub, repositoryName } from "./github.js";
 
-/** Runs `action` on the current repository; a scratch repository keeps nothing. */
+/**
+ * Runs `action` on the current repository; a scratch repository keeps nothing. `anyTree` is for
+ * commands that work from origin alone, so the state of the checkout says nothing about them.
+ */
 export function withRepository<T>(
   scratch: boolean,
   action: (git: Git, github: GitHub, refs: RemoteRefs) => T,

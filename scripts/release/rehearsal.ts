@@ -43,15 +43,16 @@ function copy(
     previousSource: pins.previous.source,
   });
   const numbers = new Set(issues);
-  for (const { message } of range)
-    for (const number of referencedNumbers(message, github.repository)) numbers.add(number);
   const pulls = range.flatMap(({ commit }) => github.pullRequestsOfCommit(commit));
+  for (const text of [...range.map(({ message }) => message), ...pulls.map(({ title, body }) => `${title}\n${body}`)])
+    for (const number of referencedNumbers(text, github.repository)) numbers.add(number);
   const titles = [...numbers].flatMap((number) => {
     const issue = github.issue(number);
     return issue === undefined || issue.isPullRequest ? [] : [issue];
   });
   for (const issue of titles) disposable.issue(issue.number, issue.title);
   disposable.update((state) => {
+    state.web = "https://github.com";
     for (const issue of titles)
       Object.assign(state.issues[issue.number]!, { state: issue.state, labels: [...issue.labels] });
     for (const { number, title, body, base: target, headRef, headSha, state: open, mergeCommit, merged } of pulls)
@@ -110,10 +111,10 @@ export function rehearse(options: RehearseOptions): void {
       run("backmerge", version, "--apply", sync);
       run("watch", version);
 
-      console.log("\n=== Comments on the issues\n");
-      for (const { number } of resolved)
-        for (const comment of r.state().issues[number]!.comments)
-          console.log(`#${number}: ${comment.body.split("\n\n<!--")[0]}`);
+      console.log(`\n=== Comments on the issues; GitHub assigns the real number instead of #${number}\n`);
+      for (const issue of resolved)
+        for (const comment of r.state().issues[issue.number]!.comments)
+          console.log(`#${issue.number}: ${comment.body.split("\n\n<!--")[0]}`);
       console.log("\n=== Refs of the disposable origin\n");
       console.log(r.remote("for-each-ref", "--format=%(objectname) %(refname)"));
       console.log(`\nRehearsed ${version}. Nothing outside ${base} was written, and it is removed now.`);

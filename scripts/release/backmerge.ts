@@ -161,21 +161,27 @@ export interface BackmergeOptions {
 
 export function backmerge(options: BackmergeOptions): void {
   const { version, dryRun } = options;
-  withRepository(dryRun, (git, github, refs) => {
-    const promotion = findPromotion(git, github, refs, version);
-    if (promotion === undefined) throw new Refusal(`No promotion of ${version} was merged to main`);
-    if (releaseOf(github, refs, promotion) === undefined)
-      throw new Refusal(`${version} is not published yet; only a published release is synced`);
-    const found = inspectBackmerge(git, refs, promotion);
-    if (found.state === "complete") {
-      console.log(`develop already contains v${version} (${promotion.commit}); nothing to do.`);
-      return;
-    }
-    if (found.state === "foreign")
-      throw new Refusal(`${backmergeBranch(version)} on origin (${found.head}) ${found.problem}; it is left as it is`);
-    if (options.apply === undefined) proposeSync(git, github, refs, promotion, found, dryRun);
-    else applySync(git, github, refs, promotion, found, options.apply, dryRun);
-  });
+  withRepository(
+    dryRun,
+    (git, github, refs) => {
+      const promotion = findPromotion(git, github, refs, version);
+      if (promotion === undefined) throw new Refusal(`No promotion of ${version} was merged to main`);
+      if (releaseOf(github, refs, promotion) === undefined)
+        throw new Refusal(`${version} is not published yet; only a published release is synced`);
+      const found = inspectBackmerge(git, refs, promotion);
+      if (found.state === "complete") {
+        console.log(`develop already contains v${version} (${promotion.commit}); nothing to do.`);
+        return;
+      }
+      if (found.state === "foreign")
+        throw new Refusal(
+          `${backmergeBranch(version)} on origin (${found.head}) ${found.problem}; it is left as it is`,
+        );
+      if (options.apply === undefined) proposeSync(git, github, refs, promotion, found, dryRun);
+      else applySync(git, github, refs, promotion, found, options.apply, dryRun);
+    },
+    { anyTree: true },
+  );
 }
 
 type Open = Extract<Backmerge, { state: "absent" | "stale" | "ready" }>;

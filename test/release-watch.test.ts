@@ -61,8 +61,28 @@ test(
     const idle = r.snapshot();
     expect(r.release("resume", "0.2.0", "--dry-run").stdout).toContain("Dry run: would open the pull request");
     expect(r.snapshot()).toBe(idle);
+    // Nothing about the release is in the checkout, so its state does not matter.
+    r.write({ "notes.txt": "unrelated\n" });
     expect(r.release("resume", "0.2.0").code).toBe(6);
+    rmSync(join(r.clone, "notes.txt"));
     const { number } = r.state().pulls.at(-1)!;
+    const setPull = (state: string) =>
+      r.update((current) => {
+        current.pulls.find((pull) => pull.number === number)!.state = state;
+      });
+    setPull("closed");
+    expect(look(r)).toMatchObject({ code: 5, next: "promotion", step: { state: "action_required" } });
+    expect(look(r).step.detail).toBe(`#${number} was closed without a merge`);
+    expect(r.release("resume", "0.2.0").code).toBe(5);
+    expect(r.state().pulls.at(-1)!.number).toBe(number);
+    setPull("open");
+    r.update((state) => {
+      state.closing[number] = [7];
+    });
+    expect(look(r)).toMatchObject({ code: 1, next: "promotion", step: { state: "failed" } });
+    r.update((state) => {
+      state.closing = {};
+    });
     expect(look(r)).toMatchObject({ code: 6, next: "promotion", step: { state: "pending" } });
 
     r.passGates(number);
@@ -92,18 +112,43 @@ test(
     expect(tagObject(r)).toBe("");
 
     ok(r.release("publish", "0.2.0"));
+    // The run of another version says nothing about this one.
+    r.update((state) => {
+      state.runs.push({
+        ...r.ciRun("", "push", "", "failure"),
+        path: ".github/workflows/release.yml",
+        title: "Release v0.1.0",
+      });
+    });
     expect(look(r)).toMatchObject({ code: 5, next: "release", published: false, step: { retry: "dispatch-release" } });
     expect(r.release("resume", "0.2.0").stdout).toContain("Started https://github.test/run/");
     expect(look(r)).toMatchObject({ code: 6, next: "release", step: { detail: expect.stringContaining("queued") } });
     const started = r.writes().length;
+    r.update((state) => {
+      state.runs.at(-1)!.status = "in_progress";
+    });
     expect(r.release("resume", "0.2.0").code).toBe(6);
     expect(r.writes()).toHaveLength(started);
+    r.update((state) => {
+      state.runs.at(-1)!.status = "queued";
+    });
     for (const result of r.runReleaseWorkflow("0.2.0")) ok(result);
 
     const published = look(r);
     expect(published).toMatchObject({ code: 5, published: true, complete: false, next: "develop" });
     expect(published.identity.release).toBe(releases(r)[0]!.id);
     const develop = r.remote("rev-parse", "develop");
+    // Between the release and the last job of its workflow there is only waiting to do.
+    const last = r.remote("rev-parse", "backmerge/0.2.0");
+    r.remote("update-ref", "-d", "refs/heads/backmerge/0.2.0");
+    const setRun = (status: string) =>
+      r.update((state) => {
+        state.runs.at(-1)!.status = status;
+      });
+    setRun("in_progress");
+    expect(look(r)).toMatchObject({ code: 6, published: true, next: "develop" });
+    setRun("completed");
+    r.remote("update-ref", "refs/heads/backmerge/0.2.0", last);
     expect(r.release("resume", "0.2.0").stdout).toContain("Review: ");
     const sync = r.remote("rev-parse", "backmerge/0.2.0");
     expect(look(r)).toMatchObject({ code: 5, step: { action: `backmerge 0.2.0 --apply ${sync}` } });
@@ -116,6 +161,26 @@ test(
     const done = r.snapshot();
     ok(r.release("resume", "0.2.0"));
     expect(r.snapshot()).toBe(done);
+  },
+  timeout,
+);
+
+test(
+  "a candidate that another release overtook has to be prepared again, whatever its gates say",
+  () => {
+    const r = create();
+    ok(r.release("prepare", "0.3.0", "--scope", r.input("s.json", fullScope), "--notes", r.input("n.md", "- Three.")));
+    ok(r.release("promote", "0.3.0"));
+    r.passGates(r.state().pulls.at(-1)!.number);
+    expect(look(r, "0.3.0")).toMatchObject({ code: 5, next: "merge" });
+    r.ship("0.2.0", scope);
+    r.publish("0.2.0");
+    const overtaken = look(r, "0.3.0");
+    expect(overtaken).toMatchObject({ code: 1, published: false, next: "candidate" });
+    r.sync("0.2.0");
+    expect(look(r, "0.3.0").step.detail).toContain("after release/0.3.0 was prepared; delete the branch");
+    // The overtaken one is complete apart from its own issues.
+    expect(look(r)).toMatchObject({ published: true, next: "issues" });
   },
   timeout,
 );

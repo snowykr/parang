@@ -53,6 +53,7 @@ export class DisposableRepository {
     this.saveState({
       repository,
       origin: this.origin,
+      web: "https://github.test",
       nextNumber: 100,
       issues: {},
       pulls: [],
