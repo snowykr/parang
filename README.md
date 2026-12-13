@@ -354,6 +354,9 @@ bun scripts/release.ts promote 0.5.5     # again: the gates and, when they hold,
 # After the merge, once main's own CI is green:
 bun scripts/release.ts publish 0.5.5 --dry-run
 bun scripts/release.ts publish 0.5.5     # push the tag v0.5.5; the Release workflow makes the GitHub release
+# Bring the released commit back into develop: review the branch backmerge/0.5.5, then apply exactly that commit.
+bun scripts/release.ts backmerge 0.5.5
+bun scripts/release.ts backmerge 0.5.5 --apply <commit>
 ```
 
 The scope file says what the release resolves. Nothing is inferred: every issue an included pull request mentions has to be listed as `resolved` (`kind` is `fix` or `change`) or `related` with a reason, every direct commit and revert needs a note under `reviewedCommits`, and `compatibility` states the migration and controller/worker requirements.
@@ -384,7 +387,9 @@ The `Release issues` workflow tells the reporters. Only issues under `resolved` 
 
 A closed issue is skipped. One with the `release-hold` label, one reopened after the promotion was merged, and one whose pull request was reverted on `develop` since then stay open for you to decide. `issues X.Y.Z --dry-run` prints the targets and the exact text. A release says nothing about a deployment.
 
-After publishing, merge `main` back into `develop` with a merge commit: the next `prepare` needs it. `--dry-run` writes nothing, not even fetched objects. Exit codes: `0` done, `1` refused (nothing changed), `2` usage, `3` failed partway (the message says how to finish), `4` git or GitHub could not be read.
+`backmerge` merges the released commit, not today's `main`, into the current `develop` on the branch `backmerge/X.Y.Z`. It changes only the version, the released `CHANGELOG.md` section and the manifest, and keeps everything that reached `develop` since, including newer `[Unreleased]` entries. Review its pull request, but do not merge it with the button: a squash loses the ancestry that the next `prepare` needs. `--apply <commit>` fast-forwards `develop` to the commit you reviewed, once CI has passed for it, or for the identical released tree on `main`. If `develop` moved, run `backmerge` again and review the new commit. A missing sync blocks the next `prepare`, never the published release.
+
+`--dry-run` writes nothing, not even fetched objects. Exit codes: `0` done, `1` refused (nothing changed), `2` usage, `3` failed partway (the message says how to finish), `4` git or GitHub could not be read.
 
 ## Development
 
