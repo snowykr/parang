@@ -91,6 +91,12 @@ export interface ComputeEnvironment {
   readonly diagnostic: string | null;
   readonly effectiveExecutionMode: "native" | "wsl" | null;
   readonly effectiveWslDistribution: string | null;
+  readonly probe?: {
+    readonly generation: number;
+    readonly kind: "test" | "retry";
+    readonly requestedAt: string;
+    readonly state: "pending" | "succeeded" | "failed";
+  };
 }
 export type ComputeReservationState =
   | "RESERVED"
@@ -376,6 +382,22 @@ export class ComputeEnvironmentStore {
         "SELECT public_key,fingerprint FROM compute_environment_host_key_candidates WHERE environment_id=? AND configuration_revision=?",
       )
       .get(row.id, row.revision);
+    const probe =
+      row.kind === "ssh"
+        ? this.database.sqlite
+            .query<
+              {
+                generation: number;
+                kind: "test" | "retry";
+                requestedAt: string;
+                state: "pending" | "succeeded" | "failed" | null;
+              },
+              [string, number]
+            >(`SELECT generation,kind,requested_at AS requestedAt,
+      CASE WHEN completed_generation<generation THEN 'pending' ELSE outcome END AS state
+      FROM compute_environment_probe_requests WHERE environment_id=? AND configuration_revision=?`)
+            .get(row.id, row.revision)
+        : null;
     const verified =
       !materialConfigurationOccupied &&
       fresh &&
@@ -386,6 +408,7 @@ export class ComputeEnvironmentStore {
       (row.kind === "local" || row.pinned_host_key_json !== null);
     const online = row.enabled === 1 && verified ? row.lane_limit : 0;
     return {
+      ...(probe?.state ? { probe: { ...probe, state: probe.state } } : {}),
       id: row.id,
       label: row.label,
       kind: row.kind,
@@ -653,7 +676,7 @@ export class ComputeEnvironmentStore {
           { generation: number },
           [string, number, string, string]
         >(`INSERT INTO compute_environment_probe_requests(environment_id,configuration_revision,generation,kind,requested_at) VALUES (?,?,1,?,?)
-        ON CONFLICT(environment_id) DO UPDATE SET generation=generation+1,configuration_revision=excluded.configuration_revision,kind=excluded.kind,requested_at=excluded.requested_at RETURNING generation`)
+        ON CONFLICT(environment_id) DO UPDATE SET generation=generation+1,configuration_revision=excluded.configuration_revision,kind=excluded.kind,requested_at=excluded.requested_at,outcome=NULL RETURNING generation`)
         .get(id, expectedRevision, kind, new Date().toISOString())!.generation;
     });
   }
@@ -677,9 +700,16 @@ export class ComputeEnvironmentStore {
       if (request === undefined || !this.recordObservation(id, observation)) return false;
       this.database.sqlite
         .query(
-          "UPDATE compute_environment_probe_requests SET completed_generation=? WHERE environment_id=? AND generation=?",
+          "UPDATE compute_environment_probe_requests SET completed_generation=?,outcome=? WHERE environment_id=? AND generation=?",
         )
-        .run(generation, id, generation);
+        .run(
+          generation,
+          observation.status === "ready" && observation.ready && observation.compatible && observation.reconciled
+            ? "succeeded"
+            : "failed",
+          id,
+          generation,
+        );
       return true;
     });
   }

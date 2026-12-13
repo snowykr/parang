@@ -833,9 +833,20 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
         return json({ error: "environment_adapter_unavailable" }, 503);
       try {
         const raw = await options.controls.mutateComputeEnvironment(mutation);
-        const result = raw as { status?: unknown; environment?: DashboardComputeEnvironment } | null;
+        const result = raw as {
+          status?: unknown;
+          environment?: DashboardComputeEnvironment;
+          probeGeneration?: unknown;
+        } | null;
         return json({
           status: typeof result?.status === "string" ? result.status : "saved",
+          ...(result?.status === "requested" &&
+          (mutation.action === "test" || mutation.action === "retry") &&
+          typeof result.probeGeneration === "number" &&
+          Number.isSafeInteger(result.probeGeneration) &&
+          result.probeGeneration > 0
+            ? { probeGeneration: result.probeGeneration }
+            : {}),
           ...(result?.environment === undefined ? {} : { environment: projectComputeEnvironment(result.environment) }),
         });
       } catch (error) {

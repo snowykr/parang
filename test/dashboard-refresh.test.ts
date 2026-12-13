@@ -822,6 +822,78 @@ test.each([false, true])("overlapping per-card reloads honor each intent (new ed
   expect(workerField(latestLocal!, "laneLimit").value).toBe("3");
 });
 
+test("an older worker refresh cannot complete a newer probe", async () => {
+  const { refresh, requests, node } = await makeWorkerHarness();
+  const initial = refresh();
+  requests[0]!.resolve(workerSnapshot([sshWorker]));
+  await initial;
+  const card = node("environments").children[0]!;
+  const oldRefresh = refresh(true);
+  const testProbe = workerAction(card, "test").onclick!();
+  requests[2]!.resolve({ status: "requested", probeGeneration: 7 });
+  await Promise.resolve();
+  const probe = {
+    generation: 7,
+    kind: "test" as const,
+    requestedAt: "2026-01-01T00:00:00Z",
+    state: "pending" as const,
+  };
+  requests[3]!.resolve(workerSnapshot([{ ...sshWorker, probe }]));
+  await testProbe;
+  requests[1]!.resolve(workerSnapshot([{ ...sshWorker, probe: { ...probe, state: "succeeded" } }]));
+  await oldRefresh;
+  expect(workerStatus(card, "worker-feedback").textContent).toContain("checking");
+  const completed = refresh(true);
+  requests[4]!.resolve(workerSnapshot([{ ...sshWorker, probe: { ...probe, state: "succeeded" } }]));
+  await completed;
+  expect(workerStatus(card, "worker-feedback").textContent).toContain("succeeded");
+});
+
+test("a delayed probe acknowledgement cannot revive feedback for an edited worker", async () => {
+  const { refresh, requests, node } = await makeWorkerHarness();
+  const initial = refresh();
+  requests[0]!.resolve(workerSnapshot([sshWorker]));
+  await initial;
+  const card = node("environments").children[0]!;
+  const action = workerAction(card, "test").onclick!();
+  const newer = refresh(true);
+  requests[2]!.resolve(workerSnapshot([{ ...sshWorker, revision: 3 }]));
+  await newer;
+  requests[1]!.resolve({ status: "requested", probeGeneration: 1 });
+  await Promise.resolve();
+  expect(workerStatus(card, "worker-feedback").textContent).toContain("superseded");
+  requests[3]!.resolve(workerSnapshot([{ ...sshWorker, revision: 3 }]));
+  await action;
+  expect(workerStatus(card, "worker-feedback").textContent).not.toContain("checking");
+});
+
+test("a stale completion cannot overwrite a newer revision", async () => {
+  const { refresh, requests, node } = await makeWorkerHarness();
+  const initial = refresh();
+  requests[0]!.resolve(workerSnapshot([sshWorker]));
+  await initial;
+  const card = node("environments").children[0]!;
+  const action = workerAction(card, "test").onclick!();
+  requests[1]!.resolve({ status: "requested", probeGeneration: 1 });
+  await Promise.resolve();
+  const probe = {
+    generation: 1,
+    kind: "test" as const,
+    requestedAt: "2026-01-01T00:00:00Z",
+    state: "pending" as const,
+  };
+  requests[2]!.resolve(workerSnapshot([{ ...sshWorker, probe }]));
+  await action;
+  const stale = refresh(true);
+  const newer = refresh(true);
+  requests[4]!.resolve(workerSnapshot([{ ...sshWorker, revision: 3 }]));
+  await newer;
+  requests[3]!.resolve(workerSnapshot([{ ...sshWorker, probe: { ...probe, state: "succeeded" } }]));
+  await stale;
+  expect(workerStatus(card, "worker-feedback").textContent).toContain("superseded");
+  expect(workerStatus(card, "worker-feedback").textContent).not.toContain("succeeded");
+});
+
 test("a failed forced list and another worker's mutation preserve a confirmed reload", async () => {
   const { refresh, requests, node } = await makeWorkerHarness();
   const initial = refresh();
@@ -837,7 +909,7 @@ test("a failed forced list and another worker's mutation preserve a confirmed re
   await force;
   expect(workerField(local!, "laneLimit").value).toBe("4");
   const test = workerAction(remote!, "test").onclick!();
-  requests[3]!.resolve({ status: "requested" });
+  requests[3]!.resolve({ status: "requested", probeGeneration: 1 });
   await Promise.resolve();
   requests[4]!.resolve(workerSnapshot([{ ...localWorker, laneLimit: 6, revision: 3 }, sshWorker]));
   await test;
@@ -1011,7 +1083,7 @@ test.each(["focused", "dirty"])("a removed %s worker is read-only until explicit
   const replacementCard = root.children.find((child) => child !== card)!;
   const test = workerAction(replacementCard, "test").onclick!();
   expect(requests[2]!.body).toEqual({ action: "test", id: "another", expectedRevision: 1 });
-  requests[2]!.resolve({ status: "requested" });
+  requests[2]!.resolve({ status: "requested", probeGeneration: 1 });
   await Promise.resolve();
   requests[3]!.resolve(workerSnapshot([replacement]));
   await test;

@@ -427,6 +427,36 @@ test("probe requests are durable generations and stale probe completions cannot 
   });
 });
 
+test("probe outcomes belong to the current SSH revision and generation, independent of later observations", () => {
+  withStore((store, database) => {
+    const remote = readyRemote(store);
+    expect(store.get(remote.id)?.probe).toBeUndefined();
+    const first = store.requestProbe(remote.id, remote.revision, "test");
+    expect(store.get(remote.id)?.probe).toMatchObject({ generation: first, kind: "test", state: "pending" });
+    expect(store.completeProbe(remote.id, first, observation(remote.revision))).toBeTrue();
+    expect(store.get(remote.id)?.probe).toMatchObject({ generation: first, state: "succeeded" });
+    const second = store.requestProbe(remote.id, remote.revision, "retry");
+    expect(store.get(remote.id)?.probe).toMatchObject({ generation: second, kind: "retry", state: "pending" });
+    expect(store.completeProbe(remote.id, first, observation(remote.revision))).toBeFalse();
+    expect(
+      store.completeProbe(remote.id, second, observation(remote.revision, { status: "blocked", ready: false })),
+    ).toBeTrue();
+    expect(store.get(remote.id)?.probe).toMatchObject({ generation: second, state: "failed" });
+    store.recordObservation(remote.id, observation(remote.revision));
+    expect(store.get(remote.id)?.probe).toMatchObject({ generation: second, state: "failed" });
+    database.sqlite
+      .query("UPDATE compute_environment_probe_requests SET outcome=NULL WHERE environment_id=?")
+      .run(remote.id);
+    expect(store.get(remote.id)?.probe).toBeUndefined();
+    const third = store.requestProbe(remote.id, remote.revision, "test");
+    store.update(remote.id, remote.revision, { label: "Changed" });
+    expect(store.get(remote.id)?.probe).toBeUndefined();
+    expect(store.completeProbe(remote.id, third, observation(remote.revision))).toBeFalse();
+    store.requestProbe("local", 1, "test");
+    expect(store.get("local")?.probe).toBeUndefined();
+  });
+});
+
 test("physical drain proof atomically releases only its exact original reservation and survives incarnation changes", () => {
   withStore((store, database) => {
     const remote = readyRemote(store);

@@ -70,8 +70,10 @@ export function createEnvironmentControls(store: ComputeEnvironmentStore): Requi
           case "test":
           case "retry":
             if (current.kind !== "ssh") throw new ControlError("USAGE", "Connection probes require an SSH environment");
-            store.requestProbe(current.id, mutation.expectedRevision, mutation.action);
-            return { status: "requested" };
+            return {
+              status: "requested",
+              probeGeneration: store.requestProbe(current.id, mutation.expectedRevision, mutation.action),
+            };
         }
       } catch (error) {
         if (error instanceof ComputeEnvironmentValidationError) throw new ControlError("USAGE", error.message);

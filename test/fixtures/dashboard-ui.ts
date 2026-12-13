@@ -660,7 +660,13 @@ export function createDashboardPreview(): DashboardPreview {
         state.environments.splice(state.environments.indexOf(environment), 1);
         return { status: "removed" };
       }
-      if (mutation.action === "test" || mutation.action === "retry") return { status: "requested" };
+      if (mutation.action === "test" || mutation.action === "retry") {
+        const generation = (environment.probe?.generation ?? 0) + 1;
+        Object.assign(environment, {
+          probe: { generation, kind: mutation.action, requestedAt: new Date().toISOString(), state: "pending" },
+        });
+        return { status: "requested", probeGeneration: generation };
+      }
       if (mutation.action === "approve-host-key") {
         const approved = { ...environment, pinnedHostKey: environment.hostKeyCandidate, hostKeyCandidate: null };
         Object.assign(environment, approved);
