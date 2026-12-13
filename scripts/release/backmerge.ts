@@ -117,19 +117,19 @@ export function backmergeGates(
   head: string,
   pull: PullRequest | undefined,
 ): Gate[] {
-  if (git.tree(head) === promotion.candidate.tree)
-    return ciGates(github, promotion.commit, "push", "main").map((gate) => ({
-      ...gate,
-      name: `${gate.name} (same tree on main)`,
-    }));
-  const branch = backmergeBranch(promotion.candidate.manifest.version);
   const review = pull === undefined ? undefined : parangGate(github.owner, github.reviews(pull.number), head);
-  return [
-    ...ciGates(github, head, "pull_request", branch),
-    gitGuardianGate(github, head),
-    // The operator reviews the sync by naming its commit. An open finding still has to be settled first.
-    ...(review?.state === "action_required" ? [review] : []),
-  ];
+  // The operator reviews the sync by naming its commit. An open finding still has to be settled first.
+  const findings = review?.state === "action_required" ? [review] : [];
+  if (git.tree(head) === promotion.candidate.tree)
+    return [
+      ...ciGates(github, promotion.commit, "push", "main").map((gate) => ({
+        ...gate,
+        name: `${gate.name} (same tree on main)`,
+      })),
+      ...findings,
+    ];
+  const branch = backmergeBranch(promotion.candidate.manifest.version);
+  return [...ciGates(github, head, "pull_request", branch), gitGuardianGate(github, head, pull?.number), ...findings];
 }
 
 export function backmergePullRequest(github: GitHub, version: string): PullRequest | undefined {
@@ -191,6 +191,13 @@ function proposeSync(
   const { version } = promotion.candidate.manifest;
   const develop = refs.heads.get("develop")!;
   const branch = backmergeBranch(version);
+  const inActions = process.env.GITHUB_ACTIONS === "true";
+  let pull = backmergePullRequest(github, version);
+  if (found.state === "stale" && pull !== undefined && inActions) {
+    // GitHub holds the CI run of a pull request that the Actions token updated until somebody approves it.
+    console.log(`develop moved after ${found.head} was made. Run backmerge ${version} with your own login.`);
+    return;
+  }
   let head: string;
   if (found.state === "ready") {
     head = found.head;
@@ -216,10 +223,9 @@ function proposeSync(
     console.log(`Pushed ${head} to ${branch}.`);
   }
 
-  let pull = backmergePullRequest(github, version);
   if (pull === undefined && dryRun) console.log("Dry run: would open a pull request to develop for review and CI.");
   // A pull request opened with the Actions token would start no CI run.
-  else if (pull === undefined && process.env.GITHUB_ACTIONS === "true")
+  else if (pull === undefined && inActions)
     console.log(`Run backmerge ${version} with your own login to open its pull request.`);
   else if (pull === undefined)
     pull = github.createPullRequest({

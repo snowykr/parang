@@ -40,15 +40,15 @@ export function ciGates(github: GitHub, sha: string, event: "pull_request" | "pu
   );
 }
 
-export function gitGuardianGate(github: GitHub, sha: string, pullRequest: number): Gate {
+export function gitGuardianGate(github: GitHub, sha: string, pullRequest: number | undefined): Gate {
   const check = github.checkRuns(sha).find((run) => run.name === gitGuardian.name && run.appId === gitGuardian.appId);
   const gate = checkGate(gitGuardian.name, check);
   if (check?.conclusion !== "neutral") return gate;
   // GitGuardian skips a diff that is too large. GitHub accepts that; it is still no scan, and the
   // pull request has to say so.
-  const disclosed = github
-    .comments(pullRequest)
-    .some(({ login, body }) => login === github.owner && body.includes(sha) && /\bnot scanned\b/i.test(body));
+  const disclosed = (pullRequest === undefined ? [] : github.comments(pullRequest)).some(
+    ({ login, body }) => login === github.owner && body.includes(sha) && /\bnot scanned\b/i.test(body),
+  );
   return disclosed
     ? { ...gate, state: "verified", detail: "neutral, NOT scanned, disclosed on the pull request" }
     : {

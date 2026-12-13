@@ -1211,7 +1211,7 @@ reopened after the promotion is never closed again by a rerun.
 `develop` as its first parent and pushes it to `backmerge/X.Y.Z`. Only
 `backmerge X.Y.Z --apply <commit>` moves `develop`, by an ordinary push of the
 commit you name. It is refused when `develop` moved since, when CI has not passed,
-or when Parang requested changes. Nothing is ever force-pushed.
+or when Parang requested changes on that commit. Nothing is ever force-pushed.
 
 | What `backmerge` reports | What to do |
 |---|---|
@@ -1230,8 +1230,8 @@ git merge --no-ff --no-commit vX.Y.Z   # keep develop's side of every file excep
 # package.json: develop's text with the released version
 # CHANGELOG.md: the released [X.Y.Z] section unchanged, later entries under [Unreleased]
 git checkout vX.Y.Z -- releases/X.Y.Z.json
-git commit -m "chore: sync main after X.Y.Z"
-git push origin backmerge/X.Y.Z
+git add package.json CHANGELOG.md
+git commit -m "chore: sync main after X.Y.Z" && git push origin backmerge/X.Y.Z
 bun scripts/release.ts backmerge X.Y.Z
 ```
 
