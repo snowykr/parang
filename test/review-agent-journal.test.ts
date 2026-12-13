@@ -127,6 +127,29 @@ test("pinned permit checks the actual open handle across two name swaps", () => 
   }
 });
 
+test("pinned permit rejects a pathname redirected back to the database it already opened", () => {
+  const f = fixture();
+  const path = join(f.directory, "permits.sqlite");
+  try {
+    writeFileSync(path, "", { mode: 0o600 });
+    const { dev, ino } = statSync(path, { bigint: true });
+    const holder = new HostPreparationPermits(path, f.directory, "agent", { dev, ino });
+    try {
+      renameSync(path, `${path}.original`);
+      symlinkSync(`${path}.original`, path);
+      const attempt = f.journal.prepare(directAttempt("redirect"), 1, "agent").attempt;
+      expect(() => holder.acquire(attempt)).toThrow("identity");
+      rmSync(path);
+      renameSync(`${path}.original`, path);
+      expect(holder.acquire(attempt)).toBeTrue();
+    } finally {
+      holder.close();
+    }
+  } finally {
+    f.cleanup();
+  }
+});
+
 test("pinned permit database replacement or disappearance cannot initialize a second authority", () => {
   const f = fixture();
   const path = join(f.directory, "permits.sqlite");

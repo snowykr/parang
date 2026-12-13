@@ -185,12 +185,17 @@ export class HostPreparationPermits {
     if (!this.pin) return;
     if (this.backingFd === undefined) throw new Error("Missing preparation database identity");
     const actual = fstatSync(this.backingFd, { bigint: true });
+    // HAS_MOVED follows symlinks and ignores the device, so check the name itself too.
+    const named = lstatSync(this.db.filename, { bigint: true });
     // Ask the SQLite VFS whether its open handle still names this inode.
     const moved = new Int32Array([1, 0]); // Bun requires at least pointer-sized storage.
     if (
       actual.dev !== this.pin.dev ||
       actual.ino !== this.pin.ino ||
       !actual.isFile() ||
+      named.dev !== this.pin.dev ||
+      named.ino !== this.pin.ino ||
+      !named.isFile() ||
       this.db.fileControl("main", sqliteConstants.SQLITE_FCNTL_HAS_MOVED, moved) !== 0 ||
       moved[0] !== 0
     )
