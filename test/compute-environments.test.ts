@@ -518,6 +518,43 @@ test("reservation atomically checks claims, limits, holds, and unresolved occupa
   });
 });
 
+test("#258 baseline: one same-repository SSH reservation per descriptor fence leaves 20 lanes underused", () => {
+  withStore((store, database) => {
+    store.update("local", 1, { laneLimit: 0, enabled: false });
+    const remote = readyRemote(store, 20);
+    const rejected = new Error("roll back rejected claim");
+    const reserve = (number: number): boolean => {
+      try {
+        return database.transaction(() => {
+          const claim = liveClaim(database, number);
+          if (!store.reserve({ ...claim, environmentId: remote.id, configurationRevision: remote.revision })) {
+            // A real failed claim transaction does not leave a legacy unreserved live claim behind.
+            throw rejected;
+          }
+          return true;
+        });
+      } catch (error) {
+        if (error !== rejected) throw error;
+        return false;
+      }
+    };
+    const prs = Array.from({ length: 20 }, (_, index) => index + 1);
+    const beforeFence = prs.filter(reserve);
+    expect(beforeFence).toEqual([1]);
+    expect(store.get(remote.id)).toMatchObject({ reserved: 1, availableLanes: 19 });
+    expect(store.preparingRepositoryIds()).toEqual(["repo"]);
+
+    expect(
+      store.transitionReservation("claim-1", "RESERVED", "DISPATCHING", { descriptorDigest: "a".repeat(64) }),
+    ).toBeTrue();
+    expect(store.preparingRepositoryIds()).toEqual([]);
+    const afterFence = prs.slice(1).filter(reserve);
+    expect(afterFence).toEqual([2]);
+    expect(store.get(remote.id)).toMatchObject({ reserved: 2, availableLanes: 18 });
+    expect(store.preparingRepositoryIds()).toEqual(["repo"]);
+  });
+});
+
 test("pre-upgrade unreserved live claims block admission on every environment", () => {
   withStore((store, database) => {
     const remote = readyRemote(store, 2);
