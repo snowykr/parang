@@ -5790,12 +5790,14 @@ test.each([
   "disabled-queued",
   "disabled-split",
   "disabled-exhausted",
+  "disabled-manual-exhausted",
   "exhausted",
 ])("a restored admission block permits lost negative ACK replay after physical release without placement: %s", async (mode) => {
   const registry = new RegistryFixture();
   registry.reserve("attempt", "RELEASED", descriptorDigest);
   const diagnostic = "SSH prerequisite unavailable";
   registry.readAdmissionBlock = () => ({ diagnostic, heartbeatAt: new Date().toISOString() });
+  const manual = mode === "disabled-manual-exhausted";
   const stalled = mode === "disabled-queued" || mode === "disabled-split";
   const release = Promise.withResolvers<void>();
   if (mode.startsWith("disabled")) registry.environment = { ...registry.environment, enabled: false };
@@ -5824,7 +5826,8 @@ test.each([
       hasLiveClaim: () => false,
       resolveEndpoint: async (endpoint) => {
         connects++;
-        if (mode.endsWith("exhausted") || (mode === "transient" && connects === 1)) throw new Error("temporary");
+        if ((mode.endsWith("exhausted") && (!manual || connects <= 3)) || (mode === "transient" && connects === 1))
+          throw new Error("temporary");
         return endpoint;
       },
     },
@@ -5838,7 +5841,7 @@ test.each([
           await release.promise;
         };
       }
-      if (mode === "disabled" || mode === "disabled-split") return;
+      if (manual || mode === "disabled" || mode === "disabled-split") return;
       transport.emit({
         version: 1,
         type: "result",
@@ -5859,7 +5862,7 @@ test.each([
   }
   if (mode.endsWith("exhausted")) {
     expect(connects).toBe(3);
-    if (mode === "disabled-exhausted") {
+    if (manual || mode === "disabled-exhausted") {
       registry.probes.push({
         environmentId: "remote",
         configurationRevision: 2,
@@ -5875,12 +5878,13 @@ test.each([
       }
       expect(connects).toBe(4);
     }
-    expect(f.transports).toHaveLength(0);
-    expect(registry.observations.some((o) => o.status === "ready")).toBeFalse();
-    return;
-  }
-  expect(connects).toBe(mode === "transient" ? 2 : 1);
-  if (mode === "disabled" || mode === "disabled-split") {
+    if (!manual) {
+      expect(f.transports).toHaveLength(0);
+      expect(registry.observations.some((o) => o.status === "ready")).toBeFalse();
+      return;
+    }
+  } else expect(connects).toBe(mode === "transient" ? 2 : 1);
+  if (manual || mode === "disabled" || mode === "disabled-split") {
     await until(() => f.transports[0]?.messages.some((m) => m.type === "reconcile") === true);
     await Bun.sleep(5);
     await f.manager.poll();
@@ -5904,7 +5908,8 @@ test.each([
     descriptorDigest,
     resultDigest,
   });
-  expect(registry.observations.some((o) => o.status === "ready")).toBeFalse();
+  if (manual) expect(registry.environment.enabled).toBeFalse();
+  else expect(registry.observations.some((o) => o.status === "ready")).toBeFalse();
   expect(registry.renewals).toContain(diagnostic);
   expect(registry.reservations[0]?.state).toBe("RELEASED");
   expect(f.heartbeats).toEqual([]);
@@ -5921,7 +5926,7 @@ test.each([
       await f.manager.poll();
       await f.manager.poll();
       expect(f.transports[0]!.ended).toBeTrue();
-      expect(connects).toBe(1);
+      expect(connects).toBe(manual ? 4 : 1);
     } finally {
       release.resolve();
       clock.mockRestore();
