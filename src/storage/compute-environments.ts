@@ -649,6 +649,28 @@ export class ComputeEnvironmentStore {
       ) ?? false
     );
   }
+  /** A scheduling edit can carry the block between listing and session creation.
+   * Read the current revision and its exact transport in one snapshot. */
+  readAdmissionBlock(id: string, configuration: ComputeEnvironmentConfiguration) {
+    const row = this.database.sqlite
+      .query<
+        { diagnostic: string; heartbeatAt: string; connection_json: string; pinned_host_key_json: string | null },
+        [string]
+      >(`SELECT o.diagnostic, o.heartbeat_at AS heartbeatAt,e.connection_json,e.pinned_host_key_json
+      FROM compute_environment_observations o JOIN compute_environments e ON e.id=o.environment_id
+      WHERE e.id=? AND e.kind='ssh' AND e.removed_at IS NULL AND e.connection_json IS NOT NULL
+        AND o.configuration_revision=e.revision AND o.coordinator_block=1 AND o.status='blocked'
+        AND o.diagnostic IS NOT NULL`)
+      .get(id);
+    if (!row) return null;
+    const current = {
+      connection: JSON.parse(row.connection_json) as SSHConnection,
+      pinnedHostKey: row.pinned_host_key_json === null ? null : (JSON.parse(row.pinned_host_key_json) as PinnedHostKey),
+    };
+    if (computeEnvironmentConfigurationIdentity(current) !== computeEnvironmentConfigurationIdentity(configuration))
+      return null;
+    return { diagnostic: row.diagnostic, heartbeatAt: row.heartbeatAt };
+  }
   /** Withdraw a carried block without touching a replacement transport or inventing contact. */
   invalidateAdmissionBlock(id: string, configuration: ComputeEnvironmentConfiguration): boolean {
     return this.database.transaction(() => {
