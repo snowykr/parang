@@ -2740,6 +2740,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       (row) =>
         row.environmentId === session.environment.id && this.key(row.environmentId, row.configuration) === session.key,
     );
+    const previousBlocked = session.blocked;
     // A transient discovery failure must not freeze an unpinned worker's next scan.
     if (
       session.admissionBlock &&
@@ -2772,11 +2773,9 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     // A successor may arrive between the generation check and the store CAS.
     // Never renew a losing probe's reason from the next poll.
     if (!published && probeGeneration != null) {
+      session.blocked = previousBlocked;
       if (previousBlock) session.admissionBlock = previousBlock;
-      else {
-        delete session.admissionBlock;
-        session.blocked = false;
-      }
+      else delete session.admissionBlock;
     }
     for (const reservation of this.reservations(session)) {
       this.unresolve(reservation);
