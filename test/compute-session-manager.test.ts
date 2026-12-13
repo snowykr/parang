@@ -3737,6 +3737,58 @@ test("an incompatible or wrong-environment hello is not peer contact", async () 
   }
 });
 
+test("a frame batched behind a rejected hello cannot borrow the previous attachment's identity", async () => {
+  const start = 1_800_000_000_000;
+  const clock = spyOn(Date, "now").mockReturnValue(start);
+  const registry = new RegistryFixture();
+  const transports: TransportFixture[] = [];
+  const f = fixture({
+    registry,
+    options: {
+      connect: async () => {
+        const first = transports.length === 0;
+        const transport = new TransportFixture((message, session) => {
+          if (message.type === "reconcile") session.emit({ version: 1, type: "reconcile_ack", attempts: [] });
+        });
+        transports.push(transport);
+        queueMicrotask(() =>
+          transport.emitBatch(
+            first
+              ? [hello]
+              : [
+                  { ...hello, policyDigest: "f".repeat(64) },
+                  {
+                    version: 1,
+                    type: "progress",
+                    attemptId: "contact-attempt",
+                    descriptorDigest,
+                    message: "unverified",
+                  },
+                ],
+          ),
+        );
+        return transport;
+      },
+    },
+  });
+  try {
+    await f.manager.poll();
+    await until(() => registry.environment.status === "ready" && registry.environment.lastContact !== null);
+    await transports[0]!.close();
+    await until(() => registry.environment.status === "offline");
+    registry.reserve("contact-attempt", "RUNNING", descriptorDigest);
+    await Bun.sleep(5);
+    clock.mockReturnValue(start + 1_000);
+    await f.manager.poll();
+    await until(() => registry.environment.status === "blocked");
+    expect(transports).toHaveLength(2);
+    expect(registry.environment.lastContact).toBe(new Date(start).toISOString());
+  } finally {
+    await f.manager.stop();
+    clock.mockRestore();
+  }
+});
+
 test("#311 real store completes a probe requested before the first failed attachment and latches its block", async () => {
   const database = new ParangDatabase(":memory:");
   const store = new Repositories(database).computeEnvironments;
@@ -3768,6 +3820,94 @@ test("#311 real store completes a probe requested before the first failed attach
     expect(store.pendingProbes()).toHaveLength(0);
     expect(store.get(remote.id)).toMatchObject({ status: "blocked", diagnostic: failure.message });
   } finally {
+    await f.manager.stop();
+    database.close();
+  }
+});
+
+test("a coordinator stop leaves an unanswered probe for the next coordinator", async () => {
+  const database = new ParangDatabase(":memory:");
+  const store = new Repositories(database).computeEnvironments;
+  const remote = store.add({
+    label: "Remote",
+    connection: { host: "worker", entrypoint: "/opt/parang/bin/parang" },
+    laneLimit: 2,
+  });
+  database.sqlite
+    .query("UPDATE compute_environments SET pinned_host_key_json=? WHERE id=?")
+    .run(JSON.stringify(environments.pinnedHostKey), remote.id);
+  let answer = true;
+  let reconciles = 0;
+  const onMessage = (message: ReviewAgentMessage, transport: TransportFixture) => {
+    if (message.type !== "reconcile") return;
+    reconciles++;
+    if (answer) transport.emit({ version: 1, type: "reconcile_ack", attempts: [] });
+  };
+  const options = { store, livenessTimeoutMs: 100_000 };
+  const managerHello = { ...hello, environmentId: remote.id };
+  const first = fixture({ hello: managerHello, onMessage, options });
+  let next: ReturnType<typeof fixture> | undefined;
+  try {
+    await first.manager.poll();
+    await until(() => store.get(remote.id)?.status === "ready");
+    answer = false;
+    const before = reconciles;
+    const generation = store.requestProbe(remote.id, remote.revision, "test");
+    await first.manager.poll();
+    await until(() => reconciles > before);
+    await first.manager.stop();
+    expect(store.get(remote.id)!.probe).toMatchObject({ generation, state: "pending" });
+    answer = true;
+    next = fixture({ hello: managerHello, onMessage, options });
+    await next.manager.poll();
+    await until(() => store.pendingProbes().length === 0);
+    expect(store.get(remote.id)!.probe).toMatchObject({ generation, state: "succeeded" });
+  } finally {
+    await first.manager.stop();
+    await next?.manager.stop();
+    database.close();
+  }
+});
+
+test("a coordinator stop during connection setup leaves the probe pending", async () => {
+  const database = new ParangDatabase(":memory:");
+  const store = new Repositories(database).computeEnvironments;
+  const remote = store.add({
+    label: "Remote",
+    connection: { host: "worker", entrypoint: "/opt/parang/bin/parang" },
+    laneLimit: 2,
+  });
+  database.sqlite
+    .query("UPDATE compute_environments SET pinned_host_key_json=? WHERE id=?")
+    .run(JSON.stringify(environments.pinnedHostKey), remote.id);
+  let transport: TransportFixture | undefined;
+  let hold: Promise<string> | undefined;
+  const held = Promise.withResolvers<string>();
+  const f = fixture({
+    options: {
+      store,
+      readPreset: () => hold ?? Promise.resolve("review-luna"),
+      connect: async () => {
+        transport = new TransportFixture(() => {});
+        return transport;
+      },
+    },
+  });
+  try {
+    const generation = store.requestProbe(remote.id, remote.revision, "test");
+    await f.manager.poll();
+    await until(() => transport !== undefined);
+    await Bun.sleep(5);
+    hold = held.promise;
+    const poll = f.manager.poll();
+    const stopping = f.manager.stop();
+    transport!.emit({ ...hello, environmentId: remote.id });
+    await Bun.sleep(5);
+    held.resolve("review-luna");
+    await Promise.all([poll, stopping]);
+    expect(store.get(remote.id)!.probe).toMatchObject({ generation, state: "pending" });
+  } finally {
+    held.resolve("review-luna");
     await f.manager.stop();
     database.close();
   }

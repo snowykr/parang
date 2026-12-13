@@ -66,6 +66,30 @@ test("dashboard and CLI controls reject relative SSH entrypoints without adding 
   }
 });
 
+test("SSH probe requests return their generation and reject stale revisions", async () => {
+  const db = new ParangDatabase(":memory:");
+  try {
+    const store = new ComputeEnvironmentStore(db);
+    const controls = createEnvironmentControls(store);
+    const row = store.add({ label: "test", connection: { host: "review-host" } });
+    const first = await executeEnvironmentOperation(controls, "env.test", {
+      id: row.id,
+      expectedRevision: row.revision,
+    });
+    expect(first).toEqual({ status: "requested", probeGeneration: 1, probeRevision: row.revision });
+    const second = await executeEnvironmentOperation(controls, "env.retry", {
+      id: row.id,
+      expectedRevision: row.revision,
+    });
+    expect(second).toEqual({ status: "requested", probeGeneration: 2, probeRevision: row.revision });
+    await expect(
+      executeEnvironmentOperation(controls, "env.test", { id: row.id, expectedRevision: row.revision + 1 }),
+    ).rejects.toMatchObject({ code: "CONFLICT" });
+  } finally {
+    db.close();
+  }
+});
+
 test("headless partial SSH edits preserve omitted fields; a stale clear cannot erase another operator's change", async () => {
   const db = new ParangDatabase(":memory:");
   try {

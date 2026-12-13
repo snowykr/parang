@@ -323,9 +323,9 @@ function nativePublication(f: ReturnType<typeof fixture>, job: ReviewJob) {
 
 describe("waiting mergeability immutable migration and read-only capture", () => {
   test("retains immutable migrations 98 through 100 alongside later migrations", () => {
-    expect(SCHEMA_VERSION).toBe(118);
+    expect(SCHEMA_VERSION).toBe(119);
     expect(migrations.filter(({ version }) => version > 99).map(({ version }) => version)).toEqual([
-      100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118,
+      100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119,
     ]);
     expect(sha256Hex(migrations.find(({ version }) => version === 98)!.sql)).toBe(
       "8230a429915e52c34c48c5255c233e1fed94c0e5dfb90d0a7ef815b7927b715a",

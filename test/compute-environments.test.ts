@@ -153,6 +153,35 @@ test("SSH peer contact is independent of observations and fenced to the configur
   });
 });
 
+test("contact neither extends readiness nor survives approval of a different host key", () => {
+  withStore((store, database) => {
+    let remote = readyRemote(store);
+    const expiry = () =>
+      database.sqlite
+        .query("SELECT expires_at FROM compute_environment_observations WHERE environment_id=?")
+        .get(remote.id);
+    const before = expiry();
+    const at = new Date(Date.now() + 30_000).toISOString();
+    expect(store.bindPeerTarget(remote.id, remote.revision, "target")).toBeTrue();
+    expect(store.recordPeerContact(remote.id, remote.revision, "target", at)).toBeTrue();
+    expect(expiry()).toEqual(before);
+    const key = hostKey();
+    expect(store.recordHostKeyCandidate(remote.id, remote.revision, key)).toBeTrue();
+    expect(store.get(remote.id)!.lastContact).toBe(at);
+    remote = store.approveHostKey(remote.id, remote.revision, key.fingerprint);
+    expect(remote.lastContact).toBeNull();
+  });
+});
+
+test("Local reports its executor heartbeat as last contact", () => {
+  withStore((store) => {
+    const local = store.get("local")!;
+    const heartbeatAt = new Date().toISOString();
+    expect(store.recordObservation("local", observation(local.revision, { heartbeatAt }))).toBeTrue();
+    expect(projectComputeEnvironment(store.get("local")!).lastContact).toBe(heartbeatAt);
+  });
+});
+
 test("contact cache writes do not wait for another SQLite writer", async () => {
   const directory = await mkdtemp(join(tmpdir(), "parang-contact-lock-"));
   const path = join(directory, "state.sqlite");
@@ -428,6 +457,7 @@ test("matching failed probe completes without overwriting newer authenticated co
     ).toBeTrue();
     expect(store.pendingProbes()).toHaveLength(0);
     expect(store.get(remote.id, new Date(start + 3000).toISOString())).toMatchObject({
+      probe: { generation, kind: "retry", state: "failed" },
       status: "blocked",
       lastContact: contact,
       diagnostic: "Prerequisite missing",
@@ -774,6 +804,93 @@ test("probe requests are durable generations and stale probe completions cannot 
     store.update("local", 1, { laneLimit: 4 });
     expect(store.completeProbe("local", third, observation(1))).toBeFalse();
     expect(store.get("local")?.onlineLanes).toBe(0);
+  });
+});
+
+test("probe outcomes belong to the current SSH revision and generation, independent of later observations", () => {
+  withStore((store, database) => {
+    const remote = readyRemote(store);
+    expect(store.get(remote.id)?.probe).toBeUndefined();
+    const first = store.requestProbe(remote.id, remote.revision, "test");
+    expect(store.get(remote.id)?.probe).toMatchObject({ generation: first, kind: "test", state: "pending" });
+    expect(store.completeProbe(remote.id, first, observation(remote.revision))).toBeTrue();
+    expect(store.get(remote.id)?.probe).toMatchObject({ generation: first, state: "succeeded" });
+    const second = store.requestProbe(remote.id, remote.revision, "retry");
+    expect(store.get(remote.id)?.probe).toMatchObject({ generation: second, kind: "retry", state: "pending" });
+    expect(store.completeProbe(remote.id, first, observation(remote.revision))).toBeFalse();
+    expect(
+      store.completeProbe(remote.id, second, observation(remote.revision, { status: "blocked", ready: false })),
+    ).toBeTrue();
+    expect(store.get(remote.id)?.probe).toMatchObject({ generation: second, state: "failed" });
+    store.recordObservation(remote.id, observation(remote.revision));
+    expect(store.get(remote.id)?.probe).toMatchObject({ generation: second, state: "failed" });
+    database.sqlite
+      .query("UPDATE compute_environment_probe_requests SET outcome=NULL WHERE environment_id=?")
+      .run(remote.id);
+    expect(store.get(remote.id)?.probe).toBeUndefined();
+    const third = store.requestProbe(remote.id, remote.revision, "test");
+    store.update(remote.id, remote.revision, { label: "Changed" });
+    expect(store.get(remote.id)?.probe).toBeUndefined();
+    expect(store.completeProbe(remote.id, third, observation(remote.revision))).toBeFalse();
+    store.requestProbe("local", 1, "test");
+    expect(store.get("local")?.probe).toBeUndefined();
+  });
+});
+
+test.each(["ready", "compatible", "reconciled"] as const)("a probe whose worker is not %s is a failure", (flag) => {
+  withStore((store) => {
+    const remote = readyRemote(store);
+    const generation = store.requestProbe(remote.id, remote.revision, "test");
+    expect(store.completeProbe(remote.id, generation, observation(remote.revision, { [flag]: false }))).toBeTrue();
+    expect(store.get(remote.id)!.probe).toMatchObject({ generation, state: "failed" });
+  });
+});
+
+test("probe completion requires a current request-relative observation, including same-millisecond completion", () => {
+  withStore((store, database) => {
+    const remote = readyRemote(store);
+    database.sqlite
+      .query("UPDATE compute_environment_observations SET heartbeat_at=? WHERE environment_id=?")
+      .run(new Date(Date.now() - 120_000).toISOString(), remote.id);
+    const old = observation(remote.revision, {
+      heartbeatAt: new Date(Date.now() - 60_000).toISOString(),
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    });
+    const generation = store.requestProbe(remote.id, remote.revision, "test");
+    const request = store.pendingProbes().find((item) => item.environmentId === remote.id)!;
+    expect(store.completeProbe(remote.id, generation, old)).toBeFalse();
+    expect(
+      store.completeProbe(
+        remote.id,
+        generation,
+        observation(remote.revision, {
+          heartbeatAt: new Date(Date.now() + 60_000).toISOString(),
+          expiresAt: new Date(Date.now() + 120_000).toISOString(),
+        }),
+      ),
+    ).toBeFalse();
+    expect(
+      store.completeProbe(
+        remote.id,
+        generation,
+        observation(remote.revision, {
+          heartbeatAt: request.requestedAt,
+          expiresAt: request.requestedAt,
+        }),
+      ),
+    ).toBeFalse();
+    expect(store.get(remote.id)?.probe).toMatchObject({ generation, state: "pending" });
+    expect(
+      store.completeProbe(
+        remote.id,
+        generation,
+        observation(remote.revision, {
+          heartbeatAt: request.requestedAt,
+          expiresAt: new Date(Date.now() + 60_000).toISOString(),
+        }),
+      ),
+    ).toBeTrue();
+    expect(store.get(remote.id)?.probe).toMatchObject({ generation, state: "succeeded" });
   });
 });
 

@@ -83,7 +83,7 @@ test.each([
   try {
     withCurrentReaderSchema(old, (current) => {
       expect(current.sqlite.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
-        version: 118,
+        version: 119,
       });
       expect(
         current.sqlite
@@ -163,7 +163,7 @@ test("v115 does not treat a delayed legacy FAILED persistence as a fresh CI read
   }
 });
 
-test("v113 to v118 preserves repository preferences and defaults managed", () => {
+test("v113 to v119 preserves repository preferences and defaults managed", () => {
   const root = mkdtempSync(join(tmpdir(), "parang-management-v113-"));
   const path = join(root, "db.sqlite");
   const sqlite = new Database(path, { create: true, strict: true });
@@ -198,6 +198,7 @@ test("v113 to v118 preserves repository preferences and defaults managed", () =>
         { version: 116 },
         { version: 117 },
         { version: 118 },
+        { version: 119 },
       ]);
       expect(migrated.sqlite.query("SELECT * FROM dashboard_current_heads").all()).toEqual([]);
       const repositories = new Repositories(migrated);
@@ -319,16 +320,16 @@ test("v116 observations retain their heartbeat without inventing SSH contact", (
     old.close();
   }
 });
-test("v118 opens fresh databases and upgrades v113 through the normal constructor", () => {
+test("v119 opens fresh databases and upgrades v113 through the normal constructor", () => {
   const fresh = new ParangDatabase(":memory:");
   try {
-    expect(SCHEMA_VERSION).toBe(118);
-    expect(fresh.sqlite.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({ version: 118 });
+    expect(SCHEMA_VERSION).toBe(119);
+    expect(fresh.sqlite.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({ version: 119 });
     expect(fresh.sqlite.query("SELECT count(*) AS count FROM dashboard_current_heads").get()).toEqual({ count: 0 });
   } finally {
     fresh.close();
   }
-  const root = mkdtempSync(join(tmpdir(), "parang-v118-"));
+  const root = mkdtempSync(join(tmpdir(), "parang-v119-"));
   const path = join(root, "database.sqlite");
   try {
     const old = historicalDatabase(path, 113);
@@ -336,7 +337,7 @@ test("v118 opens fresh databases and upgrades v113 through the normal constructo
     const upgraded = new ParangDatabase(path);
     try {
       expect(upgraded.sqlite.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
-        version: 118,
+        version: 119,
       });
       expect(
         upgraded.sqlite.query("SELECT version FROM schema_migrations WHERE version >= 113 ORDER BY version").all(),
@@ -347,6 +348,7 @@ test("v118 opens fresh databases and upgrades v113 through the normal constructo
         { version: 116 },
         { version: 117 },
         { version: 118 },
+        { version: 119 },
       ]);
       expect(upgraded.sqlite.query("SELECT count(*) AS count FROM dashboard_current_heads").get()).toEqual({
         count: 0,
@@ -360,7 +362,7 @@ test("v118 opens fresh databases and upgrades v113 through the normal constructo
   }
 });
 
-test("v114 to v118 preserves paused repositories and mutation generations without inventing heads", () => {
+test("v114 to v119 preserves paused repositories and mutation generations without inventing heads", () => {
   const root = mkdtempSync(join(tmpdir(), "parang-v114-populated-"));
   const path = join(root, "database.sqlite");
   try {
@@ -385,7 +387,14 @@ test("v114 to v118 preserves paused repositories and mutation generations withou
       ]);
       expect(
         upgraded.sqlite.query("SELECT version FROM schema_migrations WHERE version >= 114 ORDER BY version").all(),
-      ).toEqual([{ version: 114 }, { version: 115 }, { version: 116 }, { version: 117 }, { version: 118 }]);
+      ).toEqual([
+        { version: 114 },
+        { version: 115 },
+        { version: 116 },
+        { version: 117 },
+        { version: 118 },
+        { version: 119 },
+      ]);
       expect(upgraded.sqlite.query("SELECT * FROM dashboard_current_heads").all()).toEqual([]);
       expect(upgraded.sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
     } finally {
