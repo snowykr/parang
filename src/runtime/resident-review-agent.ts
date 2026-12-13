@@ -1073,19 +1073,21 @@ export class ResidentReviewAgent {
         // An exact renewal may have crossed cancellation on another lane or
         // attachment. Ignore it without reopening admission or dropping the socket.
         if (!run || run.abort.signal.aborted || (attempt.state !== "running" && attempt.state !== "preparing")) return;
+        // Resolve the original sample first. The current and proposed lease
+        // must both be live at the same final monotonic instant.
+        const origin =
+          message.supervisorSequence === undefined ? undefined : run.directGrantOrigins.get(message.supervisorSequence);
+        let now: number;
         try {
-          this.checkAuthorization(run);
+          now = this.checkAuthorization(run);
         } catch {
           this.failPreparation(run, message.attemptId, message.descriptorDigest);
           return;
         }
         if (attempt.descriptor.sourceIdentity) {
-          // Grant authority from the correlated local sample, never receipt time.
-          if (message.supervisorSequence === undefined) return;
-          const origin = run.directGrantOrigins.get(message.supervisorSequence);
-          if (origin === undefined) return;
+          if (origin === undefined || message.supervisorSequence === undefined) return;
           const until = origin + message.authorizationMs;
-          if (until <= this.now()) {
+          if (until <= now) {
             run.directGrantOrigins.delete(message.supervisorSequence);
             return;
           }
@@ -1093,7 +1095,7 @@ export class ResidentReviewAgent {
             if (sequence <= message.supervisorSequence) run.directGrantOrigins.delete(sequence);
           }
           run.authorizedUntil = Math.max(run.authorizedUntil, until);
-        } else run.authorizedUntil = this.now() + message.authorizationMs;
+        } else run.authorizedUntil = now + message.authorizationMs;
         return;
       }
       case "cancel_unknown":

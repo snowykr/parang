@@ -447,6 +447,7 @@ test.each([
   "stalled",
   "progress",
   "wrong-sequence",
+  "lookup-expiry",
   "drain-margin",
 ])("direct preparation renewal observes only fresh command progress: %s", async (mode) => {
   let clock = 0;
@@ -506,6 +507,26 @@ test.each([
       supervisorSequence: hb.supervisorSequence,
     };
     clock = 215000;
+    if (mode === "lookup-expiry") {
+      const run = resident["running"].get(id.attemptId)!;
+      const origins = run.directGrantOrigins;
+      const get = origins.get.bind(origins);
+      clock = 299_999;
+      const hook = spyOn(origins, "get").mockImplementationOnce((sequence) => {
+        clock = 300_000;
+        return get(sequence);
+      });
+      try {
+        peer.send(grant);
+        await sync();
+        expect(hook).toHaveBeenCalledTimes(1);
+        expect(run.authorizedUntil).toBe(300_000);
+        expect(preparation?.aborted).toBeTrue();
+      } finally {
+        hook.mockRestore();
+      }
+      return;
+    }
     if (mode === "wrong-sequence") {
       peer.send({ ...grant, supervisorSequence: hb.supervisorSequence + 1 });
       await sync();
