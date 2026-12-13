@@ -4136,6 +4136,76 @@ test("execution cutoff starts at first admission and duplicate start and reconci
   }
 });
 
+test("a supervised 324-second preparation leaves the entire hour for execution", async () => {
+  let clock = 0;
+  const finish = Promise.withResolvers<void>();
+  const entered = Promise.withResolvers<void>();
+  const prepared = Promise.withResolvers<void>();
+  let execution: AbortSignal | undefined;
+  let launches = 0;
+  const { resident, peer } = await fixture(
+    async ({ signal }) => {
+      execution = signal;
+      launches++;
+      await finish.promise;
+      return { result: failedResult, drainProof: { waitpidEchild: true, outputEof: true } };
+    },
+    {
+      now: () => clock,
+      supervisorAlive: () => true,
+      sourceInventory: async () => [],
+      prepareSource: async () => {
+        entered.resolve();
+        await prepared.promise;
+      },
+    },
+  );
+  const base = descriptor();
+  const d = {
+    ...base,
+    deadlineMs: Date.now() + 900_000,
+    limits: { ...base.limits, timeoutMs: 3_600_000, authorizationMs: 300_000 },
+  };
+  const id = sendInventory(peer, d);
+  const renew = async (at: number) => {
+    clock = at;
+    resident.tick();
+    const heartbeat = await peer.next("heartbeat");
+    expect(heartbeat.attemptId).toBe(d.attemptId);
+    expect(heartbeat.descriptorDigest).toBe(id.descriptorDigest);
+    peer.send({ version: 1, type: "authorize", ...id, agentIncarnation: d.agentIncarnation, authorizationMs: 300_000 });
+    peer.send({ version: 1, type: "reconcile", attempts: [id] });
+    return (await peer.next("reconcile_ack")).attempts[0];
+  };
+  try {
+    await peer.next("source_inventory_ack");
+    sendBundle(peer, d);
+    await entered.promise;
+    expect((await renew(240_000))?.state).toBe("preparing");
+    clock = 324_000;
+    prepared.resolve();
+    await peer.next("source_ack");
+    peer.send({ version: 1, type: "start", descriptor: d, descriptorDigest: id.descriptorDigest });
+    const first = await peer.next("start_ack");
+    expect(first.executionClock!.deadlineMs - first.executionClock!.startedAtMs).toBe(3_600_000);
+    for (let at = 480_000; at < 3_924_000; at += 240_000) {
+      const receipt = await renew(at);
+      expect(receipt?.state).toBe("running");
+      expect(receipt?.executionClock).toEqual(first.executionClock);
+    }
+    clock = 3_923_999;
+    resident.tick();
+    expect(execution?.aborted).toBeFalse();
+    clock++;
+    resident.tick();
+    expect(execution?.aborted).toBeTrue();
+    expect(launches).toBe(1);
+  } finally {
+    prepared.resolve();
+    finish.resolve();
+  }
+});
+
 test("hello and durable admission use one monotonic wall projection across wall steps and replay", async () => {
   let clock = 100;
   let wall = 1_700_000_000_000;
