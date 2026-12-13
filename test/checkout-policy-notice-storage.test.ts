@@ -1422,7 +1422,7 @@ describe("checkout-policy notice independent delivery authority", () => {
     }
   });
 
-  test("tampered sealed claims fail CAS even when they carry the correct independent token", () => {
+  describe("tampered sealed claims fail CAS even when they carry the correct independent token", () => {
     const mutations: ((claim: CheckoutPolicyNoticeClaim) => CheckoutPolicyNoticeClaim)[] = [
       (claim) => ({ ...claim, body: `${claim.body}\nchanged` }),
       (claim) => ({ ...claim, bodyDigest: "e".repeat(64) }),
@@ -1447,17 +1447,19 @@ describe("checkout-policy notice independent delivery authority", () => {
       (claim) => ({ ...claim, authority: { ...claim.authority, ciFingerprint: "e".repeat(64) } }),
       (claim) => ({ ...claim, authority: { ...claim.authority, requestAuthority: "manual" } }),
     ];
-    for (const mutate of mutations) {
-      const f = fixture();
-      f.block(f.admit());
-      const notice = f.notice();
-      const real = f.claim(notice.id);
-      const before = f.row(notice.id);
-      const tampered = mutate(real);
-      expect(f.repositories.fenceCheckoutPolicyNotice(tampered)).toBe(false);
-      expect(f.repositories.confirmCheckoutPolicyNotice(tampered, publication(real), "remote_recovered")).toBe(false);
-      expect(f.row(notice.id)).toEqual(before);
-      expect(f.repositories.fenceCheckoutPolicyNotice(real)).toBe(true);
+    for (const [index, mutate] of mutations.entries()) {
+      test(`sealed claim mutation ${index + 1}`, () => {
+        const f = fixture();
+        f.block(f.admit());
+        const notice = f.notice();
+        const real = f.claim(notice.id);
+        const before = f.row(notice.id);
+        const tampered = mutate(real);
+        expect(f.repositories.fenceCheckoutPolicyNotice(tampered)).toBe(false);
+        expect(f.repositories.confirmCheckoutPolicyNotice(tampered, publication(real), "remote_recovered")).toBe(false);
+        expect(f.row(notice.id)).toEqual(before);
+        expect(f.repositories.fenceCheckoutPolicyNotice(real)).toBe(true);
+      });
     }
   });
 });
