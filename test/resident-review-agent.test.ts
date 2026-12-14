@@ -2572,7 +2572,7 @@ test.skipIf(process.platform !== "linux")(
 );
 
 test.skipIf(process.platform !== "linux")(
-  "cold preparation cancellation preserves disconnect and restart ambiguity",
+  "cold preparation stays ambiguous for its own incarnation and a restart settles it as never started",
   async () => {
     const { acquireNativeFileLock } = await import("../src/runtime/native-child-process.js");
     const { createAgentReviewExecutor } = await import("../src/runtime/agent-review-execution.js");
@@ -2620,8 +2620,16 @@ test.skipIf(process.platform !== "linux")(
       recovered.peer.send({ version: 1, type: "reconcile", attempts: [identity] });
       expect((await recovered.peer.next("reconcile_ack")).attempts[0]).toEqual({
         ...identity,
-        state: "unresolved",
+        state: "drained",
         resultDigest: null,
+        // The durable reservation shows that no command was ever admitted.
+        drainReceipt: {
+          ...identity,
+          environmentId: d.environmentId,
+          agentId: "agent-1",
+          agentIncarnation: d.agentIncarnation,
+          evidence: "not_started",
+        },
       });
       await recovered.close();
     } finally {
@@ -3464,7 +3472,7 @@ test("preparation cannot enter the backend if recording permit entry fails", asy
 });
 
 test.skipIf(process.platform !== "linux")(
-  "restart fences a crashed queued preparation and recovers only its lane",
+  "restart fences crashed preparations that ran no command and recovers their lanes",
   async () => {
     const { acquireNativeFileLock } = await import("../src/runtime/native-child-process.js");
     const { createAgentReviewExecutor } = await import("../src/runtime/agent-review-execution.js");
@@ -3550,28 +3558,28 @@ test.skipIf(process.platform !== "linux")(
     });
     const journal = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
     try {
-      const queued = journal.get("queued")!;
+      const attempts = identities.map(({ attemptId }) => journal.get(attemptId)!);
+      const queued = attempts[2]!;
       expect(backend.recoverDrainProof(queued)).toBeNull();
       expect(journal.occupied(queued.descriptor.environmentId)).toBe(3);
       const recovered = await restart(f, { ...backend, prepareDirectSource: claimNativeOwner(backend) });
       try {
         recovered.peer.send({ version: 1, type: "reconcile", attempts: identities });
         expect((await recovered.peer.next("reconcile_ack")).attempts).toEqual([
-          { ...identities[0]!, state: "unresolved", resultDigest: null },
-          { ...identities[1]!, state: "unresolved", resultDigest: null },
-          {
-            ...identities[2]!,
-            state: "drained",
+          // The first two had native owners but no command; the third never got that far.
+          ...attempts.map((attempt, index) => ({
+            ...identities[index]!,
+            state: "drained" as const,
             resultDigest: null,
-            drainReceipt: drainReceipt(queued, "not_started"),
-          },
+            drainReceipt: drainReceipt(attempt, "not_started"),
+          })),
         ]);
         expect(backend.recoverDrainProof(queued)).toEqual(drainReceipt(queued, "not_started"));
-        expect(journal.occupied(queued.descriptor.environmentId)).toBe(2);
+        expect(journal.occupied(queued.descriptor.environmentId)).toBe(0);
         const next = { ...inRepository(descriptor(), "next"), attemptId: "next", agentIncarnation: "boot-2" };
         const identity = sendPrepare(recovered.peer, next);
         expect(await recovered.peer.next("direct_ready")).toMatchObject(identity);
-        expect(journal.occupied(next.environmentId)).toBe(3);
+        expect(journal.occupied(next.environmentId)).toBe(1);
       } finally {
         await recovered.close();
       }
