@@ -302,6 +302,8 @@ export async function runReviewAgent(args: readonly string[]): Promise<number> {
     const { configuredGitHubHost, loadConfigFile } = await import("../config/load.js");
     const { checkReviewSourceLogin } = await import("../runtime/review-source-fetch.js");
     const config = await loadConfigFile(process.env.PARANG_CONFIG_PATH ?? "/etc/parang/config.toml");
+    // Running reviews cannot inspect this `gh`: the sandbox's user namespace refuses them every host process.
+    // disableProcessDumpable() here would add nothing, because executing `gh` resets it.
     await checkReviewSourceLogin(
       configuredGitHubHost(config) ?? "github.com",
       process.env.HOME ?? "",

@@ -10,8 +10,9 @@
 import { join } from "node:path";
 import { disableProcessDumpable } from "./process-hardening.js";
 
-// Readiness can run while untrusted reviews are active. The SDK may load
-// provider .env credentials at import time, so harden before those imports.
+// The SDK may load provider .env credentials at import time, so harden before
+// those imports against other same-uid host processes. The sandbox's user
+// namespace already keeps running reviews out of this process.
 if (process.platform === "linux" && !disableProcessDumpable()) {
   process.stderr.write("GJC profile probe /proc hardening failed\n");
   process.exit(1);
