@@ -217,7 +217,8 @@ export async function discardRepositoryCache(input: {
   const { cache, lock } = await cachePaths(input);
   const release = await lockCache(lock, lockTimeoutMs, input.signal);
   try {
-    if (!(await hasRepositoryEvidencePins(cache))) await rm(cache, { recursive: true, force: true });
+    if (!(await hasRepositoryEvidencePins(input.workspaceRoot, cache)))
+      await rm(cache, { recursive: true, force: true });
   } finally {
     release();
   }
@@ -258,7 +259,7 @@ export async function evictInactiveRepositoryCaches(
         if (release === undefined) continue;
         try {
           // A review may have used it between the first look and the lock.
-          if (!(await inactive(lock)) || (await hasRepositoryEvidencePins(cache))) continue;
+          if (!(await inactive(lock)) || (await hasRepositoryEvidencePins(workspaceRoot, cache))) continue;
           await rm(cache, { recursive: true, force: true });
           evicted += 1;
         } finally {
@@ -273,14 +274,27 @@ const evidencePinsDirectoryName = "parang-evidence-pins";
 const cacheGenerationName = "parang-cache-generation";
 export const repositoryEvidenceDirectoryName = ".review-evidence";
 
-/** Called only while holding the same lock used by fetch, discard and eviction. */
-async function hasRepositoryEvidencePins(cache: string): Promise<boolean> {
+/**
+ * Called only while holding the same lock used by fetch, discard and eviction.
+ * A pin is always written after its evidence directory exists, so a pin
+ * without that directory is left over from a rollback that could not get this lock.
+ */
+async function hasRepositoryEvidencePins(workspaceRoot: string, cache: string): Promise<boolean> {
   try {
     const directory = join(cache, evidencePinsDirectoryName);
     const metadata = await lstat(directory);
     // Unknown entries fail closed: never delete a generation with possible custody.
     if (!metadata.isDirectory() || metadata.isSymbolicLink()) return true;
-    return (await readdir(directory)).length > 0;
+    for (const attemptId of await readdir(directory)) {
+      const evidence = await lstat(join(workspaceRoot, repositoryEvidenceDirectoryName, attemptId)).catch(
+        (error: unknown) => {
+          if (isMissing(error)) return undefined;
+          throw error;
+        },
+      );
+      if (evidence !== undefined) return true;
+    }
+    return false;
   } catch (error) {
     // A cache replaced by a regular file cannot contain an active pin.
     if (isMissing(error) || (error instanceof Error && "code" in error && error.code === "ENOTDIR")) return false;
@@ -400,10 +414,13 @@ export async function retainRepositoryEvidence(
     unresolvedDrain = isReviewObjectDrainUnresolved(error);
     if (unresolvedDrain) throw error;
     try {
+      if (staging !== undefined) await rm(staging, { recursive: true, force: true });
       // Roll back only our generation, under the lock and after the command
       // has drained. The cache may have been replaced while verification ran.
-      if (pinned) {
-        if (release === undefined) release = await lockCache(lock, lockTimeoutMs);
+      // A busy cache is not waited for: our pin no longer holds it without the
+      // directory removed above, and our refs go when the cache does.
+      if (pinned && release === undefined) release = await lockCache(lock, 0).catch(() => undefined);
+      if (pinned && release !== undefined) {
         const currentGeneration = await readFile(join(cache, cacheGenerationName), "utf8").catch((failure: unknown) => {
           if (isMissing(failure) || (failure instanceof Error && "code" in failure && failure.code === "ENOTDIR"))
             return undefined;
@@ -415,7 +432,6 @@ export async function retainRepositoryEvidence(
           await rm(join(cache, evidencePinsDirectoryName, input.attemptId), { force: true });
         }
       }
-      if (staging !== undefined) await rm(staging, { recursive: true, force: true });
     } catch (cleanupError) {
       unresolvedDrain = isReviewObjectDrainUnresolved(cleanupError);
       throw cleanupError;
@@ -580,7 +596,7 @@ export async function populateFromRepositoryCache(
           return false;
         },
       ));
-    if (!intact && !(await hasRepositoryEvidencePins(cache))) {
+    if (!intact && !(await hasRepositoryEvidencePins(input.workspaceRoot, cache))) {
       assertPreparationCurrent(input);
       await rm(cache, { recursive: true, force: true }).catch(() => undefined);
     }

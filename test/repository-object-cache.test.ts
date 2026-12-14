@@ -312,6 +312,45 @@ test("cancelled snapshot verification drains before removing its unpublished sna
   }
 });
 
+test("a rollback that finds the cache busy does not wait, keeps no snapshot and leaves no pin in force", async () => {
+  const f = await fixture();
+  let unlock: (() => void) | undefined;
+  try {
+    await checkout(f, localRunner(f), 1, "warm-busy-rollback");
+    const location = {
+      workspaceRoot: f.workspace,
+      host: "github.com",
+      repository: { owner: "acme", name: "widget" },
+      attemptId: "busy-rollback",
+    };
+    const evidenceDir = join(f.workspace, ".review-evidence", location.attemptId);
+    const pin = join(f.cache, "parang-evidence-pins", location.attemptId);
+    await expect(
+      retainRepositoryEvidence({
+        ...location,
+        headSha: f.heads[0],
+        baseSha: f.base,
+        git: async (gitDir, args) => {
+          if (args[0] !== "fsck") return runReviewObjectGit(gitDir, ...args);
+          // Another attempt takes the cache and keeps it through the whole rollback.
+          unlock = await acquireNativeFileLock(join(f.cache, "..", "widget.lock"), 0);
+          await lstat(pin);
+          throw new Error("invalid graph");
+        },
+      }),
+    ).rejects.toThrow("invalid graph");
+    await expect(lstat(evidenceDir)).rejects.toThrow();
+    await lstat(pin);
+    unlock?.();
+    unlock = undefined;
+    await discardRepositoryCache(location);
+    await expect(lstat(f.cache)).rejects.toThrow();
+  } finally {
+    unlock?.();
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
 test("failed snapshot verification does not publish evidence or remove a replacement generation pin", async () => {
   const f = await fixture();
   const verifying = Promise.withResolvers<void>();
