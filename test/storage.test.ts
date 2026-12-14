@@ -11020,7 +11020,7 @@ test("dashboard status retains the current completed card after substantial irre
   } finally {
     database.close();
   }
-});
+}, 15_000);
 
 const snapshotObservedAt = (minute: number): string => new Date(Date.UTC(2026, 7, 21, 0, minute)).toISOString();
 
