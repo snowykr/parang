@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import { closeSync, constants, fsyncSync, lstatSync, openSync, writeFileSync } from "node:fs";
-import { lstat, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { canonicalizeJson, sha256Hex } from "../contracts/canonical.js";
 import type { CommandRunner } from "../github-user/types.js";
@@ -54,6 +54,8 @@ export interface AgentReviewExecutionOutput {
 }
 export type AgentReviewExecutor = (input: AgentReviewExecutionInput) => Promise<AgentReviewExecutionOutput>;
 
+/** Proves which attempt owns a direct source directory. */
+const sourceMarker = ".direct-owner";
 /** The resident owns this local ledger and the supervisor lock, never the SSH bridge. */
 export function createAgentReviewExecutor(options: {
   runtimeRoot: string;
@@ -173,11 +175,17 @@ export function createAgentReviewExecutor(options: {
     string,
     { descriptorDigest: string; evidence: Awaited<ReturnType<typeof acceptComputeSourceBundle>> }
   >();
-  const context = (descriptor: ReviewAttemptDescriptor, signal: AbortSignal, onProgress?: () => void) => {
+  const context = (
+    descriptor: ReviewAttemptDescriptor,
+    signal: AbortSignal,
+    onProgress?: () => void,
+    reserveSource = false,
+  ) => {
     const descriptorDigest = reviewAttemptDescriptorDigest(descriptor);
     if (live.has(descriptor.attemptId) || discarding.has(descriptor.attemptId))
       throw new Error("Execution operation is still active");
     let originalOwner = false;
+    let sourceNonce: string | undefined;
     ledger.exec("BEGIN IMMEDIATE");
     try {
       if (
@@ -218,6 +226,15 @@ export function createAgentReviewExecutor(options: {
             descriptorDigest,
           );
         originalOwner = true;
+      }
+      // Commit the reservation with its owner, so a crash never leaves an owner that recovery cannot close.
+      if (reserveSource) {
+        ledger
+          .query("INSERT OR IGNORE INTO agent_direct_evidence(attempt_id,nonce) VALUES (?,?)")
+          .run(descriptor.attemptId, randomUUID());
+        sourceNonce = ledger
+          .query<{ nonce: string }, [string]>("SELECT nonce FROM agent_direct_evidence WHERE attempt_id=?")
+          .get(descriptor.attemptId)!.nonce;
       }
       ledger.exec("COMMIT");
     } catch (error) {
@@ -281,7 +298,7 @@ export function createAgentReviewExecutor(options: {
       if (output.exitCode !== 0) throw new Error("Immutable source verification failed");
       return output.stdout.trim();
     };
-    return { runner, git };
+    return { runner, git, sourceNonce };
   };
   return {
     close: () => ledger.close(),
@@ -299,9 +316,9 @@ export function createAgentReviewExecutor(options: {
         if (descriptor.sourceIdentity) {
           const owner = ledger
             .query<
-              { nonce: string; release_identity: string | null },
+              { nonce: string; native_started: number; release_identity: string | null },
               [string, string, string, string, string]
-            >(`SELECT nonce,release_identity FROM agent_direct_evidence JOIN agent_execution_owners USING(attempt_id)
+            >(`SELECT nonce,native_started,release_identity FROM agent_direct_evidence JOIN agent_execution_owners USING(attempt_id)
           WHERE attempt_id=? AND descriptor_digest=? AND agent_id=? AND environment_id=? AND agent_incarnation=?`)
             .get(attemptId, digest, options.agentId, descriptor.environmentId, descriptor.agentIncarnation);
           const inspect = async (path: string) => {
@@ -335,15 +352,21 @@ export function createAgentReviewExecutor(options: {
             throw new Error("Prepared source cleanup identity mismatch");
           release = { nonce: owner.nonce, identity, quarantine, moved: !!moved };
           if (!moved) {
-            const marker = join(directory, ".direct-owner");
-            const markerStat = await lstat(marker);
-            if (
-              !markerStat.isFile() ||
-              markerStat.nlink !== 1 ||
-              markerStat.size !== owner.nonce.length ||
-              (await readFile(marker, "utf8")) !== owner.nonce
-            )
-              throw new Error("Prepared source cleanup identity mismatch");
+            const entries = await readdir(directory);
+            let written = "";
+            if (entries.includes(sourceMarker)) {
+              const marker = join(directory, sourceMarker);
+              const stat = await lstat(marker);
+              if (!stat.isFile() || stat.nlink !== 1 || stat.size > owner.nonce.length)
+                throw new Error("Prepared source cleanup identity mismatch");
+              written = await readFile(marker, "utf8");
+            }
+            // A crash before the first command can leave the directory empty or its marker incomplete.
+            const interrupted =
+              owner.native_started === 0 &&
+              entries.every((entry) => entry === sourceMarker) &&
+              owner.nonce.startsWith(written);
+            if (written !== owner.nonce && !interrupted) throw new Error("Prepared source cleanup identity mismatch");
           }
           if (
             !ledger
@@ -394,7 +417,7 @@ export function createAgentReviewExecutor(options: {
       const home = environment.HOME;
       // The resident has released queued provenance. Install the exact native
       // owner before preflight can reject, without starting any command.
-      const { runner, git } = context(descriptor, signal, onProgress);
+      const { runner, git, sourceNonce } = context(descriptor, signal, onProgress, !prepared.has(descriptor.attemptId));
       try {
         if (!identity || !approvedHost || identity.host !== approvedHost || !home?.startsWith("/"))
           throw new Error("Direct review source is not configured for this host");
@@ -412,12 +435,7 @@ export function createAgentReviewExecutor(options: {
           attemptId: descriptor.attemptId,
           evidenceRoot: join(options.runtimeRoot, "evidence"),
           onReserved: (directory) => {
-            const nonce = randomUUID();
-            const marker = join(directory, ".direct-owner");
-            writeFileSync(marker, nonce, { flag: "wx", mode: 0o600, flush: true });
-            ledger
-              .query("INSERT OR REPLACE INTO agent_direct_evidence(attempt_id,nonce) VALUES (?,?)")
-              .run(descriptor.attemptId, nonce);
+            writeFileSync(join(directory, sourceMarker), sourceNonce!, { flag: "wx", mode: 0o600, flush: true });
           },
           fetch: (gitDir) =>
             fetchReviewSource({
@@ -741,6 +759,20 @@ export function createAgentReviewExecutor(options: {
         return null;
       ledger.exec("BEGIN IMMEDIATE");
       try {
+        // Every command needs a committed owner first, so a direct attempt without one never started any.
+        const neverOwned =
+          descriptor.sourceIdentity !== undefined &&
+          ledger
+            .query(`INSERT INTO agent_execution_owners SELECT ?1,?2,?3,?4,?5
+              WHERE NOT EXISTS (SELECT 1 FROM agent_execution_owners WHERE attempt_id=?1)
+                AND NOT EXISTS (SELECT 1 FROM controller_worktree_executions_v1 WHERE attempt_id=?1)`)
+            .run(
+              descriptor.attemptId,
+              descriptor.environmentId,
+              options.agentId,
+              descriptor.agentIncarnation,
+              descriptorDigest,
+            ).changes === 1;
         const owner = ledger
           .query<
             { environment_id: string; agent_id: string; agent_incarnation: string; descriptor_digest: string },
@@ -757,6 +789,7 @@ export function createAgentReviewExecutor(options: {
           owner.agent_incarnation === descriptor.agentIncarnation &&
           owner.descriptor_digest === descriptorDigest &&
           (rows.length > 0 ||
+            neverOwned ||
             (descriptor.sourceIdentity &&
               ledger
                 .query(

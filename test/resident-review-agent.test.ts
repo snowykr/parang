@@ -6326,6 +6326,90 @@ test.skipIf(process.platform !== "linux")(
   30_000,
 );
 
+for (const crash of ["before owner", "after reservation", "empty directory", "partial marker", "open command"] as const)
+  test.skipIf(process.platform !== "linux")(`restart settles direct preparation interrupted at ${crash}`, async () => {
+    const { createAgentReviewExecutor } = await import("../src/runtime/agent-review-execution.js");
+    const { acquireNativeFileLock } = await import("../src/runtime/native-child-process.js");
+    const f = await fixture(async () => {
+      throw new Error("An interrupted preparation must never execute");
+    });
+    const lock = await acquireNativeFileLock(join(f.root, "native.lock"), 0);
+    const options = {
+      runtimeRoot: f.runtimeRoot,
+      agentId: "agent-1",
+      agentDir: join(f.root, "provider"),
+      lockFd: lock.fd,
+      approvedSourceHost: "approved.example",
+      environment: { PATH: "/usr/bin:/bin", HOME: f.root },
+    };
+    const base = descriptor();
+    const d: ReviewAttemptDescriptor = {
+      ...base,
+      // Preflight rejects this host right after the owner is installed and before any command.
+      sourceIdentity: {
+        host: "github.example",
+        owner: "acme",
+        name: "widgets",
+        repositoryNodeId: "R_fixture123",
+        pullRequestNumber: 23,
+        headSha: base.headSha,
+        baseSha: base.baseSha,
+      },
+    };
+    const digest = reviewAttemptDescriptorDigest(d);
+    const directory = join(f.runtimeRoot, "evidence", d.attemptId);
+    const ledgerPath = join(f.runtimeRoot, "supervisors.sqlite");
+    await f.close();
+    const before = createAgentReviewExecutor(options);
+    const journal = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
+    journal.prepare(d, 1, options.agentId);
+    journal.enterPreparation(d.attemptId, digest, options.agentId);
+    journal.close();
+    if (crash !== "before owner")
+      await expect(before.prepareDirectSource(d, new AbortController().signal)).rejects.toThrow("not configured");
+    before.close();
+    if (crash === "empty directory" || crash === "partial marker") await mkdir(directory, { mode: 0o700 });
+    const ledger = new Database(ledgerPath);
+    if (crash === "partial marker") {
+      const { nonce } = ledger
+        .query<{ nonce: string }, [string]>("SELECT nonce FROM agent_direct_evidence WHERE attempt_id=?")
+        .get(d.attemptId)!;
+      await writeFile(join(directory, ".direct-owner"), nonce.slice(0, 7), { mode: 0o600 });
+    }
+    if (crash === "open command")
+      ledger.query("INSERT INTO controller_worktree_executions_v1 VALUES ('open',?,'OPEN')").run(d.attemptId);
+    ledger.close();
+
+    const backend = createAgentReviewExecutor(options);
+    const restarted = new ResidentReviewAgent({
+      ...f.resident.options,
+      ...backend,
+      execute: f.resident.options.execute,
+      agentIncarnation: "boot-2",
+    });
+    try {
+      await restarted.listen();
+      const state = new Database(join(f.runtimeRoot, "attempts.sqlite"), { readonly: true });
+      const row = state.query("SELECT state FROM agent_attempts WHERE attempt_id=?").get(d.attemptId);
+      state.close();
+      expect(row).toEqual({ state: crash === "open command" ? "unresolved" : "drained" });
+      await expect(lstat(directory)).rejects.toThrow("ENOENT");
+      const launch = backend.prepareDirectSource(d, new AbortController().signal);
+      await expect(launch).rejects.toThrow(crash === "open command" ? "not configured" : "admission is closed");
+      // A directory that this attempt did not write is never removed.
+      if (crash === "after reservation") {
+        await mkdir(directory, { mode: 0o700 });
+        await writeFile(join(directory, "foreign"), "untouched");
+        await expect(backend.discardPreparedSource(d)).rejects.toThrow("identity mismatch");
+        expect(await readFile(join(directory, "foreign"), "utf8")).toBe("untouched");
+      }
+    } finally {
+      await restarted.close();
+      backend.close();
+      lock();
+    }
+  });
+
 test.skipIf(process.platform !== "linux")(
   "real backend verifies evidence under native supervision and distinguishes never-started cancellation",
   async () => {
