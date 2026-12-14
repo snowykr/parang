@@ -2,11 +2,22 @@
 // heads from the fixture's bare origin. Writes change that file, and every call is logged.
 import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 
+export interface FakeIssue {
+  title: string;
+  state: string;
+  reason: string | null;
+  labels: string[];
+  comments: { login: string; body: string }[];
+  events: { event: string; created_at: string }[];
+  /** Where GitHub answers from after a transfer. */
+  repository: string;
+}
+
 export interface FakeGitHubState {
   readonly repository: string;
   readonly origin: string;
   nextNumber: number;
-  issues: Record<number, { title: string; state: string }>;
+  issues: Record<number, FakeIssue>;
   pulls: {
     number: number;
     title: string;
@@ -51,6 +62,8 @@ function git(origin: string, ...args: string[]): string {
   return result.stdout.toString().trim();
 }
 
+export const mergedAt = "2026-12-13T12:00:00Z";
+
 class Reject extends Error {}
 
 function pullJson(state: FakeGitHubState, pull: FakeGitHubState["pulls"][number]) {
@@ -60,7 +73,7 @@ function pullJson(state: FakeGitHubState, pull: FakeGitHubState["pulls"][number]
     body: pull.body,
     html_url: `https://github.test/${state.repository}/pull/${pull.number}`,
     state: pull.state,
-    merged_at: pull.mergeCommit === null ? null : "2026-12-13T00:00:00Z",
+    merged_at: pull.mergeCommit === null ? null : mergedAt,
     merge_commit_sha: pull.mergeCommit,
     base: { ref: pull.base },
     head: { ref: pull.headRef, sha: pull.headSha, repo: { full_name: state.repository } },
@@ -124,6 +137,22 @@ function answer(state: FakeGitHubState, method: string, path: string, body: any)
     state.releases.push(release);
     return releaseJson(state, release);
   }
+  const writable = /^issues\/(\d+)(\/comments)?$/.exec(route);
+  if (method !== "GET" && writable !== null) {
+    const issue = state.issues[Number(writable[1])];
+    if (issue === undefined) throw new Reject("HTTP 404");
+    if (method === "POST" && writable[2] !== undefined) {
+      issue.comments.push({
+        login: process.env.GITHUB_ACTIONS === "true" ? "github-actions[bot]" : "fixture",
+        body: body.body,
+      });
+      return {};
+    }
+    if (method === "PATCH" && writable[2] === undefined) {
+      Object.assign(issue, { state: body.state, reason: body.state_reason });
+      return {};
+    }
+  }
   if (method !== "GET") throw new Reject(`HTTP 405: ${method} ${route}`);
   if (route === "releases") return state.releases.map((release) => releaseJson(state, release));
   if (route === "releases/latest" || route.startsWith("releases/tags/")) {
@@ -143,10 +172,27 @@ function answer(state: FakeGitHubState, method: string, path: string, body: any)
   if (match !== null) {
     const number = Number(match[1]);
     const pull = state.pulls.find((entry) => entry.number === number);
-    if (pull !== undefined) return { number, title: pull.title, state: pull.state, pull_request: {} };
+    const repository_url = `https://api.github.test/repos/${state.repository}`;
+    if (pull !== undefined)
+      return { number, title: pull.title, state: pull.state, pull_request: {}, labels: [], repository_url };
     const issue = state.issues[number];
-    if (issue === undefined) throw new Reject("HTTP 404");
-    return { number, ...issue };
+    if (issue === undefined) throw new Reject("HTTP 410: This issue was deleted");
+    return {
+      number,
+      title: issue.title,
+      state: issue.state,
+      labels: issue.labels.map((name) => ({ name })),
+      repository_url: `https://api.github.test/repos/${issue.repository}`,
+    };
+  }
+  match = /^issues\/(\d+)\/(comments|events)$/.exec(route);
+  if (match !== null) {
+    const issue = state.issues[Number(match[1])];
+    if (issue === undefined)
+      return (state.pullComments[Number(match[1])] ?? []).map(({ login, body }) => ({ user: { login }, body }));
+    return match[2] === "events"
+      ? issue.events
+      : issue.comments.map((comment) => ({ user: { login: comment.login }, body: comment.body }));
   }
   match = /^commits\/(\w+)\/pulls$/.exec(route);
   if (match !== null)
@@ -169,9 +215,6 @@ function answer(state: FakeGitHubState, method: string, path: string, body: any)
     if (pull === undefined) throw new Reject("HTTP 404");
     return pullJson(state, pull);
   }
-  match = /^issues\/(\d+)\/comments$/.exec(route);
-  if (match !== null)
-    return (state.pullComments[Number(match[1])] ?? []).map(({ login, body }) => ({ user: { login }, body }));
   match = /^pulls\/(\d+)\/reviews$/.exec(route);
   if (match !== null)
     return (state.reviews[Number(match[1])] ?? []).map((review) => ({

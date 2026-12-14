@@ -183,12 +183,17 @@ function readBack(github: GitHub, promotion: Promotion, latest: boolean): GitHub
   }
 }
 
+/** One identity does it, so a second publisher or an unrecognized receipt cannot appear. */
+export function requireWorkflow(action: string): void {
+  if (process.env.GITHUB_ACTIONS !== "true")
+    throw new Refusal(`Only the Release workflow ${action}; use --dry-run here`);
+}
+
 /** Makes the GitHub release of a pushed tag. Only the Release workflow does this; a dry run works anywhere. */
 export function publishRelease(options: { readonly version: string; readonly dryRun: boolean }): void {
   const { version, dryRun } = options;
   const tag = tagName(version);
-  if (!dryRun && process.env.GITHUB_ACTIONS !== "true")
-    throw new Refusal(`Only the Release workflow publishes; run publish ${version}, or use --dry-run here`);
+  if (!dryRun) requireWorkflow("publishes the GitHub release");
   withRepository(dryRun, (git, github, refs) => {
     const promotion = requirePublishable(git, github, refs, version);
     if (!tagIsPublished(refs, version, promotion.commit)) {

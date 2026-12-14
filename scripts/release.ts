@@ -6,11 +6,13 @@
 //   bun scripts/release.ts promote <X.Y.Z> [--dry-run]
 //   bun scripts/release.ts publish <X.Y.Z> [--dry-run]
 //   bun scripts/release.ts publish-release <X.Y.Z> [--dry-run]   (the Release workflow)
+//   bun scripts/release.ts issues <X.Y.Z> [--dry-run]            (the Release issues workflow)
 //
 // Exit codes: 0 done, 1 refused (nothing changed), 2 usage, 3 failed partway
 // (the message says what was done and how to finish), 4 git or GitHub unreadable.
 
 import { PartialFailure, Refusal, Unavailable, UsageError } from "./release/errors.js";
+import { reconcileIssues } from "./release/issues.js";
 import { semverPattern } from "./release/manifest.js";
 import { prepare, promote } from "./release/promotion.js";
 import { publish, publishRelease } from "./release/publication.js";
@@ -31,6 +33,10 @@ const usage = `Usage:
   bun scripts/release.ts publish-release <X.Y.Z> [--dry-run]
       What the Release workflow runs: the same checks and the tag, then the GitHub release from
       the version's CHANGELOG section. Outside the workflow only --dry-run works.
+  bun scripts/release.ts issues <X.Y.Z> [--dry-run]
+      What the Release issues workflow runs: comment on the issues the release resolves once it is
+      on main, and comment again and close them once its GitHub release is public. Outside the
+      workflow only --dry-run works; it prints every target and the exact text.
 
 --dry-run checks everything, prints what would happen and writes nothing.
 
@@ -74,11 +80,22 @@ function versionCommand(command: string, action: (options: { version: string; dr
   };
 }
 
+function issuesCommand(input: readonly string[]): void {
+  const args = [...input];
+  const dryRun = takeFlag(args, "--dry-run");
+  const commit = takeOption(args, "--merged");
+  if (commit === undefined) reconcileIssues({ target: { version: takeVersion("issues", args) }, dryRun });
+  else if (args.length > 0 || !/^[0-9a-f]{40}$/.test(commit))
+    throw new UsageError("issues takes one version X.Y.Z, or --merged <full commit SHA>");
+  else reconcileIssues({ target: { commit }, dryRun });
+}
+
 const commands: Record<string, (args: readonly string[]) => void> = {
   prepare: prepareCommand,
   promote: versionCommand("promote", promote),
   publish: versionCommand("publish", publish),
   "publish-release": versionCommand("publish-release", publishRelease),
+  issues: issuesCommand,
 };
 
 function main(argv: readonly string[]): number {

@@ -15,6 +15,7 @@ import { PartialFailure, Refusal } from "./errors.js";
 import { describeGates, promotionGates } from "./gates.js";
 import type { Git, RemoteRefs } from "./git.js";
 import type { GitHub, PullRequest } from "./github.js";
+import { mainComment } from "./issues.js";
 import { parseScope } from "./manifest.js";
 import { findPromotion } from "./promoted.js";
 import { candidateMessage, promotionBody, promotionTitle, refuseClosingWords, squashMessage } from "./render.js";
@@ -189,6 +190,10 @@ function reportPromotion(github: GitHub, candidate: Candidate, pull: PullRequest
   if (closes.length > 0)
     throw new Refusal(
       `Merging ${pull.url} would close ${closes.map((number) => `#${number}`).join(", ")} before the release; unlink them on the pull request`,
+    );
+  for (const { number, kind } of manifest.issues.resolved)
+    console.log(
+      `\n#${number} gets this comment after the merge, and a second one and the close after the release (issues ${manifest.version} --dry-run):\n  ${mainComment(kind, pull)}`,
     );
   const gates = promotionGates(github, pull);
   console.log(`\nGates of ${pull.url} at ${pull.headSha}:\n${describeGates(gates)}`);

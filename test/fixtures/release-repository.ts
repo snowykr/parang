@@ -163,7 +163,15 @@ export class ReleaseRepository {
 
   issue(number: number, title: string): void {
     this.update((state) => {
-      state.issues[number] = { title, state: "open" };
+      state.issues[number] = {
+        title,
+        state: "open",
+        reason: null,
+        labels: [],
+        comments: [],
+        events: [],
+        repository,
+      };
     });
   }
 
@@ -331,6 +339,12 @@ export class ReleaseRepository {
     // Recovery works without anything the operator's checkout kept.
     this.local("branch", "-D", `release/${version}`);
     return { commit, pull };
+  }
+
+  /** Pushes the tag and publishes its release. */
+  publish(version: string): void {
+    for (const result of [this.release("publish", version), this.workflow("publish-release", version)])
+      if (result.code !== 0) throw new Error(result.stderr);
   }
 
   /** Every write the script asked GitHub for. */
