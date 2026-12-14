@@ -1,4 +1,11 @@
-import { backmergeBranch, backmergeGates, backmergePullRequest, droppedBy, inspectBackmerge } from "./backmerge.js";
+import {
+  backmergeBranch,
+  backmergeGates,
+  backmergePullRequest,
+  droppedBy,
+  inspectBackmerge,
+  repeatWarning,
+} from "./backmerge.js";
 import { branchName, pinRelease } from "./candidate.js";
 import { Refusal, Unavailable } from "./errors.js";
 import { type Gate, type GateState, promotionGates } from "./gates.js";
@@ -68,12 +75,19 @@ function gateItems(gates: readonly Gate[]): NonNullable<Step["items"]> {
   return gates.map(({ name, state, detail, url }) => ({ name, state, detail, ...(url === undefined ? {} : { url }) }));
 }
 
-/** The newest run of a release workflow for one version; its run name carries the version. */
-export function newestRun(github: GitHub, workflow: string, title: string): WorkflowRun | undefined {
-  return github
-    .recentRuns(workflow)
-    .filter((run) => run.title === title)
-    .sort((left, right) => right.id - left.id)[0];
+/** Only a matching title proves a result. A dispatch, however, could evict any waiting run in the group. */
+export function newestRun(
+  github: GitHub,
+  workflow: string,
+  title: string,
+  sharedQueue = false,
+): WorkflowRun | undefined {
+  const runs = github.recentRuns(workflow).sort((left, right) => right.id - left.id);
+  if (sharedQueue) {
+    const active = runs.find((run) => run.status !== "completed");
+    if (active) return active;
+  }
+  return runs.find((run) => run.title === title);
 }
 
 export const releaseRunTitle = (version: string) => `Release v${version}`;
@@ -81,7 +95,11 @@ export const issuesRunTitle = (version: string) => `Release issues v${version}`;
 
 function runStep(run: WorkflowRun | undefined, missing: string, retry: Retry): Omit<Step, "id"> {
   if (run !== undefined && run.status !== "completed")
-    return { state: "pending", detail: `${missing}; its workflow is ${run.status}`, url: run.url };
+    return {
+      state: "pending",
+      detail: `${missing}; waiting for ${run.title || "an unnamed run"} (${run.status}) in the shared workflow queue`,
+      url: run.url,
+    };
   return {
     state: run === undefined || run.conclusion === "success" ? "action_required" : "failed",
     detail:
@@ -93,7 +111,7 @@ function runStep(run: WorkflowRun | undefined, missing: string, retry: Retry): O
   };
 }
 
-/** Where one release stands, from origin and GitHub alone. It never writes, and never looks at another version. */
+/** Where one release stands, from origin and GitHub alone. It never writes. */
 export function evaluateRelease(git: Git, github: GitHub, refs: RemoteRefs, version: string): ReleaseStatus {
   const steps: Step[] = [];
   let identity: ReleaseStatus["identity"] = {};
@@ -253,7 +271,7 @@ export function evaluateRelease(git: Git, github: GitHub, refs: RemoteRefs, vers
   if (release === undefined) {
     const step = observe("release", () =>
       runStep(
-        newestRun(github, "release.yml", releaseRunTitle(version)),
+        newestRun(github, "release.yml", releaseRunTitle(version), true),
         "there is no GitHub release",
         "dispatch-release",
       ),
@@ -282,8 +300,8 @@ function issuesStep(git: Git, github: GitHub, refs: RemoteRefs, promotion: Promo
     return { id: "issues", state: "verified", detail: `${targets.length} resolved, none to update`, items };
   // Both the release run and a separate reconciliation update the issues.
   const runs = [
-    newestRun(github, "release-issues.yml", issuesRunTitle(version)),
-    newestRun(github, "release.yml", releaseRunTitle(version)),
+    newestRun(github, "release-issues.yml", issuesRunTitle(version), true),
+    newestRun(github, "release.yml", releaseRunTitle(version), true),
   ].filter((run) => run !== undefined);
   const run = runs.find((entry) => entry.status !== "completed") ?? runs.sort((left, right) => right.id - left.id)[0];
   return { id: "issues", items, ...runStep(run, `${open} of ${targets.length} to update`, "dispatch-issues") };
@@ -293,7 +311,8 @@ function developStep(git: Git, github: GitHub, refs: RemoteRefs, promotion: Prom
   const { version } = promotion.candidate.manifest;
   const branch = backmergeBranch(version);
   const sync = inspectBackmerge(git, refs, promotion);
-  if (sync.state === "complete") return { id: "develop", state: "verified", detail: `contains v${version}` };
+  if (sync.state === "complete")
+    return { id: "develop", state: "verified", detail: `contains v${version}${sync.warning}` };
   if (sync.state === "foreign")
     return { id: "develop", state: "failed", detail: `${branch} (${sync.head}) ${sync.problem}` };
   const pull = backmergePullRequest(github, version);
@@ -305,8 +324,14 @@ function developStep(git: Git, github: GitHub, refs: RemoteRefs, promotion: Prom
           ? `moved after ${branch} was made`
           : `${branch} has no pull request`;
     // The release run makes the branch in its last job.
-    const run = newestRun(github, "release.yml", releaseRunTitle(version));
-    return sync.state === "absent" && run !== undefined && run.status !== "completed"
+    const run = github
+      .recentRuns("release.yml")
+      .find(
+        (entry) =>
+          entry.status !== "completed" &&
+          (entry.title === releaseRunTitle(version) || (entry.event === "push" && entry.headSha === promotion.commit)),
+      );
+    return sync.state === "absent" && run !== undefined
       ? { id: "develop", state: "pending", detail: `${detail}; its workflow is ${run.status}`, url: run.url }
       : { id: "develop", state: "action_required", detail, retry: "prepare-backmerge" };
   }
@@ -316,7 +341,7 @@ function developStep(git: Git, github: GitHub, refs: RemoteRefs, promotion: Prom
   return {
     id: "develop",
     state: state === "verified" ? "action_required" : state,
-    detail: `${branch} is ${sync.head}${dropped === 0 ? "" : `, and leaves out ${dropped} ${dropped === 1 ? "line" : "lines"} of develop's CHANGELOG.md; backmerge ${version} lists them`}`,
+    detail: `${branch} is ${sync.head}${dropped === 0 ? "" : `, and leaves out ${dropped} ${dropped === 1 ? "line" : "lines"} of develop's CHANGELOG.md; backmerge ${version} lists them`}${repeatWarning(git, sync.head, promotion)}`,
     url: pull.url,
     items: gateItems(gates),
     ...(state === "verified"

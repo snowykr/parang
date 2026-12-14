@@ -29,10 +29,7 @@ export class DisposableRepository {
     const bin = join(base, "bin");
     const home = join(base, "home");
     for (const directory of [bin, home, join(base, "tmp")]) mkdirSync(directory, { recursive: true });
-    writeFileSync(
-      join(bin, "gh"),
-      `#!/bin/sh\nexec '${process.execPath}' '${join(import.meta.dir, "rehearsal-gh.ts")}' "$@"\n`,
-    );
+    writeFileSync(join(bin, "gh"), `#!/bin/sh\nexec "$FAKE_GH_BUN" "$FAKE_GH_SCRIPT" "$@"\n`);
     chmodSync(join(bin, "gh"), 0o755);
     this.origin = join(base, "origin.git");
     this.clone = join(base, "clone");
@@ -40,7 +37,9 @@ export class DisposableRepository {
       PATH: `${bin}:${process.env.PATH ?? "/usr/bin:/bin"}`,
       HOME: home,
       TMPDIR: join(base, "tmp"),
-      TZ: "UTC",
+      FAKE_GH_BUN: process.execPath,
+      FAKE_GH_SCRIPT: join(import.meta.dir, "rehearsal-gh.ts"),
+      ...(process.env.TZ === undefined ? {} : { TZ: process.env.TZ }),
       GIT_CONFIG_GLOBAL: "/dev/null",
       GIT_CONFIG_NOSYSTEM: "1",
       GIT_AUTHOR_NAME: "Fixture",

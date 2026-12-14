@@ -48,6 +48,74 @@ function pullOf(r: ReleaseRepository) {
   return r.state().pulls.filter((pull) => pull.headRef === "backmerge/0.2.0");
 }
 
+function directMerge(edit: (r: ReleaseRepository) => void) {
+  const { r, commit } = create();
+  r.local("fetch", "-q", "origin", "main");
+  r.local("checkout", "-q", "--detach", commit);
+  edit(r);
+  r.local("add", "-A");
+  const merged = r.local("commit-tree", r.local("write-tree"), "-p", "develop", "-p", commit, "-m", "Merge main");
+  r.local("checkout", "-q", "-B", "develop", merged);
+  r.local("push", "-q", "origin", "develop");
+  return r;
+}
+
+for (const [problem, edit] of [
+  ["package.json", (r: ReleaseRepository) => r.local("checkout", "develop", "--", "package.json")],
+  ["releases/0.2.0.json", (r: ReleaseRepository) => r.local("rm", "-q", "releases/0.2.0.json")],
+  [
+    "date",
+    (r: ReleaseRepository) =>
+      r.write({
+        "CHANGELOG.md": changelog(r).replace(/## \[0\.2\.0\] - \d{4}-\d{2}-\d{2}/, "## [0.2.0] - 2001-01-01"),
+      }),
+  ],
+] as const) {
+  test(
+    `a direct merge with incorrect ${problem} needs a repair pull request, not another sync`,
+    () => {
+      const r = directMerge(edit);
+      const before = r.snapshot();
+      const result = r.release("backmerge", "0.2.0");
+      refused(result, problem);
+      expect(result.stderr).toContain("pull request");
+      const watch = r.release("watch", "0.2.0", "--json");
+      expect(watch.code).toBe(1);
+      const status = JSON.parse(watch.stdout);
+      expect(status).toMatchObject({ published: true, complete: false, next: "develop" });
+      const step = status.steps.find((entry: { id: string }) => entry.id === "develop");
+      expect(step.state).toBe("failed");
+      expect(JSON.stringify(step)).toContain(problem);
+      expect(JSON.stringify(step)).toContain("pull request");
+      expect(r.snapshot()).toBe(before);
+    },
+    timeout,
+  );
+}
+
+test(
+  "a released entry under Unreleased is flagged at its current line without blocking the sync",
+  () => {
+    const r = directMerge((r) =>
+      r.write({
+        "CHANGELOG.md": changelog(r).replace("## [Unreleased]\n", "## [Unreleased]\n\n### Added\n\n- Later.\n- One.\n"),
+      }),
+    );
+    const lines = changelog(r).split("\n");
+    const line = lines.indexOf("- One.") + 1;
+    expect(r.local("show", "develop^1:CHANGELOG.md")).toContain("- One.");
+    expect(line).toBeGreaterThan(0);
+    const before = r.snapshot();
+    expect(ok(r.release("backmerge", "0.2.0")).stdout).toContain(`line ${line}`);
+    const status = JSON.parse(ok(r.release("watch", "0.2.0", "--json")).stdout);
+    expect(status.complete).toBe(true);
+    const step = status.steps.find((entry: { id: string }) => entry.id === "develop");
+    expect(step.detail).toContain(`line ${line}`);
+    expect(r.snapshot()).toBe(before);
+  },
+  timeout,
+);
+
 const laterWork = (r: ReleaseRepository) => {
   r.land("feat: later", "Text.", () => {
     r.write({
@@ -97,7 +165,20 @@ test(
     r.local("checkout", "-q", "develop");
     r.local("merge", "-q", "--ff-only", "origin/develop");
     const next = r.land("feat: next", "Text.", () => r.write({ "src/next.ts": "\n" }));
+    expect(ok(r.release("backmerge", "0.2.0")).stdout).toContain("already contains v0.2.0");
     r.ship("0.3.0");
+    r.publish("0.3.0");
+    const squash = r.remote("commit-tree", "v0.3.0^{tree}", "-p", "develop", "-m", "Squash sync");
+    r.remote("update-ref", "refs/heads/develop", squash);
+    expect(ok(r.release("backmerge", "0.2.0")).stdout).toContain("already contains v0.2.0");
+    r.local("fetch", "-q", "origin");
+    r.local("checkout", "-q", "develop");
+    r.local("merge", "-q", "--ff-only", "origin/develop");
+    r.sync("0.3.0");
+    const later = r.snapshot();
+    expect(ok(r.release("backmerge", "0.2.0", "--apply", sync)).stdout).toContain("already contains v0.2.0");
+    expect(JSON.parse(ok(r.release("watch", "0.2.0", "--json")).stdout).complete).toBe(true);
+    expect(r.snapshot()).toBe(later);
     const manifest = JSON.parse(r.remote("show", "main:releases/0.3.0.json"));
     expect(manifest.pullRequests.map((pull: { number: number }) => pull.number)).toEqual([next.number]);
     expect(manifest.reviewedCommits).toEqual([]);
@@ -191,6 +272,22 @@ test(
 );
 
 test(
+  "a squash with a repeated entry warns before applying the sync",
+  () => {
+    const r = directMerge((repo) =>
+      repo.write({ "CHANGELOG.md": changelog(repo).replace("## [Unreleased]\n", "## [Unreleased]\n\n- One.\n") }),
+    );
+    const squash = r.remote("commit-tree", "develop^{tree}", "-p", "develop^1", "-m", "Squash sync");
+    r.remote("update-ref", "refs/heads/develop", squash);
+    expect(ok(r.release("backmerge", "0.2.0")).stdout).toContain("line 5: - One.");
+    expect(r.release("watch", "0.2.0").stdout).toContain("line 5: - One.");
+    r.passGates(pullOf(r)[0]!.number);
+    expect(ok(r.release("backmerge", "0.2.0", "--apply", branch(r))).stdout).toContain("line 5: - One.");
+  },
+  timeout,
+);
+
+test(
   "a squash merge of the sync leaves the ancestry missing, and the sync can still be completed",
   () => {
     const { r, commit } = create();
@@ -255,6 +352,35 @@ test(
     r.passGates(pullOf(r)[0]!.number);
     ok(r.release("backmerge", "0.2.0", "--apply", merged));
     expect(develop(r)).toBe(merged);
+  },
+  timeout,
+);
+
+test(
+  "repairing a wrong date cannot discard later work in a manual sync",
+  () => {
+    const r = directMerge((repo) =>
+      repo.write({
+        "CHANGELOG.md": changelog(repo)
+          .replace(/## \[0\.2\.0\] - .*/, "## [0.2.0] - 2001-01-01")
+          .replace("## [Unreleased]\n", "## [Unreleased]\n\n- Later.\n"),
+      }),
+    );
+    const squash = r.remote("commit-tree", "develop^{tree}", "-p", "develop^1", "-m", "Squash sync");
+    r.remote("update-ref", "refs/heads/develop", squash);
+    const lossy = r.remote(
+      "commit-tree",
+      "v0.2.0^{tree}",
+      "-p",
+      squash,
+      "-p",
+      "v0.2.0^{commit}",
+      "-m",
+      "Fix date, losing later work",
+    );
+    r.remote("update-ref", "refs/heads/backmerge/0.2.0", lossy);
+    refused(r.release("backmerge", "0.2.0"), "does not keep the rest");
+    refused(r.release("backmerge", "0.2.0", "--apply", lossy), "does not keep the rest");
   },
   timeout,
 );

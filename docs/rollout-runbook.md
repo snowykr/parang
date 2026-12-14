@@ -1242,7 +1242,8 @@ reopened after the promotion is never closed again by a rerun.
 `backmerge X.Y.Z --apply <commit>` moves `develop`, by an ordinary push of the
 commit you name. It is refused when `develop` moved since, when CI has not passed,
 or when Parang requested changes on that commit. Nothing is ever force-pushed.
-The command needs Git 2.40 or newer.
+Use Git 2.40 or newer for all release commands. `rehearse` uses your local date, just like `prepare`.
+`resume` waits while a run in the shared workflow queue is active, even for another version or an older run without a version in its title. Wait for the linked run to finish and retry. This check is not a lock: avoid starting concurrent manual runs.
 
 | What `backmerge` reports | What to do |
 |---|---|
@@ -1253,6 +1254,8 @@ The command needs Git 2.40 or newer.
 | `backmerge/X.Y.Z ... does not keep the rest of develop's CHANGELOG.md as it is` | The merge on the branch lost or changed other entries. Delete the branch and run `backmerge` again. If that asks for a resolution by hand because of another file, the changelog must be `develop`'s with nothing but the released entries moved out of `[Unreleased]` into the released section, and without the group headings this leaves empty. |
 | `The resolution by hand leaves out these lines` | Expected for the entry you resolved. Any other line listed is later work that would be lost: correct the merge before `--apply`. |
 | `backmerge/X.Y.Z ... merges <commit>, which ...` | The merge on the branch brings other commits with it. Delete the branch on origin and run `backmerge` again. If that asks for a resolution by hand, start from the tag. |
+| `In a pull request to develop` | The release commit is already an ancestor. Correct the indicated version, manifest or dated section from the tag in a regular PR; preserve later edits. Run `watch` again after merge. |
+| `Check CHANGELOG.md [Unreleased]` | Check the listed lines. Remove accidental duplicates in a normal PR, but keep deliberate repeats. This warning does not block completion. |
 | The branch was squash-merged by mistake | Run `backmerge X.Y.Z` again. The files are already there, and the new merge adds the missing ancestry. |
 
 To resolve a conflict by hand, make the merge yourself and let the tool check it:
