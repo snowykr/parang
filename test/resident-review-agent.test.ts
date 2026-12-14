@@ -6483,6 +6483,19 @@ test.skipIf(process.platform !== "linux")(
       // Still queued: the queue marker's own recovery decides, so no owner is invented here.
       expect(backend.fenceRecoveredPreparation(attempt, "boot-2", false)).toBeNull();
       expect(ledger.query("SELECT 1 FROM agent_execution_owners").all()).toEqual([]);
+      // Queued recovery keeps its fence to itself even if the queue marker is lost afterwards.
+      const queued = { ...d, attemptId: "queued-fence" };
+      const queuedAttempt = { ...attempt, descriptor: queued, descriptorDigest: reviewAttemptDescriptorDigest(queued) };
+      expect(
+        backend.cancelUnknown({
+          attemptId: queued.attemptId,
+          descriptorDigest: queuedAttempt.descriptorDigest,
+          environmentId: queued.environmentId,
+          agentId: "agent-1",
+          agentIncarnation: queued.agentIncarnation,
+        })?.evidence,
+      ).toBe("not_started");
+      expect(backend.fenceRecoveredPreparation(queuedAttempt, "boot-2", true)).toBeNull();
 
       const nonce = () =>
         ledger
