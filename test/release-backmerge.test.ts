@@ -116,6 +116,35 @@ test(
   timeout,
 );
 
+test(
+  "a later sync does not hide a wrong historical date or demand a package downgrade",
+  () => {
+    const r = directMerge((repo) =>
+      repo.write({ "CHANGELOG.md": changelog(repo).replace(/## \[0\.2\.0\] - .*/, "## [0.2.0] - 2001-01-01") }),
+    );
+    r.land("feat: next", "Text.", () => r.write({ "src/next.ts": "2\n" }));
+    r.ship("0.3.0");
+    r.publish("0.3.0");
+    r.sync("0.3.0");
+    const before = r.snapshot();
+    const result = r.release("backmerge", "0.2.0");
+    refused(result, "date");
+    expect(result.stderr).not.toContain("package.json");
+    expect(r.release("watch", "0.2.0").code).toBe(1);
+    expect(r.snapshot()).toBe(before);
+    const heading = r
+      .remote("show", "v0.2.0:CHANGELOG.md")
+      .split("\n")
+      .find((line) => line.startsWith("## [0.2.0]"))!;
+    r.land("docs: repair date", "Text.", () =>
+      r.write({ "CHANGELOG.md": changelog(r).replace("## [0.2.0] - 2001-01-01", heading) }),
+    );
+    ok(r.release("backmerge", "0.2.0"));
+    ok(r.release("watch", "0.2.0"));
+  },
+  timeout,
+);
+
 const laterWork = (r: ReleaseRepository) => {
   r.land("feat: later", "Text.", () => {
     r.write({

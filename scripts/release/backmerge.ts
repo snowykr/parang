@@ -127,7 +127,8 @@ function checkCompletedSync(git: Git, refs: RemoteRefs, develop: string, promoti
     manifest: { version, date },
     notes,
   } = promotion.candidate;
-  // A later sync owns the version now. A newer tag alone does not establish a sync.
+  // A later sync owns the package version, but does not replace historical release records.
+  let superseded = false;
   for (const [tag, { commit }] of refs.tags) {
     const later = taggedVersion(tag);
     if (
@@ -140,16 +141,20 @@ function checkCompletedSync(git: Git, refs: RemoteRefs, develop: string, promoti
       (git.isAncestor(commit, develop) ||
         (git.file(develop, manifestPath(later)) !== undefined &&
           git.file(develop, manifestPath(later)) === git.file(commit, manifestPath(later))))
-    )
-      return "";
+    ) {
+      superseded = true;
+      break;
+    }
   }
   const problems: string[] = [];
-  const pkg = git.file(develop, "package.json");
-  try {
-    if (!pkg || packageVersion(pkg) !== version) problems.push(`set package.json's version to ${version}`);
-  } catch (error) {
-    if (!(error instanceof SyntaxError || error instanceof TypeError)) throw error;
-    problems.push(`repair package.json and set its version to ${version}`);
+  if (!superseded) {
+    const pkg = git.file(develop, "package.json");
+    try {
+      if (!pkg || packageVersion(pkg) !== version) problems.push(`set package.json's version to ${version}`);
+    } catch (error) {
+      if (!(error instanceof SyntaxError || error instanceof TypeError)) throw error;
+      problems.push(`repair package.json and set its version to ${version}`);
+    }
   }
   const path = manifestPath(version);
   if (git.file(develop, path) !== read(git, promotion.commit, path)) problems.push(`restore ${path} from v${version}`);
@@ -158,7 +163,7 @@ function checkCompletedSync(git: Git, refs: RemoteRefs, develop: string, promoti
     problems.push(`restore the [${version}] section of CHANGELOG.md from v${version}, including its date ${date}`);
   if (changelogSection(log, "Unreleased") === undefined) problems.push("restore [Unreleased] in CHANGELOG.md");
   if (problems.length) throw new Refusal(`In a pull request to develop, ${problems.join("; ")}.`);
-  return repeatWarning(git, develop, promotion);
+  return superseded ? "" : repeatWarning(git, develop, promotion);
 }
 
 export function repeatWarning(git: Git, commit: string, promotion: Promotion): string {
