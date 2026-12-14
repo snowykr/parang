@@ -2642,6 +2642,75 @@ test.skipIf(process.platform !== "linux")(
 );
 
 test.skipIf(process.platform !== "linux")(
+  "a nearly full disk refuses a new preparation and stops a running one, but leaves the worker usable",
+  async () => {
+    const { acquireNativeFileLock } = await import("../src/runtime/native-child-process.js");
+    const { createAgentReviewExecutor } = await import("../src/runtime/agent-review-execution.js");
+    const f = await fixture(async () => {
+      throw new Error("Must use real executor");
+    });
+    await f.close();
+    const fetching = join(f.root, "fetching");
+    const { headSha, baseSha, executor, log } = await localSource(
+      f.root,
+      `case "$*" in
+  *" fetch "*) if [ ! -e '${fetching}' ]; then : > '${fetching}'; exec /bin/sleep 30; fi ;;
+esac`,
+    );
+    const lock = await acquireNativeFileLock(join(f.root, "native.lock"), 0);
+    const gib = 1024 ** 3;
+    let free = 2 * gib - 1;
+    const backend = createAgentReviewExecutor({
+      runtimeRoot: f.runtimeRoot,
+      agentId: "agent-1",
+      agentDir: join(f.root, "provider"),
+      lockFd: lock.fd,
+      ...executor,
+      freeBytes: () => free,
+    });
+    const running = await restart(f, { ...backend, agentIncarnation: "boot-1" });
+    const start = (attemptId: string) =>
+      sendPrepare(running.peer, atCommits(directDescriptor(attemptId), headSha, baseSha));
+    const settled = async (identity: ReturnType<typeof start>) => {
+      let ack = await running.peer.next("cancel_ack", 8000);
+      while (ack.state === "cancelling") ack = await running.peer.next("cancel_ack", 8000);
+      expect(ack).toMatchObject({ ...identity, state: "drained" });
+      running.peer.send({ version: 1, type: "reconcile", attempts: [identity] });
+      expect((await running.peer.next("reconcile_ack")).attempts[0]).toMatchObject({
+        ...identity,
+        state: "drained",
+        sourceFailure: "failed",
+      });
+      await expect(lstat(join(f.runtimeRoot, "evidence", identity.attemptId))).rejects.toThrow("ENOENT");
+    };
+    try {
+      await settled(start("refused"));
+      // Not even the pull request was read.
+      expect(await readFile(log, "utf8")).toBe("");
+
+      free = 2 * gib;
+      const stopped = start("stopped");
+      await waitForFile(fetching, true, 8000);
+      // Below the starting limit a running preparation continues; only the lower limit stops it.
+      free = gib;
+      await Bun.sleep(600);
+      expect(running.peer.received.some((m) => m.type === "cancel_ack" && m.attemptId === "stopped")).toBe(false);
+      free = gib - 1;
+      await settled(stopped);
+
+      free = 2 * gib;
+      const next = start("next");
+      expect(await running.peer.next("direct_ready", 8000)).toMatchObject(next);
+    } finally {
+      await running.close();
+      backend.close();
+      lock();
+    }
+  },
+  40_000,
+);
+
+test.skipIf(process.platform !== "linux")(
   "an execution that ends before its checkout leaves no source copy, also after a crash before the cleanup",
   async () => {
     const { acquireNativeFileLock } = await import("../src/runtime/native-child-process.js");

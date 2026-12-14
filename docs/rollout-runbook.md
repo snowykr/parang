@@ -1390,7 +1390,9 @@ A worker that cannot fetch the review source reports one of three kinds, shown a
 | --- | --- | --- |
 | `source_unreadable` | GitHub refused the worker's `gh` login for this repository, or there is no login. This does not say which: GitHub also answers "not found" for a private repository that the account cannot read. | The review fails at once as `remote_source_unreadable`. Run `gh auth status` as the worker's service account, check that the account can read the repository, then retry the review. |
 | `source_changed` | The pull request no longer matches the admitted commits or repository. | The review is queued again after a delay, and the controller reads the pull request again first. |
-| `source_failed` | Anything else, such as a network error. | The review is queued again after a delay. Repeated failures end as `remote_prestart_retry_exhausted`. |
+| `source_failed` | Anything else, such as a network error or too little free disk space (below). | The review is queued again after a delay. Repeated failures end as `remote_prestart_retry_exhausted`. |
+
+A repository has no size limit, so the worker protects its disk by free space instead. A preparation starts only with at least 2 GiB free on the file systems of the runtime and cache roots, and a running one is stopped when less than 1 GiB is left. Copies kept for running reviews and held checkouts count, because they take up the same space. Running reviews are not stopped. If several reviews of one worker end with `source_failed`, check `df -h` on those roots first.
 
 In [#246](https://github.com/snowykr/parang/issues/246#issuecomment-7507507091), six final v0.5.0 attempts were cancelled without a recorded start. Three had supervisor heartbeats and `supervisor_drained` (#7970, #7934, #7835); the other three had `not_started` and no heartbeat (#7969, #8026, #8196). The worker did not restart. Those records establish neither six model failures nor which transport frame, timeout or lease event came first. Historical rows are not reclassified by this fix.
 

@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
-import { closeSync, constants, fsyncSync, lstatSync, openSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fsyncSync, lstatSync, openSync, statfsSync, writeFileSync } from "node:fs";
 import { lstat, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { canonicalizeJson, sha256Hex } from "../contracts/canonical.js";
@@ -51,6 +51,13 @@ export type AgentReviewExecutor = (input: AgentReviewExecutionInput) => Promise<
 
 /** Proves which attempt owns a direct source directory. */
 const sourceMarker = ".direct-owner";
+/**
+ * Source copies share the disk with the journals, and a repository has no size limit. A preparation starts
+ * only above the first limit and is stopped below the second, so the journals always have room to write.
+ */
+const PREPARATION_START_FREE_BYTES = 2 * 1024 ** 3;
+const PREPARATION_STOP_FREE_BYTES = 1024 ** 3;
+const PREPARATION_DISK_CHECK_MS = 250;
 /** The resident owns this local ledger and the supervisor lock, never the SSH bridge. */
 export function createAgentReviewExecutor(options: {
   runtimeRoot: string;
@@ -61,6 +68,8 @@ export function createAgentReviewExecutor(options: {
   approvedSourceHost?: string;
   lockFd: number;
   environment?: Readonly<Record<string, string | undefined>>;
+  /** Free space for source preparation, on the fullest of its file systems. */
+  freeBytes?: () => number;
 }): {
   execute: AgentReviewExecutor;
   prepareDirectSource(descriptor: ReviewAttemptDescriptor, signal: AbortSignal, onProgress?: () => void): Promise<void>;
@@ -167,6 +176,18 @@ export function createAgentReviewExecutor(options: {
           "SELECT count(*) AS count FROM controller_worktree_executions_v1 WHERE state NOT IN ('DRAINED','NOT_STARTED')",
         )
         .get()!.count === 0,
+  };
+  const freeBytes =
+    options.freeBytes ??
+    (() =>
+      Math.min(
+        ...[options.runtimeRoot, options.cacheRoot ?? options.runtimeRoot].map((root) => {
+          const disk = statfsSync(root);
+          return disk.bavail * disk.bsize;
+        }),
+      ));
+  const requireFreeBytes = (minimum: number): void => {
+    if (freeBytes() < minimum) throw new Error("Not enough free disk space to prepare a review source");
   };
   const prepared = new Map<
     string,
@@ -407,8 +428,10 @@ export function createAgentReviewExecutor(options: {
         discarding.delete(attemptId);
       }
     },
-    prepareDirectSource: async (descriptor, signal, onProgress) => {
-      signal.throwIfAborted();
+    prepareDirectSource: async (descriptor, callerSignal, onProgress) => {
+      callerSignal.throwIfAborted();
+      const diskFull = new AbortController();
+      const signal = AbortSignal.any([callerSignal, diskFull.signal]);
       const descriptorDigest = reviewAttemptDescriptorDigest(descriptor);
       const identity = descriptor.sourceIdentity;
       const approvedHost = options.approvedSourceHost;
@@ -416,6 +439,7 @@ export function createAgentReviewExecutor(options: {
       // The resident has released queued provenance. Install the exact native
       // owner before preflight can reject, without starting any command.
       const { runner, git, sourceNonce } = context(descriptor, signal, onProgress, !prepared.has(descriptor.attemptId));
+      let diskCheck: ReturnType<typeof setInterval> | undefined;
       try {
         if (!identity || !approvedHost || identity.host !== approvedHost || !home?.startsWith("/"))
           throw new Error("Direct review source is not configured for this host");
@@ -424,6 +448,14 @@ export function createAgentReviewExecutor(options: {
           if (existing.descriptorDigest !== descriptorDigest) throw new Error("Conflicting prepared source");
           return;
         }
+        requireFreeBytes(PREPARATION_START_FREE_BYTES);
+        diskCheck = setInterval(() => {
+          try {
+            requireFreeBytes(PREPARATION_STOP_FREE_BYTES);
+          } catch (error) {
+            diskFull.abort(error);
+          }
+        }, PREPARATION_DISK_CHECK_MS);
         const evidence = await prepareDirectComputeSource({
           ...sourceCache,
           identity,
@@ -449,6 +481,7 @@ export function createAgentReviewExecutor(options: {
         });
         prepared.set(descriptor.attemptId, { descriptorDigest, evidence });
       } finally {
+        clearInterval(diskCheck);
         live.delete(descriptor.attemptId);
       }
     },
