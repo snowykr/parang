@@ -51,7 +51,8 @@ function descriptor(): ReviewAttemptDescriptor {
     runtimeDigest: "e".repeat(64),
     preset: "review-luna",
     deadlineMs: Date.now() + 60_000,
-    limits: { timeoutMs: 60_000, outputBytes: 131_072, authorizationMs: 10_000 },
+    // Preparation gives up the last 15 s of its authority to drain.
+    limits: { timeoutMs: 60_000, outputBytes: 131_072, authorizationMs: 25_000 },
     sourceIdentity: {
       host: "github.example",
       owner: "acme",
@@ -442,7 +443,10 @@ test.each([
     await sync();
     expect(peer.received.some((m) => m.type === "heartbeat")).toBeFalse();
     if (mode === "stalled") {
-      clock = 300000;
+      clock = 284_999;
+      resident.tick();
+      expect(preparation?.aborted).toBeFalse();
+      clock = 285_000;
       resident.tick();
       expect(preparation?.aborted).toBeTrue();
       return;
@@ -463,9 +467,9 @@ test.each([
       const run = resident["running"].get(id.attemptId)!;
       const origins = run.directGrantOrigins;
       const get = origins.get.bind(origins);
-      clock = 299_999;
+      clock = 284_999;
       const hook = spyOn(origins, "get").mockImplementationOnce((sequence) => {
-        clock = 300_000;
+        clock = 285_000;
         return get(sequence);
       });
       try {
@@ -482,7 +486,7 @@ test.each([
     if (mode === "wrong-sequence") {
       peer.send({ ...grant, supervisorSequence: hb.supervisorSequence + 1 });
       await sync();
-      clock = 300_000;
+      clock = 285_000;
       resident.tick();
       expect(preparation?.aborted).toBeTrue();
       return;
@@ -513,10 +517,10 @@ test.each([
       expect(preparation?.aborted).toBeTrue();
       return;
     }
-    clock = 503999;
+    clock = 488_999;
     resident.tick();
     expect(preparation?.aborted).toBeFalse();
-    clock = 504000;
+    clock = 489_000;
     resident.tick();
     expect(preparation?.aborted).toBeTrue();
   } finally {
@@ -557,7 +561,7 @@ test("direct running renewals accept grants delayed past the next heartbeat with
     await entered.promise;
     let previous: number | undefined;
     let redeemed: number | undefined;
-    for (clock = 1000; clock <= 12000; clock += 1000) {
+    for (clock = 1000; clock <= 27000; clock += 1000) {
       resident.tick();
       expect(executionSignal?.aborted).toBeFalse();
       const heartbeat = await peer.next("heartbeat");
@@ -577,7 +581,7 @@ test("direct running renewals accept grants delayed past the next heartbeat with
       previous = heartbeat.supervisorSequence;
     }
     // An unknown, already redeemed, or expired sample cannot be used to extend the lease.
-    clock = 13000;
+    clock = 28000;
     for (const sequence of [999999, redeemed!, previous!]) {
       peer.send({
         version: 1,
@@ -598,10 +602,10 @@ test("direct running renewals accept grants delayed past the next heartbeat with
       supervisorSequence: previous!,
     });
     await sync();
-    clock = 20999;
+    clock = 35999;
     resident.tick();
     expect(executionSignal?.aborted).toBeFalse();
-    clock = 21000;
+    clock = 36000;
     resident.tick();
     expect(executionSignal?.aborted).toBeTrue();
   } finally {
@@ -663,12 +667,12 @@ test("direct admission clears preparation samples and bounds outstanding running
     const run = resident["running"].get(d.attemptId)!;
     grant(preparationHeartbeat.supervisorSequence);
     await sync();
-    expect(run.authorizedUntil).toBe(10000);
+    expect(run.authorizedUntil).toBe(25000);
     for (clock = 1; clock <= 301; clock++) resident.tick();
     expect(run.directGrantOrigins.size).toBe(300);
     grant(preparationHeartbeat.supervisorSequence + 1);
     await sync();
-    expect(run.authorizedUntil).toBe(10000);
+    expect(run.authorizedUntil).toBe(25000);
     grant(preparationHeartbeat.supervisorSequence + 3);
     await sync();
     expect(run.authorizedUntil).toBe(300003);
@@ -3629,7 +3633,8 @@ esac`,
       f.resident.tick();
       expect(await f.peer.next("heartbeat")).toMatchObject(aid);
       const bid = sendPrepare(f.peer, b);
-      expect(await f.peer.next("direct_ready", 8000)).toMatchObject(bid);
+      // B waits 10 s for the lock to seed its copy and 10 s to publish it, then goes on without the cache.
+      expect(await f.peer.next("direct_ready", 30_000)).toMatchObject(bid);
       f.peer.send({ version: 1, type: "direct_start", descriptor: b, descriptorDigest: bid.descriptorDigest });
       expect(await f.peer.next("start_ack")).toMatchObject({ ...bid, state: "running" });
       expect(await f.peer.next("result")).toMatchObject(bid);
@@ -3659,7 +3664,7 @@ esac`,
       lock();
     }
   },
-  15_000,
+  45_000,
 );
 
 test("SSH detach retains execution, exact start replays once, reconnect replays retained result", async () => {
@@ -4483,7 +4488,10 @@ test("write admission rechecks preparation and authorization after the lock wait
       deadlineMs:
         f.resident["projectedWall"]() +
         (expiry === "preparation" ? DIRECT_PREPARATION_DRAIN_MARGIN_MS + 1_000 : 60_000),
-      limits: { ...base.limits, authorizationMs: expiry === "authorization" ? 1_000 : 10_000 },
+      limits: {
+        ...base.limits,
+        authorizationMs: DIRECT_PREPARATION_DRAIN_MARGIN_MS + (expiry === "authorization" ? 1_000 : 10_000),
+      },
     };
     const id = await prepared(f.peer, d);
     const journal = (f.resident as unknown as { journal: ReviewAgentJournal }).journal;
@@ -4658,6 +4666,8 @@ test("expiry after commit or just before executor preserves custody without laun
   for (const edge of ["commit", "executor"] as const) {
     for (const expiry of ["preparation", "authorization", "execution"] as const) {
       let clock = 0;
+      // Admission ends the drain margin, so the whole authority is left to expire.
+      const expiresAt = expiry === "authorization" ? DIRECT_PREPARATION_DRAIN_MARGIN_MS + 1_000 : 1_000;
       let launches = 0;
       const f = await fixture(
         async () => {
@@ -4674,7 +4684,7 @@ test("expiry after commit or just before executor preserves custody without laun
           (expiry === "preparation" ? DIRECT_PREPARATION_DRAIN_MARGIN_MS + 1_000 : 60_000),
         limits: {
           ...base.limits,
-          authorizationMs: expiry === "authorization" ? 1_000 : 10_000,
+          authorizationMs: expiry === "authorization" ? expiresAt : 25_000,
           timeoutMs: expiry === "execution" ? 1_000 : 60_000,
         },
       };
@@ -4683,14 +4693,14 @@ test("expiry after commit or just before executor preserves custody without laun
       const start = journal.start.bind(journal);
       const startSpy = spyOn(journal, "start").mockImplementation((...args) => {
         const result = start(...args);
-        if (edge === "commit") clock = 1_000;
+        if (edge === "commit") clock = expiresAt;
         return result;
       });
       const target = f.resident as unknown as { send: (socket: Socket, message: ReviewAgentMessage) => void };
       const send = target.send.bind(f.resident);
       const sendSpy = spyOn(target, "send").mockImplementation((socket, message) => {
         send(socket, message);
-        if (edge === "executor" && message.type === "start_ack") clock = 1_000;
+        if (edge === "executor" && message.type === "start_ack") clock = expiresAt;
       });
       try {
         f.peer.send({ version: 1, type: "direct_start", descriptor: d, descriptorDigest: id.descriptorDigest });
@@ -4809,7 +4819,7 @@ test("monotonic authorization expires despite attachment, and no timer manufactu
   const id = await prepared(peer, d);
   peer.send({ version: 1, type: "direct_start", descriptor: d, descriptorDigest: id.descriptorDigest });
   await peer.next("start_ack");
-  clock += 10_001;
+  clock += 25_001;
   resident.tick();
   expect(aborted).toBe(true);
   const journal = new ReviewAgentJournal(join(runtimeRoot, "attempts.sqlite"));
@@ -4827,8 +4837,7 @@ test("authorization expiry preserves usable analysis already retained before dra
     retained = resolve;
   });
   const { nativeAnalysisDigest, parseNativeReviewAnalysis } = await import("../src/review/analysis.js");
-  const base = descriptor();
-  const d = { ...base, limits: { ...base.limits, authorizationMs: 10_000 } };
+  const d = descriptor();
   const analysis = JSON.stringify({
     schemaVersion: 1,
     headSha: d.headSha,
@@ -4866,7 +4875,7 @@ test("authorization expiry preserves usable analysis already retained before dra
     peer.send({ version: 1, type: "reconcile", attempts: [identity] });
     expect((await peer.next("reconcile_ack")).attempts[0]?.state).toBe("running");
     peer.socket.destroy();
-    clock += 10_001;
+    clock += 25_001;
     resident.tick();
     const reconnected = new Peer(resident.socketPath);
     await reconnected.next("hello");
@@ -5359,7 +5368,7 @@ for (const scenario of [
         limits: {
           ...descriptor().limits,
           // Long enough to reach the analysis, then left to expire without renewal.
-          authorizationMs: scenario === "authorization-expiry" ? 12_000 : 60_000,
+          authorizationMs: scenario === "authorization-expiry" ? 25_000 : 60_000,
         },
       };
       const identity = await prepared(peer, d, 15_000);
@@ -5426,7 +5435,7 @@ for (const scenario of [
         peer.socket.destroy();
         const journal = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
         try {
-          const deadline = performance.now() + 25_000;
+          const deadline = performance.now() + 40_000;
           while (journal.get(d.attemptId)?.state !== "drained") {
             if (performance.now() >= deadline) throw new Error("Expired native execution did not drain");
             await Bun.sleep(20);
@@ -5541,7 +5550,7 @@ for (const scenario of [
         ledger.close();
       }
     },
-    30_000,
+    60_000,
   );
 }
 

@@ -454,7 +454,7 @@ export class ResidentReviewAgent {
   ): Promise<void> {
     const { attemptId } = attempt.descriptor;
     const signal = run.abort.signal;
-    this.checkAuthorization(run);
+    this.checkAuthorization(run, attempt.descriptor);
     if (!run.enteredPreparation) {
       this.journal.enterPreparation(attemptId, attempt.descriptorDigest, this.options.agentId);
       run.enteredPreparation = true;
@@ -469,12 +469,19 @@ export class ResidentReviewAgent {
         });
       throw error;
     }
-    this.checkAuthorization(run);
+    this.checkAuthorization(run, attempt.descriptor);
   }
-  private checkAuthorization(run: Running): number {
+  /** Direct preparation stops early enough to drain while the controller's job lease is still live. */
+  private authorityEnd(run: Running, descriptor: ReviewAttemptDescriptor): number {
+    return (
+      run.authorizedUntil -
+      (descriptor.sourceIdentity && !run.executionAdmitted ? DIRECT_PREPARATION_DRAIN_MARGIN_MS : 0)
+    );
+  }
+  private checkAuthorization(run: Running, descriptor: ReviewAttemptDescriptor): number {
     run.abort.signal.throwIfAborted();
     const now = this.now();
-    if (now >= Math.min(run.authorizedUntil, run.deadline))
+    if (now >= Math.min(this.authorityEnd(run, descriptor), run.deadline))
       throw new ExecutionAuthorizationExpired("Execution authorization expired");
     return now;
   }
@@ -555,7 +562,7 @@ export class ResidentReviewAgent {
                 if (!signal.aborted && !run.executionAdmitted) run.directProgressAt = this.now();
               }),
             );
-          this.checkAuthorization(run);
+          this.checkAuthorization(run, descriptor);
           run.directReady = true;
         } catch {
           this.failPreparation(run, attemptId, descriptorDigest);
@@ -605,7 +612,7 @@ export class ResidentReviewAgent {
           throw new Error("Attempt is not authorized for this ready agent");
         const run = preparation;
         try {
-          this.checkAuthorization(run);
+          this.checkAuthorization(run, descriptor);
         } catch {
           this.failPreparation(run, descriptor.attemptId, message.descriptorDigest);
           this.sendPreparationFailure(socket, descriptor.attemptId, message.descriptorDigest);
@@ -621,7 +628,7 @@ export class ResidentReviewAgent {
               () => {
                 run.abort.signal.throwIfAborted();
                 admittedAt = this.now();
-                if (admittedAt >= Math.min(run.authorizedUntil, preparationDeadline))
+                if (admittedAt >= Math.min(this.authorityEnd(run, descriptor), preparationDeadline))
                   throw new ExecutionAuthorizationExpired("Execution authorization expired");
                 return this.projectedWall(admittedAt);
               },
@@ -658,7 +665,7 @@ export class ResidentReviewAgent {
         run.directGrantOrigins.clear();
         this.running.set(descriptor.attemptId, run);
         const checkLaunch = () => {
-          const now = this.checkAuthorization(run);
+          const now = this.checkAuthorization(run, descriptor);
           if (now >= preparationDeadline) throw new ExecutionAuthorizationExpired("Execution authorization expired");
           return now;
         };
@@ -787,7 +794,7 @@ export class ResidentReviewAgent {
           message.supervisorSequence === undefined ? undefined : run.directGrantOrigins.get(message.supervisorSequence);
         let now: number;
         try {
-          now = this.checkAuthorization(run);
+          now = this.checkAuthorization(run, attempt.descriptor);
         } catch {
           this.failPreparation(run, message.attemptId, message.descriptorDigest);
           return;
@@ -1077,7 +1084,7 @@ export class ResidentReviewAgent {
     for (const [attemptId, run] of this.running) {
       const attempt = this.journal.get(attemptId)!;
       if (attempt.state === "drained") continue;
-      const remaining = Math.max(0, Math.ceil(run.authorizedUntil - this.now()));
+      const remaining = Math.max(0, Math.ceil(this.authorityEnd(run, attempt.descriptor) - this.now()));
       if (!run.abort.signal.aborted && (remaining === 0 || this.now() >= run.deadline)) {
         this.journal.cancel(attemptId, attempt.descriptorDigest);
         run.abort.abort(new ExecutionAuthorizationExpired("Execution authorization expired"));
