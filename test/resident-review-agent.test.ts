@@ -4664,7 +4664,7 @@ test("expiry after commit or just before executor preserves custody without laun
           launches++;
           throw new Error("unexpected launch");
         },
-        { now: () => clock },
+        { now: () => clock, capabilities: ["ready", "admission-fence-v1"] },
       );
       const base = descriptor();
       const d = {
@@ -4696,10 +4696,11 @@ test("expiry after commit or just before executor preserves custody without laun
         f.peer.send({ version: 1, type: "direct_start", descriptor: d, descriptorDigest: id.descriptorDigest });
         if (edge === "commit") await f.peer.next("cancel_ack");
         else await f.peer.next("start_ack");
-        f.peer.send({ version: 1, type: "reconcile", attempts: [id] });
+        f.peer.send({ version: 1, type: "reconcile", attempts: [id], admissionFence: true });
         const entry = (await f.peer.next("reconcile_ack")).attempts[0]!;
         expect(entry.state).not.toBe("drained");
         expect(entry.drainReceipt).toBeUndefined();
+        expect(entry.admissionReceipt?.decision).toBe("admitted");
         expect(entry.executionClock).toEqual(journal.executionClock(d.attemptId, id.descriptorDigest)!);
         expect(journal["sqlite"].query("SELECT * FROM agent_executor_elapsed").all()).toEqual([]);
         expect(launches).toBe(0);
@@ -4727,7 +4728,7 @@ test.skipIf(process.platform !== "linux")(
             launches++;
             throw new Error("unexpected executor");
           },
-          { now: () => clock },
+          { now: () => clock, capabilities: ["ready", "admission-fence-v1"] },
         );
         const lock = await acquireNativeFileLock(join(f.root, "native.lock"), 0);
         const backend = createAgentReviewExecutor({
@@ -4759,12 +4760,13 @@ test.skipIf(process.platform !== "linux")(
           f.peer.send({ version: 1, type: "direct_start", descriptor: d, descriptorDigest: id.descriptorDigest });
           if (edge === "commit") await f.peer.next("cancel_ack");
           else await f.peer.next("start_ack");
-          f.peer.send({ version: 1, type: "reconcile", attempts: [id] });
+          f.peer.send({ version: 1, type: "reconcile", attempts: [id], admissionFence: true });
           const entry = (await f.peer.next("reconcile_ack")).attempts[0]!;
           expect(entry.state).toBe(available ? "drained" : "cancelling");
           expect(entry.drainReceipt).toEqual(
             available ? drainReceipt(journal.get(d.attemptId)!, "not_started") : undefined,
           );
+          expect(entry.admissionReceipt?.decision).toBe("admitted");
           expect(entry.executionClock).toEqual(journal.executionClock(d.attemptId, id.descriptorDigest)!);
           expect(journal.occupied(d.environmentId)).toBe(available ? 0 : 1);
           expect(backend.recoverNoStartFence(journal.get(d.attemptId)!)).toEqual(
