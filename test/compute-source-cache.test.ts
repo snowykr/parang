@@ -74,6 +74,14 @@ async function cacheDirectories(root: string) {
   return (await readdir(root)).filter((entry) => /^[a-f0-9]{64}\.git$/.test(entry));
 }
 
+/** The sandboxed checkout links to attempt files, so none of them may also be a cache file. */
+async function expectUnsharedObjects(gitDir: string) {
+  const objects = join(gitDir, "objects");
+  const files = (await readdir(objects, { recursive: true, withFileTypes: true })).filter((entry) => entry.isFile());
+  expect(files.length).toBeGreaterThan(0);
+  for (const file of files) expect((await lstat(join(file.parentPath, file.name))).nlink).toBe(1);
+}
+
 function directInput(f: Fixture, attemptId: string) {
   return {
     cacheRoot: f.cacheRoot,
@@ -104,6 +112,7 @@ test("direct source reuses copied objects, reserves attempts, and survives cache
   try {
     const first = await prepareDirectComputeSource(directInput(f, "direct-first"));
     const cache = join(f.cacheRoot, (await cacheDirectories(f.cacheRoot))[0]!);
+    await expectUnsharedObjects(cache);
     await runReviewObjectGit(cache, "config", "test.cacheOnly", "secret-marker");
     await runReviewObjectGit(cache, "update-ref", "refs/cache-only", f.headSha);
     let seeded = false;
@@ -111,6 +120,7 @@ test("direct source reuses copied objects, reserves attempts, and survives cache
       ...directInput(f, "direct-second"),
       fetch: async (target) => {
         await runReviewObjectGit(target, "cat-file", "-e", `${f.headSha}^{commit}`);
+        await expectUnsharedObjects(target);
         expect(await runReviewObjectGit(target, "rev-parse", "refs/parang/cache/head")).toBe(f.headSha);
         expect(await runReviewObjectGit(target, "for-each-ref", "--format=%(refname)", "refs/cache-only")).toBe("");
         expect(await runReviewObjectGit(target, "config", "--local", "--list")).not.toContain("test.cacheonly");
