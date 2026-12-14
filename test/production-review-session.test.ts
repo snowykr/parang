@@ -364,6 +364,8 @@ test.each([
       if (scenario === "undrained init staging" && request.args[0] === "init") throw undrained;
       if (
         scenario === "undrained retain" &&
+        // The fetch step sets the same ref before, as a plain command.
+        request.args[0] !== "update-ref" &&
         request.env.GIT_DIR === cache &&
         request.args.includes("update-ref") &&
         request.args.some((arg) => arg.startsWith("refs/parang/attempts/") && arg.endsWith("/head"))
