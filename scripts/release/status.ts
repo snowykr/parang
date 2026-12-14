@@ -80,12 +80,24 @@ export function newestRun(
   github: GitHub,
   workflow: string,
   title: string,
-  sharedQueue = false,
+  sharedJob?: "Publish" | "Reconcile",
 ): WorkflowRun | undefined {
   const runs = github.recentRuns(workflow).sort((left, right) => right.id - left.id);
-  if (sharedQueue) {
-    const active = runs.find((run) => run.status !== "completed");
-    if (active) return active;
+  if (sharedJob) {
+    for (const run of runs) {
+      if (run.status === "completed") continue;
+      if (run.title === title) return run;
+      // Concurrency is per job. The reusable workflow appears as Issues / Reconcile.
+      const jobs = github.workflowJobs(run.id);
+      if (
+        jobs.some(
+          (job) => job.status !== "completed" && (job.name === sharedJob || job.name === `Issues / ${sharedJob}`),
+        )
+      )
+        return run;
+      // Before jobs appear, an unversioned legacy run may be our own dispatch.
+      if (!jobs.length && !/^Release(?: issues)? v\d+\.\d+\.\d+$/.test(run.title)) return run;
+    }
   }
   return runs.find((run) => run.title === title);
 }
@@ -97,7 +109,7 @@ function runStep(run: WorkflowRun | undefined, missing: string, retry: Retry): O
   if (run !== undefined && run.status !== "completed")
     return {
       state: "pending",
-      detail: `${missing}; waiting for ${run.title || "an unnamed run"} (${run.status}) in the shared workflow queue`,
+      detail: `${missing}; waiting for workflow run ${run.id} (${run.status})`,
       url: run.url,
     };
   return {
@@ -271,7 +283,7 @@ export function evaluateRelease(git: Git, github: GitHub, refs: RemoteRefs, vers
   if (release === undefined) {
     const step = observe("release", () =>
       runStep(
-        newestRun(github, "release.yml", releaseRunTitle(version), true),
+        newestRun(github, "release.yml", releaseRunTitle(version), "Publish"),
         "there is no GitHub release",
         "dispatch-release",
       ),
@@ -300,8 +312,8 @@ function issuesStep(git: Git, github: GitHub, refs: RemoteRefs, promotion: Promo
     return { id: "issues", state: "verified", detail: `${targets.length} resolved, none to update`, items };
   // Both the release run and a separate reconciliation update the issues.
   const runs = [
-    newestRun(github, "release-issues.yml", issuesRunTitle(version), true),
-    newestRun(github, "release.yml", releaseRunTitle(version), true),
+    newestRun(github, "release-issues.yml", issuesRunTitle(version), "Reconcile"),
+    newestRun(github, "release.yml", releaseRunTitle(version), "Reconcile"),
   ].filter((run) => run !== undefined);
   const run = runs.find((entry) => entry.status !== "completed") ?? runs.sort((left, right) => right.id - left.id)[0];
   return { id: "issues", items, ...runStep(run, `${open} of ${targets.length} to update`, "dispatch-issues") };

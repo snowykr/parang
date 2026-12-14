@@ -1243,7 +1243,7 @@ reopened after the promotion is never closed again by a rerun.
 commit you name. It is refused when `develop` moved since, when CI has not passed,
 or when Parang requested changes on that commit. Nothing is ever force-pushed.
 Use Git 2.40 or newer for all release commands. `rehearse` uses your local date, just like `prepare`.
-`resume` waits while a run in the shared workflow queue is active, even for another version or an older run without a version in its title. Wait for the linked run to finish and retry. This check is not a lock: avoid starting concurrent manual runs.
+`resume` waits for the same version or a queued or running job in the relevant shared group (`Publish` or `Reconcile`, including `Issues / Reconcile`). Another version's backmerge alone does not block recovery. An older run without a version in its title may also cause a wait until its jobs appear. Wait for the linked run to finish and retry. This check is not a lock: avoid starting concurrent manual runs.
 
 | What `backmerge` reports | What to do |
 |---|---|

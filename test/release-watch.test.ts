@@ -212,6 +212,42 @@ test(
 );
 
 test(
+  "another version's backmerge does not occupy publication or reconciliation",
+  () => {
+    const r = create();
+    r.ship("0.2.0", scope);
+    ok(r.release("publish", "0.2.0"));
+    r.update((state) =>
+      state.runs.push({
+        ...r.ciRun("", "push", "v0.1.0", ""),
+        path: ".github/workflows/release.yml",
+        title: "Release v0.1.0",
+        status: "in_progress",
+        conclusion: null,
+        jobs: [
+          { name: "Publish", status: "completed", conclusion: "success" },
+          { name: "Backmerge branch", status: "in_progress", conclusion: null },
+          { name: "Issues / Reconcile", status: "queued", conclusion: null },
+        ],
+      }),
+    );
+    expect(look(r).step.retry).toBe("dispatch-release");
+    expect(r.release("resume", "0.2.0").stdout).toContain("Started https://github.test/run/");
+    r.update((state) => {
+      Object.assign(state.runs.at(-1)!, { status: "completed", conclusion: "failure" });
+    });
+    ok(r.workflow("publish-release", "0.2.0"));
+    expect(look(r).code).toBe(6);
+    r.update((state) => {
+      Object.assign(state.runs.at(-2)!.jobs[2]!, { status: "completed", conclusion: "success" });
+    });
+    expect(look(r).step.retry).toBe("dispatch-issues");
+    expect(r.release("resume", "0.2.0").stdout).toContain("Started https://github.test/run/");
+  },
+  timeout,
+);
+
+test(
   "resume waits for another version or a legacy run in each shared workflow without dispatching",
   () => {
     const r = create();
@@ -231,7 +267,7 @@ test(
       });
       for (const [title, status] of [
         [`${name} v0.1.0`, "waiting"],
-        [name, "in_progress"],
+        [`${name}\x1b[2J`, "in_progress"],
       ] as const) {
         r.update((state) => {
           state.runs.push({
@@ -240,7 +276,7 @@ test(
             title,
             status,
             conclusion: null,
-            jobs: [],
+            jobs: [{ name: step === "release" ? "Publish" : "Reconcile", status, conclusion: null }],
           });
         });
         const before = r.state().runs;
@@ -248,7 +284,9 @@ test(
         const waiting = look(r);
         expect(waiting).toMatchObject({ code: 6, next: step, step: { state: "pending" } });
         expect(waiting.step.retry).toBeUndefined();
-        expect(r.release("resume", "0.2.0").code).toBe(6);
+        const resumed = r.release("resume", "0.2.0");
+        expect(resumed.code).toBe(6);
+        expect(resumed.stdout).not.toContain("\x1b[2J");
         expect(r.writes()).toHaveLength(writes);
         expect(r.state().runs).toEqual(before);
         r.update((state) => {
