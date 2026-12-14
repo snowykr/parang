@@ -800,6 +800,10 @@ test("past the pack limit the cache is collected and later checkouts still verif
     const packs = async () =>
       (await readdir(join(f.cache, "objects", "pack"))).filter((name) => name.endsWith(".pack"));
     expect(await packs()).toHaveLength(1);
+    // Collection keeps recent objects, so let the first review be an old one.
+    const old = new Date(Date.now() - 2 * 60 * 60_000);
+    for (const name of await readdir(join(f.cache, "objects", "pack")))
+      await utimes(join(f.cache, "objects", "pack", name), old, old);
     const calls: CommandRequest[] = [];
     const second = await checkout(f, localRunner(f, calls), 2, "claim-2", { packLimit: 1 });
     expect(calls.filter((call) => call.args[0] === "gc")).toHaveLength(1);
@@ -819,6 +823,44 @@ test("past the pack limit the cache is collected and later checkouts still verif
     expect(await command(["rev-parse", "HEAD"], third.path)).toBe(f.heads[0]);
     await command(["fsck", "--connectivity-only", f.heads[0], f.base], third.path);
     await command(["fsck", "--connectivity-only"], undefined, { GIT_DIR: f.cache });
+  } finally {
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test("collection by one attempt keeps commits that another has fetched but not pinned yet", async () => {
+  const f = await fixture();
+  try {
+    const location = { workspaceRoot: f.workspace, host: "github.com", repository: { owner: "acme", name: "widget" } };
+    let collections = 0;
+    const populate = (pr: 1 | 2, packLimit: number) =>
+      populateFromRepositoryCache({
+        ...location,
+        url: f.remote,
+        pullRequestNumber: pr,
+        headSha: f.heads[pr - 1]!,
+        baseSha: f.base,
+        packLimit,
+        git: (gitDir, ...args) => {
+          if (args[0] === "gc") collections += 1;
+          return command(args, undefined, { GIT_DIR: gitDir });
+        },
+      });
+    await populate(1, 30);
+    await populate(2, 0);
+    expect(collections).toBe(1);
+    const evidence = await retainRepositoryEvidence({
+      ...location,
+      attemptId: "waiting-to-pin",
+      headSha: f.heads[0],
+      baseSha: f.base,
+    });
+    expect(await runReviewObjectGit(evidence.gitDir, "rev-parse", `${f.heads[0]}^{commit}`)).toBe(f.heads[0]);
+    await releaseRepositoryEvidence({
+      ...location,
+      attemptId: "waiting-to-pin",
+      generationId: evidence.generationId,
+    });
   } finally {
     await rm(f.root, { recursive: true, force: true });
   }

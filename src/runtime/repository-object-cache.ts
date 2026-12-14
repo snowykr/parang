@@ -571,7 +571,8 @@ export async function populateFromRepositoryCache(
     const packs = (await readdir(join(cache, "objects", "pack"))).filter((name) => name.endsWith(".pack"));
     // Active attempts also retain their own refs; settled local checkouts
     // independently retain hard links to objects from older mutable tips.
-    if (packs.length > (input.packLimit ?? defaultPackLimit)) await git(cache, "gc", "--prune=now", "--quiet");
+    // Another attempt may have fetched its head but not yet pinned it, so recent objects stay.
+    if (packs.length > (input.packLimit ?? defaultPackLimit)) await git(cache, "gc", "--prune=1.hour.ago", "--quiet");
     await git(cache, "cat-file", "-e", `${input.headSha}^{commit}`);
     await git(cache, "cat-file", "-e", `${input.baseSha}^{commit}`);
     if (input.checkoutGitDir !== undefined)
