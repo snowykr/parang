@@ -52,12 +52,13 @@ export type AgentReviewExecutor = (input: AgentReviewExecutionInput) => Promise<
 /** Proves which attempt owns a direct source directory. */
 const sourceMarker = ".direct-owner";
 /**
- * Source copies share the disk with the journals, and a repository has no size limit. A preparation starts
- * only above the first limit and is stopped below the second, so the journals always have room to write.
+ * Source copies and checkouts share the disk with the journals, and a repository has no size limit.
+ * A preparation starts only above the first limit. It and the checkout are stopped below the second,
+ * so the journals always have room to write.
  */
 const PREPARATION_START_FREE_BYTES = 2 * 1024 ** 3;
-const PREPARATION_STOP_FREE_BYTES = 1024 ** 3;
-const PREPARATION_DISK_CHECK_MS = 250;
+const SOURCE_STOP_FREE_BYTES = 1024 ** 3;
+const DISK_CHECK_MS = 250;
 /** The resident owns this local ledger and the supervisor lock, never the SSH bridge. */
 export function createAgentReviewExecutor(options: {
   runtimeRoot: string;
@@ -68,8 +69,8 @@ export function createAgentReviewExecutor(options: {
   approvedSourceHost?: string;
   lockFd: number;
   environment?: Readonly<Record<string, string | undefined>>;
-  /** Free space for source preparation, on the fullest of its file systems. */
-  freeBytes?: () => number;
+  /** Free space on the file system of one directory. */
+  freeBytes?: (root: string) => number;
 }): {
   execute: AgentReviewExecutor;
   prepareDirectSource(descriptor: ReviewAttemptDescriptor, signal: AbortSignal, onProgress?: () => void): Promise<void>;
@@ -177,17 +178,47 @@ export function createAgentReviewExecutor(options: {
         )
         .get()!.count === 0,
   };
-  const freeBytes =
+  const freeBytesOf =
     options.freeBytes ??
-    (() =>
-      Math.min(
-        ...[options.runtimeRoot, options.cacheRoot ?? options.runtimeRoot].map((root) => {
-          const disk = statfsSync(root);
-          return disk.bavail * disk.bsize;
-        }),
-      ));
+    ((root: string) => {
+      const disk = statfsSync(root);
+      return disk.bavail * disk.bsize;
+    });
+  // Each of these may be a separate mount.
+  const freeBytes = (): number =>
+    Math.min(
+      ...[
+        options.runtimeRoot,
+        join(options.runtimeRoot, "evidence"),
+        options.workspaceRoot ?? join(options.runtimeRoot, "workspaces"),
+        options.cacheRoot ?? options.runtimeRoot,
+      ].map(freeBytesOf),
+    );
   const requireFreeBytes = (minimum: number): void => {
-    if (freeBytes() < minimum) throw new Error("Not enough free disk space to prepare a review source");
+    if (freeBytes() < minimum) throw new Error("Not enough free disk space for a review source");
+  };
+  /** Once started, aborts its signal when the disk is nearly full. The caller's own abort always passes through. */
+  const diskGuard = (caller: AbortSignal) => {
+    const full = new AbortController();
+    const signal = AbortSignal.any([caller, full.signal]);
+    let timer: ReturnType<typeof setInterval> | undefined;
+    const check = () => {
+      try {
+        requireFreeBytes(SOURCE_STOP_FREE_BYTES);
+      } catch (error) {
+        full.abort(error);
+      }
+    };
+    return {
+      signal,
+      start: () => {
+        check();
+        signal.throwIfAborted();
+        timer = setInterval(check, DISK_CHECK_MS);
+      },
+      stop: () => clearInterval(timer),
+      stopped: () => full.signal.aborted && signal.reason === full.signal.reason,
+    };
   };
   const prepared = new Map<
     string,
@@ -430,8 +461,8 @@ export function createAgentReviewExecutor(options: {
     },
     prepareDirectSource: async (descriptor, callerSignal, onProgress) => {
       callerSignal.throwIfAborted();
-      const diskFull = new AbortController();
-      const signal = AbortSignal.any([callerSignal, diskFull.signal]);
+      const disk = diskGuard(callerSignal);
+      const { signal } = disk;
       const descriptorDigest = reviewAttemptDescriptorDigest(descriptor);
       const identity = descriptor.sourceIdentity;
       const approvedHost = options.approvedSourceHost;
@@ -439,7 +470,6 @@ export function createAgentReviewExecutor(options: {
       // The resident has released queued provenance. Install the exact native
       // owner before preflight can reject, without starting any command.
       const { runner, git, sourceNonce } = context(descriptor, signal, onProgress, !prepared.has(descriptor.attemptId));
-      let diskCheck: ReturnType<typeof setInterval> | undefined;
       try {
         if (!identity || !approvedHost || identity.host !== approvedHost || !home?.startsWith("/"))
           throw new Error("Direct review source is not configured for this host");
@@ -449,13 +479,7 @@ export function createAgentReviewExecutor(options: {
           return;
         }
         requireFreeBytes(PREPARATION_START_FREE_BYTES);
-        diskCheck = setInterval(() => {
-          try {
-            requireFreeBytes(PREPARATION_STOP_FREE_BYTES);
-          } catch (error) {
-            diskFull.abort(error);
-          }
-        }, PREPARATION_DISK_CHECK_MS);
+        disk.start();
         const evidence = await prepareDirectComputeSource({
           ...sourceCache,
           identity,
@@ -464,7 +488,7 @@ export function createAgentReviewExecutor(options: {
           signal,
           attemptId: descriptor.attemptId,
           evidenceRoot: join(options.runtimeRoot, "evidence"),
-          hasRoom: (bytes) => freeBytes() - bytes >= PREPARATION_STOP_FREE_BYTES,
+          hasRoom: (bytes) => freeBytes() - bytes >= SOURCE_STOP_FREE_BYTES,
           onReserved: (directory) => {
             writeFileSync(join(directory, sourceMarker), sourceNonce!, { flag: "wx", mode: 0o600, flush: true });
           },
@@ -482,7 +506,7 @@ export function createAgentReviewExecutor(options: {
         });
         prepared.set(descriptor.attemptId, { descriptorDigest, evidence });
       } finally {
-        clearInterval(diskCheck);
+        disk.stop();
         live.delete(descriptor.attemptId);
       }
     },
@@ -845,20 +869,22 @@ export function createAgentReviewExecutor(options: {
         [...owner.checks].some((alive) => alive())
       );
     },
-    execute: async ({ descriptor, signal, retainResult, retainOperatorStopped }) => {
+    execute: async ({ descriptor, signal: callerSignal, retainResult, retainOperatorStopped }) => {
       const descriptorDigest = reviewAttemptDescriptorDigest(descriptor);
+      const disk = diskGuard(callerSignal);
+      const { signal } = disk;
       const { runner, git: evidenceGit } = context(descriptor, signal);
       let result: ReviewAgentResult | null;
       let analysisStarted = false;
       let analysisClosedWithoutResult = false;
       let diagnostics: ReturnType<typeof createReviewDiagnosticStore> | undefined;
+      const checkout = join(options.workspaceRoot ?? join(options.runtimeRoot, "workspaces"), descriptor.attemptId);
       try {
         signal.throwIfAborted();
         const source = prepared.get(descriptor.attemptId);
         if (!source) throw new Error("Missing prepared direct source");
         if (source.descriptorDigest !== descriptorDigest) throw new Error("Prepared source identity mismatch");
         signal.throwIfAborted();
-        const checkout = join(options.workspaceRoot ?? join(options.runtimeRoot, "workspaces"), descriptor.attemptId);
         for (const directory of ["workspaces", "diagnostics"]) {
           const stat = await lstat(
             directory === "workspaces"
@@ -873,6 +899,7 @@ export function createAgentReviewExecutor(options: {
           )
             throw new Error("Unsafe private execution root");
         }
+        disk.start();
         await mkdir(checkout, { mode: 0o700 });
         const git = async (...args: string[]) => {
           const output = await runner({
@@ -907,6 +934,7 @@ export function createAgentReviewExecutor(options: {
         await git("update-ref", "refs/parang/head", descriptor.headSha);
         await git("update-ref", "refs/parang/base", descriptor.baseSha);
         await git("checkout", "--detach", "--force", descriptor.headSha);
+        disk.stop();
         diagnostics = createReviewDiagnosticStore({
           workspaceRoot: options.workspaceRoot ?? join(options.runtimeRoot, "workspaces"),
           checkoutName: descriptor.attemptId,
@@ -989,6 +1017,7 @@ export function createAgentReviewExecutor(options: {
           synthesisDigest: nativeAnalysisDigest(parsed),
         };
       } catch (error) {
+        disk.stop();
         const provenWithoutAnalysis =
           (!analysisStarted &&
             (error === signal.reason || (error instanceof CommandNotStartedError && error.cause === signal.reason))) ||
@@ -1014,10 +1043,12 @@ export function createAgentReviewExecutor(options: {
                     (error instanceof GjcReviewSessionExitError ||
                       (analysisStarted && error instanceof CommandExecutionError)))
                 ? "analysis_process_failed"
-                : error instanceof Error &&
-                    /untrusted GJC runtime customization|already defines a critic|must not be symlinks|real directory/.test(
-                      error.message,
-                    )
+                : // This pull request does not fit now. Other reviews still can use the worker.
+                  disk.stopped() ||
+                    (error instanceof Error &&
+                      /untrusted GJC runtime customization|already defines a critic|must not be symlinks|real directory/.test(
+                        error.message,
+                      ))
                   ? "pr_checkout_rejected"
                   : "environment_fault";
           // Never return raw host exceptions, paths or provider diagnostics over the wire.
@@ -1052,6 +1083,10 @@ export function createAgentReviewExecutor(options: {
           .get(descriptor.attemptId)!.count;
         retainOperatorStopped?.(launched === 0 ? { notStarted: true } : { waitpidEchild: true, outputEof: true });
       }
+      // Give the space back now. Its release needs only the ownership marker in .git.
+      if (disk.stopped())
+        for (const entry of await readdir(checkout).catch(() => []))
+          if (entry !== ".git") await rm(join(checkout, entry), { recursive: true, force: true }).catch(() => {});
       live.delete(descriptor.attemptId);
       prepared.delete(descriptor.attemptId);
       diagnostics?.finish(

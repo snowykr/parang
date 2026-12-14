@@ -2679,7 +2679,9 @@ esac`,
       agentDir: join(f.root, "provider"),
       lockFd: lock.fd,
       ...executor,
-      freeBytes: () => {
+      // Each of these directories may be on its own file system.
+      freeBytes: (root) => {
+        if (root !== join(f.runtimeRoot, "evidence")) return 10 * gib;
         const bytes = free;
         free = then ?? free;
         return bytes;
@@ -2727,6 +2729,93 @@ esac`,
       const last = start("last");
       expect(await running.peer.next("direct_ready", 8000)).toMatchObject(last);
       expect(await cached()).toBe(1);
+    } finally {
+      await running.close();
+      backend.close();
+      lock();
+    }
+  },
+  40_000,
+);
+
+test.skipIf(process.platform !== "linux")(
+  "a checkout that would fill the disk is stopped, its files are removed, and the worker stays usable",
+  async () => {
+    const { acquireNativeFileLock } = await import("../src/runtime/native-child-process.js");
+    const { createAgentReviewExecutor } = await import("../src/runtime/agent-review-execution.js");
+    const f = await fixture(async () => {
+      throw new Error("Must use real executor");
+    });
+    await f.close();
+    const writing = join(f.root, "writing");
+    const { headSha, baseSha, executor } = await localSource(
+      f.root,
+      `case "$*" in
+  *"checkout --detach"*) if [ ! -e '${writing}' ]; then
+    /bin/mkdir large; echo data > large/file; : > '${writing}'; exec /bin/sleep 30
+  fi ;;
+esac`,
+    );
+    const lock = await acquireNativeFileLock(join(f.root, "native.lock"), 0);
+    const gib = 1024 ** 3;
+    let free = 10 * gib;
+    const backend = createAgentReviewExecutor({
+      runtimeRoot: f.runtimeRoot,
+      agentId: "agent-1",
+      agentDir: join(f.root, "provider"),
+      lockFd: lock.fd,
+      ...executor,
+      freeBytes: (root) => (root === join(f.runtimeRoot, "workspaces") ? free : 10 * gib),
+    });
+    const running = await restart(f, { ...backend, agentIncarnation: "boot-1" });
+    const checkout = (attemptId: string) => join(f.runtimeRoot, "workspaces", attemptId);
+    const evidence = (attemptId: string) => join(f.runtimeRoot, "evidence", attemptId);
+    const start = async (attemptId: string, freeAtStart: number) => {
+      free = 10 * gib;
+      const d = atCommits(directDescriptor(attemptId), headSha, baseSha);
+      const identity = sendPrepare(running.peer, d);
+      expect(await running.peer.next("direct_ready", 8000)).toMatchObject(identity);
+      free = freeAtStart;
+      running.peer.send({
+        version: 1,
+        type: "direct_start",
+        descriptor: d,
+        descriptorDigest: identity.descriptorDigest,
+      });
+      return { d, identity };
+    };
+    const result = async () => (await running.peer.next("result", 8000)).result.category;
+    try {
+      const { d, identity } = await start("stopped", gib);
+      await waitForFile(writing, true, 8000);
+      await Bun.sleep(600);
+      expect(running.peer.received.some((m) => m.type === "result")).toBe(false);
+      free = gib - 1;
+      // Not an environment fault, which would block the worker for every other review.
+      expect(await result()).toBe("pr_checkout_rejected");
+      expect(await readdir(checkout("stopped"))).toEqual([".git"]);
+      const custody = await running.peer.next("worktree_custody");
+      running.peer.send({
+        version: 1,
+        type: "worktree_release",
+        environmentId: d.environmentId,
+        agentIncarnation: d.agentIncarnation,
+        ...identity,
+        markerDigest: custody.markerDigest,
+        requestId: "release-stopped",
+      });
+      expect(await running.peer.next("worktree_release_ack")).toMatchObject({ outcome: "reclaimed", drained: true });
+      await expect(lstat(checkout("stopped"))).rejects.toThrow("ENOENT");
+      await expect(lstat(evidence("stopped"))).rejects.toThrow("ENOENT");
+
+      await start("refused", gib - 1);
+      expect(await result()).toBe("pr_checkout_rejected");
+      await expect(lstat(checkout("refused"))).rejects.toThrow("ENOENT");
+
+      // This fixture has no provider, so the review itself fails, but only after its checkout.
+      await start("next", gib);
+      expect(await result()).not.toBe("pr_checkout_rejected");
+      expect((await readdir(checkout("next"))).length).toBeGreaterThan(1);
     } finally {
       await running.close();
       backend.close();
@@ -5500,8 +5589,12 @@ for (const scenario of [
       import { writeFile, access } from 'node:fs/promises';
       import { createConnection } from 'node:net';
       const options = JSON.parse(process.env.RESIDENT_OPTIONS);
+      let freeBytes = 10 * 1024 ** 3;
       mock.module(${JSON.stringify(fileURLToPath(new URL("../src/runtime/gjc-review-sandbox.ts", import.meta.url)))}, () => ({
         buildGjcReviewSandbox: async ({ cwd, terminalSocket }) => {
+          // The disk limit ends with the checkout: a full disk must not stop a review that runs.
+          freeBytes = 0;
+          ${scenario === "diagnostic-success" ? "await Bun.sleep(600);" : ""}
           if (process.env.SANDBOX_BARRIER === '1') {
             if (process.env.SANDBOX_PARTIAL === '1') await new Promise((resolve, reject) => {
               const s = createConnection(terminalSocket); s.on('error', reject);
@@ -5526,7 +5619,8 @@ for (const scenario of [
       const { ResidentReviewAgent } = await import(${JSON.stringify(fileURLToPath(new URL("../src/runtime/resident-review-agent.ts", import.meta.url)))});
       const lock = await acquireNativeFileLock(join(options.runtimeRoot, 'native.lock'), 0);
       const backend = createAgentReviewExecutor({ runtimeRoot: options.runtimeRoot, agentId: options.agentId,
-        agentDir: join(options.runtimeRoot, 'provider'), lockFd: lock.fd, ...JSON.parse(process.env.EXECUTOR_OPTIONS) });
+        agentDir: join(options.runtimeRoot, 'provider'), lockFd: lock.fd, ...JSON.parse(process.env.EXECUTOR_OPTIONS),
+        freeBytes: () => freeBytes });
       const execute = async (input) => {
         if (!process.env.CHECKPOINT_STAGE) return backend.execute(input);
         const temporary = join(options.runtimeRoot, 'workspaces', '.review-diagnostics',

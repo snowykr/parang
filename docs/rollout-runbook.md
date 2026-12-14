@@ -1343,8 +1343,10 @@ reviews from a 0.5.5 controller, nor the reverse, and there is no fallback to
 the old transfer. Switch both sides together:
 
 1. On each worker, as the account that runs the resident, install `git` and
-   `gh`, run `gh auth login`, and check that `gh api repos/<owner>/<name>` works
-   for every repository that worker reviews. Reading is enough. Parang uses the
+   `gh`, run `gh auth login --hostname <host>`, and check that
+   `gh api --hostname <host> repos/<owner>/<name>` works for every repository
+   that worker reviews. `<host>` is the configured GitHub host, `github.com` or
+   a GitHub Enterprise Server. Reading is enough. Parang uses the
    login stored in that account's home directory, not `GH_TOKEN` or
    `GH_CONFIG_DIR` from its environment, and never signs in or changes the login.
 2. Record each environment's enabled state and lanes, set every SSH environment
@@ -1392,7 +1394,7 @@ A worker that cannot fetch the review source reports one of three kinds, shown a
 | `source_changed` | The pull request no longer matches the admitted commits or repository. | The review is queued again after a delay, and the controller reads the pull request again first. |
 | `source_failed` | Anything else, such as a network error or too little free disk space (below). | The review is queued again after a delay. Repeated failures end as `remote_prestart_retry_exhausted`. |
 
-A repository has no size limit, so the worker protects its disk by free space instead. A preparation starts only with at least 2 GiB free on the file systems of the runtime and cache roots, and a running one is stopped when less than 1 GiB is left. Copies kept for running reviews and held checkouts count, because they take up the same space. The shared cache gives way first: a copy that would leave less than 1 GiB is not stored, and a cached copy that cannot be used for that reason is deleted. Running reviews are not stopped. If several reviews of one worker end with `source_failed`, check `df -h` on those roots first. The cache in `source-cache` under the runtime root, or the configured cache root, can take up to 2 GiB; it may be deleted while the resident is stopped.
+A repository has no size limit, so the worker protects its disk by free space instead. A preparation starts only with at least 2 GiB free on every file system that holds the runtime root, its `evidence` directory, the workspace root or the cache root, and a running one is stopped when less than 1 GiB is left. Copies kept for running reviews and held checkouts count, because they take up the same space. The shared cache gives way first: a copy that would leave less than 1 GiB is not stored, and a cached copy that cannot be used for that reason is deleted. The same 1 GiB holds while the files of a review are checked out: a checkout that goes below it is stopped, its files are removed, and only that review fails, as `pr_checkout_rejected`; retry it after freeing space. Reviews that are past their checkout are not stopped. If several reviews of one worker end with `source_failed`, check `df -h` on those roots first. The cache in `source-cache` under the runtime root, or the configured cache root, can take up to 2 GiB; it may be deleted while the resident is stopped.
 
 In [#246](https://github.com/snowykr/parang/issues/246#issuecomment-7507507091), six final v0.5.0 attempts were cancelled without a recorded start. Three had supervisor heartbeats and `supervisor_drained` (#7970, #7934, #7835); the other three had `not_started` and no heartbeat (#7969, #8026, #8196). The worker did not restart. Those records establish neither six model failures nor which transport frame, timeout or lease event came first. Historical rows are not reclassified by this fix.
 
