@@ -30,6 +30,7 @@ export class ReleaseRepository extends DisposableRepository {
         latest: true,
       },
     ]);
+    this.env.TZ = "UTC";
     this.git(base, "clone", "-q", this.origin, this.clone);
     this.local("symbolic-ref", "HEAD", "refs/heads/develop");
     this.write({

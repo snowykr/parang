@@ -39,6 +39,24 @@ export function changelogSection(changelog: string, name: string): string | unde
   return section === undefined ? undefined : trimBlankLines(section.body).join("\n");
 }
 
+export function hasReleaseDate(changelog: string, version: string, date: string): boolean {
+  const lines = changelog.split("\n");
+  const section = findSection(lines, version);
+  return section !== undefined && lines[section.start] === `## [${version}] - ${date}`;
+}
+
+/** A later entry can repeat an earlier one, so report matches without removing them. */
+export function repeatedEntries(changelog: string, source: string, notes: string): string[] {
+  const released = new Set(
+    [...(changelogSection(source, "Unreleased") ?? "").split("\n"), ...notes.split("\n")].filter(hasEntries),
+  );
+  const section = findSection(changelog.split("\n"), "Unreleased");
+  if (!section) return [];
+  return section.body.flatMap((line, index) =>
+    released.has(line) ? [`line ${section.start + index + 2}: ${line}`] : [],
+  );
+}
+
 /** Puts `notes` under a dated `[version]` section and leaves `unreleased` above it. */
 export function releaseChangelog(
   changelog: string,
@@ -101,9 +119,15 @@ export function syncChangelog(input: {
   readonly notes: string;
 }): string {
   const { develop, source, version, date, notes } = input;
-  const present = changelogSection(develop, version);
-  if (present === notes) return develop;
-  if (present !== undefined) throw new Refusal(`develop's CHANGELOG.md has another [${version}] section`);
+  const lines = develop.split("\n");
+  const present = findSection(lines, version);
+  if (present !== undefined) {
+    if (trimBlankLines(present.body).join("\n") !== notes)
+      throw new Refusal(`develop's CHANGELOG.md has another [${version}] section`);
+    // A date-only correction has an exact expected result, not a conflict to resolve by hand.
+    lines[present.start] = `## [${version}] - ${date}`;
+    return lines.join("\n");
+  }
   const released = (changelogSection(source, "Unreleased") ?? "").split("\n").filter((line) => hasEntries(line));
   const unreleased = changelogSection(develop, "Unreleased");
   if (unreleased === undefined) throw new Refusal("develop's CHANGELOG.md has no ## [Unreleased] section");

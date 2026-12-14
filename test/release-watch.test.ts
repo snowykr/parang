@@ -1,5 +1,5 @@
 import { afterAll, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { cpSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ReleaseRepository, type Result } from "./fixtures/release-repository.js";
@@ -160,6 +160,13 @@ test(
     // Between the release and the last job of its workflow there is only waiting to do.
     const last = r.remote("rev-parse", "backmerge/0.2.0");
     r.remote("update-ref", "-d", "refs/heads/backmerge/0.2.0");
+    r.update((state) =>
+      Object.assign(state.runs.at(-1)!, { title: "Release", status: "in_progress", event: "push", headSha: commit }),
+    );
+    expect(look(r)).toMatchObject({ code: 6, next: "develop" });
+    r.update((state) => {
+      state.runs.at(-1)!.title = "Release v0.2.0";
+    });
     const setRun = (status: string) =>
       r.update((state) => {
         state.runs.at(-1)!.status = status;
@@ -200,6 +207,95 @@ test(
     expect(look(r, "0.3.0").step.detail).toContain("after release/0.3.0 was prepared; delete the branch");
     // The overtaken one is complete apart from its own issues.
     expect(look(r)).toMatchObject({ published: true, next: "issues" });
+  },
+  timeout,
+);
+
+test(
+  "another version's backmerge does not occupy publication or reconciliation",
+  () => {
+    const r = create();
+    r.ship("0.2.0", scope);
+    ok(r.release("publish", "0.2.0"));
+    r.update((state) =>
+      state.runs.push({
+        ...r.ciRun("", "push", "v0.1.0", ""),
+        path: ".github/workflows/release.yml",
+        title: "Release v0.1.0",
+        status: "in_progress",
+        conclusion: null,
+        jobs: [
+          { name: "Publish", status: "completed", conclusion: "success" },
+          { name: "Backmerge branch", status: "in_progress", conclusion: null },
+          { name: "Issues / Reconcile", status: "queued", conclusion: null },
+        ],
+      }),
+    );
+    expect(look(r).step.retry).toBe("dispatch-release");
+    expect(r.release("resume", "0.2.0").stdout).toContain("Started https://github.test/run/");
+    r.update((state) => {
+      Object.assign(state.runs.at(-1)!, { status: "completed", conclusion: "failure" });
+    });
+    ok(r.workflow("publish-release", "0.2.0"));
+    expect(look(r).code).toBe(6);
+    r.update((state) => {
+      Object.assign(state.runs.at(-2)!.jobs[2]!, { status: "completed", conclusion: "success" });
+    });
+    expect(look(r).step.retry).toBe("dispatch-issues");
+    expect(r.release("resume", "0.2.0").stdout).toContain("Started https://github.test/run/");
+  },
+  timeout,
+);
+
+test(
+  "resume waits for another version or a legacy run in each shared workflow without dispatching",
+  () => {
+    const r = create();
+    r.ship("0.2.0", scope);
+    ok(r.release("publish", "0.2.0"));
+    for (const [step, workflow, name] of [
+      ["release", "release.yml", "Release"],
+      ["issues", "release-issues.yml", "Release issues"],
+    ] as const) {
+      r.update((state) => {
+        for (let i = 0; i < 100; i++)
+          state.runs.push({
+            ...r.ciRun("", "push", "main", "success"),
+            path: `.github/workflows/${workflow}`,
+            title: `${name} v0.1.0`,
+          });
+      });
+      for (const [title, status] of [
+        [`${name} v0.1.0`, "waiting"],
+        [`${name}\x1b[2J`, "in_progress"],
+      ] as const) {
+        r.update((state) => {
+          state.runs.push({
+            ...r.ciRun("", "workflow_dispatch", "main", ""),
+            path: `.github/workflows/${workflow}`,
+            title,
+            status,
+            conclusion: null,
+            jobs: [{ name: step === "release" ? "Publish" : "Reconcile", status, conclusion: null }],
+          });
+        });
+        const before = r.state().runs;
+        const writes = r.writes().length;
+        const waiting = look(r);
+        expect(waiting).toMatchObject({ code: 6, next: step, step: { state: "pending" } });
+        expect(waiting.step.retry).toBeUndefined();
+        const resumed = r.release("resume", "0.2.0");
+        expect(resumed.code).toBe(6);
+        expect(resumed.stdout).not.toContain("\x1b[2J");
+        expect(r.writes()).toHaveLength(writes);
+        expect(r.state().runs).toEqual(before);
+        r.update((state) => {
+          Object.assign(state.runs.at(-1)!, { status: "completed", conclusion: "success" });
+        });
+      }
+      expect(look(r).step.retry).toBe(`dispatch-${step}`);
+      if (step === "release") ok(r.workflow("publish-release", "0.2.0"));
+    }
   },
   timeout,
 );
@@ -353,6 +449,33 @@ test(
     const start = Date.now();
     expect(r.release("watch", "0.2.0", "--wait", "5").code).toBe(5);
     expect(Date.now() - start).toBeLessThan(60_000);
+  },
+  timeout,
+);
+
+test(
+  "rehearse uses the caller's date and launches gh from a checkout with a space and an apostrophe",
+  () => {
+    const r = create();
+    // The launcher uses the script's own directory, not just the fixture working directory.
+    const scripts = join(scratch, "release author's checkout", "scripts");
+    cpSync(join(import.meta.dir, "..", "scripts"), scripts, { recursive: true });
+    const inputs = ["--scope", r.input("s.json", fullScope), "--notes", r.input("n.md", "- Fixed.")];
+    // Always choose a local day different from UTC, at least an hour away from local midnight.
+    r.env.TZ = new Date().getUTCHours() < 11 ? "Etc/GMT+12" : "Pacific/Kiritimati";
+    const prepared = ok(r.release("prepare", "0.2.0", "--dry-run", ...inputs));
+    const tree = prepared.stdout.match(/^Candidate tree: [0-9a-f]{40}$/m)?.[0];
+    expect(tree).toBeDefined();
+    const result = Bun.spawnSync([process.execPath, join(scripts, "release.ts"), "rehearse", "0.2.0", ...inputs], {
+      cwd: r.clone,
+      env: r.env,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    expect(result.stderr.toString()).toBe("");
+    expect(result.exitCode).toBe(0);
+    // The candidate tree includes the dated manifest and changelog, but not the commit timestamp.
+    expect(result.stdout.toString()).toContain(tree!);
   },
   timeout,
 );
