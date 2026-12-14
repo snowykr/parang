@@ -163,7 +163,7 @@ export async function verifyReviewObjectGraph(input: {
   return { headSha: input.headSha, baseSha: input.baseSha, mergeBaseSha };
 }
 
-/** Copy immutable objects, never config, refs, alternates, or a mutable checkout. */
+/** Take immutable objects, never config, refs, alternates, or a mutable checkout. */
 export async function linkReviewObjectFiles(
   sourceGitDir: string,
   targetGitDir: string,
@@ -187,8 +187,8 @@ export async function linkReviewObjectFiles(
           : /^(?:[a-f0-9]{38}|[a-f0-9]{62})$/.test(file.name))
       )
         continue;
-      // A mutable cache must not share inodes with a verified snapshot: an
-      // in-place write through either path would otherwise change both.
+      // A worker's attempt copy is later linked into the review checkout, so it
+      // must not share inodes with the cache that seeds other attempts.
       if (mode === "copy")
         await copyFile(
           join(source, file.name),

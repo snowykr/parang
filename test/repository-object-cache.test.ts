@@ -206,7 +206,7 @@ test("bare-only dispatch fetches and retains verified evidence without a control
   }
 });
 
-test("snapshot verification does not block another retention or cache gc and uses independent object files", async () => {
+test("snapshot verification does not block another retention or cache gc and takes no second copy of the objects", async () => {
   const f = await fixture();
   const verifying = Promise.withResolvers<void>();
   const continueVerification = Promise.withResolvers<void>();
@@ -243,20 +243,21 @@ test("snapshot verification does not block another retention or cache gc and use
       attemptId: "verify-second",
       signal: AbortSignal.timeout(5_000),
     });
-    const cachePacks = join(f.cache, "objects", "pack");
-    const evidencePacks = join(second.gitDir, "objects", "pack");
-    const commonPack = (await readdir(evidencePacks)).find((name) => name.endsWith(".pack"));
-    expect(commonPack).toBeDefined();
-    const cached = join(cachePacks, commonPack!);
-    const retained = join(evidencePacks, commonPack!);
-    // A cache object can be modified in place despite Git normally replacing packs.
-    // A retained snapshot must not share its inode with that mutable cache file.
-    expect((await lstat(cached)).ino).not.toBe((await lstat(retained)).ino);
+    // Many attempts of a large repository must not each store its objects again.
+    const retained = (await readdir(join(second.gitDir, "objects"), { recursive: true })).filter((name) =>
+      /(?:^[a-f0-9]{2}\/[a-f0-9]+|\.(?:pack|idx|rev))$/.test(name),
+    );
+    expect(retained.length).toBeGreaterThan(0);
+    for (const name of retained)
+      expect((await lstat(join(second.gitDir, "objects", name))).ino).toBe(
+        (await lstat(join(f.cache, "objects", name))).ino,
+      );
     await checkout(f, localRunner(f), 2, "concurrent-gc", { packLimit: 0 });
     await discardRepositoryCache(location);
     await lstat(f.cache);
     continueVerification.resolve();
     const evidence = await first;
+    // The cache was repacked meanwhile; the snapshot keeps the files it was linked to.
     await verifyReviewObjectGraph({ gitDir: evidence.gitDir, headSha: f.heads[0], baseSha: f.base });
     await releaseRepositoryEvidence({ ...location, attemptId: "verify-blocked", generationId: evidence.generationId });
     await releaseRepositoryEvidence({ ...location, attemptId: "verify-second", generationId: second.generationId });
