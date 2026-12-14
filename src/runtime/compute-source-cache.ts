@@ -308,6 +308,7 @@ export async function prepareDirectComputeSource(
     try {
       await input.fetch(gitDir);
       // Every reviewed change adds a pack, and verification reads them all. Compact this copy, outside the cache lock.
+      // The check below finds real damage, so a failed compaction alone is not an error.
       if (seed)
         await git(
           gitDir,
@@ -320,7 +321,7 @@ export async function prepareDirectComputeSource(
           "gc",
           "--auto",
           "--quiet",
-        );
+        ).catch(requireDrained);
       graph = await verify();
     } catch (error) {
       requireDrained(error);
