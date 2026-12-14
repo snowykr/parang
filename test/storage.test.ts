@@ -1,7 +1,8 @@
 import { Database } from "bun:sqlite";
-import { expect, spyOn, test } from "bun:test";
+import { expect, setSystemTime, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, realpath, rm } from "node:fs/promises";
+import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startReviewWorkerLifecycle } from "../src/cli/daemon/review-worker.js";
@@ -9,6 +10,14 @@ import { policyReviewConfigId } from "../src/cli/policy-identity.js";
 import { canonicalizeJson, sha256Hex } from "../src/contracts/canonical.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { gjcReviewPolicyBinding, gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
+import { ResidentReviewAgent } from "../src/runtime/resident-review-agent.js";
+import {
+  encodeReviewAgentFrame,
+  ReviewAgentFrameDecoder,
+  type ReviewAgentMessage,
+  type ReviewAttemptDescriptor,
+  reviewAttemptDescriptorDigest,
+} from "../src/runtime/review-agent-protocol.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { RemoteWorktreeCustody } from "../src/storage/remote-worktree-custody.js";
 import { DeliverySecurityError, Repositories } from "../src/storage/repositories.js";
@@ -11642,6 +11651,148 @@ function claimRemoteDrainFixture(
   };
   return { repositories, store, job, proof };
 }
+
+test("a stalled direct preparation drains under the live job lease and is queued again", async () => {
+  const base = Date.now();
+  let clock = 0;
+  const at = (ms: number) => {
+    clock = ms;
+    setSystemTime(new Date(base + ms));
+  };
+  at(0);
+  const root = await realpath(await mkdtemp(join(tmpdir(), "parang-stall-")));
+  const database = new ParangDatabase(":memory:");
+  let resident: ResidentReviewAgent | undefined;
+  let socket: ReturnType<typeof connect> | undefined;
+  try {
+    const { repositories, job, proof } = claimRemoteDrainFixture(database, undefined, true);
+    const headSha = "a".repeat(40);
+    const baseSha = "b".repeat(40);
+    const descriptor: ReviewAttemptDescriptor = {
+      admissionDigest: "f".repeat(64),
+      attemptId: proof.attemptId,
+      jobId: job.id,
+      environmentId: proof.environmentId,
+      agentIncarnation: proof.agentIncarnation,
+      repositoryId: repository.id,
+      sourceIdentity: {
+        host: "github.com",
+        owner: repository.owner,
+        name: repository.name,
+        repositoryNodeId: "R_1",
+        pullRequestNumber: 1,
+        headSha,
+        baseSha,
+      },
+      pullRequestUrl: "https://github.com/acme/widget/pull/1",
+      headSha,
+      baseSha,
+      contextDigest: sha256Hex("context"),
+      admittedContext: "context",
+      policyDigest: "d".repeat(64),
+      runtimeDigest: "e".repeat(64),
+      preset: "review-luna",
+      deadlineMs: base + 900_000,
+      limits: { timeoutMs: 1_800_000, outputBytes: 131_072, authorizationMs: 300_000 },
+    };
+    const id = { attemptId: proof.attemptId, descriptorDigest: reviewAttemptDescriptorDigest(descriptor) };
+    const entered = Promise.withResolvers<() => void>();
+    resident = new ResidentReviewAgent({
+      runtimeRoot: join(root, "agent"),
+      environmentId: proof.environmentId,
+      agentId: proof.agentId,
+      agentIncarnation: proof.agentIncarnation,
+      runtimeVersion: "0.5.5",
+      sdkVersion: "1",
+      policyDigest: descriptor.policyDigest,
+      runtimeDigest: descriptor.runtimeDigest,
+      presets: [descriptor.preset],
+      capabilities: ["ready", "execution-clock-v1", "direct-source-v1", "admission-fence-v1"],
+      laneLimit: 1,
+      now: () => clock,
+      execute: async () => {
+        throw new Error("unexpected launch");
+      },
+      fenceNoStart: () => ({
+        ...id,
+        environmentId: proof.environmentId,
+        agentId: proof.agentId,
+        agentIncarnation: proof.agentIncarnation,
+        evidence: "supervisor_drained",
+      }),
+      prepareDirectSource: async (_descriptor, signal, onProgress) => {
+        entered.resolve(onProgress);
+        await new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+      },
+    });
+    await resident.listen();
+    const peer = connect(resident.socketPath);
+    socket = peer;
+    const send = (message: ReviewAgentMessage) => peer.write(encodeReviewAgentFrame(message));
+    const decoder = new ReviewAgentFrameDecoder();
+    const renewed = Promise.withResolvers<void>();
+    const converged = Promise.withResolvers<boolean>();
+    // The controller's part: renew the lease, return a grant, and settle the drain.
+    peer.on("data", (bytes) => {
+      for (const message of decoder.push(Buffer.from(bytes))) {
+        if (message.type === "heartbeat") {
+          expect(
+            repositories.heartbeatRemoteReviewJob(job.id, job.claimToken, {
+              environmentId: proof.environmentId,
+              agentIncarnation: proof.agentIncarnation,
+              descriptorDigest: proof.descriptorDigest,
+              observedAt: new Date().toISOString(),
+              supervisorSequence: message.supervisorSequence,
+            }),
+          ).toBe("renewed");
+          send({
+            version: 1,
+            type: "authorize",
+            ...id,
+            agentIncarnation: proof.agentIncarnation,
+            authorizationMs: 300_000,
+            supervisorSequence: message.supervisorSequence,
+          });
+          send({ version: 1, type: "reconcile", attempts: [id] });
+        } else if (message.type === "cancel_ack" && message.state === "drained")
+          send({ version: 1, type: "reconcile", attempts: [id], admissionFence: true });
+        else if (message.type === "reconcile_ack") {
+          const entry = message.attempts[0]!;
+          if (entry.state !== "drained") renewed.resolve();
+          else
+            converged.resolve(
+              repositories.convergeRemoteReviewDrain({
+                ...proof,
+                evidence: entry.drainReceipt!.evidence,
+                admissionReceipt: { ...entry.admissionReceipt!, descriptorDigest: proof.descriptorDigest },
+              }),
+            );
+        }
+      }
+    });
+    send({ version: 1, type: "direct_prepare", descriptor, descriptorDigest: id.descriptorDigest });
+    const progress = await entered.promise;
+    // One command finishes just before a tick, so authority and job lease end almost together. The next one hangs.
+    at(990);
+    progress();
+    at(1_000);
+    resident.tick();
+    await renewed.promise;
+    for (let ms = 280_000; ms <= 301_000 && resident["running"].size > 0; ms += 1_000) {
+      at(ms);
+      resident.tick();
+      await Bun.sleep(5);
+    }
+    expect(await converged.promise).toBeTrue();
+    expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id=?").get(job.id)).toEqual({ state: "QUEUED" });
+  } finally {
+    socket?.destroy();
+    await resident?.close();
+    setSystemTime();
+    database.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 test("repository and remote environment removal retain drained attempts and their receipts", () => {
   const database = new ParangDatabase(":memory:");

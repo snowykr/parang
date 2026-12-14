@@ -11,7 +11,7 @@ import {
   readComputeSourceInventory,
   recoverComputeSourceCache,
 } from "../src/runtime/compute-source-cache.js";
-import { UndrainedCommandError } from "../src/runtime/native-child-process.js";
+import { acquireNativeFileLock, UndrainedCommandError } from "../src/runtime/native-child-process.js";
 import {
   linkReviewObjectFiles,
   runReviewObjectGit,
@@ -380,6 +380,30 @@ test("stalled and undrained fetch custody is isolated from overlapping attempts"
     } finally {
       await rm(f.root, { recursive: true, force: true });
     }
+  }
+});
+
+test("a direct source waits out a short cache lock instead of fetching everything again", async () => {
+  const f = await fixture();
+  try {
+    await prepareDirectComputeSource(directInput(f, "warm"));
+    const release = await acquireNativeFileLock(join(f.cacheRoot, "cache.lock"), 0, { closeOnExec: true });
+    const timer = setTimeout(release, 300);
+    let seeded = false;
+    try {
+      await prepareDirectComputeSource({
+        ...directInput(f, "waiting"),
+        fetch: async (target) => {
+          seeded = (await runReviewObjectGit(target, "rev-parse", "refs/parang/cache/head")) === f.headSha;
+        },
+      });
+    } finally {
+      clearTimeout(timer);
+      release();
+    }
+    expect(seeded).toBe(true);
+  } finally {
+    await rm(f.root, { recursive: true, force: true });
   }
 });
 

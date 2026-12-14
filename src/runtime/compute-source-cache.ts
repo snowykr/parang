@@ -136,16 +136,17 @@ async function withCache<T>(
   input: CacheLocation,
   cold: () => Promise<T>,
   action: (root: string, directory: string) => Promise<T>,
+  waitMs = 0,
 ): Promise<T> {
   const key = cacheKey(input.repositoryId);
   limits(input);
   const root = await ensureReviewObjectRoot(input.cacheRoot);
-  const release = await lockSourceCache(root, 0, input.signal).catch((error: unknown) => {
+  const release = await lockSourceCache(root, waitMs, input.signal).catch((error: unknown) => {
     if (!(error instanceof NativeFileLockUnavailableError)) throw error;
     return undefined;
   });
   // Mutable cache state is optional. A busy cache must not hold another lane
-  // behind its writer; cold verification uses only attempt-owned evidence.
+  // behind a long writer; cold verification uses only attempt-owned evidence.
   if (!release) return cold();
   const custody = join(root, "parang-source-cache-active");
   let ownsCustody = false;
@@ -320,6 +321,9 @@ export async function acceptComputeSourceBundle(
   });
 }
 
+/** Direct preparation holds the cache lock only to copy objects, which is cheaper to wait for than a full fetch. */
+const DIRECT_CACHE_WAIT_MS = 10_000;
+
 /** Prepare an attempt-owned repository without holding the cache lock during fetch or graph verification. */
 export async function prepareDirectComputeSource(
   input: Omit<CacheLocation, "repositoryId" | "git" | "signal"> & {
@@ -393,6 +397,7 @@ export async function prepareDirectComputeSource(
           async (_root, directory) => {
             if ((await generation(directory)) === seedGeneration) await rm(directory, { recursive: true, force: true });
           },
+          DIRECT_CACHE_WAIT_MS,
         ).catch(requireDrained);
       await rm(gitDir, { recursive: true, force: true });
       await init(gitDir);
@@ -415,6 +420,7 @@ export async function prepareDirectComputeSource(
           await git(gitDir, "update-ref", "refs/parang/cache/base", cached.baseSha);
           seed = cached;
         },
+        DIRECT_CACHE_WAIT_MS,
       );
     } catch (error) {
       if (seedGeneration !== undefined) await resetSeed(error);
@@ -476,6 +482,7 @@ export async function prepareDirectComputeSource(
           if (!stagingUnresolved) await rm(staging, { recursive: true, force: true });
         }
       },
+      DIRECT_CACHE_WAIT_MS,
     ).catch(requireDrained);
     input.signal.throwIfAborted();
     succeeded = true;

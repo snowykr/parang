@@ -202,6 +202,8 @@ function directDescriptor(attemptId: string): ReviewAttemptDescriptor {
   const d = { ...descriptor(), attemptId, jobId: `job-${attemptId}` };
   return {
     ...d,
+    // Direct preparation gives up the last 15 s of its authority to drain.
+    limits: { ...d.limits, authorizationMs: 25_000 },
     sourceIdentity: {
       host: "github.example",
       owner: "acme",
@@ -490,7 +492,10 @@ test.each([
     await sync();
     expect(peer.received.some((m) => m.type === "heartbeat")).toBeFalse();
     if (mode === "stalled") {
-      clock = 300000;
+      clock = 284_999;
+      resident.tick();
+      expect(preparation?.aborted).toBeFalse();
+      clock = 285_000;
       resident.tick();
       expect(preparation?.aborted).toBeTrue();
       return;
@@ -511,9 +516,9 @@ test.each([
       const run = resident["running"].get(id.attemptId)!;
       const origins = run.directGrantOrigins;
       const get = origins.get.bind(origins);
-      clock = 299_999;
+      clock = 284_999;
       const hook = spyOn(origins, "get").mockImplementationOnce((sequence) => {
-        clock = 300_000;
+        clock = 285_000;
         return get(sequence);
       });
       try {
@@ -530,7 +535,7 @@ test.each([
     if (mode === "wrong-sequence") {
       peer.send({ ...grant, supervisorSequence: hb.supervisorSequence + 1 });
       await sync();
-      clock = 300_000;
+      clock = 285_000;
       resident.tick();
       expect(preparation?.aborted).toBeTrue();
       return;
@@ -561,10 +566,10 @@ test.each([
       expect(preparation?.aborted).toBeTrue();
       return;
     }
-    clock = 503999;
+    clock = 488_999;
     resident.tick();
     expect(preparation?.aborted).toBeFalse();
-    clock = 504000;
+    clock = 489_000;
     resident.tick();
     expect(preparation?.aborted).toBeTrue();
   } finally {
@@ -605,7 +610,7 @@ test("direct running renewals accept grants delayed past the next heartbeat with
     await entered.promise;
     let previous: number | undefined;
     let redeemed: number | undefined;
-    for (clock = 1000; clock <= 12000; clock += 1000) {
+    for (clock = 1000; clock <= 27000; clock += 1000) {
       resident.tick();
       expect(executionSignal?.aborted).toBeFalse();
       const heartbeat = await peer.next("heartbeat");
@@ -625,7 +630,7 @@ test("direct running renewals accept grants delayed past the next heartbeat with
       previous = heartbeat.supervisorSequence;
     }
     // An unknown, already redeemed, or expired sample cannot be used to extend the lease.
-    clock = 13000;
+    clock = 28000;
     for (const sequence of [999999, redeemed!, previous!]) {
       peer.send({
         version: 1,
@@ -646,10 +651,10 @@ test("direct running renewals accept grants delayed past the next heartbeat with
       supervisorSequence: previous!,
     });
     await sync();
-    clock = 20999;
+    clock = 35999;
     resident.tick();
     expect(executionSignal?.aborted).toBeFalse();
-    clock = 21000;
+    clock = 36000;
     resident.tick();
     expect(executionSignal?.aborted).toBeTrue();
   } finally {
@@ -711,12 +716,12 @@ test("direct admission clears preparation samples and bounds outstanding running
     const run = resident["running"].get(d.attemptId)!;
     grant(preparationHeartbeat.supervisorSequence);
     await sync();
-    expect(run.authorizedUntil).toBe(10000);
+    expect(run.authorizedUntil).toBe(25000);
     for (clock = 1; clock <= 301; clock++) resident.tick();
     expect(run.directGrantOrigins.size).toBe(300);
     grant(preparationHeartbeat.supervisorSequence + 1);
     await sync();
-    expect(run.authorizedUntil).toBe(10000);
+    expect(run.authorizedUntil).toBe(25000);
     grant(preparationHeartbeat.supervisorSequence + 3);
     await sync();
     expect(run.authorizedUntil).toBe(300003);

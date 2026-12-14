@@ -9831,6 +9831,7 @@ async function divergedExecution(
   entry: "start_ack" | "running" | "drained" | "resent",
   direct = false,
   reconnectAfterMs = 60_000,
+  prepareMs = 5_000,
 ) {
   let clock = 1_000_000;
   const offset = 1_700_000_000_000;
@@ -9846,7 +9847,7 @@ async function divergedExecution(
   const admitted: number[] = [];
   const registry = new RegistryFixture();
   const executionClock = () => {
-    const started = startAfterPreparation ? preparationDeadline : startedAtMs;
+    const started = startAfterPreparation ? preparationDeadline - (direct ? 15_000 : 0) : startedAtMs;
     return {
       startedAtMs: started + deadlineShift,
       durationMs: 3_600_000,
@@ -9903,7 +9904,7 @@ async function divergedExecution(
         });
       }
       if (message.type === "direct_prepare") {
-        clock += 5_000;
+        clock += prepareMs;
         transport.emit({
           version: 1,
           type: "direct_ready",
@@ -9954,7 +9955,7 @@ async function divergedExecution(
     await f.manager.poll();
     await until(() => registry.environment.status === "ready");
   }
-  if (reconnectAfterMs < 900_000) await until(() => startedAtMs > 0);
+  if (reconnectAfterMs < 900_000 && prepareMs < 885_000) await until(() => startedAtMs > 0);
   await Bun.sleep(5);
   const transport = f.transports.at(-1)!;
   return {
@@ -10035,11 +10036,12 @@ test.each([
 });
 
 test.each([
-  ["a changed deadline", "start_ack", { deadlineShift: 1_000 }],
-  ["no clock", "start_ack", { reportClock: false }],
-  ["a first start after the preparation deadline", "running", { startAfterPreparation: true }],
-] as const)("a running executor that reports %s is cancelled", async (_name, entry, patch) => {
-  const run = await divergedExecution(0, entry);
+  ["a changed deadline", "start_ack", { deadlineShift: 1_000 }, false],
+  ["no clock", "start_ack", { reportClock: false }, false],
+  ["a first start after the preparation deadline", "running", { startAfterPreparation: true }, false],
+  ["a first direct start within the drain margin", "running", { startAfterPreparation: true }, true],
+] as const)("a running executor that reports %s is cancelled", async (_name, entry, patch, direct) => {
+  const run = await divergedExecution(0, entry, direct);
   run.set(patch);
   await run.poll(10_000);
   expect(run.cancels()).toBe(1);
@@ -10086,6 +10088,14 @@ test.each([
   expect(run.admitted).toEqual([]);
   expect(run.expired()).toBe(0);
   expect(await run.completion).toBeInstanceOf(RemoteReviewEnvironmentError);
+});
+
+test.each([
+  [884_999, ["direct_prepare", "direct_start"]],
+  [885_000, ["direct_prepare"]],
+] as const)("direct readiness after %i ms starts only before the drain margin", async (prepareMs, dispatched) => {
+  const run = await divergedExecution(0, "running", true, 60_000, prepareMs);
+  expect(run.dispatched()).toEqual([...dispatched]);
 });
 
 test.each([
