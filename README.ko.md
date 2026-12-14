@@ -339,18 +339,39 @@ parang update --rollback   # schema 전환 경계를 넘지 않는 백업으로 
 
 ## 릴리스
 
-`package.json`의 `version`이 릴리스 버전입니다. `parang --version`은 이 버전을 소스 리비전과 함께 출력합니다(`parang 0.2.5 (7c7d399)`, `--json`이면 `{version, revision, commit}`). 리비전은 체크아웃의 커밋이거나, staged runtime이면 stager가 기록한 커밋입니다. `install:local`로 설치한 사본은 `(unknown)`을 출력합니다. 릴리스는 `main`에 붙인 annotated tag `vX.Y.Z`와 그 GitHub release이며 빌드 산출물은 없습니다. `parang update`는 최신 GitHub release를 따라갑니다. 변경 사항은 [CHANGELOG.md](CHANGELOG.md)의 `## [Unreleased]` 아래에 적습니다. 두 단계 모두 로컬에서 실행합니다.
+`package.json`의 `version`이 릴리스 버전입니다. `parang --version`은 이 버전을 소스 리비전과 함께 출력합니다(`parang 0.2.5 (7c7d399)`, `--json`이면 `{version, revision, commit}`). 리비전은 체크아웃의 커밋이거나, staged runtime이면 stager가 기록한 커밋입니다. `install:local`로 설치한 사본은 `(unknown)`을 출력합니다. 릴리스는 `main`에 붙인 annotated tag `vX.Y.Z`와 그 GitHub release이며 빌드 산출물은 없습니다. `parang update`는 최신 GitHub release를 따라갑니다. 변경 사항은 [CHANGELOG.md](CHANGELOG.md)의 `## [Unreleased]` 아래에 적거나 릴리스를 준비할 때 작성합니다. 기능 PR의 대상은 `develop`입니다. 릴리스는 일회용 브랜치 `release/X.Y.Z`의 커밋 하나로 `main`에 들어갑니다.
 
 ```bash
-# develop에서 딴 브랜치에서: 버전을 올리고 [Unreleased]를 [X.Y.Z] - <오늘>로 옮깁니다.
-bun scripts/release.ts prepare 0.3.0
-git commit -am "Prepare release 0.3.0"   # 이어서 develop으로 PR, 그다음 main 승격 PR
-# 승격 후 origin/main과 같은 main에서:
+# 0.5.5에 무엇이 들어가는지 확인: PR, PR이 언급한 이슈, 채워 넣을 scope 파일을 출력합니다.
+bun scripts/release.ts prepare 0.5.5 --dry-run
+# 입력 파일 두 개를 작업 트리 밖에 쓰고, 후보·커밋 메시지·PR을 미리 봅니다.
+bun scripts/release.ts prepare 0.5.5 --scope ~/release/scope.json --notes ~/release/notes.md --dry-run
+bun scripts/release.ts prepare 0.5.5 --scope ~/release/scope.json --notes ~/release/notes.md
+# 바로 그 커밋(로컬 브랜치 release/0.5.5)을 리뷰·검증한 뒤 push하고 PR을 엽니다.
+bun scripts/release.ts promote 0.5.5 --dry-run
+bun scripts/release.ts promote 0.5.5
+bun scripts/release.ts promote 0.5.5     # 다시 실행: 게이트 상태와, 모두 충족되면 정확한 병합 명령
+# 병합 후 origin/main과 같은 main에서:
 bun scripts/release.ts publish --dry-run
 bun scripts/release.ts publish           # vX.Y.Z 태그 생성·push, GitHub release 생성
 ```
 
-`prepare`는 작업 트리가 깨끗하지 않거나, `main`이거나, 버전이 `package.json`과 최신 `v*` 태그보다 새롭지 않으면 거부합니다. `[Unreleased]`가 비어 있으면 `--allow-empty`가 필요하고, 커밋은 하지 않습니다. `publish`는 `main`이 깨끗하고 `origin/main`과 같으며, 버전이 최신 태그보다 새롭고, 태그가 로컬과 origin 어디에도 없으며, `CHANGELOG.md`에 그 버전 섹션이 있을 때만 진행합니다. 그 섹션이 릴리스 노트가 됩니다. 종료 코드: `0` 완료, `1` 거부(변경 없음), `2` 사용법 오류, `3` 도중 실패(마무리할 명령을 메시지에 출력).
+scope 파일에는 이 릴리스가 해결하는 이슈를 적습니다. 자동으로 추정하는 것은 없습니다. 포함된 PR이 언급한 이슈는 모두 `resolved`(`kind`는 `fix` 또는 `change`)나 이유를 적은 `related`에 있어야 하고, 직접 커밋과 revert는 각각 `reviewedCommits`에 메모가 필요합니다. `compatibility`에는 마이그레이션과 controller/worker 호환 조건을 적습니다.
+
+```json
+{
+  "resolved": [{ "number": 306, "kind": "fix" }],
+  "related": [{ "number": 307, "reason": "Partial: the operational follow-up is still open." }],
+  "reviewedCommits": [],
+  "compatibility": "Schema stays at 116. Upgrade the controller and the workers together."
+}
+```
+
+`prepare`는 `origin/main`, `origin/develop`, 최신 릴리스 태그를 고정합니다. 작업 트리가 깨끗하지 않거나, 이미 쓴 버전이거나 더 오래된 버전이거나, `main`이 릴리스된 태그와 다르거나, `develop`에 그 릴리스가 없으면 거부합니다. 후보는 `develop`의 트리 그대로에 파일 세 개만 더한 것입니다. `package.json`의 버전, 날짜가 붙은 `CHANGELOG.md` 섹션, 검토한 범위를 담은 `releases/X.Y.Z.json`입니다. 부모는 `main` 하나뿐이라 이전에 릴리스한 커밋이 다시 나타나지 않습니다. 이미 있는 `release/X.Y.Z`는 덮어쓰지 않습니다. `prepare`를 다시 실행하면 똑같은 후보만 받아들이므로, 범위나 노트를 바꾸려면 브랜치를 지우고(PR도 닫고) 다시 준비하세요. 이후 `develop`에 들어온 작업은 다음 릴리스에 포함됩니다.
+
+`promote`는 후보가 가리키는 `develop` 커밋에서 후보를 다시 만들어 비교하고, 다른 차이가 있으면 거부합니다. 브랜치를 push하고 PR을 열 뿐 병합하지 않습니다. PR 실행의 `Check`, `Test`, `Test (arm64)`, GitGuardian, 그리고 바로 그 head에 대한 Parang의 `APPROVED`가 모두 있어야 병합 명령이 나옵니다. GitGuardian의 `neutral`은 검사하지 않았다는 뜻입니다. PR에 이를 알리는 댓글이 있어야 게이트가 통과하며, 그 댓글을 다는 명령이 함께 출력됩니다. PR은 이슈를 `Refs #123`으로 참조합니다. `main`으로 가는 PR에 닫기 키워드가 있으면 릴리스 전에 이슈가 닫히기 때문입니다. `promote`는 닫기 키워드와 손으로 연결한 이슈를 모두 거부합니다. `main`이 움직였으면 다시 준비하세요.
+
+`publish`는 `main`이 깨끗하고 `origin/main`과 같으며, 버전이 최신 태그보다 새롭고, 태그가 로컬과 origin 어디에도 없으며, `CHANGELOG.md`에 그 버전 섹션이 있을 때만 진행합니다. 그 섹션이 릴리스 노트가 됩니다. 게시한 뒤에는 병합 커밋으로 `main`을 `develop`에 합치세요. 다음 `prepare`에 필요합니다. `prepare`와 `promote`의 `--dry-run`은 가져온 객체까지 포함해 아무것도 쓰지 않습니다. 종료 코드: `0` 완료, `1` 거부(변경 없음), `2` 사용법 오류, `3` 도중 실패(마무리 방법을 메시지에 출력), `4` git 또는 GitHub를 읽을 수 없음.
 
 ## 개발
 
@@ -361,7 +382,7 @@ bun test        # 전체 테스트
 bun run cli -- config validate config/parang.example.toml
 ```
 
-`CI` 워크플로는 모든 PR(draft·stacked·fork PR 포함)을 열거나 갱신하거나 다시 열 때, 그리고 `develop`과 `main`에 push될 때(병합 결과 검증) `Check`, `Test`(x86-64), `Test (arm64)`를 실행합니다. 따라서 기능 브랜치의 커밋은 PR 실행으로 한 번만 검증됩니다(`develop` → `main` promotion PR만 `develop` push가 이미 검증한 커밋을 한 번 더 검증합니다). PR 없이 브랜치만 push하면 CI가 돌지 않고, CI는 항상 PR의 head 커밋을 검증하므로 PR 설명이나 대상 브랜치를 바꿔도 다시 돌지 않습니다. fork PR은 GitHub의 fork 규칙(읽기 전용 토큰, secret 없음, 기본 설정에서는 첫 기여자 승인 필요)으로 실행됩니다. PR에 merge conflict가 있는 동안 GitHub는 PR 실행을 시작하지 않습니다. 대상 브랜치를 바꾸거나 base 쪽을 고쳐 충돌이 풀려도 실행은 시작되지 않으며, 충돌이 풀린 뒤 PR 브랜치에 새로 push해야 실행이 시작됩니다. Tag push는 자동 CI에서 제외하고 수동 실행은 유지하지만, 수동 실행의 체크는 PR의 체크로 인정되지 않습니다. 취소는 이벤트와 PR/ref별로 분리됩니다. `Check`는 checksum으로 고정한 actionlint와 러너의 ShellCheck로 워크플로와 그 안의 `run:` 스크립트도 검사합니다.
+`CI` 워크플로는 모든 PR(draft·stacked·fork PR 포함)을 열거나 갱신하거나 다시 열 때, 그리고 `develop`과 `main`에 push될 때(병합 결과 검증) `Check`, `Test`(x86-64), `Test (arm64)`를 실행합니다. 따라서 기능 브랜치의 커밋은 PR 실행으로 한 번만 검증됩니다(`main`으로 가는 승격 PR의 릴리스 커밋도 똑같이 검증합니다). PR 없이 브랜치만 push하면 CI가 돌지 않고, CI는 항상 PR의 head 커밋을 검증하므로 PR 설명이나 대상 브랜치를 바꿔도 다시 돌지 않습니다. fork PR은 GitHub의 fork 규칙(읽기 전용 토큰, secret 없음, 기본 설정에서는 첫 기여자 승인 필요)으로 실행됩니다. PR에 merge conflict가 있는 동안 GitHub는 PR 실행을 시작하지 않습니다. 대상 브랜치를 바꾸거나 base 쪽을 고쳐 충돌이 풀려도 실행은 시작되지 않으며, 충돌이 풀린 뒤 PR 브랜치에 새로 push해야 실행이 시작됩니다. Tag push는 자동 CI에서 제외하고 수동 실행은 유지하지만, 수동 실행의 체크는 PR의 체크로 인정되지 않습니다. 취소는 이벤트와 PR/ref별로 분리됩니다. `Check`는 checksum으로 고정한 actionlint와 러너의 ShellCheck로 워크플로와 그 안의 `run:` 스크립트도 검사합니다.
 
 CI는 가상의 merge 결과가 아니라 PR의 실제 head 커밋(`develop`·`main`에서는 push된 커밋)을 checkout해 검증합니다. 기존 브랜치도 새 정책을 사용하려면 갱신된 워크플로를 포함해야 합니다. 테스트를 추가할 때는 출력 문구보다 **관찰 가능한 동작, 실패 경로, 상태·권한 유지**를 우선합니다.
 
@@ -381,7 +402,7 @@ src/storage/         SQLite 스키마 · 요청 · claim · 게시 상태
 src/workers/         스케줄링 · 회수 · 정리
 config/              예제 설정
 docs/                내부 구조 · 대시보드 · CLI · 운영 가이드
-scripts/             설치 프로그램 · 로컬 릴리스 스크립트
+scripts/             설치 프로그램 · 릴리스 스크립트
 systemd/             시스템·사용자 서비스 템플릿과 stager
 test/                동작·회귀·프로세스 통합 테스트
 ```
