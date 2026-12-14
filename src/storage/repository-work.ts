@@ -814,6 +814,10 @@ const DASHBOARD_EXECUTION_DIAGNOSES = new Map<string, string>([
     "Another attempt left the repository cache held by an unresolved native writer. This review waits for the review worker to restart.",
   ],
   ["remote_prestart_retry_exhausted", "Remote infrastructure failed repeatedly before review execution was admitted."],
+  [
+    "remote_source_unreadable",
+    "The remote worker's GitHub login could not read this repository. Check `gh auth status` and repository access for the worker's account, then retry.",
+  ],
   ["remote_not_started", "The remote attempt ended without starting a supervised process or producing a result."],
   ["remote_drained_without_result", "The remote supervisor drained without a review result."],
   ["lease_expired", "Worker lease expired before review execution completed."],
@@ -10270,7 +10274,13 @@ export class RepositoryWork extends RepositoryLifecycle {
         typeof admissionReceipt.closedNoResult !== "boolean")
     )
       return false;
-    const code = evidence === "not_started" ? "remote_not_started" : "remote_drained_without_result";
+    // Retrying cannot repair a login or repository access, so the operator is told at once.
+    const unreadable = input.sourceFailure === "unreadable";
+    const code = unreadable
+      ? "remote_source_unreadable"
+      : evidence === "not_started"
+        ? "remote_not_started"
+        : "remote_drained_without_result";
     return this.database.transaction(() => {
       const exact = this.database.sqlite
         .query<
@@ -10343,7 +10353,11 @@ export class RepositoryWork extends RepositoryLifecycle {
         jobId,
         claimToken,
         observedPhase,
-        evidence === "not_started" ? "remote_not_started" : "remote_no_result",
+        input.sourceFailure
+          ? `source_${input.sourceFailure}`
+          : evidence === "not_started"
+            ? "remote_not_started"
+            : "remote_no_result",
       );
       const timestamp = now();
       if (eligible && admissionReceipt) {
@@ -10358,8 +10372,8 @@ export class RepositoryWork extends RepositoryLifecycle {
           .query("INSERT INTO remote_prestart_admission_receipts VALUES (?,?,?)")
           .run(claimToken, canonicalizeJson(admissionReceipt), timestamp);
         const delay = REMOTE_PREPARATION_RETRY_DELAYS_MS[prior];
-        const terminal = delay === undefined;
-        const disposition = terminal ? "remote_prestart_retry_exhausted" : code;
+        const terminal = unreadable || delay === undefined;
+        const disposition = terminal && !unreadable ? "remote_prestart_retry_exhausted" : code;
         const updated = this.database.sqlite
           .query(`UPDATE review_jobs SET state=?,started_at=CASE WHEN ? THEN started_at ELSE NULL END,
           finished_at=?,error=?,completion_code=?,retry_not_before=?,heartbeat_at=NULL,lease_expires_at=NULL,claim_token=NULL

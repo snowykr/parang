@@ -12614,6 +12614,48 @@ test("prestart infra retries use a separate bounded exponential budget", () => {
   }
 });
 
+test.each([
+  ["unreadable", "FAILED", "remote_source_unreadable", 1],
+  ["changed", "QUEUED", "remote_drained_without_result", 0],
+  ["failed", "QUEUED", "remote_drained_without_result", 0],
+] as const)("a source that is %s leaves the job %s", (sourceFailure, state, code, notices) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const { repositories, job, proof } = claimRemoteDrainFixture(database);
+    const { attemptId, descriptorDigest, environmentId, agentId, agentIncarnation } = proof;
+    const admissionReceipt = {
+      ...{ attemptId, descriptorDigest, environmentId, agentId, agentIncarnation },
+      decision: "never_admit" as const,
+      closedNoResult: true,
+    };
+    const drain = { ...proof, evidence: "supervisor_drained" as const, admissionReceipt, sourceFailure };
+    expect(repositories.convergeRemoteReviewDrain(drain)).toBeTrue();
+    const row = () => database.sqlite.query("SELECT state,completion_code FROM review_jobs WHERE id=?").get(job.id);
+    expect(row()).toEqual({ state, completion_code: code });
+    expect(database.sqlite.query("SELECT outcome_code FROM review_runs WHERE id=?").get(job.claimToken)).toEqual({
+      outcome_code: code,
+    });
+    expect(database.sqlite.query("SELECT reason FROM remote_attempt_first_failures").all()).toEqual([
+      { reason: `source_${sourceFailure}` },
+    ]);
+    expect(database.sqlite.query("SELECT count(*) AS count FROM outbox WHERE topic='review.failed'").get()).toEqual({
+      count: notices,
+    });
+    if (state !== "FAILED") return;
+    const head = "a".repeat(40);
+    const snapshotId = recordCurrentCiSnapshot(repositories, repository.id, 7, head, "PASSED");
+    const requested = { ...reviewIdentity, requestEpoch: new Date().toISOString() };
+    expect(
+      repositories.retryOperatorReview(job.id, undefined, head, () =>
+        repositories.enqueueReviewForPassedHead(repository.id, 7, head, requested, snapshotId, true, 100, "manual"),
+      ),
+    ).toBe("requeued");
+    expect(repositories.claimNextReviewJob()?.id).toBe(job.id);
+  } finally {
+    database.close();
+  }
+});
+
 test("an unresolved prestart heartbeat renews only its exact live lease and does not confer start authority", () => {
   const database = new ParangDatabase(":memory:");
   try {

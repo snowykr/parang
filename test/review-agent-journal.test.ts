@@ -17,6 +17,7 @@ import {
   reviewAgentResultDigest,
   reviewAttemptDescriptorDigest,
 } from "../src/runtime/review-agent-protocol.js";
+import { REVIEW_SOURCE_FAILURES } from "../src/runtime/review-source-identity.js";
 
 function descriptor(attemptId = "claim-1", environmentId = "ssh-1"): ReviewAttemptDescriptor {
   return {
@@ -844,46 +845,65 @@ test("legacy preparing rows do not acquire queued preparation evidence on open o
   }
 });
 
-test("preparation diagnostics retain only the first observation for an exact admitted identity", () => {
+test("a source failure keeps its first observation and explains only a drained attempt without a result", () => {
   const f = fixture();
   const d = descriptor();
   const digest = reviewAttemptDescriptorDigest(d);
-  const failure = { stage: "source_transfer", category: "io_failed" } as const;
+  const entry = () => f.journal.reconcile([{ attemptId: d.attemptId, descriptorDigest: digest }]).attempts[0];
   try {
-    expectCode(() => f.journal.recordPreparationFailure(d.attemptId, digest, failure, 100), "not_found");
+    expectCode(() => f.journal.recordSourceFailure(d.attemptId, digest, "unreadable", 100), "not_found");
     f.journal.prepare(d, 1, "agent-1");
     expectCode(
-      () => f.journal.recordPreparationFailure(d.attemptId, "0".repeat(64), failure, 100),
+      () => f.journal.recordSourceFailure(d.attemptId, "0".repeat(64), "unreadable", 100),
       "identity_conflict",
     );
-    f.journal.recordPreparationFailure(d.attemptId, digest, failure, 101);
-    f.journal.recordPreparationFailure(
-      d.attemptId,
-      digest,
-      { stage: "source_import", category: "operation_failed" },
-      102,
-    );
+    f.journal.recordSourceFailure(d.attemptId, digest, "unreadable", 101);
+    f.journal.recordSourceFailure(d.attemptId, digest, "failed", 102);
     const db = new Database(f.path, { readonly: true });
     try {
-      expect(db.query("SELECT * FROM agent_preparation_failures").all()).toEqual([
-        {
-          attempt_id: d.attemptId,
-          descriptor_digest: digest,
-          stage: failure.stage,
-          category: failure.category,
-          observed_at_ms: 101,
-        },
-      ]);
-      expect(f.journal.reconcile([{ attemptId: d.attemptId, descriptorDigest: digest }]).attempts).toEqual([
-        {
-          attemptId: d.attemptId,
-          descriptorDigest: digest,
-          state: "preparing",
-          resultDigest: null,
-        },
+      expect(db.query("SELECT * FROM agent_source_failures").all()).toEqual([
+        { attempt_id: d.attemptId, descriptor_digest: digest, failure: "unreadable", observed_at_ms: 101 },
       ]);
     } finally {
       db.close();
+    }
+    expect(entry()).toEqual({
+      attemptId: d.attemptId,
+      descriptorDigest: digest,
+      state: "preparing",
+      resultDigest: null,
+    });
+    f.journal.markDrained(d.attemptId, digest, { notStarted: true });
+    expect(entry()).toMatchObject({ state: "drained", sourceFailure: "unreadable" });
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("a journal from before 0.5.5 records every kind of source failure", () => {
+  const f = fixture();
+  try {
+    const db = new Database(f.path, { readwrite: true });
+    db.exec(`DROP TABLE agent_source_failures;
+      CREATE TABLE agent_preparation_failures (
+        attempt_id TEXT PRIMARY KEY REFERENCES agent_attempts(attempt_id),
+        descriptor_digest TEXT NOT NULL, stage TEXT NOT NULL, category TEXT NOT NULL, observed_at_ms INTEGER NOT NULL,
+        CHECK (stage = 'source_import' AND category IN ('operation_failed','cold_retry_exhausted'))
+      ) STRICT;`);
+    db.close();
+    const reopened = new ReviewAgentJournal(f.path);
+    try {
+      for (const failure of REVIEW_SOURCE_FAILURES) {
+        const d = { ...descriptor(), attemptId: `attempt-${failure}`, jobId: `job-${failure}` };
+        const digest = reviewAttemptDescriptorDigest(d);
+        reopened.prepare(d, 4, "agent-1");
+        reopened.recordSourceFailure(d.attemptId, digest, failure);
+        reopened.markDrained(d.attemptId, digest, { notStarted: true });
+        const page = reopened.reconcile([{ attemptId: d.attemptId, descriptorDigest: digest }]);
+        expect(page.attempts[0]).toMatchObject({ sourceFailure: failure });
+      }
+    } finally {
+      reopened.close();
     }
   } finally {
     f.cleanup();

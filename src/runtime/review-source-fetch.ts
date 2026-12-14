@@ -2,9 +2,45 @@ import type { CommandRequest, CommandResult, CommandRunner } from "../github-use
 import { isReviewObjectDrainUnresolved, type ReviewObjectGit } from "./review-object-transfer.js";
 import {
   parseReviewSourceIdentity,
+  ReviewSourceFetchError,
   type ReviewSourceIdentity,
   reviewSourceIdentityFromPullRequest,
 } from "./review-source-identity.js";
+
+/** Only this account's own `gh` login is used: no prompt, inherited token or system configuration. */
+const sourceEnvironment = (home: string, path: string) => ({
+  HOME: home,
+  PATH: path,
+  LC_ALL: "C",
+  GH_PROMPT_DISABLED: "1",
+  GIT_TERMINAL_PROMPT: "0",
+  GIT_CONFIG_NOSYSTEM: "1",
+  GIT_CONFIG_SYSTEM: "/dev/null",
+  GIT_CONFIG_GLOBAL: "/dev/null",
+  GIT_NO_LAZY_FETCH: "1",
+  GIT_LFS_SKIP_SMUDGE: "1",
+});
+
+/** Operator diagnosis only. A network failure also fails this check, so it must not gate the resident. */
+export async function checkReviewSourceLogin(host: string, home: string, path: string): Promise<void> {
+  const check = Bun.spawn(["gh", "auth", "status", "--hostname", host], {
+    cwd: "/",
+    env: sourceEnvironment(home, path),
+    stdin: "ignore",
+    stdout: "ignore",
+    stderr: "ignore",
+    timeout: 30_000,
+  });
+  if ((await check.exited) !== 0) throw new Error("Executor GitHub login is unavailable");
+}
+
+// `gh` exits with 4 when it has no login for the host. A rate limit is also HTTP 403.
+const metadataUnreadable = ({ exitCode, stderr }: CommandResult): boolean =>
+  exitCode === 4 || (/\(HTTP 40[134]\)\s*$/.test(stderr) && !/rate limit/i.test(stderr));
+const fetchUnreadable = ({ stderr }: CommandResult): boolean =>
+  /^(?:remote: Repository not found\.|fatal: Authentication failed for |fatal: unable to get password from user|fatal: could not read (?:Username|Password) for |fatal: unable to access .*The requested URL returned error: 40[13])/m.test(
+    stderr,
+  );
 
 export async function fetchReviewSource(input: {
   readonly identity: ReviewSourceIdentity;
@@ -18,18 +54,7 @@ export async function fetchReviewSource(input: {
 }): Promise<void> {
   const identity = parseReviewSourceIdentity(input.identity, input.approvedHost);
   const { signal, gitDir, git } = input;
-  const env = {
-    HOME: input.home,
-    PATH: input.path,
-    LC_ALL: "C",
-    GH_PROMPT_DISABLED: "1",
-    GIT_TERMINAL_PROMPT: "0",
-    GIT_CONFIG_NOSYSTEM: "1",
-    GIT_CONFIG_SYSTEM: "/dev/null",
-    GIT_CONFIG_GLOBAL: "/dev/null",
-    GIT_NO_LAZY_FETCH: "1",
-    GIT_LFS_SKIP_SMUDGE: "1",
-  };
+  const env = sourceEnvironment(input.home, input.path);
   const run = async (request: Omit<CommandRequest, "env" | "signal">): Promise<CommandResult> => {
     signal.throwIfAborted();
     try {
@@ -82,14 +107,17 @@ export async function fetchReviewSource(input: {
       maxStdoutBytes: 1_048_576,
       maxStderrBytes: 16_384,
     });
-    if (result.exitCode !== 0) throw new Error("Unable to read review source metadata");
-    let response: unknown;
+    if (result.exitCode !== 0)
+      throw new ReviewSourceFetchError(
+        metadataUnreadable(result) ? "unreadable" : "failed",
+        "Unable to read review source metadata",
+      );
+    const response = JSON.parse(result.stdout) as unknown;
     try {
-      response = JSON.parse(result.stdout) as unknown;
       const actual = reviewSourceIdentityFromPullRequest(identity, response);
       if (actual.repositoryNodeId !== identity.repositoryNodeId) throw new Error();
     } catch {
-      throw new Error("Review source metadata does not match");
+      throw new ReviewSourceFetchError("changed", "Review source metadata does not match");
     }
     return response;
   };
@@ -148,6 +176,8 @@ export async function fetchReviewSource(input: {
       maxStdoutBytes: 16_384,
       maxStderrBytes: 16_384,
     });
+  const fetchError = (result: CommandResult, message: string) =>
+    new ReviewSourceFetchError(fetchUnreadable(result) ? "unreadable" : "failed", message);
   const ensure = async (oid: string, fallback: () => Promise<string>): Promise<void> => {
     if (await hasObject(oid)) return;
     const result = await fetch(oid);
@@ -158,9 +188,9 @@ export async function fetchReviewSource(input: {
         /^(?:fatal: )?(?:remote error: )?(?:upload-pack: )?(?:not our ref|(?:error: Server does not allow request for )?unadvertised object) ([a-f0-9]{40,64})\s*$/im.exec(
           result.stderr,
         );
-      if (unavailable?.[1] !== oid) throw new Error("Unable to fetch review source object");
+      if (unavailable?.[1] !== oid) throw fetchError(result, "Unable to fetch review source object");
       const refResult = await fetch(await fallback());
-      if (refResult.exitCode !== 0) throw new Error("Unable to fetch review source ref");
+      if (refResult.exitCode !== 0) throw fetchError(refResult, "Unable to fetch review source ref");
     }
     if (!(await hasObject(oid))) throw new Error("Exact review source object is unavailable");
   };

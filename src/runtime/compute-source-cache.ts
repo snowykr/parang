@@ -134,8 +134,8 @@ async function withCache<T>(
     if (!(error instanceof NativeFileLockUnavailableError)) throw error;
     return undefined;
   });
-  // Mutable cache state is optional. A busy cache must not hold another lane
-  // behind a long writer; cold verification uses only attempt-owned evidence.
+  // Mutable cache state is optional. A busy cache delays another lane by at most
+  // `waitMs`; cold verification uses only attempt-owned evidence.
   if (!release) return cold();
   const custody = join(root, "parang-source-cache-active");
   let ownsCustody = false;
@@ -197,7 +197,7 @@ async function prune(root: string, input: CacheLocation): Promise<void> {
   }
 }
 
-/** Direct preparation holds the cache lock only to copy objects, which is cheaper to wait for than a full fetch. */
+/** The lock is held only to copy objects: waiting for a seed is cheaper than a full fetch. Publishing never waits. */
 const DIRECT_CACHE_WAIT_MS = 10_000;
 
 /** Prepare an attempt-owned repository without holding the cache lock during fetch or graph verification. */
@@ -358,7 +358,6 @@ export async function prepareDirectComputeSource(
           if (!stagingUnresolved) await rm(staging, { recursive: true, force: true });
         }
       },
-      DIRECT_CACHE_WAIT_MS,
     ).catch(requireDrained);
     input.signal.throwIfAborted();
     succeeded = true;

@@ -117,6 +117,25 @@ test("execution clocks are immutable admission facts, never preparation or cance
   for (const state of ["unknown", "preparing"])
     expect(() => parseReviewAgentMessage({ ...reply, attempts: [{ ...entry, state }] })).toThrow();
 });
+test("a source failure is a fixed kind on a drained attempt without a result", () => {
+  const d = descriptor();
+  const entry = {
+    attemptId: d.attemptId,
+    descriptorDigest: reviewAttemptDescriptorDigest(d),
+    state: "drained",
+    resultDigest: null,
+    sourceFailure: "unreadable",
+  };
+  const parse = (change: object) =>
+    parseReviewAgentMessage({ version: 1, type: "reconcile_ack", attempts: [{ ...entry, ...change }] });
+  expect(parse({})).toMatchObject({ attempts: [entry] });
+  for (const change of [
+    { sourceFailure: "fatal: raw Git text" },
+    { state: "preparing" },
+    { resultDigest: "a".repeat(64) },
+  ])
+    expect(() => parse(change)).toThrow();
+});
 function result(): ReviewAgentResult {
   return {
     category: "analysis_completed",

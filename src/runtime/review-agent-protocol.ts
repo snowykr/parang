@@ -1,6 +1,11 @@
 import { canonicalizeJson, type JsonValue, sha256Hex } from "../contracts/canonical.js";
 import { DEFAULT_LEASE_MS } from "../storage/lease.js";
-import { parseReviewSourceIdentity, type ReviewSourceIdentity } from "./review-source-identity.js";
+import {
+  parseReviewSourceIdentity,
+  REVIEW_SOURCE_FAILURES,
+  type ReviewSourceFailure,
+  type ReviewSourceIdentity,
+} from "./review-source-identity.js";
 
 export const REVIEW_AGENT_PROTOCOL_VERSION = 1;
 export const REVIEW_AGENT_MAX_FRAME_BYTES = 1_048_576;
@@ -235,6 +240,7 @@ export type ReviewAgentMessage =
         drainReceipt?: ReviewAgentDrainReceipt;
         admissionReceipt?: ReviewAgentAdmissionReceipt;
         executionClock?: ReviewExecutionClock;
+        sourceFailure?: ReviewSourceFailure;
         terminalUnknown?: true;
       })[];
     }>;
@@ -629,6 +635,9 @@ export function parseReviewAgentMessage(value: unknown): ReviewAgentMessage {
                 ...(item !== null && typeof item === "object" && Object.hasOwn(item, "executionClock")
                   ? ["executionClock"]
                   : []),
+                ...(item !== null && typeof item === "object" && Object.hasOwn(item, "sourceFailure")
+                  ? ["sourceFailure"]
+                  : []),
                 ...(item !== null && typeof item === "object" && Object.hasOwn(item, "drainReceipt")
                   ? ["drainReceipt"]
                   : []),
@@ -649,6 +658,11 @@ export function parseReviewAgentMessage(value: unknown): ReviewAgentMessage {
           if (Object.hasOwn(entry, "executionClock")) validateExecutionClock(entry.executionClock, entry.state);
           if (entry.resultDigest !== null) digest(entry.resultDigest);
           if (entry.state === "unknown" && entry.resultDigest !== null) fail("Unknown attempt cannot have a result");
+          if (Object.hasOwn(entry, "sourceFailure")) {
+            member(entry.sourceFailure, REVIEW_SOURCE_FAILURES);
+            if (entry.state !== "drained" || entry.resultDigest !== null)
+              fail("Source failure requires a drained attempt without a result");
+          }
           if (Object.hasOwn(entry, "terminalUnknown")) {
             if (
               entry.terminalUnknown !== true ||

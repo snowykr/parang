@@ -1332,6 +1332,30 @@ parang update --rollback [--backup <id>] [--now]
 Without `--yes` it asks for confirmation, which needs a terminal (otherwise:
 `No terminal to confirm on; pass --yes`). `--json` prints the result as JSON.
 
+### Moving remote workers to 0.5.5
+
+From 0.5.5 a worker fetches the review source from GitHub itself, and the
+controller no longer sends it over SSH. Workers from before 0.5.5 cannot take
+reviews from a 0.5.5 controller, nor the reverse, and there is no fallback to
+the old transfer. Switch both sides together:
+
+1. On each worker, as the account that runs the resident, install `git` and
+   `gh`, run `gh auth login`, and check that `gh api repos/<owner>/<name>` works
+   for every repository that worker reviews. Reading is enough. Parang uses the
+   login stored in that account's home directory, not `GH_TOKEN` or
+   `GH_CONFIG_DIR` from its environment, and never signs in or changes the login.
+2. Record each environment's enabled state and lanes, set every SSH environment
+   to zero lanes, and wait until no remote review is running or unresolved.
+   Finish or stop them with the old version: the new one does not release
+   unresolved ownership of the old protocol.
+3. Stop the old resident, update the controller, and install the same version on
+   each worker.
+4. On each worker run `parang review-agent probe`. It now also checks the GitHub
+   login for the configured host. Repository access is checked by the first
+   fetch.
+5. Run `parang env test <id>`, wait for the environment to become ready, restore
+   its recorded lanes, and follow one review to its published result.
+
 ### Diagnosing a remote attempt without a result
 
 Correlate the run ID with the reservation's claim token and the resident journal's attempt ID. Compare descriptor, environment and agent identity before interpreting timestamps; a later attempt on the same PR is not the same execution. Read the first attempt-scoped failure in the worker journal, not just the last environment observation. Check these facts separately:
@@ -1355,7 +1379,15 @@ WHERE reconciliation_key = 'review.controller_preparation_drain_unresolved:' || 
 
 This event records when the controller learned it could not verify drain. No event does not prove drain, and a `RELEASED` descriptorless reservation is not native drain proof. For either an unresolved-drain run outcome or its late audit event, identify the affected controller review worker from the attempt journal. Stop that worker under supervision and verify its native descendants have stopped before restarting it. Check the current job and any successor before requesting another review; do not manually rewrite the settled timeout or reset its retry budget. Do not unlink the lock file, discard the cache, or release pins to bypass drain verification.
 
-In the worker journal, filter `component=remote-review` by `attemptId`. `compute_attempt_phase` identifies the attachment and dispatch stage; compare `compute_attempt_first_failure`, `compute_attempt_first_detach` and `compute_attempt_retired` rather than assuming the last disconnect caused the failure. Lease expiry on a first event describes the then-current claim; null means there was no matching running claim. GitHub read and controller source failures can occur before a descriptor exists (`remote review preparation failed`). On the resident, `agent_preparation_failures` in its private `attempts.sqlite` records only the first local inventory, transfer I/O or import failure for the exact descriptor, with a fixed category and local observation time in epoch milliseconds. These records contain no exception text or source bytes. A missing diagnostic is not proof the stage succeeded, and none of these logs grants execution or publication authority.
+In the worker journal, filter `component=remote-review` by `attemptId`. `compute_attempt_phase` identifies the attachment and dispatch stage; compare `compute_attempt_first_failure`, `compute_attempt_first_detach` and `compute_attempt_retired` rather than assuming the last disconnect caused the failure. Lease expiry on a first event describes the then-current claim; null means there was no matching running claim. GitHub read and controller source failures can occur before a descriptor exists (`remote review preparation failed`). On the resident, `agent_source_failures` in its private `attempts.sqlite` records the first source preparation failure for the exact descriptor, with a fixed kind (below) and local observation time in epoch milliseconds. These records contain no exception text or source bytes. `agent_preparation_failures`, where it exists, describes the bundle transfer used before 0.5.5. A missing diagnostic is not proof the stage succeeded, and none of these logs grants execution or publication authority.
+
+A worker that cannot fetch the review source reports one of three kinds, shown as the attempt's first failure reason:
+
+| Reason | Meaning | What happens |
+| --- | --- | --- |
+| `source_unreadable` | GitHub refused the worker's `gh` login for this repository, or there is no login. This does not say which: GitHub also answers "not found" for a private repository that the account cannot read. | The review fails at once as `remote_source_unreadable`. Run `gh auth status` as the worker's service account, check that the account can read the repository, then retry the review. |
+| `source_changed` | The pull request no longer matches the admitted commits or repository. | The review is queued again after a delay, and the controller reads the pull request again first. |
+| `source_failed` | Anything else, such as a network error. | The review is queued again after a delay. Repeated failures end as `remote_prestart_retry_exhausted`. |
 
 In [#246](https://github.com/snowykr/parang/issues/246#issuecomment-7507507091), six final v0.5.0 attempts were cancelled without a recorded start. Three had supervisor heartbeats and `supervisor_drained` (#7970, #7934, #7835); the other three had `not_started` and no heartbeat (#7969, #8026, #8196). The worker did not restart. Those records establish neither six model failures nor which transport frame, timeout or lease event came first. Historical rows are not reclassified by this fix.
 

@@ -26,6 +26,7 @@ import {
   reviewAgentResultDigest,
   reviewAttemptDescriptorDigest,
 } from "../src/runtime/review-agent-protocol.js";
+import { ReviewSourceFetchError } from "../src/runtime/review-source-identity.js";
 import { CHECKOUT_POLICY_DIGEST } from "../src/storage/repository-types.js";
 import { startPreparedAttempt } from "./fixtures/review-agent-attempt.js";
 import { writeReviewSourceCommands } from "./fixtures/review-source.js";
@@ -2240,7 +2241,7 @@ for (const rejectDiagnosticWrite of [false, true]) {
       {
         prepareDirectSource: async () => {
           preparationCalls++;
-          throw new Error(rawError);
+          throw new ReviewSourceFetchError("unreadable", rawError);
         },
         recoverDrainProof: (attempt) => drainReceipt(attempt, "not_started"),
       },
@@ -2248,7 +2249,7 @@ for (const rejectDiagnosticWrite of [false, true]) {
     const db = new Database(join(f.runtimeRoot, "attempts.sqlite"), { readwrite: true });
     try {
       if (rejectDiagnosticWrite)
-        db.exec(`CREATE TRIGGER reject_diagnostic BEFORE INSERT ON agent_preparation_failures
+        db.exec(`CREATE TRIGGER reject_diagnostic BEFORE INSERT ON agent_source_failures
         BEGIN SELECT RAISE(ABORT, 'diagnostic unavailable'); END`);
       const d = descriptor();
       const identity = sendPrepare(f.peer, d);
@@ -2261,7 +2262,7 @@ for (const rejectDiagnosticWrite of [false, true]) {
       sendPrepare(f.peer, d);
       expect(await f.peer.next("cancel_ack")).toMatchObject({ ...identity, state: "drained" });
       expect(preparationCalls).toBe(1);
-      const rows = db.query("SELECT * FROM agent_preparation_failures").all();
+      const rows = db.query("SELECT * FROM agent_source_failures").all();
       expect(rows).toEqual(
         rejectDiagnosticWrite
           ? []
@@ -2269,12 +2270,15 @@ for (const rejectDiagnosticWrite of [false, true]) {
               {
                 attempt_id: identity.attemptId,
                 descriptor_digest: identity.descriptorDigest,
-                stage: "source_import",
-                category: "operation_failed",
+                failure: "unreadable",
                 observed_at_ms: expect.any(Number),
               },
             ],
       );
+      f.peer.send({ version: 1, type: "reconcile", attempts: [identity] });
+      const entry = (await f.peer.next("reconcile_ack")).attempts[0]!;
+      expect(entry.state).toBe("drained");
+      expect(entry.sourceFailure).toBe(rejectDiagnosticWrite ? undefined : "unreadable");
       expect(JSON.stringify(f.peer.received)).not.toContain(rawError);
     } finally {
       db.close();
@@ -3633,8 +3637,8 @@ esac`,
       f.resident.tick();
       expect(await f.peer.next("heartbeat")).toMatchObject(aid);
       const bid = sendPrepare(f.peer, b);
-      // B waits 10 s for the lock to seed its copy and 10 s to publish it, then goes on without the cache.
-      expect(await f.peer.next("direct_ready", 30_000)).toMatchObject(bid);
+      // B waits 10 s for the lock to seed its copy, then goes on without the cache.
+      expect(await f.peer.next("direct_ready", 20_000)).toMatchObject(bid);
       f.peer.send({ version: 1, type: "direct_start", descriptor: b, descriptorDigest: bid.descriptorDigest });
       expect(await f.peer.next("start_ack")).toMatchObject({ ...bid, state: "running" });
       expect(await f.peer.next("result")).toMatchObject(bid);
@@ -3664,7 +3668,7 @@ esac`,
       lock();
     }
   },
-  45_000,
+  30_000,
 );
 
 test("SSH detach retains execution, exact start replays once, reconnect replays retained result", async () => {

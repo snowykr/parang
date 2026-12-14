@@ -23,6 +23,8 @@ import { parangVersion } from "../version.js";
 
 export function reviewAgentFailureDiagnostic(error: unknown): string {
   const message = error instanceof Error ? error.message : "";
+  if (/GitHub login/.test(message))
+    return "Executor GitHub login is missing, invalid or unreachable; run gh auth status, then gh auth login, as this account.";
   if (/preset|profile/i.test(message)) return "Executor GJC preset is unavailable; check its host-local configuration.";
   if (/provider|auth|broker|credential/i.test(message))
     return "Executor provider configuration is not ready; repair host-local provider access.";
@@ -295,6 +297,16 @@ export async function runReviewAgent(args: readonly string[]): Promise<number> {
       });
     });
     return 0;
+  }
+  if (command === "probe") {
+    const { configuredGitHubHost, loadConfigFile } = await import("../config/load.js");
+    const { checkReviewSourceLogin } = await import("../runtime/review-source-fetch.js");
+    const config = await loadConfigFile(process.env.PARANG_CONFIG_PATH ?? "/etc/parang/config.toml");
+    await checkReviewSourceLogin(
+      configuredGitHubHost(config) ?? "github.com",
+      process.env.HOME ?? "",
+      process.env.PATH ?? "/usr/bin:/bin",
+    );
   }
   if (command === "probe" || command === "capabilities") {
     let resident: Socket | undefined;

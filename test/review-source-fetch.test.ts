@@ -1,10 +1,10 @@
 import { expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { CommandRequest, CommandResult } from "../src/github-user/types.js";
 import { runReviewObjectGit, verifyReviewObjectGraph } from "../src/runtime/review-object-transfer.js";
-import { fetchReviewSource } from "../src/runtime/review-source-fetch.js";
+import { checkReviewSourceLogin, fetchReviewSource } from "../src/runtime/review-source-fetch.js";
 import type { ReviewSourceIdentity } from "../src/runtime/review-source-identity.js";
 
 const identity: ReviewSourceIdentity = {
@@ -214,10 +214,74 @@ test("rejects authentication errors without fallback or leaking output", async (
   expect(f.calls.filter((c) => c.command === "git")).toHaveLength(1);
 });
 
+// Exit codes and messages as gh 2.46.0 and git 2.53.0 reported them on the worker host.
+test.each([
+  ["no login", "gh", 4, "To get started with GitHub CLI, please run:  gh auth login\n", "unreadable"],
+  ["a rejected token", "gh", 1, "gh: Bad credentials (HTTP 401)\n", "unreadable"],
+  ["an unreadable repository", "gh", 1, "gh: Not Found (HTTP 404)\n", "unreadable"],
+  ["a denied repository", "gh", 1, "gh: Resource not accessible by personal access token (HTTP 403)\n", "unreadable"],
+  ["a rate limit", "gh", 1, "gh: API rate limit exceeded for user ID 1. (HTTP 403)\n", "failed"],
+  ["a server error", "gh", 1, "gh: Server Error (HTTP 502)\n", "failed"],
+  ["no network", "gh", 1, "error connecting to api.github.com\ncheck your internet connection\n", "failed"],
+  [
+    "an unreadable remote",
+    "git",
+    128,
+    "remote: Repository not found.\nfatal: repository 'https://github.com/acme/widget.git/' not found\n",
+    "unreadable",
+  ],
+  ["no remote login", "git", 128, "fatal: unable to get password from user\n", "unreadable"],
+  [
+    "a denied remote",
+    "git",
+    128,
+    "fatal: unable to access 'https://github.com/acme/widget.git/': The requested URL returned error: 403\n",
+    "unreadable",
+  ],
+  [
+    "no route to the remote",
+    "git",
+    128,
+    "fatal: unable to access 'https://github.com/acme/widget.git/': Failed to connect to github.com port 443\n",
+    "failed",
+  ],
+] as const)("%s is reported as its own kind of source failure", async (_name, command, exitCode, stderr, failure) => {
+  const f = fixture();
+  const { runner } = f.input;
+  const run = fetchReviewSource({
+    ...f.input,
+    runner: async (request) => (request.command === command ? { exitCode, stdout: "", stderr } : runner(request)),
+  });
+  const error = await run.catch((caught: unknown) => caught);
+  expect(error).toMatchObject({ name: "ReviewSourceFetchError", failure });
+  expect((error as Error).message).not.toContain(stderr.trim());
+});
+
+test("the login check asks gh about the configured host as this account", async () => {
+  const bin = await mkdtemp(join(tmpdir(), "parang-gh-"));
+  try {
+    const login = async (exitCode: number) => {
+      await writeFile(
+        join(bin, "gh"),
+        `#!/bin/sh\n[ "$*" = "auth status --hostname github.example" ] && [ "$HOME" = /service/home ] && [ -z "$GH_TOKEN" ] && exit ${exitCode}\nexit 9\n`,
+        { mode: 0o700 },
+      );
+      return checkReviewSourceLogin("github.example", "/service/home", `${bin}:/usr/bin:/bin`);
+    };
+    await login(0);
+    await expect(login(1)).rejects.toThrow("Executor GitHub login is unavailable");
+  } finally {
+    await rm(bin, { recursive: true, force: true });
+  }
+});
+
 test("rejects untrusted metadata, drift, invalid base refs and local configuration", async () => {
   const wrong = fixture();
   wrong.responses[0] = { ...pr(), base: { ...pr().base, repo: { full_name: "acme/widget", node_id: "R_other" } } };
-  await expect(fetchReviewSource(wrong.input)).rejects.toThrow("metadata does not match");
+  await expect(fetchReviewSource(wrong.input)).rejects.toMatchObject({
+    failure: "changed",
+    message: "Review source metadata does not match",
+  });
   expect(wrong.calls).toHaveLength(1);
   const drift = fixture();
   drift.responses[1] = { ...pr(), state: "closed" };

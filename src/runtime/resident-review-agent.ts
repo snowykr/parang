@@ -10,7 +10,6 @@ import {
   type ReviewAgentDrainProof,
   ReviewAgentJournal,
   ReviewAgentJournalError,
-  type ReviewAgentPreparationFailure,
 } from "./review-agent-journal.js";
 import {
   DIRECT_PREPARATION_DRAIN_MARGIN_MS,
@@ -26,6 +25,7 @@ import {
   reviewAgentResultDigest,
   reviewAttemptDescriptorDigest,
 } from "./review-agent-protocol.js";
+import { type ReviewSourceFailure, ReviewSourceFetchError } from "./review-source-identity.js";
 
 export async function ensurePrivateAgentRoot(
   path: string,
@@ -463,10 +463,11 @@ export class ResidentReviewAgent {
       await prepare(signal);
     } catch (error) {
       if (!signal.aborted)
-        this.recordPreparationFailure(attemptId, attempt.descriptorDigest, {
-          stage: "source_import",
-          category: "operation_failed",
-        });
+        this.recordSourceFailure(
+          attemptId,
+          attempt.descriptorDigest,
+          error instanceof ReviewSourceFetchError ? error.failure : "failed",
+        );
       throw error;
     }
     this.checkAuthorization(run, attempt.descriptor);
@@ -485,13 +486,9 @@ export class ResidentReviewAgent {
       throw new ExecutionAuthorizationExpired("Execution authorization expired");
     return now;
   }
-  private recordPreparationFailure(
-    attemptId: string,
-    descriptorDigest: string,
-    failure: ReviewAgentPreparationFailure,
-  ): void {
+  private recordSourceFailure(attemptId: string, descriptorDigest: string, failure: ReviewSourceFailure): void {
     try {
-      this.journal.recordPreparationFailure(attemptId, descriptorDigest, failure);
+      this.journal.recordSourceFailure(attemptId, descriptorDigest, failure);
     } catch {
       // Diagnostic persistence must not change the preparation or drain outcome.
     }

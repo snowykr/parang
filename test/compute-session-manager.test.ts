@@ -2940,7 +2940,7 @@ test.skipIf(process.platform !== "linux")(
       expect(executions).toBe(0);
       expect(database.sqlite.query("SELECT * FROM remote_prestart_admission_receipts").all()).toHaveLength(1);
       expect(database.sqlite.query("SELECT stage,reason FROM remote_attempt_first_failures").all()).toEqual([
-        { stage: "direct_prepare", reason: "remote_no_result" },
+        { stage: "direct_prepare", reason: "source_failed" },
       ]);
       expect(database.sqlite.query("SELECT evidence FROM compute_reservation_drains").all()).toEqual([
         { evidence: "supervisor_drained" },
@@ -8711,6 +8711,7 @@ for (const scenario of ["unknown", "preparing", "unknown_after_heartbeat"] as co
 
 for (const scenario of [
   "supervisor",
+  "source_unreadable",
   "expired_pre_start",
   "locally_cancelled",
   "operator_stop",
@@ -8739,6 +8740,7 @@ for (const scenario of [
     let positiveProofs = 0;
     const expected = {
       supervisor: { state: "FAILED", code: "remote_drained_without_result" },
+      source_unreadable: { state: "FAILED", code: "remote_source_unreadable" },
       expired_pre_start: { state: "FAILED", code: "remote_not_started" },
       locally_cancelled: { state: "FAILED", code: "remote_not_started" },
       operator_stop: { state: "CANCELLED", code: "cancelled_by_dashboard" },
@@ -8769,6 +8771,7 @@ for (const scenario of [
                     state: "drained",
                     resultDigest: scenario === "retained_result" ? reviewAgentResultDigest(result) : null,
                     drainReceipt: { ...drainReceipt, descriptorDigest: item.descriptorDigest },
+                    ...(scenario === "source_unreadable" ? { sourceFailure: "unreadable" as const } : {}),
                   },
             ),
           });

@@ -19,6 +19,7 @@ import {
   type ReviewExecutionClock,
   reviewAttemptDescriptorDigest,
 } from "./review-agent-protocol.js";
+import type { ReviewSourceFailure } from "./review-source-identity.js";
 
 export const REVIEW_AGENT_MAX_SPOOL_BYTES = 64 * 1_048_576;
 export const REVIEW_AGENT_RESULT_RETENTION_MS = 7 * 24 * 60 * 60_000;
@@ -60,10 +61,6 @@ export type ReviewAgentDrainProof =
   | { readonly notStarted: true };
 type ResultMessage = Extract<ReviewAgentMessage, { type: "result" }>;
 type HeartbeatMessage = Extract<ReviewAgentMessage, { type: "heartbeat" }>;
-export type ReviewAgentPreparationFailure =
-  | { stage: "source_inventory"; category: "operation_failed" }
-  | { stage: "source_transfer"; category: "io_failed" }
-  | { stage: "source_import"; category: "operation_failed" | "cold_retry_exhausted" };
 interface AttemptRow {
   attempt_id: string;
   environment_id: string;
@@ -191,17 +188,12 @@ export class ReviewAgentJournal {
         attempt_id TEXT PRIMARY KEY REFERENCES agent_unknown_fences(attempt_id),
         receipt_json TEXT NOT NULL
       ) STRICT;`);
-      this.sqlite.exec(`CREATE TABLE IF NOT EXISTS agent_preparation_failures (
+      // `agent_preparation_failures` in journals from before 0.5.5 describes the removed bundle transfer.
+      this.sqlite.exec(`CREATE TABLE IF NOT EXISTS agent_source_failures (
         attempt_id TEXT PRIMARY KEY REFERENCES agent_attempts(attempt_id),
         descriptor_digest TEXT NOT NULL,
-        stage TEXT NOT NULL,
-        category TEXT NOT NULL,
-        observed_at_ms INTEGER NOT NULL CHECK(observed_at_ms >= 0),
-        CHECK (
-          (stage = 'source_inventory' AND category = 'operation_failed') OR
-          (stage = 'source_transfer' AND category = 'io_failed') OR
-          (stage = 'source_import' AND category IN ('operation_failed','cold_retry_exhausted'))
-        )
+        failure TEXT NOT NULL CHECK(failure IN ('unreadable','changed','failed')),
+        observed_at_ms INTEGER NOT NULL CHECK(observed_at_ms >= 0)
       ) STRICT;`);
       // Older admissions have no affirmative evidence that they never entered preparation.
       this.sqlite.exec(`CREATE TABLE IF NOT EXISTS agent_queued_preparations (
@@ -349,11 +341,11 @@ export class ReviewAgentJournal {
     }
   }
 
-  /** Host-local diagnostic only; no authority or result state is changed. */
-  recordPreparationFailure(
+  /** The first source failure explains a later drain; it changes no authority or result state. */
+  recordSourceFailure(
     attemptId: string,
     descriptorDigest: string,
-    failure: ReviewAgentPreparationFailure,
+    failure: ReviewSourceFailure,
     now = Date.now(),
   ): void {
     timestamp(now);
@@ -361,8 +353,8 @@ export class ReviewAgentJournal {
       const attempt = this.require(attemptId, descriptorDigest);
       if (attempt.state !== "preparing") return;
       this.sqlite
-        .query(`INSERT INTO agent_preparation_failures VALUES (?,?,?,?,?) ON CONFLICT(attempt_id) DO NOTHING`)
-        .run(attemptId, descriptorDigest, failure.stage, failure.category, now);
+        .query("INSERT INTO agent_source_failures VALUES (?,?,?,?) ON CONFLICT(attempt_id) DO NOTHING")
+        .run(attemptId, descriptorDigest, failure, now);
     });
   }
 
@@ -849,11 +841,17 @@ export class ReviewAgentJournal {
             "SELECT agent_id,decision,closed_no_result FROM agent_admission_decisions WHERE attempt_id=?",
           )
           .get(attemptId);
+        const source = this.sqlite
+          .query<{ failure: ReviewSourceFailure }, [string]>(
+            "SELECT failure FROM agent_source_failures WHERE attempt_id=?",
+          )
+          .get(attemptId);
         const descriptor = parseReviewAttemptDescriptor(JSON.parse(row.descriptor_json));
         return {
           attemptId,
           descriptorDigest,
           ...(executionClock ? { executionClock } : {}),
+          ...(source && row.state === "drained" && row.result_digest === null ? { sourceFailure: source.failure } : {}),
           ...(decision && decision.decision !== "open"
             ? {
                 admissionReceipt: {

@@ -57,6 +57,7 @@ import {
   reviewAgentResultDigest,
   reviewAttemptDescriptorDigest,
 } from "./review-agent-protocol.js";
+import type { ReviewSourceFailure } from "./review-source-identity.js";
 
 const HOST_KEY_APPROVAL_DIAGNOSTIC =
   "Verify and explicitly approve the observed SSH host key fingerprint; discovery is unauthenticated";
@@ -1621,6 +1622,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
             remote.resultDigest === null,
             session.hello.capabilities.includes("admission-fence-v1") ? remote.admissionReceipt : undefined,
             session.hello.capabilities.includes("terminal-unknown-v1") && remote.terminalUnknown === true,
+            remote.sourceFailure,
           )
         ) {
           if (reservation.state !== "RELEASED") reconciled = false;
@@ -1847,6 +1849,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     noResult = false,
     admissionReceipt?: RemoteReviewDrainConvergence["admissionReceipt"],
     terminalUnknown = false,
+    sourceFailure?: ReviewSourceFailure,
   ): boolean {
     const hello = session.hello;
     if (!hello || reservation.agentId !== hello.agentId || !reservation.descriptorDigest) return false;
@@ -1924,6 +1927,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           evidence: receipt.evidence,
           noResult: true,
           ...(admissionReceipt === undefined ? {} : { admissionReceipt }),
+          ...(sourceFailure === undefined ? {} : { sourceFailure }),
         },
         task?.phase,
       );
@@ -1936,7 +1940,11 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       });
       if (task && !task.settled) {
         const evidence = receipt!.evidence;
-        const reason = evidence === "not_started" ? "remote_not_started" : "remote_no_result";
+        const reason = sourceFailure
+          ? (`source_${sourceFailure}` as const)
+          : evidence === "not_started"
+            ? "remote_not_started"
+            : "remote_no_result";
         this.traceAttemptFailure(task, reason);
         this.retireAttempt(task, reason);
         task.abort.abort();
