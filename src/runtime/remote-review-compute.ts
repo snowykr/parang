@@ -21,6 +21,8 @@ export interface RemoteReviewComputeInput {
   readonly environmentId: string;
   readonly agentIncarnation: string;
   readonly repository: { readonly id: string; readonly host: string; readonly owner: string; readonly name: string };
+  /** Stable base repository identity obtained from the controller's exact PR metadata. */
+  readonly repositoryNodeId?: string;
   readonly pullRequestNumber: number;
   readonly pullRequestUrl: string;
   readonly headSha: string;

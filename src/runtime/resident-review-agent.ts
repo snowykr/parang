@@ -14,6 +14,7 @@ import {
   type ReviewAgentPreparationFailure,
 } from "./review-agent-journal.js";
 import {
+  DIRECT_PREPARATION_DRAIN_MARGIN_MS,
   encodeReviewAgentFrame,
   parseReviewAgentMessage,
   REVIEW_AGENT_MAX_AUTHORIZATION_MS,
@@ -93,9 +94,12 @@ interface Running {
   authorizedUntil: number;
   deadline: number;
   sequence: number;
+  directProgressAt?: number;
+  directGrantOrigins: Map<number, number>;
   executionAdmitted: boolean;
   executorEntered: boolean;
   inventory?: readonly string[];
+  directReady?: boolean;
   enteredPreparation: boolean;
   promise: Promise<void>;
 }
@@ -115,6 +119,11 @@ export interface ResidentReviewAgentOptions {
   laneLimit: number;
   execute: AgentReviewExecutor;
   discardPreparedSource?: (descriptor: import("./review-agent-protocol.js").ReviewAttemptDescriptor) => Promise<void>;
+  prepareDirectSource?: (
+    descriptor: ReviewAttemptDescriptor,
+    signal: AbortSignal,
+    onProgress: () => void,
+  ) => Promise<void>;
   sourceInventory?: (
     descriptor: import("./review-agent-protocol.js").ReviewAttemptDescriptor,
     signal: AbortSignal,
@@ -132,6 +141,7 @@ export interface ResidentReviewAgentOptions {
   fenceRecoveredPreparation?: (
     attempt: ReviewAgentAttempt,
     currentIncarnation: string,
+    enteredPreparation: boolean,
   ) => ReviewAgentDrainReceipt | null;
   /** Original live executor only: durably and irrevocably close native launch admission. */
   fenceNoStart?: (attempt: ReviewAgentAttempt) => ReviewAgentDrainReceipt | null;
@@ -265,7 +275,15 @@ export class ResidentReviewAgent {
       this.sourceSpool.set(name.slice(0, -".bundle".length), metadata.size);
     }
     // Recovery receipts may prove drain, but neither restart nor ACK alone does.
-    for (const attempt of this.journal.list()) await this.reclaimSource(attempt).catch(() => {});
+    for (const attempt of this.journal.list()) {
+      if (attempt.descriptor.sourceIdentity && attempt.state === "drained" && attempt.resultDigest === null) {
+        const receipt = this.journal.reconcile([
+          { attemptId: attempt.descriptor.attemptId, descriptorDigest: attempt.descriptorDigest },
+        ]).attempts[0]?.admissionReceipt;
+        if (receipt?.decision === "never_admit" && receipt.closedNoResult && receipt.agentId === this.options.agentId)
+          await this.discardPreparation(attempt).catch(() => {});
+      } else await this.reclaimSource(attempt).catch(() => {});
+    }
     // Caller owns the singleton flock; never unlink a socket before acquiring it.
     await rm(this.socketPath, { force: true });
     this.server = createServer((socket) => this.attach(socket));
@@ -321,6 +339,8 @@ export class ResidentReviewAgent {
       try {
         for (const message of decoder.push(typeof bytes === "string" ? Buffer.from(bytes) : bytes)) {
           switch (message.type) {
+            case "direct_prepare":
+            case "direct_start":
             case "source_inventory":
             case "source_begin":
             case "source_chunk":
@@ -466,8 +486,12 @@ export class ResidentReviewAgent {
     return {
       abort: new AbortController(),
       authorizedUntil: now + descriptor.limits.authorizationMs,
-      deadline: now + Math.min(REVIEW_AGENT_MAX_PREPARATION_MS, descriptor.deadlineMs - this.projectedWall(now)),
+      deadline:
+        now +
+        Math.min(REVIEW_AGENT_MAX_PREPARATION_MS, descriptor.deadlineMs - this.projectedWall(now)) -
+        (descriptor.sourceIdentity ? DIRECT_PREPARATION_DRAIN_MARGIN_MS : 0),
       sequence: 0,
+      directGrantOrigins: new Map(),
       executionAdmitted: false,
       executorEntered: false,
       enteredPreparation: false,
@@ -494,7 +518,7 @@ export class ResidentReviewAgent {
         signal.addEventListener("abort", ready, { once: true });
       });
     }
-    this.checkAuthorization(run);
+    this.checkAuthorization(run, attempt.descriptor);
     if (!run.enteredPreparation) {
       this.journal.enterPreparation(attempt.descriptor.attemptId, attempt.descriptorDigest, this.options.agentId);
       run.enteredPreparation = true;
@@ -508,7 +532,7 @@ export class ResidentReviewAgent {
         if (!signal.aborted) onFailure();
         throw error;
       }
-      this.checkAuthorization(run);
+      this.checkAuthorization(run, attempt.descriptor);
       return result;
     } finally {
       this.activePreparations--;
@@ -516,10 +540,17 @@ export class ResidentReviewAgent {
       for (const ready of this.preparationWaiters) ready();
     }
   }
-  private checkAuthorization(run: Running): number {
+  /** Direct preparation stops early enough to drain while the controller's job lease is still live. */
+  private authorityEnd(run: Running, descriptor: ReviewAttemptDescriptor): number {
+    return (
+      run.authorizedUntil -
+      (descriptor.sourceIdentity && !run.executionAdmitted ? DIRECT_PREPARATION_DRAIN_MARGIN_MS : 0)
+    );
+  }
+  private checkAuthorization(run: Running, descriptor: ReviewAttemptDescriptor): number {
     run.abort.signal.throwIfAborted();
     const now = this.now();
-    if (now >= Math.min(run.authorizedUntil, run.deadline))
+    if (now >= Math.min(this.authorityEnd(run, descriptor), run.deadline))
       throw new ExecutionAuthorizationExpired("Execution authorization expired");
     return now;
   }
@@ -552,6 +583,7 @@ export class ResidentReviewAgent {
   private async handle(socket: Socket, message: ReviewAgentMessage): Promise<void> {
     parseReviewAgentMessage(message);
     switch (message.type) {
+      case "direct_prepare":
       case "source_inventory": {
         const descriptor = message.descriptor;
         if (
@@ -564,7 +596,17 @@ export class ResidentReviewAgent {
           !this.options.capabilities.includes("ready")
         )
           throw new Error("Source preparation is not authorized");
-        if (!this.options.sourceInventory || !this.options.prepareSource)
+        const direct = message.type === "direct_prepare";
+        const prepareDirect = this.options.prepareDirectSource;
+        if (
+          direct
+            ? !prepareDirect ||
+              !this.options.capabilities.includes("direct-source-v1") ||
+              this.sourceSpool.has(descriptor.attemptId) ||
+              this.transfers.has(descriptor.attemptId) ||
+              this.sources.has(descriptor.attemptId)
+            : !this.options.sourceInventory || !this.options.prepareSource
+        )
           throw new Error("Verified source preparation is unavailable");
         const { attemptId } = descriptor;
         const { descriptorDigest } = message;
@@ -579,6 +621,37 @@ export class ResidentReviewAgent {
           this.sendPreparationFailure(socket, attemptId, descriptorDigest);
           return;
         }
+        if (direct && prepareDirect) {
+          if (run.executionAdmitted || admitted.attempt.state !== "preparing") {
+            this.sendPreparationFailure(socket, attemptId, descriptorDigest);
+            return;
+          }
+          try {
+            if (!run.directReady)
+              await this.runPreparation(
+                run,
+                admitted.attempt,
+                (signal) =>
+                  prepareDirect(descriptor, signal, () => {
+                    if (!signal.aborted && !run.executionAdmitted) run.directProgressAt = this.now();
+                  }),
+                () =>
+                  this.recordPreparationFailure(attemptId, descriptorDigest, {
+                    stage: "source_import",
+                    category: "operation_failed",
+                  }),
+              );
+            this.checkAuthorization(run, descriptor);
+            run.directReady = true;
+          } catch {
+            this.failPreparation(run, attemptId, descriptorDigest);
+            this.sendPreparationFailure(socket, attemptId, descriptorDigest);
+            return;
+          }
+          this.send(socket, { version: 1, type: "direct_ready", attemptId, descriptorDigest });
+          return;
+        }
+        if (!inventory) throw new Error("Missing source inventory");
         const source = this.sources.get(attemptId);
         try {
           if (!run.inventory && !source)
@@ -593,7 +666,7 @@ export class ResidentReviewAgent {
                 });
               },
             );
-          this.checkAuthorization(run);
+          this.checkAuthorization(run, descriptor);
         } catch {
           this.failPreparation(run, attemptId, descriptorDigest);
           this.sendPreparationFailure(socket, attemptId, descriptorDigest);
@@ -613,6 +686,7 @@ export class ResidentReviewAgent {
         if (this.reclaimingSources.has(message.attemptId)) throw new Error("Source cleanup is in progress");
         const run = this.running.get(message.attemptId);
         const attempt = this.journal.get(message.attemptId);
+        if (attempt?.descriptor.sourceIdentity) throw new Error("Direct source rejects bundle transfer");
         const inCustody =
           run?.executionAdmitted ||
           run?.abort.signal.aborted ||
@@ -791,6 +865,7 @@ export class ResidentReviewAgent {
         this.send(socket, { ...message, type: "source_ack", sha256: transfer.sha256 });
         return;
       }
+      case "direct_start":
       case "start": {
         const descriptor = message.descriptor;
         const previous = this.journal.get(descriptor.attemptId);
@@ -820,9 +895,13 @@ export class ResidentReviewAgent {
         }
         const source = this.sources.get(descriptor.attemptId);
         if (
-          !source ||
+          (message.type === "direct_start"
+            ? !previous ||
+              !preparation?.directReady ||
+              !this.options.capabilities.includes("direct-source-v1") ||
+              !!source
+            : source?.descriptorDigest !== message.descriptorDigest) ||
           this.reclaimingSources.has(descriptor.attemptId) ||
-          source.descriptorDigest !== message.descriptorDigest ||
           descriptor.environmentId !== this.options.environmentId ||
           descriptor.agentIncarnation !== this.options.agentIncarnation ||
           descriptor.policyDigest !== this.options.policyDigest ||
@@ -835,7 +914,7 @@ export class ResidentReviewAgent {
         if (!previous) this.journal.prepare(descriptor, this.options.laneLimit, this.options.agentId);
         this.running.set(descriptor.attemptId, run);
         try {
-          this.checkAuthorization(run);
+          this.checkAuthorization(run, descriptor);
         } catch {
           this.failPreparation(run, descriptor.attemptId, message.descriptorDigest);
           this.sendPreparationFailure(socket, descriptor.attemptId, message.descriptorDigest);
@@ -851,7 +930,7 @@ export class ResidentReviewAgent {
               () => {
                 run.abort.signal.throwIfAborted();
                 admittedAt = this.now();
-                if (admittedAt >= Math.min(run.authorizedUntil, preparationDeadline))
+                if (admittedAt >= Math.min(this.authorityEnd(run, descriptor), preparationDeadline))
                   throw new ExecutionAuthorizationExpired("Execution authorization expired");
                 return this.projectedWall(admittedAt);
               },
@@ -874,9 +953,11 @@ export class ResidentReviewAgent {
         // This ACK records execution admission, not the start of a model child.
         // Git heartbeats during preparation must never substitute for it.
         run.executionAdmitted = true;
+        delete run.directProgressAt;
+        run.directGrantOrigins.clear();
         this.running.set(descriptor.attemptId, run);
         const checkLaunch = () => {
-          const now = this.checkAuthorization(run);
+          const now = this.checkAuthorization(run, descriptor);
           if (now >= preparationDeadline) throw new ExecutionAuthorizationExpired("Execution authorization expired");
           return now;
         };
@@ -922,7 +1003,7 @@ export class ResidentReviewAgent {
             try {
               return await this.options.execute({
                 descriptor,
-                bundlePath: source.path,
+                ...(source ? { bundlePath: source.path } : {}),
                 signal: run.abort.signal,
                 retainResult,
                 retainOperatorStopped: (proof) => {
@@ -1000,13 +1081,29 @@ export class ResidentReviewAgent {
         // An exact renewal may have crossed cancellation on another lane or
         // attachment. Ignore it without reopening admission or dropping the socket.
         if (!run || run.abort.signal.aborted || (attempt.state !== "running" && attempt.state !== "preparing")) return;
+        // Resolve the original sample first. The current and proposed lease
+        // must both be live at the same final monotonic instant.
+        const origin =
+          message.supervisorSequence === undefined ? undefined : run.directGrantOrigins.get(message.supervisorSequence);
+        let now: number;
         try {
-          this.checkAuthorization(run);
+          now = this.checkAuthorization(run, attempt.descriptor);
         } catch {
           this.failPreparation(run, message.attemptId, message.descriptorDigest);
           return;
         }
-        run.authorizedUntil = this.now() + message.authorizationMs;
+        if (attempt.descriptor.sourceIdentity) {
+          if (origin === undefined || message.supervisorSequence === undefined) return;
+          const until = origin + message.authorizationMs;
+          if (until <= now) {
+            run.directGrantOrigins.delete(message.supervisorSequence);
+            return;
+          }
+          for (const sequence of run.directGrantOrigins.keys()) {
+            if (sequence <= message.supervisorSequence) run.directGrantOrigins.delete(sequence);
+          }
+          run.authorizedUntil = Math.max(run.authorizedUntil, until);
+        } else run.authorizedUntil = now + message.authorizationMs;
         return;
       }
       case "cancel_unknown":
@@ -1284,6 +1381,7 @@ export class ResidentReviewAgent {
     if (
       attempt.state !== "drained" ||
       (attempt.resultDigest !== null && !attempt.resultAcknowledged) ||
+      attempt.descriptor.sourceIdentity !== undefined ||
       !this.sourceSpool.has(attemptId) ||
       this.reclaimingSources.has(attemptId)
     )
@@ -1323,16 +1421,18 @@ export class ResidentReviewAgent {
     for (const [attemptId, run] of this.running) {
       const attempt = this.journal.get(attemptId)!;
       if (attempt.state === "drained") continue;
-      const remaining = Math.max(0, Math.ceil(run.authorizedUntil - this.now()));
+      const remaining = Math.max(0, Math.ceil(this.authorityEnd(run, attempt.descriptor) - this.now()));
       if (!run.abort.signal.aborted && (remaining === 0 || this.now() >= run.deadline)) {
         this.journal.cancel(attemptId, attempt.descriptorDigest);
         run.abort.abort(new ExecutionAuthorizationExpired("Execution authorization expired"));
       }
       this.settlePreparation(attemptId, run);
+      if (run.abort.signal.aborted || (attempt.state !== "preparing" && attempt.state !== "running")) continue;
+      const directPreparation = attempt.descriptor.sourceIdentity && attempt.state === "preparing";
       if (
-        !run.abort.signal.aborted &&
-        (attempt.state === "preparing" || attempt.state === "running") &&
-        this.options.supervisorAlive?.(attemptId, attempt.descriptorDigest, this.options.agentIncarnation) === true
+        directPreparation
+          ? run.directProgressAt !== undefined
+          : this.options.supervisorAlive?.(attemptId, attempt.descriptorDigest, this.options.agentIncarnation) === true
       ) {
         const heartbeat: Extract<ReviewAgentMessage, { type: "heartbeat" }> = {
           version: 1,
@@ -1343,7 +1443,14 @@ export class ResidentReviewAgent {
           supervisorSequence: ++run.sequence,
           authorizationRemainingMs: remaining,
         };
+        const sampledAt = directPreparation ? run.directProgressAt! : this.now();
         this.journal.heartbeat(heartbeat);
+        if (attempt.descriptor.sourceIdentity) {
+          run.directGrantOrigins.set(heartbeat.supervisorSequence, sampledAt);
+          if (run.directGrantOrigins.size > 300)
+            run.directGrantOrigins.delete(run.directGrantOrigins.keys().next().value!);
+          delete run.directProgressAt;
+        }
         this.broadcast(heartbeat);
       }
     }

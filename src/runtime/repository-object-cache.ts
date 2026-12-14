@@ -8,6 +8,7 @@ import {
   linkReviewObjectFiles,
   type ReviewObjectGraph,
   runReviewObjectGit,
+  validateReviewObjectId,
   validateReviewTransferId,
   verifyReviewObjectGraph,
 } from "./review-object-transfer.js";
@@ -216,7 +217,8 @@ export async function discardRepositoryCache(input: {
   const { cache, lock } = await cachePaths(input);
   const release = await lockCache(lock, lockTimeoutMs, input.signal);
   try {
-    if (!(await hasRepositoryEvidencePins(cache))) await rm(cache, { recursive: true, force: true });
+    if (!(await hasRepositoryEvidencePins(input.workspaceRoot, cache)))
+      await rm(cache, { recursive: true, force: true });
   } finally {
     release();
   }
@@ -257,7 +259,7 @@ export async function evictInactiveRepositoryCaches(
         if (release === undefined) continue;
         try {
           // A review may have used it between the first look and the lock.
-          if (!(await inactive(lock)) || (await hasRepositoryEvidencePins(cache))) continue;
+          if (!(await inactive(lock)) || (await hasRepositoryEvidencePins(workspaceRoot, cache))) continue;
           await rm(cache, { recursive: true, force: true });
           evicted += 1;
         } finally {
@@ -272,14 +274,27 @@ const evidencePinsDirectoryName = "parang-evidence-pins";
 const cacheGenerationName = "parang-cache-generation";
 export const repositoryEvidenceDirectoryName = ".review-evidence";
 
-/** Called only while holding the same lock used by fetch, discard and eviction. */
-async function hasRepositoryEvidencePins(cache: string): Promise<boolean> {
+/**
+ * Called only while holding the same lock used by fetch, discard and eviction.
+ * A pin is always written after its evidence directory exists, so a pin
+ * without that directory is left over from a rollback that could not get this lock.
+ */
+async function hasRepositoryEvidencePins(workspaceRoot: string, cache: string): Promise<boolean> {
   try {
     const directory = join(cache, evidencePinsDirectoryName);
     const metadata = await lstat(directory);
     // Unknown entries fail closed: never delete a generation with possible custody.
     if (!metadata.isDirectory() || metadata.isSymbolicLink()) return true;
-    return (await readdir(directory)).length > 0;
+    for (const attemptId of await readdir(directory)) {
+      const evidence = await lstat(join(workspaceRoot, repositoryEvidenceDirectoryName, attemptId)).catch(
+        (error: unknown) => {
+          if (isMissing(error)) return undefined;
+          throw error;
+        },
+      );
+      if (evidence !== undefined) return true;
+    }
+    return false;
   } catch (error) {
     // A cache replaced by a regular file cannot contain an active pin.
     if (isMissing(error) || (error instanceof Error && "code" in error && error.code === "ENOTDIR")) return false;
@@ -304,7 +319,7 @@ interface RepositoryEvidenceLocation {
 
 /**
  * Retain an immutable bare snapshot under controller custody. Both attempt refs
- * and the independent hard-linked repository survive gc; the snapshot also
+ * and the hard-linked object files survive gc; the snapshot also
  * survives loss of the entire cache. Fetch first, then retain before dispatch.
  */
 export async function retainRepositoryEvidence(
@@ -316,9 +331,16 @@ export async function retainRepositoryEvidence(
     },
 ): Promise<RetainedRepositoryEvidence> {
   validateReviewTransferId(input.attemptId);
+  validateReviewObjectId(input.headSha);
+  validateReviewObjectId(input.baseSha);
+  if (input.headSha.length !== input.baseSha.length) throw new TypeError("Mixed Git object formats are forbidden");
   const { cache, lock } = await cachePaths(input);
   preparationStage(input, "retain_lock_wait");
-  const release = await lockCache(lock, preparationLockTimeout(input), input.signal);
+  let release: ((unresolvedDrain?: boolean) => void) | undefined = await lockCache(
+    lock,
+    preparationLockTimeout(input),
+    input.signal,
+  );
   const runGit = (gitDir: string, args: readonly string[], signal?: AbortSignal): Promise<string> =>
     input.git === undefined ? runReviewObjectGit(gitDir, ...args) : input.git(gitDir, args, signal);
   const git: RepositoryCacheGit = async (gitDir, ...args) => {
@@ -328,15 +350,14 @@ export async function retainRepositoryEvidence(
     return output;
   };
   let staging: string | undefined;
+  let generationId: string | undefined;
   let pinned = false;
   let unresolvedDrain = false;
   try {
     preparationStage(input, "retain_lock_acquired");
     if (!(await isMarkedCache(cache))) throw new Error("Repository cache has no parang marker");
     preparationStage(input, "verify_pin");
-    const graph = await verifyReviewObjectGraph({ ...input, gitDir: cache, git });
     const generationPath = join(cache, cacheGenerationName);
-    let generationId: string;
     try {
       generationId = (await readFile(generationPath, "utf8")).trim();
     } catch (error) {
@@ -353,24 +374,29 @@ export async function retainRepositoryEvidence(
     assertPreparationCurrent(input);
     await mkdir(gitDir, { mode: 0o700 });
     staging = gitDir;
-    const pins = await ensureReviewObjectRoot(join(cache, evidencePinsDirectoryName));
-    const pin = join(pins, input.attemptId);
-    await writeFile(pin, `${generationId}\n`, { flag: "wx", mode: 0o600 });
-    pinned = true;
-    await git(cache, "update-ref", `refs/parang/attempts/${input.attemptId}/head`, graph.headSha);
-    await git(cache, "update-ref", `refs/parang/attempts/${input.attemptId}/base`, graph.baseSha);
     await git(
       gitDir,
       "init",
       "--bare",
       "--quiet",
-      `--object-format=${graph.headSha.length === 64 ? "sha256" : "sha1"}`,
+      `--object-format=${input.headSha.length === 64 ? "sha256" : "sha1"}`,
       gitDir,
     );
+    // Validate cache isolation before modifying refs. The lock prevents GC while linking.
     await linkReviewObjectFiles(cache, gitDir, git, input.signal);
-    await git(gitDir, "update-ref", "refs/parang/head", graph.headSha);
-    await git(gitDir, "update-ref", "refs/parang/base", graph.baseSha);
-    await verifyReviewObjectGraph({ ...input, gitDir, git });
+    const pins = await ensureReviewObjectRoot(join(cache, evidencePinsDirectoryName));
+    const pin = join(pins, input.attemptId);
+    await writeFile(pin, `${generationId}\n`, { flag: "wx", mode: 0o600 });
+    pinned = true;
+    await git(cache, "update-ref", `refs/parang/attempts/${input.attemptId}/head`, input.headSha);
+    await git(cache, "update-ref", `refs/parang/attempts/${input.attemptId}/base`, input.baseSha);
+    await git(gitDir, "update-ref", "refs/parang/head", input.headSha);
+    await git(gitDir, "update-ref", "refs/parang/base", input.baseSha);
+    // The pinned cache generation and the linked snapshot are now stable.
+    // Full graph verification must not hold up another cache preparation.
+    release();
+    release = undefined;
+    const graph = await verifyReviewObjectGraph({ ...input, gitDir, git });
     assertPreparationCurrent(input);
     const evidence = { attemptId: input.attemptId, generationId, gitDir, graph };
     await writeFile(
@@ -388,20 +414,31 @@ export async function retainRepositoryEvidence(
     unresolvedDrain = isReviewObjectDrainUnresolved(error);
     if (unresolvedDrain) throw error;
     try {
-      // Roll back under the lock, after the cancelled command has drained.
-      if (pinned) {
-        await runGit(cache, ["update-ref", "-d", `refs/parang/attempts/${input.attemptId}/head`]);
-        await runGit(cache, ["update-ref", "-d", `refs/parang/attempts/${input.attemptId}/base`]);
-        await rm(join(cache, evidencePinsDirectoryName, input.attemptId));
-      }
       if (staging !== undefined) await rm(staging, { recursive: true, force: true });
+      // Roll back only our generation, under the lock and after the command
+      // has drained. The cache may have been replaced while verification ran.
+      // A busy cache is not waited for: our pin no longer holds it without the
+      // directory removed above, and our refs go when the cache does.
+      if (pinned && release === undefined) release = await lockCache(lock, 0).catch(() => undefined);
+      if (pinned && release !== undefined) {
+        const currentGeneration = await readFile(join(cache, cacheGenerationName), "utf8").catch((failure: unknown) => {
+          if (isMissing(failure) || (failure instanceof Error && "code" in failure && failure.code === "ENOTDIR"))
+            return undefined;
+          throw failure;
+        });
+        if (currentGeneration?.trim() === generationId) {
+          await runGit(cache, ["update-ref", "-d", `refs/parang/attempts/${input.attemptId}/head`]);
+          await runGit(cache, ["update-ref", "-d", `refs/parang/attempts/${input.attemptId}/base`]);
+          await rm(join(cache, evidencePinsDirectoryName, input.attemptId), { force: true });
+        }
+      }
     } catch (cleanupError) {
       unresolvedDrain = isReviewObjectDrainUnresolved(cleanupError);
       throw cleanupError;
     }
     throw error;
   } finally {
-    release(unresolvedDrain);
+    release?.(unresolvedDrain);
   }
 }
 
@@ -559,7 +596,7 @@ export async function populateFromRepositoryCache(
           return false;
         },
       ));
-    if (!intact && !(await hasRepositoryEvidencePins(cache))) {
+    if (!intact && !(await hasRepositoryEvidencePins(input.workspaceRoot, cache))) {
       assertPreparationCurrent(input);
       await rm(cache, { recursive: true, force: true }).catch(() => undefined);
     }

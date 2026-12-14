@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { constants } from "node:fs";
 import { copyFile, link, lstat, mkdir, readdir, realpath, rename, rm } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 
@@ -163,12 +164,13 @@ export async function verifyReviewObjectGraph(input: {
   return { headSha: input.headSha, baseSha: input.baseSha, mergeBaseSha };
 }
 
-/** Copy immutable objects, never config, refs, alternates, or a mutable checkout. */
+/** Take immutable objects, never config, refs, alternates, or a mutable checkout. */
 export async function linkReviewObjectFiles(
   sourceGitDir: string,
   targetGitDir: string,
   git: ReviewObjectGit = runReviewObjectGit,
   signal?: AbortSignal,
+  mode: "link" | "copy" = "link",
 ): Promise<void> {
   await assertIsolatedReviewObjectRepository(sourceGitDir, git, signal);
   for (const entry of await readdir(join(sourceGitDir, "objects"), { withFileTypes: true })) {
@@ -186,7 +188,15 @@ export async function linkReviewObjectFiles(
           : /^(?:[a-f0-9]{38}|[a-f0-9]{62})$/.test(file.name))
       )
         continue;
-      await link(join(source, file.name), join(target, file.name));
+      // A worker's attempt copy is later linked into the review checkout, so it
+      // must not share inodes with the cache that seeds other attempts.
+      if (mode === "copy")
+        await copyFile(
+          join(source, file.name),
+          join(target, file.name),
+          constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE,
+        );
+      else await link(join(source, file.name), join(target, file.name));
     }
   }
 }

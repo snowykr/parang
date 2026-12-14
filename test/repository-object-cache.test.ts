@@ -199,6 +199,211 @@ test("bare-only dispatch fetches and retains verified evidence without a control
   }
 });
 
+test("snapshot verification does not block another retention or cache gc and takes no second copy of the objects", async () => {
+  const f = await fixture();
+  const verifying = Promise.withResolvers<void>();
+  const continueVerification = Promise.withResolvers<void>();
+  let first: ReturnType<typeof retainRepositoryEvidence> | undefined;
+  try {
+    await checkout(f, localRunner(f), 1, "warm-concurrent-retain");
+    const location = {
+      workspaceRoot: f.workspace,
+      host: "github.com",
+      repository: { owner: "acme", name: "widget" },
+      headSha: f.heads[0],
+      baseSha: f.base,
+    };
+    first = retainRepositoryEvidence({
+      ...location,
+      attemptId: "verify-blocked",
+      git: async (gitDir, args) => {
+        if (args[0] === "fsck") {
+          expect(gitDir).not.toBe(f.cache);
+          verifying.resolve();
+          await continueVerification.promise;
+        }
+        return runReviewObjectGit(gitDir, ...args);
+      },
+    });
+    await Promise.race([
+      verifying.promise,
+      first.then(() => {
+        throw new Error("verification did not block");
+      }),
+    ]);
+    const second = await retainRepositoryEvidence({
+      ...location,
+      attemptId: "verify-second",
+      signal: AbortSignal.timeout(5_000),
+    });
+    // Many attempts of a large repository must not each store its objects again.
+    const retained = (await readdir(join(second.gitDir, "objects"), { recursive: true })).filter((name) =>
+      /(?:^[a-f0-9]{2}\/[a-f0-9]+|\.(?:pack|idx|rev))$/.test(name),
+    );
+    expect(retained.length).toBeGreaterThan(0);
+    for (const name of retained)
+      expect((await lstat(join(second.gitDir, "objects", name))).ino).toBe(
+        (await lstat(join(f.cache, "objects", name))).ino,
+      );
+    await checkout(f, localRunner(f), 2, "concurrent-gc", { packLimit: 0 });
+    await discardRepositoryCache(location);
+    await lstat(f.cache);
+    continueVerification.resolve();
+    const evidence = await first;
+    // The cache was repacked meanwhile; the snapshot keeps the files it was linked to.
+    await verifyReviewObjectGraph({ gitDir: evidence.gitDir, headSha: f.heads[0], baseSha: f.base });
+    await releaseRepositoryEvidence({ ...location, attemptId: "verify-blocked", generationId: evidence.generationId });
+    await releaseRepositoryEvidence({ ...location, attemptId: "verify-second", generationId: second.generationId });
+  } finally {
+    continueVerification.resolve();
+    await first?.catch(() => {});
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test("cancelled snapshot verification drains before removing its unpublished snapshot and pin", async () => {
+  const f = await fixture();
+  const aborter = new AbortController();
+  const verifying = Promise.withResolvers<void>();
+  const drain = Promise.withResolvers<void>();
+  let pending: ReturnType<typeof retainRepositoryEvidence> | undefined;
+  try {
+    await checkout(f, localRunner(f), 1, "warm-cancel-verification");
+    const location = {
+      workspaceRoot: f.workspace,
+      host: "github.com",
+      repository: { owner: "acme", name: "widget" },
+      attemptId: "cancel-verification",
+      headSha: f.heads[0],
+      baseSha: f.base,
+    };
+    pending = retainRepositoryEvidence({
+      ...location,
+      signal: aborter.signal,
+      git: async (gitDir, args) => {
+        if (args[0] === "fsck") {
+          verifying.resolve();
+          await drain.promise;
+        }
+        return runReviewObjectGit(gitDir, ...args);
+      },
+    });
+    await Promise.race([
+      verifying.promise,
+      pending.then(() => {
+        throw new Error("verification did not block");
+      }),
+    ]);
+    aborter.abort(new Error("cancel verification"));
+    const evidenceDir = join(f.workspace, ".review-evidence", location.attemptId);
+    await lstat(evidenceDir);
+    await lstat(join(f.cache, "parang-evidence-pins", location.attemptId));
+    await expect(access(join(evidenceDir, "parang-evidence.json"))).rejects.toThrow();
+    const unlock = await acquireNativeFileLock(join(f.cache, "..", "widget.lock"), 0);
+    unlock();
+    drain.resolve();
+    await expect(pending).rejects.toThrow("cancel verification");
+    await expect(access(evidenceDir)).rejects.toThrow();
+    await expect(access(join(f.cache, "parang-evidence-pins", location.attemptId))).rejects.toThrow();
+  } finally {
+    aborter.abort();
+    drain.resolve();
+    await pending?.catch(() => {});
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test("a rollback that finds the cache busy does not wait, keeps no snapshot and leaves no pin in force", async () => {
+  const f = await fixture();
+  let unlock: (() => void) | undefined;
+  try {
+    await checkout(f, localRunner(f), 1, "warm-busy-rollback");
+    const location = {
+      workspaceRoot: f.workspace,
+      host: "github.com",
+      repository: { owner: "acme", name: "widget" },
+      attemptId: "busy-rollback",
+    };
+    const evidenceDir = join(f.workspace, ".review-evidence", location.attemptId);
+    const pin = join(f.cache, "parang-evidence-pins", location.attemptId);
+    await expect(
+      retainRepositoryEvidence({
+        ...location,
+        headSha: f.heads[0],
+        baseSha: f.base,
+        git: async (gitDir, args) => {
+          if (args[0] !== "fsck") return runReviewObjectGit(gitDir, ...args);
+          // Another attempt takes the cache and keeps it through the whole rollback.
+          unlock = await acquireNativeFileLock(join(f.cache, "..", "widget.lock"), 0);
+          await lstat(pin);
+          throw new Error("invalid graph");
+        },
+      }),
+    ).rejects.toThrow("invalid graph");
+    await expect(lstat(evidenceDir)).rejects.toThrow();
+    await lstat(pin);
+    unlock?.();
+    unlock = undefined;
+    await discardRepositoryCache(location);
+    await expect(lstat(f.cache)).rejects.toThrow();
+  } finally {
+    unlock?.();
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test("failed snapshot verification does not publish evidence or remove a replacement generation pin", async () => {
+  const f = await fixture();
+  const verifying = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  let pending: ReturnType<typeof retainRepositoryEvidence> | undefined;
+  try {
+    await checkout(f, localRunner(f), 1, "warm-replacement");
+    const location = {
+      workspaceRoot: f.workspace,
+      host: "github.com",
+      repository: { owner: "acme", name: "widget" },
+      attemptId: "replacement-attempt",
+      headSha: f.heads[0],
+      baseSha: f.base,
+    };
+    pending = retainRepositoryEvidence({
+      ...location,
+      git: async (gitDir, args) => {
+        if (args[0] === "fsck") {
+          expect(gitDir).not.toBe(f.cache);
+          verifying.resolve();
+          await resume.promise;
+          throw new Error("invalid graph");
+        }
+        return runReviewObjectGit(gitDir, ...args);
+      },
+    });
+    await Promise.race([
+      verifying.promise,
+      pending.then(() => {
+        throw new Error("verification did not block");
+      }),
+    ]);
+    const evidenceDir = join(f.workspace, ".review-evidence", location.attemptId);
+    await expect(access(join(evidenceDir, "parang-evidence.json"))).rejects.toThrow();
+    await rm(f.cache, { recursive: true });
+    await checkout(f, localRunner(f), 1, "replacement-cache");
+    await writeFile(join(f.cache, "parang-cache-generation"), "replacement-generation\n");
+    const pins = join(f.cache, "parang-evidence-pins");
+    await mkdir(pins, { recursive: true });
+    await writeFile(join(pins, location.attemptId), "replacement-generation\n");
+    resume.resolve();
+    await expect(pending).rejects.toThrow("invalid graph");
+    expect(await readFile(join(pins, location.attemptId), "utf8")).toBe("replacement-generation\n");
+    await expect(access(evidenceDir)).rejects.toThrow();
+  } finally {
+    resume.resolve();
+    await pending?.catch(() => {});
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
 test("cancelling retention holds the cache lock until its writer drains and rolls back the pin", async () => {
   const f = await fixture();
   const aborter = new AbortController();

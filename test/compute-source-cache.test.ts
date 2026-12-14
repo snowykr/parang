@@ -7,11 +7,16 @@ import {
   acceptComputeSourceBundle,
   ComputeSourceColdRequiredError,
   createComputeSourceBundle,
+  prepareDirectComputeSource,
   readComputeSourceInventory,
   recoverComputeSourceCache,
 } from "../src/runtime/compute-source-cache.js";
-import { UndrainedCommandError } from "../src/runtime/native-child-process.js";
-import { runReviewObjectGit, verifyReviewObjectGraph } from "../src/runtime/review-object-transfer.js";
+import { acquireNativeFileLock, UndrainedCommandError } from "../src/runtime/native-child-process.js";
+import {
+  linkReviewObjectFiles,
+  runReviewObjectGit,
+  verifyReviewObjectGraph,
+} from "../src/runtime/review-object-transfer.js";
 
 async function git(cwd: string, ...args: string[]): Promise<string> {
   const child = Bun.spawn(["git", ...args], {
@@ -83,6 +88,359 @@ async function warm(f: Fixture) {
 async function cacheDirectories(root: string) {
   return (await readdir(root)).filter((entry) => /^[a-f0-9]{64}\.git$/.test(entry));
 }
+
+function directInput(f: Fixture, attemptId: string) {
+  return {
+    cacheRoot: f.cacheRoot,
+    evidenceRoot: f.evidenceRoot,
+    attemptId,
+    approvedHost: "github.com",
+    identity: {
+      host: "github.com",
+      owner: "owner",
+      name: "repo",
+      repositoryNodeId: "node_1",
+      pullRequestNumber: 1,
+      headSha: f.headSha,
+      baseSha: f.baseSha,
+    },
+    git: runReviewObjectGit,
+    signal: new AbortController().signal,
+    fetch: async (target: string) => {
+      await linkReviewObjectFiles(f.gitDir, target, runReviewObjectGit, undefined, "copy");
+      await runReviewObjectGit(target, "update-ref", "refs/parang/head", f.headSha);
+      await runReviewObjectGit(target, "update-ref", "refs/parang/base", f.baseSha);
+    },
+  };
+}
+
+test("direct source reuses copied objects, reserves attempts, and survives cache eviction", async () => {
+  const f = await fixture();
+  try {
+    const first = await prepareDirectComputeSource(directInput(f, "direct-first"));
+    const cache = join(f.cacheRoot, (await cacheDirectories(f.cacheRoot))[0]!);
+    await runReviewObjectGit(cache, "config", "test.cacheOnly", "secret-marker");
+    await runReviewObjectGit(cache, "update-ref", "refs/cache-only", f.headSha);
+    let seeded = false;
+    const second = await prepareDirectComputeSource({
+      ...directInput(f, "direct-second"),
+      fetch: async (target) => {
+        await runReviewObjectGit(target, "cat-file", "-e", `${f.headSha}^{commit}`);
+        expect(await runReviewObjectGit(target, "rev-parse", "refs/parang/cache/head")).toBe(f.headSha);
+        expect(await runReviewObjectGit(target, "for-each-ref", "--format=%(refname)", "refs/cache-only")).toBe("");
+        expect(await runReviewObjectGit(target, "config", "--local", "--list")).not.toContain("test.cacheonly");
+        seeded = true;
+      },
+    });
+    expect(seeded).toBe(true);
+    await expect(prepareDirectComputeSource(directInput(f, "direct-first"))).rejects.toThrow();
+    await runReviewObjectGit(cache, "gc", "--prune=now");
+    await rm(cache, { recursive: true });
+    expect(
+      (await verifyReviewObjectGraph({ gitDir: first.gitDir, headSha: f.headSha, baseSha: f.baseSha })).headSha,
+    ).toBe(f.headSha);
+    expect(
+      (await verifyReviewObjectGraph({ gitDir: second.gitDir, headSha: f.headSha, baseSha: f.baseSha })).headSha,
+    ).toBe(f.headSha);
+  } finally {
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test.each([
+  "reachable tree",
+  "cached tip",
+] as const)("direct recovery from missing %s cold-fetches into a clean repository", async (missingObject) => {
+  const f = await fixture();
+  try {
+    await prepareDirectComputeSource(directInput(f, "recovery-seed"));
+    const cache = join(f.cacheRoot, (await cacheDirectories(f.cacheRoot))[0]!);
+    const object =
+      missingObject === "reachable tree" ? await git(f.source, "rev-parse", `${f.headSha}^{tree}`) : f.headSha;
+    await rm(join(cache, "objects", object.slice(0, 2), object.slice(2)));
+    if (missingObject === "reachable tree") {
+      await runReviewObjectGit(cache, "cat-file", "-e", `${f.headSha}^{commit}`);
+      await runReviewObjectGit(cache, "cat-file", "-e", `${f.baseSha}^{commit}`);
+    }
+    let coldFetches = 0;
+    const input = directInput(f, "recovery-attempt");
+    const result = await prepareDirectComputeSource({
+      ...input,
+      fetch: async (target) => {
+        let hasTips = true;
+        try {
+          await runReviewObjectGit(target, "cat-file", "-e", `${f.headSha}^{commit}`);
+          await runReviewObjectGit(target, "cat-file", "-e", `${f.baseSha}^{commit}`);
+        } catch {
+          hasTips = false;
+        }
+        if (hasTips) return;
+        const objects = await readdir(join(target, "objects"));
+        expect(objects.filter((entry) => /^[a-f0-9]{2}$/.test(entry))).toEqual([]);
+        expect(await readdir(join(target, "objects", "pack"))).toEqual([]);
+        coldFetches += 1;
+        await input.fetch(target);
+      },
+    });
+    expect(coldFetches).toBe(1);
+    expect(
+      (await verifyReviewObjectGraph({ gitDir: result.gitDir, headSha: f.headSha, baseSha: f.baseSha })).headSha,
+    ).toBe(f.headSha);
+  } finally {
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test.each([
+  "overlapping guard",
+  "ordinary staging failure",
+] as const)("direct recovery preserves verified source after %s", async (failure) => {
+  const f = await fixture();
+  try {
+    const input = directInput(f, "refresh-attempt");
+    const guard = join(f.cacheRoot, "parang-source-cache-active");
+    let injected = false;
+    const result = await prepareDirectComputeSource({
+      ...input,
+      fetch: async (target) => {
+        await input.fetch(target);
+        if (failure === "overlapping guard") {
+          await writeFile(guard, "overlapping custody\n", { flag: "wx" });
+          injected = true;
+        }
+      },
+      git: async (gitDir, ...args) => {
+        if (failure === "ordinary staging failure" && gitDir.includes("/.incoming-") && args[0] === "init") {
+          injected = true;
+          throw new Error("injected drained staging failure");
+        }
+        return runReviewObjectGit(gitDir, ...args);
+      },
+    });
+    expect(injected).toBe(true);
+    expect(
+      (await verifyReviewObjectGraph({ gitDir: result.gitDir, headSha: f.headSha, baseSha: f.baseSha })).headSha,
+    ).toBe(f.headSha);
+    if (failure === "overlapping guard") expect(await readFile(guard, "utf8")).toBe("overlapping custody\n");
+  } finally {
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test("direct recovery stops Git operations when abort occurs during the first cat-file", async () => {
+  const f = await fixture();
+  const controller = new AbortController();
+  let entered!: () => void;
+  let release!: () => void;
+  const started = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  const blocked = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const afterAbort: string[] = [];
+  const input = directInput(f, "abort-at-cat-file");
+  const pending = prepareDirectComputeSource({
+    ...input,
+    signal: controller.signal,
+    git: async (gitDir, ...args) => {
+      if (controller.signal.aborted) afterAbort.push(args[0]!);
+      if (args[0] === "cat-file") {
+        const output = await runReviewObjectGit(gitDir, ...args);
+        entered();
+        await blocked;
+        return output;
+      }
+      return runReviewObjectGit(gitDir, ...args);
+    },
+  });
+  const settled = pending.then(
+    () => undefined,
+    (error: unknown) => error,
+  );
+  try {
+    const reachedCatFile = await Promise.race([started.then(() => true), settled.then(() => false)]);
+    expect(reachedCatFile).toBe(true);
+    controller.abort();
+    release();
+    expect(await settled).toBe(controller.signal.reason);
+    expect(afterAbort).toEqual([]);
+    expect(await readdir(f.evidenceRoot)).toEqual([]);
+  } finally {
+    release();
+    await settled;
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test.each([
+  true,
+  false,
+])("direct recovery retries a failed warm fetch only for a corrupt seed: corrupt=%s", async (corrupt) => {
+  const f = await fixture();
+  try {
+    await prepareDirectComputeSource(directInput(f, "seed"));
+    if (corrupt) {
+      const cache = join(f.cacheRoot, (await cacheDirectories(f.cacheRoot))[0]!);
+      const tree = await git(f.source, "rev-parse", `${f.headSha}^{tree}`);
+      await rm(join(cache, "objects", tree.slice(0, 2), tree.slice(2)));
+    }
+    const input = directInput(f, "warm");
+    let attempts = 0;
+    const failed = new Error("fetch failed");
+    const result = prepareDirectComputeSource({
+      ...input,
+      fetch: async (target) => {
+        if (++attempts === 1) {
+          expect(await runReviewObjectGit(target, "rev-parse", "refs/parang/cache/head")).toBe(f.headSha);
+          throw failed;
+        }
+        await input.fetch(target);
+      },
+    });
+    if (corrupt) expect((await result).graph.headSha).toBe(f.headSha);
+    else await expect(result).rejects.toBe(failed);
+    expect(attempts).toBe(corrupt ? 2 : 1);
+  } finally {
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test("direct source rejects missing reachable objects and cancelled fetches", async () => {
+  const f = await fixture();
+  try {
+    const tree = await git(f.source, "rev-parse", `${f.headSha}^{tree}`);
+    const input = directInput(f, "broken");
+    await expect(
+      prepareDirectComputeSource({
+        ...input,
+        fetch: async (target) => {
+          await input.fetch(target);
+          await rm(join(target, "objects", tree.slice(0, 2), tree.slice(2)));
+        },
+      }),
+    ).rejects.toThrow();
+    const controller = new AbortController();
+    await expect(
+      prepareDirectComputeSource({
+        ...directInput(f, "cancelled"),
+        signal: controller.signal,
+        fetch: async () => {
+          controller.abort();
+        },
+      }),
+    ).rejects.toThrow();
+    expect(await readdir(f.evidenceRoot)).toEqual([]);
+  } finally {
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test("stalled and undrained fetch custody is isolated from overlapping attempts", async () => {
+  const f = await fixture();
+  let unblock!: () => void;
+  let entered!: () => void;
+  const started = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  const blocked = new Promise<void>((resolve) => {
+    unblock = resolve;
+  });
+  const pending = prepareDirectComputeSource({
+    ...directInput(f, "undrained"),
+    fetch: async () => {
+      entered();
+      await blocked;
+      throw new UndrainedCommandError();
+    },
+  });
+  const settled = pending.then(
+    () => undefined,
+    (error: unknown) => error,
+  );
+  try {
+    await started;
+    const same = await prepareDirectComputeSource(directInput(f, "same-repo"));
+    const otherInput = directInput(f, "other-repo");
+    const other = await prepareDirectComputeSource({
+      ...otherInput,
+      identity: { ...otherInput.identity, repositoryNodeId: "node_2" },
+    });
+    expect(same.graph.headSha).toBe(f.headSha);
+    expect(other.graph.headSha).toBe(f.headSha);
+    expect(await cacheDirectories(f.cacheRoot)).toHaveLength(2);
+    await expect(prepareDirectComputeSource(directInput(f, "undrained"))).rejects.toThrow();
+  } finally {
+    unblock();
+    const error = await settled;
+    try {
+      expect(error).toBeInstanceOf(UndrainedCommandError);
+      expect(await stat(join(f.evidenceRoot, "undrained", "repository.git"))).toBeDefined();
+      expect(await recoverComputeSourceCache({ cacheRoot: f.cacheRoot, hasDrainProof: () => false })).toBe(true);
+    } finally {
+      await rm(f.root, { recursive: true, force: true });
+    }
+  }
+});
+
+test("a direct source waits out a short cache lock instead of fetching everything again", async () => {
+  const f = await fixture();
+  try {
+    await prepareDirectComputeSource(directInput(f, "warm"));
+    const release = await acquireNativeFileLock(join(f.cacheRoot, "cache.lock"), 0, { closeOnExec: true });
+    const timer = setTimeout(release, 300);
+    let seeded = false;
+    try {
+      await prepareDirectComputeSource({
+        ...directInput(f, "waiting"),
+        fetch: async (target) => {
+          seeded = (await runReviewObjectGit(target, "rev-parse", "refs/parang/cache/head")) === f.headSha;
+        },
+      });
+    } finally {
+      clearTimeout(timer);
+      release();
+    }
+    expect(seeded).toBe(true);
+  } finally {
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test("direct attempt collision preserves an existing mount directory", async () => {
+  const f = await fixture();
+  try {
+    const mount = join(f.evidenceRoot, "mounted");
+    await mkdir(mount, { recursive: true });
+    await writeFile(join(mount, "sentinel"), "preserve");
+    await expect(prepareDirectComputeSource(directInput(f, "mounted"))).rejects.toThrow();
+    expect(await readFile(join(mount, "sentinel"), "utf8")).toBe("preserve");
+  } finally {
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test("undrained cache access retains shared custody and attempt evidence", async () => {
+  const f = await fixture();
+  try {
+    await prepareDirectComputeSource(directInput(f, "seed-direct"));
+    const input = directInput(f, "cache-undrained");
+    await expect(
+      prepareDirectComputeSource({
+        ...input,
+        git: async (dir, ...args) => {
+          if (dir.startsWith(f.cacheRoot) && args[0] === "config") throw new UndrainedCommandError();
+          return runReviewObjectGit(dir, ...args);
+        },
+      }),
+    ).rejects.toBeInstanceOf(UndrainedCommandError);
+    expect(await stat(join(f.evidenceRoot, "cache-undrained"))).toBeDefined();
+    expect(await recoverComputeSourceCache({ cacheRoot: f.cacheRoot, hasDrainProof: () => false })).toBe(false);
+    expect(await recoverComputeSourceCache({ cacheRoot: f.cacheRoot, hasDrainProof: () => true })).toBe(true);
+  } finally {
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
 
 test("verified warm source negotiation transfers fewer bytes for one controlled new commit", async () => {
   const f = await fixture();

@@ -9,6 +9,7 @@ import {
   readdir,
   readFile,
   realpath,
+  rename,
   rm,
   symlink,
   truncate,
@@ -134,6 +135,7 @@ async function fixture(
       | "supervisorAlive"
       | "sourceInventory"
       | "prepareSource"
+      | "prepareDirectSource"
       | "recoverDrainProof"
       | "cancelUnknown"
       | "operatorCancelUnknown"
@@ -195,6 +197,666 @@ async function transfer(peer: Peer, d: ReviewAttemptDescriptor) {
   expect((await peer.next("source_ack")).sha256).toBe(sha256);
   return identity;
 }
+
+function directDescriptor(attemptId: string): ReviewAttemptDescriptor {
+  const d = { ...descriptor(), attemptId, jobId: `job-${attemptId}` };
+  return {
+    ...d,
+    // Direct preparation gives up the last 15 s of its authority to drain.
+    limits: { ...d.limits, authorizationMs: 25_000 },
+    sourceIdentity: {
+      host: "github.example",
+      owner: "acme",
+      name: "widgets",
+      repositoryNodeId: "R_123",
+      pullRequestNumber: 23,
+      headSha: d.headSha,
+      baseSha: d.baseSha,
+    },
+  };
+}
+
+async function directRecoveryFixture() {
+  const { acquireNativeFileLock } = await import("../src/runtime/native-child-process.js");
+  const { createAgentReviewExecutor } = await import("../src/runtime/agent-review-execution.js");
+  const f = await fixture(async () => {
+    throw new Error("unused");
+  });
+  await f.close();
+  const source = join(f.root, "source");
+  const bin = join(f.root, "bin");
+  const home = join(f.root, "home");
+  await mkdir(source);
+  await mkdir(bin);
+  await mkdir(home);
+  const git = async (...args: string[]) => {
+    const child = Bun.spawn(["/usr/bin/git", ...args], {
+      cwd: source,
+      env: { PATH: "/usr/bin:/bin", HOME: home, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, code] = await Promise.all([
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+      child.exited,
+    ]);
+    if (code !== 0) throw new Error(`fixture git failed: ${stderr}`);
+    return stdout.trim();
+  };
+  await git("init", "--quiet");
+  await git("config", "user.name", "Fixture");
+  await git("config", "user.email", "fixture@example.invalid");
+  await writeFile(join(source, "file"), "base\n");
+  await git("add", "file");
+  await git("commit", "--quiet", "-m", "base");
+  const baseSha = await git("rev-parse", "HEAD");
+  await writeFile(join(source, "file"), "head\n");
+  await git("commit", "--quiet", "-am", "head");
+  const headSha = await git("rev-parse", "HEAD");
+  const original = directDescriptor("direct-recovery");
+  const d: ReviewAttemptDescriptor = {
+    ...original,
+    headSha,
+    baseSha,
+    sourceIdentity: { ...original.sourceIdentity!, headSha, baseSha },
+  };
+  const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+  const log = join(f.root, "commands.log");
+  await writeFile(log, "");
+  const metadata = JSON.stringify({
+    number: 23,
+    state: "open",
+    head: { sha: headSha },
+    base: { sha: baseSha, ref: "main", repo: { full_name: "acme/widgets", node_id: "R_123" } },
+  });
+  await writeFile(
+    join(bin, "gh"),
+    `#!/bin/sh\nprintf 'gh\\n' >> ${quote(log)}\n[ "$*" = 'api repos/acme/widgets/pulls/23 --method GET --hostname github.example' ] || exit 1\nprintf '%s\\n' ${quote(metadata)}\n`,
+    { mode: 0o700 },
+  );
+  await writeFile(
+    join(bin, "git"),
+    `#!/bin/sh\nprintf 'git\\n' >> ${quote(log)}\ngitdir=\nfetch=\nurl=\nfor arg do\n  case "$arg" in\n    --git-dir=*) gitdir="\${arg#--git-dir=}" ;;\n    fetch) fetch=1 ;;\n    https://*) url="$arg" ;;\n  esac\ndone\nif [ -n "$fetch" ]; then\n  [ "$url" = 'https://github.example/acme/widgets.git' ] && [ -n "$gitdir" ] || exit 1\n  exec /bin/cp -R ${quote(join(source, ".git", "objects"))}/. "$gitdir/objects/"\nfi\n[ -z "$url" ] || exit 1\nexec /usr/bin/git "$@"\n`,
+    { mode: 0o700 },
+  );
+  const originalPath = process.env.PATH;
+  process.env.PATH = `${bin}:/usr/bin:/bin`;
+  cleanups.push(async () => {
+    if (originalPath === undefined) delete process.env.PATH;
+    else process.env.PATH = originalPath;
+  });
+  const lock = await acquireNativeFileLock(join(f.root, "native.lock"), 0);
+  cleanups.push(async () => {
+    lock();
+  });
+  const backendOptions = {
+    runtimeRoot: f.runtimeRoot,
+    agentId: "agent-1",
+    agentDir: join(f.root, "provider"),
+    lockFd: lock.fd,
+    approvedSourceHost: "github.example",
+    environment: { PATH: `${bin}:/usr/bin:/bin`, HOME: home },
+  };
+  let backend = createAgentReviewExecutor(backendOptions);
+  cleanups.push(async () => {
+    backend.close();
+  });
+  const reopenBackend = () => {
+    backend.close();
+    backend = createAgentReviewExecutor(backendOptions);
+    return backend;
+  };
+  const resident = await restart(f, {
+    ...backend,
+    agentIncarnation: "boot-1",
+    laneLimit: 1,
+    capabilities: ["ready", "execution-clock-v1", "direct-source-v1", "admission-fence-v1"],
+  });
+  return { f, resident, reopenBackend, d, log };
+}
+
+test.skipIf(process.platform !== "linux")(
+  "direct recovery wire drains a wrong host and admits a healthy preparation on the same socket",
+  async () => {
+    const { f, resident, d, log } = await directRecoveryFixture();
+    const wrong: ReviewAttemptDescriptor = {
+      ...d,
+      attemptId: "wrong-host",
+      jobId: "wrong-host-job",
+      pullRequestUrl: "https://other.example/acme/widgets/pull/23",
+      sourceIdentity: { ...d.sourceIdentity!, host: "other.example" },
+    };
+    const wrongId = { attemptId: wrong.attemptId, descriptorDigest: reviewAttemptDescriptorDigest(wrong) };
+    const id = { attemptId: d.attemptId, descriptorDigest: reviewAttemptDescriptorDigest(d) };
+    resident.peer.send({
+      version: 1,
+      type: "direct_prepare",
+      descriptor: wrong,
+      descriptorDigest: wrongId.descriptorDigest,
+    });
+    const deadline = performance.now() + 3000;
+    let ack = await resident.peer.next("cancel_ack");
+    while (ack.state !== "drained") {
+      if (performance.now() >= deadline) throw new Error("Wrong-host preparation did not drain");
+      ack = await resident.peer.next("cancel_ack", Math.max(1, deadline - performance.now()));
+    }
+    expect(ack).toMatchObject(wrongId);
+    expect(await readFile(log, "utf8")).toBe("");
+    resident.peer.send({ version: 1, type: "direct_prepare", descriptor: d, descriptorDigest: id.descriptorDigest });
+    expect(await resident.peer.next("direct_ready", 10000)).toEqual({ version: 1, type: "direct_ready", ...id });
+    expect(resident.peer.socket.destroyed).toBe(false);
+    expect(await readFile(log, "utf8")).not.toBe("");
+    expect(await Bun.file(join(f.runtimeRoot, "transfers", `${wrong.attemptId}.bundle`)).exists()).toBe(false);
+  },
+);
+
+test.skipIf(process.platform !== "linux")(
+  "direct recovery wire restart closes never-admit and discards a ready snapshot without operator intent",
+  async () => {
+    const { f, resident, reopenBackend, d } = await directRecoveryFixture();
+    const id = { attemptId: d.attemptId, descriptorDigest: reviewAttemptDescriptorDigest(d) };
+    resident.peer.send({ version: 1, type: "direct_prepare", descriptor: d, descriptorDigest: id.descriptorDigest });
+    await resident.peer.next("direct_ready", 10000);
+    const evidence = join(f.runtimeRoot, "evidence", d.attemptId);
+    expect((await lstat(evidence)).isDirectory()).toBe(true);
+    const journal = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
+    try {
+      const attempt = journal.get(d.attemptId)!;
+      expect(attempt.state).toBe("preparing");
+    } finally {
+      journal.close();
+    }
+    // Simulate process loss without graceful shutdown recording a cancellation.
+    resident.resident["running"].delete(d.attemptId);
+    await resident.close();
+    const backend = reopenBackend();
+    const attemptJournal = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
+    try {
+      expect(backend.recoverDrainProof(attemptJournal.get(d.attemptId)!)).toMatchObject({
+        ...id,
+        environmentId: d.environmentId,
+        agentId: "agent-1",
+        agentIncarnation: d.agentIncarnation,
+        evidence: "supervisor_drained",
+      });
+    } finally {
+      attemptJournal.close();
+    }
+    const recovered = await restart(f, {
+      ...backend,
+      capabilities: ["ready", "execution-clock-v1", "direct-source-v1", "admission-fence-v1"],
+    });
+    recovered.peer.send({ version: 1, type: "reconcile", attempts: [id], admissionFence: true });
+    expect((await recovered.peer.next("reconcile_ack")).attempts[0]).toMatchObject({
+      ...id,
+      state: "drained",
+      admissionReceipt: {
+        ...id,
+        environmentId: d.environmentId,
+        agentId: "agent-1",
+        agentIncarnation: d.agentIncarnation,
+        decision: "never_admit",
+        closedNoResult: true,
+      },
+    });
+    await expect(lstat(evidence)).rejects.toThrow();
+  },
+);
+
+test("direct recovery wire rejects an orphan spool collision before journaling and retains bytes", async () => {
+  let preparations = 0;
+  const f = await fixture(
+    async () => {
+      throw new Error("unused");
+    },
+    {
+      capabilities: ["ready", "execution-clock-v1", "direct-source-v1"],
+      prepareDirectSource: async () => {
+        preparations++;
+      },
+    },
+  );
+  await f.close();
+  const d = { ...directDescriptor("orphan-direct"), agentIncarnation: "boot-2" };
+  const bytes = Buffer.from("retained orphan bundle bytes");
+  const path = join(f.runtimeRoot, "transfers", `${d.attemptId}.bundle`);
+  await writeFile(path, bytes, { mode: 0o600 });
+  const recovered = await restart(f);
+  const id = { attemptId: d.attemptId, descriptorDigest: reviewAttemptDescriptorDigest(d) };
+  expect(recovered.resident["sourceSpool"].get(d.attemptId)).toBe(bytes.length);
+  const closed = new Promise<void>((resolve) => recovered.peer.socket.once("close", () => resolve()));
+  recovered.peer.send({ version: 1, type: "direct_prepare", descriptor: d, descriptorDigest: id.descriptorDigest });
+  await Promise.race([
+    closed,
+    Bun.sleep(3000).then(() => {
+      throw new Error("Orphan collision was not rejected");
+    }),
+  ]);
+  const journal = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
+  try {
+    expect(journal.get(d.attemptId)).toBeNull();
+  } finally {
+    journal.close();
+  }
+  expect(preparations).toBe(0);
+  expect(recovered.peer.received.some((message) => message.type === "direct_ready")).toBe(false);
+  expect(await readFile(path)).toEqual(bytes);
+  expect(recovered.resident["sourceSpool"].get(d.attemptId)).toBe(bytes.length);
+});
+
+test.each([
+  "stalled",
+  "progress",
+  "wrong-sequence",
+  "lookup-expiry",
+  "drain-margin",
+])("direct preparation renewal observes only fresh command progress: %s", async (mode) => {
+  let clock = 0;
+  const entered = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  let progress: (() => void) | undefined;
+  let preparation: AbortSignal | undefined;
+  const { resident, peer } = await fixture(
+    async () => {
+      throw new Error("unexpected launch");
+    },
+    {
+      now: () => clock,
+      capabilities: ["ready", "execution-clock-v1", "direct-source-v1"],
+      supervisorAlive: () => true,
+      prepareDirectSource: async (_descriptor, signal, onProgress) => {
+        progress = onProgress;
+        preparation = signal;
+        entered.resolve();
+        await finish.promise;
+      },
+    },
+  );
+  const base = directDescriptor("renew-" + mode);
+  const d = {
+    ...base,
+    deadlineMs: resident["projectedWall"]() + 900_000,
+    limits: { ...base.limits, authorizationMs: 300_000 },
+  };
+  const id = { attemptId: d.attemptId, descriptorDigest: reviewAttemptDescriptorDigest(d) };
+  const sync = async () => {
+    peer.send({ version: 1, type: "reconcile", attempts: [id] });
+    await peer.next("reconcile_ack");
+  };
+  try {
+    peer.send({ version: 1, type: "direct_prepare", descriptor: d, descriptorDigest: id.descriptorDigest });
+    await entered.promise;
+    clock = 204000;
+    resident.tick();
+    await sync();
+    expect(peer.received.some((m) => m.type === "heartbeat")).toBeFalse();
+    if (mode === "stalled") {
+      clock = 284_999;
+      resident.tick();
+      expect(preparation?.aborted).toBeFalse();
+      clock = 285_000;
+      resident.tick();
+      expect(preparation?.aborted).toBeTrue();
+      return;
+    }
+    progress!();
+    resident.tick();
+    const hb = await peer.next("heartbeat");
+    const grant = {
+      version: 1 as const,
+      type: "authorize" as const,
+      ...id,
+      agentIncarnation: d.agentIncarnation,
+      authorizationMs: 300000,
+      supervisorSequence: hb.supervisorSequence,
+    };
+    clock = 215000;
+    if (mode === "lookup-expiry") {
+      const run = resident["running"].get(id.attemptId)!;
+      const origins = run.directGrantOrigins;
+      const get = origins.get.bind(origins);
+      clock = 284_999;
+      const hook = spyOn(origins, "get").mockImplementationOnce((sequence) => {
+        clock = 285_000;
+        return get(sequence);
+      });
+      try {
+        peer.send(grant);
+        await sync();
+        expect(hook).toHaveBeenCalledTimes(1);
+        expect(run.authorizedUntil).toBe(300_000);
+        expect(preparation?.aborted).toBeTrue();
+      } finally {
+        hook.mockRestore();
+      }
+      return;
+    }
+    if (mode === "wrong-sequence") {
+      peer.send({ ...grant, supervisorSequence: hb.supervisorSequence + 1 });
+      await sync();
+      clock = 285_000;
+      resident.tick();
+      expect(preparation?.aborted).toBeTrue();
+      return;
+    }
+    peer.send(grant);
+    await sync();
+    clock = 324000;
+    resident.tick();
+    await sync();
+    expect(preparation?.aborted).toBeFalse();
+    expect(peer.received.filter((m) => m.type === "heartbeat")).toHaveLength(1);
+    peer.send(grant);
+    await sync();
+    if (mode === "drain-margin") {
+      for (const at of [400_000, 600_000, 800_000]) {
+        clock = at;
+        progress!();
+        resident.tick();
+        const next = await peer.next("heartbeat");
+        peer.send({ ...grant, supervisorSequence: next.supervisorSequence });
+        await sync();
+      }
+      clock = 884_999;
+      resident.tick();
+      expect(preparation?.aborted).toBeFalse();
+      clock = 885_000;
+      resident.tick();
+      expect(preparation?.aborted).toBeTrue();
+      return;
+    }
+    clock = 488_999;
+    resident.tick();
+    expect(preparation?.aborted).toBeFalse();
+    clock = 489_000;
+    resident.tick();
+    expect(preparation?.aborted).toBeTrue();
+  } finally {
+    finish.resolve();
+    await resident.close();
+  }
+});
+
+test("direct running renewals accept grants delayed past the next heartbeat without renewing from receipt", async () => {
+  let clock = 0;
+  let executionSignal: AbortSignal | undefined;
+  const entered = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  const { resident, peer } = await fixture(
+    async ({ signal }) => {
+      executionSignal = signal;
+      entered.resolve();
+      await finish.promise;
+      return { result: failedResult, drainProof: { notStarted: true } };
+    },
+    {
+      now: () => clock,
+      capabilities: ["ready", "execution-clock-v1", "direct-source-v1"],
+      supervisorAlive: () => true,
+      prepareDirectSource: async () => {},
+    },
+  );
+  const d = directDescriptor("delayed-running-grants");
+  const id = { attemptId: d.attemptId, descriptorDigest: reviewAttemptDescriptorDigest(d) };
+  const sync = async () => {
+    peer.send({ version: 1, type: "reconcile", attempts: [id] });
+    await peer.next("reconcile_ack");
+  };
+  try {
+    peer.send({ version: 1, type: "direct_prepare", descriptor: d, descriptorDigest: id.descriptorDigest });
+    await peer.next("direct_ready");
+    peer.send({ version: 1, type: "direct_start", descriptor: d, descriptorDigest: id.descriptorDigest });
+    await entered.promise;
+    let previous: number | undefined;
+    let redeemed: number | undefined;
+    for (clock = 1000; clock <= 27000; clock += 1000) {
+      resident.tick();
+      expect(executionSignal?.aborted).toBeFalse();
+      const heartbeat = await peer.next("heartbeat");
+      if (previous !== undefined) {
+        peer.send({
+          version: 1,
+          type: "authorize",
+          ...id,
+          agentIncarnation: d.agentIncarnation,
+          authorizationMs: 10000,
+          supervisorSequence: previous,
+        });
+        await sync();
+        redeemed = previous;
+      }
+      expect(executionSignal?.aborted).toBeFalse();
+      previous = heartbeat.supervisorSequence;
+    }
+    // An unknown, already redeemed, or expired sample cannot be used to extend the lease.
+    clock = 28000;
+    for (const sequence of [999999, redeemed!, previous!]) {
+      peer.send({
+        version: 1,
+        type: "authorize",
+        ...id,
+        agentIncarnation: d.agentIncarnation,
+        authorizationMs: sequence === previous ? 1 : 300000,
+        supervisorSequence: sequence,
+      });
+    }
+    await sync();
+    peer.send({
+      version: 1,
+      type: "authorize",
+      ...id,
+      agentIncarnation: d.agentIncarnation,
+      authorizationMs: 300000,
+      supervisorSequence: previous!,
+    });
+    await sync();
+    clock = 35999;
+    resident.tick();
+    expect(executionSignal?.aborted).toBeFalse();
+    clock = 36000;
+    resident.tick();
+    expect(executionSignal?.aborted).toBeTrue();
+  } finally {
+    finish.resolve();
+    await resident.close();
+  }
+});
+
+test("direct admission clears preparation samples and bounds outstanding running samples", async () => {
+  let clock = 0;
+  let progress: (() => void) | undefined;
+  const preparationEntered = Promise.withResolvers<void>();
+  const finishPreparation = Promise.withResolvers<void>();
+  const executionEntered = Promise.withResolvers<void>();
+  const finishExecution = Promise.withResolvers<void>();
+  const { resident, peer } = await fixture(
+    async () => {
+      executionEntered.resolve();
+      await finishExecution.promise;
+      return { result: failedResult, drainProof: { notStarted: true } };
+    },
+    {
+      now: () => clock,
+      capabilities: ["ready", "execution-clock-v1", "direct-source-v1"],
+      supervisorAlive: () => true,
+      prepareDirectSource: async (_descriptor, _signal, onProgress) => {
+        progress = onProgress;
+        preparationEntered.resolve();
+        await finishPreparation.promise;
+      },
+    },
+  );
+  const d = directDescriptor("bounded-running-grants");
+  const id = { attemptId: d.attemptId, descriptorDigest: reviewAttemptDescriptorDigest(d) };
+  const sync = async () => {
+    peer.send({ version: 1, type: "reconcile", attempts: [id] });
+    await peer.next("reconcile_ack");
+  };
+  const grant = (supervisorSequence: number) => {
+    peer.send({
+      version: 1,
+      type: "authorize",
+      ...id,
+      agentIncarnation: d.agentIncarnation,
+      authorizationMs: 300000,
+      supervisorSequence,
+    });
+  };
+  try {
+    peer.send({ version: 1, type: "direct_prepare", descriptor: d, descriptorDigest: id.descriptorDigest });
+    await preparationEntered.promise;
+    progress!();
+    resident.tick();
+    const preparationHeartbeat = await peer.next("heartbeat");
+    finishPreparation.resolve();
+    await peer.next("direct_ready");
+    peer.send({ version: 1, type: "direct_start", descriptor: d, descriptorDigest: id.descriptorDigest });
+    await executionEntered.promise;
+    const run = resident["running"].get(d.attemptId)!;
+    grant(preparationHeartbeat.supervisorSequence);
+    await sync();
+    expect(run.authorizedUntil).toBe(25000);
+    for (clock = 1; clock <= 301; clock++) resident.tick();
+    expect(run.directGrantOrigins.size).toBe(300);
+    grant(preparationHeartbeat.supervisorSequence + 1);
+    await sync();
+    expect(run.authorizedUntil).toBe(25000);
+    grant(preparationHeartbeat.supervisorSequence + 3);
+    await sync();
+    expect(run.authorizedUntil).toBe(300003);
+    grant(preparationHeartbeat.supervisorSequence + 2);
+    await sync();
+    expect(run.authorizedUntil).toBe(300003);
+    expect(run.directGrantOrigins.has(preparationHeartbeat.supervisorSequence + 2)).toBeFalse();
+  } finally {
+    finishPreparation.resolve();
+    finishExecution.resolve();
+    await resident.close();
+  }
+});
+
+test("direct wire joins preparation replays and launches only once after start", async () => {
+  let releasePreparation!: () => void;
+  let preparationEntered!: () => void;
+  let releaseExecution!: () => void;
+  const entered = new Promise<void>((resolve) => {
+    preparationEntered = resolve;
+  });
+  const preparation = new Promise<void>((resolve) => {
+    releasePreparation = resolve;
+  });
+  const execution = new Promise<void>((resolve) => {
+    releaseExecution = resolve;
+  });
+  let preparations = 0;
+  let executions = 0;
+  const d = directDescriptor("direct-join");
+  const identity = { attemptId: d.attemptId, descriptorDigest: reviewAttemptDescriptorDigest(d) };
+  const f = await fixture(
+    async ({ descriptor: actual, bundlePath }) => {
+      executions++;
+      expect(actual).toEqual(d);
+      expect(bundlePath).toBeUndefined();
+      await execution;
+      return { result: failedResult, drainProof: { notStarted: true } };
+    },
+    {
+      capabilities: ["ready", "execution-clock-v1", "direct-source-v1"],
+      prepareDirectSource: async (actual, signal) => {
+        preparations++;
+        expect(actual).toEqual(d);
+        expect(signal.aborted).toBe(false);
+        preparationEntered();
+        await preparation;
+      },
+    },
+  );
+  const prepare = {
+    version: 1 as const,
+    type: "direct_prepare" as const,
+    descriptor: d,
+    descriptorDigest: identity.descriptorDigest,
+  };
+  const start = { ...prepare, type: "direct_start" as const };
+  try {
+    f.peer.send(prepare);
+    await entered;
+    f.peer.send(prepare);
+    const second = new Peer(f.resident.socketPath);
+    expect((await second.next("hello")).capabilities).toEqual(["ready", "execution-clock-v1", "direct-source-v1"]);
+    second.send(prepare);
+    second.send({ version: 1, type: "reconcile", attempts: [identity] });
+    expect((await second.next("reconcile_ack")).attempts[0]?.state).toBe("preparing");
+    expect(preparations).toBe(1);
+    expect(executions).toBe(0);
+    expect(f.peer.received.some((message) => message.type === "direct_ready")).toBe(false);
+    expect(second.received.some((message) => message.type === "direct_ready")).toBe(false);
+    releasePreparation();
+    expect(await f.peer.next("direct_ready")).toEqual({ version: 1, type: "direct_ready", ...identity });
+    expect(await f.peer.next("direct_ready")).toEqual({ version: 1, type: "direct_ready", ...identity });
+    expect(await second.next("direct_ready")).toEqual({ version: 1, type: "direct_ready", ...identity });
+    expect(executions).toBe(0);
+    second.send(start);
+    const startAck = await second.next("start_ack");
+    expect(startAck.state).toBe("running");
+    expect(startAck.executionClock).toBeDefined();
+    f.peer.send(start);
+    expect((await f.peer.next("start_ack")).state).toBe("running");
+    expect(preparations).toBe(1);
+    expect(executions).toBe(1);
+    expect(f.resident["transfers"].size).toBe(0);
+    expect(f.resident["sourceSpool"].size).toBe(0);
+    expect(await readdir(join(f.runtimeRoot, "transfers"))).toEqual([]);
+  } finally {
+    releasePreparation();
+    releaseExecution();
+  }
+});
+
+test("direct wire preparation failure preserves a healthy sibling attachment", async () => {
+  const healthy = directDescriptor("direct-healthy");
+  const broken = directDescriptor("direct-broken");
+  const healthyId = { attemptId: healthy.attemptId, descriptorDigest: reviewAttemptDescriptorDigest(healthy) };
+  const brokenId = { attemptId: broken.attemptId, descriptorDigest: reviewAttemptDescriptorDigest(broken) };
+  const launches: string[] = [];
+  const f = await fixture(
+    async ({ descriptor: actual, bundlePath }) => {
+      launches.push(actual.attemptId);
+      expect(bundlePath).toBeUndefined();
+      return { result: failedResult, drainProof: { notStarted: true } };
+    },
+    {
+      laneLimit: 2,
+      capabilities: ["ready", "execution-clock-v1", "direct-source-v1"],
+      prepareDirectSource: async (actual) => {
+        if (actual.attemptId === broken.attemptId) throw new Error("controlled preparation failure");
+      },
+    },
+  );
+  f.peer.send({
+    version: 1,
+    type: "direct_prepare",
+    descriptor: healthy,
+    descriptorDigest: healthyId.descriptorDigest,
+  });
+  expect(await f.peer.next("direct_ready")).toEqual({ version: 1, type: "direct_ready", ...healthyId });
+  f.peer.send({ version: 1, type: "direct_prepare", descriptor: broken, descriptorDigest: brokenId.descriptorDigest });
+  expect(await f.peer.next("cancel_ack")).toMatchObject(brokenId);
+  f.peer.send({ version: 1, type: "reconcile", attempts: [healthyId, brokenId] });
+  await f.peer.next("reconcile_ack");
+  expect(f.peer.socket.destroyed).toBe(false);
+  expect(
+    f.peer.received.some((message) => message.type === "direct_ready" && message.attemptId === broken.attemptId),
+  ).toBe(false);
+  expect(launches).toEqual([]);
+  f.peer.send({ version: 1, type: "direct_start", descriptor: healthy, descriptorDigest: healthyId.descriptorDigest });
+  await f.peer.next("start_ack");
+  expect(launches).toEqual([healthy.attemptId]);
+  expect(f.resident["transfers"].size).toBe(0);
+  expect(f.resident["sourceSpool"].size).toBe(0);
+  expect(await readdir(join(f.runtimeRoot, "transfers"))).toEqual([]);
+});
 
 test("resident replays explicit operator unknown closure after restart", async () => {
   const f = await fixture(
@@ -2804,6 +3466,7 @@ test("verified source ACK waits for graph acceptance and prepared receipts recon
   const { resident, peer } = await fixture(
     async ({ bundlePath }) => {
       executions++;
+      if (!bundlePath) throw new Error("Legacy bundle input requires a bundle path");
       expect(await readFile(bundlePath, "utf8")).toBe("abc");
       return { result: failedResult, drainProof: { notStarted: true } };
     },
@@ -3770,6 +4433,7 @@ test("retained bundle cannot be replaced while execution still owns its path", a
       pending,
       new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true })),
     ]);
+    if (!bundlePath) throw new Error("Legacy bundle input requires a bundle path");
     expect(await readFile(bundlePath, "utf8")).toBe("abc");
     return { result: failedResult, drainProof: { waitpidEchild: true, outputEof: true } };
   });
@@ -5437,6 +6101,428 @@ test.skipIf(process.platform !== "linux")(
       expect(retained).toEqual([]);
     } finally {
       aborter.abort();
+      backend.close();
+      lock();
+    }
+  },
+);
+
+test.skipIf(process.platform !== "linux")(
+  "direct backend prepares exact local evidence, replays, rejects another host, and discards custody",
+  async () => {
+    const { acquireNativeFileLock } = await import("../src/runtime/native-child-process.js");
+    const { createAgentReviewExecutor } = await import("../src/runtime/agent-review-execution.js");
+    const { verifyReviewObjectGraph } = await import("../src/runtime/review-object-transfer.js");
+    const f = await fixture(async () => {
+      throw new Error("unused");
+    });
+    await f.close();
+    const source = join(f.root, "source");
+    const bin = join(f.root, "bin");
+    const home = join(f.root, "home");
+    await mkdir(source);
+    await mkdir(bin);
+    await mkdir(home);
+    const git = async (...args: string[]) => {
+      const child = Bun.spawn(["/usr/bin/git", ...args], {
+        cwd: source,
+        env: { PATH: "/usr/bin:/bin", HOME: home, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, code] = await Promise.all([
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+        child.exited,
+      ]);
+      if (code !== 0) throw new Error(`fixture git failed: ${stderr}`);
+      return stdout.trim();
+    };
+    await git("init", "--quiet");
+    await git("config", "user.name", "Fixture");
+    await git("config", "user.email", "fixture@example.invalid");
+    await writeFile(join(source, "file"), "common\n");
+    await git("add", "file");
+    await git("commit", "--quiet", "-m", "common");
+    const mergeBaseSha = await git("rev-parse", "HEAD");
+    await writeFile(join(source, "file"), "head\n");
+    await git("commit", "--quiet", "-am", "head");
+    const headSha = await git("rev-parse", "HEAD");
+    await git("checkout", "--quiet", "--detach", mergeBaseSha);
+    await writeFile(join(source, "base"), "base\n");
+    await git("add", "base");
+    await git("commit", "--quiet", "-m", "base");
+    const baseSha = await git("rev-parse", "HEAD");
+    const d: ReviewAttemptDescriptor = {
+      ...descriptor(),
+      headSha,
+      baseSha,
+      sourceIdentity: {
+        host: "github.example",
+        owner: "acme",
+        name: "widgets",
+        repositoryNodeId: "R_fixture123",
+        pullRequestNumber: 23,
+        headSha,
+        baseSha,
+      },
+    };
+    const metadata = JSON.stringify({
+      number: 23,
+      state: "open",
+      head: { sha: headSha },
+      base: { sha: baseSha, ref: "main", repo: { full_name: "acme/widgets", node_id: "R_fixture123" } },
+    });
+    const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+    const ghLog = join(f.root, "gh.log");
+    const fetchLog = join(f.root, "fetch.log");
+    await writeFile(ghLog, "");
+    await writeFile(fetchLog, "");
+    await writeFile(
+      join(bin, "gh"),
+      `#!/bin/sh\n[ "$*" = 'api repos/acme/widgets/pulls/23 --method GET --hostname github.example' ] || exit 1\nprintf 'metadata\\n' >> ${quote(ghLog)}\nprintf '%s\\n' ${quote(metadata)}\n`,
+      { mode: 0o700 },
+    );
+    await writeFile(
+      join(bin, "git"),
+      `#!/bin/sh\ngitdir=\nfetch=\nurl=\nfor arg do\n  case "$arg" in\n    --git-dir=*) gitdir="\${arg#--git-dir=}" ;;\n    fetch) fetch=1 ;;\n    https://*) url="$arg" ;;\n  esac\ndone\nif [ -n "$fetch" ]; then\n  [ "$url" = 'https://github.example/acme/widgets.git' ] && [ -n "$gitdir" ] || exit 1\n  printf 'fetch\\n' >> ${quote(fetchLog)}\n  exec /bin/cp -R ${quote(join(source, ".git", "objects"))}/. "$gitdir/objects/"\nfi\n[ -z "$url" ] || exit 1\nexec /usr/bin/git "$@"\n`,
+      { mode: 0o700 },
+    );
+    const lock = await acquireNativeFileLock(join(f.root, "native.lock"), 0);
+    const options = {
+      runtimeRoot: f.runtimeRoot,
+      agentId: "agent-1",
+      agentDir: join(f.root, "provider"),
+      lockFd: lock.fd,
+      approvedSourceHost: "github.example",
+      environment: { PATH: `${bin}:/usr/bin:/bin`, HOME: home },
+    };
+    let backend = createAgentReviewExecutor(options);
+    const signal = new AbortController().signal;
+    const evidenceDir = join(f.runtimeRoot, "evidence", d.attemptId);
+    const bundlePath = join(f.root, "never-created.bundle");
+    // The native helper resolves executables on its inherited service PATH.
+    const originalPath = process.env.PATH;
+    try {
+      process.env.PATH = `${bin}:/usr/bin:/bin`;
+      await backend.prepareDirectSource(d, signal);
+      expect(await verifyReviewObjectGraph({ gitDir: join(evidenceDir, "repository.git"), headSha, baseSha })).toEqual({
+        headSha,
+        baseSha,
+        mergeBaseSha,
+      });
+      const firstFetches = await readFile(fetchLog, "utf8");
+      const firstMetadata = await readFile(ghLog, "utf8");
+      expect(firstFetches).toBe("fetch\n");
+      expect(firstMetadata).toBe("metadata\nmetadata\n");
+      await backend.prepareDirectSource(d, signal);
+      expect(await readFile(fetchLog, "utf8")).toBe(firstFetches);
+      expect(await readFile(ghLog, "utf8")).toBe(firstMetadata);
+      const otherHost: ReviewAttemptDescriptor = {
+        ...d,
+        attemptId: "other-host",
+        pullRequestUrl: "https://other.example/acme/widgets/pull/23",
+        sourceIdentity: { ...d.sourceIdentity!, host: "other.example" },
+      };
+      await expect(backend.prepareDirectSource(otherHost, signal)).rejects.toThrow();
+      expect(await readFile(fetchLog, "utf8")).toBe(firstFetches);
+      expect(await readFile(ghLog, "utf8")).toBe(firstMetadata);
+      await expect(backend.sourceInventory(d, signal)).rejects.toThrow();
+      await expect(backend.prepareSource(d, bundlePath, signal)).rejects.toThrow();
+      await expect(lstat(bundlePath)).rejects.toThrow();
+      await expect(lstat(join(f.runtimeRoot, "evidence", otherHost.attemptId))).rejects.toThrow();
+      const ledger = new Database(join(f.runtimeRoot, "supervisors.sqlite"), { readonly: true });
+      try {
+        expect(
+          ledger
+            .query(
+              "SELECT count(*) AS count FROM controller_worktree_executions_v1 WHERE attempt_id=? AND state='DRAINED'",
+            )
+            .get(d.attemptId),
+        ).not.toEqual({ count: 0 });
+        expect(
+          ledger
+            .query(
+              "SELECT count(*) AS count FROM controller_worktree_executions_v1 WHERE attempt_id=? AND state NOT IN ('DRAINED','NOT_STARTED')",
+            )
+            .get(d.attemptId),
+        ).toEqual({ count: 0 });
+      } finally {
+        ledger.close();
+      }
+      expect(backend.supervisorAlive(d.attemptId, reviewAttemptDescriptorDigest(d), d.agentIncarnation)).toBe(false);
+      backend.close();
+      backend = createAgentReviewExecutor(options);
+      const custody = new Database(join(f.runtimeRoot, "supervisors.sqlite"));
+      try {
+        const before = { ...d, attemptId: "reserved-before-command" };
+        const beforeDir = join(f.runtimeRoot, "evidence", before.attemptId);
+        const digest = reviewAttemptDescriptorDigest(before);
+        const journal = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
+        try {
+          const attempt = journal.prepare(before, 1, options.agentId).attempt;
+          custody
+            .query("INSERT INTO agent_execution_owners VALUES (?,?,?,?,?)")
+            .run(before.attemptId, before.environmentId, options.agentId, before.agentIncarnation, digest);
+          expect(backend.fenceRecoveredPreparation(attempt, "new-incarnation")).toBeNull();
+          const nonce = crypto.randomUUID();
+          await mkdir(beforeDir, { mode: 0o700 });
+          await writeFile(join(beforeDir, ".direct-owner"), nonce, { mode: 0o600 });
+          custody
+            .query("INSERT INTO agent_direct_evidence(attempt_id,nonce) VALUES (?,?)")
+            .run(before.attemptId, nonce);
+          await expect(backend.discardPreparedSource(before)).rejects.toThrow("supervisor custody");
+          expect(backend.fenceRecoveredPreparation(attempt, "new-incarnation")?.evidence).toBe("not_started");
+          const stat = await lstat(beforeDir, { bigint: true });
+          custody
+            .query("UPDATE agent_direct_evidence SET release_identity=? WHERE attempt_id=?")
+            .run(`${stat.dev}:${stat.ino}:${stat.birthtimeNs}`, before.attemptId);
+          const quarantine = join(f.runtimeRoot, "evidence", `.discard-${nonce}`);
+          await rename(beforeDir, quarantine);
+          await rm(join(quarantine, ".direct-owner"));
+          await writeFile(beforeDir, "new");
+          backend.close();
+          backend = createAgentReviewExecutor(options);
+          await backend.discardPreparedSource(before);
+          await expect(lstat(quarantine)).rejects.toThrow();
+          expect(await readFile(beforeDir, "utf8")).toBe("new");
+          await rm(beforeDir);
+          // Restore the persisted state immediately after unlink and before finalization.
+          custody
+            .query("INSERT INTO agent_direct_evidence(attempt_id,nonce,release_identity) VALUES (?,?,?)")
+            .run(before.attemptId, nonce, `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`);
+          backend.close();
+          backend = createAgentReviewExecutor(options);
+          await backend.discardPreparedSource(before);
+          expect(
+            custody.query("SELECT nonce FROM agent_direct_evidence WHERE attempt_id=?").get(before.attemptId),
+          ).toBeNull();
+        } finally {
+          journal.close();
+        }
+        custody.query("INSERT INTO controller_worktree_executions_v1 VALUES ('pending',?,'OPEN')").run(d.attemptId);
+        await expect(backend.discardPreparedSource(d)).rejects.toThrow("supervisor custody");
+        expect((await lstat(evidenceDir)).isDirectory()).toBeTrue();
+        custody.exec("UPDATE controller_worktree_executions_v1 SET state='DRAINED' WHERE id='pending'");
+      } finally {
+        custody.close();
+      }
+      await expect(backend.discardPreparedSource({ ...d, jobId: "other" })).rejects.toThrow();
+      const discard = backend.discardPreparedSource(d);
+      await expect(backend.execute({ descriptor: d, bundlePath, signal })).rejects.toThrow();
+      await discard;
+      await expect(lstat(evidenceDir)).rejects.toThrow();
+      await mkdir(evidenceDir, { mode: 0o700 });
+      await writeFile(join(evidenceDir, "foreign"), "untouched");
+      await expect(backend.discardPreparedSource(d)).rejects.toThrow();
+      expect(await readFile(join(evidenceDir, "foreign"), "utf8")).toBe("untouched");
+    } finally {
+      if (originalPath === undefined) delete process.env.PATH;
+      else process.env.PATH = originalPath;
+      backend.close();
+      lock();
+    }
+  },
+  30_000,
+);
+
+for (const crash of [
+  "queued",
+  "before owner",
+  "recovery before owner",
+  "command without owner",
+  "after reservation",
+  "recovery after reservation",
+  "empty directory",
+  "partial marker",
+  "open command",
+] as const)
+  test.skipIf(process.platform !== "linux")(`restart settles direct preparation interrupted at ${crash}`, async () => {
+    const { createAgentReviewExecutor } = await import("../src/runtime/agent-review-execution.js");
+    const { acquireNativeFileLock } = await import("../src/runtime/native-child-process.js");
+    const f = await fixture(async () => {
+      throw new Error("An interrupted preparation must never execute");
+    });
+    const lock = await acquireNativeFileLock(join(f.root, "native.lock"), 0);
+    const options = {
+      runtimeRoot: f.runtimeRoot,
+      agentId: "agent-1",
+      agentDir: join(f.root, "provider"),
+      lockFd: lock.fd,
+      approvedSourceHost: "approved.example",
+      environment: { PATH: "/usr/bin:/bin", HOME: f.root },
+    };
+    const base = descriptor();
+    const d: ReviewAttemptDescriptor = {
+      ...base,
+      // Preflight rejects this host right after the owner is installed and before any command.
+      sourceIdentity: {
+        host: "github.example",
+        owner: "acme",
+        name: "widgets",
+        repositoryNodeId: "R_fixture123",
+        pullRequestNumber: 23,
+        headSha: base.headSha,
+        baseSha: base.baseSha,
+      },
+    };
+    const digest = reviewAttemptDescriptorDigest(d);
+    const directory = join(f.runtimeRoot, "evidence", d.attemptId);
+    const ledgerPath = join(f.runtimeRoot, "supervisors.sqlite");
+    await f.close();
+    const before = createAgentReviewExecutor(options);
+    const journal = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
+    journal.prepare(d, 1, options.agentId);
+    if (crash !== "queued") journal.enterPreparation(d.attemptId, digest, options.agentId);
+    journal.close();
+    if (crash !== "queued" && !crash.endsWith("owner"))
+      await expect(before.prepareDirectSource(d, new AbortController().signal)).rejects.toThrow("not configured");
+    before.close();
+    if (crash === "empty directory" || crash === "partial marker") await mkdir(directory, { mode: 0o700 });
+    const ledger = new Database(ledgerPath);
+    if (crash === "partial marker") {
+      const { nonce } = ledger
+        .query<{ nonce: string }, [string]>("SELECT nonce FROM agent_direct_evidence WHERE attempt_id=?")
+        .get(d.attemptId)!;
+      await writeFile(join(directory, ".direct-owner"), nonce.slice(0, 7), { mode: 0o600 });
+    }
+    const commandMayRun = crash === "open command" || crash === "command without owner";
+    if (commandMayRun)
+      ledger.query("INSERT INTO controller_worktree_executions_v1 VALUES ('open',?,'OPEN')").run(d.attemptId);
+    ledger.close();
+
+    if (crash.startsWith("recovery")) {
+      // The first restart commits the native fence and dies before the journal commits.
+      const recovering = createAgentReviewExecutor(options);
+      const interrupted = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
+      const attempt = interrupted.get(d.attemptId)!;
+      expect(recovering.fenceRecoveredPreparation(attempt, "boot-1b", true)?.evidence).toBe("not_started");
+      interrupted.close();
+      recovering.close();
+    }
+    const backend = createAgentReviewExecutor(options);
+    const restarted = new ResidentReviewAgent({
+      ...f.resident.options,
+      ...backend,
+      execute: f.resident.options.execute,
+      agentIncarnation: "boot-2",
+    });
+    try {
+      await restarted.listen();
+      const state = new Database(join(f.runtimeRoot, "attempts.sqlite"), { readonly: true });
+      const row = state.query("SELECT state FROM agent_attempts WHERE attempt_id=?").get(d.attemptId);
+      const decision = state
+        .query("SELECT decision,closed_no_result FROM agent_admission_decisions WHERE attempt_id=?")
+        .get(d.attemptId);
+      state.close();
+      expect(row).toEqual({ state: commandMayRun ? "unresolved" : "drained" });
+      // A queued attempt must go through its own recovery, which leaves this separate native record.
+      const custody = new Database(ledgerPath, { readonly: true });
+      expect(custody.query("SELECT attempt_id FROM agent_execution_unknown_fences").all()).toEqual(
+        crash === "queued" ? [{ attempt_id: d.attemptId }] : [],
+      );
+      custody.close();
+      if (crash !== "queued")
+        expect(decision).toEqual(
+          commandMayRun ? { decision: "open", closed_no_result: 0 } : { decision: "never_admit", closed_no_result: 1 },
+        );
+      await expect(lstat(directory)).rejects.toThrow("ENOENT");
+      const launch = backend.prepareDirectSource(d, new AbortController().signal);
+      if (crash === "command without owner") await expect(launch).rejects.toThrow("missing original execution owner");
+      else await expect(launch).rejects.toThrow(commandMayRun ? "not configured" : "admission is closed");
+      // A directory that this attempt did not write is never removed.
+      if (crash === "after reservation") {
+        await mkdir(directory, { mode: 0o700 });
+        await writeFile(join(directory, "foreign"), "untouched");
+        await expect(backend.discardPreparedSource(d)).rejects.toThrow("identity mismatch");
+        expect(await readFile(join(directory, "foreign"), "utf8")).toBe("untouched");
+      }
+    } finally {
+      await restarted.close();
+      backend.close();
+      lock();
+    }
+  });
+
+test.skipIf(process.platform !== "linux")(
+  "an interrupted direct reservation keeps its nonce and never claims other directories",
+  async () => {
+    const { createAgentReviewExecutor } = await import("../src/runtime/agent-review-execution.js");
+    const { acquireNativeFileLock } = await import("../src/runtime/native-child-process.js");
+    const f = await fixture(async () => {
+      throw new Error("Must not execute");
+    });
+    await f.close();
+    const lock = await acquireNativeFileLock(join(f.root, "native.lock"), 0);
+    const backend = createAgentReviewExecutor({
+      runtimeRoot: f.runtimeRoot,
+      agentId: "agent-1",
+      agentDir: join(f.root, "provider"),
+      lockFd: lock.fd,
+      approvedSourceHost: "approved.example",
+      environment: { PATH: "/usr/bin:/bin", HOME: f.root },
+    });
+    const ledger = new Database(join(f.runtimeRoot, "supervisors.sqlite"));
+    const journal = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
+    try {
+      const base = descriptor();
+      const { headSha, baseSha } = base;
+      const d: ReviewAttemptDescriptor = {
+        ...base,
+        sourceIdentity: {
+          host: "github.example",
+          owner: "acme",
+          name: "widgets",
+          repositoryNodeId: "R_fixture123",
+          pullRequestNumber: 23,
+          headSha,
+          baseSha,
+        },
+      };
+      const attempt = journal.prepare(d, 1, "agent-1").attempt;
+      // Still queued: the queue marker's own recovery decides, so no owner is invented here.
+      expect(backend.fenceRecoveredPreparation(attempt, "boot-2", false)).toBeNull();
+      expect(ledger.query("SELECT 1 FROM agent_execution_owners").all()).toEqual([]);
+      // Queued recovery keeps its fence to itself even if the queue marker is lost afterwards.
+      const queued = { ...d, attemptId: "queued-fence" };
+      const queuedAttempt = { ...attempt, descriptor: queued, descriptorDigest: reviewAttemptDescriptorDigest(queued) };
+      expect(
+        backend.cancelUnknown({
+          attemptId: queued.attemptId,
+          descriptorDigest: queuedAttempt.descriptorDigest,
+          environmentId: queued.environmentId,
+          agentId: "agent-1",
+          agentIncarnation: queued.agentIncarnation,
+        })?.evidence,
+      ).toBe("not_started");
+      expect(backend.fenceRecoveredPreparation(queuedAttempt, "boot-2", true)).toBeNull();
+
+      const nonce = () =>
+        ledger
+          .query<{ nonce: string }, [string]>("SELECT nonce FROM agent_direct_evidence WHERE attempt_id=?")
+          .get(d.attemptId)!.nonce;
+      const prepare = () => backend.prepareDirectSource(d, new AbortController().signal);
+      await expect(prepare()).rejects.toThrow("not configured");
+      const reserved = nonce();
+      await expect(prepare()).rejects.toThrow("not configured");
+      expect(nonce()).toBe(reserved);
+
+      const directory = join(f.runtimeRoot, "evidence", d.attemptId);
+      const marker = join(directory, ".direct-owner");
+      await mkdir(directory, { mode: 0o700 });
+      ledger.query("INSERT INTO agent_execution_no_start_fences VALUES (?)").run(d.attemptId);
+      await writeFile(marker, "not-the-nonce", { mode: 0o600 });
+      await expect(backend.discardPreparedSource(d)).rejects.toThrow("identity mismatch");
+      await rm(marker);
+      // Once a command was admitted, only the complete marker proves ownership.
+      ledger.query("INSERT INTO controller_worktree_executions_v1 VALUES ('done',?,'DRAINED')").run(d.attemptId);
+      await expect(backend.discardPreparedSource(d)).rejects.toThrow("identity mismatch");
+      await writeFile(marker, reserved, { mode: 0o600 });
+      await backend.discardPreparedSource(d);
+      await expect(lstat(directory)).rejects.toThrow("ENOENT");
+    } finally {
+      journal.close();
+      ledger.close();
       backend.close();
       lock();
     }

@@ -40,6 +40,62 @@ function descriptor(): ReviewAttemptDescriptor {
     limits: { timeoutMs: 60_000, outputBytes: 131_072, authorizationMs: 60_000 },
   };
 }
+test("direct source identity binds the approved repo, PR and exact commits without changing old journal digests", () => {
+  const legacy = descriptor();
+  const sourceIdentity = {
+    host: "github.example",
+    owner: "acme",
+    name: "widgets",
+    repositoryNodeId: "R_123",
+    pullRequestNumber: 23,
+    headSha: legacy.headSha,
+    baseSha: legacy.baseSha,
+  };
+  const direct = { ...legacy, sourceIdentity };
+  const digest = reviewAttemptDescriptorDigest(direct);
+  expect(digest).not.toBe(reviewAttemptDescriptorDigest(legacy));
+  for (const type of ["direct_prepare", "direct_start"] as const) {
+    const message = { version: 1 as const, type, descriptor: direct, descriptorDigest: digest };
+    expect(parseReviewAgentMessage(message)).toEqual(message);
+    expect(() =>
+      parseReviewAgentMessage({
+        ...message,
+        descriptor: legacy,
+        descriptorDigest: reviewAttemptDescriptorDigest(legacy),
+      }),
+    ).toThrow();
+    expect(() =>
+      parseReviewAgentMessage({ ...message, descriptorDigest: reviewAttemptDescriptorDigest(legacy) }),
+    ).toThrow();
+    expect(() => parseReviewAgentMessage({ ...message, bundlePath: "bundle" })).toThrow();
+  }
+  const ready = { version: 1, type: "direct_ready", attemptId: direct.attemptId, descriptorDigest: digest } as const;
+  expect(parseReviewAgentMessage(ready)).toEqual(ready);
+  expect(() => parseReviewAgentMessage({ ...ready, bytes: 1 })).toThrow();
+  expect(
+    reviewAttemptDescriptorDigest({ ...direct, sourceIdentity: { ...sourceIdentity, repositoryNodeId: "R_124" } }),
+  ).not.toBe(digest);
+  for (const change of [
+    { host: "other.example" },
+    { owner: "another" },
+    { name: "another" },
+    { pullRequestNumber: 24 },
+    { headSha: legacy.baseSha },
+    { baseSha: legacy.headSha },
+    { repositoryNodeId: "" },
+    { cloneUrl: "https://example.invalid" },
+  ]) {
+    expect(() =>
+      parseReviewAttemptDescriptor({ ...direct, sourceIdentity: { ...sourceIdentity, ...change } }),
+    ).toThrow();
+  }
+  expect(() =>
+    parseReviewAgentMessage({ version: 1, type: "source_inventory", descriptor: direct, descriptorDigest: digest }),
+  ).toThrow();
+  expect(() =>
+    parseReviewAgentMessage({ version: 1, type: "start", descriptor: direct, descriptorDigest: digest }),
+  ).toThrow();
+});
 test("execution clocks are immutable admission facts, never preparation or cancellation authority", () => {
   const d = descriptor();
   const identity = { attemptId: d.attemptId, descriptorDigest: reviewAttemptDescriptorDigest(d) };
@@ -66,7 +122,6 @@ test("execution clocks are immutable admission facts, never preparation or cance
   for (const state of ["unknown", "preparing"])
     expect(() => parseReviewAgentMessage({ ...reply, attempts: [{ ...entry, state }] })).toThrow();
 });
-
 function result(): ReviewAgentResult {
   return {
     category: "analysis_completed",

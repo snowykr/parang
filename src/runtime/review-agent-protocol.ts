@@ -1,5 +1,6 @@
 import { canonicalizeJson, type JsonValue, sha256Hex } from "../contracts/canonical.js";
 import { DEFAULT_LEASE_MS } from "../storage/lease.js";
+import { parseReviewSourceIdentity, type ReviewSourceIdentity } from "./review-source-identity.js";
 
 export const REVIEW_AGENT_PROTOCOL_VERSION = 1;
 export const REVIEW_AGENT_MAX_FRAME_BYTES = 1_048_576;
@@ -24,6 +25,8 @@ export interface ReviewAttemptDescriptor {
   readonly agentIncarnation: string;
   /** Opaque controller repository identity, never interpreted as an owner/name or path. */
   readonly repositoryId: string;
+  /** Absent on pre-direct-fetch journal descriptors, which retain their original digest. */
+  readonly sourceIdentity?: ReviewSourceIdentity;
   readonly pullRequestUrl: string;
   readonly headSha: string;
   readonly baseSha: string;
@@ -42,6 +45,8 @@ export interface ReviewAttemptDescriptor {
   };
 }
 export const REVIEW_AGENT_MAX_PREPARATION_MS = 15 * 60_000;
+// Stop work before controller expiry. Time alone is never physical drain proof.
+export const DIRECT_PREPARATION_DRAIN_MARGIN_MS = 15_000;
 export interface ReviewExecutionClock {
   readonly startedAtMs: number;
   readonly durationMs: number;
@@ -161,6 +166,9 @@ export type ReviewAgentMessage =
       presets: readonly string[];
       capabilities: readonly string[];
     }>
+  | Versioned<{ type: "direct_prepare"; descriptor: ReviewAttemptDescriptor; descriptorDigest: string }>
+  | Versioned<{ type: "direct_start"; descriptor: ReviewAttemptDescriptor; descriptorDigest: string }>
+  | Versioned<AttemptIdentity & { type: "direct_ready" }>
   | Versioned<{ type: "source_inventory"; descriptor: ReviewAttemptDescriptor; descriptorDigest: string }>
   | Versioned<
       AttemptIdentity & {
@@ -207,7 +215,14 @@ export type ReviewAgentMessage =
         authorizationRemainingMs: number;
       }
     >
-  | Versioned<AttemptIdentity & { type: "authorize"; agentIncarnation: string; authorizationMs: number }>
+  | Versioned<
+      AttemptIdentity & {
+        type: "authorize";
+        agentIncarnation: string;
+        authorizationMs: number;
+        supervisorSequence?: number;
+      }
+    >
   | Versioned<AttemptIdentity & { type: "progress"; message: string }>
   | Versioned<
       AttemptIdentity & {
@@ -337,6 +352,9 @@ export function parseReviewAttemptDescriptor(value: unknown): ReviewAttemptDescr
     "environmentId",
     "agentIncarnation",
     "repositoryId",
+    ...(value !== null && typeof value === "object" && Object.hasOwn(value, "sourceIdentity")
+      ? ["sourceIdentity"]
+      : []),
     "pullRequestUrl",
     "headSha",
     "baseSha",
@@ -354,6 +372,23 @@ export function parseReviewAttemptDescriptor(value: unknown): ReviewAttemptDescr
   text(record.repositoryId, 256);
   if (/[\s]/u.test(record.repositoryId)) fail("Invalid opaque repository identity");
   pullRequestUrl(record.pullRequestUrl);
+  if (Object.hasOwn(record, "sourceIdentity")) {
+    // This is a consistency check, not host authorization. The host fetcher
+    // separately checks its own approved host before making any request.
+    const url = new URL(record.pullRequestUrl as string);
+    let source: ReviewSourceIdentity;
+    try {
+      source = parseReviewSourceIdentity(record.sourceIdentity, url.host);
+    } catch {
+      fail("Invalid direct review source");
+    }
+    if (
+      url.pathname.toLowerCase() !== `/${source.owner}/${source.name}/pull/${source.pullRequestNumber}` ||
+      source.headSha !== record.headSha ||
+      source.baseSha !== record.baseSha
+    )
+      fail("Direct review source does not match attempt");
+  }
   for (const key of ["headSha", "baseSha"])
     if (typeof record[key] !== "string" || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(record[key] as string))
       fail("Invalid immutable commit identity");
@@ -482,10 +517,24 @@ export function parseReviewAgentMessage(value: unknown): ReviewAgentMessage {
       }
       break;
     }
+    case "direct_prepare":
+    case "direct_start": {
+      object(record, [...base, "descriptor", "descriptorDigest"]);
+      digest(record.descriptorDigest);
+      const descriptor = parseReviewAttemptDescriptor(record.descriptor);
+      if (!descriptor.sourceIdentity || reviewAttemptDescriptorDigest(descriptor) !== record.descriptorDigest)
+        fail("Invalid direct source descriptor");
+      break;
+    }
+    case "direct_ready":
+      scoped([]);
+      break;
     case "source_inventory":
       object(record, [...base, "descriptor", "descriptorDigest"]);
       digest(record.descriptorDigest);
-      if (reviewAttemptDescriptorDigest(parseReviewAttemptDescriptor(record.descriptor)) !== record.descriptorDigest)
+      if (parseReviewAttemptDescriptor(record.descriptor).sourceIdentity)
+        fail("Direct source cannot use bundle protocol");
+      if (reviewAttemptDescriptorDigest(record.descriptor as ReviewAttemptDescriptor) !== record.descriptorDigest)
         fail("Source inventory descriptor digest mismatch");
       break;
     case "source_inventory_ack": {
@@ -535,7 +584,9 @@ export function parseReviewAgentMessage(value: unknown): ReviewAgentMessage {
     case "start":
       object(record, [...base, "descriptor", "descriptorDigest"]);
       digest(record.descriptorDigest);
-      if (reviewAttemptDescriptorDigest(parseReviewAttemptDescriptor(record.descriptor)) !== record.descriptorDigest)
+      if (parseReviewAttemptDescriptor(record.descriptor).sourceIdentity)
+        fail("Direct source cannot use bundle protocol");
+      if (reviewAttemptDescriptorDigest(record.descriptor as ReviewAttemptDescriptor) !== record.descriptorDigest)
         fail("Attempt descriptor digest mismatch");
       break;
     case "start_ack":
@@ -592,7 +643,12 @@ export function parseReviewAgentMessage(value: unknown): ReviewAgentMessage {
       integer(record.authorizationRemainingMs, 0, REVIEW_AGENT_MAX_AUTHORIZATION_MS);
       break;
     case "authorize":
-      scoped(["agentIncarnation", "authorizationMs"]);
+      scoped([
+        "agentIncarnation",
+        "authorizationMs",
+        ...("supervisorSequence" in record ? ["supervisorSequence"] : []),
+      ]);
+      if ("supervisorSequence" in record) integer(record.supervisorSequence, 1, Number.MAX_SAFE_INTEGER);
       identity(record.agentIncarnation);
       integer(record.authorizationMs, 1, REVIEW_AGENT_MAX_AUTHORIZATION_MS);
       break;

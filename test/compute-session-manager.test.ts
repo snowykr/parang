@@ -7231,6 +7231,238 @@ test("unaccepted completion remains for a live claim and retires only memory aft
   ).toBeFalse();
 });
 
+test("direct controller binds source identity and starts exactly once after exact readiness", async () => {
+  const admitted: number[] = [];
+  const f = fixture({
+    hello: { ...hello, capabilities: [...hello.capabilities, "direct-source-v1"] },
+    onMessage: (message, transport) => {
+      if (message.type === "reconcile") transport.emit({ version: 1, type: "reconcile_ack", attempts: [] });
+      if (message.type === "direct_start") {
+        const startedAtMs = Date.now();
+        transport.emit({
+          version: 1,
+          type: "start_ack",
+          attemptId: message.descriptor.attemptId,
+          descriptorDigest: message.descriptorDigest,
+          state: "running",
+          executionClock: { startedAtMs, durationMs: 60_000, deadlineMs: startedAtMs + 60_000 },
+        });
+        transport.emit({
+          version: 1,
+          type: "result",
+          attemptId: message.descriptor.attemptId,
+          descriptorDigest: message.descriptorDigest,
+          agentIncarnation: "incarnation",
+          result,
+          resultDigest: reviewAgentResultDigest(result),
+        });
+      }
+    },
+  });
+  await f.manager.poll();
+  await until(() => f.registry.environment.status === "ready");
+  f.registry.reserve();
+  const input = computeInput(await evidence());
+  const completion = f.manager.execute({
+    ...input,
+    repositoryNodeId: "R_123",
+    executionTimeoutMs: 60_000,
+    onExecutionAdmitted: (remaining) => admitted.push(remaining),
+  });
+  void completion.catch(() => {});
+  const transport = f.transports[0]!;
+  await until(() => transport.messages.some((message) => message.type === "direct_prepare"));
+  const prepare = transport.messages.find((message) => message.type === "direct_prepare");
+  if (!prepare || prepare.type !== "direct_prepare") throw new Error("Missing direct preparation");
+  expect(prepare.descriptor.sourceIdentity).toEqual({
+    host: input.repository.host,
+    owner: input.repository.owner,
+    name: input.repository.name,
+    repositoryNodeId: "R_123",
+    pullRequestNumber: input.pullRequestNumber,
+    headSha: input.headSha,
+    baseSha: input.baseSha,
+  });
+  expect(prepare.descriptorDigest).toBe(reviewAttemptDescriptorDigest(prepare.descriptor));
+  const ready = {
+    version: 1 as const,
+    type: "direct_ready" as const,
+    attemptId: input.attemptId,
+    descriptorDigest: prepare.descriptorDigest,
+  };
+  const heartbeat = {
+    ...ready,
+    type: "heartbeat" as const,
+    agentIncarnation: "incarnation",
+    supervisorSequence: 7,
+    authorizationRemainingMs: 96000,
+  };
+  transport.emitBatch([heartbeat, heartbeat]);
+  await until(() => transport.messages.some((m) => m.type === "authorize"));
+  expect(transport.messages.filter((m) => m.type === "authorize").map((m) => m.supervisorSequence)).toEqual([7]);
+  transport.emit({ ...ready, descriptorDigest: "f".repeat(64) });
+  transport.emit({ ...ready, attemptId: "stale-attempt" });
+  await Bun.sleep(20);
+  expect(transport.messages.filter((message) => message.type === "direct_start")).toHaveLength(0);
+  transport.emitBatch([ready, ready]);
+  const outcome = await completion;
+  expect(outcome.kind).toBe("analysis_completed");
+  await Bun.sleep(20);
+  expect(transport.messages.filter((message) => message.type === "direct_start")).toEqual([
+    { ...prepare, type: "direct_start" },
+  ]);
+  expect(transport.messages.some((message) => message.type.startsWith("source_") || message.type === "start")).toBe(
+    false,
+  );
+  expect(admitted).toHaveLength(1);
+  expect(admitted[0]).toBeGreaterThan(0);
+  if (outcome.kind !== "analysis_completed") throw new Error("Expected completed analysis");
+  f.registry.accepted.set("attempt", { ...outcome.delivery, claimToken: "attempt", agentId: "agent" });
+  await f.manager.acknowledge(outcome.delivery);
+  expect(transport.messages.some((message) => message.type === "result_ack")).toBe(true);
+});
+
+test("direct controller reconnects before readiness then recovers a lost start ACK without a second launch", async () => {
+  let prepares = 0,
+    starts = 0,
+    startedAtMs = 0;
+  const deadlines: number[] = [];
+  const f = fixture({
+    hello: { ...hello, capabilities: [...hello.capabilities, "direct-source-v1"] },
+    onMessage: (message, transport) => {
+      if (message.type === "reconcile") {
+        transport.emit({
+          version: 1,
+          type: "reconcile_ack",
+          attempts: message.attempts.map((item) =>
+            startedAtMs
+              ? {
+                  ...item,
+                  state: "running" as const,
+                  resultDigest: reviewAgentResultDigest(result),
+                  executionClock: { startedAtMs, durationMs: 60000, deadlineMs: startedAtMs + 60000 },
+                }
+              : { ...item, state: "preparing" as const, resultDigest: null },
+          ),
+        });
+        if (startedAtMs && message.attempts[0])
+          transport.emit({
+            version: 1,
+            type: "result",
+            ...message.attempts[0],
+            agentIncarnation: hello.agentIncarnation,
+            result,
+            resultDigest: reviewAgentResultDigest(result),
+          });
+      }
+      if (message.type === "direct_prepare") {
+        if (++prepares === 1) void transport.close();
+        else
+          transport.emit({
+            version: 1,
+            type: "direct_ready",
+            attemptId: message.descriptor.attemptId,
+            descriptorDigest: message.descriptorDigest,
+          });
+      }
+      if (message.type === "direct_start") {
+        starts++;
+        startedAtMs = Date.now();
+        void transport.close();
+      }
+    },
+  });
+  await f.manager.poll();
+  await until(() => f.registry.environment.status === "ready");
+  f.registry.reserve();
+  const completion = f.manager.execute({
+    ...computeInput(await evidence()),
+    repositoryNodeId: "R_123",
+    executionTimeoutMs: 60000,
+    onExecutionAdmitted: (remaining) => deadlines.push(remaining),
+  });
+  void completion.catch(() => {});
+  for (const number of [1, 2]) {
+    await until(() => f.transports.length === number && f.registry.environment.status === "offline");
+    expect(deadlines).toEqual([]);
+    await Bun.sleep(5);
+    await f.manager.poll();
+  }
+  expect((await completion).kind).toBe("analysis_completed");
+  expect(deadlines).toHaveLength(1);
+  expect(starts).toBe(1);
+  expect(prepares).toBe(2);
+  const sent = f.transports.flatMap((t) => t.messages);
+  const requests = sent.filter((m) => m.type === "direct_prepare");
+  expect(requests[1]).toEqual(requests[0]);
+  expect(sent.some((m) => m.type.startsWith("source_") || m.type === "start")).toBeFalse();
+});
+
+test("direct controller ignores readiness after cancellation", async () => {
+  const f = fixture({
+    hello: { ...hello, capabilities: [...hello.capabilities, "direct-source-v1"] },
+    onMessage: (message, transport) => {
+      if (message.type === "reconcile") transport.emit({ version: 1, type: "reconcile_ack", attempts: [] });
+    },
+  });
+  await f.manager.poll();
+  await until(() => f.registry.environment.status === "ready");
+  f.registry.reserve();
+  const abort = new AbortController();
+  const completion = f.manager
+    .execute({
+      ...computeInput(await evidence(), abort.signal),
+      repositoryNodeId: "R_123",
+      executionTimeoutMs: 60_000,
+    })
+    .catch((error: unknown) => error);
+  const transport = f.transports[0]!;
+  await until(() => transport.messages.some((message) => message.type === "direct_prepare"));
+  const prepare = transport.messages.find((message) => message.type === "direct_prepare");
+  if (!prepare || prepare.type !== "direct_prepare") throw new Error("Missing direct preparation");
+  abort.abort();
+  await completion;
+  transport.emit({
+    version: 1,
+    type: "direct_ready",
+    attemptId: prepare.descriptor.attemptId,
+    descriptorDigest: prepare.descriptorDigest,
+  });
+  await Bun.sleep(20);
+  expect(
+    transport.messages.some((message) => message.type === "direct_start" || message.type.startsWith("source_")),
+  ).toBe(false);
+});
+
+test("direct controller rejects missing capability before the descriptor fence without bundle fallback", async () => {
+  const f = fixture();
+  await f.manager.poll();
+  await until(() => f.registry.environment.status === "ready");
+  f.registry.reserve();
+  const reservation = { ...f.registry.reservations[0]! };
+  const stages: string[] = [];
+  const error = await f.manager
+    .execute({
+      ...computeInput(await evidence()),
+      repositoryNodeId: "R_123",
+      executionTimeoutMs: 60_000,
+      onPreparationStage: (stage) => stages.push(stage),
+    })
+    .catch((caught: unknown) => caught);
+  expect(error).toBeInstanceOf(Error);
+  expect(stages).not.toContain("descriptor");
+  expect(f.registry.reservations[0]).toEqual(reservation);
+  expect(
+    f.transports[0]!.messages.some(
+      (message) =>
+        message.type.startsWith("source_") ||
+        message.type === "direct_prepare" ||
+        message.type === "direct_start" ||
+        message.type === "start",
+    ),
+  ).toBe(false);
+});
+
 test("cancellation at the descriptor fence leaves the undispatched reservation for controller settlement", async () => {
   const f = fixture();
   await f.manager.poll();
@@ -9594,7 +9826,13 @@ test.each([
   }
 });
 
-async function divergedExecution(divergenceMs: number, entry: "start_ack" | "running" | "drained" | "resent") {
+async function divergedExecution(
+  divergenceMs: number,
+  entry: "start_ack" | "running" | "drained" | "resent",
+  direct = false,
+  reconnectAfterMs = 60_000,
+  prepareMs = 5_000,
+) {
   let clock = 1_000_000;
   const offset = 1_700_000_000_000;
   let divergence = 0;
@@ -9609,7 +9847,7 @@ async function divergedExecution(divergenceMs: number, entry: "start_ack" | "run
   const admitted: number[] = [];
   const registry = new RegistryFixture();
   const executionClock = () => {
-    const started = startAfterPreparation ? preparationDeadline : startedAtMs;
+    const started = startAfterPreparation ? preparationDeadline - (direct ? 15_000 : 0) : startedAtMs;
     return {
       startedAtMs: started + deadlineShift,
       durationMs: 3_600_000,
@@ -9621,7 +9859,11 @@ async function divergedExecution(divergenceMs: number, entry: "start_ack" | "run
     beforeConnect: async () => {
       clock += 1_500;
     },
-    hello: { ...hello, clockSampleMs: offset + clock + 1_500 },
+    hello: {
+      ...hello,
+      capabilities: direct ? [...hello.capabilities, "direct-source-v1"] : hello.capabilities,
+      clockSampleMs: offset + clock + 1_500,
+    },
     options: { monotonicNow: () => clock },
     onMessage: (message, transport) => {
       if (message.type === "reconcile")
@@ -9661,8 +9903,18 @@ async function divergedExecution(divergenceMs: number, entry: "start_ack" | "run
           preparedSha256: "1".repeat(64),
         });
       }
-      if (message.type === "start" && entry === "resent" && starts++ === 0) void transport.close();
-      else if (message.type === "start") {
+      if (message.type === "direct_prepare") {
+        clock += prepareMs;
+        transport.emit({
+          version: 1,
+          type: "direct_ready",
+          attemptId: message.descriptor.attemptId,
+          descriptorDigest: message.descriptorDigest,
+        });
+      }
+      if ((message.type === "start" || message.type === "direct_start") && entry === "resent" && starts++ === 0)
+        void transport.close();
+      else if (message.type === "start" || message.type === "direct_start") {
         digest = message.descriptorDigest;
         preparationDeadline = message.descriptor.deadlineMs;
         clock += 20;
@@ -9690,6 +9942,7 @@ async function divergedExecution(divergenceMs: number, entry: "start_ack" | "run
   const completion = f.manager
     .execute({
       ...computeInput(source),
+      ...(direct ? { repositoryNodeId: "R_123" } : {}),
       executionTimeoutMs: 3_600_000,
       onExecutionAdmitted: (remaining) => admitted.push(remaining),
       onExecutionExpired: () => expired++,
@@ -9698,10 +9951,11 @@ async function divergedExecution(divergenceMs: number, entry: "start_ack" | "run
   if (entry === "resent") {
     await until(() => registry.environment.status === "offline");
     await Bun.sleep(5);
-    clock += 60_000;
+    clock += reconnectAfterMs;
     await f.manager.poll();
+    await until(() => registry.environment.status === "ready");
   }
-  await until(() => startedAtMs > 0);
+  if (reconnectAfterMs < 900_000 && prepareMs < 885_000) await until(() => startedAtMs > 0);
   await Bun.sleep(5);
   const transport = f.transports.at(-1)!;
   return {
@@ -9709,6 +9963,10 @@ async function divergedExecution(divergenceMs: number, entry: "start_ack" | "run
     completion,
     admitted,
     expired: () => expired,
+    dispatched: () =>
+      transport.messages
+        .filter((message) => !["hello", "reconcile", "cancel"].includes(message.type))
+        .map((message) => message.type),
     cancels: () => transport.messages.filter((message) => message.type === "cancel").length,
     set: (patch: { deadlineShift?: number; reportClock?: boolean; startAfterPreparation?: boolean }) => {
       deadlineShift = patch.deadlineShift ?? deadlineShift;
@@ -9741,11 +9999,18 @@ async function divergedExecution(divergenceMs: number, entry: "start_ack" | "run
   };
 }
 
-for (const entry of ["start_ack", "running", "drained"] as const)
+for (const [entry, direct] of [
+  ["start_ack", false],
+  ["running", false],
+  ["drained", false],
+  ["start_ack", true],
+  ["running", true],
+  ["drained", true],
+] as const)
   test.each([
     -60_000, -4_000, 0, 4_000, 60_000,
-  ])(`execution admitted through ${entry} survives a %i ms clock divergence`, async (divergenceMs) => {
-    const run = await divergedExecution(divergenceMs, entry);
+  ])(`execution admitted through ${entry} (direct: ${direct}) survives a %i ms clock divergence`, async (divergenceMs) => {
+    const run = await divergedExecution(divergenceMs, entry, direct);
     if (entry !== "start_ack") await run.poll(10_000);
     // Remaining time is measured from the start request on the controller's own clock.
     expect(run.admitted).toEqual([3_600_000 - 50 - (entry === "start_ack" ? 0 : 10_000)]);
@@ -9771,11 +10036,12 @@ test.each([
 });
 
 test.each([
-  ["a changed deadline", "start_ack", { deadlineShift: 1_000 }],
-  ["no clock", "start_ack", { reportClock: false }],
-  ["a first start after the preparation deadline", "running", { startAfterPreparation: true }],
-] as const)("a running executor that reports %s is cancelled", async (_name, entry, patch) => {
-  const run = await divergedExecution(0, entry);
+  ["a changed deadline", "start_ack", { deadlineShift: 1_000 }, false],
+  ["no clock", "start_ack", { reportClock: false }, false],
+  ["a first start after the preparation deadline", "running", { startAfterPreparation: true }, false],
+  ["a first direct start within the drain margin", "running", { startAfterPreparation: true }, true],
+] as const)("a running executor that reports %s is cancelled", async (_name, entry, patch, direct) => {
+  const run = await divergedExecution(0, entry, direct);
   run.set(patch);
   await run.poll(10_000);
   expect(run.cancels()).toBe(1);
@@ -9796,8 +10062,11 @@ test.each([
   else expect(await run.completion).toMatchObject({ kind: "environment_fault" });
 });
 
-test("an execution admitted before the preparation cap survives an answer delayed past it", async () => {
-  const run = await divergedExecution(0, "running");
+test.each([
+  false,
+  true,
+])("an execution admitted before the preparation cap survives an answer delayed past it (direct: %s)", async (direct) => {
+  const run = await divergedExecution(0, "running", direct);
   await run.poll(900_000, false);
   expect(run.cancels()).toBe(0);
   await run.poll(1_000);
@@ -9806,8 +10075,11 @@ test("an execution admitted before the preparation cap survives an answer delaye
   expect(await run.completion).toMatchObject({ kind: "analysis_completed" });
 });
 
-test("a start without an answer ends one reconnect grace after the preparation cap", async () => {
-  const run = await divergedExecution(0, "running");
+test.each([
+  false,
+  true,
+])("a start without an answer ends one reconnect grace after the preparation cap (direct: %s)", async (direct) => {
+  const run = await divergedExecution(0, "running", direct);
   // The start left 5 s after the dispatch fence.
   await run.poll(900_000 + 60_000 - 5_050 - 1, false);
   expect(run.cancels()).toBe(0);
@@ -9818,8 +10090,32 @@ test("a start without an answer ends one reconnect grace after the preparation c
   expect(await run.completion).toBeInstanceOf(RemoteReviewEnvironmentError);
 });
 
-test("a start lost with its connection does not consume the budget of the next one", async () => {
-  const run = await divergedExecution(0, "resent");
+test.each([
+  [884_999, ["direct_prepare", "direct_start"]],
+  [885_000, ["direct_prepare"]],
+] as const)("direct readiness after %i ms starts only before the drain margin", async (prepareMs, dispatched) => {
+  const run = await divergedExecution(0, "running", true, 60_000, prepareMs);
+  expect(run.dispatched()).toEqual([...dispatched]);
+});
+
+test.each([
+  false,
+  true,
+])("a start lost with its connection is not sent again after the preparation cap (direct: %s)", async (direct) => {
+  const run = await divergedExecution(0, "resent", direct, 900_000);
+  expect(run.dispatched()).toEqual([]);
+  await run.poll(0);
+  expect(run.dispatched()).toEqual([]);
+  await run.poll(60_000, false);
+  expect(run.admitted).toEqual([]);
+  expect(await run.completion).toBeInstanceOf(RemoteReviewEnvironmentError);
+});
+
+test.each([
+  false,
+  true,
+])("a start lost with its connection does not consume the budget of the next one (direct: %s)", async (direct) => {
+  const run = await divergedExecution(0, "resent", direct);
   expect(run.admitted).toEqual([3_600_000 - 50]);
   await run.deliver();
   expect(await run.completion).toMatchObject({ kind: "analysis_completed" });
