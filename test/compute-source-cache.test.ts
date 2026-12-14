@@ -431,6 +431,35 @@ test("a cached copy with many packs is compacted before it is published again", 
   }
 });
 
+test("a failed compaction does not fail a sound cached copy", async () => {
+  const f = await fixture();
+  try {
+    await prepareDirectComputeSource(directInput(f, "compaction-seed"));
+    const input = directInput(f, "compaction-failure");
+    let fetches = 0;
+    let compactions = 0;
+    const prepared = await prepareDirectComputeSource({
+      ...input,
+      git: async (gitDir, ...args) => {
+        if (!args.includes("gc")) return runReviewObjectGit(gitDir, ...args);
+        compactions += 1;
+        throw new Error("gc failed");
+      },
+      fetch: async (target) => {
+        fetches += 1;
+        // The seeded copy already has the objects.
+        await runReviewObjectGit(target, "update-ref", "refs/parang/head", f.headSha);
+        await runReviewObjectGit(target, "update-ref", "refs/parang/base", f.baseSha);
+      },
+    });
+    expect(prepared.graph.headSha).toBe(f.headSha);
+    expect(fetches).toBe(1);
+    expect(compactions).toBe(1);
+  } finally {
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
 test("direct attempt collision preserves an existing mount directory", async () => {
   const f = await fixture();
   try {
