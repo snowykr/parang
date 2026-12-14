@@ -1058,7 +1058,10 @@ export class ResidentReviewAgent {
     await this.options.discardPreparedSource?.(attempt.descriptor);
   }
   private discardInBackground(attempt: ReviewAgentAttempt): void {
-    const cleanup = this.discardPreparation(attempt)
+    // With a checkout, its release deletes the source copy too. It must never run beside this.
+    const cleanup = (async () => {
+      if (this.custody.getCustody(attempt) === null) await this.discardPreparation(attempt);
+    })()
       .catch(() => {})
       .finally(() => this.cleanups.delete(cleanup));
     this.cleanups.add(cleanup);

@@ -2728,7 +2728,15 @@ esac`,
     const evidence = join(f.runtimeRoot, "evidence", "interrupted");
     try {
       const d = atCommits(directDescriptor("interrupted"), headSha, baseSha);
-      const running = await restart(f, { ...backend, agentIncarnation: d.agentIncarnation });
+      let discards = 0;
+      const running = await restart(f, {
+        ...backend,
+        agentIncarnation: d.agentIncarnation,
+        discardPreparedSource: async (source) => {
+          discards += 1;
+          await backend.discardPreparedSource(source);
+        },
+      });
       const identity = sendPrepare(running.peer, d);
       await running.peer.next("direct_ready");
       running.peer.send({
@@ -2752,6 +2760,8 @@ esac`,
       expect(await running.peer.next("worktree_release_ack")).toMatchObject({ outcome: "reclaimed", drained: true });
       await expect(lstat(checkout)).rejects.toThrow("ENOENT");
       await expect(lstat(evidence)).rejects.toThrow("ENOENT");
+      // The release alone deletes these files. A second deletion beside it would fail it and close the connection.
+      expect(discards).toBe(0);
       await running.close();
     } finally {
       backend.close();
