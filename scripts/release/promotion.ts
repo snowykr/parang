@@ -34,7 +34,7 @@ function today(): string {
   return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
 }
 
-function readInput(path: string): string {
+export function readInput(path: string): string {
   try {
     return readFileSync(path, "utf8");
   } catch (error) {
@@ -47,7 +47,7 @@ function show(command: readonly string[]): string {
 }
 
 /** The candidate on the local or the remote release branch; both must be the same commit. */
-function existingCandidate(git: Git, refs: RemoteRefs, version: string, develop: string): Candidate | undefined {
+export function existingCandidate(git: Git, refs: RemoteRefs, version: string, develop: string): Candidate | undefined {
   const branch = branchName(version);
   const local = git.localBranch(branch);
   const remote = refs.heads.get(branch);
@@ -94,7 +94,7 @@ function preview(candidate: Candidate): string {
   ].join("\n\n");
 }
 
-function requireCurrentBase({ manifest }: Candidate, mainBase: string): void {
+export function requireCurrentBase({ manifest }: Candidate, mainBase: string): void {
   if (manifest.mainBase !== mainBase)
     throw new Refusal(
       `main moved to ${mainBase} after ${branchName(manifest.version)} was prepared; delete the branch and prepare again`,
@@ -171,7 +171,7 @@ Next: review and qualify exactly this commit, then
 }
 
 /** The promotion pull request of a candidate, or undefined before there is one. */
-function promotionPullRequest(github: GitHub, candidate: Candidate): PullRequest | undefined {
+export function promotionPullRequest(github: GitHub, candidate: Candidate): PullRequest | undefined {
   const { version } = candidate.manifest;
   const pulls = github
     .pullRequestsFrom(branchName(version), "main")
@@ -192,14 +192,19 @@ export function printDisclosures(github: GitHub, pull: PullRequest, gates: reado
       );
 }
 
-function reportPromotion(github: GitHub, candidate: Candidate, pull: PullRequest): void {
-  const { manifest } = candidate;
+/** Refuses a pull request whose merge would close an issue before the release. */
+export function refuseEarlyClose(github: GitHub, pull: PullRequest): void {
   refuseClosingWords(`The title or body of ${pull.url}`, `${pull.title}\n${pull.body}`);
   const closes = github.closingIssues(pull.number);
   if (closes.length > 0)
     throw new Refusal(
       `Merging ${pull.url} would close ${closes.map((number) => `#${number}`).join(", ")} before the release; unlink them on the pull request`,
     );
+}
+
+function reportPromotion(github: GitHub, candidate: Candidate, pull: PullRequest): void {
+  const { manifest } = candidate;
+  refuseEarlyClose(github, pull);
   for (const { number, kind } of manifest.issues.resolved)
     console.log(
       `\n#${number} gets this comment after the merge, and a second one and the close after the release (issues ${manifest.version} --dry-run):\n  ${mainComment(kind, pull)}`,
@@ -230,62 +235,70 @@ function reportPromotion(github: GitHub, candidate: Candidate, pull: PullRequest
   ])}`);
 }
 
-export function promote(options: { readonly version: string; readonly dryRun: boolean }): void {
-  const { version, dryRun } = options;
-  withRepository(dryRun, (git, github, refs) => {
-    const promoted = findPromotion(git, github, refs, version);
-    if (promoted !== undefined) {
-      console.log(
-        `${version} is already on main: ${promoted.pull.url} was merged as ${promoted.commit} with the candidate's exact tree.`,
-      );
-      return;
-    }
-    const { mainBase, source } = pinRelease(git, refs, version);
-    const candidate = existingCandidate(git, refs, version, source);
-    const branch = branchName(version);
-    if (candidate === undefined) throw new Refusal(`There is no ${branch}; run prepare ${version} first`);
-    requireCurrentBase(candidate, mainBase);
-    const title = promotionTitle(version);
-    const body = promotionBody(candidate);
-    const pushed = refs.heads.has(branch);
-    const pull = promotionPullRequest(github, candidate);
-    const push = [
-      "git",
-      "push",
-      `--force-with-lease=refs/heads/${branch}:`,
-      "origin",
-      `${candidate.commit}:refs/heads/${branch}`,
-    ];
-    if (dryRun) {
-      console.log(`Dry run for the verified candidate ${candidate.commit}. Would:`);
-      console.log(pushed ? `  keep ${branch} on origin` : `  ${show(push)}`);
-      console.log(
-        pull === undefined ? `  open a pull request to main titled "${title}":\n\n${body}` : `  keep ${pull.url}`,
-      );
-      if (pull !== undefined) reportPromotion(github, candidate, pull);
-      return;
-    }
-    if (!pushed) {
-      // The lease on an absent branch only ever creates it.
-      const result = git.try(push.slice(1));
-      if (result.code !== 0 && git.remoteRefs().heads.get(branch) !== candidate.commit)
-        throw new PartialFailure(
-          `Pushing ${branch} failed and origin does not hold the candidate: ${result.stderr.trim()}\nRun promote ${version} again.`,
+export function promote(options: {
+  readonly version: string;
+  readonly dryRun: boolean;
+  readonly anyTree?: boolean;
+}): void {
+  const { version, dryRun, anyTree = false } = options;
+  withRepository(
+    dryRun,
+    (git, github, refs) => {
+      const promoted = findPromotion(git, github, refs, version);
+      if (promoted !== undefined) {
+        console.log(
+          `${version} is already on main: ${promoted.pull.url} was merged as ${promoted.commit} with the candidate's exact tree.`,
         );
-      console.log(`Pushed ${candidate.commit} to ${branch}.`);
-    }
-    const opened = pull ?? github.createPullRequest({ head: branch, base: "main", title, body });
-    if (opened.headSha !== candidate.commit)
-      throw new PartialFailure(`${opened.url} is at ${opened.headSha}, not at the candidate ${candidate.commit}`);
-    console.log(pull === undefined ? `Opened ${opened.url}.` : `${opened.url} is open.`);
-    if (pull !== undefined && (pull.title !== title || pull.body.replaceAll("\r\n", "\n") !== body))
-      console.log("Its title or body was edited. Only the manifest in the candidate counts for the release.");
-    try {
-      reportPromotion(github, candidate, opened);
-    } catch (error) {
-      if (pull === undefined && error instanceof Refusal)
-        throw new PartialFailure(`${opened.url} is open, but ${error.message}`);
-      throw error;
-    }
-  });
+        return;
+      }
+      const { mainBase, source } = pinRelease(git, refs, version);
+      const candidate = existingCandidate(git, refs, version, source);
+      const branch = branchName(version);
+      if (candidate === undefined) throw new Refusal(`There is no ${branch}; run prepare ${version} first`);
+      requireCurrentBase(candidate, mainBase);
+      const title = promotionTitle(version);
+      const body = promotionBody(candidate);
+      const pushed = refs.heads.has(branch);
+      const pull = promotionPullRequest(github, candidate);
+      const push = [
+        "git",
+        "push",
+        `--force-with-lease=refs/heads/${branch}:`,
+        "origin",
+        `${candidate.commit}:refs/heads/${branch}`,
+      ];
+      if (dryRun) {
+        console.log(`Dry run for the verified candidate ${candidate.commit}. Would:`);
+        console.log(pushed ? `  keep ${branch} on origin` : `  ${show(push)}`);
+        console.log(
+          pull === undefined ? `  open a pull request to main titled "${title}":\n\n${body}` : `  keep ${pull.url}`,
+        );
+        if (pull !== undefined) reportPromotion(github, candidate, pull);
+        return;
+      }
+      if (!pushed) {
+        // The lease on an absent branch only ever creates it.
+        const result = git.try(push.slice(1));
+        if (result.code !== 0 && git.remoteRefs().heads.get(branch) !== candidate.commit)
+          throw new PartialFailure(
+            `Pushing ${branch} failed and origin does not hold the candidate: ${result.stderr.trim()}\nRun promote ${version} again.`,
+          );
+        console.log(`Pushed ${candidate.commit} to ${branch}.`);
+      }
+      const opened = pull ?? github.createPullRequest({ head: branch, base: "main", title, body });
+      if (opened.headSha !== candidate.commit)
+        throw new PartialFailure(`${opened.url} is at ${opened.headSha}, not at the candidate ${candidate.commit}`);
+      console.log(pull === undefined ? `Opened ${opened.url}.` : `${opened.url} is open.`);
+      if (pull !== undefined && (pull.title !== title || pull.body.replaceAll("\r\n", "\n") !== body))
+        console.log("Its title or body was edited. Only the manifest in the candidate counts for the release.");
+      try {
+        reportPromotion(github, candidate, opened);
+      } catch (error) {
+        if (pull === undefined && error instanceof Refusal)
+          throw new PartialFailure(`${opened.url} is open, but ${error.message}`);
+        throw error;
+      }
+    },
+    { anyTree },
+  );
 }

@@ -19,12 +19,26 @@ test("the release script rejects usage errors with exit code 2 and prints every 
     ["publish-release"],
     ["issues"],
     ["backmerge"],
+    ["watch"],
+    ["watch", "0.2.0", "--wait", "soon"],
+    ["resume"],
+    ["rehearse", "0.2.0"],
     ["backmerge", "0.2.0", "--apply", "HEAD"],
     ["issues", "--merged", "main"],
   ]) {
     const result = Bun.spawnSync([process.execPath, script, ...args], { stdout: "pipe", stderr: "pipe" });
     expect(result.exitCode).toBe(2);
-    for (const command of ["prepare", "promote", "publish", "publish-release", "issues", "backmerge"])
+    for (const command of [
+      "prepare",
+      "promote",
+      "publish",
+      "publish-release",
+      "issues",
+      "backmerge",
+      "watch",
+      "resume",
+      "rehearse",
+    ])
       expect(result.stderr.toString()).toContain(`bun scripts/release.ts ${command} <X.Y.Z>`);
   }
 });

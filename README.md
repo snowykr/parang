@@ -389,7 +389,20 @@ A closed issue is skipped. One with the `release-hold` label, one reopened after
 
 `backmerge` merges the released commit, not today's `main`, into the current `develop` on the branch `backmerge/X.Y.Z`. It changes only the version, the released `CHANGELOG.md` section and the manifest, and keeps everything that reached `develop` since, including newer `[Unreleased]` entries. Review its pull request, but do not merge it with the button: a squash loses the ancestry that the next `prepare` needs. `--apply <commit>` fast-forwards `develop` to the commit you reviewed, once CI has passed for it, or for the identical released tree on `main`. If `develop` moved, run `backmerge` again and review the new commit. A missing sync blocks the next `prepare`, never the published release.
 
-`--dry-run` writes nothing, not even fetched objects. Exit codes: `0` done, `1` refused (nothing changed), `2` usage, `3` failed partway (the message says how to finish), `4` git or GitHub could not be read.
+At any point, from any checkout:
+
+```bash
+bun scripts/release.ts watch 0.5.5                  # every step with links, and the first unfinished one
+bun scripts/release.ts watch 0.5.5 --wait 30        # look again for up to 30 minutes while there is only waiting to do
+bun scripts/release.ts watch 0.5.5 --json
+bun scripts/release.ts resume 0.5.5 --dry-run       # what it would do next
+bun scripts/release.ts resume 0.5.5
+bun scripts/release.ts rehearse 0.5.6 --scope ~/release/scope.json --notes ~/release/notes.md
+```
+
+`watch` reads origin and GitHub and writes nothing. A failed lookup is `unavailable`, not a failed release, and a release stays `published` while its issues or `develop` still need something. `resume` does the first unfinished step when it needs no decision: opening a missing promotion pull request, starting the `Release` or `Release issues` workflow, or preparing the backmerge. It never prepares a candidate, merges, pushes a tag, moves `develop` or deploys. `rehearse` runs the whole release, with the real commands, in a disposable copy of `develop` with a stand-in for GitHub; it shows the candidate, the notes, the issue comments and every ref, and writes nothing real.
+
+`--dry-run` writes nothing, not even fetched objects. Exit codes: `0` done, `1` refused (nothing changed), `2` usage, `3` failed partway (the message says how to finish), `4` git or GitHub could not be read. `watch` and `resume` return `0` when everything is finished, `1` when a step failed or contradicts the record, `4` when it cannot be read, `5` when the next step needs you or `resume`, and `6` while waiting.
 
 ## Development
 

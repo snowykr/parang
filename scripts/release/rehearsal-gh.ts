@@ -1,5 +1,5 @@
-// A stateful `gh api` for the release tests: GitHub's answers come from a JSON file, pull request
-// heads from the fixture's bare origin. Writes change that file, and every call is logged.
+// A stateful `gh api` for the release rehearsal and its tests: GitHub's answers come from a JSON file, pull request
+// heads from the disposable bare origin. Writes change that file, and every call is logged.
 import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 
 export interface FakeIssue {
@@ -16,6 +16,8 @@ export interface FakeIssue {
 export interface FakeGitHubState {
   readonly repository: string;
   readonly origin: string;
+  /** The start of every link. */
+  web: string;
   nextNumber: number;
   issues: Record<number, FakeIssue>;
   pulls: {
@@ -34,6 +36,7 @@ export interface FakeGitHubState {
   checks: Record<string, { name: string; appId: number; status: string; conclusion: string | null }[]>;
   runs: {
     id: number;
+    title: string;
     path: string;
     event: string;
     branch: string;
@@ -71,12 +74,30 @@ function pullJson(state: FakeGitHubState, pull: FakeGitHubState["pulls"][number]
     number: pull.number,
     title: pull.title,
     body: pull.body,
-    html_url: `https://github.test/${state.repository}/pull/${pull.number}`,
+    html_url: `${state.web}/${state.repository}/pull/${pull.number}`,
     state: pull.state,
     merged_at: pull.mergeCommit === null ? null : mergedAt,
     merge_commit_sha: pull.mergeCommit,
     base: { ref: pull.base },
     head: { ref: pull.headRef, sha: pull.headSha, repo: { full_name: state.repository } },
+  };
+}
+
+/** The `run-name` of the release workflows, by which a run is found again. */
+export function releaseWorkflowTitle(workflow: string, version: string): string {
+  return workflow === "release.yml" ? `Release v${version}` : `Release issues v${version}`;
+}
+
+function runJson(
+  state: FakeGitHubState,
+  { title, branch, headSha, jobs: _jobs, ...run }: FakeGitHubState["runs"][number],
+) {
+  return {
+    ...run,
+    display_title: title,
+    head_branch: branch,
+    head_sha: headSha,
+    html_url: `${state.web}/run/${run.id}`,
   };
 }
 
@@ -87,7 +108,7 @@ function releaseJson(state: FakeGitHubState, release: FakeGitHubState["releases"
     name: release.title,
     // GitHub stores what a browser edit sends with CRLF.
     body: release.body.replaceAll("\n", "\r\n"),
-    html_url: `https://github.test/${state.repository}/releases/tag/${release.tag}`,
+    html_url: `${state.web}/${state.repository}/releases/tag/${release.tag}`,
     draft: release.draft,
     prerelease: release.prerelease,
     published_at: release.draft ? null : "2026-12-13T00:00:00Z",
@@ -136,6 +157,26 @@ function answer(state: FakeGitHubState, method: string, path: string, body: any)
     const release = { id: 9000 + state.releases.length, tag, title, body: body.body, draft, prerelease, latest };
     state.releases.push(release);
     return releaseJson(state, release);
+  }
+  match = /^actions\/workflows\/([\w.-]+)\/(runs|dispatches)$/.exec(route);
+  if (match !== null) {
+    const workflow = match[1]!;
+    const runs = state.runs.filter((run) => run.path === `.github/workflows/${workflow}`);
+    if (method === "GET") return { workflow_runs: runs.map((run) => runJson(state, run)) };
+    const { version, dry_run } = body.inputs;
+    if (body.ref !== "main" || dry_run !== "false") throw new Error(`unexpected start ${JSON.stringify(body)}`);
+    state.runs.push({
+      id: 1 + Math.max(1_000, ...state.runs.map((run) => run.id)),
+      title: releaseWorkflowTitle(workflow, version),
+      path: `.github/workflows/${workflow}`,
+      event: "workflow_dispatch",
+      branch: "main",
+      headSha: "",
+      status: "queued",
+      conclusion: null,
+      jobs: [],
+    });
+    return {};
   }
   const writable = /^issues\/(\d+)(\/comments)?$/.exec(route);
   if (method !== "GET" && writable !== null) {
@@ -206,7 +247,7 @@ function answer(state: FakeGitHubState, method: string, path: string, body: any)
       check_runs: (state.checks[match[1]!] ?? []).map((check) => ({
         ...check,
         app: { id: check.appId },
-        html_url: `https://github.test/check/${encodeURIComponent(check.name)}`,
+        html_url: `${state.web}/check/${encodeURIComponent(check.name)}`,
       })),
     };
   match = /^pulls\/(\d+)$/.exec(route);
@@ -223,25 +264,20 @@ function answer(state: FakeGitHubState, method: string, path: string, body: any)
       body: review.body,
       state: review.state ?? "COMMENTED",
       submitted_at: review.submittedAt,
-      html_url: `https://github.test/review/${review.submittedAt}`,
+      html_url: `${state.web}/review/${review.submittedAt}`,
     }));
   if (route === "actions/runs")
     return {
       workflow_runs: state.runs
         .filter((run) => run.headSha === query.get("head_sha") && run.event === query.get("event"))
-        .map(({ jobs: _jobs, branch, headSha, ...run }) => ({
-          ...run,
-          head_branch: branch,
-          head_sha: headSha,
-          html_url: `https://github.test/run/${run.id}`,
-        })),
+        .map((run) => runJson(state, run)),
     };
   match = /^actions\/runs\/(\d+)\/jobs$/.exec(route);
   if (match !== null)
     return {
       jobs: state.runs
         .find((run) => run.id === Number(match![1]))!
-        .jobs.map((job) => ({ ...job, html_url: `https://github.test/job/${encodeURIComponent(job.name)}` })),
+        .jobs.map((job) => ({ ...job, html_url: `${state.web}/job/${encodeURIComponent(job.name)}` })),
     };
   throw new Reject(`HTTP 404: ${route}`);
 }

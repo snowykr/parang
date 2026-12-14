@@ -349,8 +349,9 @@ test(
     r.update((state) => {
       state.failures.push({ match: "^POST .*pulls$", stderr: "HTTP 502", lost: true, times: 1 });
     });
-    const lost = r.release("promote", "0.2.0");
-    expect(lost.code).toBe(3);
+    // The pull request was made although the answer never came.
+    ok(r.release("promote", "0.2.0"));
+    expect(r.writes()).toHaveLength(1);
     expect(r.remote("rev-parse", "release/0.2.0")).toBe(candidate);
 
     // Another checkout, without the local branch, continues.

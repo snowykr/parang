@@ -42,6 +42,8 @@ export interface RemoteRefs {
 export class Git {
   private constructor(
     readonly root: string,
+    /** Where this repository's objects are, the scratch directory first. */
+    readonly objectDirectories: readonly string[],
     private readonly scratchDirectory: string | undefined,
     private readonly env: Record<string, string>,
   ) {}
@@ -50,13 +52,14 @@ export class Git {
     const root = run(["git", "rev-parse", "--show-toplevel"], { cwd });
     if (root.code !== 0) throw new Refusal("The current directory is not inside a git repository");
     const top = root.stdout.trim();
-    if (!options.scratch) return new Git(top, undefined, {});
     const objects = run(["git", "rev-parse", "--path-format=absolute", "--git-path", "objects"], { cwd: top });
     if (objects.code !== 0) throw new Refusal(`git rev-parse failed: ${objects.stderr.trim()}`);
+    const shared = objects.stdout.trim();
+    if (!options.scratch) return new Git(top, [shared], undefined, {});
     const scratch = mkdtempSync(join(tmpdir(), "parang-release-objects-"));
-    return new Git(top, scratch, {
+    return new Git(top, [scratch, shared], scratch, {
       GIT_OBJECT_DIRECTORY: scratch,
-      GIT_ALTERNATE_OBJECT_DIRECTORIES: objects.stdout.trim(),
+      GIT_ALTERNATE_OBJECT_DIRECTORIES: shared,
     });
   }
 
