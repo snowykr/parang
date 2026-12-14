@@ -214,7 +214,8 @@ test("rejects authentication errors without fallback or leaking output", async (
   expect(f.calls.filter((c) => c.command === "git")).toHaveLength(1);
 });
 
-// Exit codes and messages as gh 2.46.0 and git 2.53.0 reported them on the worker host.
+// Measured with gh 2.46.0 and git 2.53.0 on the worker host, except the 403, rate limit and 502 rows, which follow
+// the documented message formats.
 test.each([
   ["no login", "gh", 4, "To get started with GitHub CLI, please run:  gh auth login\n", "unreadable"],
   ["a rejected token", "gh", 1, "gh: Bad credentials (HTTP 401)\n", "unreadable"],
@@ -231,6 +232,13 @@ test.each([
     "unreadable",
   ],
   ["no remote login", "git", 128, "fatal: unable to get password from user\n", "unreadable"],
+  [
+    "a rejected remote token",
+    "git",
+    128,
+    "remote: Invalid username or token. Password authentication is not supported for Git operations.\nfatal: Authentication failed for 'https://github.com/acme/widget.git/'\n",
+    "unreadable",
+  ],
   [
     "a denied remote",
     "git",
@@ -257,19 +265,22 @@ test.each([
   expect((error as Error).message).not.toContain(stderr.trim());
 });
 
-test("the login check asks gh about the configured host as this account", async () => {
+test("the login check uses this account's gh login on the configured host", async () => {
   const bin = await mkdtemp(join(tmpdir(), "parang-gh-"));
   try {
     const login = async (exitCode: number) => {
       await writeFile(
         join(bin, "gh"),
-        `#!/bin/sh\n[ "$*" = "auth status --hostname github.example" ] && [ "$HOME" = /service/home ] && [ -z "$GH_TOKEN" ] && exit ${exitCode}\nexit 9\n`,
+        `#!/bin/sh\n[ "$*" = "api user --silent --hostname github.example" ] && [ "$HOME" = /service/home ] && [ -z "$GH_TOKEN" ] && exit ${exitCode}\nexit 9\n`,
         { mode: 0o700 },
       );
       return checkReviewSourceLogin("github.example", "/service/home", `${bin}:/usr/bin:/bin`);
     };
     await login(0);
-    await expect(login(1)).rejects.toThrow("Executor GitHub login is unavailable");
+    await expect(login(4)).rejects.toThrow("Executor GitHub login is unavailable");
+    await expect(checkReviewSourceLogin("github.example", "/service/home", join(bin, "empty"))).rejects.toThrow(
+      "Executor GitHub login is unavailable",
+    );
   } finally {
     await rm(bin, { recursive: true, force: true });
   }

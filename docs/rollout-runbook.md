@@ -1348,8 +1348,9 @@ the old transfer. Switch both sides together:
    to zero lanes, and wait until no remote review is running or unresolved.
    Finish or stop them with the old version: the new one does not release
    unresolved ownership of the old protocol.
-3. Stop the old resident, update the controller, and install the same version on
-   each worker.
+3. On each worker, end the old resident with `SIGTERM`; it is the `review-agent
+   serve` process of that account, and it keeps its journal. Then update the
+   controller and install the same version on each worker.
 4. On each worker run `parang review-agent probe`. It now also checks the GitHub
    login for the configured host. Repository access is checked by the first
    fetch.

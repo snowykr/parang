@@ -23,15 +23,20 @@ const sourceEnvironment = (home: string, path: string) => ({
 
 /** Operator diagnosis only. A network failure also fails this check, so it must not gate the resident. */
 export async function checkReviewSourceLogin(host: string, home: string, path: string): Promise<void> {
-  const check = Bun.spawn(["gh", "auth", "status", "--hostname", host], {
-    cwd: "/",
-    env: sourceEnvironment(home, path),
-    stdin: "ignore",
-    stdout: "ignore",
-    stderr: "ignore",
-    timeout: 30_000,
-  });
-  if ((await check.exited) !== 0) throw new Error("Executor GitHub login is unavailable");
+  const env = sourceEnvironment(home, path);
+  const gh = Bun.which("gh", { PATH: path });
+  // `gh auth status` succeeds with a rejected token in gh 2.46, so make a request with the login instead.
+  const check =
+    gh &&
+    Bun.spawn([gh, "api", "user", "--silent", "--hostname", host], {
+      cwd: "/",
+      env,
+      stdin: "ignore",
+      stdout: "ignore",
+      stderr: "ignore",
+      timeout: 30_000,
+    });
+  if (!check || (await check.exited) !== 0) throw new Error("Executor GitHub login is unavailable");
 }
 
 // `gh` exits with 4 when it has no login for the host. A rate limit is also HTTP 403.

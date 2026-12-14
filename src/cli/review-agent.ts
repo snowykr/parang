@@ -24,7 +24,7 @@ import { parangVersion } from "../version.js";
 export function reviewAgentFailureDiagnostic(error: unknown): string {
   const message = error instanceof Error ? error.message : "";
   if (/GitHub login/.test(message))
-    return "Executor GitHub login is missing, invalid or unreachable; run gh auth status, then gh auth login, as this account.";
+    return "Executor GitHub login did not work; check that gh is installed, signed in as this account and able to reach GitHub.";
   if (/preset|profile/i.test(message)) return "Executor GJC preset is unavailable; check its host-local configuration.";
   if (/provider|auth|broker|credential/i.test(message))
     return "Executor provider configuration is not ready; repair host-local provider access.";
