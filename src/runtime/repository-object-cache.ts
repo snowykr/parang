@@ -319,7 +319,7 @@ interface RepositoryEvidenceLocation {
 
 /**
  * Retain an immutable bare snapshot under controller custody. Both attempt refs
- * and the independent object copies survive gc; the snapshot also
+ * and the hard-linked object files survive gc; the snapshot also
  * survives loss of the entire cache. Fetch first, then retain before dispatch.
  */
 export async function retainRepositoryEvidence(
@@ -382,8 +382,8 @@ export async function retainRepositoryEvidence(
       `--object-format=${input.headSha.length === 64 ? "sha256" : "sha1"}`,
       gitDir,
     );
-    // Validate cache isolation before modifying refs. The lock prevents GC while copying.
-    await linkReviewObjectFiles(cache, gitDir, git, input.signal, "copy");
+    // Validate cache isolation before modifying refs. The lock prevents GC while linking.
+    await linkReviewObjectFiles(cache, gitDir, git, input.signal);
     const pins = await ensureReviewObjectRoot(join(cache, evidencePinsDirectoryName));
     const pin = join(pins, input.attemptId);
     await writeFile(pin, `${generationId}\n`, { flag: "wx", mode: 0o600 });
@@ -392,7 +392,7 @@ export async function retainRepositoryEvidence(
     await git(cache, "update-ref", `refs/parang/attempts/${input.attemptId}/base`, input.baseSha);
     await git(gitDir, "update-ref", "refs/parang/head", input.headSha);
     await git(gitDir, "update-ref", "refs/parang/base", input.baseSha);
-    // The pinned cache generation and independent snapshot are now stable.
+    // The pinned cache generation and the linked snapshot are now stable.
     // Full graph verification must not hold up another cache preparation.
     release();
     release = undefined;
