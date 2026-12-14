@@ -145,9 +145,10 @@ export class GitHub {
   }
 
   /** Every item of a paginated list; `key` names the array inside an object response. */
-  private list(path: string, key?: string): Json[] {
+  private list(path: string, key?: string, optional = false): Json[] {
     const separator = path.includes("?") ? "&" : "?";
     const result = this.call(["--paginate", "--slurp", `repos/${this.repository}/${path}${separator}per_page=100`]);
+    if (optional && result.code !== 0 && /HTTP 4(04|10)/.test(result.stderr)) return [];
     if (result.code !== 0) throw new Unavailable(`Cannot read ${path} from GitHub: ${result.stderr.trim()}`);
     return (JSON.parse(result.stdout) as any[]).flatMap((page) => (key === undefined ? page : page[key]));
   }
@@ -232,10 +233,9 @@ export class GitHub {
     return this.list(`actions/runs?${query}`, "workflow_runs").map(workflowRun);
   }
 
-  /** The newest runs of one workflow; none when GitHub does not know the workflow yet. */
+  /** An old run can be rerun without moving to the first page. */
   recentRuns(workflow: string): WorkflowRun[] {
-    const data = this.readOptional(`actions/workflows/${workflow}/runs?per_page=100`);
-    return data === undefined ? [] : data.workflow_runs.map(workflowRun);
+    return this.list(`actions/workflows/${workflow}/runs`, "workflow_runs", true).map(workflowRun);
   }
 
   /** Starts a workflow with main's version of it. */
