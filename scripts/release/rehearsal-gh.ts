@@ -312,7 +312,17 @@ async function main(): Promise<void> {
     if (failure !== undefined) throw new Reject(failure.stderr);
     // Like gh, --slurp wraps the pages in one array; two pages keep the caller honest.
     if (slurp && Array.isArray(data)) console.log(JSON.stringify([data.slice(0, 1), data.slice(1)]));
-    else console.log(JSON.stringify(slurp ? [data] : data));
+    else if (
+      data &&
+      typeof data === "object" &&
+      "workflow_runs" in data &&
+      Array.isArray(data.workflow_runs) &&
+      data.workflow_runs.length > 100
+    ) {
+      const runs = data.workflow_runs;
+      const pages = [{ workflow_runs: runs.slice(0, 100) }, { workflow_runs: runs.slice(100) }];
+      console.log(JSON.stringify(slurp ? pages : pages[0]));
+    } else console.log(JSON.stringify(slurp ? [data] : data));
   } catch (error) {
     if (!(error instanceof Reject)) throw error;
     console.error(`gh: ${error.message}`);

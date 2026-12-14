@@ -88,9 +88,16 @@ export function watch(options: WatchOptions): number {
 }
 
 function dispatch(github: GitHub, workflow: string, title: string, version: string): void {
-  const before = newestRun(github, workflow, title);
-  if (before !== undefined && before.status !== "completed") {
-    console.log(`Another run is already ${before.status}: ${before.url}`);
+  const issues = workflow === "release-issues.yml";
+  const before = newestRun(github, workflow, title, issues ? "Reconcile" : "Publish");
+  const active =
+    before && before.status !== "completed"
+      ? before
+      : issues
+        ? newestRun(github, "release.yml", releaseRunTitle(version), "Reconcile")
+        : undefined;
+  if (active !== undefined && active.status !== "completed") {
+    console.log(`Another run is already ${active.status}: ${active.url}`);
     return;
   }
   const failure = github.dispatchWorkflow(workflow, { version, dry_run: "false" });
