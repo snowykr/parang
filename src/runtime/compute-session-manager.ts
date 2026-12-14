@@ -2076,6 +2076,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       this.tracePhase(session, task, "start_ack");
       contact?.();
       const signal = AbortSignal.any([task.input.signal, task.abort.signal, session.abort.signal]);
+      task.startRequestedAt = this.monotonicNow();
       void channel
         .send({ version: 1, type: "direct_start", descriptor: task.descriptor, descriptorDigest: task.digest }, signal)
         .catch(() => {

@@ -9826,7 +9826,7 @@ test.each([
   }
 });
 
-async function divergedExecution(divergenceMs: number, entry: "start_ack" | "running" | "drained") {
+async function divergedExecution(divergenceMs: number, entry: "start_ack" | "running" | "drained", direct = false) {
   let clock = 1_000_000;
   const offset = 1_700_000_000_000;
   let divergence = 0;
@@ -9852,7 +9852,11 @@ async function divergedExecution(divergenceMs: number, entry: "start_ack" | "run
     beforeConnect: async () => {
       clock += 1_500;
     },
-    hello: { ...hello, clockSampleMs: offset + clock + 1_500 },
+    hello: {
+      ...hello,
+      capabilities: direct ? [...hello.capabilities, "direct-source-v1"] : hello.capabilities,
+      clockSampleMs: offset + clock + 1_500,
+    },
     options: { monotonicNow: () => clock },
     onMessage: (message, transport) => {
       if (message.type === "reconcile")
@@ -9888,7 +9892,16 @@ async function divergedExecution(divergenceMs: number, entry: "start_ack" | "run
           preparedSha256: "1".repeat(64),
         });
       }
-      if (message.type === "start") {
+      if (message.type === "direct_prepare") {
+        clock += 5_000;
+        transport.emit({
+          version: 1,
+          type: "direct_ready",
+          attemptId: message.descriptor.attemptId,
+          descriptorDigest: message.descriptorDigest,
+        });
+      }
+      if (message.type === "start" || message.type === "direct_start") {
         digest = message.descriptorDigest;
         preparationDeadline = message.descriptor.deadlineMs;
         clock += 20;
@@ -9916,6 +9929,7 @@ async function divergedExecution(divergenceMs: number, entry: "start_ack" | "run
   const completion = f.manager
     .execute({
       ...computeInput(source),
+      ...(direct ? { repositoryNodeId: "R_123" } : {}),
       executionTimeoutMs: 3_600_000,
       onExecutionAdmitted: (remaining) => admitted.push(remaining),
       onExecutionExpired: () => expired++,
@@ -9960,11 +9974,18 @@ async function divergedExecution(divergenceMs: number, entry: "start_ack" | "run
   };
 }
 
-for (const entry of ["start_ack", "running", "drained"] as const)
+for (const [entry, direct] of [
+  ["start_ack", false],
+  ["running", false],
+  ["drained", false],
+  ["start_ack", true],
+  ["running", true],
+  ["drained", true],
+] as const)
   test.each([
     -60_000, -4_000, 0, 4_000, 60_000,
-  ])(`execution admitted through ${entry} survives a %i ms clock divergence`, async (divergenceMs) => {
-    const run = await divergedExecution(divergenceMs, entry);
+  ])(`execution admitted through ${entry} (direct: ${direct}) survives a %i ms clock divergence`, async (divergenceMs) => {
+    const run = await divergedExecution(divergenceMs, entry, direct);
     if (entry !== "start_ack") await run.poll(10_000);
     // Remaining time is measured from the start request on the controller's own clock.
     expect(run.admitted).toEqual([3_600_000 - 50 - (entry === "start_ack" ? 0 : 10_000)]);
