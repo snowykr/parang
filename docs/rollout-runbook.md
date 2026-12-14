@@ -1156,6 +1156,126 @@ intent deferred by the current run takes the deferral under its own budget. A Gi
 waits out its gate instead, and a publication deferred after its intent exists
 has its own budget of three (`publication_retry_exhausted`).
 
+## Releases
+
+The steps and the files they need are in the [README](../README.md#releases).
+Publishing a release is not a deployment: nothing here runs `parang update`,
+restarts a service or changes a worker. Update hosts separately, as described in
+[Updating](#updating).
+
+There is one publisher. `publish X.Y.Z` pushes the annotated tag with the
+operator's login, and the tag starts the `Release` workflow, which creates the
+GitHub release. Do not run `gh release create` by hand: the workflow refuses a
+release that does not record the promotion. GitHub starts no workflow for a tag
+that another workflow pushed with the default Actions token, so the tag has to
+come from the operator.
+
+A tag cannot change while the workflow publishes it, or later. The active
+repository rule `Release tags are immutable` forbids updating and deleting `v*`
+tags and has no bypass, not even for administrators. A second rule lets only
+administrators create them. Keep both: the workflow checks the tag once and then
+relies on them. The repository is public, so the jobs that only read need no
+credentials for git.
+
+The workflow guards against mistakes and interruptions, not against somebody with
+write access to the repository. They could start it, and could also create a
+release or push a workflow of their own without it. Only the owner has that
+access.
+
+The record of a release survives the release branch. The manifest
+`releases/X.Y.Z.json` is in the commit on `main`. The tag message names the
+promotion, the candidate, its `develop` source and the tree. The GitHub release
+carries the same values in a hidden `parang:release.v1` comment at the end of its
+text; keep that line when editing the notes.
+
+Start every recovery with `watch X.Y.Z`. It needs only a checkout of the
+repository, names the first unfinished step, and tells these apart:
+
+| `watch` says | Meaning | Next |
+|---|---|---|
+| `pending` (exit 6) | A check, a review or a workflow is running. | `watch X.Y.Z --wait 30`. |
+| `action_required` with a command (exit 5) | The step is your decision. | Run the command it shows. |
+| `action_required` at `Parang review` (exit 5) | The review of this head asks for changes. | Before the merge: fix them on `develop` and prepare the candidate again, or have the same head reviewed again. At the `develop` step, after publication: land the fix on `develop` and run `backmerge X.Y.Z` again, or have the same head reviewed again. |
+| `action_required`, `resume would ...` (exit 5) | A step stopped halfway and needs no new decision. | `resume X.Y.Z`. |
+| `failed`, `resume would ...` (exit 1) | A workflow ended red and what it makes is missing. | Read the linked run, then `resume X.Y.Z`. |
+| `failed` without a next command (exit 1) | A check is red, or a tag, release or branch contradicts the record. | Nothing is retried. Use the table below. |
+| `unavailable` (exit 4) | GitHub or origin could not be read. This says nothing about the release. | Look again later. |
+
+`published` stays true while the issues or `develop` still need something; a new
+version is never the way to repair those.
+
+| What happened | What to do |
+|---|---|
+| `publish` exits 1 naming `main Check`, `main Test` or `main Test (arm64)` | Wait for the `CI` push run of the commit on `main`, or rerun its failed jobs, then `publish` again. |
+| `publish` or `watch` says that `main` moved past the commit | Nothing was tagged, and running it again does not help. Something other than a promotion wrote to `main`: look at what it was and decide what `main` should contain first. |
+| `publish` lost its connection while pushing | Run `publish` again. It finds the tag, or pushes it if it never arrived. |
+| The tag is on origin and there is no release | `gh workflow run release.yml --ref main -f version=X.Y.Z -f dry_run=false`. This also works after `main` moved on, and an older version does not become the latest release. |
+| The workflow failed after the release was created | Run it again; it finds the release and changes nothing. |
+| The `Issues` job or the `Release issues` workflow failed, or lists an issue as `fail` | The release is not affected. `gh workflow run release-issues.yml --ref main -f version=X.Y.Z -f dry_run=false` continues with what is missing. Comments already there are not repeated. |
+| The `Backmerge branch` job failed | The release is not affected. Run `backmerge X.Y.Z` with your own login. The Actions token may not push a branch whose workflow files differ from those on `main`. |
+| The tag is at another commit, or a draft, prerelease or foreign release is in the way | Nothing is replaced. Find out where it came from and resolve it by hand, or release the next version. |
+
+To rehearse a release before it exists, use `rehearse X.Y.Z --scope <file>
+--notes <file>`. To check a pushed tag without publishing, start the workflow from `main` with `dry_run` left on. It runs every
+check with read-only access and prints the release it would create. Locally,
+`publish-release X.Y.Z --dry-run` does the same.
+
+**Issues.** An issue is concerned only when the scope file given to `prepare`
+lists it under `resolved`; list partial, superseded or still unverified work
+under `related` with the reason. To change that before the merge, prepare the
+candidate again. After the merge the manifest is fixed, and a label withdraws an
+issue until its release is published:
+
+```sh
+gh label create release-hold --description "Keep open when its release is published"   # once
+gh issue edit <number> --add-label release-hold
+```
+
+A held issue is listed as `left`. Take the label off and run the workflow again
+to continue, or comment and close by hand. The workflow recognizes its own
+comments by a hidden `parang:release-issue.v1` line and the `github-actions[bot]`
+author, so text can be edited as long as that line stays. An issue that is
+reopened after the promotion is never closed again by a rerun.
+
+**Syncing `develop`.** `backmerge X.Y.Z` makes one merge commit with the current
+`develop` as its first parent and pushes it to `backmerge/X.Y.Z`. Only
+`backmerge X.Y.Z --apply <commit>` moves `develop`, by an ordinary push of the
+commit you name. It is refused when `develop` moved since, when CI has not passed,
+or when Parang requested changes on that commit. Nothing is ever force-pushed.
+The command needs Git 2.40 or newer.
+
+| What `backmerge` reports | What to do |
+|---|---|
+| `develop moved to ...` | Run `backmerge X.Y.Z`. It adds a new merge on top of the same branch. Review that commit; the earlier approval does not carry over. |
+| `develop changed an [Unreleased] entry that X.Y.Z released` | Resolve by hand, see below. |
+| `backmerge/X.Y.Z ... is left as it is` | The branch is not a sync of this release. Find out whose it is; delete it only if nobody needs it, then run `backmerge` again. |
+| `The rules of develop do not allow this push` | Stop. The release stays published. Change the rule or this procedure deliberately; do not squash the branch instead. |
+| `backmerge/X.Y.Z ... does not keep the rest of develop's CHANGELOG.md as it is` | The merge on the branch lost or changed other entries. Delete the branch and run `backmerge` again. If that asks for a resolution by hand because of another file, the changelog must be `develop`'s with nothing but the released entries moved out of `[Unreleased]` into the released section, and without the group headings this leaves empty. |
+| `The resolution by hand leaves out these lines` | Expected for the entry you resolved. Any other line listed is later work that would be lost: correct the merge before `--apply`. |
+| `backmerge/X.Y.Z ... merges <commit>, which ...` | The merge on the branch brings other commits with it. Delete the branch on origin and run `backmerge` again. If that asks for a resolution by hand, start from the tag. |
+| The branch was squash-merged by mistake | Run `backmerge X.Y.Z` again. The files are already there, and the new merge adds the missing ancestry. |
+
+To resolve a conflict by hand, make the merge yourself and let the tool check it:
+
+```sh
+git fetch origin --tags
+git switch -c backmerge/X.Y.Z origin/develop
+# When origin already has backmerge/X.Y.Z, merge origin/backmerge/X.Y.Z instead of the tag.
+git merge --no-ff --no-commit vX.Y.Z   # keep develop's side of every file except the three below
+# package.json: develop's text with the released version
+# CHANGELOG.md: the released [X.Y.Z] section unchanged, later entries under [Unreleased]
+git checkout vX.Y.Z -- releases/X.Y.Z.json
+git add package.json CHANGELOG.md
+git commit -m "chore: sync main after X.Y.Z" && git push origin backmerge/X.Y.Z
+bun scripts/release.ts backmerge X.Y.Z
+```
+
+**Cutover.** The first release that contains `.github/workflows/release.yml`
+publishes itself: a tag push runs the workflow file of the tagged commit. The
+manual start is available once that file is on `main`. Versions up to 0.5.4 were
+published from an operator's checkout and have no manifest; do not push or
+recover their tags with this workflow.
+
 ## Updating
 
 `parang update` upgrades the user-unit deployment ("User-service installation")
@@ -1183,7 +1303,7 @@ the update reports `left ~/.local/bin/parang alone` and completes; remove it and
 run `update` again to install the launcher. The examples below write
 `parang update`. It reads the deployment from
 `~/.config/parang/parang.env` (`--env-file` for another file), not from the
-shell, and uses `gh` with that user's login, since the repository is private.
+shell, and uses `gh` with that user's login.
 
 For a custom deployment file, set `PARANG_ENV_FILE` to the same path before
 every launcher invocation, including rollback. `update --env-file <path>`
