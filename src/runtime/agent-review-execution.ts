@@ -55,6 +55,10 @@ const sourceMarker = ".direct-owner";
  * Source copies and checkouts share the disk with the journals, and a repository has no size limit.
  * A preparation starts only above the first limit. It and the checkout are stopped below the second,
  * so the journals always have room to write.
+ *
+ * A size limit or a reservation would refuse large repositories instead. Passing the last 1 GiB between two checks and
+ * the drain (0.25 s and 0.4 s) needs more than 1.5 GiB/s, about 13 Gbit/s, from all downloads together. Four at once
+ * measured about 9 MiB/s. Copies to and from the cache hold its lock, so only one runs at a time.
  */
 const PREPARATION_START_FREE_BYTES = 2 * 1024 ** 3;
 const SOURCE_STOP_FREE_BYTES = 1024 ** 3;

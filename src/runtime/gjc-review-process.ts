@@ -43,7 +43,7 @@ import { sendReviewTerminalAnalysis } from "./review-terminal-handoff.js";
  * Bun has consumed it. Every ancestor that inherited the descriptor (the
  * supervisor, the shell launch wrapper, bwrap) refers to the same inode, so
  * closing this process's fd 0 alone leaves the envelope readable through their
- * `/proc/<pid>/fd` entries. Truncate the shared inode first, then close fd 0 and
+ * `/proc/<pid>/fd` entries by other host processes of this account. Truncate the shared inode first, then close fd 0 and
  * reopen /dev/null so a model tool cannot name /proc/self/fd/0 or /dev/stdin.
  */
 export function detachReviewStdin(): void {
