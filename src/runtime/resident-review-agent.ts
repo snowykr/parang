@@ -228,16 +228,9 @@ export class ResidentReviewAgent {
     }
     // Releases before direct preparation spooled controller bundles here; no admitted attempt reads them now.
     await rm(join(this.options.runtimeRoot, "transfers"), { recursive: true, force: true });
-    // Recovery receipts may prove drain, but neither restart nor ACK alone does.
-    for (const attempt of this.journal.list()) {
-      if (attempt.descriptor.sourceIdentity && attempt.state === "drained" && attempt.resultDigest === null) {
-        const receipt = this.journal.reconcile([
-          { attemptId: attempt.descriptor.attemptId, descriptorDigest: attempt.descriptorDigest },
-        ]).attempts[0]?.admissionReceipt;
-        if (receipt?.decision === "never_admit" && receipt.closedNoResult && receipt.agentId === this.options.agentId)
-          await this.discardPreparation(attempt).catch(() => {});
-      }
-    }
+    // Without a checkout no release request will come for a source copy. The executor refuses if one exists.
+    for (const attempt of this.journal.list())
+      if (attempt.state === "drained") await this.discardPreparation(attempt).catch(() => {});
     // Caller owns the singleton flock; never unlink a socket before acquiring it.
     await rm(this.socketPath, { force: true });
     this.server = createServer((socket) => this.attach(socket));
@@ -757,8 +750,10 @@ export class ResidentReviewAgent {
             ]).attempts[0];
             if (entry?.state === "drained" && entry.resultDigest === null && !entry.admissionReceipt?.closedNoResult)
               this.settledExecutors.add(descriptor.attemptId);
-            if (run.executorEntered) this.running.delete(descriptor.attemptId);
-            else this.settlePreparation(descriptor.attemptId, run);
+            if (run.executorEntered) {
+              this.running.delete(descriptor.attemptId);
+              if (entry?.state === "drained") this.discardInBackground(this.journal.get(descriptor.attemptId)!);
+            } else this.settlePreparation(descriptor.attemptId, run);
             if (entryElapsed !== undefined && exitElapsed !== undefined) {
               try {
                 this.journal.recordExecutorElapsed(
@@ -1062,6 +1057,12 @@ export class ResidentReviewAgent {
   private async discardPreparation(attempt: ReviewAgentAttempt): Promise<void> {
     await this.options.discardPreparedSource?.(attempt.descriptor);
   }
+  private discardInBackground(attempt: ReviewAgentAttempt): void {
+    const cleanup = this.discardPreparation(attempt)
+      .catch(() => {})
+      .finally(() => this.cleanups.delete(cleanup));
+    this.cleanups.add(cleanup);
+  }
   private publishCustody(socket?: Socket, activeOnly = false): void {
     const attempts = activeOnly
       ? [...this.running.keys()].map((attemptId) => this.journal.get(attemptId)!).filter(Boolean)
@@ -1154,10 +1155,7 @@ export class ResidentReviewAgent {
       return;
     }
     this.running.delete(attemptId);
-    const cleanup = this.discardPreparation(attempt)
-      .catch(() => {})
-      .finally(() => this.cleanups.delete(cleanup));
-    this.cleanups.add(cleanup);
+    this.discardInBackground(attempt);
     this.broadcast({
       version: 1,
       type: "cancel_ack",

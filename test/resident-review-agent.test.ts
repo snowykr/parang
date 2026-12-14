@@ -2642,6 +2642,66 @@ test.skipIf(process.platform !== "linux")(
 );
 
 test.skipIf(process.platform !== "linux")(
+  "an execution that ends before its checkout leaves no source copy, also after a crash before the cleanup",
+  async () => {
+    const { acquireNativeFileLock } = await import("../src/runtime/native-child-process.js");
+    const { createAgentReviewExecutor } = await import("../src/runtime/agent-review-execution.js");
+    const f = await fixture(async () => {
+      throw new Error("Must use real executor");
+    });
+    await f.close();
+    const lock = await acquireNativeFileLock(join(f.root, "native.lock"), 0);
+    const { headSha, baseSha, executor } = await localSource(f.root);
+    const options = {
+      runtimeRoot: f.runtimeRoot,
+      agentId: "agent-1",
+      agentDir: join(f.root, "provider"),
+      lockFd: lock.fd,
+      ...executor,
+    };
+    let backend = createAgentReviewExecutor(options);
+    const workspaces = join(f.runtimeRoot, "workspaces");
+    const evidence = (attemptId: string) => join(f.runtimeRoot, "evidence", attemptId);
+    const failBeforeCheckout = async (attemptId: string, extra: Partial<ResidentReviewAgentOptions>) => {
+      const d = atCommits(directDescriptor(attemptId), headSha, baseSha);
+      const running = await restart(f, { ...backend, agentIncarnation: d.agentIncarnation, ...extra });
+      const identity = sendPrepare(running.peer, d);
+      await running.peer.next("direct_ready");
+      expect((await lstat(evidence(attemptId))).isDirectory()).toBe(true);
+      // The executor refuses this root before it creates the checkout.
+      await chmod(workspaces, 0o755);
+      running.peer.send({
+        version: 1,
+        type: "direct_start",
+        descriptor: d,
+        descriptorDigest: identity.descriptorDigest,
+      });
+      expect((await running.peer.next("result")).result.category).toBe("environment_fault");
+      await running.close();
+      await chmod(workspaces, 0o700);
+    };
+    try {
+      await failBeforeCheckout("settled", {});
+      await expect(lstat(evidence("settled"))).rejects.toThrow("ENOENT");
+
+      await failBeforeCheckout("crashed", { discardPreparedSource: async () => {} });
+      await failBeforeCheckout("with-checkout", { discardPreparedSource: async () => {} });
+      await mkdir(join(workspaces, "with-checkout"), { mode: 0o700 });
+      backend.close();
+      backend = createAgentReviewExecutor(options);
+      const recovered = await restart(f, { ...backend });
+      await expect(lstat(evidence("crashed"))).rejects.toThrow("ENOENT");
+      // An existing checkout links to these files; only its release removes both.
+      expect((await lstat(evidence("with-checkout"))).isDirectory()).toBe(true);
+      await recovered.close();
+    } finally {
+      backend.close();
+      lock();
+    }
+  },
+);
+
+test.skipIf(process.platform !== "linux")(
   "cold preparation cancellation refuses active scopes and unresolved native custody",
   async () => {
     const { acquireNativeFileLock } = await import("../src/runtime/native-child-process.js");
