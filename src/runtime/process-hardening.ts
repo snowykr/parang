@@ -11,11 +11,12 @@ let applied: boolean | undefined;
  * Removes this process from same-uid `/proc` inspection.
  *
  * The review sandbox keeps the host PID namespace on purpose (the worker's
- * cancellation and drain design needs host-visible child pids). With
- * `kernel.yama.ptrace_scope=0`, any same-uid process — including a model-invoked
- * shell inside the review sandbox — can otherwise read
- * `/proc/<pid>/root`, `/proc/<pid>/mem`, `/proc/<pid>/fd` and
- * `/proc/<pid>/environ` of the credential-holding worker and broker.
+ * cancellation and drain design needs host-visible child pids). Its own user
+ * namespace already refuses `/proc/<pid>/{root,mem,fd/*,environ}` of every host
+ * process, hardened or not and for any `kernel.yama.ptrace_scope`. This call is
+ * what protects the review process from its own tool children, which share that
+ * namespace, and it keeps other same-uid host processes out of the worker and
+ * broker. It does not reach child programs: executing one resets it.
  *
  * `PR_SET_DUMPABLE=0` makes the kernel refuse those access checks for every
  * other process regardless of `ptrace_scope`. `/proc/<pid>/stat` and

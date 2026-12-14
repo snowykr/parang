@@ -59,6 +59,8 @@ const sourceMarker = ".direct-owner";
 const PREPARATION_START_FREE_BYTES = 2 * 1024 ** 3;
 const SOURCE_STOP_FREE_BYTES = 1024 ** 3;
 const DISK_CHECK_MS = 250;
+/** Well within the lease of a preparation, whose hard deadline still ends it. */
+const PREPARATION_RENEWAL_MS = 30_000;
 /** The resident owns this local ledger and the supervisor lock, never the SSH bridge. */
 export function createAgentReviewExecutor(options: {
   runtimeRoot: string;
@@ -302,6 +304,13 @@ export function createAgentReviewExecutor(options: {
       const id = `${descriptor.attemptId}:${randomUUID()}`;
       ledger.query("INSERT INTO controller_worktree_executions_v1 VALUES (?,?,'OPEN')").run(id, descriptor.attemptId);
       commandOwners.set(id, descriptor.attemptId);
+      // Fetching or checking a large repository is one long command.
+      const renewal =
+        onProgress &&
+        setInterval(() => {
+          if (!signal.aborted && [...(live.get(descriptor.attemptId)?.checks ?? [])].some((alive) => alive()))
+            onProgress();
+        }, PREPARATION_RENEWAL_MS);
       try {
         const result = await supervised({
           ...request,
@@ -315,6 +324,7 @@ export function createAgentReviewExecutor(options: {
           ledger.query("UPDATE controller_worktree_executions_v1 SET state='NOT_STARTED' WHERE id=?").run(id);
         throw error;
       } finally {
+        clearInterval(renewal);
         commandOwners.delete(id);
       }
     };

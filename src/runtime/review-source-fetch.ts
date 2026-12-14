@@ -42,8 +42,9 @@ export async function checkReviewSourceLogin(host: string, home: string, path: s
 // `gh` exits with 4 when it has no login for the host. A rate limit is also HTTP 403.
 const metadataUnreadable = ({ exitCode, stderr }: CommandResult): boolean =>
   exitCode === 4 || (/\(HTTP 40[134]\)\s*$/m.test(stderr) && !/rate limit/i.test(stderr));
+// Git reports a rate limit as the same bare 403 as a refusal, and this login has just read the pull request.
 const fetchUnreadable = ({ stderr }: CommandResult): boolean =>
-  /^(?:remote: Repository not found\.|fatal: Authentication failed for |fatal: unable to get password from user|fatal: could not read (?:Username|Password) for |fatal: unable to access .*The requested URL returned error: 40[13])/m.test(
+  /^(?:remote: Repository not found\.|remote: Write access to repository not granted\.|remote: Permission to \S+ denied|fatal: Authentication failed for |fatal: unable to get password from user|fatal: could not read (?:Username|Password) for |fatal: unable to access .*The requested URL returned error: 401)/m.test(
     stderr,
   );
 
@@ -141,7 +142,7 @@ export async function fetchReviewSource(input: {
   const fetch = async (ref: string): Promise<CommandResult> =>
     run({
       command: "git",
-      // The resident's preparation lease and hard cap own this operation.
+      // The resident's hard cap ends this operation. Git itself gives up a transfer that stands still.
       timeoutMs: null,
       args: [
         "--no-replace-objects",
@@ -152,6 +153,10 @@ export async function fetchReviewSource(input: {
         "protocol.https.allow=always",
         "-c",
         "http.followRedirects=false",
+        "-c",
+        "http.lowSpeedLimit=1000",
+        "-c",
+        "http.lowSpeedTime=240",
         "-c",
         "core.hooksPath=/dev/null",
         "-c",

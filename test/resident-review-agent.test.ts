@@ -2654,6 +2654,56 @@ test.skipIf(process.platform !== "linux")(
 );
 
 test.skipIf(process.platform !== "linux")(
+  "a long source command renews its preparation while it runs, and not after it was stopped",
+  async () => {
+    const { acquireNativeFileLock } = await import("../src/runtime/native-child-process.js");
+    const { createAgentReviewExecutor } = await import("../src/runtime/agent-review-execution.js");
+    const f = await fixture(async () => {
+      throw new Error("Must use real executor");
+    });
+    await f.close();
+    const fetching = join(f.root, "fetching");
+    const { headSha, baseSha, executor } = await localSource(
+      f.root,
+      `case "$*" in *" fetch "*) : > '${fetching}'; exec /bin/sleep 30 ;; esac`,
+    );
+    const lock = await acquireNativeFileLock(join(f.root, "native.lock"), 0);
+    const backend = createAgentReviewExecutor({
+      runtimeRoot: f.runtimeRoot,
+      agentId: "agent-1",
+      agentDir: join(f.root, "provider"),
+      lockFd: lock.fd,
+      ...executor,
+    });
+    const intervals = spyOn(globalThis, "setInterval");
+    try {
+      const abort = new AbortController();
+      let renewals = 0;
+      const d = atCommits(directDescriptor("long-fetch"), headSha, baseSha);
+      const preparation = backend.prepareDirectSource(d, abort.signal, () => {
+        renewals += 1;
+      });
+      preparation.catch(() => {});
+      await waitForFile(fetching, true, 8000);
+      const before = renewals;
+      const renew = intervals.mock.calls.filter(([, delay]) => delay === 30_000).at(-1)![0] as () => void;
+      renew();
+      renew();
+      expect(renewals).toBe(before + 2);
+      abort.abort(new Error("Preparation deadline"));
+      await expect(preparation).rejects.toThrow("Preparation deadline");
+      renew();
+      expect(renewals).toBe(before + 2);
+    } finally {
+      intervals.mockRestore();
+      backend.close();
+      lock();
+    }
+  },
+  20_000,
+);
+
+test.skipIf(process.platform !== "linux")(
   "a nearly full disk refuses a new preparation and stops a running one, but leaves the worker usable",
   async () => {
     const { acquireNativeFileLock } = await import("../src/runtime/native-child-process.js");

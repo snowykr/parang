@@ -83,6 +83,7 @@ test("fetches exact objects from canonical base repository and pins them after t
   for (const call of f.calls.filter((c) => c.command === "git")) {
     expect(call.args).toContain("https://github.com/acme/widget.git");
     expect(call.args).toContain("http.followRedirects=false");
+    expect(call.args).toContain("http.lowSpeedTime=240");
     expect(call.args).toContain("credential.helper=!gh auth git-credential");
     expect(call.args.join(" ")).not.toContain("evil.invalid");
   }
@@ -258,8 +259,23 @@ test.each([
     "a denied remote",
     "git",
     128,
-    "fatal: unable to access 'https://github.com/acme/widget.git/': The requested URL returned error: 403\n",
+    "remote: Write access to repository not granted.\nfatal: unable to access 'https://github.com/acme/widget.git/': The requested URL returned error: 403\n",
     "unreadable",
+  ],
+  [
+    "a remote rate limit",
+    "git",
+    128,
+    "remote: You have exceeded a secondary rate limit.\nfatal: unable to access 'https://github.com/acme/widget.git/': The requested URL returned error: 403\n",
+    "failed",
+  ],
+  [
+    // The same login has just read the pull request, so this alone does not show missing access.
+    "an unexplained remote 403",
+    "git",
+    128,
+    "fatal: unable to access 'https://github.com/acme/widget.git/': The requested URL returned error: 403\n",
+    "failed",
   ],
   [
     "no route to the remote",
