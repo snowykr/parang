@@ -9830,6 +9830,7 @@ async function divergedExecution(
   divergenceMs: number,
   entry: "start_ack" | "running" | "drained" | "resent",
   direct = false,
+  reconnectAfterMs = 60_000,
 ) {
   let clock = 1_000_000;
   const offset = 1_700_000_000_000;
@@ -9949,10 +9950,11 @@ async function divergedExecution(
   if (entry === "resent") {
     await until(() => registry.environment.status === "offline");
     await Bun.sleep(5);
-    clock += 60_000;
+    clock += reconnectAfterMs;
     await f.manager.poll();
+    await until(() => registry.environment.status === "ready");
   }
-  await until(() => startedAtMs > 0);
+  if (reconnectAfterMs < 900_000) await until(() => startedAtMs > 0);
   await Bun.sleep(5);
   const transport = f.transports.at(-1)!;
   return {
@@ -9960,6 +9962,10 @@ async function divergedExecution(
     completion,
     admitted,
     expired: () => expired,
+    dispatched: () =>
+      transport.messages
+        .filter((message) => !["hello", "reconcile", "cancel"].includes(message.type))
+        .map((message) => message.type),
     cancels: () => transport.messages.filter((message) => message.type === "cancel").length,
     set: (patch: { deadlineShift?: number; reportClock?: boolean; startAfterPreparation?: boolean }) => {
       deadlineShift = patch.deadlineShift ?? deadlineShift;
@@ -10079,6 +10085,19 @@ test.each([
   expect(run.cancels()).toBe(1);
   expect(run.admitted).toEqual([]);
   expect(run.expired()).toBe(0);
+  expect(await run.completion).toBeInstanceOf(RemoteReviewEnvironmentError);
+});
+
+test.each([
+  false,
+  true,
+])("a start lost with its connection is not sent again after the preparation cap (direct: %s)", async (direct) => {
+  const run = await divergedExecution(0, "resent", direct, 900_000);
+  expect(run.dispatched()).toEqual([]);
+  await run.poll(0);
+  expect(run.dispatched()).toEqual([]);
+  await run.poll(60_000, false);
+  expect(run.admitted).toEqual([]);
   expect(await run.completion).toBeInstanceOf(RemoteReviewEnvironmentError);
 });
 
