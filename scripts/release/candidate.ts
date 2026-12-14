@@ -8,8 +8,8 @@ import {
   parseManifest,
   type ReviewedCommit,
   type Scope,
-  semverPattern,
   serializeManifest,
+  taggedVersion,
 } from "./manifest.js";
 import { candidateMessage } from "./render.js";
 
@@ -44,8 +44,8 @@ export function branchName(version: string): string {
 function latestStable(refs: RemoteRefs): { tag: string; version: string; commit: string } {
   let latest: { tag: string; version: string; commit: string } | undefined;
   for (const [tag, { commit }] of refs.tags) {
-    const version = tag.slice(1);
-    if (!semverPattern.test(version)) continue;
+    const version = taggedVersion(tag);
+    if (version === undefined) continue;
     if (latest === undefined || Bun.semver.order(version, latest.version) > 0) latest = { tag, version, commit };
   }
   if (latest === undefined) throw new Refusal("origin has no stable release tag to continue from");
@@ -227,10 +227,15 @@ export function buildManifest(
   if (notes.size > 0)
     throw new Refusal(`reviewedCommits names commits that need no review: ${[...notes.keys()].join(", ")}`);
   const included = new Set(found.pullRequests.map((pull) => pull.number));
-  const resolved = scope.resolved.map(({ number, kind, pullRequests }) => {
+  const issueOf = (number: number) => {
     const issue = github.issue(number);
     if (issue === undefined) throw new Refusal(`#${number} does not exist in ${github.repository}`);
     if (issue.isPullRequest) throw new Refusal(`#${number} is a pull request, not an issue`);
+    return issue;
+  };
+  for (const { number } of scope.related) issueOf(number);
+  const resolved = scope.resolved.map(({ number, kind, pullRequests }) => {
+    const issue = issueOf(number);
     const via = pullRequests ?? found.mentions.find((mention) => mention.number === number)?.pullRequests ?? [];
     const outside = via.find((pull) => !included.has(pull));
     if (outside !== undefined) throw new Refusal(`#${number} names #${outside}, which is not in this release`);

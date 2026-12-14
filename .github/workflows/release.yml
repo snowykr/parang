@@ -1,0 +1,88 @@
+name: Release
+
+# Publishes the GitHub release of a version tag.
+# - Push of a vX.Y.Z tag: `bun scripts/release.ts publish X.Y.Z` pushes it with
+#   the operator's login. GitHub starts no workflow for a tag pushed with the
+#   Actions token, so nothing here pushes tags.
+# - Manual dispatch from main: recovery of exactly one version, also after main
+#   has moved on, and by default a rehearsal that publishes nothing.
+# A tag push runs this file and the scripts of the tagged commit; a dispatch
+# runs main's. Publishing is not deployment: nothing here updates a host.
+on:
+  push:
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Exact version X.Y.Z whose tag is already on origin"
+        required: true
+        type: string
+      dry_run:
+        description: "Check everything and publish nothing"
+        type: boolean
+        default: true
+
+permissions: {}
+
+# One run per version at a time. A running publication is never cancelled.
+concurrency:
+  group: release-${{ github.event_name == 'push' && github.ref_name || format('v{0}', inputs.version) }}
+  cancel-in-progress: false
+
+env:
+  # The script accepts only a plain X.Y.Z; the tag filter alone is wider.
+  RELEASE: ${{ github.event_name == 'push' && github.ref_name || format('v{0}', inputs.version) }}
+
+jobs:
+  verify:
+    name: Verify
+    if: github.event_name == 'push' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      checks: read
+      contents: read
+      issues: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.2
+      - name: Check the promotion, its gates, main's CI and the tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bun scripts/release.ts publish-release "${RELEASE#v}" --dry-run
+
+  publish:
+    name: Publish
+    needs: verify
+    if: github.event_name == 'push' || !inputs.dry_run
+    # Across versions: which release is the latest is decided and written in this job.
+    concurrency:
+      group: release-publication
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      checks: read
+      contents: write
+      issues: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.2
+      - name: Create the GitHub release and read it back
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bun scripts/release.ts publish-release "${RELEASE#v}"

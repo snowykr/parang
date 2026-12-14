@@ -351,9 +351,9 @@ bun scripts/release.ts prepare 0.5.5 --scope ~/release/scope.json --notes ~/rele
 bun scripts/release.ts promote 0.5.5 --dry-run
 bun scripts/release.ts promote 0.5.5
 bun scripts/release.ts promote 0.5.5     # again: the gates and, when they hold, the exact merge command
-# On main after the merge, equal to origin/main:
-bun scripts/release.ts publish --dry-run
-bun scripts/release.ts publish           # tag vX.Y.Z, push it, create the GitHub release
+# After the merge, once main's own CI is green:
+bun scripts/release.ts publish 0.5.5 --dry-run
+bun scripts/release.ts publish 0.5.5     # push the tag v0.5.5; the Release workflow makes the GitHub release
 ```
 
 The scope file says what the release resolves. Nothing is inferred: every issue an included pull request mentions has to be listed as `resolved` (`kind` is `fix` or `change`) or `related` with a reason, every direct commit and revert needs a note under `reviewedCommits`, and `compatibility` states the migration and controller/worker requirements.
@@ -371,7 +371,7 @@ The scope file says what the release resolves. Nothing is inferred: every issue 
 
 `promote` rebuilds the candidate from the `develop` commit it names and refuses any other difference. It pushes the branch, opens the pull request and never merges. The merge command appears once `Check`, `Test` and `Test (arm64)` of the pull request run, GitGuardian, and Parang's `APPROVED` for that exact head are there. A GitGuardian `neutral` is no scan: its gate stays open until a comment on the pull request says so, and the output includes the command for that comment. The pull request refers to issues with `Refs #123`, because a closing keyword on a pull request to `main` would close the issue before the release; `promote` refuses one, and also an issue linked by hand. If `main` moved, prepare again.
 
-`publish` refuses unless `main` is clean and equal to `origin/main`, the version is newer than the latest tag, the tag exists neither locally nor on origin, and `CHANGELOG.md` has a section for the version; that section becomes the release notes. After publishing, merge `main` back into `develop` with a merge commit: the next `prepare` needs it. `prepare` and `promote` with `--dry-run` write nothing, not even fetched objects. Exit codes: `0` done, `1` refused (nothing changed), `2` usage, `3` failed partway (the message says how to finish), `4` git or GitHub could not be read.
+`publish` finds the merged promotion on GitHub, so it needs neither the release branch nor a checkout of `main`. It checks that the commit on `main` has the pinned parent and the candidate's exact tree, checks the promotion's gates again, and requires the successful `CI` push run of that commit on `main`. A new tag is made only at the tip of `main`. The annotated tag it pushes starts the `Release` workflow, the only publisher: it repeats every check, creates the GitHub release from the version's `CHANGELOG.md` section, and reads it back. An existing tag or release is never moved or replaced, and repeating either step is safe. To recover, or to rehearse without publishing, start the workflow from `main` for the exact version; see [Releases](docs/rollout-runbook.md#releases). After publishing, merge `main` back into `develop` with a merge commit: the next `prepare` needs it. `--dry-run` writes nothing, not even fetched objects. Exit codes: `0` done, `1` refused (nothing changed), `2` usage, `3` failed partway (the message says how to finish), `4` git or GitHub could not be read.
 
 ## Development
 

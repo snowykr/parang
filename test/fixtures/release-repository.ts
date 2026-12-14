@@ -66,6 +66,17 @@ export class ReleaseRepository {
       checks: {},
       runs: [],
       closing: {},
+      releases: [
+        {
+          id: 9000,
+          tag: "v0.1.0",
+          title: "parang v0.1.0",
+          body: "Initial deployment.",
+          draft: false,
+          prerelease: false,
+          latest: true,
+        },
+      ],
       failures: [],
     });
     this.git(base, "init", "-q", "--bare", "-b", "main", this.origin);
@@ -262,13 +273,64 @@ export class ReleaseRepository {
   }
 
   release(...args: string[]): Result {
+    return this.run(args, {});
+  }
+
+  /** The script as the Release workflow runs it. */
+  workflow(...args: string[]): Result {
+    return this.run(args, { GITHUB_ACTIONS: "true" });
+  }
+
+  private run(args: readonly string[], env: Record<string, string>): Result {
     const result = Bun.spawnSync([process.execPath, script, ...args], {
       cwd: this.clone,
-      env: this.env,
+      env: { ...this.env, ...env },
       stdout: "pipe",
       stderr: "pipe",
     });
     return { code: result.exitCode, stdout: result.stdout.toString(), stderr: result.stderr.toString() };
+  }
+
+  /** Runs the same command several times at once. */
+  async concurrently(count: number, ...args: string[]): Promise<Result[]> {
+    const processes = Array.from({ length: count }, () =>
+      Bun.spawn([process.execPath, script, ...args], {
+        cwd: this.clone,
+        env: this.env,
+        stdout: "pipe",
+        stderr: "pipe",
+      }),
+    );
+    return Promise.all(
+      processes.map(async (child) => {
+        const [stdout, stderr] = [await new Response(child.stdout).text(), await new Response(child.stderr).text()];
+        return { code: await child.exited, stdout, stderr };
+      }),
+    );
+  }
+
+  /** prepare, promote, pass the gates and merge; returns the squash commit and its pull request. */
+  ship(version: string, scope: Record<string, unknown> = {}): { commit: string; pull: number } {
+    const complete = { resolved: [], related: [], reviewedCommits: [], compatibility: "No migration.", ...scope };
+    const inputs = [
+      "--scope",
+      this.input("ship-scope.json", complete),
+      "--notes",
+      this.input("ship-notes.md", `### Fixed\n\n- Fixed in ${version}.\n`),
+    ];
+    for (const args of [
+      ["prepare", version, ...inputs],
+      ["promote", version],
+    ]) {
+      const result = this.release(...args);
+      if (result.code !== 0) throw new Error(result.stderr);
+    }
+    const pull = this.state().pulls.find((entry) => entry.headRef === `release/${version}`)!.number;
+    this.passGates(pull);
+    const commit = this.mergePromotion(pull);
+    // Recovery works without anything the operator's checkout kept.
+    this.local("branch", "-D", `release/${version}`);
+    return { commit, pull };
   }
 
   /** Every write the script asked GitHub for. */

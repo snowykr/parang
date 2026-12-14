@@ -1156,6 +1156,57 @@ intent deferred by the current run takes the deferral under its own budget. A Gi
 waits out its gate instead, and a publication deferred after its intent exists
 has its own budget of three (`publication_retry_exhausted`).
 
+## Releases
+
+The steps and the files they need are in the [README](../README.md#releases).
+Publishing a release is not a deployment: nothing here runs `parang update`,
+restarts a service or changes a worker. Update hosts separately, as described in
+[Updating](#updating).
+
+There is one publisher. `publish X.Y.Z` pushes the annotated tag with the
+operator's login, and the tag starts the `Release` workflow, which creates the
+GitHub release. Do not run `gh release create` by hand: the workflow refuses a
+release that does not record the promotion. GitHub starts no workflow for a tag
+that another workflow pushed with the default Actions token, so the tag has to
+come from the operator.
+
+A tag cannot change while the workflow publishes it, or later. The active
+repository rule `Release tags are immutable` forbids updating and deleting `v*`
+tags and has no bypass, not even for administrators. A second rule lets only
+administrators create them. Keep both: the workflow checks the tag once and then
+relies on them. The repository is public, so the jobs that only read need no
+credentials for git.
+
+The workflow guards against mistakes and interruptions, not against somebody with
+write access to the repository. They could start it, and could also create a
+release or push a workflow of their own without it. Only the owner has that
+access.
+
+The record of a release survives the release branch. The manifest
+`releases/X.Y.Z.json` is in the commit on `main`. The tag message names the
+promotion, the candidate, its `develop` source and the tree. The GitHub release
+carries the same values in a hidden `parang:release.v1` comment at the end of its
+text; keep that line when editing the notes.
+
+| What happened | What to do |
+|---|---|
+| `publish` exits 1 naming `main Check`, `main Test` or `main Test (arm64)` | Wait for the `CI` push run of the commit on `main`, or rerun its failed jobs, then `publish` again. |
+| `publish` says that `main` moved past the commit | Nothing was tagged, and running it again does not help. Something other than a promotion wrote to `main`: look at what it was and decide what `main` should contain first. |
+| `publish` lost its connection while pushing | Run `publish` again. It finds the tag, or pushes it if it never arrived. |
+| The tag is on origin and there is no release | `gh workflow run release.yml --ref main -f version=X.Y.Z -f dry_run=false`. This also works after `main` moved on, and an older version does not become the latest release. |
+| The workflow failed after the release was created | Run it again; it finds the release and changes nothing. |
+| The tag is at another commit, or a draft, prerelease or foreign release is in the way | Nothing is replaced. Find out where it came from and resolve it by hand, or release the next version. |
+
+To rehearse, start the workflow from `main` with `dry_run` left on. It runs every
+check with read-only access and prints the release it would create. Locally,
+`publish-release X.Y.Z --dry-run` does the same.
+
+**Cutover.** The first release that contains `.github/workflows/release.yml`
+publishes itself: a tag push runs the workflow file of the tagged commit. The
+manual start is available once that file is on `main`. Versions up to 0.5.4 were
+published from an operator's checkout and have no manifest; do not push or
+recover their tags with this workflow.
+
 ## Updating
 
 `parang update` upgrades the user-unit deployment ("User-service installation")
@@ -1183,7 +1234,7 @@ the update reports `left ~/.local/bin/parang alone` and completes; remove it and
 run `update` again to install the launcher. The examples below write
 `parang update`. It reads the deployment from
 `~/.config/parang/parang.env` (`--env-file` for another file), not from the
-shell, and uses `gh` with that user's login, since the repository is private.
+shell, and uses `gh` with that user's login.
 
 For a custom deployment file, set `PARANG_ENV_FILE` to the same path before
 every launcher invocation, including rollback. `update --env-file <path>`
