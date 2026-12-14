@@ -32,13 +32,16 @@ export interface RemoteReviewComputeInput {
   readonly readonlyContext: string;
   readonly source: RetainedRepositoryEvidence;
   readonly deadline: string;
-  /** Fresh assignments start this execution budget only at the descriptor fence. */
+  /** Reserved duration; the first durable resident execution admission starts this budget. */
   readonly executionTimeoutMs?: number;
   readonly signal: AbortSignal;
   /** Revokes controller-only preparation; ignored once the descriptor fence commits. */
   readonly preparationSignal?: AbortSignal;
   readonly onPreparationStage?: (stage: "descriptor") => void;
-  readonly onPreparationDispatched?: (deadlineMs: number) => void;
+  /** Remaining monotonic budgets at handoff, never Unix timestamps. */
+  readonly onPreparationDispatched?: (remainingMs: number) => void;
+  readonly onExecutionAdmitted?: (remainingMs: number) => void;
+  readonly onExecutionExpired?: () => void;
 }
 
 /** Digest covers the canonical protocol result payload, not merely the analysis synthesis. */

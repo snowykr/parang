@@ -33,12 +33,19 @@ export interface ReviewAttemptDescriptor {
   readonly policyDigest: string;
   readonly runtimeDigest: string;
   readonly preset: string;
+  /** Absolute last instant for remote preparation; never the analysis cutoff. */
   readonly deadlineMs: number;
   readonly limits: {
     readonly timeoutMs: number;
     readonly outputBytes: number;
     readonly authorizationMs: number;
   };
+}
+export const REVIEW_AGENT_MAX_PREPARATION_MS = 15 * 60_000;
+export interface ReviewExecutionClock {
+  readonly startedAtMs: number;
+  readonly durationMs: number;
+  readonly deadlineMs: number;
 }
 export type ReviewAgentAttemptState = "preparing" | "running" | "cancelling" | "unresolved" | "drained";
 export type ReviewAgentOutcome =
@@ -149,6 +156,7 @@ export type ReviewAgentMessage =
       agentIncarnation: string;
       runtimeVersion: string;
       sdkVersion: string;
+      clockSampleMs?: number;
       policyDigest: string;
       presets: readonly string[];
       capabilities: readonly string[];
@@ -168,7 +176,12 @@ export type ReviewAgentMessage =
   | Versioned<AttemptIdentity & { type: "source_ack"; sha256: string }>
   | Versioned<{ type: "start"; descriptor: ReviewAttemptDescriptor; descriptorDigest: string }>
   | Versioned<
-      AttemptIdentity & { type: "start_ack"; state: ReviewAgentAttemptState; drainReceipt?: ReviewAgentDrainReceipt }
+      AttemptIdentity & {
+        type: "start_ack";
+        state: ReviewAgentAttemptState;
+        executionClock?: ReviewExecutionClock;
+        drainReceipt?: ReviewAgentDrainReceipt;
+      }
     >
   | Versioned<
       AttemptIdentity & { type: "cancel_ack"; state: ReviewAgentAttemptState; drainReceipt?: ReviewAgentDrainReceipt }
@@ -219,6 +232,7 @@ export type ReviewAgentMessage =
         resultDigest: string | null;
         drainReceipt?: ReviewAgentDrainReceipt;
         admissionReceipt?: ReviewAgentAdmissionReceipt;
+        executionClock?: ReviewExecutionClock;
         terminalUnknown?: true;
       })[];
     }>;
@@ -258,6 +272,14 @@ function digest(value: unknown): asserts value is string {
 function integer(value: unknown, minimum: number, maximum: number): asserts value is number {
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < minimum || value > maximum)
     fail("Invalid protocol integer");
+}
+function validateExecutionClock(value: unknown, state: unknown): void {
+  if (state === "unknown" || state === "preparing") fail("Execution clock before admission");
+  const clock = object(value, ["startedAtMs", "durationMs", "deadlineMs"]);
+  integer(clock.startedAtMs, 0, Number.MAX_SAFE_INTEGER);
+  integer(clock.durationMs, 1, 86_400_000);
+  integer(clock.deadlineMs, 1, Number.MAX_SAFE_INTEGER);
+  if (clock.startedAtMs + clock.durationMs !== clock.deadlineMs) fail("Inconsistent execution clock");
 }
 function member(value: unknown, choices: readonly string[]): void {
   if (typeof value !== "string" || !choices.includes(value)) fail("Invalid protocol enum");
@@ -403,7 +425,9 @@ export function parseReviewAgentMessage(value: unknown): ReviewAgentMessage {
         "policyDigest",
         "presets",
         "capabilities",
+        ...(Object.hasOwn(record, "clockSampleMs") ? ["clockSampleMs"] : []),
       ]);
+      if (Object.hasOwn(record, "clockSampleMs")) integer(record.clockSampleMs, 1, Number.MAX_SAFE_INTEGER);
       for (const key of ["environmentId", "agentId", "agentIncarnation"]) identity(record[key]);
       for (const key of ["runtimeVersion", "sdkVersion"]) {
         text(record[key], 128);
@@ -516,7 +540,13 @@ export function parseReviewAgentMessage(value: unknown): ReviewAgentMessage {
       break;
     case "start_ack":
     case "cancel_ack": {
-      scoped(["state", ...(Object.hasOwn(record, "drainReceipt") ? ["drainReceipt"] : [])]);
+      const clock = record.type === "start_ack" && Object.hasOwn(record, "executionClock");
+      scoped([
+        "state",
+        ...(Object.hasOwn(record, "drainReceipt") ? ["drainReceipt"] : []),
+        ...(clock ? ["executionClock"] : []),
+      ]);
+      if (clock) validateExecutionClock(record.executionClock, record.state);
       member(record.state, states);
       if (Object.hasOwn(record, "drainReceipt")) {
         const receipt = parseReviewAgentDrainReceipt(record.drainReceipt);
@@ -612,6 +642,9 @@ export function parseReviewAgentMessage(value: unknown): ReviewAgentMessage {
                 "descriptorDigest",
                 "state",
                 "resultDigest",
+                ...(item !== null && typeof item === "object" && Object.hasOwn(item, "executionClock")
+                  ? ["executionClock"]
+                  : []),
                 ...(item !== null && typeof item === "object" && Object.hasOwn(item, "drainReceipt")
                   ? ["drainReceipt"]
                   : []),
@@ -629,6 +662,7 @@ export function parseReviewAgentMessage(value: unknown): ReviewAgentMessage {
         seen.add(entry.attemptId);
         if (record.type === "reconcile_ack") {
           member(entry.state, [...states, "unknown"]);
+          if (Object.hasOwn(entry, "executionClock")) validateExecutionClock(entry.executionClock, entry.state);
           if (entry.resultDigest !== null) digest(entry.resultDigest);
           if (entry.state === "unknown" && entry.resultDigest !== null) fail("Unknown attempt cannot have a result");
           if (Object.hasOwn(entry, "terminalUnknown")) {
@@ -643,6 +677,8 @@ export function parseReviewAgentMessage(value: unknown): ReviewAgentMessage {
           }
           if (Object.hasOwn(entry, "admissionReceipt")) {
             const receipt = parseReviewAgentAdmissionReceipt(entry.admissionReceipt);
+            if (receipt.decision !== "admitted" && Object.hasOwn(entry, "executionClock"))
+              fail("Execution clock contradicts admission decision");
             if (
               receipt.attemptId !== entry.attemptId ||
               receipt.descriptorDigest !== entry.descriptorDigest ||

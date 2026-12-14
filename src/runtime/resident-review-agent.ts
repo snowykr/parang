@@ -17,6 +17,7 @@ import {
   encodeReviewAgentFrame,
   parseReviewAgentMessage,
   REVIEW_AGENT_MAX_AUTHORIZATION_MS,
+  REVIEW_AGENT_MAX_PREPARATION_MS,
   REVIEW_AGENT_MAX_SOURCE_BYTES,
   type ReviewAgentCancelUnknownIdentity,
   type ReviewAgentDrainReceipt,
@@ -93,6 +94,7 @@ interface Running {
   deadline: number;
   sequence: number;
   executionAdmitted: boolean;
+  executorEntered: boolean;
   inventory?: readonly string[];
   enteredPreparation: boolean;
   promise: Promise<void>;
@@ -177,8 +179,13 @@ export class ResidentReviewAgent {
   private closing = false;
   private closePromise: Promise<void> | undefined;
   private readonly now: () => number;
+  private readonly clockOrigin: { monotonic: number; wall: number };
   constructor(readonly options: ResidentReviewAgentOptions) {
     this.now = options.now ?? (() => performance.now());
+    this.clockOrigin = { monotonic: this.now(), wall: Date.now() };
+  }
+  private projectedWall(monotonic = this.now()): number {
+    return Math.floor(this.clockOrigin.wall + monotonic - this.clockOrigin.monotonic);
   }
   get socketPath(): string {
     return join(this.options.runtimeRoot, "agent.sock");
@@ -306,6 +313,7 @@ export class ResidentReviewAgent {
       policyDigest,
       presets,
       capabilities,
+      ...(capabilities.includes("execution-clock-v1") ? { clockSampleMs: this.projectedWall() } : {}),
     });
     const decoder = new ReviewAgentFrameDecoder();
     let pending = 0;
@@ -458,9 +466,10 @@ export class ResidentReviewAgent {
     return {
       abort: new AbortController(),
       authorizedUntil: now + descriptor.limits.authorizationMs,
-      deadline: now + descriptor.limits.timeoutMs,
+      deadline: now + Math.min(REVIEW_AGENT_MAX_PREPARATION_MS, descriptor.deadlineMs - this.projectedWall(now)),
       sequence: 0,
       executionAdmitted: false,
+      executorEntered: false,
       enteredPreparation: false,
       promise: Promise.resolve(),
     };
@@ -507,10 +516,12 @@ export class ResidentReviewAgent {
       for (const ready of this.preparationWaiters) ready();
     }
   }
-  private checkAuthorization(run: Running): void {
+  private checkAuthorization(run: Running): number {
     run.abort.signal.throwIfAborted();
-    if (this.now() >= Math.min(run.authorizedUntil, run.deadline))
+    const now = this.now();
+    if (now >= Math.min(run.authorizedUntil, run.deadline))
       throw new ExecutionAuthorizationExpired("Execution authorization expired");
+    return now;
   }
   private recordPreparationFailure(
     attemptId: string,
@@ -788,12 +799,14 @@ export class ResidentReviewAgent {
           throw new Error("Descriptor mismatch");
         if (previous && (!preparation || previous.state !== "preparing")) {
           this.exact(descriptor.attemptId, message.descriptorDigest);
+          const clock = this.journal.executionClock(descriptor.attemptId, message.descriptorDigest);
           this.send(socket, {
             version: 1,
             type: "start_ack",
             attemptId: descriptor.attemptId,
             descriptorDigest: message.descriptorDigest,
             state: previous.state,
+            ...(clock ? { executionClock: clock } : {}),
             ...this.drainEvidence(descriptor.attemptId, message.descriptorDigest),
           });
           const retained = this.journal
@@ -819,6 +832,8 @@ export class ResidentReviewAgent {
         )
           throw new Error("Attempt is not authorized for this ready agent");
         const run = preparation ?? this.newRun(descriptor);
+        if (!previous) this.journal.prepare(descriptor, this.options.laneLimit, this.options.agentId);
+        this.running.set(descriptor.attemptId, run);
         try {
           this.checkAuthorization(run);
         } catch {
@@ -826,18 +841,59 @@ export class ResidentReviewAgent {
           this.sendPreparationFailure(socket, descriptor.attemptId, message.descriptorDigest);
           return;
         }
-        if (this.journal.start(descriptor, this.options.laneLimit, Date.now(), this.options.agentId).replayed)
-          throw new Error("Attempt execution admission is closed");
+        const preparationDeadline = run.deadline;
+        let admittedAt = 0;
+        try {
+          if (
+            this.journal.start(
+              descriptor,
+              this.options.laneLimit,
+              () => {
+                run.abort.signal.throwIfAborted();
+                admittedAt = this.now();
+                if (admittedAt >= Math.min(run.authorizedUntil, preparationDeadline))
+                  throw new ExecutionAuthorizationExpired("Execution authorization expired");
+                return this.projectedWall(admittedAt);
+              },
+              this.options.agentId,
+            ).replayed
+          )
+            throw new Error("Attempt execution admission is closed");
+        } catch (error) {
+          if (!(error instanceof ExecutionAuthorizationExpired)) throw error;
+          this.running.set(descriptor.attemptId, run);
+          this.failPreparation(run, descriptor.attemptId, message.descriptorDigest);
+          this.sendPreparationFailure(socket, descriptor.attemptId, message.descriptorDigest);
+          return;
+        }
+        const executionClock = this.journal.executionClock(descriptor.attemptId, message.descriptorDigest);
+        if (!executionClock) throw new Error("Missing durable execution clock");
+        // Keep the shorter authorization lease intact. Wall-clock changes and ACK replays
+        // cannot extend this monotonic cutoff, including time spent committing the journal.
+        run.deadline = admittedAt + executionClock.durationMs;
         // This ACK records execution admission, not the start of a model child.
         // Git heartbeats during preparation must never substitute for it.
         run.executionAdmitted = true;
         this.running.set(descriptor.attemptId, run);
+        const checkLaunch = () => {
+          const now = this.checkAuthorization(run);
+          if (now >= preparationDeadline) throw new ExecutionAuthorizationExpired("Execution authorization expired");
+          return now;
+        };
+        try {
+          checkLaunch();
+        } catch {
+          this.failPreparation(run, descriptor.attemptId, message.descriptorDigest);
+          this.sendPreparationFailure(socket, descriptor.attemptId, message.descriptorDigest);
+          return;
+        }
         this.send(socket, {
           version: 1,
           type: "start_ack",
           attemptId: descriptor.attemptId,
           descriptorDigest: message.descriptorDigest,
           state: "running",
+          executionClock,
         });
         const retainResult = (result: import("./review-agent-protocol.js").ReviewAgentResult) => {
           const envelope: Extract<ReviewAgentMessage, { type: "result" }> = {
@@ -852,20 +908,37 @@ export class ResidentReviewAgent {
           this.journal.recordResult(envelope);
           return envelope;
         };
+        let entryElapsed: number | undefined;
+        let exitElapsed: number | undefined;
         run.promise = Promise.resolve()
-          .then(() =>
-            this.options.execute({
-              descriptor,
-              bundlePath: source.path,
-              signal: run.abort.signal,
-              retainResult,
-              retainOperatorStopped: (proof) => {
-                if (!(run.abort.signal.reason instanceof OperatorRequeueAbort))
-                  throw new Error("No-result completion lacks operator stop authority");
-                this.markDrained(descriptor.attemptId, message.descriptorDigest, proof, true);
-              },
-            }),
-          )
+          .then(async () => {
+            try {
+              entryElapsed = checkLaunch() - admittedAt;
+            } catch (error) {
+              this.failPreparation(run, descriptor.attemptId, message.descriptorDigest);
+              throw error;
+            }
+            run.executorEntered = true;
+            try {
+              return await this.options.execute({
+                descriptor,
+                bundlePath: source.path,
+                signal: run.abort.signal,
+                retainResult,
+                retainOperatorStopped: (proof) => {
+                  if (!(run.abort.signal.reason instanceof OperatorRequeueAbort))
+                    throw new Error("No-result completion lacks operator stop authority");
+                  this.markDrained(descriptor.attemptId, message.descriptorDigest, proof, true);
+                },
+              });
+            } finally {
+              try {
+                exitElapsed = this.now() - admittedAt;
+              } catch {
+                // Diagnostics cannot affect result settlement or drain.
+              }
+            }
+          })
           .then(async ({ result, drainProof }) => {
             // Also covers injected executors; an early executor commit is an
             // exact idempotent replay, never authority to overwrite its result.
@@ -890,7 +963,7 @@ export class ResidentReviewAgent {
             });
           })
           .catch(() => {
-            this.journal.markUnresolved(descriptor.attemptId, message.descriptorDigest);
+            if (run.executorEntered) this.journal.markUnresolved(descriptor.attemptId, message.descriptorDigest);
           })
           .finally(() => {
             const entry = this.journal.reconcile([
@@ -898,7 +971,20 @@ export class ResidentReviewAgent {
             ]).attempts[0];
             if (entry?.state === "drained" && entry.resultDigest === null && !entry.admissionReceipt?.closedNoResult)
               this.settledExecutors.add(descriptor.attemptId);
-            this.running.delete(descriptor.attemptId);
+            if (run.executorEntered) this.running.delete(descriptor.attemptId);
+            else this.settlePreparation(descriptor.attemptId, run);
+            if (entryElapsed !== undefined && exitElapsed !== undefined) {
+              try {
+                this.journal.recordExecutorElapsed(
+                  descriptor.attemptId,
+                  message.descriptorDigest,
+                  entryElapsed,
+                  exitElapsed,
+                );
+              } catch {
+                // Timing is optional and never participates in admission or settlement.
+              }
+            }
           });
         return;
       }
@@ -1278,7 +1364,7 @@ export class ResidentReviewAgent {
     }
   }
   private settlePreparation(attemptId: string, run: Running): void {
-    if (!run.abort.signal.aborted || run.executionAdmitted || this.lanes.has(attemptId)) return;
+    if (!run.abort.signal.aborted || run.executorEntered || this.lanes.has(attemptId)) return;
     const attempt = this.journal.get(attemptId)!;
     let proof: ReviewAgentDrainReceipt | null | undefined;
     try {
@@ -1286,7 +1372,7 @@ export class ResidentReviewAgent {
       // Never turn a generic recovered drain into no-start authority.
       const fenced = this.journal.fenceAdmission(attemptId, attempt.descriptorDigest, this.options.agentId);
       let nativeFenced = false;
-      if (!run.enteredPreparation && this.options.cancelUnknown) {
+      if (!run.executionAdmitted && !run.enteredPreparation && this.options.cancelUnknown) {
         proof = this.fenceQueuedPreparation(attempt);
         nativeFenced = true;
       } else if (this.options.fenceNoStart) {

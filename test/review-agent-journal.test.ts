@@ -82,6 +82,176 @@ function expectCode(operation: () => unknown, code: ReviewAgentJournalError["cod
 }
 const drain = { waitpidEchild: true, outputEof: true } as const;
 
+test("execution clocks record only first admission and survive replay, skew, closure and reopen", () => {
+  const f = fixture();
+  const prepared = descriptor("prepared");
+  const direct = descriptor("direct");
+  const digest = reviewAttemptDescriptorDigest(prepared);
+  const directDigest = reviewAttemptDescriptorDigest(direct);
+  try {
+    f.journal.prepare(prepared, 2, "agent-1", 100);
+    expect(f.journal.executionClock(prepared.attemptId, digest)).toBeNull();
+    expectCode(() => f.journal.executionClock(prepared.attemptId, "0".repeat(64)), "identity_conflict");
+    expectCode(() => f.journal.executionClock("missing", digest), "not_found");
+    expect(f.journal.start(prepared, 2, 200, "agent-1").replayed).toBe(false);
+    expect(f.journal.executionClock(prepared.attemptId, digest)).toEqual({
+      startedAtMs: 200,
+      durationMs: 60_000,
+      deadlineMs: 60_200,
+    });
+    expect(f.journal.start(direct, 2, 300, "agent-1").replayed).toBe(false);
+    expect(f.journal.start(prepared, 2, 1, "agent-1").replayed).toBe(true);
+    f.journal.markDrained(prepared.attemptId, digest, drain);
+    const db = new Database(f.path);
+    try {
+      expect(() => db.exec("UPDATE agent_execution_clocks SET started_at_ms=0")).toThrow();
+      expect(() => db.exec("DELETE FROM agent_execution_clocks")).toThrow();
+    } finally {
+      db.close();
+    }
+    const reopened = new ReviewAgentJournal(f.path);
+    try {
+      expect(reopened.start(prepared, 2, 900_000, "agent-1").replayed).toBe(true);
+      expect(reopened.start(direct, 2, 0, "agent-1").replayed).toBe(true);
+      expect(reopened.executionClock(prepared.attemptId, digest)).toEqual({
+        startedAtMs: 200,
+        durationMs: 60_000,
+        deadlineMs: 60_200,
+      });
+      expect(reopened.executionClock(direct.attemptId, directDigest)).toEqual({
+        startedAtMs: 300,
+        durationMs: 60_000,
+        deadlineMs: 60_300,
+      });
+      for (const changed of [
+        { ...direct, environmentId: "other" },
+        { ...direct, agentIncarnation: "other" },
+        { ...direct, limits: { ...direct.limits, timeoutMs: 1 } },
+      ]) {
+        expectCode(() => reopened.start(changed, 2, 400, "agent-1"), "identity_conflict");
+        expectCode(
+          () => reopened.executionClock(direct.attemptId, reviewAttemptDescriptorDigest(changed)),
+          "identity_conflict",
+        );
+      }
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("admission samples under the write lock only for the first authorized owner", () => {
+  const f = fixture();
+  const d = descriptor();
+  const digest = reviewAttemptDescriptorDigest(d);
+  const other = new Database(f.path);
+  other.exec("PRAGMA busy_timeout=0");
+  let calls = 0;
+  try {
+    f.journal.prepare(d, 1, "agent-1", 100);
+    const sample = () => {
+      calls++;
+      expect(() => other.exec("BEGIN IMMEDIATE")).toThrow();
+      return 200;
+    };
+    expectCode(() => f.journal.start(d, 1, sample, "other"), "state");
+    expect(calls).toBe(0);
+    expect(f.journal.start(d, 1, sample, "agent-1").replayed).toBe(false);
+    expect(calls).toBe(1);
+    expect(
+      f.journal.start(
+        d,
+        1,
+        () => {
+          throw new Error("replay sampled");
+        },
+        "agent-1",
+      ).replayed,
+    ).toBe(true);
+    expect(f.journal.executionClock(d.attemptId, digest)).toEqual({
+      startedAtMs: 200,
+      durationMs: 60_000,
+      deadlineMs: 60_200,
+    });
+  } finally {
+    other.close();
+    f.cleanup();
+  }
+});
+
+test("execution clock insertion failure and invalid deadlines roll back admission", () => {
+  const f = fixture();
+  const prepared = descriptor("prepared");
+  const direct = descriptor("direct");
+  const digest = reviewAttemptDescriptorDigest(prepared);
+  const db = new Database(f.path);
+  try {
+    f.journal.prepare(prepared, 2, "agent-1", 1);
+    db.exec(
+      "CREATE TRIGGER reject_clock BEFORE INSERT ON agent_execution_clocks BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+    );
+    expect(() => f.journal.start(prepared, 2, 2, "agent-1")).toThrow();
+    expect(f.journal.get(prepared.attemptId)?.state).toBe("preparing");
+    expect(f.journal.isPreparationQueued(prepared.attemptId, digest, "agent-1")).toBe(true);
+    expect(f.journal.executionClock(prepared.attemptId, digest)).toBeNull();
+    expect(() => f.journal.start(direct, 2, 2, "agent-1")).toThrow();
+    expect(f.journal.get(direct.attemptId)).toBeNull();
+    db.exec("DROP TRIGGER reject_clock");
+    expect(() => f.journal.start(prepared, 2, Number.MAX_SAFE_INTEGER, "agent-1")).toThrow();
+    expect(f.journal.get(prepared.attemptId)?.state).toBe("preparing");
+    expect(() => f.journal.start(direct, 2, Number.MAX_SAFE_INTEGER, "agent-1")).toThrow();
+    expect(f.journal.get(direct.attemptId)).toBeNull();
+    expect(f.journal.start(prepared, 2, 3, "agent-1").replayed).toBe(false);
+    const closed = descriptor("closed");
+    const closedDigest = reviewAttemptDescriptorDigest(closed);
+    f.journal.prepare(closed, 2, "agent-1", 4);
+    f.journal.markDrained(closed.attemptId, closedDigest, { notStarted: true });
+    expect(f.journal.start(closed, 2, 5, "agent-1").replayed).toBe(true);
+    expect(f.journal.executionClock(closed.attemptId, closedDigest)).toBeNull();
+  } finally {
+    db.close();
+    f.cleanup();
+  }
+});
+
+test("legacy attempts never gain a clock on reopen, recovery or first ambiguous transition", () => {
+  const f = fixture();
+  const prepared = descriptor("legacy-prepared");
+  const running = descriptor("legacy-running");
+  const preparedDigest = reviewAttemptDescriptorDigest(prepared);
+  const runningDigest = reviewAttemptDescriptorDigest(running);
+  try {
+    f.journal.prepare(prepared, 2, "agent-1", 1);
+    f.journal.start(running, 2, 2, "agent-1");
+    const db = new Database(f.path);
+    try {
+      db.exec(
+        "DROP TRIGGER agent_execution_clock_immutable_delete; DELETE FROM agent_execution_clocks; DELETE FROM agent_execution_clock_preparations;",
+      );
+    } finally {
+      db.close();
+    }
+    const reopened = new ReviewAgentJournal(f.path);
+    try {
+      expect(reopened.executionClock(prepared.attemptId, preparedDigest)).toBeNull();
+      expect(reopened.executionClock(running.attemptId, runningDigest)).toBeNull();
+      reopened.reconcile([{ attemptId: running.attemptId, descriptorDigest: runningDigest }]);
+      expect(reopened.executionClock(running.attemptId, runningDigest)).toBeNull();
+      expect(reopened.start(running, 2, 3, "agent-1").replayed).toBe(true);
+      expectCode(() => reopened.start(prepared, 2, 4, "agent-1"), "state");
+      expect(reopened.get(prepared.attemptId)?.state).toBe("preparing");
+      expect(reopened.executionClock(prepared.attemptId, preparedDigest)).toBeNull();
+      expect(reopened.executionClock(running.attemptId, runningDigest)).toBeNull();
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    f.cleanup();
+  }
+});
+
 test("reconcile admission opt-in is explicit and strictly validated", () => {
   expect(() =>
     parseReviewAgentMessage({ version: 1, type: "reconcile", attempts: [], admissionFence: true }),
@@ -1082,7 +1252,7 @@ test("reconcile is read-only, exposes unresolved and retained results, and rejec
   try {
     const d = descriptor();
     const message = resultMessage(d);
-    f.journal.start(d, 1);
+    f.journal.start(d, 1, 1000);
     f.journal.markUnresolved(d.attemptId, message.descriptorDigest);
     f.journal.recordResult(message);
     const known = { attemptId: d.attemptId, descriptorDigest: message.descriptorDigest };
@@ -1091,7 +1261,12 @@ test("reconcile is read-only, exposes unresolved and retained results, and rejec
       version: 1,
       type: "reconcile_ack",
       attempts: [
-        { ...known, state: "unresolved", resultDigest: message.resultDigest },
+        {
+          ...known,
+          state: "unresolved",
+          resultDigest: message.resultDigest,
+          executionClock: { startedAtMs: 1000, durationMs: 60000, deadlineMs: 61000 },
+        },
         { ...unknown, state: "unknown", resultDigest: null },
       ],
     });

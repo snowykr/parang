@@ -12,6 +12,7 @@ export const COMPUTE_REQUIRED_CAPABILITIES = [
   "authorization",
   "ready",
   "operator-requeue-v1",
+  "execution-clock-v1",
 ] as const;
 export function computeRuntimeDigest(runtimeVersion: string, sdkVersion: string): string {
   return sha256Hex(canonicalizeJson({ runtimeVersion, sdkVersion }));
@@ -83,7 +84,8 @@ export class ComputeAgentChannel {
       this.waiters.add(waiter);
     });
   }
-  send(message: ReviewAgentMessage): Promise<void> {
+  send(message: ReviewAgentMessage, signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) return Promise.reject(signal.reason);
     if (this.failure !== undefined) return Promise.reject(this.failure);
     const bytes = encodeReviewAgentFrame(message);
     const bulk = message.type === "source_chunk";
@@ -93,7 +95,31 @@ export class ComputeAgentChannel {
       return Promise.reject(new RangeError("Compute channel pending input limit exceeded"));
     this.pendingBytes += bytes.length;
     return new Promise((resolve, reject) => {
-      (bulk ? this.bulk : this.control).push({ bytes, resolve, reject });
+      const queue = bulk ? this.bulk : this.control;
+      const cleanup = (): void => signal?.removeEventListener("abort", abort);
+      const item: PendingWrite = {
+        bytes,
+        resolve: () => {
+          cleanup();
+          resolve();
+        },
+        reject: (error) => {
+          cleanup();
+          reject(error);
+        },
+      };
+      const abort = (): void => {
+        cleanup();
+        const index = queue.indexOf(item);
+        if (index !== -1) {
+          queue.splice(index, 1);
+          this.pendingBytes -= bytes.length;
+        }
+        // An in-flight write still occupies its full budget until it settles.
+        reject(signal?.reason);
+      };
+      queue.push(item);
+      signal?.addEventListener("abort", abort, { once: true });
       void this.flush();
     });
   }
