@@ -9826,12 +9826,17 @@ test.each([
   }
 });
 
-async function divergedExecution(divergenceMs: number, entry: "start_ack" | "running" | "drained", direct = false) {
+async function divergedExecution(
+  divergenceMs: number,
+  entry: "start_ack" | "running" | "drained" | "resent",
+  direct = false,
+) {
   let clock = 1_000_000;
   const offset = 1_700_000_000_000;
   let divergence = 0;
   let startedAtMs = 0;
   let digest = "";
+  let starts = 0;
   let deadlineShift = 0;
   let reportClock = true;
   let startAfterPreparation = false;
@@ -9863,23 +9868,27 @@ async function divergedExecution(divergenceMs: number, entry: "start_ack" | "run
         transport.emit({
           version: 1,
           type: "reconcile_ack",
-          attempts: message.attempts.map((item) => ({
-            ...item,
-            state: entry === "drained" ? ("drained" as const) : ("running" as const),
-            resultDigest: entry === "drained" ? reviewAgentResultDigest(result) : null,
-            ...(entry === "drained"
-              ? {
-                  drainReceipt: {
-                    ...item,
-                    agentId: hello.agentId,
-                    environmentId: hello.environmentId,
-                    agentIncarnation: hello.agentIncarnation,
-                    evidence: "supervisor_drained" as const,
-                  },
-                }
-              : {}),
-            ...(reportClock ? { executionClock: executionClock() } : {}),
-          })),
+          attempts: message.attempts.map((item) =>
+            startedAtMs === 0
+              ? { ...item, state: "preparing" as const, resultDigest: null }
+              : {
+                  ...item,
+                  state: entry === "drained" ? ("drained" as const) : ("running" as const),
+                  resultDigest: entry === "drained" ? reviewAgentResultDigest(result) : null,
+                  ...(entry === "drained"
+                    ? {
+                        drainReceipt: {
+                          ...item,
+                          agentId: hello.agentId,
+                          environmentId: hello.environmentId,
+                          agentIncarnation: hello.agentIncarnation,
+                          evidence: "supervisor_drained" as const,
+                        },
+                      }
+                    : {}),
+                  ...(reportClock ? { executionClock: executionClock() } : {}),
+                },
+          ),
         });
       if (message.type === "source_inventory") {
         clock += 5_000;
@@ -9901,13 +9910,15 @@ async function divergedExecution(divergenceMs: number, entry: "start_ack" | "run
           descriptorDigest: message.descriptorDigest,
         });
       }
-      if (message.type === "start" || message.type === "direct_start") {
+      if ((message.type === "start" || message.type === "direct_start") && entry === "resent" && starts++ === 0)
+        void transport.close();
+      else if (message.type === "start" || message.type === "direct_start") {
         digest = message.descriptorDigest;
         preparationDeadline = message.descriptor.deadlineMs;
         clock += 20;
         startedAtMs = offset + clock + divergence;
         clock += 30;
-        if (entry === "start_ack")
+        if (entry === "start_ack" || entry === "resent")
           transport.emit({
             version: 1,
             type: "start_ack",
@@ -9935,9 +9946,15 @@ async function divergedExecution(divergenceMs: number, entry: "start_ack" | "run
       onExecutionExpired: () => expired++,
     })
     .catch((error: unknown) => error);
+  if (entry === "resent") {
+    await until(() => registry.environment.status === "offline");
+    await Bun.sleep(5);
+    clock += 60_000;
+    await f.manager.poll();
+  }
   await until(() => startedAtMs > 0);
   await Bun.sleep(5);
-  const transport = f.transports[0]!;
+  const transport = f.transports.at(-1)!;
   return {
     registry,
     completion,
@@ -9959,15 +9976,16 @@ async function divergedExecution(divergenceMs: number, entry: "start_ack" | "run
     advance: (elapsedMs: number) => {
       clock += elapsedMs;
     },
-    deliver: async () => {
+    deliver: async (residentExpired = false) => {
+      const delivered = residentExpired ? expiredWithoutAnalysisResult(digest) : result;
       transport.emit({
         version: 1,
         type: "result",
         attemptId: "attempt",
         descriptorDigest: digest,
         agentIncarnation: "incarnation",
-        result,
-        resultDigest: reviewAgentResultDigest(result),
+        result: delivered,
+        resultDigest: reviewAgentResultDigest(delivered),
       });
       await Bun.sleep(5);
     },
@@ -10021,6 +10039,29 @@ test.each([
   expect(run.cancels()).toBe(1);
   expect(run.admitted).toHaveLength(entry === "start_ack" ? 1 : 0);
   expect(run.expired()).toBe(0);
+});
+
+test.each([
+  ["near the deadline", 3_600_000 - 2_000, true],
+  ["long before the deadline", 600_000, false],
+] as const)("a resident expiry %s is classified by the execution clock", async (_name, elapsedMs, stale) => {
+  const run = await divergedExecution(0, "start_ack");
+  await run.poll(elapsedMs);
+  expect(run.expired()).toBe(0);
+  await run.deliver(true);
+  expect(run.expired()).toBe(stale ? 1 : 0);
+  if (stale) expect(await run.completion).toBeInstanceOf(RemoteReviewEnvironmentError);
+  else expect(await run.completion).toMatchObject({ kind: "environment_fault" });
+});
+
+test.each([
+  false,
+  true,
+])("a start lost with its connection does not consume the budget of the next one (direct: %s)", async (direct) => {
+  const run = await divergedExecution(0, "resent", direct);
+  expect(run.admitted).toEqual([3_600_000 - 50]);
+  await run.deliver();
+  expect(await run.completion).toMatchObject({ kind: "analysis_completed" });
 });
 
 for (const variant of ["expired", "missing", "wrong-duration"] as const) {

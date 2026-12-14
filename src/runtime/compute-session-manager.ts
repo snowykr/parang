@@ -50,6 +50,7 @@ import {
 } from "./remote-review-compute.js";
 import {
   DIRECT_PREPARATION_DRAIN_MARGIN_MS,
+  expiredWithoutAnalysisResult,
   REVIEW_AGENT_MAX_ANALYSIS_BYTES,
   REVIEW_AGENT_MAX_AUTHORIZATION_MS,
   REVIEW_AGENT_MAX_PREPARATION_MS,
@@ -60,6 +61,7 @@ import {
   type ReviewAgentMessage,
   type ReviewAttemptDescriptor,
   type ReviewExecutionClock,
+  reviewAgentResultDigest,
   reviewAttemptDescriptorDigest,
 } from "./review-agent-protocol.js";
 import { isReviewObjectDrainUnresolved } from "./review-object-transfer.js";
@@ -2289,9 +2291,17 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       session.lastReconcile = -Infinity;
       return;
     }
-    if (task.executionClock && this.remainingMs(task) <= 0) {
-      this.expireExecution(task);
-      return;
+    if (task.executionClock) {
+      const remaining = this.remainingMs(task);
+      // Either copy of the deadline may end first. With more time left than one
+      // authorization lease, the resident lost its lease instead.
+      const residentExpired =
+        remaining < task.descriptor.limits.authorizationMs &&
+        message.resultDigest === reviewAgentResultDigest(expiredWithoutAnalysisResult(task.digest));
+      if (remaining <= 0 || residentExpired) {
+        this.expireExecution(task);
+        return;
+      }
     }
     const result = message.result;
     if (result.category === "analysis_completed" && result.analysis !== null) {
@@ -2933,8 +2943,8 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     return task.descriptor.deadlineMs - task.clockOffsetMs - this.monotonicNow();
   }
   /**
-   * The resident enforces the exact budget. Admission cannot precede the start
-   * request, so this copy ends first and late ACKs or clock drift cannot extend it.
+   * The resident enforces the budget from admission. Admission cannot precede the
+   * start request, so late ACKs or clock offsets never extend this copy.
    */
   private executionRemainingMs(task: Attempt, clock: ReviewExecutionClock): number {
     task.startRequestedAt ??= this.monotonicNow();
