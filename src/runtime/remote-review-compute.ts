@@ -22,7 +22,7 @@ export interface RemoteReviewComputeInput {
   readonly agentIncarnation: string;
   readonly repository: { readonly id: string; readonly host: string; readonly owner: string; readonly name: string };
   /** Stable base repository identity obtained from the controller's exact PR metadata. */
-  readonly repositoryNodeId?: string;
+  readonly repositoryNodeId: string;
   readonly pullRequestNumber: number;
   readonly pullRequestUrl: string;
   readonly headSha: string;
@@ -32,7 +32,6 @@ export interface RemoteReviewComputeInput {
   readonly admissionDigest: string;
   readonly preset: string;
   readonly readonlyContext: string;
-  readonly source: RetainedRepositoryEvidence;
   readonly deadline: string;
   /** Reserved duration; the first durable resident execution admission starts this budget. */
   readonly executionTimeoutMs?: number;
@@ -304,6 +303,4 @@ export interface RemoteReviewCompute {
   acknowledge(delivery: RemoteReviewDelivery): Promise<void>;
   /** Retire an exact completed delivery after controller validation rejects it; never grants publication or drain authority. */
   reject(delivery: RemoteReviewDelivery): Promise<void>;
-  /** Prove controller source processes drained before releasing the evidence pin. */
-  waitForAttemptPreparation(attemptId: string): Promise<void>;
 }

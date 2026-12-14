@@ -1,10 +1,12 @@
 import { expect, spyOn, test } from "bun:test";
+import { sha256Hex } from "../src/contracts/canonical.js";
 import { ComputeAgentChannel } from "../src/runtime/compute-agent-channel.js";
 import type { ComputeSshSession } from "../src/runtime/compute-ssh.js";
 import {
   encodeReviewAgentFrame,
   ReviewAgentFrameDecoder,
   type ReviewAgentMessage,
+  reviewAttemptDescriptorDigest,
 } from "../src/runtime/review-agent-protocol.js";
 
 test("aborted writes release callers without releasing in-flight capacity or detaching siblings", async () => {
@@ -26,13 +28,39 @@ test("aborted writes release callers without releasing in-flight capacity or det
     },
   };
   const channel = new ComputeAgentChannel(transport);
+  const context = "x".repeat(65_536);
+  const descriptor = {
+    attemptId: "attempt",
+    jobId: "job",
+    environmentId: "remote",
+    agentIncarnation: "incarnation",
+    repositoryId: "repository",
+    pullRequestUrl: "https://github.example/acme/widgets/pull/23",
+    headSha: "a".repeat(40),
+    baseSha: "b".repeat(40),
+    admissionDigest: "c".repeat(64),
+    contextDigest: sha256Hex(context),
+    admittedContext: context,
+    policyDigest: "d".repeat(64),
+    runtimeDigest: "e".repeat(64),
+    preset: "review-luna",
+    deadlineMs: 1_800_000_000_000,
+    limits: { timeoutMs: 60_000, outputBytes: 131_072, authorizationMs: 60_000 },
+    sourceIdentity: {
+      host: "github.example",
+      owner: "acme",
+      name: "widgets",
+      repositoryNodeId: "R_123",
+      pullRequestNumber: 23,
+      headSha: "a".repeat(40),
+      baseSha: "b".repeat(40),
+    },
+  };
   const bulk: ReviewAgentMessage = {
     version: 1,
-    type: "source_chunk",
-    attemptId: "attempt",
-    descriptorDigest: "b".repeat(64),
-    offset: 0,
-    dataBase64: Buffer.alloc(65536).toString("base64"),
+    type: "direct_prepare",
+    descriptor,
+    descriptorDigest: reviewAttemptDescriptorDigest(descriptor),
   };
   const frameBytes = encodeReviewAgentFrame(bulk).length;
   const inFlightAbort = new AbortController();
@@ -53,7 +81,7 @@ test("aborted writes release callers without releasing in-flight capacity or det
   expect(await queuedRejection).toBe(queuedReason);
   expect(queuedRemove).toHaveBeenCalledTimes(1);
 
-  const remaining = Math.floor(2_097_152 / frameBytes) - 1;
+  const remaining = Math.floor(2_359_296 / frameBytes) - 1;
   const controllers = Array.from({ length: remaining }, () => new AbortController());
   const pending = controllers.map((controller) => channel.send(bulk, controller.signal));
   await expect(channel.send(bulk)).rejects.toThrow("pending input limit exceeded");
@@ -77,7 +105,7 @@ test("aborted writes release callers without releasing in-flight capacity or det
   const completedRemove = spyOn(completedAbort.signal, "removeEventListener");
   await channel.send(bulk, completedAbort.signal);
   expect(completedRemove).toHaveBeenCalledTimes(1);
-  expect(writes.map((message) => message.type)).toEqual(["source_chunk", "cancel", "source_chunk"]);
+  expect(writes.map((message) => message.type)).toEqual(["direct_prepare", "cancel", "direct_prepare"]);
   expect(closeCount).toBe(0);
   await channel.close();
 });

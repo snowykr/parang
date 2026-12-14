@@ -1,16 +1,12 @@
 import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
-import { closeSync, constants, fsyncSync, lstatSync, openSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fsyncSync, lstatSync, openSync, statfsSync, writeFileSync } from "node:fs";
 import { lstat, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { canonicalizeJson, sha256Hex } from "../contracts/canonical.js";
 import type { CommandRunner } from "../github-user/types.js";
 import { nativeAnalysisDigest, parseNativeReviewAnalysis, ReviewResultError } from "../review/analysis.js";
-import {
-  acceptComputeSourceBundle,
-  prepareDirectComputeSource,
-  readComputeSourceInventory,
-} from "./compute-source-cache.js";
+import { clearComputeSourceCache, prepareDirectComputeSource } from "./compute-source-cache.js";
 import { CheckoutPolicyBlockedError, GjcReviewSessionExitError, runGjcReviewSession } from "./gjc-review-session.js";
 import {
   CommandExecutionError,
@@ -35,13 +31,12 @@ import {
   reviewAttemptDescriptorDigest,
 } from "./review-agent-protocol.js";
 import { createReviewDiagnosticStore } from "./review-diagnostic-store.js";
-import { acceptReviewObjectBundle, linkReviewObjectFiles } from "./review-object-transfer.js";
+import { linkReviewObjectFiles } from "./review-object-transfer.js";
 
 import { fetchReviewSource } from "./review-source-fetch.js";
 
 export interface AgentReviewExecutionInput {
   readonly descriptor: ReviewAttemptDescriptor;
-  readonly bundlePath?: string;
   readonly signal: AbortSignal;
   /** Synchronously journal the classified result before return or diagnostic cleanup. */
   readonly retainResult?: (result: ReviewAgentResult) => void;
@@ -56,6 +51,20 @@ export type AgentReviewExecutor = (input: AgentReviewExecutionInput) => Promise<
 
 /** Proves which attempt owns a direct source directory. */
 const sourceMarker = ".direct-owner";
+/**
+ * Source copies and checkouts share the disk with the journals, and a repository has no size limit.
+ * A preparation starts only above the first limit. It and the checkout are stopped below the second,
+ * so the journals always have room to write.
+ *
+ * A size limit or a reservation would refuse large repositories instead. Passing the last 1 GiB between two checks and
+ * the drain (0.25 s and 0.4 s) needs more than 1.5 GiB/s, about 13 Gbit/s, from all downloads together. Four at once
+ * measured about 9 MiB/s. Copies to and from the cache hold its lock, so only one runs at a time.
+ */
+const PREPARATION_START_FREE_BYTES = 2 * 1024 ** 3;
+const SOURCE_STOP_FREE_BYTES = 1024 ** 3;
+const DISK_CHECK_MS = 250;
+/** Well within the lease of a preparation, whose hard deadline still ends it. */
+const PREPARATION_RENEWAL_MS = 30_000;
 /** The resident owns this local ledger and the supervisor lock, never the SSH bridge. */
 export function createAgentReviewExecutor(options: {
   runtimeRoot: string;
@@ -66,12 +75,12 @@ export function createAgentReviewExecutor(options: {
   approvedSourceHost?: string;
   lockFd: number;
   environment?: Readonly<Record<string, string | undefined>>;
+  /** Free space on the file system of one directory. */
+  freeBytes?: (root: string) => number;
 }): {
   execute: AgentReviewExecutor;
   prepareDirectSource(descriptor: ReviewAttemptDescriptor, signal: AbortSignal, onProgress?: () => void): Promise<void>;
   discardPreparedSource(descriptor: ReviewAttemptDescriptor): Promise<void>;
-  sourceInventory(descriptor: ReviewAttemptDescriptor, signal: AbortSignal): Promise<readonly string[]>;
-  prepareSource(descriptor: ReviewAttemptDescriptor, bundlePath: string, signal: AbortSignal): Promise<void>;
   supervisorAlive(attemptId: string, descriptorDigest: string, agentIncarnation: string): boolean;
   recoverDrainProof(attempt: ReviewAgentAttempt): ReviewAgentDrainReceipt | null;
   recoverNoStartFence(attempt: ReviewAgentAttempt): ReviewAgentDrainReceipt | null;
@@ -175,9 +184,51 @@ export function createAgentReviewExecutor(options: {
         )
         .get()!.count === 0,
   };
+  const freeBytesOf =
+    options.freeBytes ??
+    ((root: string) => {
+      const disk = statfsSync(root);
+      return disk.bavail * disk.bsize;
+    });
+  // Each of these may be a separate mount.
+  const freeBytes = (): number =>
+    Math.min(
+      ...[
+        options.runtimeRoot,
+        join(options.runtimeRoot, "evidence"),
+        options.workspaceRoot ?? join(options.runtimeRoot, "workspaces"),
+        options.cacheRoot ?? options.runtimeRoot,
+      ].map(freeBytesOf),
+    );
+  const requireFreeBytes = (minimum: number): void => {
+    if (freeBytes() < minimum) throw new Error("Not enough free disk space for a review source");
+  };
+  /** Once started, aborts its signal when the disk is nearly full. The caller's own abort always passes through. */
+  const diskGuard = (caller: AbortSignal) => {
+    const full = new AbortController();
+    const signal = AbortSignal.any([caller, full.signal]);
+    let timer: ReturnType<typeof setInterval> | undefined;
+    const check = () => {
+      try {
+        requireFreeBytes(SOURCE_STOP_FREE_BYTES);
+      } catch (error) {
+        full.abort(error);
+      }
+    };
+    return {
+      signal,
+      start: () => {
+        check();
+        signal.throwIfAborted();
+        timer = setInterval(check, DISK_CHECK_MS);
+      },
+      stop: () => clearInterval(timer),
+      stopped: () => full.signal.aborted && signal.reason === full.signal.reason,
+    };
+  };
   const prepared = new Map<
     string,
-    { descriptorDigest: string; evidence: Awaited<ReturnType<typeof acceptComputeSourceBundle>> }
+    { descriptorDigest: string; evidence: Awaited<ReturnType<typeof prepareDirectComputeSource>> }
   >();
   const context = (
     descriptor: ReviewAttemptDescriptor,
@@ -257,6 +308,13 @@ export function createAgentReviewExecutor(options: {
       const id = `${descriptor.attemptId}:${randomUUID()}`;
       ledger.query("INSERT INTO controller_worktree_executions_v1 VALUES (?,?,'OPEN')").run(id, descriptor.attemptId);
       commandOwners.set(id, descriptor.attemptId);
+      // Fetching or checking a large repository is one long command.
+      const renewal =
+        onProgress &&
+        setInterval(() => {
+          if (!signal.aborted && [...(live.get(descriptor.attemptId)?.checks ?? [])].some((alive) => alive()))
+            onProgress();
+        }, PREPARATION_RENEWAL_MS);
       try {
         const result = await supervised({
           ...request,
@@ -270,6 +328,7 @@ export function createAgentReviewExecutor(options: {
           ledger.query("UPDATE controller_worktree_executions_v1 SET state='NOT_STARTED' WHERE id=?").run(id);
         throw error;
       } finally {
+        clearInterval(renewal);
         commandOwners.delete(id);
       }
     };
@@ -295,7 +354,8 @@ export function createAgentReviewExecutor(options: {
           GIT_NO_LAZY_FETCH: "1",
           GIT_OPTIONAL_LOCKS: "0",
         },
-        timeoutMs: 60_000,
+        // Checking a large repository has no useful fixed limit. The attempt's own deadline ends it.
+        timeoutMs: null,
         maxStdoutBytes: 32 * 1_048_576,
         maxStderrBytes: 65_536,
       });
@@ -413,8 +473,10 @@ export function createAgentReviewExecutor(options: {
         discarding.delete(attemptId);
       }
     },
-    prepareDirectSource: async (descriptor, signal, onProgress) => {
-      signal.throwIfAborted();
+    prepareDirectSource: async (descriptor, callerSignal, onProgress) => {
+      callerSignal.throwIfAborted();
+      const disk = diskGuard(callerSignal);
+      const { signal } = disk;
       const descriptorDigest = reviewAttemptDescriptorDigest(descriptor);
       const identity = descriptor.sourceIdentity;
       const approvedHost = options.approvedSourceHost;
@@ -430,6 +492,12 @@ export function createAgentReviewExecutor(options: {
           if (existing.descriptorDigest !== descriptorDigest) throw new Error("Conflicting prepared source");
           return;
         }
+        // The cache is optional, so it must not be what refuses a review.
+        if (freeBytes() < PREPARATION_START_FREE_BYTES) {
+          await clearComputeSourceCache({ ...sourceCache, signal }).catch(() => signal.throwIfAborted());
+          requireFreeBytes(PREPARATION_START_FREE_BYTES);
+        }
+        disk.start();
         const evidence = await prepareDirectComputeSource({
           ...sourceCache,
           identity,
@@ -438,6 +506,7 @@ export function createAgentReviewExecutor(options: {
           signal,
           attemptId: descriptor.attemptId,
           evidenceRoot: join(options.runtimeRoot, "evidence"),
+          hasRoom: (bytes) => freeBytes() - bytes >= SOURCE_STOP_FREE_BYTES,
           onReserved: (directory) => {
             writeFileSync(join(directory, sourceMarker), sourceNonce!, { flag: "wx", mode: 0o600, flush: true });
           },
@@ -455,58 +524,7 @@ export function createAgentReviewExecutor(options: {
         });
         prepared.set(descriptor.attemptId, { descriptorDigest, evidence });
       } finally {
-        live.delete(descriptor.attemptId);
-      }
-    },
-    sourceInventory: async (descriptor, signal) => {
-      if (descriptor.sourceIdentity) throw new Error("Direct source cannot use bundle inventory");
-      const { git } = context(descriptor, signal);
-      try {
-        return await readComputeSourceInventory({
-          ...sourceCache,
-          repositoryId: descriptor.repositoryId,
-          git,
-          signal,
-        });
-      } finally {
-        live.delete(descriptor.attemptId);
-      }
-    },
-    prepareSource: async (descriptor, bundlePath, signal) => {
-      if (descriptor.sourceIdentity) throw new Error("Direct source cannot accept a bundle");
-      const descriptorDigest = reviewAttemptDescriptorDigest(descriptor);
-      const existing = prepared.get(descriptor.attemptId);
-      if (existing && existing.descriptorDigest !== descriptorDigest) throw new Error("Conflicting prepared source");
-      const { git } = context(descriptor, signal);
-      const evidenceAttemptId = existing ? randomUUID() : descriptor.attemptId;
-      try {
-        const evidence = await acceptComputeSourceBundle({
-          ...sourceCache,
-          repositoryId: descriptor.repositoryId,
-          bundlePath,
-          evidenceRoot: join(options.runtimeRoot, "evidence"),
-          attemptId: evidenceAttemptId,
-          headSha: descriptor.headSha,
-          baseSha: descriptor.baseSha,
-          git,
-          signal,
-        });
-        if (existing) {
-          if (
-            evidence.graph.headSha !== existing.evidence.graph.headSha ||
-            evidence.graph.baseSha !== existing.evidence.graph.baseSha ||
-            evidence.graph.mergeBaseSha !== existing.evidence.graph.mergeBaseSha
-          )
-            throw new Error("Replayed source graph conflicts");
-          const open = ledger
-            .query<{ count: number }, [string]>(
-              "SELECT count(*) AS count FROM controller_worktree_executions_v1 WHERE attempt_id=? AND state NOT IN ('DRAINED','NOT_STARTED')",
-            )
-            .get(descriptor.attemptId)!.count;
-          if (open) throw new Error("Source verification drain is unresolved");
-          await rm(join(options.runtimeRoot, "evidence", evidenceAttemptId), { recursive: true });
-        } else prepared.set(descriptor.attemptId, { descriptorDigest, evidence });
-      } finally {
+        disk.stop();
         live.delete(descriptor.attemptId);
       }
     },
@@ -869,33 +887,24 @@ export function createAgentReviewExecutor(options: {
         [...owner.checks].some((alive) => alive())
       );
     },
-    execute: async ({ descriptor, bundlePath, signal, retainResult, retainOperatorStopped }) => {
+    execute: async ({ descriptor, signal: callerSignal, retainResult, retainOperatorStopped }) => {
       const descriptorDigest = reviewAttemptDescriptorDigest(descriptor);
+      const disk = diskGuard(callerSignal);
+      const { signal } = disk;
       const { runner, git: evidenceGit } = context(descriptor, signal);
       let result: ReviewAgentResult | null;
       let analysisStarted = false;
       let analysisClosedWithoutResult = false;
+      let writingFiles = false;
+      let checkoutRejected = false;
       let diagnostics: ReturnType<typeof createReviewDiagnosticStore> | undefined;
+      const checkout = join(options.workspaceRoot ?? join(options.runtimeRoot, "workspaces"), descriptor.attemptId);
       try {
         signal.throwIfAborted();
         const source = prepared.get(descriptor.attemptId);
-        if (descriptor.sourceIdentity && !source) throw new Error("Missing prepared direct source");
-        if (source && source.descriptorDigest !== descriptorDigest)
-          throw new Error("Prepared source identity mismatch");
-        let accepted = source?.evidence;
-        if (!accepted) {
-          if (!bundlePath) throw new Error("Missing review source");
-          accepted = await acceptReviewObjectBundle({
-            bundlePath,
-            evidenceRoot: join(options.runtimeRoot, "evidence"),
-            attemptId: descriptor.attemptId,
-            headSha: descriptor.headSha,
-            baseSha: descriptor.baseSha,
-            git: evidenceGit,
-          });
-        }
+        if (!source) throw new Error("Missing prepared direct source");
+        if (source.descriptorDigest !== descriptorDigest) throw new Error("Prepared source identity mismatch");
         signal.throwIfAborted();
-        const checkout = join(options.workspaceRoot ?? join(options.runtimeRoot, "workspaces"), descriptor.attemptId);
         for (const directory of ["workspaces", "diagnostics"]) {
           const stat = await lstat(
             directory === "workspaces"
@@ -910,8 +919,9 @@ export function createAgentReviewExecutor(options: {
           )
             throw new Error("Unsafe private execution root");
         }
+        disk.start();
         await mkdir(checkout, { mode: 0o700 });
-        const git = async (...args: string[]) => {
+        const gitWithin = async (timeoutMs: number | null, ...args: string[]) => {
           const output = await runner({
             command: "git",
             args,
@@ -919,20 +929,18 @@ export function createAgentReviewExecutor(options: {
             env: cleanEnvironment,
             maxStdoutBytes: 65_536,
             maxStderrBytes: 65_536,
-            timeoutMs: 60_000,
+            timeoutMs,
           });
           if (output.exitCode !== 0) throw new Error("Verified source materialization failed");
         };
+        const git = (...args: string[]) => gitWithin(60_000, ...args);
         await git(
           "init",
           "--template=",
           `--object-format=${descriptor.headSha.length === 64 ? "sha256" : "sha1"}`,
           ".",
         );
-        await linkReviewObjectFiles(accepted.gitDir, join(checkout, ".git"), evidenceGit);
-        await git("update-ref", "refs/parang/head", descriptor.headSha);
-        await git("update-ref", "refs/parang/base", descriptor.baseSha);
-        await git("checkout", "--detach", "--force", descriptor.headSha);
+        // Before the long steps: without this marker an interrupted checkout could never be released.
         await writeFile(
           join(checkout, ".git", ".parang-agent-custody-v1"),
           canonicalizeJson({
@@ -943,6 +951,14 @@ export function createAgentReviewExecutor(options: {
           }),
           { mode: 0o600, flag: "wx" },
         );
+        await linkReviewObjectFiles(source.evidence.gitDir, join(checkout, ".git"), evidenceGit);
+        await git("update-ref", "refs/parang/head", descriptor.headSha);
+        await git("update-ref", "refs/parang/base", descriptor.baseSha);
+        // A large tree has no useful fixed limit. The attempt's own deadline ends it.
+        writingFiles = true;
+        await gitWithin(null, "checkout", "--detach", "--force", descriptor.headSha);
+        writingFiles = false;
+        disk.stop();
         diagnostics = createReviewDiagnosticStore({
           workspaceRoot: options.workspaceRoot ?? join(options.runtimeRoot, "workspaces"),
           checkoutName: descriptor.attemptId,
@@ -1017,14 +1033,17 @@ export function createAgentReviewExecutor(options: {
           diagnostic: "",
           sourceDigest: sha256Hex(
             canonicalizeJson({
-              headSha: accepted.graph.headSha,
-              baseSha: accepted.graph.baseSha,
-              mergeBaseSha: accepted.graph.mergeBaseSha,
+              headSha: source.evidence.graph.headSha,
+              baseSha: source.evidence.graph.baseSha,
+              mergeBaseSha: source.evidence.graph.mergeBaseSha,
             }),
           ),
           synthesisDigest: nativeAnalysisDigest(parsed),
         };
       } catch (error) {
+        disk.stop();
+        // The source is verified, so these files do not fit on this disk or file system. Other reviews may.
+        checkoutRejected = disk.stopped() || (writingFiles && !signal.aborted);
         const provenWithoutAnalysis =
           (!analysisStarted &&
             (error === signal.reason || (error instanceof CommandNotStartedError && error.cause === signal.reason))) ||
@@ -1050,10 +1069,11 @@ export function createAgentReviewExecutor(options: {
                     (error instanceof GjcReviewSessionExitError ||
                       (analysisStarted && error instanceof CommandExecutionError)))
                 ? "analysis_process_failed"
-                : error instanceof Error &&
-                    /untrusted GJC runtime customization|already defines a critic|must not be symlinks|real directory/.test(
-                      error.message,
-                    )
+                : checkoutRejected ||
+                    (error instanceof Error &&
+                      /untrusted GJC runtime customization|already defines a critic|must not be symlinks|real directory/.test(
+                        error.message,
+                      ))
                   ? "pr_checkout_rejected"
                   : "environment_fault";
           // Never return raw host exceptions, paths or provider diagnostics over the wire.
@@ -1088,6 +1108,10 @@ export function createAgentReviewExecutor(options: {
           .get(descriptor.attemptId)!.count;
         retainOperatorStopped?.(launched === 0 ? { notStarted: true } : { waitpidEchild: true, outputEof: true });
       }
+      // Give the space back now. Its release needs only the ownership marker in .git.
+      if (checkoutRejected)
+        for (const entry of await readdir(checkout).catch(() => []))
+          if (entry !== ".git") await rm(join(checkout, entry), { recursive: true, force: true }).catch(() => {});
       live.delete(descriptor.attemptId);
       prepared.delete(descriptor.attemptId);
       diagnostics?.finish(

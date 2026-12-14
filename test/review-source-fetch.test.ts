@@ -1,10 +1,10 @@
 import { expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { CommandRequest, CommandResult } from "../src/github-user/types.js";
 import { runReviewObjectGit, verifyReviewObjectGraph } from "../src/runtime/review-object-transfer.js";
-import { fetchReviewSource } from "../src/runtime/review-source-fetch.js";
+import { checkReviewSourceLogin, fetchReviewSource } from "../src/runtime/review-source-fetch.js";
 import type { ReviewSourceIdentity } from "../src/runtime/review-source-identity.js";
 
 const identity: ReviewSourceIdentity = {
@@ -83,6 +83,7 @@ test("fetches exact objects from canonical base repository and pins them after t
   for (const call of f.calls.filter((c) => c.command === "git")) {
     expect(call.args).toContain("https://github.com/acme/widget.git");
     expect(call.args).toContain("http.followRedirects=false");
+    expect(call.args).toContain("http.lowSpeedTime=240");
     expect(call.args).toContain("credential.helper=!gh auth git-credential");
     expect(call.args.join(" ")).not.toContain("evil.invalid");
   }
@@ -112,9 +113,13 @@ test("real Git fetch pins exact objects in a fresh template-free bare repository
         "-m",
         "fixture",
       );
-    const baseSha = await commit();
-    const headSha = await commit("-p", baseSha);
-    await runReviewObjectGit(source, "update-ref", "refs/heads/main", headSha);
+    // The base is not an ancestor of the head, but both share most of their history.
+    const shared = await commit();
+    const baseSha = await commit("-p", shared, "-p", await commit("-m", "base side"));
+    const headSha = await commit("-p", shared);
+    await runReviewObjectGit(source, "update-ref", "refs/heads/main", baseSha);
+    await runReviewObjectGit(source, "update-ref", "refs/pull/42/head", headSha);
+    const fetched: string[] = [];
     const f = fixture();
     await fetchReviewSource({
       ...f.input,
@@ -128,6 +133,8 @@ test("real Git fetch pins exact objects in a fresh template-free bare repository
         expect(request.args.at(-2)).toBe("https://github.com/acme/widget.git");
         // Replace only the network endpoint and permit this fixture's local protocol.
         const args = ["-c", "protocol.file.allow=always", ...request.args.slice(0, -2), source, request.args.at(-1)!];
+        const before = await runReviewObjectGit(gitDir, "for-each-ref", "--format=%(objectname)");
+        fetched.push(`${request.args.at(-1)} after ${before}`);
         const child = Bun.spawn(["git", ...args], {
           cwd: "/",
           env: { ...request.env, HOME: root, PATH: process.env.PATH },
@@ -145,7 +152,9 @@ test("real Git fetch pins exact objects in a fresh template-free bare repository
     });
     expect(await runReviewObjectGit(gitDir, "rev-parse", "refs/parang/head")).toBe(headSha);
     expect(await runReviewObjectGit(gitDir, "rev-parse", "refs/parang/base")).toBe(baseSha);
-    expect((await verifyReviewObjectGraph({ gitDir, headSha, baseSha })).mergeBaseSha).toBe(baseSha);
+    expect((await verifyReviewObjectGraph({ gitDir, headSha, baseSha })).mergeBaseSha).toBe(shared);
+    // The base fetch can tell the server about the head's history.
+    expect(fetched).toEqual([`${headSha} after `, `${baseSha} after ${headSha}`]);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -214,15 +223,112 @@ test("rejects authentication errors without fallback or leaking output", async (
   expect(f.calls.filter((c) => c.command === "git")).toHaveLength(1);
 });
 
+// Measured with gh 2.46.0 and git 2.53.0 on the worker host, except the 403, rate limit and 502 rows, which follow
+// the documented message formats.
+test.each([
+  ["no login", "gh", 4, "To get started with GitHub CLI, please run:  gh auth login\n", "unreadable"],
+  ["a rejected token", "gh", 1, "gh: Bad credentials (HTTP 401)\n", "unreadable"],
+  ["an unreadable repository", "gh", 1, "gh: Not Found (HTTP 404)\n", "unreadable"],
+  [
+    "a token without the needed scope",
+    "gh",
+    1,
+    'gh: Not Found (HTTP 404)\ngh: This API operation needs the "repo" scope. To request it, run:  gh auth refresh -h github.com -s repo\n',
+    "unreadable",
+  ],
+  ["a denied repository", "gh", 1, "gh: Resource not accessible by personal access token (HTTP 403)\n", "unreadable"],
+  ["a rate limit", "gh", 1, "gh: API rate limit exceeded for user ID 1. (HTTP 403)\n", "failed"],
+  ["a server error", "gh", 1, "gh: Server Error (HTTP 502)\n", "failed"],
+  ["no network", "gh", 1, "error connecting to api.github.com\ncheck your internet connection\n", "failed"],
+  [
+    "an unreadable remote",
+    "git",
+    128,
+    "remote: Repository not found.\nfatal: repository 'https://github.com/acme/widget.git/' not found\n",
+    "unreadable",
+  ],
+  ["no remote login", "git", 128, "fatal: unable to get password from user\n", "unreadable"],
+  [
+    "a rejected remote token",
+    "git",
+    128,
+    "remote: Invalid username or token. Password authentication is not supported for Git operations.\nfatal: Authentication failed for 'https://github.com/acme/widget.git/'\n",
+    "unreadable",
+  ],
+  [
+    "a denied remote",
+    "git",
+    128,
+    "remote: Write access to repository not granted.\nfatal: unable to access 'https://github.com/acme/widget.git/': The requested URL returned error: 403\n",
+    "unreadable",
+  ],
+  [
+    "a remote rate limit",
+    "git",
+    128,
+    "remote: You have exceeded a secondary rate limit.\nfatal: unable to access 'https://github.com/acme/widget.git/': The requested URL returned error: 403\n",
+    "failed",
+  ],
+  [
+    // The same login has just read the pull request, so this alone does not show missing access.
+    "an unexplained remote 403",
+    "git",
+    128,
+    "fatal: unable to access 'https://github.com/acme/widget.git/': The requested URL returned error: 403\n",
+    "failed",
+  ],
+  [
+    "no route to the remote",
+    "git",
+    128,
+    "fatal: unable to access 'https://github.com/acme/widget.git/': Failed to connect to github.com port 443\n",
+    "failed",
+  ],
+] as const)("%s is reported as its own kind of source failure", async (_name, command, exitCode, stderr, failure) => {
+  const f = fixture();
+  const { runner } = f.input;
+  const run = fetchReviewSource({
+    ...f.input,
+    runner: async (request) => (request.command === command ? { exitCode, stdout: "", stderr } : runner(request)),
+  });
+  const error = await run.catch((caught: unknown) => caught);
+  expect(error).toMatchObject({ name: "ReviewSourceFetchError", failure });
+  expect((error as Error).message).not.toContain(stderr.trim());
+});
+
+test("the login check uses this account's gh login on the configured host", async () => {
+  const bin = await mkdtemp(join(tmpdir(), "parang-gh-"));
+  try {
+    const login = async (exitCode: number) => {
+      await writeFile(
+        join(bin, "gh"),
+        `#!/bin/sh\n[ "$*" = "api user --silent --hostname github.example" ] && [ "$HOME" = /service/home ] && [ -z "$GH_TOKEN" ] && exit ${exitCode}\nexit 9\n`,
+        { mode: 0o700 },
+      );
+      return checkReviewSourceLogin("github.example", "/service/home", `${bin}:/usr/bin:/bin`);
+    };
+    await login(0);
+    await expect(login(4)).rejects.toThrow("Executor GitHub login is unavailable");
+    await expect(checkReviewSourceLogin("github.example", "/service/home", join(bin, "empty"))).rejects.toThrow(
+      "Executor GitHub login is unavailable",
+    );
+  } finally {
+    await rm(bin, { recursive: true, force: true });
+  }
+});
+
 test("rejects untrusted metadata, drift, invalid base refs and local configuration", async () => {
   const wrong = fixture();
   wrong.responses[0] = { ...pr(), base: { ...pr().base, repo: { full_name: "acme/widget", node_id: "R_other" } } };
-  await expect(fetchReviewSource(wrong.input)).rejects.toThrow("metadata does not match");
+  await expect(fetchReviewSource(wrong.input)).rejects.toMatchObject({
+    failure: "changed",
+    message: "Review source metadata does not match",
+  });
   expect(wrong.calls).toHaveLength(1);
   const drift = fixture();
   drift.responses[1] = { ...pr(), state: "closed" };
   await expect(fetchReviewSource(drift.input)).rejects.toThrow("metadata does not match");
-  expect(drift.localCalls.some((c) => c[0] === "update-ref")).toBe(false);
+  expect(drift.localCalls.some((c) => c[0] === "update-ref" && c[1] !== "refs/parang/fetched/head")).toBe(false);
   const unsafe = fixture();
   unsafe.setConfig("core.bare=true\nurl.https://evil.invalid.insteadof=https://github.com");
   await expect(fetchReviewSource(unsafe.input)).rejects.toThrow("Unsafe review source repository configuration");

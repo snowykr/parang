@@ -7,12 +7,12 @@ export const COMPUTE_REQUIRED_CAPABILITIES = [
   "linux-glibc",
   "bwrap",
   "subreaper",
-  "immutable-source",
   "durable-journal",
   "authorization",
   "ready",
   "operator-requeue-v1",
   "execution-clock-v1",
+  "direct-source-v1",
 ] as const;
 export function computeRuntimeDigest(runtimeVersion: string, sdkVersion: string): string {
   return sha256Hex(canonicalizeJson({ runtimeVersion, sdkVersion }));
@@ -31,8 +31,7 @@ interface Waiter {
 
 /** A single attachment, not an execution owner. Closing never implies cancellation or drain. */
 export class ComputeAgentChannel {
-  private readonly control: PendingWrite[] = [];
-  private readonly bulk: PendingWrite[] = [];
+  private readonly pending: PendingWrite[] = [];
   private readonly waiters = new Set<Waiter>();
   private readonly listeners = new Set<(message: ReviewAgentMessage, matchedWaiter: boolean) => void>();
   private pendingBytes = 0;
@@ -88,14 +87,10 @@ export class ComputeAgentChannel {
     if (signal?.aborted) return Promise.reject(signal.reason);
     if (this.failure !== undefined) return Promise.reject(this.failure);
     const bytes = encodeReviewAgentFrame(message);
-    const bulk = message.type === "source_chunk";
-    // Bulk cannot consume the control reserve. Each file producer awaits writes,
-    // leaving at most one bounded chunk ahead of a cancel/authorization frame.
-    if (this.pendingBytes + bytes.length > (bulk ? 2_097_152 : 2_359_296))
+    if (this.pendingBytes + bytes.length > 2_359_296)
       return Promise.reject(new RangeError("Compute channel pending input limit exceeded"));
     this.pendingBytes += bytes.length;
     return new Promise((resolve, reject) => {
-      const queue = bulk ? this.bulk : this.control;
       const cleanup = (): void => signal?.removeEventListener("abort", abort);
       const item: PendingWrite = {
         bytes,
@@ -110,15 +105,15 @@ export class ComputeAgentChannel {
       };
       const abort = (): void => {
         cleanup();
-        const index = queue.indexOf(item);
+        const index = this.pending.indexOf(item);
         if (index !== -1) {
-          queue.splice(index, 1);
+          this.pending.splice(index, 1);
           this.pendingBytes -= bytes.length;
         }
         // An in-flight write still occupies its full budget until it settles.
         reject(signal?.reason);
       };
-      queue.push(item);
+      this.pending.push(item);
       signal?.addEventListener("abort", abort, { once: true });
       void this.flush();
     });
@@ -131,7 +126,7 @@ export class ComputeAgentChannel {
     if (this.failure !== undefined) return;
     this.failure = error;
     for (const waiter of this.waiters) waiter.reject(error);
-    for (const item of [...this.control.splice(0), ...this.bulk.splice(0)]) {
+    for (const item of this.pending.splice(0)) {
       this.pendingBytes -= item.bytes.length;
       item.reject(error);
     }
@@ -142,7 +137,7 @@ export class ComputeAgentChannel {
     this.writing = true;
     try {
       while (this.failure === undefined) {
-        const item = this.control.shift() ?? this.bulk.shift();
+        const item = this.pending.shift();
         if (item === undefined) break;
         try {
           await this.transport.write(item.bytes);

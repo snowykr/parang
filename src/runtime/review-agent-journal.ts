@@ -3,6 +3,8 @@ import { closeSync, constants, lstatSync, openSync, realpathSync } from "node:fs
 import { dirname, resolve } from "node:path";
 import { canonicalizeJson, type JsonValue } from "../contracts/canonical.js";
 import {
+  DIRECT_HOST_PREPARATIONS,
+  DIRECT_REPOSITORY_PREPARATIONS,
   parseReviewAgentDrainReceipt,
   parseReviewAgentMessage,
   parseReviewAgentResult,
@@ -17,6 +19,7 @@ import {
   type ReviewExecutionClock,
   reviewAttemptDescriptorDigest,
 } from "./review-agent-protocol.js";
+import type { ReviewSourceFailure } from "./review-source-identity.js";
 
 export const REVIEW_AGENT_MAX_SPOOL_BYTES = 64 * 1_048_576;
 export const REVIEW_AGENT_RESULT_RETENTION_MS = 7 * 24 * 60 * 60_000;
@@ -58,10 +61,6 @@ export type ReviewAgentDrainProof =
   | { readonly notStarted: true };
 type ResultMessage = Extract<ReviewAgentMessage, { type: "result" }>;
 type HeartbeatMessage = Extract<ReviewAgentMessage, { type: "heartbeat" }>;
-export type ReviewAgentPreparationFailure =
-  | { stage: "source_inventory"; category: "operation_failed" }
-  | { stage: "source_transfer"; category: "io_failed" }
-  | { stage: "source_import"; category: "operation_failed" | "cold_retry_exhausted" };
 interface AttemptRow {
   attempt_id: string;
   environment_id: string;
@@ -189,17 +188,12 @@ export class ReviewAgentJournal {
         attempt_id TEXT PRIMARY KEY REFERENCES agent_unknown_fences(attempt_id),
         receipt_json TEXT NOT NULL
       ) STRICT;`);
-      this.sqlite.exec(`CREATE TABLE IF NOT EXISTS agent_preparation_failures (
+      // `agent_preparation_failures` in journals from before 0.5.5 describes the removed bundle transfer.
+      this.sqlite.exec(`CREATE TABLE IF NOT EXISTS agent_source_failures (
         attempt_id TEXT PRIMARY KEY REFERENCES agent_attempts(attempt_id),
         descriptor_digest TEXT NOT NULL,
-        stage TEXT NOT NULL,
-        category TEXT NOT NULL,
-        observed_at_ms INTEGER NOT NULL CHECK(observed_at_ms >= 0),
-        CHECK (
-          (stage = 'source_inventory' AND category = 'operation_failed') OR
-          (stage = 'source_transfer' AND category = 'io_failed') OR
-          (stage = 'source_import' AND category IN ('operation_failed','cold_retry_exhausted'))
-        )
+        failure TEXT NOT NULL CHECK(failure IN ('unreadable','changed','failed')),
+        observed_at_ms INTEGER NOT NULL CHECK(observed_at_ms >= 0)
       ) STRICT;`);
       // Older admissions have no affirmative evidence that they never entered preparation.
       this.sqlite.exec(`CREATE TABLE IF NOT EXISTS agent_queued_preparations (
@@ -347,11 +341,11 @@ export class ReviewAgentJournal {
     }
   }
 
-  /** Host-local diagnostic only; no authority or result state is changed. */
-  recordPreparationFailure(
+  /** The first source failure explains a later drain; it changes no authority or result state. */
+  recordSourceFailure(
     attemptId: string,
     descriptorDigest: string,
-    failure: ReviewAgentPreparationFailure,
+    failure: ReviewSourceFailure,
     now = Date.now(),
   ): void {
     timestamp(now);
@@ -359,8 +353,8 @@ export class ReviewAgentJournal {
       const attempt = this.require(attemptId, descriptorDigest);
       if (attempt.state !== "preparing") return;
       this.sqlite
-        .query(`INSERT INTO agent_preparation_failures VALUES (?,?,?,?,?) ON CONFLICT(attempt_id) DO NOTHING`)
-        .run(attemptId, descriptorDigest, failure.stage, failure.category, now);
+        .query("INSERT INTO agent_source_failures VALUES (?,?,?,?) ON CONFLICT(attempt_id) DO NOTHING")
+        .run(attemptId, descriptorDigest, failure, now);
     });
   }
 
@@ -450,6 +444,30 @@ export class ReviewAgentJournal {
   ): { replayed: boolean; attempt: ReviewAgentAttempt } {
     return this.admit(descriptor, limit, now, undefined, agentId);
   }
+  // The clock-preparation marker survives cancellation and restart. Only
+  // admission consumes it; drain releases custody even for a never-started run.
+  private requireDirectPermit(source: NonNullable<ReviewAttemptDescriptor["sourceIdentity"]>, limit: number): void {
+    const usage = this.sqlite
+      .query<{ total: number; same_repository: number }, [string, string]>(`SELECT count(*) total,
+      count(*) FILTER(WHERE json_extract(a.descriptor_json,'$.sourceIdentity.host')=? AND
+        json_extract(a.descriptor_json,'$.sourceIdentity.repositoryNodeId')=?) same_repository
+      FROM agent_attempts a JOIN agent_execution_clock_preparations p USING(attempt_id)
+      WHERE a.state!='drained' AND json_type(a.descriptor_json,'$.sourceIdentity')='object'`)
+      .get(source.host, source.repositoryNodeId)!;
+    if (!limit || usage.total >= DIRECT_HOST_PREPARATIONS || usage.same_repository >= DIRECT_REPOSITORY_PREPARATIONS)
+      throw new ReviewAgentJournalError("capacity", "Direct preparation capacity exhausted");
+  }
+  private requireExecutionLane(environmentId: string, limit: number): void {
+    // Old and ambiguous owners must keep occupying a lane. A direct permit is
+    // the sole exception, including while its native preparation drains.
+    const occupied = this.sqlite
+      .query<{ n: number }, [string]>(`SELECT count(*) n FROM agent_attempts a
+      WHERE environment_id=? AND state!='drained' AND NOT EXISTS (
+        SELECT 1 FROM agent_execution_clock_preparations p WHERE p.attempt_id=a.attempt_id
+        AND json_type(a.descriptor_json,'$.sourceIdentity')='object')`)
+      .get(environmentId)!.n;
+    if (occupied >= limit) throw new ReviewAgentJournalError("capacity", "Agent environment has no free lane");
+  }
   private admit(
     descriptor: ReviewAttemptDescriptor,
     limit: number,
@@ -478,6 +496,15 @@ export class ReviewAgentJournal {
             (decision.decision !== "open" || (startAgentId !== undefined && decision.agent_id !== startAgentId))
           )
             throw new ReviewAgentJournalError("state", "Execution admission is closed or has a different owner");
+          if (descriptor.sourceIdentity) {
+            if (
+              !decision ||
+              decision.agent_id !== startAgentId ||
+              this.sqlite.query("SELECT 1 FROM agent_queued_preparations WHERE attempt_id=?").get(descriptor.attemptId)
+            )
+              throw new ReviewAgentJournalError("state", "Direct preparation has not entered its owner");
+            this.requireExecutionLane(descriptor.environmentId, limit);
+          }
           const admittedAt = typeof now === "function" ? now() : now;
           timestamp(admittedAt);
           if (decision)
@@ -497,6 +524,8 @@ export class ReviewAgentJournal {
         }
         return { replayed: true, attempt: this.snapshot(existing) };
       }
+      if (descriptor.sourceIdentity && state === "running")
+        throw new ReviewAgentJournalError("state", "Direct start requires its original preparation");
       const admittedAt = typeof now === "function" ? now() : now;
       timestamp(admittedAt);
       // Never evict an unacknowledged payload to make room or because time elapsed.
@@ -526,12 +555,8 @@ export class ReviewAgentJournal {
           "INSERT INTO agent_environments(environment_id,lane_limit) VALUES (?,?) ON CONFLICT(environment_id) DO UPDATE SET lane_limit=excluded.lane_limit",
         )
         .run(descriptor.environmentId, limit);
-      const occupied = this.sqlite
-        .query<{ n: number }, [string]>(
-          "SELECT count(*) AS n FROM agent_attempts WHERE environment_id = ? AND state != 'drained'",
-        )
-        .get(descriptor.environmentId)!.n;
-      if (occupied >= limit) throw new ReviewAgentJournalError("capacity", "Agent environment has no free lane");
+      if (descriptor.sourceIdentity) this.requireDirectPermit(descriptor.sourceIdentity, limit);
+      else this.requireExecutionLane(descriptor.environmentId, limit);
       this.sqlite
         .query(
           "INSERT INTO agent_attempts(attempt_id,environment_id,descriptor_json,descriptor_digest,state) VALUES (?,?,?,?,?)",
@@ -816,11 +841,17 @@ export class ReviewAgentJournal {
             "SELECT agent_id,decision,closed_no_result FROM agent_admission_decisions WHERE attempt_id=?",
           )
           .get(attemptId);
+        const source = this.sqlite
+          .query<{ failure: ReviewSourceFailure }, [string]>(
+            "SELECT failure FROM agent_source_failures WHERE attempt_id=?",
+          )
+          .get(attemptId);
         const descriptor = parseReviewAttemptDescriptor(JSON.parse(row.descriptor_json));
         return {
           attemptId,
           descriptorDigest,
           ...(executionClock ? { executionClock } : {}),
+          ...(source && row.state === "drained" && row.result_digest === null ? { sourceFailure: source.failure } : {}),
           ...(decision && decision.decision !== "open"
             ? {
                 admissionReceipt: {

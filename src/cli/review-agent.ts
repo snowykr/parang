@@ -23,6 +23,8 @@ import { parangVersion } from "../version.js";
 
 export function reviewAgentFailureDiagnostic(error: unknown): string {
   const message = error instanceof Error ? error.message : "";
+  if (/GitHub login/.test(message))
+    return "Executor GitHub login did not work; check that gh is installed, signed in as this account and able to reach GitHub.";
   if (/preset|profile/i.test(message)) return "Executor GJC preset is unavailable; check its host-local configuration.";
   if (/provider|auth|broker|credential/i.test(message))
     return "Executor provider configuration is not ready; repair host-local provider access.";
@@ -168,7 +170,7 @@ async function prepare(roots: AgentRoots & { temporaryRoot: string }, lockFd: nu
     roots.cacheRoot,
     roots.temporaryRoot,
     join(roots.workspaceRoot, ".review-diagnostics"),
-    ...["transfers", "evidence", "diagnostics"].map((name) => join(roots.runtimeRoot, name)),
+    ...["evidence", "diagnostics"].map((name) => join(roots.runtimeRoot, name)),
   ]) {
     const disk = await statfs(root);
     if (disk.bavail * disk.bsize < 1_073_741_824)
@@ -296,6 +298,18 @@ export async function runReviewAgent(args: readonly string[]): Promise<number> {
     });
     return 0;
   }
+  if (command === "probe") {
+    const { configuredGitHubHost, loadConfigFile } = await import("../config/load.js");
+    const { checkReviewSourceLogin } = await import("../runtime/review-source-fetch.js");
+    const config = await loadConfigFile(process.env.PARANG_CONFIG_PATH ?? "/etc/parang/config.toml");
+    // Running reviews cannot inspect this `gh`: the sandbox's user namespace refuses them every host process.
+    // disableProcessDumpable() here would add nothing, because executing `gh` resets it.
+    await checkReviewSourceLogin(
+      configuredGitHubHost(config) ?? "github.com",
+      process.env.HOME ?? "",
+      process.env.PATH ?? "/usr/bin:/bin",
+    );
+  }
   if (command === "probe" || command === "capabilities") {
     let resident: Socket | undefined;
     try {
@@ -397,8 +411,6 @@ export async function runReviewAgent(args: readonly string[]): Promise<number> {
       cacheRoot,
       discardPreparedSource: backend.discardPreparedSource,
       prepareDirectSource: backend.prepareDirectSource,
-      sourceInventory: backend.sourceInventory,
-      prepareSource: backend.prepareSource,
       environmentId: settings.environmentId,
       agentId,
       agentIncarnation: randomUUID(),

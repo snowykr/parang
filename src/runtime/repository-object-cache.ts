@@ -509,6 +509,8 @@ export async function populateFromRepositoryCache(
     readonly pullRequestNumber: number;
     readonly headSha: string;
     readonly baseSha: string;
+    /** The attempt that retains this evidence next; its refs keep the commits from being collected until then. */
+    readonly attemptId?: string;
     /** The local checkout's `.git` directory; omit for bare-only remote dispatch. */
     readonly checkoutGitDir?: string;
     readonly git: RepositoryCacheGit;
@@ -552,13 +554,14 @@ export async function populateFromRepositoryCache(
       throw new Error("repository cache has no parang marker");
     }
     preparationStage(input, "fetch");
+    // Newer Git ignores gc.auto=0 here and would repack in the background; the pack limit below compacts instead.
     const fetch = async (refspec: string, fallback: string): Promise<void> => {
       try {
-        await git(cache, "fetch", "--no-tags", "origin", refspec);
+        await git(cache, "fetch", "--no-tags", "--no-auto-maintenance", "origin", refspec);
       } catch (error) {
         if (isReviewObjectDrainUnresolved(error)) throw error;
         assertPreparationCurrent(input);
-        await git(cache, "fetch", "--no-tags", "origin", fallback).catch((error: unknown) => {
+        await git(cache, "fetch", "--no-tags", "--no-auto-maintenance", "origin", fallback).catch((error: unknown) => {
           fetchFailed = true;
           throw error;
         });
@@ -573,6 +576,12 @@ export async function populateFromRepositoryCache(
     if (packs.length > (input.packLimit ?? defaultPackLimit)) await git(cache, "gc", "--prune=now", "--quiet");
     await git(cache, "cat-file", "-e", `${input.headSha}^{commit}`);
     await git(cache, "cat-file", "-e", `${input.baseSha}^{commit}`);
+    if (input.attemptId !== undefined) {
+      // Another attempt may collect before this one retains. If this one ends first, the refs go with the cache.
+      validateReviewTransferId(input.attemptId);
+      await git(cache, "update-ref", `refs/parang/attempts/${input.attemptId}/head`, input.headSha);
+      await git(cache, "update-ref", `refs/parang/attempts/${input.attemptId}/base`, input.baseSha);
+    }
     if (input.checkoutGitDir !== undefined)
       await linkObjects(join(cache, "objects"), join(input.checkoutGitDir, "objects"));
     const used = new Date();

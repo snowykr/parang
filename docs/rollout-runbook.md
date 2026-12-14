@@ -253,10 +253,15 @@ the canonical origin without a trailing slash and without query or fragment.
 **`/proc` and PID-namespace boundary (deployment precondition).** The
 review keeps the host PID namespace and a host-mounted `/proc` on purpose: the
 worker's cancellation, stall detection and drain use host-visible child PIDs.
-The worker, the review process and the auth broker therefore call
-`PR_SET_DUMPABLE=0` at startup. A same-UID process is then denied
-`/proc/<pid>/{mem,root,fd,environ}` even when `kernel.yama.ptrace_scope=0`,
-while `stat` and `cmdline` stay readable for supervision. The review child
+The sandbox's own user namespace denies a review `/proc/<pid>/{mem,root,environ}`
+and the open files of every host process of the same UID, also when
+`kernel.yama.ptrace_scope=0`, while `stat` and `cmdline` stay readable for
+supervision. That covers the `gh` and `git` commands that use a worker's GitHub
+login; its login file is not mounted in the sandbox.
+The worker, the review process and the auth broker also call
+`PR_SET_DUMPABLE=0` at startup. It protects the review process from its own tool
+processes, which share its namespace, and the worker and broker from other
+processes of the account. Programs that they execute do not inherit it. The review child
 applies the call in the first module of its entry graph. Inside the review
 `GJC_CODING_AGENT_DIR` is the scrubbed provider view (only `config.yml`,
 `models.yml` and `settings.json`), so there is no provider `.env` to load; the
@@ -267,8 +272,8 @@ otherwise; artifacts written before the field existed omit it).
 This is not PID-namespace isolation: host PID entries remain listed and
 `/proc` stays host-mounted. If the dumpable call cannot be applied on a host,
 treat `kernel.yama.ptrace_scope>=1` as a required deployment setting; with
-`ptrace_scope=0` and no dumpable hardening, a sandboxed review could read the
-worker's or broker's `/proc/<pid>/root` or `/proc/<pid>/mem`.
+`ptrace_scope=0` and no dumpable hardening, the tool processes of a review could
+read the memory of their own review process.
 The worker itself never
 imports the pinned SDK: the SDK module graph installs process-wide exit handlers that
 would pre-empt the worker's own graceful shutdown. Unknown, opaque or
@@ -1335,6 +1340,33 @@ parang update --rollback [--backup <id>] [--now]
 Without `--yes` it asks for confirmation, which needs a terminal (otherwise:
 `No terminal to confirm on; pass --yes`). `--json` prints the result as JSON.
 
+### Moving remote workers to 0.5.5
+
+From 0.5.5 a worker fetches the review source from GitHub itself, and the
+controller no longer sends it over SSH. Workers from before 0.5.5 cannot take
+reviews from a 0.5.5 controller, nor the reverse, and there is no fallback to
+the old transfer. Switch both sides together:
+
+1. On each worker, as the account that runs the resident, install `git` and
+   `gh`, run `gh auth login --hostname <host>`, and check that
+   `gh api --hostname <host> repos/<owner>/<name>` works for every repository
+   that worker reviews. `<host>` is the configured GitHub host, `github.com` or
+   a GitHub Enterprise Server. Reading is enough. Parang uses the
+   login stored in that account's home directory, not `GH_TOKEN` or
+   `GH_CONFIG_DIR` from its environment, and never signs in or changes the login.
+2. Record each environment's enabled state and lanes, set every SSH environment
+   to zero lanes, and wait until no remote review is running or unresolved.
+   Finish or stop them with the old version: the new one does not release
+   unresolved ownership of the old protocol.
+3. On each worker, end the old resident with `SIGTERM`; it is the `review-agent
+   serve` process of that account, and it keeps its journal. Then update the
+   controller and install the same version on each worker.
+4. On each worker run `parang review-agent probe`. It now also checks the GitHub
+   login for the configured host. Repository access is checked by the first
+   fetch.
+5. Run `parang env test <id>`, wait for the environment to become ready, restore
+   its recorded lanes, and follow one review to its published result.
+
 ### Diagnosing a remote attempt without a result
 
 Correlate the run ID with the reservation's claim token and the resident journal's attempt ID. Compare descriptor, environment and agent identity before interpreting timestamps; a later attempt on the same PR is not the same execution. Read the first attempt-scoped failure in the worker journal, not just the last environment observation. Check these facts separately:
@@ -1344,7 +1376,6 @@ Correlate the run ID with the reservation's claim token and the resident journal
 - A descriptor records what was offered. A supervisor heartbeat can come from Git source preparation. Neither records a review start.
 - `not_started` proves no supervised child launched; `supervisor_drained` proves physical termination. Neither receipt by itself says whether the resident recorded a result or whether logical start admission occurred. Reconciliation checks the resident's terminal record and result digest separately. An absent row (`unknown`) is not a no-result receipt.
 - An `environment_fault` blocks new placement on that worker session. It does not cancel healthy siblings. An ordinary reconnect can resume supervision without restoring placement. Once outstanding supervision and delivery are finished, request a fresh operator probe; admission requires a compatible agent and successful journal reconciliation.
-- `Controller source process drain is unresolved` after dispatch means the controller retained its local staging directory. The running manager blocks placement for that worker ID even through SSH settings edits or probes. Verify the local writer has stopped before recovering the retained staging. A compatible attachment can still reconcile exact remote custody; only the original stable resident can receive or acknowledge a queued checkout release, including after its incarnation changes.
 - A matching accepted or negative result has its own receipt. Drain alone is not permission to acknowledge a result, publish, retry, or delete a checkout. Inspect custody separately.
 
 For an exact run with `controller_preparation_timeout`, look for its late-drain diagnosis on a read-only controller database connection. Bind `:attempt_id` to the original run ID (the old reservation's claim token), not the job ID or current claim:
@@ -1358,7 +1389,17 @@ WHERE reconciliation_key = 'review.controller_preparation_drain_unresolved:' || 
 
 This event records when the controller learned it could not verify drain. No event does not prove drain, and a `RELEASED` descriptorless reservation is not native drain proof. For either an unresolved-drain run outcome or its late audit event, identify the affected controller review worker from the attempt journal. Stop that worker under supervision and verify its native descendants have stopped before restarting it. Check the current job and any successor before requesting another review; do not manually rewrite the settled timeout or reset its retry budget. Do not unlink the lock file, discard the cache, or release pins to bypass drain verification.
 
-In the worker journal, filter `component=remote-review` by `attemptId`. `compute_attempt_phase` identifies the attachment and dispatch stage; compare `compute_attempt_first_failure`, `compute_attempt_first_detach` and `compute_attempt_retired` rather than assuming the last disconnect caused the failure. Lease expiry on a first event describes the then-current claim; null means there was no matching running claim. GitHub read and controller source failures can occur before a descriptor exists (`remote review preparation failed`). On the resident, `agent_preparation_failures` in its private `attempts.sqlite` records only the first local inventory, transfer I/O or import failure for the exact descriptor, with a fixed category and local observation time in epoch milliseconds. These records contain no exception text or source bytes. A missing diagnostic is not proof the stage succeeded, and none of these logs grants execution or publication authority.
+In the worker journal, filter `component=remote-review` by `attemptId`. `compute_attempt_phase` identifies the attachment and dispatch stage; compare `compute_attempt_first_failure`, `compute_attempt_first_detach` and `compute_attempt_retired` rather than assuming the last disconnect caused the failure. Lease expiry on a first event describes the then-current claim; null means there was no matching running claim. GitHub read and controller source failures can occur before a descriptor exists (`remote review preparation failed`). On the resident, `agent_source_failures` in its private `attempts.sqlite` records the first source preparation failure for the exact descriptor, with a fixed kind (below) and local observation time in epoch milliseconds. These records contain no exception text or source bytes. `agent_preparation_failures`, where it exists, describes the bundle transfer used before 0.5.5. A missing diagnostic is not proof the stage succeeded, and none of these logs grants execution or publication authority.
+
+A worker that cannot fetch the review source reports one of three kinds, shown as the attempt's first failure reason:
+
+| Reason | Meaning | What happens |
+| --- | --- | --- |
+| `source_unreadable` | GitHub refused the worker's `gh` login for this repository, or there is no login. This does not say which: GitHub also answers "not found" for a private repository that the account cannot read. | The review fails at once as `remote_source_unreadable`. Run `gh auth status` as the worker's service account, check that the account can read the repository, then retry the review. |
+| `source_changed` | The pull request no longer matches the admitted commits or repository. | The review is queued again after a delay, and the controller reads the pull request again first. |
+| `source_failed` | Anything else, such as a network error, a rate limit, an HTTP 403 from Git without a stated reason or too little free disk space (below). | The review is queued again after a delay. Repeated failures end as `remote_prestart_retry_exhausted`. |
+
+A repository has no size limit, so the worker protects its disk by free space instead. A preparation starts only with at least 2 GiB free on every file system that holds the runtime root, its `evidence` directory, the workspace root or the cache root, and a running one is stopped when less than 1 GiB is left. Copies kept for running reviews and held checkouts count, because they take up the same space. The shared cache gives way first: a copy that would leave less than 1 GiB is not stored, and a cached copy that cannot be used for that reason is deleted. The whole cache is deleted when less than 2 GiB is free at the start of a preparation. The same 1 GiB holds while the files of a review are checked out: a checkout that goes below it is stopped. Other reviews that are being checked out at that moment can be stopped too. A stopped checkout, or one whose files cannot be written at all, has its files removed, and only that review fails, as `pr_checkout_rejected`; the worker stays available. The checkout keeps its Git objects until you release it: use `parang worktree list` and `parang worktree release <custody-id> --environment <id>`, free more space if needed, then retry the review. Reviews that are past their checkout are not stopped. If several reviews of one worker end with `source_failed`, check `df -h` on those roots first. The cache in `source-cache` under the runtime root, or the configured cache root, can take up to 2 GiB; it may be deleted while the resident is stopped.
 
 In [#246](https://github.com/snowykr/parang/issues/246#issuecomment-7507507091), six final v0.5.0 attempts were cancelled without a recorded start. Three had supervisor heartbeats and `supervisor_drained` (#7970, #7934, #7835); the other three had `not_started` and no heartbeat (#7969, #8026, #8196). The worker did not restart. Those records establish neither six model failures nor which transport frame, timeout or lease event came first. Historical rows are not reclassified by this fix.
 

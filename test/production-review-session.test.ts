@@ -72,6 +72,7 @@ import { releaseHeldControllerWorktree } from "../src/workers/cleanup.js";
 import { runOneReview } from "../src/workers/scheduler.js";
 import { markLocalReady, setLocalLaneLimit } from "./fixtures/compute-environment.js";
 import { activeReviewJobs, deferClaimedReview } from "./fixtures/repositories.js";
+import { isPullRequestSourceRead, pullRequestSourceResponse } from "./fixtures/review-source.js";
 
 let fixtureWorkspaceRoot: string;
 
@@ -168,6 +169,11 @@ function nativeGateway(gateway: GhGateway): GhGateway {
       return { ...identity, id: identity.id ?? "101" };
     },
     run: async (args, stdin) => {
+      if (isPullRequestSourceRead(args))
+        return pullRequestSourceResponse(
+          args,
+          await gateway.getPullRequest({ owner: repository.owner, repo: repository.name, number: 7 }),
+        );
       const response = await run(args, stdin);
       if (!args.includes("POST")) return response;
       const payload = JSON.parse(String(stdin));
@@ -311,7 +317,6 @@ test.each([
     );
     expect(queued).not.toBeNull();
     let fetches = 0;
-    let starts = 0;
     let localStarts = 0;
     let localCheckouts = 0;
     let posts = 0;
@@ -325,7 +330,8 @@ test.each([
         throw undrained;
       if (request.command === "git" && request.args[0] === "fetch") {
         fetches += 1;
-        expect(request.deadlineMs).toBe(preparationDeadlineMs);
+        // Evidence runs beside the remote execution, so it keeps its own bound.
+        expect(request.deadlineMs).toBeGreaterThan(Date.now());
         expect(request.timeoutMs).toBeNull();
         if (scenario === "undrained fetch" || (scenario === "undrained fallback fetch" && fetches === 2))
           throw undrained;
@@ -358,6 +364,8 @@ test.each([
       if (scenario === "undrained init staging" && request.args[0] === "init") throw undrained;
       if (
         scenario === "undrained retain" &&
+        // The fetch step sets the same ref before, as a plain command.
+        request.args[0] !== "update-ref" &&
         request.env.GIT_DIR === cache &&
         request.args.includes("update-ref") &&
         request.args.some((arg) => arg.startsWith("refs/parang/attempts/") && arg.endsWith("/head"))
@@ -375,9 +383,10 @@ test.each([
       runner,
       environment: { PARANG_GITHUB_USER_TOKEN: "publisher-secret", PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot },
       remoteReviewCompute: {
-        execute: async () => {
-          starts += 1;
-          throw new Error("remote model must not start");
+        execute: async ({ signal }) => {
+          if (!signal.aborted)
+            await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+          throw signal.reason;
         },
         acknowledge: async () => {
           throw new Error("no remote result to acknowledge");
@@ -385,7 +394,6 @@ test.each([
         reject: async () => {
           throw new Error("no completed delivery to reject");
         },
-        waitForAttemptPreparation: async () => {},
       },
       seams: {
         reviewSessionTimeoutMs: 20,
@@ -537,8 +545,7 @@ test.each([
       availableLanes: 1,
     });
     expect(database.sqlite.query("SELECT * FROM review_publication_intents").all()).toEqual([]);
-    expect({ starts, localStarts, localCheckouts, posts }).toEqual({
-      starts: 0,
+    expect({ localStarts, localCheckouts, posts }).toEqual({
       localStarts: 0,
       localCheckouts: 0,
       posts: 0,
@@ -574,6 +581,10 @@ test.each([
   "citation_mismatch",
   "citation_read_failure",
   "citation_ack_lost",
+  "evidence_slow",
+  "evidence_failed_running",
+  "evidence_failed_after_result",
+  "evidence_undrained",
 ] as const)("remote production compute boundary: %s", async (scenario) => {
   const database = new ParangDatabase(":memory:");
   try {
@@ -586,7 +597,7 @@ test.each([
     expect(job.environmentId).toBe(environment.id);
     const { claimToken, environmentIncarnation, preparationDeadline } = job;
     const descriptorDigest = "d".repeat(64);
-    const executionTimeoutMs = scenario === "deadline" ? 120 : 5_000;
+    const executionTimeoutMs = scenario === "deadline" || scenario === "evidence_slow" ? 120 : 5_000;
     const graph = { headSha, baseSha, mergeBaseSha: baseSha };
     const citationScenario = scenario.startsWith("citation_");
     const stdout =
@@ -631,6 +642,8 @@ test.each([
       descriptorDigest,
       resultDigest: reviewAgentResultDigest(result),
     };
+    const launched = Promise.withResolvers<void>();
+    let evidenceReady = false;
     let launches = 0;
     let acknowledgements = 0;
     let rejections = 0;
@@ -662,8 +675,6 @@ test.each([
         expect(database.sqlite.query("SELECT * FROM review_publication_intents").all()).toEqual([]);
         if (scenario === "citation_ack_lost") throw new Error("Lost negative ACK");
       },
-      // This fixture creates no controller source subprocesses.
-      waitForAttemptPreparation: async () => {},
       execute: async (input) => {
         expect(input).toMatchObject({
           environmentId: environment.id,
@@ -726,7 +737,18 @@ test.each([
           expect(input.signal.aborted).toBeFalse();
         }
         launches += 1;
-        if (scenario === "deadline" || scenario === "closed") {
+        launched.resolve();
+        // The supervisor drains with its result, so nothing on the host renews this lease again.
+        if (scenario === "evidence_slow")
+          database.sqlite
+            .query("UPDATE review_jobs SET lease_expires_at=? WHERE id=?")
+            .run(new Date(Date.now() + 200).toISOString(), job.id);
+        if (
+          scenario === "deadline" ||
+          scenario === "closed" ||
+          scenario === "evidence_failed_running" ||
+          scenario === "evidence_undrained"
+        ) {
           await new Promise<void>((resolve) => {
             input.signal.addEventListener(
               "abort",
@@ -771,6 +793,7 @@ test.each([
       },
       acknowledge: async (accepted) => {
         acknowledgements += 1;
+        expect(evidenceReady).toBeTrue();
         expect(accepted).toEqual(delivery);
         expect(posts).toBe(0);
         const receipt = database.sqlite
@@ -822,10 +845,17 @@ test.each([
         } as unknown as GhGateway),
         prepareRemoteEvidence: async (input) => {
           prepareCalls += 1;
-          expect(input.preparationDeadlineMs).toBe(Date.parse(preparationDeadline));
-          expect(repositories.computeEnvironments.listReservations(environment.id)).toMatchObject([
-            { claimToken, state: "RESERVED", descriptorDigest: null },
-          ]);
+          expect(input.preparationDeadlineMs).toBeGreaterThanOrEqual(Date.parse(preparationDeadline));
+          if (scenario.startsWith("evidence_")) {
+            await launched.promise;
+            if (scenario === "evidence_failed_running") throw new RemoteReviewSourceFetchError("fetch failed");
+            if (scenario === "evidence_undrained") throw new UndrainedCommandError("native writer");
+            await Bun.sleep(400);
+            expect(input.signal.aborted).toBeFalse();
+            expect({ acknowledgements, posts }).toEqual({ acknowledgements: 0, posts: 0 });
+            if (scenario === "evidence_failed_after_result") throw new Error("graph mismatch");
+          }
+          evidenceReady = true;
           return {
             attemptId: claimToken,
             generationId: "test-generation",
@@ -864,6 +894,9 @@ test.each([
       expect(database.sqlite.query("SELECT * FROM review_checkout_policy_blocks_v1").all()).toEqual([]);
       expect(database.sqlite.query("SELECT * FROM review_checkout_policy_notices_v1").all()).toEqual([]);
       expect(database.sqlite.query("SELECT * FROM review_publication_intents").all()).toEqual([]);
+    } else if (scenario === "evidence_undrained") {
+      await expect(runtime.executeReview(job)).rejects.toMatchObject({ reason: "native_drain_unresolved" });
+      expect(cancelled).toBeTrue();
     } else if (scenario === "receipt_rejected") {
       await expect(runtime.executeReview(job)).rejects.toThrow("Remote result acceptance lost");
     } else {
@@ -871,21 +904,26 @@ test.each([
       const expectedCode =
         scenario === "ack_lost"
           ? "publication_prepost_transient"
-          : scenario === "malformed" ||
-              scenario === "process_failed" ||
-              scenario === "admission_before_cap" ||
-              citationScenario
-            ? "review_analysis_failed"
-            : scenario === "rejected"
-              ? "pr_checkout_rejected"
-              : scenario === "blocked"
-                ? "checkout_policy_blocked"
-                : scenario === "deadline" || scenario === "expired_receipt" || scenario === "expired_admission"
-                  ? "review_session_stale"
-                  : scenario === "closed"
-                    ? "pull_request_closed"
-                    : "published";
-      if (scenario === "success") expect(execution.completion?.kind).toBe("completed_publication");
+          : scenario === "evidence_failed_running"
+            ? "github_unavailable"
+            : scenario === "evidence_failed_after_result"
+              ? "controller_preparation_failed"
+              : scenario === "malformed" ||
+                  scenario === "process_failed" ||
+                  scenario === "admission_before_cap" ||
+                  citationScenario
+                ? "review_analysis_failed"
+                : scenario === "rejected"
+                  ? "pr_checkout_rejected"
+                  : scenario === "blocked"
+                    ? "checkout_policy_blocked"
+                    : scenario === "deadline" || scenario === "expired_receipt" || scenario === "expired_admission"
+                      ? "review_session_stale"
+                      : scenario === "closed"
+                        ? "pull_request_closed"
+                        : "published";
+      if (scenario === "success" || scenario === "evidence_slow")
+        expect(execution.completion?.kind).toBe("completed_publication");
       else expect(execution.completion?.code).toBe(expectedCode);
       if (scenario === "rejected") expect(execution.completion?.retry).toBe("none");
       if (scenario === "blocked") {
@@ -915,8 +953,14 @@ test.each([
       expect(repositories.readAcceptedComputeResult(job.claimToken!)).toBeNull();
       expect(database.sqlite.query("SELECT * FROM review_publication_intents").all()).toEqual([]);
     }
-    expect(acknowledgements).toBe(scenario === "success" || scenario === "ack_lost" ? 1 : 0);
-    expect(posts).toBe(scenario === "success" ? 1 : 0);
+    const published = scenario === "success" || scenario === "evidence_slow";
+    expect(acknowledgements).toBe(published || scenario === "ack_lost" ? 1 : 0);
+    expect(posts).toBe(published ? 1 : 0);
+    if (scenario.startsWith("evidence_") && !published) {
+      expect(cancelled).toBe(scenario !== "evidence_failed_after_result");
+      expect(repositories.readNegativeComputeResult(claimToken)).toBeNull();
+      expect(database.sqlite.query("SELECT * FROM review_publication_intents").all()).toEqual([]);
+    }
     if (scenario === "deadline" || scenario === "closed") {
       expect(cancelled).toBeTrue();
       if (scenario === "deadline") {

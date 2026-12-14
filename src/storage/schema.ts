@@ -1,6 +1,15 @@
-export const SCHEMA_VERSION = 119;
+export const SCHEMA_VERSION = 120;
 
-export const REMOTE_FAILURE_STAGES = ["unknown", "inventory", "bundle", "source_ack", "start_ack", "running"] as const;
+/** `inventory`, `bundle` and `source_ack` remain readable for attempts made before 0.5.5. */
+export const REMOTE_FAILURE_STAGES = [
+  "unknown",
+  "inventory",
+  "bundle",
+  "source_ack",
+  "direct_prepare",
+  "start_ack",
+  "running",
+] as const;
 export const REMOTE_FAILURE_REASONS = [
   "coordinator_stop",
   "attempt_deadline",
@@ -15,6 +24,9 @@ export const REMOTE_FAILURE_REASONS = [
   "assignment_unavailable",
   "assignment_incompatible",
   "claim_lost",
+  "source_unreadable",
+  "source_changed",
+  "source_failed",
   "source_native_drain_unresolved",
   "source_response_timeout",
   "dispatch_failed",
@@ -4561,6 +4573,38 @@ ALTER TABLE compute_environment_observations ADD COLUMN peer_target TEXT;
     version: 119,
     sql: `
 ALTER TABLE compute_environment_probe_requests ADD COLUMN outcome TEXT CHECK (outcome IS NULL OR outcome IN ('succeeded','failed'));
+`,
+  },
+  {
+    // Direct source preparation is its own failure stage.
+    version: 120,
+    sql: `
+CREATE TABLE remote_attempt_first_failures_v120 (
+  run_id TEXT PRIMARY KEY REFERENCES review_runs(id) ON DELETE RESTRICT,
+  stage TEXT NOT NULL CHECK (stage IN ('unknown','inventory','bundle','source_ack','direct_prepare','start_ack','running')),
+  reason TEXT NOT NULL CHECK (reason IN (
+    'coordinator_stop','attempt_deadline','reconnect_grace_expired','attempt_signal_aborted',
+    'remote_not_started','remote_no_result','heartbeat_lease_expired','heartbeat_revoked',
+    'descriptor_failed','descriptor_fence_lost','assignment_unavailable','assignment_incompatible','claim_lost',
+    'source_unreadable','source_changed','source_failed',
+    'source_native_drain_unresolved','source_response_timeout','dispatch_failed','attachment_removed',
+    'operator_probe','attachment_liveness_timeout','attachment_setup_failed','journal_reconcile_failed',
+    'host_key_rejected','agent_incompatible','custody_release_failed','authorization_write_failed',
+    'attachment_eof','attachment_write_failed','attachment_protocol_failed','attachment_disconnected',
+    'manager_detach','other_failure'
+  )),
+  recorded_at TEXT NOT NULL CHECK (julianday(recorded_at) IS NOT NULL)
+);
+INSERT INTO remote_attempt_first_failures_v120 SELECT run_id,stage,reason,recorded_at FROM remote_attempt_first_failures;
+DROP TABLE remote_attempt_first_failures;
+ALTER TABLE remote_attempt_first_failures_v120 RENAME TO remote_attempt_first_failures;
+CREATE TRIGGER remote_attempt_first_failures_no_replace BEFORE INSERT ON remote_attempt_first_failures
+WHEN EXISTS (SELECT 1 FROM remote_attempt_first_failures WHERE run_id=NEW.run_id)
+BEGIN SELECT RAISE(ABORT, 'first failure is immutable'); END;
+CREATE TRIGGER remote_attempt_first_failures_no_update BEFORE UPDATE ON remote_attempt_first_failures
+BEGIN SELECT RAISE(ABORT, 'first failure is immutable'); END;
+CREATE TRIGGER remote_attempt_first_failures_no_delete BEFORE DELETE ON remote_attempt_first_failures
+BEGIN SELECT RAISE(ABORT, 'first failure is immutable'); END;
 `,
   },
 ];

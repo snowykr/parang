@@ -175,6 +175,7 @@ async function packObjectCounts(cache: string): Promise<Map<string, number>> {
 
 test("bare-only dispatch fetches and retains verified evidence without a controller checkout", async () => {
   const f = await fixture();
+  const fetches: string[][] = [];
   try {
     const location = {
       workspaceRoot: f.workspace,
@@ -188,8 +189,14 @@ test("bare-only dispatch fetches and retains verified evidence without a control
       pullRequestNumber: 1,
       headSha: f.heads[0],
       baseSha: f.base,
-      git: (gitDir, ...args) => command(args, undefined, { GIT_DIR: gitDir }),
+      git: (gitDir, ...args) => {
+        if (args[0] === "fetch") fetches.push(args);
+        return command(args, undefined, { GIT_DIR: gitDir });
+      },
     });
+    // Background maintenance would repack the cache after its lock is released.
+    expect(fetches.length).toBeGreaterThan(0);
+    expect(fetches.every((args) => args.includes("--no-auto-maintenance"))).toBe(true);
     const evidence = await retainRepositoryEvidence({ ...location, headSha: f.heads[0], baseSha: f.base });
     expect((await readdir(f.workspace)).sort()).toEqual([".repository-cache", ".review-evidence"]);
     expect(await runReviewObjectGit(evidence.gitDir, "merge-base", f.heads[0], f.base)).toBe(f.base);
@@ -813,6 +820,54 @@ test("past the pack limit the cache is collected and later checkouts still verif
     expect(await command(["rev-parse", "HEAD"], third.path)).toBe(f.heads[0]);
     await command(["fsck", "--connectivity-only", f.heads[0], f.base], third.path);
     await command(["fsck", "--connectivity-only"], undefined, { GIT_DIR: f.cache });
+  } finally {
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test.each([
+  "just fetched",
+  "already cached for hours",
+])("collection by one attempt keeps commits that another has %s but not pinned yet", async (age) => {
+  const f = await fixture();
+  try {
+    const location = { workspaceRoot: f.workspace, host: "github.com", repository: { owner: "acme", name: "widget" } };
+    let collections = 0;
+    const populate = (pr: 1 | 2, packLimit: number, attemptId?: string) =>
+      populateFromRepositoryCache({
+        ...location,
+        ...(attemptId === undefined ? {} : { attemptId }),
+        url: f.remote,
+        pullRequestNumber: pr,
+        headSha: f.heads[pr - 1]!,
+        baseSha: f.base,
+        packLimit,
+        git: (gitDir, ...args) => {
+          if (args[0] === "gc") collections += 1;
+          return command(args, undefined, { GIT_DIR: gitDir });
+        },
+      });
+    if (age !== "just fetched") {
+      await populate(1, 30);
+      const old = new Date(Date.now() - 2 * 60 * 60_000);
+      for (const name of await readdir(join(f.cache, "objects", "pack")))
+        await utimes(join(f.cache, "objects", "pack", name), old, old);
+    }
+    await populate(1, 30, "waiting-to-pin");
+    await populate(2, 0);
+    expect(collections).toBe(1);
+    const evidence = await retainRepositoryEvidence({
+      ...location,
+      attemptId: "waiting-to-pin",
+      headSha: f.heads[0],
+      baseSha: f.base,
+    });
+    expect(await runReviewObjectGit(evidence.gitDir, "rev-parse", `${f.heads[0]}^{commit}`)).toBe(f.heads[0]);
+    await releaseRepositoryEvidence({
+      ...location,
+      attemptId: "waiting-to-pin",
+      generationId: evidence.generationId,
+    });
   } finally {
     await rm(f.root, { recursive: true, force: true });
   }

@@ -1,6 +1,4 @@
-import { createHash } from "node:crypto";
-import { constants } from "node:fs";
-import { chmod, type FileHandle, lstat, mkdir, open, readdir, realpath, rm } from "node:fs/promises";
+import { chmod, lstat, mkdir, realpath, rm } from "node:fs/promises";
 import { createServer, type Server, type Socket } from "node:net";
 import { dirname, isAbsolute, join, parse, resolve } from "node:path";
 import type { AgentReviewExecutor } from "./agent-review-execution.js";
@@ -11,7 +9,7 @@ import {
   type ReviewAgentAttempt,
   type ReviewAgentDrainProof,
   ReviewAgentJournal,
-  type ReviewAgentPreparationFailure,
+  ReviewAgentJournalError,
 } from "./review-agent-journal.js";
 import {
   DIRECT_PREPARATION_DRAIN_MARGIN_MS,
@@ -19,7 +17,6 @@ import {
   parseReviewAgentMessage,
   REVIEW_AGENT_MAX_AUTHORIZATION_MS,
   REVIEW_AGENT_MAX_PREPARATION_MS,
-  REVIEW_AGENT_MAX_SOURCE_BYTES,
   type ReviewAgentCancelUnknownIdentity,
   type ReviewAgentDrainReceipt,
   ReviewAgentFrameDecoder,
@@ -28,6 +25,7 @@ import {
   reviewAgentResultDigest,
   reviewAttemptDescriptorDigest,
 } from "./review-agent-protocol.js";
+import { type ReviewSourceFailure, ReviewSourceFetchError } from "./review-source-identity.js";
 
 export async function ensurePrivateAgentRoot(
   path: string,
@@ -55,7 +53,6 @@ export async function ensurePrivateAgentRoot(
   )
     throw new Error("Agent runtime root must be UID-owned mode 0700");
   for (const target of [
-    join(path, "transfers"),
     join(path, "evidence"),
     join(path, "diagnostics"),
     join(path, "tmp"),
@@ -79,16 +76,6 @@ export async function ensurePrivateAgentRoot(
   }
   return path;
 }
-interface Transfer {
-  socket: Socket;
-  descriptorDigest: string;
-  bytes: number;
-  sha256: string;
-  offset: number;
-  verifying: boolean;
-  file: FileHandle;
-  hash: ReturnType<typeof createHash>;
-}
 interface Running {
   abort: AbortController;
   authorizedUntil: number;
@@ -98,7 +85,6 @@ interface Running {
   directGrantOrigins: Map<number, number>;
   executionAdmitted: boolean;
   executorEntered: boolean;
-  inventory?: readonly string[];
   directReady?: boolean;
   enteredPreparation: boolean;
   promise: Promise<void>;
@@ -123,15 +109,6 @@ export interface ResidentReviewAgentOptions {
     descriptor: ReviewAttemptDescriptor,
     signal: AbortSignal,
     onProgress: () => void,
-  ) => Promise<void>;
-  sourceInventory?: (
-    descriptor: import("./review-agent-protocol.js").ReviewAttemptDescriptor,
-    signal: AbortSignal,
-  ) => Promise<readonly string[]>;
-  prepareSource?: (
-    descriptor: import("./review-agent-protocol.js").ReviewAttemptDescriptor,
-    bundlePath: string,
-    signal: AbortSignal,
   ) => Promise<void>;
   supervisorAlive?: (attemptId: string, descriptorDigest: string, agentIncarnation: string) => boolean;
   recoverDrainProof?: (attempt: ReviewAgentAttempt) => ReviewAgentDrainReceipt | null;
@@ -168,22 +145,10 @@ export class ResidentReviewAgent {
   private server: Server | undefined;
   private timer: ReturnType<typeof setInterval> | undefined;
   private readonly sockets = new Set<Socket>();
-  private readonly transfers = new Map<string, Transfer>();
-  private readonly sources = new Map<
-    string,
-    { descriptorDigest: string; sha256: string; path: string; bytes: number }
-  >();
-  // Includes incomplete and recovered files, not just verified in-memory sources.
-  // The filesystem is the durable ledger; remove accounting only after unlink succeeds.
-  private readonly sourceSpool = new Map<string, number>();
-  private readonly reclaimingSources = new Set<string>();
   private readonly running = new Map<string, Running>();
   private readonly lanes = new Map<string, Promise<void>>();
   private readonly stoppedPendingLanes = new Set<string>();
-  private readonly preparationWaiters = new Set<() => void>();
-  private activePreparations = 0;
   private pendingLaneCommands = 0;
-  private readonly coldRetried = new Set<string>();
   private readonly cleanups = new Set<Promise<void>>();
   private readonly handlers = new Set<Promise<void>>();
   private closing = false;
@@ -261,29 +226,11 @@ export class ResidentReviewAgent {
       }
       this.journal.closeOperatorNoResult(attemptId, attempt.descriptorDigest, this.options.agentId);
     }
-    for (const name of await readdir(join(this.options.runtimeRoot, "transfers"))) {
-      const metadata = await lstat(join(this.options.runtimeRoot, "transfers", name));
-      if (
-        !name.endsWith(".bundle") ||
-        !metadata.isFile() ||
-        metadata.isSymbolicLink() ||
-        metadata.nlink !== 1 ||
-        metadata.uid !== process.getuid?.() ||
-        (metadata.mode & 0o077) !== 0
-      )
-        throw new Error("Unsafe retained source spool entry");
-      this.sourceSpool.set(name.slice(0, -".bundle".length), metadata.size);
-    }
-    // Recovery receipts may prove drain, but neither restart nor ACK alone does.
-    for (const attempt of this.journal.list()) {
-      if (attempt.descriptor.sourceIdentity && attempt.state === "drained" && attempt.resultDigest === null) {
-        const receipt = this.journal.reconcile([
-          { attemptId: attempt.descriptor.attemptId, descriptorDigest: attempt.descriptorDigest },
-        ]).attempts[0]?.admissionReceipt;
-        if (receipt?.decision === "never_admit" && receipt.closedNoResult && receipt.agentId === this.options.agentId)
-          await this.discardPreparation(attempt).catch(() => {});
-      } else await this.reclaimSource(attempt).catch(() => {});
-    }
+    // Releases before direct preparation spooled controller bundles here; no admitted attempt reads them now.
+    await rm(join(this.options.runtimeRoot, "transfers"), { recursive: true, force: true });
+    // Without a checkout no release request will come for a source copy. The executor refuses if one exists.
+    for (const attempt of this.journal.list())
+      if (attempt.state === "drained") await this.discardPreparation(attempt).catch(() => {});
     // Caller owns the singleton flock; never unlink a socket before acquiring it.
     await rm(this.socketPath, { force: true });
     this.server = createServer((socket) => this.attach(socket));
@@ -340,16 +287,11 @@ export class ResidentReviewAgent {
         for (const message of decoder.push(typeof bytes === "string" ? Buffer.from(bytes) : bytes)) {
           switch (message.type) {
             case "direct_prepare":
-            case "direct_start":
-            case "source_inventory":
-            case "source_begin":
-            case "source_chunk":
-            case "source_end":
-            case "start": {
+            case "direct_start": {
               if (pending >= 64 || this.pendingLaneCommands >= 256) throw new Error("Agent input backlog exceeded");
               pending++;
               this.pendingLaneCommands++;
-              const attemptId = "descriptor" in message ? message.descriptor.attemptId : message.attemptId;
+              const { attemptId } = message.descriptor;
               // A lane belongs to the attempt, not the socket: a new attachment
               // joins already-running preparation and other lanes can progress.
               const task = (this.lanes.get(attemptId) ?? Promise.resolve())
@@ -498,47 +440,31 @@ export class ResidentReviewAgent {
       promise: Promise.resolve(),
     };
   }
-  private async runPreparation<T>(
+  /** The journal already bounds unstarted preparations per host and repository. */
+  private async runPreparation(
     run: Running,
     attempt: ReviewAgentAttempt,
-    action: (signal: AbortSignal) => Promise<T>,
-    onFailure: () => void,
-  ): Promise<T> {
+    prepare: (signal: AbortSignal) => Promise<void>,
+  ): Promise<void> {
+    const { attemptId } = attempt.descriptor;
     const signal = run.abort.signal;
-    // Limit expensive Git import and inventory work independently of review lanes.
-    while (this.activePreparations >= 2) {
-      signal.throwIfAborted();
-      await new Promise<void>((resolve) => {
-        const ready = () => {
-          this.preparationWaiters.delete(ready);
-          signal.removeEventListener("abort", ready);
-          resolve();
-        };
-        this.preparationWaiters.add(ready);
-        signal.addEventListener("abort", ready, { once: true });
-      });
-    }
     this.checkAuthorization(run, attempt.descriptor);
     if (!run.enteredPreparation) {
-      this.journal.enterPreparation(attempt.descriptor.attemptId, attempt.descriptorDigest, this.options.agentId);
+      this.journal.enterPreparation(attemptId, attempt.descriptorDigest, this.options.agentId);
       run.enteredPreparation = true;
     }
-    this.activePreparations++;
     try {
-      let result: T;
-      try {
-        result = await action(signal);
-      } catch (error) {
-        if (!signal.aborted) onFailure();
-        throw error;
-      }
-      this.checkAuthorization(run, attempt.descriptor);
-      return result;
-    } finally {
-      this.activePreparations--;
-      // Waking all admitted waiters avoids losing a permit to an aborted waiter.
-      for (const ready of this.preparationWaiters) ready();
+      await prepare(signal);
+    } catch (error) {
+      if (!signal.aborted)
+        this.recordSourceFailure(
+          attemptId,
+          attempt.descriptorDigest,
+          error instanceof ReviewSourceFetchError ? error.failure : "failed",
+        );
+      throw error;
     }
+    this.checkAuthorization(run, attempt.descriptor);
   }
   /** Direct preparation stops early enough to drain while the controller's job lease is still live. */
   private authorityEnd(run: Running, descriptor: ReviewAttemptDescriptor): number {
@@ -554,13 +480,9 @@ export class ResidentReviewAgent {
       throw new ExecutionAuthorizationExpired("Execution authorization expired");
     return now;
   }
-  private recordPreparationFailure(
-    attemptId: string,
-    descriptorDigest: string,
-    failure: ReviewAgentPreparationFailure,
-  ): void {
+  private recordSourceFailure(attemptId: string, descriptorDigest: string, failure: ReviewSourceFailure): void {
     try {
-      this.journal.recordPreparationFailure(attemptId, descriptorDigest, failure);
+      this.journal.recordSourceFailure(attemptId, descriptorDigest, failure);
     } catch {
       // Diagnostic persistence must not change the preparation or drain outcome.
     }
@@ -583,8 +505,7 @@ export class ResidentReviewAgent {
   private async handle(socket: Socket, message: ReviewAgentMessage): Promise<void> {
     parseReviewAgentMessage(message);
     switch (message.type) {
-      case "direct_prepare":
-      case "source_inventory": {
+      case "direct_prepare": {
         const descriptor = message.descriptor;
         if (
           message.descriptorDigest !== reviewAttemptDescriptorDigest(descriptor) ||
@@ -596,22 +517,22 @@ export class ResidentReviewAgent {
           !this.options.capabilities.includes("ready")
         )
           throw new Error("Source preparation is not authorized");
-        const direct = message.type === "direct_prepare";
         const prepareDirect = this.options.prepareDirectSource;
-        if (
-          direct
-            ? !prepareDirect ||
-              !this.options.capabilities.includes("direct-source-v1") ||
-              this.sourceSpool.has(descriptor.attemptId) ||
-              this.transfers.has(descriptor.attemptId) ||
-              this.sources.has(descriptor.attemptId)
-            : !this.options.sourceInventory || !this.options.prepareSource
-        )
-          throw new Error("Verified source preparation is unavailable");
+        if (!prepareDirect) throw new Error("Verified source preparation is unavailable");
         const { attemptId } = descriptor;
         const { descriptorDigest } = message;
-        const inventory = this.options.sourceInventory;
-        const admitted = this.journal.prepare(descriptor, this.options.laneLimit, this.options.agentId);
+        let admitted: ReturnType<ReviewAgentJournal["prepare"]>;
+        try {
+          admitted = this.journal.prepare(descriptor, this.options.laneLimit, this.options.agentId);
+        } catch (error) {
+          if (
+            !(error instanceof ReviewAgentJournalError) ||
+            !["capacity", "spool_capacity", "spool_expired"].includes(error.code)
+          )
+            throw error;
+          this.send(socket, { version: 1, type: "direct_busy", attemptId, descriptorDigest });
+          return;
+        }
         let run = this.running.get(attemptId);
         if (!admitted.replayed) {
           run = this.newRun(descriptor);
@@ -621,252 +542,28 @@ export class ResidentReviewAgent {
           this.sendPreparationFailure(socket, attemptId, descriptorDigest);
           return;
         }
-        if (direct && prepareDirect) {
-          if (run.executionAdmitted || admitted.attempt.state !== "preparing") {
-            this.sendPreparationFailure(socket, attemptId, descriptorDigest);
-            return;
-          }
-          try {
-            if (!run.directReady)
-              await this.runPreparation(
-                run,
-                admitted.attempt,
-                (signal) =>
-                  prepareDirect(descriptor, signal, () => {
-                    if (!signal.aborted && !run.executionAdmitted) run.directProgressAt = this.now();
-                  }),
-                () =>
-                  this.recordPreparationFailure(attemptId, descriptorDigest, {
-                    stage: "source_import",
-                    category: "operation_failed",
-                  }),
-              );
-            this.checkAuthorization(run, descriptor);
-            run.directReady = true;
-          } catch {
-            this.failPreparation(run, attemptId, descriptorDigest);
-            this.sendPreparationFailure(socket, attemptId, descriptorDigest);
-            return;
-          }
-          this.send(socket, { version: 1, type: "direct_ready", attemptId, descriptorDigest });
+        if (run.executionAdmitted || admitted.attempt.state !== "preparing") {
+          this.sendPreparationFailure(socket, attemptId, descriptorDigest);
           return;
         }
-        if (!inventory) throw new Error("Missing source inventory");
-        const source = this.sources.get(attemptId);
         try {
-          if (!run.inventory && !source)
-            run.inventory = await this.runPreparation(
-              run,
-              admitted.attempt,
-              (signal) => inventory(descriptor, signal),
-              () => {
-                this.recordPreparationFailure(attemptId, descriptorDigest, {
-                  stage: "source_inventory",
-                  category: "operation_failed",
-                });
-              },
+          if (!run.directReady)
+            await this.runPreparation(run, admitted.attempt, (signal) =>
+              prepareDirect(descriptor, signal, () => {
+                if (!signal.aborted && !run.executionAdmitted) run.directProgressAt = this.now();
+              }),
             );
           this.checkAuthorization(run, descriptor);
+          run.directReady = true;
         } catch {
           this.failPreparation(run, attemptId, descriptorDigest);
           this.sendPreparationFailure(socket, attemptId, descriptorDigest);
           return;
         }
-        this.send(socket, {
-          version: 1,
-          type: "source_inventory_ack",
-          attemptId,
-          descriptorDigest,
-          prerequisiteShas: this.coldRetried.has(attemptId) ? [] : (run.inventory ?? []),
-          preparedSha256: source?.sha256 ?? null,
-        });
+        this.send(socket, { version: 1, type: "direct_ready", attemptId, descriptorDigest });
         return;
       }
-      case "source_begin": {
-        if (this.reclaimingSources.has(message.attemptId)) throw new Error("Source cleanup is in progress");
-        const run = this.running.get(message.attemptId);
-        const attempt = this.journal.get(message.attemptId);
-        if (attempt?.descriptor.sourceIdentity) throw new Error("Direct source rejects bundle transfer");
-        const inCustody =
-          run?.executionAdmitted ||
-          run?.abort.signal.aborted ||
-          (attempt && attempt.state !== "preparing" && attempt.state !== "drained");
-        if (this.options.prepareSource && (!attempt || attempt.descriptorDigest !== message.descriptorDigest))
-          throw new Error("Missing source preparation authority");
-        if (this.options.prepareSource && (!run || run.abort.signal.aborted)) return;
-        const existing = this.sources.get(message.attemptId);
-        if (existing) {
-          if (existing.descriptorDigest !== message.descriptorDigest) throw new Error("Conflicting source replay");
-          if (existing.sha256 === message.sha256 && existing.bytes === message.bytes) return;
-          if (inCustody) throw new Error("Source remains in execution custody");
-          // Git may emit different pack bytes for identical immutable evidence. The
-          // prepared graph remains pinned; only the transport spool is replaced.
-          await this.removeSource(message.attemptId);
-        }
-        const current = this.transfers.get(message.attemptId);
-        if (current) {
-          if (current.verifying || inCustody) throw new Error("Source remains in execution custody");
-          if (current.descriptorDigest !== message.descriptorDigest) throw new Error("Conflicting source transfer");
-          // A reconnect can restart a partial upload. The admitted graph is
-          // immutable even when Git emits different bytes for its new pack.
-          await this.removeTransfer(message.attemptId, message.descriptorDigest);
-        }
-        if (this.sourceSpool.has(message.attemptId)) throw new Error("Source retained pending drain and cleanup");
-        const bytes = [...this.sourceSpool.values()].reduce((n, size) => n + size, 0);
-        if (this.sourceSpool.size >= 32 || bytes + message.bytes > REVIEW_AGENT_MAX_SOURCE_BYTES) {
-          if (!run || !attempt) throw new Error("Source spool full");
-          this.failPreparation(run, message.attemptId, message.descriptorDigest);
-          this.sendPreparationFailure(socket, message.attemptId, message.descriptorDigest);
-          return;
-        }
-        // Reserve before yielding so concurrent attachments cannot overcommit the spool.
-        this.sourceSpool.set(message.attemptId, message.bytes);
-        try {
-          const file = await open(
-            join(this.options.runtimeRoot, "transfers", `${message.attemptId}.bundle`),
-            constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
-            0o600,
-          );
-          this.transfers.set(message.attemptId, {
-            ...message,
-            socket,
-            offset: 0,
-            verifying: false,
-            file,
-            hash: createHash("sha256"),
-          });
-        } catch (error) {
-          this.sourceSpool.delete(message.attemptId);
-          this.recordPreparationFailure(message.attemptId, message.descriptorDigest, {
-            stage: "source_transfer",
-            category: "io_failed",
-          });
-          // A failed exclusive open may indicate an unowned existing path. Do
-          // not treat that ambiguity as an isolated, safely reclaimed spool.
-          throw error;
-        }
-        return;
-      }
-      case "source_chunk": {
-        if (this.sources.get(message.attemptId)?.descriptorDigest === message.descriptorDigest) return;
-        const attempt = this.journal.get(message.attemptId);
-        if (
-          this.options.prepareSource &&
-          attempt?.descriptorDigest === message.descriptorDigest &&
-          (attempt.state === "cancelling" || attempt.state === "drained")
-        )
-          return;
-        const transfer = this.transfers.get(message.attemptId);
-        if (transfer?.descriptorDigest === message.descriptorDigest && transfer.socket !== socket) return;
-        if (
-          !transfer ||
-          transfer.verifying ||
-          transfer.descriptorDigest !== message.descriptorDigest ||
-          transfer.offset !== message.offset
-        )
-          throw new Error("Source identity or offset mismatch");
-        const bytes = Buffer.from(message.dataBase64, "base64");
-        if (transfer.offset + bytes.length > transfer.bytes) throw new Error("Source length exceeded");
-        try {
-          await transfer.file.writeFile(bytes);
-        } catch (error) {
-          this.recordPreparationFailure(message.attemptId, message.descriptorDigest, {
-            stage: "source_transfer",
-            category: "io_failed",
-          });
-          const run = this.running.get(message.attemptId);
-          if (!run || !attempt) throw error;
-          this.failPreparation(run, message.attemptId, message.descriptorDigest);
-          this.sendPreparationFailure(socket, message.attemptId, message.descriptorDigest);
-          return;
-        }
-        transfer.hash.update(bytes);
-        transfer.offset += bytes.length;
-        return;
-      }
-      case "source_end": {
-        const { attemptId, descriptorDigest } = message;
-        const prepare = this.options.prepareSource;
-        const attempt = prepare ? this.exact(attemptId, descriptorDigest) : undefined;
-        if (attempt?.state === "cancelling" || attempt?.state === "drained") return;
-        const run = this.running.get(attemptId);
-        if (prepare && (!run || run.abort.signal.aborted)) {
-          this.sendPreparationFailure(socket, attemptId, descriptorDigest);
-          return;
-        }
-        if (this.reclaimingSources.has(attemptId)) throw new Error("Source cleanup is in progress");
-        const existing = this.sources.get(attemptId);
-        if (existing) {
-          if (existing.descriptorDigest !== descriptorDigest) throw new Error("Source identity mismatch");
-          this.send(socket, { ...message, type: "source_ack", sha256: existing.sha256 });
-          return;
-        }
-        const transfer = this.transfers.get(attemptId);
-        if (transfer?.descriptorDigest === descriptorDigest && transfer.socket !== socket) return;
-        if (!transfer && this.coldRetried.has(attemptId)) {
-          this.send(socket, { ...message, type: "source_retry", reason: "cold_required" });
-          return;
-        }
-        if (
-          !transfer ||
-          transfer.verifying ||
-          transfer.descriptorDigest !== message.descriptorDigest ||
-          transfer.offset !== transfer.bytes ||
-          transfer.hash.digest("hex") !== transfer.sha256
-        )
-          throw new Error("Source verification failed");
-        transfer.verifying = true;
-        const path = join(this.options.runtimeRoot, "transfers", `${attemptId}.bundle`);
-        let importFailed = false;
-        try {
-          try {
-            await transfer.file.sync();
-            await transfer.file.close();
-          } catch (error) {
-            this.recordPreparationFailure(attemptId, descriptorDigest, {
-              stage: "source_transfer",
-              category: "io_failed",
-            });
-            throw error;
-          }
-          if (prepare && attempt && run) {
-            if (run.executionAdmitted) throw new Error("Missing source preparation authority");
-            await this.runPreparation(
-              run,
-              attempt,
-              (signal) => prepare(attempt.descriptor, path, signal),
-              () => {
-                importFailed = true;
-              },
-            );
-          }
-        } catch (error) {
-          if (!attempt || !run) throw error;
-          const coldRequired = error instanceof Error && error.name === "ComputeSourceColdRequiredError";
-          const coldRetried = this.coldRetried.has(attemptId);
-          if (coldRequired && !coldRetried && !run.abort.signal.aborted && this.options.recoverDrainProof?.(attempt)) {
-            await this.removeTransfer(attemptId, descriptorDigest);
-            this.coldRetried.add(attemptId);
-            this.send(socket, { ...message, type: "source_retry", reason: "cold_required" });
-            return;
-          }
-          if (importFailed) {
-            this.recordPreparationFailure(attemptId, descriptorDigest, {
-              stage: "source_import",
-              category: coldRequired && coldRetried ? "cold_retry_exhausted" : "operation_failed",
-            });
-          }
-          this.failPreparation(run, attemptId, descriptorDigest);
-          this.sendPreparationFailure(socket, attemptId, descriptorDigest);
-          return;
-        }
-        this.transfers.delete(attemptId);
-        this.sources.set(attemptId, { descriptorDigest, sha256: transfer.sha256, bytes: transfer.bytes, path });
-        this.send(socket, { ...message, type: "source_ack", sha256: transfer.sha256 });
-        return;
-      }
-      case "direct_start":
-      case "start": {
+      case "direct_start": {
         const descriptor = message.descriptor;
         const previous = this.journal.get(descriptor.attemptId);
         const preparation = this.running.get(descriptor.attemptId);
@@ -893,15 +590,9 @@ export class ResidentReviewAgent {
           }
           return;
         }
-        const source = this.sources.get(descriptor.attemptId);
         if (
-          (message.type === "direct_start"
-            ? !previous ||
-              !preparation?.directReady ||
-              !this.options.capabilities.includes("direct-source-v1") ||
-              !!source
-            : source?.descriptorDigest !== message.descriptorDigest) ||
-          this.reclaimingSources.has(descriptor.attemptId) ||
+          !previous ||
+          !preparation?.directReady ||
           descriptor.environmentId !== this.options.environmentId ||
           descriptor.agentIncarnation !== this.options.agentIncarnation ||
           descriptor.policyDigest !== this.options.policyDigest ||
@@ -910,9 +601,7 @@ export class ResidentReviewAgent {
           !this.options.capabilities.includes("ready")
         )
           throw new Error("Attempt is not authorized for this ready agent");
-        const run = preparation ?? this.newRun(descriptor);
-        if (!previous) this.journal.prepare(descriptor, this.options.laneLimit, this.options.agentId);
-        this.running.set(descriptor.attemptId, run);
+        const run = preparation;
         try {
           this.checkAuthorization(run, descriptor);
         } catch {
@@ -939,6 +628,16 @@ export class ResidentReviewAgent {
           )
             throw new Error("Attempt execution admission is closed");
         } catch (error) {
+          if (error instanceof ReviewAgentJournalError && error.code === "capacity") {
+            // The immutable snapshot and permit remain with the original owner.
+            this.send(socket, {
+              version: 1,
+              type: "direct_busy",
+              attemptId: descriptor.attemptId,
+              descriptorDigest: message.descriptorDigest,
+            });
+            return;
+          }
           if (!(error instanceof ExecutionAuthorizationExpired)) throw error;
           this.running.set(descriptor.attemptId, run);
           this.failPreparation(run, descriptor.attemptId, message.descriptorDigest);
@@ -1003,7 +702,6 @@ export class ResidentReviewAgent {
             try {
               return await this.options.execute({
                 descriptor,
-                ...(source ? { bundlePath: source.path } : {}),
                 signal: run.abort.signal,
                 retainResult,
                 retainOperatorStopped: (proof) => {
@@ -1052,8 +750,10 @@ export class ResidentReviewAgent {
             ]).attempts[0];
             if (entry?.state === "drained" && entry.resultDigest === null && !entry.admissionReceipt?.closedNoResult)
               this.settledExecutors.add(descriptor.attemptId);
-            if (run.executorEntered) this.running.delete(descriptor.attemptId);
-            else this.settlePreparation(descriptor.attemptId, run);
+            if (run.executorEntered) {
+              this.running.delete(descriptor.attemptId);
+              if (entry?.state === "drained") this.discardInBackground(this.journal.get(descriptor.attemptId)!);
+            } else this.settlePreparation(descriptor.attemptId, run);
             if (entryElapsed !== undefined && exitElapsed !== undefined) {
               try {
                 this.journal.recordExecutorElapsed(
@@ -1348,50 +1048,23 @@ export class ResidentReviewAgent {
         this.custody.getCustody(attempt);
         this.journal.acknowledgeResult(message.attemptId, message.descriptorDigest, message.resultDigest);
         // ACK is not drain proof and never authorizes checkout/evidence deletion.
-        await this.reclaimSource(this.exact(message.attemptId, message.descriptorDigest));
         return;
       }
       default:
         throw new Error("Message is not an agent command");
     }
   }
-  private async removeTransfer(attemptId: string, descriptorDigest: string): Promise<void> {
-    try {
-      await this.removeSource(attemptId);
-    } catch (error) {
-      this.recordPreparationFailure(attemptId, descriptorDigest, { stage: "source_transfer", category: "io_failed" });
-      throw error;
-    }
-  }
-  private async removeSource(attemptId: string): Promise<void> {
-    if (this.reclaimingSources.has(attemptId)) throw new Error("Source cleanup is in progress");
-    this.reclaimingSources.add(attemptId);
-    try {
-      await this.transfers.get(attemptId)?.file.close();
-      await rm(join(this.options.runtimeRoot, "transfers", `${attemptId}.bundle`), { force: true });
-      this.transfers.delete(attemptId);
-      this.sources.delete(attemptId);
-      this.sourceSpool.delete(attemptId);
-    } finally {
-      this.reclaimingSources.delete(attemptId);
-    }
-  }
-  private async reclaimSource(attempt: ReviewAgentAttempt): Promise<void> {
-    const attemptId = attempt.descriptor.attemptId;
-    if (
-      attempt.state !== "drained" ||
-      (attempt.resultDigest !== null && !attempt.resultAcknowledged) ||
-      attempt.descriptor.sourceIdentity !== undefined ||
-      !this.sourceSpool.has(attemptId) ||
-      this.reclaimingSources.has(attemptId)
-    )
-      return;
-    await this.removeSource(attemptId);
-  }
   private async discardPreparation(attempt: ReviewAgentAttempt): Promise<void> {
     await this.options.discardPreparedSource?.(attempt.descriptor);
-    await this.reclaimSource(this.exact(attempt.descriptor.attemptId, attempt.descriptorDigest));
-    this.coldRetried.delete(attempt.descriptor.attemptId);
+  }
+  private discardInBackground(attempt: ReviewAgentAttempt): void {
+    // With a checkout, its release deletes the source copy too. It must never run beside this.
+    const cleanup = (async () => {
+      if (this.custody.getCustody(attempt) === null) await this.discardPreparation(attempt);
+    })()
+      .catch(() => {})
+      .finally(() => this.cleanups.delete(cleanup));
+    this.cleanups.add(cleanup);
   }
   private publishCustody(socket?: Socket, activeOnly = false): void {
     const attempts = activeOnly
@@ -1410,14 +1083,6 @@ export class ResidentReviewAgent {
   }
   tick(): void {
     this.publishCustody(undefined, true);
-    for (const attemptId of this.sourceSpool.keys()) {
-      const attempt = this.journal.get(attemptId);
-      if (!attempt || attempt.state !== "drained" || this.reclaimingSources.has(attemptId)) continue;
-      const cleanup = this.reclaimSource(attempt)
-        .catch(() => {})
-        .finally(() => this.cleanups.delete(cleanup));
-      this.cleanups.add(cleanup);
-    }
     for (const [attemptId, run] of this.running) {
       const attempt = this.journal.get(attemptId)!;
       if (attempt.state === "drained") continue;
@@ -1493,10 +1158,7 @@ export class ResidentReviewAgent {
       return;
     }
     this.running.delete(attemptId);
-    const cleanup = this.discardPreparation(attempt)
-      .catch(() => {})
-      .finally(() => this.cleanups.delete(cleanup));
-    this.cleanups.add(cleanup);
+    this.discardInBackground(attempt);
     this.broadcast({
       version: 1,
       type: "cancel_ack",
@@ -1525,12 +1187,11 @@ export class ResidentReviewAgent {
       if (this.server) this.server.close(() => resolve());
       else resolve();
     });
-    // Await whole lanes, including transfer sync and preparation cleanup.
+    // Await whole lanes, including preparation cleanup.
     await Promise.allSettled(this.lanes.values());
     await Promise.all(this.handlers);
     await Promise.all([...this.running.values()].map((run) => run.promise));
     for (const [attemptId, run] of this.running) this.settlePreparation(attemptId, run);
-    for (const transfer of this.transfers.values()) await transfer.file.close().catch(() => {});
     await Promise.all(this.cleanups);
     this.custody?.close();
     this.journal?.close();

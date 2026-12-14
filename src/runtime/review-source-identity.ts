@@ -1,5 +1,23 @@
 import { canonicalGitHubHost, type GhGateway } from "../github-user/gh-gateway.js";
+import { classifyGhError, isTransientGhError } from "../github-user/rate-limit.js";
 import { assertHeadSha, assertRepositoryRef } from "../github-user/types.js";
+
+/**
+ * `unreadable`: this worker's GitHub login cannot read the repository.
+ * `changed`: the pull request no longer matches the admitted commits.
+ * `failed`: anything else, such as a network error.
+ */
+export const REVIEW_SOURCE_FAILURES = ["unreadable", "changed", "failed"] as const;
+export type ReviewSourceFailure = (typeof REVIEW_SOURCE_FAILURES)[number];
+export class ReviewSourceFetchError extends Error {
+  override readonly name = "ReviewSourceFetchError";
+  constructor(
+    readonly failure: ReviewSourceFailure,
+    message: string,
+  ) {
+    super(message);
+  }
+}
 
 export interface ReviewSourceIdentity {
   readonly host: string;
@@ -102,7 +120,9 @@ export async function readReviewSourceIdentity(
     ]);
     if (result.exitCode !== 0) throw new Error();
     response = JSON.parse(result.stdout) as unknown;
-  } catch {
+  } catch (error) {
+    // The caller waits out a rate limit or an outage; anything else stays opaque.
+    if (classifyGhError(error) !== undefined || isTransientGhError(error)) throw error;
     throw new Error("Unable to read review source identity");
   }
   return reviewSourceIdentityFromPullRequest(validated, response);
