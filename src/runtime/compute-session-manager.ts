@@ -665,7 +665,13 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           continue;
         }
         if (!attempt.dispatchFenced && attempt.input.executionTimeoutMs !== undefined) continue;
-        const expired = this.remainingMs(attempt) <= 0;
+        // Only the resident knows whether a start sent before the preparation cap was
+        // admitted in time. Wait one reconnect grace for its answer.
+        const awaitingAdmission =
+          attempt.input.executionTimeoutMs !== undefined &&
+          attempt.startRequestedAt !== undefined &&
+          !attempt.executionClock;
+        const expired = this.remainingMs(attempt) + (awaitingAdmission ? this.reconnectGraceMs : 0) <= 0;
         if (attempt.executionClock && expired) {
           this.expireExecution(attempt);
           continue;
@@ -2625,7 +2631,8 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       task.descriptor = committed.descriptor;
       task.digest = committed.descriptorDigest;
       task.dispatchFenced = true;
-      task.input.onPreparationDispatched?.(this.remainingMs(task));
+      // The caller's timer is the backstop for the longest wait that poll() allows.
+      task.input.onPreparationDispatched?.(this.remainingMs(task) + this.reconnectGraceMs);
     }
     if (!this.hasDispatchAuthority(session, channel, task)) return;
     task.awaitingDirectReady = channel;
