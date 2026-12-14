@@ -1362,9 +1362,11 @@ the old transfer. Switch both sides together:
    `bun run install:local --prefix <new prefix>` from a checkout of the `v0.5.5`
    tag. `parang update` is only for the controller.
 4. On each worker, move away the file that the SSH connection runs. That is the
-   `entrypoint` of the connection, or else the `parang` on that account's PATH.
-   While it is there, the controller starts the old resident again about a second
-   after it ended, even at zero lanes.
+   `entrypoint` of the connection, or else the `parang` on the PATH of that
+   account's noninteractive SSH commands. In that case `command -v parang`, run
+   over the same SSH connection, must find nothing afterwards, not another old
+   copy. While the controller finds the old version, it starts the old resident
+   again about a second after it ended, even at zero lanes.
    Then end the old resident with `SIGTERM`; it is the `review-agent serve`
    process of that account. Wait until it is gone and copy its whole runtime
    root, and the workspace root too if it is somewhere else. Version 0.5.4 cannot
@@ -1380,21 +1382,29 @@ the old transfer. Switch both sides together:
    `"runtimeVersion":"0.5.5"`. If it fails just when the controller starts the
    resident, run it again. The probe also checks the GitHub login for the
    configured host; repository access is checked by the first fetch.
-7. Update the controller with `parang update --to v0.5.5`.
+7. Update the controller. With user units, run `parang update --to v0.5.5`, which
+   only schedules the update, and wait until `parang update --status` reports
+   `completed`. With system units, `parang update` is refused: follow
+   [Manual shared-database upgrades](#manual-shared-database-upgrades). Go on
+   only when the controller runs 0.5.5. A test that the old version answers fails
+   and has to be requested again.
 8. Read the current revision with `parang env show <id>`, run
    `parang env test <id> <revision>`, and wait for the environment to become
    ready. Restore its recorded lanes and follow one review to its published
    result.
 
-To go back:
+To go back, follow the steps below. On system units they work only until the
+controller has migrated the database; after that there is no way back to 0.5.4
+(see [Recovery and rollback](#recovery-and-rollback)).
 
 1. Set the SSH environments to zero lanes and wait as in step 2. Move the file
-   away and end the new resident as in step 4. Put back the copied directories
-   and the old file.
-2. Run `parang --version` on the controller. Only if it shows 0.5.5, run
-   `parang update --rollback`. That also replaces the jobs and settings recorded
-   since the update. If it still shows 0.5.4, or the update went back to it by
-   itself, do not run it: it would go back to the version before 0.5.4.
+   away and end the new resident as in step 4. Move the current directories away
+   as well, then put the copies and the old file in their place.
+2. On user units, check with `parang update --check` which version the controller
+   runs. If it is 0.5.5, run `parang update --rollback` and wait for it as in
+   step 7. That also replaces the jobs and settings recorded since the update. If
+   it is 0.5.4, because it was not updated or the update went back by itself,
+   leave it: a rollback would go to the version before 0.5.4.
 3. Test each environment as in step 8 and restore its recorded lanes.
 
 ### Diagnosing a remote attempt without a result
