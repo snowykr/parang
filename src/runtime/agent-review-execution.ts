@@ -858,10 +858,7 @@ export function createAgentReviewExecutor(options: {
           `--object-format=${descriptor.headSha.length === 64 ? "sha256" : "sha1"}`,
           ".",
         );
-        await linkReviewObjectFiles(source.evidence.gitDir, join(checkout, ".git"), evidenceGit);
-        await git("update-ref", "refs/parang/head", descriptor.headSha);
-        await git("update-ref", "refs/parang/base", descriptor.baseSha);
-        await git("checkout", "--detach", "--force", descriptor.headSha);
+        // Before the long steps: without this marker an interrupted checkout could never be released.
         await writeFile(
           join(checkout, ".git", ".parang-agent-custody-v1"),
           canonicalizeJson({
@@ -872,6 +869,10 @@ export function createAgentReviewExecutor(options: {
           }),
           { mode: 0o600, flag: "wx" },
         );
+        await linkReviewObjectFiles(source.evidence.gitDir, join(checkout, ".git"), evidenceGit);
+        await git("update-ref", "refs/parang/head", descriptor.headSha);
+        await git("update-ref", "refs/parang/base", descriptor.baseSha);
+        await git("checkout", "--detach", "--force", descriptor.headSha);
         diagnostics = createReviewDiagnosticStore({
           workspaceRoot: options.workspaceRoot ?? join(options.runtimeRoot, "workspaces"),
           checkoutName: descriptor.attemptId,

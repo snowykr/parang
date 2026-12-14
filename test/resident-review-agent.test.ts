@@ -2702,6 +2702,65 @@ test.skipIf(process.platform !== "linux")(
 );
 
 test.skipIf(process.platform !== "linux")(
+  "a checkout that was interrupted while its files were written can still be released",
+  async () => {
+    const { acquireNativeFileLock } = await import("../src/runtime/native-child-process.js");
+    const { createAgentReviewExecutor } = await import("../src/runtime/agent-review-execution.js");
+    const f = await fixture(async () => {
+      throw new Error("Must use real executor");
+    });
+    await f.close();
+    const lock = await acquireNativeFileLock(join(f.root, "native.lock"), 0);
+    const { headSha, baseSha, executor } = await localSource(
+      f.root,
+      `case "$*" in
+  *"checkout --detach"*) exit 1 ;;
+esac`,
+    );
+    const backend = createAgentReviewExecutor({
+      runtimeRoot: f.runtimeRoot,
+      agentId: "agent-1",
+      agentDir: join(f.root, "provider"),
+      lockFd: lock.fd,
+      ...executor,
+    });
+    const checkout = join(f.runtimeRoot, "workspaces", "interrupted");
+    const evidence = join(f.runtimeRoot, "evidence", "interrupted");
+    try {
+      const d = atCommits(directDescriptor("interrupted"), headSha, baseSha);
+      const running = await restart(f, { ...backend, agentIncarnation: d.agentIncarnation });
+      const identity = sendPrepare(running.peer, d);
+      await running.peer.next("direct_ready");
+      running.peer.send({
+        version: 1,
+        type: "direct_start",
+        descriptor: d,
+        descriptorDigest: identity.descriptorDigest,
+      });
+      expect((await running.peer.next("result")).result.category).toBe("environment_fault");
+      expect((await lstat(checkout)).isDirectory()).toBe(true);
+      const custody = await running.peer.next("worktree_custody");
+      running.peer.send({
+        version: 1,
+        type: "worktree_release",
+        environmentId: d.environmentId,
+        agentIncarnation: d.agentIncarnation,
+        ...identity,
+        markerDigest: custody.markerDigest,
+        requestId: "release-interrupted",
+      });
+      expect(await running.peer.next("worktree_release_ack")).toMatchObject({ outcome: "reclaimed", drained: true });
+      await expect(lstat(checkout)).rejects.toThrow("ENOENT");
+      await expect(lstat(evidence)).rejects.toThrow("ENOENT");
+      await running.close();
+    } finally {
+      backend.close();
+      lock();
+    }
+  },
+);
+
+test.skipIf(process.platform !== "linux")(
   "cold preparation cancellation refuses active scopes and unresolved native custody",
   async () => {
     const { acquireNativeFileLock } = await import("../src/runtime/native-child-process.js");
