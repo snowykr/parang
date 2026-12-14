@@ -9826,6 +9826,182 @@ test.each([
   }
 });
 
+async function divergedExecution(divergenceMs: number, entry: "start_ack" | "running" | "drained") {
+  let clock = 1_000_000;
+  const offset = 1_700_000_000_000;
+  let divergence = 0;
+  let startedAtMs = 0;
+  let digest = "";
+  let deadlineShift = 0;
+  let reportClock = true;
+  let startAfterPreparation = false;
+  let preparationDeadline = 0;
+  let expired = 0;
+  const admitted: number[] = [];
+  const registry = new RegistryFixture();
+  const executionClock = () => {
+    const started = startAfterPreparation ? preparationDeadline : startedAtMs;
+    return {
+      startedAtMs: started + deadlineShift,
+      durationMs: 3_600_000,
+      deadlineMs: started + deadlineShift + 3_600_000,
+    };
+  };
+  const f = fixture({
+    registry,
+    beforeConnect: async () => {
+      clock += 1_500;
+    },
+    hello: { ...hello, clockSampleMs: offset + clock + 1_500 },
+    options: { monotonicNow: () => clock },
+    onMessage: (message, transport) => {
+      if (message.type === "reconcile")
+        transport.emit({
+          version: 1,
+          type: "reconcile_ack",
+          attempts: message.attempts.map((item) => ({
+            ...item,
+            state: entry === "drained" ? ("drained" as const) : ("running" as const),
+            resultDigest: entry === "drained" ? reviewAgentResultDigest(result) : null,
+            ...(entry === "drained"
+              ? {
+                  drainReceipt: {
+                    ...item,
+                    agentId: hello.agentId,
+                    environmentId: hello.environmentId,
+                    agentIncarnation: hello.agentIncarnation,
+                    evidence: "supervisor_drained" as const,
+                  },
+                }
+              : {}),
+            ...(reportClock ? { executionClock: executionClock() } : {}),
+          })),
+        });
+      if (message.type === "source_inventory") {
+        clock += 5_000;
+        transport.emit({
+          version: 1,
+          type: "source_inventory_ack",
+          attemptId: message.descriptor.attemptId,
+          descriptorDigest: message.descriptorDigest,
+          prerequisiteShas: [],
+          preparedSha256: "1".repeat(64),
+        });
+      }
+      if (message.type === "start") {
+        digest = message.descriptorDigest;
+        preparationDeadline = message.descriptor.deadlineMs;
+        clock += 20;
+        startedAtMs = offset + clock + divergence;
+        clock += 30;
+        if (entry === "start_ack")
+          transport.emit({
+            version: 1,
+            type: "start_ack",
+            attemptId: "attempt",
+            descriptorDigest: digest,
+            state: "running",
+            executionClock: executionClock(),
+          });
+      }
+    },
+  });
+  await f.manager.poll();
+  await until(() => registry.environment.status === "ready");
+  // The attachment stays up while the two hosts' clocks move apart.
+  divergence = divergenceMs;
+  clock += 3_600_000;
+  const source = await evidence();
+  registry.reserve();
+  const completion = f.manager
+    .execute({
+      ...computeInput(source),
+      executionTimeoutMs: 3_600_000,
+      onExecutionAdmitted: (remaining) => admitted.push(remaining),
+      onExecutionExpired: () => expired++,
+    })
+    .catch((error: unknown) => error);
+  await until(() => startedAtMs > 0);
+  await Bun.sleep(5);
+  const transport = f.transports[0]!;
+  return {
+    registry,
+    completion,
+    admitted,
+    expired: () => expired,
+    cancels: () => transport.messages.filter((message) => message.type === "cancel").length,
+    set: (patch: { deadlineShift?: number; reportClock?: boolean; startAfterPreparation?: boolean }) => {
+      deadlineShift = patch.deadlineShift ?? deadlineShift;
+      reportClock = patch.reportClock ?? reportClock;
+      startAfterPreparation = patch.startAfterPreparation ?? startAfterPreparation;
+    },
+    poll: async (elapsedMs: number, reconcile = true) => {
+      clock += elapsedMs;
+      const { sessions } = f.manager as unknown as { sessions: Map<string, { lastReconcile: number }> };
+      for (const session of sessions.values()) session.lastReconcile = reconcile ? -Infinity : performance.now();
+      await f.manager.poll();
+      await Bun.sleep(5);
+    },
+    advance: (elapsedMs: number) => {
+      clock += elapsedMs;
+    },
+    deliver: async () => {
+      transport.emit({
+        version: 1,
+        type: "result",
+        attemptId: "attempt",
+        descriptorDigest: digest,
+        agentIncarnation: "incarnation",
+        result,
+        resultDigest: reviewAgentResultDigest(result),
+      });
+      await Bun.sleep(5);
+    },
+  };
+}
+
+for (const entry of ["start_ack", "running", "drained"] as const)
+  test.each([
+    -60_000, -4_000, 0, 4_000, 60_000,
+  ])(`execution admitted through ${entry} survives a %i ms clock divergence`, async (divergenceMs) => {
+    const run = await divergedExecution(divergenceMs, entry);
+    if (entry !== "start_ack") await run.poll(10_000);
+    // Remaining time is measured from the start request on the controller's own clock.
+    expect(run.admitted).toEqual([3_600_000 - 50 - (entry === "start_ack" ? 0 : 10_000)]);
+    await run.poll(10_000);
+    expect(run.cancels()).toBe(0);
+    expect(run.expired()).toBe(0);
+    await run.deliver();
+    expect(await run.completion).toMatchObject({ kind: "analysis_completed" });
+  });
+
+test.each([
+  "poll",
+  "result",
+] as const)("execution expires at the configured duration despite a lagging resident clock: %s", async (trigger) => {
+  const run = await divergedExecution(-60_000, "start_ack");
+  await run.poll(3_600_000 - 51);
+  expect(run.expired()).toBe(0);
+  run.advance(1);
+  if (trigger === "result") await run.deliver();
+  else await run.poll(0, false);
+  expect(run.expired()).toBe(1);
+  expect(await run.completion).toBeInstanceOf(RemoteReviewEnvironmentError);
+});
+
+test.each([
+  ["a changed deadline", "start_ack", { deadlineShift: 1_000 }],
+  ["no clock", "start_ack", { reportClock: false }],
+  ["a first start after the preparation deadline", "running", { startAfterPreparation: true }],
+] as const)("a running executor that reports %s is cancelled", async (_name, entry, patch) => {
+  const run = await divergedExecution(0, entry);
+  run.set(patch);
+  await run.poll(10_000);
+  expect(run.cancels()).toBe(1);
+  expect(run.admitted).toHaveLength(entry === "start_ack" ? 1 : 0);
+  expect(run.expired()).toBe(0);
+});
+
 for (const variant of ["expired", "missing", "wrong-duration"] as const) {
   test(`a first execution clock that is ${variant} cannot authorize a coalesced result`, async () => {
     const source = await evidence();
