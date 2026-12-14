@@ -155,7 +155,8 @@ interface Session {
   attachment?: number;
   attachmentProbeGeneration?: number | undefined;
   hello?: Hello;
-  clockBounds?: { min: number; max: number };
+  /** Resident minus controller monotonic time at hello; only bounds preparation. */
+  clockOffsetMs?: number;
   execution?: ComputeSshConfig["execution"];
   ready: boolean;
   blocked: boolean;
@@ -204,7 +205,9 @@ interface Attempt {
   executionClock?: ReviewExecutionClock;
   executionExpired?: boolean;
   terminalResultDigest?: string;
-  clockBounds?: { min: number; max: number };
+  clockOffsetMs?: number;
+  /** Controller monotonic time of the start request; no remote clock takes part in the execution deadline. */
+  startRequestedAt?: number;
   pendingResult?: {
     session: Session;
     channel: ComputeAgentChannel;
@@ -1150,7 +1153,6 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     if (!canAttach()) return;
     delete session.hello;
     session.journalReconciled = false;
-    const connectingAt = this.monotonicNow();
     const transport = await (this.options.connect ?? openComputeSshSession)(
       { ...config, entrypoint, execution: session.execution },
       { signal: session.abort.signal },
@@ -1237,14 +1239,9 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       );
       return;
     }
-    // The hello was sampled after connect began and before delivery. Use the
-    // conservative end of each bound; retries never change a fenced attempt's offsets.
-    delete session.clockBounds;
-    if (hello.clockSampleMs !== undefined) {
-      const receivedAt = this.monotonicNow();
-      if (receivedAt < connectingAt) throw new Error("Controller clock moved backwards during attachment");
-      session.clockBounds = { min: hello.clockSampleMs - receivedAt, max: hello.clockSampleMs - connectingAt };
-    }
+    // The sample predates delivery, so this offset can only shorten the resident's preparation cap.
+    delete session.clockOffsetMs;
+    if (hello.clockSampleMs !== undefined) session.clockOffsetMs = hello.clockSampleMs - this.monotonicNow();
     session.hello = hello;
     this.observe(session, "reconciling", "Reconciling authenticated agent journal");
     await this.reconcile(session, probeQuarantine, capabilityProbeGeneration, probeGeneration);
@@ -2003,6 +2000,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       this.tracePhase(session, task, "start_ack");
       contact?.();
       const signal = AbortSignal.any([task.input.signal, task.abort.signal, session.abort.signal]);
+      task.startRequestedAt = this.monotonicNow();
       void channel
         .send({ version: 1, type: "direct_start", descriptor: task.descriptor, descriptorDigest: task.digest }, signal)
         .catch(() => {
@@ -2591,20 +2589,20 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       const reservation = this.reservations(session).find((row) => row.claimToken === task.input.attemptId);
       if (reservation?.state !== "RESERVED") throw new RemoteReviewPreparationError("descriptor_fence_lost");
       if (task.input.executionTimeoutMs !== undefined) {
-        if (!session.clockBounds) throw new RemoteReviewPreparationError("assignment_incompatible");
-        task.clockBounds = session.clockBounds;
+        if (session.clockOffsetMs === undefined) throw new RemoteReviewPreparationError("assignment_incompatible");
+        task.clockOffsetMs = session.clockOffsetMs;
       }
       const committed = this.options.store.fenceReservationDispatch(reservation.claimToken, (fencedAtMs) => {
         const timeoutMs = task.input.executionTimeoutMs;
-        const fence = task.clockBounds ? this.monotonicNow() : fencedAtMs;
+        const fence = task.clockOffsetMs === undefined ? fencedAtMs : this.monotonicNow();
         const descriptor =
           timeoutMs === undefined
             ? task.descriptor
             : {
                 ...task.descriptor,
-                deadlineMs: fence + REVIEW_AGENT_MAX_PREPARATION_MS + (task.clockBounds?.min ?? 0),
+                deadlineMs: fence + REVIEW_AGENT_MAX_PREPARATION_MS + (task.clockOffsetMs ?? 0),
               };
-        if (fence + (task.clockBounds?.max ?? 0) >= descriptor.deadlineMs)
+        if (fence + (task.clockOffsetMs ?? 0) >= descriptor.deadlineMs)
           throw new RemoteReviewPreparationError("descriptor_failed");
         return {
           agentIncarnation: task.input.agentIncarnation,
@@ -2636,13 +2634,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     )
       return false;
     if (task.executionClock && task.executionClock.deadlineMs !== clock.deadlineMs) return false;
-    const latestRemoteNow = task.clockBounds ? this.monotonicNow() + task.clockBounds.max : Date.now();
-    if (
-      clock.startedAtMs > latestRemoteNow ||
-      (task.clockBounds && clock.startedAtMs < task.descriptor.deadlineMs - REVIEW_AGENT_MAX_PREPARATION_MS)
-    )
-      return false;
-    if (clock.deadlineMs <= latestRemoteNow) {
+    if (this.executionRemainingMs(task, clock) <= 0) {
       this.expireExecution(task);
       return false;
     }
@@ -2652,9 +2644,17 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     return Math.floor(this.options.monotonicNow?.() ?? performance.now());
   }
   private remainingMs(task: Attempt): number {
-    const deadline = task.executionClock?.deadlineMs ?? task.descriptor.deadlineMs;
-    if (!task.clockBounds) return deadline - Date.now();
-    return deadline - (task.executionClock ? task.clockBounds.max : task.clockBounds.min) - this.monotonicNow();
+    if (task.executionClock) return this.executionRemainingMs(task, task.executionClock);
+    if (task.clockOffsetMs === undefined) return task.descriptor.deadlineMs - Date.now();
+    return task.descriptor.deadlineMs - task.clockOffsetMs - this.monotonicNow();
+  }
+  /**
+   * The resident enforces the exact budget. Admission cannot precede the start
+   * request, so this copy ends first and late ACKs or clock drift cannot extend it.
+   */
+  private executionRemainingMs(task: Attempt, clock: ReviewExecutionClock): number {
+    task.startRequestedAt ??= this.monotonicNow();
+    return task.startRequestedAt + clock.durationMs - this.monotonicNow();
   }
   private expireExecution(task: Attempt): void {
     if (task.settled) return;
