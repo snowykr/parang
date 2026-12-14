@@ -75,7 +75,11 @@ export function createAgentReviewExecutor(options: {
   supervisorAlive(attemptId: string, descriptorDigest: string, agentIncarnation: string): boolean;
   recoverDrainProof(attempt: ReviewAgentAttempt): ReviewAgentDrainReceipt | null;
   recoverNoStartFence(attempt: ReviewAgentAttempt): ReviewAgentDrainReceipt | null;
-  fenceRecoveredPreparation(attempt: ReviewAgentAttempt, currentIncarnation: string): ReviewAgentDrainReceipt | null;
+  fenceRecoveredPreparation(
+    attempt: ReviewAgentAttempt,
+    currentIncarnation: string,
+    enteredPreparation?: boolean,
+  ): ReviewAgentDrainReceipt | null;
   fenceNoStart(attempt: ReviewAgentAttempt): ReviewAgentDrainReceipt | null;
   cancelUnknown(identity: ReviewAgentCancelUnknownIdentity): ReviewAgentDrainReceipt | null;
   operatorCancelUnknown(
@@ -748,7 +752,7 @@ export function createAgentReviewExecutor(options: {
         throw error;
       }
     },
-    fenceRecoveredPreparation: (attempt, currentIncarnation) => {
+    fenceRecoveredPreparation: (attempt, currentIncarnation, enteredPreparation = false) => {
       const { descriptor, descriptorDigest } = attempt;
       if (
         descriptor.agentIncarnation === currentIncarnation ||
@@ -760,8 +764,9 @@ export function createAgentReviewExecutor(options: {
       ledger.exec("BEGIN IMMEDIATE");
       try {
         // Every command needs a committed owner first, so a direct attempt without one never started any.
+        const direct = enteredPreparation && descriptor.sourceIdentity !== undefined;
         const neverOwned =
-          descriptor.sourceIdentity !== undefined &&
+          direct &&
           ledger
             .query(`INSERT INTO agent_execution_owners SELECT ?1,?2,?3,?4,?5
               WHERE NOT EXISTS (SELECT 1 FROM agent_execution_owners WHERE attempt_id=?1)
@@ -790,6 +795,11 @@ export function createAgentReviewExecutor(options: {
           owner.descriptor_digest === descriptorDigest &&
           (rows.length > 0 ||
             neverOwned ||
+            // An earlier recovery fenced it but crashed before the journal recorded that.
+            (direct &&
+              ledger
+                .query("SELECT 1 FROM agent_execution_no_start_fences WHERE attempt_id=?")
+                .get(descriptor.attemptId)) ||
             (descriptor.sourceIdentity &&
               ledger
                 .query(

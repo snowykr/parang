@@ -887,7 +887,11 @@ export class ReviewAgentJournal {
     descriptorDigest: string,
     agentId: string,
     currentIncarnation: string,
-    fence: (attempt: ReviewAgentAttempt, currentIncarnation: string) => ReviewAgentDrainReceipt | null,
+    fence: (
+      attempt: ReviewAgentAttempt,
+      currentIncarnation: string,
+      enteredPreparation: boolean,
+    ) => ReviewAgentDrainReceipt | null,
   ): boolean {
     return this.transaction(() => {
       const row = this.require(attemptId, descriptorDigest);
@@ -923,7 +927,9 @@ export class ReviewAgentJournal {
         this.sqlite.query("SELECT 1 FROM agent_terminal_unknown_fences WHERE attempt_id=?").get(attemptId)
       )
         return false;
-      const receipt = fence(attempt, currentIncarnation);
+      // A queued attempt keeps its own, stricter recovery: its native fence must match the queue marker.
+      const queued = this.sqlite.query("SELECT 1 FROM agent_queued_preparations WHERE attempt_id=?").get(attemptId);
+      const receipt = fence(attempt, currentIncarnation, directPreparation && queued === null);
       if (!receipt) return false;
       parseReviewAgentDrainReceipt(receipt);
       if (
