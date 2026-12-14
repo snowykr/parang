@@ -509,6 +509,8 @@ export async function populateFromRepositoryCache(
     readonly pullRequestNumber: number;
     readonly headSha: string;
     readonly baseSha: string;
+    /** The attempt that retains this evidence next; its refs keep the commits from being collected until then. */
+    readonly attemptId?: string;
     /** The local checkout's `.git` directory; omit for bare-only remote dispatch. */
     readonly checkoutGitDir?: string;
     readonly git: RepositoryCacheGit;
@@ -571,10 +573,15 @@ export async function populateFromRepositoryCache(
     const packs = (await readdir(join(cache, "objects", "pack"))).filter((name) => name.endsWith(".pack"));
     // Active attempts also retain their own refs; settled local checkouts
     // independently retain hard links to objects from older mutable tips.
-    // Another attempt may have fetched its head but not yet pinned it, so recent objects stay.
-    if (packs.length > (input.packLimit ?? defaultPackLimit)) await git(cache, "gc", "--prune=1.hour.ago", "--quiet");
+    if (packs.length > (input.packLimit ?? defaultPackLimit)) await git(cache, "gc", "--prune=now", "--quiet");
     await git(cache, "cat-file", "-e", `${input.headSha}^{commit}`);
     await git(cache, "cat-file", "-e", `${input.baseSha}^{commit}`);
+    if (input.attemptId !== undefined) {
+      // Another attempt may collect before this one retains. If this one ends first, the refs go with the cache.
+      validateReviewTransferId(input.attemptId);
+      await git(cache, "update-ref", `refs/parang/attempts/${input.attemptId}/head`, input.headSha);
+      await git(cache, "update-ref", `refs/parang/attempts/${input.attemptId}/base`, input.baseSha);
+    }
     if (input.checkoutGitDir !== undefined)
       await linkObjects(join(cache, "objects"), join(input.checkoutGitDir, "objects"));
     const used = new Date();

@@ -7,7 +7,6 @@ export const COMPUTE_REQUIRED_CAPABILITIES = [
   "linux-glibc",
   "bwrap",
   "subreaper",
-  "immutable-source",
   "durable-journal",
   "authorization",
   "ready",

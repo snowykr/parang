@@ -500,6 +500,12 @@ test.each([
   }
 });
 
+test("a controller that still sends bundles refuses this worker, even with the same version", () => {
+  // Version 0.5.4 requires this capability. Both sides could report the same version before a release is prepared.
+  expect(COMPUTE_REQUIRED_CAPABILITIES as readonly string[]).not.toContain("immutable-source");
+  expect(COMPUTE_REQUIRED_CAPABILITIES as readonly string[]).toContain("direct-source-v1");
+});
+
 test("reconnected resident settles admitted not-started operator stop", async () => {
   const original = await runningAttempt();
   const start = original.transports[0]!.messages.find((message) => message.type === "direct_start");

@@ -375,7 +375,7 @@ export async function prepareComputeAgentRoots(
   for (const root of [workspaceRoot, cacheRoot]) {
     if (
       contains(root, runtimeRoot) ||
-      ["tmp", "evidence", "diagnostics"].some((name) => overlaps(root, posix.join(runtimeRoot, name)))
+      ["tmp", "transfers", "evidence", "diagnostics"].some((name) => overlaps(root, posix.join(runtimeRoot, name)))
     )
       throw new Error("Workspace/cache roots must not overlap private agent state");
   }

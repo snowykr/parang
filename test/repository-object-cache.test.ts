@@ -801,10 +801,6 @@ test("past the pack limit the cache is collected and later checkouts still verif
     const packs = async () =>
       (await readdir(join(f.cache, "objects", "pack"))).filter((name) => name.endsWith(".pack"));
     expect(await packs()).toHaveLength(1);
-    // Collection keeps recent objects, so let the first review be an old one.
-    const old = new Date(Date.now() - 2 * 60 * 60_000);
-    for (const name of await readdir(join(f.cache, "objects", "pack")))
-      await utimes(join(f.cache, "objects", "pack", name), old, old);
     const calls: CommandRequest[] = [];
     const second = await checkout(f, localRunner(f, calls), 2, "claim-2", { packLimit: 1 });
     expect(calls.filter((call) => call.args[0] === "gc")).toHaveLength(1);
@@ -829,14 +825,18 @@ test("past the pack limit the cache is collected and later checkouts still verif
   }
 });
 
-test("collection by one attempt keeps commits that another has fetched but not pinned yet", async () => {
+test.each([
+  "just fetched",
+  "already cached for hours",
+])("collection by one attempt keeps commits that another has %s but not pinned yet", async (age) => {
   const f = await fixture();
   try {
     const location = { workspaceRoot: f.workspace, host: "github.com", repository: { owner: "acme", name: "widget" } };
     let collections = 0;
-    const populate = (pr: 1 | 2, packLimit: number) =>
+    const populate = (pr: 1 | 2, packLimit: number, attemptId?: string) =>
       populateFromRepositoryCache({
         ...location,
+        ...(attemptId === undefined ? {} : { attemptId }),
         url: f.remote,
         pullRequestNumber: pr,
         headSha: f.heads[pr - 1]!,
@@ -847,7 +847,13 @@ test("collection by one attempt keeps commits that another has fetched but not p
           return command(args, undefined, { GIT_DIR: gitDir });
         },
       });
-    await populate(1, 30);
+    if (age !== "just fetched") {
+      await populate(1, 30);
+      const old = new Date(Date.now() - 2 * 60 * 60_000);
+      for (const name of await readdir(join(f.cache, "objects", "pack")))
+        await utimes(join(f.cache, "objects", "pack", name), old, old);
+    }
+    await populate(1, 30, "waiting-to-pin");
     await populate(2, 0);
     expect(collections).toBe(1);
     const evidence = await retainRepositoryEvidence({

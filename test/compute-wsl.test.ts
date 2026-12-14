@@ -521,6 +521,8 @@ test.skipIf(process.platform !== "linux")(
       for (const fields of [
         { workspaceRoot: root },
         { cacheRoot: join(root, "tmp") },
+        // The resident deletes this directory of older releases when it starts.
+        { workspaceRoot: join(root, "transfers", "workspaces") },
         { workspaceRoot: join(root, "shared"), cacheRoot: join(root, "shared", "nested") },
       ])
         await expect(prepareComputeAgentRoots({ runtimeRoot: root, ...fields })).rejects.toThrow("overlap");
