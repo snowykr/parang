@@ -88,7 +88,7 @@ export function watch(options: WatchOptions): number {
 }
 
 function dispatch(github: GitHub, workflow: string, title: string, version: string): void {
-  const before = newestRun(github, workflow, title);
+  const before = newestRun(github, workflow, title, true);
   if (before !== undefined && before.status !== "completed") {
     console.log(`Another run is already ${before.status}: ${before.url}`);
     return;
