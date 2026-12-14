@@ -738,9 +738,11 @@ export function createAgentReviewExecutor(options: {
           (rows.length > 0 ||
             neverOwned ||
             // An earlier recovery fenced it but crashed before the journal recorded that.
+            // A fence with an unknown receipt came from queued recovery instead.
             (direct &&
               ledger
-                .query("SELECT 1 FROM agent_execution_no_start_fences WHERE attempt_id=?")
+                .query(`SELECT 1 FROM agent_execution_no_start_fences WHERE attempt_id=?
+                  AND attempt_id NOT IN (SELECT attempt_id FROM agent_execution_unknown_fences)`)
                 .get(descriptor.attemptId)) ||
             (descriptor.sourceIdentity &&
               ledger
