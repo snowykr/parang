@@ -2953,6 +2953,7 @@ async function createProductionRoleRuntime(
                     onPreparationStage,
                   });
                 } finally {
+                  // Also after an unproven drain: keeping the slot would stop all remote reviews after two of them.
                   release();
                 }
                 signal.throwIfAborted();

@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { canonicalizeJson, sha256Hex } from "../contracts/canonical.js";
 import type { CommandRunner } from "../github-user/types.js";
 import { nativeAnalysisDigest, parseNativeReviewAnalysis, ReviewResultError } from "../review/analysis.js";
-import { prepareDirectComputeSource } from "./compute-source-cache.js";
+import { clearComputeSourceCache, prepareDirectComputeSource } from "./compute-source-cache.js";
 import { CheckoutPolicyBlockedError, GjcReviewSessionExitError, runGjcReviewSession } from "./gjc-review-session.js";
 import {
   CommandExecutionError,
@@ -492,7 +492,11 @@ export function createAgentReviewExecutor(options: {
           if (existing.descriptorDigest !== descriptorDigest) throw new Error("Conflicting prepared source");
           return;
         }
-        requireFreeBytes(PREPARATION_START_FREE_BYTES);
+        // The cache is optional, so it must not be what refuses a review.
+        if (freeBytes() < PREPARATION_START_FREE_BYTES) {
+          await clearComputeSourceCache({ ...sourceCache, signal }).catch(() => signal.throwIfAborted());
+          requireFreeBytes(PREPARATION_START_FREE_BYTES);
+        }
         disk.start();
         const evidence = await prepareDirectComputeSource({
           ...sourceCache,

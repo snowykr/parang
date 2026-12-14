@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, expect, spyOn, test } from "bun:test";
+import { readdirSync } from "node:fs";
 import {
   chmod,
   lstat,
@@ -2723,6 +2724,9 @@ esac`,
     const gib = 1024 ** 3;
     let free = 2 * gib - 1;
     let then: number | undefined;
+    let cacheBytes = 0;
+    const cachedNow = () =>
+      readdirSync(join(f.runtimeRoot, "source-cache")).filter((entry) => entry.endsWith(".git")).length;
     const backend = createAgentReviewExecutor({
       runtimeRoot: f.runtimeRoot,
       agentId: "agent-1",
@@ -2734,7 +2738,7 @@ esac`,
         if (root !== join(f.runtimeRoot, "evidence")) return 10 * gib;
         const bytes = free;
         free = then ?? free;
-        return bytes;
+        return cacheBytes > 0 && cachedNow() > 0 ? bytes - cacheBytes : bytes;
       },
     });
     const running = await restart(f, { ...backend, agentIncarnation: "boot-1" });
@@ -2768,17 +2772,22 @@ esac`,
       await settled(stopped);
 
       // With exactly the lower limit left after the start, the review is prepared but nothing is cached.
-      const cached = async () =>
-        (await readdir(join(f.runtimeRoot, "source-cache"))).filter((entry) => entry.endsWith(".git")).length;
       free = 2 * gib;
       then = gib;
       const next = start("next");
       expect(await running.peer.next("direct_ready", 8000)).toMatchObject(next);
-      expect(await cached()).toBe(0);
+      expect(cachedNow()).toBe(0);
       free = then = 2 * gib;
       const last = start("last");
       expect(await running.peer.next("direct_ready", 8000)).toMatchObject(last);
-      expect(await cached()).toBe(1);
+      expect(cachedNow()).toBe(1);
+
+      // Only the cache keeps the disk below the starting limit, so it is deleted instead of refusing the review.
+      running.peer.send({ version: 1, type: "cancel", ...next, reason: "stop" });
+      while ((await running.peer.next("cancel_ack", 8000)).state === "cancelling");
+      cacheBytes = 1;
+      const reclaimed = start("reclaimed");
+      expect(await running.peer.next("direct_ready", 8000)).toMatchObject(reclaimed);
     } finally {
       await running.close();
       backend.close();

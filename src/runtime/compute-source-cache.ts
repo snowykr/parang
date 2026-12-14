@@ -201,6 +201,14 @@ async function prune(root: string, input: CacheLocation): Promise<void> {
 const DIRECT_CACHE_WAIT_MS = 10_000;
 const DIRECT_PACK_LIMIT = 20;
 
+/** Deletes every cached repository, for a disk that is too full to start a review. */
+export function clearComputeSourceCache(input: Omit<CacheLocation, "repositoryId" | "limits">): Promise<void> {
+  // Opening the cache prunes it, and no repository fits this limit.
+  const location: CacheLocation = { ...input, repositoryId: "none", limits: { maxRepositories: 0 } };
+  const nothing = async () => {};
+  return withCache(location, nothing, nothing, DIRECT_CACHE_WAIT_MS);
+}
+
 /** Prepare an attempt-owned repository without holding the cache lock during fetch or graph verification. */
 export async function prepareDirectComputeSource(
   input: Omit<CacheLocation, "repositoryId" | "git" | "signal"> & {
