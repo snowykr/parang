@@ -2886,7 +2886,7 @@ test.skipIf(process.platform !== "linux")(
 );
 
 test.skipIf(process.platform !== "linux")(
-  "a checkout that was interrupted while its files were written can still be released",
+  "a checkout whose files cannot be written fails only its review and can still be released",
   async () => {
     const { acquireNativeFileLock } = await import("../src/runtime/native-child-process.js");
     const { createAgentReviewExecutor } = await import("../src/runtime/agent-review-execution.js");
@@ -2898,7 +2898,7 @@ test.skipIf(process.platform !== "linux")(
     const { headSha, baseSha, executor } = await localSource(
       f.root,
       `case "$*" in
-  *"checkout --detach"*) exit 1 ;;
+  *"checkout --detach"*) echo data > partial; exit 1 ;;
 esac`,
     );
     const backend = createAgentReviewExecutor({
@@ -2929,8 +2929,9 @@ esac`,
         descriptor: d,
         descriptorDigest: identity.descriptorDigest,
       });
-      expect((await running.peer.next("result")).result.category).toBe("environment_fault");
-      expect((await lstat(checkout)).isDirectory()).toBe(true);
+      // For example too many files or a name that is too long. An environment fault would block every other review.
+      expect((await running.peer.next("result")).result.category).toBe("pr_checkout_rejected");
+      expect(await readdir(checkout)).toEqual([".git"]);
       const custody = await running.peer.next("worktree_custody");
       running.peer.send({
         version: 1,

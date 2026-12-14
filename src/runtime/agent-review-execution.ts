@@ -877,6 +877,8 @@ export function createAgentReviewExecutor(options: {
       let result: ReviewAgentResult | null;
       let analysisStarted = false;
       let analysisClosedWithoutResult = false;
+      let writingFiles = false;
+      let checkoutRejected = false;
       let diagnostics: ReturnType<typeof createReviewDiagnosticStore> | undefined;
       const checkout = join(options.workspaceRoot ?? join(options.runtimeRoot, "workspaces"), descriptor.attemptId);
       try {
@@ -901,7 +903,7 @@ export function createAgentReviewExecutor(options: {
         }
         disk.start();
         await mkdir(checkout, { mode: 0o700 });
-        const git = async (...args: string[]) => {
+        const gitWithin = async (timeoutMs: number | null, ...args: string[]) => {
           const output = await runner({
             command: "git",
             args,
@@ -909,10 +911,11 @@ export function createAgentReviewExecutor(options: {
             env: cleanEnvironment,
             maxStdoutBytes: 65_536,
             maxStderrBytes: 65_536,
-            timeoutMs: 60_000,
+            timeoutMs,
           });
           if (output.exitCode !== 0) throw new Error("Verified source materialization failed");
         };
+        const git = (...args: string[]) => gitWithin(60_000, ...args);
         await git(
           "init",
           "--template=",
@@ -933,7 +936,10 @@ export function createAgentReviewExecutor(options: {
         await linkReviewObjectFiles(source.evidence.gitDir, join(checkout, ".git"), evidenceGit);
         await git("update-ref", "refs/parang/head", descriptor.headSha);
         await git("update-ref", "refs/parang/base", descriptor.baseSha);
-        await git("checkout", "--detach", "--force", descriptor.headSha);
+        // A large tree has no useful fixed limit. The attempt's own deadline ends it.
+        writingFiles = true;
+        await gitWithin(null, "checkout", "--detach", "--force", descriptor.headSha);
+        writingFiles = false;
         disk.stop();
         diagnostics = createReviewDiagnosticStore({
           workspaceRoot: options.workspaceRoot ?? join(options.runtimeRoot, "workspaces"),
@@ -1018,6 +1024,8 @@ export function createAgentReviewExecutor(options: {
         };
       } catch (error) {
         disk.stop();
+        // The source is verified, so these files do not fit on this disk or file system. Other reviews may.
+        checkoutRejected = disk.stopped() || (writingFiles && !signal.aborted);
         const provenWithoutAnalysis =
           (!analysisStarted &&
             (error === signal.reason || (error instanceof CommandNotStartedError && error.cause === signal.reason))) ||
@@ -1043,8 +1051,7 @@ export function createAgentReviewExecutor(options: {
                     (error instanceof GjcReviewSessionExitError ||
                       (analysisStarted && error instanceof CommandExecutionError)))
                 ? "analysis_process_failed"
-                : // This pull request does not fit now. Other reviews still can use the worker.
-                  disk.stopped() ||
+                : checkoutRejected ||
                     (error instanceof Error &&
                       /untrusted GJC runtime customization|already defines a critic|must not be symlinks|real directory/.test(
                         error.message,
@@ -1084,7 +1091,7 @@ export function createAgentReviewExecutor(options: {
         retainOperatorStopped?.(launched === 0 ? { notStarted: true } : { waitpidEchild: true, outputEof: true });
       }
       // Give the space back now. Its release needs only the ownership marker in .git.
-      if (disk.stopped())
+      if (checkoutRejected)
         for (const entry of await readdir(checkout).catch(() => []))
           if (entry !== ".git") await rm(join(checkout, entry), { recursive: true, force: true }).catch(() => {});
       live.delete(descriptor.attemptId);
