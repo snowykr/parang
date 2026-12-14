@@ -7307,8 +7307,8 @@ test.each([
     restoreClock?.();
   }
   const inventory = transport.messages.find((frame) => frame.type === "source_inventory");
-  expect(deadline).toBe(fenceTime + 15 * 60_000);
-  expect(Math.abs(inventory!.descriptor.deadlineMs - deadline!)).toBeLessThan(100);
+  expect(deadline).toBe(fenceTime + 16 * 60_000);
+  expect(Math.abs(inventory!.descriptor.deadlineMs + 60_000 - deadline!)).toBeLessThan(100);
   expect(inventory?.descriptor.limits.timeoutMs).toBe(Math.min(executionTimeoutMs, 86_400_000));
   expect(preparation.signal.aborted).toBe(true);
   expect(f.registry.reservations[0]).toMatchObject({
@@ -7385,8 +7385,8 @@ test.each([
       }
       await Promise.race([settled, until(() => transport.messages.some((frame) => frame.type === "source_inventory"))]);
       const inventory = transport.messages.find((frame) => frame.type === "source_inventory");
-      expect(publishedDeadline).toBe(fenceTime + 15 * 60_000);
-      expect(Math.abs(inventory!.descriptor.deadlineMs - publishedDeadline!)).toBeLessThan(100);
+      expect(publishedDeadline).toBe(fenceTime + 16 * 60_000);
+      expect(Math.abs(inventory!.descriptor.deadlineMs + 60_000 - publishedDeadline!)).toBeLessThan(100);
       expect(inventory?.descriptorDigest).toBe(reviewAttemptDescriptorDigest(inventory!.descriptor));
       expect(store.listReservations("remote")[0]).toMatchObject({
         state: "DISPATCHING",
@@ -9587,8 +9587,8 @@ test.each([
     expect(phases.find((f) => f.phase === "start_ack")).toMatchObject({ previousPhaseMs: 97_000, elapsedMs: 301_000 });
     expect(phases.find((f) => f.phase === "running")).toMatchObject({ previousPhaseMs: 1250, elapsedMs: 302_250 });
     expect(admitted).toEqual([3_600_000 - 1250]);
-    expect(dispatchedDeadline).toBe(15 * 60_000);
-    expect(startDeadline).toBe(fencedAt + dispatchedDeadline + offset);
+    expect(dispatchedDeadline).toBe(16 * 60_000);
+    expect(startDeadline).toBe(fencedAt + 15 * 60_000 + offset);
   } finally {
     clockSpy.mockRestore();
   }
@@ -9794,6 +9794,28 @@ test.each([
   expect(run.expired()).toBe(stale ? 1 : 0);
   if (stale) expect(await run.completion).toBeInstanceOf(RemoteReviewEnvironmentError);
   else expect(await run.completion).toMatchObject({ kind: "environment_fault" });
+});
+
+test("an execution admitted before the preparation cap survives an answer delayed past it", async () => {
+  const run = await divergedExecution(0, "running");
+  await run.poll(900_000, false);
+  expect(run.cancels()).toBe(0);
+  await run.poll(1_000);
+  expect(run.admitted).toEqual([3_600_000 - 901_050]);
+  await run.deliver();
+  expect(await run.completion).toMatchObject({ kind: "analysis_completed" });
+});
+
+test("a start without an answer ends one reconnect grace after the preparation cap", async () => {
+  const run = await divergedExecution(0, "running");
+  // The start left 5 s after the dispatch fence.
+  await run.poll(900_000 + 60_000 - 5_050 - 1, false);
+  expect(run.cancels()).toBe(0);
+  await run.poll(1, false);
+  expect(run.cancels()).toBe(1);
+  expect(run.admitted).toEqual([]);
+  expect(run.expired()).toBe(0);
+  expect(await run.completion).toBeInstanceOf(RemoteReviewEnvironmentError);
 });
 
 test("a start lost with its connection does not consume the budget of the next one", async () => {
