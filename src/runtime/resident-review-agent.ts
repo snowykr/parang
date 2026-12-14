@@ -118,6 +118,7 @@ export interface ResidentReviewAgentOptions {
   fenceRecoveredPreparation?: (
     attempt: ReviewAgentAttempt,
     currentIncarnation: string,
+    enteredPreparation: boolean,
   ) => ReviewAgentDrainReceipt | null;
   /** Original live executor only: durably and irrevocably close native launch admission. */
   fenceNoStart?: (attempt: ReviewAgentAttempt) => ReviewAgentDrainReceipt | null;

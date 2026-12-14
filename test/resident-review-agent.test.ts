@@ -5855,7 +5855,17 @@ test.skipIf(process.platform !== "linux")(
   30_000,
 );
 
-for (const crash of ["before owner", "after reservation", "empty directory", "partial marker", "open command"] as const)
+for (const crash of [
+  "queued",
+  "before owner",
+  "recovery before owner",
+  "command without owner",
+  "after reservation",
+  "recovery after reservation",
+  "empty directory",
+  "partial marker",
+  "open command",
+] as const)
   test.skipIf(process.platform !== "linux")(`restart settles direct preparation interrupted at ${crash}`, async () => {
     const { createAgentReviewExecutor } = await import("../src/runtime/agent-review-execution.js");
     const { acquireNativeFileLock } = await import("../src/runtime/native-child-process.js");
@@ -5892,9 +5902,9 @@ for (const crash of ["before owner", "after reservation", "empty directory", "pa
     const before = createAgentReviewExecutor(options);
     const journal = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
     journal.prepare(d, 1, options.agentId);
-    journal.enterPreparation(d.attemptId, digest, options.agentId);
+    if (crash !== "queued") journal.enterPreparation(d.attemptId, digest, options.agentId);
     journal.close();
-    if (crash !== "before owner")
+    if (crash !== "queued" && !crash.endsWith("owner"))
       await expect(before.prepareDirectSource(d, new AbortController().signal)).rejects.toThrow("not configured");
     before.close();
     if (crash === "empty directory" || crash === "partial marker") await mkdir(directory, { mode: 0o700 });
@@ -5905,10 +5915,20 @@ for (const crash of ["before owner", "after reservation", "empty directory", "pa
         .get(d.attemptId)!;
       await writeFile(join(directory, ".direct-owner"), nonce.slice(0, 7), { mode: 0o600 });
     }
-    if (crash === "open command")
+    const commandMayRun = crash === "open command" || crash === "command without owner";
+    if (commandMayRun)
       ledger.query("INSERT INTO controller_worktree_executions_v1 VALUES ('open',?,'OPEN')").run(d.attemptId);
     ledger.close();
 
+    if (crash.startsWith("recovery")) {
+      // The first restart commits the native fence and dies before the journal commits.
+      const recovering = createAgentReviewExecutor(options);
+      const interrupted = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
+      const attempt = interrupted.get(d.attemptId)!;
+      expect(recovering.fenceRecoveredPreparation(attempt, "boot-1b", true)?.evidence).toBe("not_started");
+      interrupted.close();
+      recovering.close();
+    }
     const backend = createAgentReviewExecutor(options);
     const restarted = new ResidentReviewAgent({
       ...f.resident.options,
@@ -5920,11 +5940,25 @@ for (const crash of ["before owner", "after reservation", "empty directory", "pa
       await restarted.listen();
       const state = new Database(join(f.runtimeRoot, "attempts.sqlite"), { readonly: true });
       const row = state.query("SELECT state FROM agent_attempts WHERE attempt_id=?").get(d.attemptId);
+      const decision = state
+        .query("SELECT decision,closed_no_result FROM agent_admission_decisions WHERE attempt_id=?")
+        .get(d.attemptId);
       state.close();
-      expect(row).toEqual({ state: crash === "open command" ? "unresolved" : "drained" });
+      expect(row).toEqual({ state: commandMayRun ? "unresolved" : "drained" });
+      // A queued attempt must go through its own recovery, which leaves this separate native record.
+      const custody = new Database(ledgerPath, { readonly: true });
+      expect(custody.query("SELECT attempt_id FROM agent_execution_unknown_fences").all()).toEqual(
+        crash === "queued" ? [{ attempt_id: d.attemptId }] : [],
+      );
+      custody.close();
+      if (crash !== "queued")
+        expect(decision).toEqual(
+          commandMayRun ? { decision: "open", closed_no_result: 0 } : { decision: "never_admit", closed_no_result: 1 },
+        );
       await expect(lstat(directory)).rejects.toThrow("ENOENT");
       const launch = backend.prepareDirectSource(d, new AbortController().signal);
-      await expect(launch).rejects.toThrow(crash === "open command" ? "not configured" : "admission is closed");
+      if (crash === "command without owner") await expect(launch).rejects.toThrow("missing original execution owner");
+      else await expect(launch).rejects.toThrow(commandMayRun ? "not configured" : "admission is closed");
       // A directory that this attempt did not write is never removed.
       if (crash === "after reservation") {
         await mkdir(directory, { mode: 0o700 });
@@ -5938,6 +5972,78 @@ for (const crash of ["before owner", "after reservation", "empty directory", "pa
       lock();
     }
   });
+
+test.skipIf(process.platform !== "linux")(
+  "an interrupted direct reservation keeps its nonce and never claims other directories",
+  async () => {
+    const { createAgentReviewExecutor } = await import("../src/runtime/agent-review-execution.js");
+    const { acquireNativeFileLock } = await import("../src/runtime/native-child-process.js");
+    const f = await fixture(async () => {
+      throw new Error("Must not execute");
+    });
+    await f.close();
+    const lock = await acquireNativeFileLock(join(f.root, "native.lock"), 0);
+    const backend = createAgentReviewExecutor({
+      runtimeRoot: f.runtimeRoot,
+      agentId: "agent-1",
+      agentDir: join(f.root, "provider"),
+      lockFd: lock.fd,
+      approvedSourceHost: "approved.example",
+      environment: { PATH: "/usr/bin:/bin", HOME: f.root },
+    });
+    const ledger = new Database(join(f.runtimeRoot, "supervisors.sqlite"));
+    const journal = new ReviewAgentJournal(join(f.runtimeRoot, "attempts.sqlite"));
+    try {
+      const base = descriptor();
+      const { headSha, baseSha } = base;
+      const d: ReviewAttemptDescriptor = {
+        ...base,
+        sourceIdentity: {
+          host: "github.example",
+          owner: "acme",
+          name: "widgets",
+          repositoryNodeId: "R_fixture123",
+          pullRequestNumber: 23,
+          headSha,
+          baseSha,
+        },
+      };
+      const attempt = journal.prepare(d, 1, "agent-1").attempt;
+      // Still queued: the queue marker's own recovery decides, so no owner is invented here.
+      expect(backend.fenceRecoveredPreparation(attempt, "boot-2", false)).toBeNull();
+      expect(ledger.query("SELECT 1 FROM agent_execution_owners").all()).toEqual([]);
+
+      const nonce = () =>
+        ledger
+          .query<{ nonce: string }, [string]>("SELECT nonce FROM agent_direct_evidence WHERE attempt_id=?")
+          .get(d.attemptId)!.nonce;
+      const prepare = () => backend.prepareDirectSource(d, new AbortController().signal);
+      await expect(prepare()).rejects.toThrow("not configured");
+      const reserved = nonce();
+      await expect(prepare()).rejects.toThrow("not configured");
+      expect(nonce()).toBe(reserved);
+
+      const directory = join(f.runtimeRoot, "evidence", d.attemptId);
+      const marker = join(directory, ".direct-owner");
+      await mkdir(directory, { mode: 0o700 });
+      ledger.query("INSERT INTO agent_execution_no_start_fences VALUES (?)").run(d.attemptId);
+      await writeFile(marker, "not-the-nonce", { mode: 0o600 });
+      await expect(backend.discardPreparedSource(d)).rejects.toThrow("identity mismatch");
+      await rm(marker);
+      // Once a command was admitted, only the complete marker proves ownership.
+      ledger.query("INSERT INTO controller_worktree_executions_v1 VALUES ('done',?,'DRAINED')").run(d.attemptId);
+      await expect(backend.discardPreparedSource(d)).rejects.toThrow("identity mismatch");
+      await writeFile(marker, reserved, { mode: 0o600 });
+      await backend.discardPreparedSource(d);
+      await expect(lstat(directory)).rejects.toThrow("ENOENT");
+    } finally {
+      journal.close();
+      ledger.close();
+      backend.close();
+      lock();
+    }
+  },
+);
 
 test.skipIf(process.platform !== "linux")(
   "real backend verifies evidence under native supervision and distinguishes never-started cancellation",
