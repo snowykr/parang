@@ -460,6 +460,32 @@ test("a failed compaction does not fail a sound cached copy", async () => {
   }
 });
 
+test("an undrained compaction keeps its attempt and runs nothing after it", async () => {
+  const f = await fixture();
+  try {
+    await prepareDirectComputeSource(directInput(f, "undrained-seed"));
+    let undrained = false;
+    const after: string[][] = [];
+    await expect(
+      prepareDirectComputeSource({
+        ...directInput(f, "undrained-compaction"),
+        git: async (gitDir, ...args) => {
+          if (undrained) after.push(args);
+          if (!args.includes("gc")) return runReviewObjectGit(gitDir, ...args);
+          undrained = true;
+          throw new UndrainedCommandError();
+        },
+        fetch: async () => {},
+      }),
+    ).rejects.toBeInstanceOf(UndrainedCommandError);
+    expect(undrained).toBe(true);
+    expect(after).toEqual([]);
+    expect((await lstat(join(f.evidenceRoot, "undrained-compaction"))).isDirectory()).toBe(true);
+  } finally {
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
 test("direct attempt collision preserves an existing mount directory", async () => {
   const f = await fixture();
   try {

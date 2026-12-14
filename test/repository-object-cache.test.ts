@@ -175,6 +175,7 @@ async function packObjectCounts(cache: string): Promise<Map<string, number>> {
 
 test("bare-only dispatch fetches and retains verified evidence without a controller checkout", async () => {
   const f = await fixture();
+  const fetches: string[][] = [];
   try {
     const location = {
       workspaceRoot: f.workspace,
@@ -188,8 +189,14 @@ test("bare-only dispatch fetches and retains verified evidence without a control
       pullRequestNumber: 1,
       headSha: f.heads[0],
       baseSha: f.base,
-      git: (gitDir, ...args) => command(args, undefined, { GIT_DIR: gitDir }),
+      git: (gitDir, ...args) => {
+        if (args[0] === "fetch") fetches.push(args);
+        return command(args, undefined, { GIT_DIR: gitDir });
+      },
     });
+    // Background maintenance would repack the cache after its lock is released.
+    expect(fetches.length).toBeGreaterThan(0);
+    expect(fetches.every((args) => args.includes("--no-auto-maintenance"))).toBe(true);
     const evidence = await retainRepositoryEvidence({ ...location, headSha: f.heads[0], baseSha: f.base });
     expect((await readdir(f.workspace)).sort()).toEqual([".repository-cache", ".review-evidence"]);
     expect(await runReviewObjectGit(evidence.gitDir, "merge-base", f.heads[0], f.base)).toBe(f.base);

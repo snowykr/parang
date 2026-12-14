@@ -552,13 +552,14 @@ export async function populateFromRepositoryCache(
       throw new Error("repository cache has no parang marker");
     }
     preparationStage(input, "fetch");
+    // Newer Git ignores gc.auto=0 here and would repack in the background; the pack limit below compacts instead.
     const fetch = async (refspec: string, fallback: string): Promise<void> => {
       try {
-        await git(cache, "fetch", "--no-tags", "origin", refspec);
+        await git(cache, "fetch", "--no-tags", "--no-auto-maintenance", "origin", refspec);
       } catch (error) {
         if (isReviewObjectDrainUnresolved(error)) throw error;
         assertPreparationCurrent(input);
-        await git(cache, "fetch", "--no-tags", "origin", fallback).catch((error: unknown) => {
+        await git(cache, "fetch", "--no-tags", "--no-auto-maintenance", "origin", fallback).catch((error: unknown) => {
           fetchFailed = true;
           throw error;
         });
