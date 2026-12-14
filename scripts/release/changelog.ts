@@ -39,8 +39,14 @@ export function changelogSection(changelog: string, name: string): string | unde
   return section === undefined ? undefined : trimBlankLines(section.body).join("\n");
 }
 
-/** Empties `[Unreleased]` and puts `notes` under a dated `[version]` section below it. */
-export function releaseChangelog(changelog: string, version: string, date: string, notes: string): string {
+/** Puts `notes` under a dated `[version]` section and leaves `unreleased` above it. */
+export function releaseChangelog(
+  changelog: string,
+  version: string,
+  date: string,
+  notes: string,
+  remaining = "",
+): string {
   const lines = changelog.split("\n");
   if (findSection(lines, version) !== undefined) throw new Refusal(`CHANGELOG.md already has a [${version}] section`);
   const unreleased = findSection(lines, "Unreleased");
@@ -55,12 +61,98 @@ export function releaseChangelog(changelog: string, version: string, date: strin
     ...lines.slice(0, unreleased.start),
     "## [Unreleased]",
     "",
+    ...(remaining === "" ? [] : [remaining, ""]),
     `## [${version}] - ${date}`,
     "",
     ...section,
     "",
     ...lines.slice(unreleased.end),
   ].join("\n");
+}
+
+/** Drops `###` headings without entries and repeated blank lines. */
+function withoutEmptyGroups(lines: readonly string[]): string {
+  const groups: string[][] = [[]];
+  for (const line of lines) {
+    if (/^###\s/.test(line)) groups.push([]);
+    groups.at(-1)!.push(line);
+  }
+  return groups
+    .map((group) =>
+      trimBlankLines(group)
+        .join("\n")
+        .replace(/\n{3,}/g, "\n\n"),
+    )
+    .filter(hasEntries)
+    .join("\n\n");
+}
+
+/**
+ * develop's changelog after a release: the published section is added, and of `[Unreleased]` only what
+ * was written after the release's source stays. Refused when a released entry was changed since.
+ * An entry reworded to B with a new copy of A below it is the same file as a new B above the old A;
+ * either way B stays, and A is published.
+ */
+export function syncChangelog(input: {
+  readonly develop: string;
+  readonly source: string;
+  readonly version: string;
+  readonly date: string;
+  readonly notes: string;
+}): string {
+  const { develop, source, version, date, notes } = input;
+  const present = changelogSection(develop, version);
+  if (present === notes) return develop;
+  if (present !== undefined) throw new Refusal(`develop's CHANGELOG.md has another [${version}] section`);
+  const released = (changelogSection(source, "Unreleased") ?? "").split("\n").filter((line) => hasEntries(line));
+  const unreleased = changelogSection(develop, "Unreleased");
+  if (unreleased === undefined) throw new Refusal("develop's CHANGELOG.md has no ## [Unreleased] section");
+  const changed = (line: string) =>
+    new Refusal(
+      `develop changed an [Unreleased] entry that ${version} released: ${JSON.stringify(line)}; resolve CHANGELOG.md by hand`,
+    );
+  let next = 0;
+  let continued = false;
+  const later = unreleased.split("\n").filter((line) => {
+    if (next < released.length && line === released[next]) {
+      next += 1;
+      continued = true;
+      return false;
+    }
+    // Indented text belongs to the entry above it; without that entry it would be a fragment.
+    if (continued && /^\s+\S/.test(line)) throw changed(line);
+    if (line.trim() !== "") continued = false;
+    return true;
+  });
+  if (next < released.length) throw changed(released[next]!);
+  return releaseChangelog(develop, version, date, notes, withoutEmptyGroups(later));
+}
+
+/**
+ * Lines of develop's changelog that a sync neither keeps nor has from the release's source, each as
+ * often as it is missing. A released section that the sync adds says nothing about what was kept.
+ */
+export function droppedLines(develop: string, source: string, sync: string, version: string): string[] {
+  const synced = sync.split("\n");
+  const added = changelogSection(develop, version) === undefined ? findSection(synced, version) : undefined;
+  if (added !== undefined) synced.splice(added.start, added.end - added.start);
+  const known = [...synced, ...(changelogSection(source, "Unreleased") ?? "").split("\n")];
+  return develop.split("\n").filter((line) => {
+    if (!hasEntries(line)) return false;
+    const found = known.indexOf(line);
+    if (found !== -1) known.splice(found, 1);
+    return found === -1;
+  });
+}
+
+/** Whether two changelogs differ in nothing but blank lines. */
+export function sameChangelog(left: string, right: string): boolean {
+  const text = (changelog: string) =>
+    changelog
+      .split("\n")
+      .filter((line) => line.trim() !== "")
+      .join("\n");
+  return text(left) === text(right);
 }
 
 /** Replaces only the version value, so package.json keeps its formatting. */

@@ -87,6 +87,38 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: bun scripts/release.ts publish-release "${RELEASE#v}"
 
+  # Prepares the branch backmerge/X.Y.Z. It never moves develop, and opening the
+  # pull request is left to the operator, whose login starts its CI run. The
+  # Actions token may not push changed workflow files; if that stops this job,
+  # `backmerge X.Y.Z` does the same with the operator's login.
+  backmerge:
+    name: Backmerge branch
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      checks: read
+      contents: write
+      issues: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.2
+      - name: Push the sync of the release for review
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GIT_AUTHOR_NAME: github-actions[bot]
+          GIT_AUTHOR_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+          GIT_COMMITTER_NAME: github-actions[bot]
+          GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+        run: bun scripts/release.ts backmerge "${RELEASE#v}"
+
   # Called from here: GitHub starts no workflow for a release made with the
   # Actions token. A failure leaves the publication as it is.
   issues:

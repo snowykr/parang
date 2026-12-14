@@ -12,7 +12,7 @@ import {
 } from "./candidate.js";
 import { changelogSection, hasEntries } from "./changelog.js";
 import { PartialFailure, Refusal } from "./errors.js";
-import { describeGates, promotionGates } from "./gates.js";
+import { describeGates, type Gate, promotionGates } from "./gates.js";
 import type { Git, RemoteRefs } from "./git.js";
 import type { GitHub, PullRequest } from "./github.js";
 import { mainComment } from "./issues.js";
@@ -183,6 +183,15 @@ function promotionPullRequest(github: GitHub, candidate: Candidate): PullRequest
   return open[0];
 }
 
+/** The comments that gates wait for. */
+export function printDisclosures(github: GitHub, pull: PullRequest, gates: readonly Gate[]): void {
+  for (const { disclose } of gates)
+    if (disclose !== undefined)
+      console.log(
+        `\nDisclose what was not verified:\n  ${show(["gh", "pr", "comment", `${pull.number}`, "--repo", github.repository, "--body", disclose])}`,
+      );
+}
+
 function reportPromotion(github: GitHub, candidate: Candidate, pull: PullRequest): void {
   const { manifest } = candidate;
   refuseClosingWords(`The title or body of ${pull.url}`, `${pull.title}\n${pull.body}`);
@@ -197,11 +206,7 @@ function reportPromotion(github: GitHub, candidate: Candidate, pull: PullRequest
     );
   const gates = promotionGates(github, pull);
   console.log(`\nGates of ${pull.url} at ${pull.headSha}:\n${describeGates(gates)}`);
-  for (const { disclose } of gates)
-    if (disclose !== undefined)
-      console.log(
-        `\nDisclose what was not verified:\n  ${show(["gh", "pr", "comment", `${pull.number}`, "--repo", github.repository, "--body", disclose])}`,
-      );
+  printDisclosures(github, pull, gates);
   if (gates.some((gate) => gate.state !== "verified")) {
     console.log(`\nNot ready to merge. Run this again when the gates have moved.`);
     return;

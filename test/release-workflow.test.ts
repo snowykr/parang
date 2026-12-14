@@ -62,7 +62,11 @@ test("jobs run only checked-in code with pinned actions, and no expression reach
     for (const step of job.steps ?? []) {
       if (step.uses !== undefined) expect(step.uses).toMatch(/@[0-9a-f]{40}$/);
       if (step.uses?.startsWith("actions/checkout@")) {
-        expect(step.with).toEqual({ "fetch-depth": 0, "persist-credentials": false });
+        // Only the job that pushes the sync branch keeps the token for git.
+        expect(step.with).toEqual({
+          "fetch-depth": 0,
+          "persist-credentials": job === release.jobs.backmerge,
+        });
       }
       expect(step.run ?? "").not.toContain(`\${{`);
     }
@@ -85,4 +89,16 @@ test("issues follow a push to main, a publication or a dispatch, one run at a ti
     with: { version, dry_run: false },
     permissions: reconcile!.permissions,
   });
+});
+
+test("the sync branch is prepared after the publication and never applied to develop", () => {
+  const { backmerge } = release.jobs;
+  expect(backmerge!.needs).toBe("publish");
+  expect(Object.entries(backmerge!.permissions).filter(([, access]) => access !== "read")).toEqual([
+    ["contents", "write"],
+  ]);
+  expect(backmerge!.steps!.at(-1)!.run).toBe('bun scripts/release.ts backmerge "$' + '{RELEASE#v}"');
+  for (const workflow of [release, issues])
+    for (const job of Object.values(workflow.jobs))
+      for (const step of job.steps ?? []) expect(step.run ?? "").not.toContain("--apply");
 });

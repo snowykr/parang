@@ -80,7 +80,7 @@ export function pinRelease(git: Git, refs: RemoteRefs, version: string): Pins {
       `origin/main (${mainBase.slice(0, 8)}) is not the released ${latest.tag} (${latest.commit.slice(0, 8)}); publish or integrate main's own changes first`,
     );
   if (!git.isAncestor(mainBase, source))
-    throw new Refusal(`develop does not contain ${latest.tag}; sync the release into develop first`);
+    throw new Refusal(`develop does not contain ${latest.tag}; run backmerge ${latest.version} first`);
   const boundary = previousSource(git, latest.tag, latest.version, latest.commit);
   if (!git.isAncestor(boundary, source))
     throw new Refusal(`develop does not contain ${boundary.slice(0, 8)}, the develop source of ${latest.tag}`);
