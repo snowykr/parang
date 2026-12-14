@@ -1,6 +1,7 @@
-import { constants } from "node:fs";
-import { copyFile, link, lstat, mkdir, readdir, realpath } from "node:fs/promises";
+import { constants, createReadStream, createWriteStream } from "node:fs";
+import { copyFile, link, lstat, mkdir, readdir, realpath, rm } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
+import { pipeline } from "node:stream/promises";
 
 export type ReviewObjectGit = (gitDir: string, ...args: string[]) => Promise<string>;
 
@@ -163,6 +164,23 @@ export async function verifyReviewObjectGraph(input: {
   return { headSha: input.headSha, baseSha: input.baseSha, mergeBaseSha };
 }
 
+/** A reflink is instant and takes no space. Any other copy of a large pack must be possible to stop. */
+async function copyObjectFile(source: string, target: string, signal?: AbortSignal): Promise<void> {
+  try {
+    await copyFile(source, target, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE_FORCE);
+    return;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") throw error;
+    // The failed attempt may leave an empty file.
+    await rm(target, { force: true });
+  }
+  await pipeline(
+    createReadStream(source, { highWaterMark: 1024 ** 2 }),
+    createWriteStream(target, { flags: "wx", mode: 0o400 }),
+    { ...(signal === undefined ? {} : { signal }) },
+  );
+}
+
 /** Take immutable objects, never config, refs, alternates, or a mutable checkout. */
 export async function linkReviewObjectFiles(
   sourceGitDir: string,
@@ -189,12 +207,7 @@ export async function linkReviewObjectFiles(
         continue;
       // A worker's attempt copy is later linked into the review checkout, so it
       // must not share inodes with the cache that seeds other attempts.
-      if (mode === "copy")
-        await copyFile(
-          join(source, file.name),
-          join(target, file.name),
-          constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE,
-        );
+      if (mode === "copy") await copyObjectFile(join(source, file.name), join(target, file.name), signal);
       else await link(join(source, file.name), join(target, file.name));
     }
   }

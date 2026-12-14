@@ -464,6 +464,7 @@ export function createAgentReviewExecutor(options: {
           signal,
           attemptId: descriptor.attemptId,
           evidenceRoot: join(options.runtimeRoot, "evidence"),
+          hasRoom: (bytes) => freeBytes() - bytes >= PREPARATION_STOP_FREE_BYTES,
           onReserved: (directory) => {
             writeFileSync(join(directory, sourceMarker), sourceNonce!, { flag: "wx", mode: 0o600, flush: true });
           },

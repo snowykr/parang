@@ -1,6 +1,18 @@
 import { Database } from "bun:sqlite";
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { chmod, lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  realpath,
+  rename,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { connect, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -2660,13 +2672,18 @@ esac`,
     const lock = await acquireNativeFileLock(join(f.root, "native.lock"), 0);
     const gib = 1024 ** 3;
     let free = 2 * gib - 1;
+    let then: number | undefined;
     const backend = createAgentReviewExecutor({
       runtimeRoot: f.runtimeRoot,
       agentId: "agent-1",
       agentDir: join(f.root, "provider"),
       lockFd: lock.fd,
       ...executor,
-      freeBytes: () => free,
+      freeBytes: () => {
+        const bytes = free;
+        free = then ?? free;
+        return bytes;
+      },
     });
     const running = await restart(f, { ...backend, agentIncarnation: "boot-1" });
     const start = (attemptId: string) =>
@@ -2698,9 +2715,18 @@ esac`,
       free = gib - 1;
       await settled(stopped);
 
+      // With exactly the lower limit left after the start, the review is prepared but nothing is cached.
+      const cached = async () =>
+        (await readdir(join(f.runtimeRoot, "source-cache"))).filter((entry) => entry.endsWith(".git")).length;
       free = 2 * gib;
+      then = gib;
       const next = start("next");
       expect(await running.peer.next("direct_ready", 8000)).toMatchObject(next);
+      expect(await cached()).toBe(0);
+      free = then = 2 * gib;
+      const last = start("last");
+      expect(await running.peer.next("direct_ready", 8000)).toMatchObject(last);
+      expect(await cached()).toBe(1);
     } finally {
       await running.close();
       backend.close();

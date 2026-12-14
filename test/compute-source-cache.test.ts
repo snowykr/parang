@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -526,6 +526,101 @@ test("undrained cache access retains shared custody and attempt evidence", async
     expect(await stat(join(f.evidenceRoot, "cache-undrained"))).toBeDefined();
     expect(await recoverComputeSourceCache({ cacheRoot: f.cacheRoot, hasDrainProof: () => false })).toBe(false);
     expect(await recoverComputeSourceCache({ cacheRoot: f.cacheRoot, hasDrainProof: () => true })).toBe(true);
+  } finally {
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test("the cache is given up, not the review, when the disk has no room for another copy", async () => {
+  const f = await fixture();
+  try {
+    let room: boolean | boolean[] = false;
+    let compactions = 0;
+    const asked: number[] = [];
+    const fetched: string[] = [];
+    const prepare = async (attemptId: string, limits: ComputeSourceCacheLimits = {}) => {
+      const input = directInput(f, attemptId);
+      const source = await prepareDirectComputeSource({
+        ...input,
+        limits,
+        hasRoom: (bytes) => {
+          asked.push(bytes);
+          return typeof room === "boolean" ? room : room.shift()!;
+        },
+        git: (target, ...args) => {
+          if (args.includes("gc")) compactions += 1;
+          return input.git(target, ...args);
+        },
+        fetch: async (target) => {
+          const seeded = await runReviewObjectGit(target, "for-each-ref", "--format=x", "refs/parang/cache/head");
+          fetched.push(`${attemptId}:${seeded ? "seeded" : "cold"}`);
+          if (!seeded) await input.fetch(target);
+        },
+      });
+      expect(source.graph.headSha).toBe(f.headSha);
+    };
+    await prepare("no-room");
+    expect(await cacheDirectories(f.cacheRoot)).toEqual([]);
+    // The fixture's objects are not compressible: 7 files of 32 KiB.
+    expect(Math.min(...asked)).toBeGreaterThan(6 * 32 * 1024);
+
+    room = true;
+    await prepare("room");
+    expect(await cacheDirectories(f.cacheRoot)).toHaveLength(1);
+    await prepare("warm");
+    expect(compactions).toBe(1);
+    // Room for the cached copy, but then neither for compacting it nor for caching the result.
+    room = [true, false, false];
+    await prepare("tight");
+    expect(compactions).toBe(1);
+    expect(await cacheDirectories(f.cacheRoot)).toHaveLength(1);
+
+    // A cached copy that does not fit makes room for the fetch instead.
+    room = false;
+    await prepare("evicts");
+    expect(await cacheDirectories(f.cacheRoot)).toEqual([]);
+
+    // Larger than the whole cache may be: it would be evicted at once.
+    room = true;
+    asked.length = 0;
+    await prepare("too-large", { maxBytes: 1024 });
+    expect(await cacheDirectories(f.cacheRoot)).toEqual([]);
+    expect(asked).toEqual([]);
+    expect(fetched).toEqual([
+      "no-room:cold",
+      "room:cold",
+      "warm:seeded",
+      "tight:seeded",
+      "evicts:cold",
+      "too-large:cold",
+    ]);
+  } finally {
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test.skipIf(process.platform !== "linux")("copying one large pack stops as soon as it is aborted", async () => {
+  const f = await fixture();
+  try {
+    const size = 2 * 1024 ** 3;
+    const name = `pack-${"a".repeat(40)}.pack`;
+    await writeFile(join(f.gitDir, "objects", "pack", name), "");
+    await truncate(join(f.gitDir, "objects", "pack", name), size);
+    const target = join(f.root, "target.git");
+    const abort = new AbortController();
+    const copy = linkReviewObjectFiles(f.gitDir, target, runReviewObjectGit, abort.signal, "copy");
+    const written = () =>
+      stat(join(target, "objects", "pack", name)).then(
+        (file) => file.size,
+        () => 0,
+      );
+    while ((await written()) === 0) await Bun.sleep(1);
+    abort.abort(new Error("Disk is full"));
+    await expect(copy).rejects.toThrow();
+    const stopped = await written();
+    expect(stopped).toBeLessThan(size);
+    await Bun.sleep(200);
+    expect(await written()).toBe(stopped);
   } finally {
     await rm(f.root, { recursive: true, force: true });
   }

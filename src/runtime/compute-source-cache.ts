@@ -212,6 +212,8 @@ export async function prepareDirectComputeSource(
     readonly signal: AbortSignal;
     readonly fetch: (gitDir: string) => Promise<void>;
     readonly onReserved?: (attemptDirectory: string) => void;
+    /** Whether the disk can take this many more bytes. The cache is optional, so it gives way to the review. */
+    readonly hasRoom?: (bytes: number) => boolean;
   },
 ): Promise<{ readonly gitDir: string; readonly graph: ReviewObjectGraph }> {
   const identity = parseReviewSourceIdentity(input.identity, input.approvedHost);
@@ -229,6 +231,7 @@ export async function prepareDirectComputeSource(
     input.signal.throwIfAborted();
     return output;
   };
+  const hasRoom = input.hasRoom ?? (() => true);
   const requireDrained = (error: unknown) => {
     if (isReviewObjectDrainUnresolved(error)) throw error;
     input.signal.throwIfAborted();
@@ -291,6 +294,11 @@ export async function prepareDirectComputeSource(
           });
           if (!cached) return;
           if (cached.repositoryId !== repositoryId) throw new Error("Source cache identity mismatch");
+          if (!hasRoom(await directoryBytes(join(directory, "objects")))) {
+            // The fetch needs the same space again, so free what the cached copy takes.
+            await rm(directory, { recursive: true, force: true });
+            return;
+          }
           seedGeneration = await generation(directory);
           await linkReviewObjectFiles(directory, gitDir, git, input.signal, "copy");
           await git(gitDir, "update-ref", "refs/parang/cache/head", cached.headSha);
@@ -309,7 +317,7 @@ export async function prepareDirectComputeSource(
       await input.fetch(gitDir);
       // Every reviewed change adds a pack, and verification reads them all. Compact this copy, outside the cache lock.
       // The check below finds real damage, so a failed compaction alone is not an error.
-      if (seed)
+      if (seed && hasRoom(await directoryBytes(join(gitDir, "objects"))))
         await git(
           gitDir,
           "-c",
@@ -351,6 +359,8 @@ export async function prepareDirectComputeSource(
       location,
       async () => {},
       async (root, directory) => {
+        const bytes = await directoryBytes(join(gitDir, "objects"));
+        if (bytes > limits(location).maxBytes || !hasRoom(bytes)) return;
         const staging = join(root, `.incoming-${randomUUID()}`);
         await mkdir(staging, { mode: 0o700 });
         let stagingUnresolved = false;
