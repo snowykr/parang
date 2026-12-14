@@ -3562,24 +3562,29 @@ test.skipIf(process.platform !== "linux")(
       const queued = attempts[2]!;
       expect(backend.recoverDrainProof(queued)).toBeNull();
       expect(journal.occupied(queued.descriptor.environmentId)).toBe(3);
+      // A command of the first one may still run, so only that one keeps its lane.
+      const custody = new Database(join(f.runtimeRoot, "supervisors.sqlite"));
+      custody.query("INSERT INTO controller_worktree_executions_v1 VALUES ('open','left','OPEN')").run();
+      custody.close();
       const recovered = await restart(f, { ...backend, prepareDirectSource: claimNativeOwner(backend) });
       try {
         recovered.peer.send({ version: 1, type: "reconcile", attempts: identities });
         expect((await recovered.peer.next("reconcile_ack")).attempts).toEqual([
-          // The first two had native owners but no command; the third never got that far.
-          ...attempts.map((attempt, index) => ({
-            ...identities[index]!,
+          { ...identities[0]!, state: "unresolved", resultDigest: null },
+          // The second had a native owner but no command; the third never got that far.
+          ...attempts.slice(1).map((attempt, index) => ({
+            ...identities[index + 1]!,
             state: "drained" as const,
             resultDigest: null,
             drainReceipt: drainReceipt(attempt, "not_started"),
           })),
         ]);
         expect(backend.recoverDrainProof(queued)).toEqual(drainReceipt(queued, "not_started"));
-        expect(journal.occupied(queued.descriptor.environmentId)).toBe(0);
+        expect(journal.occupied(queued.descriptor.environmentId)).toBe(1);
         const next = { ...inRepository(descriptor(), "next"), attemptId: "next", agentIncarnation: "boot-2" };
         const identity = sendPrepare(recovered.peer, next);
         expect(await recovered.peer.next("direct_ready")).toMatchObject(identity);
-        expect(journal.occupied(next.environmentId)).toBe(1);
+        expect(journal.occupied(next.environmentId)).toBe(2);
       } finally {
         await recovered.close();
       }
