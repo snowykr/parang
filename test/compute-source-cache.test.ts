@@ -392,6 +392,45 @@ test("a direct source waits out a short cache lock instead of fetching everythin
   }
 });
 
+test("a cached copy with many packs is compacted before it is published again", async () => {
+  const f = await fixture();
+  try {
+    await prepareDirectComputeSource(directInput(f, "pack-seed"));
+    const packs = async (gitDir: string) =>
+      (await readdir(join(gitDir, "objects/pack"))).filter((name) => name.endsWith(".pack")).length;
+    const prepared = await prepareDirectComputeSource({
+      ...directInput(f, "pack-growth"),
+      fetch: async (target) => {
+        for (let index = 0; index <= 20; index += 1) {
+          await writeFile(join(f.root, "blob"), `pack ${index}`);
+          const blob = await runReviewObjectGit(target, "hash-object", "-w", join(f.root, "blob"));
+          const list = join(f.root, "objects");
+          await writeFile(list, `${blob}\n`);
+          const child = Bun.spawn(
+            ["git", `--git-dir=${target}`, "pack-objects", "-q", join(target, "objects/pack/pack")],
+            {
+              stdin: Bun.file(list),
+              stdout: "ignore",
+            },
+          );
+          expect(await child.exited).toBe(0);
+        }
+        expect(await packs(target)).toBeGreaterThan(20);
+        await runReviewObjectGit(target, "update-ref", "refs/parang/head", f.headSha);
+        await runReviewObjectGit(target, "update-ref", "refs/parang/base", f.baseSha);
+      },
+    });
+    const cache = join(f.cacheRoot, (await cacheDirectories(f.cacheRoot))[0]!);
+    for (const gitDir of [prepared.gitDir, cache]) {
+      expect(await packs(gitDir)).toBe(1);
+      const graph = await verifyReviewObjectGraph({ gitDir, headSha: f.headSha, baseSha: f.baseSha });
+      expect(graph.headSha).toBe(f.headSha);
+    }
+  } finally {
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
 test("direct attempt collision preserves an existing mount directory", async () => {
   const f = await fixture();
   try {

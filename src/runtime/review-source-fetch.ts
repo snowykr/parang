@@ -41,7 +41,7 @@ export async function checkReviewSourceLogin(host: string, home: string, path: s
 
 // `gh` exits with 4 when it has no login for the host. A rate limit is also HTTP 403.
 const metadataUnreadable = ({ exitCode, stderr }: CommandResult): boolean =>
-  exitCode === 4 || (/\(HTTP 40[134]\)\s*$/.test(stderr) && !/rate limit/i.test(stderr));
+  exitCode === 4 || (/\(HTTP 40[134]\)\s*$/m.test(stderr) && !/rate limit/i.test(stderr));
 const fetchUnreadable = ({ stderr }: CommandResult): boolean =>
   /^(?:remote: Repository not found\.|fatal: Authentication failed for |fatal: unable to get password from user|fatal: could not read (?:Username|Password) for |fatal: unable to access .*The requested URL returned error: 40[13])/m.test(
     stderr,
@@ -200,6 +200,8 @@ export async function fetchReviewSource(input: {
     if (!(await hasObject(oid))) throw new Error("Exact review source object is unavailable");
   };
   await ensure(identity.headSha, async () => `refs/pull/${identity.pullRequestNumber}/head`);
+  // Git negotiates from refs: without one, the base fetch downloads the shared history again.
+  await local("update-ref", "refs/parang/fetched/head", identity.headSha);
   await ensure(identity.baseSha, async () => {
     const base = (response as { base?: { ref?: unknown } }).base;
     if (typeof base?.ref !== "string" || base.ref.length === 0 || /[\x00-\x20\x7f\\]/.test(base.ref))

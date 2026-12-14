@@ -267,7 +267,8 @@ export function createAgentReviewExecutor(options: {
           GIT_NO_LAZY_FETCH: "1",
           GIT_OPTIONAL_LOCKS: "0",
         },
-        timeoutMs: 60_000,
+        // Checking a large repository has no useful fixed limit. The attempt's own deadline ends it.
+        timeoutMs: null,
         maxStdoutBytes: 32 * 1_048_576,
         maxStderrBytes: 65_536,
       });

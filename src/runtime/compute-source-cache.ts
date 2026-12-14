@@ -199,6 +199,7 @@ async function prune(root: string, input: CacheLocation): Promise<void> {
 
 /** The lock is held only to copy objects: waiting for a seed is cheaper than a full fetch. Publishing never waits. */
 const DIRECT_CACHE_WAIT_MS = 10_000;
+const DIRECT_PACK_LIMIT = 20;
 
 /** Prepare an attempt-owned repository without holding the cache lock during fetch or graph verification. */
 export async function prepareDirectComputeSource(
@@ -306,6 +307,20 @@ export async function prepareDirectComputeSource(
     let graph: ReviewObjectGraph;
     try {
       await input.fetch(gitDir);
+      // Every reviewed change adds a pack, and verification reads them all. Compact this copy, outside the cache lock.
+      if (seed)
+        await git(
+          gitDir,
+          "-c",
+          "gc.autoDetach=false",
+          "-c",
+          "gc.pruneExpire=now",
+          "-c",
+          `gc.autoPackLimit=${DIRECT_PACK_LIMIT}`,
+          "gc",
+          "--auto",
+          "--quiet",
+        );
       graph = await verify();
     } catch (error) {
       requireDrained(error);

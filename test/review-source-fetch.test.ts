@@ -112,9 +112,13 @@ test("real Git fetch pins exact objects in a fresh template-free bare repository
         "-m",
         "fixture",
       );
-    const baseSha = await commit();
-    const headSha = await commit("-p", baseSha);
-    await runReviewObjectGit(source, "update-ref", "refs/heads/main", headSha);
+    // The base is not an ancestor of the head, but both share most of their history.
+    const shared = await commit();
+    const baseSha = await commit("-p", shared, "-p", await commit("-m", "base side"));
+    const headSha = await commit("-p", shared);
+    await runReviewObjectGit(source, "update-ref", "refs/heads/main", baseSha);
+    await runReviewObjectGit(source, "update-ref", "refs/pull/42/head", headSha);
+    const fetched: string[] = [];
     const f = fixture();
     await fetchReviewSource({
       ...f.input,
@@ -128,6 +132,8 @@ test("real Git fetch pins exact objects in a fresh template-free bare repository
         expect(request.args.at(-2)).toBe("https://github.com/acme/widget.git");
         // Replace only the network endpoint and permit this fixture's local protocol.
         const args = ["-c", "protocol.file.allow=always", ...request.args.slice(0, -2), source, request.args.at(-1)!];
+        const before = await runReviewObjectGit(gitDir, "for-each-ref", "--format=%(objectname)");
+        fetched.push(`${request.args.at(-1)} after ${before}`);
         const child = Bun.spawn(["git", ...args], {
           cwd: "/",
           env: { ...request.env, HOME: root, PATH: process.env.PATH },
@@ -145,7 +151,9 @@ test("real Git fetch pins exact objects in a fresh template-free bare repository
     });
     expect(await runReviewObjectGit(gitDir, "rev-parse", "refs/parang/head")).toBe(headSha);
     expect(await runReviewObjectGit(gitDir, "rev-parse", "refs/parang/base")).toBe(baseSha);
-    expect((await verifyReviewObjectGraph({ gitDir, headSha, baseSha })).mergeBaseSha).toBe(baseSha);
+    expect((await verifyReviewObjectGraph({ gitDir, headSha, baseSha })).mergeBaseSha).toBe(shared);
+    // The base fetch can tell the server about the head's history.
+    expect(fetched).toEqual([`${headSha} after `, `${baseSha} after ${headSha}`]);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -220,6 +228,13 @@ test.each([
   ["no login", "gh", 4, "To get started with GitHub CLI, please run:  gh auth login\n", "unreadable"],
   ["a rejected token", "gh", 1, "gh: Bad credentials (HTTP 401)\n", "unreadable"],
   ["an unreadable repository", "gh", 1, "gh: Not Found (HTTP 404)\n", "unreadable"],
+  [
+    "a token without the needed scope",
+    "gh",
+    1,
+    'gh: Not Found (HTTP 404)\ngh: This API operation needs the "repo" scope. To request it, run:  gh auth refresh -h github.com -s repo\n',
+    "unreadable",
+  ],
   ["a denied repository", "gh", 1, "gh: Resource not accessible by personal access token (HTTP 403)\n", "unreadable"],
   ["a rate limit", "gh", 1, "gh: API rate limit exceeded for user ID 1. (HTTP 403)\n", "failed"],
   ["a server error", "gh", 1, "gh: Server Error (HTTP 502)\n", "failed"],
@@ -297,7 +312,7 @@ test("rejects untrusted metadata, drift, invalid base refs and local configurati
   const drift = fixture();
   drift.responses[1] = { ...pr(), state: "closed" };
   await expect(fetchReviewSource(drift.input)).rejects.toThrow("metadata does not match");
-  expect(drift.localCalls.some((c) => c[0] === "update-ref")).toBe(false);
+  expect(drift.localCalls.some((c) => c[0] === "update-ref" && c[1] !== "refs/parang/fetched/head")).toBe(false);
   const unsafe = fixture();
   unsafe.setConfig("core.bare=true\nurl.https://evil.invalid.insteadof=https://github.com");
   await expect(fetchReviewSource(unsafe.input)).rejects.toThrow("Unsafe review source repository configuration");
