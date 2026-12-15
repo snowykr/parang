@@ -1545,7 +1545,7 @@ export function readQueuedJobWaitReasons(
         confirmation_id: string;
         fence_nonce: string;
       },
-      [string]
+      [string, string]
     >(
       `SELECT jobs.id, jobs.repository_id, jobs.pull_request_number, jobs.head_sha,
         repositories.review_config_id AS current_review_config_id,
@@ -1565,12 +1565,12 @@ export function readQueuedJobWaitReasons(
         AND jobs.state = 'QUEUED' AND jobs.request_authority <> 'manual'
         -- Mirror the card: a retry deferral keeps its own gate, and publication-owned
         -- work keeps its publication authority, so neither is a CI wait reason.
-        AND jobs.retry_not_before IS NULL
+        AND repositories.managed = 1 AND (jobs.retry_not_before IS NULL OR jobs.retry_not_before <= ?)
         AND NOT EXISTS (SELECT 1 FROM action_reservations AS owned
           WHERE owned.owner_job_id = jobs.id AND owned.owner_job_epoch IS jobs.evidence_epoch)
         AND repositories.require_passed_ci = 1 AND ci.status = 'FAILED' AND ci.running = 0`,
     )
-    .all(JSON.stringify(unconflicted.map((subject) => subject.id)));
+    .all(JSON.stringify(unconflicted.map((subject) => subject.id)), new Date(at).toISOString());
   for (const row of failed) {
     if (
       !sameHead(row.confirmed_head_sha, row.head_sha) ||
@@ -5550,8 +5550,8 @@ export class RepositoryWork extends RepositoryLifecycle {
     );
     const repositoryById = new Map(
       this.database.sqlite
-        .query<{ id: string; owner: string; name: string; github_host: string | null }, []>(
-          "SELECT id, owner, name, github_host FROM repositories",
+        .query<{ id: string; owner: string; name: string; github_host: string | null; managed: number }, []>(
+          "SELECT id, owner, name, github_host, managed FROM repositories",
         )
         .all()
         .map((row) => [row.id, row] as const),
@@ -6613,7 +6613,12 @@ export class RepositoryWork extends RepositoryLifecycle {
       // publication cards keep their publication authority; they only move to Inactive.
       if (
         hold !== "FAILED" ||
-        shown.gate.kind !== "NONE" ||
+        repositoryById.get(shown.repositoryId)?.managed !== 1 ||
+        (shown.gate.kind !== "NONE" &&
+          !(
+            (shown.gate.kind === "RETRYING" || shown.gate.kind === "RATE_LIMITED") &&
+            shown.gate.retryNotBefore <= new Date(displayNow).toISOString()
+          )) ||
         shown.jobId === undefined ||
         shown.publicationState !== undefined
       )
