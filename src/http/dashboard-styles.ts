@@ -198,10 +198,6 @@ textarea.field{min-height:88px;padding:9px 10px;resize:vertical}
 .manual-row .field{flex:1}
 .manual-row .form-label{flex:1;min-width:0}
 .manual-row .btn{flex:none}
-.history-toolbar{display:flex;align-items:flex-end;gap:var(--space-3);flex-wrap:wrap;margin:0 0 var(--space-3)}
-.history-toolbar .field-group{display:flex;flex-direction:column;gap:4px;color:var(--muted);font-size:12px;min-width:130px}
-.history-toolbar .ui-select{min-width:150px}
-.history-toolbar .clear{margin-left:auto}
 .scope-note{color:var(--faint);font-size:12px;margin:0 0 var(--space-3)}
 .history{border:1px solid var(--line);border-radius:var(--radius-card);background:var(--surface);overflow:hidden}
 .history-scroll{overflow-x:auto;-webkit-overflow-scrolling:touch}
@@ -225,6 +221,7 @@ textarea.field{min-height:88px;padding:9px 10px;resize:vertical}
 .pagination{display:flex;align-items:center;gap:var(--space-2);padding:10px 14px;border-top:1px solid var(--line);color:var(--faint);font-size:12px;flex-wrap:wrap}
 .pagination .range{font-variant-numeric:tabular-nums}
 .pagination .spacer{margin-left:auto}
+.filter-choice-list{max-height:min(220px,32dvh);overflow-y:auto;overscroll-behavior:contain;border-top:1px solid var(--line);margin-top:2px;padding-top:2px}
 .history-empty{padding:32px 16px;text-align:center;color:var(--faint)}
 .history-empty strong{display:block;color:var(--text);font-size:14px;margin-bottom:4px}
 
@@ -348,9 +345,6 @@ dialog::backdrop{background:var(--backdrop);backdrop-filter:blur(3px)}
 .board-controls .field-group > div{flex:0 1 200px;min-width:0}
 #board-repository-filter .ui-select-label,#board-repository-filter .option-label{min-width:0;overflow:visible;white-space:normal;overflow-wrap:anywhere}
 .board-controls .btn{max-width:100%}
-.history-toolbar .field-group{flex:1 1 140px;min-width:0}
-.history-toolbar .ui-select{min-width:0}
-.history-toolbar .clear{margin-left:0;width:100%}
 .manual-row{flex-direction:column;align-items:stretch}
 .manual-row .btn{align-self:flex-end}
 .settings-main{gap:var(--space-5)}

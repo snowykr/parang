@@ -26,13 +26,29 @@ export interface DashboardClient {
   refreshSessions(force?: boolean): Promise<void>;
   refreshRepositories(): Promise<void>;
   refreshEnvironments(force?: boolean, activeId?: string): Promise<void>;
-  renderExecutionTable(sessions: readonly unknown[], retained?: Set<string>, expanded?: Set<string>): Element;
+  /** retained maps a read-only row's execution key to the reason shown beside it. */
+  renderExecutionTable(
+    sessions: readonly unknown[],
+    retained?: Map<string, string>,
+    expanded?: Set<string>,
+  ): Element;
+  /** Applied Reviews query and the displayed server page (`page` is null before the first page). */
   executionHistory: {
-    latest: unknown[] | null;
-    page: number;
-    rows: unknown[];
+    query: {
+      repositoryIds: string[];
+      state: string;
+      environment: string;
+      period: string;
+      pageSize: number;
+      order: string;
+    };
+    fresh: boolean;
+    page: { pageToken: string; total: number; offset: number; hasPrevious: boolean; hasNext: boolean } | null;
+    rows: Array<{ jobId: string; attempt: number }>;
+    retained: Map<string, string>;
+    error: string;
+    notice: string;
     expanded: Set<string>;
-    newResults: boolean;
   };
   sortedCards(cards: readonly unknown[], direction?: string): unknown[];
   selectTab(name: string, persist?: boolean): void;

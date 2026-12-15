@@ -30,7 +30,7 @@ import {
 } from "../src/storage/repository-types.js";
 import { markLocalReady, setLocalLaneLimit } from "./fixtures/compute-environment.js";
 import { createDashboardApp } from "./fixtures/dashboard-app.js";
-import { createDashboardPreview, emptyDashboardStatus } from "./fixtures/dashboard-ui.js";
+import { createDashboardHistoryMock, createDashboardPreview, emptyDashboardStatus } from "./fixtures/dashboard-ui.js";
 import { deferClaimedReview, recordCurrentCiSnapshot, seedRepositories } from "./fixtures/repositories.js";
 
 const auth = `Basic ${Buffer.from("operator:secret").toString("base64")}`;
@@ -3866,24 +3866,233 @@ test("dashboard execution API allowlists results and timestamps without exposing
       reviewUrl: "https://github.com/acme/widget/pull/7#pullrequestreview-42",
     },
   };
+  const leaky = {
+    ...execution,
+    claimToken: "private",
+    stdout: "secret",
+    detail_json: "private",
+    result: { ...execution.result, body: "private" },
+  };
+  const query = {
+    period: "7d" as const,
+    pageSize: 50 as const,
+    order: "newest" as const,
+    repositoryIds: [],
+    states: [],
+    environmentIds: [],
+    unknownEnvironment: false,
+  };
+  const page = {
+    kind: "page" as const,
+    pageToken: "A".repeat(24),
+    query,
+    range: { period: "7d" as const, cutoff: "2026-08-30T10:00:00.000Z", anchor: "2026-09-06T10:00:00.000Z" },
+    total: 1,
+    offset: 0,
+    rows: [execution],
+    hasPrevious: false,
+    hasNext: false,
+    choices: {
+      repositories: [{ repositoryId: "repo", repositoryLabel: "acme/widget", count: 1 }],
+      environments: [{ count: 1 }],
+      states: [{ state: "COMPLETED" as const, count: 1 }],
+      truncated: false,
+    },
+    observedAt: "2026-09-06T10:00:01.000Z",
+  };
+  const poll = {
+    kind: "poll" as const,
+    pageToken: "A".repeat(24),
+    rows: [
+      { status: "current" as const, execution },
+      { status: "outside_query" as const, execution: { ...execution, attempt: 3 } },
+      { status: "missing" as const, jobId: "job-2", attempt: 1 },
+    ],
+    newResults: true,
+    observedAt: "2026-09-06T10:00:02.000Z",
+  };
+  const requests: unknown[] = [];
   const dashboard = handler({
     sessions: {
-      list: () => [
-        {
-          ...execution,
-          claimToken: "private",
-          stdout: "secret",
-          detail_json: "private",
-          result: { ...execution.result, body: "private" },
-        },
-      ],
+      history: (request) => {
+        requests.push(request);
+        if (request.kind === "poll")
+          return {
+            ...poll,
+            secret: "private",
+            rows: [
+              { status: "current", execution: leaky, secret: "private" },
+              { status: "outside_query", execution: { ...leaky, attempt: 3 } },
+              { status: "missing", jobId: "job-2", attempt: 1, execution: leaky },
+            ],
+          } as never;
+        return {
+          ...page,
+          highWater: 99,
+          query: { ...query, sql: "private" },
+          range: { ...page.range, highWater: 99 },
+          rows: [leaky],
+          choices: {
+            ...page.choices,
+            repositories: [{ ...page.choices.repositories[0]!, owner: "private" }],
+            environments: [{ count: 1, environmentLabel: undefined, secret: "private" }],
+          },
+        } as never;
+      },
     },
   });
-  const response = await dashboard(
+  const read = (search: string) =>
+    dashboard(new Request(`http://localhost/dashboard/api/sessions${search}`, { headers: { authorization: auth } }));
+  const fresh = await read("");
+  expect(fresh.status).toBe(200);
+  expect(await fresh.json()).toEqual(page);
+  const polled = await read(`?pageToken=${"A".repeat(24)}`);
+  expect(polled.status).toBe(200);
+  expect(await polled.json()).toEqual(poll);
+  expect(requests).toEqual([
+    { kind: "fresh", query },
+    { kind: "poll", pageToken: "A".repeat(24) },
+  ]);
+});
+
+test("dashboard history API parses each request mode and rejects unknown, mixed and invalid parameters", async () => {
+  const requests: unknown[] = [];
+  const dashboard = handler({
+    sessions: {
+      history: (request) => {
+        requests.push(request);
+        throw new Error("captured");
+      },
+    },
+  });
+  const read = (search: string, headers: Record<string, string> = { authorization: auth }) =>
+    dashboard(new Request(`http://localhost/dashboard/api/sessions${search}`, { headers }));
+  const token = "Ab0_-".padEnd(24, "x");
+  for (const search of [
+    "?period=1mo&pageSize=200&order=oldest&repositoryId=repo-b&repositoryId=repo-a&state=BLOCKED&environmentId=env-1",
+    "?unknownEnvironment=true",
+    `?pageToken=${token}`,
+    `?pageToken=${token}&direction=previous`,
+  ])
+    await expect(read(search)).rejects.toThrow("captured");
+  expect(requests).toMatchObject([
+    {
+      kind: "fresh",
+      query: {
+        period: "1mo",
+        pageSize: 200,
+        order: "oldest",
+        repositoryIds: ["repo-a", "repo-b"],
+        states: ["BLOCKED"],
+        environmentIds: ["env-1"],
+        unknownEnvironment: false,
+      },
+    },
+    { kind: "fresh", query: { environmentIds: [], unknownEnvironment: true } },
+    { kind: "poll", pageToken: token },
+    { kind: "navigate", pageToken: token, direction: "previous" },
+  ]);
+  requests.length = 0;
+  for (const search of [
+    "?limit=10",
+    "?period=2d",
+    "?period=1d&period=7d",
+    "?pageSize=25",
+    "?pageSize=050",
+    "?order=random",
+    "?state=RUNNING&state=FAILED",
+    "?state=QUEUED",
+    "?environmentId=env-1&unknownEnvironment=true",
+    "?environmentId=unknown",
+    "?unknownEnvironment=false",
+    "?repositoryId=bad%20id",
+    `?pageToken=${token}&period=1d`,
+    `?pageToken=${token}&direction=sideways`,
+    `?direction=next`,
+    "?pageToken=short",
+    `?pageToken=${token}&pageToken=${token}`,
+  ]) {
+    const response = await read(search);
+    expect({ search, status: response.status }).toEqual({ search, status: 400 });
+    expect(await response.json()).toMatchObject({ code: "invalid_request" });
+  }
+  expect(requests).toEqual([]);
+  expect((await read("", {})).status).toBe(401);
+  const crossOrigin = await read("", { authorization: auth, origin: "https://evil.example" });
+  expect(crossOrigin.status).toBe(403);
+  const post = await dashboard(
+    new Request("http://localhost/dashboard/api/sessions", {
+      method: "POST",
+      headers: { authorization: auth, "content-type": "application/json" },
+      body: "{}",
+    }),
+  );
+  expect(post.status).toBe(405);
+  expect(post.headers.get("allow")).toBe("GET");
+  expect(requests).toEqual([]);
+  const unavailable = await handler()(
     new Request("http://localhost/dashboard/api/sessions", { headers: { authorization: auth } }),
   );
-  expect(response.status).toBe(200);
-  expect(await response.json()).toEqual([execution]);
+  expect(unavailable.status).toBe(503);
+  expect(await unavailable.json()).toEqual({ error: "session_adapter_unavailable" });
+});
+
+test("dashboard history API pages the preview window and reports expired and changed pages as conflicts", async () => {
+  const preview = createDashboardPreview();
+  const read = async (search: string) => {
+    const response = await preview.handler(
+      new Request(`http://localhost/dashboard/api/sessions${search}`, { headers: { authorization: preview.auth } }),
+    );
+    return { status: response.status, body: (await response.json()) as Record<string, unknown> & { rows: (typeof preview.state.sessions)[number][] } };
+  };
+  const key = (row: { jobId: string; attempt: number }) => `${row.jobId}#${row.attempt}`;
+  const first = await read("");
+  expect(first.status).toBe(200);
+  expect(first.body).toMatchObject({ kind: "page", total: 82, offset: 0, hasPrevious: false, hasNext: true });
+  expect(first.body.rows).toHaveLength(50);
+  const second = await read(`?pageToken=${first.body.pageToken}&direction=next`);
+  expect(second.body).toMatchObject({ kind: "page", total: 82, offset: 50, hasPrevious: true, hasNext: false });
+  expect(second.body.rows).toHaveLength(32);
+  const all = [...first.body.rows, ...second.body.rows].map(key);
+  expect(new Set(all).size).toBe(82);
+  const back = await read(`?pageToken=${second.body.pageToken}&direction=previous`);
+  expect(back.body.rows.map(key)).toEqual(first.body.rows.map(key));
+  expect((await read(`?pageToken=${second.body.pageToken}&direction=next`)).status).toBe(400);
+
+  const oldest = await read("?order=oldest&state=FAILED&repositoryId=repo-1&repositoryId=repo-3");
+  const oldestRows = oldest.body.rows as { repositoryId: string; state: string; startedAt: string }[];
+  expect(oldestRows.length).toBeGreaterThan(0);
+  expect(oldestRows.every((row) => row.state === "FAILED" && ["repo-1", "repo-3"].includes(row.repositoryId))).toBe(true);
+  expect(oldestRows.map((row) => row.startedAt)).toEqual(oldestRows.map((row) => row.startedAt).sort());
+  const unknown = await read("?unknownEnvironment=true");
+  expect((unknown.body.rows as { environmentId?: string }[]).every((row) => row.environmentId === undefined)).toBe(true);
+
+  preview.state.sessions[0] = { ...preview.state.sessions[0]!, state: "CANCELLED", cancellable: false };
+  const polled = await read(`?pageToken=${first.body.pageToken}`);
+  expect(polled.status).toBe(200);
+  expect(polled.body).toMatchObject({ kind: "poll", newResults: false });
+  expect(polled.body.rows).toHaveLength(50);
+  expect(polled.body.rows[0]).toMatchObject({ status: "current", execution: { state: "CANCELLED" } });
+  preview.state.sessions.unshift({ ...preview.state.sessions[0]!, jobId: "job-history-new", startedAt: new Date().toISOString() });
+  expect((await read(`?pageToken=${first.body.pageToken}`)).body).toMatchObject({ newResults: true });
+
+  const running = await read("?state=RUNNING");
+  const stopped = running.body.rows[0] as { jobId: string; attempt: number };
+  const index = preview.state.sessions.findIndex((row) => key(row) === key(stopped));
+  preview.state.sessions[index] = { ...preview.state.sessions[index]!, state: "CANCELLED", cancellable: false };
+  expect((await read(`?pageToken=${running.body.pageToken}`)).body.rows[0]).toMatchObject({ status: "outside_query" });
+  preview.state.sessions.splice(index, 1);
+  expect((await read(`?pageToken=${running.body.pageToken}`)).body.rows[0]).toMatchObject({
+    status: "missing",
+    jobId: stopped.jobId,
+    attempt: stopped.attempt,
+  });
+  const changed = await read(`?pageToken=${first.body.pageToken}&direction=next`);
+  expect(changed.status).toBe(409);
+  expect(changed.body).toMatchObject({ code: "results_changed" });
+  const expired = await read(`?pageToken=${"Z".repeat(24)}`);
+  expect(expired.status).toBe(409);
+  expect(expired.body).toMatchObject({ error: "history page expired; start a fresh query", code: "page_expired" });
 });
 
 test("dashboard renders the merged-without-fix exception in Inactive", async () => {
@@ -4031,7 +4240,7 @@ test("dashboard gives safe explicit GitHub rate limit feedback", async () => {
 });
 
 test("dashboard removes obsolete controller session cancellation route", async () => {
-  const dashboard = handler({ sessions: { list: () => [] } });
+  const dashboard = handler({ sessions: { history: createDashboardHistoryMock(() => []) } });
   const response = await dashboard(
     new Request("http://localhost/dashboard/api/sessions/bad%20id/cancel", {
       method: "POST",

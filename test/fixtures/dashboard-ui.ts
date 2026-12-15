@@ -9,6 +9,19 @@ import type {
   DashboardComputeEnvironment,
   DashboardComputeEnvironmentList,
 } from "../../src/http/dashboard-environments.js";
+import {
+  DASHBOARD_HISTORY_STATES,
+  type DashboardExecutionKey,
+  DashboardHistoryError,
+  type DashboardHistoryPage,
+  type DashboardHistoryPoll,
+  type DashboardHistoryPollRow,
+  type DashboardHistoryQuery,
+  type DashboardHistoryRange,
+  type DashboardHistoryRequest,
+  dashboardHistoryCutoff,
+  dashboardHistoryQuery,
+} from "../../src/storage/dashboard-history.js";
 import type {
   DashboardCard,
   DashboardReviewExecution,
@@ -390,6 +403,172 @@ function sessions(): DashboardReviewExecution[] {
   });
 }
 
+interface MockHistoryWindow {
+  readonly query: DashboardHistoryQuery;
+  readonly range: DashboardHistoryRange;
+  /** Every match of the fresh query, in display order. */
+  readonly keys: readonly DashboardExecutionKey[];
+  /** Every attempt that existed at the fresh query: the insertion high-water mark. */
+  readonly existing: ReadonlySet<string>;
+  readonly choices: DashboardHistoryPage["choices"];
+}
+
+interface MockHistoryHandle {
+  readonly window: MockHistoryWindow;
+  readonly offset: number;
+}
+
+const executionKey = (key: DashboardExecutionKey): string => JSON.stringify([key.jobId, key.attempt]);
+
+function historyMatches(query: DashboardHistoryQuery, execution: DashboardReviewExecution): boolean {
+  const environmentFiltered = query.environmentIds.length > 0 || query.unknownEnvironment;
+  return (
+    (query.repositoryIds.length === 0 || query.repositoryIds.includes(execution.repositoryId)) &&
+    (query.states.length === 0 || query.states.includes(execution.state)) &&
+    (!environmentFiltered ||
+      (execution.environmentId === undefined
+        ? query.unknownEnvironment
+        : query.environmentIds.includes(execution.environmentId)))
+  );
+}
+
+function inHistoryRange(range: DashboardHistoryRange, execution: DashboardReviewExecution): boolean {
+  const started = Date.parse(execution.startedAt);
+  return Number.isFinite(started) && started >= Date.parse(range.cutoff) && started <= Date.parse(range.anchor);
+}
+
+function historyChoices(rows: readonly DashboardReviewExecution[]): DashboardHistoryPage["choices"] {
+  const count = <T>(values: readonly T[]): Map<T, number> =>
+    values.reduce((counts, value) => counts.set(value, (counts.get(value) ?? 0) + 1), new Map<T, number>());
+  const repositories = count(rows.map((row) => row.repositoryId));
+  const environments = count(rows.map((row) => row.environmentId));
+  const states = count(rows.map((row) => row.state));
+  return {
+    repositories: [...repositories].sort(([a], [b]) => a.localeCompare(b)).map(([repositoryId, total]) => {
+      const repositoryLabel = rows.find((row) => row.repositoryId === repositoryId)?.repositoryLabel;
+      return { repositoryId, ...(repositoryLabel === undefined ? {} : { repositoryLabel }), count: total };
+    }),
+    environments: [...environments]
+      .sort(([a], [b]) => (a === b ? 0 : a === undefined ? 1 : b === undefined ? -1 : a.localeCompare(b)))
+      .map(([environmentId, total]) => {
+        if (environmentId === undefined) return { count: total };
+        const environmentLabel = rows.find((row) => row.environmentId === environmentId)?.environmentLabel;
+        return { environmentId, ...(environmentLabel === undefined ? {} : { environmentLabel }), count: total };
+      }),
+    states: DASHBOARD_HISTORY_STATES.flatMap((state) => {
+      const total = states.get(state);
+      return total === undefined ? [] : [{ state, count: total }];
+    }),
+    truncated: false,
+  };
+}
+
+/**
+ * In-memory Reviews history over a mutable row array, for fixtures only. It keeps
+ * the HTTP contract of `DashboardExecutionHistory` (query normalization, period
+ * cutoff, fixed windows, opaque page tokens, poll statuses and typed errors) with
+ * array filters in place of SQL. Navigation refuses when the window's matching
+ * membership changed; attempts added later surface only as poll `newResults`.
+ */
+export function createDashboardHistoryMock(
+  rows: () => readonly DashboardReviewExecution[],
+): (request: DashboardHistoryRequest) => DashboardHistoryPage | DashboardHistoryPoll {
+  const handles = new Map<string, MockHistoryHandle>();
+  let issued = 0;
+  const changed = (): never => {
+    throw new DashboardHistoryError("results_changed", "history results changed; start a fresh query");
+  };
+  const current = (): Map<string, DashboardReviewExecution> =>
+    new Map(rows().map((row) => [executionKey(row), row]));
+  const matches = (
+    query: DashboardHistoryQuery,
+    range: DashboardHistoryRange,
+    existing: ReadonlySet<string> | undefined,
+  ): DashboardReviewExecution[] => {
+    const direction = query.order === "newest" ? -1 : 1;
+    return rows()
+      .filter(
+        (row) =>
+          (existing === undefined || existing.has(executionKey(row))) &&
+          inHistoryRange(range, row) &&
+          historyMatches(query, row),
+      )
+      .sort(
+        (a, b) =>
+          direction * (Date.parse(a.startedAt) - Date.parse(b.startedAt)) ||
+          (a.jobId < b.jobId ? -1 : a.jobId > b.jobId ? 1 : 0) ||
+          a.attempt - b.attempt,
+      );
+  };
+  const page = (handle: MockHistoryHandle): DashboardHistoryPage => {
+    const { window, offset } = handle;
+    const executions = current();
+    const pageRows = window.keys
+      .slice(offset, offset + window.query.pageSize)
+      .map((key) => executions.get(executionKey(key)) ?? changed());
+    issued += 1;
+    const pageToken = `mock${String(issued).padStart(20, "0")}`;
+    handles.set(pageToken, handle);
+    return {
+      kind: "page",
+      pageToken,
+      query: window.query,
+      range: window.range,
+      total: window.keys.length,
+      offset,
+      rows: pageRows,
+      hasPrevious: offset > 0,
+      hasNext: offset + pageRows.length < window.keys.length,
+      choices: window.choices,
+      observedAt: new Date().toISOString(),
+    };
+  };
+  const handle = (pageToken: string): MockHistoryHandle =>
+    handles.get(pageToken) ??
+    (() => {
+      throw new DashboardHistoryError("page_expired", "history page expired; start a fresh query");
+    })();
+  return (request) => {
+    if (request.kind === "fresh") {
+      const query = dashboardHistoryQuery(request.query);
+      const anchor = new Date();
+      const range = {
+        period: query.period,
+        cutoff: dashboardHistoryCutoff(query.period, anchor).toISOString(),
+        anchor: anchor.toISOString(),
+      };
+      const keys = matches(query, range, undefined).map((row) => ({ jobId: row.jobId, attempt: row.attempt }));
+      const existing = new Set(rows().map(executionKey));
+      const choices = historyChoices(rows().filter((row) => inHistoryRange(range, row)));
+      return page({ window: { query, range, keys, existing, choices }, offset: 0 });
+    }
+    const { window, offset } = handle(request.pageToken);
+    if (request.kind === "navigate") {
+      const next = request.direction === "next" ? offset + window.query.pageSize : offset - window.query.pageSize;
+      if (next < 0 || next >= window.keys.length)
+        throw new DashboardHistoryError("invalid_request", `no ${request.direction} history page`);
+      const membership = matches(window.query, window.range, window.existing).map(executionKey);
+      const expected = new Set(window.keys.map(executionKey));
+      if (membership.length !== expected.size || membership.some((key) => !expected.has(key))) changed();
+      return page({ window, offset: next });
+    }
+    const executions = current();
+    const pageRows = window.keys.slice(offset, offset + window.query.pageSize).map((key): DashboardHistoryPollRow => {
+      const execution = executions.get(executionKey(key));
+      if (execution === undefined) return { status: "missing", jobId: key.jobId, attempt: key.attempt };
+      return { status: historyMatches(window.query, execution) ? "current" : "outside_query", execution };
+    });
+    const cutoff = Date.parse(window.range.cutoff);
+    const newResults = rows().some(
+      (row) =>
+        !window.existing.has(executionKey(row)) &&
+        Date.parse(row.startedAt) >= cutoff &&
+        historyMatches(window.query, row),
+    );
+    return { kind: "poll", pageToken: request.pageToken, rows: pageRows, newResults, observedAt: new Date().toISOString() };
+  };
+}
+
 export interface DashboardPreview {
   readonly handler: DashboardHandler;
   readonly auth: string;
@@ -694,7 +873,7 @@ export function createDashboardPreview(): DashboardPreview {
       });
       return { status: "updated", environment };
     },
-    sessions: { list: () => state.sessions },
+    sessions: { history: createDashboardHistoryMock(() => state.sessions) },
   };
   return {
     handler: createDashboardHandler({

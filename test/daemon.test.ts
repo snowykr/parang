@@ -3764,11 +3764,17 @@ test("composed dashboard execution list uses actual runs and stops through job c
     if (sessions === undefined) throw new Error("dashboard session controls are missing");
 
     expect("cancel" in sessions).toBeFalse();
-    expect(await sessions.list()).toEqual(repositories.dashboardReviewExecutions());
-    expect(await sessions.list()).toMatchObject([
+    const executions = async () => {
+      const page = await sessions.history({kind: "fresh", query: {}});
+      if (page.kind !== "page") throw new Error("expected a fresh history page");
+      return page.rows;
+    };
+    const running = await executions();
+    expect(running).toEqual(repositories.dashboardReviewExecutions());
+    expect(running).toMatchObject([
       { jobId: claimed.id, attempt: 1, state: "RUNNING", cancellable: true },
     ]);
-    expect(JSON.stringify(await sessions.list())).not.toContain(claimed.claimToken);
+    expect(JSON.stringify(running)).not.toContain(claimed.claimToken);
     expect(deferClaimedReview(repositories, claimed)).toBeTrue();
     const retried = repositories.claimNextReviewJob();
     if (!retried?.claimToken) throw new Error("expected retried dashboard execution");
@@ -3782,7 +3788,7 @@ test("composed dashboard execution list uses actual runs and stops through job c
         .query("SELECT state, outcome_code FROM review_runs WHERE job_id = ? ORDER BY attempt DESC LIMIT 1")
         .get(claimed.id),
     ).toEqual({ state: "CANCELLED", outcome_code: "cancelled_by_dashboard" });
-    const stoppedExecutions = await sessions.list();
+    const stoppedExecutions = await executions();
     expect(stoppedExecutions.find((row) => row.attempt === 2)).toMatchObject({
       jobId: claimed.id,
       state: "CANCELLED",
