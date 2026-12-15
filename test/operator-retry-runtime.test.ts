@@ -37,6 +37,7 @@ import { Repositories } from "../src/storage/repositories.js";
 import { type CiObservation, processCiObservation } from "../src/workers/ci-gate.js";
 import { runOneReview } from "../src/workers/scheduler.js";
 import { markLocalReady, setLocalLaneLimit } from "./fixtures/compute-environment.js";
+import { isPullRequestSourceRead, pullRequestSourceResponse } from "./fixtures/review-source.js";
 
 let workspaceRoot: string;
 beforeAll(async () => {
@@ -346,6 +347,8 @@ async function makeWorld(
     ],
     getPullRequestCommitShas: async () => [live.headSha],
     run: async (args: readonly string[], stdin?: string | Uint8Array) => {
+      if (isPullRequestSourceRead(args))
+        return pullRequestSourceResponse(args, { headRefOid: live.headSha, baseRefOid: BASE });
       if (!args.includes("POST"))
         return {
           exitCode: 0,
@@ -468,8 +471,9 @@ async function makeWorld(
           }),
         ).toBeTrue();
         if (input.executionTimeoutMs === undefined) throw new Error("Expected the remote execution budget");
-        input.onPreparationDispatched?.(Date.now() + input.executionTimeoutMs);
+        input.onPreparationDispatched?.(15 * 60_000);
         expect(store.transitionReservation(attemptId, "DISPATCHING", "RUNNING")).toBeTrue();
+        input.onExecutionAdmitted?.(input.executionTimeoutMs);
         counts.launches += 1;
         sessionSignals.push(input.signal);
         await remote.analyze?.(input);
@@ -501,8 +505,6 @@ async function makeWorld(
       reject: async () => {
         throw new Error("Remote fixture result was unexpectedly rejected");
       },
-      // The fixture creates no controller Git subprocesses.
-      waitForAttemptPreparation: async () => {},
     };
   }
   const pin = options.loginPin === undefined ? {} : { PARANG_GITHUB_USER_LOGIN: options.loginPin };
@@ -4616,10 +4618,11 @@ for (const settlement of ["deadline", "cancellation"] as const)
       try {
         await Promise.race([entered.promise, pending]);
         expect(clock.timers).toHaveLength(2);
-        expect(clock.timers[1]?.delay).toBe(intervalMs);
-        // Wake the delay, then settle the review before the polling continuation runs.
-        clock.timers[1]!.expire();
-        if (settlement === "deadline") clock.timers[0]!.expire();
+        expect(clock.timers[0]?.delay).toBe(intervalMs);
+        expect(clock.timers[1]?.delay).toBeGreaterThan(timeoutMs - 100);
+        // Closure monitoring begins at dispatch, before execution admission.
+        clock.timers[0]!.expire();
+        if (settlement === "deadline") clock.timers[1]!.expire();
         else w.worker.abortReviewJob?.(latestClaim(w, jobId), "cancelled by fixture");
         expect(await pending).toEqual({ ran: true });
         expect(w.sessionSignals[0]?.aborted).toBeTrue();

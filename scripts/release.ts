@@ -1,264 +1,171 @@
 #!/usr/bin/env bun
-// Local release driver. It works on the git repository that contains the current
+// Release driver. It works on the git repository that contains the current
 // directory, never on the tree the script itself lives in.
 //
-//   bun scripts/release.ts prepare <X.Y.Z> [--allow-empty]
-//   bun scripts/release.ts publish [--dry-run]
+//   bun scripts/release.ts prepare <X.Y.Z> [--scope <file>] [--notes <file>] [--dry-run]
+//   bun scripts/release.ts promote <X.Y.Z> [--dry-run]
+//   bun scripts/release.ts publish <X.Y.Z> [--dry-run]
+//   bun scripts/release.ts publish-release <X.Y.Z> [--dry-run]   (the Release workflow)
+//   bun scripts/release.ts issues <X.Y.Z> [--dry-run]            (the Release issues workflow)
+//   bun scripts/release.ts backmerge <X.Y.Z> [--apply <commit>] [--dry-run]
+//   bun scripts/release.ts watch <X.Y.Z> [--json] [--wait <minutes>] [--interval <seconds>]
+//   bun scripts/release.ts resume <X.Y.Z> [--dry-run]
+//   bun scripts/release.ts rehearse <X.Y.Z> --scope <file> [--notes <file>]
 //
 // Exit codes: 0 done, 1 refused (nothing changed), 2 usage, 3 failed partway
-// (the message says what was done and how to finish).
+// (the message says what was done and how to finish), 4 git or GitHub unreadable.
 
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { backmerge } from "./release/backmerge.js";
+import { PartialFailure, Refusal, Unavailable, UsageError } from "./release/errors.js";
+import { reconcileIssues } from "./release/issues.js";
+import { semverPattern } from "./release/manifest.js";
+import { prepare, promote } from "./release/promotion.js";
+import { publish, publishRelease } from "./release/publication.js";
+import { rehearse } from "./release/rehearsal.js";
+import { resume, watch } from "./release/watch.js";
 
 const usage = `Usage:
-  bun scripts/release.ts prepare <X.Y.Z> [--allow-empty]
-      On a branch from develop: set package.json's version to X.Y.Z and move the
-      CHANGELOG's [Unreleased] section into [X.Y.Z] - <today>. Commits nothing.
-  bun scripts/release.ts publish [--dry-run]
-      On main after the promotion: tag main's HEAD vX.Y.Z (package.json's version),
-      push the tag and create the GitHub release from that version's CHANGELOG section.
-      --dry-run checks everything and prints what it would do.
+  bun scripts/release.ts prepare <X.Y.Z> [--scope <file>] [--notes <file>] [--dry-run]
+      Make the release candidate: one commit on origin/main with the tree of origin/develop,
+      the new version, its CHANGELOG section and the manifest releases/X.Y.Z.json. It becomes
+      the local branch release/X.Y.Z; nothing is pushed. Without --scope, --dry-run lists what
+      the release contains and prints a scope file to fill in. --notes is the text of the
+      CHANGELOG section; without it develop's [Unreleased] entries are used.
+  bun scripts/release.ts promote <X.Y.Z> [--dry-run]
+      Verify the candidate, push release/X.Y.Z, open its pull request to main, and show its
+      gates and the exact merge command. Run it again to see the gates. It never merges.
+  bun scripts/release.ts publish <X.Y.Z> [--dry-run]
+      After the promotion was merged: check the promotion, its gates and main's own CI again and
+      push the annotated tag vX.Y.Z at that commit of main. The tag starts the Release workflow.
+  bun scripts/release.ts publish-release <X.Y.Z> [--dry-run]
+      What the Release workflow runs: the same checks and the tag, then the GitHub release from
+      the version's CHANGELOG section. Outside the workflow only --dry-run works.
+  bun scripts/release.ts issues <X.Y.Z> [--dry-run]
+      What the Release issues workflow runs: comment on the issues the release resolves once it is
+      on main, and comment again and close them once its GitHub release is public. Outside the
+      workflow only --dry-run works; it prints every target and the exact text.
+  bun scripts/release.ts backmerge <X.Y.Z> [--apply <commit>] [--dry-run]
+      After publication: make or update the branch backmerge/X.Y.Z, a merge of the released commit
+      into the current develop that changes only the release metadata, and open a pull request for
+      its review and CI. --apply moves develop to exactly that commit; nothing else does.
+  bun scripts/release.ts watch <X.Y.Z> [--json] [--wait <minutes>] [--interval <seconds>]
+      Show where the release stands, from the candidate to develop, with links and the first
+      unfinished step. Reads only. --wait looks again while there is nothing to do but wait.
+  bun scripts/release.ts resume <X.Y.Z> [--dry-run]
+      Do the first unfinished step if it needs no decision: open a missing promotion pull
+      request, start the Release or the Release issues workflow, or prepare the backmerge. It
+      never prepares a candidate, merges, pushes a tag or moves develop.
+  bun scripts/release.ts rehearse <X.Y.Z> --scope <file> [--notes <file>]
+      Run the whole release against disposable git remotes and a stand-in for GitHub, filled
+      from the real develop, pull requests and issues. The real ones are only read.
 
-Exit codes: 0 done, 1 refused (nothing changed), 2 usage, 3 failed partway.
+--dry-run checks everything, prints what would happen and writes nothing.
+
+Exit codes: 0 done, 1 refused (nothing changed), 2 usage, 3 failed partway,
+4 git or GitHub could not be read. For watch and resume: 0 everything is finished, 1 a step failed
+or contradicts the record, 4 unreadable, 5 the next step needs you or resume, 6 waiting.
 `;
 
-class Refusal extends Error {}
-class UsageError extends Error {}
-class PartialFailure extends Error {}
-
-const semverPattern = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
-
-function run(command: readonly string[], cwd: string): { code: number; stdout: string; stderr: string } {
-  const result = Bun.spawnSync([...command], { cwd, stdout: "pipe", stderr: "pipe" });
-  return { code: result.exitCode, stdout: result.stdout.toString(), stderr: result.stderr.toString() };
+function takeOption(args: string[], name: string): string | undefined {
+  const at = args.indexOf(name);
+  if (at === -1) return undefined;
+  const [, value] = args.splice(at, 2);
+  if (value === undefined || value.startsWith("--")) throw new UsageError(`${name} needs a value`);
+  return value;
 }
 
-function git(root: string, ...args: string[]): string {
-  const result = run(["git", ...args], root);
-  if (result.code !== 0)
-    throw new Refusal(`git ${args.join(" ")} failed: ${result.stderr.trim() || result.stdout.trim()}`);
-  return result.stdout.trim();
+function takeFlag(args: string[], name: string): boolean {
+  const at = args.indexOf(name);
+  if (at !== -1) args.splice(at, 1);
+  return at !== -1;
 }
 
-function repositoryRoot(): string {
-  const result = run(["git", "rev-parse", "--show-toplevel"], process.cwd());
-  if (result.code !== 0) throw new Refusal("The current directory is not inside a git repository");
-  return result.stdout.trim();
+function takeVersion(command: string, args: readonly string[]): string {
+  if (args.length !== 1 || args[0]!.startsWith("-")) throw new UsageError(`${command} takes exactly one version X.Y.Z`);
+  if (!semverPattern.test(args[0]!)) throw new Refusal(`${args[0]} is not a release version of the form X.Y.Z`);
+  return args[0]!;
 }
 
-function currentBranch(root: string): string | undefined {
-  const result = run(["git", "symbolic-ref", "--quiet", "--short", "HEAD"], root);
-  return result.code === 0 ? result.stdout.trim() : undefined;
+function prepareCommand(input: readonly string[]): void {
+  const args = [...input];
+  const dryRun = takeFlag(args, "--dry-run");
+  const scope = takeOption(args, "--scope");
+  const notes = takeOption(args, "--notes");
+  prepare({ version: takeVersion("prepare", args), dryRun, scope, notes });
 }
 
-function requireCleanTree(root: string): void {
-  const status = git(root, "status", "--porcelain", "--untracked-files=normal");
-  if (status.length > 0) throw new Refusal(`The working tree is not clean:\n${status}`);
+function versionCommand(command: string, action: (options: { version: string; dryRun: boolean }) => unknown) {
+  return (input: readonly string[]): unknown => {
+    const args = [...input];
+    const dryRun = takeFlag(args, "--dry-run");
+    return action({ version: takeVersion(command, args), dryRun });
+  };
 }
 
-function packageVersion(root: string): string {
-  const { version } = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as { version?: unknown };
-  if (typeof version !== "string" || !semverPattern.test(version))
-    throw new Refusal(`package.json version ${JSON.stringify(version)} is not X.Y.Z`);
-  return version;
+function issuesCommand(input: readonly string[]): void {
+  const args = [...input];
+  const dryRun = takeFlag(args, "--dry-run");
+  const commit = takeOption(args, "--merged");
+  if (commit === undefined) reconcileIssues({ target: { version: takeVersion("issues", args) }, dryRun });
+  else if (args.length > 0 || !/^[0-9a-f]{40}$/.test(commit))
+    throw new UsageError("issues takes one version X.Y.Z, or --merged <full commit SHA>");
+  else reconcileIssues({ target: { commit }, dryRun });
 }
 
-function latestVersion(versions: Iterable<string>): string | undefined {
-  let latest: string | undefined;
-  for (const version of versions) {
-    if (!semverPattern.test(version)) continue;
-    if (latest === undefined || Bun.semver.order(version, latest) > 0) latest = version;
-  }
-  return latest;
+function backmergeCommand(input: readonly string[]): void {
+  const args = [...input];
+  const dryRun = takeFlag(args, "--dry-run");
+  const apply = takeOption(args, "--apply");
+  if (apply !== undefined && !/^[0-9a-f]{40}$/.test(apply)) throw new UsageError("--apply takes a full commit SHA");
+  backmerge({ version: takeVersion("backmerge", args), dryRun, apply });
 }
 
-function localTagVersions(root: string): string[] {
-  return git(root, "tag", "--list", "v*")
-    .split("\n")
-    .filter((tag) => tag.length > 0)
-    .map((tag) => tag.slice(1));
+function rehearseCommand(input: readonly string[]): void {
+  const args = [...input];
+  const scope = takeOption(args, "--scope");
+  const notes = takeOption(args, "--notes");
+  if (scope === undefined) throw new UsageError("rehearse needs --scope; prepare --dry-run prints one to fill in");
+  rehearse({ version: takeVersion("rehearse", args), scope, notes });
 }
 
-function remoteTagVersions(root: string): string[] {
-  return git(root, "ls-remote", "--tags", "--refs", "origin", "refs/tags/v*")
-    .split("\n")
-    .map((line) => line.split("\t")[1] ?? "")
-    .filter((ref) => ref.startsWith("refs/tags/v"))
-    .map((ref) => ref.slice("refs/tags/v".length));
+function takeNumber(args: string[], name: string, fallback: number): number {
+  const value = takeOption(args, name);
+  if (value === undefined) return fallback;
+  if (!/^\d+$/.test(value)) throw new UsageError(`${name} takes a whole number`);
+  return Number(value);
 }
 
-function today(): string {
-  const now = new Date();
-  const pad = (value: number) => String(value).padStart(2, "0");
-  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+function watchCommand(input: readonly string[]): number {
+  const args = [...input];
+  const json = takeFlag(args, "--json");
+  const waitSeconds = takeNumber(args, "--wait", 0) * 60;
+  const intervalSeconds = Math.max(1, takeNumber(args, "--interval", 30));
+  return watch({ version: takeVersion("watch", args), json, waitSeconds, intervalSeconds });
 }
 
-interface Section {
-  readonly start: number;
-  readonly end: number;
-  readonly body: string[];
-}
-
-/** The lines of the `## [name]` section, up to the next `## ` heading or a link-reference footer. */
-function findSection(lines: readonly string[], name: string): Section | undefined {
-  const heading = `## [${name}]`;
-  const start = lines.findIndex((line) => line === heading || line.startsWith(`${heading} `));
-  if (start === -1) return undefined;
-  let end = start + 1;
-  while (end < lines.length && !lines[end]!.startsWith("## ") && !/^\[[^\]]+\]: /.test(lines[end]!)) end += 1;
-  return { start, end, body: lines.slice(start + 1, end) };
-}
-
-function trimBlankLines(lines: readonly string[]): string[] {
-  let first = 0;
-  let last = lines.length;
-  while (first < last && lines[first]!.trim() === "") first += 1;
-  while (last > first && lines[last - 1]!.trim() === "") last -= 1;
-  return lines.slice(first, last);
-}
-
-/** Content apart from blank lines and bare `###` group headings. */
-function hasEntries(lines: readonly string[]): boolean {
-  return lines.some((line) => line.trim() !== "" && !/^###\s/.test(line));
-}
-
-function prepare(args: readonly string[]): void {
-  const allowEmpty = args.includes("--allow-empty");
-  const rest = args.filter((arg) => arg !== "--allow-empty");
-  if (rest.length !== 1 || rest[0]!.startsWith("-")) throw new UsageError("prepare takes exactly one version X.Y.Z");
-  const version = rest[0]!;
-  if (!semverPattern.test(version)) throw new Refusal(`${version} is not a release version of the form X.Y.Z`);
-
-  const root = repositoryRoot();
-  requireCleanTree(root);
-  const branch = currentBranch(root);
-  if (branch === undefined) throw new Refusal("HEAD is detached; prepare on a branch from develop");
-  if (branch === "main") throw new Refusal("prepare runs on a branch from develop, not on main");
-
-  const current = packageVersion(root);
-  if (Bun.semver.order(version, current) <= 0)
-    throw new Refusal(`${version} is not newer than package.json's version ${current}`);
-  const latestTag = latestVersion(localTagVersions(root));
-  if (latestTag !== undefined && Bun.semver.order(version, latestTag) <= 0)
-    throw new Refusal(`${version} is not newer than the latest tag v${latestTag}`);
-
-  const changelogPath = join(root, "CHANGELOG.md");
-  const lines = readFileSync(changelogPath, "utf8").split("\n");
-  if (findSection(lines, version) !== undefined) throw new Refusal(`CHANGELOG.md already has a [${version}] section`);
-  const unreleased = findSection(lines, "Unreleased");
-  if (unreleased === undefined) throw new Refusal("CHANGELOG.md has no ## [Unreleased] section");
-  if (!hasEntries(unreleased.body) && !allowEmpty)
-    throw new Refusal("CHANGELOG.md [Unreleased] is empty; add entries or pass --allow-empty");
-
-  const body = trimBlankLines(unreleased.body);
-  const date = today();
-  const released = [
-    ...lines.slice(0, unreleased.start),
-    "## [Unreleased]",
-    "",
-    `## [${version}] - ${date}`,
-    "",
-    ...(body.length > 0 ? [...body, ""] : []),
-    ...lines.slice(unreleased.end),
-  ];
-  writeFileSync(changelogPath, released.join("\n"));
-
-  // Replace only the version value so package.json keeps its formatting.
-  const packagePath = join(root, "package.json");
-  const packageText = readFileSync(packagePath, "utf8");
-  const updated = packageText.replace(/^(\s*"version":\s*")[^"]*(")/m, `$1${version}$2`);
-  if ((JSON.parse(updated) as { version?: unknown }).version !== version)
-    throw new PartialFailure(
-      "Could not set package.json's version; CHANGELOG.md was already changed (git checkout -- CHANGELOG.md)",
-    );
-  writeFileSync(packagePath, updated);
-
-  console.log(`Prepared ${version} (${date}) on ${branch}: package.json and CHANGELOG.md updated.
-
-Next:
-  1. Review the diff and commit it:  git commit -am "Prepare release ${version}"
-  2. Open a pull request to develop and merge it.
-  3. Promote develop to main through the promotion pull request.
-  4. On main, after the promotion: bun scripts/release.ts publish`);
-}
-
-function publish(args: readonly string[]): void {
-  const dryRun = args.includes("--dry-run");
-  const unknown = args.filter((arg) => arg !== "--dry-run");
-  if (unknown.length > 0) throw new UsageError(`publish does not take ${unknown.join(" ")}`);
-
-  const root = repositoryRoot();
-  const branch = currentBranch(root);
-  if (branch !== "main") throw new Refusal(`publish runs on main, not ${branch ?? "a detached HEAD"}`);
-  requireCleanTree(root);
-  git(root, "fetch", "--quiet", "--tags", "origin");
-  const head = git(root, "rev-parse", "HEAD");
-  const remoteHead = run(["git", "rev-parse", "--verify", "--quiet", "refs/remotes/origin/main"], root);
-  if (remoteHead.code !== 0) throw new Refusal("origin/main does not exist");
-  if (remoteHead.stdout.trim() !== head)
-    throw new Refusal(
-      `main (${head.slice(0, 7)}) is not equal to origin/main (${remoteHead.stdout.trim().slice(0, 7)})`,
-    );
-
-  const version = packageVersion(root);
-  const tag = `v${version}`;
-  if (run(["git", "rev-parse", "--verify", "--quiet", `refs/tags/${tag}`], root).code === 0)
-    throw new Refusal(`Tag ${tag} already exists locally`);
-  const remoteTags = remoteTagVersions(root);
-  if (remoteTags.includes(version)) throw new Refusal(`Tag ${tag} already exists on origin`);
-  const latestTag = latestVersion([...localTagVersions(root), ...remoteTags]);
-  if (latestTag !== undefined && Bun.semver.order(version, latestTag) <= 0)
-    throw new Refusal(`package.json's version ${version} is not newer than the latest tag v${latestTag}`);
-
-  const section = findSection(readFileSync(join(root, "CHANGELOG.md"), "utf8").split("\n"), version);
-  if (section === undefined) throw new Refusal(`CHANGELOG.md has no [${version}] section`);
-  const notes = `${trimBlankLines(section.body).join("\n")}\n`;
-
-  const notesFile = join(mkdtempSync(join(tmpdir(), "parang-release-")), `${tag}.md`);
-  writeFileSync(notesFile, notes);
-  const steps = [
-    ["git", "tag", "-a", tag, "-m", `parang ${tag}`, head],
-    ["git", "push", "origin", `refs/tags/${tag}`],
-    ["gh", "release", "create", tag, "--title", `parang ${tag}`, "--notes-file", notesFile, "--verify-tag"],
-  ];
-  const show = (command: readonly string[]) =>
-    command.map((part) => (/^[\w./:=@+-]+$/.test(part) ? part : `'${part.replaceAll("'", "'\\''")}'`)).join(" ");
-
-  if (dryRun) {
-    console.log(`Dry run: all checks passed for ${tag} at ${head.slice(0, 7)}. Would run:`);
-    for (const command of steps) console.log(`  ${show(command)}`);
-    console.log(`\nRelease notes:\n${notes}`);
-    rmSync(dirname(notesFile), { recursive: true, force: true });
-    return;
-  }
-
-  const done: string[] = [];
-  for (const command of steps) {
-    const result = run(command, root);
-    if (result.code !== 0) {
-      const remaining = steps.slice(steps.indexOf(command)).map((step) => `  ${show(step)}`);
-      throw new PartialFailure(
-        `${show(command)} failed: ${result.stderr.trim() || result.stdout.trim()}\n` +
-          `Done so far: ${done.length === 0 ? "nothing" : done.join(", ")}. To finish, fix the cause and run:\n${remaining.join("\n")}`,
-      );
-    }
-    done.push(
-      command[0] === "gh" ? "release created" : command[1] === "tag" ? `tag ${tag} created` : `tag ${tag} pushed`,
-    );
-  }
-  rmSync(dirname(notesFile), { recursive: true, force: true });
-  console.log(`Published ${tag} at ${head.slice(0, 7)}: tag pushed to origin and GitHub release created.`);
-}
+const commands: Record<string, (args: readonly string[]) => unknown> = {
+  prepare: prepareCommand,
+  promote: versionCommand("promote", promote),
+  publish: versionCommand("publish", publish),
+  "publish-release": versionCommand("publish-release", publishRelease),
+  issues: issuesCommand,
+  backmerge: backmergeCommand,
+  watch: watchCommand,
+  resume: versionCommand("resume", resume),
+  rehearse: rehearseCommand,
+};
 
 function main(argv: readonly string[]): number {
   const [command, ...args] = argv;
   try {
-    if (command === "prepare") prepare(args);
-    else if (command === "publish") publish(args);
-    else if (command === "--help" || command === "-h" || command === "help") console.log(usage);
-    else throw new UsageError(command === undefined ? "Missing command" : `Unknown command ${command}`);
+    if (command === "--help" || command === "-h" || command === "help") console.log(usage);
+    else if (command === undefined) throw new UsageError("Missing command");
+    else if (!Object.hasOwn(commands, command)) throw new UsageError(`Unknown command ${command}`);
+    else {
+      // Only watch and resume have more to say than that they are done.
+      const code = commands[command]!(args);
+      return typeof code === "number" ? code : 0;
+    }
     return 0;
   } catch (error) {
     if (error instanceof UsageError) {
@@ -272,6 +179,10 @@ function main(argv: readonly string[]): number {
     if (error instanceof PartialFailure) {
       console.error(`release: failed: ${error.message}`);
       return 3;
+    }
+    if (error instanceof Unavailable) {
+      console.error(`release: unavailable: ${error.message}`);
+      return 4;
     }
     throw error;
   }

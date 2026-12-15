@@ -1,12 +1,11 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { policyReviewConfigId } from "../src/cli/policy-identity.js";
 import type { GhGateway } from "../src/github-user/gh-gateway.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { ComputeSessionManager } from "../src/runtime/compute-session-manager.js";
-import { createComputeSourceBundle, readComputeSourceInventory } from "../src/runtime/compute-source-cache.js";
 import {
   type ComputeSshSession,
   openComputeSshSession,
@@ -28,6 +27,7 @@ import {
   eventually,
   remoteComputeIntegrationFlag,
 } from "./fixtures/remote-compute-sshd.js";
+import { isPullRequestSourceRead, pullRequestSourceResponse } from "./fixtures/review-source.js";
 
 async function git(args: string[], cwd: string): Promise<string> {
   const child = Bun.spawn(["git", "-c", "core.hooksPath=/dev/null", ...args], {
@@ -56,9 +56,11 @@ async function git(args: string[], cwd: string): Promise<string> {
 // Only the fail-closed, explicitly invoked isolated Linux runner registers this
 // suite. Ordinary bun test must not hide an unsupported host behind a skip.
 if (process.env[remoteComputeIntegrationFlag] === "1") {
-  test("real coordinator schedules local+SSH, transfers immutable Git, reconciles dropped SSH, seals once, and releases only the drained lane", async () => {
+  test("real coordinator schedules local+SSH, has the remote host fetch immutable Git, reconciles dropped SSH, seals once, and releases only the drained lane", async () => {
     await assertRemoteComputeSshPrerequisites();
     const root = await mkdtemp("/run/parang-coordinator-integration-");
+    const source = join(root, "source");
+    const pullRequestResponse = join(root, "pull-request.json");
     const database = new ParangDatabase(join(root, "controller.sqlite"));
     // A separate connection observes durable controller state, not an in-memory
     // imitation of the registry or its reservation/receipt transitions.
@@ -72,12 +74,15 @@ if (process.env[remoteComputeIntegrationFlag] === "1") {
       priority: 100,
       connection: { host: "127.0.0.1" },
     });
-    const fixture = await createRemoteComputeSshFixture(remote.id, { coordinator: true });
+    const fixture = await createRemoteComputeSshFixture(remote.id, {
+      coordinator: { repository: source, pullRequestResponse },
+    });
     const journal = new ReviewAgentJournal(join(fixture.runtimeRoot, "attempts.sqlite"));
     const ledger = new Database(join(fixture.runtimeRoot, "fixture-supervisors.sqlite"), { readonly: true });
     const transports: ComputeSshSession[] = [];
     const transportExits: { exitCode: number; stderr: string }[] = [];
     const sent: ReviewAgentMessage[] = [];
+    let sentBytes = 0;
     const dispatched: ReviewJob[] = [];
     let remoteWork: Promise<boolean> | undefined;
     let localWork: Promise<boolean> | undefined;
@@ -134,6 +139,7 @@ if (process.env[remoteComputeIntegrationFlag] === "1") {
           exited: transport.exited,
           close: () => transport.close(),
           write: async (bytes) => {
+            sentBytes += bytes.byteLength;
             for (const message of decoder.push(bytes)) {
               sent.push(message);
               if (message.type === "result_ack") {
@@ -161,15 +167,13 @@ if (process.env[remoteComputeIntegrationFlag] === "1") {
       },
     });
     try {
-      const source = join(root, "source");
       const workspaceRoot = join(root, "workspace");
       await mkdir(source, { mode: 0o700 });
       await mkdir(workspaceRoot, { mode: 0o700 });
       await git(["init", "--quiet"], source);
       await git(["config", "user.name", "Isolated fixture"], source);
       await git(["config", "user.email", "fixture@example.invalid"], source);
-      // An actual nontrivial ancestor blob makes the subsequent warm/cold
-      // comparison measure avoided Git history, not different requested tips.
+      // A nontrivial ancestor blob would be visible in what crosses the SSH connection.
       await writeFile(
         join(source, "history.txt"),
         Array.from(
@@ -184,6 +188,11 @@ if (process.env[remoteComputeIntegrationFlag] === "1") {
       await writeFile(join(source, "value.ts"), "export const value = 2;\n");
       await git(["commit", "--quiet", "-am", "head"], source);
       const headSha = await git(["rev-parse", "HEAD"], source);
+      await writeFile(
+        pullRequestResponse,
+        pullRequestSourceResponse(["api", "repos/fixture/widget/pulls/1"], { headRefOid: headSha, baseRefOid: baseSha })
+          .stdout,
+      );
       const settings = {
         id: "coordinator-integration",
         provider: "github" as const,
@@ -229,6 +238,7 @@ if (process.env[remoteComputeIntegrationFlag] === "1") {
         getPullRequestReviews: async () => [],
         getPullRequestChecks: async () => [],
         run: async (args: readonly string[], stdin?: string) => {
+          if (isPullRequestSourceRead(args)) return pullRequestSourceResponse(args, pullRequest(0));
           if (!args.includes("POST")) throw new Error(`Unexpected fixture GitHub command: ${args.join(" ")}`);
           posts++;
           const payload = JSON.parse(String(stdin));
@@ -347,7 +357,7 @@ if (process.env[remoteComputeIntegrationFlag] === "1") {
       await Promise.race([
         eventually(
           async () => (await fixture.launchCount()) === 1,
-          "real native remote provider launched after verified source ACK",
+          "real native remote provider launched after direct source preparation",
           45_000,
         ),
         remoteWork.then(() => {
@@ -369,8 +379,8 @@ if (process.env[remoteComputeIntegrationFlag] === "1") {
       expect(
         ledger.query("SELECT state FROM controller_worktree_executions_v1 WHERE id=?").get(remoteJob.claimToken!),
       ).toEqual({ state: "OPEN" });
-      expect(sent.filter((message) => message.type === "source_begin")).toHaveLength(1);
-      expect(sent.filter((message) => message.type === "start")).toHaveLength(1);
+      expect(sent.filter((message) => message.type === "direct_prepare")).toHaveLength(1);
+      expect(sent.filter((message) => message.type === "direct_start")).toHaveLength(1);
 
       // Drop only the actual encrypted attachment. No reservation, drain, or
       // receipt is written by this test: the real manager owns reconciliation.
@@ -398,8 +408,8 @@ if (process.env[remoteComputeIntegrationFlag] === "1") {
       );
       expect(journal.get(remoteJob.claimToken!)?.descriptor.agentIncarnation).toBe(remoteJob.environmentIncarnation);
       expect(await fixture.launchCount()).toBe(1);
-      expect(sent.filter((message) => message.type === "source_begin")).toHaveLength(1);
-      expect(sent.filter((message) => message.type === "start")).toHaveLength(1);
+      expect(sent.filter((message) => message.type === "direct_prepare")).toHaveLength(1);
+      expect(sent.filter((message) => message.type === "direct_start")).toHaveLength(1);
       expect(
         sent.some(
           (message) =>
@@ -448,34 +458,13 @@ if (process.env[remoteComputeIntegrationFlag] === "1") {
       });
       expect(observerDatabase.sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
 
-      // Compare the same next-head graph both ways. These are generated bundle
-      // bytes, not SSH wire bytes or a timing/speedup claim; no second review is
-      // published merely to collect a cache-size measurement.
-      const prerequisiteShas = await readComputeSourceInventory({
-        cacheRoot: join(fixture.runtimeRoot, "source-cache"),
-        repositoryId: repository.id,
-      });
-      expect(prerequisiteShas).toContain(headSha);
-      await writeFile(join(source, "value.ts"), "export const value = 3;\n");
-      await git(["commit", "--quiet", "-am", "next head"], source);
-      const nextHead = await git(["rev-parse", "HEAD"], source);
-      const bare = join(root, "comparison.git");
-      await git(["clone", "--bare", "--quiet", source, bare], root);
-      const comparison = { gitDir: bare, headSha: nextHead, baseSha, transferRoot: join(root, "bundle-comparison") };
-      const cold = await createComputeSourceBundle({ ...comparison, transferId: "cold", prerequisiteShas: [] });
-      const warm = await createComputeSourceBundle({ ...comparison, transferId: "warm", prerequisiteShas });
-      const coldBytes = (await stat(cold.bundlePath)).size;
-      const warmBytes = (await stat(warm.bundlePath)).size;
-      expect(warm.prerequisiteShas).toContain(headSha);
-      expect(warmBytes).toBeLessThan(coldBytes);
-      const transferred = sent
-        .filter(
-          (message): message is Extract<ReviewAgentMessage, { type: "source_begin" }> =>
-            message.type === "source_begin",
-        )
-        .reduce((total, message) => total + message.bytes, 0);
+      // The resident read the pull request and fetched once by itself; the controller sent it no Git data.
+      const requests = await fixture.sourceRequests();
+      expect(requests.filter((request) => request === "fetch")).toHaveLength(1);
+      expect(requests[0]).toBe("gh");
+      expect(sentBytes).toBeLessThan(65_536);
       console.info(
-        `coordinator SSH evidence: attachments=${transports.length} providerLaunches=${await fixture.launchCount()} publicationCalls=${posts} initialTransferBundleBytes=${transferred} sameNextHeadColdBundleBytes=${coldBytes} sameNextHeadWarmBundleBytes=${warmBytes}`,
+        `coordinator SSH evidence: attachments=${transports.length} providerLaunches=${await fixture.launchCount()} publicationCalls=${posts} controllerBytesSent=${sentBytes}`,
       );
     } catch (error) {
       throw new Error(

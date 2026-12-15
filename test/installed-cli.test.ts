@@ -260,8 +260,13 @@ test("isolated user-prefix executable supports every command outside the checkou
     const editedRemote = (await json(["env", "update", remote.id, String(remote.revision), "--port", "2222"]))
       .environment;
     expect(editedRemote.connection).toMatchObject({ host: "review-host", user: "reviewer", port: 2222 });
-    expect(await json(["env", "test", remote.id, String(editedRemote.revision)])).toEqual({ status: "requested" });
-    expect(await json(["env", "retry", remote.id, String(editedRemote.revision)])).toEqual({ status: "requested" });
+    // Each request names the probe it created, so a client can match the later result to it.
+    for (const [index, action] of (["test", "retry"] as const).entries())
+      expect(await json(["env", action, remote.id, String(editedRemote.revision)])).toEqual({
+        status: "requested",
+        probeGeneration: index + 1,
+        probeRevision: editedRemote.revision,
+      });
     // A fixture candidate is not a real SSH test: approval must match observed key material exactly.
     const keyType = Buffer.from("ssh-ed25519");
     const keyLength = Buffer.alloc(4);

@@ -19,9 +19,9 @@ import { resolveStartupAuthConfig } from "@gajae-code/coding-agent/session/start
 import { resolveReviewConfigValue, reviewConfigValueResolver } from "./gjc-review-provider-view.js";
 import { DUMPABLE_HARDENING_FAILURE_NOTICE, disableProcessDumpable } from "./process-hardening.js";
 
-// This host process holds the real provider store. Other same-uid processes
-// (including a model-invoked shell in the review sandbox, which shares the host
-// PID namespace) must not read its /proc/<pid>/mem, root, fd or environ.
+// This host process holds the real provider store. Other same-uid host processes
+// must not read its /proc/<pid>/mem, root, fd or environ. The sandbox's user
+// namespace already refuses them to a review.
 if (!disableProcessDumpable()) process.stderr.write(`${DUMPABLE_HARDENING_FAILURE_NOTICE}\n`);
 
 const agentDir = process.env.PARANG_REVIEW_AUTH_AGENT_DIR;

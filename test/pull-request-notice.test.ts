@@ -915,20 +915,20 @@ test("a CI observation that lands during a pass keeps the write it contradicts f
   }
 });
 
-test("a write is reserved only while its reason still holds in committed state", async () => {
-  const changes: readonly [string, (w: ReturnType<typeof world>, number: number, sha: string) => void][] = [
-    ["repository disabled", (w) => w.repositories.upsertRepository({ ...repository, enabled: false })],
-    ["repository removed", (w) => expect(w.repositories.removeRepository(repository.id)).toBe(true)],
-    ["passed CI no longer required", (w) => w.repositories.upsertRepository({ ...repository, requirePassedCi: false })],
-    ["switch off", (w) => w.repositories.upsertRepository({ ...repository, prNotices: false })],
-    [
-      "request removed",
-      (w, number, sha) =>
-        w.repositories.clearReviewRequest(repository.id, number, "Review request is no longer active", sha),
-    ],
-    ["a newer head", (w, number) => w.request(number, head("e"))],
-  ];
-  for (const [label, change] of changes) {
+const committedStateChanges: readonly [string, (w: ReturnType<typeof world>, number: number, sha: string) => void][] = [
+  ["repository disabled", (w) => w.repositories.upsertRepository({ ...repository, enabled: false })],
+  ["repository removed", (w) => expect(w.repositories.removeRepository(repository.id)).toBe(true)],
+  ["passed CI no longer required", (w) => w.repositories.upsertRepository({ ...repository, requirePassedCi: false })],
+  ["switch off", (w) => w.repositories.upsertRepository({ ...repository, prNotices: false })],
+  [
+    "request removed",
+    (w, number, sha) =>
+      w.repositories.clearReviewRequest(repository.id, number, "Review request is no longer active", sha),
+  ],
+  ["a newer head", (w, number) => w.request(number, head("e"))],
+];
+for (const [label, change] of committedStateChanges) {
+  test(`a write is reserved only while its reason still holds in committed state: ${label}`, async () => {
     // The POST: the state changes while the pass waits for the publisher id.
     const posting = world();
     try {
@@ -984,8 +984,8 @@ test("a write is reserved only while its reason still holds in committed state",
         patching.database.close();
       }
     }
-  }
-});
+  });
+}
 
 test("a pass makes at most three writes and leaves the rest for the next pass", async () => {
   const w = world();

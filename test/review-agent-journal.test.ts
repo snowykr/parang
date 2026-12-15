@@ -17,6 +17,7 @@ import {
   reviewAgentResultDigest,
   reviewAttemptDescriptorDigest,
 } from "../src/runtime/review-agent-protocol.js";
+import { REVIEW_SOURCE_FAILURES } from "../src/runtime/review-source-identity.js";
 
 function descriptor(attemptId = "claim-1", environmentId = "ssh-1"): ReviewAttemptDescriptor {
   return {
@@ -81,6 +82,266 @@ function expectCode(operation: () => unknown, code: ReviewAgentJournalError["cod
   expect((caught as ReviewAgentJournalError).code).toBe(code);
 }
 const drain = { waitpidEchild: true, outputEof: true } as const;
+
+function directAttempt(attemptId: string, repositoryNodeId = "R_A", environmentId = "ssh-1"): ReviewAttemptDescriptor {
+  const d = descriptor(attemptId, environmentId);
+  return {
+    ...d,
+    sourceIdentity: {
+      host: "github.example",
+      owner: "acme",
+      name: "widgets",
+      repositoryNodeId,
+      pullRequestNumber: 23,
+      headSha: d.headSha,
+      baseSha: d.baseSha,
+    },
+  };
+}
+
+test("direct permits survive cancellation and reopen, bounded by host and stable repository", () => {
+  const f = fixture();
+  const other = new ReviewAgentJournal(f.path);
+  try {
+    const a = directAttempt("a"),
+      b = directAttempt("b"),
+      c = directAttempt("c");
+    const digest = reviewAttemptDescriptorDigest(a);
+    expectCode(() => f.journal.prepare(a, 0, "worker"), "capacity");
+    f.journal.prepare(a, 1, "worker");
+    other.prepare(b, 1, "worker");
+    expect(f.journal.prepare(a, 1, "worker").replayed).toBeTrue();
+    expectCode(() => other.prepare(c, 1, "worker"), "capacity");
+    f.journal.cancel(a.attemptId, digest);
+    const reopened = new ReviewAgentJournal(f.path);
+    try {
+      expectCode(() => reopened.prepare(c, 1, "worker"), "capacity");
+      reopened.prepare(directAttempt("d", "R_B"), 1, "worker");
+      reopened.prepare(directAttempt("e", "R_B", "ssh-2"), 1, "worker");
+      expectCode(() => reopened.prepare(directAttempt("f", "R_C", "ssh-2"), 1, "worker"), "capacity");
+      expect(reopened.get("f")).toBeNull();
+      f.journal.markDrained(a.attemptId, digest, { notStarted: true });
+      expect(reopened.prepare(c, 1, "worker").replayed).toBeFalse();
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    other.close();
+    f.cleanup();
+  }
+});
+
+test("direct permits promote under the journal lock only when an execution lane is free", () => {
+  const f = fixture();
+  const other = new ReviewAgentJournal(f.path);
+  const a = directAttempt("running"),
+    b = directAttempt("waiting"),
+    c = directAttempt("future");
+  const digest = reviewAttemptDescriptorDigest(a);
+  try {
+    expectCode(() => f.journal.start(a, 1, 1, "worker"), "state");
+    f.journal.prepare(a, 1, "worker");
+    other.prepare(b, 1, "worker");
+    for (const d of [a, b]) f.journal.enterPreparation(d.attemptId, reviewAttemptDescriptorDigest(d), "worker");
+    expectCode(() => other.start(b, 0, 1, "worker"), "capacity");
+    f.journal.start(a, 1, 2, "worker");
+    expect(other.prepare(c, 1, "worker").replayed).toBeFalse();
+    let samples = 0;
+    const start = () =>
+      other.start(
+        b,
+        1,
+        () => {
+          samples++;
+          return 10;
+        },
+        "worker",
+      );
+    expectCode(start, "capacity");
+    expect(samples).toBe(0);
+    expect(other.executionClock(b.attemptId, reviewAttemptDescriptorDigest(b))).toBeNull();
+    expectCode(() => other.start(descriptor("legacy"), 1, 3, "worker"), "capacity");
+    f.journal.cancel(a.attemptId, digest);
+    expectCode(start, "capacity");
+    f.journal.markDrained(a.attemptId, digest, drain);
+    expect(start().replayed).toBeFalse();
+    expect(start().replayed).toBeTrue();
+    expect(samples).toBe(1);
+  } finally {
+    other.close();
+    f.cleanup();
+  }
+});
+
+test("execution clocks record only first admission and survive replay, skew, closure and reopen", () => {
+  const f = fixture();
+  const prepared = descriptor("prepared");
+  const direct = descriptor("direct");
+  const digest = reviewAttemptDescriptorDigest(prepared);
+  const directDigest = reviewAttemptDescriptorDigest(direct);
+  try {
+    f.journal.prepare(prepared, 2, "agent-1", 100);
+    expect(f.journal.executionClock(prepared.attemptId, digest)).toBeNull();
+    expectCode(() => f.journal.executionClock(prepared.attemptId, "0".repeat(64)), "identity_conflict");
+    expectCode(() => f.journal.executionClock("missing", digest), "not_found");
+    expect(f.journal.start(prepared, 2, 200, "agent-1").replayed).toBe(false);
+    expect(f.journal.executionClock(prepared.attemptId, digest)).toEqual({
+      startedAtMs: 200,
+      durationMs: 60_000,
+      deadlineMs: 60_200,
+    });
+    expect(f.journal.start(direct, 2, 300, "agent-1").replayed).toBe(false);
+    expect(f.journal.start(prepared, 2, 1, "agent-1").replayed).toBe(true);
+    f.journal.markDrained(prepared.attemptId, digest, drain);
+    const db = new Database(f.path);
+    try {
+      expect(() => db.exec("UPDATE agent_execution_clocks SET started_at_ms=0")).toThrow();
+      expect(() => db.exec("DELETE FROM agent_execution_clocks")).toThrow();
+    } finally {
+      db.close();
+    }
+    const reopened = new ReviewAgentJournal(f.path);
+    try {
+      expect(reopened.start(prepared, 2, 900_000, "agent-1").replayed).toBe(true);
+      expect(reopened.start(direct, 2, 0, "agent-1").replayed).toBe(true);
+      expect(reopened.executionClock(prepared.attemptId, digest)).toEqual({
+        startedAtMs: 200,
+        durationMs: 60_000,
+        deadlineMs: 60_200,
+      });
+      expect(reopened.executionClock(direct.attemptId, directDigest)).toEqual({
+        startedAtMs: 300,
+        durationMs: 60_000,
+        deadlineMs: 60_300,
+      });
+      for (const changed of [
+        { ...direct, environmentId: "other" },
+        { ...direct, agentIncarnation: "other" },
+        { ...direct, limits: { ...direct.limits, timeoutMs: 1 } },
+      ]) {
+        expectCode(() => reopened.start(changed, 2, 400, "agent-1"), "identity_conflict");
+        expectCode(
+          () => reopened.executionClock(direct.attemptId, reviewAttemptDescriptorDigest(changed)),
+          "identity_conflict",
+        );
+      }
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("admission samples under the write lock only for the first authorized owner", () => {
+  const f = fixture();
+  const d = descriptor();
+  const digest = reviewAttemptDescriptorDigest(d);
+  const other = new Database(f.path);
+  other.exec("PRAGMA busy_timeout=0");
+  let calls = 0;
+  try {
+    f.journal.prepare(d, 1, "agent-1", 100);
+    const sample = () => {
+      calls++;
+      expect(() => other.exec("BEGIN IMMEDIATE")).toThrow();
+      return 200;
+    };
+    expectCode(() => f.journal.start(d, 1, sample, "other"), "state");
+    expect(calls).toBe(0);
+    expect(f.journal.start(d, 1, sample, "agent-1").replayed).toBe(false);
+    expect(calls).toBe(1);
+    expect(
+      f.journal.start(
+        d,
+        1,
+        () => {
+          throw new Error("replay sampled");
+        },
+        "agent-1",
+      ).replayed,
+    ).toBe(true);
+    expect(f.journal.executionClock(d.attemptId, digest)).toEqual({
+      startedAtMs: 200,
+      durationMs: 60_000,
+      deadlineMs: 60_200,
+    });
+  } finally {
+    other.close();
+    f.cleanup();
+  }
+});
+
+test("execution clock insertion failure and invalid deadlines roll back admission", () => {
+  const f = fixture();
+  const prepared = descriptor("prepared");
+  const direct = descriptor("direct");
+  const digest = reviewAttemptDescriptorDigest(prepared);
+  const db = new Database(f.path);
+  try {
+    f.journal.prepare(prepared, 2, "agent-1", 1);
+    db.exec(
+      "CREATE TRIGGER reject_clock BEFORE INSERT ON agent_execution_clocks BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+    );
+    expect(() => f.journal.start(prepared, 2, 2, "agent-1")).toThrow();
+    expect(f.journal.get(prepared.attemptId)?.state).toBe("preparing");
+    expect(f.journal.isPreparationQueued(prepared.attemptId, digest, "agent-1")).toBe(true);
+    expect(f.journal.executionClock(prepared.attemptId, digest)).toBeNull();
+    expect(() => f.journal.start(direct, 2, 2, "agent-1")).toThrow();
+    expect(f.journal.get(direct.attemptId)).toBeNull();
+    db.exec("DROP TRIGGER reject_clock");
+    expect(() => f.journal.start(prepared, 2, Number.MAX_SAFE_INTEGER, "agent-1")).toThrow();
+    expect(f.journal.get(prepared.attemptId)?.state).toBe("preparing");
+    expect(() => f.journal.start(direct, 2, Number.MAX_SAFE_INTEGER, "agent-1")).toThrow();
+    expect(f.journal.get(direct.attemptId)).toBeNull();
+    expect(f.journal.start(prepared, 2, 3, "agent-1").replayed).toBe(false);
+    const closed = descriptor("closed");
+    const closedDigest = reviewAttemptDescriptorDigest(closed);
+    f.journal.prepare(closed, 2, "agent-1", 4);
+    f.journal.markDrained(closed.attemptId, closedDigest, { notStarted: true });
+    expect(f.journal.start(closed, 2, 5, "agent-1").replayed).toBe(true);
+    expect(f.journal.executionClock(closed.attemptId, closedDigest)).toBeNull();
+  } finally {
+    db.close();
+    f.cleanup();
+  }
+});
+
+test("legacy attempts never gain a clock on reopen, recovery or first ambiguous transition", () => {
+  const f = fixture();
+  const prepared = descriptor("legacy-prepared");
+  const running = descriptor("legacy-running");
+  const preparedDigest = reviewAttemptDescriptorDigest(prepared);
+  const runningDigest = reviewAttemptDescriptorDigest(running);
+  try {
+    f.journal.prepare(prepared, 2, "agent-1", 1);
+    f.journal.start(running, 2, 2, "agent-1");
+    const db = new Database(f.path);
+    try {
+      db.exec(
+        "DROP TRIGGER agent_execution_clock_immutable_delete; DELETE FROM agent_execution_clocks; DELETE FROM agent_execution_clock_preparations;",
+      );
+    } finally {
+      db.close();
+    }
+    const reopened = new ReviewAgentJournal(f.path);
+    try {
+      expect(reopened.executionClock(prepared.attemptId, preparedDigest)).toBeNull();
+      expect(reopened.executionClock(running.attemptId, runningDigest)).toBeNull();
+      reopened.reconcile([{ attemptId: running.attemptId, descriptorDigest: runningDigest }]);
+      expect(reopened.executionClock(running.attemptId, runningDigest)).toBeNull();
+      expect(reopened.start(running, 2, 3, "agent-1").replayed).toBe(true);
+      expectCode(() => reopened.start(prepared, 2, 4, "agent-1"), "state");
+      expect(reopened.get(prepared.attemptId)?.state).toBe("preparing");
+      expect(reopened.executionClock(prepared.attemptId, preparedDigest)).toBeNull();
+      expect(reopened.executionClock(running.attemptId, runningDigest)).toBeNull();
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    f.cleanup();
+  }
+});
 
 test("reconcile admission opt-in is explicit and strictly validated", () => {
   expect(() =>
@@ -584,46 +845,65 @@ test("legacy preparing rows do not acquire queued preparation evidence on open o
   }
 });
 
-test("preparation diagnostics retain only the first observation for an exact admitted identity", () => {
+test("a source failure keeps its first observation and explains only a drained attempt without a result", () => {
   const f = fixture();
   const d = descriptor();
   const digest = reviewAttemptDescriptorDigest(d);
-  const failure = { stage: "source_transfer", category: "io_failed" } as const;
+  const entry = () => f.journal.reconcile([{ attemptId: d.attemptId, descriptorDigest: digest }]).attempts[0];
   try {
-    expectCode(() => f.journal.recordPreparationFailure(d.attemptId, digest, failure, 100), "not_found");
+    expectCode(() => f.journal.recordSourceFailure(d.attemptId, digest, "unreadable", 100), "not_found");
     f.journal.prepare(d, 1, "agent-1");
     expectCode(
-      () => f.journal.recordPreparationFailure(d.attemptId, "0".repeat(64), failure, 100),
+      () => f.journal.recordSourceFailure(d.attemptId, "0".repeat(64), "unreadable", 100),
       "identity_conflict",
     );
-    f.journal.recordPreparationFailure(d.attemptId, digest, failure, 101);
-    f.journal.recordPreparationFailure(
-      d.attemptId,
-      digest,
-      { stage: "source_import", category: "operation_failed" },
-      102,
-    );
+    f.journal.recordSourceFailure(d.attemptId, digest, "unreadable", 101);
+    f.journal.recordSourceFailure(d.attemptId, digest, "failed", 102);
     const db = new Database(f.path, { readonly: true });
     try {
-      expect(db.query("SELECT * FROM agent_preparation_failures").all()).toEqual([
-        {
-          attempt_id: d.attemptId,
-          descriptor_digest: digest,
-          stage: failure.stage,
-          category: failure.category,
-          observed_at_ms: 101,
-        },
-      ]);
-      expect(f.journal.reconcile([{ attemptId: d.attemptId, descriptorDigest: digest }]).attempts).toEqual([
-        {
-          attemptId: d.attemptId,
-          descriptorDigest: digest,
-          state: "preparing",
-          resultDigest: null,
-        },
+      expect(db.query("SELECT * FROM agent_source_failures").all()).toEqual([
+        { attempt_id: d.attemptId, descriptor_digest: digest, failure: "unreadable", observed_at_ms: 101 },
       ]);
     } finally {
       db.close();
+    }
+    expect(entry()).toEqual({
+      attemptId: d.attemptId,
+      descriptorDigest: digest,
+      state: "preparing",
+      resultDigest: null,
+    });
+    f.journal.markDrained(d.attemptId, digest, { notStarted: true });
+    expect(entry()).toMatchObject({ state: "drained", sourceFailure: "unreadable" });
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("a journal from before 0.5.5 records every kind of source failure", () => {
+  const f = fixture();
+  try {
+    const db = new Database(f.path, { readwrite: true });
+    db.exec(`DROP TABLE agent_source_failures;
+      CREATE TABLE agent_preparation_failures (
+        attempt_id TEXT PRIMARY KEY REFERENCES agent_attempts(attempt_id),
+        descriptor_digest TEXT NOT NULL, stage TEXT NOT NULL, category TEXT NOT NULL, observed_at_ms INTEGER NOT NULL,
+        CHECK (stage = 'source_import' AND category IN ('operation_failed','cold_retry_exhausted'))
+      ) STRICT;`);
+    db.close();
+    const reopened = new ReviewAgentJournal(f.path);
+    try {
+      for (const failure of REVIEW_SOURCE_FAILURES) {
+        const d = { ...descriptor(), attemptId: `attempt-${failure}`, jobId: `job-${failure}` };
+        const digest = reviewAttemptDescriptorDigest(d);
+        reopened.prepare(d, 4, "agent-1");
+        reopened.recordSourceFailure(d.attemptId, digest, failure);
+        reopened.markDrained(d.attemptId, digest, { notStarted: true });
+        const page = reopened.reconcile([{ attemptId: d.attemptId, descriptorDigest: digest }]);
+        expect(page.attempts[0]).toMatchObject({ sourceFailure: failure });
+      }
+    } finally {
+      reopened.close();
     }
   } finally {
     f.cleanup();
@@ -1082,7 +1362,7 @@ test("reconcile is read-only, exposes unresolved and retained results, and rejec
   try {
     const d = descriptor();
     const message = resultMessage(d);
-    f.journal.start(d, 1);
+    f.journal.start(d, 1, 1000);
     f.journal.markUnresolved(d.attemptId, message.descriptorDigest);
     f.journal.recordResult(message);
     const known = { attemptId: d.attemptId, descriptorDigest: message.descriptorDigest };
@@ -1091,7 +1371,12 @@ test("reconcile is read-only, exposes unresolved and retained results, and rejec
       version: 1,
       type: "reconcile_ack",
       attempts: [
-        { ...known, state: "unresolved", resultDigest: message.resultDigest },
+        {
+          ...known,
+          state: "unresolved",
+          resultDigest: message.resultDigest,
+          executionClock: { startedAtMs: 1000, durationMs: 60000, deadlineMs: 61000 },
+        },
         { ...unknown, state: "unknown", resultDigest: null },
       ],
     });

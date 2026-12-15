@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { canonicalizeJson } from "../contracts/canonical.js";
 import { assertComputeLinuxPath } from "../runtime/compute-wsl.js";
+import { DIRECT_HOST_PREPARATIONS, DIRECT_REPOSITORY_PREPARATIONS } from "../runtime/review-agent-protocol.js";
 import type { ParangDatabase } from "./database.js";
 import { DEFAULT_LEASE_MS, leaseExpiry, now } from "./lease.js";
 
@@ -12,6 +13,11 @@ export function undispatchedRemoteReservationSql(alias: string): string {
     AND ${alias}.attempt_heartbeat_at IS NULL AND ${alias}.attempt_supervisor_sequence IS NULL`;
 }
 
+export interface RemotePreparations {
+  readonly repositoryIds: readonly string[];
+  /** Without a repository, only the host-wide bound applies. */
+  readonly hasRoom: (environmentId: string, repositoryId?: string) => boolean;
+}
 export type AdmissionHoldReason = "local_confirmation" | "operator_pause" | "update";
 interface ReservationTransitionDetails {
   readonly agentId?: string;
@@ -65,6 +71,8 @@ export interface ComputeEnvironmentObservation {
   readonly reconciled: boolean;
   readonly heartbeatAt: string;
   readonly expiresAt: string;
+  /** Resolved SSH target, when known; never inferred from heartbeat. */
+  readonly peerTarget?: string;
   readonly diagnostic?: string;
   readonly effectiveExecutionMode?: "native" | "wsl";
   readonly effectiveWslDistribution?: string;
@@ -91,6 +99,12 @@ export interface ComputeEnvironment {
   readonly diagnostic: string | null;
   readonly effectiveExecutionMode: "native" | "wsl" | null;
   readonly effectiveWslDistribution: string | null;
+  readonly probe?: {
+    readonly generation: number;
+    readonly kind: "test" | "retry";
+    readonly requestedAt: string;
+    readonly state: "pending" | "succeeded" | "failed";
+  };
 }
 export type ComputeReservationState =
   | "RESERVED"
@@ -328,6 +342,7 @@ export class ComputeEnvironmentStore {
           reconciled: number;
           heartbeat_at: string;
           expires_at: string;
+          peer_contact_at: string | null;
           diagnostic: string | null;
           effective_execution_mode: "native" | "wsl" | null;
           effective_wsl_distribution: string | null;
@@ -356,6 +371,7 @@ export class ComputeEnvironmentStore {
       effectiveWslDistribution: observed?.effective_wsl_distribution ?? null,
     };
     const identity = executionConfigurationIdentity(configuration);
+    const transportIdentity = computeEnvironmentConfigurationIdentity(configuration);
     // Revision changes include label/limits/priority edits, which must not
     // drain an unchanged executor. Compare immutable execution identity, not
     // the revision or JSON object insertion order, while counting every slot.
@@ -365,17 +381,34 @@ export class ComputeEnvironmentStore {
        UNION ALL SELECT configuration_json FROM remote_worktree_custody WHERE environment_id=? AND state<>'RECLAIMED'`,
       )
       .all(row.id, row.id)
-      .some(
-        (reservation) =>
-          executionConfigurationIdentity(
-            JSON.parse(reservation.configuration_json) as ComputeEnvironmentConfiguration,
-          ) !== identity,
-      );
+      .some((reservation) => {
+        const retained = JSON.parse(reservation.configuration_json) as ComputeEnvironmentConfiguration;
+        if (computeEnvironmentConfigurationIdentity(retained) !== transportIdentity) return true;
+        // Unknown mode in a non-ready report is not evidence of a mode change.
+        if (!fresh || observed.status !== "ready") return false;
+        return executionConfigurationIdentity(retained) !== identity;
+      });
     const candidate = this.database.sqlite
       .query<{ public_key: string; fingerprint: string }, [string, number]>(
         "SELECT public_key,fingerprint FROM compute_environment_host_key_candidates WHERE environment_id=? AND configuration_revision=?",
       )
       .get(row.id, row.revision);
+    const probe =
+      row.kind === "ssh"
+        ? this.database.sqlite
+            .query<
+              {
+                generation: number;
+                kind: "test" | "retry";
+                requestedAt: string;
+                state: "pending" | "succeeded" | "failed" | null;
+              },
+              [string, number]
+            >(`SELECT generation,kind,requested_at AS requestedAt,
+      CASE WHEN completed_generation<generation THEN 'pending' ELSE outcome END AS state
+      FROM compute_environment_probe_requests WHERE environment_id=? AND configuration_revision=?`)
+            .get(row.id, row.revision)
+        : null;
     const verified =
       !materialConfigurationOccupied &&
       fresh &&
@@ -386,6 +419,7 @@ export class ComputeEnvironmentStore {
       (row.kind === "local" || row.pinned_host_key_json !== null);
     const online = row.enabled === 1 && verified ? row.lane_limit : 0;
     return {
+      ...(probe?.state ? { probe: { ...probe, state: probe.state } } : {}),
       id: row.id,
       label: row.label,
       kind: row.kind,
@@ -404,7 +438,7 @@ export class ComputeEnvironmentStore {
       reserved: counts.reserved,
       unresolved: counts.unresolved,
       status: materialConfigurationOccupied ? "reconciling" : fresh ? observed.status : "offline",
-      lastContact: observed?.heartbeat_at ?? null,
+      lastContact: (row.kind === "local" ? observed?.heartbeat_at : observed?.peer_contact_at) ?? null,
       diagnostic: materialConfigurationOccupied
         ? "Draining executions from the previous configuration"
         : fresh
@@ -482,6 +516,12 @@ export class ComputeEnvironmentStore {
           pinnedHostKey: null,
         });
       if (endpointChanged && this.hasCustody(id)) throw new ComputeEnvironmentBusyError();
+      if (endpointChanged)
+        this.database.sqlite
+          .query(
+            "UPDATE compute_environment_observations SET peer_contact_at=NULL,peer_target=NULL WHERE environment_id=?",
+          )
+          .run(id);
       // Reservations retain the exact old connection/key snapshot for recovery.
       // A new revision cannot receive work until separately reconciled and ready.
       this.database.sqlite
@@ -498,6 +538,12 @@ export class ComputeEnvironmentStore {
           new Date().toISOString(),
           id,
         );
+      if (!endpointChanged && old.kind === "ssh") {
+        this.database.sqlite
+          .query(`UPDATE compute_environment_observations SET configuration_revision=?
+          WHERE environment_id=? AND configuration_revision=? AND coordinator_block=1 AND status='blocked'`)
+          .run(old.revision + 1, id, old.revision);
+      }
       return this.get(id)!;
     });
   }
@@ -589,12 +635,144 @@ export class ComputeEnvironmentStore {
       )
         throw new ComputeEnvironmentValidationError("Approve the host key observed for this configuration");
       this.validateHostKey(candidate);
-      if (this.hasCustody(id) && JSON.stringify(candidate) !== JSON.stringify(this.get(id)!.pinnedHostKey))
-        throw new ComputeEnvironmentBusyError();
+      const keyChanged = JSON.stringify(candidate) !== JSON.stringify(this.get(id)!.pinnedHostKey);
+      if (this.hasCustody(id) && keyChanged) throw new ComputeEnvironmentBusyError();
+      if (keyChanged)
+        this.database.sqlite
+          .query(
+            "UPDATE compute_environment_observations SET peer_contact_at=NULL,peer_target=NULL WHERE environment_id=?",
+          )
+          .run(id);
       this.database.sqlite
         .query("UPDATE compute_environments SET pinned_host_key_json=?,revision=revision+1,updated_at=? WHERE id=?")
         .run(JSON.stringify(candidate), new Date().toISOString(), id);
       return this.get(id)!;
+    });
+  }
+  /** Bind the contact cache to the resolved target before any connection attempt. */
+  bindPeerTarget(id: string, revision: number, target: string): boolean {
+    return (
+      this.database.tryWithoutBusyWait(
+        () =>
+          this.database.sqlite
+            .query(`UPDATE compute_environment_observations SET
+        peer_contact_at=CASE WHEN peer_target IS ? THEN peer_contact_at ELSE NULL END, peer_target=?
+        WHERE environment_id=? AND EXISTS (SELECT 1 FROM compute_environments
+          WHERE id=? AND revision=? AND kind='ssh' AND removed_at IS NULL)`)
+            .run(target, target, id, id, revision).changes === 1,
+      ) ?? false
+    );
+  }
+  /** Best-effort, no-wait cache write; never extends readiness or expiry. */
+  recordPeerContact(id: string, revision: number, target: string, at: string): boolean {
+    if (!Number.isFinite(Date.parse(at))) throw new ComputeEnvironmentValidationError("Invalid peer contact time");
+    return (
+      this.database.tryWithoutBusyWait(
+        () =>
+          this.database.sqlite
+            .query(`UPDATE compute_environment_observations SET peer_contact_at=?
+        WHERE environment_id=? AND peer_target=? AND (peer_contact_at IS NULL OR julianday(peer_contact_at)<=julianday(?))
+        AND EXISTS (SELECT 1 FROM compute_environments WHERE id=? AND revision=? AND kind='ssh'
+          AND pinned_host_key_json IS NOT NULL AND removed_at IS NULL)`)
+            .run(at, id, target, at, id, revision).changes === 1,
+      ) ?? false
+    );
+  }
+  /** A scheduling edit can carry the block between listing and session creation.
+   * Read the current revision and its exact transport in one snapshot. */
+  readAdmissionBlock(id: string, configuration: ComputeEnvironmentConfiguration) {
+    const row = this.database.sqlite
+      .query<
+        { diagnostic: string; heartbeatAt: string; connection_json: string; pinned_host_key_json: string | null },
+        [string]
+      >(`SELECT o.diagnostic, o.heartbeat_at AS heartbeatAt,e.connection_json,e.pinned_host_key_json
+      FROM compute_environment_observations o JOIN compute_environments e ON e.id=o.environment_id
+      WHERE e.id=? AND e.kind='ssh' AND e.removed_at IS NULL AND e.connection_json IS NOT NULL
+        AND o.configuration_revision=e.revision AND o.coordinator_block=1 AND o.status='blocked'
+        AND o.diagnostic IS NOT NULL`)
+      .get(id);
+    if (!row) return null;
+    const current = {
+      connection: JSON.parse(row.connection_json) as SSHConnection,
+      pinnedHostKey: row.pinned_host_key_json === null ? null : (JSON.parse(row.pinned_host_key_json) as PinnedHostKey),
+    };
+    if (computeEnvironmentConfigurationIdentity(current) !== computeEnvironmentConfigurationIdentity(configuration))
+      return null;
+    return { diagnostic: row.diagnostic, heartbeatAt: row.heartbeatAt };
+  }
+  /** Withdraw a carried block without touching a replacement transport or inventing contact. */
+  invalidateAdmissionBlock(id: string, configuration: ComputeEnvironmentConfiguration): boolean {
+    return this.database.transaction(() => {
+      const row = this.row(id);
+      if (row === null || row.kind !== "ssh") return false;
+      const current = {
+        connection: row.connection_json === null ? null : (JSON.parse(row.connection_json) as SSHConnection),
+        pinnedHostKey:
+          row.pinned_host_key_json === null ? null : (JSON.parse(row.pinned_host_key_json) as PinnedHostKey),
+      };
+      if (computeEnvironmentConfigurationIdentity(current) !== computeEnvironmentConfigurationIdentity(configuration))
+        return false;
+      return (
+        this.database.sqlite
+          .query(`UPDATE compute_environment_observations
+        SET status='offline',ready=0,reconciled=0,diagnostic='Compute coordinator stopped',coordinator_block=0
+        WHERE environment_id=? AND configuration_revision=? AND coordinator_block=1`)
+          .run(id, row.revision).changes === 1
+      );
+    });
+  }
+  /** Renew only the coordinator's exact latched block, without claiming peer contact. */
+  renewAdmissionBlock(
+    id: string,
+    revision: number,
+    configuration: ComputeEnvironmentConfiguration,
+    diagnostic: string,
+    expiresAt: string,
+    observedAt: string,
+    peerTarget?: string,
+  ): boolean {
+    return this.database.transaction(() => {
+      const row = this.row(id);
+      if (row === null || row.kind !== "ssh" || row.revision !== revision) return false;
+      const current = {
+        connection: row.connection_json === null ? null : (JSON.parse(row.connection_json) as SSHConnection),
+        pinnedHostKey:
+          row.pinned_host_key_json === null ? null : (JSON.parse(row.pinned_host_key_json) as PinnedHostKey),
+      };
+      if (computeEnvironmentConfigurationIdentity(current) !== computeEnvironmentConfigurationIdentity(configuration))
+        return false;
+      // Preserve the latest actual observation's identity and same-target contact,
+      // even if a retry displaced the display decision while this coordinator was paused.
+      return (
+        this.database.sqlite
+          .query(`INSERT INTO compute_environment_observations
+          (environment_id,configuration_revision,agent_incarnation,status,ready,compatible,reconciled,heartbeat_at,expires_at,diagnostic,coordinator_block,peer_target)
+          VALUES (?,?,'unverified','blocked',0,0,0,?,?,?,1,?)
+          ON CONFLICT(environment_id) DO UPDATE SET configuration_revision=excluded.configuration_revision,
+          status='blocked',ready=0,reconciled=0,diagnostic=excluded.diagnostic,expires_at=excluded.expires_at,coordinator_block=1,
+          peer_contact_at=CASE WHEN excluded.peer_target IS NULL OR excluded.peer_target IS compute_environment_observations.peer_target THEN compute_environment_observations.peer_contact_at ELSE NULL END,
+          peer_target=coalesce(excluded.peer_target,compute_environment_observations.peer_target)`)
+          .run(id, revision, observedAt, expiresAt, diagnostic, peerTarget ?? null).changes === 1
+      );
+    });
+  }
+  /** Publish the observation and its coordinator ownership as one atomic write. */
+  recordAdmissionBlock(
+    id: string,
+    configuration: ComputeEnvironmentConfiguration,
+    observation: ComputeEnvironmentObservation,
+  ): boolean {
+    return this.database.transaction(() => {
+      this.recordObservation(id, observation);
+      return this.renewAdmissionBlock(
+        id,
+        observation.configurationRevision,
+        configuration,
+        observation.diagnostic!,
+        observation.expiresAt,
+        observation.heartbeatAt,
+        observation.peerTarget,
+      );
     });
   }
   recordObservation(id: string, observation: ComputeEnvironmentObservation): boolean {
@@ -622,9 +800,10 @@ export class ComputeEnvironmentStore {
         throw new ComputeEnvironmentValidationError("Observed distribution requires WSL mode");
     }
     const result = this.database.sqlite
-      .query(`INSERT INTO compute_environment_observations(environment_id,configuration_revision,agent_id,agent_incarnation,status,ready,compatible,reconciled,heartbeat_at,expires_at,diagnostic,effective_execution_mode,effective_wsl_distribution)
-      SELECT id,?,?,?,?,?,?,?,?,?,?,?,? FROM compute_environments WHERE id=? AND revision=? AND removed_at IS NULL
-      ON CONFLICT(environment_id) DO UPDATE SET configuration_revision=excluded.configuration_revision,agent_id=excluded.agent_id,agent_incarnation=excluded.agent_incarnation,status=excluded.status,ready=excluded.ready,compatible=excluded.compatible,reconciled=excluded.reconciled,heartbeat_at=excluded.heartbeat_at,expires_at=excluded.expires_at,diagnostic=excluded.diagnostic,effective_execution_mode=excluded.effective_execution_mode,effective_wsl_distribution=excluded.effective_wsl_distribution
+      .query(`INSERT INTO compute_environment_observations(environment_id,configuration_revision,agent_id,agent_incarnation,status,ready,compatible,reconciled,heartbeat_at,expires_at,diagnostic,effective_execution_mode,effective_wsl_distribution,peer_target)
+      SELECT id,?,?,?,?,?,?,?,?,?,?,?,?,? FROM compute_environments WHERE id=? AND revision=? AND removed_at IS NULL
+      ON CONFLICT(environment_id) DO UPDATE SET configuration_revision=excluded.configuration_revision,agent_id=excluded.agent_id,agent_incarnation=excluded.agent_incarnation,status=excluded.status,ready=excluded.ready,compatible=excluded.compatible,reconciled=excluded.reconciled,heartbeat_at=excluded.heartbeat_at,expires_at=excluded.expires_at,diagnostic=excluded.diagnostic,effective_execution_mode=excluded.effective_execution_mode,effective_wsl_distribution=excluded.effective_wsl_distribution,peer_contact_at=CASE WHEN excluded.peer_target IS NULL OR excluded.peer_target IS compute_environment_observations.peer_target THEN compute_environment_observations.peer_contact_at ELSE NULL END,peer_target=coalesce(excluded.peer_target,compute_environment_observations.peer_target)
+      ,coordinator_block=0
       WHERE julianday(excluded.heartbeat_at)>=julianday(compute_environment_observations.heartbeat_at)`)
       .run(
         observation.configurationRevision,
@@ -639,6 +818,7 @@ export class ComputeEnvironmentStore {
         observation.diagnostic ?? null,
         observation.effectiveExecutionMode ?? null,
         observation.effectiveWslDistribution ?? null,
+        observation.peerTarget ?? null,
         id,
         observation.configurationRevision,
       );
@@ -653,7 +833,7 @@ export class ComputeEnvironmentStore {
           { generation: number },
           [string, number, string, string]
         >(`INSERT INTO compute_environment_probe_requests(environment_id,configuration_revision,generation,kind,requested_at) VALUES (?,?,1,?,?)
-        ON CONFLICT(environment_id) DO UPDATE SET generation=generation+1,configuration_revision=excluded.configuration_revision,kind=excluded.kind,requested_at=excluded.requested_at RETURNING generation`)
+        ON CONFLICT(environment_id) DO UPDATE SET generation=generation+1,configuration_revision=excluded.configuration_revision,kind=excluded.kind,requested_at=excluded.requested_at,outcome=NULL RETURNING generation`)
         .get(id, expectedRevision, kind, new Date().toISOString())!.generation;
     });
   }
@@ -666,6 +846,39 @@ export class ComputeEnvironmentStore {
       FROM compute_environment_probe_requests p JOIN compute_environments e ON e.id=p.environment_id AND e.revision=p.configuration_revision AND e.removed_at IS NULL WHERE p.completed_generation<p.generation ORDER BY p.requested_at,p.environment_id`)
       .all();
   }
+  completeAdmissionBlockProbe(
+    id: string,
+    revision: number,
+    generation: number,
+    configuration: ComputeEnvironmentConfiguration,
+    diagnostic: string,
+    expiresAt: string,
+    observedAt: string,
+    candidate?: PinnedHostKey,
+    peerTarget?: string,
+  ): boolean {
+    return this.database.transaction(() => {
+      const request = this.pendingProbes().find(
+        (probe) =>
+          probe.environmentId === id && probe.configurationRevision === revision && probe.generation === generation,
+      );
+      if (
+        !request ||
+        (candidate && configuration.pinnedHostKey !== null) ||
+        !this.renewAdmissionBlock(id, revision, configuration, diagnostic, expiresAt, observedAt, peerTarget)
+      )
+        return false;
+      if (candidate && !this.recordHostKeyCandidate(id, revision, candidate))
+        throw new ComputeEnvironmentRevisionConflictError();
+      return (
+        this.database.sqlite
+          .query(
+            "UPDATE compute_environment_probe_requests SET completed_generation=?,outcome='failed' WHERE environment_id=? AND generation=? AND configuration_revision=?",
+          )
+          .run(generation, id, generation, revision).changes === 1
+      );
+    });
+  }
   completeProbe(id: string, generation: number, observation: ComputeEnvironmentObservation): boolean {
     return this.database.transaction(() => {
       const request = this.pendingProbes().find(
@@ -674,22 +887,61 @@ export class ComputeEnvironmentStore {
           row.generation === generation &&
           row.configurationRevision === observation.configurationRevision,
       );
-      if (request === undefined || !this.recordObservation(id, observation)) return false;
+      if (request === undefined) return false;
+      const heartbeat = Date.parse(observation.heartbeatAt);
+      const expires = Date.parse(observation.expiresAt);
+      const requested = Date.parse(request.requestedAt);
+      const at = Date.now();
+      if (
+        !Number.isFinite(heartbeat) ||
+        !Number.isFinite(expires) ||
+        !Number.isFinite(requested) ||
+        heartbeat < requested ||
+        heartbeat > at ||
+        expires <= at
+      )
+        return false;
+      if (!this.recordObservation(id, observation)) return false;
       this.database.sqlite
         .query(
-          "UPDATE compute_environment_probe_requests SET completed_generation=? WHERE environment_id=? AND generation=?",
+          "UPDATE compute_environment_probe_requests SET completed_generation=?,outcome=? WHERE environment_id=? AND generation=?",
         )
-        .run(generation, id, generation);
+        .run(
+          generation,
+          observation.status === "ready" && observation.ready && observation.compatible && observation.reconciled
+            ? "succeeded"
+            : "failed",
+          id,
+          generation,
+        );
       return true;
     });
   }
-  preparingRepositoryIds(): string[] {
-    return this.database.sqlite
-      .query<{ repository_id: string }, []>(`SELECT DISTINCT job.repository_id FROM review_jobs job
-        JOIN compute_environment_reservations r ON r.job_id=job.id AND r.claim_token=job.claim_token
-        WHERE job.state='RUNNING' AND ${undispatchedRemoteReservationSql("r")}`)
-      .all()
-      .map((row) => row.repository_id);
+  /**
+   * Remote attempts that have not started executing. A host prepares only a
+   * bounded number of sources at once, so assigning more would leave claims
+   * waiting there without a supervisor to renew them.
+   */
+  remotePreparations(): RemotePreparations {
+    const rows = this.database.sqlite
+      .query<{ environment_id: string; repository_id: string; count: number }, []>(`SELECT r.environment_id,
+        job.repository_id,count(*) AS count FROM compute_environment_reservations r JOIN review_jobs job ON job.id=r.job_id
+        WHERE r.environment_id<>'local' AND r.state<>'RELEASED' AND r.started_at IS NULL
+          -- An undispatched reservation whose claim ended never reached the host.
+          AND (r.state<>'RESERVED' OR (job.state='RUNNING' AND job.claim_token=r.claim_token))
+        GROUP BY r.environment_id,job.repository_id`)
+      .all();
+    const total = (environmentId: string): number =>
+      rows.reduce((sum, row) => (row.environment_id === environmentId ? sum + row.count : sum), 0);
+    return {
+      repositoryIds: [...new Set(rows.map((row) => row.repository_id))],
+      hasRoom: (environmentId, repositoryId) =>
+        environmentId === "local" ||
+        (total(environmentId) < DIRECT_HOST_PREPARATIONS &&
+          (repositoryId === undefined ||
+            (rows.find((row) => row.environment_id === environmentId && row.repository_id === repositoryId)?.count ??
+              0) < DIRECT_REPOSITORY_PREPARATIONS)),
+    };
   }
 
   reserve(input: {
@@ -727,8 +979,7 @@ export class ComputeEnvironmentStore {
           "SELECT repository_id FROM review_jobs WHERE id=? AND claim_token=? AND state='RUNNING' AND lease_expires_at>? AND EXISTS (SELECT 1 FROM review_runs run WHERE run.id=review_jobs.claim_token AND run.job_id=review_jobs.id AND run.state='RUNNING')",
         )
         .get(input.jobId, input.claimToken, at);
-      if (claim === null || (environment.id !== "local" && this.preparingRepositoryIds().includes(claim.repository_id)))
-        return false;
+      if (claim === null || !this.remotePreparations().hasRoom(environment.id, claim.repository_id)) return false;
       const observed = this.database.sqlite
         .query<{ agent_id: string | null; agent_incarnation: string }, [string]>(
           "SELECT agent_id,agent_incarnation FROM compute_environment_observations WHERE environment_id=?",

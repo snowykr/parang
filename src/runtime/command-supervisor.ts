@@ -218,7 +218,8 @@ function spawnCommand(config: SupervisedCommandConfig): {
     if (result !== 0) throw new CommandSpawnError(result);
     // The spawned command owns the only remaining reference through fd 0. Drop
     // the supervisor's copy now: holding it for the whole review would keep the
-    // credential envelope readable through /proc/<supervisor>/fd/6.
+    // credential envelope readable through /proc/<supervisor>/fd/6 by other host
+    // processes of this account.
     closeQuietly(STDIN_FD);
     try {
       closeSync(stdoutPipe[1]!);

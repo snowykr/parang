@@ -1784,6 +1784,187 @@ test("a worker that disappears from the registry stays read-only until explicitl
   ).toBeUndefined();
 });
 
+test("probe feedback follows only the initiated generation and supports retry after failure", async () => {
+  const { app, cards } = await workers();
+  const card = workerCard(cards, "Remote GPU");
+  const worker = app.preview.state.environments.find((row) => row.id === "remote-gpu")!;
+  const testButton = card.querySelector<HTMLButtonElement>("[data-worker-action='test']")!;
+  const retry = card.querySelector<HTMLButtonElement>("[data-worker-action='retry']")!;
+  const feedback = card.querySelector<HTMLElement>(".worker-feedback")!;
+  testButton.click();
+  await app.settle();
+  expect(feedback.textContent).toContain("checking");
+  expect(retry.disabled).toBeTrue();
+  const probe = worker.probe!;
+  Object.assign(worker, { status: "ready", probe: { ...probe, generation: probe.generation - 1, state: "succeeded" } });
+  await app.client.refreshEnvironments(true);
+  expect(feedback.textContent).toContain("checking");
+  Object.assign(worker, { probe: { ...probe, state: "failed" } });
+  await app.client.refreshEnvironments(true);
+  expect(feedback.textContent).toContain("failed");
+  expect(retry.disabled).toBeFalse();
+  retry.click();
+  await app.settle();
+  Object.assign(worker, { probe: { ...worker.probe!, state: "succeeded" } });
+  await app.client.refreshEnvironments(true);
+  expect(feedback.textContent).toContain("succeeded");
+});
+
+test.each([
+  { status: "ready", outcome: "succeeded" },
+  { status: "blocked", outcome: "failed" },
+] as const)("unchanged $status does not determine a probe outcome", async ({ status, outcome }) => {
+  const { app, cards } = await workers();
+  const card = workerCard(cards, "Remote GPU");
+  const worker = app.preview.state.environments.find((row) => row.id === "remote-gpu")!;
+  Object.assign(worker, { status });
+  await app.client.refreshEnvironments(true);
+  card.querySelector<HTMLButtonElement>("[data-worker-action='test']")!.click();
+  await app.settle();
+  const feedback = card.querySelector<HTMLElement>(".worker-feedback")!;
+  await app.client.refreshEnvironments(true);
+  expect(feedback.textContent).toContain("checking");
+  expect(feedback.textContent).not.toContain(outcome);
+  Object.assign(worker, { probe: { ...worker.probe!, state: outcome } });
+  await app.client.refreshEnvironments(true);
+  expect(feedback.textContent).toContain(outcome);
+});
+
+test("disabled draining worker can recover a long pending probe with reload", async () => {
+  const { app, cards } = await workers();
+  const card = workerCard(cards, "WSL");
+  const worker = app.preview.state.environments.find((row) => row.id === "wsl")!;
+  const feedback = card.querySelector<HTMLElement>(".worker-feedback")!;
+  const retry = card.querySelector<HTMLButtonElement>("[data-worker-action='retry']")!;
+  expect(card.textContent).toContain("Disabled · draining");
+  retry.click();
+  await app.settle();
+  Object.assign(worker, { probe: { ...worker.probe!, requestedAt: "2020-01-01T00:00:00Z" } });
+  await app.client.refreshEnvironments(true);
+  expect(feedback.textContent).toContain("checking");
+  let unavailable = true;
+  app.hooks.push((path, init) =>
+    path === "/dashboard/api/environments" && init.method === "GET" && unavailable
+      ? Promise.resolve(Response.json({ error: "coordinator unavailable" }, { status: 503 }))
+      : undefined,
+  );
+  await app.client.refreshEnvironments(true);
+  expect(feedback.textContent).toContain("checking");
+  expect(feedback.textContent).toContain("Reload saved settings");
+  expect(card.querySelector<HTMLButtonElement>("[data-worker-action='test']")!.disabled).toBeTrue();
+  unavailable = false;
+  card.querySelector<HTMLButtonElement>("[data-worker-action='reload']")!.click();
+  await app.settle();
+  expect(feedback.textContent).toContain("reloaded");
+  expect(retry.disabled).toBeFalse();
+  retry.click();
+  await app.settle();
+  expect(feedback.textContent).toContain("checking");
+});
+
+test.each(["test", "retry"] as const)("a focused %s button submits one request of its own kind", async (kind) => {
+  const { app, cards } = await workers();
+  const card = workerCard(cards, "Remote GPU");
+  const worker = app.preview.state.environments.find((row) => row.id === "remote-gpu")!;
+  const posts: unknown[] = [];
+  app.hooks.push((path, init) => {
+    if (path === "/dashboard/api/environments" && init.method === "POST") posts.push(JSON.parse(String(init.body)));
+    return undefined;
+  });
+  const button = card.querySelector<HTMLButtonElement>(`[data-worker-action='${kind}']`)!;
+  button.focus();
+  button.click();
+  await app.settle();
+  expect(button.disabled).toBeFalse();
+  expect(button.getAttribute("aria-disabled")).toBe("true");
+  button.click();
+  await app.settle();
+  expect(posts).toEqual([{ action: kind, id: "remote-gpu", expectedRevision: worker.revision }]);
+  Object.assign(worker, { probe: { ...worker.probe!, state: "failed" } });
+  await app.client.refreshEnvironments(true);
+  const feedback = card.querySelector<HTMLElement>(".worker-feedback")!;
+  expect(feedback.textContent).toBe(`Connection ${kind} failed.`);
+  expect(feedback.classList.contains("error")).toBeTrue();
+  button.click();
+  await app.settle();
+  expect(posts).toHaveLength(2);
+  expect(feedback.classList.contains("error")).toBeFalse();
+});
+
+test("a disabled idle worker reports its own probe result", async () => {
+  const { app, cards } = await workers();
+  const card = workerCard(cards, "Remote GPU");
+  const worker = app.preview.state.environments.find((row) => row.id === "remote-gpu")!;
+  Object.assign(worker, { enabled: false, running: 0, reserved: 0, unresolved: 0 });
+  await app.client.refreshEnvironments(true);
+  expect(card.querySelector(".worker-state")!.textContent).toBe("Disabled");
+  card.querySelector<HTMLButtonElement>("[data-worker-action='test']")!.click();
+  await app.settle();
+  Object.assign(worker, { probe: { ...worker.probe!, state: "succeeded" } });
+  await app.client.refreshEnvironments(true);
+  expect(card.querySelector(".worker-feedback")!.textContent).toBe("Connection test succeeded.");
+  expect(card.querySelector(".worker-state")!.textContent).toBe("Disabled");
+});
+
+test("removed worker clears pending probe feedback", async () => {
+  const { app, cards } = await workers();
+  const card = workerCard(cards, "Remote GPU");
+  const button = card.querySelector<HTMLButtonElement>("[data-worker-action='test']")!;
+  button.focus();
+  button.click();
+  await app.settle();
+  const index = app.preview.state.environments.findIndex((row) => row.id === "remote-gpu");
+  app.preview.state.environments.splice(index, 1);
+  await app.client.refreshEnvironments(true);
+  expect(card.querySelector<HTMLElement>(".worker-feedback")!.textContent).toContain("removed");
+  expect(card.querySelector<HTMLElement>(".worker-feedback")!.textContent).not.toContain("checking");
+});
+
+test.each(["superseded", "edited", "reload"])("pending probe permits recovery after %s", async (change) => {
+  const { app, cards } = await workers();
+  const card = workerCard(cards, "WSL");
+  const worker = app.preview.state.environments.find((row) => row.id === "wsl")!;
+  const testButton = card.querySelector<HTMLButtonElement>("[data-worker-action='test']")!;
+  const retry = card.querySelector<HTMLButtonElement>("[data-worker-action='retry']")!;
+  const feedback = card.querySelector<HTMLElement>(".worker-feedback")!;
+  testButton.click();
+  await app.settle();
+  expect(feedback.textContent).toContain("checking");
+  if (change === "reload") {
+    card.querySelector<HTMLButtonElement>("[data-worker-action='reload']")!.click();
+    await app.settle();
+    expect(feedback.textContent).toContain("reloaded");
+  } else {
+    if (change === "edited") Object.assign(worker, { revision: worker.revision + 1 });
+    else Object.assign(worker, { probe: { ...worker.probe!, generation: worker.probe!.generation + 1 } });
+    await app.client.refreshEnvironments(true);
+    expect(feedback.textContent).toContain("superseded");
+  }
+  expect(feedback.textContent).not.toContain("checking");
+  if (change !== "edited") expect(retry.disabled).toBeFalse();
+});
+
+test("worker contact follows the peer timestamp, not refreshed status", async () => {
+  const { app, cards } = await workers();
+  const remote = workerCard(cards, "Remote GPU");
+  const row = app.preview.state.environments.find((worker) => worker.id === "remote-gpu")!;
+  const contact = async (lastContact: string | null, status: string) => {
+    Object.assign(row, { lastContact, status });
+    await app.client.refreshEnvironments(true);
+    await app.settle();
+  };
+  await contact(null, "reconciling");
+  expect(remote.textContent).not.toContain("Last contact:");
+  await contact("2026-12-12T01:23:45.000Z", "ready");
+  expect(remote.textContent).toContain("Last contact:");
+  const stamp = remote.querySelector('time[title="2026-12-12T01:23:45.000Z"]');
+  expect(stamp).not.toBeNull();
+  await contact("2026-12-12T01:23:45.000Z", "offline");
+  expect(remote.querySelector('time[title="2026-12-12T01:23:45.000Z"]')).toBe(stamp);
+  await contact(null, "offline");
+  expect(remote.textContent).not.toContain("Last contact:");
+});
+
 test("test connection keeps focus while a poll updates observed status", async () => {
   const { app, cards } = await workers();
   const remote = workerCard(cards, "Remote GPU");
@@ -1798,7 +1979,7 @@ test("test connection keeps focus while a poll updates observed status", async (
   const refreshed = workerCard([...app.document.querySelectorAll<HTMLElement>(".worker-card")], "Remote GPU");
   expect(app.document.activeElement?.getAttribute("data-worker-action")).toBe("test");
   expect(refreshed.querySelector("[data-worker-action='test']")).toBe(testConnection);
-  expect(testConnection.disabled).toBeFalse();
+  expect(testConnection.getAttribute("aria-disabled")).toBe("true");
   expect(refreshed.querySelector(".worker-state .badge")?.textContent).toBe("Ready");
   expect(refreshed.querySelector<HTMLElement>(".worker-stale")?.hidden).toBeTrue();
 });
