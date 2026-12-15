@@ -27,4 +27,7 @@ function jumpSettings(id, focus = id!=='repositories'){const target=$(id);if(!ta
 for(const link of document.querySelectorAll('[data-settings-jump]'))link.addEventListener('click',event=>{event.preventDefault();const id=link.dataset.settingsJump;history.replaceState(null,'',id==='repositories'?'#repositories':'#repositories/'+id);selectTab('repositories',false);jumpSettings(id,true)});
 function routeHash(){const settings=settingsHash();if(settings!==null){selectTab('repositories',false);jumpSettings(settings);return}const name=location.hash.slice(1).split('/')[0]||'overview';selectTab(name,false);if(name==='repositories')jumpSettings('repositories')}
 window.addEventListener('hashchange',routeHash);
+document.addEventListener('keydown',event=>{
+  if(event.key==='Escape')for(const hint of document.querySelectorAll('.worker-hint:not([hidden])'))hint.hidden=true;
+});
 `;

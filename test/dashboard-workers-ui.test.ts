@@ -1689,6 +1689,11 @@ test.each([
 
   hover(app, remove);
   expect(tooltip.hidden).toBeFalse();
+  fire(app, app.document.body, "keydown", { key: "Escape", code: "Escape" });
+  expect(tooltip.hidden).toBeTrue();
+  unhover(app, remove);
+  hover(app, remove);
+  expect(tooltip.hidden).toBeFalse();
   unhover(app, remove);
   expect(tooltip.hidden).toBeTrue();
   focusOn(app, remove);

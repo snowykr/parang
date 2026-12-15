@@ -926,9 +926,6 @@ function renderEnvironment(row,hold){
     remove.addEventListener('pointerenter',hoverStart);remove.addEventListener('mouseenter',hoverStart);
     remove.addEventListener('pointerleave',hoverEnd);remove.addEventListener('mouseleave',hoverEnd);
     remove.addEventListener('focus',showRemovalHint);remove.addEventListener('blur',hideRemovalHint);
-    remove.addEventListener('keydown',event=>{
-      if(event.key==='Escape'&&!removalHint.hidden){hideRemovalHint();event.stopPropagation();}
-    });
   }
   function markRemoved(){
     live=null;trackedProbe=null;environmentReloads.delete(row.id);
