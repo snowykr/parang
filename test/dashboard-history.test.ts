@@ -422,6 +422,71 @@ test("history browsing keeps its insertion high-water mark and reports new resul
   }
 });
 
+test("history polls report an existing attempt that newly matches the filters without an insert", () => {
+  const fixture = historyFixture();
+  try {
+    const [jobA] = fixture.jobs as [ClaimedJob, ClaimedJob];
+    const completed = readPage(fixture.repositories, { kind: "fresh", query: { states: ["COMPLETED"] } });
+    expect(completed).toMatchObject({ total: 0, rows: [] });
+    expect(readPoll(fixture.repositories, completed.pageToken).newResults).toBeFalse();
+    const highWater = fixture.database.sqlite
+      .query<{ high_water: number }, []>("SELECT max(rowid) AS high_water FROM review_runs")
+      .get()!.high_water;
+    // The live RUNNING attempt finishes in place: same row, no new rowid.
+    fixture.repositories.completeReviewJob(jobA.id, jobA.claimToken, "APPROVED", {});
+    expect(
+      fixture.database.sqlite
+        .query<{ high_water: number }, []>("SELECT max(rowid) AS high_water FROM review_runs")
+        .get()!.high_water,
+    ).toBe(highWater);
+    const refreshed = readPage(fixture.repositories, { kind: "fresh", query: { states: ["COMPLETED"] } });
+    expect(refreshed.rows.map(key)).toEqual([key({ jobId: jobA.id, attempt: 1 })]);
+    expect(readPoll(fixture.repositories, completed.pageToken).newResults).toBeTrue();
+  } finally {
+    fixture.database.close();
+  }
+});
+
+test("history choices keep every repository shown on the page usable beyond the choice cap", () => {
+  setSystemTime(new Date(ANCHOR));
+  const database = new ParangDatabase(":memory:");
+  const repositories = new Repositories(database);
+  try {
+    // 201 repositories; zero-padded IDs sort lexicographically, so `repo-200` is
+    // the only one past the first 200 choices, and it owns the newest attempt.
+    const inputs = Array.from({ length: 201 }, (_, index) => {
+      const suffix = String(index).padStart(3, "0");
+      return repositoryInput(`repo-${suffix}`, String(10_000 + index), `name-${suffix}`);
+    });
+    const insert = database.sqlite.query(
+      "INSERT INTO review_runs (id, job_id, attempt, state, started_at, finished_at, environment_id) VALUES (?, ?, 1, 'COMPLETED', ?, ?, 'local')",
+    );
+    inputs.forEach((repository, index) => {
+      repositories.upsertRepository(repository);
+      const queued = repositories.recordCiAndEnqueue(repository.id, 1, "a".repeat(40), "PASSED", undefined, {
+        baseSha: "b".repeat(40),
+        reviewConfigId: repository.reviewConfigId,
+        policyDigest: repository.policyDigest,
+        observedDescriptionDigest: "d".repeat(64),
+        projectionDigest: "e".repeat(64),
+      });
+      if (!queued) throw new Error("expected queued history execution");
+      // Older attempts for repo-000..repo-199; the newest belongs to repo-200.
+      insert.run(`choice-${index}`, queued.id, new Date(ANCHOR_MS - (201 - index) * 60_000).toISOString(), ANCHOR);
+    });
+    for (const query of [{}, { repositoryIds: ["repo-200"] }] satisfies Partial<DashboardHistoryQuery>[]) {
+      const page = readPage(repositories, { kind: "fresh", query });
+      expect(page.rows[0]?.repositoryId).toBe("repo-200");
+      expect(page.choices.truncated).toBeTrue();
+      const usable = page.choices.repositories.map((choice) => choice.repositoryId);
+      for (const row of page.rows) expect(usable).toContain(row.repositoryId);
+      for (const selected of page.query.repositoryIds) expect(usable).toContain(selected);
+    }
+  } finally {
+    database.close();
+  }
+});
+
 test("history refuses navigation after membership changes and marks stale displayed rows", () => {
   const fixture = historyFixture();
   try {

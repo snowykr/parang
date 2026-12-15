@@ -325,7 +325,7 @@ interface PageHandle {
   readonly total: number;
   readonly offset: number;
   readonly keys: readonly PageKey[];
-  readonly choices: DashboardHistoryChoices;
+  readonly pending: readonly number[];
   lastUsedAt: number;
 }
 
@@ -395,9 +395,16 @@ function matchesQuery(
   );
 }
 
-function capped<T>(values: readonly T[]): readonly T[] {
-  return values.slice(0, DASHBOARD_HISTORY_MAX_CHOICES);
+function capped<T>(values: readonly T[], visible: (value: T) => boolean): readonly T[] {
+  if (values.length <= DASHBOARD_HISTORY_MAX_CHOICES) return values;
+  return [...values.filter(visible), ...values.filter((value) => !visible(value))].slice(
+    0,
+    DASHBOARD_HISTORY_MAX_CHOICES,
+  );
 }
+
+// Monitor attempts that may enter a terminal-state query without a new insert.
+const MAX_PENDING_PROBES = 1024;
 
 export class DashboardExecutionHistory {
   private readonly pages = new Map<string, PageHandle>();
@@ -444,17 +451,20 @@ export class DashboardExecutionHistory {
     const groups = this.windowGroups(range, highWater);
     const { total, fingerprint } = this.membership(query, groups);
     const keys = this.keys(query, range, highWater, undefined);
-    return this.page({
-      query,
-      range,
-      highWater,
-      fingerprint,
-      total,
-      offset: 0,
-      keys,
-      choices: this.choices(groups),
-      lastUsedAt: Date.now(),
-    });
+    return this.page(
+      {
+        query,
+        range,
+        highWater,
+        fingerprint,
+        total,
+        offset: 0,
+        keys,
+        pending: this.pendingAttempts(query, range, highWater),
+        lastUsedAt: Date.now(),
+      },
+      groups,
+    );
   }
 
   private navigate(handle: PageHandle, direction: "next" | "previous"): DashboardHistoryPage {
@@ -464,14 +474,32 @@ export class DashboardExecutionHistory {
       (direction === "next" ? handle.offset + handle.keys.length >= handle.total : handle.offset === 0)
     )
       return invalid(`no ${direction} history page`);
-    const { fingerprint } = this.membership(handle.query, this.windowGroups(handle.range, handle.highWater));
+    const groups = this.windowGroups(handle.range, handle.highWater);
+    const { fingerprint } = this.membership(handle.query, groups);
     if (fingerprint !== handle.fingerprint)
       throw new DashboardHistoryError("results_changed", "history results changed; start a fresh query");
     const keys = this.keys(handle.query, handle.range, handle.highWater, { boundary, direction });
     const offset = direction === "next" ? handle.offset + handle.keys.length : handle.offset - keys.length;
     if (keys.length === 0 || offset < 0)
       throw new DashboardHistoryError("results_changed", "history results changed; start a fresh query");
-    return this.page({ ...handle, offset, keys, lastUsedAt: Date.now() });
+    return this.page({ ...handle, offset, keys, lastUsedAt: Date.now() }, groups);
+  }
+
+  private pendingAttempts(
+    query: DashboardHistoryQuery,
+    range: DashboardHistoryRange,
+    highWater: number,
+  ): readonly number[] {
+    if (!query.states.length || query.states.includes("RUNNING")) return [];
+    const filters = filterSql({ ...query, states: [] });
+    return this.sqlite
+      .query<
+        { run_rowid: number },
+        (string | number)[]
+      >(`SELECT w.run_rowid FROM (${windowSql("runs.rowid <= ? AND runs.state = 'RUNNING'")}) w
+      WHERE w.started_key BETWEEN ? AND ?${filters.sql} LIMIT ?`)
+      .all(highWater, range.cutoff, range.anchor, ...filters.params, MAX_PENDING_PROBES + 1)
+      .map((row) => row.run_rowid);
   }
 
   private poll(token: string, handle: PageHandle): DashboardHistoryPoll {
@@ -486,8 +514,18 @@ export class DashboardExecutionHistory {
         : { status: "outside_query", execution };
     });
     const filters = filterSql(handle.query);
-    // A rowid range above the high-water mark: bounded by new inserts, never the window.
+    // Probe by primary key only. If the active set exceeded the bound, signal
+    // that a fresh read is needed rather than silently reporting no change.
+    const entered =
+      handle.pending.length > MAX_PENDING_PROBES ||
+      (handle.pending.length > 0 &&
+        this.sqlite
+          .query<{ found: number }, string[]>(`SELECT EXISTS (
+        SELECT 1 FROM (${windowSql("runs.rowid IN (SELECT value FROM json_each(?))")}) w
+        WHERE 1=1${filters.sql}) AS found`)
+          .get(JSON.stringify(handle.pending), ...filters.params)?.found === 1);
     const newResults =
+      entered ||
       this.sqlite
         .query<{ found: number }, (string | number)[]>(`SELECT EXISTS (
           SELECT 1 FROM (${windowSql("runs.rowid > ?")}) AS w
@@ -527,7 +565,12 @@ export class DashboardExecutionHistory {
     return { total, fingerprint: `${total}:${sum}:${mix}` };
   }
 
-  private choices(groups: readonly WindowGroupRow[]): DashboardHistoryChoices {
+  private choices(
+    groups: readonly WindowGroupRow[],
+    rows: readonly DashboardReviewExecution[],
+  ): DashboardHistoryChoices {
+    const visibleRepositories = new Set(rows.map((row) => row.repositoryId));
+    const visibleEnvironments = new Set(rows.map((row) => row.environmentId));
     const repositories = new Map<string, { repositoryLabel?: string; count: number }>();
     const environments = new Map<string | null, { environmentLabel?: string; count: number }>();
     const states = new Map<DashboardHistoryState, number>();
@@ -556,8 +599,10 @@ export class DashboardExecutionHistory {
       .sort(([a], [b]) => (a === b ? 0 : a === null ? 1 : b === null ? -1 : a < b ? -1 : 1))
       .map(([environmentId, choice]) => (environmentId === null ? choice : { environmentId, ...choice }));
     return {
-      repositories: capped(repositoryChoices),
-      environments: capped(environmentChoices),
+      repositories: capped(repositoryChoices, (choice) => visibleRepositories.has(choice.repositoryId)),
+      environments: capped(environmentChoices, (choice) =>
+        visibleEnvironments.has("environmentId" in choice ? choice.environmentId : undefined),
+      ),
       states: DASHBOARD_HISTORY_STATES.filter((state) => states.has(state)).map((state) => ({
         state,
         count: states.get(state)!,
@@ -613,7 +658,7 @@ export class DashboardExecutionHistory {
     return forward ? keys : keys.reverse();
   }
 
-  private page(handle: PageHandle): DashboardHistoryPage {
+  private page(handle: PageHandle, groups: readonly WindowGroupRow[]): DashboardHistoryPage {
     const rows = this.project(handle.keys);
     if (rows.length !== handle.keys.length)
       throw new DashboardHistoryError("results_changed", "history results changed; start a fresh query");
@@ -628,7 +673,7 @@ export class DashboardExecutionHistory {
       rows,
       hasPrevious: handle.offset > 0,
       hasNext: handle.offset + rows.length < handle.total,
-      choices: handle.choices,
+      choices: this.choices(groups, rows),
       observedAt: new Date().toISOString(),
     };
   }

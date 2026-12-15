@@ -563,11 +563,10 @@ export function createDashboardHistoryMock(
       return { status: historyMatches(window.query, execution) ? "current" : "outside_query", execution };
     });
     const cutoff = Date.parse(window.range.cutoff);
+    const matched = new Set(window.keys.map(executionKey));
     const newResults = rows().some(
       (row) =>
-        !window.existing.has(executionKey(row)) &&
-        Date.parse(row.startedAt) >= cutoff &&
-        historyMatches(window.query, row),
+        !matched.has(executionKey(row)) && Date.parse(row.startedAt) >= cutoff && historyMatches(window.query, row),
     );
     return {
       kind: "poll",

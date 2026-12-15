@@ -288,6 +288,8 @@ function applyExecutionFilters(next) {
     period: next.period, pageSize: next.pageSize, order: next.order,
   };
   view.fresh = true;
+  // Drop the previous query's actions before the next request can yield.
+  renderExecutionHistory(true);
   void refreshSessions(true);
 }
 const executionFilter = createFilterDialog({
@@ -486,9 +488,9 @@ async function loadExecutions(mode, params) {
       if (mode === 'fresh') {
         view.shown = query;
         view.fresh = !sameExecutionQuery(query, view.query);
-        view.choices = response.choices ?? null;
         view.notice = '';
       }
+      view.choices = response.choices ?? null;
       view.page = {
         pageToken: response.pageToken, total: response.total, offset: response.offset,
         hasPrevious: response.hasPrevious, hasNext: response.hasNext,

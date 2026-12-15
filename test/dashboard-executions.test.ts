@@ -1006,6 +1006,103 @@ test("a failed history refresh keeps the displayed page and the next read recove
   expect(sessionsMessage(app)).toBe("");
 });
 
+/**
+ * #336: #103 is a cancellable RUNNING row of the displayed query when Apply switches the
+ * applied query to COMPLETED; the fresh read for the applied query is held until the test settles it.
+ */
+async function applyCompletedWhileReadIsHeld(app: DashboardApp) {
+  useSessions(
+    app,
+    history(10, (index) =>
+      index === 3 ? { state: "RUNNING", cancellable: true, summary: "Review analysis is running." } : {},
+    ),
+  );
+  const cancels: unknown[] = [];
+  const held: Array<{ params: URLSearchParams; response: ReturnType<typeof Promise.withResolvers<Response>> }> = [];
+  let hold = false;
+  app.hooks.push((path, init) => {
+    if (path === "/dashboard/api/cancel") {
+      const body = JSON.parse(String(init.body)) as { jobId: string; attempt: number };
+      cancels.push(body);
+      return Promise.resolve(Response.json({ status: "cancelled", jobId: body.jobId }));
+    }
+    if (!hold || !isSessionsRead(path)) return undefined;
+    const response = Promise.withResolvers<Response>();
+    held.push({ params: sessionsUrl(path).searchParams, response });
+    return response.promise;
+  });
+  await app.click("[data-tab=reviews]");
+  expect(stopButton(app, 103)?.disabled).toBeFalse();
+
+  hold = true;
+  await openSessionsFilter(app);
+  await chooseFilter(app, "state", "COMPLETED");
+  await app.applyFilter();
+  expect(held).toHaveLength(1);
+  expect(held[0]!.params.get("state")).toBe("COMPLETED");
+  expect(held[0]!.params.has("pageToken")).toBeFalse();
+  expect(app.client.executionHistory.query.state).toBe("COMPLETED");
+  // The old RUNNING row is still displayed, but it belongs to the previous query.
+  expect(sessionsText(app)).toContain("#103");
+  return { cancels, held };
+}
+
+/** Clicks the displayed Stop for #103 without confirming; a no-op when Stop has no authority. */
+async function attemptStop(app: DashboardApp): Promise<void> {
+  stopButton(app, 103)?.click();
+  await app.settle();
+}
+
+const stopDialogOpen = (app: DashboardApp): boolean | undefined =>
+  app.document.querySelector<HTMLDialogElement>("#stop-dialog")?.open;
+
+test("Apply revokes Stop for rows of the previous query before the delayed fresh read returns", async () => {
+  const app = await createDashboardApp();
+  const { cancels, held } = await applyCompletedWhileReadIsHeld(app);
+
+  // Between Apply and the fresh response, the old RUNNING row is read-only and cannot open Stop.
+  expect(executionRow(app, 103)?.textContent).toContain("From previous filters · read-only");
+  expect(stopButton(app, 103)?.disabled).toBeTrue();
+  await attemptStop(app);
+  expect(stopDialogOpen(app)).toBeFalse();
+
+  // The delayed COMPLETED page replaces the old rows; nothing was ever dispatched for #103.
+  held[0]!.response.resolve(Response.json(page(history(10).filter((session) => session.jobId !== "03"))));
+  await app.settle();
+  await app.click("#stop-confirm");
+  expect(cancels).toEqual([]);
+  expect(app.preview.state.writes.filter((write) => write.startsWith("cancel"))).toEqual([]);
+  expect(stopDialogOpen(app)).toBeFalse();
+  expect(app.client.executionHistory.fresh).toBeFalse();
+  expect(executionRow(app, 103)).toBeUndefined();
+  expect(app.document.querySelectorAll("#sessions [aria-label^='Stop review']")).toHaveLength(0);
+});
+
+test("Apply keeps Stop revoked for rows of the previous query when the delayed fresh read fails", async () => {
+  const app = await createDashboardApp();
+  const { cancels, held } = await applyCompletedWhileReadIsHeld(app);
+
+  expect(executionRow(app, 103)?.textContent).toContain("From previous filters · read-only");
+  expect(stopButton(app, 103)?.disabled).toBeTrue();
+  await attemptStop(app);
+  expect(stopDialogOpen(app)).toBeFalse();
+
+  // The failed fresh read leaves the old rows visible, still read-only, and Stop never dispatches.
+  held[0]!.response.resolve(Response.json({ error: "History storage is busy." }, { status: 503 }));
+  await app.settle();
+  await app.click("#stop-confirm");
+  expect(cancels).toEqual([]);
+  expect(app.preview.state.writes.filter((write) => write.startsWith("cancel"))).toEqual([]);
+  expect(stopDialogOpen(app)).toBeFalse();
+  expect(sessionsMessage(app)).toContain("Unable to refresh review executions.");
+  expect(app.client.executionHistory.fresh).toBeTrue();
+  expect(executionRow(app, 103)?.textContent).toContain("From previous filters · read-only");
+  expect(stopButton(app, 103)?.disabled).toBeTrue();
+  await attemptStop(app);
+  expect(stopDialogOpen(app)).toBeFalse();
+  expect(cancels).toEqual([]);
+});
+
 test("new and changed results wait for an explicit Show latest results reset", async () => {
   const app = await createDashboardApp();
   useSessions(app, history(60));
