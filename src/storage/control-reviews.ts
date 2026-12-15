@@ -1,6 +1,7 @@
 import type { ControlReviewJob, ControlReviewReader } from "../control/protocol.js";
 import type { ParangDatabase } from "./database.js";
-import type { JobState } from "./repository-types.js";
+import type { JobState, QueuedWaitReason } from "./repository-types.js";
+import { readQueuedJobWaitReasons } from "./repository-work.js";
 
 interface ControlReviewRow {
   readonly id: string;
@@ -248,6 +249,26 @@ function mapRow(row: ControlReviewRow): ControlReviewJob {
   };
 }
 
+/** A CLI row with the Overview card's wait reason for a queued job, when it has one. */
+type ControlReviewJobWithWait = ControlReviewJob & { readonly waitReason?: QueuedWaitReason };
+
+/** Reasons are read once per call for all queued rows, never per row. */
+function mapRows(database: ParangDatabase, rows: readonly ControlReviewRow[]): ControlReviewJobWithWait[] {
+  const reasons = readQueuedJobWaitReasons(
+    database,
+    rows.flatMap((row) =>
+      row.state === "QUEUED" && row.checkout_policy_blocked !== 1
+        ? [{ id: row.id, repositoryId: row.repository_id }]
+        : [],
+    ),
+  );
+  return rows.map((row): ControlReviewJobWithWait => {
+    const job = mapRow(row);
+    const waitReason = reasons.get(row.id);
+    return waitReason === undefined ? job : { ...job, waitReason };
+  });
+}
+
 function queryTime(): string {
   return new Date().toISOString();
 }
@@ -328,13 +349,13 @@ export function createControlReviewReader(database: ParangDatabase): ControlRevi
           ORDER BY jobs.requested_at DESC, jobs.rowid DESC, jobs.id
           LIMIT ? OFFSET ?`)
         .all(...parameters);
-      return rows.map(mapRow);
+      return mapRows(database, rows);
     },
     get(jobId) {
       const row = database.sqlite
         .query<ControlReviewRow, [string, string]>(`${reviewProjection} WHERE jobs.id = ?`)
         .get(queryTime(), jobId);
-      return row === null ? undefined : mapRow(row);
+      return row === null ? undefined : mapRows(database, [row])[0];
     },
   };
 }

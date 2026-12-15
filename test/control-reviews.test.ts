@@ -904,3 +904,133 @@ test("PR status selects observed head independently of bounded historic pages wi
     database.close();
   }
 });
+
+test("#370 review show and status name a failed required CI wait with the card's copy", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = { ...repository("ci-wait", "acme", "ci-wait"), requirePassedCi: true };
+    repositories.upsertRepository(configured);
+    // The Overview projects an automatic queued job only beside its active review request.
+    repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
+      repositoryId: configured.id,
+      pullRequestNumber: 7,
+      headSha,
+      source: "poll",
+    });
+    const job = enqueue(repositories, configured.id, 7);
+    const forbidden = () => {
+      throw new Error("Review reads must not invoke controls or mutations");
+    };
+    const service = createControlService(
+      new Proxy({} as DashboardControl, { get: forbidden }),
+      { list: () => [configured], add: forbidden, remove: forbidden, status: forbidden },
+      createControlReviewReader(database),
+    );
+    const waitReason = "Waiting for required CI to pass; the review starts when it does.";
+    const show = () => service.execute("review.show", { jobId: job.id }) as Promise<Record<string, unknown>>;
+    const status = () =>
+      service.execute("review.status", { url: "https://github.com/acme/ci-wait/pull/7" }) as Promise<{
+        disposition: string;
+        currentJob: Record<string, unknown> | null;
+      }>;
+    const record = (
+      ciStatus: "PENDING" | "PASSED" | "FAILED",
+      running = false,
+      approvalWaiting = false,
+      policy = { reviewConfigId, policyDigest },
+    ) =>
+      repositories.recordCiSnapshot(
+        configured.id,
+        7,
+        headSha,
+        ciStatus,
+        undefined,
+        running,
+        undefined,
+        { ...policy, displayCiObservedAt: new Date().toISOString() },
+        approvalWaiting,
+      );
+    const confirm = (sha: string) => {
+      const read = repositories.captureDashboardHeadRead(configured.id, 7);
+      expect(repositories.commitDashboardHeadRead(configured.id, 7, read, sha)).toBe(true);
+    };
+    const card = () =>
+      repositories
+        .dashboardStatus()
+        .cards.find((item) => item.repositoryId === configured.id && item.pullRequestNumber === 7);
+    const expectNoReason = async () => {
+      expect(await show()).toMatchObject({ id: job.id, state: "QUEUED" });
+      expect(await show()).not.toHaveProperty("waitReason");
+      const current = await status();
+      expect(current.disposition).toBe("queued");
+      expect(current.currentJob).toMatchObject({ id: job.id, state: "QUEUED" });
+      expect(current.currentJob).not.toHaveProperty("waitReason");
+    };
+    const expectReason = async () => {
+      expect(card()).toMatchObject({
+        kind: "QUEUED",
+        lane: "Inactive",
+        jobId: job.id,
+        gate: { kind: "CI_FAILED", tag: "CI FAILED", copy: waitReason },
+        copy: waitReason,
+      });
+      const before = database.sqlite.query("SELECT total_changes() AS count").get();
+      const shown = await show();
+      expect(shown).toMatchObject({
+        id: job.id,
+        state: "QUEUED",
+        cancellable: true,
+        cancellation: { kind: "queued" },
+        waitReason,
+      });
+      expect(await status()).toMatchObject({
+        disposition: "queued",
+        currentJob: { id: job.id, state: "QUEUED", cancellable: true, waitReason },
+      });
+      expect(database.sqlite.query("SELECT total_changes() AS count").get()).toEqual(before);
+      // The CLI row repeats the card's human description rather than a code of its own.
+      expect(shown.waitReason).toBe((card() as { copy?: string } | undefined)?.copy);
+    };
+
+    await expectNoReason();
+    record("FAILED");
+    confirm(headSha);
+    await expectReason();
+    // Checks that are still running are not a settled failure.
+    record("FAILED", true);
+    await expectNoReason();
+    // An approval hold is named by its badge only; it has no separate wait reason.
+    record("PENDING", false, true);
+    await expectNoReason();
+    // Another policy's observation is not current evidence.
+    record("FAILED", false, false, { reviewConfigId: "1".repeat(64), policyDigest });
+    await expectNoReason();
+    record("FAILED");
+    await expectReason();
+    record("PASSED");
+    await expectNoReason();
+    record("FAILED");
+    await expectReason();
+    // A force-push confirmed by a newer read leaves the still-queued old job without a current reason.
+    const newerHead = "e".repeat(40);
+    const late = repositories.captureDashboardHeadRead(configured.id, 7);
+    confirm(newerHead);
+    expect(repositories.commitDashboardHeadRead(configured.id, 7, late, headSha)).toBe(false);
+    await expectNoReason();
+    // The newer head's request then supersedes the old job itself; it is no longer current.
+    repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
+      repositoryId: configured.id,
+      pullRequestNumber: 7,
+      headSha: newerHead,
+      source: "poll",
+    });
+    expect(await show()).toMatchObject({ id: job.id, state: "CANCELLED", completionCode: "head_changed" });
+    expect(await show()).not.toHaveProperty("waitReason");
+    expect(await status()).toMatchObject({ currentJob: null });
+  } finally {
+    database.close();
+  }
+});

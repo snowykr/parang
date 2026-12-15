@@ -4,6 +4,9 @@ import { createHash, generateKeyPairSync } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createControlService } from "../src/control/service.js";
+import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
+import type { DashboardControl } from "../src/http/dashboard.js";
 import { projectComputeEnvironment } from "../src/http/dashboard-environments.js";
 import {
   ComputeEnvironmentBusyError,
@@ -13,9 +16,11 @@ import {
   ComputeEnvironmentValidationError,
   type PinnedHostKey,
 } from "../src/storage/compute-environments.js";
+import { createControlReviewReader } from "../src/storage/control-reviews.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import { COMPUTE_ENVIRONMENT_SCHEMA_VERSION, migrations, SCHEMA_VERSION } from "../src/storage/schema.js";
+import { createDashboardApp } from "./fixtures/dashboard-app.js";
 
 function withStore(use: (store: ComputeEnvironmentStore, database: ParangDatabase) => void): void {
   const database = new ParangDatabase(":memory:");
@@ -55,8 +60,8 @@ function hostKey(): PinnedHostKey {
     fingerprint: `SHA256:${createHash("sha256").update(encoded).digest("base64").replace(/=+$/, "")}`,
   };
 }
-function readyRemote(store: ComputeEnvironmentStore, lanes = 1) {
-  let remote = store.add({ label: "Linux", laneLimit: lanes, connection: { host: "worker" } });
+function readyRemote(store: ComputeEnvironmentStore, lanes = 1, host = "worker") {
+  let remote = store.add({ label: "Linux", laneLimit: lanes, connection: { host } });
   const key = hostKey();
   expect(store.recordHostKeyCandidate(remote.id, remote.revision, key)).toBeTrue();
   remote = store.approveHostKey(remote.id, remote.revision, key.fingerprint);
@@ -1603,5 +1608,230 @@ test("dispatch digest and source lifecycle are fenced and decreasing limits neve
     expect(store.transitionReservation(claim.claimToken, "RUNNING", "RESULT_ACCEPTED")).toBeTrue();
     expect(store.listReservations()[0]?.state).toBe("RESULT_ACCEPTED");
     expect(store.releaseReservation(claim.claimToken, "drained")).toBeTrue();
+  });
+});
+
+const PREPARATION_WAIT = "Waiting for repository source preparation.";
+interface PreparationQueue {
+  readonly database: ParangDatabase;
+  readonly store: ComputeEnvironmentStore;
+  readonly repositories: Repositories;
+  readonly remote: NonNullable<ReturnType<ComputeEnvironmentStore["get"]>>;
+  readonly enqueue: (name: string, number: number) => { readonly id: string };
+  readonly show: (jobId: string) => Promise<Record<string, unknown>>;
+  readonly status: (
+    name: string,
+    number: number,
+  ) => Promise<{ readonly disposition: string; readonly currentJob: Record<string, unknown> | null }>;
+}
+/** Local is off and one SSH host with `lanes` lanes is ready; repositories do not require CI. */
+async function withPreparationQueue(lanes: number, use: (queue: PreparationQueue) => Promise<void>): Promise<void> {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const store = repositories.computeEnvironments;
+    store.update("local", store.get("local")!.revision, { laneLimit: 0, enabled: false });
+    const remote = readyRemote(store, lanes);
+    const reviewConfigId = "c".repeat(64);
+    const policyDigest = "d".repeat(64);
+    const headSha = "a".repeat(40);
+    const baseSha = "b".repeat(40);
+    const registered = new Set<string>();
+    const enqueue = (name: string, number: number) => {
+      const repositoryId = `acme/${name}`;
+      if (!registered.has(repositoryId)) {
+        repositories.upsertRepository({
+          id: repositoryId,
+          provider: "github",
+          externalId: repositoryId,
+          owner: "acme",
+          name,
+          defaultBranch: "main",
+          enabled: true,
+          githubHost: "github.com",
+          reviewConfigId,
+          policyDigest,
+          requirePassedCi: false,
+        });
+        registered.add(repositoryId);
+      }
+      // The Overview projects an automatic queued job only beside its active review request.
+      repositories.upsertReviewRequest({
+        requestAuthority: "assignment",
+        repositoryId,
+        pullRequestNumber: number,
+        headSha,
+        source: "poll",
+      });
+      const description = createDescriptionObservationV1({ title: "Preparation", body: `${name} #${number}` });
+      const digests = {
+        observedDescriptionDigest: description.observedDescriptionDigest,
+        projectionDigest: description.projection.projectionDigest,
+      };
+      repositories.insertOrGetReviewDescriptionSnapshot({
+        repositoryId,
+        pullRequestNumber: number,
+        headSha,
+        baseSha,
+        ...digests,
+        projection: description.projection,
+      });
+      const job = repositories.recordCiAndEnqueue(repositoryId, number, headSha, "PASSED", undefined, {
+        baseSha,
+        reviewConfigId,
+        policyDigest,
+        ...digests,
+      });
+      if (!job) throw new Error("Expected a queued review");
+      return job;
+    };
+    const forbidden = () => {
+      throw new Error("Review reads must not invoke controls or mutations");
+    };
+    const service = createControlService(
+      new Proxy({} as DashboardControl, { get: forbidden }),
+      { list: () => [], add: forbidden, remove: forbidden, status: forbidden },
+      createControlReviewReader(database),
+    );
+    await use({
+      database,
+      store,
+      repositories,
+      remote,
+      enqueue,
+      show: (jobId) => service.execute("review.show", { jobId }) as Promise<Record<string, unknown>>,
+      status: (name, number) =>
+        service.execute("review.status", { url: `https://github.com/acme/${name}/pull/${number}` }) as ReturnType<
+          PreparationQueue["status"]
+        >,
+    });
+  } finally {
+    database.close();
+  }
+}
+function startPreparation(store: ComputeEnvironmentStore, claimToken: string): void {
+  expect(
+    store.transitionReservation(claimToken, "RESERVED", "DISPATCHING", { descriptorDigest: "a".repeat(64) }),
+  ).toBeTrue();
+  expect(store.transitionReservation(claimToken, "DISPATCHING", "RUNNING")).toBeTrue();
+}
+
+test("#359 a review waiting only on its repository's source preparations says so in Overview and CLI", async () => {
+  const app = await createDashboardApp();
+  await withPreparationQueue(20, async ({ database, store, repositories, remote, enqueue, show, status }) => {
+    const jobs = [1, 2, 3].map((number) => enqueue("widget", number));
+    const waiting = jobs[2]!;
+    const render = () => {
+      const dashboard = repositories.dashboardStatus();
+      const card = dashboard.cards.find((item) => item.jobId === waiting.id);
+      expect(card).toMatchObject({
+        kind: "QUEUED",
+        lane: "Queued",
+        gate: { kind: "NONE", tag: "QUEUED" },
+        ciObservation: { status: "PASSED", running: false, requirePassedCi: false, policyCurrent: true },
+      });
+      app.client.drawCards({ ...dashboard, cards: [card!] });
+      const rendered = app.document.querySelector(`#board a.pr-link[href="${card!.pullRequestUrl}"]`)?.closest(".card");
+      expect(rendered?.closest(".lane")?.querySelector("h3")?.textContent).toBe("Queued");
+      // Ready keeps describing CI; the preparation wait is a separate line.
+      expect(rendered?.querySelector(".card-state .badge")?.textContent).toBe("Ready");
+      expect(rendered?.querySelector('[aria-label^="Stop review"]')).not.toBeNull();
+      return [...(rendered?.querySelectorAll(".card-reason, .reason-box") ?? [])].map((node) => node.textContent);
+    };
+
+    expect(repositories.claimNextReviewJob()).toMatchObject({ id: jobs[0]!.id, environmentId: remote.id });
+    // One preparation leaves room for another of the same repository.
+    expect(await show(waiting.id)).not.toHaveProperty("waitReason");
+    expect(render()).toEqual([]);
+    expect(repositories.claimNextReviewJob()).toMatchObject({ id: jobs[1]!.id, environmentId: remote.id });
+    expect(store.remotePreparations().hasRoom(remote.id, "acme/widget")).toBeFalse();
+    expect(store.get(remote.id)).toMatchObject({ availableLanes: 18 });
+
+    const reservations = store.listReservations();
+    const before = database.sqlite.query("SELECT total_changes() AS count").get();
+    expect(await show(waiting.id)).toMatchObject({
+      id: waiting.id,
+      state: "QUEUED",
+      cancellable: true,
+      cancellation: { kind: "queued" },
+      waitReason: PREPARATION_WAIT,
+    });
+    expect(await status("widget", 3)).toMatchObject({
+      disposition: "queued",
+      currentJob: { id: waiting.id, state: "QUEUED", waitReason: PREPARATION_WAIT },
+    });
+    for (const preparing of jobs.slice(0, 2)) expect(await show(preparing.id)).not.toHaveProperty("waitReason");
+    // Naming the wait neither claims nor reserves anything.
+    expect(database.sqlite.query("SELECT total_changes() AS count").get()).toEqual(before);
+    expect(render()).toEqual([PREPARATION_WAIT]);
+    expect(store.listReservations()).toEqual(reservations);
+    expect(
+      database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(waiting.id)
+        ?.state,
+    ).toBe("QUEUED");
+
+    // A preparation that starts executing frees room, and the reason clears at once.
+    startPreparation(store, reservations.find((row) => row.jobId === jobs[0]!.id)!.claimToken);
+    expect(await show(waiting.id)).not.toHaveProperty("waitReason");
+    expect((await status("widget", 3)).currentJob).not.toHaveProperty("waitReason");
+    expect(render()).toEqual([]);
+  });
+});
+
+test("#359 the host-wide preparation bound names the wait even for a repository with no preparation", async () => {
+  await withPreparationQueue(20, async ({ store, repositories, remote, enqueue, show }) => {
+    const order = [enqueue("b", 1), enqueue("b", 2), enqueue("a", 1), enqueue("c", 1)];
+    const waiting = enqueue("a", 2);
+    for (const expected of order.slice(0, 3))
+      expect(repositories.claimNextReviewJob()).toMatchObject({ id: expected.id, environmentId: remote.id });
+    // Three preparations on the host, one of them this repository's: there is still room.
+    expect(await show(waiting.id)).not.toHaveProperty("waitReason");
+    expect(await show(order[3]!.id)).not.toHaveProperty("waitReason");
+    expect(repositories.claimNextReviewJob()).toMatchObject({ id: order[3]!.id, environmentId: remote.id });
+    expect(store.remotePreparations().hasRoom(remote.id)).toBeFalse();
+    expect(await show(waiting.id)).toMatchObject({ state: "QUEUED", waitReason: PREPARATION_WAIT });
+
+    // Another ready host with room is an alternative, so nothing waits on preparation.
+    const second = readyRemote(store, 20, "worker-2");
+    expect(store.listEligible().map((row) => row.id)).toContain(second.id);
+    expect(await show(waiting.id)).not.toHaveProperty("waitReason");
+  });
+});
+
+test("#359 a wait with any other cause is not attributed to source preparation", async () => {
+  await withPreparationQueue(20, async ({ database, store, repositories, enqueue, show }) => {
+    const jobs = [1, 2, 3].map((number) => enqueue("widget", number));
+    const waiting = jobs[2]!;
+    repositories.claimNextReviewJob();
+    repositories.claimNextReviewJob();
+    expect(await show(waiting.id)).toMatchObject({ waitReason: PREPARATION_WAIT });
+
+    store.setAdmissionHold("operator_pause", true);
+    expect((await show(waiting.id)).waitReason).not.toBe(PREPARATION_WAIT);
+    store.setAdmissionHold("operator_pause", false);
+    expect(await show(waiting.id)).toMatchObject({ waitReason: PREPARATION_WAIT });
+
+    database.sqlite
+      .query("UPDATE review_jobs SET retry_not_before = '2999-01-01T00:00:00.000Z' WHERE id = ?")
+      .run(waiting.id);
+    expect((await show(waiting.id)).waitReason).not.toBe(PREPARATION_WAIT);
+    database.sqlite.query("UPDATE review_jobs SET retry_not_before = NULL WHERE id = ?").run(waiting.id);
+    expect(await show(waiting.id)).toMatchObject({ waitReason: PREPARATION_WAIT });
+
+    // A ready Local executor never prepares remotely, so it is always an alternative.
+    const local = store.update("local", store.get("local")!.revision, { laneLimit: 1, enabled: true });
+    expect(store.recordObservation("local", observation(local.revision))).toBeTrue();
+    expect(await show(waiting.id)).not.toHaveProperty("waitReason");
+  });
+});
+
+test("#359 a host without free lanes is not a preparation wait", async () => {
+  await withPreparationQueue(2, async ({ store, repositories, remote, enqueue, show }) => {
+    const jobs = [1, 2, 3].map((number) => enqueue("widget", number));
+    repositories.claimNextReviewJob();
+    repositories.claimNextReviewJob();
+    expect(store.get(remote.id)).toMatchObject({ availableLanes: 0 });
+    expect(store.listEligible()).toEqual([]);
+    expect(await show(jobs[2]!.id)).not.toHaveProperty("waitReason");
   });
 });
