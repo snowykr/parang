@@ -1438,6 +1438,7 @@ function waitReasonCandidates(
     .query<{ id: string; repository_id: string; pull_request_number: number; head_sha: string }, [string]>(
       `SELECT id, repository_id, pull_request_number, head_sha FROM review_jobs
      WHERE id IN (SELECT value FROM json_each(?)) AND state='QUEUED'
+       AND NOT ${INVALID_CLAIM_DESCRIPTION_SQL}
        AND ${CLAIM_QUEUE_HOLDS_SQL} AND ${NO_PRIOR_PUBLICATION_SQL}`,
     )
     .all(JSON.stringify(ids));

@@ -1021,6 +1021,10 @@ test("#370 review show and status name a failed required CI wait with the card's
     database.sqlite.query("UPDATE repositories SET managed = 0 WHERE id = ?").run(configured.id);
     const paused = await reasons();
     database.sqlite.query("UPDATE repositories SET managed = 1 WHERE id = ?").run(configured.id);
+    database.sqlite.exec("SAVEPOINT legacy");
+    database.sqlite.query("UPDATE review_jobs SET projection_digest = NULL WHERE id = ?").run(job.id);
+    await expectNoReason();
+    database.sqlite.exec("ROLLBACK TO legacy; RELEASE legacy");
     repositories.computeEnvironments.setAdmissionHold("operator_pause", true);
     expect(await reasons()).toEqual([undefined, undefined, undefined]);
     repositories.computeEnvironments.setAdmissionHold("operator_pause", false);
