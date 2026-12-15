@@ -2,7 +2,7 @@ import type { Database } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
 import { isValidRepositoryId } from "../config/load.js";
 import { isGitHubRepositoryName, isGitHubRepositoryOwner } from "../github-user/types.js";
-import { publicCheckoutPolicyBlockedRunSql } from "./control-reviews.js";
+import { publicCheckoutPolicyBlockedRunSql } from "./checkout-policy-projection.js";
 import type { DashboardReviewExecution } from "./repository-types.js";
 
 /**
