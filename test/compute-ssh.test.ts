@@ -10,6 +10,7 @@ import {
   COMPUTE_SSH_MAX_PENDING_WRITES,
   COMPUTE_SSH_MAX_WRITE_BYTES,
   type ComputeSshConfig,
+  ComputeSshHostKeyError,
   ComputeSshPrerequisiteError,
   computeSshHostKey,
   computeSshKnownHosts,
@@ -590,7 +591,12 @@ test("unknown Windows DefaultShell blocks until an explicit safe override and un
 });
 
 test("probe never retries changed-key/transport failures with an alternate insecure command", async () => {
-  for (const stderr of ["REMOTE HOST IDENTIFICATION HAS CHANGED", "Connection refused", "Permission denied"]) {
+  for (const stderr of [
+    "REMOTE HOST IDENTIFICATION HAS CHANGED",
+    "Host key verification failed: private host",
+    "Connection refused",
+    "Permission denied",
+  ]) {
     let calls = 0;
     const error = await probeComputeSshLanding(configuration(), {
       runner: async () => {
@@ -599,7 +605,13 @@ test("probe never retries changed-key/transport failures with an alternate insec
       },
     }).catch((error: unknown) => error);
     expect(error).toBeInstanceOf(Error);
-    expect((error as Error).message).toBe("Pinned SSH transport failed during environment detection");
+    if (stderr.startsWith("REMOTE") || stderr.startsWith("Host key")) {
+      expect(error).toBeInstanceOf(ComputeSshHostKeyError);
+      expect((error as Error).message).not.toContain(stderr);
+    } else {
+      expect(error).not.toBeInstanceOf(ComputeSshHostKeyError);
+      expect((error as Error).message).toBe("Pinned SSH transport failed during environment detection");
+    }
     expect(error).not.toBeInstanceOf(ComputeSshPrerequisiteError);
     expect(calls).toBe(1);
   }

@@ -10,8 +10,6 @@ import {
   REVIEW_AGENT_MAX_DIAGNOSTIC_BYTES,
   REVIEW_AGENT_MAX_FRAME_BYTES,
   REVIEW_AGENT_MAX_RECONCILE_ATTEMPTS,
-  REVIEW_AGENT_MAX_SOURCE_BYTES,
-  REVIEW_AGENT_MAX_SOURCE_CHUNK_BYTES,
   ReviewAgentFrameDecoder,
   type ReviewAgentMessage,
   type ReviewAgentResult,
@@ -40,6 +38,104 @@ function descriptor(): ReviewAttemptDescriptor {
     limits: { timeoutMs: 60_000, outputBytes: 131_072, authorizationMs: 60_000 },
   };
 }
+test("direct source identity binds the approved repo, PR and exact commits without changing old journal digests", () => {
+  const legacy = descriptor();
+  const sourceIdentity = {
+    host: "github.example",
+    owner: "acme",
+    name: "widgets",
+    repositoryNodeId: "R_123",
+    pullRequestNumber: 23,
+    headSha: legacy.headSha,
+    baseSha: legacy.baseSha,
+  };
+  const direct = { ...legacy, sourceIdentity };
+  const digest = reviewAttemptDescriptorDigest(direct);
+  expect(digest).not.toBe(reviewAttemptDescriptorDigest(legacy));
+  for (const type of ["direct_prepare", "direct_start"] as const) {
+    const message = { version: 1 as const, type, descriptor: direct, descriptorDigest: digest };
+    expect(parseReviewAgentMessage(message)).toEqual(message);
+    expect(() =>
+      parseReviewAgentMessage({
+        ...message,
+        descriptor: legacy,
+        descriptorDigest: reviewAttemptDescriptorDigest(legacy),
+      }),
+    ).toThrow();
+    expect(() =>
+      parseReviewAgentMessage({ ...message, descriptorDigest: reviewAttemptDescriptorDigest(legacy) }),
+    ).toThrow();
+    expect(() => parseReviewAgentMessage({ ...message, bundlePath: "bundle" })).toThrow();
+  }
+  const ready = { version: 1, type: "direct_ready", attemptId: direct.attemptId, descriptorDigest: digest } as const;
+  expect(parseReviewAgentMessage(ready)).toEqual(ready);
+  expect(() => parseReviewAgentMessage({ ...ready, bytes: 1 })).toThrow();
+  expect(
+    reviewAttemptDescriptorDigest({ ...direct, sourceIdentity: { ...sourceIdentity, repositoryNodeId: "R_124" } }),
+  ).not.toBe(digest);
+  for (const change of [
+    { host: "other.example" },
+    { owner: "another" },
+    { name: "another" },
+    { pullRequestNumber: 24 },
+    { headSha: legacy.baseSha },
+    { baseSha: legacy.headSha },
+    { repositoryNodeId: "" },
+    { cloneUrl: "https://example.invalid" },
+  ]) {
+    expect(() =>
+      parseReviewAttemptDescriptor({ ...direct, sourceIdentity: { ...sourceIdentity, ...change } }),
+    ).toThrow();
+  }
+  // Frames of the removed controller bundle transport stay unknown to the parser.
+  for (const type of ["source_inventory", "start"])
+    expect(() => parseReviewAgentMessage({ version: 1, type, descriptor: direct, descriptorDigest: digest })).toThrow();
+});
+test("execution clocks are immutable admission facts, never preparation or cancellation authority", () => {
+  const d = descriptor();
+  const identity = { attemptId: d.attemptId, descriptorDigest: reviewAttemptDescriptorDigest(d) };
+  const clock = { startedAtMs: 1800000000000, durationMs: 60000, deadlineMs: 1800000060000 };
+  const start = { version: 1, type: "start_ack", ...identity, state: "running", executionClock: clock } as const;
+  const entry = { ...identity, state: "running", resultDigest: null, executionClock: clock } as const;
+  const reply = { version: 1, type: "reconcile_ack", attempts: [entry] as const } as const;
+  expect(parseReviewAgentMessage(start)).toEqual(start);
+  expect(parseReviewAgentMessage(reply)).toEqual(reply);
+  for (const change of [
+    { durationMs: 0 },
+    { durationMs: 86400001, deadlineMs: clock.startedAtMs + 86400001 },
+    { deadlineMs: clock.deadlineMs + 1 },
+    { startedAtMs: -1 },
+    { startedAtMs: 1.5 },
+    { extension: true },
+  ]) {
+    const executionClock = { ...clock, ...change };
+    expect(() => parseReviewAgentMessage({ ...start, executionClock })).toThrow();
+    expect(() => parseReviewAgentMessage({ ...reply, attempts: [{ ...entry, executionClock }] })).toThrow();
+  }
+  expect(() => parseReviewAgentMessage({ ...start, type: "cancel_ack" })).toThrow();
+  expect(() => parseReviewAgentMessage({ ...start, state: "preparing" })).toThrow();
+  for (const state of ["unknown", "preparing"])
+    expect(() => parseReviewAgentMessage({ ...reply, attempts: [{ ...entry, state }] })).toThrow();
+});
+test("a source failure is a fixed kind on a drained attempt without a result", () => {
+  const d = descriptor();
+  const entry = {
+    attemptId: d.attemptId,
+    descriptorDigest: reviewAttemptDescriptorDigest(d),
+    state: "drained",
+    resultDigest: null,
+    sourceFailure: "unreadable",
+  };
+  const parse = (change: object) =>
+    parseReviewAgentMessage({ version: 1, type: "reconcile_ack", attempts: [{ ...entry, ...change }] });
+  expect(parse({})).toMatchObject({ attempts: [entry] });
+  for (const change of [
+    { sourceFailure: "fatal: raw Git text" },
+    { state: "preparing" },
+    { resultDigest: "a".repeat(64) },
+  ])
+    expect(() => parse(change)).toThrow();
+});
 function result(): ReviewAgentResult {
   return {
     category: "analysis_completed",
@@ -56,7 +152,19 @@ function rawFrame(text: string): Buffer {
   return Buffer.concat([header, body]);
 }
 function messages(): ReviewAgentMessage[] {
-  const d = descriptor();
+  const admitted = descriptor();
+  const d: ReviewAttemptDescriptor = {
+    ...admitted,
+    sourceIdentity: {
+      host: "github.example",
+      owner: "acme",
+      name: "widgets",
+      repositoryNodeId: "R_123",
+      pullRequestNumber: 23,
+      headSha: admitted.headSha,
+      baseSha: admitted.baseSha,
+    },
+  };
   const descriptorDigest = reviewAttemptDescriptorDigest(d);
   const attempt = { attemptId: d.attemptId, descriptorDigest };
   return [
@@ -72,20 +180,10 @@ function messages(): ReviewAgentMessage[] {
       presets: ["review-luna", "review 日本語"],
       capabilities: ["analysis", "supervisor_drain"],
     },
-    { version: 1, type: "source_inventory", descriptor: d, descriptorDigest },
-    {
-      version: 1,
-      type: "source_inventory_ack",
-      ...attempt,
-      prerequisiteShas: [d.headSha, d.baseSha],
-      preparedSha256: null,
-    },
-    { version: 1, type: "source_retry", ...attempt, reason: "cold_required" },
-    { version: 1, type: "source_begin", ...attempt, bytes: 3, sha256: sha256Hex("abc") },
-    { version: 1, type: "source_chunk", ...attempt, offset: 0, dataBase64: Buffer.from("abc").toString("base64") },
-    { version: 1, type: "source_end", ...attempt },
-    { version: 1, type: "source_ack", ...attempt, sha256: sha256Hex("abc") },
-    { version: 1, type: "start", descriptor: d, descriptorDigest },
+    { version: 1, type: "direct_prepare", descriptor: d, descriptorDigest },
+    { version: 1, type: "direct_busy", ...attempt },
+    { version: 1, type: "direct_ready", ...attempt },
+    { version: 1, type: "direct_start", descriptor: d, descriptorDigest },
     { version: 1, type: "start_ack", ...attempt, state: "running" },
     {
       version: 1,
@@ -173,61 +271,13 @@ test("all compute-only messages round-trip through coalesced frames and every sp
   const decoder = new ReviewAgentFrameDecoder();
   expect(decoder.push(Buffer.concat(inputs.map(encodeReviewAgentFrame)))).toEqual(inputs);
   decoder.finish();
-  const start = inputs.find((message) => message.type === "start")!;
+  const start = inputs.find((message) => message.type === "direct_start")!;
   const frame = encodeReviewAgentFrame(start);
   for (let split = 0; split <= frame.length; split++) {
     const fragmented = new ReviewAgentFrameDecoder();
     expect([...fragmented.push(frame.subarray(0, split)), ...fragmented.push(frame.subarray(split))]).toEqual([start]);
     fragmented.finish();
   }
-});
-
-test("source inventory binds the admitted descriptor and accepts only bounded immutable prerequisites", () => {
-  const d = descriptor();
-  const descriptorDigest = reviewAttemptDescriptorDigest(d);
-  const inventory = {
-    version: 1,
-    type: "source_inventory",
-    descriptor: d,
-    descriptorDigest,
-  } satisfies ReviewAgentMessage;
-  expect(parseReviewAgentMessage(inventory)).toEqual(inventory);
-  expect(() => parseReviewAgentMessage({ ...inventory, descriptor: { ...d, headSha: "f".repeat(40) } })).toThrow(
-    "digest mismatch",
-  );
-  expect(() => parseReviewAgentMessage({ ...inventory, descriptorDigest: "f".repeat(64) })).toThrow("digest mismatch");
-  const ack = {
-    version: 1,
-    type: "source_inventory_ack",
-    attemptId: d.attemptId,
-    descriptorDigest,
-    prerequisiteShas: [],
-    preparedSha256: null,
-  } satisfies ReviewAgentMessage;
-  expect(parseReviewAgentMessage(ack)).toEqual(ack);
-  const prepared = { ...ack, preparedSha256: "e".repeat(64) };
-  expect(parseReviewAgentMessage(prepared)).toEqual(prepared);
-  expect(() => parseReviewAgentMessage({ ...ack, preparedSha256: "mutable-source" })).toThrow();
-  for (const prerequisiteShas of [
-    [d.headSha, d.baseSha, "c".repeat(40)],
-    [d.headSha, d.headSha],
-    ["HEAD"],
-    ["--all"],
-    ["a".repeat(41)],
-    null,
-  ])
-    expect(() => parseReviewAgentMessage({ ...ack, prerequisiteShas })).toThrow();
-  expect(() => parseReviewAgentMessage({ ...ack, repositoryId: "injected-repository" })).toThrow("unknown");
-  const retry = {
-    version: 1,
-    type: "source_retry",
-    attemptId: d.attemptId,
-    descriptorDigest,
-    reason: "cold_required",
-  } satisfies ReviewAgentMessage;
-  expect(parseReviewAgentMessage(retry)).toEqual(retry);
-  expect(() => parseReviewAgentMessage({ ...retry, reason: "ignore_verification" })).toThrow();
-  expect(() => parseReviewAgentMessage({ ...retry, descriptorDigest: "mutable-ref" })).toThrow();
 });
 
 test("one-byte streaming does not lose frames or retain shell noise", () => {
@@ -384,36 +434,6 @@ test("result provenance, outcome categories, diagnostics and ACK identity are bo
   expect(() => parseReviewAgentMessage({ ...message, resultDigest: "0".repeat(64) })).toThrow("digest mismatch");
   expect(() => parseReviewAgentMessage({ ...messages()[0]!, version: 2 })).toThrow("version");
   expect(() => parseReviewAgentMessage({ ...messages()[0]!, type: "execute_shell" })).toThrow();
-});
-
-test("source transfer limits use decoded byte sizes and canonical base64", () => {
-  const attempt = { attemptId: "claim-1", descriptorDigest: "a".repeat(64) };
-  const source = {
-    version: 1,
-    type: "source_chunk",
-    ...attempt,
-    offset: 0,
-    dataBase64: Buffer.alloc(REVIEW_AGENT_MAX_SOURCE_CHUNK_BYTES).toString("base64"),
-  } satisfies ReviewAgentMessage;
-  expect(parseReviewAgentMessage(source)).toEqual(source);
-  for (const dataBase64 of [
-    "",
-    "Zg",
-    "Zh==",
-    "Zg==\n",
-    Buffer.alloc(REVIEW_AGENT_MAX_SOURCE_CHUNK_BYTES + 1).toString("base64"),
-  ])
-    expect(() => parseReviewAgentMessage({ ...source, dataBase64 })).toThrow();
-  expect(() => parseReviewAgentMessage({ ...source, offset: REVIEW_AGENT_MAX_SOURCE_BYTES - 1 })).toThrow();
-  expect(() =>
-    parseReviewAgentMessage({
-      version: 1,
-      type: "source_begin",
-      ...attempt,
-      bytes: REVIEW_AGENT_MAX_SOURCE_BYTES + 1,
-      sha256: "b".repeat(64),
-    }),
-  ).toThrow();
 });
 
 test("reconciliation pages and supervisor authorization reject ambiguous or unbounded evidence", () => {

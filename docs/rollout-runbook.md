@@ -253,10 +253,15 @@ the canonical origin without a trailing slash and without query or fragment.
 **`/proc` and PID-namespace boundary (deployment precondition).** The
 review keeps the host PID namespace and a host-mounted `/proc` on purpose: the
 worker's cancellation, stall detection and drain use host-visible child PIDs.
-The worker, the review process and the auth broker therefore call
-`PR_SET_DUMPABLE=0` at startup. A same-UID process is then denied
-`/proc/<pid>/{mem,root,fd,environ}` even when `kernel.yama.ptrace_scope=0`,
-while `stat` and `cmdline` stay readable for supervision. The review child
+The sandbox's own user namespace denies a review `/proc/<pid>/{mem,root,environ}`
+and the open files of every host process of the same UID, also when
+`kernel.yama.ptrace_scope=0`, while `stat` and `cmdline` stay readable for
+supervision. That covers the `gh` and `git` commands that use a worker's GitHub
+login; its login file is not mounted in the sandbox.
+The worker, the review process and the auth broker also call
+`PR_SET_DUMPABLE=0` at startup. It protects the review process from its own tool
+processes, which share its namespace, and the worker and broker from other
+processes of the account. Programs that they execute do not inherit it. The review child
 applies the call in the first module of its entry graph. Inside the review
 `GJC_CODING_AGENT_DIR` is the scrubbed provider view (only `config.yml`,
 `models.yml` and `settings.json`), so there is no provider `.env` to load; the
@@ -267,8 +272,8 @@ otherwise; artifacts written before the field existed omit it).
 This is not PID-namespace isolation: host PID entries remain listed and
 `/proc` stays host-mounted. If the dumpable call cannot be applied on a host,
 treat `kernel.yama.ptrace_scope>=1` as a required deployment setting; with
-`ptrace_scope=0` and no dumpable hardening, a sandboxed review could read the
-worker's or broker's `/proc/<pid>/root` or `/proc/<pid>/mem`.
+`ptrace_scope=0` and no dumpable hardening, the tool processes of a review could
+read the memory of their own review process.
 The worker itself never
 imports the pinned SDK: the SDK module graph installs process-wide exit handlers that
 would pre-empt the worker's own graceful shutdown. Unknown, opaque or
@@ -1156,6 +1161,129 @@ intent deferred by the current run takes the deferral under its own budget. A Gi
 waits out its gate instead, and a publication deferred after its intent exists
 has its own budget of three (`publication_retry_exhausted`).
 
+## Releases
+
+The steps and the files they need are in the [README](../README.md#releases).
+Publishing a release is not a deployment: nothing here runs `parang update`,
+restarts a service or changes a worker. Update hosts separately, as described in
+[Updating](#updating).
+
+There is one publisher. `publish X.Y.Z` pushes the annotated tag with the
+operator's login, and the tag starts the `Release` workflow, which creates the
+GitHub release. Do not run `gh release create` by hand: the workflow refuses a
+release that does not record the promotion. GitHub starts no workflow for a tag
+that another workflow pushed with the default Actions token, so the tag has to
+come from the operator.
+
+A tag cannot change while the workflow publishes it, or later. The active
+repository rule `Release tags are immutable` forbids updating and deleting `v*`
+tags and has no bypass, not even for administrators. A second rule lets only
+administrators create them. Keep both: the workflow checks the tag once and then
+relies on them. The repository is public, so the jobs that only read need no
+credentials for git.
+
+The workflow guards against mistakes and interruptions, not against somebody with
+write access to the repository. They could start it, and could also create a
+release or push a workflow of their own without it. Only the owner has that
+access.
+
+The record of a release survives the release branch. The manifest
+`releases/X.Y.Z.json` is in the commit on `main`. The tag message names the
+promotion, the candidate, its `develop` source and the tree. The GitHub release
+carries the same values in a hidden `parang:release.v1` comment at the end of its
+text; keep that line when editing the notes.
+
+Start every recovery with `watch X.Y.Z`. It needs only a checkout of the
+repository, names the first unfinished step, and tells these apart:
+
+| `watch` says | Meaning | Next |
+|---|---|---|
+| `pending` (exit 6) | A check, a review or a workflow is running. | `watch X.Y.Z --wait 30`. |
+| `action_required` with a command (exit 5) | The step is your decision. | Run the command it shows. |
+| `action_required` at `Parang review` (exit 5) | The review of this head asks for changes. | Before the merge: fix them on `develop` and prepare the candidate again, or have the same head reviewed again. At the `develop` step, after publication: land the fix on `develop` and run `backmerge X.Y.Z` again, or have the same head reviewed again. |
+| `action_required`, `resume would ...` (exit 5) | A step stopped halfway and needs no new decision. | `resume X.Y.Z`. |
+| `failed`, `resume would ...` (exit 1) | A workflow ended red and what it makes is missing. | Read the linked run, then `resume X.Y.Z`. |
+| `failed` without a next command (exit 1) | A check is red, or a tag, release or branch contradicts the record. | Nothing is retried. Use the table below. |
+| `unavailable` (exit 4) | GitHub or origin could not be read. This says nothing about the release. | Look again later. |
+
+`published` stays true while the issues or `develop` still need something; a new
+version is never the way to repair those.
+
+| What happened | What to do |
+|---|---|
+| `publish` exits 1 naming `main Check`, `main Test` or `main Test (arm64)` | Wait for the `CI` push run of the commit on `main`, or rerun its failed jobs, then `publish` again. |
+| `publish` or `watch` says that `main` moved past the commit | Nothing was tagged, and running it again does not help. Something other than a promotion wrote to `main`: look at what it was and decide what `main` should contain first. |
+| `publish` lost its connection while pushing | Run `publish` again. It finds the tag, or pushes it if it never arrived. |
+| The tag is on origin and there is no release | `gh workflow run release.yml --ref main -f version=X.Y.Z -f dry_run=false`. This also works after `main` moved on, and an older version does not become the latest release. |
+| The workflow failed after the release was created | Run it again; it finds the release and changes nothing. |
+| The `Issues` job or the `Release issues` workflow failed, or lists an issue as `fail` | The release is not affected. `gh workflow run release-issues.yml --ref main -f version=X.Y.Z -f dry_run=false` continues with what is missing. Comments already there are not repeated. |
+| The `Backmerge branch` job failed | The release is not affected. Run `backmerge X.Y.Z` with your own login. The Actions token may not push a branch whose workflow files differ from those on `main`. |
+| The tag is at another commit, or a draft, prerelease or foreign release is in the way | Nothing is replaced. Find out where it came from and resolve it by hand, or release the next version. |
+
+To rehearse a release before it exists, use `rehearse X.Y.Z --scope <file>
+--notes <file>`. To check a pushed tag without publishing, start the workflow from `main` with `dry_run` left on. It runs every
+check with read-only access and prints the release it would create. Locally,
+`publish-release X.Y.Z --dry-run` does the same.
+
+**Issues.** An issue is concerned only when the scope file given to `prepare`
+lists it under `resolved`; list partial, superseded or still unverified work
+under `related` with the reason. To change that before the merge, prepare the
+candidate again. After the merge the manifest is fixed, and a label withdraws an
+issue until its release is published:
+
+```sh
+gh label create release-hold --description "Keep open when its release is published"   # once
+gh issue edit <number> --add-label release-hold
+```
+
+A held issue is listed as `left`. Take the label off and run the workflow again
+to continue, or comment and close by hand. The workflow recognizes its own
+comments by a hidden `parang:release-issue.v1` line and the `github-actions[bot]`
+author, so text can be edited as long as that line stays. An issue that is
+reopened after the promotion is never closed again by a rerun.
+
+**Syncing `develop`.** `backmerge X.Y.Z` makes one merge commit with the current
+`develop` as its first parent and pushes it to `backmerge/X.Y.Z`. Only
+`backmerge X.Y.Z --apply <commit>` moves `develop`, by an ordinary push of the
+commit you name. It is refused when `develop` moved since, when CI has not passed,
+or when Parang requested changes on that commit. Nothing is ever force-pushed.
+Use Git 2.40 or newer for all release commands. `rehearse` uses your local date, just like `prepare`.
+`resume` waits for the same version or a queued or running job in the relevant shared group (`Publish` or `Reconcile`, including `Issues / Reconcile`). Another version's backmerge alone does not block recovery. An older run without a version in its title may also cause a wait until its jobs appear. Wait for the linked run to finish and retry. This check is not a lock: avoid starting concurrent manual runs.
+
+| What `backmerge` reports | What to do |
+|---|---|
+| `develop moved to ...` | Run `backmerge X.Y.Z`. It adds a new merge on top of the same branch. Review that commit; the earlier approval does not carry over. |
+| `develop changed an [Unreleased] entry that X.Y.Z released` | Resolve by hand, see below. |
+| `backmerge/X.Y.Z ... is left as it is` | The branch is not a sync of this release. Find out whose it is; delete it only if nobody needs it, then run `backmerge` again. |
+| `The rules of develop do not allow this push` | Stop. The release stays published. Change the rule or this procedure deliberately; do not squash the branch instead. |
+| `backmerge/X.Y.Z ... does not keep the rest of develop's CHANGELOG.md as it is` | The merge on the branch lost or changed other entries. Delete the branch and run `backmerge` again. If that asks for a resolution by hand because of another file, the changelog must be `develop`'s with nothing but the released entries moved out of `[Unreleased]` into the released section, and without the group headings this leaves empty. |
+| `The resolution by hand leaves out these lines` | Expected for the entry you resolved. Any other line listed is later work that would be lost: correct the merge before `--apply`. |
+| `backmerge/X.Y.Z ... merges <commit>, which ...` | The merge on the branch brings other commits with it. Delete the branch on origin and run `backmerge` again. If that asks for a resolution by hand, start from the tag. |
+| `In a pull request to develop` | The release commit is already an ancestor. Correct the indicated version, manifest or dated section from the tag in a regular PR; preserve later edits. After a later sync, the historical manifest and dated section must still match, but never downgrade the package version. Run `watch` again after merge. |
+| `Check CHANGELOG.md [Unreleased]` | Check the listed lines. Remove accidental duplicates in a normal PR, but keep deliberate repeats. This warning does not block completion. |
+| The branch was squash-merged by mistake | Run `backmerge X.Y.Z` again. The files are already there, and the new merge adds the missing ancestry. |
+
+To resolve a conflict by hand, make the merge yourself and let the tool check it:
+
+```sh
+git fetch origin --tags
+git switch -c backmerge/X.Y.Z origin/develop
+# When origin already has backmerge/X.Y.Z, merge origin/backmerge/X.Y.Z instead of the tag.
+git merge --no-ff --no-commit vX.Y.Z   # keep develop's side of every file except the three below
+# package.json: develop's text with the released version
+# CHANGELOG.md: the released [X.Y.Z] section unchanged, later entries under [Unreleased]
+git checkout vX.Y.Z -- releases/X.Y.Z.json
+git add package.json CHANGELOG.md
+git commit -m "chore: sync main after X.Y.Z" && git push origin backmerge/X.Y.Z
+bun scripts/release.ts backmerge X.Y.Z
+```
+
+**Cutover.** The first release that contains `.github/workflows/release.yml`
+publishes itself: a tag push runs the workflow file of the tagged commit. The
+manual start is available once that file is on `main`. Versions up to 0.5.4 were
+published from an operator's checkout and have no manifest; do not push or
+recover their tags with this workflow.
+
 ## Updating
 
 `parang update` upgrades the user-unit deployment ("User-service installation")
@@ -1183,7 +1311,7 @@ the update reports `left ~/.local/bin/parang alone` and completes; remove it and
 run `update` again to install the launcher. The examples below write
 `parang update`. It reads the deployment from
 `~/.config/parang/parang.env` (`--env-file` for another file), not from the
-shell, and uses `gh` with that user's login, since the repository is private.
+shell, and uses `gh` with that user's login.
 
 For a custom deployment file, set `PARANG_ENV_FILE` to the same path before
 every launcher invocation, including rollback. `update --env-file <path>`
@@ -1212,6 +1340,81 @@ parang update --rollback [--backup <id>] [--now]
 Without `--yes` it asks for confirmation, which needs a terminal (otherwise:
 `No terminal to confirm on; pass --yes`). `--json` prints the result as JSON.
 
+### Moving remote workers to 0.5.5
+
+From 0.5.5 a worker fetches the review source from GitHub itself, and the
+controller no longer sends it over SSH. Workers from before 0.5.5 cannot take
+reviews from a 0.5.5 controller, nor the reverse, and there is no fallback to
+the old transfer. Switch both sides together:
+
+1. On each worker, as the account that runs the resident, install `git` and
+   `gh`, run `gh auth login --hostname <host>`, and check that
+   `gh api --hostname <host> repos/<owner>/<name>` works for every repository
+   that worker reviews. `<host>` is the configured GitHub host, `github.com` or
+   a GitHub Enterprise Server. Reading is enough. Parang uses the
+   login stored in that account's home directory, not `GH_TOKEN` or
+   `GH_CONFIG_DIR` from its environment, and never signs in or changes the login.
+2. Record what `parang env show <id>` prints for each environment, set every SSH
+   environment to zero lanes, and wait until no remote review is running,
+   reserved or unresolved. Finish or stop them with the old version: the new one
+   does not release unresolved ownership of the old protocol.
+3. Install 0.5.5 on each worker next to the old version, for example with
+   `bun run install:local --prefix <new prefix>` from a checkout of the `v0.5.5`
+   tag. `parang update` is only for the controller.
+4. On each worker, move away the file that the SSH connection runs: the
+   `entrypoint` of the connection or, if it has none, every `parang` on the PATH
+   of that account's noninteractive shell (in WSL mode, inside the selected
+   distribution). While the controller finds the old version there, it starts the
+   old resident again about a second after it ended, even at zero lanes.
+   Then end the old resident with `SIGTERM`; it is the `review-agent serve`
+   process of that account. Wait until it is gone and copy its whole runtime
+   root, and the workspace root too if it is somewhere else. Version 0.5.4 cannot
+   open this journal any more once 0.5.5 has used it.
+5. Put 0.5.5 at the same path: a link to the new installation, or your own
+   wrapper script changed to start it. Keep the path, so that the connection
+   settings and the approved host key stay valid. The controller may now start
+   the new resident but cannot use it yet. That is expected.
+6. On each worker run `parang review-agent probe` from that path, with the
+   environment variables of the SSH connection and its `--runtime-root`,
+   `--workspace-root` and `--cache-root` if they are set. Without
+   them it checks a different, default directory. The output must show
+   `"runtimeVersion":"0.5.5"`. If it fails just when the controller starts the
+   resident, run it again. The probe also checks the GitHub login for the
+   configured host; repository access is checked by the first fetch.
+7. Update the controller and go on only when it runs 0.5.5. An environment test
+   that the old version answers is used up without success.
+   - User units: `parang update --to v0.5.5` only schedules the update. Wait until
+     `parang update --status` reports `completed`. After any other
+     end, solve the reported cause and update again, or go back.
+   - System units: `parang update` is refused. Follow
+     [Manual shared-database upgrades](#manual-shared-database-upgrades), and keep
+     the SSH environments at zero lanes until step 8.
+8. Read the current revision with `parang env show <id>`, run
+   `parang env test <id> <revision>`, and wait for the environment to become
+   ready. A disabled environment goes offline again right after the test; there,
+   `env show` must report the test under `probe` as `succeeded`. Restore the
+   recorded lanes and follow one review on each enabled worker to its published
+   result.
+
+To go back, follow the steps below. On system units they work only until the
+controller has migrated the database; after that there is no supported way back
+to 0.5.4 (see [Recovery and rollback](#recovery-and-rollback)).
+
+1. On user units, look at `parang update --status` first. If an update has not
+   ended, stop it with `parang update --cancel`, or wait for its end if it can no
+   longer be cancelled.
+2. Set the SSH environments to zero lanes and wait as in step 2 above. Move the
+   file away and end the new resident as in step 4. Move the current directories
+   away as well, then put the copies and the old file in their place.
+3. On user units, check with `parang update --check` which version the controller
+   runs. If it is 0.5.5, run `parang update --rollback` and wait for its end in
+   `parang update --status`. That also replaces the jobs and settings recorded
+   since the update. If it is 0.5.4, leave it: a rollback would go to the version
+   before 0.5.4.
+4. Test each environment as in step 8 and restore its recorded lanes. Version
+   0.5.4 does not show the result of a test, so a disabled environment only shows
+   offline afterwards.
+
 ### Diagnosing a remote attempt without a result
 
 Correlate the run ID with the reservation's claim token and the resident journal's attempt ID. Compare descriptor, environment and agent identity before interpreting timestamps; a later attempt on the same PR is not the same execution. Read the first attempt-scoped failure in the worker journal, not just the last environment observation. Check these facts separately:
@@ -1221,7 +1424,6 @@ Correlate the run ID with the reservation's claim token and the resident journal
 - A descriptor records what was offered. A supervisor heartbeat can come from Git source preparation. Neither records a review start.
 - `not_started` proves no supervised child launched; `supervisor_drained` proves physical termination. Neither receipt by itself says whether the resident recorded a result or whether logical start admission occurred. Reconciliation checks the resident's terminal record and result digest separately. An absent row (`unknown`) is not a no-result receipt.
 - An `environment_fault` blocks new placement on that worker session. It does not cancel healthy siblings. An ordinary reconnect can resume supervision without restoring placement. Once outstanding supervision and delivery are finished, request a fresh operator probe; admission requires a compatible agent and successful journal reconciliation.
-- `Controller source process drain is unresolved` after dispatch means the controller retained its local staging directory. The running manager blocks placement for that worker ID even through SSH settings edits or probes. Verify the local writer has stopped before recovering the retained staging. A compatible attachment can still reconcile exact remote custody; only the original stable resident can receive or acknowledge a queued checkout release, including after its incarnation changes.
 - A matching accepted or negative result has its own receipt. Drain alone is not permission to acknowledge a result, publish, retry, or delete a checkout. Inspect custody separately.
 
 For an exact run with `controller_preparation_timeout`, look for its late-drain diagnosis on a read-only controller database connection. Bind `:attempt_id` to the original run ID (the old reservation's claim token), not the job ID or current claim:
@@ -1235,7 +1437,17 @@ WHERE reconciliation_key = 'review.controller_preparation_drain_unresolved:' || 
 
 This event records when the controller learned it could not verify drain. No event does not prove drain, and a `RELEASED` descriptorless reservation is not native drain proof. For either an unresolved-drain run outcome or its late audit event, identify the affected controller review worker from the attempt journal. Stop that worker under supervision and verify its native descendants have stopped before restarting it. Check the current job and any successor before requesting another review; do not manually rewrite the settled timeout or reset its retry budget. Do not unlink the lock file, discard the cache, or release pins to bypass drain verification.
 
-In the worker journal, filter `component=remote-review` by `attemptId`. `compute_attempt_phase` identifies the attachment and dispatch stage; compare `compute_attempt_first_failure`, `compute_attempt_first_detach` and `compute_attempt_retired` rather than assuming the last disconnect caused the failure. Lease expiry on a first event describes the then-current claim; null means there was no matching running claim. GitHub read and controller source failures can occur before a descriptor exists (`remote review preparation failed`). On the resident, `agent_preparation_failures` in its private `attempts.sqlite` records only the first local inventory, transfer I/O or import failure for the exact descriptor, with a fixed category and local observation time in epoch milliseconds. These records contain no exception text or source bytes. A missing diagnostic is not proof the stage succeeded, and none of these logs grants execution or publication authority.
+In the worker journal, filter `component=remote-review` by `attemptId`. `compute_attempt_phase` identifies the attachment and dispatch stage; compare `compute_attempt_first_failure`, `compute_attempt_first_detach` and `compute_attempt_retired` rather than assuming the last disconnect caused the failure. Lease expiry on a first event describes the then-current claim; null means there was no matching running claim. GitHub read and controller source failures can occur before a descriptor exists (`remote review preparation failed`). On the resident, `agent_source_failures` in its private `attempts.sqlite` records the first source preparation failure for the exact descriptor, with a fixed kind (below) and local observation time in epoch milliseconds. These records contain no exception text or source bytes. `agent_preparation_failures`, where it exists, describes the bundle transfer used before 0.5.5. A missing diagnostic is not proof the stage succeeded, and none of these logs grants execution or publication authority.
+
+A worker that cannot fetch the review source reports one of three kinds, shown as the attempt's first failure reason:
+
+| Reason | Meaning | What happens |
+| --- | --- | --- |
+| `source_unreadable` | GitHub refused the worker's `gh` login for this repository, or there is no login. This does not say which: GitHub also answers "not found" for a private repository that the account cannot read. | The review fails at once as `remote_source_unreadable`. Run `gh auth status` as the worker's service account, check that the account can read the repository, then retry the review. |
+| `source_changed` | The pull request no longer matches the admitted commits or repository. | The review is queued again after a delay, and the controller reads the pull request again first. |
+| `source_failed` | Anything else, such as a network error, a rate limit, an HTTP 403 from Git without a stated reason or too little free disk space (below). | The review is queued again after a delay. Repeated failures end as `remote_prestart_retry_exhausted`. |
+
+A repository has no size limit, so the worker protects its disk by free space instead. A preparation starts only with at least 2 GiB free on every file system that holds the runtime root, its `evidence` directory, the workspace root or the cache root, and a running one is stopped when less than 1 GiB is left. Copies kept for running reviews and held checkouts count, because they take up the same space. The shared cache gives way first: a copy that would leave less than 1 GiB is not stored, and a cached copy that cannot be used for that reason is deleted. The whole cache is deleted when less than 2 GiB is free at the start of a preparation. The same 1 GiB holds while the files of a review are checked out: a checkout that goes below it is stopped. Other reviews that are being checked out at that moment can be stopped too. A stopped checkout, or one whose files cannot be written at all, has its files removed, and only that review fails, as `pr_checkout_rejected`; the worker stays available. The checkout keeps its Git objects until you release it: use `parang worktree list` and `parang worktree release <custody-id> --environment <id>`, free more space if needed, then retry the review. Reviews that are past their checkout are not stopped. If several reviews of one worker end with `source_failed`, check `df -h` on those roots first. The cache in `source-cache` under the runtime root, or the configured cache root, can take up to 2 GiB; it may be deleted while the resident is stopped.
 
 In [#246](https://github.com/snowykr/parang/issues/246#issuecomment-7507507091), six final v0.5.0 attempts were cancelled without a recorded start. Three had supervisor heartbeats and `supervisor_drained` (#7970, #7934, #7835); the other three had `not_started` and no heartbeat (#7969, #8026, #8196). The worker did not restart. Those records establish neither six model failures nor which transport frame, timeout or lease event came first. Historical rows are not reclassified by this fix.
 

@@ -1,5 +1,6 @@
 import { canonicalizeJson, type JsonValue, sha256Hex } from "../contracts/canonical.js";
 import { redactCredentialMaterial } from "../review/renderer.js";
+import type { ReviewSourceFailure } from "../runtime/review-source-identity.js";
 
 export type Provider = "github";
 
@@ -445,6 +446,8 @@ export interface RemoteReviewDrainConvergence {
   };
   /** Authenticated resident fenced late results after the executor ended without a result or closure. */
   readonly terminalUnknown?: boolean;
+  /** Why this attempt could not prepare its source, from the same inventory entry. */
+  readonly sourceFailure?: ReviewSourceFailure;
   /** Digest delivered with this exact authenticated drained inventory entry. */
   readonly retainedResultDigest?: string;
   /** Explicit retained-result absence from drained inventory or a durable unknown-attempt fence. */

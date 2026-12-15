@@ -9,6 +9,41 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 
 ## [Unreleased]
 
+## [0.5.5] - 2026-12-15
+
+### Added
+
+- Test connection and Retry in worker settings report the result of exactly the request that was made: succeeded, failed or superseded (#313).
+- `parang review-agent probe` also checks the worker's GitHub login for the configured host (#262).
+- A remote review that cannot get its source says why: GitHub refused the worker's login or repository access, the pull request changed, or something else failed. The first ends at once as `remote_source_unreadable` and can be retried after access is fixed; the other two are queued again within the retry budget (#260).
+
+### Changed
+
+- SSH workers fetch the review source from GitHub themselves, with the `gh` login of their own account. The controller no longer sends Git data over SSH (#262).
+- The controller verifies its own copy of the source beside the remote review instead of before it. A result is still published only after that check. A worker prepares up to four reviews at once, two per repository, so one busy repository no longer leaves free lanes empty (#258).
+
+### Fixed
+
+- A slow or failed source of one review can no longer fill or close the SSH connection that other reviews share (#259).
+- Source preparation no longer uses up the time limit of a review. Preparation has its own limit of 15 minutes, and its authority is renewed while its commands run (#261, #323).
+- A review whose time limit runs out on a worker is reported as a timeout and no longer blocks that worker for new reviews (#261).
+- After a worker restart, a preparation that had not started any command is settled and its lane is free again. A checkout that was interrupted while its files were written can be released (#262).
+- A blocked SSH worker keeps its reason until a new check succeeds, instead of turning into a generic Offline (#311).
+- Last contact of an SSH worker advances only when the worker really answered (#312).
+- Remote review diagnostics record the phase that was reached instead of staying at materialization (#307).
+- Cleanup no longer reports Parang's own `.review-evidence` directory as unknown (#306).
+
+### Release process
+
+- Releases are prepared, promoted, published and synced back by `scripts/release.ts`. Issues are commented on and closed only after the release that contains their change is public (#338, #339, #340, #341, #342, #351, #352).
+
+### Upgrade notes
+
+- Upgrading from 0.5.4 advances schema 116 to 120: worker block reasons (117), last authenticated contact (118), connection test results (119), and source failure reasons (120). Keep a consistent backup from before the upgrade and never open the migrated database with 0.5.4.
+- Upgrade the controller and all SSH workers together. Residents from before 0.5.5 cannot take reviews from a 0.5.5 controller, nor the reverse, and there is no fallback. First set the SSH workers to zero lanes and let their reviews finish with 0.5.4. Keep a copy of each worker's runtime root from before the switch: 0.5.4 cannot open it once 0.5.5 has used it. The steps are in [Moving remote workers to 0.5.5](https://github.com/snowykr/parang/blob/v0.5.5/docs/rollout-runbook.md#moving-remote-workers-to-055).
+- Before the switch, install `git` and `gh` on each worker and run `gh auth login` (with `--hostname <host>` for GitHub Enterprise Server) as the account that runs the resident. Read access to the reviewed repositories is enough. Parang uses that stored login, not `GH_TOKEN`.
+- A worker holds its own copy of the repository objects for each running review, and for each checkout held for the operator. Plan up to the size of the repository per lane on file systems without reflinks, plus the shared cache of up to 2 GiB. A worker starts preparing a review only with at least 2 GiB free, and stops a preparation or checkout when less than 1 GiB is left.
+
 ## [0.5.4] - 2026-12-13
 
 ### Added

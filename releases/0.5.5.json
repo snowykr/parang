@@ -1,0 +1,249 @@
+{
+  "schema": 1,
+  "repository": "snowykr/parang",
+  "version": "0.5.5",
+  "date": "2026-12-15",
+  "previous": {
+    "tag": "v0.5.4",
+    "commit": "51ec87d56fa15ed2440b0bc597aa991032c12ea9",
+    "source": "cab4fdcd8b26060c1b571c26870d0c8ede8017ef"
+  },
+  "mainBase": "51ec87d56fa15ed2440b0bc597aa991032c12ea9",
+  "source": "af214dd7c8f7313839b593190bd3b6b7a131d5fa",
+  "pullRequests": [
+    {
+      "number": 330,
+      "title": "fix(cleanup): recognize retained review evidence as a shared workspace root",
+      "commit": "7c59abad183fa1949d9975bdb65e6abac41976d4"
+    },
+    {
+      "number": 337,
+      "title": "fix(diagnostics): record remote review session and parse checkpoints",
+      "commit": "247124440b99ccec7ce06a65beff9c8146d13050"
+    },
+    {
+      "number": 344,
+      "title": "fix(settings): preserve actionable SSH worker blocks until revalidation",
+      "commit": "f6e359204eab78cb48579e0db5b83604cba863bb"
+    },
+    {
+      "number": 346,
+      "title": "fix(remote): show the last authenticated contact instead of the last connection attempt",
+      "commit": "d7474e102c0d5542191e94a409be06bf92f55f0c"
+    },
+    {
+      "number": 348,
+      "title": "fix(settings): report the result of each connection test and retry",
+      "commit": "909977bc8c7c1977392b029b29a7b2fb92f76139"
+    },
+    {
+      "number": 343,
+      "title": "feat(release): promote one reviewed develop snapshot from main and record its scope",
+      "commit": "5ad822d3b9e49f59b2bc0dafb1b779467ecb7ca2"
+    },
+    {
+      "number": 345,
+      "title": "feat(release): publish the verified main commit through a tag-triggered workflow",
+      "commit": "bca6fedbc02de6ca11b6e9428c5f305b69b712a8"
+    },
+    {
+      "number": 347,
+      "title": "feat(release): close issues only after the release that contains their change",
+      "commit": "e1f8075edb95543220e5c2e36df86f529c7630d8"
+    },
+    {
+      "number": 349,
+      "title": "feat(release): sync a published release into develop without losing later work",
+      "commit": "c142ab5a38f0f116d38aed9f4b4927962ef6bf8c"
+    },
+    {
+      "number": 350,
+      "title": "feat(release): watch, resume and rehearse a release from any checkout",
+      "commit": "65f28cc36c52a4726d80699c55995440eac82a55"
+    },
+    {
+      "number": 354,
+      "title": "fix(remote): start the review time limit when execution is admitted",
+      "commit": "6fcedd9eb808090213850d22516689fa9fd83031"
+    },
+    {
+      "number": 355,
+      "title": "fix(release): verify synced metadata and protect shared workflow queues",
+      "commit": "dc1dbaf930894c18aa7baab8fe5e8905ad9a33db"
+    },
+    {
+      "number": 356,
+      "title": "feat(remote): prepare review sources on the worker by fetching from GitHub",
+      "commit": "3295186d6f153027be930761668a3a62b25fcf37"
+    },
+    {
+      "number": 357,
+      "title": "feat(remote): fetch review sources on the worker and stop serializing preparation",
+      "commit": "6e7ab012a46b970b55cef074b211b31de5e62a37"
+    },
+    {
+      "number": 358,
+      "title": "docs(runbook): correct the worker switch to 0.5.5",
+      "commit": "af214dd7c8f7313839b593190bd3b6b7a131d5fa"
+    }
+  ],
+  "reviewedCommits": [],
+  "issues": {
+    "resolved": [
+      {
+        "number": 258,
+        "title": "v0.5.1: 저장소별 원격 준비 직렬화가 WSL 여유 lane을 채우지 못하게 함",
+        "kind": "fix",
+        "pullRequests": [
+          357,
+          358
+        ]
+      },
+      {
+        "number": 259,
+        "title": "v0.5.1: WSL source handshake가 실행 전 멈추고 공유 attachment EOF가 다른 리뷰까지 끊음",
+        "kind": "fix",
+        "pullRequests": [
+          357,
+          358
+        ]
+      },
+      {
+        "number": 260,
+        "title": "v0.5.1: 원격 실행 전 drain을 곧바로 PR FAILED로 만드는 경로를 분리",
+        "kind": "fix",
+        "pullRequests": [
+          357,
+          358
+        ]
+      },
+      {
+        "number": 261,
+        "title": "v0.5.1: WSL 전송 시간이 60분 리뷰 실행 예산에서 차감됨",
+        "kind": "fix",
+        "pullRequests": [
+          354
+        ]
+      },
+      {
+        "number": 262,
+        "title": "원격 리뷰 워커가 GitHub에서 직접 fetch하도록 전환하고 SSH 소스 번들 전송 제거",
+        "kind": "change",
+        "pullRequests": [
+          356,
+          357,
+          358
+        ]
+      },
+      {
+        "number": 306,
+        "title": "Controller cleanup reports its own .review-evidence directory as an unknown workspace child",
+        "kind": "fix",
+        "pullRequests": [
+          330
+        ]
+      },
+      {
+        "number": 307,
+        "title": "SSH review diagnostics stay at materialization after GJC execution",
+        "kind": "fix",
+        "pullRequests": [
+          337
+        ]
+      },
+      {
+        "number": 311,
+        "title": "SSH worker: a latched Blocked state loses its actionable reason and becomes generic Offline",
+        "kind": "fix",
+        "pullRequests": [
+          344
+        ]
+      },
+      {
+        "number": 312,
+        "title": "SSH worker Last contact advances on controller observations even before the peer responds",
+        "kind": "fix",
+        "pullRequests": [
+          346,
+          348
+        ]
+      },
+      {
+        "number": 313,
+        "title": "Worker Settings: Test connection and Retry leave request feedback with no matching completion",
+        "kind": "fix",
+        "pullRequests": [
+          348
+        ]
+      },
+      {
+        "number": 323,
+        "title": "SSH preparation: a cold bundle retry can outlive the last supervisor heartbeat and fail before admission",
+        "kind": "fix",
+        "pullRequests": [
+          354,
+          356
+        ]
+      },
+      {
+        "number": 338,
+        "title": "Release: promote one reviewed develop snapshot from main and record exactly what ships",
+        "kind": "change",
+        "pullRequests": [
+          343
+        ]
+      },
+      {
+        "number": 339,
+        "title": "Release: publish the verified main commit through tag-triggered GitHub Actions",
+        "kind": "change",
+        "pullRequests": [
+          345
+        ]
+      },
+      {
+        "number": 340,
+        "title": "Issues: comment when a fix reaches main and close only after its stable GitHub Release is published",
+        "kind": "change",
+        "pullRequests": [
+          347
+        ]
+      },
+      {
+        "number": 341,
+        "title": "Release: sync the published main commit into develop without losing ancestry or newer work",
+        "kind": "change",
+        "pullRequests": [
+          349
+        ]
+      },
+      {
+        "number": 342,
+        "title": "Release CLI: add watch, resume and end-to-end rehearsal without repeating completed steps",
+        "kind": "change",
+        "pullRequests": [
+          350
+        ]
+      },
+      {
+        "number": 351,
+        "title": "Release backmerge: check the release metadata on develop, not only the ancestry",
+        "kind": "fix",
+        "pullRequests": [
+          349,
+          355
+        ]
+      },
+      {
+        "number": 352,
+        "title": "Release CLI: rehearse in the local time zone and keep other versions' waiting runs",
+        "kind": "fix",
+        "pullRequests": [
+          355
+        ]
+      }
+    ],
+    "related": []
+  },
+  "compatibility": "Schema advances from 116 to 120. Upgrade the controller and every SSH worker together: 0.5.5 and older residents cannot work with each other. Each worker needs a gh login with read access to the repositories it reviews."
+}

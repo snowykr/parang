@@ -1,6 +1,7 @@
-import { randomUUID } from "node:crypto";
-import { copyFile, link, lstat, mkdir, readdir, realpath, rename, rm } from "node:fs/promises";
+import { constants, createReadStream, createWriteStream } from "node:fs";
+import { copyFile, link, lstat, mkdir, readdir, realpath, rm } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
+import { pipeline } from "node:stream/promises";
 
 export type ReviewObjectGit = (gitDir: string, ...args: string[]) => Promise<string>;
 
@@ -163,12 +164,30 @@ export async function verifyReviewObjectGraph(input: {
   return { headSha: input.headSha, baseSha: input.baseSha, mergeBaseSha };
 }
 
-/** Copy immutable objects, never config, refs, alternates, or a mutable checkout. */
+/** A reflink is instant and takes no space. Any other copy of a large pack must be possible to stop. */
+async function copyObjectFile(source: string, target: string, signal?: AbortSignal): Promise<void> {
+  try {
+    await copyFile(source, target, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE_FORCE);
+    return;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") throw error;
+    // The failed attempt may leave an empty file.
+    await rm(target, { force: true });
+  }
+  await pipeline(
+    createReadStream(source, { highWaterMark: 1024 ** 2 }),
+    createWriteStream(target, { flags: "wx", mode: 0o400 }),
+    { ...(signal === undefined ? {} : { signal }) },
+  );
+}
+
+/** Take immutable objects, never config, refs, alternates, or a mutable checkout. */
 export async function linkReviewObjectFiles(
   sourceGitDir: string,
   targetGitDir: string,
   git: ReviewObjectGit = runReviewObjectGit,
   signal?: AbortSignal,
+  mode: "link" | "copy" = "link",
 ): Promise<void> {
   await assertIsolatedReviewObjectRepository(sourceGitDir, git, signal);
   for (const entry of await readdir(join(sourceGitDir, "objects"), { withFileTypes: true })) {
@@ -186,119 +205,10 @@ export async function linkReviewObjectFiles(
           : /^(?:[a-f0-9]{38}|[a-f0-9]{62})$/.test(file.name))
       )
         continue;
-      await link(join(source, file.name), join(target, file.name));
+      // A worker's attempt copy is later linked into the review checkout, so it
+      // must not share inodes with the cache that seeds other attempts.
+      if (mode === "copy") await copyObjectFile(join(source, file.name), join(target, file.name), signal);
+      else await link(join(source, file.name), join(target, file.name));
     }
-  }
-}
-
-/** A bundle may omit only explicitly negotiated, locally verified ancestors. */
-export async function createReviewObjectBundle(input: {
-  readonly gitDir: string;
-  readonly headSha: string;
-  readonly baseSha: string;
-  readonly transferRoot: string;
-  readonly transferId: string;
-  readonly prerequisiteShas?: readonly string[];
-  readonly git?: ReviewObjectGit;
-}): Promise<{ readonly bundlePath: string; readonly graph: ReviewObjectGraph }> {
-  const git = input.git ?? runReviewObjectGit;
-  validateReviewTransferId(input.transferId);
-  const graph = await verifyReviewObjectGraph(input);
-  const root = await ensureReviewObjectRoot(input.transferRoot);
-  const directory = join(root, input.transferId);
-  await mkdir(directory, { mode: 0o700 });
-  let unresolvedDrain = false;
-  try {
-    for (const sha of input.prerequisiteShas ?? []) {
-      validateReviewObjectId(sha);
-      await verifyReviewObjectGraph({ gitDir: input.gitDir, headSha: sha, baseSha: sha, git });
-    }
-    const bundlePath = join(directory, "objects.bundle");
-    // Temporary refs let bundle advertise the immutable SHA tips, even when
-    // the caller retained only per-attempt refs rather than mutable cache refs.
-    const prefix = `refs/parang/transfers/${randomUUID()}`;
-    try {
-      await git(input.gitDir, "update-ref", `${prefix}/head`, graph.headSha);
-      await git(input.gitDir, "update-ref", `${prefix}/base`, graph.baseSha);
-      await git(
-        input.gitDir,
-        "bundle",
-        "create",
-        bundlePath,
-        `${prefix}/head`,
-        `${prefix}/base`,
-        ...(input.prerequisiteShas ?? []).map((sha) => `^${sha}`),
-      );
-    } catch (error) {
-      unresolvedDrain = isReviewObjectDrainUnresolved(error);
-      throw error;
-    } finally {
-      if (!unresolvedDrain) {
-        await git(input.gitDir, "update-ref", "-d", `${prefix}/head`);
-        await git(input.gitDir, "update-ref", "-d", `${prefix}/base`);
-      }
-    }
-    return { bundlePath, graph };
-  } catch (error) {
-    if (!isReviewObjectDrainUnresolved(error)) await rm(directory, { recursive: true, force: true });
-    throw error;
-  }
-}
-
-/** Publish a fresh immutable bare repository only after prerequisite and graph verification. */
-export async function acceptReviewObjectBundle(input: {
-  readonly bundlePath: string;
-  readonly evidenceRoot: string;
-  readonly attemptId: string;
-  readonly headSha: string;
-  readonly baseSha: string;
-  readonly prerequisiteGitDir?: string;
-  readonly git?: ReviewObjectGit;
-}): Promise<{ readonly gitDir: string; readonly graph: ReviewObjectGraph }> {
-  const git = input.git ?? runReviewObjectGit;
-  validateReviewTransferId(input.attemptId);
-  validateReviewObjectId(input.headSha);
-  validateReviewObjectId(input.baseSha);
-  const root = await ensureReviewObjectRoot(input.evidenceRoot);
-  const target = join(root, input.attemptId);
-  if (await exists(target)) throw new Error("Attempt evidence already exists");
-  const staging = join(root, `.incoming-${randomUUID()}`);
-  await mkdir(staging, { mode: 0o700 });
-  const gitDir = join(staging, "repository.git");
-  let unresolvedDrain = false;
-  try {
-    const bundle = await lstat(input.bundlePath);
-    if (!bundle.isFile() || bundle.isSymbolicLink()) throw new Error("Bundle must be a regular file");
-    const incoming = join(staging, "objects.bundle");
-    await copyFile(input.bundlePath, incoming);
-    await git(
-      gitDir,
-      "init",
-      "--bare",
-      "--quiet",
-      `--object-format=${input.headSha.length === 64 ? "sha256" : "sha1"}`,
-      gitDir,
-    );
-    if (input.prerequisiteGitDir !== undefined) await linkReviewObjectFiles(input.prerequisiteGitDir, gitDir, git);
-    await git(gitDir, "bundle", "verify", incoming);
-    await git(gitDir, "bundle", "unbundle", incoming);
-    const graph = await verifyReviewObjectGraph({ ...input, gitDir });
-    await git(gitDir, "update-ref", "refs/parang/head", graph.headSha);
-    await git(gitDir, "update-ref", "refs/parang/base", graph.baseSha);
-    await rm(incoming);
-    // mkdir reserves the identity without rename replacing an existing attempt.
-    await mkdir(target, { mode: 0o700 });
-    try {
-      await rename(gitDir, join(target, "repository.git"));
-    } catch (error) {
-      await rm(target, { recursive: true, force: true });
-      throw error;
-    }
-    return { gitDir: join(target, "repository.git"), graph };
-  } catch (error) {
-    unresolvedDrain = isReviewObjectDrainUnresolved(error);
-    throw error;
-  } finally {
-    if (!unresolvedDrain) await rm(staging, { recursive: true, force: true });
   }
 }

@@ -80,6 +80,8 @@ function fixture(environmentId = "ssh-one", disposition: "normal_success" | "ope
   const evidence = join(root, "evidence", descriptor.attemptId);
   mkdirSync(evidence, { mode: 0o700 });
   writeFileSync(join(evidence, "object"), "immutable evidence", { mode: 0o600 });
+  // A direct preparation also leaves its ownership marker; release must remove it with the rest.
+  writeFileSync(join(evidence, ".direct-owner"), "reservation", { mode: 0o600 });
   const otherEvidence = join(root, "evidence", "another-attempt");
   mkdirSync(otherEvidence, { mode: 0o700 });
   writeFileSync(join(otherEvidence, "object"), "other attempt", { mode: 0o600 });

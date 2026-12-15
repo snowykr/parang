@@ -387,7 +387,7 @@ export async function prepareComputeAgentRoots(
   for (const root of [
     temporaryRoot,
     posix.join(workspaceRoot, ".review-diagnostics"),
-    ...["transfers", "evidence", "diagnostics"].map((name) => posix.join(runtimeRoot, name)),
+    ...["evidence", "diagnostics"].map((name) => posix.join(runtimeRoot, name)),
   ]) {
     await validateComputeLinuxRoot(await ensurePrivateComputeDirectory(root));
   }

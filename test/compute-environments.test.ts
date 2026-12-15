@@ -4,6 +4,7 @@ import { createHash, generateKeyPairSync } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { projectComputeEnvironment } from "../src/http/dashboard-environments.js";
 import {
   ComputeEnvironmentBusyError,
   type ComputeEnvironmentObservation,
@@ -124,6 +125,385 @@ async function withLegacy(saved: number | undefined, use: (path: string) => void
     await rm(directory, { recursive: true, force: true });
   }
 }
+
+test("SSH peer contact is independent of observations and fenced to the configured target", () => {
+  withStore((store) => {
+    let remote = readyRemote(store);
+    const original = '["worker","user",22]';
+    const first = "2026-01-01T00:00:01.000Z";
+    const second = "2026-01-01T00:00:02.000Z";
+    expect(remote.lastContact).toBeNull();
+    expect(store.bindPeerTarget(remote.id, remote.revision, original)).toBeTrue();
+    expect(store.recordPeerContact(remote.id, remote.revision, original, first)).toBeTrue();
+    expect(
+      store.recordObservation(remote.id, observation(remote.revision, { status: "offline", ready: false })),
+    ).toBeTrue();
+    expect(store.get(remote.id)!.lastContact).toBe(first);
+    expect(store.recordPeerContact(remote.id, remote.revision, original, second)).toBeTrue();
+    expect(store.recordPeerContact(remote.id, remote.revision, original, first)).toBeFalse();
+    remote = store.update(remote.id, remote.revision, { label: "Renamed" });
+    expect(projectComputeEnvironment(remote).lastContact).toBe(second);
+    expect(store.recordObservation(remote.id, observation(remote.revision))).toBeTrue();
+    expect(store.get(remote.id)!.onlineLanes).toBeGreaterThan(0);
+    remote = store.update(remote.id, remote.revision, { connection: { host: "different" } });
+    expect(projectComputeEnvironment(remote).lastContact).toBeNull();
+    expect(remote.availableLanes).toBe(0);
+    expect(store.recordPeerContact(remote.id, remote.revision, original, second)).toBeFalse();
+    expect(store.get(remote.id)!.lastContact).toBeNull();
+  });
+});
+
+test("contact neither extends readiness nor survives approval of a different host key", () => {
+  withStore((store, database) => {
+    let remote = readyRemote(store);
+    const expiry = () =>
+      database.sqlite
+        .query("SELECT expires_at FROM compute_environment_observations WHERE environment_id=?")
+        .get(remote.id);
+    const before = expiry();
+    const at = new Date(Date.now() + 30_000).toISOString();
+    expect(store.bindPeerTarget(remote.id, remote.revision, "target")).toBeTrue();
+    expect(store.recordPeerContact(remote.id, remote.revision, "target", at)).toBeTrue();
+    expect(expiry()).toEqual(before);
+    const key = hostKey();
+    expect(store.recordHostKeyCandidate(remote.id, remote.revision, key)).toBeTrue();
+    expect(store.get(remote.id)!.lastContact).toBe(at);
+    remote = store.approveHostKey(remote.id, remote.revision, key.fingerprint);
+    expect(remote.lastContact).toBeNull();
+  });
+});
+
+test("Local reports its executor heartbeat as last contact", () => {
+  withStore((store) => {
+    const local = store.get("local")!;
+    const heartbeatAt = new Date().toISOString();
+    expect(store.recordObservation("local", observation(local.revision, { heartbeatAt }))).toBeTrue();
+    expect(projectComputeEnvironment(store.get("local")!).lastContact).toBe(heartbeatAt);
+  });
+});
+
+test("contact cache writes do not wait for another SQLite writer", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "parang-contact-lock-"));
+  const path = join(directory, "state.sqlite");
+  const database = new ParangDatabase(path);
+  const locker = new Database(path);
+  try {
+    const store = new ComputeEnvironmentStore(database);
+    const remote = readyRemote(store);
+    expect(store.bindPeerTarget(remote.id, remote.revision, "target-a")).toBeTrue();
+    locker.exec("BEGIN IMMEDIATE");
+    const start = performance.now();
+    expect(store.recordPeerContact(remote.id, remote.revision, "target-a", "2026-01-01T00:00:01.000Z")).toBeFalse();
+    expect(store.bindPeerTarget(remote.id, remote.revision, "target-b")).toBeFalse();
+    expect(performance.now() - start).toBeLessThan(1000);
+    locker.exec("ROLLBACK");
+    expect(store.recordPeerContact(remote.id, remote.revision, "target-a", "2026-01-01T00:00:01.000Z")).toBeTrue();
+  } finally {
+    locker.close();
+    database.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("an observation atomically invalidates contact when a best-effort alias bind fails", () => {
+  withStore((store) => {
+    const remote = readyRemote(store);
+    expect(store.bindPeerTarget(remote.id, remote.revision, "target-a")).toBeTrue();
+    expect(store.recordPeerContact(remote.id, remote.revision, "target-a", "2026-01-01T00:00:01.000Z")).toBeTrue();
+    expect(
+      store.recordObservation(
+        remote.id,
+        observation(remote.revision, {
+          status: "offline",
+          ready: false,
+          peerTarget: "target-b",
+        }),
+      ),
+    ).toBeTrue();
+    expect(store.get(remote.id)!.lastContact).toBeNull();
+    expect(store.get(remote.id)!.onlineLanes).toBe(0);
+    expect(store.recordPeerContact(remote.id, remote.revision, "target-a", "2026-01-01T00:00:02.000Z")).toBeFalse();
+  });
+});
+
+test("resolved alias changes invalidate contact while same-target retries preserve it", () => {
+  withStore((store) => {
+    const remote = readyRemote(store);
+    expect(store.bindPeerTarget(remote.id, remote.revision, "target-a")).toBeTrue();
+    expect(store.recordPeerContact(remote.id, remote.revision, "target-a", "2026-01-01T00:00:01.000Z")).toBeTrue();
+    expect(store.bindPeerTarget(remote.id, remote.revision, "target-a")).toBeTrue();
+    expect(store.get(remote.id)!.lastContact).toBe("2026-01-01T00:00:01.000Z");
+    expect(store.bindPeerTarget(remote.id, remote.revision, "target-b")).toBeTrue();
+    expect(store.get(remote.id)!.lastContact).toBeNull();
+    expect(store.recordPeerContact(remote.id, remote.revision, "target-a", "2026-01-01T00:00:02.000Z")).toBeFalse();
+  });
+});
+
+test("a maintained admission block survives scheduling edits without inventing contact", () => {
+  withStore((store) => {
+    let remote = store.add({ label: "Linux", laneLimit: 1, connection: { host: "worker" } });
+    const start = Date.now();
+    const contact = new Date(start).toISOString();
+    expect(
+      store.recordObservation(
+        remote.id,
+        observation(remote.revision, {
+          status: "blocked",
+          ready: false,
+          compatible: false,
+          reconciled: false,
+          diagnostic: "Prerequisite missing",
+          heartbeatAt: contact,
+          expiresAt: new Date(start + 1000).toISOString(),
+        }),
+      ),
+    ).toBeTrue();
+    const configuration = { connection: remote.connection, pinnedHostKey: remote.pinnedHostKey };
+    expect(
+      store.renewAdmissionBlock(
+        remote.id,
+        remote.revision,
+        configuration,
+        "Prerequisite missing",
+        new Date(start + 1000).toISOString(),
+        contact,
+      ),
+    ).toBeTrue();
+    remote = store.update(remote.id, remote.revision, { priority: 5 });
+    expect(remote).toMatchObject({ status: "blocked", diagnostic: "Prerequisite missing", onlineLanes: 0 });
+    expect(store.list().find((row) => row.id === remote.id)?.status).toBe("blocked");
+    expect(
+      store.renewAdmissionBlock(
+        remote.id,
+        remote.revision,
+        configuration,
+        "Prerequisite missing",
+        new Date(start + 3000).toISOString(),
+        contact,
+      ),
+    ).toBeTrue();
+    expect(store.get(remote.id, new Date(start + 2500).toISOString())).toMatchObject({
+      status: "blocked",
+      diagnostic: "Prerequisite missing",
+      lastContact: null,
+      availableLanes: 0,
+    });
+    expect(store.get(remote.id, new Date(start + 3001).toISOString())?.status).toBe("offline");
+    remote = store.update(remote.id, remote.revision, { connection: { host: "replacement" } });
+    expect(remote.status).toBe("offline");
+    expect(
+      store.renewAdmissionBlock(
+        remote.id,
+        remote.revision,
+        configuration,
+        "Prerequisite missing",
+        new Date(start + 5000).toISOString(),
+        contact,
+      ),
+    ).toBeFalse();
+  });
+});
+
+test("publishing an owned block atomically retains the marker through an immediate scheduling edit", () => {
+  withStore((store, database) => {
+    let remote = store.add({ label: "Remote", connection: { host: "worker" } });
+    const configuration = { connection: remote.connection, pinnedHostKey: remote.pinnedHostKey };
+    const report = observation(remote.revision, {
+      status: "blocked",
+      ready: false,
+      reconciled: false,
+      diagnostic: "Prerequisite missing",
+    });
+    expect(store.recordAdmissionBlock(remote.id, configuration, report)).toBeTrue();
+    expect(
+      database.sqlite
+        .query("SELECT coordinator_block FROM compute_environment_observations WHERE environment_id=?")
+        .get(remote.id),
+    ).toEqual({ coordinator_block: 1 });
+    remote = store.update(remote.id, remote.revision, { priority: 5 });
+    expect(remote).toMatchObject({ status: "blocked", diagnostic: "Prerequisite missing", availableLanes: 0 });
+  });
+});
+
+test("shutdown withdrawal is fenced by target identity after a scheduling edit", () => {
+  withStore((store) => {
+    let remote = store.add({ label: "Remote", connection: { host: "worker" } });
+    const configuration = { connection: remote.connection, pinnedHostKey: remote.pinnedHostKey };
+    const report = observation(remote.revision, {
+      status: "blocked",
+      ready: false,
+      reconciled: false,
+      diagnostic: "Prerequisite missing",
+    });
+    expect(store.recordAdmissionBlock(remote.id, configuration, report)).toBeTrue();
+    remote = store.update(remote.id, remote.revision, { priority: 3 });
+    expect(store.invalidateAdmissionBlock(remote.id, configuration)).toBeTrue();
+    expect(store.get(remote.id)).toMatchObject({ status: "offline", availableLanes: 0 });
+    remote = store.update(remote.id, remote.revision, { connection: { host: "replacement" } });
+    expect(store.invalidateAdmissionBlock(remote.id, configuration)).toBeFalse();
+  });
+});
+
+test("scheduling edits do not carry arbitrary blocked or ready observations", () => {
+  withStore((store) => {
+    let remote = store.add({ label: "Remote", connection: { host: "worker" } });
+    for (const status of ["blocked", "ready"] as const) {
+      expect(
+        store.recordObservation(remote.id, observation(remote.revision, { status, ready: status === "ready" })),
+      ).toBeTrue();
+      remote = store.update(remote.id, remote.revision, { priority: remote.priority + 1 });
+      expect(remote.status).toBe("offline");
+    }
+  });
+});
+
+test("a superseded successful probe cannot write readiness", () => {
+  withStore((store) => {
+    const remote = readyRemote(store);
+    const configuration = { connection: remote.connection, pinnedHostKey: remote.pinnedHostKey };
+    expect(
+      store.recordAdmissionBlock(
+        remote.id,
+        configuration,
+        observation(remote.revision, {
+          status: "blocked",
+          ready: false,
+          reconciled: false,
+          diagnostic: "Prerequisite missing",
+        }),
+      ),
+    ).toBeTrue();
+    const old = store.requestProbe(remote.id, remote.revision, "retry");
+    const current = store.requestProbe(remote.id, remote.revision, "retry");
+    expect(store.completeProbe(remote.id, old, observation(remote.revision))).toBeFalse();
+    expect(store.get(remote.id)).toMatchObject({
+      status: "blocked",
+      diagnostic: "Prerequisite missing",
+      availableLanes: 0,
+    });
+    expect(store.pendingProbes().map((request) => request.generation)).toEqual([current]);
+  });
+});
+
+test("a generation-fenced hard block can be the first observation", () => {
+  withStore((store) => {
+    const remote = store.add({ label: "Remote", connection: { host: "worker" } });
+    const generation = store.requestProbe(remote.id, remote.revision, "test");
+    const observedAt = Date.now();
+    expect(
+      store.completeAdmissionBlockProbe(
+        remote.id,
+        remote.revision,
+        generation,
+        { connection: remote.connection, pinnedHostKey: remote.pinnedHostKey },
+        "Prerequisite missing",
+        new Date(observedAt + 30000).toISOString(),
+        new Date(observedAt).toISOString(),
+      ),
+    ).toBeTrue();
+    expect(store.pendingProbes()).toHaveLength(0);
+    expect(store.get(remote.id)).toMatchObject({
+      status: "blocked",
+      diagnostic: "Prerequisite missing",
+      onlineLanes: 0,
+    });
+  });
+});
+
+test("matching failed probe completes without overwriting newer authenticated contact", () => {
+  withStore((store) => {
+    const remote = readyRemote(store);
+    const start = Date.now();
+    const contact = new Date(start + 2000).toISOString();
+    const configuration = { connection: remote.connection, pinnedHostKey: remote.pinnedHostKey };
+    expect(
+      store.recordObservation(
+        remote.id,
+        observation(remote.revision, {
+          status: "blocked",
+          ready: false,
+          agentId: "agent",
+          agentIncarnation: "boot",
+          heartbeatAt: contact,
+          expiresAt: new Date(start + 5000).toISOString(),
+        }),
+      ),
+    ).toBeTrue();
+    expect(store.bindPeerTarget(remote.id, remote.revision, "target-a")).toBeTrue();
+    expect(store.recordPeerContact(remote.id, remote.revision, "target-a", contact)).toBeTrue();
+    const generation = store.requestProbe(remote.id, remote.revision, "retry");
+    expect(
+      store.completeAdmissionBlockProbe(
+        remote.id,
+        remote.revision,
+        generation + 1,
+        configuration,
+        "Prerequisite missing",
+        new Date(start + 8000).toISOString(),
+        new Date(start).toISOString(),
+      ),
+    ).toBeFalse();
+    expect(store.pendingProbes()).toHaveLength(1);
+    expect(
+      store.completeAdmissionBlockProbe(
+        remote.id,
+        remote.revision,
+        generation,
+        configuration,
+        "Prerequisite missing",
+        new Date(start + 8000).toISOString(),
+        new Date(start).toISOString(),
+      ),
+    ).toBeTrue();
+    expect(store.pendingProbes()).toHaveLength(0);
+    expect(store.get(remote.id, new Date(start + 3000).toISOString())).toMatchObject({
+      probe: { generation, kind: "retry", state: "failed" },
+      status: "blocked",
+      lastContact: contact,
+      diagnostic: "Prerequisite missing",
+      onlineLanes: 0,
+    });
+  });
+});
+
+test("reasserting an owned block preserves a newer authenticated identity and contact", () => {
+  withStore((store) => {
+    const remote = readyRemote(store);
+    const start = Date.now();
+    const contact = new Date(start + 2000).toISOString();
+    expect(
+      store.recordObservation(
+        remote.id,
+        observation(remote.revision, {
+          agentId: "authenticated",
+          agentIncarnation: "boot-2",
+          status: "reconciling",
+          ready: false,
+          heartbeatAt: contact,
+          expiresAt: new Date(start + 3000).toISOString(),
+        }),
+      ),
+    ).toBeTrue();
+    expect(store.bindPeerTarget(remote.id, remote.revision, "target-a")).toBeTrue();
+    expect(store.recordPeerContact(remote.id, remote.revision, "target-a", contact)).toBeTrue();
+    expect(
+      store.renewAdmissionBlock(
+        remote.id,
+        remote.revision,
+        { connection: remote.connection, pinnedHostKey: remote.pinnedHostKey },
+        "Prerequisite missing",
+        new Date(start + 10_000).toISOString(),
+        new Date(start).toISOString(),
+      ),
+    ).toBeTrue();
+    expect(store.get(remote.id, new Date(start + 5000).toISOString())).toMatchObject({
+      status: "blocked",
+      diagnostic: "Prerequisite missing",
+      lastContact: contact,
+      availableLanes: 0,
+    });
+  });
+});
 
 test("fresh local singleton is configured at three but HTTP/database availability is not executor readiness", () => {
   withStore((store, database) => {
@@ -427,6 +807,93 @@ test("probe requests are durable generations and stale probe completions cannot 
   });
 });
 
+test("probe outcomes belong to the current SSH revision and generation, independent of later observations", () => {
+  withStore((store, database) => {
+    const remote = readyRemote(store);
+    expect(store.get(remote.id)?.probe).toBeUndefined();
+    const first = store.requestProbe(remote.id, remote.revision, "test");
+    expect(store.get(remote.id)?.probe).toMatchObject({ generation: first, kind: "test", state: "pending" });
+    expect(store.completeProbe(remote.id, first, observation(remote.revision))).toBeTrue();
+    expect(store.get(remote.id)?.probe).toMatchObject({ generation: first, state: "succeeded" });
+    const second = store.requestProbe(remote.id, remote.revision, "retry");
+    expect(store.get(remote.id)?.probe).toMatchObject({ generation: second, kind: "retry", state: "pending" });
+    expect(store.completeProbe(remote.id, first, observation(remote.revision))).toBeFalse();
+    expect(
+      store.completeProbe(remote.id, second, observation(remote.revision, { status: "blocked", ready: false })),
+    ).toBeTrue();
+    expect(store.get(remote.id)?.probe).toMatchObject({ generation: second, state: "failed" });
+    store.recordObservation(remote.id, observation(remote.revision));
+    expect(store.get(remote.id)?.probe).toMatchObject({ generation: second, state: "failed" });
+    database.sqlite
+      .query("UPDATE compute_environment_probe_requests SET outcome=NULL WHERE environment_id=?")
+      .run(remote.id);
+    expect(store.get(remote.id)?.probe).toBeUndefined();
+    const third = store.requestProbe(remote.id, remote.revision, "test");
+    store.update(remote.id, remote.revision, { label: "Changed" });
+    expect(store.get(remote.id)?.probe).toBeUndefined();
+    expect(store.completeProbe(remote.id, third, observation(remote.revision))).toBeFalse();
+    store.requestProbe("local", 1, "test");
+    expect(store.get("local")?.probe).toBeUndefined();
+  });
+});
+
+test.each(["ready", "compatible", "reconciled"] as const)("a probe whose worker is not %s is a failure", (flag) => {
+  withStore((store) => {
+    const remote = readyRemote(store);
+    const generation = store.requestProbe(remote.id, remote.revision, "test");
+    expect(store.completeProbe(remote.id, generation, observation(remote.revision, { [flag]: false }))).toBeTrue();
+    expect(store.get(remote.id)!.probe).toMatchObject({ generation, state: "failed" });
+  });
+});
+
+test("probe completion requires a current request-relative observation, including same-millisecond completion", () => {
+  withStore((store, database) => {
+    const remote = readyRemote(store);
+    database.sqlite
+      .query("UPDATE compute_environment_observations SET heartbeat_at=? WHERE environment_id=?")
+      .run(new Date(Date.now() - 120_000).toISOString(), remote.id);
+    const old = observation(remote.revision, {
+      heartbeatAt: new Date(Date.now() - 60_000).toISOString(),
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    });
+    const generation = store.requestProbe(remote.id, remote.revision, "test");
+    const request = store.pendingProbes().find((item) => item.environmentId === remote.id)!;
+    expect(store.completeProbe(remote.id, generation, old)).toBeFalse();
+    expect(
+      store.completeProbe(
+        remote.id,
+        generation,
+        observation(remote.revision, {
+          heartbeatAt: new Date(Date.now() + 60_000).toISOString(),
+          expiresAt: new Date(Date.now() + 120_000).toISOString(),
+        }),
+      ),
+    ).toBeFalse();
+    expect(
+      store.completeProbe(
+        remote.id,
+        generation,
+        observation(remote.revision, {
+          heartbeatAt: request.requestedAt,
+          expiresAt: request.requestedAt,
+        }),
+      ),
+    ).toBeFalse();
+    expect(store.get(remote.id)?.probe).toMatchObject({ generation, state: "pending" });
+    expect(
+      store.completeProbe(
+        remote.id,
+        generation,
+        observation(remote.revision, {
+          heartbeatAt: request.requestedAt,
+          expiresAt: new Date(Date.now() + 60_000).toISOString(),
+        }),
+      ),
+    ).toBeTrue();
+    expect(store.get(remote.id)?.probe).toMatchObject({ generation, state: "succeeded" });
+  });
+});
+
 test("physical drain proof atomically releases only its exact original reservation and survives incarnation changes", () => {
   withStore((store, database) => {
     const remote = readyRemote(store);
@@ -515,6 +982,59 @@ test("reservation atomically checks claims, limits, holds, and unresolved occupa
     expect(database.sqlite.query("SELECT environment_id FROM review_runs WHERE id=?").get(second.claimToken)).toEqual({
       environment_id: "local",
     });
+  });
+});
+
+test("a host is assigned only as many unstarted same-repository reviews as it can prepare", () => {
+  withStore((store, database) => {
+    store.update("local", 1, { laneLimit: 0, enabled: false });
+    const remote = readyRemote(store, 20);
+    const rejected = new Error("roll back rejected claim");
+    const reserve = (number: number): boolean => {
+      try {
+        return database.transaction(() => {
+          const claim = liveClaim(database, number);
+          if (!store.reserve({ ...claim, environmentId: remote.id, configurationRevision: remote.revision })) {
+            // A real failed claim transaction does not leave a legacy unreserved live claim behind.
+            throw rejected;
+          }
+          return true;
+        });
+      } catch (error) {
+        if (error !== rejected) throw error;
+        return false;
+      }
+    };
+    const prs = Array.from({ length: 20 }, (_, index) => index + 1);
+    const preparing = prs.filter(reserve);
+    expect(preparing).toEqual([1, 2]);
+    expect(store.get(remote.id)).toMatchObject({ reserved: 2, availableLanes: 18 });
+    expect(store.remotePreparations().repositoryIds).toEqual(["repo"]);
+    expect(store.remotePreparations().hasRoom(remote.id, "repo")).toBeFalse();
+    expect(store.remotePreparations().hasRoom(remote.id, "other")).toBeTrue();
+    expect(store.remotePreparations().hasRoom("local", "repo")).toBeTrue();
+
+    expect(
+      store.transitionReservation("claim-1", "RESERVED", "DISPATCHING", { descriptorDigest: "a".repeat(64) }),
+    ).toBeTrue();
+    // Dispatch alone frees nothing: the host is still preparing that source.
+    expect(prs.slice(2).filter(reserve)).toEqual([]);
+    expect(store.transitionReservation("claim-1", "DISPATCHING", "RUNNING")).toBeTrue();
+    const started = new Set(["claim-1"]);
+    while (started.size < 20) {
+      for (const { claimToken, state } of store.listReservations(remote.id)) {
+        if (state !== "RESERVED") continue;
+        expect(
+          store.transitionReservation(claimToken, "RESERVED", "DISPATCHING", { descriptorDigest: "a".repeat(64) }),
+        ).toBeTrue();
+        expect(store.transitionReservation(claimToken, "DISPATCHING", "RUNNING")).toBeTrue();
+        started.add(claimToken);
+      }
+      prs.filter((number) => !started.has(`claim-${number}`)).filter(reserve);
+      expect(store.listReservations(remote.id).filter((row) => row.startedAt === null).length).toBeLessThanOrEqual(2);
+    }
+    expect(store.get(remote.id)).toMatchObject({ running: 20, reserved: 0, availableLanes: 0 });
+    expect(store.remotePreparations().repositoryIds).toEqual([]);
   });
 });
 
@@ -838,6 +1358,35 @@ test("same SSH connection fields in a different JSON order preserve host pin and
       onlineLanes: 3,
       availableLanes: 2,
       status: "ready",
+    });
+  });
+});
+
+test("blocked same-target reservation with known runtime retains its reason while a changed target drains", () => {
+  withStore((store, database) => {
+    let remote = readyRemote(store, 2);
+    store.recordObservation(remote.id, observation(remote.revision, { effectiveExecutionMode: "native" }));
+    const claim = liveClaim(database, 1);
+    expect(store.reserve({ ...claim, environmentId: remote.id, configurationRevision: remote.revision })).toBeTrue();
+    store.recordObservation(
+      remote.id,
+      observation(remote.revision, {
+        status: "blocked",
+        ready: false,
+        reconciled: false,
+        diagnostic: "Prerequisite missing",
+      }),
+    );
+    expect(store.get(remote.id)).toMatchObject({
+      status: "blocked",
+      diagnostic: "Prerequisite missing",
+      availableLanes: 0,
+    });
+    remote = store.update(remote.id, remote.revision, { connection: { host: "replacement" } });
+    expect(store.get(remote.id)).toMatchObject({
+      status: "reconciling",
+      diagnostic: "Draining executions from the previous configuration",
+      availableLanes: 0,
     });
   });
 });

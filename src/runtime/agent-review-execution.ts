@@ -1,12 +1,12 @@
 import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
-import { closeSync, constants, fsyncSync, lstatSync, openSync, writeFileSync } from "node:fs";
-import { lstat, mkdir, rm, writeFile } from "node:fs/promises";
+import { closeSync, constants, fsyncSync, lstatSync, openSync, statfsSync, writeFileSync } from "node:fs";
+import { lstat, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { canonicalizeJson, sha256Hex } from "../contracts/canonical.js";
 import type { CommandRunner } from "../github-user/types.js";
 import { nativeAnalysisDigest, parseNativeReviewAnalysis, ReviewResultError } from "../review/analysis.js";
-import { acceptComputeSourceBundle, readComputeSourceInventory } from "./compute-source-cache.js";
+import { clearComputeSourceCache, prepareDirectComputeSource } from "./compute-source-cache.js";
 import { CheckoutPolicyBlockedError, GjcReviewSessionExitError, runGjcReviewSession } from "./gjc-review-session.js";
 import {
   CommandExecutionError,
@@ -31,11 +31,12 @@ import {
   reviewAttemptDescriptorDigest,
 } from "./review-agent-protocol.js";
 import { createReviewDiagnosticStore } from "./review-diagnostic-store.js";
-import { acceptReviewObjectBundle, linkReviewObjectFiles } from "./review-object-transfer.js";
+import { linkReviewObjectFiles } from "./review-object-transfer.js";
+
+import { fetchReviewSource } from "./review-source-fetch.js";
 
 export interface AgentReviewExecutionInput {
   readonly descriptor: ReviewAttemptDescriptor;
-  readonly bundlePath: string;
   readonly signal: AbortSignal;
   /** Synchronously journal the classified result before return or diagnostic cleanup. */
   readonly retainResult?: (result: ReviewAgentResult) => void;
@@ -48,6 +49,22 @@ export interface AgentReviewExecutionOutput {
 }
 export type AgentReviewExecutor = (input: AgentReviewExecutionInput) => Promise<AgentReviewExecutionOutput>;
 
+/** Proves which attempt owns a direct source directory. */
+const sourceMarker = ".direct-owner";
+/**
+ * Source copies and checkouts share the disk with the journals, and a repository has no size limit.
+ * A preparation starts only above the first limit. It and the checkout are stopped below the second,
+ * so the journals always have room to write.
+ *
+ * A size limit or a reservation would refuse large repositories instead. Passing the last 1 GiB between two checks and
+ * the drain (0.25 s and 0.4 s) needs more than 1.5 GiB/s, about 13 Gbit/s, from all downloads together. Four at once
+ * measured about 9 MiB/s. Copies to and from the cache hold its lock, so only one runs at a time.
+ */
+const PREPARATION_START_FREE_BYTES = 2 * 1024 ** 3;
+const SOURCE_STOP_FREE_BYTES = 1024 ** 3;
+const DISK_CHECK_MS = 250;
+/** Well within the lease of a preparation, whose hard deadline still ends it. */
+const PREPARATION_RENEWAL_MS = 30_000;
 /** The resident owns this local ledger and the supervisor lock, never the SSH bridge. */
 export function createAgentReviewExecutor(options: {
   runtimeRoot: string;
@@ -55,17 +72,23 @@ export function createAgentReviewExecutor(options: {
   workspaceRoot?: string;
   cacheRoot?: string;
   agentDir: string;
+  approvedSourceHost?: string;
   lockFd: number;
   environment?: Readonly<Record<string, string | undefined>>;
+  /** Free space on the file system of one directory. */
+  freeBytes?: (root: string) => number;
 }): {
   execute: AgentReviewExecutor;
+  prepareDirectSource(descriptor: ReviewAttemptDescriptor, signal: AbortSignal, onProgress?: () => void): Promise<void>;
   discardPreparedSource(descriptor: ReviewAttemptDescriptor): Promise<void>;
-  sourceInventory(descriptor: ReviewAttemptDescriptor, signal: AbortSignal): Promise<readonly string[]>;
-  prepareSource(descriptor: ReviewAttemptDescriptor, bundlePath: string, signal: AbortSignal): Promise<void>;
   supervisorAlive(attemptId: string, descriptorDigest: string, agentIncarnation: string): boolean;
   recoverDrainProof(attempt: ReviewAgentAttempt): ReviewAgentDrainReceipt | null;
   recoverNoStartFence(attempt: ReviewAgentAttempt): ReviewAgentDrainReceipt | null;
-  fenceRecoveredPreparation(attempt: ReviewAgentAttempt, currentIncarnation: string): ReviewAgentDrainReceipt | null;
+  fenceRecoveredPreparation(
+    attempt: ReviewAgentAttempt,
+    currentIncarnation: string,
+    enteredPreparation?: boolean,
+  ): ReviewAgentDrainReceipt | null;
   fenceNoStart(attempt: ReviewAgentAttempt): ReviewAgentDrainReceipt | null;
   cancelUnknown(identity: ReviewAgentCancelUnknownIdentity): ReviewAgentDrainReceipt | null;
   operatorCancelUnknown(
@@ -122,6 +145,14 @@ export function createAgentReviewExecutor(options: {
   // Only the executor that first admitted this owner can positively close
   // launch admission. Reopening SQLite after a crash cannot recreate this capability.
   const originalOwners = new Set<string>();
+  ledger.exec(`CREATE TABLE IF NOT EXISTS agent_direct_evidence (
+    attempt_id TEXT PRIMARY KEY REFERENCES agent_execution_owners(attempt_id),
+    nonce TEXT NOT NULL, native_started INTEGER NOT NULL DEFAULT 0,
+    release_identity TEXT
+  ) STRICT;
+  CREATE TRIGGER IF NOT EXISTS direct_native_admission AFTER INSERT ON controller_worktree_executions_v1
+  BEGIN UPDATE agent_direct_evidence SET native_started=1 WHERE attempt_id=NEW.attempt_id AND native_started=0; END;`);
+  const discarding = new Set<string>();
   const live = new Map<string, { descriptorDigest: string; agentIncarnation: string; checks: Set<() => boolean> }>();
   const commandOwners = new Map<string, string>();
   const supervised = createSupervisedCommandRunner(options.lockFd, undefined, (request, alive) => {
@@ -153,17 +184,71 @@ export function createAgentReviewExecutor(options: {
         )
         .get()!.count === 0,
   };
+  const freeBytesOf =
+    options.freeBytes ??
+    ((root: string) => {
+      const disk = statfsSync(root);
+      return disk.bavail * disk.bsize;
+    });
+  // Each of these may be a separate mount.
+  const freeBytes = (): number =>
+    Math.min(
+      ...[
+        options.runtimeRoot,
+        join(options.runtimeRoot, "evidence"),
+        options.workspaceRoot ?? join(options.runtimeRoot, "workspaces"),
+        options.cacheRoot ?? options.runtimeRoot,
+      ].map(freeBytesOf),
+    );
+  const requireFreeBytes = (minimum: number): void => {
+    if (freeBytes() < minimum) throw new Error("Not enough free disk space for a review source");
+  };
+  /** Once started, aborts its signal when the disk is nearly full. The caller's own abort always passes through. */
+  const diskGuard = (caller: AbortSignal) => {
+    const full = new AbortController();
+    const signal = AbortSignal.any([caller, full.signal]);
+    let timer: ReturnType<typeof setInterval> | undefined;
+    const check = () => {
+      try {
+        requireFreeBytes(SOURCE_STOP_FREE_BYTES);
+      } catch (error) {
+        full.abort(error);
+      }
+    };
+    return {
+      signal,
+      start: () => {
+        check();
+        signal.throwIfAborted();
+        timer = setInterval(check, DISK_CHECK_MS);
+      },
+      stop: () => clearInterval(timer),
+      stopped: () => full.signal.aborted && signal.reason === full.signal.reason,
+    };
+  };
   const prepared = new Map<
     string,
-    { descriptorDigest: string; evidence: Awaited<ReturnType<typeof acceptComputeSourceBundle>> }
+    { descriptorDigest: string; evidence: Awaited<ReturnType<typeof prepareDirectComputeSource>> }
   >();
-  const context = (descriptor: ReviewAttemptDescriptor, signal: AbortSignal) => {
+  const context = (
+    descriptor: ReviewAttemptDescriptor,
+    signal: AbortSignal,
+    onProgress?: () => void,
+    reserveSource = false,
+  ) => {
     const descriptorDigest = reviewAttemptDescriptorDigest(descriptor);
-    if (live.has(descriptor.attemptId)) throw new Error("Execution operation is still active");
+    if (live.has(descriptor.attemptId) || discarding.has(descriptor.attemptId))
+      throw new Error("Execution operation is still active");
     let originalOwner = false;
+    let sourceNonce: string | undefined;
     ledger.exec("BEGIN IMMEDIATE");
     try {
-      if (ledger.query("SELECT 1 FROM agent_execution_no_start_fences WHERE attempt_id=?").get(descriptor.attemptId))
+      if (
+        ledger.query("SELECT 1 FROM agent_execution_no_start_fences WHERE attempt_id=?").get(descriptor.attemptId) ||
+        ledger
+          .query("SELECT 1 FROM agent_direct_evidence WHERE attempt_id=? AND release_identity IS NOT NULL")
+          .get(descriptor.attemptId)
+      )
         throw new Error("Execution launch admission is closed");
       const owner = ledger
         .query<
@@ -197,6 +282,15 @@ export function createAgentReviewExecutor(options: {
           );
         originalOwner = true;
       }
+      // Commit the reservation with its owner, so a crash never leaves an owner that recovery cannot close.
+      if (reserveSource) {
+        ledger
+          .query("INSERT OR IGNORE INTO agent_direct_evidence(attempt_id,nonce) VALUES (?,?)")
+          .run(descriptor.attemptId, randomUUID());
+        sourceNonce = ledger
+          .query<{ nonce: string }, [string]>("SELECT nonce FROM agent_direct_evidence WHERE attempt_id=?")
+          .get(descriptor.attemptId)!.nonce;
+      }
       ledger.exec("COMMIT");
     } catch (error) {
       ledger.exec("ROLLBACK");
@@ -214,17 +308,27 @@ export function createAgentReviewExecutor(options: {
       const id = `${descriptor.attemptId}:${randomUUID()}`;
       ledger.query("INSERT INTO controller_worktree_executions_v1 VALUES (?,?,'OPEN')").run(id, descriptor.attemptId);
       commandOwners.set(id, descriptor.attemptId);
+      // Fetching or checking a large repository is one long command.
+      const renewal =
+        onProgress &&
+        setInterval(() => {
+          if (!signal.aborted && [...(live.get(descriptor.attemptId)?.checks ?? [])].some((alive) => alive()))
+            onProgress();
+        }, PREPARATION_RENEWAL_MS);
       try {
-        return await supervised({
+        const result = await supervised({
           ...request,
           signal,
           executionCustody: { databasePath: ledgerPath, executionId: id },
         });
+        if (result.exitCode === 0 && !signal.aborted) onProgress?.();
+        return result;
       } catch (error) {
         if (error instanceof CommandNotStartedError)
           ledger.query("UPDATE controller_worktree_executions_v1 SET state='NOT_STARTED' WHERE id=?").run(id);
         throw error;
       } finally {
+        clearInterval(renewal);
         commandOwners.delete(id);
       }
     };
@@ -250,86 +354,177 @@ export function createAgentReviewExecutor(options: {
           GIT_NO_LAZY_FETCH: "1",
           GIT_OPTIONAL_LOCKS: "0",
         },
-        timeoutMs: 60_000,
+        // Checking a large repository has no useful fixed limit. The attempt's own deadline ends it.
+        timeoutMs: null,
         maxStdoutBytes: 32 * 1_048_576,
         maxStderrBytes: 65_536,
       });
       if (output.exitCode !== 0) throw new Error("Immutable source verification failed");
       return output.stdout.trim();
     };
-    return { runner, git };
+    return { runner, git, sourceNonce };
   };
   return {
     close: () => ledger.close(),
     discardPreparedSource: async (descriptor) => {
-      const source = prepared.get(descriptor.attemptId);
-      if (!source) return;
-      if (source.descriptorDigest !== reviewAttemptDescriptorDigest(descriptor))
-        throw new Error("Prepared source cleanup identity mismatch");
-      if (
-        ledger
-          .query<{ count: number }, [string]>(
-            "SELECT count(*) AS count FROM controller_worktree_executions_v1 WHERE attempt_id=? AND state NOT IN ('DRAINED','NOT_STARTED')",
-          )
-          .get(descriptor.attemptId)!.count
-      )
-        throw new Error("Prepared source retains supervisor custody");
+      const { attemptId } = descriptor;
+      const source = prepared.get(attemptId);
+      if (!source && !descriptor.sourceIdentity) return;
+      const digest = reviewAttemptDescriptorDigest(descriptor);
+      if (source && source.descriptorDigest !== digest) throw new Error("Prepared source cleanup identity mismatch");
+      if (live.has(attemptId) || discarding.has(attemptId)) throw new Error("Execution operation is still active");
+      discarding.add(attemptId);
       try {
-        await lstat(join(options.workspaceRoot ?? join(options.runtimeRoot, "workspaces"), descriptor.attemptId));
-        throw new Error("Prepared source has checkout custody");
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      }
-      await rm(join(options.runtimeRoot, "evidence", descriptor.attemptId), { recursive: true });
-      prepared.delete(descriptor.attemptId);
-    },
-    sourceInventory: async (descriptor, signal) => {
-      const { git } = context(descriptor, signal);
-      try {
-        return await readComputeSourceInventory({
-          ...sourceCache,
-          repositoryId: descriptor.repositoryId,
-          git,
-          signal,
-        });
-      } finally {
-        live.delete(descriptor.attemptId);
-      }
-    },
-    prepareSource: async (descriptor, bundlePath, signal) => {
-      const descriptorDigest = reviewAttemptDescriptorDigest(descriptor);
-      const existing = prepared.get(descriptor.attemptId);
-      if (existing && existing.descriptorDigest !== descriptorDigest) throw new Error("Conflicting prepared source");
-      const { git } = context(descriptor, signal);
-      const evidenceAttemptId = existing ? randomUUID() : descriptor.attemptId;
-      try {
-        const evidence = await acceptComputeSourceBundle({
-          ...sourceCache,
-          repositoryId: descriptor.repositoryId,
-          bundlePath,
-          evidenceRoot: join(options.runtimeRoot, "evidence"),
-          attemptId: evidenceAttemptId,
-          headSha: descriptor.headSha,
-          baseSha: descriptor.baseSha,
-          git,
-          signal,
-        });
-        if (existing) {
+        const directory = join(options.runtimeRoot, "evidence", attemptId);
+        let release: { nonce: string; identity: string; quarantine: string; moved: boolean } | undefined;
+        if (descriptor.sourceIdentity) {
+          const owner = ledger
+            .query<
+              { nonce: string; native_started: number; release_identity: string | null },
+              [string, string, string, string, string]
+            >(`SELECT nonce,native_started,release_identity FROM agent_direct_evidence JOIN agent_execution_owners USING(attempt_id)
+          WHERE attempt_id=? AND descriptor_digest=? AND agent_id=? AND environment_id=? AND agent_incarnation=?`)
+            .get(attemptId, digest, options.agentId, descriptor.environmentId, descriptor.agentIncarnation);
+          const inspect = async (path: string) => {
+            try {
+              const stat = await lstat(path, { bigint: true });
+              if (!stat.isDirectory()) throw new Error("Prepared source cleanup identity mismatch");
+              return `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`;
+            } catch (error) {
+              if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+              throw error;
+            }
+          };
+          if (!owner) {
+            if (!source && !(await inspect(directory))) return;
+            throw new Error("Prepared source cleanup identity mismatch");
+          }
+          const quarantine = join(options.runtimeRoot, "evidence", `.discard-${owner.nonce}`);
+          const moved = await inspect(quarantine);
+          if (moved && moved !== owner.release_identity) throw new Error("Unowned direct source quarantine");
+          const identity = moved ?? (await inspect(directory));
+          if (!identity && owner.release_identity) {
+            // Unlink finished before the previous owner finalized the release.
+            ledger
+              .query("DELETE FROM agent_direct_evidence WHERE attempt_id=? AND nonce=? AND release_identity=?")
+              .run(attemptId, owner.nonce, owner.release_identity);
+            prepared.delete(attemptId);
+            return;
+          }
+          if (!identity && !source) return;
+          if (!identity || (owner.release_identity && identity !== owner.release_identity))
+            throw new Error("Prepared source cleanup identity mismatch");
+          release = { nonce: owner.nonce, identity, quarantine, moved: !!moved };
+          if (!moved) {
+            const entries = await readdir(directory);
+            let written = "";
+            if (entries.includes(sourceMarker)) {
+              const marker = join(directory, sourceMarker);
+              const stat = await lstat(marker);
+              if (!stat.isFile() || stat.nlink !== 1 || stat.size > owner.nonce.length)
+                throw new Error("Prepared source cleanup identity mismatch");
+              written = await readFile(marker, "utf8");
+            }
+            // A crash before the first command can leave the directory empty or its marker incomplete.
+            const interrupted =
+              owner.native_started === 0 &&
+              entries.every((entry) => entry === sourceMarker) &&
+              owner.nonce.startsWith(written);
+            if (written !== owner.nonce && !interrupted) throw new Error("Prepared source cleanup identity mismatch");
+          }
           if (
-            evidence.graph.headSha !== existing.evidence.graph.headSha ||
-            evidence.graph.baseSha !== existing.evidence.graph.baseSha ||
-            evidence.graph.mergeBaseSha !== existing.evidence.graph.mergeBaseSha
+            !ledger
+              .query(`SELECT 1 FROM controller_worktree_executions_v1 WHERE attempt_id=? AND state IN ('DRAINED','NOT_STARTED')
+             UNION ALL SELECT 1 FROM agent_execution_no_start_fences WHERE attempt_id=? LIMIT 1`)
+              .get(attemptId, attemptId)
           )
-            throw new Error("Replayed source graph conflicts");
-          const open = ledger
+            throw new Error("Missing supervisor custody proof");
+        }
+        if (
+          ledger
             .query<{ count: number }, [string]>(
               "SELECT count(*) AS count FROM controller_worktree_executions_v1 WHERE attempt_id=? AND state NOT IN ('DRAINED','NOT_STARTED')",
             )
-            .get(descriptor.attemptId)!.count;
-          if (open) throw new Error("Source verification drain is unresolved");
-          await rm(join(options.runtimeRoot, "evidence", evidenceAttemptId), { recursive: true });
-        } else prepared.set(descriptor.attemptId, { descriptorDigest, evidence });
+            .get(descriptor.attemptId)!.count
+        )
+          throw new Error("Prepared source retains supervisor custody");
+        try {
+          await lstat(join(options.workspaceRoot ?? join(options.runtimeRoot, "workspaces"), descriptor.attemptId));
+          throw new Error("Prepared source has checkout custody");
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        }
+        if (release && !release.moved) {
+          // Keep authorization outside the recursive deletion. A restart can
+          // resume only the exact directory moved to this private quarantine.
+          if (
+            ledger
+              .query("UPDATE agent_direct_evidence SET release_identity=? WHERE attempt_id=? AND nonce=?")
+              .run(release.identity, attemptId, release.nonce).changes !== 1
+          )
+            throw new Error("Lost direct source reservation");
+          await rename(directory, release.quarantine);
+        }
+        await rm(release?.quarantine ?? directory, { recursive: true });
+        prepared.delete(attemptId);
+        if (descriptor.sourceIdentity)
+          ledger.query("DELETE FROM agent_direct_evidence WHERE attempt_id=?").run(attemptId);
       } finally {
+        discarding.delete(attemptId);
+      }
+    },
+    prepareDirectSource: async (descriptor, callerSignal, onProgress) => {
+      callerSignal.throwIfAborted();
+      const disk = diskGuard(callerSignal);
+      const { signal } = disk;
+      const descriptorDigest = reviewAttemptDescriptorDigest(descriptor);
+      const identity = descriptor.sourceIdentity;
+      const approvedHost = options.approvedSourceHost;
+      const home = environment.HOME;
+      // The resident has released queued provenance. Install the exact native
+      // owner before preflight can reject, without starting any command.
+      const { runner, git, sourceNonce } = context(descriptor, signal, onProgress, !prepared.has(descriptor.attemptId));
+      try {
+        if (!identity || !approvedHost || identity.host !== approvedHost || !home?.startsWith("/"))
+          throw new Error("Direct review source is not configured for this host");
+        const existing = prepared.get(descriptor.attemptId);
+        if (existing) {
+          if (existing.descriptorDigest !== descriptorDigest) throw new Error("Conflicting prepared source");
+          return;
+        }
+        // The cache is optional, so it must not be what refuses a review.
+        if (freeBytes() < PREPARATION_START_FREE_BYTES) {
+          await clearComputeSourceCache({ ...sourceCache, signal }).catch(() => signal.throwIfAborted());
+          requireFreeBytes(PREPARATION_START_FREE_BYTES);
+        }
+        disk.start();
+        const evidence = await prepareDirectComputeSource({
+          ...sourceCache,
+          identity,
+          approvedHost,
+          git,
+          signal,
+          attemptId: descriptor.attemptId,
+          evidenceRoot: join(options.runtimeRoot, "evidence"),
+          hasRoom: (bytes) => freeBytes() - bytes >= SOURCE_STOP_FREE_BYTES,
+          onReserved: (directory) => {
+            writeFileSync(join(directory, sourceMarker), sourceNonce!, { flag: "wx", mode: 0o600, flush: true });
+          },
+          fetch: (gitDir) =>
+            fetchReviewSource({
+              identity,
+              approvedHost,
+              gitDir,
+              runner,
+              git,
+              signal,
+              home,
+              path: environment.PATH ?? "/usr/bin:/bin",
+            }),
+        });
+        prepared.set(descriptor.attemptId, { descriptorDigest, evidence });
+      } finally {
+        disk.stop();
         live.delete(descriptor.attemptId);
       }
     },
@@ -575,7 +770,7 @@ export function createAgentReviewExecutor(options: {
         throw error;
       }
     },
-    fenceRecoveredPreparation: (attempt, currentIncarnation) => {
+    fenceRecoveredPreparation: (attempt, currentIncarnation, enteredPreparation = false) => {
       const { descriptor, descriptorDigest } = attempt;
       if (
         descriptor.agentIncarnation === currentIncarnation ||
@@ -586,6 +781,21 @@ export function createAgentReviewExecutor(options: {
         return null;
       ledger.exec("BEGIN IMMEDIATE");
       try {
+        // Every command needs a committed owner first, so a direct attempt without one never started any.
+        const direct = enteredPreparation && descriptor.sourceIdentity !== undefined;
+        const neverOwned =
+          direct &&
+          ledger
+            .query(`INSERT INTO agent_execution_owners SELECT ?1,?2,?3,?4,?5
+              WHERE NOT EXISTS (SELECT 1 FROM agent_execution_owners WHERE attempt_id=?1)
+                AND NOT EXISTS (SELECT 1 FROM controller_worktree_executions_v1 WHERE attempt_id=?1)`)
+            .run(
+              descriptor.attemptId,
+              descriptor.environmentId,
+              options.agentId,
+              descriptor.agentIncarnation,
+              descriptorDigest,
+            ).changes === 1;
         const owner = ledger
           .query<
             { environment_id: string; agent_id: string; agent_incarnation: string; descriptor_digest: string },
@@ -601,7 +811,21 @@ export function createAgentReviewExecutor(options: {
           owner.agent_id === options.agentId &&
           owner.agent_incarnation === descriptor.agentIncarnation &&
           owner.descriptor_digest === descriptorDigest &&
-          rows.length > 0 &&
+          (rows.length > 0 ||
+            neverOwned ||
+            // An earlier recovery fenced it but crashed before the journal recorded that.
+            // A fence with an unknown receipt came from queued recovery instead.
+            (direct &&
+              ledger
+                .query(`SELECT 1 FROM agent_execution_no_start_fences WHERE attempt_id=?
+                  AND attempt_id NOT IN (SELECT attempt_id FROM agent_execution_unknown_fences)`)
+                .get(descriptor.attemptId)) ||
+            (descriptor.sourceIdentity &&
+              ledger
+                .query(
+                  "SELECT 1 FROM agent_direct_evidence WHERE attempt_id=? AND native_started=0 AND release_identity IS NULL",
+                )
+                .get(descriptor.attemptId))) &&
           rows.every((row) => row.state === "DRAINED" || row.state === "NOT_STARTED");
         if (valid)
           ledger.query("INSERT OR IGNORE INTO agent_execution_no_start_fences VALUES (?)").run(descriptor.attemptId);
@@ -663,30 +887,24 @@ export function createAgentReviewExecutor(options: {
         [...owner.checks].some((alive) => alive())
       );
     },
-    execute: async ({ descriptor, bundlePath, signal, retainResult, retainOperatorStopped }) => {
+    execute: async ({ descriptor, signal: callerSignal, retainResult, retainOperatorStopped }) => {
       const descriptorDigest = reviewAttemptDescriptorDigest(descriptor);
+      const disk = diskGuard(callerSignal);
+      const { signal } = disk;
       const { runner, git: evidenceGit } = context(descriptor, signal);
       let result: ReviewAgentResult | null;
       let analysisStarted = false;
       let analysisClosedWithoutResult = false;
+      let writingFiles = false;
+      let checkoutRejected = false;
       let diagnostics: ReturnType<typeof createReviewDiagnosticStore> | undefined;
+      const checkout = join(options.workspaceRoot ?? join(options.runtimeRoot, "workspaces"), descriptor.attemptId);
       try {
         signal.throwIfAborted();
         const source = prepared.get(descriptor.attemptId);
-        if (source && source.descriptorDigest !== descriptorDigest)
-          throw new Error("Prepared source identity mismatch");
-        const accepted =
-          source?.evidence ??
-          (await acceptReviewObjectBundle({
-            bundlePath,
-            evidenceRoot: join(options.runtimeRoot, "evidence"),
-            attemptId: descriptor.attemptId,
-            headSha: descriptor.headSha,
-            baseSha: descriptor.baseSha,
-            git: evidenceGit,
-          }));
+        if (!source) throw new Error("Missing prepared direct source");
+        if (source.descriptorDigest !== descriptorDigest) throw new Error("Prepared source identity mismatch");
         signal.throwIfAborted();
-        const checkout = join(options.workspaceRoot ?? join(options.runtimeRoot, "workspaces"), descriptor.attemptId);
         for (const directory of ["workspaces", "diagnostics"]) {
           const stat = await lstat(
             directory === "workspaces"
@@ -701,8 +919,9 @@ export function createAgentReviewExecutor(options: {
           )
             throw new Error("Unsafe private execution root");
         }
+        disk.start();
         await mkdir(checkout, { mode: 0o700 });
-        const git = async (...args: string[]) => {
+        const gitWithin = async (timeoutMs: number | null, ...args: string[]) => {
           const output = await runner({
             command: "git",
             args,
@@ -710,20 +929,18 @@ export function createAgentReviewExecutor(options: {
             env: cleanEnvironment,
             maxStdoutBytes: 65_536,
             maxStderrBytes: 65_536,
-            timeoutMs: 60_000,
+            timeoutMs,
           });
           if (output.exitCode !== 0) throw new Error("Verified source materialization failed");
         };
+        const git = (...args: string[]) => gitWithin(60_000, ...args);
         await git(
           "init",
           "--template=",
           `--object-format=${descriptor.headSha.length === 64 ? "sha256" : "sha1"}`,
           ".",
         );
-        await linkReviewObjectFiles(accepted.gitDir, join(checkout, ".git"), evidenceGit);
-        await git("update-ref", "refs/parang/head", descriptor.headSha);
-        await git("update-ref", "refs/parang/base", descriptor.baseSha);
-        await git("checkout", "--detach", "--force", descriptor.headSha);
+        // Before the long steps: without this marker an interrupted checkout could never be released.
         await writeFile(
           join(checkout, ".git", ".parang-agent-custody-v1"),
           canonicalizeJson({
@@ -734,6 +951,14 @@ export function createAgentReviewExecutor(options: {
           }),
           { mode: 0o600, flag: "wx" },
         );
+        await linkReviewObjectFiles(source.evidence.gitDir, join(checkout, ".git"), evidenceGit);
+        await git("update-ref", "refs/parang/head", descriptor.headSha);
+        await git("update-ref", "refs/parang/base", descriptor.baseSha);
+        // A large tree has no useful fixed limit. The attempt's own deadline ends it.
+        writingFiles = true;
+        await gitWithin(null, "checkout", "--detach", "--force", descriptor.headSha);
+        writingFiles = false;
+        disk.stop();
         diagnostics = createReviewDiagnosticStore({
           workspaceRoot: options.workspaceRoot ?? join(options.runtimeRoot, "workspaces"),
           checkoutName: descriptor.attemptId,
@@ -744,6 +969,10 @@ export function createAgentReviewExecutor(options: {
           environment: cleanEnvironment,
         });
         let analysis: string | undefined;
+        // Operator-only checkpoints must not change execution or cancellation.
+        try {
+          diagnostics.stage("session");
+        } catch {}
         analysisStarted = true;
         await runGjcReviewSession({
           runner,
@@ -794,6 +1023,9 @@ export function createAgentReviewExecutor(options: {
         });
         if (analysis === undefined || Buffer.byteLength(analysis) > descriptor.limits.outputBytes)
           throw new GjcReviewSessionExitError("Analysis exceeded admitted output budget or terminal payload missing");
+        try {
+          diagnostics.stage("parse");
+        } catch {}
         const parsed = parseNativeReviewAnalysis(analysis, descriptor.headSha, descriptor.baseSha);
         result = {
           category: "analysis_completed",
@@ -801,14 +1033,17 @@ export function createAgentReviewExecutor(options: {
           diagnostic: "",
           sourceDigest: sha256Hex(
             canonicalizeJson({
-              headSha: accepted.graph.headSha,
-              baseSha: accepted.graph.baseSha,
-              mergeBaseSha: accepted.graph.mergeBaseSha,
+              headSha: source.evidence.graph.headSha,
+              baseSha: source.evidence.graph.baseSha,
+              mergeBaseSha: source.evidence.graph.mergeBaseSha,
             }),
           ),
           synthesisDigest: nativeAnalysisDigest(parsed),
         };
       } catch (error) {
+        disk.stop();
+        // The source is verified, so these files do not fit on this disk or file system. Other reviews may.
+        checkoutRejected = disk.stopped() || (writingFiles && !signal.aborted);
         const provenWithoutAnalysis =
           (!analysisStarted &&
             (error === signal.reason || (error instanceof CommandNotStartedError && error.cause === signal.reason))) ||
@@ -834,10 +1069,11 @@ export function createAgentReviewExecutor(options: {
                     (error instanceof GjcReviewSessionExitError ||
                       (analysisStarted && error instanceof CommandExecutionError)))
                 ? "analysis_process_failed"
-                : error instanceof Error &&
-                    /untrusted GJC runtime customization|already defines a critic|must not be symlinks|real directory/.test(
-                      error.message,
-                    )
+                : checkoutRejected ||
+                    (error instanceof Error &&
+                      /untrusted GJC runtime customization|already defines a critic|must not be symlinks|real directory/.test(
+                        error.message,
+                      ))
                   ? "pr_checkout_rejected"
                   : "environment_fault";
           // Never return raw host exceptions, paths or provider diagnostics over the wire.
@@ -872,6 +1108,10 @@ export function createAgentReviewExecutor(options: {
           .get(descriptor.attemptId)!.count;
         retainOperatorStopped?.(launched === 0 ? { notStarted: true } : { waitpidEchild: true, outputEof: true });
       }
+      // Give the space back now. Its release needs only the ownership marker in .git.
+      if (checkoutRejected)
+        for (const entry of await readdir(checkout).catch(() => []))
+          if (entry !== ".git") await rm(join(checkout, entry), { recursive: true, force: true }).catch(() => {});
       live.delete(descriptor.attemptId);
       prepared.delete(descriptor.attemptId);
       diagnostics?.finish(

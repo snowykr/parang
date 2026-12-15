@@ -579,7 +579,22 @@ test("host /proc and host temporary paths expose no credential channel in the sa
   await writeFile(hostTmp, sentinel);
   const fs = await import("node:fs");
   const hostFd = fs.openSync(hostTmp, "r");
+  // Stands for the `gh` and `git` commands of a worker. They are ordinary processes of the same account: a program
+  // loses its parent's PR_SET_DUMPABLE=0 when it is executed. The sandbox's own user namespace must refuse them.
+  const login = join(root, "home", ".config", "gh", "hosts.yml");
+  await mkdir(dirname(login), { recursive: true });
+  await writeFile(login, sentinel, { mode: 0o600 });
+  const command = Bun.spawn(["/bin/sh", "-c", 'exec 3< "$1"; echo ready; exec sleep 60', "sh", login], {
+    env: { PATH: "/usr/bin:/bin", [key]: sentinel },
+    stdout: "pipe",
+  });
   try {
+    await command.stdout.getReader().read();
+    while ((await readFile(`/proc/${command.pid}/comm`, "utf8")) !== "sleep\n") await Bun.sleep(5);
+    // Without the sandbox, the same account can read all of it.
+    expect(await readFile(`/proc/${command.pid}/environ`, "utf8")).toContain(sentinel);
+    expect(await readFile(`/proc/${command.pid}/fd/3`, "utf8")).toBe(sentinel);
+    expect(await readFile(`/proc/${command.pid}/root${login}`, "utf8")).toBe(sentinel);
     const sandbox = await buildGjcReviewSandbox({ cwd, agentDir, acquireAuthBroker: testBroker });
     try {
       const result = await run(
@@ -597,6 +612,12 @@ test("host /proc and host temporary paths expose no credential channel in the sa
         readable = false;
         try { fs.readFileSync('/proc/' + hostPid + '/mem', 'utf8'); readable = true; } catch {}
         if (readable) throw new Error('host memory readable');
+        for (const path of ['environ', 'mem', 'maps', 'fd/3', 'root' + ${JSON.stringify(login)}, 'cwd']
+          .map((name) => '/proc/${command.pid}/' + name).concat(${JSON.stringify(login)})) {
+          let code = '';
+          try { fs.closeSync(fs.openSync(path, 'r')); } catch (error) { code = error.code; }
+          if (code !== (path.startsWith('/proc/') ? 'EACCES' : 'ENOENT')) throw new Error(path + ' gave ' + code);
+        }
         // No host process may expose the sentinel, even when its /proc entry exists.
         for (const name of fs.readdirSync('/proc')) {
           if (!/^[0-9]+$/.test(name)) continue;
@@ -615,6 +636,8 @@ test("host /proc and host temporary paths expose no credential channel in the sa
       await sandbox.provider.cleanup();
     }
   } finally {
+    command.kill();
+    await command.exited;
     fs.closeSync(hostFd);
     if (previous === undefined) delete process.env[key];
     else process.env[key] = previous;

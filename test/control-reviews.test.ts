@@ -274,7 +274,12 @@ test("review show and status expose only fixed remote pre-start codes, not diagn
       reader,
     );
     const secret = "credential=private-token";
-    for (const code of ["remote_not_started", "remote_drained_without_result", "remote_prestart_retry_exhausted"]) {
+    for (const code of [
+      "remote_not_started",
+      "remote_drained_without_result",
+      "remote_prestart_retry_exhausted",
+      "remote_source_unreadable",
+    ]) {
       database.sqlite
         .query("UPDATE review_jobs SET completion_code = ?, error = ? WHERE id = ?")
         .run(code, secret, job.id);

@@ -250,7 +250,7 @@ Read the current ID and revision from `env list` or `env show`; edits and action
 
 For example, `parang env add "Review worker" review-host --lanes 2 --priority high` registers an SSH alias; it does not prove that host ready or provision its runtime. Configure the remote runtime and model-provider authentication independently. `env test` requests a bounded connection test; `env retry` requests reconnection, neither claims success immediately. Verify the observed SHA256 host-key fingerprint through a separate trusted channel before passing it to `approve-host-key`; approval must match the saved candidate at that revision, and a changed host key fails closed. Review execution does not receive the coordinator's GitHub publication authority or SSH agent forwarding. Remove is for idle SSH environments only; unresolved execution or retained checkout custody must be resolved first.
 
-On the executor, make `parang` available to the noninteractive SSH account (or set `--entrypoint` to its absolute Linux path). Its launch environment needs `PARANG_REVIEW_ENVIRONMENT_ID` set to the ID returned by `env add`, `PARANG_GJC_AGENT_DIR` pointing to that account’s provisioned provider directory (owned by the account, mode `0700`), and `PARANG_CONFIG_PATH` if the configuration is not `/etc/parang/config.toml`. Use the same configured `gjc.preset` as the coordinator. Check startup locally with `parang review-agent probe` before starting the resident. Do not copy the coordinator’s deployment environment: the executor does not need GitHub credentials. SSH aliases may specify host, user, port and identity, but `Include`, `Match`, `ProxyJump` and `ProxyCommand` are not supported; use a directly reachable endpoint.
+On the executor, make `parang` available to the noninteractive SSH account (or set `--entrypoint` to its absolute Linux path). Its launch environment needs `PARANG_REVIEW_ENVIRONMENT_ID` set to the ID returned by `env add`, `PARANG_GJC_AGENT_DIR` pointing to that account’s provisioned provider directory (owned by the account, mode `0700`), and `PARANG_CONFIG_PATH` if the configuration is not `/etc/parang/config.toml`. Use the same configured `gjc.preset` as the coordinator. Check startup locally with `parang review-agent probe` before starting the resident. The executor fetches each review’s commits from GitHub itself. Install `gh` and `git` there and sign in with `gh auth login` (`--hostname <host>` for GitHub Enterprise Server) as the account that runs the resident; it needs read access to the reviewed repositories. Do not copy the coordinator’s deployment environment or token. SSH aliases may specify host, user, port and identity, but `Include`, `Match`, `ProxyJump` and `ProxyCommand` are not supported; use a directly reachable endpoint.
 
 **WSL2 limitations:** execution requires Linux x86-64 or ARM64 with glibc, Bubblewrap user/mount namespaces and the native subreaper; `setsid` alone is insufficient. SSH directly into a WSL2 Linux distribution needs no extra WSL invocation. SSH to Windows OpenSSH must select and verify a WSL2 distribution (`--mode wsl`, optionally `--distro Ubuntu`). Worktrees, cache, journal and temporary files must all live on that distribution's Linux filesystem, not a Windows-mounted filesystem. WSL1, native Windows, macOS/BSD and musl are not execution fallbacks. Windows OpenSSH with a `cmd` landing and Ubuntu WSL2 on x86-64 has been exercised with real model reviews: reconnect during execution did not launch a second attempt, a terminated analysis process retried without duplicate publication, and a restarted resident rejoined without changing its configured limit. This does not certify every Windows shell or distribution, or operator cancellation on Windows.
 
@@ -339,18 +339,70 @@ After a cutover migration, an interrupted or failed `starting` phase is recovere
 
 ## Releases
 
-`version` in `package.json` is the release version; `parang --version` prints it with the source revision (`parang 0.2.5 (7c7d399)`; `--json` for `{version, revision, commit}`). The revision is the checkout's commit, or the one the stager recorded for a staged runtime; a copy installed with `install:local` prints `(unknown)`. A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release, with no build artifact, and `parang update` follows the latest GitHub release. Changes are recorded under `## [Unreleased]` in [CHANGELOG.md](CHANGELOG.md). Both steps run locally:
+`version` in `package.json` is the release version; `parang --version` prints it with the source revision (`parang 0.2.5 (7c7d399)`; `--json` for `{version, revision, commit}`). The revision is the checkout's commit, or the one the stager recorded for a staged runtime; a copy installed with `install:local` prints `(unknown)`. A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release, with no build artifact, and `parang update` follows the latest GitHub release. Changes are recorded under `## [Unreleased]` in [CHANGELOG.md](CHANGELOG.md), or written when the release is prepared. Feature pull requests target `develop`. A release goes to `main` as one commit on a disposable branch `release/X.Y.Z`:
 
 ```bash
-# On a branch from develop: set the version and move [Unreleased] into [X.Y.Z] - <today>.
-bun scripts/release.ts prepare 0.3.0
-git commit -am "Prepare release 0.3.0"   # then a PR to develop and the promotion PR to main
-# On main after the promotion, equal to origin/main:
-bun scripts/release.ts publish --dry-run
-bun scripts/release.ts publish           # tag vX.Y.Z, push it, create the GitHub release
+# What would 0.5.5 contain? Prints the pull requests, the issues they mention and a scope file to fill in.
+bun scripts/release.ts prepare 0.5.5 --dry-run
+# Write the two inputs outside the working tree, then preview the candidate, the commit message and the pull request.
+bun scripts/release.ts prepare 0.5.5 --scope ~/release/scope.json --notes ~/release/notes.md --dry-run
+bun scripts/release.ts prepare 0.5.5 --scope ~/release/scope.json --notes ~/release/notes.md
+# Review and qualify exactly that commit (the local branch release/0.5.5), then push it and open its pull request.
+bun scripts/release.ts promote 0.5.5 --dry-run
+bun scripts/release.ts promote 0.5.5
+bun scripts/release.ts promote 0.5.5     # again: the gates and, when they hold, the exact merge command
+# After the merge, once main's own CI is green:
+bun scripts/release.ts publish 0.5.5 --dry-run
+bun scripts/release.ts publish 0.5.5     # push the tag v0.5.5; the Release workflow makes the GitHub release
+# Bring the released commit back into develop: review the branch backmerge/0.5.5, then apply exactly that commit.
+bun scripts/release.ts backmerge 0.5.5
+bun scripts/release.ts backmerge 0.5.5 --apply <commit>
 ```
 
-`prepare` refuses a dirty tree, `main` and a version not newer than `package.json` and the latest `v*` tag; an empty `[Unreleased]` needs `--allow-empty`. It commits nothing. `publish` refuses unless `main` is clean and equal to `origin/main`, the version is newer than the latest tag, the tag exists neither locally nor on origin, and `CHANGELOG.md` has a section for the version; that section becomes the release notes. Exit codes: `0` done, `1` refused (nothing changed), `2` usage, `3` failed partway (the message gives the command that finishes it).
+The scope file says what the release resolves. Nothing is inferred: every issue an included pull request mentions has to be listed as `resolved` (`kind` is `fix` or `change`) or `related` with a reason, every direct commit and revert needs a note under `reviewedCommits`, and `compatibility` states the migration and controller/worker requirements.
+
+```json
+{
+  "resolved": [{ "number": 306, "kind": "fix" }],
+  "related": [{ "number": 307, "reason": "Partial: the operational follow-up is still open." }],
+  "reviewedCommits": [],
+  "compatibility": "Schema stays at 116. Upgrade the controller and the workers together."
+}
+```
+
+`prepare` pins `origin/main`, `origin/develop` and the latest release tag. It refuses a dirty tree, a used or older version, a `main` that is not the released tag, and a `develop` that does not contain that release. The candidate is `develop`'s exact tree plus three files: the version in `package.json`, the dated `CHANGELOG.md` section, and the reviewed scope as `releases/X.Y.Z.json`. It has `main` as its only parent, so commits released earlier do not appear again. An existing `release/X.Y.Z` is never replaced. Running `prepare` again accepts only the identical candidate; to change the scope or notes, delete the branch (and close its pull request) and prepare again. Work that reaches `develop` later belongs to the next release.
+
+`promote` rebuilds the candidate from the `develop` commit it names and refuses any other difference. It pushes the branch, opens the pull request and never merges. The merge command appears once `Check`, `Test` and `Test (arm64)` of the pull request run, GitGuardian, and Parang's `APPROVED` for that exact head are there. A GitGuardian `neutral` is no scan: its gate stays open until a comment on the pull request says so, and the output includes the command for that comment. The pull request refers to issues with `Refs #123`, because a closing keyword on a pull request to `main` would close the issue before the release; `promote` refuses one, and also an issue linked by hand. If `main` moved, prepare again.
+
+`publish` finds the merged promotion on GitHub, so it needs neither the release branch nor a checkout of `main`. It checks that the commit on `main` has the pinned parent and the candidate's exact tree, checks the promotion's gates again, and requires the successful `CI` push run of that commit on `main`. A new tag is made only at the tip of `main`. The annotated tag it pushes starts the `Release` workflow, the only publisher: it repeats every check, creates the GitHub release from the version's `CHANGELOG.md` section, and reads it back. An existing tag or release is never moved or replaced, and repeating either step is safe. To recover, or to rehearse without publishing, start the workflow from `main` for the exact version; see [Releases](docs/rollout-runbook.md#releases).
+
+The `Release issues` workflow tells the reporters. Only issues under `resolved` in the reviewed manifest are concerned:
+
+| When | Issue |
+|---|---|
+| A pull request is merged to `develop`, or the promotion is open | Nothing; the issue stays open. |
+| The promotion is merged to `main` | One comment: "The fix is now on `main` via #N" (or "This change"). The issue stays open. |
+| The tag is pushed | Nothing. |
+| The GitHub release is public | One comment with a link to the release, then closed as completed. |
+
+A closed issue is skipped. One with the `release-hold` label, one reopened after the promotion was merged, and one whose pull request was reverted on `develop` since then stay open for you to decide. `issues X.Y.Z --dry-run` prints the targets and the exact text. A release says nothing about a deployment.
+
+`backmerge` merges the released commit, not today's `main`, into the current `develop` on the branch `backmerge/X.Y.Z`. It changes only the version, the released `CHANGELOG.md` section and the manifest, and keeps everything that reached `develop` since, including newer `[Unreleased]` entries. Review its pull request, but do not merge it with the button: a squash loses the ancestry that the next `prepare` needs. `--apply <commit>` fast-forwards `develop` to the commit you reviewed, once CI has passed for it, or for the identical released tree on `main`. If `develop` moved, run `backmerge` again and review the new commit. A missing sync blocks the next `prepare`, never the published release.
+
+At any point, from any checkout:
+
+```bash
+bun scripts/release.ts watch 0.5.5                  # every step with links, and the first unfinished one
+bun scripts/release.ts watch 0.5.5 --wait 30        # look again for up to 30 minutes while there is only waiting to do
+bun scripts/release.ts watch 0.5.5 --json
+bun scripts/release.ts resume 0.5.5 --dry-run       # what it would do next
+bun scripts/release.ts resume 0.5.5
+bun scripts/release.ts rehearse 0.5.6 --scope ~/release/scope.json --notes ~/release/notes.md
+```
+
+`watch` reads origin and GitHub and writes nothing. A failed lookup is `unavailable`, not a failed release, and a release stays `published` while its issues or `develop` still need something. `resume` does the first unfinished step when it needs no decision: opening a missing promotion pull request, starting the `Release` or `Release issues` workflow, or preparing the backmerge. It never prepares a candidate, merges, pushes a tag, moves `develop` or deploys. `rehearse` runs the whole release, with the real commands, in a disposable copy of `develop` with a stand-in for GitHub; it shows the candidate, the notes, the issue comments and every ref, and writes nothing real.
+
+`--dry-run` writes nothing, not even fetched objects. Exit codes: `0` done, `1` refused (nothing changed), `2` usage, `3` failed partway (the message says how to finish), `4` git or GitHub could not be read. `watch` and `resume` return `0` when everything is finished, `1` when a step failed or contradicts the record, `4` when it cannot be read, `5` when the next step needs you or `resume`, and `6` while waiting.
 
 ## Development
 
@@ -361,7 +413,7 @@ bun test        # Full test suite
 bun run cli -- config validate config/parang.example.toml
 ```
 
-The `CI` workflow runs `Check`, `Test` (x86-64) and `Test (arm64)` on every pull request (draft, stacked and fork PRs included) when it is opened, updated or reopened, and on every push to `develop` and `main`, which tests the merged result. A feature branch commit is therefore tested once, by its PR run (only a `develop` → `main` promotion PR tests a commit that its `develop` push already tested); pushing a branch without a PR does not run CI, and editing or retargeting a PR does not rerun it, because CI always tests the PR's head commit. A fork PR runs under GitHub's fork rules (read-only token, no secrets, and by default approval for first-time contributors). GitHub starts no pull request run while a PR has a merge conflict, and resolving the conflict by retargeting or by changing the base branch starts none either; a new push to the PR branch after the conflict is resolved starts the run. Tag pushes do not trigger CI; manual runs remain available, but checks from a manually started run do not count as a PR's checks. Cancellation is scoped to the event and PR/ref. `Check` also validates the workflow, including its `run:` scripts, with checksum-pinned actionlint and the runner's ShellCheck.
+The `CI` workflow runs `Check`, `Test` (x86-64) and `Test (arm64)` on every pull request (draft, stacked and fork PRs included) when it is opened, updated or reopened, and on every push to `develop` and `main`, which tests the merged result. A feature branch commit is therefore tested once, by its PR run (a promotion PR to `main` tests its release commit the same way); pushing a branch without a PR does not run CI, and editing or retargeting a PR does not rerun it, because CI always tests the PR's head commit. A fork PR runs under GitHub's fork rules (read-only token, no secrets, and by default approval for first-time contributors). GitHub starts no pull request run while a PR has a merge conflict, and resolving the conflict by retargeting or by changing the base branch starts none either; a new push to the PR branch after the conflict is resolved starts the run. Tag pushes do not trigger CI; manual runs remain available, but checks from a manually started run do not count as a PR's checks. Cancellation is scoped to the event and PR/ref. `Check` also validates the workflow, including its `run:` scripts, with checksum-pinned actionlint and the runner's ShellCheck.
 
 CI checks out and validates the PR's actual head commit (or the pushed commit on `develop` and `main`), not the simulated merge result. Existing branches must carry the updated workflow to use the new policy. When adding tests, prioritize **observable behavior, failure paths, and preservation of state and authority** over output wording.
 
@@ -381,7 +433,7 @@ src/storage/         SQLite schema, requests, claims, and publication state
 src/workers/         Scheduling, recovery, and cleanup
 config/              Example configuration
 docs/                Internals, dashboard, CLI and the operations runbook
-scripts/             Installer and local release script
+scripts/             Installer and release script
 systemd/             System and user service templates and the stager
 test/                Behavioral, regression, and process integration tests
 ```

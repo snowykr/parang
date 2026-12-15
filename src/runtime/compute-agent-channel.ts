@@ -7,11 +7,12 @@ export const COMPUTE_REQUIRED_CAPABILITIES = [
   "linux-glibc",
   "bwrap",
   "subreaper",
-  "immutable-source",
   "durable-journal",
   "authorization",
   "ready",
   "operator-requeue-v1",
+  "execution-clock-v1",
+  "direct-source-v1",
 ] as const;
 export function computeRuntimeDigest(runtimeVersion: string, sdkVersion: string): string {
   return sha256Hex(canonicalizeJson({ runtimeVersion, sdkVersion }));
@@ -30,10 +31,9 @@ interface Waiter {
 
 /** A single attachment, not an execution owner. Closing never implies cancellation or drain. */
 export class ComputeAgentChannel {
-  private readonly control: PendingWrite[] = [];
-  private readonly bulk: PendingWrite[] = [];
+  private readonly pending: PendingWrite[] = [];
   private readonly waiters = new Set<Waiter>();
-  private readonly listeners = new Set<(message: ReviewAgentMessage) => void>();
+  private readonly listeners = new Set<(message: ReviewAgentMessage, matchedWaiter: boolean) => void>();
   private pendingBytes = 0;
   private writing = false;
   private failure: Error | undefined;
@@ -54,7 +54,7 @@ export class ComputeAgentChannel {
   get lastReceivedAt(): number {
     return this.lastReceived;
   }
-  subscribe(listener: (message: ReviewAgentMessage) => void): () => void {
+  subscribe(listener: (message: ReviewAgentMessage, matchedWaiter: boolean) => void): () => void {
     this.listeners.add(listener);
     return () => {
       this.listeners.delete(listener);
@@ -83,17 +83,38 @@ export class ComputeAgentChannel {
       this.waiters.add(waiter);
     });
   }
-  send(message: ReviewAgentMessage): Promise<void> {
+  send(message: ReviewAgentMessage, signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) return Promise.reject(signal.reason);
     if (this.failure !== undefined) return Promise.reject(this.failure);
     const bytes = encodeReviewAgentFrame(message);
-    const bulk = message.type === "source_chunk";
-    // Bulk cannot consume the control reserve. Each file producer awaits writes,
-    // leaving at most one bounded chunk ahead of a cancel/authorization frame.
-    if (this.pendingBytes + bytes.length > (bulk ? 2_097_152 : 2_359_296))
+    if (this.pendingBytes + bytes.length > 2_359_296)
       return Promise.reject(new RangeError("Compute channel pending input limit exceeded"));
     this.pendingBytes += bytes.length;
     return new Promise((resolve, reject) => {
-      (bulk ? this.bulk : this.control).push({ bytes, resolve, reject });
+      const cleanup = (): void => signal?.removeEventListener("abort", abort);
+      const item: PendingWrite = {
+        bytes,
+        resolve: () => {
+          cleanup();
+          resolve();
+        },
+        reject: (error) => {
+          cleanup();
+          reject(error);
+        },
+      };
+      const abort = (): void => {
+        cleanup();
+        const index = this.pending.indexOf(item);
+        if (index !== -1) {
+          this.pending.splice(index, 1);
+          this.pendingBytes -= bytes.length;
+        }
+        // An in-flight write still occupies its full budget until it settles.
+        reject(signal?.reason);
+      };
+      this.pending.push(item);
+      signal?.addEventListener("abort", abort, { once: true });
       void this.flush();
     });
   }
@@ -105,7 +126,7 @@ export class ComputeAgentChannel {
     if (this.failure !== undefined) return;
     this.failure = error;
     for (const waiter of this.waiters) waiter.reject(error);
-    for (const item of [...this.control.splice(0), ...this.bulk.splice(0)]) {
+    for (const item of this.pending.splice(0)) {
       this.pendingBytes -= item.bytes.length;
       item.reject(error);
     }
@@ -116,7 +137,7 @@ export class ComputeAgentChannel {
     this.writing = true;
     try {
       while (this.failure === undefined) {
-        const item = this.control.shift() ?? this.bulk.shift();
+        const item = this.pending.shift();
         if (item === undefined) break;
         try {
           await this.transport.write(item.bytes);
@@ -139,8 +160,14 @@ export class ComputeAgentChannel {
       for await (const chunk of this.transport.stdout) {
         for (const message of decoder.push(chunk)) {
           this.lastReceived = performance.now();
-          for (const waiter of [...this.waiters]) if (waiter.matches(message)) waiter.resolve(message);
-          for (const listener of this.listeners) listener(message);
+          let matchedWaiter = false;
+          for (const waiter of [...this.waiters]) {
+            if (waiter.matches(message)) {
+              matchedWaiter = true;
+              waiter.resolve(message);
+            }
+          }
+          for (const listener of this.listeners) listener(message, matchedWaiter);
         }
       }
       decoder.finish();

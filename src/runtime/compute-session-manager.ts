@@ -1,8 +1,3 @@
-import { createHash } from "node:crypto";
-import { createReadStream } from "node:fs";
-import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { sha256Hex } from "../contracts/canonical.js";
 import {
   type ComputeEnvironment,
@@ -26,9 +21,9 @@ import {
   ComputeAgentChannel,
   computeRuntimeDigest,
 } from "./compute-agent-channel.js";
-import { createComputeSourceBundle } from "./compute-source-cache.js";
 import {
   type ComputeSshConfig,
+  ComputeSshHostKeyError,
   ComputeSshPrerequisiteError,
   type ComputeSshSession,
   discoverComputeSshEntrypoint,
@@ -48,33 +43,27 @@ import {
   RemoteReviewPreparationError,
 } from "./remote-review-compute.js";
 import {
+  DIRECT_HOST_PREPARATIONS,
+  DIRECT_PREPARATION_DRAIN_MARGIN_MS,
+  expiredWithoutAnalysisResult,
   REVIEW_AGENT_MAX_ANALYSIS_BYTES,
   REVIEW_AGENT_MAX_AUTHORIZATION_MS,
+  REVIEW_AGENT_MAX_PREPARATION_MS,
   REVIEW_AGENT_MAX_RECONCILE_ATTEMPTS,
-  REVIEW_AGENT_MAX_SOURCE_BYTES,
-  REVIEW_AGENT_MAX_SOURCE_CHUNK_BYTES,
   type ReviewAgentDrainReceipt,
   type ReviewAgentMessage,
   type ReviewAttemptDescriptor,
+  type ReviewExecutionClock,
+  reviewAgentResultDigest,
   reviewAttemptDescriptorDigest,
 } from "./review-agent-protocol.js";
-import { isReviewObjectDrainUnresolved } from "./review-object-transfer.js";
+import type { ReviewSourceFailure } from "./review-source-identity.js";
 
+const HOST_KEY_APPROVAL_DIAGNOSTIC =
+  "Verify and explicitly approve the observed SSH host key fingerprint; discovery is unauthenticated";
 const ENVIRONMENT_FAULT_DIAGNOSTIC = "Executor reported an environment fault";
-const SOURCE_DRAIN_DIAGNOSTIC = "Controller source process drain is unresolved; staging retained:";
-// ReviewAgentJournal allows at most 32 occupied lanes per environment.
-const MAX_RESIDENT_ORPHANS = 32;
-
-class LocalSourcePreparationError extends Error {}
-
-async function localSourceOperation<T>(operation: () => Promise<T>): Promise<T> {
-  try {
-    return await operation();
-  } catch (error) {
-    if (isReviewObjectDrainUnresolved(error)) throw error;
-    throw new LocalSourcePreparationError("Controller source preparation failed", { cause: error });
-  }
-}
+// Unreported off-lane preparations also require inventory before cancellation.
+const MAX_RESIDENT_ORPHANS = 32 + DIRECT_HOST_PREPARATIONS;
 
 type Hello = Extract<ReviewAgentMessage, { type: "hello" }>;
 type AcceptedReceipt = Pick<
@@ -93,6 +82,7 @@ interface NegativeReceipt {
 }
 type OrphanReceipt = Omit<NegativeReceipt, "outcome">;
 export interface ComputeSessionManagerOptions {
+  readonly monotonicNow?: () => number;
   readonly store: ComputeEnvironmentStore;
   readonly custody?: RemoteWorktreeCustody;
   readonly policyDigest: string;
@@ -105,7 +95,6 @@ export interface ComputeSessionManagerOptions {
   readonly probeLanding?: typeof probeComputeSshLanding;
   readonly discoverHostKeys?: typeof discoverComputeSshHostKeys;
   readonly discoverEntrypoint?: typeof discoverComputeSshEntrypoint;
-  readonly sourceGit?: (gitDir: string, args: readonly string[], signal: AbortSignal) => Promise<string>;
   readonly hasLiveClaim: (jobId: string, claimToken: string) => boolean;
   /** Exact RUNNING ownership, without requiring a renewable lease. */
   readonly hasCurrentClaim: (jobId: string, claimToken: string) => boolean;
@@ -167,14 +156,24 @@ interface Session {
   readonly abort: AbortController;
   channel?: ComputeAgentChannel;
   attachment?: number;
+  attachmentProbeGeneration?: number | undefined;
   hello?: Hello;
+  /** Resident minus controller monotonic time at hello; only bounds preparation. */
+  clockOffsetMs?: number;
   execution?: ComputeSshConfig["execution"];
   ready: boolean;
   blocked: boolean;
+  replayAttemptsLeft?: number;
+  replayUntil?: number;
+  pendingReplayWrites?: number;
+  admissionBlock?: { diagnostic: string; heartbeatAt: string; awaitingHostKey?: true };
   connecting: boolean;
   failures: number;
   nextConnect: number;
   lastReconcile: number;
+  peerContact?: { target: string; at: string };
+  peerTarget?: string;
+  reconcileReceipts: WeakMap<ReviewAgentMessage, string>;
   lastDrainInventoryClaim?: string;
   seenSequences: Map<string, number>;
   journalReconciled?: boolean;
@@ -199,10 +198,24 @@ interface Attempt {
   disconnectedAt?: number;
   completedDelivery?: RemoteReviewDelivery;
   dispatching?: ComputeAgentChannel;
-  phase?: "inventory" | "bundle" | "source_ack" | "start_ack" | "running";
+  awaitingDirectReady?: ComputeAgentChannel;
+  phase?: "direct_prepare" | "start_ack" | "running";
   phaseAttachment?: number;
+  firstPhaseAt?: number;
+  phaseStartedAt?: number;
   firstFailure?: true;
   firstDetach?: true;
+  executionClock?: ReviewExecutionClock;
+  executionExpired?: boolean;
+  terminalResultDigest?: string;
+  clockOffsetMs?: number;
+  /** Controller monotonic time of the start request; no remote clock takes part in the execution deadline. */
+  startRequestedAt?: number;
+  pendingResult?: {
+    session: Session;
+    channel: ComputeAgentChannel;
+    message: Extract<ReviewAgentMessage, { type: "result" }>;
+  };
   dispatchFenced: boolean;
   settled: boolean;
 }
@@ -210,24 +223,23 @@ interface Attempt {
 /** Owned only by the singleton review-worker. Registry reads never create sessions. */
 export class ComputeSessionManager implements RemoteReviewCompute {
   private readonly sessions = new Map<string, Session>();
+  private startupReplayScanned = false;
   private readonly attempts = new Map<string, Attempt>();
   private checkingRequeues = new Map<
     string,
     { operationId: string; environmentId: string; jobId: string; attempt: number; claimToken: string }
   >();
   private requeueCursor = 0;
-  private readonly sourceWork = new Set<Promise<void>>();
-  // An unresolved local writer outlives its attachment, including session removal,
-  // recreation, and transport identity changes. Admission is bound to the stable
-  // environment id for this manager's lifetime; remote custody is independently fenced.
-  private readonly heldSourceRoots = new Map<string, string>();
+  private readonly dispatchWork = new Set<Promise<void>>();
   // Durable CANCELLING survives restart; only this process knows it retired the validator locally.
   private locallyCancelling = new Set<string>();
   // A live drained ACK proves physical drain, but only the journal can
   // distinguish no result from a retained result whose frame is still in flight.
   private awaitingDrainInventory = new Set<string>();
+  // A resolved target whose write lost to another writer outlives its session; until it
+  // lands, the stored contact still belongs to the previous target.
+  private readonly unboundPeerTargets = new Map<string, { key: string; target: string }>();
   private nextAttachment = 0;
-  private readonly preparation = new Map<string, Promise<void>>();
   private preset?: string;
   private timer?: ReturnType<typeof setInterval>;
   private stopped = false;
@@ -276,6 +288,10 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       task.abort.abort();
     }
     for (const session of this.sessions.values()) {
+      this.options.store.invalidateAdmissionBlock(session.environment.id, {
+        connection: session.environment.connection,
+        pinnedHostKey: session.environment.pinnedHostKey,
+      });
       this.observe(session, "offline", "Compute coordinator stopped");
       session.abort.abort();
     }
@@ -285,7 +301,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         await session.operation;
       }),
     );
-    await Promise.allSettled([...this.sourceWork]);
+    await Promise.allSettled([...this.dispatchWork]);
     this.sessions.clear();
     this.locallyCancelling.clear();
     this.awaitingDrainInventory.clear();
@@ -349,9 +365,11 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       );
       if (this.locallyCancelling.size > 0) {
         const active = new Set<string>();
-        for (const row of reservations) {
+        // The controller owns cancellation until claim settlement, even if
+        // physical drain arrives while the terminal PR probe is outstanding.
+        for (const row of allReservations) {
           if (
-            row.state === "CANCELLING" &&
+            (row.state === "CANCELLING" || row.state === "RELEASED") &&
             this.locallyCancelling.has(row.claimToken) &&
             this.options.hasLiveClaim(row.jobId, row.claimToken)
           )
@@ -367,6 +385,17 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       }
       const held = this.options.custody?.listHeld() ?? [];
       const wanted = new Map<string, ComputeEnvironment>();
+      const startupReplay = !this.startupReplayScanned;
+      const replayOnly = new Set<string>();
+      const hasReleasedReceipt = (key: string, environment: ComputeEnvironment) =>
+        environment.pinnedHostKey !== null &&
+        allReservations.some(
+          (row) =>
+            row.state === "RELEASED" &&
+            row.environmentId === environment.id &&
+            this.key(row.environmentId, row.configuration) === key &&
+            this.mayNeedResultReplay(row),
+        );
       for (const environment of desired) {
         for (const reservation of reservations.filter(
           (row) => row.environmentId === environment.id && row.configurationRevision !== environment.revision,
@@ -390,13 +419,50 @@ export class ComputeSessionManager implements RemoteReviewCompute {
               enabled: false,
             });
         }
+        const currentKey = this.key(environment.id, environment);
+        // Disabled environments may need a single bounded journal recovery at
+        // startup. Never reconnect them for scheduling or poll historical rows forever.
+        const existing = this.sessions.get(currentKey);
+        if (existing) {
+          // The current key confirms the saved transport still matches. Write any
+          // waiting contact before this pass can remove the session.
+          existing.environment = environment;
+          this.flushPeerContact(existing);
+        }
+        if (
+          existing?.replayUntil !== undefined &&
+          performance.now() >= existing.replayUntil + (existing.pendingReplayWrites ? this.responseTimeoutMs : 0)
+        ) {
+          delete existing.replayAttemptsLeft;
+          delete existing.replayUntil;
+        }
         if (
           environment.enabled ||
           held.some((row) => row.environmentId === environment.id) ||
           reservations.some((row) => row.environmentId === environment.id) ||
           this.options.store.pendingProbes().some((probe) => probe.environmentId === environment.id)
         )
-          wanted.set(this.key(environment.id, environment), environment);
+          wanted.set(currentKey, environment);
+        else if (
+          (existing?.replayAttemptsLeft !== undefined &&
+            (existing.replayAttemptsLeft > 0 || existing.connecting || existing.replayUntil !== undefined)) ||
+          (startupReplay && hasReleasedReceipt(currentKey, environment))
+        ) {
+          replayOnly.add(currentKey);
+          wanted.set(currentKey, environment);
+        }
+      }
+      this.startupReplayScanned = true;
+      for (const [id, { key }] of this.unboundPeerTargets) {
+        const environment = desired.find((candidate) => candidate.id === id);
+        if (!environment || this.key(id, environment) !== key) this.unboundPeerTargets.delete(id);
+        else if (!wanted.has(key)) {
+          try {
+            this.bindPeerTarget(id, key, environment.revision);
+          } catch {
+            // Display cache failures must not interrupt scheduling.
+          }
+        }
       }
       for (const [key, session] of this.sessions) {
         if (wanted.has(key)) continue;
@@ -418,28 +484,32 @@ export class ComputeSessionManager implements RemoteReviewCompute {
             failures: 0,
             nextConnect: 0,
             lastReconcile: 0,
+            reconcileReceipts: new WeakMap(),
             seenSequences: new Map(),
             retainedAcks: new Map(),
             retainedNegativeAcks: new Map(),
             retainedOrphanAcks: new Map(),
             pendingOrphanResults: new Map(),
           };
-          this.sessions.set(key, session);
-        } else if (session.environment.revision !== environment.revision) {
-          session.environment = environment;
-        }
-        const pending = this.pendingProbe(session);
-        const sourceHeld = this.sourceHeld(environment.id);
-        if (sourceHeld) {
-          // Report the local fault without replacing a healthy custody channel or clearing the hold.
-          session.ready = false;
-          this.observe(session, "blocked", undefined, pending?.generation ?? null);
-          if (pending && session.blocked) {
-            session.nextConnect = 0;
-            session.blocked = false;
+          const block = this.options.store.readAdmissionBlock(environment.id, environment);
+          if (!block && replayOnly.has(key)) continue;
+          if (block) {
+            const discovery = environment.pinnedHostKey === null && block.diagnostic === HOST_KEY_APPROVAL_DIAGNOSTIC;
+            session.admissionBlock = discovery ? { ...block, awaitingHostKey: true } : block;
+            // A restored admission block must not prevent custody reconciliation.
+            if (startupReplay && (replayOnly.has(key) || hasReleasedReceipt(key, environment)))
+              session.replayAttemptsLeft = 3;
+            session.blocked =
+              !discovery &&
+              !session.replayAttemptsLeft &&
+              !this.reservations(session).length &&
+              !held.some(
+                (row) => row.environmentId === environment.id && this.key(row.environmentId, row.configuration) === key,
+              );
           }
-        }
-        const probe = sourceHeld ? undefined : pending;
+          this.sessions.set(key, session);
+        } else if (session.environment.revision !== environment.revision) session.environment = environment;
+        const probe = this.pendingProbe(session);
         // A fresh read can confirm the same supported preset after a stale admitted assignment failed.
         if (
           session.admissionIncompatibility?.kind === "preset" &&
@@ -447,8 +517,22 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           session.hello?.presets.includes(this.preset)
         )
           delete session.admissionIncompatibility;
+        // The coordinator can maintain its own admission decision, but this is not peer contact.
+        if (session.admissionBlock) {
+          this.options.store.renewAdmissionBlock(
+            environment.id,
+            environment.revision,
+            { connection: session.environment.connection, pinnedHostKey: session.environment.pinnedHostKey },
+            session.admissionBlock.diagnostic,
+            new Date(Date.now() + this.livenessTimeoutMs).toISOString(),
+            session.admissionBlock.heartbeatAt,
+          );
+        }
         // Refresh scheduling readiness without consuming an explicit journal probe.
-        if (session.ready) this.options.store.recordObservation(environment.id, this.observation(session, "ready"));
+        if (session.ready) {
+          if (session.admissionBlock) this.observe(session, "ready", undefined, null);
+          else this.options.store.recordObservation(environment.id, this.observation(session, "ready"));
+        }
         const capabilityProbe =
           probe !== undefined && !session.admissionQuarantined ? session.capabilityProbe : undefined;
         const canReplaceAttachment =
@@ -467,14 +551,24 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           await this.detach(session, "Revalidating executor admission", "reconciling", "operator_probe");
         const immediateProbe = probe !== undefined && capabilityProbe === undefined;
         if ((immediateProbe || startCapabilityProbe) && session.channel === undefined && !session.connecting) {
+          // A capability retry must report actual custody transport and reconciliation
+          // status; its independent incompatibility fence still prevents placement.
+          if (startCapabilityProbe) delete session.admissionBlock;
           session.nextConnect = 0;
           session.blocked = false;
         }
         if (
           session.channel !== undefined &&
+          !(replayOnly.has(key) && session.replayUntil !== undefined) &&
           performance.now() - session.channel.lastReceivedAt > this.livenessTimeoutMs
         ) {
-          await this.detach(session, "Compute protocol liveness expired", "offline", "attachment_liveness_timeout");
+          await this.detach(
+            session,
+            "Compute protocol liveness expired",
+            "offline",
+            "attachment_liveness_timeout",
+            session.capabilityProbe ? null : (session.attachmentProbeGeneration ?? null),
+          );
         }
         if (this.stopped) break;
         if (
@@ -484,11 +578,25 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           performance.now() >= session.nextConnect
         ) {
           session.connecting = true;
-          const generation = capabilityProbe?.generation;
+          if (session.replayAttemptsLeft) session.replayAttemptsLeft--;
           const probeGeneration = probe?.generation;
+          // A manual probe may receive a split result on its own attachment.
+          // Zero arms only the response window, never another connection.
+          if (
+            probeGeneration !== undefined &&
+            !environment.enabled &&
+            session.replayAttemptsLeft === undefined &&
+            hasReleasedReceipt(key, environment)
+          )
+            session.replayAttemptsLeft = 0;
           if (capabilityProbe) capabilityProbe.started = true;
           session.operation = this.attach(session, probeQuarantine, probeGeneration)
             .catch(async (error: unknown) => {
+              if (this.stopped || session!.abort.signal.aborted || this.sessions.get(session!.key) !== session) return;
+              if (error instanceof ComputeSshHostKeyError) {
+                await this.detach(session!, error.message, "blocked", "host_key_rejected", probeGeneration ?? null);
+                return;
+              }
               if (error instanceof ComputeSshPrerequisiteError) {
                 await this.detach(session!, error.message, "blocked", undefined, probeGeneration ?? null);
                 return;
@@ -498,7 +606,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
                 "Compute connection, compatibility, or reconciliation failed",
                 "offline",
                 "attachment_setup_failed",
-                generation,
+                probeGeneration ?? null,
               );
             })
             .finally(() => {
@@ -515,14 +623,16 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           // Only the attachment established for this probe can finish it at normal reconciliation cadence.
           const generation =
             capabilityProbe?.attachment === session.attachment ? capabilityProbe?.generation : undefined;
-          session.operation = this.reconcile(session, false, generation)
+          const probeGeneration = immediateProbe ? probe?.generation : generation;
+          session.attachmentProbeGeneration = probeGeneration;
+          session.operation = this.reconcile(session, false, generation, probeGeneration)
             .catch(async () => {
               await this.detach(
                 session!,
                 "Compute journal reconciliation failed",
                 "offline",
                 "journal_reconcile_failed",
-                generation,
+                probeGeneration ?? null,
               );
             })
             .finally(() => {
@@ -556,17 +666,30 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           continue;
         }
         if (!attempt.dispatchFenced && attempt.input.executionTimeoutMs !== undefined) continue;
+        // Only the resident knows whether a start sent before the preparation cap was
+        // admitted in time. Wait one reconnect grace for its answer.
+        const awaitingAdmission =
+          attempt.input.executionTimeoutMs !== undefined &&
+          attempt.startRequestedAt !== undefined &&
+          !attempt.executionClock;
+        const expired = this.remainingMs(attempt) + (awaitingAdmission ? this.reconnectGraceMs : 0) <= 0;
+        if (attempt.executionClock && expired) {
+          this.expireExecution(attempt);
+          continue;
+        }
         if (
-          Date.now() >= attempt.descriptor.deadlineMs ||
+          expired ||
           (attempt.disconnectedAt !== undefined && performance.now() - attempt.disconnectedAt >= this.reconnectGraceMs)
         ) {
-          const reason = Date.now() >= attempt.descriptor.deadlineMs ? "attempt_deadline" : "reconnect_grace_expired";
+          const reason = expired ? "attempt_deadline" : "reconnect_grace_expired";
           this.traceAttemptFailure(attempt, reason);
           this.retireAttempt(attempt, reason);
           attempt.abort.abort();
           if (attempt.dispatchFenced) {
             attempt.reject(new RemoteReviewEnvironmentError("Compute reconnect grace or attempt deadline expired"));
-            await this.cancel(attemptId, "deadline", { local: true });
+            // The store records cancellation synchronously. A blocked transport
+            // must not hold the poll loop or imply that the attempt drained.
+            void this.cancel(attemptId, "deadline", { local: true }).catch(() => {});
           } else attempt.reject(new RemoteReviewPreparationError("descriptor_failed"));
         }
       }
@@ -608,7 +731,6 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     if (
       !reservation ||
       !session?.ready ||
-      this.sourceHeld(input.environmentId) ||
       !session.channel ||
       !session.hello ||
       session.hello.agentIncarnation !== input.agentIncarnation
@@ -636,6 +758,15 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       environmentId: input.environmentId,
       agentIncarnation: input.agentIncarnation,
       repositoryId: input.repository.id,
+      sourceIdentity: {
+        host: input.repository.host,
+        owner: input.repository.owner.toLowerCase(),
+        name: input.repository.name.toLowerCase(),
+        repositoryNodeId: input.repositoryNodeId,
+        pullRequestNumber: input.pullRequestNumber,
+        headSha: input.headSha,
+        baseSha: input.baseSha,
+      },
       pullRequestUrl: input.pullRequestUrl,
       headSha: input.headSha,
       baseSha: input.baseSha,
@@ -717,21 +848,6 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       this.launchDispatch(session, task);
     });
   }
-  async waitForAttemptPreparation(attemptId: string): Promise<void> {
-    for (;;) {
-      const operation = this.preparation.get(attemptId);
-      if (!operation) return;
-      try {
-        await operation;
-      } catch (error) {
-        if (isReviewObjectDrainUnresolved(error)) throw error;
-      }
-      if (this.preparation.get(attemptId) === operation) {
-        this.preparation.delete(attemptId);
-        return;
-      }
-    }
-  }
   async acknowledge(delivery: RemoteReviewDelivery): Promise<void> {
     const receipt = this.options.readAcceptedResult(delivery.attemptId);
     if (
@@ -789,15 +905,12 @@ export class ComputeSessionManager implements RemoteReviewCompute {
   async send(environmentId: string, message: ReviewAgentMessage): Promise<void> {
     const environment = this.options.store.get(environmentId);
     const session = environment && this.sessions.get(this.key(environmentId, environment));
-    if (!session?.ready || !session.channel || this.sourceHeld(environmentId))
+    if (!session?.ready || !session.channel)
       throw new RemoteReviewEnvironmentError("Compute environment is not reconciled");
     await session.channel.send(message);
   }
   private key(id: string, configuration: Pick<ComputeEnvironment, "connection" | "pinnedHostKey">): string {
     return `${id}@${computeEnvironmentConfigurationIdentity(configuration)}`;
-  }
-  private sourceHeld(environmentId: string): boolean {
-    return this.heldSourceRoots.has(environmentId);
   }
   private findSession(id: string, attemptId: string): Session | undefined {
     const reservation = this.options.store.listReservations(id).find((row) => row.claimToken === attemptId);
@@ -808,11 +921,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     status: ComputeEnvironmentObservation["status"],
     diagnostic?: string,
   ): ComputeEnvironmentObservation {
-    const heldSource = this.heldSourceRoots.get(session.environment.id);
-    if (heldSource !== undefined) {
-      status = "blocked";
-      diagnostic = `${SOURCE_DRAIN_DIAGNOSTIC} ${heldSource}`;
-    } else if (status === "ready" && session.admissionIncompatibility !== undefined) {
+    if (status === "ready" && session.admissionIncompatibility !== undefined) {
       status = "blocked";
       diagnostic = `Executor lacks the admitted review ${session.admissionIncompatibility.kind}; correct the configuration or probe to revalidate admission`;
     } else if (status === "ready" && (this.preset === undefined || !session.hello?.presets.includes(this.preset))) {
@@ -831,6 +940,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       ready: status === "ready",
       compatible: session.hello !== undefined,
       reconciled: status === "ready",
+      ...(session.peerTarget === undefined ? {} : { peerTarget: session.peerTarget }),
       heartbeatAt: new Date(at).toISOString(),
       expiresAt: new Date(at + this.livenessTimeoutMs).toISOString(),
       ...(diagnostic === undefined ? {} : { diagnostic }),
@@ -861,26 +971,96 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     status: ComputeEnvironmentObservation["status"],
     diagnostic?: string,
     probeGeneration?: number | null,
-  ): void {
+  ): boolean {
+    const reconciling = status === "reconciling";
+    if (this.stopped && status !== "offline") return false;
+    // Stopping interrupts the attachment. The worker did not fail; the next coordinator answers the probe.
+    if (this.stopped) probeGeneration = null;
+    if (probeGeneration != null && this.pendingProbe(session)?.generation !== probeGeneration) return false;
+    if (session.admissionBlock && status !== "ready" && !this.stopped) {
+      diagnostic = session.admissionBlock.diagnostic;
+      status = "blocked";
+    }
     const observation = this.observation(session, status, diagnostic);
-    this.options.store.recordObservation(session.environment.id, observation);
-    // Null is an observation without an applicable probe; undefined retains ordinary probe handling.
-    if (status === "reconciling" || probeGeneration === null) return;
-    if (probeGeneration === undefined && this.sourceHeld(session.environment.id)) return;
-    const probe = this.pendingProbe(session);
-    if (probe === undefined) return;
-    if (probeGeneration !== undefined) {
-      if (probe.generation !== probeGeneration) return;
-    } else if (!session.admissionQuarantined && session.capabilityProbe) return;
-    if (this.options.store.completeProbe(session.environment.id, probe.generation, observation))
-      delete session.capabilityProbe;
+    // A matching successful reconciliation supersedes the transport latch,
+    // even when the current preset independently keeps placement blocked.
+    const revalidated = status === "ready" && probeGeneration != null;
+    const latched = revalidated ? undefined : session.admissionBlock;
+    const recorded =
+      latched && !this.stopped && observation.status !== "ready"
+        ? {
+            ...observation,
+            status: "blocked" as const,
+            ready: false,
+            reconciled: false,
+            diagnostic: latched.diagnostic,
+            heartbeatAt: session.channel && session.hello ? observation.heartbeatAt : latched.heartbeatAt,
+          }
+        : observation;
+    let recordedSuccessfully: boolean;
+    if (!reconciling && probeGeneration != null) {
+      // The generation-fenced transaction is the only terminal publication.
+      recordedSuccessfully =
+        latched && recorded.status === "blocked"
+          ? this.options.store.completeAdmissionBlockProbe(
+              session.environment.id,
+              session.environment.revision,
+              probeGeneration,
+              { connection: session.environment.connection, pinnedHostKey: session.environment.pinnedHostKey },
+              latched.diagnostic,
+              recorded.expiresAt,
+              latched.heartbeatAt,
+              undefined,
+              recorded.peerTarget,
+            )
+          : this.options.store.completeProbe(session.environment.id, probeGeneration, recorded);
+      if (recordedSuccessfully) delete session.capabilityProbe;
+    } else if (latched && !this.stopped && recorded.status === "blocked") {
+      recordedSuccessfully = this.options.store.recordAdmissionBlock(
+        session.environment.id,
+        { connection: session.environment.connection, pinnedHostKey: session.environment.pinnedHostKey },
+        recorded,
+      );
+    } else recordedSuccessfully = this.options.store.recordObservation(session.environment.id, recorded);
+    if (recordedSuccessfully && revalidated) delete session.admissionBlock;
+    return recordedSuccessfully;
+  }
+  /** False while the resolved target is still unrecorded, so contact must not be recorded for it yet. */
+  private bindPeerTarget(id: string, key: string, revision: number): boolean {
+    const unbound = this.unboundPeerTargets.get(id);
+    if (!unbound) return true;
+    if (unbound.key !== key || !this.options.store.bindPeerTarget(id, revision, unbound.target)) return false;
+    this.unboundPeerTargets.delete(id);
+    return true;
+  }
+  private flushPeerContact(session: Session): void {
+    if (session.abort.signal.aborted || this.sessions.get(session.key) !== session) return;
+    const pending = session.peerContact;
+    try {
+      if (!this.bindPeerTarget(session.environment.id, session.key, session.environment.revision)) return;
+      if (
+        pending &&
+        this.options.store.recordPeerContact(
+          session.environment.id,
+          session.environment.revision,
+          pending.target,
+          pending.at,
+        )
+      )
+        delete session.peerContact;
+    } catch {
+      // Display cache failures must not interrupt the attachment.
+    }
   }
   private async attach(session: Session, probeQuarantine: boolean, probeGeneration?: number): Promise<void> {
     const capabilityProbeGeneration =
       !session.admissionQuarantined && session.capabilityProbe?.generation === probeGeneration
         ? probeGeneration
         : undefined;
-    const canAttach = () => !this.stopped && !session.abort.signal.aborted;
+    const canAttach = () =>
+      !this.stopped &&
+      !session.abort.signal.aborted &&
+      (probeGeneration === undefined || this.pendingProbe(session)?.generation === probeGeneration);
     const environment = session.environment;
     const connection = environment.connection;
     if (!connection) throw new Error("Missing SSH connection");
@@ -889,6 +1069,15 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       signal: session.abort.signal,
     });
     if (!canAttach()) return;
+    const target = JSON.stringify([endpoint.host, endpoint.user ?? null, endpoint.port ?? null]);
+    if (session.peerContact && session.peerContact.target !== target) delete session.peerContact;
+    const current = this.options.store.get(environment.id);
+    if (current && this.key(current.id, current) === session.key) {
+      session.environment = current;
+      session.peerTarget = target;
+      this.unboundPeerTargets.set(current.id, { key: session.key, target });
+      this.flushPeerContact(session);
+    }
     if (environment.pinnedHostKey === null) {
       const candidates = await (this.options.discoverHostKeys ?? discoverComputeSshHostKeys)(endpoint, {
         signal: session.abort.signal,
@@ -906,13 +1095,35 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           preference.indexOf(a.publicKey.split(" ")[0]!) - preference.indexOf(b.publicKey.split(" ")[0]!) ||
           a.fingerprint.localeCompare(b.fingerprint),
       )[0];
-      if (candidate) this.options.store.recordHostKeyCandidate(environment.id, environment.revision, candidate);
-      this.observe(
-        session,
-        "blocked",
-        "Verify and explicitly approve the observed SSH host key fingerprint; discovery is unauthenticated",
-        probeGeneration ?? null,
-      );
+      // Keep the approval reason visible between discoveries, even if a
+      // scheduling edit invalidates the candidate. Never approve it here.
+      const diagnostic = HOST_KEY_APPROVAL_DIAGNOSTIC;
+      const now = Date.now();
+      const heartbeatAt = new Date(now).toISOString();
+      if (probeGeneration !== undefined) {
+        // Discovery is asynchronous. Only the winning generation may publish
+        // a candidate or change the reason renewed by future polls.
+        if (
+          !this.options.store.completeAdmissionBlockProbe(
+            environment.id,
+            environment.revision,
+            probeGeneration,
+            { connection, pinnedHostKey: null },
+            diagnostic,
+            new Date(now + this.livenessTimeoutMs).toISOString(),
+            heartbeatAt,
+            candidate,
+          )
+        )
+          return;
+        delete session.capabilityProbe;
+      } else if (
+        candidate &&
+        !this.options.store.recordHostKeyCandidate(environment.id, environment.revision, candidate)
+      )
+        return;
+      session.admissionBlock = { diagnostic, heartbeatAt, awaitingHostKey: true };
+      if (probeGeneration === undefined) this.observe(session, "blocked", diagnostic, null);
       session.nextConnect = performance.now() + (this.options.reconnectMaxMs ?? 30_000);
       return;
     }
@@ -962,6 +1173,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     const channel = new ComputeAgentChannel(transport);
     session.channel = channel;
     session.attachment = ++this.nextAttachment;
+    session.attachmentProbeGeneration = probeGeneration;
     if (session.capabilityProbe && session.capabilityProbe.generation === capabilityProbeGeneration)
       session.capabilityProbe.attachment = session.attachment;
     session.seenSequences.clear();
@@ -982,24 +1194,51 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       },
       () => {},
     );
+    const validHello = (message: Hello) =>
+      message.environmentId === environment.id &&
+      message.runtimeVersion === (this.options.runtimeVersion ?? parangVersion()) &&
+      message.sdkVersion === (this.options.sdkVersion ?? COMPUTE_SDK_VERSION) &&
+      message.policyDigest === this.options.policyDigest &&
+      COMPUTE_REQUIRED_CAPABILITIES.every((capability) => message.capabilities.includes(capability));
+    let authenticatedHello: Hello | undefined;
+    let sawHello = false;
     const helloPromise = channel.waitFor((message) => message.type === "hello", this.responseTimeoutMs);
-    channel.subscribe((message) => {
-      if (!this.stopped && session.channel === channel) this.receive(session, message);
+    channel.subscribe((message, matchedWaiter) => {
+      if (this.stopped || session.abort.signal.aborted || session.channel !== channel) return;
+      if (message.type === "hello" && !sawHello) {
+        sawHello = true;
+        if (validHello(message)) authenticatedHello = message;
+      }
+      const receivedAt = new Date(Date.now()).toISOString();
+      if (message.type === "hello" && message === authenticatedHello) this.notePeerContact(session, target, receivedAt);
+      else if (message.type === "reconcile_ack" && matchedWaiter && authenticatedHello !== undefined)
+        session.reconcileReceipts.set(message, receivedAt);
+      else this.receive(session, message, matchedWaiter, () => this.notePeerContact(session, target, receivedAt));
     });
     void channel.closed.then((error) => {
-      if (session.channel === channel)
-        void this.detach(session, "Compute transport disconnected", "offline", this.attachmentFailure(error));
+      if (!this.stopped && session.channel === channel)
+        void this.detach(
+          session,
+          "Compute transport disconnected",
+          "offline",
+          this.attachmentFailure(error),
+          session.capabilityProbe ? null : (session.attachmentProbeGeneration ?? null),
+        );
     });
     const hello = await helloPromise;
-    if (session.channel !== channel || !canAttach()) return;
+    if (session.channel !== channel) return;
+    if (!canAttach()) {
+      await this.detach(
+        session,
+        "Superseded probe attachment",
+        "offline",
+        "attachment_removed",
+        probeGeneration ?? null,
+      );
+      return;
+    }
     if (hello.type !== "hello") throw new Error("Missing agent hello");
-    if (
-      hello.environmentId !== environment.id ||
-      hello.runtimeVersion !== (this.options.runtimeVersion ?? parangVersion()) ||
-      hello.sdkVersion !== (this.options.sdkVersion ?? COMPUTE_SDK_VERSION) ||
-      hello.policyDigest !== this.options.policyDigest ||
-      COMPUTE_REQUIRED_CAPABILITIES.some((capability) => !hello.capabilities.includes(capability))
-    ) {
+    if (!validHello(hello)) {
       await this.detach(
         session,
         "Agent runtime, SDK, policy, or readiness capabilities are incompatible",
@@ -1009,10 +1248,48 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       );
       return;
     }
+    // The sample predates delivery, so this offset can only shorten the resident's preparation cap.
+    delete session.clockOffsetMs;
+    if (hello.clockSampleMs !== undefined) session.clockOffsetMs = hello.clockSampleMs - this.monotonicNow();
     session.hello = hello;
     this.observe(session, "reconciling", "Reconciling authenticated agent journal");
-    await this.reconcile(session, probeQuarantine, capabilityProbeGeneration);
+    await this.reconcile(session, probeQuarantine, capabilityProbeGeneration, probeGeneration);
     if (session.channel === channel) session.failures = 0;
+  }
+  private notePeerContact(session: Session, target: string, at: string): void {
+    if (session.peerTarget !== target || (session.peerContact?.target === target && session.peerContact.at >= at))
+      return;
+    session.peerContact = { target, at };
+    queueMicrotask(() => this.flushPeerContact(session));
+  }
+  private noteReconcileContact(
+    session: Session,
+    message: ReviewAgentMessage,
+    requested: readonly ComputeReservation[],
+  ): void {
+    if (message.type !== "reconcile_ack" || !session.peerTarget) return;
+    const at = session.reconcileReceipts.get(message);
+    if (!at) return;
+    const expected = new Map(requested.map((row) => [row.claimToken, row.descriptorDigest]));
+    const found = new Set<string>();
+    for (const entry of message.attempts) {
+      if (expected.has(entry.attemptId)) {
+        if (found.has(entry.attemptId) || expected.get(entry.attemptId) !== entry.descriptorDigest) return;
+        found.add(entry.attemptId);
+      }
+      // After a worker restart, receipts still name the incarnation that owned the attempt.
+      for (const receipt of [entry.drainReceipt, entry.admissionReceipt]) {
+        if (
+          receipt &&
+          (receipt.environmentId !== session.environment.id ||
+            receipt.agentId !== session.hello?.agentId ||
+            receipt.attemptId !== entry.attemptId ||
+            receipt.descriptorDigest !== entry.descriptorDigest)
+        )
+          return;
+      }
+    }
+    if (found.size === expected.size) this.notePeerContact(session, session.peerTarget, at);
   }
   private reservations(session: Session, includeReleased = false): readonly ComputeReservation[] {
     return this.options.store
@@ -1022,6 +1299,24 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           this.key(row.environmentId, row.configuration) === session.key &&
           (includeReleased || row.state !== "RELEASED"),
       );
+  }
+  // Physical release does not prove delivery of result_ack. Allow one startup
+  // reconciliation for this transport; the latch still forbids placement and
+  // the normal receipt checks must authenticate any replay before ACK.
+  private mayNeedResultReplay(row: ComputeReservation): boolean {
+    if (!row.descriptorDigest || !row.agentId || !row.agentIncarnation) return false;
+    const receipt =
+      this.options.readAcceptedResult(row.claimToken) ??
+      this.options.readNegativeResult(row.claimToken) ??
+      this.options.readOrphanResult(row.claimToken);
+    return (
+      !!receipt &&
+      receipt.claimToken === row.claimToken &&
+      receipt.environmentId === row.environmentId &&
+      receipt.agentId === row.agentId &&
+      receipt.agentIncarnation === row.agentIncarnation &&
+      receipt.descriptorDigest === row.descriptorDigest
+    );
   }
   private needsDrainInventory(row: ComputeReservation): boolean {
     return (
@@ -1038,6 +1333,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     session: Session,
     probeQuarantine = false,
     capabilityProbeGeneration?: number,
+    probeGeneration?: number,
   ): Promise<void> {
     const channel = session.channel;
     if (!channel || !session.hello) throw new Error("Agent is detached");
@@ -1090,6 +1386,14 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     if (this.stopped || session.channel !== channel) return;
     if (message.attempts.some((entry) => entry.terminalUnknown === true))
       throw new Error("Unrequested terminal unknown receipt");
+    if (
+      !session.hello.capabilities.includes("operator-requeue-v1") &&
+      message.attempts.some(
+        (entry) => entry.admissionReceipt?.decision === "admitted" && entry.admissionReceipt.closedNoResult,
+      )
+    )
+      throw new Error("Unnegotiated operator requeue receipt");
+    this.noteReconcileContact(session, message, inventory);
     // Fence only operator-selected attempts, never unrelated inventory entries.
     const unknownTargets = reservations.filter((row) => this.isCheckingRequeue(row.claimToken));
     const fenced = new Map<string, (typeof message.attempts)[number]>();
@@ -1120,14 +1424,9 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           throw new Error("Unexpected terminal unknown receipt");
         fenced.set(entry.attemptId, entry);
       }
+      if (!this.stopped && session.channel === channel && unknown.attempts.length === unknownTargets.length)
+        this.noteReconcileContact(session, unknown, unknownTargets);
     }
-    if (
-      !session.hello.capabilities.includes("operator-requeue-v1") &&
-      message.attempts.some(
-        (entry) => entry.admissionReceipt?.decision === "admitted" && entry.admissionReceipt.closedNoResult,
-      )
-    )
-      throw new Error("Unnegotiated operator requeue receipt");
     let reconciled = true;
     const seen = new Set<string>();
     for (const inventoryEntry of message.attempts) {
@@ -1202,16 +1501,8 @@ export class ComputeSessionManager implements RemoteReviewCompute {
             { recoverWithoutValidator: this.validationTask(original) === undefined },
           );
       }
-      const canAcknowledge =
-        !this.sourceHeld(session.environment.id) ||
-        rows.some(
-          (row) =>
-            row.claimToken === remote.attemptId &&
-            row.descriptorDigest === remote.descriptorDigest &&
-            this.key(row.environmentId, row.configuration) === session.key,
-        );
       const negative = this.options.readNegativeResult(remote.attemptId);
-      if (negative && canAcknowledge) {
+      if (negative) {
         const delivery = {
           attemptId: remote.attemptId,
           environmentId: negative.environmentId,
@@ -1237,7 +1528,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         continue;
       }
       const receipt = this.options.readAcceptedResult(remote.attemptId);
-      if (canAcknowledge && receipt && remote.resultDigest === receipt.resultDigest) {
+      if (receipt && remote.resultDigest === receipt.resultDigest) {
         this.queueAcceptedAck(session, {
           attemptId: remote.attemptId,
           environmentId: receipt.environmentId,
@@ -1288,6 +1579,30 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         continue;
       }
       if (remote.state === "drained") {
+        const completed = this.validationTask(reservation);
+        // A lost start ACK may leave the first authenticated admission in the
+        // final snapshot. Record that admission before releasing physical occupancy.
+        const recoveredClock =
+          completed &&
+          !completed.settled &&
+          remote.resultDigest &&
+          remote.executionClock &&
+          remote.drainReceipt?.evidence === "supervisor_drained" &&
+          remote.drainReceipt.agentId === session.hello.agentId &&
+          remote.drainReceipt.environmentId === reservation.environmentId &&
+          remote.drainReceipt.agentIncarnation === reservation.agentIncarnation &&
+          reservation.agentIncarnation === session.hello.agentIncarnation &&
+          !this.isCheckingRequeue(reservation.claimToken) &&
+          this.options.hasLiveClaim(reservation.jobId, reservation.claimToken) &&
+          (!completed.terminalResultDigest || completed.terminalResultDigest === remote.resultDigest) &&
+          this.validExecutionClock(completed, remote.executionClock) &&
+          (reservation.startedAt !== null ||
+            ((reservation.state === "DISPATCHING" || reservation.state === "UNRESOLVED") &&
+              this.options.store.transitionReservation(reservation.claimToken, reservation.state, "RUNNING", {
+                agentId: session.hello.agentId,
+                agentIncarnation: session.hello.agentIncarnation,
+                descriptorDigest: remote.descriptorDigest,
+              })));
         // An exact typed receipt plus the matching durable journal snapshot
         // can settle no-result. A physical ACK alone cannot.
         if (
@@ -1307,14 +1622,20 @@ export class ComputeSessionManager implements RemoteReviewCompute {
             remote.resultDigest === null,
             session.hello.capabilities.includes("admission-fence-v1") ? remote.admissionReceipt : undefined,
             session.hello.capabilities.includes("terminal-unknown-v1") && remote.terminalUnknown === true,
+            remote.sourceFailure,
           )
         ) {
           if (reservation.state !== "RELEASED") reconciled = false;
           continue;
         }
         this.awaitingDrainInventory.delete(remote.attemptId);
+        if (recoveredClock && completed && remote.resultDigest) {
+          completed.terminalResultDigest = remote.resultDigest;
+          this.adoptExecutionClock(session, completed, remote.executionClock, "drained");
+        }
         if (remote.resultDigest !== null) {
-          if (!receipt && !this.validationTask(reservation)) await this.cancelUnrestored(reservation);
+          if (!completed?.executionExpired && !receipt && !this.validationTask(reservation))
+            await this.cancelUnrestored(reservation);
           this.retireOrphanResult(session, reservation, {
             attemptId: remote.attemptId,
             environmentId: reservation.environmentId,
@@ -1342,9 +1663,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       if (reservation.state === "RELEASED") continue;
       const task = this.validationTask(reservation);
       const live = this.options.hasLiveClaim(reservation.jobId, reservation.claimToken);
-      const preparationBlocked =
-        this.sourceHeld(session.environment.id) && (remote.state === "preparing" || remote.state === "unknown");
-      if (reservation.state === "CANCELLING" || !live || (!receipt && (!task || preparationBlocked))) {
+      if (reservation.state === "CANCELLING" || !live || (!receipt && !task)) {
         if (remote.state === "unknown") {
           await this.cancelUnrestored(reservation, false);
           // Absence is not evidence. Only the original authenticated owner may
@@ -1375,6 +1694,11 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         delete task.disconnectedAt;
         this.launchDispatch(session, task);
       } else if (remote.state === "running") {
+        if (task && !this.validExecutionClock(task, remote.executionClock)) {
+          reconciled = false;
+          if (!task.executionExpired) await this.cancelUnrestored(reservation);
+          continue;
+        }
         if (
           (reservation.state === "DISPATCHING" || reservation.state === "UNRESOLVED") &&
           (!task ||
@@ -1388,7 +1712,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           continue;
         }
         if (task) {
-          this.tracePhase(session, task, "running");
+          this.adoptExecutionClock(session, task, remote.executionClock, "running");
           delete task.disconnectedAt;
         }
       } else reconciled = false;
@@ -1396,6 +1720,9 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     if (reservations.some((row) => !seen.has(row.claimToken)))
       throw new Error("Incomplete agent journal reconciliation");
     if (session.channel !== channel) throw new Error("Attachment changed during reconciliation");
+    // Arm before awaiting coalesced ACK writes. The resident can also replay
+    // results separately after the snapshot. Periodic polls never extend it.
+    if (session.replayAttemptsLeft !== undefined) session.replayUntil ??= performance.now() + this.responseTimeoutMs;
     session.journalReconciled = true;
     for (const delivery of session.retainedAcks.values()) await this.sendAcceptedAck(session, delivery);
     session.retainedAcks.clear();
@@ -1404,8 +1731,18 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     for (const delivery of session.retainedOrphanAcks.values()) await this.sendOrphanAck(session, delivery);
     session.retainedOrphanAcks.clear();
     if (this.stopped || session.channel !== channel) return;
-    const sourceHeld = this.sourceHeld(session.environment.id);
-    if (reconciled && !sourceHeld) {
+    if (
+      session.admissionBlock &&
+      (probeGeneration === undefined || this.pendingProbe(session)?.generation !== probeGeneration)
+    ) {
+      session.ready = false;
+      session.lastReconcile = performance.now();
+      await this.sendReleases(session);
+      return;
+    }
+    const previousQuarantine = session.admissionQuarantined;
+    const previousIncompatibility = session.admissionIncompatibility;
+    if (reconciled) {
       if (probeQuarantine) delete session.admissionQuarantined;
       if (
         probeQuarantine ||
@@ -1416,17 +1753,27 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       )
         delete session.admissionIncompatibility;
     }
-    session.ready = reconciled && !sourceHeld && !session.admissionQuarantined;
+    const ready = reconciled && !session.admissionQuarantined;
+    const published = session.admissionQuarantined
+      ? this.observe(session, "blocked", ENVIRONMENT_FAULT_DIAGNOSTIC, probeGeneration ?? null)
+      : this.observe(
+          session,
+          reconciled ? "ready" : "reconciling",
+          reconciled ? undefined : "Waiting for unresolved executions to drain",
+          probeGeneration ?? capabilityProbeGeneration,
+        );
+    if (!published) {
+      if (previousQuarantine) session.admissionQuarantined = previousQuarantine;
+      else delete session.admissionQuarantined;
+      if (previousIncompatibility) session.admissionIncompatibility = previousIncompatibility;
+      else delete session.admissionIncompatibility;
+    }
+    // Scheduling edits and superseded probes can race publication. Keep only
+    // existing admission on this healthy attachment; never clear a latch here.
+    session.ready =
+      ready &&
+      (published || (session.ready && !session.admissionBlock && !previousQuarantine && !previousIncompatibility));
     session.lastReconcile = performance.now();
-    if (sourceHeld) this.observe(session, "blocked", undefined, null);
-    else if (session.admissionQuarantined) this.observe(session, "blocked", ENVIRONMENT_FAULT_DIAGNOSTIC);
-    else
-      this.observe(
-        session,
-        reconciled ? "ready" : "reconciling",
-        reconciled ? undefined : "Waiting for unresolved executions to drain",
-        capabilityProbeGeneration,
-      );
     await this.sendReleases(session);
   }
   private async cancelUnknown(
@@ -1467,16 +1814,14 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       agentId: reservation.agentId,
       agentIncarnation: reservation.agentIncarnation,
     };
-    const response = channel.waitFor(
-      (message) =>
-        message.type === "cancel_unknown_ack" &&
-        message.attemptId === identity.attemptId &&
-        message.descriptorDigest === identity.descriptorDigest &&
-        message.environmentId === identity.environmentId &&
-        message.agentId === identity.agentId &&
-        message.agentIncarnation === identity.agentIncarnation,
-      this.responseTimeoutMs,
-    );
+    const matchesContact = (message: ReviewAgentMessage) =>
+      message.type === "cancel_unknown_ack" &&
+      message.attemptId === identity.attemptId &&
+      message.descriptorDigest === identity.descriptorDigest &&
+      message.environmentId === identity.environmentId &&
+      message.agentId === identity.agentId &&
+      message.agentIncarnation === identity.agentIncarnation;
+    const response = channel.waitFor(matchesContact, this.responseTimeoutMs);
     const [, message] = await Promise.all([
       channel.send({
         version: 1,
@@ -1504,6 +1849,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     noResult = false,
     admissionReceipt?: RemoteReviewDrainConvergence["admissionReceipt"],
     terminalUnknown = false,
+    sourceFailure?: ReviewSourceFailure,
   ): boolean {
     const hello = session.hello;
     if (!hello || reservation.agentId !== hello.agentId || !reservation.descriptorDigest) return false;
@@ -1581,6 +1927,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           evidence: receipt.evidence,
           noResult: true,
           ...(admissionReceipt === undefined ? {} : { admissionReceipt }),
+          ...(sourceFailure === undefined ? {} : { sourceFailure }),
         },
         task?.phase,
       );
@@ -1593,7 +1940,11 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       });
       if (task && !task.settled) {
         const evidence = receipt!.evidence;
-        const reason = evidence === "not_started" ? "remote_not_started" : "remote_no_result";
+        const reason = sourceFailure
+          ? (`source_${sourceFailure}` as const)
+          : evidence === "not_started"
+            ? "remote_not_started"
+            : "remote_no_result";
         this.traceAttemptFailure(task, reason);
         this.retireAttempt(task, reason);
         task.abort.abort();
@@ -1623,7 +1974,12 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     }
     return recorded;
   }
-  private receive(session: Session, message: ReviewAgentMessage): void {
+  private receive(
+    session: Session,
+    message: ReviewAgentMessage,
+    matchedWaiter: boolean,
+    contact: (() => void) | null,
+  ): void {
     const channel = session.channel;
     if (!channel || message.type === "hello" || message.type === "reconcile_ack" || !("attemptId" in message)) return;
     const reservation = this.options.store
@@ -1635,6 +1991,40 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           row.descriptorDigest === message.descriptorDigest,
       );
     if (!reservation || !session.hello) return;
+    if (message.type === "direct_ready" || message.type === "direct_busy") {
+      const task = this.attempts.get(message.attemptId);
+      if (
+        !task?.descriptor.sourceIdentity ||
+        (message.type === "direct_ready" && task.awaitingDirectReady !== channel) ||
+        task.executionClock !== undefined ||
+        task.dispatching !== channel ||
+        task.digest !== message.descriptorDigest ||
+        reservation.agentId !== session.hello.agentId ||
+        reservation.agentIncarnation !== session.hello.agentIncarnation ||
+        !this.hasDispatchAuthority(session, channel, task)
+      )
+        return;
+      delete task.awaitingDirectReady;
+      if (message.type === "direct_busy") {
+        // Backpressure is neither a negative result nor drain proof. Only the
+        // next normal journal reconciliation can retry this fenced descriptor.
+        delete task.dispatching;
+        contact?.();
+        return;
+      }
+      // Consume readiness synchronously. A duplicate or an old attachment cannot launch again.
+      this.tracePhase(session, task, "start_ack");
+      contact?.();
+      const signal = AbortSignal.any([task.input.signal, task.abort.signal, session.abort.signal]);
+      task.startRequestedAt = this.monotonicNow();
+      void channel
+        .send({ version: 1, type: "direct_start", descriptor: task.descriptor, descriptorDigest: task.digest }, signal)
+        .catch(() => {
+          if (!signal.aborted && session.channel === channel && !task.settled)
+            return this.detach(session, "Direct start interrupted", "offline", "dispatch_failed", null);
+        });
+      return;
+    }
     if (
       message.type === "worktree_custody" &&
       reservation.agentId !== null &&
@@ -1643,10 +2033,17 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       message.agentIncarnation === session.hello.agentIncarnation
     ) {
       if (this.options.custody?.recordHeld(message, reservation.claimToken, session.hello.agentIncarnation)) {
+        contact?.();
         this.queueAutomaticRelease(session, message.attemptId);
         void this.sendReleases(session).catch(() => {
           if (session.channel === channel)
-            return this.detach(session, "Custody release dispatch interrupted", "offline", "custody_release_failed");
+            return this.detach(
+              session,
+              "Custody release dispatch interrupted",
+              "offline",
+              "custody_release_failed",
+              null,
+            );
         });
       }
       return;
@@ -1656,9 +2053,27 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       message.environmentId === session.environment.id &&
       message.agentIncarnation === session.hello.agentIncarnation
     ) {
-      this.options.custody?.acknowledgeRelease(message, session.hello.agentIncarnation, session.hello.agentId);
+      if (this.options.custody?.acknowledgeRelease(message, session.hello.agentIncarnation, session.hello.agentId))
+        contact?.();
       return;
     }
+    if (
+      reservation.agentId === session.hello.agentId &&
+      reservation.agentIncarnation === session.hello.agentIncarnation &&
+      (!("agentIncarnation" in message) || message.agentIncarnation === session.hello.agentIncarnation) &&
+      (!("environmentId" in message) || message.environmentId === session.environment.id) &&
+      (!("agentId" in message) || message.agentId === session.hello.agentId) &&
+      (!("drainReceipt" in message) ||
+        !message.drainReceipt ||
+        (message.drainReceipt.environmentId === session.environment.id &&
+          message.drainReceipt.agentId === session.hello.agentId &&
+          message.drainReceipt.agentIncarnation === session.hello.agentIncarnation &&
+          message.drainReceipt.attemptId === message.attemptId &&
+          message.drainReceipt.descriptorDigest === message.descriptorDigest)) &&
+      (["heartbeat", "progress", "result", "start_ack", "cancel_ack"].includes(message.type) ||
+        (matchedWaiter && message.type === "cancel_unknown_ack"))
+    )
+      contact?.();
     if (
       message.type === "result" &&
       this.queueAcceptedAck(session, {
@@ -1730,6 +2145,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       message.type === "start_ack" &&
       message.state === "running" &&
       task &&
+      this.validExecutionClock(task, message.executionClock) &&
       this.options.hasLiveClaim(reservation.jobId, reservation.claimToken) &&
       (reservation.state === "DISPATCHING" || reservation.state === "UNRESOLVED") &&
       this.options.store.transitionReservation(reservation.claimToken, reservation.state, "RUNNING", {
@@ -1738,7 +2154,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         descriptorDigest: message.descriptorDigest,
       })
     ) {
-      this.tracePhase(session, task, "running");
+      this.adoptExecutionClock(session, task, message.executionClock, "running");
       delete task.disconnectedAt;
     }
     if (message.type === "heartbeat" && message.agentIncarnation === session.hello.agentIncarnation) {
@@ -1767,7 +2183,13 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       session.seenSequences.set(message.attemptId, message.supervisorSequence);
       void this.sendReleases(session).catch(() => {
         if (session.channel === channel)
-          return this.detach(session, "Custody release dispatch interrupted", "offline", "custody_release_failed");
+          return this.detach(
+            session,
+            "Custody release dispatch interrupted",
+            "offline",
+            "custody_release_failed",
+            null,
+          );
       });
       const result = this.options.heartbeat(reservation.jobId, reservation.claimToken, {
         environmentId: reservation.environmentId,
@@ -1785,10 +2207,11 @@ export class ComputeSessionManager implements RemoteReviewCompute {
             descriptorDigest: message.descriptorDigest,
             agentIncarnation: message.agentIncarnation,
             authorizationMs: REVIEW_AGENT_MAX_AUTHORIZATION_MS,
+            ...(task.descriptor.sourceIdentity ? { supervisorSequence: message.supervisorSequence } : {}),
           })
           .catch(() => {
             if (session.channel === channel)
-              return this.detach(session, "Authorization write failed", "offline", "authorization_write_failed");
+              return this.detach(session, "Authorization write failed", "offline", "authorization_write_failed", null);
           });
       } else if (result !== "stale") {
         this.traceAttemptFailure(task, result === "expired" ? "heartbeat_lease_expired" : "heartbeat_revoked");
@@ -1797,6 +2220,26 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     }
     if (message.type !== "result" || message.agentIncarnation !== session.hello.agentIncarnation) return;
     if (!task || task.settled || !this.options.hasLiveClaim(reservation.jobId, reservation.claimToken)) return;
+    if (task.terminalResultDigest && task.terminalResultDigest !== message.resultDigest) return;
+    if (task.input.executionTimeoutMs !== undefined && !task.executionClock) {
+      // A coalesced result may arrive before the reconcile continuation. Keep
+      // one frame per active attempt only; the resident retains the unACKed spool.
+      if (task.pendingResult?.channel !== channel) task.pendingResult = { session, channel, message };
+      session.lastReconcile = -Infinity;
+      return;
+    }
+    if (task.executionClock) {
+      const remaining = this.remainingMs(task);
+      // Either copy of the deadline may end first. With more time left than one
+      // authorization lease, the resident lost its lease instead.
+      const residentExpired =
+        remaining < task.descriptor.limits.authorizationMs &&
+        message.resultDigest === reviewAgentResultDigest(expiredWithoutAnalysisResult(task.digest));
+      if (remaining <= 0 || residentExpired) {
+        this.expireExecution(task);
+        return;
+      }
+    }
     const result = message.result;
     if (result.category === "analysis_completed" && result.analysis !== null) {
       task.completedDelivery = {
@@ -1887,7 +2330,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     return (
       reservation.environmentId !== "local" &&
       reservation.descriptorDigest !== null &&
-      !(reservation.state === "CANCELLING" && this.locallyCancelling.has(reservation.claimToken)) &&
+      !this.locallyCancelling.has(reservation.claimToken) &&
       !this.awaitingDrainInventory.has(reservation.claimToken) &&
       !this.validationTask(reservation) &&
       this.options.hasLiveClaim(reservation.jobId, reservation.claimToken) &&
@@ -1967,16 +2410,29 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     } else void this.sendOrphanAck(session, delivery).catch(() => {});
     return true;
   }
+  private async writeResultAck(
+    session: Session,
+    channel: ComputeAgentChannel,
+    delivery: RemoteReviewDelivery,
+  ): Promise<void> {
+    const replay = session.replayAttemptsLeft !== undefined;
+    if (replay) session.pendingReplayWrites = (session.pendingReplayWrites ?? 0) + 1;
+    try {
+      await channel.send({
+        version: 1,
+        type: "result_ack",
+        attemptId: delivery.attemptId,
+        descriptorDigest: delivery.descriptorDigest,
+        resultDigest: delivery.resultDigest,
+      });
+    } finally {
+      if (replay) session.pendingReplayWrites!--;
+    }
+  }
   private async sendOrphanAck(session: Session, delivery: RemoteReviewDelivery): Promise<void> {
     if (!session.journalReconciled || !this.matchesOrphanReceipt(session, delivery) || !session.channel)
       throw new RemoteReviewEnvironmentError("Orphan result identity is not authorized for acknowledgement");
-    await session.channel.send({
-      version: 1,
-      type: "result_ack",
-      attemptId: delivery.attemptId,
-      descriptorDigest: delivery.descriptorDigest,
-      resultDigest: delivery.resultDigest,
-    });
+    await this.writeResultAck(session, session.channel, delivery);
   }
   private matchesNegativeReceipt(session: Session, delivery: RemoteReviewDelivery): boolean {
     const receipt = this.options.readNegativeResult(delivery.attemptId);
@@ -2012,13 +2468,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     if (!session.journalReconciled || !this.matchesNegativeReceipt(session, delivery) || !session.channel)
       throw new RemoteReviewEnvironmentError("Negative result identity is not authorized for acknowledgement");
     // Transport retirement only: unlike accepted success this cannot authorize custody release.
-    await session.channel.send({
-      version: 1,
-      type: "result_ack",
-      attemptId: delivery.attemptId,
-      descriptorDigest: delivery.descriptorDigest,
-      resultDigest: delivery.resultDigest,
-    });
+    await this.writeResultAck(session, session.channel, delivery);
   }
   private matchesAcceptedReceipt(session: Session, delivery: RemoteReviewDelivery): boolean {
     const receipt = this.options.readAcceptedResult(delivery.attemptId);
@@ -2070,13 +2520,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
   private async sendAcceptedAck(session: Session, delivery: RemoteReviewDelivery): Promise<void> {
     if (!session.journalReconciled || !this.matchesAcceptedReceipt(session, delivery) || !session.channel)
       throw new RemoteReviewEnvironmentError("Retained result identity is not authorized for acknowledgement");
-    await session.channel.send({
-      version: 1,
-      type: "result_ack",
-      attemptId: delivery.attemptId,
-      descriptorDigest: delivery.descriptorDigest,
-      resultDigest: delivery.resultDigest,
-    });
+    await this.writeResultAck(session, session.channel, delivery);
     this.queueAutomaticRelease(session, delivery.attemptId);
   }
   private queueAutomaticRelease(session: Session, attemptId: string): void {
@@ -2125,24 +2569,11 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     const channel = session.channel;
     if (this.stopped || !channel || task.dispatching === channel || task.settled) return;
     task.dispatching = channel;
-    // Publish the barrier before any source Git can start. Cancellation and
-    // production's evidence-finally path can therefore never observe an empty
-    // lookup while an untracked process still reads the retained generation.
-    const previous = this.preparation.get(task.input.attemptId);
     const operation = Promise.resolve().then(async () => {
-      if (previous) {
-        try {
-          await previous;
-        } catch (error) {
-          if (isReviewObjectDrainUnresolved(error)) throw error;
-        }
-      }
       if (task.settled || this.stopped) return;
-      if (session.channel === channel && !this.sourceHeld(session.environment.id))
-        await this.dispatch(session, channel, task);
+      if (session.channel === channel) await this.dispatch(session, channel, task);
       else if (!task.dispatchFenced) throw new RemoteReviewPreparationError("assignment_unavailable");
     });
-    this.preparation.set(task.input.attemptId, operation);
     const work = operation.catch(async (error: unknown) => {
       if (!task.dispatchFenced) {
         if (!task.settled && this.attempts.get(task.input.attemptId) === task) {
@@ -2154,224 +2585,137 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           this.retireAttempt(task, failure.reason);
           task.reject(failure);
         }
-      } else if (isReviewObjectDrainUnresolved(error)) {
-        this.traceAttemptFailure(task, "source_native_drain_unresolved");
-        await this.detach(session, `${SOURCE_DRAIN_DIAGNOSTIC} unknown`, "blocked", "source_native_drain_unresolved");
       } else if (!this.stopped && !task.settled && session.channel === channel) {
-        if (error instanceof Error && error.message === "Compute protocol response timed out") {
-          this.traceAttemptFailure(task, "source_response_timeout");
-          // A single attempt's slow preparation is not attachment failure.
-          // Reconcile before replay; the resident serializes the same lane.
-          delete task.dispatching;
-          session.lastReconcile = -Infinity;
-        } else if (error instanceof LocalSourcePreparationError) {
-          this.traceAttemptFailure(task, "source_preparation_failed");
-          this.retireAttempt(task, "source_preparation_failed");
-          task.abort.abort();
-          task.reject(new RemoteReviewEnvironmentError("Controller source preparation failed"));
-          await this.cancel(task.input.attemptId, "claim_revoked", { local: true });
-        } else {
-          this.traceAttemptFailure(task, "dispatch_failed");
-          await this.detach(session, "Compute dispatch interrupted", "offline", "dispatch_failed");
-        }
+        this.traceAttemptFailure(task, "dispatch_failed");
+        await this.detach(session, "Compute dispatch interrupted", "offline", "dispatch_failed", null);
       }
     });
-    this.sourceWork.add(work);
+    this.dispatchWork.add(work);
     void work
       .finally(() => {
-        this.sourceWork.delete(work);
+        this.dispatchWork.delete(work);
       })
       .catch(() => {});
   }
   private async dispatch(session: Session, channel: ComputeAgentChannel, task: Attempt): Promise<void> {
     const signal = AbortSignal.any([task.input.signal, task.abort.signal, session.abort.signal]);
-    let root: string | undefined;
-    let held = false;
-    try {
-      if (task.settled) return;
-      if (!task.dispatchFenced) {
-        task.input.onPreparationStage?.("descriptor");
-        if (
-          signal.aborted ||
-          task.input.preparationSignal?.aborted ||
-          !this.options.hasLiveClaim(task.input.jobId, task.input.attemptId)
-        )
-          throw new RemoteReviewPreparationError("claim_lost");
-        const hello = session.hello;
-        if (session.channel !== channel || !hello) throw new RemoteReviewPreparationError("assignment_unavailable");
-        const reservation = this.reservations(session).find((row) => row.claimToken === task.input.attemptId);
-        if (reservation?.state !== "RESERVED") throw new RemoteReviewPreparationError("descriptor_fence_lost");
-        const committed = this.options.store.fenceReservationDispatch(reservation.claimToken, (fencedAtMs) => {
-          const timeoutMs = task.input.executionTimeoutMs;
-          const descriptor =
-            timeoutMs === undefined ? task.descriptor : { ...task.descriptor, deadlineMs: fencedAtMs + timeoutMs };
-          if (fencedAtMs >= descriptor.deadlineMs) throw new RemoteReviewPreparationError("descriptor_failed");
-          return {
-            agentIncarnation: task.input.agentIncarnation,
-            agentId: hello.agentId,
-            descriptor,
-            descriptorDigest: reviewAttemptDescriptorDigest(descriptor),
-          };
-        });
-        if (!committed) throw new RemoteReviewPreparationError("descriptor_fence_lost");
-        task.descriptor = committed.descriptor;
-        task.digest = committed.descriptorDigest;
-        task.dispatchFenced = true;
-        task.input.onPreparationDispatched?.(task.descriptor.deadlineMs);
+    if (task.settled) return;
+    if (!task.dispatchFenced) {
+      task.input.onPreparationStage?.("descriptor");
+      if (
+        signal.aborted ||
+        task.input.preparationSignal?.aborted ||
+        !this.options.hasLiveClaim(task.input.jobId, task.input.attemptId)
+      )
+        throw new RemoteReviewPreparationError("claim_lost");
+      const hello = session.hello;
+      if (session.channel !== channel || !hello) throw new RemoteReviewPreparationError("assignment_unavailable");
+      const reservation = this.reservations(session).find((row) => row.claimToken === task.input.attemptId);
+      if (reservation?.state !== "RESERVED") throw new RemoteReviewPreparationError("descriptor_fence_lost");
+      if (task.input.executionTimeoutMs !== undefined) {
+        if (session.clockOffsetMs === undefined) throw new RemoteReviewPreparationError("assignment_incompatible");
+        task.clockOffsetMs = session.clockOffsetMs;
       }
-      if (!this.hasDispatchAuthority(session, channel, task)) return;
-      const identity = { version: 1 as const, attemptId: task.input.attemptId, descriptorDigest: task.digest };
-      this.tracePhase(session, task, "inventory");
-      const inventoryResponse = channel.waitFor(
-        (message) =>
-          message.type === "source_inventory_ack" &&
-          message.attemptId === identity.attemptId &&
-          message.descriptorDigest === identity.descriptorDigest,
-        this.responseTimeoutMs,
-      );
-      const [, inventory] = await Promise.all([
-        channel.send({
-          version: 1,
-          type: "source_inventory",
-          descriptor: task.descriptor,
-          descriptorDigest: task.digest,
-        }),
-        inventoryResponse,
-      ]);
-      if (inventory.type !== "source_inventory_ack") throw new Error("Invalid source inventory response");
-      for (let transfer = 0; inventory.preparedSha256 === null && transfer < 2; transfer++) {
-        if (!this.hasDispatchAuthority(session, channel, task)) return;
-        if (root === undefined) {
-          const transferRoot = await localSourceOperation(() => mkdtemp(join(tmpdir(), "parang-source-transfer-")));
-          root = transferRoot;
-          await localSourceOperation(() =>
-            writeFile(
-              join(transferRoot, "transfer.json"),
-              JSON.stringify({
-                attemptId: task.input.attemptId,
-                environmentId: task.input.environmentId,
-                descriptorDigest: task.digest,
-                sourceGitDir: task.input.source.gitDir,
-                generationId: task.input.source.generationId,
-              }),
-              { mode: 0o600, flag: "wx" },
-            ),
-          );
-          if (!this.hasDispatchAuthority(session, channel, task)) return;
-        }
-        this.tracePhase(session, task, "bundle");
-        const transferRoot = root;
-        const bundle = await localSourceOperation(() =>
-          createComputeSourceBundle({
-            gitDir: task.input.source.gitDir,
-            headSha: task.input.headSha,
-            baseSha: task.input.baseSha,
-            transferRoot,
-            transferId: `transfer-${transfer}`,
-            prerequisiteShas: transfer === 0 ? inventory.prerequisiteShas : [],
-            ...(this.options.sourceGit === undefined
-              ? {}
-              : { git: (gitDir: string, ...args: string[]) => this.options.sourceGit!(gitDir, args, signal) }),
-          }),
-        );
-        const { size, sha256 } = await localSourceOperation(async () => {
-          const size = (await stat(bundle.bundlePath)).size;
-          if (size > REVIEW_AGENT_MAX_SOURCE_BYTES) throw new Error("Source bundle exceeds transfer limit");
-          const hash = createHash("sha256");
-          for await (const chunk of createReadStream(bundle.bundlePath)) hash.update(chunk);
-          return { size, sha256: hash.digest("hex") };
-        });
-        if (!this.hasDispatchAuthority(session, channel, task)) return;
-        await channel.send({ ...identity, type: "source_begin", bytes: size, sha256 });
-        let offset = 0;
-        const chunks = createReadStream(bundle.bundlePath, {
-          highWaterMark: REVIEW_AGENT_MAX_SOURCE_CHUNK_BYTES,
-        });
-        const iterator = chunks[Symbol.asyncIterator]();
-        try {
-          for (;;) {
-            const next = await localSourceOperation(() => iterator.next());
-            if (next.done) break;
-            const chunk = next.value;
-            if (
-              task.settled ||
-              task.input.signal.aborted ||
-              session.channel !== channel ||
-              this.sourceHeld(session.environment.id) ||
-              this.awaitingDrainInventory.has(task.input.attemptId) ||
-              this.isCheckingRequeue(task.input.attemptId)
-            )
-              return;
-            await channel.send({
-              ...identity,
-              type: "source_chunk",
-              offset,
-              dataBase64: Buffer.from(chunk).toString("base64"),
-            });
-            offset += chunk.length;
-          }
-        } finally {
-          chunks.destroy();
-        }
-        if (!this.hasDispatchAuthority(session, channel, task)) return;
-        this.tracePhase(session, task, "source_ack");
-        const acceptance = channel.waitFor(
-          (message) =>
-            (message.type === "source_retry" || (message.type === "source_ack" && message.sha256 === sha256)) &&
-            message.attemptId === identity.attemptId &&
-            message.descriptorDigest === identity.descriptorDigest,
-          this.responseTimeoutMs,
-        );
-        const [, accepted] = await Promise.all([channel.send({ ...identity, type: "source_end" }), acceptance]);
-        if (accepted.type === "source_ack") break;
-        if (transfer === 1) throw new Error("Cold source graph acceptance failed");
-      }
-      if (!this.hasDispatchAuthority(session, channel, task)) return;
-      this.tracePhase(session, task, "start_ack");
-      await channel.send({ version: 1, type: "start", descriptor: task.descriptor, descriptorDigest: task.digest });
-    } catch (error) {
-      held = isReviewObjectDrainUnresolved(error);
-      if (held && root !== undefined) this.retainSourceHold(session, root);
-      throw error;
-    } finally {
-      if (!held && root !== undefined) {
-        try {
-          await rm(root, { recursive: true, force: true });
-        } catch {
-          this.options.logAttemptEvent?.("compute_source_cleanup_failed", {
-            attemptId: task.input.attemptId,
-            environmentId: task.input.environmentId,
-            attachment: session.attachment,
-            phase: task.phase,
-            stagingRoot: root,
-          });
-        }
-      }
+      const committed = this.options.store.fenceReservationDispatch(reservation.claimToken, (fencedAtMs) => {
+        const timeoutMs = task.input.executionTimeoutMs;
+        const fence = task.clockOffsetMs === undefined ? fencedAtMs : this.monotonicNow();
+        const descriptor =
+          timeoutMs === undefined
+            ? task.descriptor
+            : {
+                ...task.descriptor,
+                deadlineMs: fence + REVIEW_AGENT_MAX_PREPARATION_MS + (task.clockOffsetMs ?? 0),
+              };
+        if (fence + (task.clockOffsetMs ?? 0) >= descriptor.deadlineMs)
+          throw new RemoteReviewPreparationError("descriptor_failed");
+        return {
+          agentIncarnation: task.input.agentIncarnation,
+          agentId: hello.agentId,
+          descriptor,
+          descriptorDigest: reviewAttemptDescriptorDigest(descriptor),
+        };
+      });
+      if (!committed) throw new RemoteReviewPreparationError("descriptor_fence_lost");
+      task.descriptor = committed.descriptor;
+      task.digest = committed.descriptorDigest;
+      task.dispatchFenced = true;
+      // The caller's timer is the backstop for the longest wait that poll() allows.
+      task.input.onPreparationDispatched?.(this.remainingMs(task) + this.reconnectGraceMs);
     }
+    if (!this.hasDispatchAuthority(session, channel, task)) return;
+    task.awaitingDirectReady = channel;
+    this.tracePhase(session, task, "direct_prepare");
+    await channel.send(
+      { version: 1, type: "direct_prepare", descriptor: task.descriptor, descriptorDigest: task.digest },
+      signal,
+    );
   }
-  private retainSourceHold(session: Session, root: string): void {
-    const id = session.environment.id;
-    if (this.sourceHeld(id)) return;
-    this.heldSourceRoots.set(id, root);
-    // The writer can fail after a transport edit has already made a new revision
-    // ready. Publish the block synchronously for the current revision, not only
-    // for the old attachment whose failure triggered it.
-    const environment = this.options.store.get(id);
-    if (!environment) return;
-    const current = this.sessions.get(this.key(id, environment));
-    if (current) current.ready = false;
-    this.options.store.recordObservation(id, {
-      ...this.observation(current ?? session, "blocked"),
-      configurationRevision: environment.revision,
-      ...(current ? {} : { agentId: null, agentIncarnation: "unverified", compatible: false }),
-    });
+  private validExecutionClock(task: Attempt, clock: ReviewExecutionClock | undefined): boolean {
+    if (!clock) return task.input.executionTimeoutMs === undefined && task.executionClock === undefined;
+    const margin = task.descriptor.sourceIdentity ? DIRECT_PREPARATION_DRAIN_MARGIN_MS : 0;
+    if (
+      clock.durationMs !== task.descriptor.limits.timeoutMs ||
+      clock.startedAtMs >= task.descriptor.deadlineMs - margin
+    )
+      return false;
+    if (task.executionClock && task.executionClock.deadlineMs !== clock.deadlineMs) return false;
+    if (this.executionRemainingMs(task, clock) <= 0) {
+      this.expireExecution(task);
+      return false;
+    }
+    return true;
+  }
+  private monotonicNow(): number {
+    return Math.floor(this.options.monotonicNow?.() ?? performance.now());
+  }
+  private remainingMs(task: Attempt): number {
+    if (task.executionClock) return this.executionRemainingMs(task, task.executionClock);
+    if (task.clockOffsetMs === undefined) return task.descriptor.deadlineMs - Date.now();
+    return task.descriptor.deadlineMs - task.clockOffsetMs - this.monotonicNow();
+  }
+  /**
+   * The resident enforces the budget from admission. Admission cannot precede the
+   * start request, so late ACKs or clock offsets never extend this copy.
+   */
+  private executionRemainingMs(task: Attempt, clock: ReviewExecutionClock): number {
+    task.startRequestedAt ??= this.monotonicNow();
+    return task.startRequestedAt + clock.durationMs - this.monotonicNow();
+  }
+  private expireExecution(task: Attempt): void {
+    if (task.settled) return;
+    task.executionExpired = true;
+    task.input.onExecutionExpired?.();
+    if (task.settled || task.abort.signal.aborted) return;
+    this.retireAttempt(task, "attempt_deadline");
+    task.abort.abort();
+    task.reject(new RemoteReviewEnvironmentError("Remote execution deadline expired"));
+    void this.cancel(task.input.attemptId, "deadline", { local: true }).catch(() => {});
+  }
+  private adoptExecutionClock(
+    session: Session,
+    task: Attempt,
+    clock: ReviewExecutionClock | undefined,
+    state: "running" | "drained",
+  ): void {
+    if (task.settled) return;
+    // Replaying a buffered terminal result can retire the task synchronously.
+    // Log admission first; a drained snapshot is not a live executor.
+    if (state === "running" || (clock && !task.executionClock)) this.tracePhase(session, task, "running", state);
+    if (!clock || task.executionClock) return;
+    task.executionClock = clock;
+    task.input.onExecutionAdmitted?.(this.remainingMs(task));
+    const pending = task.pendingResult;
+    delete task.pendingResult;
+    if (pending && !this.stopped && pending.session.channel === pending.channel && !task.settled)
+      // The original receive already accounted for this frame's contact time.
+      this.receive(pending.session, pending.message, false, null);
   }
   private hasDispatchAuthority(session: Session, channel: ComputeAgentChannel, task: Attempt): boolean {
     if (
       this.stopped ||
       session.channel !== channel ||
-      this.sourceHeld(session.environment.id) ||
       task.settled ||
+      this.remainingMs(task) <= (task.descriptor.sourceIdentity ? DIRECT_PREPARATION_DRAIN_MARGIN_MS : 0) ||
       this.isCheckingRequeue(task.input.attemptId) ||
       !this.options.hasLiveClaim(task.input.jobId, task.input.attemptId)
     )
@@ -2381,9 +2725,18 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     // resolves. The local task alone no longer permits a start frame.
     return reservation?.state === "DISPATCHING" && this.validationTask(reservation) === task;
   }
-  private tracePhase(session: Session, task: Attempt, phase: NonNullable<Attempt["phase"]>): void {
-    // Inventory is also an operation boundary on same-attachment replay.
-    if (phase !== "inventory" && task.phase === phase && task.phaseAttachment === session.attachment) return;
+  private tracePhase(
+    session: Session,
+    task: Attempt,
+    phase: NonNullable<Attempt["phase"]>,
+    executorState?: "running" | "drained",
+  ): void {
+    if (task.phase === phase && task.phaseAttachment === session.attachment) return;
+    const now = this.monotonicNow();
+    task.firstPhaseAt ??= now;
+    const previousPhase = task.phase;
+    const previousPhaseMs = now - (task.phaseStartedAt ?? now);
+    task.phaseStartedAt = now;
     task.phase = phase;
     if (session.attachment !== undefined) task.phaseAttachment = session.attachment;
     this.options.logAttemptEvent?.("compute_attempt_phase", {
@@ -2391,6 +2744,10 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       environmentId: task.input.environmentId,
       attachment: session.attachment,
       phase,
+      previousPhase,
+      previousPhaseMs,
+      executorState,
+      elapsedMs: now - task.firstPhaseAt,
     });
   }
   private traceAttemptFailure(task: Attempt, reason: string): void {
@@ -2442,14 +2799,14 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         environmentId: task.input.environmentId,
         attachment: session?.attachment ?? task.phaseAttachment,
         phase: task.phase,
+        elapsedMs: task.firstPhaseAt === undefined ? undefined : this.monotonicNow() - task.firstPhaseAt,
         reason,
       });
     }
     task.settled = true;
     task.cleanup();
     if (this.attempts.get(task.input.attemptId) === task) this.attempts.delete(task.input.attemptId);
-    // Source preparation owns its separate drain barrier until its native work
-    // finishes; transport replay and physical occupancy belong to durable receipts.
+    // Transport replay and physical occupancy belong to durable receipts.
   }
   private async cancel(
     attemptId: string,
@@ -2457,7 +2814,12 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     { send = true, local = false }: { send?: boolean; local?: boolean } = {},
   ): Promise<void> {
     const reservation = this.options.store.listReservations().find((row) => row.claimToken === attemptId);
-    if (!reservation || reservation.state === "RELEASED") return;
+    if (!reservation) return;
+    if (reservation.state === "RELEASED") {
+      // Physical release may precede a late result or controller timeout.
+      if (local && reservation.descriptorDigest !== null) this.locallyCancelling.add(attemptId);
+      return;
+    }
     const session = this.findSession(reservation.environmentId, attemptId);
     if (reservation.state === "RESERVED") {
       this.options.store.releaseReservation(attemptId, "not_dispatched");
@@ -2489,9 +2851,11 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     probeGeneration?: number | null,
   ): Promise<void> {
     const channel = session.channel;
-    const sourceHeld = this.sourceHeld(session.environment.id);
-    const sourceDrainFailure = reason === "source_native_drain_unresolved";
-    if (sourceHeld && !sourceDrainFailure) probeGeneration = null;
+    const staleProbe = probeGeneration != null && this.pendingProbe(session)?.generation !== probeGeneration;
+    if (staleProbe) {
+      status = "offline";
+      probeGeneration = null;
+    }
     // A hard block may arrive after the probe's attach returns with an unresolved journal.
     // Only the started probe for this attachment can own that terminal observation.
     if (status === "blocked" && probeGeneration === undefined) {
@@ -2501,17 +2865,54 @@ export class ComputeSessionManager implements RemoteReviewCompute {
     if (channel) this.traceAttachmentDetach(session, reason);
     session.pendingOrphanResults.clear();
     delete session.channel;
+    delete session.attachmentProbeGeneration;
     session.ready = false;
     session.journalReconciled = false;
+    // A failed ordinary probe does not lift the prerequisite latch. Never block
+    // a missing custody transport from reconnecting to a retained attempt.
+    const heldCustody = (this.options.custody?.listHeld() ?? []).some(
+      (row) =>
+        row.environmentId === session.environment.id && this.key(row.environmentId, row.configuration) === session.key,
+    );
+    const previousBlocked = session.blocked;
+    // A transient discovery failure must not freeze an unpinned worker's next scan.
+    if (
+      session.admissionBlock &&
+      !session.admissionBlock.awaitingHostKey &&
+      !session.replayAttemptsLeft &&
+      status === "offline" &&
+      !this.reservations(session).length &&
+      !heldCustody
+    )
+      session.blocked = true;
     if (session.blocked) status = "blocked";
-    // A held local writer blocks admission, not authenticated custody transport.
-    session.blocked ||= status === "blocked" && !(sourceHeld && sourceDrainFailure);
-    this.observe(
+    if (status === "blocked") delete session.replayAttemptsLeft;
+    delete session.replayUntil;
+    session.blocked ||= status === "blocked";
+    const previousBlock = session.admissionBlock;
+    if (
+      !staleProbe &&
+      session.blocked &&
+      (!session.admissionBlock ||
+        reason === "agent_incompatible" ||
+        reason === "manager_detach" ||
+        reason === "host_key_rejected")
+    ) {
+      session.admissionBlock = { diagnostic, heartbeatAt: new Date().toISOString() };
+    }
+    const published = this.observe(
       session,
       status === "offline" && session.admissionQuarantined ? "blocked" : status,
       diagnostic,
       probeGeneration,
     );
+    // A successor may arrive between the generation check and the store CAS.
+    // Never renew a losing probe's reason from the next poll.
+    if (!published && probeGeneration != null) {
+      session.blocked = previousBlocked;
+      if (previousBlock) session.admissionBlock = previousBlock;
+      else delete session.admissionBlock;
+    }
     for (const reservation of this.reservations(session)) {
       this.unresolve(reservation);
       const task = this.attempts.get(reservation.claimToken);

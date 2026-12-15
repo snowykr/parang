@@ -814,6 +814,10 @@ const DASHBOARD_EXECUTION_DIAGNOSES = new Map<string, string>([
     "Another attempt left the repository cache held by an unresolved native writer. This review waits for the review worker to restart.",
   ],
   ["remote_prestart_retry_exhausted", "Remote infrastructure failed repeatedly before review execution was admitted."],
+  [
+    "remote_source_unreadable",
+    "The remote worker's GitHub login could not read this repository. Check `gh auth status` and repository access for the worker's account, then retry.",
+  ],
   ["remote_not_started", "The remote attempt ended without starting a supervised process or producing a result."],
   ["remote_drained_without_result", "The remote supervisor drained without a review result."],
   ["lease_expired", "Worker lease expired before review execution completed."],
@@ -9842,15 +9846,13 @@ export class RepositoryWork extends RepositoryLifecycle {
         .run(timestamp);
       this.releaseUndispatchedComputeReservations(timestamp);
       if (this.computeEnvironments.admissionHold().held) return null;
-      const eligible = this.computeEnvironments.listEligible(timestamp);
-      const preparingRepositories = new Set(
-        eligible.some((environment) => environment.id !== "local")
-          ? this.computeEnvironments.preparingRepositoryIds()
-          : [],
+      const preparations = this.computeEnvironments.remotePreparations();
+      const eligible = this.computeEnvironments
+        .listEligible(timestamp)
+        .filter((environment) => preparations.hasRoom(environment.id));
+      const blockedRepositories = preparations.repositoryIds.filter(
+        (repositoryId) => !eligible.some((environment) => preparations.hasRoom(environment.id, repositoryId)),
       );
-      const blockedRepositories = eligible.some((environment) => environment.id === "local")
-        ? []
-        : [...preparingRepositories];
       // Resolve latest CI once per queued job. Correlating MAX(rowid) to each
       // historical snapshot instead makes candidate claims quadratic in that
       // PR's history while the immediate transaction excludes other writers.
@@ -9904,8 +9906,8 @@ export class RepositoryWork extends RepositoryLifecycle {
           AND intents.identity_version = 2 AND intents.channel = 'review' AND intents.source_tree_id IS NULL
           AND intents.state IN ('PENDING','DEFERRED','RELEASED','ACTIVE')`
         }
-        -- A busy repository cannot consume another remote lane for controller
-        -- preparation. Potential sealed owners still get their exact seal check.
+        -- A repository at its preparation bound on every host waits here.
+        -- Potential sealed owners still get their exact seal check.
         AND (review_jobs.repository_id NOT IN (SELECT value FROM json_each(?)) OR EXISTS (
           SELECT 1 FROM action_reservations candidate
           WHERE candidate.owner_job_id=review_jobs.id AND candidate.owner_job_epoch IS review_jobs.evidence_epoch
@@ -10080,9 +10082,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           // while iterating would otherwise skip the next candidate.
           return null;
         }
-        const environments = preparingRepositories.has(job.repository_id)
-          ? eligible.filter((environment) => environment.id === "local")
-          : eligible;
+        const environments = eligible.filter((environment) => preparations.hasRoom(environment.id, job.repository_id));
         if (environments.length === 0 && !publicationOnly) continue;
         selected = { job, epoch, publicationOnly, environments };
         break;
@@ -10274,7 +10274,13 @@ export class RepositoryWork extends RepositoryLifecycle {
         typeof admissionReceipt.closedNoResult !== "boolean")
     )
       return false;
-    const code = evidence === "not_started" ? "remote_not_started" : "remote_drained_without_result";
+    // Retrying cannot repair a login or repository access, so the operator is told at once.
+    const unreadable = input.sourceFailure === "unreadable";
+    const code = unreadable
+      ? "remote_source_unreadable"
+      : evidence === "not_started"
+        ? "remote_not_started"
+        : "remote_drained_without_result";
     return this.database.transaction(() => {
       const exact = this.database.sqlite
         .query<
@@ -10347,7 +10353,11 @@ export class RepositoryWork extends RepositoryLifecycle {
         jobId,
         claimToken,
         observedPhase,
-        evidence === "not_started" ? "remote_not_started" : "remote_no_result",
+        input.sourceFailure
+          ? `source_${input.sourceFailure}`
+          : evidence === "not_started"
+            ? "remote_not_started"
+            : "remote_no_result",
       );
       const timestamp = now();
       if (eligible && admissionReceipt) {
@@ -10362,8 +10372,8 @@ export class RepositoryWork extends RepositoryLifecycle {
           .query("INSERT INTO remote_prestart_admission_receipts VALUES (?,?,?)")
           .run(claimToken, canonicalizeJson(admissionReceipt), timestamp);
         const delay = REMOTE_PREPARATION_RETRY_DELAYS_MS[prior];
-        const terminal = delay === undefined;
-        const disposition = terminal ? "remote_prestart_retry_exhausted" : code;
+        const terminal = unreadable || delay === undefined;
+        const disposition = terminal && !unreadable ? "remote_prestart_retry_exhausted" : code;
         const updated = this.database.sqlite
           .query(`UPDATE review_jobs SET state=?,started_at=CASE WHEN ? THEN started_at ELSE NULL END,
           finished_at=?,error=?,completion_code=?,retry_not_before=?,heartbeat_at=NULL,lease_expires_at=NULL,claim_token=NULL
@@ -10866,6 +10876,21 @@ export class RepositoryWork extends RepositoryLifecycle {
     );
   }
 
+  /**
+   * The remote supervisor stops renewing once its result is delivered. Keep the
+   * claim only while the controller still verifies its own evidence for it.
+   */
+  renewRemoteResultClaim(jobId: string, claimToken: string, leaseMs = DEFAULT_LEASE_MS): boolean {
+    const timestamp = now();
+    return (
+      this.database.sqlite
+        .query(`UPDATE review_jobs SET heartbeat_at=?,lease_expires_at=?
+        WHERE id=? AND claim_token=? AND state='RUNNING' AND lease_expires_at>? AND EXISTS (
+          SELECT 1 FROM compute_environment_reservations r WHERE r.claim_token=review_jobs.claim_token
+            AND r.job_id=review_jobs.id AND r.environment_id<>'local' AND r.started_at IS NOT NULL AND r.accepted_at IS NULL)`)
+        .run(timestamp, leaseExpiry(leaseMs), jobId, claimToken, timestamp).changes === 1
+    );
+  }
   hasLiveReviewClaim(jobId: string, claimToken: string): boolean {
     return (
       this.database.sqlite
