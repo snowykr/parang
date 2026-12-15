@@ -1,7 +1,7 @@
 import type { ControlReviewJob, ControlReviewReader } from "../control/protocol.js";
 import { publicCheckoutPolicyBlockedJobSql, publicCheckoutPolicyBlockedRunSql } from "./checkout-policy-projection.js";
 import type { ParangDatabase } from "./database.js";
-import type { JobState, QueuedWaitReason } from "./repository-types.js";
+import type { JobState } from "./repository-types.js";
 import { readQueuedJobWaitReasons } from "./repository-work.js";
 
 interface ControlReviewRow {
@@ -214,11 +214,8 @@ function mapRow(row: ControlReviewRow): ControlReviewJob {
   };
 }
 
-/** A CLI row with the Overview card's wait reason for a queued job, when it has one. */
-type ControlReviewJobWithWait = ControlReviewJob & { readonly waitReason?: QueuedWaitReason };
-
 /** Reasons are read once per call for all queued rows, never per row. */
-function mapRows(database: ParangDatabase, rows: readonly ControlReviewRow[]): ControlReviewJobWithWait[] {
+function mapRows(database: ParangDatabase, rows: readonly ControlReviewRow[]): ControlReviewJob[] {
   const reasons = readQueuedJobWaitReasons(
     database,
     rows.flatMap((row) =>
@@ -227,7 +224,7 @@ function mapRows(database: ParangDatabase, rows: readonly ControlReviewRow[]): C
         : [],
     ),
   );
-  return rows.map((row): ControlReviewJobWithWait => {
+  return rows.map((row): ControlReviewJob => {
     const job = mapRow(row);
     const waitReason = reasons.get(row.id);
     return waitReason === undefined ? job : { ...job, waitReason };
