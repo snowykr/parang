@@ -167,6 +167,7 @@ function createFilterDialog({ label, title = label, applied, repositories, field
   function open() {
     if (document.querySelector('dialog[open]')) return;
     closeOtherSelects(null);
+    trigger.setAttribute('aria-controls', dialog.id);
     draft = structuredClone(applied());
     renderBody();
     body.scrollTop = 0;
