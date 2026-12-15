@@ -2042,6 +2042,27 @@ test("#359 a wait with any other cause is not attributed to source preparation",
   });
 });
 
+test("#359 an expired undispatched Local lane can be reclaimed without waiting for preparation", async () => {
+  await withPreparationQueue(20, async ({ database, store, repositories, enqueue, show }) => {
+    enqueue("widget", 1);
+    enqueue("widget", 2);
+    repositories.claimNextReviewJob();
+    repositories.claimNextReviewJob();
+    const local = store.update("local", store.get("local")!.revision, { laneLimit: 1, enabled: true });
+    expect(store.recordObservation("local", observation(local.revision))).toBeTrue();
+    const held = enqueue("widget", 3);
+    expect(repositories.claimNextReviewJob()).toMatchObject({ id: held.id, environmentId: "local" });
+    const waiting = enqueue("widget", 4);
+    expect(await show(waiting.id)).toMatchObject({ waitReason: PREPARATION_WAIT });
+    database.sqlite
+      .query("UPDATE review_jobs SET lease_expires_at = '2000-01-01T00:00:00.000Z' WHERE id = ?")
+      .run(held.id);
+    const reason = (await show(waiting.id)).waitReason;
+    expect(repositories.claimNextReviewJob()).toMatchObject({ id: waiting.id, environmentId: "local" });
+    expect(reason).toBeUndefined();
+  });
+});
+
 test("#359 a host without free lanes is not a preparation wait", async () => {
   await withPreparationQueue(2, async ({ store, repositories, remote, enqueue, show }) => {
     const jobs = [1, 2, 3].map((number) => enqueue("widget", number));

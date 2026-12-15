@@ -1021,6 +1021,9 @@ test("#370 review show and status name a failed required CI wait with the card's
     database.sqlite.query("UPDATE repositories SET managed = 0 WHERE id = ?").run(configured.id);
     const paused = await reasons();
     database.sqlite.query("UPDATE repositories SET managed = 1 WHERE id = ?").run(configured.id);
+    repositories.computeEnvironments.setAdmissionHold("operator_pause", true);
+    expect(await reasons()).toEqual([undefined, undefined, undefined]);
+    repositories.computeEnvironments.setAdmissionHold("operator_pause", false);
     database.sqlite
       .query("UPDATE review_jobs SET retry_not_before = '2000-01-01T00:00:00.000Z' WHERE id = ?")
       .run(job.id);
