@@ -1013,6 +1013,24 @@ test("#370 review show and status name a failed required CI wait with the card's
     record("FAILED");
     confirm(headSha);
     await expectReason();
+    const reasons = async () => {
+      const current = card();
+      if (current?.kind !== "QUEUED") throw new Error("expected queued review");
+      return [current.waitReason, (await show()).waitReason, (await status()).currentJob?.waitReason];
+    };
+    database.sqlite.query("UPDATE repositories SET managed = 0 WHERE id = ?").run(configured.id);
+    const paused = await reasons();
+    database.sqlite.query("UPDATE repositories SET managed = 1 WHERE id = ?").run(configured.id);
+    database.sqlite
+      .query("UPDATE review_jobs SET retry_not_before = '2000-01-01T00:00:00.000Z' WHERE id = ?")
+      .run(job.id);
+    const elapsed = await reasons();
+    expect({ paused, elapsed }).toEqual({
+      paused: [undefined, undefined, undefined],
+      elapsed: [waitReason, waitReason, waitReason],
+    });
+    await expectReason();
+    database.sqlite.query("UPDATE review_jobs SET retry_not_before = NULL WHERE id = ?").run(job.id);
     // Checks that are still running are not a settled failure.
     record("FAILED", true);
     await expectNoReason();
