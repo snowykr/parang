@@ -1257,7 +1257,8 @@ export interface DashboardConflictingCard extends DashboardCardBase {
 
 export interface DashboardRequestedAwaitingCiCard extends DashboardCardBase {
   readonly kind: "REQUESTED_AWAITING_CI";
-  readonly lane: "Queued";
+  /** Inactive only while confirmed current-head evidence shows required CI held for approval. */
+  readonly lane: "Queued" | "Inactive";
   /** CI APPROVAL WAITING: the head's workflows await maintainer approval on GitHub. */
   readonly tag: "REVIEW REQUESTED" | "CI APPROVAL WAITING";
   readonly copy: "Review requested · awaiting CI observation.";
@@ -1295,6 +1296,13 @@ export type DashboardQueuedGate =
       readonly kind: "CI_RUNNING";
       readonly tag: "CI RUNNING";
       readonly copy: "Waiting for CI checks to finish.";
+      readonly retryNotBefore?: string;
+    }
+  | {
+      /** Settled current-policy required CI failed on the confirmed current head. */
+      readonly kind: "CI_FAILED";
+      readonly tag: "CI FAILED";
+      readonly copy: (typeof QUEUED_WAIT_REASONS)["CI_FAILED"];
       readonly retryNotBefore?: string;
     }
   | {
@@ -1345,6 +1353,47 @@ export interface DashboardQueuedCard extends DashboardCardBase {
   readonly copy: DashboardQueuedGate["copy"];
   readonly retryNotBefore?: string;
   readonly error?: string;
+  /** The one named reason this queued review is not starting; display only, never authority. */
+  readonly waitReason?: QueuedWaitReason;
+}
+
+/**
+ * Human descriptions of why a queued review is not starting. The Overview card and the CLI's
+ * `review show` / `review status` rows repeat the same text, so there is no separate code.
+ */
+export const QUEUED_WAIT_REASONS = {
+  CI_FAILED: "Waiting for required CI to pass; the review starts when it does.",
+  SOURCE_PREPARATION: "Waiting for repository source preparation.",
+} as const;
+export type QueuedWaitReasonCode = keyof typeof QUEUED_WAIT_REASONS;
+export type QueuedWaitReason = (typeof QUEUED_WAIT_REASONS)[QueuedWaitReasonCode];
+
+/**
+ * Current-head CI evidence for one queued or requested automatic review. Callers pass it only
+ * after checking it against the confirmed current head, that head's freshness and the CI
+ * observation's own display freshness.
+ */
+export interface QueuedCiEvidence {
+  readonly status: CiStatus;
+  readonly running: boolean;
+  /** Effective requirement: false for CI Off and for a manual admission bypass. */
+  readonly requirePassedCi: boolean;
+  readonly policyCurrent: boolean;
+  readonly ciApprovalWaiting: boolean;
+}
+/**
+ * What holds a review on CI, shared by the Overview lanes and the CLI wait reason.
+ * APPROVAL_WAITING outranks running checks; only a settled FAILED is a named wait reason;
+ * CANCELLED keeps its existing Inactive placement without a reason. CI Off never holds.
+ */
+export type QueuedCiHold = "APPROVAL_WAITING" | "FAILED" | "CANCELLED";
+export function queuedCiHold(evidence: QueuedCiEvidence): QueuedCiHold | undefined {
+  if (!evidence.requirePassedCi || !evidence.policyCurrent) return undefined;
+  if (evidence.status === "PENDING" && evidence.ciApprovalWaiting) return "APPROVAL_WAITING";
+  if (evidence.running) return undefined;
+  if (evidence.status === "FAILED") return "FAILED";
+  if (evidence.status === "CANCELLED") return "CANCELLED";
+  return undefined;
 }
 
 export interface DashboardRunningCard extends DashboardCardBase {

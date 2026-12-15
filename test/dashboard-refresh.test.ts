@@ -422,6 +422,9 @@ class WorkerElement {
   reportValidity() {
     return true;
   }
+  getAttribute(name: string) {
+    return this.attributes.get(name) ?? null;
+  }
   removeAttribute(name: string) {
     this.attributes.delete(name);
   }
@@ -647,6 +650,7 @@ const localWorker: DashboardComputeEnvironment = {
   running: 2,
   reserved: 1,
   unresolved: 0,
+  hasHeldWorktrees: false,
   status: "offline",
   connection: null,
   lastContact: null,
@@ -1361,6 +1365,9 @@ test.each([
   const root = node("environments");
   const card = root.children[0]!;
   const remove = workerAction(card, "remove");
+  expect(node("environment-message").textContent).toBe("");
+  expect(workerNodes(card).find((item) => item.className === "worker-hint")?.textContent).toBe("");
+  expect(remove.getAttribute("aria-disabled")).toBeNull();
   (focus === "Remove" ? remove : card).focus();
   const removal = remove.onclick!();
   for (let tick = 0; tick < 4; tick++) await Promise.resolve();
@@ -1544,7 +1551,7 @@ test.each(["dirty input", "Test connection button"])("polling updates a worker w
   requests[3]!.resolve(workerSnapshot([revised]));
   await reconfigured;
   expect(workerNodes(card).some((node) => node.textContent === "Unverified host key: SHA256:reconfigured")).toBeTrue();
-  expect(workerAction(card, "remove").disabled).toBeTrue();
+  expect(workerAction(card, "remove").getAttribute("aria-disabled")).toBe("true");
   expect(approve.disabled).toBeTrue();
   await approve.onclick!();
   expect(requests).toHaveLength(4);
@@ -1609,7 +1616,7 @@ test("environment cards distinguish disabled/offline capacity and restrict Local
   expect(localNodes.some((node) => node.textContent === "Disabled · draining")).toBeTrue();
   expect(localNodes.some((node) => node.textContent === "3/3")).toBeTrue();
   const remoteNodes = workerNodes(remote!);
-  expect(remoteNodes.find((node) => node.textContent === "Remove")!.disabled).toBeTrue();
+  expect(remoteNodes.find((node) => node.textContent === "Remove")!.getAttribute("aria-disabled")).toBe("true");
   expect(remoteNodes.some((node) => node.textContent === "Approve host key")).toBeTrue();
   expect(remoteNodes.some((node) => node.textContent === "<img onerror=alert(1)>")).toBeTrue();
   expect(remoteNodes.some((node) => node.textContent === " · SSH")).toBeTrue();
