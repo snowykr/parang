@@ -17,8 +17,8 @@ import {
   expiredWithoutAnalysisResult,
   reviewAgentResultDigest,
 } from "../runtime/review-agent-protocol.js";
+import { publicCheckoutPolicyBlockedJobSql, publicCheckoutPolicyBlockedRunSql } from "./checkout-policy-projection.js";
 import { ComputeEnvironmentStore, undispatchedRemoteReservationSql } from "./compute-environments.js";
-import { publicCheckoutPolicyBlockedJobSql, publicCheckoutPolicyBlockedRunSql } from "./control-reviews.js";
 import {
   discardDashboardHeadFence,
   readDashboardHeadFence,
