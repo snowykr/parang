@@ -93,8 +93,11 @@ function renderTypedCard(item, openNotices) {
   el.append(head);
 
   const inactive = item.kind === 'INACTIVE';
+  // A queued card names only the server's wait reason (failed required CI or source
+  // preparation); its badge keeps describing CI, so an approval hold adds no line.
   const reason = inactive ? item.reason
     : item.kind === 'OWNER_CONFIRMATION' ? 'No formal verdict was published.'
+    : item.kind === 'QUEUED' && typeof item.waitReason === 'string' ? item.waitReason
     : null;
   if (reason && reason.trim() && reason !== item.tag && reason.replace(/\.$/, '') !== label) {
     const detail = document.createElement('p');
@@ -210,6 +213,7 @@ function overviewCardBadge(item) {
       if (ci?.ciApprovalWaiting === true && ci.policyCurrent === true && ci.status === 'PENDING') {
         return ['CI APPROVAL WAITING', 'neutral'];
       }
+      if (item.gate.kind === 'CI_FAILED') return ['CI failed', 'danger'];
       if (item.gate.kind === 'CI_RUNNING' || (ci?.policyCurrent === true && ci.running === true)) return ['CI in progress', 'warn'];
       if (!ci) return item.ciBypass === true ? ['Ready', 'ok'] : ['Review requested', 'neutral'];
       if (ci.policyCurrent !== true) return ['Review requested', 'neutral'];

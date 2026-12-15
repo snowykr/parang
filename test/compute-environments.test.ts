@@ -4,6 +4,14 @@ import { createHash, generateKeyPairSync } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import {
+  createEnvironmentControls,
+  EnvironmentBusyControlError,
+  executeEnvironmentOperation,
+} from "../src/control/environments.js";
+import { createControlService } from "../src/control/service.js";
+import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
+import type { DashboardControl } from "../src/http/dashboard.js";
 import { projectComputeEnvironment } from "../src/http/dashboard-environments.js";
 import {
   ComputeEnvironmentBusyError,
@@ -13,9 +21,11 @@ import {
   ComputeEnvironmentValidationError,
   type PinnedHostKey,
 } from "../src/storage/compute-environments.js";
+import { createControlReviewReader } from "../src/storage/control-reviews.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import { COMPUTE_ENVIRONMENT_SCHEMA_VERSION, migrations, SCHEMA_VERSION } from "../src/storage/schema.js";
+import { createDashboardApp } from "./fixtures/dashboard-app.js";
 
 function withStore(use: (store: ComputeEnvironmentStore, database: ParangDatabase) => void): void {
   const database = new ParangDatabase(":memory:");
@@ -55,8 +65,8 @@ function hostKey(): PinnedHostKey {
     fingerprint: `SHA256:${createHash("sha256").update(encoded).digest("base64").replace(/=+$/, "")}`,
   };
 }
-function readyRemote(store: ComputeEnvironmentStore, lanes = 1) {
-  let remote = store.add({ label: "Linux", laneLimit: lanes, connection: { host: "worker" } });
+function readyRemote(store: ComputeEnvironmentStore, lanes = 1, host = "worker") {
+  let remote = store.add({ label: "Linux", laneLimit: lanes, connection: { host } });
   const key = hostKey();
   expect(store.recordHostKeyCandidate(remote.id, remote.revision, key)).toBeTrue();
   remote = store.approveHostKey(remote.id, remote.revision, key.fingerprint);
@@ -1142,6 +1152,177 @@ test("released reservations do not authorize removing or replacing an environmen
   });
 });
 
+function holdWorktree(
+  database: ParangDatabase,
+  environment: { readonly id: string; readonly revision: number },
+  configuration: unknown,
+  custodyId = "custody",
+  claimToken = "claim-custody",
+): void {
+  const at = new Date().toISOString();
+  database.sqlite
+    .query(`INSERT INTO remote_worktree_custody(custody_id,environment_id,configuration_revision,configuration_json,workspace_root,checkout_name,attempt_id,claim_token,descriptor_digest,marker_digest,state,created_at,updated_at)
+    VALUES (?,?,?,?,'/private/work','private-checkout',?,?,?,?,'HELD',?,?)`)
+    .run(
+      custodyId,
+      environment.id,
+      environment.revision,
+      JSON.stringify(configuration),
+      `attempt-${custodyId}`,
+      claimToken,
+      "d".repeat(64),
+      "a".repeat(64),
+      at,
+      at,
+    );
+}
+const used = (row: { running: number; reserved: number; unresolved: number }) =>
+  row.running + row.reserved + row.unresolved;
+
+test("held worktrees are reported separately from used slots and both independently block SSH removal", () => {
+  withStore((store, database) => {
+    const remote = readyRemote(store, 2);
+    expect(store.get(remote.id)).toMatchObject({ hasHeldWorktrees: false, running: 0, reserved: 0, unresolved: 0 });
+    expect(store.get("local")?.hasHeldWorktrees).toBe(false);
+
+    // Reservation only: Used counts the slot, no worktree is held.
+    const claim = liveClaim(database, 1);
+    expect(store.reserve({ ...claim, environmentId: remote.id, configurationRevision: remote.revision })).toBeTrue();
+    expect(store.get(remote.id)).toMatchObject({ hasHeldWorktrees: false, reserved: 1 });
+    expect(() => store.remove(remote.id, remote.revision)).toThrow(ComputeEnvironmentBusyError);
+
+    // Overlap: the same claim also holds a worktree. The slot is not double-counted.
+    holdWorktree(database, remote, store.listReservations(remote.id)[0]!.configuration, "custody", claim.claimToken);
+    expect(used(store.get(remote.id)!)).toBe(1);
+    expect(store.get(remote.id)?.hasHeldWorktrees).toBe(true);
+
+    // Occupied -> idle, but the worktree is still held.
+    expect(store.releaseReservation(claim.claimToken, "not_dispatched")).toBeTrue();
+    const idle = store.get(remote.id)!;
+    expect(used(idle)).toBe(0);
+    expect(idle).toMatchObject({ hasHeldWorktrees: true, status: "ready", onlineLanes: 2, availableLanes: 2 });
+    expect(() => store.remove(remote.id, remote.revision)).toThrow(ComputeEnvironmentBusyError);
+    expect(store.get(remote.id)?.revision).toBe(remote.revision);
+
+    database.sqlite.exec("UPDATE remote_worktree_custody SET state='RELEASE_REQUESTED' WHERE custody_id='custody'");
+    expect(store.get(remote.id)?.hasHeldWorktrees).toBe(true);
+    expect(() => store.remove(remote.id, remote.revision)).toThrow(ComputeEnvironmentBusyError);
+
+    database.sqlite.exec("UPDATE remote_worktree_custody SET state='RECLAIMED' WHERE custody_id='custody'");
+    expect(store.get(remote.id)).toMatchObject({ hasHeldWorktrees: false, running: 0, reserved: 0, unresolved: 0 });
+    store.remove(remote.id, remote.revision);
+    expect(store.get(remote.id)).toBeNull();
+  });
+});
+
+test("a held worktree with the current configuration blocks removal without consuming Used capacity", () => {
+  withStore((store, database) => {
+    const remote = readyRemote(store, 3);
+    holdWorktree(database, remote, { connection: remote.connection, pinnedHostKey: remote.pinnedHostKey });
+    const held = store.get(remote.id)!;
+    expect(held).toMatchObject({ hasHeldWorktrees: true, status: "ready", onlineLanes: 3, availableLanes: 3 });
+    expect(used(held)).toBe(0);
+    expect(projectComputeEnvironment(held).hasHeldWorktrees).toBe(true);
+    expect(() => store.remove(remote.id, remote.revision)).toThrow(ComputeEnvironmentBusyError);
+    // Settings edits that keep the endpoint are still allowed and keep the hold visible.
+    const edited = store.update(remote.id, remote.revision, { label: "Renamed" });
+    expect(edited.hasHeldWorktrees).toBe(true);
+    expect(() => store.remove(edited.id, edited.revision)).toThrow(ComputeEnvironmentBusyError);
+    holdWorktree(database, edited, { connection: edited.connection, pinnedHostKey: edited.pinnedHostKey }, "second");
+    database.sqlite.exec("UPDATE remote_worktree_custody SET state='RECLAIMED' WHERE custody_id='custody'");
+    expect(store.get(remote.id)?.hasHeldWorktrees).toBe(true);
+    database.sqlite.exec("UPDATE remote_worktree_custody SET state='RECLAIMED' WHERE custody_id='second'");
+    expect(store.get(remote.id)?.hasHeldWorktrees).toBe(false);
+    store.remove(edited.id, edited.revision);
+    expect(store.get(remote.id)).toBeNull();
+  });
+});
+
+test("an enabled idle SSH worker is removable without first disabling admission", () => {
+  withStore((store) => {
+    const remote = readyRemote(store, 2);
+    expect(store.get(remote.id)).toMatchObject({ enabled: true, hasHeldWorktrees: false, onlineLanes: 2 });
+    expect(used(store.get(remote.id)!)).toBe(0);
+    store.remove(remote.id, remote.revision);
+    expect(store.get(remote.id)).toBeNull();
+  });
+});
+
+test("Local reports held worktrees verbatim but stays non-removable regardless of occupancy", () => {
+  withStore((store, database) => {
+    const local = store.get("local")!;
+    expect(local.hasHeldWorktrees).toBe(false);
+    expect(() => store.remove("local", local.revision)).toThrow(ComputeEnvironmentValidationError);
+    holdWorktree(database, local, { connection: null, pinnedHostKey: null }, "local-custody");
+    expect(store.get("local")?.hasHeldWorktrees).toBe(true);
+    expect(projectComputeEnvironment(store.get("local")!).hasHeldWorktrees).toBe(true);
+    expect(() => store.remove("local", local.revision)).toThrow(ComputeEnvironmentValidationError);
+    database.sqlite.exec("UPDATE remote_worktree_custody SET state='RECLAIMED' WHERE custody_id='local-custody'");
+    expect(store.get("local")?.hasHeldWorktrees).toBe(false);
+    expect(() => store.remove("local", local.revision)).toThrow(ComputeEnvironmentValidationError);
+    expect(store.get("local")?.id).toBe("local");
+  });
+});
+
+test("list, show and mutation responses carry held worktrees without custody details; busy is not a stale conflict", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const store = new ComputeEnvironmentStore(database);
+    const controls = createEnvironmentControls(store);
+    const remote = readyRemote(store, 2);
+    const claim = liveClaim(database, 1);
+    expect(store.reserve({ ...claim, environmentId: remote.id, configurationRevision: remote.revision })).toBeTrue();
+    const listed = (await executeEnvironmentOperation(controls, "env.list", {})) as {
+      environments: Array<Record<string, unknown>>;
+    };
+    expect(listed.environments.find((row) => row.id === remote.id)).toMatchObject({
+      hasHeldWorktrees: false,
+      reserved: 1,
+    });
+    expect(listed.environments.find((row) => row.id === "local")).toMatchObject({ hasHeldWorktrees: false });
+    const target = { id: remote.id, expectedRevision: remote.revision };
+    await expect(executeEnvironmentOperation(controls, "env.remove", target)).rejects.toBeInstanceOf(
+      EnvironmentBusyControlError,
+    );
+    const stale = await executeEnvironmentOperation(controls, "env.remove", {
+      ...target,
+      expectedRevision: remote.revision + 1,
+    }).catch((error: unknown) => error);
+    expect(stale).toMatchObject({ code: "CONFLICT" });
+    expect(stale).not.toBeInstanceOf(EnvironmentBusyControlError);
+
+    holdWorktree(database, remote, store.listReservations(remote.id)[0]!.configuration, "custody", claim.claimToken);
+    expect(store.releaseReservation(claim.claimToken, "not_dispatched")).toBeTrue();
+    const shown = await executeEnvironmentOperation(controls, "env.show", { id: remote.id });
+    expect(shown).toMatchObject({ hasHeldWorktrees: true, running: 0, reserved: 0, unresolved: 0 });
+    expect(JSON.stringify(shown)).not.toContain("/private/work");
+    expect(JSON.stringify(shown)).not.toContain("private-checkout");
+    expect(JSON.stringify(shown)).not.toContain(claim.claimToken);
+    await expect(executeEnvironmentOperation(controls, "env.remove", target)).rejects.toBeInstanceOf(
+      EnvironmentBusyControlError,
+    );
+    const updated = (await executeEnvironmentOperation(controls, "env.update", {
+      ...target,
+      patch: { label: "Held" },
+    })) as { environment: Record<string, unknown> };
+    expect(updated.environment).toMatchObject({ label: "Held", hasHeldWorktrees: true });
+    expect(JSON.stringify(updated)).not.toContain("/private/work");
+
+    database.sqlite.exec("UPDATE remote_worktree_custody SET state='RECLAIMED' WHERE custody_id='custody'");
+    expect(await executeEnvironmentOperation(controls, "env.show", { id: remote.id })).toMatchObject({
+      hasHeldWorktrees: false,
+    });
+    expect(
+      await executeEnvironmentOperation(controls, "env.remove", {
+        id: remote.id,
+        expectedRevision: remote.revision + 1,
+      }),
+    ).toEqual({ status: "removed" });
+  } finally {
+    database.close();
+  }
+});
+
 test("controller rejection receipt is immutable nonpublishing authority after the live claim ends", async () => {
   const root = await mkdtemp(join(tmpdir(), "parang-rejected-receipt-"));
   const path = join(root, "controller.sqlite");
@@ -1603,5 +1784,230 @@ test("dispatch digest and source lifecycle are fenced and decreasing limits neve
     expect(store.transitionReservation(claim.claimToken, "RUNNING", "RESULT_ACCEPTED")).toBeTrue();
     expect(store.listReservations()[0]?.state).toBe("RESULT_ACCEPTED");
     expect(store.releaseReservation(claim.claimToken, "drained")).toBeTrue();
+  });
+});
+
+const PREPARATION_WAIT = "Waiting for repository source preparation.";
+interface PreparationQueue {
+  readonly database: ParangDatabase;
+  readonly store: ComputeEnvironmentStore;
+  readonly repositories: Repositories;
+  readonly remote: NonNullable<ReturnType<ComputeEnvironmentStore["get"]>>;
+  readonly enqueue: (name: string, number: number) => { readonly id: string };
+  readonly show: (jobId: string) => Promise<Record<string, unknown>>;
+  readonly status: (
+    name: string,
+    number: number,
+  ) => Promise<{ readonly disposition: string; readonly currentJob: Record<string, unknown> | null }>;
+}
+/** Local is off and one SSH host with `lanes` lanes is ready; repositories do not require CI. */
+async function withPreparationQueue(lanes: number, use: (queue: PreparationQueue) => Promise<void>): Promise<void> {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const store = repositories.computeEnvironments;
+    store.update("local", store.get("local")!.revision, { laneLimit: 0, enabled: false });
+    const remote = readyRemote(store, lanes);
+    const reviewConfigId = "c".repeat(64);
+    const policyDigest = "d".repeat(64);
+    const headSha = "a".repeat(40);
+    const baseSha = "b".repeat(40);
+    const registered = new Set<string>();
+    const enqueue = (name: string, number: number) => {
+      const repositoryId = `acme/${name}`;
+      if (!registered.has(repositoryId)) {
+        repositories.upsertRepository({
+          id: repositoryId,
+          provider: "github",
+          externalId: repositoryId,
+          owner: "acme",
+          name,
+          defaultBranch: "main",
+          enabled: true,
+          githubHost: "github.com",
+          reviewConfigId,
+          policyDigest,
+          requirePassedCi: false,
+        });
+        registered.add(repositoryId);
+      }
+      // The Overview projects an automatic queued job only beside its active review request.
+      repositories.upsertReviewRequest({
+        requestAuthority: "assignment",
+        repositoryId,
+        pullRequestNumber: number,
+        headSha,
+        source: "poll",
+      });
+      const description = createDescriptionObservationV1({ title: "Preparation", body: `${name} #${number}` });
+      const digests = {
+        observedDescriptionDigest: description.observedDescriptionDigest,
+        projectionDigest: description.projection.projectionDigest,
+      };
+      repositories.insertOrGetReviewDescriptionSnapshot({
+        repositoryId,
+        pullRequestNumber: number,
+        headSha,
+        baseSha,
+        ...digests,
+        projection: description.projection,
+      });
+      const job = repositories.recordCiAndEnqueue(repositoryId, number, headSha, "PASSED", undefined, {
+        baseSha,
+        reviewConfigId,
+        policyDigest,
+        ...digests,
+      });
+      if (!job) throw new Error("Expected a queued review");
+      return job;
+    };
+    const forbidden = () => {
+      throw new Error("Review reads must not invoke controls or mutations");
+    };
+    const service = createControlService(
+      new Proxy({} as DashboardControl, { get: forbidden }),
+      { list: () => [], add: forbidden, remove: forbidden, status: forbidden },
+      createControlReviewReader(database),
+    );
+    await use({
+      database,
+      store,
+      repositories,
+      remote,
+      enqueue,
+      show: (jobId) => service.execute("review.show", { jobId }) as Promise<Record<string, unknown>>,
+      status: (name, number) =>
+        service.execute("review.status", { url: `https://github.com/acme/${name}/pull/${number}` }) as ReturnType<
+          PreparationQueue["status"]
+        >,
+    });
+  } finally {
+    database.close();
+  }
+}
+function startPreparation(store: ComputeEnvironmentStore, claimToken: string): void {
+  expect(
+    store.transitionReservation(claimToken, "RESERVED", "DISPATCHING", { descriptorDigest: "a".repeat(64) }),
+  ).toBeTrue();
+  expect(store.transitionReservation(claimToken, "DISPATCHING", "RUNNING")).toBeTrue();
+}
+
+test("#359 a review waiting only on its repository's source preparations says so in Overview and CLI", async () => {
+  const app = await createDashboardApp();
+  await withPreparationQueue(20, async ({ database, store, repositories, remote, enqueue, show, status }) => {
+    const jobs = [1, 2, 3].map((number) => enqueue("widget", number));
+    const waiting = jobs[2]!;
+    const render = () => {
+      const dashboard = repositories.dashboardStatus();
+      const card = dashboard.cards.find((item) => item.jobId === waiting.id);
+      expect(card).toMatchObject({
+        kind: "QUEUED",
+        lane: "Queued",
+        gate: { kind: "NONE", tag: "QUEUED" },
+        ciObservation: { status: "PASSED", running: false, requirePassedCi: false, policyCurrent: true },
+      });
+      app.client.drawCards({ ...dashboard, cards: [card!] });
+      const rendered = app.document.querySelector(`#board a.pr-link[href="${card!.pullRequestUrl}"]`)?.closest(".card");
+      expect(rendered?.closest(".lane")?.querySelector("h3")?.textContent).toBe("Queued");
+      // Ready keeps describing CI; the preparation wait is a separate line.
+      expect(rendered?.querySelector(".card-state .badge")?.textContent).toBe("Ready");
+      expect(rendered?.querySelector('[aria-label^="Stop review"]')).not.toBeNull();
+      return [...(rendered?.querySelectorAll(".card-reason, .reason-box") ?? [])].map((node) => node.textContent);
+    };
+
+    expect(repositories.claimNextReviewJob()).toMatchObject({ id: jobs[0]!.id, environmentId: remote.id });
+    // One preparation leaves room for another of the same repository.
+    expect(await show(waiting.id)).not.toHaveProperty("waitReason");
+    expect(render()).toEqual([]);
+    expect(repositories.claimNextReviewJob()).toMatchObject({ id: jobs[1]!.id, environmentId: remote.id });
+    expect(store.remotePreparations().hasRoom(remote.id, "acme/widget")).toBeFalse();
+    expect(store.get(remote.id)).toMatchObject({ availableLanes: 18 });
+
+    const reservations = store.listReservations();
+    const before = database.sqlite.query("SELECT total_changes() AS count").get();
+    expect(await show(waiting.id)).toMatchObject({
+      id: waiting.id,
+      state: "QUEUED",
+      cancellable: true,
+      cancellation: { kind: "queued" },
+      waitReason: PREPARATION_WAIT,
+    });
+    expect(await status("widget", 3)).toMatchObject({
+      disposition: "queued",
+      currentJob: { id: waiting.id, state: "QUEUED", waitReason: PREPARATION_WAIT },
+    });
+    for (const preparing of jobs.slice(0, 2)) expect(await show(preparing.id)).not.toHaveProperty("waitReason");
+    // Naming the wait neither claims nor reserves anything.
+    expect(database.sqlite.query("SELECT total_changes() AS count").get()).toEqual(before);
+    expect(render()).toEqual([PREPARATION_WAIT]);
+    expect(store.listReservations()).toEqual(reservations);
+    expect(
+      database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(waiting.id)
+        ?.state,
+    ).toBe("QUEUED");
+
+    // A preparation that starts executing frees room, and the reason clears at once.
+    startPreparation(store, reservations.find((row) => row.jobId === jobs[0]!.id)!.claimToken);
+    expect(await show(waiting.id)).not.toHaveProperty("waitReason");
+    expect((await status("widget", 3)).currentJob).not.toHaveProperty("waitReason");
+    expect(render()).toEqual([]);
+  });
+});
+
+test("#359 the host-wide preparation bound names the wait even for a repository with no preparation", async () => {
+  await withPreparationQueue(20, async ({ store, repositories, remote, enqueue, show }) => {
+    const order = [enqueue("b", 1), enqueue("b", 2), enqueue("a", 1), enqueue("c", 1)];
+    const waiting = enqueue("a", 2);
+    for (const expected of order.slice(0, 3))
+      expect(repositories.claimNextReviewJob()).toMatchObject({ id: expected.id, environmentId: remote.id });
+    // Three preparations on the host, one of them this repository's: there is still room.
+    expect(await show(waiting.id)).not.toHaveProperty("waitReason");
+    expect(await show(order[3]!.id)).not.toHaveProperty("waitReason");
+    expect(repositories.claimNextReviewJob()).toMatchObject({ id: order[3]!.id, environmentId: remote.id });
+    expect(store.remotePreparations().hasRoom(remote.id)).toBeFalse();
+    expect(await show(waiting.id)).toMatchObject({ state: "QUEUED", waitReason: PREPARATION_WAIT });
+
+    // Another ready host with room is an alternative, so nothing waits on preparation.
+    const second = readyRemote(store, 20, "worker-2");
+    expect(store.listEligible().map((row) => row.id)).toContain(second.id);
+    expect(await show(waiting.id)).not.toHaveProperty("waitReason");
+  });
+});
+
+test("#359 a wait with any other cause is not attributed to source preparation", async () => {
+  await withPreparationQueue(20, async ({ database, store, repositories, enqueue, show }) => {
+    const jobs = [1, 2, 3].map((number) => enqueue("widget", number));
+    const waiting = jobs[2]!;
+    repositories.claimNextReviewJob();
+    repositories.claimNextReviewJob();
+    expect(await show(waiting.id)).toMatchObject({ waitReason: PREPARATION_WAIT });
+
+    store.setAdmissionHold("operator_pause", true);
+    expect((await show(waiting.id)).waitReason).not.toBe(PREPARATION_WAIT);
+    store.setAdmissionHold("operator_pause", false);
+    expect(await show(waiting.id)).toMatchObject({ waitReason: PREPARATION_WAIT });
+
+    database.sqlite
+      .query("UPDATE review_jobs SET retry_not_before = '2999-01-01T00:00:00.000Z' WHERE id = ?")
+      .run(waiting.id);
+    expect((await show(waiting.id)).waitReason).not.toBe(PREPARATION_WAIT);
+    database.sqlite.query("UPDATE review_jobs SET retry_not_before = NULL WHERE id = ?").run(waiting.id);
+    expect(await show(waiting.id)).toMatchObject({ waitReason: PREPARATION_WAIT });
+
+    // A ready Local executor never prepares remotely, so it is always an alternative.
+    const local = store.update("local", store.get("local")!.revision, { laneLimit: 1, enabled: true });
+    expect(store.recordObservation("local", observation(local.revision))).toBeTrue();
+    expect(await show(waiting.id)).not.toHaveProperty("waitReason");
+  });
+});
+
+test("#359 a host without free lanes is not a preparation wait", async () => {
+  await withPreparationQueue(2, async ({ store, repositories, remote, enqueue, show }) => {
+    const jobs = [1, 2, 3].map((number) => enqueue("widget", number));
+    repositories.claimNextReviewJob();
+    repositories.claimNextReviewJob();
+    expect(store.get(remote.id)).toMatchObject({ availableLanes: 0 });
+    expect(store.listEligible()).toEqual([]);
+    expect(await show(jobs[2]!.id)).not.toHaveProperty("waitReason");
   });
 });

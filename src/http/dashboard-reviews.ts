@@ -62,7 +62,6 @@ function renderExecutionTable(sessions, retainedKeys = new Map(), expandedKeys =
     const label = (session.repositoryLabel ?? 'Repository unavailable') + ' #' + String(session.pullRequestNumber);
     const link = executionLink(label, session.pullRequestUrl, executionKey(session, 'pr'));
     link.className = 'pr-link';
-    if (link.hasAttribute('href')) link.append(iconSvg('external', 13));
     linkWrap.append(link);
     const authorLogin = typeof session.authorLogin === 'string' ? session.authorLogin.trim().replace(/^@+/, '').trim() : '';
     if (authorLogin) {

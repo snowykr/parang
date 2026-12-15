@@ -163,13 +163,13 @@ textarea.field{min-height:88px;padding:9px 10px;resize:vertical}
 .overview-card-head .card-top-actions{margin-left:0}
 .card-head{display:flex;align-items:flex-start;gap:8px}
 .card-identity{min-width:0;flex:1}
-.card-identity .pr-link{display:inline-flex;align-items:center;gap:5px;color:var(--text);font-weight:600;text-decoration:none;overflow-wrap:anywhere}
+.card-identity .pr-link{color:var(--text);font-weight:600;text-decoration:none;overflow-wrap:anywhere}
 .card-identity .pr-link:hover{color:var(--link)}
-.card-identity .pr-link svg{width:13px;height:13px;fill:currentColor;color:var(--faint);flex:none}
 .card-identity .repo{color:var(--muted);font-size:12px;margin-top:2px;overflow-wrap:anywhere}
 .card-identity .author{color:var(--faint);font-size:12px;overflow-wrap:anywhere}
 .overview-card-head .pr-link{display:block;width:fit-content;max-width:100%}
 .card-state{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:9px}
+.card-identity:has(> .author) + .card-state{margin-top:4px}
 .card-state .badge{white-space:normal}
 .card-environment{min-width:0;max-width:100%;color:var(--muted);font-size:12px;overflow-wrap:anywhere}
 .card-reason{color:var(--muted);font-size:12px;line-height:1.45;margin-top:6px;overflow-wrap:anywhere}
@@ -236,9 +236,9 @@ textarea.field{min-height:88px;padding:9px 10px;resize:vertical}
 .repo-card[data-paused=true]{background:var(--canvas)}
 .repo-card summary,.worker-card summary,.add-card summary{display:flex;align-items:center;gap:10px;cursor:pointer;list-style:none;min-height:32px}
 .repo-card summary::-webkit-details-marker,.worker-card summary::-webkit-details-marker,.add-card summary::-webkit-details-marker{display:none}
-.repo-card summary .chev,.worker-card summary .chev,.add-card summary .chev{width:16px;height:16px;fill:currentColor;color:var(--faint);transition:transform .12s ease;flex:none}
+.repo-card summary .chev,.worker-card summary .chev,.capacity-trigger .chev,.add-card summary .chev{width:16px;height:16px;fill:currentColor;color:var(--faint);transition:transform .12s ease;flex:none}
 .repo-card summary:hover .chev,.worker-card summary:hover .chev,.add-card summary:hover .chev{color:var(--text)}
-details[open] > summary .chev{transform:rotate(90deg)}
+details[open] > summary .chev,.capacity-trigger[aria-expanded=true] .chev{transform:rotate(90deg)}
 .repo-title{display:flex;align-items:center;gap:8px;min-width:0;flex:1;font-weight:600}
 .repo-title .name{overflow-wrap:anywhere}
 .repo-summary,.repo-management-state{color:var(--faint);font-size:12px}
@@ -259,12 +259,12 @@ details[open] > summary .chev{transform:rotate(90deg)}
 .worker-title .kind{color:var(--faint);font-weight:400;font-size:12px;flex:none}
 .worker-state{display:flex;align-items:center;gap:10px;min-height:32px;max-width:100%;flex-wrap:wrap}
 .worker-status{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--muted)}
-.worker-capacity{display:flex;align-items:center;gap:8px;min-width:0;max-width:100%;font-size:12px;color:var(--muted)}
-.worker-capacity > details{min-width:0;max-width:100%}
+.worker-capacity{display:flex;align-items:center;min-width:0;max-width:100%;margin-inline-start:auto;font-size:12px;color:var(--muted)}
 .worker-capacity .capacity-trigger{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line);background:var(--raised);color:var(--text);border-radius:999px;padding:5px 10px;min-height:32px}
 .worker-capacity .capacity-trigger strong{font-size:13px}
 .worker-capacity .capacity-trigger small{font-weight:400;color:var(--faint)}
-.worker-capacity .capacity-breakdown{display:flex;gap:10px;flex-wrap:wrap}
+.capacity-breakdown:not([hidden]){display:flex;justify-content:flex-end;gap:4px 10px;flex-wrap:wrap;margin-top:6px;font-size:12px;color:var(--muted)}
+.capacity-breakdown > span{white-space:nowrap}
 .worker-stamp{display:flex;gap:14px;flex-wrap:wrap;color:var(--faint);font-size:12px;margin-top:8px}
 .worker-note{color:var(--faint);font-size:12px;margin-top:6px;overflow-wrap:anywhere}
 .worker-note .mono{color:var(--muted)}
@@ -276,6 +276,10 @@ details[open] > summary .chev{transform:rotate(90deg)}
 .worker-form .form-section > .section-title{font-size:12px;color:var(--muted);margin-bottom:var(--space-2)}
 .worker-actions{display:flex;gap:var(--space-2);flex-wrap:wrap;align-items:center}
 .worker-actions .spacer{margin-left:auto}
+.worker-removal{position:relative;display:inline-flex}
+.worker-hint{position:absolute;z-index:20;inset-inline-start:0;bottom:calc(100% + 6px);translate:var(--hint-shift,0) 0;width:max-content;max-width:min(320px,calc(100vw - 16px));padding:8px 10px;border:1px solid var(--line);border-radius:6px;background:var(--overlay);color:var(--text);font-size:12px;line-height:1.45;box-shadow:0 8px 24px #00000033;overflow-wrap:anywhere;white-space:normal;pointer-events:none}
+.worker-hint[data-side=bottom]{bottom:auto;top:calc(100% + 6px)}
+.worker-hint[hidden]{display:none}
 .worker-requeue{margin-top:var(--space-3);overflow-wrap:anywhere}
 .worker-requeue ul{margin:var(--space-2) 0;padding-left:var(--space-5)}
 .worker-feedback{min-height:18px}
@@ -396,6 +400,7 @@ input,select,textarea,.field{font-size:16px}
 .card,.lane,.panel,.repo-card,.worker-card{border:1px solid CanvasText}
 .btn,.icon-btn,.icon-button{border:1px solid ButtonText}
 .filter-trigger[data-active=true]{border:2px solid Highlight;color:Highlight}
+.worker-hint{border:1px solid CanvasText}
 }
 @media (prefers-reduced-motion:reduce){
 *,*::before,*::after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important;scroll-behavior:auto!important}

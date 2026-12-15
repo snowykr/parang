@@ -20,6 +20,7 @@ import {
   revokeDashboardConfirmation,
   writeDashboardHeadFence,
 } from "./dashboard-head-fence.js";
+import type { ParangDatabase } from "./database.js";
 import {
   DashboardExecutionHistory,
   type DashboardExecutionKey,
@@ -103,6 +104,9 @@ import {
   makeAutoSelfReviewEpoch,
   makeDescriptionSnapshotKey,
   parseFailedCheckNames,
+  QUEUED_WAIT_REASONS,
+  type QueuedWaitReason,
+  queuedCiHold,
   REVIEW_ANALYSIS_RETRY_CODES,
   REVIEW_DEADLINE_MAX_ATTEMPTS,
   RepositoryPausedError,
@@ -1156,6 +1160,255 @@ const checkoutPolicyBlockedHeadSql = `EXISTS (
     AND (review_jobs.policy_digest IS NULL OR blocked.policy_digest = review_jobs.policy_digest)
     AND blocked.checkout_policy_digest = '${CHECKOUT_POLICY_DIGEST}'
 )`;
+
+// Claim-candidate eligibility shared by the scheduler and read-only wait reasons.
+// They correlate with `review_jobs`, `repositories` and the selected `latest_ci`.
+// Resolve latest CI once per queued job; see claimNextReviewJob.
+const CLAIM_LATEST_CI_JOIN_SQL = `JOIN repositories ON repositories.id = review_jobs.repository_id
+      JOIN ci_snapshots AS latest_ci ON latest_ci.rowid = (
+        SELECT MAX(current.rowid) FROM ci_snapshots AS current
+        WHERE current.repository_id = review_jobs.repository_id
+          AND current.pull_request_number = review_jobs.pull_request_number
+          AND (repositories.review_config_id IS NULL OR current.review_config_id IS NULL OR current.review_config_id = repositories.review_config_id)
+          AND (repositories.policy_digest IS NULL OR current.policy_digest IS NULL OR current.policy_digest = repositories.policy_digest)
+      )`;
+// Holds that keep a queued head out of every claim while they last.
+const CLAIM_QUEUE_HOLDS_SQL = `NOT EXISTS (SELECT 1 FROM active_local_unknown_result_holds_v1 hold
+          WHERE hold.repository_id=review_jobs.repository_id AND hold.pull_request_number=review_jobs.pull_request_number
+            AND lower(hold.head_sha)=lower(review_jobs.head_sha))
+        AND NOT EXISTS (SELECT 1 FROM environment_requeue_items pending
+          JOIN review_jobs original ON original.id=pending.job_id
+          WHERE pending.state='checking' AND original.repository_id=review_jobs.repository_id
+            AND original.pull_request_number=review_jobs.pull_request_number)`;
+// Current authority for a fresh claim. Its one parameter is the claim time.
+const CLAIM_AUTHORITY_SQL = `(review_jobs.request_authority = 'manual' OR NOT ${checkoutPolicyBlockedHeadSql})
+        AND (review_jobs.retry_not_before IS NULL OR review_jobs.retry_not_before <= ?)
+        AND (repositories.review_config_id IS NULL OR review_jobs.review_config_id = repositories.review_config_id)
+        AND (repositories.policy_digest IS NULL OR review_jobs.policy_digest IS NULL OR review_jobs.policy_digest = repositories.policy_digest)
+        AND lower(latest_ci.head_sha) = lower(review_jobs.head_sha)
+        -- Select the latest compatible observation before checking its authority:
+        -- an unbound observation must not resurrect an older passing snapshot.
+        AND (review_jobs.request_authority = 'manual' OR repositories.require_passed_ci = 0 OR (
+          latest_ci.review_config_id = repositories.review_config_id
+          AND latest_ci.policy_digest = repositories.policy_digest
+        ))
+        AND (review_jobs.request_authority = 'manual' OR latest_ci.running = 0)
+        AND (review_jobs.request_authority = 'manual' OR repositories.require_passed_ci = 0 OR latest_ci.status = 'PASSED')
+        AND (review_jobs.request_authority = 'auto_self' OR NOT EXISTS (
+          SELECT 1 FROM completed_review_snapshots AS completed
+          WHERE completed.repository_id = review_jobs.repository_id
+            AND completed.pull_request_number = review_jobs.pull_request_number
+            AND lower(completed.head_sha) = lower(review_jobs.head_sha)
+            AND completed.status = 'RESOLVED'
+            AND (completed.review_state IN ('APPROVED','CHANGES_REQUESTED')
+              OR (completed.review_state = 'COMMENTED' AND completed.verified_comment_review = 1))
+            AND (
+              completed.request_epoch = review_jobs.request_epoch
+              OR (completed.request_epoch IS NULL
+                AND review_jobs.request_authority = 'manual'
+                AND COALESCE(review_jobs.request_epoch, '') NOT GLOB '1970-01-01T00:00:00.[0-9][0-9][0-9][0-9]*Z'
+                AND lower(completed.head_sha) = lower(review_jobs.head_sha)
+                AND julianday(CASE WHEN review_jobs.request_epoch IS NULL THEN review_jobs.requested_at
+                  ELSE review_jobs.request_epoch END) <= julianday(completed.submitted_at)
+                AND NOT EXISTS (
+                  SELECT 1 FROM review_requests AS newer_request
+                  WHERE newer_request.repository_id = review_jobs.repository_id
+                    AND newer_request.pull_request_number = review_jobs.pull_request_number
+                    AND lower(newer_request.head_sha) = lower(review_jobs.head_sha)
+                    AND (newer_request.request_epoch GLOB '1970-01-01T00:00:00.[0-9][0-9][0-9][0-9]*Z'
+                      OR COALESCE(julianday(newer_request.request_epoch), julianday(newer_request.requested_at), julianday(newer_request.observed_at))
+                        > julianday(completed.submitted_at))
+                ))
+            )
+            AND completed.rowid = (SELECT MAX(current.rowid) FROM completed_review_snapshots AS current
+              WHERE current.repository_id = completed.repository_id AND current.pull_request_number = completed.pull_request_number)
+        ))
+        AND NOT EXISTS (
+          -- A same-head review POST that is fenced or being reconciled keeps
+          -- the publication fence closed, so a successor queued meanwhile (for
+          -- example by a description edit, which bypasses CI admission) could
+          -- only analyze, reserve, and be denied in a one-second defer loop.
+          -- It waits unclaimed until that action settles. The action's own
+          -- owner epoch is not a successor.
+          SELECT 1 FROM action_reservations AS unresolved
+          JOIN review_publication_intents AS unresolved_intents
+            ON unresolved_intents.id = unresolved.publication_intent_id
+          WHERE unresolved.repository_id = review_jobs.repository_id
+            AND unresolved.pull_request_number = review_jobs.pull_request_number
+            AND lower(unresolved.head_sha) = lower(review_jobs.head_sha)
+            AND unresolved.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING')
+            AND unresolved_intents.channel = 'review'
+            AND NOT (unresolved.owner_job_id IS review_jobs.id
+              AND unresolved.owner_job_epoch IS review_jobs.evidence_epoch)
+        )
+        AND (review_jobs.request_authority = 'manual' OR (
+          NOT EXISTS (
+            SELECT 1 FROM review_requests AS active_request
+            WHERE active_request.repository_id = review_jobs.repository_id
+              AND active_request.pull_request_number = review_jobs.pull_request_number
+              AND active_request.cleared_at IS NULL
+          )
+          OR EXISTS (
+            SELECT 1 FROM review_requests AS active_request
+            WHERE active_request.repository_id = review_jobs.repository_id
+              AND active_request.pull_request_number = review_jobs.pull_request_number
+              AND active_request.cleared_at IS NULL
+              AND lower(active_request.head_sha) = lower(review_jobs.head_sha)
+          )
+        ))`;
+
+/** A queued job named by a wait reason; its repository selects the preparation bound. */
+export interface QueuedWaitSubject {
+  readonly id: string;
+  readonly repositoryId: string;
+}
+
+/** Whether a CI observation's display evidence is still current; a CI read always stamps it. */
+function ciDisplayEvidenceCurrent(
+  ci: { readonly display_ci_observed_at: string | null; readonly display_ci_lifetime_ms: number | null },
+  at: number,
+): boolean {
+  return (
+    ci.display_ci_observed_at !== null &&
+    displayEvidenceFresh(ci.display_ci_observed_at, at, ci.display_ci_lifetime_ms ?? undefined)
+  );
+}
+
+/**
+ * Queued jobs that would be claim candidates but for the remote source-preparation bound on
+ * every eligible environment. Read-only: it shares the claim's candidate predicates and compute
+ * projections, and never claims, reserves or releases anything. A fixed number of reads,
+ * whatever the number of subjects; any other or unknown obstacle names no reason.
+ */
+export function queuedSourcePreparationWaits(
+  database: ParangDatabase,
+  subjects: readonly QueuedWaitSubject[],
+  at: string = now(),
+): ReadonlySet<string> {
+  if (subjects.length === 0) return new Set();
+  const environments = new ComputeEnvironmentStore(database);
+  if (environments.admissionHold().held) return new Set();
+  const eligible = environments.listEligible(at);
+  // Nothing has a free lane: the wait is for capacity, not for preparation.
+  if (eligible.length === 0) return new Set();
+  const preparations = environments.remotePreparations();
+  const blocked = subjects.filter((subject) =>
+    eligible.every((environment) => !preparations.hasRoom(environment.id, subject.repositoryId)),
+  );
+  if (blocked.length === 0) return new Set();
+  return new Set(
+    database.sqlite
+      .query<{ id: string }, [string, string]>(
+        `SELECT review_jobs.id FROM review_jobs
+        ${CLAIM_LATEST_CI_JOIN_SQL}
+        WHERE review_jobs.id IN (SELECT value FROM json_each(?))
+          AND review_jobs.state = 'QUEUED'
+          AND repositories.managed = 1
+          -- Publication-owned, sealed-recovery and no-start retry lineages have
+          -- claim checks of their own; never attribute their wait to preparation.
+          AND COALESCE(review_jobs.completion_code, '') NOT IN ('remote_not_started','remote_drained_without_result')
+          AND NOT EXISTS (SELECT 1 FROM action_reservations AS owned WHERE owned.owner_job_id = review_jobs.id)
+          AND NOT EXISTS (SELECT 1 FROM review_runs AS recovered
+            WHERE recovered.job_id = review_jobs.id AND recovered.outcome_code = 'sealed_result_recovery')
+          AND ${CLAIM_QUEUE_HOLDS_SQL}
+          AND ${CLAIM_AUTHORITY_SQL}`,
+      )
+      .all(JSON.stringify(blocked.map((subject) => subject.id)), at)
+      .map((row) => row.id),
+  );
+}
+
+/**
+ * The Overview card's wait reason for each queued job, for CLI rows. Settled failed required
+ * CI on the confirmed current head comes first; otherwise the source-preparation bound. Two
+ * queries plus one compute projection for any number of jobs; never writes.
+ */
+export function readQueuedJobWaitReasons(
+  database: ParangDatabase,
+  subjects: readonly QueuedWaitSubject[],
+  at: number = Date.now(),
+): ReadonlyMap<string, QueuedWaitReason> {
+  const reasons = new Map<string, QueuedWaitReason>();
+  if (subjects.length === 0) return reasons;
+  const failed = database.sqlite
+    .query<
+      {
+        id: string;
+        repository_id: string;
+        pull_request_number: number;
+        head_sha: string;
+        current_review_config_id: string | null;
+        current_policy_digest: string | null;
+        ci_head_sha: string;
+        status: CiStatus;
+        running: number;
+        ci_approval_waiting: number;
+        review_config_id: string | null;
+        policy_digest: string | null;
+        display_ci_observed_at: string | null;
+        display_ci_lifetime_ms: number | null;
+        confirmed_head_sha: string;
+        confirmed_at: string;
+        confirmation_id: string;
+        fence_nonce: string;
+      },
+      [string]
+    >(
+      `SELECT jobs.id, jobs.repository_id, jobs.pull_request_number, jobs.head_sha,
+        repositories.review_config_id AS current_review_config_id,
+        repositories.policy_digest AS current_policy_digest,
+        ci.head_sha AS ci_head_sha, ci.status, ci.running, ci.ci_approval_waiting,
+        ci.review_config_id, ci.policy_digest, ci.display_ci_observed_at, ci.display_ci_lifetime_ms,
+        heads.head_sha AS confirmed_head_sha, heads.confirmed_at, heads.confirmation_id, heads.fence_nonce
+      FROM review_jobs AS jobs
+      JOIN repositories ON repositories.id = jobs.repository_id
+      JOIN ci_snapshots AS ci ON ci.rowid = (SELECT MAX(latest.rowid) FROM ci_snapshots AS latest
+        WHERE latest.repository_id = jobs.repository_id AND latest.pull_request_number = jobs.pull_request_number)
+      JOIN dashboard_current_heads AS heads ON heads.repository_id = jobs.repository_id
+        AND heads.pull_request_number = jobs.pull_request_number AND heads.head_sha IS NOT NULL
+        AND heads.confirmed_at IS NOT NULL AND heads.fence_nonce IS NOT NULL
+        AND heads.committed_generation = heads.generation
+      WHERE jobs.id IN (SELECT value FROM json_each(?))
+        AND jobs.state = 'QUEUED' AND jobs.request_authority <> 'manual'
+        -- Mirror the card: a retry deferral keeps its own gate, and publication-owned
+        -- work keeps its publication authority, so neither is a CI wait reason.
+        AND jobs.retry_not_before IS NULL
+        AND NOT EXISTS (SELECT 1 FROM action_reservations AS owned
+          WHERE owned.owner_job_id = jobs.id AND owned.owner_job_epoch IS jobs.evidence_epoch)
+        AND repositories.require_passed_ci = 1 AND ci.status = 'FAILED' AND ci.running = 0`,
+    )
+    .all(JSON.stringify(subjects.map((subject) => subject.id)));
+  const sameHead = (left: string, right: string) => left.toLowerCase() === right.toLowerCase();
+  for (const row of failed) {
+    if (
+      !sameHead(row.confirmed_head_sha, row.head_sha) ||
+      !sameHead(row.ci_head_sha, row.head_sha) ||
+      !displayEvidenceFresh(row.confirmed_at, at, row.display_ci_lifetime_ms ?? undefined) ||
+      !ciDisplayEvidenceCurrent(row, at) ||
+      readDashboardHeadFence(database, row.repository_id, row.pull_request_number, row.confirmation_id) !==
+        row.fence_nonce
+    )
+      continue;
+    const hold = queuedCiHold({
+      status: row.status,
+      running: row.running === 1,
+      requirePassedCi: true,
+      policyCurrent:
+        row.current_review_config_id !== null &&
+        row.review_config_id === row.current_review_config_id &&
+        row.policy_digest === row.current_policy_digest,
+      ciApprovalWaiting: row.ci_approval_waiting === 1,
+    });
+    if (hold === "FAILED") reasons.set(row.id, QUEUED_WAIT_REASONS.CI_FAILED);
+  }
+  for (const id of queuedSourcePreparationWaits(
+    database,
+    subjects.filter((subject) => !reasons.has(subject.id)),
+    new Date(at).toISOString(),
+  ))
+    reasons.set(id, QUEUED_WAIT_REASONS.SOURCE_PREPARATION);
+  return reasons;
+}
 
 // Correlates with the candidate `intents` identity at admission and at the
 // POST fence. Request coverage is neither a new sealed epoch nor a property
@@ -6121,6 +6374,71 @@ export class RepositoryWork extends RepositoryLifecycle {
         .all(STOPPED_CARD_DISMISSED_EVENT)
         .map((row) => row.stop_token),
     );
+    // Display only, and only for the browser projection: notice and action candidates
+    // keep their own contracts. The read shares the claim's predicates and never claims.
+    const preparationWaits = includeMergeability
+      ? queuedSourcePreparationWaits(
+          this.database,
+          [...cards.values()].flatMap((card) =>
+            card.kind === "QUEUED" && card.lane === "Queued" && card.jobId !== undefined
+              ? [{ id: card.jobId, repositoryId: card.repositoryId }]
+              : [],
+          ),
+          new Date(displayNow).toISOString(),
+        )
+      : new Set<string>();
+    // Confirmed, fresh current-head CI evidence moves a held review to Inactive. Approval
+    // keeps only its badge; a settled required failure is the CI FAILED gate and its reason.
+    const ciHeldCard = (card: DashboardCard): DashboardCard => {
+      const key = keyOf(card.repositoryId, card.pullRequestNumber);
+      const confirmedHead = confirmedHeadFor(card.repositoryId, card.pullRequestNumber);
+      if (!confirmedHead || !sameHead(confirmedHead.sha, card.headSha)) return card;
+      // Conflicts carry their own polling-dependent expiry; only CI uses
+      // the lifetime recorded with the current CI observation.
+      const shown = confirmedHead.conflictRevoked ? card : this.mergeabilityDisplayCard(card);
+      if (!confirmedHead.freshForCi) return shown;
+      if (shown.kind === "CI_BLOCKED") return { ...shown, lane: "Inactive" as const };
+      const ci = ciByKey.get(key);
+      if (ci === undefined || !sameHead(ci.head_sha, shown.headSha) || !ciDisplayEvidenceCurrent(ci, displayNow))
+        return shown;
+      if (shown.kind === "REQUESTED_AWAITING_CI") {
+        const held =
+          shown.tag === "CI APPROVAL WAITING" &&
+          shown.ciStatus !== undefined &&
+          queuedCiHold({
+            status: shown.ciStatus,
+            running: shown.ciRunning,
+            requirePassedCi: requestByKey.get(key)?.require_passed_ci === 1,
+            policyCurrent: true,
+            ciApprovalWaiting: true,
+          }) === "APPROVAL_WAITING";
+        return held ? { ...shown, lane: "Inactive" as const } : shown;
+      }
+      if (shown.kind !== "QUEUED" || shown.ciObservation === undefined) return shown;
+      const hold = queuedCiHold({
+        ...shown.ciObservation,
+        ciApprovalWaiting: shown.ciObservation.ciApprovalWaiting === true,
+      });
+      if (hold === undefined) return shown;
+      // Only a job whose sole obstacle is CI gets the CI FAILED gate. A retry or rate-limit
+      // deferral keeps its own gate and history, and publication-owned or ownerless
+      // publication cards keep their publication authority; they only move to Inactive.
+      if (
+        hold !== "FAILED" ||
+        shown.gate.kind !== "NONE" ||
+        shown.jobId === undefined ||
+        shown.publicationState !== undefined
+      )
+        return { ...shown, lane: "Inactive" as const };
+      return {
+        ...shown,
+        lane: "Inactive" as const,
+        gate: { kind: "CI_FAILED", tag: "CI FAILED", copy: QUEUED_WAIT_REASONS.CI_FAILED },
+        tag: "CI FAILED",
+        copy: QUEUED_WAIT_REASONS.CI_FAILED,
+        waitReason: QUEUED_WAIT_REASONS.CI_FAILED,
+      };
+    };
     return [...cards.values()]
       .filter((card) => {
         if (card.kind === "INACTIVE" && card.tag === "STOPPED") {
@@ -6160,24 +6478,15 @@ export class RepositoryWork extends RepositoryLifecycle {
           ...(repositoryLabel === undefined ? {} : { repositoryLabel }),
         };
         if (!includeMergeability) return decorated;
-        const confirmedHead = confirmedHeadFor(decorated.repositoryId, decorated.pullRequestNumber);
-        if (!confirmedHead || !sameHead(confirmedHead.sha, decorated.headSha)) return decorated;
-        // Conflicts carry their own polling-dependent expiry; only CI uses
-        // the lifetime recorded with the current CI observation.
-        const shown = confirmedHead.conflictRevoked ? decorated : this.mergeabilityDisplayCard(decorated);
-        if (!confirmedHead.freshForCi) return shown;
-        if (shown.kind === "CI_BLOCKED") return { ...shown, lane: "Inactive" as const };
-        if (shown.kind === "QUEUED" && shown.gate.kind !== "CI_RUNNING") {
-          const ci = shown.ciObservation;
-          if (
-            ci?.policyCurrent === true &&
-            !ci.running &&
-            ci.requirePassedCi &&
-            (ci.status === "FAILED" || ci.status === "CANCELLED")
-          )
-            return { ...shown, lane: "Inactive" as const };
-        }
-        return shown;
+        const shown = ciHeldCard(decorated);
+        // Source preparation is named only when nothing else holds the review.
+        return shown.kind === "QUEUED" &&
+          shown.lane === "Queued" &&
+          shown.gate.kind === "NONE" &&
+          shown.jobId !== undefined &&
+          preparationWaits.has(shown.jobId)
+          ? { ...shown, waitReason: QUEUED_WAIT_REASONS.SOURCE_PREPARATION }
+          : shown;
       });
   }
 
@@ -9917,23 +10226,9 @@ export class RepositoryWork extends RepositoryLifecycle {
         JOIN review_publication_intents AS intents ON intents.id = sealed.publication_intent_id
         CROSS JOIN review_jobs ON review_jobs.id = sealed.owner_job_id`
       }
-      JOIN repositories ON repositories.id = review_jobs.repository_id
-      JOIN ci_snapshots AS latest_ci ON latest_ci.rowid = (
-        SELECT MAX(current.rowid) FROM ci_snapshots AS current
-        WHERE current.repository_id = review_jobs.repository_id
-          AND current.pull_request_number = review_jobs.pull_request_number
-          AND (repositories.review_config_id IS NULL OR current.review_config_id IS NULL OR current.review_config_id = repositories.review_config_id)
-          AND (repositories.policy_digest IS NULL OR current.policy_digest IS NULL OR current.policy_digest = repositories.policy_digest)
-
-      )
+      ${CLAIM_LATEST_CI_JOIN_SQL}
       WHERE review_jobs.state = 'QUEUED'
-        AND NOT EXISTS (SELECT 1 FROM active_local_unknown_result_holds_v1 hold
-          WHERE hold.repository_id=review_jobs.repository_id AND hold.pull_request_number=review_jobs.pull_request_number
-            AND lower(hold.head_sha)=lower(review_jobs.head_sha))
-        AND NOT EXISTS (SELECT 1 FROM environment_requeue_items pending
-          JOIN review_jobs original ON original.id=pending.job_id
-          WHERE pending.state='checking' AND original.repository_id=review_jobs.repository_id
-            AND original.pull_request_number=review_jobs.pull_request_number)
+        AND ${CLAIM_QUEUE_HOLDS_SQL}
         AND ${
           eligible.length > 0
             ? "1"
@@ -9951,81 +10246,7 @@ export class RepositoryWork extends RepositoryLifecycle {
             AND candidate.state IN ('PENDING','DEFERRED','RELEASED','RESERVED')
             AND candidate.publication_protocol IS NULL AND candidate.post_fenced_at IS NULL
         ))
-        AND (review_jobs.request_authority = 'manual' OR NOT ${checkoutPolicyBlockedHeadSql})
-        AND (review_jobs.retry_not_before IS NULL OR review_jobs.retry_not_before <= ?)
-        AND (repositories.review_config_id IS NULL OR review_jobs.review_config_id = repositories.review_config_id)
-        AND (repositories.policy_digest IS NULL OR review_jobs.policy_digest IS NULL OR review_jobs.policy_digest = repositories.policy_digest)
-        AND lower(latest_ci.head_sha) = lower(review_jobs.head_sha)
-        -- Select the latest compatible observation before checking its authority:
-        -- an unbound observation must not resurrect an older passing snapshot.
-        AND (review_jobs.request_authority = 'manual' OR repositories.require_passed_ci = 0 OR (
-          latest_ci.review_config_id = repositories.review_config_id
-          AND latest_ci.policy_digest = repositories.policy_digest
-        ))
-        AND (review_jobs.request_authority = 'manual' OR latest_ci.running = 0)
-        AND (review_jobs.request_authority = 'manual' OR repositories.require_passed_ci = 0 OR latest_ci.status = 'PASSED')
-        AND (review_jobs.request_authority = 'auto_self' OR NOT EXISTS (
-          SELECT 1 FROM completed_review_snapshots AS completed
-          WHERE completed.repository_id = review_jobs.repository_id
-            AND completed.pull_request_number = review_jobs.pull_request_number
-            AND lower(completed.head_sha) = lower(review_jobs.head_sha)
-            AND completed.status = 'RESOLVED'
-            AND (completed.review_state IN ('APPROVED','CHANGES_REQUESTED')
-              OR (completed.review_state = 'COMMENTED' AND completed.verified_comment_review = 1))
-            AND (
-              completed.request_epoch = review_jobs.request_epoch
-              OR (completed.request_epoch IS NULL
-                AND review_jobs.request_authority = 'manual'
-                AND COALESCE(review_jobs.request_epoch, '') NOT GLOB '1970-01-01T00:00:00.[0-9][0-9][0-9][0-9]*Z'
-                AND lower(completed.head_sha) = lower(review_jobs.head_sha)
-                AND julianday(CASE WHEN review_jobs.request_epoch IS NULL THEN review_jobs.requested_at
-                  ELSE review_jobs.request_epoch END) <= julianday(completed.submitted_at)
-                AND NOT EXISTS (
-                  SELECT 1 FROM review_requests AS newer_request
-                  WHERE newer_request.repository_id = review_jobs.repository_id
-                    AND newer_request.pull_request_number = review_jobs.pull_request_number
-                    AND lower(newer_request.head_sha) = lower(review_jobs.head_sha)
-                    AND (newer_request.request_epoch GLOB '1970-01-01T00:00:00.[0-9][0-9][0-9][0-9]*Z'
-                      OR COALESCE(julianday(newer_request.request_epoch), julianday(newer_request.requested_at), julianday(newer_request.observed_at))
-                        > julianday(completed.submitted_at))
-                ))
-            )
-            AND completed.rowid = (SELECT MAX(current.rowid) FROM completed_review_snapshots AS current
-              WHERE current.repository_id = completed.repository_id AND current.pull_request_number = completed.pull_request_number)
-        ))
-        AND NOT EXISTS (
-          -- A same-head review POST that is fenced or being reconciled keeps
-          -- the publication fence closed, so a successor queued meanwhile (for
-          -- example by a description edit, which bypasses CI admission) could
-          -- only analyze, reserve, and be denied in a one-second defer loop.
-          -- It waits unclaimed until that action settles. The action's own
-          -- owner epoch is not a successor.
-          SELECT 1 FROM action_reservations AS unresolved
-          JOIN review_publication_intents AS unresolved_intents
-            ON unresolved_intents.id = unresolved.publication_intent_id
-          WHERE unresolved.repository_id = review_jobs.repository_id
-            AND unresolved.pull_request_number = review_jobs.pull_request_number
-            AND lower(unresolved.head_sha) = lower(review_jobs.head_sha)
-            AND unresolved.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING')
-            AND unresolved_intents.channel = 'review'
-            AND NOT (unresolved.owner_job_id IS review_jobs.id
-              AND unresolved.owner_job_epoch IS review_jobs.evidence_epoch)
-        )
-        AND (review_jobs.request_authority = 'manual' OR (
-          NOT EXISTS (
-            SELECT 1 FROM review_requests AS active_request
-            WHERE active_request.repository_id = review_jobs.repository_id
-              AND active_request.pull_request_number = review_jobs.pull_request_number
-              AND active_request.cleared_at IS NULL
-          )
-          OR EXISTS (
-            SELECT 1 FROM review_requests AS active_request
-            WHERE active_request.repository_id = review_jobs.repository_id
-              AND active_request.pull_request_number = review_jobs.pull_request_number
-              AND active_request.cleared_at IS NULL
-              AND lower(active_request.head_sha) = lower(review_jobs.head_sha)
-          )
-        ))
+        AND ${CLAIM_AUTHORITY_SQL}
       ORDER BY review_jobs.priority DESC, review_jobs.requested_at,
         review_jobs.rowid, review_jobs.id LIMIT ? OFFSET ?`);
       // Materialize a bounded page before checking seals. An open SQLite
