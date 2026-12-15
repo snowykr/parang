@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { canonicalizeJson, sha256Hex } from "../src/contracts/canonical.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
+import { createControlReviewReader } from "../src/storage/control-reviews.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import {
@@ -1747,6 +1748,22 @@ for (const observation of ["MATCH", "NOT_OBSERVED"] as const) {
       // The successor waits unclaimed: it cannot analyze or reserve against the
       // fence that the unresolved historical POST keeps closed.
       expect(repositories.claimNextReviewJob()).toBeNull();
+      // Even a fresh failure cannot imply that passing CI would suffice.
+      database.sqlite.exec("SAVEPOINT failed_ci");
+      database.sqlite.query("UPDATE repositories SET require_passed_ci = 1 WHERE id = ?").run(repository.id);
+      repositories.recordCiSnapshot(repository.id, 7, headSha, "FAILED", undefined, false, undefined, {
+        reviewConfigId,
+        policyDigest,
+        displayCiObservedAt: new Date().toISOString(),
+      });
+      const read = repositories.captureDashboardHeadRead(repository.id, 7);
+      expect(repositories.commitDashboardHeadRead(repository.id, 7, read, headSha)).toBeTrue();
+      const job = createControlReviewReader(database).get(owner.jobId);
+      expect(job?.state).toBe("QUEUED");
+      expect(job).not.toHaveProperty("waitReason");
+      const card = repositories.dashboardStatus().cards.find((row) => row.jobId === owner.jobId);
+      if (card) expect(card).not.toHaveProperty("waitReason");
+      database.sqlite.exec("ROLLBACK TO failed_ci; RELEASE failed_ci");
       let work = repositories.claimPublicationReconciliationWork(1)[0];
       if (!work) throw new Error("expected historical publication reconciliation");
       if (observation === "NOT_OBSERVED") {
