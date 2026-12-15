@@ -6623,8 +6623,9 @@ export class RepositoryWork extends RepositoryLifecycle {
         shown.publicationState !== undefined
       )
         return { ...shown, lane: "Inactive" as const };
+      const { retryNotBefore: _elapsed, ...current } = shown;
       return {
-        ...shown,
+        ...current,
         lane: "Inactive" as const,
         gate: { kind: "CI_FAILED", tag: "CI FAILED", copy: QUEUED_WAIT_REASONS.CI_FAILED },
         tag: "CI FAILED",
@@ -6673,14 +6674,19 @@ export class RepositoryWork extends RepositoryLifecycle {
         if (!includeMergeability) return decorated;
         const shown = ciHeldCard(decorated);
         // Source preparation is named only when nothing else holds the review.
-        return shown.kind === "QUEUED" &&
-          shown.lane === "Queued" &&
-          // The shared claim predicate already excludes unelapsed retry deadlines.
-          (shown.gate.kind === "NONE" || shown.gate.kind === "RETRYING" || shown.gate.kind === "RATE_LIMITED") &&
-          shown.jobId !== undefined &&
-          preparationWaits.has(shown.jobId)
-          ? { ...shown, waitReason: QUEUED_WAIT_REASONS.SOURCE_PREPARATION }
-          : shown;
+        if (shown.kind !== "QUEUED" || shown.lane !== "Queued" || !shown.jobId || !preparationWaits.has(shown.jobId))
+          return shown;
+        // The claim query checked the latest compatible CI and the retry deadline.
+        // A later observation for a superseded policy is not a current running gate.
+        if (shown.gate.kind === "CI_RUNNING" && shown.ciObservation?.policyCurrent !== false) return shown;
+        const { retryNotBefore: _elapsed, ...current } = shown;
+        return {
+          ...current,
+          tag: "QUEUED" as const,
+          gate: { kind: "NONE" as const, tag: "QUEUED" as const, copy: "Queued for review." as const },
+          copy: "Queued for review." as const,
+          waitReason: QUEUED_WAIT_REASONS.SOURCE_PREPARATION,
+        };
       });
   }
 
