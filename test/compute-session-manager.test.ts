@@ -107,6 +107,7 @@ const environments: ComputeEnvironment = {
   running: 0,
   reserved: 0,
   unresolved: 0,
+  hasHeldWorktrees: false,
   status: "offline",
   lastContact: null,
   diagnostic: null,

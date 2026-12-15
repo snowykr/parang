@@ -124,8 +124,11 @@ test("capacity disclosure belongs to the worker header and survives refresh", as
   await app.click("[data-tab=repositories]");
   const card = app.document.querySelector<HTMLElement>('[data-worker-id="wsl"]')!;
   const trigger = card.querySelector<HTMLElement>(".worker-head .capacity-trigger")!;
-  const details = trigger.closest("details")!;
-  details.setAttribute("open", "");
+  const breakdown = card.querySelector<HTMLElement>(".capacity-breakdown")!;
+  expect(breakdown.parentElement).toBe(card);
+  expect(trigger.getAttribute("aria-controls")).toBe(breakdown.id);
+  expect(breakdown.hidden).toBeTrue();
+  trigger.click();
   trigger.focus();
   const worker = app.preview.state.environments.find((entry) => entry.id === "wsl")!;
   Object.assign(worker, { running: 3, reserved: 2, unresolved: 1 });
@@ -134,9 +137,10 @@ test("capacity disclosure belongs to the worker header and survives refresh", as
   expect(liveCard).toBe(card);
   expect(liveCard.querySelector(".worker-head .capacity-trigger")).toBe(trigger);
   expect(liveCard.querySelector(".worker-head .capacity-trigger strong")?.textContent).toBe("6/20");
-  expect(details.hasAttribute("open")).toBeTrue();
+  expect(trigger.getAttribute("aria-expanded")).toBe("true");
+  expect(breakdown.hidden).toBeFalse();
   expect(app.document.activeElement).toBe(trigger);
-  expect(details.querySelector(".capacity-breakdown")?.textContent).toContain("Running: 3");
-  expect(details.querySelector(".capacity-breakdown")?.textContent).toContain("Reserved: 2");
-  expect(details.querySelector(".capacity-breakdown")?.textContent).toContain("Unresolved: 1");
+  expect(breakdown.textContent).toContain("Running: 3");
+  expect(breakdown.textContent).toContain("Reserved: 2");
+  expect(breakdown.textContent).toContain("Unresolved: 1");
 });

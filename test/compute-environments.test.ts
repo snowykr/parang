@@ -4,6 +4,11 @@ import { createHash, generateKeyPairSync } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import {
+  createEnvironmentControls,
+  EnvironmentBusyControlError,
+  executeEnvironmentOperation,
+} from "../src/control/environments.js";
 import { createControlService } from "../src/control/service.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import type { DashboardControl } from "../src/http/dashboard.js";
@@ -1145,6 +1150,177 @@ test("released reservations do not authorize removing or replacing an environmen
     store.remove(remote.id, remote.revision);
     expect(store.get(remote.id)).toBeNull();
   });
+});
+
+function holdWorktree(
+  database: ParangDatabase,
+  environment: { readonly id: string; readonly revision: number },
+  configuration: unknown,
+  custodyId = "custody",
+  claimToken = "claim-custody",
+): void {
+  const at = new Date().toISOString();
+  database.sqlite
+    .query(`INSERT INTO remote_worktree_custody(custody_id,environment_id,configuration_revision,configuration_json,workspace_root,checkout_name,attempt_id,claim_token,descriptor_digest,marker_digest,state,created_at,updated_at)
+    VALUES (?,?,?,?,'/private/work','private-checkout',?,?,?,?,'HELD',?,?)`)
+    .run(
+      custodyId,
+      environment.id,
+      environment.revision,
+      JSON.stringify(configuration),
+      `attempt-${custodyId}`,
+      claimToken,
+      "d".repeat(64),
+      "a".repeat(64),
+      at,
+      at,
+    );
+}
+const used = (row: { running: number; reserved: number; unresolved: number }) =>
+  row.running + row.reserved + row.unresolved;
+
+test("held worktrees are reported separately from used slots and both independently block SSH removal", () => {
+  withStore((store, database) => {
+    const remote = readyRemote(store, 2);
+    expect(store.get(remote.id)).toMatchObject({ hasHeldWorktrees: false, running: 0, reserved: 0, unresolved: 0 });
+    expect(store.get("local")?.hasHeldWorktrees).toBe(false);
+
+    // Reservation only: Used counts the slot, no worktree is held.
+    const claim = liveClaim(database, 1);
+    expect(store.reserve({ ...claim, environmentId: remote.id, configurationRevision: remote.revision })).toBeTrue();
+    expect(store.get(remote.id)).toMatchObject({ hasHeldWorktrees: false, reserved: 1 });
+    expect(() => store.remove(remote.id, remote.revision)).toThrow(ComputeEnvironmentBusyError);
+
+    // Overlap: the same claim also holds a worktree. The slot is not double-counted.
+    holdWorktree(database, remote, store.listReservations(remote.id)[0]!.configuration, "custody", claim.claimToken);
+    expect(used(store.get(remote.id)!)).toBe(1);
+    expect(store.get(remote.id)?.hasHeldWorktrees).toBe(true);
+
+    // Occupied -> idle, but the worktree is still held.
+    expect(store.releaseReservation(claim.claimToken, "not_dispatched")).toBeTrue();
+    const idle = store.get(remote.id)!;
+    expect(used(idle)).toBe(0);
+    expect(idle).toMatchObject({ hasHeldWorktrees: true, status: "ready", onlineLanes: 2, availableLanes: 2 });
+    expect(() => store.remove(remote.id, remote.revision)).toThrow(ComputeEnvironmentBusyError);
+    expect(store.get(remote.id)?.revision).toBe(remote.revision);
+
+    database.sqlite.exec("UPDATE remote_worktree_custody SET state='RELEASE_REQUESTED' WHERE custody_id='custody'");
+    expect(store.get(remote.id)?.hasHeldWorktrees).toBe(true);
+    expect(() => store.remove(remote.id, remote.revision)).toThrow(ComputeEnvironmentBusyError);
+
+    database.sqlite.exec("UPDATE remote_worktree_custody SET state='RECLAIMED' WHERE custody_id='custody'");
+    expect(store.get(remote.id)).toMatchObject({ hasHeldWorktrees: false, running: 0, reserved: 0, unresolved: 0 });
+    store.remove(remote.id, remote.revision);
+    expect(store.get(remote.id)).toBeNull();
+  });
+});
+
+test("a held worktree with the current configuration blocks removal without consuming Used capacity", () => {
+  withStore((store, database) => {
+    const remote = readyRemote(store, 3);
+    holdWorktree(database, remote, { connection: remote.connection, pinnedHostKey: remote.pinnedHostKey });
+    const held = store.get(remote.id)!;
+    expect(held).toMatchObject({ hasHeldWorktrees: true, status: "ready", onlineLanes: 3, availableLanes: 3 });
+    expect(used(held)).toBe(0);
+    expect(projectComputeEnvironment(held).hasHeldWorktrees).toBe(true);
+    expect(() => store.remove(remote.id, remote.revision)).toThrow(ComputeEnvironmentBusyError);
+    // Settings edits that keep the endpoint are still allowed and keep the hold visible.
+    const edited = store.update(remote.id, remote.revision, { label: "Renamed" });
+    expect(edited.hasHeldWorktrees).toBe(true);
+    expect(() => store.remove(edited.id, edited.revision)).toThrow(ComputeEnvironmentBusyError);
+    holdWorktree(database, edited, { connection: edited.connection, pinnedHostKey: edited.pinnedHostKey }, "second");
+    database.sqlite.exec("UPDATE remote_worktree_custody SET state='RECLAIMED' WHERE custody_id='custody'");
+    expect(store.get(remote.id)?.hasHeldWorktrees).toBe(true);
+    database.sqlite.exec("UPDATE remote_worktree_custody SET state='RECLAIMED' WHERE custody_id='second'");
+    expect(store.get(remote.id)?.hasHeldWorktrees).toBe(false);
+    store.remove(edited.id, edited.revision);
+    expect(store.get(remote.id)).toBeNull();
+  });
+});
+
+test("an enabled idle SSH worker is removable without first disabling admission", () => {
+  withStore((store) => {
+    const remote = readyRemote(store, 2);
+    expect(store.get(remote.id)).toMatchObject({ enabled: true, hasHeldWorktrees: false, onlineLanes: 2 });
+    expect(used(store.get(remote.id)!)).toBe(0);
+    store.remove(remote.id, remote.revision);
+    expect(store.get(remote.id)).toBeNull();
+  });
+});
+
+test("Local reports held worktrees verbatim but stays non-removable regardless of occupancy", () => {
+  withStore((store, database) => {
+    const local = store.get("local")!;
+    expect(local.hasHeldWorktrees).toBe(false);
+    expect(() => store.remove("local", local.revision)).toThrow(ComputeEnvironmentValidationError);
+    holdWorktree(database, local, { connection: null, pinnedHostKey: null }, "local-custody");
+    expect(store.get("local")?.hasHeldWorktrees).toBe(true);
+    expect(projectComputeEnvironment(store.get("local")!).hasHeldWorktrees).toBe(true);
+    expect(() => store.remove("local", local.revision)).toThrow(ComputeEnvironmentValidationError);
+    database.sqlite.exec("UPDATE remote_worktree_custody SET state='RECLAIMED' WHERE custody_id='local-custody'");
+    expect(store.get("local")?.hasHeldWorktrees).toBe(false);
+    expect(() => store.remove("local", local.revision)).toThrow(ComputeEnvironmentValidationError);
+    expect(store.get("local")?.id).toBe("local");
+  });
+});
+
+test("list, show and mutation responses carry held worktrees without custody details; busy is not a stale conflict", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const store = new ComputeEnvironmentStore(database);
+    const controls = createEnvironmentControls(store);
+    const remote = readyRemote(store, 2);
+    const claim = liveClaim(database, 1);
+    expect(store.reserve({ ...claim, environmentId: remote.id, configurationRevision: remote.revision })).toBeTrue();
+    const listed = (await executeEnvironmentOperation(controls, "env.list", {})) as {
+      environments: Array<Record<string, unknown>>;
+    };
+    expect(listed.environments.find((row) => row.id === remote.id)).toMatchObject({
+      hasHeldWorktrees: false,
+      reserved: 1,
+    });
+    expect(listed.environments.find((row) => row.id === "local")).toMatchObject({ hasHeldWorktrees: false });
+    const target = { id: remote.id, expectedRevision: remote.revision };
+    await expect(executeEnvironmentOperation(controls, "env.remove", target)).rejects.toBeInstanceOf(
+      EnvironmentBusyControlError,
+    );
+    const stale = await executeEnvironmentOperation(controls, "env.remove", {
+      ...target,
+      expectedRevision: remote.revision + 1,
+    }).catch((error: unknown) => error);
+    expect(stale).toMatchObject({ code: "CONFLICT" });
+    expect(stale).not.toBeInstanceOf(EnvironmentBusyControlError);
+
+    holdWorktree(database, remote, store.listReservations(remote.id)[0]!.configuration, "custody", claim.claimToken);
+    expect(store.releaseReservation(claim.claimToken, "not_dispatched")).toBeTrue();
+    const shown = await executeEnvironmentOperation(controls, "env.show", { id: remote.id });
+    expect(shown).toMatchObject({ hasHeldWorktrees: true, running: 0, reserved: 0, unresolved: 0 });
+    expect(JSON.stringify(shown)).not.toContain("/private/work");
+    expect(JSON.stringify(shown)).not.toContain("private-checkout");
+    expect(JSON.stringify(shown)).not.toContain(claim.claimToken);
+    await expect(executeEnvironmentOperation(controls, "env.remove", target)).rejects.toBeInstanceOf(
+      EnvironmentBusyControlError,
+    );
+    const updated = (await executeEnvironmentOperation(controls, "env.update", {
+      ...target,
+      patch: { label: "Held" },
+    })) as { environment: Record<string, unknown> };
+    expect(updated.environment).toMatchObject({ label: "Held", hasHeldWorktrees: true });
+    expect(JSON.stringify(updated)).not.toContain("/private/work");
+
+    database.sqlite.exec("UPDATE remote_worktree_custody SET state='RECLAIMED' WHERE custody_id='custody'");
+    expect(await executeEnvironmentOperation(controls, "env.show", { id: remote.id })).toMatchObject({
+      hasHeldWorktrees: false,
+    });
+    expect(
+      await executeEnvironmentOperation(controls, "env.remove", {
+        id: remote.id,
+        expectedRevision: remote.revision + 1,
+      }),
+    ).toEqual({ status: "removed" });
+  } finally {
+    database.close();
+  }
 });
 
 test("controller rejection receipt is immutable nonpublishing authority after the live claim ends", async () => {
