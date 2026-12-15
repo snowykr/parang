@@ -17,14 +17,15 @@ import {
   expiredWithoutAnalysisResult,
   reviewAgentResultDigest,
 } from "../runtime/review-agent-protocol.js";
+import { publicCheckoutPolicyBlockedJobSql, publicCheckoutPolicyBlockedRunSql } from "./checkout-policy-projection.js";
 import { ComputeEnvironmentStore, undispatchedRemoteReservationSql } from "./compute-environments.js";
-import { publicCheckoutPolicyBlockedJobSql, publicCheckoutPolicyBlockedRunSql } from "./control-reviews.js";
 import {
   discardDashboardHeadFence,
   readDashboardHeadFence,
   revokeDashboardConfirmation,
   writeDashboardHeadFence,
 } from "./dashboard-head-fence.js";
+import type { ParangDatabase } from "./database.js";
 import {
   DEFAULT_LEASE_MS,
   leaseExpiry,
@@ -100,6 +101,9 @@ import {
   makeAutoSelfReviewEpoch,
   makeDescriptionSnapshotKey,
   parseFailedCheckNames,
+  QUEUED_WAIT_REASONS,
+  type QueuedWaitReason,
+  queuedCiHold,
   REVIEW_ANALYSIS_RETRY_CODES,
   REVIEW_DEADLINE_MAX_ATTEMPTS,
   RepositoryPausedError,
@@ -251,6 +255,123 @@ function mergeabilityDisplayCurrent(
   if (display.observed_at === null) return false;
   if (display.expires_at === null) return displayEvidenceFresh(display.observed_at, at);
   return at >= Date.parse(display.observed_at) && at < Date.parse(display.expires_at);
+}
+
+/** The repository, request and job columns a waiting mergeability authority digests. */
+type MergeabilityRepositoryIdentity = {
+  provider: string;
+  github_host: string | null;
+  review_config_id: string | null;
+  policy_digest: string | null;
+  require_passed_ci: number;
+  required_ci_checks: string;
+  ci_source: string;
+};
+type MergeabilityRequestIdentity = {
+  head_sha: string;
+  request_epoch: string | null;
+  requested_at: string | null;
+  request_authority: "assignment" | "auto_self";
+  auto_self_review_user_id: string | null;
+  auto_self_review_host: string | null;
+  cleared_at: string | null;
+};
+type MergeabilityJobIdentity = {
+  id: string;
+  head_sha: string;
+  base_sha: string;
+  review_config_id: string;
+  policy_digest: string | null;
+  request_authority: "assignment" | "auto_self" | "manual";
+  request_epoch: string | null;
+  evidence_epoch: string | null;
+  observed_description_digest: string | null;
+  projection_digest: string | null;
+  state: string;
+  completion_code: string | null;
+};
+
+/** The display authority of one waiting head: its repository policy, request and job identity. */
+function waitingMergeabilityAuthorityDigest(
+  repositoryId: string,
+  pullRequestNumber: number,
+  headSha: string,
+  repository: MergeabilityRepositoryIdentity,
+  request: MergeabilityRequestIdentity | null,
+  job: MergeabilityJobIdentity | null,
+): string {
+  return sha256Hex(
+    canonicalizeJson({
+      version: 1,
+      purpose: "waiting_mergeability_display",
+      repositoryId,
+      pullRequestNumber,
+      headSha: headSha.toLowerCase(),
+      repository: {
+        provider: repository.provider,
+        githubHost: repository.github_host,
+        reviewConfigId: repository.review_config_id,
+        policyDigest: repository.policy_digest,
+        requirePassedCi: repository.require_passed_ci,
+        requiredCiChecks: repository.required_ci_checks,
+        ciSource: repository.ci_source,
+      },
+      request:
+        request === null
+          ? null
+          : {
+              headSha: request.head_sha.toLowerCase(),
+              requestEpoch: request.request_epoch,
+              requestedAt: request.requested_at,
+              requestAuthority: request.request_authority,
+              autoSelfReviewUserId: request.auto_self_review_user_id,
+              autoSelfReviewHost: request.auto_self_review_host,
+              cleared: request.cleared_at !== null,
+            },
+      job:
+        job === null
+          ? null
+          : {
+              id: job.id,
+              headSha: job.head_sha.toLowerCase(),
+              baseSha: job.base_sha.toLowerCase(),
+              reviewConfigId: job.review_config_id,
+              policyDigest: job.policy_digest,
+              requestAuthority: job.request_authority,
+              requestEpoch: job.request_epoch,
+              evidenceEpoch: job.evidence_epoch,
+              observedDescriptionDigest: job.observed_description_digest,
+              projectionDigest: job.projection_digest,
+              state: job.state,
+              completionCode: job.completion_code,
+            },
+    }),
+  );
+}
+
+/** Whether a display row was committed for exactly this authority, head and (when known) base. */
+function mergeabilityDisplayMatches(
+  display: Pick<MergeabilityDisplayRow, "authority_digest" | "head_sha" | "base_sha">,
+  authority: Pick<WaitingMergeabilityAuthority, "authorityDigest" | "headSha" | "baseSha">,
+): boolean {
+  return (
+    display.authority_digest === authority.authorityDigest &&
+    display.head_sha === authority.headSha &&
+    (authority.baseSha === null || display.base_sha === null || display.base_sha === authority.baseSha)
+  );
+}
+
+/** Whether a matching display row shows a conflict at `at`: the Overview's CONFLICTING card. */
+function mergeabilityDisplayConflictCurrent(
+  display: Pick<MergeabilityDisplayRow, "mergeability" | "observed_at" | "expires_at" | "base_sha">,
+  at: number,
+): boolean {
+  return (
+    display.mergeability === "CONFLICTING" &&
+    display.observed_at !== null &&
+    display.base_sha !== null &&
+    mergeabilityDisplayCurrent(display, at)
+  );
 }
 
 function failedChecksJson(names: readonly string[] | undefined): string | null {
@@ -1099,6 +1220,527 @@ const checkoutPolicyBlockedHeadSql = `EXISTS (
     AND (review_jobs.policy_digest IS NULL OR blocked.policy_digest = review_jobs.policy_digest)
     AND blocked.checkout_policy_digest = '${CHECKOUT_POLICY_DIGEST}'
 )`;
+
+const RECLAIMABLE_UNDISPATCHED_SQL = `WHERE state='RESERVED' AND descriptor_digest IS NULL
+      AND NOT EXISTS (SELECT 1 FROM environment_requeue_items pending WHERE pending.claim_token=compute_environment_reservations.claim_token AND pending.state='checking')
+      AND NOT EXISTS (SELECT 1 FROM review_jobs j
+        WHERE j.id=compute_environment_reservations.job_id
+          AND j.claim_token=compute_environment_reservations.claim_token AND j.state='RUNNING'
+          AND (compute_environment_reservations.environment_id<>'local' OR j.lease_expires_at>?))`;
+
+// Claim-candidate eligibility shared by the scheduler and read-only wait reasons.
+// They correlate with `review_jobs`, `repositories` and the selected `latest_ci`.
+// Resolve latest CI once per queued job; see claimNextReviewJob.
+const CLAIM_LATEST_CI_JOIN_SQL = `JOIN repositories ON repositories.id = review_jobs.repository_id
+      JOIN ci_snapshots AS latest_ci ON latest_ci.rowid = (
+        SELECT MAX(current.rowid) FROM ci_snapshots AS current
+        WHERE current.repository_id = review_jobs.repository_id
+          AND current.pull_request_number = review_jobs.pull_request_number
+          AND (repositories.review_config_id IS NULL OR current.review_config_id IS NULL OR current.review_config_id = repositories.review_config_id)
+          AND (repositories.policy_digest IS NULL OR current.policy_digest IS NULL OR current.policy_digest = repositories.policy_digest)
+      )`;
+// Holds that keep a queued head out of every claim while they last.
+const CLAIM_QUEUE_HOLDS_SQL = `NOT EXISTS (SELECT 1 FROM active_local_unknown_result_holds_v1 hold
+          WHERE hold.repository_id=review_jobs.repository_id AND hold.pull_request_number=review_jobs.pull_request_number
+            AND lower(hold.head_sha)=lower(review_jobs.head_sha))
+        AND NOT EXISTS (SELECT 1 FROM environment_requeue_items pending
+          JOIN review_jobs original ON original.id=pending.job_id
+          WHERE pending.state='checking' AND original.repository_id=review_jobs.repository_id
+            AND original.pull_request_number=review_jobs.pull_request_number)`;
+// Legacy rows with no usable description are cancelled before candidate selection.
+const INVALID_CLAIM_DESCRIPTION_SQL = `(observed_description_digest IS NULL
+  OR length(observed_description_digest) <> 64
+  OR observed_description_digest GLOB '*[^0-9a-f]*'
+  OR projection_digest IS NULL
+  OR length(projection_digest) <> 64
+  OR projection_digest GLOB '*[^0-9a-f]*')`;
+/**
+ * Operator stop/release events and durable cancellation records, newest per
+ * pull request. A stop holds only the head it stopped (`headSha`); a later
+ * stop or Retry on the same pull request supersedes it. A release remains
+ * an acknowledgment even after the job is rewritten.
+ */
+function readActiveOperatorStops(database: ParangDatabase): readonly ActiveOperatorStop[] {
+  const rows = database.sqlite
+    .query<
+      {
+        stop_token: string;
+        job_id: string;
+        repository_id: string;
+        pull_request_number: number;
+        head_sha: string;
+        reason: (typeof DASHBOARD_STOP_REASONS)[number];
+        observed_at: string | null;
+      },
+      []
+    >(
+      `WITH candidates AS (
+          SELECT CASE WHEN stop.event_type = 'review.operator_stop_released'
+            THEN json_extract(stop.detail_json, '$.stopToken') ELSE stop.id END AS stop_token,
+            json_extract(stop.detail_json, '$.jobId') AS job_id,
+            stop.repository_id,
+            CAST(json_extract(stop.detail_json, '$.pullRequestNumber') AS INTEGER) AS pull_request_number,
+            json_extract(stop.detail_json, '$.headSha') AS head_sha,
+            json_extract(stop.detail_json, '$.reason') AS reason,
+            stop.created_at AS observed_at, 3 AS source_rank, stop.rowid AS sequence
+          FROM audit_log AS stop
+          WHERE stop.event_type IN ('review.operator_stopped', 'review.operator_stop_released')
+            AND stop.repository_id IS NOT NULL AND json_valid(stop.detail_json) = 1
+          UNION ALL
+          SELECT 'run:' || runs.id, runs.job_id, jobs.repository_id,
+            jobs.pull_request_number, jobs.head_sha, runs.outcome_code,
+            runs.finished_at, 2, jobs.rowid
+          FROM review_runs AS runs
+          JOIN review_jobs AS jobs ON jobs.id = runs.job_id
+          WHERE runs.state = 'CANCELLED'
+            AND runs.outcome_code IN ('cancelled_by_dashboard', 'cancelled_by_chat')
+          UNION ALL
+          SELECT 'job:' || jobs.id || ':' || COALESCE(jobs.finished_at, jobs.requested_at),
+            jobs.id, jobs.repository_id, jobs.pull_request_number, jobs.head_sha,
+            jobs.completion_code, jobs.finished_at, 1, jobs.rowid
+          FROM review_jobs AS jobs
+          WHERE jobs.state = 'CANCELLED'
+            AND jobs.completion_code IN ('cancelled_by_dashboard', 'cancelled_by_chat')
+        ), released AS (
+          SELECT json_extract(detail_json, '$.stopToken') AS stop_token
+          FROM audit_log
+          WHERE event_type = 'review.operator_stop_released' AND json_valid(detail_json) = 1
+        ), ranked AS (
+          SELECT candidates.*,
+            ROW_NUMBER() OVER (
+              PARTITION BY repository_id, pull_request_number
+              ORDER BY observed_at DESC, (source_rank = 3) DESC, sequence DESC, source_rank DESC
+            ) AS rank
+          FROM candidates
+          WHERE reason IN ('cancelled_by_dashboard', 'cancelled_by_chat')
+            AND pull_request_number > 0
+        ), active AS (
+          SELECT ranked.*
+          FROM ranked
+          WHERE ranked.rank = 1
+            AND NOT EXISTS (
+              SELECT 1 FROM released
+              WHERE released.stop_token = ranked.stop_token
+            )
+        )
+        SELECT stop_token, job_id, repository_id, pull_request_number, head_sha, reason, observed_at
+        FROM active`,
+    )
+    .all();
+  return rows
+    .filter(
+      (row) =>
+        typeof row.job_id === "string" &&
+        row.job_id.length > 0 &&
+        typeof row.head_sha === "string" &&
+        /^[0-9a-f]{40}$/i.test(row.head_sha),
+    )
+    .map((row) => ({
+      stopToken: row.stop_token,
+      jobId: row.job_id,
+      repositoryId: row.repository_id,
+      pullRequestNumber: row.pull_request_number,
+      headSha: row.head_sha,
+      reason: row.reason,
+      observedAt: row.observed_at,
+    }));
+}
+
+const NO_PRIOR_PUBLICATION_SQL = `NOT EXISTS (
+          -- A same-head review POST that is fenced or being reconciled keeps
+          -- the publication fence closed, so a successor queued meanwhile (for
+          -- example by a description edit, which bypasses CI admission) could
+          -- only analyze, reserve, and be denied in a one-second defer loop.
+          -- It waits unclaimed until that action settles. The action's own
+          -- owner epoch is not a successor.
+          SELECT 1 FROM action_reservations AS unresolved
+          JOIN review_publication_intents AS unresolved_intents
+            ON unresolved_intents.id = unresolved.publication_intent_id
+          WHERE unresolved.repository_id = review_jobs.repository_id
+            AND unresolved.pull_request_number = review_jobs.pull_request_number
+            AND lower(unresolved.head_sha) = lower(review_jobs.head_sha)
+            AND unresolved.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING')
+            AND unresolved_intents.channel = 'review'
+            AND NOT (unresolved.owner_job_id IS review_jobs.id
+              AND unresolved.owner_job_epoch IS review_jobs.evidence_epoch)
+        )`;
+// A late writer can queue a replacement before claim recovery cancels it.
+function waitReasonCandidates(
+  database: ParangDatabase,
+  ids: readonly string[],
+  activeStops?: readonly ActiveOperatorStop[],
+): ReadonlySet<string> {
+  if (ids.length === 0 || new ComputeEnvironmentStore(database).admissionHold().held) return new Set();
+  const key = (repo: string, pr: number, head: string) => JSON.stringify([repo, pr, head.toLowerCase()]);
+  const stopped = new Set(
+    (activeStops ?? readActiveOperatorStops(database)).map((stop) =>
+      key(stop.repositoryId, stop.pullRequestNumber, stop.headSha),
+    ),
+  );
+  const rows = database.sqlite
+    .query<{ id: string; repository_id: string; pull_request_number: number; head_sha: string }, [string]>(
+      `SELECT id, repository_id, pull_request_number, head_sha FROM review_jobs
+     WHERE id IN (SELECT value FROM json_each(?)) AND state='QUEUED'
+       AND ${CLAIM_QUEUE_HOLDS_SQL} AND ${NO_PRIOR_PUBLICATION_SQL}`,
+    )
+    .all(JSON.stringify(ids));
+  return new Set(
+    rows
+      .filter((row) => !stopped.has(key(row.repository_id, row.pull_request_number, row.head_sha)))
+      .map((row) => row.id),
+  );
+}
+
+// Current authority for a fresh claim. Its one parameter is the claim time.
+const CLAIM_AUTHORITY_SQL = `(review_jobs.request_authority = 'manual' OR NOT ${checkoutPolicyBlockedHeadSql})
+        AND (review_jobs.retry_not_before IS NULL OR review_jobs.retry_not_before <= ?)
+        AND (repositories.review_config_id IS NULL OR review_jobs.review_config_id = repositories.review_config_id)
+        AND (repositories.policy_digest IS NULL OR review_jobs.policy_digest IS NULL OR review_jobs.policy_digest = repositories.policy_digest)
+        AND lower(latest_ci.head_sha) = lower(review_jobs.head_sha)
+        -- Select the latest compatible observation before checking its authority:
+        -- an unbound observation must not resurrect an older passing snapshot.
+        AND (review_jobs.request_authority = 'manual' OR repositories.require_passed_ci = 0 OR (
+          latest_ci.review_config_id = repositories.review_config_id
+          AND latest_ci.policy_digest = repositories.policy_digest
+        ))
+        AND (review_jobs.request_authority = 'manual' OR latest_ci.running = 0)
+        AND (review_jobs.request_authority = 'manual' OR repositories.require_passed_ci = 0 OR latest_ci.status = 'PASSED')
+        AND (review_jobs.request_authority = 'auto_self' OR NOT EXISTS (
+          SELECT 1 FROM completed_review_snapshots AS completed
+          WHERE completed.repository_id = review_jobs.repository_id
+            AND completed.pull_request_number = review_jobs.pull_request_number
+            AND lower(completed.head_sha) = lower(review_jobs.head_sha)
+            AND completed.status = 'RESOLVED'
+            AND (completed.review_state IN ('APPROVED','CHANGES_REQUESTED')
+              OR (completed.review_state = 'COMMENTED' AND completed.verified_comment_review = 1))
+            AND (
+              completed.request_epoch = review_jobs.request_epoch
+              OR (completed.request_epoch IS NULL
+                AND review_jobs.request_authority = 'manual'
+                AND COALESCE(review_jobs.request_epoch, '') NOT GLOB '1970-01-01T00:00:00.[0-9][0-9][0-9][0-9]*Z'
+                AND lower(completed.head_sha) = lower(review_jobs.head_sha)
+                AND julianday(CASE WHEN review_jobs.request_epoch IS NULL THEN review_jobs.requested_at
+                  ELSE review_jobs.request_epoch END) <= julianday(completed.submitted_at)
+                AND NOT EXISTS (
+                  SELECT 1 FROM review_requests AS newer_request
+                  WHERE newer_request.repository_id = review_jobs.repository_id
+                    AND newer_request.pull_request_number = review_jobs.pull_request_number
+                    AND lower(newer_request.head_sha) = lower(review_jobs.head_sha)
+                    AND (newer_request.request_epoch GLOB '1970-01-01T00:00:00.[0-9][0-9][0-9][0-9]*Z'
+                      OR COALESCE(julianday(newer_request.request_epoch), julianday(newer_request.requested_at), julianday(newer_request.observed_at))
+                        > julianday(completed.submitted_at))
+                ))
+            )
+            AND completed.rowid = (SELECT MAX(current.rowid) FROM completed_review_snapshots AS current
+              WHERE current.repository_id = completed.repository_id AND current.pull_request_number = completed.pull_request_number)
+        ))
+        AND ${NO_PRIOR_PUBLICATION_SQL}
+        AND (review_jobs.request_authority = 'manual' OR (
+          NOT EXISTS (
+            SELECT 1 FROM review_requests AS active_request
+            WHERE active_request.repository_id = review_jobs.repository_id
+              AND active_request.pull_request_number = review_jobs.pull_request_number
+              AND active_request.cleared_at IS NULL
+          )
+          OR EXISTS (
+            SELECT 1 FROM review_requests AS active_request
+            WHERE active_request.repository_id = review_jobs.repository_id
+              AND active_request.pull_request_number = review_jobs.pull_request_number
+              AND active_request.cleared_at IS NULL
+              AND lower(active_request.head_sha) = lower(review_jobs.head_sha)
+          )
+        ))`;
+
+/** A queued job named by a wait reason; its repository selects the preparation bound. */
+export interface QueuedWaitSubject {
+  readonly id: string;
+  readonly repositoryId: string;
+}
+
+/** Whether a CI observation's display evidence is still current; a CI read always stamps it. */
+function ciDisplayEvidenceCurrent(
+  ci: { readonly display_ci_observed_at: string | null; readonly display_ci_lifetime_ms: number | null },
+  at: number,
+): boolean {
+  return (
+    ci.display_ci_observed_at !== null &&
+    displayEvidenceFresh(ci.display_ci_observed_at, at, ci.display_ci_lifetime_ms ?? undefined)
+  );
+}
+
+/**
+ * Queued jobs that would be claim candidates but for the remote source-preparation bound on
+ * every eligible environment. Read-only: it shares the claim's candidate predicates and compute
+ * projections, and never claims, reserves or releases anything. A fixed number of reads,
+ * whatever the number of subjects; any other or unknown obstacle names no reason.
+ */
+export function queuedSourcePreparationWaits(
+  database: ParangDatabase,
+  subjects: readonly QueuedWaitSubject[],
+  at: string = now(),
+): ReadonlySet<string> {
+  if (subjects.length === 0) return new Set();
+  const environments = new ComputeEnvironmentStore(database);
+  if (environments.admissionHold().held) return new Set();
+  // Claim first frees undispatched reservations. Until then the capacity
+  // snapshot may understate available lanes; don't assert an exclusive cause.
+  if (
+    database.sqlite
+      .query(`SELECT 1 FROM compute_environment_reservations ${RECLAIMABLE_UNDISPATCHED_SQL} LIMIT 1`)
+      .get(at)
+  )
+    return new Set();
+  const eligible = environments.listEligible(at);
+  // Nothing has a free lane: the wait is for capacity, not for preparation.
+  if (eligible.length === 0) return new Set();
+  const preparations = environments.remotePreparations();
+  const blocked = subjects.filter((subject) =>
+    eligible.every((environment) => !preparations.hasRoom(environment.id, subject.repositoryId)),
+  );
+  if (blocked.length === 0) return new Set();
+  return new Set(
+    database.sqlite
+      .query<{ id: string }, [string, string]>(
+        `SELECT review_jobs.id FROM review_jobs
+        ${CLAIM_LATEST_CI_JOIN_SQL}
+        WHERE review_jobs.id IN (SELECT value FROM json_each(?))
+          AND review_jobs.state = 'QUEUED'
+          AND repositories.managed = 1
+          AND NOT ${INVALID_CLAIM_DESCRIPTION_SQL}
+          -- Publication-owned, sealed-recovery and no-start retry lineages have
+          -- claim checks of their own; never attribute their wait to preparation.
+          AND COALESCE(review_jobs.completion_code, '') NOT IN ('remote_not_started','remote_drained_without_result')
+          AND NOT EXISTS (SELECT 1 FROM action_reservations AS owned
+            WHERE owned.owner_job_id = review_jobs.id AND owned.owner_job_epoch IS review_jobs.evidence_epoch)
+          AND NOT EXISTS (SELECT 1 FROM review_runs AS recovered
+            WHERE recovered.job_id = review_jobs.id AND recovered.evidence_epoch IS review_jobs.evidence_epoch
+              AND recovered.outcome_code = 'sealed_result_recovery')
+          AND ${CLAIM_QUEUE_HOLDS_SQL}
+          AND ${CLAIM_AUTHORITY_SQL}`,
+      )
+      .all(JSON.stringify(blocked.map((subject) => subject.id)), at)
+      .map((row) => row.id),
+  );
+}
+
+/**
+ * The Overview card's wait reason for each queued job, for CLI rows. A current conflict on
+ * the confirmed head is the card's own state and names no wait reason; otherwise settled
+ * failed required CI on the confirmed current head comes first, then the source-preparation
+ * bound. Three queries plus one compute projection for any number of jobs; never writes.
+ */
+export function readQueuedJobWaitReasons(
+  database: ParangDatabase,
+  candidates: readonly QueuedWaitSubject[],
+  at: number = Date.now(),
+): ReadonlyMap<string, QueuedWaitReason> {
+  const reasons = new Map<string, QueuedWaitReason>();
+  const eligible = waitReasonCandidates(
+    database,
+    candidates.map((row) => row.id),
+  );
+  const subjects = candidates.filter((row) => eligible.has(row.id));
+  if (subjects.length === 0) return reasons;
+  const sameHead = (left: string, right: string) => left.toLowerCase() === right.toLowerCase();
+  const commitId = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
+  // The Overview's CONFLICTING card, per job: a confirmed, fenced, unrevoked current head,
+  // and a display committed for exactly this job's authority and still current at `at`.
+  const conflicting = new Set(
+    database.sqlite
+      .query<
+        MergeabilityJobIdentity & {
+          repository_id: string;
+          pull_request_number: number;
+          repository_provider: string;
+          repository_github_host: string | null;
+          repository_review_config_id: string | null;
+          repository_policy_digest: string | null;
+          repository_require_passed_ci: number;
+          repository_required_ci_checks: string;
+          repository_ci_source: string;
+          request_head_sha: string | null;
+          request_request_epoch: string | null;
+          request_requested_at: string | null;
+          request_request_authority: "assignment" | "auto_self" | null;
+          request_auto_self_review_user_id: string | null;
+          request_auto_self_review_host: string | null;
+          request_cleared_at: string | null;
+          display_authority_digest: string | null;
+          display_head_sha: string | null;
+          display_base_sha: string | null;
+          display_mergeability: "CONFLICTING" | null;
+          display_observed_at: string | null;
+          display_expires_at: string | null;
+          confirmed_head_sha: string;
+          confirmation_id: string;
+          fence_nonce: string;
+        },
+        [string]
+      >(
+        `SELECT jobs.id, jobs.repository_id, jobs.pull_request_number, jobs.head_sha, jobs.base_sha,
+          jobs.review_config_id, jobs.policy_digest, jobs.request_authority, jobs.request_epoch,
+          jobs.evidence_epoch, jobs.observed_description_digest, jobs.projection_digest, jobs.state,
+          jobs.completion_code,
+          repositories.provider AS repository_provider, repositories.github_host AS repository_github_host,
+          repositories.review_config_id AS repository_review_config_id,
+          repositories.policy_digest AS repository_policy_digest,
+          repositories.require_passed_ci AS repository_require_passed_ci,
+          repositories.required_ci_checks AS repository_required_ci_checks,
+          repositories.ci_source AS repository_ci_source,
+          requests.head_sha AS request_head_sha, requests.request_epoch AS request_request_epoch,
+          requests.requested_at AS request_requested_at,
+          requests.request_authority AS request_request_authority,
+          requests.auto_self_review_user_id AS request_auto_self_review_user_id,
+          requests.auto_self_review_host AS request_auto_self_review_host,
+          requests.cleared_at AS request_cleared_at,
+          display.authority_digest AS display_authority_digest, display.head_sha AS display_head_sha,
+          display.base_sha AS display_base_sha, display.mergeability AS display_mergeability,
+          display.observed_at AS display_observed_at, display.expires_at AS display_expires_at,
+          heads.head_sha AS confirmed_head_sha, heads.confirmation_id, heads.fence_nonce
+        FROM review_jobs AS jobs
+        JOIN repositories ON repositories.id = jobs.repository_id
+        LEFT JOIN review_requests AS requests ON requests.repository_id = jobs.repository_id
+          AND requests.pull_request_number = jobs.pull_request_number
+        JOIN pull_request_mergeability_display_v1 AS display ON display.repository_id = jobs.repository_id
+          AND display.pull_request_number = jobs.pull_request_number AND display.mergeability = 'CONFLICTING'
+        JOIN dashboard_current_heads AS heads ON heads.repository_id = jobs.repository_id
+          AND heads.pull_request_number = jobs.pull_request_number AND heads.head_sha IS NOT NULL
+          AND heads.confirmed_at IS NOT NULL AND heads.fence_nonce IS NOT NULL
+          AND heads.committed_generation = heads.generation AND heads.conflict_revocation IS NULL
+        WHERE jobs.id IN (SELECT value FROM json_each(?)) AND jobs.state = 'QUEUED'`,
+      )
+      .all(JSON.stringify(subjects.map((subject) => subject.id)))
+      .filter((row) => {
+        if (
+          !commitId.test(row.head_sha) ||
+          !commitId.test(row.base_sha) ||
+          !sameHead(row.confirmed_head_sha, row.head_sha) ||
+          readDashboardHeadFence(database, row.repository_id, row.pull_request_number, row.confirmation_id) !==
+            row.fence_nonce
+        )
+          return false;
+        const display = {
+          authority_digest: row.display_authority_digest,
+          head_sha: row.display_head_sha,
+          base_sha: row.display_base_sha,
+          mergeability: row.display_mergeability,
+          observed_at: row.display_observed_at,
+          expires_at: row.display_expires_at,
+        };
+        const authority = {
+          authorityDigest: waitingMergeabilityAuthorityDigest(
+            row.repository_id,
+            row.pull_request_number,
+            row.head_sha,
+            {
+              provider: row.repository_provider,
+              github_host: row.repository_github_host,
+              review_config_id: row.repository_review_config_id,
+              policy_digest: row.repository_policy_digest,
+              require_passed_ci: row.repository_require_passed_ci,
+              required_ci_checks: row.repository_required_ci_checks,
+              ci_source: row.repository_ci_source,
+            },
+            row.request_head_sha === null || row.request_request_authority === null
+              ? null
+              : {
+                  head_sha: row.request_head_sha,
+                  request_epoch: row.request_request_epoch,
+                  requested_at: row.request_requested_at,
+                  request_authority: row.request_request_authority,
+                  auto_self_review_user_id: row.request_auto_self_review_user_id,
+                  auto_self_review_host: row.request_auto_self_review_host,
+                  cleared_at: row.request_cleared_at,
+                },
+            row,
+          ),
+          headSha: row.head_sha.toLowerCase(),
+          baseSha: row.base_sha.toLowerCase(),
+        };
+        return mergeabilityDisplayMatches(display, authority) && mergeabilityDisplayConflictCurrent(display, at);
+      })
+      .map((row) => row.id),
+  );
+  const unconflicted = subjects.filter((subject) => !conflicting.has(subject.id));
+  if (unconflicted.length === 0) return reasons;
+  const failed = database.sqlite
+    .query<
+      {
+        id: string;
+        repository_id: string;
+        pull_request_number: number;
+        head_sha: string;
+        current_review_config_id: string | null;
+        current_policy_digest: string | null;
+        ci_head_sha: string;
+        status: CiStatus;
+        running: number;
+        ci_approval_waiting: number;
+        review_config_id: string | null;
+        policy_digest: string | null;
+        display_ci_observed_at: string | null;
+        display_ci_lifetime_ms: number | null;
+        confirmed_head_sha: string;
+        confirmed_at: string;
+        confirmation_id: string;
+        fence_nonce: string;
+      },
+      [string, string]
+    >(
+      `SELECT jobs.id, jobs.repository_id, jobs.pull_request_number, jobs.head_sha,
+        repositories.review_config_id AS current_review_config_id,
+        repositories.policy_digest AS current_policy_digest,
+        ci.head_sha AS ci_head_sha, ci.status, ci.running, ci.ci_approval_waiting,
+        ci.review_config_id, ci.policy_digest, ci.display_ci_observed_at, ci.display_ci_lifetime_ms,
+        heads.head_sha AS confirmed_head_sha, heads.confirmed_at, heads.confirmation_id, heads.fence_nonce
+      FROM review_jobs AS jobs
+      JOIN repositories ON repositories.id = jobs.repository_id
+      JOIN ci_snapshots AS ci ON ci.rowid = (SELECT MAX(latest.rowid) FROM ci_snapshots AS latest
+        WHERE latest.repository_id = jobs.repository_id AND latest.pull_request_number = jobs.pull_request_number)
+      JOIN dashboard_current_heads AS heads ON heads.repository_id = jobs.repository_id
+        AND heads.pull_request_number = jobs.pull_request_number AND heads.head_sha IS NOT NULL
+        AND heads.confirmed_at IS NOT NULL AND heads.fence_nonce IS NOT NULL
+        AND heads.committed_generation = heads.generation
+      WHERE jobs.id IN (SELECT value FROM json_each(?))
+        AND jobs.state = 'QUEUED' AND jobs.request_authority <> 'manual'
+        -- Mirror the card: a retry deferral keeps its own gate, and publication-owned
+        -- work keeps its publication authority, so neither is a CI wait reason.
+        AND repositories.managed = 1 AND (jobs.retry_not_before IS NULL OR jobs.retry_not_before <= ?)
+        AND NOT EXISTS (SELECT 1 FROM action_reservations AS owned
+          WHERE owned.owner_job_id = jobs.id AND owned.owner_job_epoch IS jobs.evidence_epoch)
+        AND repositories.require_passed_ci = 1 AND ci.status = 'FAILED' AND ci.running = 0`,
+    )
+    .all(JSON.stringify(unconflicted.map((subject) => subject.id)), new Date(at).toISOString());
+  for (const row of failed) {
+    if (
+      !sameHead(row.confirmed_head_sha, row.head_sha) ||
+      !sameHead(row.ci_head_sha, row.head_sha) ||
+      !displayEvidenceFresh(row.confirmed_at, at, row.display_ci_lifetime_ms ?? undefined) ||
+      !ciDisplayEvidenceCurrent(row, at) ||
+      readDashboardHeadFence(database, row.repository_id, row.pull_request_number, row.confirmation_id) !==
+        row.fence_nonce
+    )
+      continue;
+    const hold = queuedCiHold({
+      status: row.status,
+      running: row.running === 1,
+      requirePassedCi: true,
+      policyCurrent:
+        row.current_review_config_id !== null &&
+        row.review_config_id === row.current_review_config_id &&
+        row.policy_digest === row.current_policy_digest,
+      ciApprovalWaiting: row.ci_approval_waiting === 1,
+    });
+    if (hold === "FAILED") reasons.set(row.id, QUEUED_WAIT_REASONS.CI_FAILED);
+  }
+  for (const id of queuedSourcePreparationWaits(
+    database,
+    unconflicted.filter((subject) => !reasons.has(subject.id)),
+    new Date(at).toISOString(),
+  ))
+    reasons.set(id, QUEUED_WAIT_REASONS.SOURCE_PREPARATION);
+  return reasons;
+}
 
 // Correlates with the candidate `intents` identity at admission and at the
 // POST fence. Request coverage is neither a new sealed epoch nor a property
@@ -3086,105 +3728,13 @@ export class RepositoryWork extends RepositoryLifecycle {
     return next.toISOString();
   }
 
-  /**
-   * Operator stop/release events and durable cancellation records, newest per
-   * pull request. A stop holds only the head it stopped (`headSha`); a later
-   * stop or Retry on the same pull request supersedes it. A release remains
-   * an acknowledgment even after the job is rewritten.
-   */
-  private activeOperatorStops(): readonly ActiveOperatorStop[] {
-    const rows = this.database.sqlite
-      .query<
-        {
-          stop_token: string;
-          job_id: string;
-          repository_id: string;
-          pull_request_number: number;
-          head_sha: string;
-          reason: (typeof DASHBOARD_STOP_REASONS)[number];
-          observed_at: string | null;
-        },
-        []
-      >(
-        `WITH candidates AS (
-          SELECT CASE WHEN stop.event_type = 'review.operator_stop_released'
-            THEN json_extract(stop.detail_json, '$.stopToken') ELSE stop.id END AS stop_token,
-            json_extract(stop.detail_json, '$.jobId') AS job_id,
-            stop.repository_id,
-            CAST(json_extract(stop.detail_json, '$.pullRequestNumber') AS INTEGER) AS pull_request_number,
-            json_extract(stop.detail_json, '$.headSha') AS head_sha,
-            json_extract(stop.detail_json, '$.reason') AS reason,
-            stop.created_at AS observed_at, 3 AS source_rank, stop.rowid AS sequence
-          FROM audit_log AS stop
-          WHERE stop.event_type IN ('review.operator_stopped', 'review.operator_stop_released')
-            AND stop.repository_id IS NOT NULL AND json_valid(stop.detail_json) = 1
-          UNION ALL
-          SELECT 'run:' || runs.id, runs.job_id, jobs.repository_id,
-            jobs.pull_request_number, jobs.head_sha, runs.outcome_code,
-            runs.finished_at, 2, jobs.rowid
-          FROM review_runs AS runs
-          JOIN review_jobs AS jobs ON jobs.id = runs.job_id
-          WHERE runs.state = 'CANCELLED'
-            AND runs.outcome_code IN ('cancelled_by_dashboard', 'cancelled_by_chat')
-          UNION ALL
-          SELECT 'job:' || jobs.id || ':' || COALESCE(jobs.finished_at, jobs.requested_at),
-            jobs.id, jobs.repository_id, jobs.pull_request_number, jobs.head_sha,
-            jobs.completion_code, jobs.finished_at, 1, jobs.rowid
-          FROM review_jobs AS jobs
-          WHERE jobs.state = 'CANCELLED'
-            AND jobs.completion_code IN ('cancelled_by_dashboard', 'cancelled_by_chat')
-        ), released AS (
-          SELECT json_extract(detail_json, '$.stopToken') AS stop_token
-          FROM audit_log
-          WHERE event_type = 'review.operator_stop_released' AND json_valid(detail_json) = 1
-        ), ranked AS (
-          SELECT candidates.*,
-            ROW_NUMBER() OVER (
-              PARTITION BY repository_id, pull_request_number
-              ORDER BY observed_at DESC, (source_rank = 3) DESC, sequence DESC, source_rank DESC
-            ) AS rank
-          FROM candidates
-          WHERE reason IN ('cancelled_by_dashboard', 'cancelled_by_chat')
-            AND pull_request_number > 0
-        ), active AS (
-          SELECT ranked.*
-          FROM ranked
-          WHERE ranked.rank = 1
-            AND NOT EXISTS (
-              SELECT 1 FROM released
-              WHERE released.stop_token = ranked.stop_token
-            )
-        )
-        SELECT stop_token, job_id, repository_id, pull_request_number, head_sha, reason, observed_at
-        FROM active`,
-      )
-      .all();
-    return rows
-      .filter(
-        (row) =>
-          typeof row.job_id === "string" &&
-          row.job_id.length > 0 &&
-          typeof row.head_sha === "string" &&
-          /^[0-9a-f]{40}$/i.test(row.head_sha),
-      )
-      .map((row) => ({
-        stopToken: row.stop_token,
-        jobId: row.job_id,
-        repositoryId: row.repository_id,
-        pullRequestNumber: row.pull_request_number,
-        headSha: row.head_sha,
-        reason: row.reason,
-        observedAt: row.observed_at,
-      }));
-  }
-
   /** The operator stop holding this exact head, if any. Other heads of the pull request are not stopped. */
   protected activeOperatorStopForHead(
     repositoryId: string,
     pullRequestNumber: number,
     headSha: string,
   ): ActiveOperatorStop | undefined {
-    return this.activeOperatorStops().find(
+    return readActiveOperatorStops(this.database).find(
       (stop) =>
         stop.repositoryId === repositoryId &&
         stop.pullRequestNumber === pullRequestNumber &&
@@ -3193,7 +3743,7 @@ export class RepositoryWork extends RepositoryLifecycle {
   }
 
   private activeOperatorStopForJob(jobId: string): ActiveOperatorStop | undefined {
-    return this.activeOperatorStops().find((stop) => stop.jobId === jobId);
+    return readActiveOperatorStops(this.database).find((stop) => stop.jobId === jobId);
   }
 
   /** Hiding a stopped card never releases its execution stop. */
@@ -3349,7 +3899,7 @@ export class RepositoryWork extends RepositoryLifecycle {
    */
   operatorRetryDisposition(
     jobId: string,
-    activeStops: readonly ActiveOperatorStop[] = this.activeOperatorStops(),
+    activeStops: readonly ActiveOperatorStop[] = readActiveOperatorStops(this.database),
     headSha?: string | null,
     unresolvedPost = false,
     unknownResult?: { readonly headSha: string; readonly attempt: number },
@@ -3522,7 +4072,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         if (unresolvedPost && headSha.toLowerCase() !== unresolvedPostHead.toLowerCase()) return "blocked_head_changed";
         if (unknownResult !== undefined && unknownResult.headSha.toLowerCase() !== headSha.toLowerCase())
           return "blocked_head_changed";
-        const stops = this.activeOperatorStops();
+        const stops = readActiveOperatorStops(this.database);
         const disposition = this.operatorRetryDisposition(jobId, stops, headSha, unresolvedPost, unknownResult);
         if (disposition.outcome !== "retryable") return disposition.outcome;
         // A stop recorded or released since the caller looked is a newer
@@ -3819,7 +4369,7 @@ export class RepositoryWork extends RepositoryLifecycle {
     | { readonly outcome: "live"; readonly jobId: string; readonly state: "QUEUED" | "RUNNING" }
     | { readonly outcome: "publication_unresolved" }
     | { readonly outcome: "admit" } {
-    const stop = this.activeOperatorStops().find(
+    const stop = readActiveOperatorStops(this.database).find(
       (candidate) => candidate.repositoryId === repositoryId && candidate.pullRequestNumber === pullRequestNumber,
     );
     const live = this.liveReviewOfPullRequest(repositoryId, pullRequestNumber, stop, { headSha, baseSha });
@@ -3893,7 +4443,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       if (!changed) return false;
       if (!reviewIdentityChanged) return true;
       const timestamp = now();
-      for (const stop of this.activeOperatorStops().filter((candidate) => candidate.repositoryId === id)) {
+      for (const stop of readActiveOperatorStops(this.database).filter((candidate) => candidate.repositoryId === id)) {
         this.database.sqlite
           .query(
             `UPDATE review_jobs
@@ -4134,7 +4684,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       )
       .all();
     const stopped = new Set(
-      this.activeOperatorStops().map(
+      readActiveOperatorStops(this.database).map(
         (stop) => `${stop.repositoryId}:${stop.pullRequestNumber}:${stop.headSha.toLowerCase()}`,
       ),
     );
@@ -4753,7 +5303,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         requestedAt > Date.parse(completedAt)
       );
     };
-    const activeStops = this.activeOperatorStops();
+    const activeStops = readActiveOperatorStops(this.database);
     const jobs = this.database.sqlite
       .query<DashboardCardJobRow, [string, string]>(`WITH operator_stops AS (
         SELECT value AS job_id FROM json_each(?)
@@ -5048,8 +5598,8 @@ export class RepositoryWork extends RepositoryLifecycle {
     );
     const repositoryById = new Map(
       this.database.sqlite
-        .query<{ id: string; owner: string; name: string; github_host: string | null }, []>(
-          "SELECT id, owner, name, github_host FROM repositories",
+        .query<{ id: string; owner: string; name: string; github_host: string | null; managed: number }, []>(
+          "SELECT id, owner, name, github_host, managed FROM repositories",
         )
         .all()
         .map((row) => [row.id, row] as const),
@@ -6060,6 +6610,87 @@ export class RepositoryWork extends RepositoryLifecycle {
         .all(STOPPED_CARD_DISMISSED_EVENT)
         .map((row) => row.stop_token),
     );
+    // Display only, and only for the browser projection: notice and action candidates
+    // keep their own contracts. The read shares the claim's predicates and never claims.
+    const reasonCandidates = waitReasonCandidates(
+      this.database,
+      includeMergeability
+        ? [...cards.values()].flatMap((card) =>
+            card.kind === "QUEUED" && card.jobId !== undefined ? [card.jobId] : [],
+          )
+        : [],
+      activeStops,
+    );
+    const preparationWaits = includeMergeability
+      ? queuedSourcePreparationWaits(
+          this.database,
+          [...cards.values()].flatMap((card) =>
+            card.kind === "QUEUED" && card.lane === "Queued" && card.jobId !== undefined
+              ? [{ id: card.jobId, repositoryId: card.repositoryId }]
+              : [],
+          ),
+          new Date(displayNow).toISOString(),
+        )
+      : new Set<string>();
+    // Confirmed, fresh current-head CI evidence moves a held review to Inactive. Approval
+    // keeps only its badge; a settled required failure is the CI FAILED gate and its reason.
+    const ciHeldCard = (card: DashboardCard): DashboardCard => {
+      const key = keyOf(card.repositoryId, card.pullRequestNumber);
+      const confirmedHead = confirmedHeadFor(card.repositoryId, card.pullRequestNumber);
+      if (!confirmedHead || !sameHead(confirmedHead.sha, card.headSha)) return card;
+      // Conflicts carry their own polling-dependent expiry; only CI uses
+      // the lifetime recorded with the current CI observation.
+      const shown = confirmedHead.conflictRevoked ? card : this.mergeabilityDisplayCard(card);
+      if (!confirmedHead.freshForCi) return shown;
+      if (shown.kind === "CI_BLOCKED") return { ...shown, lane: "Inactive" as const };
+      const ci = ciByKey.get(key);
+      if (ci === undefined || !sameHead(ci.head_sha, shown.headSha) || !ciDisplayEvidenceCurrent(ci, displayNow))
+        return shown;
+      if (shown.kind === "REQUESTED_AWAITING_CI") {
+        const held =
+          shown.tag === "CI APPROVAL WAITING" &&
+          shown.ciStatus !== undefined &&
+          queuedCiHold({
+            status: shown.ciStatus,
+            running: shown.ciRunning,
+            requirePassedCi: requestByKey.get(key)?.require_passed_ci === 1,
+            policyCurrent: true,
+            ciApprovalWaiting: true,
+          }) === "APPROVAL_WAITING";
+        return held ? { ...shown, lane: "Inactive" as const } : shown;
+      }
+      if (shown.kind !== "QUEUED" || shown.ciObservation === undefined) return shown;
+      const hold = queuedCiHold({
+        ...shown.ciObservation,
+        ciApprovalWaiting: shown.ciObservation.ciApprovalWaiting === true,
+      });
+      if (hold === undefined) return shown;
+      // Only a job whose sole obstacle is CI gets the CI FAILED gate. A retry or rate-limit
+      // deferral keeps its own gate and history, and publication-owned or ownerless
+      // publication cards keep their publication authority; they only move to Inactive.
+      if (
+        hold !== "FAILED" ||
+        repositoryById.get(shown.repositoryId)?.managed !== 1 ||
+        (shown.gate.kind !== "NONE" &&
+          !(
+            (shown.gate.kind === "RETRYING" || shown.gate.kind === "RATE_LIMITED") &&
+            shown.gate.retryNotBefore <= new Date(displayNow).toISOString()
+          )) ||
+        shown.jobId === undefined ||
+        !reasonCandidates.has(shown.jobId) ||
+        shown.publicationState !== undefined
+      )
+        return { ...shown, lane: "Inactive" as const };
+      const { retryNotBefore: _elapsed, ...current } = shown;
+      return {
+        ...current,
+        lane: "Inactive" as const,
+        gate: { kind: "CI_FAILED", tag: "CI FAILED", copy: QUEUED_WAIT_REASONS.CI_FAILED },
+        tag: "CI FAILED",
+        copy: QUEUED_WAIT_REASONS.CI_FAILED,
+        waitReason: QUEUED_WAIT_REASONS.CI_FAILED,
+      };
+    };
     return [...cards.values()]
       .filter((card) => {
         if (card.kind === "INACTIVE" && card.tag === "STOPPED") {
@@ -6099,24 +6730,27 @@ export class RepositoryWork extends RepositoryLifecycle {
           ...(repositoryLabel === undefined ? {} : { repositoryLabel }),
         };
         if (!includeMergeability) return decorated;
-        const confirmedHead = confirmedHeadFor(decorated.repositoryId, decorated.pullRequestNumber);
-        if (!confirmedHead || !sameHead(confirmedHead.sha, decorated.headSha)) return decorated;
-        // Conflicts carry their own polling-dependent expiry; only CI uses
-        // the lifetime recorded with the current CI observation.
-        const shown = confirmedHead.conflictRevoked ? decorated : this.mergeabilityDisplayCard(decorated);
-        if (!confirmedHead.freshForCi) return shown;
-        if (shown.kind === "CI_BLOCKED") return { ...shown, lane: "Inactive" as const };
-        if (shown.kind === "QUEUED" && shown.gate.kind !== "CI_RUNNING") {
-          const ci = shown.ciObservation;
-          if (
-            ci?.policyCurrent === true &&
-            !ci.running &&
-            ci.requirePassedCi &&
-            (ci.status === "FAILED" || ci.status === "CANCELLED")
-          )
-            return { ...shown, lane: "Inactive" as const };
-        }
-        return shown;
+        const shown = ciHeldCard(decorated);
+        // Source preparation is named only when nothing else holds the review.
+        if (
+          shown.kind !== "QUEUED" ||
+          shown.lane !== "Queued" ||
+          !shown.jobId ||
+          !reasonCandidates.has(shown.jobId) ||
+          !preparationWaits.has(shown.jobId)
+        )
+          return shown;
+        // The claim query checked the latest compatible CI and the retry deadline.
+        // A later observation for a superseded policy is not a current running gate.
+        if (shown.gate.kind === "CI_RUNNING" && shown.ciObservation?.policyCurrent !== false) return shown;
+        const { retryNotBefore: _elapsed, ...current } = shown;
+        return {
+          ...current,
+          tag: "QUEUED" as const,
+          gate: { kind: "NONE" as const, tag: "QUEUED" as const, copy: "Queued for review." as const },
+          copy: "Queued for review." as const,
+          waitReason: QUEUED_WAIT_REASONS.SOURCE_PREPARATION,
+        };
       });
   }
 
@@ -6133,15 +6767,7 @@ export class RepositoryWork extends RepositoryLifecycle {
     if (!isWaitingMergeabilityCard(card) || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(card.headSha)) return undefined;
     const repository = this.database.sqlite
       .query<
-        {
-          provider: string;
-          github_host: string | null;
-          review_config_id: string | null;
-          policy_digest: string | null;
-          require_passed_ci: number;
-          required_ci_checks: string;
-          ci_source: string;
-        },
+        MergeabilityRepositoryIdentity,
         [string]
       >(`SELECT provider, github_host, review_config_id, policy_digest, require_passed_ci,
       required_ci_checks, ci_source FROM repositories WHERE id = ?`)
@@ -6149,15 +6775,7 @@ export class RepositoryWork extends RepositoryLifecycle {
     if (!repository) return undefined;
     const request = this.database.sqlite
       .query<
-        {
-          head_sha: string;
-          request_epoch: string | null;
-          requested_at: string | null;
-          request_authority: "assignment" | "auto_self";
-          auto_self_review_user_id: string | null;
-          auto_self_review_host: string | null;
-          cleared_at: string | null;
-        },
+        MergeabilityRequestIdentity,
         [string, number]
       >(`SELECT head_sha, request_epoch, requested_at, request_authority,
       auto_self_review_user_id, auto_self_review_host, cleared_at FROM review_requests
@@ -6168,20 +6786,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         ? null
         : this.database.sqlite
             .query<
-              {
-                id: string;
-                head_sha: string;
-                base_sha: string;
-                review_config_id: string;
-                policy_digest: string | null;
-                request_authority: "assignment" | "auto_self" | "manual";
-                request_epoch: string | null;
-                evidence_epoch: string | null;
-                observed_description_digest: string | null;
-                projection_digest: string | null;
-                state: string;
-                completion_code: string | null;
-              },
+              MergeabilityJobIdentity,
               [string, string, number]
             >(`SELECT id, head_sha, base_sha, review_config_id, policy_digest, request_authority,
       request_epoch, evidence_epoch, observed_description_digest, projection_digest, state, completion_code
@@ -6203,52 +6808,13 @@ export class RepositoryWork extends RepositoryLifecycle {
     // Every relevant insertion/migration seeds a tombstone. Missing durable
     // ordering evidence is not permission to construct a null-cursor action.
     if (!display) return undefined;
-    const authorityDigest = sha256Hex(
-      canonicalizeJson({
-        version: 1,
-        purpose: "waiting_mergeability_display",
-        repositoryId: card.repositoryId,
-        pullRequestNumber: card.pullRequestNumber,
-        headSha: card.headSha.toLowerCase(),
-        repository: {
-          provider: repository.provider,
-          githubHost: repository.github_host,
-          reviewConfigId: repository.review_config_id,
-          policyDigest: repository.policy_digest,
-          requirePassedCi: repository.require_passed_ci,
-          requiredCiChecks: repository.required_ci_checks,
-          ciSource: repository.ci_source,
-        },
-        request:
-          request === null
-            ? null
-            : {
-                headSha: request.head_sha.toLowerCase(),
-                requestEpoch: request.request_epoch,
-                requestedAt: request.requested_at,
-                requestAuthority: request.request_authority,
-                autoSelfReviewUserId: request.auto_self_review_user_id,
-                autoSelfReviewHost: request.auto_self_review_host,
-                cleared: request.cleared_at !== null,
-              },
-        job:
-          job === null
-            ? null
-            : {
-                id: job.id,
-                headSha: job.head_sha.toLowerCase(),
-                baseSha: job.base_sha.toLowerCase(),
-                reviewConfigId: job.review_config_id,
-                policyDigest: job.policy_digest,
-                requestAuthority: job.request_authority,
-                requestEpoch: job.request_epoch,
-                evidenceEpoch: job.evidence_epoch,
-                observedDescriptionDigest: job.observed_description_digest,
-                projectionDigest: job.projection_digest,
-                state: job.state,
-                completionCode: job.completion_code,
-              },
-      }),
+    const authorityDigest = waitingMergeabilityAuthorityDigest(
+      card.repositoryId,
+      card.pullRequestNumber,
+      card.headSha,
+      repository,
+      request,
+      job,
     );
     const revocation = this.database.sqlite
       .query<{ conflict_revocation: string | null }, [string, number]>(
@@ -6527,23 +7093,16 @@ export class RepositoryWork extends RepositoryLifecycle {
     const authority = this.waitingMergeabilityAuthorityForCard(card);
     if (!authority) return card;
     const display = this.readMergeabilityDisplay(card.repositoryId, card.pullRequestNumber);
-    if (
-      !display ||
-      display.authority_digest !== authority.authorityDigest ||
-      display.head_sha !== authority.headSha ||
-      (authority.baseSha !== null && display.base_sha !== null && display.base_sha !== authority.baseSha)
-    )
-      return card;
+    if (!display || !mergeabilityDisplayMatches(display, authority)) return card;
     const changedAt =
       display.changed_at !== null &&
       (card.updatedAt === undefined || Date.parse(display.changed_at) > Date.parse(card.updatedAt))
         ? display.changed_at
         : card.updatedAt;
     if (
-      display.mergeability !== "CONFLICTING" ||
+      !mergeabilityDisplayConflictCurrent(display, Date.now()) ||
       display.observed_at === null ||
-      display.base_sha === null ||
-      !mergeabilityDisplayCurrent(display, Date.now())
+      display.base_sha === null
     )
       return changedAt === undefined ? card : { ...card, updatedAt: changedAt };
     const conflict: DashboardConflictingCard = {
@@ -7229,7 +7788,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       ORDER BY review_jobs.finished_at DESC, review_jobs.rowid DESC, review_jobs.id
       LIMIT ${DASHBOARD_STOPPED_JOB_LIMIT}`)
       .all(LEGACY_PUBLICATION_STALE_ERROR);
-    const jobListStops = this.activeOperatorStops();
+    const jobListStops = readActiveOperatorStops(this.database);
     const mapDashboardJob = (row: DashboardJobRow, cancellable: boolean) => ({
       id: row.id,
       repositoryId: row.repository_id,
@@ -9806,7 +10365,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       // head. Close those rows before the claim query can allocate a lease;
       // other heads of the PR are not stopped.
       const timestamp = now();
-      for (const stop of this.activeOperatorStops()) {
+      for (const stop of readActiveOperatorStops(this.database)) {
         this.database.sqlite
           .query(
             `UPDATE review_jobs
@@ -9833,16 +10392,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           error = 'description_changed', completion_code = 'description_changed',
           heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL
         WHERE state = 'QUEUED'
-          AND (
-            observed_description_digest IS NULL
-            OR length(observed_description_digest) <> 64
-            OR observed_description_digest GLOB '*[^0-9a-fA-F]*'
-            OR observed_description_digest <> lower(observed_description_digest)
-            OR projection_digest IS NULL
-            OR length(projection_digest) <> 64
-            OR projection_digest GLOB '*[^0-9a-fA-F]*'
-            OR projection_digest <> lower(projection_digest)
-          )`)
+          AND ${INVALID_CLAIM_DESCRIPTION_SQL}`)
         .run(timestamp);
       this.releaseUndispatchedComputeReservations(timestamp);
       if (this.computeEnvironments.admissionHold().held) return null;
@@ -9880,23 +10430,9 @@ export class RepositoryWork extends RepositoryLifecycle {
         JOIN review_publication_intents AS intents ON intents.id = sealed.publication_intent_id
         CROSS JOIN review_jobs ON review_jobs.id = sealed.owner_job_id`
       }
-      JOIN repositories ON repositories.id = review_jobs.repository_id
-      JOIN ci_snapshots AS latest_ci ON latest_ci.rowid = (
-        SELECT MAX(current.rowid) FROM ci_snapshots AS current
-        WHERE current.repository_id = review_jobs.repository_id
-          AND current.pull_request_number = review_jobs.pull_request_number
-          AND (repositories.review_config_id IS NULL OR current.review_config_id IS NULL OR current.review_config_id = repositories.review_config_id)
-          AND (repositories.policy_digest IS NULL OR current.policy_digest IS NULL OR current.policy_digest = repositories.policy_digest)
-
-      )
+      ${CLAIM_LATEST_CI_JOIN_SQL}
       WHERE review_jobs.state = 'QUEUED'
-        AND NOT EXISTS (SELECT 1 FROM active_local_unknown_result_holds_v1 hold
-          WHERE hold.repository_id=review_jobs.repository_id AND hold.pull_request_number=review_jobs.pull_request_number
-            AND lower(hold.head_sha)=lower(review_jobs.head_sha))
-        AND NOT EXISTS (SELECT 1 FROM environment_requeue_items pending
-          JOIN review_jobs original ON original.id=pending.job_id
-          WHERE pending.state='checking' AND original.repository_id=review_jobs.repository_id
-            AND original.pull_request_number=review_jobs.pull_request_number)
+        AND ${CLAIM_QUEUE_HOLDS_SQL}
         AND ${
           eligible.length > 0
             ? "1"
@@ -9914,81 +10450,7 @@ export class RepositoryWork extends RepositoryLifecycle {
             AND candidate.state IN ('PENDING','DEFERRED','RELEASED','RESERVED')
             AND candidate.publication_protocol IS NULL AND candidate.post_fenced_at IS NULL
         ))
-        AND (review_jobs.request_authority = 'manual' OR NOT ${checkoutPolicyBlockedHeadSql})
-        AND (review_jobs.retry_not_before IS NULL OR review_jobs.retry_not_before <= ?)
-        AND (repositories.review_config_id IS NULL OR review_jobs.review_config_id = repositories.review_config_id)
-        AND (repositories.policy_digest IS NULL OR review_jobs.policy_digest IS NULL OR review_jobs.policy_digest = repositories.policy_digest)
-        AND lower(latest_ci.head_sha) = lower(review_jobs.head_sha)
-        -- Select the latest compatible observation before checking its authority:
-        -- an unbound observation must not resurrect an older passing snapshot.
-        AND (review_jobs.request_authority = 'manual' OR repositories.require_passed_ci = 0 OR (
-          latest_ci.review_config_id = repositories.review_config_id
-          AND latest_ci.policy_digest = repositories.policy_digest
-        ))
-        AND (review_jobs.request_authority = 'manual' OR latest_ci.running = 0)
-        AND (review_jobs.request_authority = 'manual' OR repositories.require_passed_ci = 0 OR latest_ci.status = 'PASSED')
-        AND (review_jobs.request_authority = 'auto_self' OR NOT EXISTS (
-          SELECT 1 FROM completed_review_snapshots AS completed
-          WHERE completed.repository_id = review_jobs.repository_id
-            AND completed.pull_request_number = review_jobs.pull_request_number
-            AND lower(completed.head_sha) = lower(review_jobs.head_sha)
-            AND completed.status = 'RESOLVED'
-            AND (completed.review_state IN ('APPROVED','CHANGES_REQUESTED')
-              OR (completed.review_state = 'COMMENTED' AND completed.verified_comment_review = 1))
-            AND (
-              completed.request_epoch = review_jobs.request_epoch
-              OR (completed.request_epoch IS NULL
-                AND review_jobs.request_authority = 'manual'
-                AND COALESCE(review_jobs.request_epoch, '') NOT GLOB '1970-01-01T00:00:00.[0-9][0-9][0-9][0-9]*Z'
-                AND lower(completed.head_sha) = lower(review_jobs.head_sha)
-                AND julianday(CASE WHEN review_jobs.request_epoch IS NULL THEN review_jobs.requested_at
-                  ELSE review_jobs.request_epoch END) <= julianday(completed.submitted_at)
-                AND NOT EXISTS (
-                  SELECT 1 FROM review_requests AS newer_request
-                  WHERE newer_request.repository_id = review_jobs.repository_id
-                    AND newer_request.pull_request_number = review_jobs.pull_request_number
-                    AND lower(newer_request.head_sha) = lower(review_jobs.head_sha)
-                    AND (newer_request.request_epoch GLOB '1970-01-01T00:00:00.[0-9][0-9][0-9][0-9]*Z'
-                      OR COALESCE(julianday(newer_request.request_epoch), julianday(newer_request.requested_at), julianday(newer_request.observed_at))
-                        > julianday(completed.submitted_at))
-                ))
-            )
-            AND completed.rowid = (SELECT MAX(current.rowid) FROM completed_review_snapshots AS current
-              WHERE current.repository_id = completed.repository_id AND current.pull_request_number = completed.pull_request_number)
-        ))
-        AND NOT EXISTS (
-          -- A same-head review POST that is fenced or being reconciled keeps
-          -- the publication fence closed, so a successor queued meanwhile (for
-          -- example by a description edit, which bypasses CI admission) could
-          -- only analyze, reserve, and be denied in a one-second defer loop.
-          -- It waits unclaimed until that action settles. The action's own
-          -- owner epoch is not a successor.
-          SELECT 1 FROM action_reservations AS unresolved
-          JOIN review_publication_intents AS unresolved_intents
-            ON unresolved_intents.id = unresolved.publication_intent_id
-          WHERE unresolved.repository_id = review_jobs.repository_id
-            AND unresolved.pull_request_number = review_jobs.pull_request_number
-            AND lower(unresolved.head_sha) = lower(review_jobs.head_sha)
-            AND unresolved.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING')
-            AND unresolved_intents.channel = 'review'
-            AND NOT (unresolved.owner_job_id IS review_jobs.id
-              AND unresolved.owner_job_epoch IS review_jobs.evidence_epoch)
-        )
-        AND (review_jobs.request_authority = 'manual' OR (
-          NOT EXISTS (
-            SELECT 1 FROM review_requests AS active_request
-            WHERE active_request.repository_id = review_jobs.repository_id
-              AND active_request.pull_request_number = review_jobs.pull_request_number
-              AND active_request.cleared_at IS NULL
-          )
-          OR EXISTS (
-            SELECT 1 FROM review_requests AS active_request
-            WHERE active_request.repository_id = review_jobs.repository_id
-              AND active_request.pull_request_number = review_jobs.pull_request_number
-              AND active_request.cleared_at IS NULL
-              AND lower(active_request.head_sha) = lower(review_jobs.head_sha)
-          )
-        ))
+        AND ${CLAIM_AUTHORITY_SQL}
       ORDER BY review_jobs.priority DESC, review_jobs.requested_at,
         review_jobs.rowid, review_jobs.id LIMIT ? OFFSET ?`);
       // Materialize a bounded page before checking seals. An open SQLite
@@ -11557,12 +12019,7 @@ export class RepositoryWork extends RepositoryLifecycle {
   protected releaseUndispatchedComputeReservations(at = now()): void {
     this.database.sqlite
       .query(`UPDATE compute_environment_reservations SET state='RELEASED',updated_at=?
-      WHERE state='RESERVED' AND descriptor_digest IS NULL
-      AND NOT EXISTS (SELECT 1 FROM environment_requeue_items pending WHERE pending.claim_token=compute_environment_reservations.claim_token AND pending.state='checking')
-      AND NOT EXISTS (SELECT 1 FROM review_jobs j
-        WHERE j.id=compute_environment_reservations.job_id
-          AND j.claim_token=compute_environment_reservations.claim_token AND j.state='RUNNING'
-          AND (compute_environment_reservations.environment_id<>'local' OR j.lease_expires_at>?))`)
+      ${RECLAIMABLE_UNDISPATCHED_SQL}`)
       .run(at, at);
   }
 

@@ -863,6 +863,8 @@ test("late old-policy CI keeps queued controls and deferral history without clai
       gate: { kind: "RETRYING", retryNotBefore },
       ciObservation: { status: "FAILED", running: false, requirePassedCi: true, policyCurrent: true },
     });
+    // The retry deferral keeps its own gate; failed CI does not replace it with a wait reason.
+    expect(status.cards.find((card) => card.pullRequestNumber === 623)).not.toHaveProperty("waitReason");
     app.client.drawCards(status);
     const rendered = overviewCard(app.document, "https://github.com/acme/cards/pull/623");
     expect(rendered.closest(".lane")?.querySelector("h3")?.textContent).toBe("Inactive");
@@ -1243,11 +1245,13 @@ test("fresh queued CI overrides historical-free gates, while optional and manual
     });
     const confirmed = repositories.captureDashboardHeadRead(repository.id, 610);
     expect(repositories.commitDashboardHeadRead(repository.id, 610, confirmed, sha)).toBe(true);
+    // #370: settled failed required CI is the only obstacle, so it is the named CI FAILED gate.
     expect(cards(repositories).find((card) => card.pullRequestNumber === 610)).toMatchObject({
       kind: "QUEUED",
       lane: "Inactive",
       jobId: queued.id,
-      gate: { kind: "NONE" },
+      gate: { kind: "CI_FAILED", tag: "CI FAILED", copy: CI_FAILED_WAIT },
+      waitReason: CI_FAILED_WAIT,
       ciObservation: { status: "FAILED", running: false, requirePassedCi: true, policyCurrent: true },
     });
 
@@ -1778,6 +1782,8 @@ test("ownerless pending automatic publications retain only fresh exact-head CI a
       else expect(card).not.toHaveProperty("ciObservation");
       if (scenario.lane === "Inactive") {
         expect(card).not.toHaveProperty("jobId");
+        // Ownerless publication authority is not a queued CI wait.
+        expect(card).not.toHaveProperty("waitReason");
         expect(card).not.toHaveProperty("retryable");
         expect(card).not.toHaveProperty("unresolvedPost");
         app.client.drawCards({ ...repositories.dashboardStatus(), cards: projected });
@@ -5653,4 +5659,365 @@ test("dashboard renderer consumes the typed card projection", async () => {
   expect(html).not.toContain("statusName(");
   expect(html).not.toContain("const baseCard=card");
   expect(html).not.toContain("const renderCard=card");
+});
+
+const CI_FAILED_WAIT = "Waiting for required CI to pass; the review starts when it does.";
+function confirmDashboardHead(repositories: Repositories, number: number, sha: string): void {
+  const read = repositories.captureDashboardHeadRead(repository.id, number);
+  expect(repositories.commitDashboardHeadRead(repository.id, number, read, sha)).toBe(true);
+}
+function drawOnly(app: Awaited<ReturnType<typeof createDashboardApp>>, repositories: Repositories, number: number) {
+  const status = repositories.dashboardStatus();
+  const selected = status.cards.filter((card) => card.pullRequestNumber === number);
+  expect(selected).toHaveLength(1);
+  app.client.drawCards({ ...status, cards: selected });
+  const rendered = overviewCard(app.document, selected[0]!.pullRequestUrl);
+  const laneOf = (name: string) =>
+    [...app.document.querySelectorAll("#board .lane")].find((node) => node.querySelector("h3")?.textContent === name);
+  return {
+    card: selected[0]!,
+    rendered,
+    lane: rendered.closest(".lane")?.querySelector("h3")?.textContent,
+    count: (name: string) => laneOf(name)?.querySelector(".lane-count")?.textContent,
+    badge: rendered.querySelector(".card-state .badge"),
+    reasons: [...rendered.querySelectorAll(".card-reason, .reason-box")].map((node) => node.textContent),
+  };
+}
+
+test("#370 a queued job held by settled failed required CI shows the CI FAILED gate and its reason", async () => {
+  const app = await createDashboardApp();
+  const { database, repositories } = fixture();
+  try {
+    const sha = head("a");
+    const number = 700;
+    const queued = queueAutomaticJob(database, repositories, number, sha);
+    const record = (status: "PASSED" | "FAILED", running = false, current = true) =>
+      repositories.recordCiSnapshot(repository.id, number, sha, status, undefined, running, undefined, {
+        ...identity,
+        ...(current ? {} : { reviewConfigId: "1".repeat(64) }),
+        displayCiObservedAt: new Date().toISOString(),
+      });
+    const expectCiFailed = () => {
+      const view = drawOnly(app, repositories, number);
+      expect(view.card).toMatchObject({
+        kind: "QUEUED",
+        lane: "Inactive",
+        jobId: queued.id,
+        cancellable: true,
+        gate: { kind: "CI_FAILED", tag: "CI FAILED", copy: CI_FAILED_WAIT },
+        tag: "CI FAILED",
+        copy: CI_FAILED_WAIT,
+        ciObservation: { status: "FAILED", running: false, requirePassedCi: true, policyCurrent: true },
+      });
+      expect(view.card).not.toHaveProperty("retryNotBefore");
+      expect(view.lane).toBe("Inactive");
+      expect(view.count("Inactive")).toBe("1");
+      expect(view.badge?.textContent).toBe("CI failed");
+      expect(view.badge?.classList.contains("tone-danger")).toBeTrue();
+      // The reason is shown exactly once, and never as the generic queue copy.
+      expect(view.reasons).toEqual([CI_FAILED_WAIT]);
+      expect(view.rendered.textContent?.split(CI_FAILED_WAIT)).toHaveLength(2);
+      expect(view.rendered.textContent).not.toContain("Queued for review.");
+      expect(view.rendered.querySelector('[aria-label^="Stop review"]')).not.toBeNull();
+      expect(view.rendered.querySelector('[aria-label^="Retry review"]')).toBeNull();
+      expect(view.rendered.querySelector('[aria-label^="Dismiss"], [aria-label^="Hide"]')).toBeNull();
+    };
+    const expectQueued = (gate: "NONE" | "CI_RUNNING", badge: string) => {
+      const view = drawOnly(app, repositories, number);
+      expect(view.card).toMatchObject({ kind: "QUEUED", lane: "Queued", jobId: queued.id, gate: { kind: gate } });
+      expect(view.lane).toBe("Queued");
+      expect(view.badge?.textContent).toBe(badge);
+      expect(view.reasons).toEqual([]);
+      expect(view.rendered.textContent).not.toContain(CI_FAILED_WAIT);
+    };
+
+    record("FAILED");
+    // Without a confirmed current head the failure is not authoritative and manufactures no gate.
+    expect(drawOnly(app, repositories, number).card).toMatchObject({ lane: "Queued", gate: { kind: "NONE" } });
+    confirmDashboardHead(repositories, number, sha);
+    expectCiFailed();
+    // Failed checks that are still running stay in the ordinary CI-running gate.
+    record("FAILED", true);
+    expectQueued("CI_RUNNING", "CI in progress");
+    record("FAILED");
+    expectCiFailed();
+    // An observation evaluated under another policy is not evidence of a current failure.
+    record("FAILED", false, false);
+    expect(drawOnly(app, repositories, number).card).toMatchObject({ lane: "Queued", gate: { kind: "NONE" } });
+    expect(drawOnly(app, repositories, number).reasons).toEqual([]);
+    record("PASSED");
+    expectQueued("NONE", "Ready");
+    expect(
+      database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(queued.id)
+        ?.state,
+    ).toBe("QUEUED");
+  } finally {
+    database.close();
+  }
+});
+
+test("#370 failed CI is not a wait reason when CI is optional or the head moved", async () => {
+  const app = await createDashboardApp();
+  const { database, repositories } = fixture(false);
+  try {
+    const a = head("a"),
+      b = head("b");
+    const optional = queueAutomaticJob(database, repositories, 701, a, false);
+    repositories.recordCiSnapshot(repository.id, 701, a, "FAILED", undefined, false, undefined, {
+      ...identity,
+      displayCiObservedAt: new Date().toISOString(),
+    });
+    confirmDashboardHead(repositories, 701, a);
+    const view = drawOnly(app, repositories, 701);
+    expect(view.card).toMatchObject({ kind: "QUEUED", lane: "Queued", jobId: optional.id, gate: { kind: "NONE" } });
+    expect(view.reasons).toEqual([]);
+
+    const required = queueAutomaticJob(database, repositories, 702, a);
+    repositories.recordCiSnapshot(repository.id, 702, a, "FAILED", undefined, false, undefined, {
+      ...identity,
+      displayCiObservedAt: new Date().toISOString(),
+    });
+    confirmDashboardHead(repositories, 702, a);
+    expect(drawOnly(app, repositories, 702).card).toMatchObject({ jobId: required.id, gate: { kind: "CI_FAILED" } });
+    // A force-push confirmed by a newer read clears the gate; a late read of the old head cannot restore it.
+    const late = repositories.captureDashboardHeadRead(repository.id, 702);
+    confirmDashboardHead(repositories, 702, b);
+    expect(repositories.commitDashboardHeadRead(repository.id, 702, late, a)).toBe(false);
+    const moved = drawOnly(app, repositories, 702);
+    expect(moved.card).toMatchObject({ kind: "QUEUED", lane: "Queued", jobId: required.id, gate: { kind: "NONE" } });
+    expect(moved.reasons).toEqual([]);
+  } finally {
+    database.close();
+  }
+});
+
+test.each([
+  false,
+  true,
+])("#324 a queued job held for CI approval moves to Inactive with only the neutral badge, running=%s", async (running) => {
+  const app = await createDashboardApp();
+  const { database, repositories } = fixture();
+  try {
+    const sha = head("c");
+    const number = 703;
+    const queued = queueAutomaticJob(database, repositories, number, sha);
+    const record = (
+      status: "PENDING" | "PASSED" | "FAILED",
+      checksRunning: boolean,
+      approvalWaiting: boolean,
+      current = true,
+    ) =>
+      repositories.recordCiSnapshot(
+        repository.id,
+        number,
+        sha,
+        status,
+        undefined,
+        checksRunning,
+        undefined,
+        {
+          ...identity,
+          ...(current ? {} : { reviewConfigId: "1".repeat(64) }),
+          displayCiObservedAt: new Date().toISOString(),
+        },
+        approvalWaiting,
+      );
+    const expectHeld = () => {
+      const view = drawOnly(app, repositories, number);
+      expect(view.card).toMatchObject({
+        kind: "QUEUED",
+        lane: "Inactive",
+        jobId: queued.id,
+        cancellable: true,
+        gate: { kind: running ? "CI_RUNNING" : "NONE" },
+        ciObservation: { status: "PENDING", running, policyCurrent: true, ciApprovalWaiting: true },
+      });
+      expect(view.lane).toBe("Inactive");
+      expect(view.count("Inactive")).toBe("1");
+      expect(view.count("Queued")).toBe("0");
+      expect(view.badge?.textContent).toBe("CI APPROVAL WAITING");
+      expect(view.badge?.classList.contains("tone-neutral")).toBeTrue();
+      expect(view.rendered.querySelectorAll(".card-state .badge")).toHaveLength(1);
+      // The badge is the reason: no extra copy, banner, Retry or dismissal.
+      expect(view.reasons).toEqual([]);
+      expect(view.rendered.textContent).not.toContain("Waiting for CI checks to finish.");
+      expect(view.rendered.textContent).not.toContain(CI_FAILED_WAIT);
+      expect(view.rendered.querySelector('[aria-label^="Stop review"]')).not.toBeNull();
+      expect(view.rendered.querySelector('[aria-label^="Retry review"]')).toBeNull();
+      expect(view.rendered.querySelector('[aria-label^="Dismiss"], [aria-label^="Hide"]')).toBeNull();
+    };
+    const expectQueued = (badge: string) => {
+      const view = drawOnly(app, repositories, number);
+      expect(view.card).toMatchObject({ kind: "QUEUED", lane: "Queued", jobId: queued.id });
+      expect(view.lane).toBe("Queued");
+      expect(view.badge?.textContent).toBe(badge);
+      expect(view.reasons).toEqual([]);
+    };
+
+    record("PASSED", false, false);
+    confirmDashboardHead(repositories, number, sha);
+    expectQueued("Ready");
+    record("PENDING", running, true);
+    expectHeld();
+    // An unchanged repeated observation keeps the card's updated time.
+    const heldAt = drawOnly(app, repositories, number).card.updatedAt;
+    await Bun.sleep(5);
+    record("PENDING", running, true);
+    expectHeld();
+    expect(drawOnly(app, repositories, number).card.updatedAt).toBe(heldAt);
+    // Ordinary CI in progress stays Queued while CI is required.
+    record("PENDING", true, false);
+    expectQueued("CI in progress");
+    expect(drawOnly(app, repositories, number).card).toMatchObject({ gate: { kind: "CI_RUNNING" } });
+    record("PENDING", running, true);
+    expectHeld();
+    // A hold observed under another policy is not current evidence.
+    record("PENDING", running, true, false);
+    expect(drawOnly(app, repositories, number).card).toMatchObject({ lane: "Queued", jobId: queued.id });
+    expect(drawOnly(app, repositories, number).badge?.textContent).not.toBe("CI APPROVAL WAITING");
+    record("PENDING", running, true);
+    expectHeld();
+    // Approval followed by a settled failure becomes the CI FAILED gate.
+    record("FAILED", false, false);
+    expect(drawOnly(app, repositories, number).card).toMatchObject({
+      lane: "Inactive",
+      gate: { kind: "CI_FAILED", tag: "CI FAILED", copy: CI_FAILED_WAIT },
+    });
+    expect(drawOnly(app, repositories, number).badge?.textContent).toBe("CI failed");
+    record("PASSED", false, false);
+    expectQueued("Ready");
+    expect(
+      database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(queued.id)
+        ?.state,
+    ).toBe("QUEUED");
+  } finally {
+    database.close();
+  }
+});
+
+test("#324 a requested review held for CI approval moves to Inactive and back as evidence changes", async () => {
+  const app = await createDashboardApp();
+  const { database, repositories } = fixture();
+  try {
+    const a = head("d"),
+      b = head("e");
+    const number = 704;
+    repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
+      repositoryId: repository.id,
+      pullRequestNumber: number,
+      headSha: a,
+      source: "poll",
+    });
+    const record = (sha: string, running: boolean, approvalWaiting: boolean) =>
+      repositories.recordCiSnapshot(
+        repository.id,
+        number,
+        sha,
+        "PENDING",
+        undefined,
+        running,
+        undefined,
+        { ...identity, displayCiObservedAt: new Date().toISOString() },
+        approvalWaiting,
+      );
+    const expectHeld = () => {
+      const view = drawOnly(app, repositories, number);
+      expect(view.card).toMatchObject({ lane: "Inactive", headSha: a });
+      expect(view.card).not.toHaveProperty("jobId");
+      expect(view.lane).toBe("Inactive");
+      expect(view.count("Inactive")).toBe("1");
+      expect(view.count("Queued")).toBe("0");
+      expect(view.badge?.textContent).toBe("CI APPROVAL WAITING");
+      expect(view.badge?.classList.contains("tone-neutral")).toBeTrue();
+      expect(view.reasons).toEqual([]);
+      expect(view.rendered.querySelector('[aria-label^="Retry review"]')).toBeNull();
+      expect(view.rendered.querySelector('[aria-label^="Dismiss"], [aria-label^="Hide"]')).toBeNull();
+      return view.card;
+    };
+
+    record(a, false, true);
+    // Unconfirmed head evidence keeps the tag but cannot manufacture the Inactive hold.
+    expect(drawOnly(app, repositories, number).card).toMatchObject({
+      kind: "REQUESTED_AWAITING_CI",
+      lane: "Queued",
+      tag: "CI APPROVAL WAITING",
+    });
+    confirmDashboardHead(repositories, number, a);
+    expect(expectHeld()).toMatchObject({
+      kind: "REQUESTED_AWAITING_CI",
+      tag: "CI APPROVAL WAITING",
+      copy: "Review requested · awaiting CI observation.",
+    });
+    // Approval beats ordinary running checks.
+    record(a, true, true);
+    expect(expectHeld()).toMatchObject({
+      kind: "QUEUED",
+      gate: { kind: "CI_RUNNING" },
+      ciObservation: { status: "PENDING", running: true, policyCurrent: true, ciApprovalWaiting: true },
+    });
+    record(a, true, false);
+    const running = drawOnly(app, repositories, number);
+    expect(running.card).toMatchObject({ kind: "QUEUED", lane: "Queued", gate: { kind: "CI_RUNNING" } });
+    expect(running.badge?.textContent).toBe("CI in progress");
+    record(a, false, false);
+    expect(drawOnly(app, repositories, number).card).toMatchObject({
+      kind: "REQUESTED_AWAITING_CI",
+      lane: "Queued",
+      tag: "REVIEW REQUESTED",
+    });
+    record(a, false, true);
+    expectHeld();
+    // A force-push confirmed by a newer read releases the hold; the late old-head read cannot restore it.
+    const late = repositories.captureDashboardHeadRead(repository.id, number);
+    repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
+      repositoryId: repository.id,
+      pullRequestNumber: number,
+      headSha: b,
+      source: "poll",
+    });
+    confirmDashboardHead(repositories, number, b);
+    expect(repositories.commitDashboardHeadRead(repository.id, number, late, a)).toBe(false);
+    const moved = drawOnly(app, repositories, number);
+    expect(moved.card).toMatchObject({ lane: "Queued", headSha: b });
+    expect(moved.badge?.textContent).not.toBe("CI APPROVAL WAITING");
+    expect(moved.reasons).toEqual([]);
+  } finally {
+    database.close();
+  }
+});
+
+test("#324 CI Off never turns an approval hold into an Inactive blocker", async () => {
+  const app = await createDashboardApp();
+  const { database, repositories } = fixture(false);
+  try {
+    const sha = head("f");
+    const queued = queueAutomaticJob(database, repositories, 705, sha, false);
+    repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
+      repositoryId: repository.id,
+      pullRequestNumber: 706,
+      headSha: sha,
+      source: "poll",
+    });
+    for (const number of [705, 706]) {
+      repositories.recordCiSnapshot(
+        repository.id,
+        number,
+        sha,
+        "PENDING",
+        undefined,
+        false,
+        undefined,
+        { ...identity, displayCiObservedAt: new Date().toISOString() },
+        true,
+      );
+      confirmDashboardHead(repositories, number, sha);
+    }
+    expect(drawOnly(app, repositories, 705).card).toMatchObject({ kind: "QUEUED", lane: "Queued", jobId: queued.id });
+    expect(drawOnly(app, repositories, 706).card).toMatchObject({ lane: "Queued" });
+  } finally {
+    database.close();
+  }
 });
