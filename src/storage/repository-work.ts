@@ -1278,6 +1278,13 @@ const checkoutPolicyBlockedHeadSql = `EXISTS (
     AND blocked.checkout_policy_digest = '${CHECKOUT_POLICY_DIGEST}'
 )`;
 
+const RECLAIMABLE_UNDISPATCHED_SQL = `WHERE state='RESERVED' AND descriptor_digest IS NULL
+      AND NOT EXISTS (SELECT 1 FROM environment_requeue_items pending WHERE pending.claim_token=compute_environment_reservations.claim_token AND pending.state='checking')
+      AND NOT EXISTS (SELECT 1 FROM review_jobs j
+        WHERE j.id=compute_environment_reservations.job_id
+          AND j.claim_token=compute_environment_reservations.claim_token AND j.state='RUNNING'
+          AND (compute_environment_reservations.environment_id<>'local' OR j.lease_expires_at>?))`;
+
 // Claim-candidate eligibility shared by the scheduler and read-only wait reasons.
 // They correlate with `review_jobs`, `repositories` and the selected `latest_ci`.
 // Resolve latest CI once per queued job; see claimNextReviewJob.
@@ -1420,7 +1427,7 @@ function waitReasonCandidates(
   ids: readonly string[],
   activeStops?: readonly ActiveOperatorStop[],
 ): ReadonlySet<string> {
-  if (ids.length === 0) return new Set();
+  if (ids.length === 0 || new ComputeEnvironmentStore(database).admissionHold().held) return new Set();
   const key = (repo: string, pr: number, head: string) => JSON.stringify([repo, pr, head.toLowerCase()]);
   const stopped = new Set(
     (activeStops ?? readActiveOperatorStops(database)).map((stop) =>
@@ -1532,6 +1539,14 @@ export function queuedSourcePreparationWaits(
   if (subjects.length === 0) return new Set();
   const environments = new ComputeEnvironmentStore(database);
   if (environments.admissionHold().held) return new Set();
+  // Claim first frees undispatched reservations. Until then the capacity
+  // snapshot may understate available lanes; don't assert an exclusive cause.
+  if (
+    database.sqlite
+      .query(`SELECT 1 FROM compute_environment_reservations ${RECLAIMABLE_UNDISPATCHED_SQL} LIMIT 1`)
+      .get(at)
+  )
+    return new Set();
   const eligible = environments.listEligible(at);
   // Nothing has a free lane: the wait is for capacity, not for preparation.
   if (eligible.length === 0) return new Set();
@@ -12041,12 +12056,7 @@ export class RepositoryWork extends RepositoryLifecycle {
   protected releaseUndispatchedComputeReservations(at = now()): void {
     this.database.sqlite
       .query(`UPDATE compute_environment_reservations SET state='RELEASED',updated_at=?
-      WHERE state='RESERVED' AND descriptor_digest IS NULL
-      AND NOT EXISTS (SELECT 1 FROM environment_requeue_items pending WHERE pending.claim_token=compute_environment_reservations.claim_token AND pending.state='checking')
-      AND NOT EXISTS (SELECT 1 FROM review_jobs j
-        WHERE j.id=compute_environment_reservations.job_id
-          AND j.claim_token=compute_environment_reservations.claim_token AND j.state='RUNNING'
-          AND (compute_environment_reservations.environment_id<>'local' OR j.lease_expires_at>?))`)
+      ${RECLAIMABLE_UNDISPATCHED_SQL}`)
       .run(at, at);
   }
 
