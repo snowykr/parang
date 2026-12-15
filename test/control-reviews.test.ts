@@ -1030,6 +1030,7 @@ test("#370 review show and status name a failed required CI wait with the card's
       elapsed: [waitReason, waitReason, waitReason],
     });
     await expectReason();
+    expect(card()).not.toHaveProperty("retryNotBefore");
     database.sqlite.query("UPDATE review_jobs SET retry_not_before = NULL WHERE id = ?").run(job.id);
     // Checks that are still running are not a settled failure.
     record("FAILED", true);

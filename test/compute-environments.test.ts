@@ -1976,6 +1976,25 @@ test.each(["elapsed", "legacy"])("#359 preparation wait respects %s retry eligib
   });
 });
 
+test("#359 late running evidence from an old policy cannot mask the preparation wait", async () => {
+  await withPreparationQueue(20, async ({ repositories, enqueue, show }) => {
+    const jobs = [1, 2, 3].map((number) => enqueue("widget", number));
+    repositories.claimNextReviewJob();
+    repositories.claimNextReviewJob();
+    const id = jobs[2]!.id;
+    repositories.recordCiSnapshot("acme/widget", 3, "a".repeat(40), "PENDING", undefined, true, undefined, {
+      reviewConfigId: "1".repeat(64),
+      policyDigest: "d".repeat(64),
+      displayCiObservedAt: new Date().toISOString(),
+    });
+    expect(await show(id)).toMatchObject({ waitReason: PREPARATION_WAIT });
+    expect(repositories.dashboardStatus().cards.find((card) => card.jobId === id)).toMatchObject({
+      tag: "QUEUED",
+      waitReason: PREPARATION_WAIT,
+    });
+  });
+});
+
 test("#359 the host-wide preparation bound names the wait even for a repository with no preparation", async () => {
   await withPreparationQueue(20, async ({ store, repositories, remote, enqueue, show }) => {
     const order = [enqueue("b", 1), enqueue("b", 2), enqueue("a", 1), enqueue("c", 1)];
