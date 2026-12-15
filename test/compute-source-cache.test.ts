@@ -1,7 +1,19 @@
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { lstatSync } from "node:fs";
-import { lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, truncate, writeFile } from "node:fs/promises";
+import { constants, lstatSync } from "node:fs";
+import {
+  copyFile,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  stat,
+  symlink,
+  truncate,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -635,13 +647,23 @@ test.skipIf(process.platform !== "linux")("a long copy of one pack reports progr
     await writeFile(join(f.gitDir, "objects", "pack", name), "");
     await truncate(join(f.gitDir, "objects", "pack", name), size);
     const target = join(f.root, "target.git");
+    // A file system with reflinks copies the pack at once and reports it once.
+    const probe = join(f.root, "reflink-probe");
+    await writeFile(probe, "probe");
+    const reflinks = await copyFile(probe, `${probe}-copy`, constants.COPYFILE_FICLONE_FORCE).then(
+      () => true,
+      () => false,
+    );
     // Only reports while this one pack is partly written count: other files may be copied first.
     let duringCopy = 0;
+    let reports = 0;
     await linkReviewObjectFiles(f.gitDir, target, runReviewObjectGit, undefined, "copy", () => {
+      reports += 1;
       const written = lstatSync(join(target, "objects", "pack", name), { throwIfNoEntry: false })?.size;
       if (written !== undefined && written < size) duringCopy += 1;
     });
-    expect(duringCopy).toBeGreaterThan(100);
+    if (reflinks) expect(reports).toBeGreaterThan(0);
+    else expect(duringCopy).toBeGreaterThan(100);
     expect((await stat(join(target, "objects", "pack", name))).size).toBe(size);
   } finally {
     await rm(f.root, { recursive: true, force: true });
