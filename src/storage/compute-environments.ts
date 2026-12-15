@@ -94,6 +94,8 @@ export interface ComputeEnvironment {
   readonly running: number;
   readonly reserved: number;
   readonly unresolved: number;
+  /** Unreclaimed worktree custody exists. Independent of slot occupancy; blocks removal and endpoint changes. */
+  readonly hasHeldWorktrees: boolean;
   readonly status: "ready" | "offline" | "blocked" | "reconciling";
   readonly lastContact: string | null;
   readonly diagnostic: string | null;
@@ -175,6 +177,9 @@ export class ComputeEnvironmentRevisionConflictError extends Error {
     this.name = "ComputeEnvironmentRevisionConflictError";
   }
 }
+/** The single held-worktree predicate shared by reads (hasHeldWorktrees) and removal/endpoint guards. */
+const HELD_WORKTREE_CUSTODY = "SELECT 1 FROM remote_worktree_custody WHERE environment_id=? AND state<>'RECLAIMED'";
+
 export class ComputeEnvironmentBusyError extends Error {
   constructor(message = "Compute environment has unresolved executions or worktree custody") {
     super(message);
@@ -351,14 +356,18 @@ export class ComputeEnvironmentStore {
       >("SELECT * FROM compute_environment_observations WHERE environment_id=?")
       .get(row.id);
     const counts = this.database.sqlite
-      .query<{ running: number; reserved: number; unresolved: number; occupied: number }, [string]>(
+      .query<
+        { running: number; reserved: number; unresolved: number; occupied: number; held: number },
+        [string, string]
+      >(
         `SELECT count(*) AS occupied,
         coalesce(sum(state IN ('RUNNING','RESULT_ACCEPTED','CANCELLING')),0) AS running,
         coalesce(sum(state IN ('RESERVED','DISPATCHING')),0) AS reserved,
-        coalesce(sum(state='UNRESOLVED'),0) AS unresolved
+        coalesce(sum(state='UNRESOLVED'),0) AS unresolved,
+        EXISTS (${HELD_WORKTREE_CUSTODY}) AS held
        FROM compute_environment_reservations WHERE environment_id=? AND state<>'RELEASED'`,
       )
-      .get(row.id)!;
+      .get(row.id, row.id)!;
     const fresh =
       observed !== null &&
       observed.configuration_revision === row.revision &&
@@ -437,6 +446,7 @@ export class ComputeEnvironmentStore {
       running: counts.running,
       reserved: counts.reserved,
       unresolved: counts.unresolved,
+      hasHeldWorktrees: counts.held === 1,
       status: materialConfigurationOccupied ? "reconciling" : fresh ? observed.status : "offline",
       lastContact: (row.kind === "local" ? observed?.heartbeat_at : observed?.peer_contact_at) ?? null,
       diagnostic: materialConfigurationOccupied
@@ -550,10 +560,8 @@ export class ComputeEnvironmentStore {
   private hasCustody(id: string): boolean {
     return (
       this.database.sqlite
-        .query<{ custody_id: string }, [string]>(
-          "SELECT custody_id FROM remote_worktree_custody WHERE environment_id=? AND state<>'RECLAIMED' LIMIT 1",
-        )
-        .get(id) !== null
+        .query<{ held: number }, [string]>(`SELECT EXISTS (${HELD_WORKTREE_CUSTODY}) AS held`)
+        .get(id)!.held === 1
     );
   }
   remove(id: string, expectedRevision: number): void {
