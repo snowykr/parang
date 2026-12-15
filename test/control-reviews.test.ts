@@ -1,8 +1,9 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { canonicalizeJson, sha256Hex } from "../src/contracts/canonical.js";
 import { createControlService } from "../src/control/service.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import type { DashboardControl } from "../src/http/dashboard.js";
+import { ComputeEnvironmentStore } from "../src/storage/compute-environments.js";
 import { createControlReviewReader } from "../src/storage/control-reviews.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
@@ -400,6 +401,20 @@ test("manual readmission projects only the current evidence epoch without changi
     expect(queued).not.toHaveProperty("publicationState");
     expect(queued.cancellation).toEqual({ kind: "queued", queuedAt: queued.requestedAt, afterAttempt: 1 });
     expect(reader.list({ repositoryId: "fenced-102" })).toEqual([queued]);
+    // Isolate the current-epoch predicate from capacity: only preparation is unavailable.
+    const eligibility = spyOn(ComputeEnvironmentStore.prototype, "listEligible").mockReturnValue([
+      { ...repositories.computeEnvironments.get("local")!, id: "remote" },
+    ]);
+    const preparations = spyOn(ComputeEnvironmentStore.prototype, "remotePreparations").mockReturnValue({
+      repositoryIds: ["fenced-102"],
+      hasRoom: () => false,
+    });
+    try {
+      expect(reader.get(old.id)?.waitReason).toBe("Waiting for repository source preparation.");
+    } finally {
+      preparations.mockRestore();
+      eligibility.mockRestore();
+    }
     const forbidden = () => {
       throw new Error("Read only");
     };

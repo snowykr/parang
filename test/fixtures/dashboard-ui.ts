@@ -184,7 +184,7 @@ function cards(): DashboardCard[] {
     {
       ...base(api, api, 129, 13),
       kind: "REQUESTED_AWAITING_CI",
-      lane: "Queued",
+      lane: "Inactive",
       tag: "CI APPROVAL WAITING",
       copy: "Review requested · awaiting CI observation.",
       ciRunning: true,

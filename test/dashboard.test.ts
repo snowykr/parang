@@ -1315,6 +1315,7 @@ test("Overview retains Inactive diagnostics and keeps multiple header actions ou
   expect(failed.querySelector(".reason-box.error")?.textContent).toContain("Review execution timed out after 30m");
   expect(failed.querySelector('[aria-label^="Retry review for "]')).not.toBeNull();
 
+  await app.click("#board .lane:has(a[href='https://github.com/acme/api/pull/129']) .lane-more");
   const blocked = overviewCard(app.document, "acme/api", 305);
   expect(blocked.querySelector(".card-state .badge")?.textContent).toBe("BLOCKED");
   expect(blocked.querySelector(".reason-box")?.textContent).toContain("Checkout policy blocked analysis");
@@ -3161,11 +3162,11 @@ test("dashboard refresh keeps capacity read-only while tiles follow displayed ca
   const before = summary.textContent;
   expect(before).toContain("Review lanes");
   expect(app.document.querySelector("#metric-active")?.textContent).toBe("2");
-  expect(app.document.querySelector("#metric-queued")?.textContent).toBe("3");
+  expect(app.document.querySelector("#metric-queued")?.textContent).toBe("2");
   const queueLane = [...app.document.querySelectorAll("#board .lane")].find(
     (lane) => lane.querySelector("h3")?.textContent === "Queued",
   );
-  expect(queueLane?.querySelector(".lane-count")?.textContent).toBe("3");
+  expect(queueLane?.querySelector(".lane-count")?.textContent).toBe("2");
   const conflict = [...app.document.querySelectorAll("#board .card")].find((card) =>
     card.querySelector('a[href="https://github.com/acme/api/pull/80"]'),
   );
@@ -3179,7 +3180,7 @@ test("dashboard refresh keeps capacity read-only while tiles follow displayed ca
   await app.client.refresh(true);
   await app.settle();
   expect(app.document.querySelector("#metric-active")?.textContent).toBe("0");
-  // Filtering by kind excludes the REQUESTED_AWAITING_CI card from the Queued lane.
+  // Approval waits already belong to Inactive, so filtering them out does not change Queued.
   expect(app.document.querySelector("#metric-queued")?.textContent).toBe("2");
   expect(summary.textContent).toBe(before);
 
