@@ -238,7 +238,7 @@ function boardFocusTarget(trigger) {
     return candidate?.path === action.path && candidate.headSha === action.headSha &&
       JSON.stringify(candidate.body) === JSON.stringify(action.body) &&
       !node.disabled && !node.closest('[hidden]') && node.getClientRects().length;
-  }) ?? $('board-sort-trigger');
+  }) ?? boardFilter.trigger;
 }
 async function confirmHideCard(identity, trigger, path, body) {
   if (document.querySelector('dialog[open]') || boardCardMutations) return;
@@ -289,9 +289,7 @@ function drawReviewActivity(activity) {
 function drawCards(status) {
   if (!Array.isArray(status?.cards))
     throw new Error('Invalid dashboard status response.');
-  const cards = status.cards;
-  updateBoardRepositoryOptions(cards);
-  renderCardBoard(cards);
+  renderCardBoard(status.cards);
   state.lastStatus = status;
   drawReviewActivity(status.reviewActivity);
   const hold = status.updateHold;
@@ -329,7 +327,7 @@ function renderCardBoard(cards) {
   const focusKey = board.contains(focused) ? focused.dataset.boardFocus : null;
   const openNotices = new Set(Array.from(board.querySelectorAll('[data-board-notice][open]'), node => node.dataset.boardNotice));
   const lanes = [];
-  const repositoryId = boardRepositorySelect.value;
+  const repositoryIds = new Set(boardRepositoryIds);
   const counts = new Map();
   const metricIds = { 'In progress': 'metric-active', Queued: 'metric-queued', Completed: 'metric-completed', Inactive: 'metric-inactive' };
   groups.forEach((items, name) => {
@@ -341,9 +339,9 @@ function renderCardBoard(cards) {
     label.textContent = name;
     const count = document.createElement('span');
     count.className = 'lane-count';
-    const matching = repositoryId ? items.filter((item) => item.repositoryId === repositoryId) : items;
+    const matching = repositoryIds.size ? items.filter((item) => repositoryIds.has(item.repositoryId)) : items;
     counts.set(metricIds[name], matching.length);
-    if (repositoryId) {
+    if (repositoryIds.size) {
       const match = document.createElement('span');
       match.className = 'match';
       match.textContent = String(matching.length);
@@ -354,13 +352,12 @@ function renderCardBoard(cards) {
     if (!matching.length) {
       const empty = document.createElement('p');
       empty.className = 'empty';
-      empty.textContent = repositoryId ? 'No matching reviews' : 'Nothing here';
+      empty.textContent = repositoryIds.size ? 'No matching reviews' : 'Nothing here';
       lane.append(empty);
     } else {
       const expanded = expandedBoardLanes.has(name);
-      const shown = state.showAllCards ? matching : matching.slice(0, 5);
-      for (const item of shown) lane.append(renderTypedCard(item, openNotices));
-      if (!state.showAllCards && matching.length > 5) {
+      for (const item of matching.slice(0, 5)) lane.append(renderTypedCard(item, openNotices));
+      if (matching.length > 5) {
         const rest = document.createElement('div');
         rest.id = 'board-lane-extra-' + lanes.length;
         rest.hidden = !expanded;
@@ -389,39 +386,42 @@ function renderCardBoard(cards) {
   if (focusKey) boardFocusTarget(focused).focus({ preventScroll: true });
 }
 
-function toggleCardSort(value) {
-  state.cardSortDirection = value;
+function applyBoardFilters(next) {
+  // Lane expansion survives polling and sorting, but not a different repository set.
+  if (!sameRepositorySelection(next.repositoryIds, boardRepositoryIds)) expandedBoardLanes.clear();
+  boardRepositoryIds = next.repositoryIds;
+  state.cardSortDirection = next.sortDirection;
   if (state.lastStatus) renderCardBoard(state.lastStatus.cards);
 }
-function toggleCardFold(value) {
-  state.showAllCards = value === 'all';
-  if (state.lastStatus) renderCardBoard(state.lastStatus.cards);
-}
-function changeBoardRepository() {
-  boardClearFilters.hidden = !boardRepositorySelect.value;
-  if (state.lastStatus) renderCardBoard(state.lastStatus.cards);
-}
-function updateBoardRepositoryOptions(cards) {
-  const repositories = new Map();
-  for (const { repositoryId, repositoryLabel } of cards) {
-    if (repositoryId && (!repositories.has(repositoryId) || repositoryLabel)) {
-      repositories.set(repositoryId, repositoryLabel || repositoryId);
-    }
-  }
-  const selected = boardRepositorySelect.value;
-  // Keep the current filter when its last card disappears during a poll.
-  if (selected && !repositories.has(selected)) {
-    const prior = boardRepositoryOptions.find((option) => option.value === selected);
-    repositories.set(selected, prior?.label ?? selected);
-  }
-  const options = Array.from(repositories, ([value, label]) => ({ value, label }))
-    .sort((a, b) => a.label.localeCompare(b.label) || a.value.localeCompare(b.value));
-  options.unshift({ value: '', label: 'All repositories' });
-  if (options.length !== boardRepositoryOptions.length || options.some((option, index) =>
-    option.value !== boardRepositoryOptions[index].value || option.label !== boardRepositoryOptions[index].label)) {
-    boardRepositoryOptions = options;
-    boardRepositorySelect.setOptions(options);
-  }
+function renderBoardSortField(draft, container) {
+  const group = document.createElement('div');
+  group.className = 'filter-field';
+  group.setAttribute('role', 'group');
+  group.setAttribute('aria-labelledby', 'board-sort-label');
+  const heading = document.createElement('span');
+  heading.className = 'filter-field-label';
+  heading.id = 'board-sort-label';
+  heading.textContent = 'Sort';
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'btn filter-sort';
+  button.id = 'board-sort-toggle';
+  const text = document.createElement('span');
+  button.append(iconSvg('sort'), text);
+  const sync = () => {
+    const oldest = draft.sortDirection === 'asc';
+    button.setAttribute('aria-pressed', String(oldest));
+    button.setAttribute('aria-label', oldest ? 'Oldest first; sort PR cards newest first' : 'Newest first; sort PR cards oldest first');
+    button.title = oldest ? 'Oldest changes first. Switch to newest changes first.' : 'Newest changes first. Switch to oldest changes first.';
+    text.textContent = oldest ? 'Oldest first' : 'Newest first';
+  };
+  button.onclick = () => {
+    draft.sortDirection = draft.sortDirection === 'asc' ? 'desc' : 'asc';
+    sync();
+  };
+  sync();
+  group.append(heading, button);
+  container.append(group);
 }
 
 function overviewRefreshBlocked() {
@@ -557,32 +557,17 @@ for (const [name, close] of [['stop', closeStop], ['dismiss', closeDismiss]]) {
 }
 
 const expandedBoardLanes = new Set();
-let boardRepositoryOptions = [{ value: '', label: 'All repositories' }];
-const boardRepositorySelect = uiSelect({
-  label: 'Repository', id: 'board-repository-trigger', value: '',
-  options: boardRepositoryOptions, onChange: changeBoardRepository,
+/** Applied Overview repository IDs; [] is All repositories, so new repositories appear only there. */
+let boardRepositoryIds = [];
+const boardFilter = createFilterDialog({
+  label: 'Filter pull requests',
+  applied: () => ({ repositoryIds: boardRepositoryIds, sortDirection: state.cardSortDirection }),
+  repositories: () => (state.lastStatus?.cards ?? []).map((card) => ({ id: card.repositoryId, label: card.repositoryLabel })),
+  fields: renderBoardSortField,
+  onApply: applyBoardFilters,
+  onClose: resumeBoardRefresh,
 });
-const boardClearFilters = document.createElement('button');
-boardClearFilters.type = 'button';
-boardClearFilters.className = 'btn btn-ghost';
-boardClearFilters.textContent = 'Clear filters';
-boardClearFilters.hidden = true;
-boardClearFilters.onclick = () => {
-  boardRepositorySelect.setValue('');
-  if (state.lastStatus) updateBoardRepositoryOptions(state.lastStatus.cards);
-  changeBoardRepository();
-  $('board-repository-trigger').focus({ preventScroll: true });
-};
-$('board-repository-filter').append(boardRepositorySelect.element);
-$('board-sort').append(uiSelect({
-  label: 'Sort pull requests', id: 'board-sort-trigger', value: state.cardSortDirection,
-  options: [{ value: 'desc', label: 'Recently updated' }, { value: 'asc', label: 'Least recently updated' }],
-  onChange: toggleCardSort,
-}).element);
-$('board-show').append(uiSelect({
-  label: 'Show cards per lane', value: state.showAllCards ? 'all' : 'top',
-  options: [{ value: 'top', label: 'Top 5' }, { value: 'all', label: 'All' }],
-  onChange: toggleCardFold,
-}).element);
-$('board-show').closest('.board-controls').append(boardClearFilters);
+boardFilter.trigger.id = 'board-filter-trigger';
+boardFilter.dialog.id = 'board-filter-dialog';
+$('board-actions').prepend(boardFilter.trigger);
 `;
