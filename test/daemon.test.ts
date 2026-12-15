@@ -3765,15 +3765,13 @@ test("composed dashboard execution list uses actual runs and stops through job c
 
     expect("cancel" in sessions).toBeFalse();
     const executions = async () => {
-      const page = await sessions.history({kind: "fresh", query: {}});
+      const page = await sessions.history({ kind: "fresh", query: {} });
       if (page.kind !== "page") throw new Error("expected a fresh history page");
       return page.rows;
     };
     const running = await executions();
     expect(running).toEqual(repositories.dashboardReviewExecutions());
-    expect(running).toMatchObject([
-      { jobId: claimed.id, attempt: 1, state: "RUNNING", cancellable: true },
-    ]);
+    expect(running).toMatchObject([{ jobId: claimed.id, attempt: 1, state: "RUNNING", cancellable: true }]);
     expect(JSON.stringify(running)).not.toContain(claimed.claimToken);
     expect(deferClaimedReview(repositories, claimed)).toBeTrue();
     const retried = repositories.claimNextReviewJob();

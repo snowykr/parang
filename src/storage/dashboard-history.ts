@@ -222,7 +222,15 @@ export function dashboardHistoryQuery(input: unknown): DashboardHistoryQuery {
   };
 }
 
-const FRESH_PARAMETERS = ["period", "pageSize", "order", "repositoryId", "state", "environmentId", "unknownEnvironment"];
+const FRESH_PARAMETERS = [
+  "period",
+  "pageSize",
+  "order",
+  "repositoryId",
+  "state",
+  "environmentId",
+  "unknownEnvironment",
+];
 const SCALAR_PARAMETERS = [
   "period",
   "pageSize",
@@ -430,8 +438,9 @@ export class DashboardExecutionHistory {
       anchor: anchorTime.toISOString(),
     };
     const highWater =
-      this.sqlite.query<{ high_water: number }, []>("SELECT coalesce(max(rowid), 0) AS high_water FROM review_runs").get()
-        ?.high_water ?? 0;
+      this.sqlite
+        .query<{ high_water: number }, []>("SELECT coalesce(max(rowid), 0) AS high_water FROM review_runs")
+        .get()?.high_water ?? 0;
     const groups = this.windowGroups(range, highWater);
     const { total, fingerprint } = this.membership(query, groups);
     const keys = this.keys(query, range, highWater, undefined);
@@ -639,7 +648,8 @@ export class DashboardExecutionHistory {
   private handle(token: string): PageHandle {
     this.evictExpired();
     const handle = this.pages.get(token);
-    if (handle === undefined) throw new DashboardHistoryError("page_expired", "history page expired; start a fresh query");
+    if (handle === undefined)
+      throw new DashboardHistoryError("page_expired", "history page expired; start a fresh query");
     // Map order is least recently used first.
     this.pages.delete(token);
     handle.lastUsedAt = Date.now();

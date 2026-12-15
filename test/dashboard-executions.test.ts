@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test";
 import { createDashboardHandler, type DashboardControl } from "../src/http/dashboard.js";
 import {
-  DEFAULT_DASHBOARD_HISTORY_QUERY,
   type DashboardHistoryPage,
   type DashboardHistoryPoll,
+  DEFAULT_DASHBOARD_HISTORY_QUERY,
 } from "../src/storage/dashboard-history.js";
 import type { DashboardReviewExecution } from "../src/storage/repository-types.js";
 import { createDashboardApp, type DashboardApp } from "./fixtures/dashboard-app.js";
@@ -155,9 +155,9 @@ async function chooseFilter(app: DashboardApp, field: string, value: string): Pr
 }
 
 const filterLabels = (app: DashboardApp, field: string): string[] =>
-  [
-    ...app.document.querySelectorAll(`#sessions-filter-dialog[open] input[name='sessions-filter-${field}']`),
-  ].map((input) => input.closest("label")?.textContent ?? "");
+  [...app.document.querySelectorAll(`#sessions-filter-dialog[open] input[name='sessions-filter-${field}']`)].map(
+    (input) => input.closest("label")?.textContent ?? "",
+  );
 
 test("first failure is independent of disposition on board cards and execution history", async () => {
   const app = await createDashboardApp();
@@ -362,7 +362,10 @@ test("history filters by stable worker identity and includes checkout-blocked at
 
 test("a rejected history Stop preserves the visible later page", async () => {
   const app = await createDashboardApp();
-  useSessions(app, history(60, (index) => (index === 56 ? { state: "RUNNING", cancellable: true } : {})));
+  useSessions(
+    app,
+    history(60, (index) => (index === 56 ? { state: "RUNNING", cancellable: true } : {})),
+  );
   await app.click("[data-tab=reviews]");
   expect(app.client.executionHistory.page?.offset).toBe(0);
   await app.click(".pagination button:last-child");
@@ -457,9 +460,7 @@ test("execution polling suppresses stale success and failure while preserving da
     app.hooks.push((path) => (isSessionsRead(path) ? Promise.resolve(Response.json(body)) : undefined));
     await app.client.refreshSessions(true).catch(() => {});
     await app.settle();
-    expect(app.document.querySelector("#sessions-message")?.textContent).toContain(
-      "Invalid review execution response",
-    );
+    expect(app.document.querySelector("#sessions-message")?.textContent).toContain("Invalid review execution response");
     expect(app.document.querySelector("#sessions")?.textContent).toContain("#42");
   }
 
@@ -614,8 +615,7 @@ test("stale page and poll reads never replace the page the operator navigated to
   const second = row({ jobId: "second", pullRequestNumber: 302, state: "COMPLETED", cancellable: false });
   const pageOne = page([first], { total: 2, hasNext: true });
   const pageTwo = page([second], { total: 2, offset: 1, hasPrevious: true });
-  const pending: Array<{ params: URLSearchParams; response: ReturnType<typeof Promise.withResolvers<Response>> }> =
-    [];
+  const pending: Array<{ params: URLSearchParams; response: ReturnType<typeof Promise.withResolvers<Response>> }> = [];
   app.hooks.push((path) => {
     if (!isSessionsRead(path)) return undefined;
     const response = Promise.withResolvers<Response>();
@@ -701,14 +701,19 @@ test("Stop authority follows the displayed attempt across pages, filters and exp
     if (path === "/dashboard/api/cancel") {
       const body = JSON.parse(String(init.body)) as { jobId: string; attempt: number };
       cancels.push(body);
-      replaceSession(app, body.jobId, { state: "CANCELLED", cancellable: false, summary: "Cancelled by the operator." });
+      replaceSession(app, body.jobId, {
+        state: "CANCELLED",
+        cancellable: false,
+        summary: "Cancelled by the operator.",
+      });
       return Promise.resolve(Response.json({ status: "cancelled", jobId: body.jobId }));
     }
     if (!isSessionsRead(path)) return undefined;
     reads.push(sessionsUrl(path).searchParams);
     const outcome = nextRead;
     nextRead = null;
-    if (outcome === "fail") return Promise.resolve(Response.json({ error: "History storage is busy." }, { status: 503 }));
+    if (outcome === "fail")
+      return Promise.resolve(Response.json({ error: "History storage is busy." }, { status: 503 }));
     if (outcome === "expire")
       return Promise.resolve(
         Response.json({ error: "history page expired; start a fresh query", code: "page_expired" }, { status: 409 }),
@@ -932,7 +937,10 @@ test("the Reviews filter dialog edits a draft and applies it as one fresh query"
 
 test("a failed history refresh keeps the displayed page and the next read recovers", async () => {
   const app = await createDashboardApp();
-  useSessions(app, history(60, (index) => (index === 52 ? { state: "RUNNING", cancellable: true } : {})));
+  useSessions(
+    app,
+    history(60, (index) => (index === 52 ? { state: "RUNNING", cancellable: true } : {})),
+  );
   await app.click("[data-tab=reviews]");
   await clickPage(app, "Next");
   const later = app.client.executionHistory.page!;
@@ -946,7 +954,8 @@ test("a failed history refresh keeps the displayed page and the next read recove
     failures -= 1;
     return Promise.resolve(Response.json({ error: "History storage is busy." }, { status: 503 }));
   });
-  const failedMessage = "Unable to refresh review executions. Displayed data may be out of date. History storage is busy.";
+  const failedMessage =
+    "Unable to refresh review executions. Displayed data may be out of date. History storage is busy.";
   const messageIsError = () => app.document.querySelector("#sessions-message")?.classList.contains("error");
 
   // A failed passive poll keeps the later page and its Stop authority.

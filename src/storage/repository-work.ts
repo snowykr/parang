@@ -992,7 +992,9 @@ function dashboardExecution(row: DashboardReviewExecutionRow): DashboardReviewEx
     pullRequestNumber: row.pull_request_number,
     pullRequestUrl,
     headSha:
-      row.state !== "BLOCKED" && typeof admittedHeadSha === "string" && reviewDescriptionCommitPattern.test(admittedHeadSha)
+      row.state !== "BLOCKED" &&
+      typeof admittedHeadSha === "string" &&
+      reviewDescriptionCommitPattern.test(admittedHeadSha)
         ? admittedHeadSha
         : row.head_sha,
     attempt: row.attempt,

@@ -3,12 +3,12 @@ import { policyReviewConfigId } from "../src/cli/policy-identity.js";
 import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import {
   DASHBOARD_HISTORY_PAGE_IDLE_MS,
-  DEFAULT_DASHBOARD_HISTORY_QUERY,
-  type DashboardHistoryPage,
   DashboardHistoryError,
+  type DashboardHistoryPage,
   type DashboardHistoryPoll,
   type DashboardHistoryQuery,
   type DashboardHistoryRequest,
+  DEFAULT_DASHBOARD_HISTORY_QUERY,
   dashboardHistoryCutoff,
   parseDashboardHistoryParams,
 } from "../src/storage/dashboard-history.js";
@@ -161,9 +161,7 @@ function expectedKeys(facts: readonly RunFact[], page: DashboardHistoryPage, fil
         (query.repositoryIds.length === 0 || query.repositoryIds.includes(fact.repositoryId)) &&
         (query.states.length === 0 || (query.states as readonly string[]).includes(fact.state)) &&
         ((query.environmentIds.length === 0 && !query.unknownEnvironment) ||
-          (fact.environmentId === null
-            ? query.unknownEnvironment
-            : query.environmentIds.includes(fact.environmentId)))
+          (fact.environmentId === null ? query.unknownEnvironment : query.environmentIds.includes(fact.environmentId)))
       );
     })
     .sort(
@@ -401,7 +399,13 @@ test("history browsing keeps its insertion high-water mark and reports new resul
     const second = readPage(fixture.repositories, { kind: "navigate", pageToken: first.pageToken, direction: "next" });
     const unrelated = readPage(fixture.repositories, { kind: "fresh", query: { repositoryIds: ["repo-b"] } });
     // Committed after the fresh query, but started inside its window.
-    const late = fixture.addRun("late-insert", fixture.jobs[0]!, "FAILED", new Date(ANCHOR_MS - HOUR).toISOString(), null);
+    const late = fixture.addRun(
+      "late-insert",
+      fixture.jobs[0]!,
+      "FAILED",
+      new Date(ANCHOR_MS - HOUR).toISOString(),
+      null,
+    );
     expect(readPoll(fixture.repositories, second.pageToken).newResults).toBeTrue();
     // The new attempt belongs to repo-a, outside this page's filters.
     expect(readPoll(fixture.repositories, unrelated.pageToken).newResults).toBeFalse();
@@ -464,7 +468,8 @@ test("history page handles are opaque, bounded to their direction and expire whe
   const fixture = historyFixture();
   try {
     seedHistory(fixture, 60);
-    const read = (request: DashboardHistoryRequest) => () => fixture.repositories.dashboardReviewExecutionHistory(request);
+    const read = (request: DashboardHistoryRequest) => () =>
+      fixture.repositories.dashboardReviewExecutionHistory(request);
     expect(historyError(read({ kind: "poll", pageToken: TOKEN }))).toBe("page_expired");
     expect(historyError(read({ kind: "navigate", pageToken: TOKEN, direction: "next" }))).toBe("page_expired");
     expect(historyError(read({ kind: "poll", pageToken: "short" }))).toBe("invalid_request");

@@ -444,10 +444,12 @@ function historyChoices(rows: readonly DashboardReviewExecution[]): DashboardHis
   const environments = count(rows.map((row) => row.environmentId));
   const states = count(rows.map((row) => row.state));
   return {
-    repositories: [...repositories].sort(([a], [b]) => a.localeCompare(b)).map(([repositoryId, total]) => {
-      const repositoryLabel = rows.find((row) => row.repositoryId === repositoryId)?.repositoryLabel;
-      return { repositoryId, ...(repositoryLabel === undefined ? {} : { repositoryLabel }), count: total };
-    }),
+    repositories: [...repositories]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([repositoryId, total]) => {
+        const repositoryLabel = rows.find((row) => row.repositoryId === repositoryId)?.repositoryLabel;
+        return { repositoryId, ...(repositoryLabel === undefined ? {} : { repositoryLabel }), count: total };
+      }),
     environments: [...environments]
       .sort(([a], [b]) => (a === b ? 0 : a === undefined ? 1 : b === undefined ? -1 : a.localeCompare(b)))
       .map(([environmentId, total]) => {
@@ -478,8 +480,7 @@ export function createDashboardHistoryMock(
   const changed = (): never => {
     throw new DashboardHistoryError("results_changed", "history results changed; start a fresh query");
   };
-  const current = (): Map<string, DashboardReviewExecution> =>
-    new Map(rows().map((row) => [executionKey(row), row]));
+  const current = (): Map<string, DashboardReviewExecution> => new Map(rows().map((row) => [executionKey(row), row]));
   const matches = (
     query: DashboardHistoryQuery,
     range: DashboardHistoryRange,
@@ -565,7 +566,13 @@ export function createDashboardHistoryMock(
         Date.parse(row.startedAt) >= cutoff &&
         historyMatches(window.query, row),
     );
-    return { kind: "poll", pageToken: request.pageToken, rows: pageRows, newResults, observedAt: new Date().toISOString() };
+    return {
+      kind: "poll",
+      pageToken: request.pageToken,
+      rows: pageRows,
+      newResults,
+      observedAt: new Date().toISOString(),
+    };
   };
 }
 

@@ -4021,7 +4021,10 @@ test("dashboard history API pages the preview window and reports expired and cha
     const response = await preview.handler(
       new Request(`http://localhost/dashboard/api/sessions${search}`, { headers: { authorization: preview.auth } }),
     );
-    return { status: response.status, body: (await response.json()) as Record<string, unknown> & { rows: (typeof preview.state.sessions)[number][] } };
+    return {
+      status: response.status,
+      body: (await response.json()) as Record<string, unknown> & { rows: (typeof preview.state.sessions)[number][] },
+    };
   };
   const key = (row: { jobId: string; attempt: number }) => `${row.jobId}#${row.attempt}`;
   const first = await read("");
@@ -4040,10 +4043,14 @@ test("dashboard history API pages the preview window and reports expired and cha
   const oldest = await read("?order=oldest&state=FAILED&repositoryId=repo-1&repositoryId=repo-3");
   const oldestRows = oldest.body.rows as { repositoryId: string; state: string; startedAt: string }[];
   expect(oldestRows.length).toBeGreaterThan(0);
-  expect(oldestRows.every((row) => row.state === "FAILED" && ["repo-1", "repo-3"].includes(row.repositoryId))).toBe(true);
+  expect(oldestRows.every((row) => row.state === "FAILED" && ["repo-1", "repo-3"].includes(row.repositoryId))).toBe(
+    true,
+  );
   expect(oldestRows.map((row) => row.startedAt)).toEqual(oldestRows.map((row) => row.startedAt).sort());
   const unknown = await read("?unknownEnvironment=true");
-  expect((unknown.body.rows as { environmentId?: string }[]).every((row) => row.environmentId === undefined)).toBe(true);
+  expect((unknown.body.rows as { environmentId?: string }[]).every((row) => row.environmentId === undefined)).toBe(
+    true,
+  );
 
   preview.state.sessions[0] = { ...preview.state.sessions[0]!, state: "CANCELLED", cancellable: false };
   const polled = await read(`?pageToken=${first.body.pageToken}`);
@@ -4051,7 +4058,11 @@ test("dashboard history API pages the preview window and reports expired and cha
   expect(polled.body).toMatchObject({ kind: "poll", newResults: false });
   expect(polled.body.rows).toHaveLength(50);
   expect(polled.body.rows[0]).toMatchObject({ status: "current", execution: { state: "CANCELLED" } });
-  preview.state.sessions.unshift({ ...preview.state.sessions[0]!, jobId: "job-history-new", startedAt: new Date().toISOString() });
+  preview.state.sessions.unshift({
+    ...preview.state.sessions[0]!,
+    jobId: "job-history-new",
+    startedAt: new Date().toISOString(),
+  });
   expect((await read(`?pageToken=${first.body.pageToken}`)).body).toMatchObject({ newResults: true });
 
   const running = await read("?state=RUNNING");

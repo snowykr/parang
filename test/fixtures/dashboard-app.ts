@@ -39,11 +39,7 @@ export interface DashboardClient {
   refreshRepositories(): Promise<void>;
   refreshEnvironments(force?: boolean, activeId?: string): Promise<void>;
   /** retained maps a read-only row's execution key to the reason shown beside it. */
-  renderExecutionTable(
-    sessions: readonly unknown[],
-    retained?: Map<string, string>,
-    expanded?: Set<string>,
-  ): Element;
+  renderExecutionTable(sessions: readonly unknown[], retained?: Map<string, string>, expanded?: Set<string>): Element;
   /** Applied Reviews query and the displayed server page (`page` is null before the first page). */
   executionHistory: {
     query: {
