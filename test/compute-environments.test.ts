@@ -2052,3 +2052,50 @@ test("#359 a host without free lanes is not a preparation wait", async () => {
     expect(await show(jobs[2]!.id)).not.toHaveProperty("waitReason");
   });
 });
+
+test("#388 a queued replacement of an operator-stopped head is not attributed to source preparation", async () => {
+  await withPreparationQueue(20, async ({ database, store, repositories, remote, enqueue, show, status }) => {
+    const jobs = [1, 2, 3].map((number) => enqueue("widget", number));
+    const stopped = jobs[2]!;
+    expect(repositories.cancelDashboardJob(stopped.id, "cancelled_by_dashboard").outcome).toBe("cancelled");
+    // Two preparations of the repository saturate its source preparation bound.
+    expect(repositories.claimNextReviewJob()).toMatchObject({ id: jobs[0]!.id, environmentId: remote.id });
+    expect(repositories.claimNextReviewJob()).toMatchObject({ id: jobs[1]!.id, environmentId: remote.id });
+    expect(store.remotePreparations().hasRoom(remote.id, "acme/widget")).toBeFalse();
+
+    // A stop/CI race (or an older database) leaves a queued replacement for the stopped exact head.
+    const replacement = "stopped-head-replacement";
+    database.sqlite.query("CREATE TEMP TABLE replacement AS SELECT * FROM review_jobs WHERE id = ?").run(stopped.id);
+    database.sqlite
+      .query(
+        `UPDATE temp.replacement SET id = ?, base_sha = ?, state = 'QUEUED', requested_at = ?, finished_at = NULL,
+          error = NULL, completion_code = NULL, claim_token = NULL, heartbeat_at = NULL, lease_expires_at = NULL`,
+      )
+      .run(replacement, "e".repeat(40), new Date().toISOString());
+    database.sqlite.query("INSERT INTO review_jobs SELECT * FROM temp.replacement").run();
+    database.sqlite.query("DROP TABLE temp.replacement").run();
+
+    // The exact-head operator stop is still active and holds the replacement.
+    const stops = repositories as unknown as {
+      activeOperatorStopForJob(id: string): { readonly headSha: string } | undefined;
+      activeOperatorStopForHead(repositoryId: string, pullRequestNumber: number, headSha: string): unknown;
+    };
+    const stop = stops.activeOperatorStopForJob(stopped.id);
+    expect(stop).toBeDefined();
+    expect(stops.activeOperatorStopForHead("acme/widget", 3, stop!.headSha)).toEqual(stop);
+    expect(
+      database.sqlite
+        .query<{ head_sha: string; state: string }, [string]>("SELECT head_sha, state FROM review_jobs WHERE id = ?")
+        .get(replacement),
+    ).toEqual({ head_sha: stop!.headSha, state: "QUEUED" });
+
+    // Control: an unstopped pull request queued behind the same saturation is a preparation wait.
+    const sibling = enqueue("widget", 4);
+    expect(await show(sibling.id)).toMatchObject({ state: "QUEUED", waitReason: PREPARATION_WAIT });
+
+    // The stopped head needs an explicit Retry; the CLI must not say preparation will start it.
+    expect((await show(replacement)).waitReason).not.toBe(PREPARATION_WAIT);
+    const current = (await status("widget", 3)).currentJob;
+    if (current?.id === replacement) expect(current.waitReason).not.toBe(PREPARATION_WAIT);
+  });
+});
