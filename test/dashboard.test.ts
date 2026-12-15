@@ -460,6 +460,11 @@ test("dashboard uses visible board labels and the three-to-two-to-one policy gri
   expect(dashboardStyles).toContain("grid-template-columns:repeat(auto-fit,minmax(min(100%,max(245px,");
   expect(dashboardStyles).toContain(".card-identity{min-width:0;flex:1}");
   expect(dashboardStyles).not.toContain(".execution-table .card-identity{flex:0 1 auto}");
+  expect(dashboardStyles).toContain(
+    ".card-state{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:9px}",
+  );
+  expect(dashboardStyles).toContain(".card-identity:has(> .author) + .card-state{margin-top:4px}");
+  expect(dashboardStyles).not.toMatch(/\.pr-link svg|\.pr-link\{[^}]*gap:/);
   expect(dashboardStyles).toContain("details > summary{min-height:44px}");
   expect(dashboardStyles).toContain(".policy-grid .ui-switch{min-height:44px}");
   expect(dashboardStyles).not.toContain(".table-wrap");
@@ -757,6 +762,24 @@ test("dashboard keeps the external PR link and card actions accessible", async (
   const stop = running.querySelector<HTMLButtonElement>(".card-top-actions .icon-btn");
   expect(stop?.getAttribute("aria-label")).toBe("Stop review for acme/api #128");
   expect(stop?.title).toBe("Stop review");
+  expect(running.querySelector(".card-identity > .author")?.textContent).toBe("@octocat");
+  expect(running.querySelector(".card-identity:has(> .author) + .card-state .badge")?.textContent).toBe("In progress");
+  const sessions = app.preview.state.sessions.slice(0, 8);
+  const rows = [...app.client.renderExecutionTable(sessions).querySelectorAll("tbody tr")];
+  expect(rows).toHaveLength(sessions.length);
+  for (const [index, row] of rows.entries()) {
+    const session = sessions[index]!;
+    const prLink = row.querySelector(".card-identity a.pr-link");
+    expect(prLink?.textContent).toBe(`${session.repositoryLabel} #${session.pullRequestNumber}`);
+    expect(prLink?.getAttribute("href")).toBe(session.pullRequestUrl);
+    expect(prLink?.getAttribute("rel")).toBe("noopener noreferrer");
+    expect(prLink?.querySelector("svg")).toBeNull();
+    expect(prLink?.childElementCount).toBe(0);
+    const rowStop = row.querySelector(".card-head > button.icon-btn");
+    const expectedStop = session.state === "RUNNING" ? `Stop review ${prLink?.textContent}` : null;
+    expect(rowStop?.getAttribute("aria-label") ?? null).toBe(expectedStop);
+    expect(row.querySelector(".attempt")?.textContent).toContain(`Attempt ${session.attempt}`);
+  }
   const confirmed = overviewCard(app.document, "acme/api", 308);
   expect(confirmed.querySelector(".card-state .badge")?.textContent).toBe("Approved");
   expect(confirmed.textContent).not.toContain("Review completed.");
