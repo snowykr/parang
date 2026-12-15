@@ -5,6 +5,7 @@ import type { GhGateway } from "../src/github-user/gh-gateway.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { createProductionControlRuntime } from "../src/runtime/production.js";
+import { createControlReviewReader } from "../src/storage/control-reviews.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 
@@ -91,6 +92,7 @@ async function passedConflictingFixture() {
   return {
     repositories,
     runtime,
+    reader: createControlReviewReader(database),
     reads: () => reads,
     displayed: () =>
       database.sqlite
@@ -182,7 +184,11 @@ test("a read that reports the pull request mergeable removes the tag from a queu
     fixture.repositories.recordCiSnapshot(repository.id, 7, headSha, "FAILED", undefined, false, undefined, {
       reviewConfigId: repository.reviewConfigId,
       policyDigest: repository.policyDigest,
+      displayCiObservedAt: new Date().toISOString(),
     });
+    const job = fixture.reader.get(fixture.jobs()[0]!.id);
+    expect(job?.state).toBe("QUEUED");
+    expect(job).not.toHaveProperty("waitReason");
     expect(fixture.card()).toMatchObject({ kind: "CONFLICTING", lane: "Inactive" });
     expect(fixture.repositories.dashboardStatus().cards.filter((card) => card.pullRequestNumber === 7)).toHaveLength(1);
 

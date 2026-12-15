@@ -62,7 +62,7 @@ Overview에서 완료·중지 카드의 **X**를 누르고 저장소와 PR 번�
 
 ## 필수 CI 실패
 
-통과한 CI가 필수이고 확인된 현재 head와 정책에 맞는 최신 관측에서 CI가 실패 또는 취소로 종료되었다면 대기 카드는 **Inactive**에 CI 실패 배지로 표시됩니다. 이는 CI 게이트 결과이지 리뷰 시도 실패가 아닙니다. 필수 CI가 실패한 대기 리뷰는 재시도나 rate-limit 지연을 기다리던 중이어도 **CI FAILED** 태그와 **Waiting for required CI to pass; the review starts when it does.** 문구로 표시되며, 게시 재시도나 게시 조정 중인 카드는 원래 태그를 유지합니다. `parang review show`와 `parang review status`는 같은 문구를 job의 `waitReason`으로 보고합니다. CI가 취소된 경우에는 문구를 추가하지 않습니다. CI가 대기·실행 중이거나, CI가 선택 사항이거나, 수동 요청으로 CI를 우회하거나, 관측이 불명확하거나 오래되었다면 해당하지 않습니다. 카드 표시는 접수나 실제 job을 바꾸지 않으므로 대기 job은 `QUEUED`로 남습니다. 스케줄러의 `queueDepth`는 **Queued** 열의 카드 수가 아니라 아직 할당되지 않은 job 수이므로 **Inactive**에 표시된 job도 포함할 수 있습니다.
+통과한 CI가 필수이고 확인된 현재 head와 정책에 맞는 최신 관측에서 CI가 실패 또는 취소로 종료되었다면 대기 카드는 **Inactive**에 CI 실패 배지로 표시됩니다. 이는 CI 게이트 결과이지 리뷰 시도 실패가 아닙니다. 필수 CI가 실패한 대기 리뷰는 **CI FAILED** 태그와 **Waiting for required CI to pass; the review starts when it does.** 문구로 표시됩니다. 병합 충돌, 재시도나 rate-limit 지연, 게시 재시도나 게시 조정 중인 카드는 원래 태그를 유지합니다. `parang review show`와 `parang review status`는 같은 문구를 job의 `waitReason`으로 보고합니다. CI가 취소된 경우에는 문구를 추가하지 않습니다. CI가 대기·실행 중이거나, CI가 선택 사항이거나, 수동 요청으로 CI를 우회하거나, 관측이 불명확하거나 오래되었다면 해당하지 않습니다. 카드 표시는 접수나 실제 job을 바꾸지 않으므로 대기 job은 `QUEUED`로 남습니다. 스케줄러의 `queueDepth`는 **Queued** 열의 카드 수가 아니라 아직 할당되지 않은 job 수이므로 **Inactive**에 표시된 job도 포함할 수 있습니다.
 
 데몬 폴링에서는 확인된 head와 CI 관측이 각각 조회 시점부터 폴링 간격 8회분(기본 16분) 동안 유효합니다. 실패 상태가 그대로일 때 재조회를 5회분 늦춰도 배지가 유지되도록 한 것입니다. 결과를 확인하지 못한 조회는 유효 시간을 연장하지 않으며, head 변경이 확인되면 이전 배지가 즉시 사라집니다. 조회 시작 시각은 있지만 폴링 주기가 없으면 2분 제한을 적용합니다. 조회 시작 시각이 없는 이전 버전의 기록에는 새 CI 조회로 시각이 확인될 때까지 실패 배지를 표시하지 않습니다.
 

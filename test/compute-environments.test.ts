@@ -1954,6 +1954,28 @@ test("#359 a review waiting only on its repository's source preparations says so
   });
 });
 
+test.each(["elapsed", "legacy"])("#359 preparation wait respects %s retry eligibility", async (kind) => {
+  await withPreparationQueue(20, async ({ database, repositories, enqueue, show }) => {
+    const jobs = [1, 2, 3].map((number) => enqueue("widget", number));
+    const id = jobs[2]!.id;
+    repositories.claimNextReviewJob();
+    repositories.claimNextReviewJob();
+    expect(await show(id)).toMatchObject({ waitReason: PREPARATION_WAIT });
+    if (kind === "legacy") {
+      database.sqlite.query("UPDATE review_jobs SET projection_digest = NULL WHERE id = ?").run(id);
+      expect(await show(id)).not.toHaveProperty("waitReason");
+    } else {
+      database.sqlite
+        .query("UPDATE review_jobs SET retry_not_before = '2000-01-01T00:00:00.000Z' WHERE id = ?")
+        .run(id);
+      expect(await show(id)).toMatchObject({ waitReason: PREPARATION_WAIT });
+      expect(repositories.dashboardStatus().cards.find((card) => card.jobId === id)).toMatchObject({
+        waitReason: PREPARATION_WAIT,
+      });
+    }
+  });
+});
+
 test("#359 the host-wide preparation bound names the wait even for a repository with no preparation", async () => {
   await withPreparationQueue(20, async ({ store, repositories, remote, enqueue, show }) => {
     const order = [enqueue("b", 1), enqueue("b", 2), enqueue("a", 1), enqueue("c", 1)];
