@@ -451,11 +451,17 @@ test("dashboard starts with navigation and renders only metric titles and values
   expect(page).toContain(".metric-note{color:var(--faint);font-size:12px;margin-top:4px}");
   expect(page).toContain("retryAt.className = 'metric-note'");
 });
-test("dashboard uses visible board labels and the three-to-two-to-one policy grid", async () => {
+test("dashboard uses visible filter dialog labels and the three-to-two-to-one policy grid", async () => {
   const app = await createDashboardApp();
-  const labels = [...app.document.querySelectorAll(".board-controls .field-label")];
-  expect(labels.map((label) => label.textContent)).toEqual(["Repository", "Sort", "Show"]);
+  expect(app.document.querySelector(".board-controls")).toBeNull();
+  expect(app.document.querySelector("#board-show")).toBeNull();
+  await app.openBoardFilter();
+  const dialog = app.document.querySelector("#board-filter-dialog")!;
+  const labels = [...dialog.querySelectorAll(".filter-field-label, .filter-field legend")];
+  expect(labels.map((label) => label.textContent)).toEqual(["Sort", "Repositories"]);
   expect(labels.every((label) => !label.classList.contains("sr-only"))).toBe(true);
+  expect(dialog.textContent).not.toContain("Show");
+  await app.cancelFilter();
   expect(dashboardStyles).toContain(".form-grid,.policy-grid{");
   expect(dashboardStyles).toContain("grid-template-columns:repeat(auto-fit,minmax(min(100%,max(245px,");
   expect(dashboardStyles).toContain(".card-identity{min-width:0;flex:1}");
@@ -463,35 +469,6 @@ test("dashboard uses visible board labels and the three-to-two-to-one policy gri
   expect(dashboardStyles).toContain("details > summary{min-height:44px}");
   expect(dashboardStyles).toContain(".policy-grid .ui-switch{min-height:44px}");
   expect(dashboardStyles).not.toContain(".table-wrap");
-});
-test("the in-page select opens from the keyboard, closes on Escape, and dismisses outside", async () => {
-  const app = await createDashboardApp();
-  const trigger = app.document.querySelector<HTMLButtonElement>("#board-sort .ui-select-trigger")!;
-  const select = trigger.closest(".ui-select") as HTMLElement;
-  const keyboard = (key: string) => {
-    const event = new app.window.Event("keydown", { bubbles: true, cancelable: true });
-    Object.defineProperty(event, "key", { value: key });
-    return event;
-  };
-  trigger.focus();
-  trigger.dispatchEvent(keyboard("ArrowDown"));
-  await app.settle();
-  expect(select.dataset.open).toBe("true");
-  expect(trigger.getAttribute("aria-expanded")).toBe("true");
-  const option = app.document.activeElement!;
-  expect(option.getAttribute("role")).toBe("option");
-  option.dispatchEvent(keyboard("Escape"));
-  await app.settle();
-  expect(select.dataset.open).toBe("false");
-  expect(trigger.getAttribute("aria-expanded")).toBe("false");
-  expect(app.document.activeElement).toBe(trigger);
-
-  trigger.click();
-  await app.settle();
-  expect(select.dataset.open).toBe("true");
-  app.document.body.dispatchEvent(new app.window.Event("pointerdown", { bubbles: true }));
-  await app.settle();
-  expect(select.dataset.open).toBe("false");
 });
 test("Settings renders repository controls and discovery errors without queue counters", async () => {
   const app = await createDashboardApp();
@@ -862,7 +839,7 @@ test("Overview hide restores only the same action after a redraw", async () => {
       await app.client.refresh(true);
       expect(app.document.querySelector("#board")?.outerHTML).not.toContain("secret-new-token");
       await app.click('dialog[aria-labelledby="confirm-dialog-title"] .dialog-actions button:first-child');
-      expect(app.document.activeElement?.id).toBe("board-sort-trigger");
+      expect(app.document.activeElement?.id).toBe("board-filter-trigger");
       expect(app.preview.state.writes).toEqual([]);
     }
   }
@@ -882,7 +859,7 @@ test("Overview deferred poll never refocuses a superseding stopped action", asyn
   await app.click('dialog[aria-labelledby="confirm-dialog-title"] .dialog-actions button:first-child');
   await app.settle();
   expect(app.document.querySelector(selector)).not.toBeNull();
-  expect(app.document.activeElement?.id).toBe("board-sort-trigger");
+  expect(app.document.activeElement?.id).toBe("board-filter-trigger");
   expect(app.document.querySelector("#board")?.outerHTML).not.toContain("replacement-stop-token");
   expect(app.requests.filter((request) => request.startsWith("POST "))).toEqual([]);
 });
@@ -1001,7 +978,7 @@ test("Overview completed hide confirms exactly once and removes only after succe
     `hide-completed:${card.repositoryId}:${card.pullRequestNumber}:${card.headSha}:${card.kind === "COMPLETED" ? card.submittedAt : ""}:${card.kind === "COMPLETED" ? card.dismissalEpoch : ""}`,
   ]);
   expect(app.document.querySelector(overviewPrLink("acme/api", 308))).toBeNull();
-  expect(app.document.activeElement?.id).toBe("board-sort-trigger");
+  expect(app.document.activeElement?.id).toBe("board-filter-trigger");
 });
 
 test("Overview hide submits the captured identity after refresh and reconciles mutation errors", async () => {
@@ -1050,7 +1027,7 @@ test("Overview hide submits the captured identity after refresh and reconciles m
     ]);
     expect(app.document.querySelector("#message")?.textContent).toContain("stale card");
     expect(app.document.querySelector(`[aria-label="${label}"]`)).not.toBeNull();
-    expect(app.document.activeElement?.id).toBe("board-sort-trigger");
+    expect(app.document.activeElement?.id).toBe("board-filter-trigger");
   }
 });
 
@@ -3152,7 +3129,8 @@ test("worker patches distinguish blank capacity, explicit zero, and cleared SSH 
 
 test("dashboard refresh keeps capacity read-only while tiles follow displayed cards", async () => {
   const app = await createDashboardApp();
-  expect(app.document.querySelector("#board .board-controls input")).toBeNull();
+  expect(app.document.querySelector(".board-controls")).toBeNull();
+  expect(app.document.querySelector("#board-actions input")).toBeNull();
   expect(app.document.querySelector("#concurrency-status")).toBeNull();
   expect(app.document.body.textContent).not.toContain("New starts paused");
   expect(app.document.body.textContent).not.toContain("Concurrency target:");

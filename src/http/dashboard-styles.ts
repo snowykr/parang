@@ -150,11 +150,7 @@ textarea.field{min-height:88px;padding:9px 10px;resize:vertical}
 .toolbar{display:flex;align-items:center;gap:var(--space-2);flex-wrap:wrap}
 .toolbar .field-group{display:flex;align-items:center;gap:6px;color:var(--muted);font-size:12px}
 .toolbar .ui-select{width:auto;min-width:150px}
-.board-status{display:flex;align-items:center;gap:var(--space-3);margin:0 0 var(--space-3);flex-wrap:wrap}
-.board-status .inline-message{margin:0;min-width:0;overflow-wrap:anywhere}
-.board-controls{display:flex;align-items:center;gap:var(--space-2);margin-left:auto;flex-wrap:wrap}
-.board-controls .field-group{display:flex;align-items:center;gap:6px;min-width:0}
-.board-controls .field-label{color:var(--muted);font-size:12px;white-space:nowrap}
+.section-actions{display:flex;align-items:center;gap:var(--space-2);flex:none}
 .board{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:var(--space-3);align-items:start}
 .lane{min-height:150px;background:color-mix(in srgb,var(--surface) 60%,var(--canvas));border:1px solid var(--line);border-radius:var(--radius-card);padding:10px;min-width:0}
 .lane-head{display:flex;justify-content:space-between;align-items:center;gap:8px;color:var(--muted);font-size:12px;font-weight:560;letter-spacing:.02em;padding:2px 2px 8px}
@@ -309,6 +305,24 @@ dialog::backdrop{background:var(--backdrop);backdrop-filter:blur(3px)}
 .dialog-inner .dialog-copy{color:var(--muted);margin:0 0 var(--space-5);overflow-wrap:anywhere;white-space:pre-line}
 .dialog-actions{display:flex;justify-content:flex-end;gap:var(--space-2);flex-wrap:wrap}
 
+/* Filters */
+.filter-trigger[data-active=true]{color:var(--accent);border-color:var(--accent)}
+.filter-trigger[data-active=true]:hover{color:var(--accent);border-color:var(--accent)}
+.filter-dialog{width:min(480px,calc(100vw - 32px));overflow:hidden}
+.filter-dialog .dialog-inner{display:flex;flex-direction:column;max-height:calc(100dvh - 34px)}
+.filter-dialog .dialog-inner h2{flex:none;margin-bottom:var(--space-4)}
+.filter-dialog-body{flex:1 1 auto;min-height:0;overflow-y:auto;overscroll-behavior:contain}
+.filter-dialog .dialog-actions{flex:none;padding-top:var(--space-4);border-top:1px solid var(--line)}
+.filter-dialog .filter-reset{margin-right:auto}
+.filter-field{border:0;margin:0 0 var(--space-4);padding:0;min-width:0}
+.filter-field legend,.filter-field-label{display:block;padding:0;margin:0 0 6px;color:var(--muted);font-size:12px;font-weight:560}
+.filter-repository-list{max-height:min(280px,40dvh);overflow-y:auto;overscroll-behavior:contain;border-top:1px solid var(--line);margin-top:2px;padding-top:2px}
+.filter-option{align-items:flex-start;padding:10px 2px;min-height:0;color:var(--text)}
+.filter-option input{flex:none;margin:2px 0 0}
+.filter-option span{min-width:0;overflow-wrap:anywhere}
+.filter-sort svg{width:16px;height:16px;fill:currentColor;flex:none;transition:transform .12s ease}
+.filter-sort[aria-pressed=true] svg{transform:scaleY(-1)}
+
 /* Tables */
 .execution-table{min-width:760px}
 .execution-table .execution-status{min-width:260px;max-width:440px}
@@ -339,12 +353,7 @@ dialog::backdrop{background:var(--backdrop);backdrop-filter:blur(3px)}
 .section-head{align-items:flex-start}
 .toolbar .field-group{width:100%}
 .toolbar .ui-select{flex:1;min-width:0}
-#manage-workers{margin-left:auto}
-.board-controls{width:100%;margin-left:0;flex-direction:column;align-items:flex-end}
-.board-controls .field-group{width:100%;justify-content:flex-end}
-.board-controls .field-group > div{flex:0 1 200px;min-width:0}
-#board-repository-filter .ui-select-label,#board-repository-filter .option-label{min-width:0;overflow:visible;white-space:normal;overflow-wrap:anywhere}
-.board-controls .btn{max-width:100%}
+.section-actions{margin-left:auto}
 .manual-row{flex-direction:column;align-items:stretch}
 .manual-row .btn{align-self:flex-end}
 .settings-main{gap:var(--space-5)}
@@ -374,6 +383,8 @@ dialog::backdrop{background:var(--backdrop);backdrop-filter:blur(3px)}
 .segmented button,.capacity-trigger,.worker-capacity .capacity-trigger,.repo-card summary,.worker-card summary,.add-card summary,.settings-rail a,.worker-title,.worker-state{min-height:44px}
 details > summary{min-height:44px}
 .ui-switch,.policy-grid .ui-switch{min-height:44px}
+.filter-option{min-height:44px;align-items:center}
+.filter-option input{width:20px;height:20px;margin:0}
 .ui-switch input{width:44px;height:26px}
 .ui-switch input::after{width:20px;height:20px}
 .ui-switch input:checked::after{transform:translateX(18px)}
@@ -384,6 +395,7 @@ input,select,textarea,.field{font-size:16px}
 .badge,.chip{border:1px solid CanvasText}
 .card,.lane,.panel,.repo-card,.worker-card{border:1px solid CanvasText}
 .btn,.icon-btn,.icon-button{border:1px solid ButtonText}
+.filter-trigger[data-active=true]{border:2px solid Highlight;color:Highlight}
 }
 @media (prefers-reduced-motion:reduce){
 *,*::before,*::after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important;scroll-behavior:auto!important}

@@ -43,6 +43,7 @@ import {
   projectComputeEnvironment,
   projectComputeEnvironmentList,
 } from "./dashboard-environments.js";
+import { dashboardFiltersScript } from "./dashboard-filters.js";
 import { dashboardOverviewScript } from "./dashboard-overview.js";
 import { dashboardPrimitivesScript } from "./dashboard-primitives.js";
 import { dashboardReviewsScript } from "./dashboard-reviews.js";
@@ -643,12 +644,8 @@ function renderDashboard(): string {
 <div class="metric"><div class="metric-label">Inactive</div><div class="metric-value num" id="metric-inactive">—</div></div>
 </div>
 <div class="notice" id="update-hold" role="status" hidden><span class="notice-icon" aria-hidden="true">!</span><p></p></div>
-<div class="section-head"><div><h2>Pull requests</h2><div class="section-meta" id="environment-summary" role="status">Review capacity loading…</div></div><a class="btn" id="manage-workers" href="#repositories/review-compute-environments">Manage workers</a></div>
-<div class="board-status"><p class="inline-message" id="message" role="status" aria-live="polite">Loading dashboard…</p><div class="board-controls">
-<div class="field-group"><span class="field-label" id="board-repository-label">Repository</span><div id="board-repository-filter"></div></div>
-<div class="field-group"><span class="field-label" id="board-sort-label">Sort</span><div id="board-sort"></div></div>
-<div class="field-group"><span class="field-label" id="board-show-label">Show</span><div id="board-show"></div></div>
-</div></div>
+<div class="section-head"><div><h2>Pull requests</h2><div class="section-meta" id="environment-summary" role="status">Review capacity loading…</div></div><div class="section-actions" id="board-actions"><a class="btn" id="manage-workers" href="#repositories/review-compute-environments">Manage workers</a></div></div>
+<p class="inline-message" id="message" role="status" aria-live="polite">Loading dashboard…</p>
 <div id="board" class="board"></div>
 </section>
 <section class="tab-panel" id="panel-reviews" data-panel="reviews" role="tabpanel" aria-labelledby="tab-reviews">
@@ -709,6 +706,7 @@ ${dashboardAppearanceMarkup}
 </div></dialog>
 <script>${dashboardClientCore}
 ${dashboardPrimitivesScript}
+${dashboardFiltersScript}
 ${dashboardOverviewScript}
 ${dashboardShellScript}
 ${dashboardSettingsScript}
