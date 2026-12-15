@@ -20,7 +20,6 @@ import {
   revokeDashboardConfirmation,
   writeDashboardHeadFence,
 } from "./dashboard-head-fence.js";
-import type { ParangDatabase } from "./database.js";
 import {
   DashboardExecutionHistory,
   type DashboardExecutionKey,
@@ -29,6 +28,7 @@ import {
   type DashboardHistoryRequest,
   dashboardRepositoryLabel,
 } from "./dashboard-history.js";
+import type { ParangDatabase } from "./database.js";
 import {
   DEFAULT_LEASE_MS,
   leaseExpiry,
