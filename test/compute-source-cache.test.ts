@@ -1,6 +1,19 @@
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, truncate, writeFile } from "node:fs/promises";
+import { constants, lstatSync } from "node:fs";
+import {
+  copyFile,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  stat,
+  symlink,
+  truncate,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -625,6 +638,160 @@ test.skipIf(process.platform !== "linux")("copying one large pack stops as soon 
     await rm(f.root, { recursive: true, force: true });
   }
 });
+
+test.skipIf(process.platform !== "linux")("a long copy of one pack reports progress while it runs", async () => {
+  const f = await fixture();
+  try {
+    const size = 256 * 1024 ** 2;
+    const name = `pack-${"b".repeat(40)}.pack`;
+    await writeFile(join(f.gitDir, "objects", "pack", name), "");
+    await truncate(join(f.gitDir, "objects", "pack", name), size);
+    const target = join(f.root, "target.git");
+    // A file system with reflinks copies the pack at once and reports it once.
+    const probe = join(f.root, "reflink-probe");
+    await writeFile(probe, "probe");
+    const reflinks = await copyFile(probe, `${probe}-copy`, constants.COPYFILE_FICLONE_FORCE).then(
+      () => true,
+      () => false,
+    );
+    // Only reports while this one pack is partly written count: other files may be copied first.
+    let duringCopy = 0;
+    let reports = 0;
+    await linkReviewObjectFiles(f.gitDir, target, runReviewObjectGit, undefined, "copy", () => {
+      reports += 1;
+      const written = lstatSync(join(target, "objects", "pack", name), { throwIfNoEntry: false })?.size;
+      if (written !== undefined && written < size) duringCopy += 1;
+    });
+    if (reflinks) expect(reports).toBeGreaterThan(0);
+    else expect(duringCopy).toBeGreaterThan(100);
+    expect((await stat(join(target, "objects", "pack", name))).size).toBe(size);
+  } finally {
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test("seeding from the cache and storing a new copy both report progress", async () => {
+  const f = await fixture();
+  try {
+    let stored = 0;
+    await prepareDirectComputeSource({ ...directInput(f, "progress-first"), onProgress: () => (stored += 1) });
+    expect(await cacheDirectories(f.cacheRoot)).toHaveLength(1);
+    expect(stored).toBeGreaterThan(0);
+    let seeded = 0;
+    let fetched = false;
+    await prepareDirectComputeSource({
+      ...directInput(f, "progress-second"),
+      onProgress: () => {
+        if (!fetched) seeded += 1;
+      },
+      // The seed from the cache already has every object of the same commits.
+      fetch: async (target) => {
+        fetched = true;
+        await runReviewObjectGit(target, "update-ref", "refs/parang/head", f.headSha);
+        await runReviewObjectGit(target, "update-ref", "refs/parang/base", f.baseSha);
+      },
+    });
+    expect(seeded).toBeGreaterThan(0);
+  } finally {
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test.skipIf(process.platform !== "linux")(
+  "the worker renews its preparation from cache copy progress, and not after a stop",
+  async () => {
+    const root = await mkdtemp(join(tmpdir(), "parang-copy-renewal-"));
+    try {
+      const script = join(root, "renewal.ts");
+      const cacheModule = new URL("../src/runtime/compute-source-cache.ts", import.meta.url).pathname;
+      await writeFile(
+        script,
+        `
+import { mock } from "bun:test";
+import { createHash } from "node:crypto";
+import { mkdir } from "node:fs/promises";
+import { join } from "node:path";
+const cache = await import(${JSON.stringify(cacheModule)});
+const abort = new AbortController();
+// Stands in for a copy to or from the cache: progress, a stop, then late progress.
+mock.module(${JSON.stringify(cacheModule)}, () => ({
+  ...cache,
+  prepareDirectComputeSource: async (input) => {
+    input.onProgress?.();
+    input.onProgress?.();
+    abort.abort(new Error("Stopped"));
+    input.onProgress?.();
+    throw new Error("Stopped");
+  },
+}));
+const { createAgentReviewExecutor } = await import(${JSON.stringify(new URL("../src/runtime/agent-review-execution.ts", import.meta.url).pathname)});
+const { acquireNativeFileLock } = await import(${JSON.stringify(new URL("../src/runtime/native-child-process.ts", import.meta.url).pathname)});
+const root = ${JSON.stringify(root)};
+await mkdir(join(root, "runtime"), { mode: 0o700 });
+const lock = await acquireNativeFileLock(join(root, "native.lock"), 0);
+const backend = createAgentReviewExecutor({
+  runtimeRoot: join(root, "runtime"),
+  agentId: "agent-1",
+  agentDir: join(root, "provider"),
+  lockFd: lock.fd,
+  approvedSourceHost: "github.example",
+  environment: { PATH: "/usr/bin:/bin", HOME: root },
+  freeBytes: () => 8 * 1024 ** 3,
+});
+const sha = (value) => createHash("sha256").update(value).digest("hex");
+let renewals = 0;
+const outcome = await backend
+  .prepareDirectSource(
+    {
+      attemptId: "copy-renewal",
+      jobId: "job-copy-renewal",
+      environmentId: "ssh-1",
+      agentIncarnation: "boot-1",
+      repositoryId: "acme/widgets",
+      pullRequestUrl: "https://github.example/acme/widgets/pull/23",
+      headSha: "a".repeat(40),
+      baseSha: "b".repeat(40),
+      admissionDigest: "c".repeat(64),
+      contextDigest: sha("context"),
+      admittedContext: "context",
+      policyDigest: "d".repeat(64),
+      runtimeDigest: "e".repeat(64),
+      preset: "review-luna",
+      deadlineMs: Date.now() + 60_000,
+      limits: { timeoutMs: 60_000, outputBytes: 131_072, authorizationMs: 25_000 },
+      sourceIdentity: {
+        host: "github.example",
+        owner: "acme",
+        name: "widgets",
+        repositoryNodeId: "R_123",
+        pullRequestNumber: 23,
+        headSha: "a".repeat(40),
+        baseSha: "b".repeat(40),
+      },
+    },
+    abort.signal,
+    () => (renewals += 1),
+  )
+  .then(() => "prepared", (error) => error.message);
+backend.close();
+lock();
+console.log(JSON.stringify({ outcome, renewals }));
+`,
+      );
+      const child = Bun.spawn([process.execPath, script], { stdout: "pipe", stderr: "pipe" });
+      const [stdout, stderr, code] = await Promise.all([
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+        child.exited,
+      ]);
+      expect({ code, stderr }).toEqual({ code: 0, stderr: "" });
+      expect(JSON.parse(stdout.trim())).toEqual({ outcome: "Stopped", renewals: 2 });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+  20_000,
+);
 
 test("cache bounds evict repository generations without evicting attempt evidence", async () => {
   const f = await fixture();

@@ -222,6 +222,8 @@ export async function prepareDirectComputeSource(
     readonly onReserved?: (attemptDirectory: string) => void;
     /** Whether the disk can take this many more bytes. The cache is optional, so it gives way to the review. */
     readonly hasRoom?: (bytes: number) => boolean;
+    /** Called while objects are copied to or from the cache, where no command shows progress. */
+    readonly onProgress?: () => void;
   },
 ): Promise<{ readonly gitDir: string; readonly graph: ReviewObjectGraph }> {
   const identity = parseReviewSourceIdentity(input.identity, input.approvedHost);
@@ -308,7 +310,7 @@ export async function prepareDirectComputeSource(
             return;
           }
           seedGeneration = await generation(directory);
-          await linkReviewObjectFiles(directory, gitDir, git, input.signal, "copy");
+          await linkReviewObjectFiles(directory, gitDir, git, input.signal, "copy", input.onProgress);
           await git(gitDir, "update-ref", "refs/parang/cache/head", cached.headSha);
           await git(gitDir, "update-ref", "refs/parang/cache/base", cached.baseSha);
           seed = cached;
@@ -374,7 +376,7 @@ export async function prepareDirectComputeSource(
         let stagingUnresolved = false;
         try {
           await init(staging);
-          await linkReviewObjectFiles(gitDir, staging, git, input.signal, "copy");
+          await linkReviewObjectFiles(gitDir, staging, git, input.signal, "copy", input.onProgress);
           await git(staging, "update-ref", "refs/parang/head", graph.headSha);
           await git(staging, "update-ref", "refs/parang/base", graph.baseSha);
           await writeFile(join(staging, metadataName), JSON.stringify({ ...graph, repositoryId, usedAt: Date.now() }), {

@@ -507,6 +507,14 @@ export function createAgentReviewExecutor(options: {
           attemptId: descriptor.attemptId,
           evidenceRoot: join(options.runtimeRoot, "evidence"),
           hasRoom: (bytes) => freeBytes() - bytes >= SOURCE_STOP_FREE_BYTES,
+          // A copy to or from the cache runs no command, so it renews the preparation itself.
+          ...(onProgress === undefined
+            ? {}
+            : {
+                onProgress: () => {
+                  if (!signal.aborted) onProgress();
+                },
+              }),
           onReserved: (directory) => {
             writeFileSync(join(directory, sourceMarker), sourceNonce!, { flag: "wx", mode: 0o600, flush: true });
           },
