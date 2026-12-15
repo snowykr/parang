@@ -167,13 +167,13 @@ textarea.field{min-height:88px;padding:9px 10px;resize:vertical}
 .overview-card-head .card-top-actions{margin-left:0}
 .card-head{display:flex;align-items:flex-start;gap:8px}
 .card-identity{min-width:0;flex:1}
-.card-identity .pr-link{display:inline-flex;align-items:center;gap:5px;color:var(--text);font-weight:600;text-decoration:none;overflow-wrap:anywhere}
+.card-identity .pr-link{color:var(--text);font-weight:600;text-decoration:none;overflow-wrap:anywhere}
 .card-identity .pr-link:hover{color:var(--link)}
-.card-identity .pr-link svg{width:13px;height:13px;fill:currentColor;color:var(--faint);flex:none}
 .card-identity .repo{color:var(--muted);font-size:12px;margin-top:2px;overflow-wrap:anywhere}
 .card-identity .author{color:var(--faint);font-size:12px;overflow-wrap:anywhere}
 .overview-card-head .pr-link{display:block;width:fit-content;max-width:100%}
 .card-state{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:9px}
+.card-identity:has(> .author) + .card-state{margin-top:4px}
 .card-state .badge{white-space:normal}
 .card-environment{min-width:0;max-width:100%;color:var(--muted);font-size:12px;overflow-wrap:anywhere}
 .card-reason{color:var(--muted);font-size:12px;line-height:1.45;margin-top:6px;overflow-wrap:anywhere}
