@@ -1354,18 +1354,66 @@ the old transfer. Switch both sides together:
    a GitHub Enterprise Server. Reading is enough. Parang uses the
    login stored in that account's home directory, not `GH_TOKEN` or
    `GH_CONFIG_DIR` from its environment, and never signs in or changes the login.
-2. Record each environment's enabled state and lanes, set every SSH environment
-   to zero lanes, and wait until no remote review is running or unresolved.
-   Finish or stop them with the old version: the new one does not release
-   unresolved ownership of the old protocol.
-3. On each worker, end the old resident with `SIGTERM`; it is the `review-agent
-   serve` process of that account, and it keeps its journal. Then update the
-   controller and install the same version on each worker.
-4. On each worker run `parang review-agent probe`. It now also checks the GitHub
-   login for the configured host. Repository access is checked by the first
-   fetch.
-5. Run `parang env test <id>`, wait for the environment to become ready, restore
-   its recorded lanes, and follow one review to its published result.
+2. Record what `parang env show <id>` prints for each environment, set every SSH
+   environment to zero lanes, and wait until no remote review is running,
+   reserved or unresolved. Finish or stop them with the old version: the new one
+   does not release unresolved ownership of the old protocol.
+3. Install 0.5.5 on each worker next to the old version, for example with
+   `bun run install:local --prefix <new prefix>` from a checkout of the `v0.5.5`
+   tag. `parang update` is only for the controller.
+4. On each worker, move away the file that the SSH connection runs: the
+   `entrypoint` of the connection or, if it has none, every `parang` on the PATH
+   of that account's noninteractive shell (in WSL mode, inside the selected
+   distribution). While the controller finds the old version there, it starts the
+   old resident again about a second after it ended, even at zero lanes.
+   Then end the old resident with `SIGTERM`; it is the `review-agent serve`
+   process of that account. Wait until it is gone and copy its whole runtime
+   root, and the workspace root too if it is somewhere else. Version 0.5.4 cannot
+   open this journal any more once 0.5.5 has used it.
+5. Put 0.5.5 at the same path: a link to the new installation, or your own
+   wrapper script changed to start it. Keep the path, so that the connection
+   settings and the approved host key stay valid. The controller may now start
+   the new resident but cannot use it yet. That is expected.
+6. On each worker run `parang review-agent probe` from that path, with the
+   environment variables of the SSH connection and its `--runtime-root`,
+   `--workspace-root` and `--cache-root` if they are set. Without
+   them it checks a different, default directory. The output must show
+   `"runtimeVersion":"0.5.5"`. If it fails just when the controller starts the
+   resident, run it again. The probe also checks the GitHub login for the
+   configured host; repository access is checked by the first fetch.
+7. Update the controller and go on only when it runs 0.5.5. An environment test
+   that the old version answers is used up without success.
+   - User units: `parang update --to v0.5.5` only schedules the update. Wait until
+     `parang update --status` reports `completed`. After any other
+     end, solve the reported cause and update again, or go back.
+   - System units: `parang update` is refused. Follow
+     [Manual shared-database upgrades](#manual-shared-database-upgrades), and keep
+     the SSH environments at zero lanes until step 8.
+8. Read the current revision with `parang env show <id>`, run
+   `parang env test <id> <revision>`, and wait for the environment to become
+   ready. A disabled environment goes offline again right after the test; there,
+   `env show` must report the test under `probe` as `succeeded`. Restore the
+   recorded lanes and follow one review on each enabled worker to its published
+   result.
+
+To go back, follow the steps below. On system units they work only until the
+controller has migrated the database; after that there is no supported way back
+to 0.5.4 (see [Recovery and rollback](#recovery-and-rollback)).
+
+1. On user units, look at `parang update --status` first. If an update has not
+   ended, stop it with `parang update --cancel`, or wait for its end if it can no
+   longer be cancelled.
+2. Set the SSH environments to zero lanes and wait as in step 2 above. Move the
+   file away and end the new resident as in step 4. Move the current directories
+   away as well, then put the copies and the old file in their place.
+3. On user units, check with `parang update --check` which version the controller
+   runs. If it is 0.5.5, run `parang update --rollback` and wait for its end in
+   `parang update --status`. That also replaces the jobs and settings recorded
+   since the update. If it is 0.5.4, leave it: a rollback would go to the version
+   before 0.5.4.
+4. Test each environment as in step 8 and restore its recorded lanes. Version
+   0.5.4 does not show the result of a test, so a disabled environment only shows
+   offline afterwards.
 
 ### Diagnosing a remote attempt without a result
 
