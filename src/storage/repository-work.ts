@@ -257,6 +257,123 @@ function mergeabilityDisplayCurrent(
   return at >= Date.parse(display.observed_at) && at < Date.parse(display.expires_at);
 }
 
+/** The repository, request and job columns a waiting mergeability authority digests. */
+type MergeabilityRepositoryIdentity = {
+  provider: string;
+  github_host: string | null;
+  review_config_id: string | null;
+  policy_digest: string | null;
+  require_passed_ci: number;
+  required_ci_checks: string;
+  ci_source: string;
+};
+type MergeabilityRequestIdentity = {
+  head_sha: string;
+  request_epoch: string | null;
+  requested_at: string | null;
+  request_authority: "assignment" | "auto_self";
+  auto_self_review_user_id: string | null;
+  auto_self_review_host: string | null;
+  cleared_at: string | null;
+};
+type MergeabilityJobIdentity = {
+  id: string;
+  head_sha: string;
+  base_sha: string;
+  review_config_id: string;
+  policy_digest: string | null;
+  request_authority: "assignment" | "auto_self" | "manual";
+  request_epoch: string | null;
+  evidence_epoch: string | null;
+  observed_description_digest: string | null;
+  projection_digest: string | null;
+  state: string;
+  completion_code: string | null;
+};
+
+/** The display authority of one waiting head: its repository policy, request and job identity. */
+function waitingMergeabilityAuthorityDigest(
+  repositoryId: string,
+  pullRequestNumber: number,
+  headSha: string,
+  repository: MergeabilityRepositoryIdentity,
+  request: MergeabilityRequestIdentity | null,
+  job: MergeabilityJobIdentity | null,
+): string {
+  return sha256Hex(
+    canonicalizeJson({
+      version: 1,
+      purpose: "waiting_mergeability_display",
+      repositoryId,
+      pullRequestNumber,
+      headSha: headSha.toLowerCase(),
+      repository: {
+        provider: repository.provider,
+        githubHost: repository.github_host,
+        reviewConfigId: repository.review_config_id,
+        policyDigest: repository.policy_digest,
+        requirePassedCi: repository.require_passed_ci,
+        requiredCiChecks: repository.required_ci_checks,
+        ciSource: repository.ci_source,
+      },
+      request:
+        request === null
+          ? null
+          : {
+              headSha: request.head_sha.toLowerCase(),
+              requestEpoch: request.request_epoch,
+              requestedAt: request.requested_at,
+              requestAuthority: request.request_authority,
+              autoSelfReviewUserId: request.auto_self_review_user_id,
+              autoSelfReviewHost: request.auto_self_review_host,
+              cleared: request.cleared_at !== null,
+            },
+      job:
+        job === null
+          ? null
+          : {
+              id: job.id,
+              headSha: job.head_sha.toLowerCase(),
+              baseSha: job.base_sha.toLowerCase(),
+              reviewConfigId: job.review_config_id,
+              policyDigest: job.policy_digest,
+              requestAuthority: job.request_authority,
+              requestEpoch: job.request_epoch,
+              evidenceEpoch: job.evidence_epoch,
+              observedDescriptionDigest: job.observed_description_digest,
+              projectionDigest: job.projection_digest,
+              state: job.state,
+              completionCode: job.completion_code,
+            },
+    }),
+  );
+}
+
+/** Whether a display row was committed for exactly this authority, head and (when known) base. */
+function mergeabilityDisplayMatches(
+  display: Pick<MergeabilityDisplayRow, "authority_digest" | "head_sha" | "base_sha">,
+  authority: Pick<WaitingMergeabilityAuthority, "authorityDigest" | "headSha" | "baseSha">,
+): boolean {
+  return (
+    display.authority_digest === authority.authorityDigest &&
+    display.head_sha === authority.headSha &&
+    (authority.baseSha === null || display.base_sha === null || display.base_sha === authority.baseSha)
+  );
+}
+
+/** Whether a matching display row shows a conflict at `at`: the Overview's CONFLICTING card. */
+function mergeabilityDisplayConflictCurrent(
+  display: Pick<MergeabilityDisplayRow, "mergeability" | "observed_at" | "expires_at" | "base_sha">,
+  at: number,
+): boolean {
+  return (
+    display.mergeability === "CONFLICTING" &&
+    display.observed_at !== null &&
+    display.base_sha !== null &&
+    mergeabilityDisplayCurrent(display, at)
+  );
+}
+
 function failedChecksJson(names: readonly string[] | undefined): string | null {
   const bounded = boundedFailedCheckNames(names);
   return bounded === undefined ? null : JSON.stringify(bounded);
@@ -1123,6 +1240,13 @@ const CLAIM_QUEUE_HOLDS_SQL = `NOT EXISTS (SELECT 1 FROM active_local_unknown_re
           JOIN review_jobs original ON original.id=pending.job_id
           WHERE pending.state='checking' AND original.repository_id=review_jobs.repository_id
             AND original.pull_request_number=review_jobs.pull_request_number)`;
+// Legacy rows with no usable description are cancelled before candidate selection.
+const INVALID_CLAIM_DESCRIPTION_SQL = `(observed_description_digest IS NULL
+  OR length(observed_description_digest) <> 64
+  OR observed_description_digest GLOB '*[^0-9a-f]*'
+  OR projection_digest IS NULL
+  OR length(projection_digest) <> 64
+  OR projection_digest GLOB '*[^0-9a-f]*')`;
 // Current authority for a fresh claim. Its one parameter is the claim time.
 const CLAIM_AUTHORITY_SQL = `(review_jobs.request_authority = 'manual' OR NOT ${checkoutPolicyBlockedHeadSql})
         AND (review_jobs.retry_not_before IS NULL OR review_jobs.retry_not_before <= ?)
@@ -1247,12 +1371,15 @@ export function queuedSourcePreparationWaits(
         WHERE review_jobs.id IN (SELECT value FROM json_each(?))
           AND review_jobs.state = 'QUEUED'
           AND repositories.managed = 1
+          AND NOT ${INVALID_CLAIM_DESCRIPTION_SQL}
           -- Publication-owned, sealed-recovery and no-start retry lineages have
           -- claim checks of their own; never attribute their wait to preparation.
           AND COALESCE(review_jobs.completion_code, '') NOT IN ('remote_not_started','remote_drained_without_result')
-          AND NOT EXISTS (SELECT 1 FROM action_reservations AS owned WHERE owned.owner_job_id = review_jobs.id)
+          AND NOT EXISTS (SELECT 1 FROM action_reservations AS owned
+            WHERE owned.owner_job_id = review_jobs.id AND owned.owner_job_epoch IS review_jobs.evidence_epoch)
           AND NOT EXISTS (SELECT 1 FROM review_runs AS recovered
-            WHERE recovered.job_id = review_jobs.id AND recovered.outcome_code = 'sealed_result_recovery')
+            WHERE recovered.job_id = review_jobs.id AND recovered.evidence_epoch IS review_jobs.evidence_epoch
+              AND recovered.outcome_code = 'sealed_result_recovery')
           AND ${CLAIM_QUEUE_HOLDS_SQL}
           AND ${CLAIM_AUTHORITY_SQL}`,
       )
@@ -1262,9 +1389,10 @@ export function queuedSourcePreparationWaits(
 }
 
 /**
- * The Overview card's wait reason for each queued job, for CLI rows. Settled failed required
- * CI on the confirmed current head comes first; otherwise the source-preparation bound. Two
- * queries plus one compute projection for any number of jobs; never writes.
+ * The Overview card's wait reason for each queued job, for CLI rows. A current conflict on
+ * the confirmed head is the card's own state and names no wait reason; otherwise settled
+ * failed required CI on the confirmed current head comes first, then the source-preparation
+ * bound. Three queries plus one compute projection for any number of jobs; never writes.
  */
 export function readQueuedJobWaitReasons(
   database: ParangDatabase,
@@ -1273,6 +1401,128 @@ export function readQueuedJobWaitReasons(
 ): ReadonlyMap<string, QueuedWaitReason> {
   const reasons = new Map<string, QueuedWaitReason>();
   if (subjects.length === 0) return reasons;
+  const sameHead = (left: string, right: string) => left.toLowerCase() === right.toLowerCase();
+  const commitId = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
+  // The Overview's CONFLICTING card, per job: a confirmed, fenced, unrevoked current head,
+  // and a display committed for exactly this job's authority and still current at `at`.
+  const conflicting = new Set(
+    database.sqlite
+      .query<
+        MergeabilityJobIdentity & {
+          repository_id: string;
+          pull_request_number: number;
+          repository_provider: string;
+          repository_github_host: string | null;
+          repository_review_config_id: string | null;
+          repository_policy_digest: string | null;
+          repository_require_passed_ci: number;
+          repository_required_ci_checks: string;
+          repository_ci_source: string;
+          request_head_sha: string | null;
+          request_request_epoch: string | null;
+          request_requested_at: string | null;
+          request_request_authority: "assignment" | "auto_self" | null;
+          request_auto_self_review_user_id: string | null;
+          request_auto_self_review_host: string | null;
+          request_cleared_at: string | null;
+          display_authority_digest: string | null;
+          display_head_sha: string | null;
+          display_base_sha: string | null;
+          display_mergeability: "CONFLICTING" | null;
+          display_observed_at: string | null;
+          display_expires_at: string | null;
+          confirmed_head_sha: string;
+          confirmation_id: string;
+          fence_nonce: string;
+        },
+        [string]
+      >(
+        `SELECT jobs.id, jobs.repository_id, jobs.pull_request_number, jobs.head_sha, jobs.base_sha,
+          jobs.review_config_id, jobs.policy_digest, jobs.request_authority, jobs.request_epoch,
+          jobs.evidence_epoch, jobs.observed_description_digest, jobs.projection_digest, jobs.state,
+          jobs.completion_code,
+          repositories.provider AS repository_provider, repositories.github_host AS repository_github_host,
+          repositories.review_config_id AS repository_review_config_id,
+          repositories.policy_digest AS repository_policy_digest,
+          repositories.require_passed_ci AS repository_require_passed_ci,
+          repositories.required_ci_checks AS repository_required_ci_checks,
+          repositories.ci_source AS repository_ci_source,
+          requests.head_sha AS request_head_sha, requests.request_epoch AS request_request_epoch,
+          requests.requested_at AS request_requested_at,
+          requests.request_authority AS request_request_authority,
+          requests.auto_self_review_user_id AS request_auto_self_review_user_id,
+          requests.auto_self_review_host AS request_auto_self_review_host,
+          requests.cleared_at AS request_cleared_at,
+          display.authority_digest AS display_authority_digest, display.head_sha AS display_head_sha,
+          display.base_sha AS display_base_sha, display.mergeability AS display_mergeability,
+          display.observed_at AS display_observed_at, display.expires_at AS display_expires_at,
+          heads.head_sha AS confirmed_head_sha, heads.confirmation_id, heads.fence_nonce
+        FROM review_jobs AS jobs
+        JOIN repositories ON repositories.id = jobs.repository_id
+        LEFT JOIN review_requests AS requests ON requests.repository_id = jobs.repository_id
+          AND requests.pull_request_number = jobs.pull_request_number
+        JOIN pull_request_mergeability_display_v1 AS display ON display.repository_id = jobs.repository_id
+          AND display.pull_request_number = jobs.pull_request_number AND display.mergeability = 'CONFLICTING'
+        JOIN dashboard_current_heads AS heads ON heads.repository_id = jobs.repository_id
+          AND heads.pull_request_number = jobs.pull_request_number AND heads.head_sha IS NOT NULL
+          AND heads.confirmed_at IS NOT NULL AND heads.fence_nonce IS NOT NULL
+          AND heads.committed_generation = heads.generation AND heads.conflict_revocation IS NULL
+        WHERE jobs.id IN (SELECT value FROM json_each(?)) AND jobs.state = 'QUEUED'`,
+      )
+      .all(JSON.stringify(subjects.map((subject) => subject.id)))
+      .filter((row) => {
+        if (
+          !commitId.test(row.head_sha) ||
+          !commitId.test(row.base_sha) ||
+          !sameHead(row.confirmed_head_sha, row.head_sha) ||
+          readDashboardHeadFence(database, row.repository_id, row.pull_request_number, row.confirmation_id) !==
+            row.fence_nonce
+        )
+          return false;
+        const display = {
+          authority_digest: row.display_authority_digest,
+          head_sha: row.display_head_sha,
+          base_sha: row.display_base_sha,
+          mergeability: row.display_mergeability,
+          observed_at: row.display_observed_at,
+          expires_at: row.display_expires_at,
+        };
+        const authority = {
+          authorityDigest: waitingMergeabilityAuthorityDigest(
+            row.repository_id,
+            row.pull_request_number,
+            row.head_sha,
+            {
+              provider: row.repository_provider,
+              github_host: row.repository_github_host,
+              review_config_id: row.repository_review_config_id,
+              policy_digest: row.repository_policy_digest,
+              require_passed_ci: row.repository_require_passed_ci,
+              required_ci_checks: row.repository_required_ci_checks,
+              ci_source: row.repository_ci_source,
+            },
+            row.request_head_sha === null || row.request_request_authority === null
+              ? null
+              : {
+                  head_sha: row.request_head_sha,
+                  request_epoch: row.request_request_epoch,
+                  requested_at: row.request_requested_at,
+                  request_authority: row.request_request_authority,
+                  auto_self_review_user_id: row.request_auto_self_review_user_id,
+                  auto_self_review_host: row.request_auto_self_review_host,
+                  cleared_at: row.request_cleared_at,
+                },
+            row,
+          ),
+          headSha: row.head_sha.toLowerCase(),
+          baseSha: row.base_sha.toLowerCase(),
+        };
+        return mergeabilityDisplayMatches(display, authority) && mergeabilityDisplayConflictCurrent(display, at);
+      })
+      .map((row) => row.id),
+  );
+  const unconflicted = subjects.filter((subject) => !conflicting.has(subject.id));
+  if (unconflicted.length === 0) return reasons;
   const failed = database.sqlite
     .query<
       {
@@ -1320,8 +1570,7 @@ export function readQueuedJobWaitReasons(
           WHERE owned.owner_job_id = jobs.id AND owned.owner_job_epoch IS jobs.evidence_epoch)
         AND repositories.require_passed_ci = 1 AND ci.status = 'FAILED' AND ci.running = 0`,
     )
-    .all(JSON.stringify(subjects.map((subject) => subject.id)));
-  const sameHead = (left: string, right: string) => left.toLowerCase() === right.toLowerCase();
+    .all(JSON.stringify(unconflicted.map((subject) => subject.id)));
   for (const row of failed) {
     if (
       !sameHead(row.confirmed_head_sha, row.head_sha) ||
@@ -1346,7 +1595,7 @@ export function readQueuedJobWaitReasons(
   }
   for (const id of queuedSourcePreparationWaits(
     database,
-    subjects.filter((subject) => !reasons.has(subject.id)),
+    unconflicted.filter((subject) => !reasons.has(subject.id)),
     new Date(at).toISOString(),
   ))
     reasons.set(id, QUEUED_WAIT_REASONS.SOURCE_PREPARATION);
@@ -6421,7 +6670,8 @@ export class RepositoryWork extends RepositoryLifecycle {
         // Source preparation is named only when nothing else holds the review.
         return shown.kind === "QUEUED" &&
           shown.lane === "Queued" &&
-          shown.gate.kind === "NONE" &&
+          // The shared claim predicate already excludes unelapsed retry deadlines.
+          (shown.gate.kind === "NONE" || shown.gate.kind === "RETRYING" || shown.gate.kind === "RATE_LIMITED") &&
           shown.jobId !== undefined &&
           preparationWaits.has(shown.jobId)
           ? { ...shown, waitReason: QUEUED_WAIT_REASONS.SOURCE_PREPARATION }
@@ -6442,15 +6692,7 @@ export class RepositoryWork extends RepositoryLifecycle {
     if (!isWaitingMergeabilityCard(card) || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(card.headSha)) return undefined;
     const repository = this.database.sqlite
       .query<
-        {
-          provider: string;
-          github_host: string | null;
-          review_config_id: string | null;
-          policy_digest: string | null;
-          require_passed_ci: number;
-          required_ci_checks: string;
-          ci_source: string;
-        },
+        MergeabilityRepositoryIdentity,
         [string]
       >(`SELECT provider, github_host, review_config_id, policy_digest, require_passed_ci,
       required_ci_checks, ci_source FROM repositories WHERE id = ?`)
@@ -6458,15 +6700,7 @@ export class RepositoryWork extends RepositoryLifecycle {
     if (!repository) return undefined;
     const request = this.database.sqlite
       .query<
-        {
-          head_sha: string;
-          request_epoch: string | null;
-          requested_at: string | null;
-          request_authority: "assignment" | "auto_self";
-          auto_self_review_user_id: string | null;
-          auto_self_review_host: string | null;
-          cleared_at: string | null;
-        },
+        MergeabilityRequestIdentity,
         [string, number]
       >(`SELECT head_sha, request_epoch, requested_at, request_authority,
       auto_self_review_user_id, auto_self_review_host, cleared_at FROM review_requests
@@ -6477,20 +6711,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         ? null
         : this.database.sqlite
             .query<
-              {
-                id: string;
-                head_sha: string;
-                base_sha: string;
-                review_config_id: string;
-                policy_digest: string | null;
-                request_authority: "assignment" | "auto_self" | "manual";
-                request_epoch: string | null;
-                evidence_epoch: string | null;
-                observed_description_digest: string | null;
-                projection_digest: string | null;
-                state: string;
-                completion_code: string | null;
-              },
+              MergeabilityJobIdentity,
               [string, string, number]
             >(`SELECT id, head_sha, base_sha, review_config_id, policy_digest, request_authority,
       request_epoch, evidence_epoch, observed_description_digest, projection_digest, state, completion_code
@@ -6512,52 +6733,13 @@ export class RepositoryWork extends RepositoryLifecycle {
     // Every relevant insertion/migration seeds a tombstone. Missing durable
     // ordering evidence is not permission to construct a null-cursor action.
     if (!display) return undefined;
-    const authorityDigest = sha256Hex(
-      canonicalizeJson({
-        version: 1,
-        purpose: "waiting_mergeability_display",
-        repositoryId: card.repositoryId,
-        pullRequestNumber: card.pullRequestNumber,
-        headSha: card.headSha.toLowerCase(),
-        repository: {
-          provider: repository.provider,
-          githubHost: repository.github_host,
-          reviewConfigId: repository.review_config_id,
-          policyDigest: repository.policy_digest,
-          requirePassedCi: repository.require_passed_ci,
-          requiredCiChecks: repository.required_ci_checks,
-          ciSource: repository.ci_source,
-        },
-        request:
-          request === null
-            ? null
-            : {
-                headSha: request.head_sha.toLowerCase(),
-                requestEpoch: request.request_epoch,
-                requestedAt: request.requested_at,
-                requestAuthority: request.request_authority,
-                autoSelfReviewUserId: request.auto_self_review_user_id,
-                autoSelfReviewHost: request.auto_self_review_host,
-                cleared: request.cleared_at !== null,
-              },
-        job:
-          job === null
-            ? null
-            : {
-                id: job.id,
-                headSha: job.head_sha.toLowerCase(),
-                baseSha: job.base_sha.toLowerCase(),
-                reviewConfigId: job.review_config_id,
-                policyDigest: job.policy_digest,
-                requestAuthority: job.request_authority,
-                requestEpoch: job.request_epoch,
-                evidenceEpoch: job.evidence_epoch,
-                observedDescriptionDigest: job.observed_description_digest,
-                projectionDigest: job.projection_digest,
-                state: job.state,
-                completionCode: job.completion_code,
-              },
-      }),
+    const authorityDigest = waitingMergeabilityAuthorityDigest(
+      card.repositoryId,
+      card.pullRequestNumber,
+      card.headSha,
+      repository,
+      request,
+      job,
     );
     const revocation = this.database.sqlite
       .query<{ conflict_revocation: string | null }, [string, number]>(
@@ -6836,23 +7018,16 @@ export class RepositoryWork extends RepositoryLifecycle {
     const authority = this.waitingMergeabilityAuthorityForCard(card);
     if (!authority) return card;
     const display = this.readMergeabilityDisplay(card.repositoryId, card.pullRequestNumber);
-    if (
-      !display ||
-      display.authority_digest !== authority.authorityDigest ||
-      display.head_sha !== authority.headSha ||
-      (authority.baseSha !== null && display.base_sha !== null && display.base_sha !== authority.baseSha)
-    )
-      return card;
+    if (!display || !mergeabilityDisplayMatches(display, authority)) return card;
     const changedAt =
       display.changed_at !== null &&
       (card.updatedAt === undefined || Date.parse(display.changed_at) > Date.parse(card.updatedAt))
         ? display.changed_at
         : card.updatedAt;
     if (
-      display.mergeability !== "CONFLICTING" ||
+      !mergeabilityDisplayConflictCurrent(display, Date.now()) ||
       display.observed_at === null ||
-      display.base_sha === null ||
-      !mergeabilityDisplayCurrent(display, Date.now())
+      display.base_sha === null
     )
       return changedAt === undefined ? card : { ...card, updatedAt: changedAt };
     const conflict: DashboardConflictingCard = {
@@ -10142,16 +10317,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           error = 'description_changed', completion_code = 'description_changed',
           heartbeat_at = NULL, lease_expires_at = NULL, claim_token = NULL
         WHERE state = 'QUEUED'
-          AND (
-            observed_description_digest IS NULL
-            OR length(observed_description_digest) <> 64
-            OR observed_description_digest GLOB '*[^0-9a-fA-F]*'
-            OR observed_description_digest <> lower(observed_description_digest)
-            OR projection_digest IS NULL
-            OR length(projection_digest) <> 64
-            OR projection_digest GLOB '*[^0-9a-fA-F]*'
-            OR projection_digest <> lower(projection_digest)
-          )`)
+          AND ${INVALID_CLAIM_DESCRIPTION_SQL}`)
         .run(timestamp);
       this.releaseUndispatchedComputeReservations(timestamp);
       if (this.computeEnvironments.admissionHold().held) return null;
