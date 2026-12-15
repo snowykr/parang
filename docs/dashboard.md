@@ -22,7 +22,7 @@ Open **Manage workers** from Overview, expand **Edit environment**, edit the lan
 - **A worker request is in progress** — wait for the pending save, test or other request to finish.
 - **Worker status is unavailable** — the latest worker read failed or was incomplete; Remove is blocked until a later read succeeds.
 
-The same checks run again when you confirm, so a blocker that appears while the dialog is open cancels the request, and the server rechecks again before removing. A late rejection keeps the worker card and reports why. A worker that disappears from the registry stays read-only, with its **Used** button disabled and its breakdown closed, until you discard it.
+The same checks run again when you confirm, so a blocker that appears while the dialog is open cancels the request, and the server rechecks again before removing. A late rejection keeps the worker card and reports why. When a worker disappears from the registry, a card retained for an edit, focus or pending action stays read-only, with its **Used** button disabled and its breakdown closed, until you discard it.
 
 ## Stop and requeue reviews on a worker
 
