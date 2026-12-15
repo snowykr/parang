@@ -201,6 +201,15 @@ if (process.env[remoteComputeIntegrationFlag] === "1") {
         pullRequestUrl: `https://github.com/fixture/widget/pull/${remoteJob.pullRequestNumber}`,
         headSha: remoteJob.headSha,
         baseSha: remoteJob.baseSha!,
+        sourceIdentity: {
+          host: "github.com",
+          owner: "fixture",
+          name: "widget",
+          repositoryNodeId: "R_fixture",
+          pullRequestNumber: remoteJob.pullRequestNumber,
+          headSha: remoteJob.headSha,
+          baseSha: remoteJob.baseSha!,
+        },
         admissionDigest: sha256Hex("controlled-admission"),
         admittedContext: "Controlled offline integration; not a model review",
         contextDigest: sha256Hex("Controlled offline integration; not a model review"),
@@ -212,39 +221,28 @@ if (process.env[remoteComputeIntegrationFlag] === "1") {
       };
       const descriptorDigest = reviewAttemptDescriptorDigest(descriptor);
       const identity = { attemptId: descriptor.attemptId, descriptorDigest };
-      // Transfer exercises real framing/spooling/checksum. The controlled backend
-      // intentionally does not claim these labeled bytes are a materialized Git bundle.
-      const source = Buffer.from("controlled-provider-source-fixture\n");
-      await first.channel.send({
-        version: 1,
-        type: "source_begin",
-        ...identity,
-        bytes: source.length,
-        sha256: sha256Hex(source.toString("utf8")),
-      });
-      await first.channel.send({
-        version: 1,
-        type: "source_chunk",
-        ...identity,
-        offset: 0,
-        dataBase64: source.toString("base64"),
-      });
-      expect(
-        await exchange(first.channel, { version: 1, type: "source_end", ...identity }, "source_ack"),
-      ).toMatchObject({ ...identity, sha256: sha256Hex(source.toString("utf8")) });
       expect(
         store.transitionReservation(descriptor.attemptId, "RESERVED", "DISPATCHING", {
           descriptorDigest,
           agentIncarnation: descriptor.agentIncarnation,
         }),
       ).toBeTrue();
+      // The controlled backend intentionally does not claim it fetched a real commit.
       expect(
-        await exchange(first.channel, { version: 1, type: "start", descriptor, descriptorDigest }, "start_ack"),
+        await exchange(
+          first.channel,
+          { version: 1, type: "direct_prepare", descriptor, descriptorDigest },
+          "direct_ready",
+        ),
+      ).toMatchObject(identity);
+      expect(await fixture.launchCount()).toBe(0);
+      expect(
+        await exchange(first.channel, { version: 1, type: "direct_start", descriptor, descriptorDigest }, "start_ack"),
       ).toMatchObject({ ...identity, state: "running" });
       expect(store.transitionReservation(descriptor.attemptId, "DISPATCHING", "RUNNING")).toBeTrue();
       await eventually(async () => (await fixture.launchCount()) === 1, "controlled native provider starts once");
       expect(
-        await exchange(first.channel, { version: 1, type: "start", descriptor, descriptorDigest }, "start_ack"),
+        await exchange(first.channel, { version: 1, type: "direct_start", descriptor, descriptorDigest }, "start_ack"),
       ).toMatchObject({ state: "running" });
       expect(await fixture.launchCount()).toBe(1);
       expect(
@@ -272,7 +270,7 @@ if (process.env[remoteComputeIntegrationFlag] === "1") {
       observe(store, remote.id, second.hello.agentIncarnation, true);
       expect(store.get(remote.id)).toMatchObject({ laneLimit: 1, onlineLanes: 1, availableLanes: 0, running: 1 });
       expect(
-        await exchange(second.channel, { version: 1, type: "start", descriptor, descriptorDigest }, "start_ack"),
+        await exchange(second.channel, { version: 1, type: "direct_start", descriptor, descriptorDigest }, "start_ack"),
       ).toMatchObject({ state: "running" });
       expect(await fixture.launchCount()).toBe(1);
 
@@ -303,6 +301,7 @@ if (process.env[remoteComputeIntegrationFlag] === "1") {
           ...identity,
           state: "drained",
           resultDigest: journal.get(descriptor.attemptId)!.resultDigest,
+          executionClock: journal.executionClock(descriptor.attemptId, descriptorDigest)!,
           drainReceipt: {
             ...identity,
             environmentId: remote.id,
@@ -318,7 +317,7 @@ if (process.env[remoteComputeIntegrationFlag] === "1") {
       expect(pending[0]).toEqual(result);
       expect(result.result.diagnostic).toContain("no model invoked");
       expect(
-        await exchange(third.channel, { version: 1, type: "start", descriptor, descriptorDigest }, "start_ack"),
+        await exchange(third.channel, { version: 1, type: "direct_start", descriptor, descriptorDigest }, "start_ack"),
       ).toMatchObject({ state: "drained" });
       expect(await fixture.launchCount()).toBe(1);
       // No fake publication seal/result ACK: retain the candidate for independent controller validation.

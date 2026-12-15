@@ -79,7 +79,14 @@ export async function runOneReview(
     ) {
       // Only the exact undispatched owner can record this controller outcome.
       // After expiry, record late evidence without changing the settled run or its successor.
-      repositories.failReviewPreparationDrainUnresolved(job.id, claimToken);
+      if (
+        !repositories.failReviewPreparationDrainUnresolved(job.id, claimToken) &&
+        repositories.hasLiveReviewClaim(job.id, claimToken)
+      ) {
+        // The remote execution was already dispatched, but this review still has no trustworthy evidence.
+        const code = "controller_preparation_drain_unresolved";
+        repositories.failReviewJob(job.id, claimToken, code, { phase: "controller", code });
+      }
       return true;
     }
     if (

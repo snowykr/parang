@@ -165,6 +165,7 @@ const safeCompletionCodes = new Set([
   "remote_not_started",
   "remote_prestart_retry_exhausted",
   "remote_review_verified",
+  "remote_source_unreadable",
   "request_not_active",
   "review_config_changed",
   "review_owner_confirmation_required",

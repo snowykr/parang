@@ -4,6 +4,7 @@ import { connect, createServer } from "node:net";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { type ComputeSshConfig, computeSshHostKey } from "../../src/runtime/compute-ssh.js";
+import { writeReviewSourceCommands } from "./review-source.js";
 
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 export const remoteComputeIntegrationFlag = "PARANG_REMOTE_COMPUTE_SSH_INTEGRATION";
@@ -111,6 +112,8 @@ export interface RemoteComputeSshFixture {
   readonly config: ComputeSshConfig;
   rotateHostKey(): Promise<ComputeSshConfig["hostKey"]>;
   launchCount(): Promise<number>;
+  /** Source host contacts, in order, made by the resident itself. */
+  sourceRequests(): Promise<string[]>;
   releaseProvider(): Promise<void>;
   diagnostics(): string;
   close(): Promise<void>;
@@ -119,7 +122,8 @@ export interface RemoteComputeSshFixture {
 /** No production endpoints, ambient credentials, system user edits, or host package installation. */
 export async function createRemoteComputeSshFixture(
   environmentId: string,
-  options: { coordinator?: boolean } = {},
+  /** The coordinator variant fetches its review source directly, from this local stand-in for the source host. */
+  options: { coordinator?: { readonly repository: string; readonly pullRequestResponse: string } } = {},
 ): Promise<RemoteComputeSshFixture> {
   await assertRemoteComputeSshPrerequisites();
   // OpenSSH StrictModes validates every authorized_keys ancestor: /tmp is
@@ -128,8 +132,10 @@ export async function createRemoteComputeSshFixture(
   const runtimeRoot = join(root, "agent");
   const home = join(root, "home");
   const agentDir = join(root, "controlled-provider-state");
+  const bin = join(root, "bin");
+  const sourceLog = join(root, "source-commands.log");
   const privateEnvironment = {
-    PATH: "/usr/local/bin:/usr/bin:/bin",
+    PATH: `${options.coordinator ? `${bin}:` : ""}/usr/local/bin:/usr/bin:/bin`,
     HOME: home,
     LANG: "C.UTF-8",
     PARANG_GJC_AGENT_DIR: agentDir,
@@ -183,6 +189,15 @@ export async function createRemoteComputeSshFixture(
     await mkdir(home, { mode: 0o700 });
     await mkdir(runtimeRoot, { mode: 0o700 });
     await mkdir(agentDir, { mode: 0o700 });
+    if (options.coordinator)
+      await writeReviewSourceCommands({
+        bin,
+        log: sourceLog,
+        ...options.coordinator,
+        host: "github.com",
+        fullName: "fixture/widget",
+        pullRequestNumber: 1,
+      });
     await mkdir("/run/sshd", { recursive: true, mode: 0o755 });
     for (const key of ["client", "host", "changed-host"])
       await command([
@@ -315,6 +330,8 @@ export async function createRemoteComputeSshFixture(
           throw error;
         }
       },
+      sourceRequests: async () =>
+        (await readFile(sourceLog, "utf8")).split("\n").filter((line) => line === "gh" || line === "fetch"),
       releaseProvider: () => writeFile(join(root, "provider-release"), "release\n", { mode: 0o600 }),
       diagnostics,
       close,
@@ -359,10 +376,16 @@ async function runResidentFixture(root: string, environmentId: string, coordinat
     if (request.executionCustody) supervisors.set(request.executionCustody.executionId, alive);
   });
   // Only source preparation is delegated to this real backend. The provider below
-  // remains deterministic and credential-free, while Git import/verification and
+  // remains deterministic and credential-free, while the Git fetch, verification and
   // cache publication use the production native-supervisor ledger.
   const backend = coordinator
-    ? createAgentReviewExecutor({ ...computeRoots, agentId: "isolated-ssh-agent", agentDir, lockFd: release.fd })
+    ? createAgentReviewExecutor({
+        ...computeRoots,
+        agentId: "isolated-ssh-agent",
+        agentDir,
+        lockFd: release.fd,
+        approvedSourceHost: "github.com",
+      })
     : undefined;
   await recordReviewAgentRootManifest({ ...computeRoots, agentDir });
   const resident = new ResidentReviewAgent({
@@ -380,10 +403,10 @@ async function runResidentFixture(root: string, environmentId: string, coordinat
       : ["linux-glibc", "subreaper", "durable-journal", "authorization", "ready"],
     laneLimit: 1,
     ...(backend === undefined
-      ? {}
+      ? // The protocol variant reviews no real commits.
+        { prepareDirectSource: async () => {} }
       : {
-          sourceInventory: backend.sourceInventory,
-          prepareSource: backend.prepareSource,
+          prepareDirectSource: backend.prepareDirectSource,
           discardPreparedSource: backend.discardPreparedSource,
           supervisorAlive: (attemptId: string, digest: string, incarnation: string) =>
             supervisors.get(attemptId)?.() === true || backend.supervisorAlive(attemptId, digest, incarnation),
@@ -449,14 +472,14 @@ async function runResidentFixture(root: string, environmentId: string, coordinat
             severity: "P3",
             title: "Controlled immutable-source citation",
             explanation:
-              "This deterministic fixture exercises controller-side citation validation against transferred Git data.",
+              "This deterministic fixture exercises controller-side citation validation against directly fetched Git data.",
             action: "No change required; integration evidence only.",
             blocking: false,
             axes: ["A1"],
             evidence: { revision: "head", path: "value.ts", startLine: 1, endLine: 1, quote },
           },
         ],
-        verification: ["Imported and verified real immutable Git objects over SSH."],
+        verification: ["Fetched and verified real immutable Git objects on the remote host."],
         limitations: ["Deterministic fixture provider, not a model review."],
         axes: Object.fromEntries(
           ["A1", "A2", "A3", "A4", "A5"].map((axis) => [

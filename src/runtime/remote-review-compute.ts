@@ -21,6 +21,8 @@ export interface RemoteReviewComputeInput {
   readonly environmentId: string;
   readonly agentIncarnation: string;
   readonly repository: { readonly id: string; readonly host: string; readonly owner: string; readonly name: string };
+  /** Stable base repository identity obtained from the controller's exact PR metadata. */
+  readonly repositoryNodeId: string;
   readonly pullRequestNumber: number;
   readonly pullRequestUrl: string;
   readonly headSha: string;
@@ -30,15 +32,17 @@ export interface RemoteReviewComputeInput {
   readonly admissionDigest: string;
   readonly preset: string;
   readonly readonlyContext: string;
-  readonly source: RetainedRepositoryEvidence;
   readonly deadline: string;
-  /** Fresh assignments start this execution budget only at the descriptor fence. */
+  /** Reserved duration; the first durable resident execution admission starts this budget. */
   readonly executionTimeoutMs?: number;
   readonly signal: AbortSignal;
   /** Revokes controller-only preparation; ignored once the descriptor fence commits. */
   readonly preparationSignal?: AbortSignal;
   readonly onPreparationStage?: (stage: "descriptor") => void;
-  readonly onPreparationDispatched?: (deadlineMs: number) => void;
+  /** Remaining monotonic budgets at handoff, never Unix timestamps. */
+  readonly onPreparationDispatched?: (remainingMs: number) => void;
+  readonly onExecutionAdmitted?: (remainingMs: number) => void;
+  readonly onExecutionExpired?: () => void;
 }
 
 /** Digest covers the canonical protocol result payload, not merely the analysis synthesis. */
@@ -299,6 +303,4 @@ export interface RemoteReviewCompute {
   acknowledge(delivery: RemoteReviewDelivery): Promise<void>;
   /** Retire an exact completed delivery after controller validation rejects it; never grants publication or drain authority. */
   reject(delivery: RemoteReviewDelivery): Promise<void>;
-  /** Prove controller source processes drained before releasing the evidence pin. */
-  waitForAttemptPreparation(attemptId: string): Promise<void>;
 }
