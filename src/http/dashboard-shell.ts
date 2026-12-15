@@ -4,6 +4,11 @@ function selectTab(name,persist=true){if(!['overview','reviews','repositories'].
 closeOtherSelects(null);
 document.querySelectorAll('.tab').forEach(tab=>{const active=tab.dataset.tab===name;tab.setAttribute('aria-selected',active?'true':'false');tab.tabIndex=active?0:-1});
 document.querySelectorAll('.tab-panel').forEach(panel=>panel.classList.toggle('active',panel.dataset.panel===name));
+const filter=document.querySelector('dialog.filter-dialog[open]');
+if(filter&&!document.querySelector('.tab-panel.active .filter-trigger[aria-controls="'+filter.id+'"]')){
+  filter.dispatchEvent(new Event('cancel',{cancelable:true}));
+  document.querySelector('.tab[aria-selected="true"]')?.focus({preventScroll:true});
+}
 if(persist)history.replaceState(null,'','#'+name);
 if(name==='repositories'){refreshRepositories();markSettingsSection(settingsHash()||'repositories')}
 if(name==='reviews')refreshSessions()}

@@ -556,6 +556,15 @@ test("Overview filter dialog applies a repository union, discards drafts and nor
   expect(view.active()).toEqual({ data: "true", note: "Filters applied", hidden: "sr-only" });
   expect(view.trigger.textContent).toBe("");
 
+  // A hash transition can select another tab even while the modal is open.
+  await app.openBoardFilter();
+  await app.toggleFilterRepository("gamma", true);
+  await app.click('[data-tab="repositories"]');
+  expect(view.dialog.hasAttribute("open")).toBeFalse();
+  expect(app.document.activeElement?.getAttribute("data-tab")).toBe("repositories");
+  await app.click('[data-tab="overview"]');
+  expect(view.visible()).toEqual(["alpha", "beta"]);
+
   // Cancel discards a deselection; reopening shows the applied selection again.
   await app.openBoardFilter();
   expect(
