@@ -10,7 +10,19 @@ Details behind step 5 of the [README](../README.md#5-add-a-repository-and-manage
 
 ## Worker capacity
 
-Open **Manage workers** from Overview, expand **Edit environment**, edit the lane limit, then choose **Save settings**. A saved limit of 10 does not mean 10 lanes are immediately available. Each worker's **Used** disclosure breaks down Running, Reserved, and Unresolved lanes; Overview reports how many lanes are available across workers. The switch next to a worker's status controls new admissions, not reviews already running.
+Open **Manage workers** from Overview, expand **Edit environment**, edit the lane limit, then choose **Save settings**. A saved limit of 10 does not mean 10 lanes are immediately available. Each worker's **Used** button in the card header shows occupied/configured lanes; selecting it opens or closes a separate row directly below the header that breaks down Running, Reserved, and Unresolved lanes. Expanding the row never resizes or rearranges the header, each worker toggles independently, and the open row, its focus and its counts stay in place as polling updates them. Overview reports how many lanes are available across workers. The switch next to a worker's status controls new admissions, not reviews already running.
+
+## Remove an SSH worker
+
+**Remove** in **Edit environment** removes an SSH worker from the registry after one confirmation; Local cannot be removed. An enabled, idle worker can be removed directly; you do not need to turn off admission first. While removal is blocked, Remove stays focusable but does nothing except explain why: hover, focus or tap it to see every current reason, and press Escape or move away to close the explanation. Reasons are:
+
+- **Work is still assigned** — running, reserved, or unresolved work remains. Turning off admission only stops new assignments; let existing work finish or use **Stop and requeue reviews**.
+- **Worktrees are still held** — the worker still holds unreclaimed worktrees, even when **Used** shows 0. Disabling the worker does not release them. Inspect them with `parang worktree list` and resolve them before removing the worker.
+- **Settings changed** — saved settings changed since this card loaded; choose **Reload saved settings**.
+- **A worker request is in progress** — wait for the pending save, test or other request to finish.
+- **Worker status is unavailable** — the latest worker read failed or was incomplete; Remove is blocked until a later read succeeds.
+
+The same checks run again when you confirm, so a blocker that appears while the dialog is open cancels the request, and the server rechecks again before removing. A late rejection keeps the worker card and reports why. A worker that disappears from the registry stays read-only, with its **Used** button disabled and its breakdown closed, until you discard it.
 
 ## Stop and requeue reviews on a worker
 

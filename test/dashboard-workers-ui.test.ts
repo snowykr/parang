@@ -1410,20 +1410,477 @@ test("requeue route validates exact identities, projects safe fields and support
   ).toBe(403);
 });
 
-test("used capacity disclosure reveals the exact running, reserved and unresolved breakdown", async () => {
-  const { cards } = await workers();
+function capacity(card: HTMLElement) {
+  const head = card.querySelector<HTMLElement>(".worker-head")!;
+  const trigger = card.querySelector<HTMLButtonElement>(".capacity-trigger")!;
+  const breakdown = card.querySelector<HTMLElement>(".capacity-breakdown")!;
+  return { head, trigger, breakdown };
+}
+
+test("used capacity is a header button controlling a separate breakdown row below the header", async () => {
+  const { app, cards } = await workers();
+  const ids = new Set<string>();
+  for (const card of cards) {
+    const { head, trigger, breakdown } = capacity(card);
+    expect(trigger.tagName).toBe("BUTTON");
+    expect(trigger.getAttribute("type") || trigger.type).toBe("button");
+    expect(trigger.closest(".worker-head")).toBe(head);
+    expect(trigger.closest("details")).toBeNull();
+    expect(trigger.querySelector("strong")?.textContent).toMatch(/^\d+\/\d+$/);
+    expect(trigger.textContent).toContain("Used");
+    expect(trigger.querySelector(".chev")).not.toBeNull();
+    expect(trigger.getAttribute("aria-expanded")).toBe("false");
+    expect(breakdown.id).not.toBe("");
+    expect(trigger.getAttribute("aria-controls")).toBe(breakdown.id);
+    expect(app.document.getElementById(breakdown.id)).toBe(breakdown);
+    ids.add(breakdown.id);
+    // The row is a sibling of the header, between it and Last contact, never part of the header.
+    expect(head.contains(breakdown)).toBeFalse();
+    expect(breakdown.parentElement).toBe(card);
+    expect(head.nextElementSibling).toBe(breakdown);
+    expect(breakdown.nextElementSibling?.classList.contains("worker-stamp")).toBeTrue();
+    expect(breakdown.hidden).toBeTrue();
+  }
+  expect(ids.size).toBe(cards.length);
+
   const wsl = workerCard(cards, "WSL");
-  const trigger = wsl.querySelector<HTMLElement>(".capacity-trigger")!;
-  const details = trigger.closest("details") as HTMLDetailsElement;
-  expect(details.hasAttribute("open")).toBe(false);
-  details.setAttribute("open", "");
-  expect(details.hasAttribute("open")).toBe(true);
-  const breakdown = wsl.querySelector(".capacity-breakdown")!;
+  const { head, trigger, breakdown } = capacity(wsl);
+  const headChildren = [...head.children];
+  const sameHeader = () =>
+    head.children.length === headChildren.length && headChildren.every((node, index) => head.children[index] === node);
+  const editor = wsl.querySelector<HTMLDetailsElement>("details.worker-section")!;
+  trigger.click();
+  await app.settle();
+  expect(trigger.getAttribute("aria-expanded")).toBe("true");
+  expect(breakdown.hidden).toBeFalse();
   expect(breakdown.textContent).toContain("Running: 1");
   expect(breakdown.textContent).toContain("Reserved: 1");
   expect(breakdown.textContent).toContain("Unresolved: 0");
-  details.removeAttribute("open");
-  expect(details.hasAttribute("open")).toBe(false);
+  // Expanding inserts nothing into the header and has no side effects.
+  expect(sameHeader()).toBeTrue();
+  expect(head.contains(breakdown)).toBeFalse();
+  expect(editor.hasAttribute("open")).toBeFalse();
+  expect(wsl.querySelector<HTMLInputElement>("[data-worker-action=admission]")!.checked).toBeFalse();
+  expect(app.preview.state.environmentMutations).toEqual([]);
+
+  // Each worker toggles independently.
+  const local = workerCard(cards, "OCI Local");
+  expect(capacity(local).trigger.getAttribute("aria-expanded")).toBe("false");
+  expect(capacity(local).breakdown.hidden).toBeTrue();
+  capacity(local).trigger.click();
+  await app.settle();
+  expect(capacity(local).breakdown.hidden).toBeFalse();
+  expect(capacity(local).breakdown.textContent).toContain("Running: 4");
+  expect(breakdown.hidden).toBeFalse();
+
+  trigger.click();
+  await app.settle();
+  expect(trigger.getAttribute("aria-expanded")).toBe("false");
+  expect(breakdown.hidden).toBeTrue();
+  expect(capacity(local).trigger.getAttribute("aria-expanded")).toBe("true");
+  expect(capacity(local).breakdown.hidden).toBeFalse();
+  expect(sameHeader()).toBeTrue();
+  expect(app.preview.state.environmentMutations).toEqual([]);
+});
+
+test("an expanded capacity row keeps its state, focus and nodes while polling updates multi-digit counts", async () => {
+  const { app, cards } = await workers();
+  const wsl = workerCard(cards, "WSL");
+  const { trigger, breakdown } = capacity(wsl);
+  const remote = capacity(workerCard(cards, "Remote GPU"));
+  trigger.click();
+  await app.settle();
+  trigger.focus();
+  const spans = [...breakdown.children];
+  Object.assign(app.preview.state.environments.find((worker) => worker.id === "wsl")!, {
+    running: 12,
+    reserved: 10,
+    unresolved: 3,
+  });
+  await app.client.refreshEnvironments(true);
+  await app.settle();
+  expect(workerCard([...app.document.querySelectorAll<HTMLElement>(".worker-card")], "WSL")).toBe(wsl);
+  expect(capacity(wsl).trigger).toBe(trigger);
+  expect(capacity(wsl).breakdown).toBe(breakdown);
+  expect(breakdown.children.length).toBe(spans.length);
+  expect(spans.every((node, index) => breakdown.children[index] === node)).toBeTrue();
+  expect(app.document.activeElement).toBe(trigger);
+  expect(trigger.getAttribute("aria-expanded")).toBe("true");
+  expect(breakdown.hidden).toBeFalse();
+  expect(trigger.querySelector("strong")?.textContent).toBe("25/20");
+  expect(breakdown.textContent).toContain("Running: 12");
+  expect(breakdown.textContent).toContain("Reserved: 10");
+  expect(breakdown.textContent).toContain("Unresolved: 3");
+  expect(remote.trigger.getAttribute("aria-expanded")).toBe("false");
+  expect(remote.breakdown.hidden).toBeTrue();
+  expect(app.preview.state.environmentMutations).toEqual([]);
+});
+
+test("a removed worker hides its capacity row and disables the capacity button", async () => {
+  const { app, cards } = await workers();
+  const wsl = workerCard(cards, "WSL");
+  const { trigger, breakdown } = capacity(wsl);
+  trigger.click();
+  await app.settle();
+  wsl.querySelector<HTMLInputElement>("input[data-worker-action='admission']")!.focus();
+  app.preview.state.environments.splice(
+    app.preview.state.environments.findIndex((worker) => worker.id === "wsl"),
+    1,
+  );
+  await app.client.refreshEnvironments(true);
+  await app.settle();
+  expect(wsl.isConnected).toBeTrue();
+  expect(wsl.textContent).toContain("Removed");
+  expect(breakdown.hidden).toBeTrue();
+  expect(trigger.disabled).toBeTrue();
+  trigger.click();
+  await app.settle();
+  expect(breakdown.hidden).toBeTrue();
+});
+
+const WORK_ASSIGNED = "Work is still assigned.";
+const WORKTREES_HELD = "Worktrees are still held.";
+const SETTINGS_CHANGED = "Settings changed. Reload saved settings.";
+
+async function removableWorkers(patches: Record<string, Record<string, unknown>> = {}) {
+  const { app, cards } = await workers();
+  for (const worker of app.preview.state.environments)
+    Object.assign(worker, { hasHeldWorktrees: false }, patches[worker.id]);
+  await app.client.refreshEnvironments(true);
+  await app.settle();
+  for (const card of cards) card.querySelector("details.worker-section")?.setAttribute("open", "");
+  return { app, cards };
+}
+function removal(app: App, card: HTMLElement) {
+  const remove = card.querySelector<HTMLButtonElement>("[data-worker-action='remove']")!;
+  const tip = () =>
+    (remove.getAttribute("aria-describedby") ?? "")
+      .split(/\s+/)
+      .filter(Boolean)
+      .map((id) => app.document.getElementById(id))
+      .find((node) => node?.getAttribute("role") === "tooltip") ?? null;
+  return { remove, tip };
+}
+type App = Awaited<ReturnType<typeof createDashboardApp>>;
+/** linkedom has no input simulation; dispatch the events a browser would send for each interaction. */
+function fire(app: App, target: Element, type: string, extra: Record<string, unknown> = {}) {
+  const bubbles = !/^(focus|blur|mouseenter|mouseleave|pointerenter|pointerleave)$/.test(type);
+  const event = new app.window.Event(type, { bubbles, cancelable: true });
+  for (const [key, value] of Object.entries(extra)) Object.defineProperty(event, key, { value });
+  target.dispatchEvent(event);
+  return event;
+}
+const hover = (app: App, target: Element) => {
+  for (const type of ["pointerover", "pointerenter", "mouseover", "mouseenter"])
+    fire(app, target, type, { pointerType: "mouse" });
+};
+const unhover = (app: App, target: Element) => {
+  for (const type of ["pointerout", "pointerleave", "mouseout", "mouseleave"])
+    fire(app, target, type, { pointerType: "mouse" });
+};
+const focusOn = (app: App, target: HTMLElement) => {
+  target.focus();
+  fire(app, target, "focus");
+  fire(app, target, "focusin");
+};
+const blurFrom = (app: App, target: HTMLElement) => {
+  target.blur();
+  fire(app, target, "blur");
+  fire(app, target, "focusout");
+};
+const touch = (app: App, target: HTMLElement) => {
+  fire(app, target, "pointerdown", { pointerType: "touch" });
+  fire(app, target, "touchstart");
+  fire(app, target, "pointerup", { pointerType: "touch" });
+  fire(app, target, "touchend");
+  target.click();
+};
+const removeMutations = (app: App) =>
+  app.preview.state.environmentMutations.filter((mutation) => (mutation as { action: string }).action === "remove");
+const openDialog = (app: App) => app.document.querySelector("dialog[open]");
+
+/** Every blocked activation path: mouse, Enter, Space, and a touch tap. None may confirm or submit. */
+async function expectBlockedActivation(app: App, remove: HTMLButtonElement) {
+  const before = removeMutations(app).length;
+  remove.click();
+  await app.settle();
+  for (const key of ["Enter", " "]) {
+    focusOn(app, remove);
+    fire(app, remove, "keydown", { key, code: key === "Enter" ? "Enter" : "Space" });
+    fire(app, remove, "keyup", { key, code: key === "Enter" ? "Enter" : "Space" });
+    remove.click();
+    await app.settle();
+  }
+  touch(app, remove);
+  await app.settle();
+  expect(openDialog(app)).toBeNull();
+  expect(removeMutations(app)).toHaveLength(before);
+  expect(remove.isConnected).toBeTrue();
+}
+
+test("Local never offers Remove even when it reports held worktrees", async () => {
+  const { app, cards } = await removableWorkers({ local: { hasHeldWorktrees: true, running: 0 } });
+  const local = workerCard(cards, "OCI Local");
+  expect(local.querySelector("[data-worker-action='remove']")).toBeNull();
+  expect(local.querySelector("[role=tooltip]")).toBeNull();
+  expect(local.textContent).not.toContain(WORKTREES_HELD);
+  expect(app.preview.state.environmentMutations).toEqual([]);
+});
+
+test("an enabled idle SSH worker without held worktrees removes after exactly one confirmation", async () => {
+  const { app, cards } = await removableWorkers();
+  const card = workerCard(cards, "Remote GPU");
+  const { remove, tip } = removal(app, card);
+  expect(app.preview.state.environments.find((worker) => worker.id === "remote-gpu")?.enabled).toBeTrue();
+  expect(remove.disabled).toBeFalse();
+  expect(remove.getAttribute("aria-disabled")).not.toBe("true");
+  expect(tip() === null || tip()!.hidden).toBeTrue();
+  focusOn(app, remove);
+  hover(app, remove);
+  expect(tip() === null || tip()!.hidden).toBeTrue();
+  remove.click();
+  await app.settle();
+  const dialog = openDialog(app)!;
+  expect(dialog.textContent).toContain("Remove Remote GPU builders");
+  dialog.querySelector<HTMLButtonElement>(".btn-danger")!.click();
+  await app.settle();
+  expect(removeMutations(app)).toEqual([{ action: "remove", id: "remote-gpu", expectedRevision: 2 }]);
+  expect(card.isConnected).toBeFalse();
+});
+
+test.each([
+  { name: "assigned work", patch: { running: 1 }, present: [WORK_ASSIGNED], absent: [WORKTREES_HELD] },
+  { name: "unresolved work", patch: { unresolved: 2 }, present: [WORK_ASSIGNED], absent: [WORKTREES_HELD] },
+  { name: "held worktrees", patch: { hasHeldWorktrees: true }, present: [WORKTREES_HELD], absent: [WORK_ASSIGNED] },
+  {
+    name: "assigned work and held worktrees",
+    patch: { reserved: 1, hasHeldWorktrees: true },
+    present: [WORK_ASSIGNED, WORKTREES_HELD],
+    absent: [],
+  },
+] as Array<{
+  name: string;
+  patch: Record<string, unknown>;
+  present: string[];
+  absent: string[];
+}>)("Remove blocked by $name explains every current reason and accepts no activation", async ({
+  patch,
+  present,
+  absent,
+}) => {
+  const { app, cards } = await removableWorkers({ "remote-gpu": patch });
+  const card = workerCard(cards, "Remote GPU");
+  const { remove, tip } = removal(app, card);
+  // Focusable while blocked: aria-disabled, never native disabled.
+  expect(remove.hidden).toBeFalse();
+  expect(remove.getAttribute("aria-disabled")).toBe("true");
+  expect(remove.disabled).toBeFalse();
+  const tooltip = tip()!;
+  expect(tooltip).not.toBeNull();
+  // No permanent copy: the explanation appears only on demand.
+  expect(tooltip.hidden).toBeTrue();
+  for (const reason of present) expect(tooltip.textContent).toContain(reason);
+  for (const reason of absent) expect(tooltip.textContent).not.toContain(reason);
+  if (present.includes(WORKTREES_HELD)) {
+    expect(tooltip.textContent).toContain("parang worktree list");
+    if (!present.includes(WORK_ASSIGNED)) expect(tooltip.textContent).not.toMatch(/disabl/i);
+  }
+  expect(tooltip.textContent).not.toContain(SETTINGS_CHANGED);
+
+  hover(app, remove);
+  expect(tooltip.hidden).toBeFalse();
+  unhover(app, remove);
+  expect(tooltip.hidden).toBeTrue();
+  focusOn(app, remove);
+  expect(tooltip.hidden).toBeFalse();
+  fire(app, remove, "keydown", { key: "Escape", code: "Escape" });
+  expect(tooltip.hidden).toBeTrue();
+  focusOn(app, remove);
+  expect(tooltip.hidden).toBeFalse();
+  blurFrom(app, remove);
+  expect(tooltip.hidden).toBeTrue();
+  expect(remove.disabled).toBeFalse();
+
+  await expectBlockedActivation(app, remove);
+  // A touch only explains.
+  blurFrom(app, remove);
+  expect(tooltip.hidden).toBeTrue();
+  touch(app, remove);
+  await app.settle();
+  expect(tooltip.hidden).toBeFalse();
+  expect(openDialog(app)).toBeNull();
+  expect(app.requests.filter((request) => request === "POST /dashboard/api/environments")).toEqual([]);
+});
+
+test("polling moves Remove from occupied to still-held to eligible without losing focus and dismisses the hint", async () => {
+  const { app, cards } = await removableWorkers({ wsl: { hasHeldWorktrees: true } });
+  const card = workerCard(cards, "WSL");
+  const { remove, tip } = removal(app, card);
+  const worker = app.preview.state.environments.find((row) => row.id === "wsl")!;
+  focusOn(app, remove);
+  expect(remove.getAttribute("aria-disabled")).toBe("true");
+  expect(tip()!.hidden).toBeFalse();
+  expect(tip()!.textContent).toContain(WORK_ASSIGNED);
+  expect(tip()!.textContent).toContain(WORKTREES_HELD);
+
+  Object.assign(worker, { running: 0, reserved: 0, unresolved: 0 });
+  await app.client.refreshEnvironments(true);
+  await app.settle();
+  expect(app.document.activeElement).toBe(remove);
+  expect(card.querySelector(".capacity-trigger strong")?.textContent).toBe("0/20");
+  expect(remove.getAttribute("aria-disabled")).toBe("true");
+  expect(remove.disabled).toBeFalse();
+  expect(tip()!.hidden).toBeFalse();
+  expect(tip()!.textContent).toContain(WORKTREES_HELD);
+  expect(tip()!.textContent).not.toContain(WORK_ASSIGNED);
+  await expectBlockedActivation(app, remove);
+
+  focusOn(app, remove);
+  Object.assign(worker, { hasHeldWorktrees: false });
+  await app.client.refreshEnvironments(true);
+  await app.settle();
+  expect(app.document.activeElement).toBe(remove);
+  expect(remove.getAttribute("aria-disabled")).not.toBe("true");
+  expect(remove.disabled).toBeFalse();
+  expect(tip() === null || tip()!.hidden).toBeTrue();
+  hover(app, remove);
+  expect(tip() === null || tip()!.hidden).toBeTrue();
+
+  remove.click();
+  await app.settle();
+  openDialog(app)!.querySelector<HTMLButtonElement>(".btn-danger")!.click();
+  await app.settle();
+  expect(removeMutations(app)).toEqual([{ action: "remove", id: "wsl", expectedRevision: 7 }]);
+});
+
+test("a stale revision blocks Remove with a reload explanation while keeping focus", async () => {
+  const { app, cards } = await removableWorkers();
+  const card = workerCard(cards, "Remote GPU");
+  const { remove, tip } = removal(app, card);
+  focusOn(app, remove);
+  Object.assign(app.preview.state.environments.find((row) => row.id === "remote-gpu")!, { revision: 3 });
+  await app.client.refreshEnvironments(true);
+  await app.settle();
+  expect(app.document.activeElement).toBe(remove);
+  expect(remove.getAttribute("aria-disabled")).toBe("true");
+  expect(remove.disabled).toBeFalse();
+  expect(tip()!.textContent).toContain(SETTINGS_CHANGED);
+  expect(tip()!.textContent).not.toContain(WORK_ASSIGNED);
+  expect(tip()!.textContent).not.toContain(WORKTREES_HELD);
+  await expectBlockedActivation(app, remove);
+  expect(app.preview.state.environmentMutations).toEqual([]);
+});
+
+test("a pending worker request blocks Remove until it settles", async () => {
+  const { app, cards } = await removableWorkers();
+  const card = workerCard(cards, "Remote GPU");
+  const { remove, tip } = removal(app, card);
+  const response = Promise.withResolvers<Response>();
+  let intercept = true;
+  app.hooks.push((path, init) => {
+    if (intercept && path === "/dashboard/api/environments" && init.method === "POST") return response.promise;
+  });
+  card.querySelector<HTMLButtonElement>("[data-worker-action='test']")!.click();
+  await app.settle();
+  expect(remove.getAttribute("aria-disabled")).toBe("true");
+  expect(tip()!.textContent).toMatch(/in progress/i);
+  await expectBlockedActivation(app, remove);
+
+  intercept = false;
+  response.resolve(Response.json({ status: "requested", probeGeneration: 1, probeRevision: 2 }));
+  await app.settle();
+  await app.client.refreshEnvironments(true);
+  await app.settle();
+  expect(remove.getAttribute("aria-disabled")).not.toBe("true");
+  expect(remove.disabled).toBeFalse();
+  expect(tip() === null || tip()!.hidden).toBeTrue();
+  expect(removeMutations(app)).toEqual([]);
+});
+
+test("unavailable or malformed worker data blocks Remove until a valid read recovers it", async () => {
+  const { app, cards } = await removableWorkers();
+  const card = workerCard(cards, "Remote GPU");
+  const { remove, tip } = removal(app, card);
+  let fail = true;
+  app.hooks.push((path, init) => {
+    if (fail && path === "/dashboard/api/environments" && init.method === "GET")
+      return Promise.resolve(Response.json({ error: "Unable to read compute environments" }, { status: 503 }));
+  });
+  await app.client.refreshEnvironments(true);
+  await app.settle();
+  expect(remove.getAttribute("aria-disabled")).toBe("true");
+  expect(tip()!.textContent).toMatch(/unavailable/i);
+  await expectBlockedActivation(app, remove);
+
+  fail = false;
+  await app.client.refreshEnvironments(true);
+  await app.settle();
+  expect(remove.getAttribute("aria-disabled")).not.toBe("true");
+  expect(tip() === null || tip()!.hidden).toBeTrue();
+
+  Reflect.deleteProperty(app.preview.state.environments.find((row) => row.id === "remote-gpu")!, "hasHeldWorktrees");
+  await app.client.refreshEnvironments(true);
+  await app.settle();
+  expect(remove.getAttribute("aria-disabled")).toBe("true");
+  expect(tip()!.textContent).toMatch(/unavailable/i);
+  await expectBlockedActivation(app, remove);
+
+  Object.assign(app.preview.state.environments.find((row) => row.id === "remote-gpu")!, { hasHeldWorktrees: false });
+  await app.client.refreshEnvironments(true);
+  await app.settle();
+  expect(remove.getAttribute("aria-disabled")).not.toBe("true");
+  expect(removeMutations(app)).toEqual([]);
+});
+
+test("a blocker that appears while the removal confirmation is open prevents the request", async () => {
+  const { app, cards } = await removableWorkers();
+  const card = workerCard(cards, "Remote GPU");
+  const { remove } = removal(app, card);
+  remove.click();
+  await app.settle();
+  const dialog = openDialog(app)!;
+  Object.assign(app.preview.state.environments.find((row) => row.id === "remote-gpu")!, { hasHeldWorktrees: true });
+  await app.client.refreshEnvironments(true);
+  await app.settle();
+  dialog.querySelector<HTMLButtonElement>(".btn-danger")!.click();
+  await app.settle();
+  expect(removeMutations(app)).toEqual([]);
+  expect(card.isConnected).toBeTrue();
+  expect(card.querySelector(".worker-feedback")?.textContent).toContain("changed");
+  expect(remove.getAttribute("aria-disabled")).toBe("true");
+});
+
+test.each([
+  {
+    code: "environment_busy",
+    error:
+      "Worker has active, unresolved, or held worktree custody. Drain and reconcile it before removal or connection changes.",
+  },
+  { code: "environment_conflict", error: "Worker settings changed. Reload saved settings before editing." },
+])("a late $code rejection after confirmation keeps the worker and reports it", async ({ code, error }) => {
+  const { app, cards } = await removableWorkers();
+  const card = workerCard(cards, "Remote GPU");
+  const { remove, tip } = removal(app, card);
+  let posts = 0;
+  app.hooks.push((path, init) => {
+    if (path !== "/dashboard/api/environments" || init.method !== "POST") return;
+    posts++;
+    return Promise.resolve(Response.json({ code, error }, { status: 409 }));
+  });
+  remove.click();
+  await app.settle();
+  openDialog(app)!.querySelector<HTMLButtonElement>(".btn-danger")!.click();
+  await app.settle();
+  expect(posts).toBe(1);
+  expect(card.isConnected).toBeTrue();
+  expect(app.document.querySelector("#environment-message")?.textContent).not.toContain("Worker removed.");
+  if (code === "environment_busy") expect(card.querySelector(".worker-feedback")?.textContent).toContain(error);
+  else {
+    expect(remove.getAttribute("aria-disabled")).toBe("true");
+    expect(tip()!.textContent).toContain(SETTINGS_CHANGED);
+    await expectBlockedActivation(app, remove);
+    expect(posts).toBe(1);
+  }
 });
 
 test("the single admission switch sends a revision-fenced patch and rolls back on failure", async () => {
@@ -1562,7 +2019,8 @@ test.each(["admission", "test"])("a focused clean worker blocks stale %s activat
   expect(app.document.activeElement).toBe(focused);
   expect(focused.getAttribute("aria-disabled")).toBe("true");
   expect(focused.disabled).toBeFalse();
-  for (const key of ["admission", "save", "test", "retry", "approve", "remove"]) {
+  expect(button("remove").getAttribute("aria-disabled")).toBe("true");
+  for (const key of ["admission", "save", "test", "retry", "approve"]) {
     if (key !== action) expect((key === "admission" ? admission : button(key)).disabled).toBeTrue();
   }
   expect(reload.disabled).toBeFalse();
