@@ -5266,6 +5266,54 @@ test("same-version resident without operator cancellation cannot reconcile or re
   ).toBeFalse();
 });
 
+test.each([
+  "preset",
+  "policy",
+  "poll",
+] as const)("#310 scheduling saves cannot preserve Ready when %s becomes incompatible", async (mode) => {
+  const database = new ParangDatabase(":memory:");
+  const repositories = seedControllerAttempt(database, descriptorDigest, false, "agent", true);
+  const store = repositories.computeEnvironments;
+  let preset = "review-luna";
+  const { manager, transports } = fixture({
+    options: { ...controllerCallbacks(repositories), readPreset: async () => preset, livenessTimeoutMs: 30000 },
+  });
+  try {
+    await manager.poll();
+    await until(() => store.get("remote")?.status === "ready");
+    if (mode === "poll") {
+      const race = interleaveBeforeObservationWrite(store, () => {
+        store.update("remote", 2, { laneLimit: 2 });
+      });
+      race.armed = true;
+      preset = "review-sol";
+      await manager.poll();
+      expect(race.fired).toBeTrue();
+    } else {
+      expect(
+        store.reserve({ jobId: "job", claimToken: "attempt", environmentId: "remote", configurationRevision: 2 }),
+      ).toBeTrue();
+      const saved = store.update("remote", 2, { laneLimit: 2 });
+      expect(saved.status).toBe("ready");
+      const generation = store.requestProbe("remote", saved.revision, "test");
+      await expect(
+        manager.execute({
+          ...computeInput(await evidence()),
+          ...(mode === "preset" ? { preset: "review-sol" } : { policyDigest: "b".repeat(64) }),
+        }),
+      ).rejects.toMatchObject({ reason: "assignment_incompatible" });
+      expect(store.get("remote")?.probe).toMatchObject({ generation, state: "pending" });
+      expect(store.listReservations("remote")[0]).toMatchObject({ state: "RESERVED", descriptorDigest: null });
+    }
+    expect(store.get("remote")).toMatchObject({ revision: 3, status: "blocked", onlineLanes: 0, availableLanes: 0 });
+    expect(store.listEligible().some((row) => row.id === "remote")).toBeFalse();
+    expect(transports[0]!.ended).toBeFalse();
+  } finally {
+    await manager.stop();
+    database.close();
+  }
+});
+
 for (const mismatch of ["policy", "preset"] as const) {
   test(`incompatible admitted ${mismatch} blocks new placement without detaching a running attempt`, async () => {
     const f = await runningAttempt({ livenessTimeoutMs: 30_000 });
@@ -10491,6 +10539,53 @@ test.each([
         : { status: "offline", availableLanes: 0, onlineLanes: 0 }),
     });
     expect(eligible()).toBe(race === "replacement");
+  } finally {
+    await manager.stop();
+    database.close();
+  }
+});
+
+test("#310 a superseded probe reporting an unresolved execution withdraws readiness without claiming its successor", async () => {
+  const database = new ParangDatabase(":memory:");
+  const store = seedControllerAttempt(database, descriptorDigest, false, "agent", true).computeEnvironments;
+  let polls = 0;
+  let generation: number | undefined;
+  const { manager, transports } = fixture({
+    options: { store, livenessTimeoutMs: 30_000 },
+    onMessage(message, transport) {
+      if (message.type !== "reconcile") return;
+      if (++polls === 1) transport.emit({ version: 1, type: "reconcile_ack", attempts: [] });
+      else {
+        const saved = store.update("remote", 2, { priority: 7 });
+        generation = store.requestProbe("remote", saved.revision, "test");
+        transport.emit({
+          version: 1,
+          type: "reconcile_ack",
+          attempts: [{ attemptId: "orphan", descriptorDigest, state: "running", resultDigest: null }],
+        });
+      }
+    },
+  });
+  try {
+    await manager.poll();
+    await until(() => store.get("remote")?.status === "ready");
+    expect(
+      store.reserve({ jobId: "job", claimToken: "attempt", environmentId: "remote", configurationRevision: 2 }),
+    ).toBeTrue();
+    expect(store.get("remote")?.availableLanes).toBe(2);
+    store.requestProbe("remote", 2, "test");
+    await manager.poll();
+    await until(() => transports[0]!.messages.some((m) => m.type === "cancel"));
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(generation).toBeDefined();
+    expect(store.get("remote")).toMatchObject({
+      revision: 3,
+      status: "reconciling",
+      availableLanes: 0,
+      onlineLanes: 0,
+      probe: { generation, state: "pending" },
+    });
+    expect(transports[0]!.ended).toBeFalse();
   } finally {
     await manager.stop();
     database.close();

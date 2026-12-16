@@ -538,7 +538,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         // Refresh scheduling readiness without consuming an explicit journal probe.
         if (session.ready) {
           if (session.admissionBlock) this.observe(session, "ready", undefined, null);
-          else this.options.store.recordObservation(environment.id, this.observation(session, "ready"));
+          else this.recordPlacement(session, this.observation(session, "ready"));
         }
         const capabilityProbe =
           probe !== undefined && !session.admissionQuarantined ? session.capabilityProbe : undefined;
@@ -749,7 +749,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         if (policyMismatch) session.admissionIncompatibility = { kind: "policy" };
         else session.admissionIncompatibility ??= { kind: "preset", admittedPreset: input.preset };
         // Withdraw placement on this exact session, without changing supervision or consuming a probe.
-        this.options.store.recordObservation(session.environment.id, this.observation(session, "ready"));
+        this.recordPlacement(session, this.observation(session, "ready"));
       }
       throw failure("assignment_incompatible", "Executor is incompatible with the admitted review configuration");
     }
@@ -1029,17 +1029,16 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         { connection: session.environment.connection, pinnedHostKey: session.environment.pinnedHostKey },
         recorded,
       );
-    } else if (recorded.status !== "ready" && this.sessions.get(session.key) === session) {
-      // A save can carry this attachment's readiness to a newer revision after the
-      // adoption above; the owning attachment's loss must withdraw it in the same transaction.
-      recordedSuccessfully = this.options.store.withdrawObservation(
-        session.environment.id,
-        { connection: session.environment.connection, pinnedHostKey: session.environment.pinnedHostKey },
-        recorded,
-      );
-    } else recordedSuccessfully = this.options.store.recordObservation(session.environment.id, recorded);
+    } else recordedSuccessfully = this.recordPlacement(session, recorded);
     if (recordedSuccessfully && revalidated) delete session.admissionBlock;
     return recordedSuccessfully;
+  }
+  /** Even an attached channel's Ready refresh can become Blocked on a preset
+   * or policy mismatch. Only losses may follow the same owner across a save. */
+  private recordPlacement(session: Session, observation: ComputeEnvironmentObservation): boolean {
+    if (observation.status !== "ready" && this.sessions.get(session.key) === session)
+      return this.options.store.withdrawObservation(session.environment.id, session.environment, observation);
+    return this.options.store.recordObservation(session.environment.id, observation);
   }
   /** A scheduling-only edit carries this attachment's evidence to a newer revision
    * before the next poll. Report against that revision so a failure or shutdown
@@ -1793,6 +1792,16 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           probeGeneration ?? capabilityProbeGeneration,
         );
     if (!published) {
+      // A superseded probe cannot complete its successor, but a newly
+      // unresolved journal still disqualifies this attachment for placement.
+      if (!ready && session.ready && this.sessions.get(session.key) === session) {
+        this.options.store.withdrawObservation(
+          session.environment.id,
+          session.environment,
+          this.observation(session, "reconciling", "Waiting for unresolved executions to drain"),
+          "owned-ready",
+        );
+      }
       if (previousQuarantine) session.admissionQuarantined = previousQuarantine;
       else delete session.admissionQuarantined;
       if (previousIncompatibility) session.admissionIncompatibility = previousIncompatibility;
