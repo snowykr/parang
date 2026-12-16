@@ -4395,6 +4395,39 @@ for (const hideBeforeMerge of [false, true]) {
   });
 }
 
+test("#329 an exact hidden Local completion replays despite a prior stale observation", () => {
+  const { database, repositories } = fixture(false);
+  try {
+    const number = 355;
+    const sha = head("8");
+    repositories.recordCompletedReviewSnapshot({
+      repositoryId: repository.id,
+      pullRequestNumber: number,
+      headSha: sha,
+      status: "STALE",
+      staleReason: "new_request",
+    });
+    const publication = materialize(
+      repositories,
+      publicationIdentity(number, sha, "5", "CHANGES_REQUESTED"),
+      "formal verdict",
+    );
+    setPublicationState(database, publication.action, "CONFIRMED");
+    const current = () => cards(repositories).find((card) => card.pullRequestNumber === number);
+    const local = current();
+    if (local?.kind !== "COMPLETED") throw new Error("expected local completion");
+    expect(local.completionSource).toBe("LOCAL_VERIFIED");
+    const hide = () =>
+      repositories.dismissCompletedCard(repository.id, number, sha, local.submittedAt, local.dismissalEpoch);
+    expect(hide()).toBe("dismissed");
+    expect(current()).toBeUndefined();
+    expect(hide()).toBe("already_dismissed");
+    expect(current()).toBeUndefined();
+  } finally {
+    database.close();
+  }
+});
+
 test("a completed hide cannot mask merged evidence backed by a local formal publication", () => {
   const { database, repositories } = fixture(false);
   try {
