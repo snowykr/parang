@@ -12397,20 +12397,24 @@ export class RepositoryWork extends RepositoryLifecycle {
         .find((row) => row.claimToken === claimToken && row.jobId === jobId);
       if (!reservation || (reservation.environmentId !== "local" && reservation.descriptorDigest === null))
         return false;
-      const environment = this.computeEnvironments.get(reservation.environmentId);
       const timestamp = now();
-      if (environment && environment.revision === reservation.configurationRevision && reservation.agentIncarnation) {
-        this.computeEnvironments.recordObservation(environment.id, {
-          configurationRevision: environment.revision,
-          agentIncarnation: reservation.agentIncarnation,
-          status: "blocked",
-          ready: false,
-          compatible: true,
-          reconciled: false,
-          heartbeatAt: timestamp,
-          expiresAt: new Date(Date.now() + 30_000).toISOString(),
-          diagnostic: "Execution environment failed; test and reconcile before retrying",
-        });
+      if (reservation.agentIncarnation) {
+        this.computeEnvironments.withdrawObservation(
+          reservation.environmentId,
+          reservation.configuration,
+          {
+            configurationRevision: reservation.configurationRevision,
+            agentIncarnation: reservation.agentIncarnation,
+            status: "blocked",
+            ready: false,
+            compatible: true,
+            reconciled: false,
+            heartbeatAt: timestamp,
+            expiresAt: new Date(Date.now() + 30_000).toISOString(),
+            diagnostic: "Execution environment failed; test and reconcile before retrying",
+          },
+          "owned-ready",
+        );
       }
       const attempts = this.reviewEnvironmentFailureAttempts(jobId, claimToken, reservation.environmentId !== "local");
       const detail = {

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { canonicalizeJson, type JsonValue } from "../contracts/canonical.js";
 import { isGitHubPublicationLogin } from "../github-user/types.js";
-import { undispatchedRemoteReservationSql } from "./compute-environments.js";
+import { type ComputeEnvironmentConfiguration, undispatchedRemoteReservationSql } from "./compute-environments.js";
 import { ControllerWorktreeCustody } from "./controller-worktree-custody.js";
 import { DEFAULT_LEASE_MS, leaseExpiry, now } from "./lease.js";
 import {
@@ -2869,10 +2869,11 @@ export class Repositories extends RepositoryWork {
             descriptor_digest: string | null;
             undispatched: number | null;
             configuration_revision: number | null;
+            configuration_json: string | null;
             agent_incarnation: string | null;
           },
           [string]
-        >(`SELECT j.id,j.claim_token,r.environment_id,r.state AS reservation_state,r.configuration_revision,r.agent_incarnation,
+        >(`SELECT j.id,j.claim_token,r.environment_id,r.state AS reservation_state,r.configuration_revision,r.configuration_json,r.agent_incarnation,
           r.descriptor_digest, (${undispatchedRemoteReservationSql("r")}) AS undispatched
         FROM review_jobs j LEFT JOIN compute_environment_reservations r ON r.claim_token=j.claim_token AND r.job_id=j.id
         WHERE j.state='RUNNING' AND (j.lease_expires_at IS NULL OR j.lease_expires_at<=?)
@@ -2908,19 +2909,23 @@ export class Repositories extends RepositoryWork {
           job.environment_id !== null && job.environment_id !== "local" && job.descriptor_digest !== null;
         if (dispatchedRemote && !sealed) {
           const attempts = this.reviewEnvironmentFailureAttempts(job.id, job.claim_token, true);
-          const environment = this.computeEnvironments.get(job.environment_id!);
-          if (environment && environment.revision === job.configuration_revision && job.agent_incarnation) {
-            this.computeEnvironments.recordObservation(environment.id, {
-              configurationRevision: environment.revision,
-              agentIncarnation: job.agent_incarnation,
-              status: "offline",
-              ready: false,
-              compatible: true,
-              reconciled: false,
-              heartbeatAt: at,
-              expiresAt: new Date(Date.parse(at) + 30_000).toISOString(),
-              diagnostic: "Attempt supervisor heartbeat expired; reconcile before dispatch",
-            });
+          if (job.configuration_json && job.configuration_revision !== null && job.agent_incarnation) {
+            this.computeEnvironments.withdrawObservation(
+              job.environment_id!,
+              JSON.parse(job.configuration_json) as ComputeEnvironmentConfiguration,
+              {
+                configurationRevision: job.configuration_revision,
+                agentIncarnation: job.agent_incarnation,
+                status: "offline",
+                ready: false,
+                compatible: true,
+                reconciled: false,
+                heartbeatAt: at,
+                expiresAt: new Date(Date.parse(at) + 30_000).toISOString(),
+                diagnostic: "Attempt supervisor heartbeat expired; reconcile before dispatch",
+              },
+              "owned-ready",
+            );
           }
           if (attempts >= 3) {
             this.database.sqlite
