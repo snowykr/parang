@@ -10503,7 +10503,43 @@ test("#310 stopping the coordinator after an unpolled scheduling edit withdraws 
   }
 });
 
-test("#310 a disabled idle SSH worker is unmonitored without a heartbeat failure and re-enables through reconciling", async () => {
+test("#310 re-enabling an idle SSH worker during delayed detach cannot reuse the removed attachment", async () => {
+  const { database, store, manager, channels, remote, eligible } = attachedRemoteFixture();
+  const release = Promise.withResolvers<void>();
+  try {
+    await manager.poll();
+    await until(() => store.get(remote.id)?.status === "ready");
+    const channel = channels[0]!;
+    const close = channel.close.bind(channel);
+    const disabled = store.update(remote.id, store.get(remote.id)!.revision, { enabled: false });
+    const closing = Promise.withResolvers<ComputeEnvironment>();
+    channel.close = async () => {
+      if (store.get(remote.id)?.enabled === false)
+        closing.resolve(store.update(remote.id, disabled.revision, { enabled: true }));
+      await release.promise;
+      await close();
+    };
+    await manager.poll();
+    const enabled = await closing.promise;
+    expect(channel.ended).toBeFalse();
+    expect(enabled).toMatchObject({ status: "reconciling", onlineLanes: 0, availableLanes: 0 });
+    expect(eligible()).toBeFalse();
+    release.resolve();
+    await until(() => channel.ended);
+    await manager.poll();
+    await until(() => store.get(remote.id)?.status === "ready");
+    expect(channels).toHaveLength(2);
+  } finally {
+    release.resolve();
+    await manager.stop();
+    database.close();
+  }
+});
+
+test.each([
+  false,
+  true,
+])("#310 a disabled idle SSH worker re-enables through reconciling after detach, expired=%s", async (expired) => {
   const { database, store, channels, manager, eligible, ...initial } = attachedRemoteFixture();
   let remote = initial.remote;
   try {
@@ -10514,10 +10550,11 @@ test("#310 a disabled idle SSH worker is unmonitored without a heartbeat failure
     expect(eligible()).toBeFalse();
     await manager.poll();
     await until(() => channels[0]!.ended);
-    // Time passes while the disabled worker is deliberately unmonitored.
-    database.sqlite
-      .query("UPDATE compute_environment_observations SET heartbeat_at=?,expires_at=? WHERE environment_id=?")
-      .run(new Date(Date.now() - 120_000).toISOString(), new Date(Date.now() - 60_000).toISOString(), remote.id);
+    // Closing the session removes authority immediately, even before the heartbeat expires.
+    if (expired)
+      database.sqlite
+        .query("UPDATE compute_environment_observations SET heartbeat_at=?,expires_at=? WHERE environment_id=?")
+        .run(new Date(Date.now() - 120_000).toISOString(), new Date(Date.now() - 60_000).toISOString(), remote.id);
     await manager.poll();
     const idle = store.get(remote.id)!;
     expect(idle).toMatchObject({ enabled: false, onlineLanes: 0, availableLanes: 0 });

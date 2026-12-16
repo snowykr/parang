@@ -1408,6 +1408,9 @@ test("#329 review dismiss hides exactly one captured card identity per kind with
       { kind: "merged", target: { ...merged, submittedAt: "" } },
       { kind: "merged", target: { ...merged, submittedAt: 20260820 } },
       { kind: "merged", target: { ...merged, submittedAt: ` ${mergedAt}` } },
+      // #329: a malformed generation is invalid input, never a stale card.
+      { kind: "merged", target: { ...merged, submittedAt: "not-a-time" } },
+      { kind: "merged", target: { ...merged, submittedAt: "2026-13-01T00:00:00.000Z" } },
     ])
       await expect(dismiss(input)).rejects.toMatchObject({ code: "USAGE" });
     expect(totalChanges(database)).toEqual(before);
@@ -1433,9 +1436,9 @@ test("#329 review dismiss hides exactly one captured card identity per kind with
       kind: "stopped",
       target: stopped,
     });
-    // A repeat submission is already handled: the same outcome, no second record.
+    // A repeat submission is already handled: a distinct outcome, no second record.
     expect(await dismiss({ kind: "stopped", target: stopped })).toEqual({
-      status: "dismissed",
+      status: "already_dismissed",
       kind: "stopped",
       target: stopped,
     });
@@ -1463,7 +1466,7 @@ test("#329 review dismiss hides exactly one captured card identity per kind with
       target: completed,
     });
     expect(await dismiss({ kind: "completed", target: completed })).toEqual({
-      status: "dismissed",
+      status: "already_dismissed",
       kind: "completed",
       target: completed,
     });
@@ -1511,7 +1514,7 @@ test("#329 review dismiss hides exactly one captured card identity per kind with
       target: merged,
     });
     expect(await dismiss({ kind: "merged", target: merged })).toEqual({
-      status: "dismissed",
+      status: "already_dismissed",
       kind: "merged",
       target: merged,
     });
@@ -1579,9 +1582,9 @@ test("#057reg merged dismissal binds the card's submittedAt so a same-head stale
       kind: "merged",
       target: saved,
     });
-    // An identical retransmission is idempotent.
+    // An identical retransmission is idempotent and reported as already handled.
     expect(await dismiss({ kind: "merged", target: saved })).toEqual({
-      status: "dismissed",
+      status: "already_dismissed",
       kind: "merged",
       target: saved,
     });
@@ -1613,7 +1616,7 @@ test("#057reg merged dismissal binds the card's submittedAt so a same-head stale
       target: current,
     });
     expect(await dismiss({ kind: "merged", target: current })).toEqual({
-      status: "dismissed",
+      status: "already_dismissed",
       kind: "merged",
       target: current,
     });

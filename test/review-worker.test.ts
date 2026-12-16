@@ -2362,6 +2362,45 @@ test("worker periodically terminalizes an expired interrupted claim without a re
   }
 });
 
+test("#310 Local shutdown withdraws its readiness across a concurrent scheduling save", async () => {
+  const f = fixture();
+  const stop = startReviewWorkerLifecycle(f.worker, {
+    executeReview: async () => {
+      throw new Error("no jobs expected");
+    },
+    reviewPollIntervalMs: 60_000,
+  });
+  try {
+    await stop.startupReady;
+    const store = f.worker.computeEnvironments;
+    const get = store.get.bind(store);
+    const original = get("local")!;
+    expect(original.status).toBe("ready");
+    const hook = spyOn(store, "get").mockImplementationOnce((id) => {
+      const snapshot = get(id)!;
+      f.control.computeEnvironments.update("local", snapshot.revision, { priority: original.priority + 1 });
+      return snapshot;
+    });
+    try {
+      await stop();
+    } finally {
+      hook.mockRestore();
+    }
+    expect(get("local")).toMatchObject({
+      revision: original.revision + 1,
+      status: "offline",
+      onlineLanes: 0,
+      availableLanes: 0,
+    });
+    expect(store.listEligible().some((row) => row.id === "local")).toBeFalse();
+  } finally {
+    await stop();
+    f.controlDb.close();
+    f.workerDb.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
 test("immediate shutdown drains startup without claiming queued work", async () => {
   const f = fixture();
   enqueue(f.control);

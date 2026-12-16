@@ -913,7 +913,7 @@ export class ComputeEnvironmentStore {
       );
     });
   }
-  /** Publish an attachment's loss (never readiness) as one atomic write. A scheduling-only
+  /** Publish an executor's loss (never readiness) as one atomic write. A scheduling-only
    * save may have carried this executor's evidence to a newer revision after the reporter
    * read its revision; the loss then lands on that revision instead of being refused as
    * stale. Only the same transport identity whose current evidence is owned by the
@@ -930,7 +930,6 @@ export class ComputeEnvironmentStore {
       const row = this.row(id);
       if (
         row === null ||
-        row.kind !== "ssh" ||
         row.revision <= observation.configurationRevision ||
         observation.agentIncarnation === "unverified"
       )

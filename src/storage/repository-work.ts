@@ -61,6 +61,7 @@ import type {
   DashboardStatus,
   DismissCompletedCardOutcome,
   DismissMergedReviewOutcome,
+  DismissStoppedCardOutcome,
   EnvironmentRequeueConfirmationTarget,
   EnvironmentRequeueOperation,
   EnvironmentRequeueTarget,
@@ -3871,8 +3872,8 @@ export class RepositoryWork extends RepositoryLifecycle {
   }
 
   /** Hiding a stopped card never releases its execution stop. */
-  dismissStoppedCard(jobId: string, stopToken: string): "dismissed" | "not_found" | "conflict" {
-    return this.database.transaction(() => {
+  dismissStoppedCard(jobId: string, stopToken: string): DismissStoppedCardOutcome {
+    return this.database.transaction((): DismissStoppedCardOutcome => {
       const job = this.database.sqlite
         .query<{ id: string }, [string]>("SELECT id FROM review_jobs WHERE id = ?")
         .get(jobId);
@@ -3887,7 +3888,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       if (live !== null) return "conflict";
       const key = `dashboard.stopped_card_dismissed:${stop.stopToken}`;
       if (this.database.sqlite.query("SELECT 1 FROM audit_log WHERE reconciliation_key = ?").get(key) !== null)
-        return "dismissed";
+        return "already_dismissed";
       this.database.sqlite
         .query(`INSERT INTO audit_log (id, repository_id, event_type, subject, detail_json, created_at, reconciliation_key)
           VALUES (?, ?, ?, ?, ?, ?, ?)`)
@@ -8718,7 +8719,8 @@ export class RepositoryWork extends RepositoryLifecycle {
           "SELECT head_sha, submitted_at FROM merged_review_dismissals WHERE repository_id = ? AND pull_request_number = ?",
         )
         .get(repositoryId, pullRequestNumber);
-      if (dismissal?.head_sha === current.head_sha && dismissal.submitted_at === submittedAt) return "dismissed";
+      if (dismissal?.head_sha === current.head_sha && dismissal.submitted_at === submittedAt)
+        return "already_dismissed";
       const dismissedAt = now();
       this.database.sqlite
         .query(`INSERT INTO merged_review_dismissals (id, repository_id, pull_request_number, head_sha, submitted_at, dismissed_at)
@@ -8798,7 +8800,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           "SELECT 1 AS found FROM completed_review_card_dismissals WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?) AND submitted_at = ? AND request_epoch = ? LIMIT 1",
         )
         .get(repositoryId, pullRequestNumber, headSha, submittedAt, dismissalEpoch);
-      if (dismissed) return "dismissed";
+      if (dismissed) return "already_dismissed";
       if (current === undefined) {
         const priorDismissal = this.database.sqlite
           .query<{ found: number }, [string, number, string]>(

@@ -6,6 +6,7 @@ import {
   type ComputeProbeRequest,
   type ComputeReservation,
   computeEnvironmentConfigurationIdentity,
+  SSH_DISABLED_IDLE_DIAGNOSTIC,
 } from "../storage/compute-environments.js";
 import type { RemoteWorktreeCustody } from "../storage/remote-worktree-custody.js";
 import {
@@ -468,6 +469,10 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       }
       for (const [key, session] of this.sessions) {
         if (wanted.has(key)) continue;
+        // Remove carried authority while we still own the attachment. A re-enable
+        // racing asynchronous close must wait for the next verified session.
+        if (!session.environment.enabled && session.ready)
+          this.observe(session, "offline", SSH_DISABLED_IDLE_DIAGNOSTIC);
         if (session.channel) this.traceAttachmentDetach(session, "attachment_removed");
         this.sessions.delete(key);
         session.abort.abort();
@@ -1241,7 +1246,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       else this.receive(session, message, matchedWaiter, () => this.notePeerContact(session, target, receivedAt));
     });
     void channel.closed.then((error) => {
-      if (!this.stopped && session.channel === channel)
+      if (!this.stopped && this.sessions.get(session.key) === session && session.channel === channel)
         void this.detach(
           session,
           "Compute transport disconnected",

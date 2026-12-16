@@ -197,11 +197,14 @@ export function parseReviewDismissal(input: Readonly<Record<string, unknown>>): 
   )
     throw new ControlError("USAGE", message(dismissalKind));
   if (!boundedText(target.submittedAt, 64)) throw new ControlError("USAGE", message(dismissalKind));
-  if (dismissalKind === "merged")
+  if (dismissalKind === "merged") {
+    // The dashboard's dismiss rule: a parseable submission time, compared later as the original string.
+    if (!Number.isFinite(Date.parse(target.submittedAt))) throw new ControlError("USAGE", message(dismissalKind));
     return {
       kind: dismissalKind,
       target: { repositoryId, pullRequestNumber, headSha, submittedAt: target.submittedAt },
     };
+  }
   if (!boundedText(target.dismissalEpoch, 256)) throw new ControlError("USAGE", message(dismissalKind));
   return {
     kind: dismissalKind,

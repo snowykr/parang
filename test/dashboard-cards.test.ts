@@ -4021,9 +4021,16 @@ test("completed-card dismissal fences same-head request epochs and preserves exa
     );
     const firstDismissal = row();
     expect(firstDismissal?.request_epoch).toBe(firstEpoch);
+    // #329: an exact replay is acknowledged as already handled, distinct from a fresh dismissal.
     expect(repositories.dismissCompletedCard(repository.id, number, sha, submittedAt, card.dismissalEpoch)).toBe(
-      "dismissed",
+      "already_dismissed",
     );
+    expect(repositories.dismissCompletedCard(repository.id, number, sha, "not-a-time", card.dismissalEpoch)).toBe(
+      "conflict",
+    );
+    expect(
+      repositories.dismissCompletedCard(repository.id, number, sha, "2026-08-20T12:00:00.000Z", card.dismissalEpoch),
+    ).toBe("conflict");
     expect(row()).toEqual(firstDismissal);
     request(nextEpoch);
     expect(
@@ -4039,7 +4046,9 @@ test("completed-card dismissal fences same-head request epochs and preserves exa
     expect(repositories.dismissCompletedCard(repository.id, number, sha, submittedAt, nextEpoch)).toBe("dismissed");
     const freshDismissal = row();
     expect(freshDismissal?.request_epoch).toBe(nextEpoch);
-    expect(repositories.dismissCompletedCard(repository.id, number, sha, submittedAt, nextEpoch)).toBe("dismissed");
+    expect(repositories.dismissCompletedCard(repository.id, number, sha, submittedAt, nextEpoch)).toBe(
+      "already_dismissed",
+    );
     expect(row()).toEqual(freshDismissal);
   } finally {
     database.close();
@@ -4078,7 +4087,7 @@ for (const hideBeforeMerge of [false, true]) {
         repositories.dismissCompletedCard(repository.id, number, sha, submittedAt, card.dismissalEpoch);
       if (hideBeforeMerge) {
         expect(hide()).toBe("dismissed");
-        expect(hide()).toBe("dismissed");
+        expect(hide()).toBe("already_dismissed");
         expect(cards(repositories).filter((item) => item.pullRequestNumber === number)).toEqual([]);
       }
       repositories.recordCompletedReviewSnapshot({ ...snapshot, status: "MERGED" });
@@ -4090,7 +4099,9 @@ for (const hideBeforeMerge of [false, true]) {
         repositories.dashboardStatus().completedReviews.filter((item) => item.pullRequestNumber === number),
       ).toMatchObject([{ tag: "MERGED WITHOUT FIX", headSha: sha, submittedAt }]);
       expect(repositories.dismissMergedCompletedReview(repository.id, number, sha, submittedAt)).toBe("dismissed");
-      expect(repositories.dismissMergedCompletedReview(repository.id, number, sha, submittedAt)).toBe("dismissed");
+      expect(repositories.dismissMergedCompletedReview(repository.id, number, sha, submittedAt)).toBe(
+        "already_dismissed",
+      );
       expect(cards(repositories).filter((item) => item.pullRequestNumber === number)).toEqual([]);
       // Even after explicit merged dismissal, the historical snapshot cannot authorize a stale completed hide.
       expect(hide()).toBe("conflict");
@@ -4195,7 +4206,7 @@ test("completed-card dismissal rejects a stale same-head completion identity", (
       "dismissed",
     );
     expect(repositories.dismissCompletedCard(repository.id, 352, sha, oldSubmittedAt, oldSubmittedAt)).toBe(
-      "dismissed",
+      "already_dismissed",
     );
     recordCompletion(newSubmittedAt);
     expect(cards(repositories).filter((card) => card.pullRequestNumber === 352)).toMatchObject([
@@ -4217,7 +4228,7 @@ test("completed-card dismissal rejects a stale same-head completion identity", (
     );
     expect(cards(repositories).some((card) => card.pullRequestNumber === 352)).toBeFalse();
     expect(repositories.dismissCompletedCard(repository.id, 352, sha, newSubmittedAt, newSubmittedAt)).toBe(
-      "dismissed",
+      "already_dismissed",
     );
   } finally {
     database.close();
@@ -4242,7 +4253,7 @@ test("completed-card dismissal targets the exact locally verified projection", (
     expect(cards(repositories).some((card) => card.pullRequestNumber === 35)).toBeFalse();
     expect(
       repositories.dismissCompletedCard(repository.id, 35, sha, completion.submittedAt, completion.dismissalEpoch),
-    ).toBe("dismissed");
+    ).toBe("already_dismissed");
   } finally {
     database.close();
   }

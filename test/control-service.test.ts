@@ -537,9 +537,72 @@ test("#057reg merged review dismissal requires and forwards the card's submitted
     { ...current, submittedAt: 1_755_734_400_000 },
     { ...current, submittedAt: null },
     { ...current, dismissalEpoch: submittedAt },
+    // #329: the dashboard's timestamp rule; malformed input is USAGE, never the adapter's stale CONFLICT.
+    { ...current, submittedAt: "not-a-time" },
+    { ...current, submittedAt: "2026-13-01T00:00:00.000Z" },
+    { ...current, submittedAt: "x".repeat(65) },
   ])
     await expectControlError("review.dismiss", { kind: "merged", target }, "USAGE", service);
   expect(calls).toHaveLength(1);
+});
+
+test("#329 review dismiss reports each kind's adapter replay as already_dismissed, distinct from a fresh dismissal", async () => {
+  const head = "a".repeat(40);
+  const targets = {
+    completed: {
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha: head,
+      submittedAt: "2026-08-21T00:00:00.000Z",
+      dismissalEpoch: "2026-08-20T00:00:00.000Z",
+    },
+    stopped: { jobId: "job-7", stopToken: "stop-7" },
+    merged: {
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha: head,
+      submittedAt: "2026-08-21T00:00:00.000Z",
+    },
+  } as const;
+  let outcome: "dismissed" | "already_dismissed" | "not_found" | "conflict" = "dismissed";
+  const calls: string[] = [];
+  const { service } = fixture({
+    controls: {
+      dismissCompleted: () => {
+        calls.push("completed");
+        return outcome;
+      },
+      dismissStopped: () => {
+        calls.push("stopped");
+        return outcome;
+      },
+      dismissMerged: () => {
+        calls.push("merged");
+        return outcome;
+      },
+    },
+  });
+  for (const kind of ["completed", "stopped", "merged"] as const) {
+    const target = targets[kind];
+    outcome = "dismissed";
+    expect(await service.execute("review.dismiss", { kind, target })).toEqual({ status: "dismissed", kind, target });
+    outcome = "already_dismissed";
+    expect(await service.execute("review.dismiss", { kind, target })).toEqual({
+      status: "already_dismissed",
+      kind,
+      target,
+    });
+    // Already handled never masks a stale or unknown identity.
+    outcome = "conflict";
+    await expectControlError("review.dismiss", { kind, target }, "CONFLICT", service);
+    outcome = "not_found";
+    await expectControlError("review.dismiss", { kind, target }, "NOT_FOUND", service);
+  }
+  expect(calls).toEqual([
+    ...Array<string>(4).fill("completed"),
+    ...Array<string>(4).fill("stopped"),
+    ...Array<string>(4).fill("merged"),
+  ]);
 });
 
 test("review list accepts public BLOCKED while rejecting card-only and malformed states", async () => {

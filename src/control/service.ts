@@ -8,7 +8,12 @@ import {
   parseGitHubRepositorySlug,
 } from "../ingress/github.js";
 import { isSafeControlCompletionCode } from "../storage/control-reviews.js";
-import { type JobState, type PublicReviewState, UnresolvedPostSettleError } from "../storage/repository-types.js";
+import {
+  type DismissCardOutcome,
+  type JobState,
+  type PublicReviewState,
+  UnresolvedPostSettleError,
+} from "../storage/repository-types.js";
 import { executeEnvironmentOperation, isEnvironmentOperation } from "./environments.js";
 import {
   ControlError,
@@ -329,7 +334,7 @@ async function executeOperation(
     }
     case "review.dismiss": {
       const dismissal = parseReviewDismissal(input);
-      let outcome: "dismissed" | "not_found" | "conflict";
+      let outcome: DismissCardOutcome;
       if (dismissal.kind === "stopped") {
         if (controls.dismissStopped === undefined) unavailable("Stopped card dismissal is unavailable");
         outcome = controls.dismissStopped(dismissal.target.jobId, dismissal.target.stopToken);

@@ -508,7 +508,7 @@ const controlCommands: readonly OperationalCommand[] = [
     summary: "List every durable review attempt with its environment, newest start first.",
     details: [
       "Read-only: each row is the dashboard Reviews projection of one attempt (job, attempt, state, times, environment, outcome), without errors, tokens or private paths.",
-      "Reaches attempts older than the dashboard's latest-200 feed; review show carries the latest attempt's environment too.",
+      "No time window: reaches attempts older than the dashboard's selected period (seven days by default); review show carries the latest attempt's environment too.",
       `Default limit is ${reviewAttemptsDefaultLimit} (1..${reviewAttemptsMaximumLimit}); offset defaults to 0. Filters apply before pagination.`,
     ],
     operation: "review.attempts",
@@ -539,8 +539,9 @@ const controlCommands: readonly OperationalCommand[] = [
     details: [
       "Copy the card's identity from status --json into a JSON file holding exactly these fields:",
       "completed: {repositoryId, pullRequestNumber, headSha, submittedAt, dismissalEpoch}; stopped: {jobId, stopToken}; merged: {repositoryId, pullRequestNumber, headSha, submittedAt}.",
+      "A merged submittedAt must be a parseable time, as the dashboard requires; it is compared exactly as given.",
       "Hiding never cancels, retries, deletes or rewrites review history. --confirm is required.",
-      "Returns {status: dismissed, kind, target}, also when the card was already dismissed. A stale identity returns CONFLICT; read status again. An unknown card returns NOT_FOUND.",
+      "Returns {status: dismissed, kind, target}, or {status: already_dismissed, kind, target} when that exact identity was already hidden. A stale identity returns CONFLICT; read status again. An unknown card returns NOT_FOUND.",
     ],
     operation: "review.dismiss",
     positionals: [positional("kind", "completed, stopped or merged", enumValue(reviewDismissalKinds))],

@@ -3791,6 +3791,15 @@ test("#329 review attempts and review dismiss route exact payloads after strict 
         await file("merged-numeric-generation.json", { ...identities.merged, submittedAt: 1 }),
         "--confirm",
       ],
+      // #329: a malformed generation is invalid input, as on the dashboard.
+      [
+        "review",
+        "dismiss",
+        "merged",
+        "--target",
+        await file("merged-malformed-generation.json", { ...identities.merged, submittedAt: "not-a-time" }),
+        "--confirm",
+      ],
       // A whole status card is not one exact identity.
       [
         "review",
@@ -3823,6 +3832,7 @@ test("#329 review attempts and review dismiss route exact payloads after strict 
       "dismissalEpoch",
       "stopToken",
       "status --json",
+      "already_dismissed",
     ])
       expect(help.stdout.at(-1)).toContain(text);
     expect(help.stderr).toEqual([]);
@@ -3980,15 +3990,16 @@ test("#329 host and authenticated endpoint share review attempts and dismiss out
     expect(await dashboardCards()).toContainEqual(expect.objectContaining({ kind: "INACTIVE", jobId: job.id }));
 
     // CLI dismissal is reflected on dashboard refresh; a repeat over the endpoint is already handled.
-    const dismissed = { status: "dismissed", kind: "stopped", target: stopped };
-    expect(data(await run(["review", "dismiss", "stopped", "--target", target, "--confirm", "--json"]))).toEqual(
-      dismissed,
-    );
+    expect(data(await run(["review", "dismiss", "stopped", "--target", target, "--confirm", "--json"]))).toEqual({
+      status: "dismissed",
+      kind: "stopped",
+      target: stopped,
+    });
     expect(
       data(
         await run(["review", "dismiss", "stopped", "--target", target, "--confirm", "--endpoint", endpoint, "--json"]),
       ),
-    ).toEqual(dismissed);
+    ).toEqual({ status: "already_dismissed", kind: "stopped", target: stopped });
     expect((await dashboardCards()).some((card) => card.jobId === job.id)).toBeFalse();
     expect(
       database.sqlite
@@ -4037,7 +4048,7 @@ test("#329 host and authenticated endpoint share review attempts and dismiss out
           "--json",
         ]),
       ),
-    ).toEqual({ status: "dismissed", kind: "merged", target: merged });
+    ).toEqual({ status: "already_dismissed", kind: "merged", target: merged });
     const missing = join(directory, "missing-merged.json");
     await writeFile(missing, JSON.stringify({ ...merged, pullRequestNumber: 99 }));
     const notFound = await run([
@@ -4159,15 +4170,18 @@ test("#057reg review dismiss merged binds the saved card generation on local and
     expect(await mergedCard()).toMatchObject({ submittedAt: secondAt });
     expect(database.sqlite.query("SELECT COUNT(*) AS count FROM merged_review_dismissals").get()).toEqual({ count: 0 });
 
-    // The current identity dismisses; a repeat over either path is already handled.
+    // The current identity dismisses on the host; the repeat over the endpoint is already handled.
     const current = { ...saved, submittedAt: secondAt };
     const currentFile = await file("current.json", current);
-    for (const suffix of paths) {
+    for (const [suffix, status] of [
+      [paths[0], "dismissed"],
+      [paths[1], "already_dismissed"],
+    ] as const) {
       const result = await run(["review", "dismiss", "merged", "--target", currentFile, "--confirm", ...suffix]);
       expect(result.output.stderr).toEqual([]);
       expect(result.code).toBe(0);
       expect(JSON.parse(result.output.stdout[0]!).data).toEqual({
-        status: "dismissed",
+        status,
         kind: "merged",
         target: current,
       });
@@ -4183,6 +4197,167 @@ test("#057reg review dismiss merged binds the saved card generation on local and
     const help = fakeIo();
     expect(await runCli(["help", "review", "dismiss"], { io: help.io })).toBe(0);
     expect(help.stdout.at(-1)).toContain("merged: {repositoryId, pullRequestNumber, headSha, submittedAt}");
+  } finally {
+    database.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("#329 review dismiss refuses a malformed merged generation before the adapter and reports completed replays on both paths", async () => {
+  const database = new ParangDatabase(":memory:");
+  const directory = await mkdtemp(join(tmpdir(), "parang-dismiss-outcomes-"));
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({
+      id: "widget",
+      provider: "github",
+      externalId: "acme/widget",
+      owner: "acme",
+      name: "widget",
+      defaultBranch: "main",
+      enabled: true,
+      githubHost: "github.com",
+      requirePassedCi: false,
+      reviewConfigId: "c".repeat(64),
+      policyDigest: "d".repeat(64),
+    });
+    const mergedHead = "e".repeat(40);
+    const mergedAt = "2026-08-21T00:00:00.000Z";
+    repositories.recordCompletedReviewSnapshot({
+      repositoryId: "widget",
+      pullRequestNumber: 8,
+      headSha: mergedHead,
+      status: "MERGED",
+      reviewState: "CHANGES_REQUESTED",
+      submittedAt: mergedAt,
+    });
+    const completedHead = "f".repeat(40);
+    const completedAt = new Date().toISOString();
+    repositories.recordCompletedReviewSnapshot({
+      repositoryId: "widget",
+      pullRequestNumber: 9,
+      headSha: completedHead,
+      status: "RESOLVED",
+      reviewState: "CHANGES_REQUESTED",
+      submittedAt: completedAt,
+    });
+    const lifecycle = { list: async () => [] } as unknown as RepositoryCliApi;
+    const real = createDashboardControls(repositories, lifecycle, {} as Parameters<typeof createDashboardControls>[2]);
+    const mergedCalls: unknown[][] = [];
+    const controls: DashboardControl = {
+      ...real,
+      dismissMerged: (...args) => {
+        mergedCalls.push(args);
+        return real.dismissMerged(...args);
+      },
+    };
+    const host = createControlService(controls, lifecycle, createControlReviewReader(database));
+    const token = "control-token-for-dismiss-outcomes";
+    const handler = createControlHandler({ token, service: host });
+    const endpoint = "https://parang.test";
+    const remote = createControlClient({
+      endpoint,
+      token,
+      fetch: async (url, init) => handler(new Request(url, init)),
+    });
+    const run = async (argv: readonly string[]) => {
+      const output = fakeIo();
+      const code = await runCli(argv, {
+        io: output.io,
+        createControl: (value) => {
+          if (value === undefined) return host;
+          expect(value).toBe(endpoint);
+          return remote;
+        },
+      });
+      return { code, output };
+    };
+    const paths = [["--json"], ["--endpoint", endpoint, "--json"]] as const;
+    const file = async (name: string, content: unknown) => {
+      const path = join(directory, name);
+      await writeFile(path, JSON.stringify(content));
+      return path;
+    };
+    type Card = { pullRequestNumber: number; submittedAt?: string; dismissalEpoch?: string };
+    const card = async (pullRequestNumber: number) =>
+      ((await host.execute("status", {})) as { cards: Card[] }).cards.find(
+        (item) => item.pullRequestNumber === pullRequestNumber,
+      );
+    const merged = { repositoryId: "widget", pullRequestNumber: 8, headSha: mergedHead, submittedAt: mergedAt };
+    expect(await card(8)).toMatchObject({ submittedAt: mergedAt });
+
+    // A malformed generation is USAGE on the host and over the authenticated endpoint; the adapter is never called.
+    for (const submittedAt of ["not-a-time", "2026-13-01T00:00:00.000Z"]) {
+      const target = { ...merged, submittedAt };
+      const malformedFile = await file("merged-malformed.json", target);
+      for (const suffix of paths) {
+        const refused = await run(["review", "dismiss", "merged", "--target", malformedFile, "--confirm", ...suffix]);
+        expect(refused.code).toBe(2);
+        expect(jsonError(refused.output).error.code).toBe("USAGE");
+      }
+      await expect(host.execute("review.dismiss", { kind: "merged", target })).rejects.toMatchObject({
+        code: "USAGE",
+      });
+      await expect(remote.execute("review.dismiss", { kind: "merged", target })).rejects.toMatchObject({
+        code: "USAGE",
+      });
+    }
+    expect(mergedCalls).toEqual([]);
+
+    // A valid older generation reaches the adapter and stays a stale CONFLICT on both paths.
+    const staleFile = await file("merged-stale.json", { ...merged, submittedAt: "2026-08-20T00:00:00.000Z" });
+    for (const suffix of paths) {
+      const conflict = await run(["review", "dismiss", "merged", "--target", staleFile, "--confirm", ...suffix]);
+      expect(conflict.code).toBe(4);
+      expect(jsonError(conflict.output).error.code).toBe("CONFLICT");
+    }
+    expect(mergedCalls).toHaveLength(2);
+    expect(await card(8)).toMatchObject({ submittedAt: mergedAt });
+
+    // Completed: a fresh dismissal, then exact replays on both paths are already handled; a stale epoch conflicts.
+    const completedCard = await card(9);
+    if (typeof completedCard?.dismissalEpoch !== "string") throw new Error("Expected a completed card identity");
+    const completed = {
+      repositoryId: "widget",
+      pullRequestNumber: 9,
+      headSha: completedHead,
+      submittedAt: completedAt,
+      dismissalEpoch: completedCard.dismissalEpoch,
+    };
+    const completedFile = await file("completed.json", completed);
+    const staleCompletedFile = await file("completed-stale.json", {
+      ...completed,
+      dismissalEpoch: "2000-01-01T00:00:00.000Z",
+    });
+    for (const [suffix, status] of [
+      [paths[0], "dismissed"],
+      [paths[1], "already_dismissed"],
+      [paths[0], "already_dismissed"],
+    ] as const) {
+      const result = await run(["review", "dismiss", "completed", "--target", completedFile, "--confirm", ...suffix]);
+      expect(result.output.stderr).toEqual([]);
+      expect(result.code).toBe(0);
+      expect(JSON.parse(result.output.stdout[0]!).data).toEqual({ status, kind: "completed", target: completed });
+    }
+    for (const suffix of paths) {
+      const conflict = await run([
+        "review",
+        "dismiss",
+        "completed",
+        "--target",
+        staleCompletedFile,
+        "--confirm",
+        ...suffix,
+      ]);
+      expect(conflict.code).toBe(4);
+      expect(jsonError(conflict.output).error.code).toBe("CONFLICT");
+    }
+    expect(await card(9)).toBeUndefined();
+    expect(
+      database.sqlite
+        .query("SELECT COUNT(*) AS count FROM completed_review_card_dismissals WHERE repository_id = 'widget'")
+        .get(),
+    ).toEqual({ count: 1 });
   } finally {
     database.close();
     await rm(directory, { recursive: true, force: true });

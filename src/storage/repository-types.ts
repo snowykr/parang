@@ -1508,9 +1508,17 @@ export interface DashboardRequestedReview {
   readonly ciDisposition?: RequestedReviewCiDisposition;
   readonly ciStatus?: CiStatus;
 }
-export type DismissMergedReviewOutcome = "dismissed" | "not_found" | "conflict";
+/**
+ * Outcome of hiding one dashboard card by its exact identity. `already_dismissed`
+ * is an exact replay of a recorded dismissal: nothing is written, and a stale
+ * identity is still a `conflict`.
+ */
+export type DismissCardOutcome = "dismissed" | "already_dismissed" | "not_found" | "conflict";
+export type DismissMergedReviewOutcome = DismissCardOutcome;
 /** Dashboard-only completed-card presentation dismissal; it never changes PR or review lifecycle state. */
-export type DismissCompletedCardOutcome = "dismissed" | "not_found" | "conflict";
+export type DismissCompletedCardOutcome = DismissCardOutcome;
+/** Hiding a stopped card never releases its execution stop. */
+export type DismissStoppedCardOutcome = DismissCardOutcome;
 export class RepositoryPausedError extends Error {
   constructor(readonly repositoryId: string) {
     super(`Repository ${repositoryId} is paused`);

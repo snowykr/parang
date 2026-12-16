@@ -155,10 +155,11 @@ parang review dismiss merged --target merged.json --confirm --endpoint https://p
 
 Outcomes:
 
-- `{status: "dismissed", kind, target}` (exit 0) echoes the submitted identity. Repeating the same identity after it was hidden, from the CLI or the dashboard, returns the same result as already handled and records nothing new.
+- `{status: "dismissed", kind, target}` (exit 0) hid the card and echoes the submitted identity.
+- `{status: "already_dismissed", kind, target}` (exit 0): that exact identity was already hidden, from the CLI or the dashboard; nothing new is recorded. Human output prints the same object as the `--json` `data`.
 - `CONFLICT` (exit 4): the identity no longer matches the card, and nothing is hidden. Stopped: `stopToken` is not the job's current stop, or a review of that pull request is queued or running again. Completed: `submittedAt` or `dismissalEpoch` differs from the current card (a newer request or review), or that head was since merged without a fix. Merged: the pull request's newest completed review is not merged without a fix at exactly that `headSha` and `submittedAt`. Run `parang status --json` again and use the identity it now reports; the command never resolves the latest card for you.
 - `NOT_FOUND` (exit 3): the job (stopped) or repository is unknown, or the pull request has no completed review to hide.
-- `USAGE` (exit 2): a missing `--confirm` or `--target`, an unreadable or invalid JSON file, or a target that is not exactly its kind's fields.
+- `USAGE` (exit 2): a missing `--confirm` or `--target`, an unreadable or invalid JSON file, a target that is not exactly its kind's fields, or a `merged` `submittedAt` that is not a parseable time (the dashboard's dismiss rule; the value is compared as given, never normalized). Nothing reaches the daemon's dismissal.
 - `UNAVAILABLE` (exit 5): the daemon has no completed or stopped dismissal adapter.
 
 Hiding a completed card does not hide a later **MERGED WITHOUT FIX** card for the same head: that card has its own identity, and a `completed` submission for it conflicts. Dismiss it with `merged`.

@@ -11278,7 +11278,14 @@ test("merged review dismissal is exact-epoch, idempotent, and reopens only on ne
     expect(repositories.dashboardStatus().completedReviews).toHaveLength(1);
     expect(mergedDismissalAudits()).toEqual({ count: 0 });
     expect(repositories.dismissMergedCompletedReview(repository.id, 21, mergedHead, mergedAt)).toBe("dismissed");
-    expect(repositories.dismissMergedCompletedReview(repository.id, 21, mergedHead, mergedAt)).toBe("dismissed");
+    // #329: only the exact replay is already handled; a malformed or valid stale generation stays a conflict.
+    expect(repositories.dismissMergedCompletedReview(repository.id, 21, mergedHead, mergedAt)).toBe(
+      "already_dismissed",
+    );
+    expect(repositories.dismissMergedCompletedReview(repository.id, 21, mergedHead, "not-a-time")).toBe("conflict");
+    expect(repositories.dismissMergedCompletedReview(repository.id, 21, mergedHead, "2026-08-19T00:00:00.000Z")).toBe(
+      "conflict",
+    );
     expect(repositories.dashboardStatus().completedReviews).toEqual([]);
     expect(
       database.sqlite
@@ -11367,6 +11374,31 @@ test("dismissed merged evidence never places its terminal job in Inactive", () =
       "dismissed",
     );
     expect(repositories.dashboardStatus().jobs).toEqual([]);
+  } finally {
+    database.close();
+  }
+});
+
+test("#329 stopped-card dismissal reports an exact replay as already handled and a stale stop token as a conflict", () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    markLocalReady(repositories);
+    repositories.upsertRepository(repository);
+    const job = repositories.recordCiAndEnqueue(repository.id, 23, "9".repeat(40), "PASSED", undefined, reviewIdentity);
+    if (!job) throw new Error("expected a queued review job");
+    expect(repositories.cancelDashboardJob(job.id, "cancelled_by_dashboard")).toMatchObject({ outcome: "cancelled" });
+    const disposition = repositories.operatorRetryDisposition(job.id);
+    if (disposition.outcome !== "retryable" || !disposition.stopToken) throw new Error("expected an operator stop");
+    const stoppedDismissals = () =>
+      database.sqlite
+        .query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM audit_log WHERE event_type = ?")
+        .get("dashboard.stopped_card_dismissed");
+    expect(repositories.dismissStoppedCard(job.id, disposition.stopToken)).toBe("dismissed");
+    expect(repositories.dismissStoppedCard(job.id, disposition.stopToken)).toBe("already_dismissed");
+    expect(repositories.dismissStoppedCard(job.id, `${disposition.stopToken}-stale`)).toBe("conflict");
+    expect(repositories.dismissStoppedCard("missing", disposition.stopToken)).toBe("not_found");
+    expect(stoppedDismissals()).toEqual({ count: 1 });
   } finally {
     database.close();
   }

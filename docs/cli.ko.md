@@ -155,10 +155,11 @@ parang review dismiss merged --target merged.json --confirm --endpoint https://p
 
 결과:
 
-- `{status: "dismissed", kind, target}`(종료 코드 0)는 제출한 식별자를 그대로 돌려줍니다. CLI든 대시보드든 이미 숨긴 같은 식별자를 다시 보내면 이미 처리된 것으로 같은 결과를 반환하고 새로 기록하지 않습니다.
+- `{status: "dismissed", kind, target}`(종료 코드 0)는 카드를 숨겼으며 제출한 식별자를 그대로 돌려줍니다.
+- `{status: "already_dismissed", kind, target}`(종료 코드 0): CLI든 대시보드든 그 정확한 식별자가 이미 숨겨져 있었으며 새로 기록하지 않습니다. 사람용 출력도 `--json`의 `data`와 같은 객체를 출력합니다.
 - `CONFLICT`(종료 코드 4): 식별자가 더 이상 카드와 맞지 않으며 아무것도 숨기지 않습니다. stopped는 `stopToken`이 job의 현재 중지가 아니거나 그 PR의 리뷰가 다시 대기·실행 중인 경우, completed는 `submittedAt`이나 `dismissalEpoch`가 현재 카드와 다르거나(더 새로운 요청이나 리뷰) 그 head가 이후 수정 없이 머지된 경우, merged는 그 PR의 최신 완료 리뷰가 `headSha`와 `submittedAt`이 모두 일치하는 수정 없이 머지된 리뷰가 아닌 경우입니다. `parang status --json`을 다시 읽고 지금 보고되는 식별자를 쓰세요. 이 명령은 최신 카드를 대신 골라 주지 않습니다.
 - `NOT_FOUND`(종료 코드 3): job(stopped)이나 저장소를 모르거나, PR에 숨길 완료 리뷰가 없습니다.
-- `USAGE`(종료 코드 2): `--confirm`이나 `--target`이 없거나, JSON 파일을 읽을 수 없거나 유효하지 않거나, 대상이 종류별 필드와 정확히 같지 않습니다.
+- `USAGE`(종료 코드 2): `--confirm`이나 `--target`이 없거나, JSON 파일을 읽을 수 없거나 유효하지 않거나, 대상이 종류별 필드와 정확히 같지 않거나, `merged`의 `submittedAt`을 시각으로 해석할 수 없습니다(대시보드 dismiss와 같은 규칙이며 값은 정규화하지 않고 받은 그대로 비교합니다). 이 경우 데몬의 숨기기까지 가지 않습니다.
 - `UNAVAILABLE`(종료 코드 5): 데몬에 completed 또는 stopped 숨기기 어댑터가 없습니다.
 
 completed 카드를 숨겨도 같은 head에 나중에 생기는 **MERGED WITHOUT FIX** 카드는 숨겨지지 않습니다. 그 카드는 별도 식별자를 가지며, 그 카드에 `completed`로 보내면 충돌합니다. `merged`로 닫으세요.

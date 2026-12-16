@@ -1609,6 +1609,35 @@ test("dashboard stopped-card dismissal enforces auth, origin, exact stop identit
   expect(calls).toEqual([...validIdentities, stopIdentity, stopIdentity]);
 });
 
+test("#329 dashboard dismissal endpoints answer an idempotent replay as success with the unchanged wire format", async () => {
+  const headSha = "a".repeat(40);
+  const submittedAt = "2026-08-20T00:01:00.123+09:00";
+  const dismissalEpoch = "2026-08-19T23:02:00.456+09:00";
+  const merged = { repositoryId: "repo", pullRequestNumber: 7, headSha, submittedAt };
+  const completed = { ...merged, dismissalEpoch };
+  const stopped = { jobId: "stopped-job", stopToken: "stop-S1" };
+  const dashboard = handler({
+    dismissMerged: () => "already_dismissed",
+    dismissCompleted: () => "already_dismissed",
+    dismissStopped: () => "already_dismissed",
+  });
+  const request = (path: string, body: unknown) =>
+    new Request(`http://localhost/dashboard/api/${path}`, {
+      method: "POST",
+      headers: { authorization: auth, "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  for (const [path, body, expected] of [
+    ["dismiss", merged, { status: "dismissed", ...merged }],
+    ["dismiss-completed", completed, { status: "dismissed", repositoryId: "repo", pullRequestNumber: 7, headSha }],
+    ["dismiss-stopped", stopped, { status: "dismissed", ...stopped }],
+  ] as const) {
+    const response = await dashboard(request(path, body));
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual(expected);
+  }
+});
+
 test("dashboard stopped-card dismissal forwards a delayed observed token instead of the latest stop identity", async () => {
   const calls: Array<{ jobId: string; stopToken: string }> = [];
   let activeStopToken = "stop-S1";
