@@ -3,12 +3,7 @@ import { policyReviewConfigId } from "../cli/policy-identity.js";
 import { ROLLBACK_CANCEL_CODE } from "../cli/update/live-db.js";
 import { requiresPassedCi } from "../config/types.js";
 import { canonicalizeJson, type JsonValue, sha256Hex } from "../contracts/canonical.js";
-import {
-  isGitHubPublicationLogin,
-  isGitHubRepositoryName,
-  isGitHubRepositoryOwner,
-  isGitHubUserLogin,
-} from "../github-user/types.js";
+import { isGitHubPublicationLogin, isGitHubUserLogin } from "../github-user/types.js";
 import { controllerWorktreeMarker, controllerWorktreeName } from "../runtime/gjc-controller-worktree.js";
 import { gjcReviewPolicyDigest } from "../runtime/gjc-review-session.js";
 import { isVerifiedRemoteCheckoutPolicyBlock } from "../runtime/remote-review-compute.js";
@@ -25,6 +20,14 @@ import {
   revokeDashboardConfirmation,
   writeDashboardHeadFence,
 } from "./dashboard-head-fence.js";
+import {
+  DashboardExecutionHistory,
+  type DashboardExecutionKey,
+  type DashboardHistoryPage,
+  type DashboardHistoryPoll,
+  type DashboardHistoryRequest,
+  dashboardRepositoryLabel,
+} from "./dashboard-history.js";
 import type { ParangDatabase } from "./database.js";
 import {
   DEFAULT_LEASE_MS,
@@ -962,11 +965,6 @@ const DASHBOARD_EXECUTION_DIAGNOSES = new Map<string, string>([
   ["lane_exhausted", "Review execution exhausted its lane attempts."],
 ]);
 
-/** Display-only `owner/name` from the repository row, preserving casing; undefined when either part is invalid. */
-function dashboardRepositoryLabel(owner: string, name: string): string | undefined {
-  return isGitHubRepositoryOwner(owner) && isGitHubRepositoryName(name) ? `${owner}/${name}` : undefined;
-}
-
 function dashboardExecutionDiagnosis(row: DashboardReviewExecutionRow): { outcomeCode?: string; summary: string } {
   if (row.state === "BLOCKED")
     return { outcomeCode: "checkout_policy_blocked", summary: CHECKOUT_POLICY_BLOCK_SUMMARY };
@@ -1071,6 +1069,65 @@ function dashboardExecutionResult(
     headSha: detail.reviewHeadSha,
     submittedAt: detail.submittedAt,
     reviewUrl: `${pullRequestUrl}#pullrequestreview-${detail.reviewId}`,
+  };
+}
+
+/**
+ * Shared per-attempt execution projection over the run alias `runs`. Its one
+ * parameter is the current time: Stop is offered only for the exact live claim.
+ */
+const DASHBOARD_EXECUTION_SELECT = `SELECT runs.job_id, jobs.repository_id, runs.environment_id,
+  environments.label AS environment_label,
+  jobs.pull_request_number, repositories.owner, repositories.name, pr_metadata.author_login,
+  CASE WHEN ${publicCheckoutPolicyBlockedRunSql("runs")} THEN blocked_history.github_host ELSE repositories.github_host END AS github_host,
+  CASE WHEN ${publicCheckoutPolicyBlockedRunSql("runs")} THEN blocked_history.head_sha ELSE jobs.head_sha END AS head_sha,
+  runs.attempt, CASE WHEN ${publicCheckoutPolicyBlockedRunSql("runs")} THEN 'BLOCKED' ELSE runs.state END AS state,
+  runs.started_at, runs.finished_at,
+  runs.outcome_kind, runs.outcome_code, runs.error, runs.detail_json,
+  first_failure.stage AS first_failure_stage, first_failure.reason AS first_failure_reason,
+  CASE WHEN runs.state = 'RUNNING' AND jobs.state = 'RUNNING'
+    AND runs.id = jobs.claim_token AND runs.evidence_epoch = jobs.evidence_epoch
+    AND runs.request_epoch IS jobs.request_epoch AND runs.ci_fingerprint IS jobs.ci_fingerprint
+    AND jobs.lease_expires_at > ? THEN 1 ELSE 0 END AS cancellable`;
+const DASHBOARD_EXECUTION_JOINS = `JOIN review_jobs AS jobs ON jobs.id = runs.job_id
+  JOIN repositories ON repositories.id = jobs.repository_id
+  LEFT JOIN pull_request_metadata AS pr_metadata ON pr_metadata.repository_id = jobs.repository_id
+    AND pr_metadata.pull_request_number = jobs.pull_request_number
+  LEFT JOIN review_checkout_policy_blocks_v1 AS blocked_history ON blocked_history.run_id = runs.id
+  LEFT JOIN compute_environments AS environments ON environments.id = runs.environment_id
+  LEFT JOIN remote_attempt_first_failures AS first_failure ON first_failure.run_id = runs.id`;
+
+function dashboardExecution(row: DashboardReviewExecutionRow): DashboardReviewExecution {
+  const pullRequestUrl = `https://${row.github_host ?? "github.com"}/${row.owner}/${row.name}/pull/${row.pull_request_number}`;
+  const detail = detailRecord(parsedDetail(row.detail_json));
+  const result = dashboardExecutionResult(row, pullRequestUrl, detail);
+  const admittedHeadSha = detail?.admittedHeadSha;
+  const repositoryLabel = dashboardRepositoryLabel(row.owner, row.name);
+  return {
+    jobId: row.job_id,
+    repositoryId: row.repository_id,
+    ...(row.author_login === null ? {} : { authorLogin: row.author_login }),
+    ...(row.environment_id === null ? {} : { environmentId: row.environment_id }),
+    ...(row.environment_label === null ? {} : { environmentLabel: row.environment_label }),
+    ...(repositoryLabel === undefined ? {} : { repositoryLabel }),
+    pullRequestNumber: row.pull_request_number,
+    pullRequestUrl,
+    headSha:
+      row.state !== "BLOCKED" &&
+      typeof admittedHeadSha === "string" &&
+      reviewDescriptionCommitPattern.test(admittedHeadSha)
+        ? admittedHeadSha
+        : row.head_sha,
+    attempt: row.attempt,
+    state: row.state,
+    startedAt: row.started_at,
+    ...(row.finished_at === null ? {} : { finishedAt: row.finished_at }),
+    cancellable: row.cancellable === 1,
+    ...(row.first_failure_stage === null || row.first_failure_reason === null
+      ? {}
+      : { firstFailure: { stage: row.first_failure_stage, reason: row.first_failure_reason } }),
+    ...dashboardExecutionDiagnosis(row),
+    ...(result === undefined ? {} : { result, summary: "Review submitted to GitHub." }),
   };
 }
 
@@ -1828,6 +1885,10 @@ interface DeferredDashboardHeadRead {
 
 export class RepositoryWork extends RepositoryLifecycle {
   readonly computeEnvironments = new ComputeEnvironmentStore(this.database);
+  /** Page handles live only in this process: a restart expires every displayed page. */
+  private readonly executionHistory = new DashboardExecutionHistory(this.database.sqlite, (keys) =>
+    this.dashboardReviewExecutionsByKey(keys),
+  );
 
   /** Replay keys are bound to the exact confirmation snapshot, including its revision. */
   beginEnvironmentRequeue(
@@ -7582,67 +7643,43 @@ export class RepositoryWork extends RepositoryLifecycle {
 
   /** Actual durable attempts, independent of controller sessions and mutable review snapshots. */
   dashboardReviewExecutions(): readonly DashboardReviewExecution[] {
-    const rows = this.database.sqlite
-      .query<
-        DashboardReviewExecutionRow,
-        [string]
-      >(`SELECT runs.job_id, jobs.repository_id, runs.environment_id, environments.label AS environment_label,
-        jobs.pull_request_number, repositories.owner, repositories.name, pr_metadata.author_login,
-        CASE WHEN ${publicCheckoutPolicyBlockedRunSql("runs")} THEN blocked_history.github_host ELSE repositories.github_host END AS github_host,
-        CASE WHEN ${publicCheckoutPolicyBlockedRunSql("runs")} THEN blocked_history.head_sha ELSE jobs.head_sha END AS head_sha,
-        runs.attempt, CASE WHEN ${publicCheckoutPolicyBlockedRunSql("runs")} THEN 'BLOCKED' ELSE runs.state END AS state,
-        runs.started_at, runs.finished_at,
-        runs.outcome_kind, runs.outcome_code, runs.error, runs.detail_json,
-        first_failure.stage AS first_failure_stage, first_failure.reason AS first_failure_reason,
-        CASE WHEN runs.state = 'RUNNING' AND jobs.state = 'RUNNING'
-          AND runs.id = jobs.claim_token AND runs.evidence_epoch = jobs.evidence_epoch
-          AND runs.request_epoch IS jobs.request_epoch AND runs.ci_fingerprint IS jobs.ci_fingerprint
-          AND jobs.lease_expires_at > ? THEN 1 ELSE 0 END AS cancellable
+    return this.database.sqlite
+      .query<DashboardReviewExecutionRow, [string]>(`${DASHBOARD_EXECUTION_SELECT}
       FROM review_runs AS runs
-      JOIN review_jobs AS jobs ON jobs.id = runs.job_id
-      JOIN repositories ON repositories.id = jobs.repository_id
-      LEFT JOIN pull_request_metadata AS pr_metadata ON pr_metadata.repository_id = jobs.repository_id
-        AND pr_metadata.pull_request_number = jobs.pull_request_number
-      LEFT JOIN review_checkout_policy_blocks_v1 AS blocked_history ON blocked_history.run_id = runs.id
-      LEFT JOIN compute_environments AS environments ON environments.id = runs.environment_id
-      LEFT JOIN remote_attempt_first_failures AS first_failure ON first_failure.run_id = runs.id
+      ${DASHBOARD_EXECUTION_JOINS}
       ORDER BY CASE runs.state WHEN 'RUNNING' THEN 0 ELSE 1 END,
         runs.started_at DESC, runs.job_id, runs.attempt DESC
       LIMIT ${DASHBOARD_JOB_LIMIT}`)
-      .all(now());
-    return rows.map((row) => {
-      const pullRequestUrl = `https://${row.github_host ?? "github.com"}/${row.owner}/${row.name}/pull/${row.pull_request_number}`;
-      const detail = detailRecord(parsedDetail(row.detail_json));
-      const result = dashboardExecutionResult(row, pullRequestUrl, detail);
-      const admittedHeadSha = detail?.admittedHeadSha;
-      const repositoryLabel = dashboardRepositoryLabel(row.owner, row.name);
-      return {
-        jobId: row.job_id,
-        repositoryId: row.repository_id,
-        ...(row.author_login === null ? {} : { authorLogin: row.author_login }),
-        ...(row.environment_id === null ? {} : { environmentId: row.environment_id }),
-        ...(row.environment_label === null ? {} : { environmentLabel: row.environment_label }),
-        ...(repositoryLabel === undefined ? {} : { repositoryLabel }),
-        pullRequestNumber: row.pull_request_number,
-        pullRequestUrl,
-        headSha:
-          row.state !== "BLOCKED" &&
-          typeof admittedHeadSha === "string" &&
-          reviewDescriptionCommitPattern.test(admittedHeadSha)
-            ? admittedHeadSha
-            : row.head_sha,
-        attempt: row.attempt,
-        state: row.state,
-        startedAt: row.started_at,
-        ...(row.finished_at === null ? {} : { finishedAt: row.finished_at }),
-        cancellable: row.cancellable === 1,
-        ...(row.first_failure_stage === null || row.first_failure_reason === null
-          ? {}
-          : { firstFailure: { stage: row.first_failure_stage, reason: row.first_failure_reason } }),
-        ...dashboardExecutionDiagnosis(row),
-        ...(result === undefined ? {} : { result, summary: "Review submitted to GitHub." }),
-      };
-    });
+      .all(now())
+      .map(dashboardExecution);
+  }
+
+  /**
+   * Dashboard Reviews history over the whole selected period: a fresh query or
+   * adjacent page in a fixed window, or the current state of a displayed page.
+   * Throws `DashboardHistoryError` for invalid, expired or changed requests.
+   */
+  dashboardReviewExecutionHistory(request: DashboardHistoryRequest): DashboardHistoryPage | DashboardHistoryPoll {
+    return this.executionHistory.read(request);
+  }
+
+  /** The public projection of exact attempts, in key order; keys without a run are omitted. */
+  private dashboardReviewExecutionsByKey(keys: readonly DashboardExecutionKey[]): readonly DashboardReviewExecution[] {
+    if (keys.length === 0) return [];
+    // The requested keys drive the join, each through UNIQUE(job_id, attempt).
+    return this.database.sqlite
+      .query<DashboardReviewExecutionRow, [string, string]>(`WITH requested AS (
+        SELECT CAST(key AS INTEGER) AS position, json_extract(value, '$[0]') AS job_id,
+          json_extract(value, '$[1]') AS attempt
+        FROM json_each(?)
+      )
+      ${DASHBOARD_EXECUTION_SELECT}
+      FROM requested
+      CROSS JOIN review_runs AS runs ON runs.job_id = requested.job_id AND runs.attempt = requested.attempt
+      ${DASHBOARD_EXECUTION_JOINS}
+      ORDER BY requested.position`)
+      .all(JSON.stringify(keys.map((key) => [key.jobId, key.attempt])), now())
+      .map(dashboardExecution);
   }
 
   /**

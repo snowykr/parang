@@ -1764,6 +1764,11 @@ for (const observation of ["MATCH", "NOT_OBSERVED"] as const) {
       const card = repositories.dashboardStatus().cards.find((row) => row.jobId === owner.jobId);
       if (card) expect(card).not.toHaveProperty("waitReason");
       database.sqlite.exec("ROLLBACK TO failed_ci; RELEASE failed_ci");
+      const completed = repositories.dashboardReviewExecutionHistory({
+        kind: "fresh",
+        query: { states: ["COMPLETED"] },
+      });
+      expect(completed).toMatchObject({ kind: "page", total: 0 });
       let work = repositories.claimPublicationReconciliationWork(1)[0];
       if (!work) throw new Error("expected historical publication reconciliation");
       if (observation === "NOT_OBSERVED") {
@@ -1779,6 +1784,9 @@ for (const observation of ["MATCH", "NOT_OBSERVED"] as const) {
       expect(
         repositories.applyPublicationReconciliationObservation({ ...work, observation, review: publicationReview() }),
       ).toBe(observation === "MATCH" ? "confirmed" : "absent");
+      expect(
+        repositories.dashboardReviewExecutionHistory({ kind: "poll", pageToken: completed.pageToken }),
+      ).toMatchObject({ kind: "poll", newResults: observation === "MATCH" });
       const state = observation === "MATCH" ? "CONFIRMED" : "ABSENT";
       expect(database.sqlite.query("SELECT state FROM action_reservations WHERE id = ?").get(action.actionId)).toEqual({
         state,
