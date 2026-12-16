@@ -12,6 +12,17 @@ import {
   validateReviewTransferId,
   verifyReviewObjectGraph,
 } from "./review-object-transfer.js";
+import {
+  observeFetchedObjects,
+  observeSourceEvent,
+  observeSourcePhase,
+  observeSourceTransfer,
+  type SourceObservation,
+  type SourcePhase,
+  sourceOutcomeOf,
+  sourcePhaseEnd,
+  sourcePhaseStart,
+} from "./source-observations.js";
 
 /** The workspace-root child that holds one bare object cache per repository. */
 export const repositoryCacheDirectoryName = ".repository-cache";
@@ -53,6 +64,8 @@ interface RepositoryPreparation {
   readonly signal?: AbortSignal;
   readonly preparationDeadlineMs?: number;
   readonly onPreparationStage?: (stage: ControllerSourcePreparationStage) => void;
+  /** Opt-in phase observations; the caller times the whole preparation. */
+  readonly observation?: SourceObservation;
 }
 
 function assertPreparationCurrent(input: RepositoryPreparation): void {
@@ -73,6 +86,30 @@ function preparationLockTimeout(input: RepositoryPreparation): number {
     : Math.max(0, input.preparationDeadlineMs - Date.now());
 }
 
+/** Times the flock wait of a preparation; a hold by an earlier unresolved writer is counted separately. */
+async function observedPreparationLock(
+  input: RepositoryPreparation,
+  phase: SourcePhase,
+  lock: string,
+): Promise<(unresolvedDrain?: boolean) => void> {
+  const start = sourcePhaseStart(input.observation);
+  let release: (unresolvedDrain?: boolean) => void;
+  try {
+    release = await lockCache(lock, preparationLockTimeout(input), input.signal);
+  } catch (error) {
+    sourcePhaseEnd(input.observation, phase, sourceOutcomeOf(error, input.signal), start);
+    if (isRepositoryCacheHeld(error)) observeSourceEvent(input.observation, "cache_held");
+    throw error;
+  }
+  try {
+    sourcePhaseEnd(input.observation, phase, "ok", start);
+    return release;
+  } catch (error) {
+    release();
+    throw error;
+  }
+}
+
 function isMissing(error: unknown): boolean {
   return error instanceof Error && "code" in error && error.code === "ENOENT";
 }
@@ -82,7 +119,31 @@ function isMissing(error: unknown): boolean {
  * directory. Git never rewrites an object file in place, so the checkout is
  * self-contained (no alternates) and survives the cache being removed.
  */
-async function linkObjects(source: string, target: string): Promise<void> {
+async function linkObjects(source: string, target: string, observation?: SourceObservation): Promise<void> {
+  let files = 0;
+  let bytes = 0;
+  try {
+    await linkObjectDirectories(
+      source,
+      target,
+      (size) => {
+        files += 1;
+        bytes += size;
+      },
+      observation !== undefined,
+    );
+  } finally {
+    // A hard link shares the inode: logical bytes only, no data written.
+    observeSourceTransfer(observation, "hardlink", files, bytes);
+  }
+}
+
+async function linkObjectDirectories(
+  source: string,
+  target: string,
+  linked: (size: number) => void,
+  measure: boolean,
+): Promise<void> {
   for (const directory of await readdir(source, { withFileTypes: true })) {
     if (!directory.isDirectory() || !(directory.name === "pack" || /^[0-9a-f]{2}$/.test(directory.name))) continue;
     const from = join(source, directory.name);
@@ -92,11 +153,19 @@ async function linkObjects(source: string, target: string): Promise<void> {
       (file) => file.isFile() && !file.name.startsWith("tmp_"),
     );
     await Promise.all(
-      files.map((file) =>
-        link(join(from, file.name), join(to, file.name)).catch((error: unknown) => {
+      files.map(async (file) => {
+        try {
+          await link(join(from, file.name), join(to, file.name));
+        } catch (error) {
           if (!(error instanceof Error && "code" in error && error.code === "EEXIST")) throw error;
-        }),
-      ),
+          return;
+        }
+        // Measurement never changes the outcome of the link itself.
+        if (measure) {
+          const metadata = await lstat(join(to, file.name)).catch(() => undefined);
+          if (metadata !== undefined) linked(metadata.size);
+        }
+      }),
     );
   }
 }
@@ -213,12 +282,17 @@ export async function discardRepositoryCache(input: {
   readonly host: string;
   readonly repository: Readonly<{ readonly owner: string; readonly name: string }>;
   readonly signal?: AbortSignal;
+  readonly observation?: SourceObservation;
 }): Promise<void> {
   const { cache, lock } = await cachePaths(input);
   const release = await lockCache(lock, lockTimeoutMs, input.signal);
   try {
-    if (!(await hasRepositoryEvidencePins(input.workspaceRoot, cache)))
+    if (await hasRepositoryEvidencePins(input.workspaceRoot, cache))
+      observeSourceEvent(input.observation, "cache_pinned");
+    else {
       await rm(cache, { recursive: true, force: true });
+      observeSourceEvent(input.observation, "cache_discarded");
+    }
   } finally {
     release();
   }
@@ -229,11 +303,20 @@ export async function discardRepositoryCache(input: {
  * is older than the retention. An entry that is not a marked directory, or
  * has no lock file, is left alone; a cache whose lock is held is in use.
  */
-export async function evictInactiveRepositoryCaches(
+export function evictInactiveRepositoryCaches(
   workspaceRoot: string,
   now: number,
   retentionMs: number = repositoryCacheRetentionMs,
+  observation?: SourceObservation,
 ): Promise<number> {
+  return observeSourcePhase(observation, "evict", async () => {
+    const evicted = await evictInactiveCaches(workspaceRoot, now, retentionMs);
+    observeSourceEvent(observation, "evicted_stale", evicted);
+    return evicted;
+  });
+}
+
+async function evictInactiveCaches(workspaceRoot: string, now: number, retentionMs: number): Promise<number> {
   const root = join(workspaceRoot, repositoryCacheDirectoryName);
   const directories = async (path: string) =>
     (
@@ -336,11 +419,13 @@ export async function retainRepositoryEvidence(
   if (input.headSha.length !== input.baseSha.length) throw new TypeError("Mixed Git object formats are forbidden");
   const { cache, lock } = await cachePaths(input);
   preparationStage(input, "retain_lock_wait");
-  let release: ((unresolvedDrain?: boolean) => void) | undefined = await lockCache(
+  let release: ((unresolvedDrain?: boolean) => void) | undefined = await observedPreparationLock(
+    input,
+    "retain_lock_wait",
     lock,
-    preparationLockTimeout(input),
-    input.signal,
   );
+  // The `retain` phase covers the work under the lock, until it is released for graph verification.
+  let retainStart = sourcePhaseStart(input.observation);
   const runGit = (gitDir: string, args: readonly string[], signal?: AbortSignal): Promise<string> =>
     input.git === undefined ? runReviewObjectGit(gitDir, ...args) : input.git(gitDir, args, signal);
   const git: RepositoryCacheGit = async (gitDir, ...args) => {
@@ -383,7 +468,7 @@ export async function retainRepositoryEvidence(
       gitDir,
     );
     // Validate cache isolation before modifying refs. The lock prevents GC while linking.
-    await linkReviewObjectFiles(cache, gitDir, git, input.signal);
+    await linkReviewObjectFiles(cache, gitDir, git, input.signal, "link", undefined, input.observation);
     const pins = await ensureReviewObjectRoot(join(cache, evidencePinsDirectoryName));
     const pin = join(pins, input.attemptId);
     await writeFile(pin, `${generationId}\n`, { flag: "wx", mode: 0o600 });
@@ -396,6 +481,8 @@ export async function retainRepositoryEvidence(
     // Full graph verification must not hold up another cache preparation.
     release();
     release = undefined;
+    sourcePhaseEnd(input.observation, "retain", "ok", retainStart);
+    retainStart = undefined;
     const graph = await verifyReviewObjectGraph({ ...input, gitDir, git });
     assertPreparationCurrent(input);
     const evidence = { attemptId: input.attemptId, generationId, gitDir, graph };
@@ -411,6 +498,7 @@ export async function retainRepositoryEvidence(
     staging = undefined;
     return evidence;
   } catch (error) {
+    sourcePhaseEnd(input.observation, "retain", sourceOutcomeOf(error, input.signal), retainStart);
     unresolvedDrain = isReviewObjectDrainUnresolved(error);
     if (unresolvedDrain) throw error;
     try {
@@ -519,8 +607,9 @@ export async function populateFromRepositoryCache(
   },
 ): Promise<void> {
   const { cache, lock } = await cachePaths(input);
+  const observation = input.observation;
   preparationStage(input, "populate_lock_wait");
-  const release = await lockCache(lock, preparationLockTimeout(input), input.signal);
+  const release = await observedPreparationLock(input, "lock_wait", lock);
   let fetchFailed = false;
   let unresolvedDrain = false;
   const git: RepositoryCacheGit = async (gitDir, ...args) => {
@@ -547,6 +636,7 @@ export async function populateFromRepositoryCache(
       await git(staging, "remote", "add", "origin", input.url);
       await writeFile(join(staging, repositoryCacheMarkerName), repositoryCacheMarkerText, { flag: "wx" });
       await rename(staging, cache);
+      observeSourceEvent(observation, "cache_created");
     } else if (existing.isSymbolicLink() || !existing.isDirectory()) {
       throw new Error("repository cache is not a directory");
     } else if (!(await isMarkedCache(cache))) {
@@ -555,14 +645,27 @@ export async function populateFromRepositoryCache(
     }
     preparationStage(input, "fetch");
     // Newer Git ignores gc.auto=0 here and would repack in the background; the pack limit below compacts instead.
+    // A warm cache still runs every fetch command; `fetched` records how much the object store grew.
+    const fetchCommand = (refspec: string): Promise<string> =>
+      observeSourcePhase(
+        observation,
+        "fetch",
+        () =>
+          observeFetchedObjects(observation, cache, () =>
+            git(cache, "fetch", "--no-tags", "--no-auto-maintenance", "origin", refspec),
+          ),
+        input.signal,
+      );
     const fetch = async (refspec: string, fallback: string): Promise<void> => {
       try {
-        await git(cache, "fetch", "--no-tags", "--no-auto-maintenance", "origin", refspec);
+        await fetchCommand(refspec);
       } catch (error) {
         if (isReviewObjectDrainUnresolved(error)) throw error;
         assertPreparationCurrent(input);
-        await git(cache, "fetch", "--no-tags", "--no-auto-maintenance", "origin", fallback).catch((error: unknown) => {
+        observeSourceEvent(observation, "fetch_ref_fallback");
+        await fetchCommand(fallback).catch((error: unknown) => {
           fetchFailed = true;
+          observeSourceEvent(observation, "fetch_failed");
           throw error;
         });
       }
@@ -573,17 +676,32 @@ export async function populateFromRepositoryCache(
     const packs = (await readdir(join(cache, "objects", "pack"))).filter((name) => name.endsWith(".pack"));
     // Active attempts also retain their own refs; settled local checkouts
     // independently retain hard links to objects from older mutable tips.
-    if (packs.length > (input.packLimit ?? defaultPackLimit)) await git(cache, "gc", "--prune=now", "--quiet");
-    await git(cache, "cat-file", "-e", `${input.headSha}^{commit}`);
-    await git(cache, "cat-file", "-e", `${input.baseSha}^{commit}`);
+    if (packs.length > (input.packLimit ?? defaultPackLimit))
+      await observeSourcePhase(observation, "gc", () => git(cache, "gc", "--prune=now", "--quiet"), input.signal);
+    await observeSourcePhase(
+      observation,
+      "verify",
+      async () => {
+        await git(cache, "cat-file", "-e", `${input.headSha}^{commit}`);
+        await git(cache, "cat-file", "-e", `${input.baseSha}^{commit}`);
+      },
+      input.signal,
+    );
     if (input.attemptId !== undefined) {
       // Another attempt may collect before this one retains. If this one ends first, the refs go with the cache.
       validateReviewTransferId(input.attemptId);
       await git(cache, "update-ref", `refs/parang/attempts/${input.attemptId}/head`, input.headSha);
       await git(cache, "update-ref", `refs/parang/attempts/${input.attemptId}/base`, input.baseSha);
     }
-    if (input.checkoutGitDir !== undefined)
-      await linkObjects(join(cache, "objects"), join(input.checkoutGitDir, "objects"));
+    if (input.checkoutGitDir !== undefined) {
+      const checkoutGitDir = input.checkoutGitDir;
+      await observeSourcePhase(
+        observation,
+        "link",
+        () => linkObjects(join(cache, "objects"), join(checkoutGitDir, "objects"), observation),
+        input.signal,
+      );
+    }
     const used = new Date();
     await utimes(lock, used, used).catch(() => undefined);
   } catch (error) {
@@ -605,9 +723,13 @@ export async function populateFromRepositoryCache(
           return false;
         },
       ));
-    if (!intact && !(await hasRepositoryEvidencePins(input.workspaceRoot, cache))) {
+    if (intact) observeSourceEvent(observation, "cache_kept");
+    else if (await hasRepositoryEvidencePins(input.workspaceRoot, cache))
+      observeSourceEvent(observation, "cache_pinned");
+    else {
       assertPreparationCurrent(input);
       await rm(cache, { recursive: true, force: true }).catch(() => undefined);
+      observeSourceEvent(observation, "cache_discarded");
     }
     throw error;
   } finally {

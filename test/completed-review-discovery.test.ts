@@ -8,6 +8,7 @@ import { createProductionPassedReviewDispatcher } from "../src/cli/daemon/run.js
 import type { GhGateway, PullRequestData, PullRequestReview } from "../src/github-user/gh-gateway.js";
 import type { CommandResult } from "../src/github-user/types.js";
 import { StructuredLogger } from "../src/observability/logger.js";
+import { ControlPlaneMetrics, PrometheusMetrics } from "../src/observability/metrics.js";
 import { renderFormalReview } from "../src/review/renderer.js";
 import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { createProductionControlRuntime } from "../src/runtime/production.js";
@@ -107,6 +108,33 @@ function gatewayFor(
   };
 }
 
+const contendedMessage = "dashboard current-head persistence contended";
+
+/** Reads one rendered Prometheus sample; undefined when the series was never emitted. */
+function sample(
+  registry: PrometheusMetrics,
+  name: string,
+  labels: Readonly<Record<string, string>>,
+): number | undefined {
+  const rendered = Object.entries(labels)
+    .sort(([left], [right]) => left.localeCompare(right))
+    .map(([key, value]) => `${key}="${value}"`)
+    .join(",");
+  const prefix = `${name}{${rendered}} `;
+  const line = registry
+    .render()
+    .split("\n")
+    .find((entry) => entry.startsWith(prefix));
+  return line === undefined ? undefined : Number(line.slice(prefix.length));
+}
+
+function series(registry: PrometheusMetrics, name: string): string[] {
+  return registry
+    .render()
+    .split("\n")
+    .filter((line) => line.startsWith(`${name}{`));
+}
+
 test.each(["all", "terminal_candidates"] as const)("completed-review %s sweep lists open PRs once", async (scope) => {
   const database = new ParangDatabase(":memory:");
   try {
@@ -184,7 +212,10 @@ test.each(["all", "terminal_candidates"] as const)("completed-review %s sweep li
   }
 });
 
-test.each(["capture", "commit"] as const)("completed discovery survives dashboard %s contention", async (phase) => {
+test.each([
+  "capture",
+  "commit",
+] as const)("completed discovery counts dashboard %s contention in metrics instead of a per-event warning", async (phase) => {
   const database = new ParangDatabase(":memory:");
   const warn = spyOn(StructuredLogger.prototype, "warn").mockImplementation(() => {});
   try {
@@ -205,9 +236,11 @@ test.each(["capture", "commit"] as const)("completed discovery survives dashboar
     };
     if (phase === "capture") repositories.captureDashboardHeadRead = busy;
     else repositories.commitDashboardHeadRead = busy;
+    const registry = new PrometheusMetrics();
     const runtime = await createProductionControlRuntime({
       config,
       repositories,
+      metrics: new ControlPlaneMetrics(registry),
       environment: { PARANG_GITHUB_USER_TOKEN: "token" },
       seams: { gateway },
     });
@@ -220,74 +253,253 @@ test.each(["capture", "commit"] as const)("completed discovery survives dashboar
       }),
     );
     expect(calls).toEqual(["get"]);
-    expect(warn).toHaveBeenCalledWith(
-      "dashboard current-head persistence contended",
-      expect.objectContaining({
-        repositoryId: repository.id,
-        pullRequestNumber: 1,
-      }),
+    expect(warn.mock.calls.map(([message]) => message)).not.toContain(contendedMessage);
+    expect(sample(registry, "parang_dashboard_head_contention_total", { caller: "completed_discovery", phase })).toBe(
+      1,
     );
+    expect(sample(registry, "parang_dashboard_head_skipped_total", { caller: "completed_discovery" })).toBe(1);
+    // Bounded labels only: repository and PR identities stay out of metrics.
+    expect(registry.render()).not.toContain(repository.id);
   } finally {
     warn.mockRestore();
     database.close();
   }
 });
 
-test.each(["capture", "commit"] as const)("dashboard %s never waits for an actual SQLite writer", async (phase) => {
+test("one skipped head persistence is counted once per read even when several phases contend", async () => {
+  const database = new ParangDatabase(":memory:");
+  const warn = spyOn(StructuredLogger.prototype, "warn").mockImplementation(() => {});
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const first = pullRequest(1, "OPEN", head("a"));
+    const second = pullRequest(2, "OPEN", head("c"));
+    const gateway = gatewayFor(
+      new Map([
+        [1, first],
+        [2, second],
+      ]),
+      new Map([
+        [1, [review("APPROVED", first.headRefOid)]],
+        [2, [review("APPROVED", second.headRefOid)]],
+      ]),
+    );
+    const busy = () => {
+      throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY_SNAPSHOT" });
+    };
+    // Capture and invalidation both lose the writer lock; invalidation is retried after the GET.
+    repositories.captureDashboardHeadRead = busy;
+    repositories.invalidateDashboardHeadRead = busy;
+    const registry = new PrometheusMetrics();
+    const runtime = await createProductionControlRuntime({
+      config,
+      repositories,
+      metrics: new ControlPlaneMetrics(registry),
+      environment: { PARANG_GITHUB_USER_TOKEN: "token" },
+      seams: { gateway },
+    });
+    const observed = await runtime.discoverCompletedReviews!(repository);
+    expect(observed.map((entry) => entry.pullRequestNumber).sort()).toEqual([1, 2]);
+    expect(warn.mock.calls.map(([message]) => message)).not.toContain(contendedMessage);
+    expect(
+      sample(registry, "parang_dashboard_head_contention_total", { caller: "completed_discovery", phase: "capture" }),
+    ).toBe(2);
+    expect(
+      sample(registry, "parang_dashboard_head_contention_total", {
+        caller: "completed_discovery",
+        phase: "invalidate",
+      }),
+    ).toBeGreaterThanOrEqual(2);
+    // The final loss is per read, not per contended statement.
+    expect(sample(registry, "parang_dashboard_head_skipped_total", { caller: "completed_discovery" })).toBe(2);
+  } finally {
+    warn.mockRestore();
+    database.close();
+  }
+});
+
+test.each([
+  "cas_false",
+  "non_contention_error",
+] as const)("dashboard head %s is never accounted as writer contention", async (scenario) => {
+  const database = new ParangDatabase(":memory:");
+  const warn = spyOn(StructuredLogger.prototype, "warn").mockImplementation(() => {});
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const pr = pullRequest(1, "OPEN", head("a"));
+    const base = gatewayFor(new Map([[1, pr]]), new Map([[1, [review("APPROVED", pr.headRefOid)]]]));
+    const calls: string[] = [];
+    const gateway = {
+      ...base,
+      getPullRequest: async (ref: Parameters<GhGateway["getPullRequest"]>[0]) => {
+        calls.push("get");
+        return base.getPullRequest(ref);
+      },
+    };
+    if (scenario === "cas_false") repositories.commitDashboardHeadRead = () => false;
+    else
+      repositories.captureDashboardHeadRead = () => {
+        throw Object.assign(new Error("constraint failed"), { code: "SQLITE_CONSTRAINT" });
+      };
+    const registry = new PrometheusMetrics();
+    const runtime = await createProductionControlRuntime({
+      config,
+      repositories,
+      metrics: new ControlPlaneMetrics(registry),
+      environment: { PARANG_GITHUB_USER_TOKEN: "token" },
+      seams: { gateway },
+    });
+    const observed = await runtime.discoverCompletedReviews!(repository);
+    if (scenario === "cas_false") {
+      // A superseded read is a fence decision, not a lost write.
+      expect(observed).toContainEqual(expect.objectContaining({ pullRequestNumber: 1, status: "RESOLVED" }));
+      expect(calls).toEqual(["get"]);
+    } else {
+      // A non-contention storage error still fails the candidate before its GET.
+      expect(observed).toEqual([]);
+      expect(calls).toEqual([]);
+    }
+    expect(series(registry, "parang_dashboard_head_contention_total")).toEqual([]);
+    expect(series(registry, "parang_dashboard_head_skipped_total")).toEqual([]);
+  } finally {
+    warn.mockRestore();
+    database.close();
+  }
+});
+
+test("CI refresh contention is attributed to its own caller, not completed discovery", async () => {
+  const database = new ParangDatabase(":memory:");
+  const warn = spyOn(StructuredLogger.prototype, "warn").mockImplementation(() => {});
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const pr = pullRequest(1, "OPEN", head("b"));
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: 1,
+      headSha: pr.headRefOid,
+      source: "poll",
+      requestAuthority: "assignment",
+    });
+    repositories.commitDashboardHeadRead = () => {
+      throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
+    };
+    const registry = new PrometheusMetrics();
+    const runtime = await createProductionControlRuntime({
+      config,
+      repositories,
+      metrics: new ControlPlaneMetrics(registry),
+      environment: { PARANG_GITHUB_USER_TOKEN: "token" },
+      seams: { gateway: gatewayFor(new Map([[1, pr]]), new Map()) },
+    });
+    expect(await runtime.refreshCi(repository, 1, pr.headRefOid)).toMatchObject({ headSha: pr.headRefOid });
+    expect(warn.mock.calls.map(([message]) => message)).not.toContain(contendedMessage);
+    expect(
+      sample(registry, "parang_dashboard_head_contention_total", { caller: "ci_refresh", phase: "commit" }),
+    ).toBeGreaterThanOrEqual(1);
+    expect(
+      series(registry, "parang_dashboard_head_contention_total").filter((line) =>
+        line.includes('caller="completed_discovery"'),
+      ),
+    ).toEqual([]);
+  } finally {
+    warn.mockRestore();
+    database.close();
+  }
+});
+
+test.each([
+  "capture",
+  "commit",
+] as const)("dashboard %s never waits for an actual SQLite writer and the next pass recovers", async (phase) => {
   const root = mkdtempSync(join(tmpdir(), "dashboard-head-contention-"));
   const path = join(root, "db.sqlite");
   const database = new ParangDatabase(path);
   const locker = new Database(path);
   let locked = false;
   let started = 0;
-  let delay = 0;
+  let delay: number | undefined;
+  let observedCode: string | undefined;
+  const lock = () => {
+    locker.exec("BEGIN IMMEDIATE");
+    locked = true;
+    started = performance.now();
+  };
   const unlock = () => {
     if (locked) {
       locker.exec("ROLLBACK");
       locked = false;
     }
   };
-  const warn = spyOn(StructuredLogger.prototype, "warn").mockImplementation(() => {
-    delay = performance.now() - started;
-    unlock();
-  });
+  // Independent barrier: the second writer is released by the contended method itself, never by a log spy.
+  const warn = spyOn(StructuredLogger.prototype, "warn").mockImplementation(() => {});
   try {
     const repositories = new Repositories(database);
     repositories.upsertRepository(repository);
+    const method = phase === "capture" ? "captureDashboardHeadRead" : "commitDashboardHeadRead";
+    const original = repositories[method].bind(repositories) as (...args: unknown[]) => unknown;
+    (repositories as unknown as Record<string, unknown>)[method] = (...args: unknown[]) => {
+      const held = locked;
+      try {
+        return original(...args);
+      } catch (error) {
+        if (held) observedCode = String((error as { code?: unknown }).code);
+        throw error;
+      } finally {
+        if (held) {
+          delay = performance.now() - started;
+          unlock();
+        }
+      }
+    };
     const pr = pullRequest(1, "OPEN", head("a"));
     const base = gatewayFor(new Map([[1, pr]]), new Map([[1, [review("APPROVED", pr.headRefOid)]]]));
+    let firstPass = true;
     const gateway = {
       ...base,
       getPullRequest: async (ref: Parameters<GhGateway["getPullRequest"]>[0]) => {
-        if (phase === "commit") {
-          locker.exec("BEGIN IMMEDIATE");
-          locked = true;
-          started = performance.now();
-        }
+        if (phase === "commit" && firstPass) lock();
         return base.getPullRequest(ref);
       },
     };
+    const registry = new PrometheusMetrics();
     const runtime = await createProductionControlRuntime({
       config,
       repositories,
+      metrics: new ControlPlaneMetrics(registry),
       environment: { PARANG_GITHUB_USER_TOKEN: "token" },
       seams: { gateway },
     });
-    if (phase === "capture") {
-      locker.exec("BEGIN IMMEDIATE");
-      locked = true;
-      started = performance.now();
-    }
+    if (phase === "capture") lock();
     expect(await runtime.discoverCompletedReviews!(repository)).toContainEqual(
-      expect.objectContaining({
-        pullRequestNumber: 1,
-        status: "RESOLVED",
-        reviewState: "APPROVED",
-      }),
+      expect.objectContaining({ pullRequestNumber: 1, status: "RESOLVED", reviewState: "APPROVED" }),
     );
-    expect(warn).toHaveBeenCalled();
+    firstPass = false;
+    expect(locked).toBe(false);
+    expect(observedCode).toMatch(/^SQLITE_(BUSY|LOCKED)(?:_\w+)?$/);
     expect(delay).toBeLessThan(1000);
     expect(database.sqlite.query("PRAGMA busy_timeout").get()).toEqual({ timeout: 5000 });
+    expect(warn.mock.calls.map(([message]) => message)).not.toContain(contendedMessage);
+    expect(sample(registry, "parang_dashboard_head_contention_total", { caller: "completed_discovery", phase })).toBe(
+      1,
+    );
+    expect(sample(registry, "parang_dashboard_head_skipped_total", { caller: "completed_discovery" })).toBe(1);
+    const persisted = () =>
+      (
+        database.sqlite
+          .query("SELECT head_sha FROM dashboard_current_heads WHERE repository_id = ? AND pull_request_number = 1")
+          .get(repository.id) as { head_sha: string | null } | null
+      )?.head_sha ?? null;
+    expect(persisted()).toBeNull();
+
+    // The next uncontended pass persists the head without inflating loss accounting.
+    await runtime.discoverCompletedReviews!(repository);
+    expect(persisted()).toBe(pr.headRefOid);
+    expect(sample(registry, "parang_dashboard_head_contention_total", { caller: "completed_discovery", phase })).toBe(
+      1,
+    );
+    expect(sample(registry, "parang_dashboard_head_skipped_total", { caller: "completed_discovery" })).toBe(1);
   } finally {
     unlock();
     warn.mockRestore();

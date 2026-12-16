@@ -25,6 +25,7 @@ import {
   reviewAttemptDescriptorDigest,
 } from "./review-agent-protocol.js";
 import { finalizeReviewDiagnosticsForCleanup } from "./review-diagnostic-store.js";
+import { type SourceObservation, sourceOutcomeOf, sourcePhaseEnd, sourcePhaseStart } from "./source-observations.js";
 
 export const agentWorktreeMarkerName = ".parang-agent-custody-v1";
 interface Row {
@@ -73,6 +74,11 @@ export class AgentWorktreeCustody {
       readonly workspaceRoot?: string;
       readonly environmentId: string;
       readonly agentIncarnation: string;
+      /**
+       * Opt-in benchmark observation (#382): each release is timed as `reclaim` after it leaves the
+       * release queue; `reclaimed`/`gone` is `ok`, `refused` is `bypassed`. Production never passes it.
+       */
+      readonly observation?: SourceObservation;
     },
   ) {
     this.runtimeRoot = resolve(options.runtimeRoot);
@@ -255,9 +261,25 @@ export class AgentWorktreeCustody {
     }
   }
   release(request: ReviewWorktreeReleaseMessage, attempt: ReviewAgentAttempt): Promise<ReviewWorktreeReleaseAck> {
-    const result = this.releaseQueue.then(() => this.releaseOwned(request, attempt));
+    const result = this.releaseQueue.then(() => this.observedRelease(request, attempt));
     this.releaseQueue = result.catch(() => {});
     return result;
+  }
+  private async observedRelease(
+    request: ReviewWorktreeReleaseMessage,
+    attempt: ReviewAgentAttempt,
+  ): Promise<ReviewWorktreeReleaseAck> {
+    const { observation } = this.options;
+    const start = sourcePhaseStart(observation);
+    if (start === undefined) return this.releaseOwned(request, attempt);
+    try {
+      const ack = await this.releaseOwned(request, attempt);
+      sourcePhaseEnd(observation, "reclaim", ack.outcome === "refused" ? "bypassed" : "ok", start);
+      return ack;
+    } catch (error) {
+      sourcePhaseEnd(observation, "reclaim", sourceOutcomeOf(error), start);
+      throw error;
+    }
   }
   private async releaseOwned(
     request: ReviewWorktreeReleaseMessage,

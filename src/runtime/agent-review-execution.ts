@@ -32,9 +32,10 @@ import {
   reviewResultRejectionDiagnostic,
 } from "./review-agent-protocol.js";
 import { createReviewDiagnosticStore } from "./review-diagnostic-store.js";
-import { linkReviewObjectFiles } from "./review-object-transfer.js";
+import { linkReviewObjectFiles, type ReviewObjectGit } from "./review-object-transfer.js";
 
 import { fetchReviewSource } from "./review-source-fetch.js";
+import { observeSourceEvent, observeSourcePhase, type SourceObservation } from "./source-observations.js";
 
 export interface AgentReviewExecutionInput {
   readonly descriptor: ReviewAttemptDescriptor;
@@ -66,6 +67,66 @@ const SOURCE_STOP_FREE_BYTES = 1024 ** 3;
 const DISK_CHECK_MS = 250;
 /** Well within the lease of a preparation, whose hard deadline still ends it. */
 const PREPARATION_RENEWAL_MS = 30_000;
+
+/**
+ * Materializes a verified direct source as the attempt's checkout: init, custody marker, object
+ * links, exact refs and `git checkout`. Exported so the source benchmark (#382) runs this code
+ * rather than a copy. `observation` times `link` and `checkout` only; production never passes it.
+ */
+export async function materializeVerifiedReviewCheckout(input: {
+  readonly checkout: string;
+  readonly sourceGitDir: string;
+  readonly headSha: string;
+  readonly baseSha: string;
+  /** Written before the long steps: without it an interrupted checkout could never be released. */
+  readonly custodyMarker: string;
+  readonly runner: CommandRunner;
+  readonly environment: Readonly<Record<string, string | undefined>>;
+  readonly git: ReviewObjectGit;
+  /** True while the working tree is written; a failure then means the files do not fit this disk. */
+  readonly onWritingFiles?: (writing: boolean) => void;
+  readonly observation?: SourceObservation;
+}): Promise<void> {
+  const { checkout, observation } = input;
+  await mkdir(checkout, { mode: 0o700 });
+  const gitWithin = async (timeoutMs: number | null, ...args: string[]) => {
+    const output = await input.runner({
+      command: "git",
+      args,
+      cwd: checkout,
+      env: input.environment,
+      maxStdoutBytes: 65_536,
+      maxStderrBytes: 65_536,
+      timeoutMs,
+    });
+    if (output.exitCode !== 0) throw new Error("Verified source materialization failed");
+  };
+  const git = (...args: string[]) => gitWithin(60_000, ...args);
+  await git("init", "--template=", `--object-format=${input.headSha.length === 64 ? "sha256" : "sha1"}`, ".");
+  await writeFile(join(checkout, ".git", ".parang-agent-custody-v1"), input.custodyMarker, {
+    mode: 0o600,
+    flag: "wx",
+  });
+  await observeSourcePhase(observation, "link", () =>
+    linkReviewObjectFiles(
+      input.sourceGitDir,
+      join(checkout, ".git"),
+      input.git,
+      undefined,
+      "link",
+      undefined,
+      observation,
+    ),
+  );
+  await git("update-ref", "refs/parang/head", input.headSha);
+  await git("update-ref", "refs/parang/base", input.baseSha);
+  // A large tree has no useful fixed limit. The attempt's own deadline ends it.
+  input.onWritingFiles?.(true);
+  await observeSourcePhase(observation, "checkout", () =>
+    gitWithin(null, "checkout", "--detach", "--force", input.headSha),
+  );
+  input.onWritingFiles?.(false);
+}
 /** The resident owns this local ledger and the supervisor lock, never the SSH bridge. */
 export function createAgentReviewExecutor(options: {
   runtimeRoot: string;
@@ -78,6 +139,11 @@ export function createAgentReviewExecutor(options: {
   environment?: Readonly<Record<string, string | undefined>>;
   /** Free space on the file system of one directory. */
   freeBytes?: (root: string) => number;
+  /**
+   * Opt-in benchmark observation (#382), threaded to source preparation, fetch, materialization
+   * and session setup of every attempt. Production never passes it.
+   */
+  observation?: SourceObservation;
 }): {
   execute: AgentReviewExecutor;
   prepareDirectSource(descriptor: ReviewAttemptDescriptor, signal: AbortSignal, onProgress?: () => void): Promise<void>;
@@ -161,6 +227,8 @@ export function createAgentReviewExecutor(options: {
     if (attemptId) live.get(attemptId)?.checks.add(alive);
   });
   const environment = options.environment ?? process.env;
+  /** Spread into instrumented calls; empty without an opt-in observation. */
+  const observation = options.observation === undefined ? {} : { observation: options.observation };
   const cleanEnvironment: Record<string, string | undefined> = {
     PATH: environment.PATH ?? "/usr/bin:/bin",
     HOME: environment.HOME,
@@ -495,7 +563,11 @@ export function createAgentReviewExecutor(options: {
         }
         // The cache is optional, so it must not be what refuses a review.
         if (freeBytes() < PREPARATION_START_FREE_BYTES) {
-          await clearComputeSourceCache({ ...sourceCache, signal }).catch(() => signal.throwIfAborted());
+          // Every cached seed is dropped for space; the preparation that follows starts cold.
+          observeSourceEvent(options.observation, "bypass_space");
+          await clearComputeSourceCache({ ...sourceCache, signal, ...observation }).catch(() =>
+            signal.throwIfAborted(),
+          );
           requireFreeBytes(PREPARATION_START_FREE_BYTES);
         }
         disk.start();
@@ -505,6 +577,7 @@ export function createAgentReviewExecutor(options: {
           approvedHost,
           git,
           signal,
+          ...observation,
           attemptId: descriptor.attemptId,
           evidenceRoot: join(options.runtimeRoot, "evidence"),
           hasRoom: (bytes) => freeBytes() - bytes >= SOURCE_STOP_FREE_BYTES,
@@ -529,6 +602,7 @@ export function createAgentReviewExecutor(options: {
               signal,
               home,
               path: environment.PATH ?? "/usr/bin:/bin",
+              ...observation,
             }),
         });
         prepared.set(descriptor.attemptId, { descriptorDigest, evidence });
@@ -929,44 +1003,25 @@ export function createAgentReviewExecutor(options: {
             throw new Error("Unsafe private execution root");
         }
         disk.start();
-        await mkdir(checkout, { mode: 0o700 });
-        const gitWithin = async (timeoutMs: number | null, ...args: string[]) => {
-          const output = await runner({
-            command: "git",
-            args,
-            cwd: checkout,
-            env: cleanEnvironment,
-            maxStdoutBytes: 65_536,
-            maxStderrBytes: 65_536,
-            timeoutMs,
-          });
-          if (output.exitCode !== 0) throw new Error("Verified source materialization failed");
-        };
-        const git = (...args: string[]) => gitWithin(60_000, ...args);
-        await git(
-          "init",
-          "--template=",
-          `--object-format=${descriptor.headSha.length === 64 ? "sha256" : "sha1"}`,
-          ".",
-        );
-        // Before the long steps: without this marker an interrupted checkout could never be released.
-        await writeFile(
-          join(checkout, ".git", ".parang-agent-custody-v1"),
-          canonicalizeJson({
+        await materializeVerifiedReviewCheckout({
+          checkout,
+          sourceGitDir: source.evidence.gitDir,
+          headSha: descriptor.headSha,
+          baseSha: descriptor.baseSha,
+          custodyMarker: canonicalizeJson({
             schemaVersion: 1,
             environmentId: descriptor.environmentId,
             attemptId: descriptor.attemptId,
             descriptorDigest,
           }),
-          { mode: 0o600, flag: "wx" },
-        );
-        await linkReviewObjectFiles(source.evidence.gitDir, join(checkout, ".git"), evidenceGit);
-        await git("update-ref", "refs/parang/head", descriptor.headSha);
-        await git("update-ref", "refs/parang/base", descriptor.baseSha);
-        // A large tree has no useful fixed limit. The attempt's own deadline ends it.
-        writingFiles = true;
-        await gitWithin(null, "checkout", "--detach", "--force", descriptor.headSha);
-        writingFiles = false;
+          runner,
+          environment: cleanEnvironment,
+          git: evidenceGit,
+          onWritingFiles: (writing) => {
+            writingFiles = writing;
+          },
+          ...observation,
+        });
         disk.stop();
         diagnostics = createReviewDiagnosticStore({
           workspaceRoot: options.workspaceRoot ?? join(options.runtimeRoot, "workspaces"),
@@ -995,6 +1050,7 @@ export function createAgentReviewExecutor(options: {
           environment: cleanEnvironment,
           signal,
           temporaryRoot: join(options.runtimeRoot, "tmp"),
+          ...observation,
           diagnostics: {
             executionPath: diagnostics.executionPath,
             closeWithoutResult: () => {

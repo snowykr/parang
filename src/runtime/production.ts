@@ -23,7 +23,7 @@ import { type MutationTarget, PublicationFailure, reconcilePublishedVerdict } fr
 import { classifyGhError, isTransientGhError, RateLimitGate, rateLimitDeadline } from "../github-user/rate-limit.js";
 import type { CommandRunner, GitHubUserCredential } from "../github-user/types.js";
 import { StructuredLogger } from "../observability/logger.js";
-import type { ControlPlaneMetrics } from "../observability/metrics.js";
+import type { ControlPlaneMetrics, DashboardHeadCaller, DashboardHeadPhase } from "../observability/metrics.js";
 import {
   nativeAnalysisDigest,
   parseNativeReviewAnalysis,
@@ -450,6 +450,7 @@ async function createProductionRoleRuntime(
   let deferredDashboardReadSequence = 0;
   class DashboardHeadReadNotAdmitted extends Error {}
   const dashboardHeadRead = async <T>(
+    caller: DashboardHeadCaller,
     repositoryId: string,
     pullRequestNumber: number,
     read: () => Promise<T>,
@@ -506,7 +507,10 @@ async function createProductionRoleRuntime(
         throw error;
       }
     }
-    const optionalWrite = <R>(operation: () => R): R | undefined => {
+    // Writer contention is expected under load and is counted, not logged per
+    // event: once per contended phase, and once per read whose persistence it lost.
+    let contended = false;
+    const optionalWrite = <R>(phase: DashboardHeadPhase, operation: () => R): R | undefined => {
       try {
         return operation();
       } catch (error) {
@@ -516,12 +520,8 @@ async function createProductionRoleRuntime(
           !(error instanceof Error && /database (?:table )?is locked/i.test(error.message))
         )
           throw error;
-        new StructuredLogger().warn("dashboard current-head persistence contended", {
-          component: "completed-review-discovery",
-          repositoryId,
-          pullRequestNumber,
-          error,
-        });
+        contended = true;
+        options.metrics?.dashboardHeadContention(caller, phase);
         return undefined;
       }
     };
@@ -536,7 +536,7 @@ async function createProductionRoleRuntime(
           : undefined;
       const generation =
         nonce !== undefined && managementRevision !== undefined && (!managementCurrent || managementCurrent())
-          ? optionalWrite(() =>
+          ? optionalWrite("capture", () =>
               options.repositories.captureDashboardHeadRead(repositoryId, pullRequestNumber, managementRevision, nonce),
             )
           : undefined;
@@ -554,7 +554,7 @@ async function createProductionRoleRuntime(
       }
       const invalidate = () => {
         if (managementRevision === undefined || (managementCurrent && !managementCurrent())) return true;
-        return optionalWrite(() =>
+        return optionalWrite("invalidate", () =>
           options.repositories.invalidateDashboardHeadRead(repositoryId, pullRequestNumber, managementRevision),
         );
       };
@@ -570,7 +570,7 @@ async function createProductionRoleRuntime(
           managementRevision !== undefined &&
           (!managementCurrent || managementCurrent())
         ) {
-          const committed = optionalWrite(() =>
+          const committed = optionalWrite("commit", () =>
             options.repositories.commitDashboardHeadRead(
               repositoryId,
               pullRequestNumber,
@@ -584,13 +584,13 @@ async function createProductionRoleRuntime(
           // positive read. A false CAS may already have revoked stale evidence.
           if (
             committed === undefined &&
-            optionalWrite(() =>
+            optionalWrite("revoke", () =>
               options.repositories.revokeCarriedDashboardHead(repositoryId, pullRequestNumber, generation, sha),
             ) !== true
           ) {
             // The marker may fail while a newer confirmation commits. Never
             // remove its shared epoch; retry only a generation-guarded revocation.
-            optionalWrite(() =>
+            optionalWrite("revoke", () =>
               options.repositories.commitDashboardHeadRead(
                 repositoryId,
                 pullRequestNumber,
@@ -613,12 +613,16 @@ async function createProductionRoleRuntime(
         const observed = rejectedHead?.();
         commit(typeof observed === "string" ? observed : observed?.provisional, true);
         throw error;
+      } finally {
+        // A required capture can fail before any authenticated GET is attempted.
+        if (contended) options.metrics?.dashboardHeadSkipped(caller);
       }
     } finally {
       if (activeDashboardReads.get(key) === token) activeDashboardReads.delete(key);
     }
   };
   const observeCoherentPullRequest = async (
+    caller: DashboardHeadCaller,
     readGateway: GhGateway,
     repository: Pick<RepositoryConfig, "id" | "owner" | "name" | "ciSource" | "reviewConfigId">,
     pullRequestNumber: number,
@@ -664,6 +668,7 @@ async function createProductionRoleRuntime(
       assertManagement();
       if (readGateway.getCoherentPullRequestObservation !== undefined) {
         return await dashboardHeadRead(
+          caller,
           repository.id,
           pullRequestNumber,
           () =>
@@ -683,6 +688,7 @@ async function createProductionRoleRuntime(
       // authenticated read contract locally rather than falling back to a
       // head/base-only observation.
       return await dashboardHeadRead(
+        caller,
         repository.id,
         pullRequestNumber,
         async () => {
@@ -756,6 +762,7 @@ async function createProductionRoleRuntime(
     deferEffect?: (effect: () => void) => void,
   ): Promise<Pick<CoherentPullRequestObservation, "pullRequest">> => {
     const { pullRequest } = await observeCoherentPullRequest(
+      "open_discovery",
       readGateway,
       repository,
       pullRequestNumber,
@@ -1114,6 +1121,7 @@ async function createProductionRoleRuntime(
       );
       if (!managementCurrent() || decision.kind !== "requested") return notRequested;
       const current = await dashboardHeadRead(
+        "review_request",
         repository.id,
         pullRequestNumber,
         () => readGateway.getPullRequest({ owner: repository.owner, repo: repository.name, number: pullRequestNumber }),
@@ -1141,6 +1149,7 @@ async function createProductionRoleRuntime(
       return { requested: true, requestEpoch: decision.requestEpoch, requestAuthority: "assignment" };
     }
     const coherent = await observeCoherentPullRequest(
+      "review_request",
       readGateway,
       repository,
       pullRequestNumber,
@@ -1486,6 +1495,7 @@ async function createProductionRoleRuntime(
         if (!managementCurrent()) return undefined;
         const pr = { owner: repository.owner, repo: repository.name, number: pullRequestNumber };
         const current = await dashboardHeadRead(
+          "completed_discovery",
           repository.id,
           pullRequestNumber,
           () => gateway.getPullRequest(pr),
@@ -1783,6 +1793,7 @@ async function createProductionRoleRuntime(
       }
       // Display-only authenticated PR reads neither observe CI nor admit work.
       const pr = await dashboardHeadRead(
+        "waiting_mergeability",
         repository.id,
         authority.pullRequestNumber,
         () =>
@@ -1844,6 +1855,7 @@ async function createProductionRoleRuntime(
         const displayCiObservedAt = new Date().toISOString();
         try {
           coherent = await observeCoherentPullRequest(
+            "ci_refresh_batch",
             gateway,
             repository,
             entry.pullRequestNumber,
@@ -1982,6 +1994,7 @@ async function createProductionRoleRuntime(
       if (repository.provider !== "github")
         throw new TypeError(`Unsupported production provider ${repository.provider}`);
       const pr = await dashboardHeadRead(
+        "ci_refresh",
         repository.id,
         pullRequestNumber,
         () =>
@@ -2039,6 +2052,7 @@ async function createProductionRoleRuntime(
       }
       const displayCiObservedAt = new Date().toISOString();
       const coherent = await observeCoherentPullRequest(
+        "ci_refresh",
         readGateway,
         repository,
         pullRequestNumber,
@@ -2552,7 +2566,8 @@ async function createProductionRoleRuntime(
         );
       let coherent: CoherentPullRequestObservation;
       onPreparationStage("github_snapshot");
-      const observe = () => observeCoherentPullRequest(gateway, repository, job.pullRequestNumber, job.headSha);
+      const observe = () =>
+        observeCoherentPullRequest("review_snapshot", gateway, repository, job.pullRequestNumber, job.headSha);
       try {
         // A description edit landing inside this read is read once more: the
         // review analyses the description it then sees.
@@ -4503,6 +4518,7 @@ async function createProductionRoleRuntime(
       if (!managementCurrent()) throw new RepositoryPausedError(repository.id);
       if (initial.state !== "OPEN") return { closed: true } as const;
       const coherent = await observeCoherentPullRequest(
+        "resolve_pull_request",
         gateway,
         repository,
         pullRequestNumber,
@@ -4635,6 +4651,7 @@ async function createProductionRoleRuntime(
           const current =
             coherent?.pullRequest ??
             (await dashboardHeadRead(
+              "open_discovery",
               repository.id,
               pr.number,
               () =>
