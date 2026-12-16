@@ -48,6 +48,50 @@ function history(
   );
 }
 
+test("Reviews keeps an explicit repository when the time window grows", async () => {
+  const app = await createDashboardApp();
+  useSessions(
+    app,
+    history(2, (index) =>
+      index
+        ? { repositoryId: "older", startedAt: new Date(Date.now() - 20 * 86400000).toISOString() }
+        : { repositoryId: "current" },
+    ),
+  );
+  await app.click("[data-tab=reviews]");
+  await openSessionsFilter(app);
+  await app.toggleFilterRepository("current", true);
+  await chooseFilter(app, "period", "1y");
+  await app.applyFilter();
+  expect(app.client.executionHistory.query.repositoryIds).toEqual(["current"]);
+  expect(sessionsText(app)).not.toContain("#101");
+});
+
+test.each([101, 95])("Reviews rejects an oversized %i-repository draft before reading", async (count) => {
+  const app = await createDashboardApp();
+  const ids = Array.from({ length: count + 1 }, (_, i) => "r".repeat(count === 95 ? 90 : 1) + i);
+  useSessions(
+    app,
+    history(ids.length, (i) => ({ repositoryId: ids[i]! })),
+  );
+  await app.click("[data-tab=reviews]");
+  await openSessionsFilter(app);
+  for (const input of app.document.querySelectorAll<HTMLInputElement>(
+    "#sessions-filter-dialog .filter-repository-list input",
+  )) {
+    if (input.value === ids[count]) continue;
+    input.checked = true;
+    input.dispatchEvent(new app.window.Event("change", { bubbles: true }));
+  }
+  const before = app.requests.length;
+  await app.applyFilter();
+  expect(app.requests.length).toBe(before);
+  expect(app.client.executionHistory.query.repositoryIds).toEqual([]);
+  expect(app.document.querySelector("#sessions-filter-dialog[open] [role=alert]")?.textContent).toContain(
+    "repositories",
+  );
+});
+
 /** Replaces the rows behind the preview's real page/poll history contract. */
 function useSessions(app: DashboardApp, sessions: readonly DashboardReviewExecution[]): void {
   app.preview.state.sessions.splice(0, app.preview.state.sessions.length, ...sessions);

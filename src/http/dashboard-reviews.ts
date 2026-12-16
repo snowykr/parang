@@ -1,3 +1,8 @@
+import {
+  DASHBOARD_HISTORY_MAX_FILTER_BYTES,
+  DASHBOARD_HISTORY_MAX_REPOSITORIES,
+} from "../storage/dashboard-history.js";
+
 /** Frontend-only dashboard asset; assembled into the single page script. */
 export const dashboardReviewsScript = String.raw`
 const executionDateFormat = new Intl.DateTimeFormat(undefined, {
@@ -298,6 +303,15 @@ const executionFilter = createFilterDialog({
   repositories: () => (executionHistory.choices?.repositories ?? []).map((choice) => ({ id: choice.repositoryId, label: choice.repositoryLabel })),
   fields: renderExecutionFilterFields,
   defaults: defaultExecutionQuery,
+  // The dialog's choices come from the old window, not the new period.
+  normalizeFullSelection: false,
+  validate: draft => {
+    const environment = draft.environment.startsWith('id:') ? draft.environment.slice(3) : '';
+    if (draft.repositoryIds.length > ${DASHBOARD_HISTORY_MAX_REPOSITORIES} ||
+        new TextEncoder().encode(draft.repositoryIds.join('') + environment).length > ${DASHBOARD_HISTORY_MAX_FILTER_BYTES}) {
+      return 'Select fewer repositories (up to ${DASHBOARD_HISTORY_MAX_REPOSITORIES}, ${DASHBOARD_HISTORY_MAX_FILTER_BYTES} bytes including the environment).';
+    }
+  },
   onApply: applyExecutionFilters,
 });
 executionFilter.trigger.id = 'sessions-filter-trigger';

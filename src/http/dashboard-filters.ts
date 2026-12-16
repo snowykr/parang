@@ -25,7 +25,7 @@ function sameRepositorySelection(left, right) {
  * - onApply(next): commits the draft. onClose(): runs after every close, focus restored.
  */
 let nextFilterDialogId = 0;
-function createFilterDialog({ label, title = label, applied, repositories, fields, defaults, restricted, onApply, onClose }) {
+function createFilterDialog({ label, title = label, applied, repositories, fields, defaults, restricted, normalizeFullSelection = true, validate, onApply, onClose }) {
   const uid = 'filter-dialog-' + ++nextFilterDialogId;
   const knownLabels = new Map();
   const isRestricted = restricted ?? ((value) => value.repositoryIds.length > 0);
@@ -73,6 +73,10 @@ function createFilterDialog({ label, title = label, applied, repositories, field
     actions.append(reset);
   }
   actions.append(cancel, apply);
+  const error = document.createElement('div');
+  error.setAttribute('role', 'alert');
+  error.className = 'inline-message error';
+  error.hidden = true;
   inner.append(heading, body, actions);
   dialog.append(inner);
   dialog.addEventListener('cancel', (event) => {
@@ -141,7 +145,7 @@ function createFilterDialog({ label, title = label, applied, repositories, field
       box.input.onchange = () => {
         if (box.input.checked) selected.add(box.input.value);
         else selected.delete(box.input.value);
-        if (selected.size && boxes.every((candidate) => selected.has(candidate.input.value))) selected.clear();
+        if (normalizeFullSelection && selected.size && boxes.every((candidate) => selected.has(candidate.input.value))) selected.clear();
         sync();
       };
     }
@@ -154,7 +158,8 @@ function createFilterDialog({ label, title = label, applied, repositories, field
     const extra = document.createElement('div');
     extra.className = 'filter-dialog-fields';
     if (fields) fields(draft, extra);
-    body.replaceChildren(...(extra.childElementCount ? [extra] : []), renderRepositories());
+    error.hidden = true;
+    body.replaceChildren(...(extra.childElementCount ? [extra] : []), renderRepositories(), error);
   }
 
   function syncActive() {
@@ -176,6 +181,13 @@ function createFilterDialog({ label, title = label, applied, repositories, field
 
   function close(commit) {
     if (!dialog.open) return;
+    const validation = commit && validate?.(draft);
+    if (validation) {
+      error.hidden = false;
+      error.textContent = validation;
+      error.scrollIntoView({block: 'nearest'});
+      return;
+    }
     const next = draft;
     draft = null;
     hideDialog(dialog);
