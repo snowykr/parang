@@ -488,6 +488,11 @@ type DashboardReviewExecutionRow = {
  * read a rate-limited startup left unavailable. Every other deferral is a re-run.
  */
 const RATE_LIMIT_DEFERRAL_CODES: readonly string[] = ["github_rate_limited", "github_identity_unavailable"];
+type CompletionInspection = {
+  readonly repositoryId: string;
+  readonly pullRequestNumber: number;
+  local?: { headSha: string; submittedAt: string };
+};
 type DashboardCardJobRow = {
   first_failure_stage: string | null;
   first_failure_reason: string | null;
@@ -5352,7 +5357,7 @@ export class RepositoryWork extends RepositoryLifecycle {
     }[],
     terminalExactHeadKeys: ReadonlySet<string>,
     includeMergeability: boolean,
-    inspectCompletion?: { repositoryId: string; pullRequestNumber: number },
+    inspectCompletion?: CompletionInspection,
   ): readonly DashboardCard[] {
     const terminalPullRequestKeys = new Set(
       [...terminalExactHeadKeys].map((key) => key.slice(0, key.lastIndexOf(":"))),
@@ -6195,6 +6200,27 @@ export class RepositoryWork extends RepositoryLifecycle {
         requestedAt,
       );
     };
+    // Keep the selected Local generation for exact replay even when a live
+    // rereview takes the PR's only card. Never change the visible projection.
+    if (inspectCompletion) {
+      const key = keyOf(inspectCompletion.repositoryId, inspectCompletion.pullRequestNumber);
+      const publication = publicationByKey.get(key);
+      if (publication?.state === "COMPLETED" && publication.completed_at) {
+        inspectCompletion.local = { headSha: publication.head_sha, submittedAt: publication.completed_at };
+      } else {
+        for (const job of jobs) {
+          if (
+            job.repository_id !== inspectCompletion.repositoryId ||
+            job.pull_request_number !== inspectCompletion.pullRequestNumber
+          )
+            continue;
+          const local = localCompletedCard(job);
+          if (local?.kind !== "COMPLETED") continue;
+          inspectCompletion.local = local;
+          break;
+        }
+      }
+    }
     const requestedCard = (request: DashboardRequestRow, ci: DashboardCurrentCiRow | undefined): DashboardCard => {
       ci = displayCi(request.repository_id, request.pull_request_number, ci, request.require_passed_ci === 1);
       const currentPolicyCi =
@@ -7837,7 +7863,7 @@ export class RepositoryWork extends RepositoryLifecycle {
   private readDashboardStatus(
     includeMergeability: boolean,
     everyRequest = false,
-    inspectCompletion?: { repositoryId: string; pullRequestNumber: number },
+    inspectCompletion?: CompletionInspection,
   ): Omit<DashboardStatus, "reviewActivity"> {
     // SQLite reads a negative LIMIT as no limit.
     const requestLimit = everyRequest ? -1 : DASHBOARD_JOB_LIMIT;
@@ -8796,7 +8822,8 @@ export class RepositoryWork extends RepositoryLifecycle {
           AND state IN ('QUEUED','RUNNING') AND lower(head_sha)<>lower(?) LIMIT 1`)
         .get(repositoryId, pullRequestNumber, headSha);
       if (otherHead) return "conflict";
-      const card = this.readDashboardStatus(true, false, { repositoryId, pullRequestNumber }).cards.find(
+      const inspection: CompletionInspection = { repositoryId, pullRequestNumber };
+      const card = this.readDashboardStatus(true, false, inspection).cards.find(
         (item) => item.repositoryId === repositoryId && item.pullRequestNumber === pullRequestNumber,
       );
       // A request alone can coexist with the legacy completed feed; the
@@ -8840,7 +8867,16 @@ export class RepositoryWork extends RepositoryLifecycle {
           "SELECT 1 AS found FROM completed_review_card_dismissals WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?) AND submitted_at = ? AND request_epoch = ? LIMIT 1",
         )
         .get(repositoryId, pullRequestNumber, headSha, submittedAt, dismissalEpoch);
-      if (dismissed) return "already_dismissed";
+      if (dismissed) {
+        if (
+          !current &&
+          inspection.local &&
+          (inspection.local.headSha.toLowerCase() !== headSha.toLowerCase() ||
+            inspection.local.submittedAt !== submittedAt)
+        )
+          return "conflict";
+        return "already_dismissed";
+      }
       if (replayOnly) return "conflict";
       if (current === undefined) {
         const priorDismissal = this.database.sqlite
