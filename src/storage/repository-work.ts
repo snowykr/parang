@@ -51,7 +51,6 @@ import type {
   CompletedReviewState,
   DashboardCancellationTarget,
   DashboardCard,
-  DashboardCompletedCard,
   DashboardConflictingCard,
   DashboardInactiveCard,
   DashboardQueuedCard,
@@ -8784,20 +8783,23 @@ export class RepositoryWork extends RepositoryLifecycle {
         .query<{ id: string }, [string]>("SELECT id FROM repositories WHERE id = ?")
         .get(repositoryId);
       if (!repository) return "not_found";
-      const projected = this.readDashboardStatus(true, false, { repositoryId, pullRequestNumber }).cards.filter(
-        (card): card is DashboardCompletedCard =>
-          card.kind === "COMPLETED" &&
-          card.lane === "Completed" &&
-          card.repositoryId === repositoryId &&
-          card.pullRequestNumber === pullRequestNumber,
+      // Manual admission can replace the PR's head before discovery updates
+      // the completion snapshot, without creating a review_requests row.
+      const card = this.readDashboardStatus(true, false, { repositoryId, pullRequestNumber }).cards.find(
+        (item) => item.repositoryId === repositoryId && item.pullRequestNumber === pullRequestNumber,
       );
-      const projectedCurrent = projected.find((card) => card.headSha.toLowerCase() === headSha.toLowerCase());
-      // A live job can suppress the card. In that case consult
-      // the PR's current observation, never history selected by the caller's SHA.
-      let current: { headSha: string; submittedAt: string } | undefined = projectedCurrent;
-      if (!current) {
+      // A request alone can coexist with the legacy completed feed; the
+      // dismissal epoch below fences that case until a job owns the PR.
+      if (
+        (card?.kind === "COMPLETED" || card?.jobId !== undefined) &&
+        card.headSha.toLowerCase() !== headSha.toLowerCase()
+      )
+        return "conflict";
+      let current: { headSha: string; submittedAt: string } | undefined;
+      if (card?.kind === "COMPLETED" && card.lane === "Completed") current = card;
+      else {
+        // A same-head rereview can suppress a still-current completion.
         const latest = this.latestReviewObservation(repositoryId, pullRequestNumber);
-        if (projected.length > 0) return "conflict";
         if (latest) {
           if (
             latest.status !== "RESOLVED" ||
