@@ -146,6 +146,7 @@ async function fixture(
     Pick<
       ResidentReviewAgentOptions,
       | "laneLimit"
+      | "runtimeRevision"
       | "capabilities"
       | "now"
       | "supervisorAlive"
@@ -185,9 +186,33 @@ async function fixture(
   };
   cleanups.push(close);
   const peer = new Peer(resident.socketPath);
-  await peer.next("hello");
-  return { root, runtimeRoot, resident, peer, close };
+  const hello = await peer.next("hello");
+  return { root, runtimeRoot, resident, peer, close, hello };
 }
+test("#368 revision-aware resident retains the strict v1 controller hello keys", async () => {
+  const runtimeRevision = "1".repeat(40);
+  const { hello } = await fixture(
+    async () => {
+      throw new Error("unexpected execution");
+    },
+    { runtimeRevision },
+  );
+  expect(Object.keys(hello).sort()).toEqual(
+    [
+      "version",
+      "type",
+      "agentId",
+      "environmentId",
+      "agentIncarnation",
+      "sdkVersion",
+      "runtimeVersion",
+      "policyDigest",
+      "presets",
+      "capabilities",
+    ].sort(),
+  );
+  expect(hello.capabilities).toEqual(["ready", `runtime-revision-v1:${runtimeRevision}`]);
+});
 function sendPrepare(peer: Peer, descriptor: ReviewAttemptDescriptor) {
   const identity = { attemptId: descriptor.attemptId, descriptorDigest: reviewAttemptDescriptorDigest(descriptor) };
   peer.send({ version: 1, type: "direct_prepare", descriptor, descriptorDigest: identity.descriptorDigest });

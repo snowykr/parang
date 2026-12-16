@@ -491,11 +491,16 @@ export async function runReviewAgent(args: readonly string[]): Promise<number> {
         });
       });
       // A resident of another build is not readiness evidence for this executor; it is never stopped here.
-      if (command === "probe")
+      if (command === "probe") {
+        const revisions = hello.capabilities.filter((value) => value.startsWith("runtime-revision-v1:"));
+        const revision = revisions[0]?.slice("runtime-revision-v1:".length);
+        if (revisions.length > 1 || (revision !== undefined && !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(revision)))
+          throw new Error("Resident readiness handshake is invalid");
         verifyResidentBuild(
-          { version: hello.runtimeVersion, revision: hello.runtimeRevision },
+          { version: hello.runtimeVersion, revision },
           { version: parangVersion(), revision: parangRevision() },
         );
+      }
       process.stdout.write(`${JSON.stringify(hello)}\n`);
       return 0;
     }
@@ -534,7 +539,6 @@ export async function runReviewAgent(args: readonly string[]): Promise<number> {
           agentId,
           agentIncarnation: randomUUID(),
           runtimeVersion,
-          ...(runtimeRevision === undefined ? {} : { runtimeRevision }),
           sdkVersion: COMPUTE_SDK_VERSION,
           policyDigest: gjcReviewPolicyDigest(),
           presets: [settings.preset],

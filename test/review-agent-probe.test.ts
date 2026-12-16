@@ -102,10 +102,8 @@ async function writeManifest(roots: Provisioned, content: string = roots.manifes
   await writeFile(join(roots.runtimeRoot, "roots.json"), content, { mode: 0o600 });
 }
 
-function hello(runtimeVersion: string): Hello {
-  const runtimeRevision = parangRevision();
+function hello(runtimeVersion: string, runtimeRevision = parangRevision()): Hello {
   return {
-    ...(runtimeRevision === undefined ? {} : { runtimeRevision }),
     version: 1,
     type: "hello",
     environmentId: "untrusted-environment-marker",
@@ -115,7 +113,10 @@ function hello(runtimeVersion: string): Hello {
     sdkVersion: COMPUTE_SDK_VERSION,
     policyDigest: gjcReviewPolicyDigest(),
     presets: ["review-luna"],
-    capabilities: [...COMPUTE_REQUIRED_CAPABILITIES],
+    capabilities: [
+      ...COMPUTE_REQUIRED_CAPABILITIES,
+      ...(runtimeRevision === undefined ? [] : [`runtime-revision-v1:${runtimeRevision}`]),
+    ],
   };
 }
 
@@ -319,14 +320,14 @@ test("#368 unknown revisions cannot prove equality to a known build", () => {
   expect(() => verifyResidentBuild(known, unknown)).toThrow();
   expect(() => verifyResidentBuild(unknown, known)).toThrow();
   expect(() => verifyResidentBuild(unknown, unknown)).not.toThrow();
-  expect(() => verifyResidentBuild({ ...known, revision: "a".repeat(39) + "b" }, known)).toThrow();
+  expect(() => verifyResidentBuild({ ...known, revision: `${"a".repeat(39)}b` }, known)).toThrow();
 });
 
 linuxOnly("#368 a same-version resident of another revision is not ready", async () => {
   const roots = await provision();
   await writeManifest(roots);
   const runtimeRevision = "f".repeat(40);
-  await listenResident(roots, { ...hello(parangVersion()), runtimeRevision });
+  await listenResident(roots, hello(parangVersion(), runtimeRevision));
   const result = await probe(roots);
   expect(result.code).toBe(1);
   expect(result.stdout).toBe("");
