@@ -369,10 +369,13 @@ function resetExecutionPage() {
   if (executionDialogOpen()) return;
   void refreshSessions(true);
 }
+function canBrowseHistory(view) {
+  return !view.fresh && view.notice !== 'expired' && view.notice !== 'changed';
+}
 function changeExecutionPage(direction) {
   const view = executionHistory;
   // One browse request at a time: a second click would navigate from the page still displayed.
-  if (executionDialogOpen() || sessionRefresh.browsing || view.fresh || !view.page || view.notice === 'expired') return;
+  if (executionDialogOpen() || sessionRefresh.browsing || !view.page || !canBrowseHistory(view)) return;
   if (direction === 'next' ? !view.page.hasNext : !view.page.hasPrevious) return;
   void loadExecutions('navigate', new URLSearchParams({ pageToken: view.page.pageToken, direction }));
 }
@@ -417,7 +420,7 @@ function renderExecutionHistory(preserveScroll = false) {
     const start = view.page.offset;
     const range = (start + 1) + '–' + (start + rows.length) + ' of ' + view.page.total;
     if (executionRange.textContent !== range) executionRange.textContent = range;
-    const browsable = view.notice !== 'expired';
+    const browsable = canBrowseHistory(view);
     executionPrevious.disabled = !browsable || !view.page.hasPrevious;
     executionNext.disabled = !browsable || !view.page.hasNext;
   } else {

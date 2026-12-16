@@ -1199,6 +1199,8 @@ test("new and changed results wait for an explicit Show latest results reset", a
   expect(sessionsMessage(app)).toContain("Results in this time range changed since they were loaded.");
   expect(sessionsMessage(app)).not.toContain("Unable to refresh");
   expect(app.client.executionHistory.page).toEqual(beforeBrowse);
+  expect(pageButtonDisabled(app, "Next")).toBeTrue();
+  expect(pageButtonDisabled(app, "Previous")).toBeTrue();
   expect(sessionsText(app)).toContain("#130");
   await showLatestResults(app);
   expect(app.client.executionHistory.page?.offset).toBe(0);
