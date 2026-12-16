@@ -490,15 +490,27 @@ export class DashboardExecutionHistory {
     range: DashboardHistoryRange,
     highWater: number,
   ): readonly number[] {
-    if (!query.states.length || query.states.includes("RUNNING")) return [];
+    if (!query.states.length || query.states.every((state) => state === "RUNNING")) return [];
     const filters = filterSql({ ...query, states: [] });
+    // A review POST can still settle after lease recovery or cancellation. Track
+    // its exact attempt, even if a successor has already reused the job ID.
+    const pending = `runs.rowid <= ? AND (runs.state = 'RUNNING' OR (
+      runs.state IN ('FAILED','CANCELLED') AND EXISTS (
+        SELECT 1 FROM action_reservations a JOIN review_publication_intents p ON p.id=a.publication_intent_id
+        WHERE a.owner_job_id=runs.job_id AND a.owner_job_epoch=runs.evidence_epoch AND a.owner_claim_token=runs.id
+        AND p.channel='review' AND a.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING'))))`;
     return this.sqlite
-      .query<
-        { run_rowid: number },
-        (string | number)[]
-      >(`SELECT w.run_rowid FROM (${windowSql("runs.rowid <= ? AND runs.state = 'RUNNING'")}) w
-      WHERE w.started_key BETWEEN ? AND ?${filters.sql} LIMIT ?`)
-      .all(highWater, range.cutoff, range.anchor, ...filters.params, MAX_PENDING_PROBES + 1)
+      .query<{ run_rowid: number }, (string | number)[]>(`SELECT w.run_rowid FROM (${windowSql(pending)}) w
+      WHERE w.started_key BETWEEN ? AND ?${filters.sql}
+        AND w.public_state NOT IN (SELECT value FROM json_each(?)) LIMIT ?`)
+      .all(
+        highWater,
+        range.cutoff,
+        range.anchor,
+        ...filters.params,
+        JSON.stringify(query.states),
+        MAX_PENDING_PROBES + 1,
+      )
       .map((row) => row.run_rowid);
   }
 
