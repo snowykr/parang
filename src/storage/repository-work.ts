@@ -8696,10 +8696,16 @@ export class RepositoryWork extends RepositoryLifecycle {
   private latestReviewObservation(repositoryId: string, pullRequestNumber: number) {
     return this.database.sqlite
       .query<
-        { head_sha: string; status: "RESOLVED" | "STALE" | "MERGED"; submitted_at: string | null },
+        {
+          head_sha: string;
+          status: "RESOLVED" | "STALE" | "MERGED";
+          submitted_at: string | null;
+          observed_at: string;
+          stale_reason: string | null;
+        },
         [string, number]
       >(
-        "SELECT head_sha, status, submitted_at FROM completed_review_snapshots WHERE repository_id = ? AND pull_request_number = ? ORDER BY rowid DESC LIMIT 1",
+        "SELECT head_sha, status, submitted_at, observed_at, stale_reason FROM completed_review_snapshots WHERE repository_id = ? AND pull_request_number = ? ORDER BY rowid DESC LIMIT 1",
       )
       .get(repositoryId, pullRequestNumber);
   }
@@ -8783,8 +8789,13 @@ export class RepositoryWork extends RepositoryLifecycle {
         .query<{ id: string }, [string]>("SELECT id FROM repositories WHERE id = ?")
         .get(repositoryId);
       if (!repository) return "not_found";
-      // Manual admission can replace the PR's head before discovery updates
-      // the completion snapshot, without creating a review_requests row.
+      // An assignment for the old head can mask a new manual queue on the
+      // board. Check the durable jobs, not just the selected card.
+      const otherHead = this.database.sqlite
+        .query(`SELECT 1 FROM review_jobs WHERE repository_id=? AND pull_request_number=?
+          AND state IN ('QUEUED','RUNNING') AND lower(head_sha)<>lower(?) LIMIT 1`)
+        .get(repositoryId, pullRequestNumber, headSha);
+      if (otherHead) return "conflict";
       const card = this.readDashboardStatus(true, false, { repositoryId, pullRequestNumber }).cards.find(
         (item) => item.repositoryId === repositoryId && item.pullRequestNumber === pullRequestNumber,
       );
@@ -8796,18 +8807,24 @@ export class RepositoryWork extends RepositoryLifecycle {
       )
         return "conflict";
       let current: { headSha: string; submittedAt: string } | undefined;
+      let replayOnly = false;
       if (card?.kind === "COMPLETED" && card.lane === "Completed") current = card;
       else {
         // A same-head rereview can suppress a still-current completion.
         const latest = this.latestReviewObservation(repositoryId, pullRequestNumber);
         if (latest) {
-          if (
-            latest.status !== "RESOLVED" ||
-            latest.head_sha.toLowerCase() !== headSha.toLowerCase() ||
-            !latest.submitted_at
-          )
-            return "conflict";
-          current = { headSha: latest.head_sha, submittedAt: latest.submitted_at };
+          if (latest.head_sha.toLowerCase() !== headSha.toLowerCase()) return "conflict";
+          if (latest.status === "RESOLVED" && latest.submitted_at) {
+            current = { headSha: latest.head_sha, submittedAt: latest.submitted_at };
+          } else if (
+            latest.status === "STALE" &&
+            !["closed", "merged", "merged_with_fix"].includes(latest.stale_reason ?? "") &&
+            Date.parse(latest.observed_at) <= Date.parse(submittedAt)
+          ) {
+            // An older nonterminal observation cannot invalidate a later Local completion.
+            // It is not evidence for a new dismissal: only an exact receipt counts.
+            replayOnly = true;
+          } else return "conflict";
         }
       }
       const request = this.database.sqlite
@@ -8824,6 +8841,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         )
         .get(repositoryId, pullRequestNumber, headSha, submittedAt, dismissalEpoch);
       if (dismissed) return "already_dismissed";
+      if (replayOnly) return "conflict";
       if (current === undefined) {
         const priorDismissal = this.database.sqlite
           .query<{ found: number }, [string, number, string]>(

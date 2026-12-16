@@ -4111,7 +4111,61 @@ for (const hideBeforeMerge of [false, true]) {
   });
 }
 
-test("#329 an exact hidden Local completion replays despite a prior stale observation", () => {
+test.each([
+  false,
+  true,
+])("#329 a retained request cannot authorize a stale completion over a manual queue, replay=%s", (replay) => {
+  const { database, repositories } = fixture(false);
+  try {
+    const number = 356;
+    const first = head("9");
+    const next = head("8");
+    const epoch = "2026-08-22T00:00:00.000Z";
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: number,
+      headSha: first,
+      source: "poll",
+      requestAuthority: "assignment",
+      requestedAt: epoch,
+      requestEpoch: epoch,
+    });
+    const submittedAt = new Date().toISOString();
+    repositories.recordCompletedReviewSnapshot({
+      repositoryId: repository.id,
+      pullRequestNumber: number,
+      headSha: first,
+      status: "RESOLVED",
+      reviewState: "APPROVED",
+      submittedAt,
+    });
+    database.sqlite.query("UPDATE repositories SET enabled=0 WHERE id=?").run(repository.id);
+    const current = () => cards(repositories).find((card) => card.pullRequestNumber === number);
+    expect(current()).toMatchObject({ kind: "COMPLETED", headSha: first, submittedAt, dismissalEpoch: epoch });
+    const hide = () => repositories.dismissCompletedCard(repository.id, number, first, submittedAt, epoch);
+    if (replay) expect(hide()).toBe("dismissed");
+    database.sqlite.query("UPDATE repositories SET enabled=1 WHERE id=?").run(repository.id);
+    const ci = recordCurrentCiSnapshot(repositories, repository.id, number, next, "PASSED");
+    const job = repositories.enqueueReviewForPassedHead(repository.id, number, next, identity, ci, true, 0, "manual");
+    expect(job).toMatchObject({ state: "QUEUED", headSha: next });
+    expect(current()).toMatchObject({ headSha: first });
+    expect(current()?.jobId).toBeUndefined();
+    const history = () => database.sqlite.query("SELECT * FROM completed_review_card_dismissals").all();
+    const before = history();
+    expect(hide()).toBe("conflict");
+    expect(history()).toEqual(before);
+    expect(repositories.getActiveReviewJobForHead(repository.id, number, next)?.id).toBe(job!.id);
+  } finally {
+    database.close();
+  }
+});
+
+test.each([
+  "new_request",
+  "not_resolved",
+  "stale_head",
+  "dismissed",
+])("#329 an exact hidden Local completion replays despite a prior stale observation: %s", (staleReason) => {
   const { database, repositories } = fixture(false);
   try {
     const number = 355;
@@ -4121,7 +4175,8 @@ test("#329 an exact hidden Local completion replays despite a prior stale observ
       pullRequestNumber: number,
       headSha: sha,
       status: "STALE",
-      staleReason: "new_request",
+      staleReason,
+      observedAt: new Date(Date.now() - 1000).toISOString(),
     });
     const publication = materialize(
       repositories,
@@ -4139,6 +4194,27 @@ test("#329 an exact hidden Local completion replays despite a prior stale observ
     expect(current()).toBeUndefined();
     expect(hide()).toBe("already_dismissed");
     expect(current()).toBeUndefined();
+    const ci = recordCurrentCiSnapshot(repositories, repository.id, number, sha, "PASSED");
+    const job = repositories.enqueueReviewForPassedHead(repository.id, number, sha, identity, ci, true, 0, "manual");
+    if (!job) throw new Error("expected same-head manual admission");
+    expect(repositories.claimNextReviewJob()?.id).toBe(job.id);
+    const history = () => database.sqlite.query("SELECT * FROM completed_review_card_dismissals").all();
+    const before = history();
+    expect(current()).toMatchObject({ kind: "RUNNING", jobId: job.id });
+    expect(hide()).toBe("already_dismissed");
+    const otherTime = new Date(Date.parse(local.submittedAt) + 1000).toISOString();
+    expect(repositories.dismissCompletedCard(repository.id, number, sha, otherTime, otherTime)).toBe("conflict");
+    repositories.recordCompletedReviewSnapshot({
+      repositoryId: repository.id,
+      pullRequestNumber: number,
+      headSha: sha,
+      status: "STALE",
+      staleReason: "new_request",
+      observedAt: otherTime,
+    });
+    expect(hide()).toBe("conflict");
+    expect(history()).toEqual(before);
+    expect(current()).toMatchObject({ kind: "RUNNING", jobId: job.id });
   } finally {
     database.close();
   }
