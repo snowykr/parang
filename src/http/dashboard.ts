@@ -10,6 +10,14 @@ import type { ReviewIngressOutcome } from "../ingress/dispatch.js";
 import { GitHubPullRequestNotAccessibleError, GitHubReviewTargetError } from "../ingress/github.js";
 import { errorLocation, StructuredLogger } from "../observability/logger.js";
 import {
+  DashboardHistoryError,
+  type DashboardHistoryPage,
+  type DashboardHistoryPoll,
+  type DashboardHistoryPollRow,
+  type DashboardHistoryRequest,
+  parseDashboardHistoryParams,
+} from "../storage/dashboard-history.js";
+import {
   type DashboardCard,
   type DashboardReviewActivity,
   type DashboardReviewExecution,
@@ -35,6 +43,7 @@ import {
   projectComputeEnvironment,
   projectComputeEnvironmentList,
 } from "./dashboard-environments.js";
+import { dashboardFiltersScript } from "./dashboard-filters.js";
 import { dashboardOverviewScript } from "./dashboard-overview.js";
 import { dashboardPrimitivesScript } from "./dashboard-primitives.js";
 import { dashboardReviewsScript } from "./dashboard-reviews.js";
@@ -150,7 +159,10 @@ export interface DashboardRepositories {
 }
 
 export interface DashboardSessions {
-  readonly list: () => Promise<readonly DashboardReviewExecution[]> | readonly DashboardReviewExecution[];
+  /** Reviews history: a fresh page, an adjacent page, or a poll of a displayed page. Throws `DashboardHistoryError`. */
+  readonly history: (
+    request: DashboardHistoryRequest,
+  ) => Promise<DashboardHistoryPage | DashboardHistoryPoll> | DashboardHistoryPage | DashboardHistoryPoll;
 }
 
 /**
@@ -549,6 +561,61 @@ function projectDashboardExecution(session: DashboardReviewExecution): Dashboard
   };
 }
 
+function projectDashboardHistoryPollRow(row: DashboardHistoryPollRow): DashboardHistoryPollRow {
+  return row.status === "missing"
+    ? { status: "missing", jobId: row.jobId, attempt: row.attempt }
+    : { status: row.status, execution: projectDashboardExecution(row.execution) };
+}
+
+/** Explicit allowlist of a history page or poll; every execution passes `projectDashboardExecution`. */
+function projectDashboardHistory(
+  history: DashboardHistoryPage | DashboardHistoryPoll,
+): DashboardHistoryPage | DashboardHistoryPoll {
+  if (history.kind === "poll")
+    return {
+      kind: "poll",
+      pageToken: history.pageToken,
+      rows: history.rows.map(projectDashboardHistoryPollRow),
+      newResults: history.newResults,
+      observedAt: history.observedAt,
+    };
+  const { query, range, choices } = history;
+  return {
+    kind: "page",
+    pageToken: history.pageToken,
+    query: {
+      period: query.period,
+      pageSize: query.pageSize,
+      order: query.order,
+      repositoryIds: [...query.repositoryIds],
+      states: [...query.states],
+      environmentIds: [...query.environmentIds],
+      unknownEnvironment: query.unknownEnvironment,
+    },
+    range: { period: range.period, cutoff: range.cutoff, anchor: range.anchor },
+    total: history.total,
+    offset: history.offset,
+    rows: history.rows.map(projectDashboardExecution),
+    hasPrevious: history.hasPrevious,
+    hasNext: history.hasNext,
+    choices: {
+      repositories: choices.repositories.map((choice) => ({
+        repositoryId: choice.repositoryId,
+        ...(choice.repositoryLabel === undefined ? {} : { repositoryLabel: choice.repositoryLabel }),
+        count: choice.count,
+      })),
+      environments: choices.environments.map((choice) => ({
+        ...(choice.environmentId === undefined ? {} : { environmentId: choice.environmentId }),
+        ...(choice.environmentLabel === undefined ? {} : { environmentLabel: choice.environmentLabel }),
+        count: choice.count,
+      })),
+      states: choices.states.map((choice) => ({ state: choice.state, count: choice.count })),
+      truncated: choices.truncated,
+    },
+    observedAt: history.observedAt,
+  };
+}
+
 function renderDashboard(): string {
   return `<!doctype html>
 <html lang="en" data-theme="parang-dark" data-mode="system">
@@ -577,12 +644,8 @@ function renderDashboard(): string {
 <div class="metric"><div class="metric-label">Inactive</div><div class="metric-value num" id="metric-inactive">—</div></div>
 </div>
 <div class="notice" id="update-hold" role="status" hidden><span class="notice-icon" aria-hidden="true">!</span><p></p></div>
-<div class="section-head"><div><h2>Pull requests</h2><div class="section-meta" id="environment-summary" role="status">Review capacity loading…</div></div><a class="btn" id="manage-workers" href="#repositories/review-compute-environments">Manage workers</a></div>
-<div class="board-status"><p class="inline-message" id="message" role="status" aria-live="polite">Loading dashboard…</p><div class="board-controls">
-<div class="field-group"><span class="field-label" id="board-repository-label">Repository</span><div id="board-repository-filter"></div></div>
-<div class="field-group"><span class="field-label" id="board-sort-label">Sort</span><div id="board-sort"></div></div>
-<div class="field-group"><span class="field-label" id="board-show-label">Show</span><div id="board-show"></div></div>
-</div></div>
+<div class="section-head"><div><h2>Pull requests</h2><div class="section-meta" id="environment-summary" role="status">Review capacity loading…</div></div><div class="section-actions" id="board-actions"><a class="btn" id="manage-workers" href="#repositories/review-compute-environments">Manage workers</a></div></div>
+<p class="inline-message" id="message" role="status" aria-live="polite">Loading dashboard…</p>
 <div id="board" class="board"></div>
 </section>
 <section class="tab-panel" id="panel-reviews" data-panel="reviews" role="tabpanel" aria-labelledby="tab-reviews">
@@ -595,16 +658,8 @@ function renderDashboard(): string {
 </div>
 <p class="inline-message" id="review-message" role="status" aria-live="polite"></p>
 </form>
-<div class="section-head"><h2>Review executions</h2><button class="icon-btn" id="refresh-sessions" type="button" aria-label="Refresh review executions" title="Refresh review executions"></button></div>
-<p class="scope-note">Latest 200 execution attempts · Local time</p>
-<div class="history-toolbar" id="sessions-filters">
-<div class="field-group"><span>Repository</span><div id="sessions-repository-filter"></div></div>
-<div class="field-group"><span>State</span><div id="sessions-state-filter"></div></div>
-<div class="field-group"><span>Environment</span><div id="sessions-environment-filter"></div></div>
-<div class="field-group"><span>Sort</span><div id="sessions-sort"></div></div>
-<span class="scope-note" id="sessions-count"></span>
-<button class="btn btn-ghost btn-compact clear" id="sessions-clear" type="button" hidden>Clear filters</button>
-</div>
+<div class="section-head"><h2>Review executions</h2><div class="section-actions" id="sessions-actions"><button class="icon-btn" id="refresh-sessions" type="button" aria-label="Refresh review executions" title="Refresh review executions"></button></div></div>
+<p class="scope-note" id="sessions-scope">Last 7 days · Local time</p>
 <p class="inline-message" id="sessions-message" role="status" aria-live="polite"></p>
 <div id="sessions" class="history"></div>
 </section>
@@ -651,6 +706,7 @@ ${dashboardAppearanceMarkup}
 </div></dialog>
 <script>${dashboardClientCore}
 ${dashboardPrimitivesScript}
+${dashboardFiltersScript}
 ${dashboardOverviewScript}
 ${dashboardShellScript}
 ${dashboardSettingsScript}
@@ -904,10 +960,16 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
       return apiMethodNotAllowed("POST");
     if (path === "/dashboard/api/repositories/use-webhook" && request.method !== "POST")
       return apiMethodNotAllowed("POST");
-    if (path === "/dashboard/api/sessions" && request.method === "GET") {
+    if (path === "/dashboard/api/sessions") {
+      if (request.method !== "GET") return apiMethodNotAllowed("GET");
       if (options.controls.sessions === undefined) return json({ error: "session_adapter_unavailable" }, 503);
-      const sessions = await options.controls.sessions.list();
-      return json(sessions.map(projectDashboardExecution));
+      try {
+        const history = await options.controls.sessions.history(parseDashboardHistoryParams(url.searchParams));
+        return json(projectDashboardHistory(history));
+      } catch (error) {
+        if (!(error instanceof DashboardHistoryError)) throw error;
+        return json({ error: error.message, code: error.code }, error.code === "invalid_request" ? 400 : 409);
+      }
     }
     if (path === "/dashboard/api/dismiss" && request.method !== "POST") return apiMethodNotAllowed("POST");
     if (path === "/dashboard/api/dismiss-completed" && request.method !== "POST") return apiMethodNotAllowed("POST");
