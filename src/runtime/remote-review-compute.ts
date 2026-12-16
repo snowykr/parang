@@ -9,7 +9,7 @@ import {
   type RetainedRepositoryEvidence,
   retainRepositoryEvidence,
 } from "./repository-object-cache.js";
-import type { ReviewAgentResult } from "./review-agent-protocol.js";
+import type { ReviewAgentResult, ReviewResultRejection } from "./review-agent-protocol.js";
 import { isReviewObjectDrainUnresolved, reviewObjectGitCommand } from "./review-object-transfer.js";
 
 export type { ControllerSourcePreparationStage } from "./repository-object-cache.js";
@@ -57,7 +57,12 @@ export interface RemoteReviewDelivery {
 export type RemoteReviewNegativeOutcome =
   | { readonly kind: "checkout_policy_blocked"; readonly checkoutPolicyBlock: CheckoutPolicyBlock }
   | { readonly kind: "pr_checkout_rejected"; readonly reason: string }
-  | { readonly kind: "analysis_process_failed"; readonly reason: string }
+  | {
+      readonly kind: "analysis_process_failed";
+      readonly reason: string;
+      /** Present only for a closed worker-side result rejection; `reason` is then derived from it. */
+      readonly resultRejection?: ReviewResultRejection;
+    }
   | { readonly kind: "controller_rejected_analysis"; readonly reason: string }
   | { readonly kind: "environment_fault"; readonly reason: string };
 

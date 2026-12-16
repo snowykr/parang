@@ -2332,11 +2332,17 @@ async function createProductionRoleRuntime(
       // (fixed text and digests) is kept, as for a failed review.
       const deferredAnalysis = (error: unknown): import("../workers/scheduler.js").ReviewExecution => {
         const message = error instanceof Error ? error.message : String(error);
+        const resultRejection =
+          error instanceof RemoteReviewOutcomeError && error.outcome.kind === "analysis_process_failed"
+            ? error.outcome.resultRejection
+            : undefined;
+        const failure = { error: message, ...(resultRejection && { resultRejection }) };
         new StructuredLogger().warn("review analysis failed; the review runs again", {
           jobId: job.id,
-          error: message,
+          attemptId: job.claimToken,
+          ...failure,
         });
-        const detail = { phase: "controller", code: "review_analysis_failed", error: message, preset } as const;
+        const detail = { phase: "controller", code: "review_analysis_failed", ...failure, preset } as const;
         return {
           detail,
           completion: executionCompletion(job, "runtime_failure", detail.code, detail, "defer", "controller"),

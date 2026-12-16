@@ -46,6 +46,7 @@ import {
   DIRECT_HOST_PREPARATIONS,
   DIRECT_PREPARATION_DRAIN_MARGIN_MS,
   expiredWithoutAnalysisResult,
+  parseReviewResultRejection,
   REVIEW_AGENT_MAX_ANALYSIS_BYTES,
   REVIEW_AGENT_MAX_AUTHORIZATION_MS,
   REVIEW_AGENT_MAX_PREPARATION_MS,
@@ -56,6 +57,7 @@ import {
   type ReviewExecutionClock,
   reviewAgentResultDigest,
   reviewAttemptDescriptorDigest,
+  reviewResultRejectionReason,
 } from "./review-agent-protocol.js";
 import type { ReviewSourceFailure } from "./review-source-identity.js";
 
@@ -2279,9 +2281,14 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       }
     } else if (result.category === "pr_checkout_rejected")
       outcome = { kind: result.category, reason: "Remote pull request checkout was rejected" };
-    else if (result.category === "analysis_process_failed")
-      outcome = { kind: result.category, reason: "Remote analysis process failed" };
-    else if (result.category === "environment_fault")
+    else if (result.category === "analysis_process_failed") {
+      // The shared parser already refused malformed or miscategorized tokens, and the
+      // canonical result digest binds the token to this exact attempt's receipt.
+      const resultRejection = parseReviewResultRejection(result.diagnostic);
+      outcome = resultRejection
+        ? { kind: result.category, reason: reviewResultRejectionReason(resultRejection), resultRejection }
+        : { kind: result.category, reason: "Remote analysis process failed" };
+    } else if (result.category === "environment_fault")
       outcome = { kind: result.category, reason: "Remote executor reported an environment fault" };
     else return;
     if (

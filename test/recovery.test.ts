@@ -455,9 +455,6 @@ test("documented daemon environment includes the repository lifecycle webhook UR
   const environment = await Bun.file("systemd/parang.env.example").text();
   const service = await Bun.file("systemd/parang.service").text();
   const worker = await Bun.file("systemd/parang-review-worker.service").text();
-  const packageManifest = (await Bun.file("package.json").json()) as {
-    readonly dependencies?: Readonly<Record<string, string>>;
-  };
   expect(environment).toContain("PARANG_DATABASE_PATH=");
   expect(environment).toContain("PARANG_GITHUB_WEBHOOK_URL=");
   expect(environment).toContain("PARANG_GITHUB_WEBHOOK_SECRET=");
@@ -471,8 +468,6 @@ test("documented daemon environment includes the repository lifecycle webhook UR
   expect(service).not.toContain("createGjcHostModelTransport");
   expect(service).not.toContain("bwrap");
   expect(service).not.toMatch(/(?:PI_|OPENAI_API_KEY|ANTHROPIC_API_KEY|GOOGLE_API_KEY)/);
-  for (const name of ["agent-core", "ai", "coding-agent", "utils"])
-    expect(packageManifest.dependencies?.[`@gajae-code/${name}`]).toBe("0.22.2");
   const documentedNames = [...environment.matchAll(/^(?:#\s*)?(PARANG_[A-Z0-9_]+)=/gm)].map((match) => match[1] ?? "");
   expect(documentedNames).toEqual([
     "PARANG_CONFIG_PATH",

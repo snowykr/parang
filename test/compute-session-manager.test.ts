@@ -4,7 +4,7 @@ import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { sha256Hex } from "../src/contracts/canonical.js";
+import { canonicalizeJson, sha256Hex } from "../src/contracts/canonical.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import {
   nativeAnalysisDigest,
@@ -10255,5 +10255,158 @@ test("admitted no-result closure requires exact durable original drain and fence
     journal.close();
     f.abort.abort();
     await f.completion.catch(() => {});
+  }
+});
+
+// #380: the controller keeps the negative outcome and retry policy, but names a worker-side
+// result rejection from the closed v1 token instead of reporting a process failure.
+function rejectedResult(
+  diagnostic: string,
+  category: "analysis_process_failed" | "environment_fault" | "pr_checkout_rejected" = "analysis_process_failed",
+) {
+  return { category, analysis: null, diagnostic, sourceDigest: null, synthesisDigest: null };
+}
+for (const [diagnostic, reason] of [
+  ["result_rejected:v1:commit_binding:baseSha", "Review result rejected: commit binding (baseSha)"],
+  ["result_rejected:v1:commit_binding:headSha", "Review result rejected: commit binding (headSha)"],
+  ["result_rejected:v1:invalid_result", "Review result rejected: invalid result"],
+  ["Review execution analysis_process_failed", "Remote analysis process failed"],
+  [`private /home/review/.ssh/id_ed25519 baseSha ${"d".repeat(40)}`, "Remote analysis process failed"],
+] as const) {
+  test(`analysis_process_failed records exact bounded controller diagnostic: ${diagnostic.slice(0, 48)}`, async () => {
+    const f = await runningAttempt();
+    try {
+      const negative = rejectedResult(diagnostic);
+      const resultDigest = reviewAgentResultDigest(negative);
+      f.emit(negative);
+      const outcome = await f.completion;
+      expect(outcome.kind).toBe("analysis_process_failed");
+      if (outcome.kind !== "analysis_process_failed") throw new Error("Expected negative outcome");
+      expect(outcome.reason).toBe(reason);
+      const receipt = f.registry.negatives.get("attempt");
+      expect(receipt).toMatchObject({
+        claimToken: "attempt",
+        agentId: "agent",
+        agentIncarnation: "incarnation",
+        descriptorDigest: f.registry.reservations[0]!.descriptorDigest!,
+        resultDigest,
+        outcome: { kind: "analysis_process_failed", reason },
+      });
+      // Only controller-authored, closed text: never a path, returned value or executor free text.
+      const stored = JSON.stringify(receipt!.outcome);
+      for (const leaked of ["private", "/home", ".ssh", "d".repeat(40)]) expect(stored).not.toContain(leaked);
+      expect(Buffer.byteLength(reason)).toBeLessThanOrEqual(128);
+      expect(f.registry.accepted.size).toBe(0);
+      await until(() =>
+        f.transports[0]!.messages.some((frame) => frame.type === "result_ack" && frame.resultDigest === resultDigest),
+      );
+      // A rejected result is not an environment fault: the environment is not quarantined.
+      expect(f.registry.observations.at(-1)?.status).not.toBe("blocked");
+      // Exact duplicate delivery ACKs again without rewriting the first receipt.
+      f.emit(negative);
+      await until(
+        () =>
+          f.transports[0]!.messages.filter(
+            (frame) => frame.type === "result_ack" && frame.resultDigest === resultDigest,
+          ).length === 2,
+      );
+      expect(f.registry.negatives.get("attempt")).toEqual(receipt);
+      // A different token for the same attempt is a conflicting result, never a replacement.
+      const swapped = rejectedResult(
+        diagnostic === "result_rejected:v1:commit_binding:headSha"
+          ? "result_rejected:v1:commit_binding:baseSha"
+          : "result_rejected:v1:commit_binding:headSha",
+      );
+      f.emit(swapped);
+      await Bun.sleep(20);
+      expect(
+        f.transports[0]!.messages.some(
+          (frame) => frame.type === "result_ack" && frame.resultDigest === reviewAgentResultDigest(swapped),
+        ),
+      ).toBeFalse();
+      expect(f.registry.negatives.get("attempt")).toEqual(receipt);
+    } finally {
+      f.abort.abort();
+      await f.manager.stop();
+    }
+  });
+}
+
+function rawResultFrame(result: ReturnType<typeof rejectedResult>, descriptorDigest: string): Buffer {
+  const message = {
+    version: 1,
+    type: "result",
+    attemptId: "attempt",
+    descriptorDigest,
+    agentIncarnation: "incarnation",
+    result,
+    resultDigest: sha256Hex(canonicalizeJson(result)),
+  };
+  const body = Buffer.from(canonicalizeJson(message));
+  const header = Buffer.alloc(4);
+  header.writeUInt32BE(body.length);
+  return Buffer.concat([header, body]);
+}
+for (const [label, result] of [
+  ["unknown field", rejectedResult("result_rejected:v1:commit_binding:schemaVersion")],
+  ["model path", rejectedResult("result_rejected:v1:commit_binding:findings[0].title")],
+  ["returned value", rejectedResult(`result_rejected:v1:commit_binding:baseSha:${"d".repeat(40)}`)],
+  ["trailing data", rejectedResult("result_rejected:v1:invalid_result:missing_field")],
+  ["unknown version", rejectedResult("result_rejected:v2:commit_binding:baseSha")],
+  ["unknown rule", rejectedResult("result_rejected:v1:not_json")],
+  ["other category", rejectedResult("result_rejected:v1:commit_binding:baseSha", "environment_fault")],
+  ["checkout category", rejectedResult("result_rejected:v1:invalid_result", "pr_checkout_rejected")],
+] as const) {
+  test(`malformed result rejection metadata is never recorded or acknowledged: ${label}`, async () => {
+    const f = await runningAttempt();
+    try {
+      // A protocol failure may lose the attachment, but never settles a recorded negative result.
+      let resolvedKind: string | undefined;
+      void f.completion.then(
+        (outcome) => (resolvedKind = outcome.kind),
+        () => {},
+      );
+      const transport = f.transports[0]! as unknown as { controller: ReadableStreamDefaultController<Uint8Array> };
+      transport.controller.enqueue(rawResultFrame(result, f.registry.reservations[0]!.descriptorDigest!));
+      await Bun.sleep(50);
+      expect(resolvedKind).not.toBe("analysis_process_failed");
+      expect(f.registry.negatives.size).toBe(0);
+      expect(f.registry.accepted.size).toBe(0);
+      expect(f.transports.flatMap((item) => item.messages).some((frame) => frame.type === "result_ack")).toBeFalse();
+      expect(f.registry.reservations[0]!.state).not.toBe("RELEASED");
+      expect(JSON.stringify(f.registry.observations)).not.toContain("result_rejected");
+    } finally {
+      f.abort.abort();
+      await f.completion.catch(() => {});
+      await f.manager.stop();
+    }
+  });
+}
+
+test("a valid rejection token for another attempt identity is never mapped to the live attempt", async () => {
+  const f = await runningAttempt();
+  try {
+    const negative = rejectedResult("result_rejected:v1:commit_binding:baseSha");
+    f.transports[0]!.emit({
+      version: 1,
+      type: "result",
+      attemptId: "attempt",
+      descriptorDigest: "f".repeat(64),
+      agentIncarnation: "incarnation",
+      result: negative,
+      resultDigest: reviewAgentResultDigest(negative),
+    });
+    await Bun.sleep(20);
+    expect(f.registry.negatives.size).toBe(0);
+    expect(f.transports[0]!.messages.some((frame) => frame.type === "result_ack")).toBeFalse();
+    f.emit(negative);
+    const outcome = await f.completion;
+    expect(outcome).toMatchObject({
+      kind: "analysis_process_failed",
+      reason: "Review result rejected: commit binding (baseSha)",
+    });
+  } finally {
+    f.abort.abort();
+    await f.manager.stop();
   }
 });
