@@ -29,6 +29,96 @@ export interface DashboardApp {
   cancelFilter(): Promise<void>;
   /** Dispatches the native Escape `cancel` event on the open filter dialog. */
   escapeFilter(): Promise<void>;
+  /**
+   * Holds every later request to `path` (query string ignored) until the test answers it,
+   * so POST and status GET latency can be delayed independently. Held requests are logged
+   * in `requests` when they are sent, not when they are answered.
+   */
+  hold(path: string): HeldRequests;
+}
+
+export interface HeldRequests {
+  /** Parsed JSON bodies (or null) of every intercepted request, in send order. */
+  readonly bodies: unknown[];
+  /** Intercepted requests still waiting for an answer. */
+  readonly pending: number;
+  /** Answers the oldest held request with `response`, or forwards it to the preview handler as it is now; then settles. */
+  release(response?: Response): Promise<void>;
+  /** Rejects the oldest held request like a dropped connection whose outcome is unknown; then settles. */
+  drop(): Promise<void>;
+  /** Stops intercepting; held requests stay held, later ones reach the preview handler. */
+  stop(): void;
+}
+
+/**
+ * Virtual clock for the client script's own timers. Zero-delay timeouts keep running on the
+ * real event loop (dialog focus, focus-out bookkeeping, `settle`); every positive timeout and
+ * every interval (status/sessions/environments polling) fires only from `tick`.
+ */
+export interface FakeClock {
+  /** Virtual milliseconds elapsed since the clock was created. */
+  readonly now: number;
+  /** Positive timeouts and intervals still scheduled. */
+  readonly pending: number;
+  /** Advances virtual time by `ms`, firing due timers in order and flushing the event loop after each. */
+  tick(ms: number): Promise<void>;
+  setTimeout(callback: (...args: unknown[]) => void, ms?: number, ...args: unknown[]): unknown;
+  clearTimeout(id: unknown): void;
+  setInterval(callback: (...args: unknown[]) => void, ms?: number, ...args: unknown[]): unknown;
+  clearInterval(id: unknown): void;
+}
+
+export function createFakeClock(): FakeClock {
+  // Fake handles are fresh objects, so they never collide with real zero-delay timer handles.
+  const timers = new Map<object, { due: number; every: number | null; run: () => void }>();
+  let now = 0;
+  const flush = async () => {
+    for (let index = 0; index < 6; index++) await new Promise((resolve) => setTimeout(resolve, 0));
+  };
+  const schedule = (callback: (...args: unknown[]) => void, ms: number, args: unknown[], every: boolean) => {
+    const id = {};
+    const delay = Math.max(1, Number.isFinite(ms) ? ms : 0);
+    timers.set(id, { due: now + delay, every: every ? delay : null, run: () => callback(...args) });
+    return id;
+  };
+  const clear = (id: unknown) => {
+    if (typeof id === "object" && id !== null && timers.delete(id)) return;
+    clearTimeout(id as ReturnType<typeof setTimeout>);
+  };
+  return {
+    get now() {
+      return now;
+    },
+    get pending() {
+      return timers.size;
+    },
+    async tick(ms) {
+      const target = now + ms;
+      for (;;) {
+        let id: object | null = null;
+        for (const [candidate, timer] of timers)
+          if (timer.due <= target && (id === null || timer.due < timers.get(id)!.due)) id = candidate;
+        if (id === null) break;
+        const timer = timers.get(id)!;
+        now = timer.due;
+        if (timer.every === null) timers.delete(id);
+        else timer.due = now + timer.every;
+        timer.run();
+        await flush();
+      }
+      now = target;
+      await flush();
+    },
+    setTimeout(callback, ms = 0, ...args) {
+      if (!(ms > 0)) return setTimeout(() => callback(...args), 0);
+      return schedule(callback, ms, args, false);
+    },
+    clearTimeout: clear,
+    setInterval(callback, ms = 0, ...args) {
+      return schedule(callback, ms, args, true);
+    },
+    clearInterval: clear,
+  };
 }
 
 export interface DashboardClient {
@@ -94,6 +184,8 @@ export async function createDashboardApp(
     request: (name: string, options: { mode: "exclusive" }, callback: () => unknown) => Promise<unknown>;
   } | null = { request: async (_name, _options, callback) => callback() },
   initialHook?: DashboardApp["hooks"][number],
+  /** Drives the client's timers and polling; without it intervals never fire and timeouts are real. */
+  clock?: FakeClock,
 ): Promise<DashboardApp> {
   const response = await preview.handler(
     new Request("http://localhost/dashboard", { headers: { authorization: preview.auth } }),
@@ -208,14 +300,17 @@ export async function createDashboardApp(
 
   const requests: string[] = [];
   const hooks: DashboardApp["hooks"] = initialHook ? [initialHook] : [];
+  const toPreview = (path: string, init: RequestInit) => {
+    const headers = new Headers(init.headers);
+    headers.set("authorization", preview.auth);
+    return new Request(new URL(path, "http://localhost/dashboard"), { ...init, headers });
+  };
   const fetchStub = async (path: string, init: RequestInit = {}) => {
     for (const hook of hooks) {
       const response = hook(path, init);
       if (response !== undefined) return response;
     }
-    const headers = new Headers(init.headers);
-    headers.set("authorization", preview.auth);
-    const request = new Request(new URL(path, "http://localhost/dashboard"), { ...init, headers });
+    const request = toPreview(path, init);
     requests.push(`${request.method} ${new URL(request.url).pathname}`);
     return preview.handler(request);
   };
@@ -243,6 +338,8 @@ export async function createDashboardApp(
     "CustomEvent",
     "getComputedStyle",
     "requestAnimationFrame",
+    "setTimeout",
+    "clearTimeout",
     `${script}
 return {refresh,drawCards,renderExecutionHistory,refreshSessions,refreshRepositories,refreshEnvironments,renderExecutionTable,executionHistory,sortedCards,renderCardBoard,state,selectTab,pollSessions};`,
   );
@@ -290,8 +387,8 @@ return {refresh,drawCards,renderExecutionHistory,refreshSessions,refreshReposito
     history,
     storageOverride ?? localStorage,
     window.matchMedia,
-    () => 0,
-    () => {},
+    clock ? clock.setInterval : () => 0,
+    clock ? clock.clearInterval : () => {},
     ObserverStub,
     ObserverStub,
     window.HTMLDialogElement ?? window.HTMLElement,
@@ -301,6 +398,8 @@ return {refresh,drawCards,renderExecutionHistory,refreshSessions,refreshReposito
     window.CustomEvent,
     window.getComputedStyle,
     (callback: FrameRequestCallback) => setTimeout(() => callback(performance.now()), 0),
+    clock ? clock.setTimeout : setTimeout,
+    clock ? clock.clearTimeout : clearTimeout,
   ) as DashboardClient;
 
   const settle = async () => {
@@ -387,6 +486,61 @@ return {refresh,drawCards,renderExecutionHistory,refreshSessions,refreshReposito
     async escapeFilter() {
       openFilter().dispatchEvent(new window.Event("cancel", { cancelable: true }));
       await settle();
+    },
+    hold(path) {
+      const bodies: unknown[] = [];
+      const held: Array<{
+        path: string;
+        init: RequestInit;
+        resolve: (response: Response) => void;
+        reject: (error: Error) => void;
+      }> = [];
+      let active = true;
+      const hook: DashboardApp["hooks"][number] = (requested, init) => {
+        if (!active || new URL(requested, "http://localhost/dashboard").pathname !== path) return undefined;
+        const request = toPreview(requested, init);
+        requests.push(`${request.method} ${path}`);
+        bodies.push(typeof init.body === "string" ? JSON.parse(init.body) : null);
+        return new Promise<Response>((resolve, reject) => {
+          if (init.signal?.aborted) {
+            reject(init.signal.reason);
+            return;
+          }
+          const entry = { path: requested, init, resolve, reject };
+          held.push(entry);
+          // Like a real fetch, an aborted held request rejects and is no longer answerable.
+          init.signal?.addEventListener("abort", () => {
+            const index = held.indexOf(entry);
+            if (index === -1) return;
+            held.splice(index, 1);
+            reject(init.signal?.reason ?? new DOMException("The operation was aborted.", "AbortError"));
+          });
+        });
+      };
+      hooks.unshift(hook);
+      const next = () => {
+        const entry = held.shift();
+        if (!entry) throw new Error(`no held request for ${path}`);
+        return entry;
+      };
+      return {
+        bodies,
+        get pending() {
+          return held.length;
+        },
+        async release(response) {
+          const entry = next();
+          entry.resolve(response ?? (await preview.handler(toPreview(entry.path, entry.init))));
+          await settle();
+        },
+        async drop() {
+          next().reject(new TypeError("Failed to fetch"));
+          await settle();
+        },
+        stop() {
+          active = false;
+        },
+      };
     },
   };
 }

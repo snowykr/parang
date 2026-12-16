@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 120;
+export const SCHEMA_VERSION = 121;
 
 /** `inventory`, `bundle` and `source_ack` remain readable for attempts made before 0.5.5. */
 export const REMOTE_FAILURE_STAGES = [
@@ -4605,6 +4605,34 @@ CREATE TRIGGER remote_attempt_first_failures_no_update BEFORE UPDATE ON remote_a
 BEGIN SELECT RAISE(ABORT, 'first failure is immutable'); END;
 CREATE TRIGGER remote_attempt_first_failures_no_delete BEFORE DELETE ON remote_attempt_first_failures
 BEGIN SELECT RAISE(ABORT, 'first failure is immutable'); END;
+`,
+  },
+  {
+    // Display-only evidence that one exact Local attempt handed its sandboxed
+    // checkout to the GJC runner. Local attempts already running when this
+    // migrates never wrote that checkpoint: they are recorded as explicitly
+    // unknown, never as admitted and never as still preparing.
+    version: 121,
+    sql: `
+CREATE TABLE local_execution_admissions_v1 (
+  claim_token TEXT PRIMARY KEY REFERENCES review_runs(id) ON DELETE RESTRICT,
+  job_id TEXT NOT NULL REFERENCES review_jobs(id) ON DELETE RESTRICT,
+  attempt INTEGER NOT NULL CHECK (attempt > 0),
+  admitted_at TEXT NOT NULL CHECK (julianday(admitted_at) IS NOT NULL)
+);
+CREATE TRIGGER local_execution_admissions_v1_no_update BEFORE UPDATE ON local_execution_admissions_v1
+BEGIN SELECT RAISE(ABORT, 'local execution admission is immutable'); END;
+CREATE TABLE local_execution_admission_unknown_v1 (
+  claim_token TEXT PRIMARY KEY REFERENCES review_runs(id) ON DELETE RESTRICT,
+  job_id TEXT NOT NULL REFERENCES review_jobs(id) ON DELETE RESTRICT,
+  attempt INTEGER NOT NULL CHECK (attempt > 0)
+);
+INSERT INTO local_execution_admission_unknown_v1 (claim_token, job_id, attempt)
+  SELECT id, job_id, attempt FROM review_runs WHERE state = 'RUNNING' AND environment_id = 'local';
+CREATE TRIGGER local_execution_admission_unknown_v1_no_insert BEFORE INSERT ON local_execution_admission_unknown_v1
+BEGIN SELECT RAISE(ABORT, 'unknown local execution admission is migration-only'); END;
+CREATE TRIGGER local_execution_admission_unknown_v1_no_update BEFORE UPDATE ON local_execution_admission_unknown_v1
+BEGIN SELECT RAISE(ABORT, 'unknown local execution admission is immutable'); END;
 `,
   },
 ];

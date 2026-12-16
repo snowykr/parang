@@ -220,7 +220,7 @@ test("first failure is independent of disposition on board cards and execution h
   expect(cards).toHaveLength(2);
   for (const card of cards) expect(card.textContent).toContain("First failure: source_ack · source_response_timeout");
   expect(cards.some((card) => card.textContent?.includes("Ready"))).toBeTrue();
-  expect(cards.some((card) => card.textContent?.includes("FAILED"))).toBeTrue();
+  expect(cards.some((card) => card.textContent?.includes("Failed"))).toBeTrue();
   app.client.drawCards({ ...emptyDashboardStatus, cards: [ready, inactive] });
   for (const card of app.document.querySelectorAll("#board .card"))
     expect(card.textContent).not.toContain("First failure:");

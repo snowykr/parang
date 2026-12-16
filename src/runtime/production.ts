@@ -2651,6 +2651,18 @@ async function createProductionRoleRuntime(
       let remotePolicyEvidenceDrained = true;
       let remoteDelivery: RemoteReviewDelivery | undefined;
       let remoteResult: ReviewAgentResult | undefined;
+      // Display-only Local checkpoint at the GJC runner handoff. It never gates
+      // execution: a lost or refused write only leaves the card Preparing.
+      const recordLocalExecutionAdmission = () => {
+        try {
+          options.repositories.recordLocalExecutionAdmission(job.id, attemptId);
+        } catch (error) {
+          new StructuredLogger().warn("unable to record local review execution admission", {
+            jobId: job.id,
+            error,
+          });
+        }
+      };
       const worktreeName = controllerWorktreeName({
         repository: { owner: repository.owner, name: repository.name },
         pullRequestNumber: job.pullRequestNumber,
@@ -3139,7 +3151,11 @@ async function createProductionRoleRuntime(
             };
             if (!remote && (diagnostics === undefined || options.seams?.runReviewSession !== undefined))
               onLocalProducerStarted();
-            if (!remote && options.seams?.runReviewSession !== undefined) onLocalExecutionStarted();
+            if (!remote && options.seams?.runReviewSession !== undefined) {
+              onLocalExecutionStarted();
+              // The session seam stands in for the sandboxed runner handoff.
+              recordLocalExecutionAdmission();
+            }
             const session = (
               remote
                 ? runRemote()
@@ -3151,6 +3167,7 @@ async function createProductionRoleRuntime(
                     pullRequestUrl,
                     headSha: job.headSha,
                     baseSha: job.baseSha,
+                    onRunnerHandoff: recordLocalExecutionAdmission,
                     ...(diagnostics === undefined
                       ? {}
                       : {

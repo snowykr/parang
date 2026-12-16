@@ -724,7 +724,8 @@ function renderEnvironment(row,hold){
     if(titleLabel.textContent!==live.label){
       titleLabel.textContent=live.label;admission.setAttribute('aria-label','Accept new reviews for '+live.label);
     }
-    const label={ready:'Ready',offline:'Offline',blocked:'Blocked',reconciling:'Reconciling'}[live.status]||live.status;
+    const labels={ready:'Ready',offline:'Offline',blocked:'Blocked',reconciling:'Reconciling'};
+    const label=Object.hasOwn(labels,live.status)?labels[live.status]:'Unknown state';
     const draining=occupied()>0&&(occupied()>live.configuredLanes||!live.enabled);
     const statusText=(live.enabled?label:'Disabled')+(draining?' · draining':'');
     const tone=draining?'warn':!live.enabled?'neutral':live.status==='ready'?'ok':live.status==='blocked'?'danger':'warn';

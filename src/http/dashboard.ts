@@ -648,6 +648,7 @@ function renderDashboard(): string {
 <div class="notice" id="update-hold" role="status" hidden><span class="notice-icon" aria-hidden="true">!</span><p></p></div>
 <div class="section-head"><div><h2>Pull requests</h2><div class="section-meta" id="environment-summary" role="status">Review capacity loading…</div></div><div class="section-actions" id="board-actions"><a class="btn" id="manage-workers" href="#repositories/review-compute-environments">Manage workers</a></div></div>
 <p class="inline-message" id="message" role="status" aria-live="polite">Loading dashboard…</p>
+<p class="sr-only" id="board-action-status" role="status" aria-live="polite"></p>
 <div id="board" class="board"></div>
 </section>
 <section class="tab-panel" id="panel-reviews" data-panel="reviews" role="tabpanel" aria-labelledby="tab-reviews">

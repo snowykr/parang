@@ -2358,6 +2358,38 @@ No new deployment command, operator setting, capacity assumption, SDK deadline o
 cleanup procedure is introduced here. This guidance is not a release, deployment
 or full-verification claim.
 
+## In progress phase display upgrade (schema 121)
+
+Upgrading from 0.5.6 advances schema 120 to 121. Migration 121 adds
+`local_execution_admissions_v1`, one immutable row per Local attempt
+(`claim_token`, `job_id`, `attempt`, `admitted_at`) recorded when that exact live
+attempt hands its sandboxed checkout to the GJC runner. It is display evidence for
+the Overview **Preparing**, **In progress** and **Finalizing** badges (see
+"In progress phases" in `docs/dashboard.md`), not execution, custody, result or
+publication authority. The migration never invents an admission: it records each
+Local attempt already running at that moment in
+`local_execution_admission_unknown_v1` (`claim_token`, `job_id`, `attempt`), an
+immutable migration-only table that marks its admission as unknown. SSH phases reuse the existing reservation `started_at` and
+`accepted_at` evidence and need no new data.
+
+Use the existing [update](#updating) or
+[manual shared-database upgrade](#manual-shared-database-upgrades) procedure: drain
+admitted reviews, stop both roles, keep a consistent backup, start the migrating
+control plane, then the matching worker. The Local admission is written by the
+worker's review runtime, so an older worker never records it. A Local attempt still
+running across the upgrade keeps the generic blue **In progress** badge, neither
+**Preparing** nor an admitted phase, until it has a result or its own review
+publication handoff; a drained upgrade avoids this. Only a review publication of
+the card's exact head and evidence epoch, bound to that card's own claim, shows
+**Finalizing**; a CI-failure notice or an action without that claim does not. A refused or
+failed admission write only logs `unable to record local review execution
+admission` and leaves the card **Preparing**; it never stops, retries or delays the
+review. Do not insert, edit or delete admission rows to change a badge.
+
+There is no schema downgrade: roll back only to a matched runtime and database
+backup, never an older binary on schema 121. No operator setting, concurrency
+default, scheduler, SDK deadline or cleanup procedure changes.
+
 ## Appendix: upgrading a schema-82 deployment by hand
 
 > **Historical 0.1.0 → 0.2.5 procedure only.** The `runtime concurrency` commands

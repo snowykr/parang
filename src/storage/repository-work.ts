@@ -49,6 +49,7 @@ import type {
   CompletedReviewObservation,
   CompletedReviewSnapshot,
   CompletedReviewState,
+  DashboardActivePhase,
   DashboardCancellationTarget,
   DashboardCard,
   DashboardCompletedCard,
@@ -536,6 +537,8 @@ type DashboardCardJobRow = {
   current_policy_digest: string | null;
   live_run: number;
   environment_label: string | null;
+  /** Display-only phase of the current claim's exact attempt; NULL when evidence is unknown. */
+  card_phase: DashboardActivePhase | null;
   cancellation_attempt: number | null;
   max_attempt: number;
   has_running_run: number;
@@ -544,6 +547,8 @@ type DashboardCardJobRow = {
   manual_inactive_card: number;
 };
 type DashboardPublicationRow = {
+  channel: string;
+  owner_claim_token: string | null;
   repository_id: string;
   pull_request_number: number;
   head_sha: string;
@@ -2609,6 +2614,33 @@ export class RepositoryWork extends RepositoryLifecycle {
       WHERE run.id=? AND run.job_id=? AND run.state='RUNNING'
       ON CONFLICT(claim_token) DO NOTHING`)
         .run(claimToken, jobId).changes === 1
+    );
+  }
+
+  /**
+   * Display-only checkpoint: this exact live Local attempt handed its sandboxed
+   * checkout to the GJC runner. It grants no execution, custody or result authority.
+   */
+  recordLocalExecutionAdmission(jobId: string, claimToken: string): boolean {
+    // One guarded INSERT is atomic. A busy writer must not delay runner launch.
+    return (
+      this.database.tryWithoutBusyWait(() => {
+        const inserted = this.database.sqlite
+          .query(`INSERT INTO local_execution_admissions_v1 (claim_token,job_id,attempt,admitted_at)
+        SELECT run.id,run.job_id,run.attempt,? FROM review_runs run
+        JOIN review_jobs j ON j.id=run.job_id AND j.claim_token=run.id AND j.state='RUNNING'
+        WHERE run.id=? AND run.job_id=? AND run.state='RUNNING' AND run.environment_id='local'
+          AND EXISTS (SELECT 1 FROM compute_environment_reservations r
+            WHERE r.claim_token=run.id AND r.job_id=run.job_id AND r.environment_id='local' AND r.state<>'RELEASED')
+        ON CONFLICT(claim_token) DO NOTHING`)
+          .run(now(), claimToken, jobId);
+        if (inserted.changes === 1) return true;
+        return (
+          this.database.sqlite
+            .query("SELECT 1 FROM local_execution_admissions_v1 WHERE claim_token=? AND job_id=?")
+            .get(claimToken, jobId) !== null
+        );
+      }) ?? false
     );
   }
 
@@ -5501,7 +5533,53 @@ export class RepositoryWork extends RepositoryLifecycle {
       repositories.policy_digest AS current_policy_digest,
       repositories.require_passed_ci,
       placement_environment.label AS environment_label,
-      EXISTS (SELECT 1 FROM review_runs AS live_run WHERE live_run.id = jobs.claim_token AND live_run.job_id = jobs.id AND live_run.state = 'RUNNING') AS live_run
+      EXISTS (SELECT 1 FROM review_runs AS live_run WHERE live_run.id = jobs.claim_token AND live_run.job_id = jobs.id AND live_run.state = 'RUNNING') AS live_run,
+      -- Display-only phase of the current claim's exact attempt, strongest evidence first:
+      -- publication handoff/recovery or this attempt's result, then its verified execution
+      -- admission, then its own placement. Unknown legacy evidence stays NULL.
+      -- A publication handoff is only this claim's own review publication of
+      -- this head and epoch; another channel or an unbound owner proves nothing.
+      CASE WHEN jobs.state = 'RUNNING' AND card_run.state = 'RUNNING' AND card_run.id = jobs.claim_token
+        AND card_run.evidence_epoch IS NOT NULL AND card_run.ci_fingerprint IS jobs.ci_fingerprint THEN CASE
+        WHEN card_run.phase IS 'publication_recovery' THEN 'Finalizing'
+        WHEN EXISTS (SELECT 1 FROM action_reservations AS actions
+          JOIN review_publication_intents AS intents ON intents.id = actions.publication_intent_id
+            AND intents.identity_digest = actions.identity_digest
+          WHERE actions.owner_job_id = jobs.id AND actions.owner_job_epoch = jobs.evidence_epoch
+            AND actions.owner_claim_token = card_run.id
+            AND intents.channel = 'review' AND intents.evidence_epoch = jobs.evidence_epoch
+            AND intents.repository_id = jobs.repository_id
+            AND intents.pull_request_number = jobs.pull_request_number
+            AND lower(intents.head_sha) = lower(jobs.head_sha) AND lower(actions.head_sha) = lower(jobs.head_sha)
+            AND actions.state <> 'ABSENT') THEN 'Finalizing'
+        WHEN card_run.environment_id IS NULL THEN NULL
+        WHEN card_run.environment_id = 'local' AND EXISTS (SELECT 1 FROM local_result_handoffs_v1 AS handoff
+          WHERE handoff.claim_token = card_run.id AND handoff.job_id = jobs.id
+            AND handoff.attempt = card_run.attempt AND handoff.state = 'RESULT') THEN 'Finalizing'
+        WHEN card_run.environment_id <> 'local' AND EXISTS (SELECT 1 FROM compute_environment_reservations AS attempt_placement
+          WHERE attempt_placement.claim_token = card_run.id AND attempt_placement.job_id = jobs.id
+            AND attempt_placement.environment_id = card_run.environment_id
+            AND attempt_placement.accepted_at IS NOT NULL) THEN 'Finalizing'
+        WHEN NOT EXISTS (SELECT 1 FROM compute_environment_reservations AS attempt_placement
+          WHERE attempt_placement.claim_token = card_run.id AND attempt_placement.job_id = jobs.id
+            AND attempt_placement.environment_id = card_run.environment_id) THEN NULL
+        -- The Local dispatch fence writes started_at before checkout; only the runner handoff admits.
+        WHEN card_run.environment_id = 'local' THEN CASE WHEN EXISTS (
+          SELECT 1 FROM local_execution_admissions_v1 AS admission
+          WHERE admission.claim_token = card_run.id AND admission.job_id = jobs.id
+            AND admission.attempt = card_run.attempt) THEN 'In progress'
+          -- Already running when the admission checkpoint was introduced: unknown, not preparing.
+          WHEN EXISTS (SELECT 1 FROM local_execution_admission_unknown_v1 AS unknown
+          WHERE unknown.claim_token = card_run.id AND unknown.job_id = jobs.id
+            AND unknown.attempt = card_run.attempt) THEN NULL
+          ELSE 'Preparing' END
+        -- SSH started_at is written only by the authenticated start of this exact attempt.
+        WHEN EXISTS (SELECT 1 FROM compute_environment_reservations AS attempt_placement
+          WHERE attempt_placement.claim_token = card_run.id AND attempt_placement.job_id = jobs.id
+            AND attempt_placement.environment_id = card_run.environment_id
+            AND attempt_placement.started_at IS NOT NULL) THEN 'In progress'
+        ELSE 'Preparing' END
+      ELSE NULL END AS card_phase
       FROM relevant_job_rows
       JOIN review_jobs AS jobs ON jobs.rowid = relevant_job_rows.rowid
       JOIN repositories ON repositories.id = jobs.repository_id
@@ -5662,7 +5740,10 @@ export class RepositoryWork extends RepositoryLifecycle {
       ]),
     );
     const publicationIntents = this.database.sqlite
-      .query<DashboardPublicationRow, []>(`SELECT intents.repository_id, intents.pull_request_number, intents.head_sha,
+      .query<
+        DashboardPublicationRow,
+        []
+      >(`SELECT intents.channel, actions.owner_claim_token, intents.repository_id, intents.pull_request_number, intents.head_sha,
       intents.base_sha, intents.review_config_id, intents.policy_digest, intents.observed_description_digest, intents.projection_digest, intents.description_snapshot_key,
       intents.action_key, CASE
         WHEN actions.state = 'CONFIRMED' THEN 'COMPLETED'
@@ -5879,6 +5960,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       copy: "Review is running.",
       claimEpoch: job.evidence_epoch ?? "",
       ...(job.environment_label === null ? {} : { environmentLabel: job.environment_label }),
+      ...(job.card_phase === null ? {} : { phase: job.card_phase }),
       ...(job.request_epoch === null ? {} : { requestEpoch: job.request_epoch }),
       ...(job.evidence_epoch === null ? {} : { evidenceEpoch: job.evidence_epoch }),
       ...(job.publication_state === null ? {} : { publicationState: job.publication_state }),
@@ -6071,6 +6153,13 @@ export class RepositoryWork extends RepositoryLifecycle {
                 sameHead(candidate.head_sha, publication.head_sha),
             );
       const live = job !== undefined && liveReviewRun(job);
+      // A CI notice can share this lane but is not the current review's result.
+      const reviewPhase =
+        publication.channel === "review" &&
+        job !== undefined &&
+        (!live || job.claim_token === publication.owner_claim_token)
+          ? { phase: "Finalizing" as const }
+          : {};
       const terminal = job !== undefined && (job.state === "FAILED" || job.state === "CANCELLED");
       const identity = {
         repositoryId: publication.repository_id,
@@ -6112,6 +6201,8 @@ export class RepositoryWork extends RepositoryLifecycle {
           ...identity,
           claimEpoch: publication.evidence_epoch,
           ...(job.environment_label === null ? {} : { environmentLabel: job.environment_label }),
+          // A live publication handoff for the current epoch is finalizing, never a verdict.
+          ...reviewPhase,
         };
       if (publication.state === "DEFERRED") {
         const retryNotBefore = publication.retry_not_before ?? job?.retry_not_before;
@@ -6121,6 +6212,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           tag: "PUBLICATION RETRY",
           copy: "Publication retry is deferred.",
           ...(retryNotBefore === null || retryNotBefore === undefined ? {} : { retryNotBefore }),
+          ...reviewPhase,
           ...identity,
         };
       }
@@ -6130,6 +6222,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           lane: "In progress",
           tag: "PUBLICATION RECONCILIATION",
           copy: "Publication requires reconciliation.",
+          ...reviewPhase,
           ...identity,
         };
       }

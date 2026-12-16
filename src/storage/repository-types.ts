@@ -1403,6 +1403,15 @@ export function queuedCiHold(evidence: QueuedCiEvidence): QueuedCiHold | undefin
   return undefined;
 }
 
+/**
+ * Display-only phase of one In progress card, derived from the exact current attempt's
+ * evidence. Preparing: claimed, before verified execution admission. In progress:
+ * execution admitted, no result or publication handoff yet. Finalizing: result obtained
+ * or publication handoff, retry or reconciliation; never a verdict or publication proof.
+ * It grants no execution, cancellation, retry or publication authority.
+ */
+export type DashboardActivePhase = "Preparing" | "In progress" | "Finalizing";
+
 export interface DashboardRunningCard extends DashboardCardBase {
   readonly kind: "RUNNING";
   readonly lane: "In progress";
@@ -1411,6 +1420,8 @@ export interface DashboardRunningCard extends DashboardCardBase {
   readonly claimEpoch: string;
   /** Display label for the current placement, not proof that execution started. */
   readonly environmentLabel?: string;
+  /** Absent when the attempt's evidence is unknown (legacy or no longer current). */
+  readonly phase?: DashboardActivePhase;
 }
 
 export interface DashboardPublicationReconcilingCard extends DashboardCardBase {
@@ -1418,6 +1429,7 @@ export interface DashboardPublicationReconcilingCard extends DashboardCardBase {
   readonly lane: "In progress";
   readonly tag: "PUBLICATION RECONCILIATION";
   readonly copy: "Publication requires reconciliation.";
+  readonly phase?: "Finalizing";
 }
 
 export interface DashboardPublicationRetryingCard extends DashboardCardBase {
@@ -1426,6 +1438,7 @@ export interface DashboardPublicationRetryingCard extends DashboardCardBase {
   readonly tag: "PUBLICATION RETRY";
   readonly copy: "Publication retry is deferred.";
   readonly retryNotBefore?: string;
+  readonly phase?: "Finalizing";
 }
 
 export interface DashboardOwnerConfirmationCard extends DashboardCardBase {
