@@ -5091,8 +5091,13 @@ test("#057reg Retry and Stop with a stalled POST drop the spinner at the respons
     expect(reg057TriggerDisabled(app, action)).toBeTrue();
     reg057ExpectUnconfirmed(app, identity);
 
-    // The late acknowledgement is followed by an authoritative read that releases the target.
+    // A late acknowledgement must not restart the spinner while the status read is held.
+    const status = app.hold("/dashboard/api/status");
     await post.release(action.response());
+    expect(status.pending).toBeGreaterThanOrEqual(1);
+    expect(reg057Feedback(reg057Card(app, action.repository, action.number))).toEqual(reg057Idle);
+    expect(reg057TriggerDisabled(app, action)).toBeTrue();
+    while (status.pending) await status.release();
     expect(reg057Feedback(reg057Card(app, action.repository, action.number))).toEqual(reg057Idle);
     expect(reg057TriggerDisabled(app, action)).toBeFalse();
     expect(post.bodies).toHaveLength(1);
@@ -5236,6 +5241,25 @@ test("#057edge a Reviews Stop deduped onto a never-answered Overview Stop can st
     expect(reg057StatusReads(app)).toBeGreaterThan(reads);
     expect(cancelPost.bodies).toHaveLength(1);
   }
+});
+
+test.each([
+  "drop",
+  "503",
+])("#057edge unacknowledged Hide recovers after early %s and stalled refresh", async (outcome) => {
+  const { app, clock } = await reg057ClockedApp();
+  const post = app.hold("/dashboard/api/dismiss-completed");
+  await confirmBoardHide(app, "completed", "acme/api", 308);
+  const status = app.hold("/dashboard/api/status");
+  if (outcome === "drop") await post.drop();
+  else await post.release(Response.json({ error: "Busy" }, { status: 503 }));
+  expect(status.pending).toBeGreaterThanOrEqual(1);
+  expect(boardHasCard(app, "acme/api", 308)).toBeFalse();
+  await clock.tick(reg057ResponseLimitMs);
+  expect(boardHasCard(app, "acme/api", 308)).toBeTrue();
+  expect(boardLane(app, "Completed").count).toBe("2");
+  await reg057AttemptHide(app, "completed", "acme/api", 308);
+  expect(post.bodies).toHaveLength(1);
 });
 
 test("#057edge a Hide restored at the response limit stays visible after a late transport failure or 5xx and a failed or timed-out status read", async () => {

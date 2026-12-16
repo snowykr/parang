@@ -347,9 +347,7 @@ function boardHideActions(item) {
 function boardCardHidden(item) {
   return boardActions.size > 0 && boardHideActions(item).some((hide) => {
     const entry = boardActions.get(hide.key);
-    if (entry === undefined) return false;
-    if (entry.acknowledged) return true;
-    return !entry.restored && (entry.settledAt !== null || !entry.stale);
+    return entry !== undefined && (entry.acknowledged || !entry.stale);
   });
 }
 function guardedBoardAction(identity, entry) {
@@ -387,15 +385,12 @@ async function runBoardAction(action, { label = null, announcement, identity, tr
   let finishPost;
   // Resolves with the POST failure (or null) so another entry point to the same target can wait for it.
   const done = new Promise((resolve) => { finishPost = resolve; });
-  // acknowledged: the POST answered 2xx. restored: the response limit passed with no answer, so a
-  // removed card was shown again.
-  const entry = { label, announcement, settledAt: null, acknowledged: false, restored: false, stale: false, warning: '', timer: 0, done };
+  const entry = { label, announcement, settledAt: null, acknowledged: false, stale: false, warning: '', timer: 0, done };
   boardActions.set(action.key, entry);
   // One limit covers the POST and the status read that confirms it; the guard outlives it.
   entry.timer = setTimeout(() => {
     if (boardActions.get(action.key) !== entry || entry.stale) return;
     entry.stale = true;
-    if (entry.settledAt === null) entry.restored = true;
     entry.warning = (entry.settledAt === null ? 'No response yet for ' : 'Could not confirm the action for ') +
       identity + '. Displayed reviews may be out of date.';
     redrawBoardActions();
@@ -414,11 +409,10 @@ async function runBoardAction(action, { label = null, announcement, identity, tr
   if (failure && Number.isInteger(failure.status) && failure.status >= 400 && failure.status < 500) {
     releaseBoardAction(action.key, entry);
   } else {
-    // The response arrived: a late one resumes the acknowledgement until a fresh read confirms it.
+    // A late acknowledgement can confirm a Hide, but never restarts expired feedback.
     entry.settledAt = state.refreshSequence;
     entry.acknowledged = failure === null;
-    entry.stale = false;
-    entry.warning = '';
+    if (entry.stale) entry.warning = 'Waiting for a fresh review status for ' + identity + '.';
   }
   redrawBoardActions();
   if (failure) {
