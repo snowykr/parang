@@ -10644,6 +10644,30 @@ test("#310 stopping the coordinator after an unpolled scheduling edit withdraws 
   }
 });
 
+test("#310 disabling during a pending probe keeps the deliberate idle diagnostic after close", async () => {
+  const { database, store, remote, channels, manager } = attachedRemoteFixture(true);
+  try {
+    await manager.poll();
+    await until(() => store.get(remote.id)?.status === "ready");
+    const revision = store.get(remote.id)!.revision;
+    store.requestProbe(remote.id, revision, "test");
+    await manager.poll();
+    await until(() => channels[0]!.messages.filter((m) => m.type === "reconcile").length === 2);
+    store.update(remote.id, revision, { enabled: false });
+    await manager.poll();
+    await until(() => channels[0]!.ended);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(store.get(remote.id)).toMatchObject({
+      enabled: false,
+      availableLanes: 0,
+      diagnostic: "Not monitored while disabled and idle",
+    });
+  } finally {
+    await manager.stop();
+    database.close();
+  }
+});
+
 test("#310 re-enabling an idle SSH worker during delayed detach cannot reuse the removed attachment", async () => {
   const { database, store, manager, channels, remote, eligible } = attachedRemoteFixture();
   const release = Promise.withResolvers<void>();
