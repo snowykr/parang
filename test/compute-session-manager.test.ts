@@ -10415,7 +10415,7 @@ test("a valid rejection token for another attempt identity is never mapped to th
   }
 });
 
-function attachedRemoteFixture() {
+function attachedRemoteFixture(timeoutOnProbe = false) {
   const database = new ParangDatabase(":memory:");
   const store = new Repositories(database).computeEnvironments;
   const remote = store.add({
@@ -10431,9 +10431,14 @@ function attachedRemoteFixture() {
     options: {
       store,
       livenessTimeoutMs: 100_000,
+      ...(timeoutOnProbe ? { responseTimeoutMs: 100 } : {}),
       connect: async () => {
+        let initial = true;
         const channel = new TransportFixture((message, transport) => {
-          if (message.type === "reconcile") transport.emit({ version: 1, type: "reconcile_ack", attempts: [] });
+          if (message.type === "reconcile" && (initial || !timeoutOnProbe)) {
+            initial = false;
+            transport.emit({ version: 1, type: "reconcile_ack", attempts: [] });
+          }
         });
         channels.push(channel);
         queueMicrotask(() => channel.emit({ ...hello, environmentId: remote.id }));
@@ -10450,6 +10455,47 @@ function attachedRemoteFixture() {
   const eligible = () => store.listEligible().some((row) => row.id === remote.id);
   return { database, store, remote, channels, manager: f.manager, evidence, eligible };
 }
+
+test.each([
+  "revision",
+  "generation",
+  "replacement",
+] as const)("#310 a failed probe losing its %s withdraws only its own readiness without completing a successor", async (race) => {
+  const { database, store, manager, channels, remote, eligible } = attachedRemoteFixture(true);
+  try {
+    await manager.poll();
+    await until(() => store.get(remote.id)?.status === "ready");
+    const revision = store.get(remote.id)!.revision;
+    store.requestProbe(remote.id, revision, "test");
+    const complete = store.completeProbe.bind(store);
+    let successor: number | undefined;
+    store.completeProbe = (id, generation, observation) => {
+      if (observation.status === "offline") {
+        const edited = race === "generation" ? store.get(id)! : store.update(id, revision, { laneLimit: 1 });
+        if (race === "replacement") {
+          database.sqlite
+            .query("UPDATE compute_environment_observations SET agent_incarnation='new-owner' WHERE environment_id=?")
+            .run(id);
+        }
+        successor = store.requestProbe(id, edited.revision, "test");
+      }
+      return complete(id, generation, observation);
+    };
+    await manager.poll();
+    await until(() => channels[0]!.ended);
+    expect(successor).toBeDefined();
+    expect(store.get(remote.id)).toMatchObject({
+      probe: { generation: successor, state: "pending" },
+      ...(race === "replacement"
+        ? { status: "ready", availableLanes: 1, onlineLanes: 1 }
+        : { status: "offline", availableLanes: 0, onlineLanes: 0 }),
+    });
+    expect(eligible()).toBe(race === "replacement");
+  } finally {
+    await manager.stop();
+    database.close();
+  }
+});
 
 test("#310 a scheduling-only SSH edit keeps the attached executor ready before the next poll without extending expiry", async () => {
   const { database, store, channels, manager, evidence, eligible, ...initial } = attachedRemoteFixture();
