@@ -190,6 +190,10 @@ class RegistryFixture {
     }
     return true;
   }
+  withdrawObservation(id: string, _configuration: unknown, observation: ComputeEnvironmentObservation) {
+    if (observation.ready || observation.configurationRevision !== this.environment.revision) return false;
+    return this.recordObservation(id, observation);
+  }
   recordAdmissionBlock(id: string, _configuration: unknown, observation: ComputeEnvironmentObservation) {
     return this.recordObservation(id, observation);
   }
