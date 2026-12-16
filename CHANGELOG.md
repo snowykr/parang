@@ -9,6 +9,24 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 
 ## [Unreleased]
 
+## [0.5.6] - 2026-12-16
+
+### Dashboard usability and review history
+
+- Overview shows five cards per lane by default. Expand just the lane you need, or use the filter button to select several repositories and change the order. Polling and sorting preserve expanded lanes. (#332, #333)
+- Reviews searches every execution in the selected period, not just the latest 200. Choose the last hour, day, seven days, month or year. Filter by repositories, state and worker, then browse 50, 100 or 200 attempts at a time. The default is seven days, newest first. Polling updates the displayed attempts without moving the page. (#335, #336)
+- Overview puts reviews awaiting required CI approval in Inactive. Settled required CI failures and repository source preparation waits have distinct explanations in Overview and the CLI. These are display changes, not new admission rules. (#324, #359, #370)
+- Worker settings explain why removal is unavailable, including held worktrees that do not count as occupied lanes. Expanding Used no longer shifts the header. (#334, #372)
+- Cards with authors use tighter spacing. Review execution links drop the decorative icon and keep Stop aligned on the right. (#265, #331)
+
+### CI
+
+- Allow 45 minutes for the full ARM64 test job. The x64 job keeps its 30-minute limit. (#369)
+
+### Upgrade notes
+
+- No database migration from 0.5.5 (schema 120). Update the controller and workers together. Reload open dashboard tabs: the Reviews endpoint now returns a page or a current-page update rather than an array.
+
 ## [0.5.5] - 2026-12-15
 
 ### Added
