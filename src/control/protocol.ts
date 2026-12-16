@@ -1,5 +1,5 @@
 import type { DashboardJob } from "../http/dashboard.js";
-import type { DashboardCancellationTarget, PublicReviewState } from "../storage/repository-types.js";
+import type { DashboardCancellationTarget, PublicReviewState, QueuedWaitReason } from "../storage/repository-types.js";
 
 export const controlPath = "/control/v1";
 
@@ -61,6 +61,7 @@ export interface ControlService {
 export type ControlReviewJob = Omit<DashboardJob, "pullRequestUrl"> & {
   readonly pullRequestUrl: string | null;
   readonly cancellation: DashboardCancellationTarget | null;
+  readonly waitReason?: QueuedWaitReason;
   readonly latestAttempt?: {
     readonly number: number;
     readonly state: Exclude<PublicReviewState, "QUEUED">;

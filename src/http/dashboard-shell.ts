@@ -4,6 +4,11 @@ function selectTab(name,persist=true){if(!['overview','reviews','repositories'].
 closeOtherSelects(null);
 document.querySelectorAll('.tab').forEach(tab=>{const active=tab.dataset.tab===name;tab.setAttribute('aria-selected',active?'true':'false');tab.tabIndex=active?0:-1});
 document.querySelectorAll('.tab-panel').forEach(panel=>panel.classList.toggle('active',panel.dataset.panel===name));
+const filter=document.querySelector('dialog.filter-dialog[open]');
+if(filter&&!document.querySelector('.tab-panel.active .filter-trigger[aria-controls="'+filter.id+'"]')){
+  filter.dispatchEvent(new Event('cancel',{cancelable:true}));
+  document.querySelector('.tab[aria-selected="true"]')?.focus({preventScroll:true});
+}
 if(persist)history.replaceState(null,'','#'+name);
 if(name==='repositories'){refreshRepositories();markSettingsSection(settingsHash()||'repositories')}
 if(name==='reviews')refreshSessions()}
@@ -27,4 +32,7 @@ function jumpSettings(id, focus = id!=='repositories'){const target=$(id);if(!ta
 for(const link of document.querySelectorAll('[data-settings-jump]'))link.addEventListener('click',event=>{event.preventDefault();const id=link.dataset.settingsJump;history.replaceState(null,'',id==='repositories'?'#repositories':'#repositories/'+id);selectTab('repositories',false);jumpSettings(id,true)});
 function routeHash(){const settings=settingsHash();if(settings!==null){selectTab('repositories',false);jumpSettings(settings);return}const name=location.hash.slice(1).split('/')[0]||'overview';selectTab(name,false);if(name==='repositories')jumpSettings('repositories')}
 window.addEventListener('hashchange',routeHash);
+document.addEventListener('keydown',event=>{
+  if(event.key==='Escape')for(const hint of document.querySelectorAll('.worker-hint:not([hidden])'))hint.hidden=true;
+});
 `;

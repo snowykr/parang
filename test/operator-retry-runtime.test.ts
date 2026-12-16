@@ -808,7 +808,11 @@ test.each([
     });
     expect(processCiObservation(w.repositories, waiting!).job).toBeNull();
     expect(latestCiApprovalWaiting(w)).toBe(1);
-    expect(await w.card()).toMatchObject({ kind: "REQUESTED_AWAITING_CI", lane: "Queued", tag: "CI APPROVAL WAITING" });
+    expect(await w.card()).toMatchObject({
+      kind: "REQUESTED_AWAITING_CI",
+      lane: "Inactive",
+      tag: "CI APPROVAL WAITING",
+    });
 
     w.live.ciApprovalWaiting = false;
     w.live.checks = [...PASSED];
@@ -2316,7 +2320,7 @@ for (const [change, requirePassedCi, apply] of [
         expect(w.jobs()).toMatchObject([{ state: "QUEUED", runs: 0 }]);
         expect(await w.card()).toMatchObject({
           kind: "QUEUED",
-          tag: running ? "CI RUNNING" : "QUEUED",
+          tag: running ? "CI RUNNING" : failed && requirePassedCi ? "CI FAILED" : "QUEUED",
           ciObservation: { status: running ? "PENDING" : failed ? "FAILED" : "PASSED" },
         });
         // CI passes again; the queued review is claimed only now.

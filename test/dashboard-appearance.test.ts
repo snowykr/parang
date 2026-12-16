@@ -1,10 +1,5 @@
 import { expect, test } from "bun:test";
-import {
-  dashboardAppearanceMarkup,
-  dashboardAppearanceScript,
-  dashboardThemeBootScript,
-} from "../src/http/dashboard-appearance.js";
-import { dashboardPrimitivesScript } from "../src/http/dashboard-primitives.js";
+import { dashboardAppearanceMarkup, dashboardThemeBootScript } from "../src/http/dashboard-appearance.js";
 import { dashboardStyles } from "../src/http/dashboard-styles.js";
 import {
   DASHBOARD_PALETTES,
@@ -181,28 +176,16 @@ test("theme boot resolves System live, validates stored ids, and survives blocke
   expect(blocked.root.dataset.theme).toBe("parang-dark");
 });
 
-test("collapsed dashboard selects expose their selected labels without changing their action names", async () => {
-  const app = await createDashboardApp();
-  const repository = app.document.querySelector<HTMLButtonElement>("#board-repository-trigger")!;
-  const sort = app.document.querySelector<HTMLButtonElement>("#board-sort-trigger")!;
-  const description = (trigger: HTMLButtonElement) =>
-    app.document.getElementById(trigger.getAttribute("aria-describedby") ?? "");
-
-  expect(repository.getAttribute("aria-label")).toBe("Repository");
-  expect(description(repository)?.textContent).toBe("All repositories");
-  expect(sort.getAttribute("aria-label")).toBe("Sort pull requests");
-  expect(description(sort)?.textContent).toBe("Recently updated");
-  expect(description(sort)?.id).not.toBe(description(repository)?.id);
-
-  await app.click("#board-sort-trigger");
-  await app.click("#board-sort [data-value=asc]");
-  expect(sort.getAttribute("aria-expanded")).toBe("false");
-  expect(sort.getAttribute("aria-label")).toBe("Sort pull requests");
-  expect(description(sort)?.textContent).toBe("Least recently updated");
-});
-
-test("palette tap survives WebKit's ancestor focus before click", async () => {
-  const app = await createDashboardApp();
+/**
+ * The fixture runs only the main page script, whose initAppearance() needs the head boot
+ * script's window.__parangAppearance. Boot runs first against a document that resolves to the
+ * app's document once it exists, so the page's own primitives build the palette selects (one
+ * select-id counter, one outside-dismiss listener set). linkedom windows write properties
+ * through to globalThis, so the API is published only while the page script initializes;
+ * a leaked API would make later pages bind their selects to an earlier test's document.
+ * The Light palette select has exactly two options, like the former board sort.
+ */
+async function paletteSelects() {
   const storage = new Map<string, string>();
   const localStorage = {
     getItem: (key: string) => storage.get(key) ?? null,
@@ -210,16 +193,146 @@ test("palette tap survives WebKit's ancestor focus before click", async () => {
       storage.set(key, value);
     },
   };
-  new Function("window", "document", "localStorage", dashboardThemeBootScript)(app.window, app.document, localStorage);
-  class ResizeObserverStub {
-    observe() {}
+  let target: Document | null = null;
+  const pending = { dataset: {} as Record<string, string> };
+  const bootDocument = {
+    get documentElement() {
+      return target?.documentElement ?? pending;
+    },
+  };
+  const bootWindow: { matchMedia: () => unknown; __parangAppearance?: { apply: () => void } } = {
+    matchMedia: () => ({ matches: false, addEventListener: () => {} }),
+  };
+  new Function("window", "document", "localStorage", dashboardThemeBootScript)(bootWindow, bootDocument, localStorage);
+  const api = bootWindow.__parangAppearance!;
+  const globals = globalThis as { __parangAppearance?: unknown };
+  globals.__parangAppearance = api;
+  let app: Awaited<ReturnType<typeof createDashboardApp>>;
+  try {
+    app = await createDashboardApp();
+  } finally {
+    delete globals.__parangAppearance;
   }
-  new Function(
-    "window",
-    "document",
-    "ResizeObserver",
-    `${dashboardPrimitivesScript}\nconst $ = id => document.getElementById(id);\n${dashboardAppearanceScript}`,
-  )(app.window, app.document, ResizeObserverStub);
+  target = app.document;
+  api.apply();
+  const light = app.document.querySelector<HTMLButtonElement>("#appearance-light .ui-select-trigger")!;
+  const dark = app.document.querySelector<HTMLButtonElement>("#appearance-dark .ui-select-trigger")!;
+  expect(app.document.querySelectorAll("#appearance .ui-select")).toHaveLength(2);
+  return { app, light, dark, storage };
+}
+
+test("the in-page select opens from the keyboard, closes on Escape, and dismisses outside", async () => {
+  const { app, light: trigger } = await paletteSelects();
+  const select = trigger.closest(".ui-select") as HTMLElement;
+  const keyboard = (key: string) => {
+    const event = new app.window.Event("keydown", { bubbles: true, cancelable: true });
+    Object.defineProperty(event, "key", { value: key });
+    return event;
+  };
+  trigger.focus();
+  trigger.dispatchEvent(keyboard("ArrowDown"));
+  await app.settle();
+  expect(select.dataset.open).toBe("true");
+  expect(trigger.getAttribute("aria-expanded")).toBe("true");
+  const option = app.document.activeElement!;
+  expect(option.getAttribute("role")).toBe("option");
+  option.dispatchEvent(keyboard("Escape"));
+  await app.settle();
+  expect(select.dataset.open).toBe("false");
+  expect(trigger.getAttribute("aria-expanded")).toBe("false");
+  expect(app.document.activeElement).toBe(trigger);
+  trigger.click();
+  await app.settle();
+  expect(select.dataset.open).toBe("true");
+  app.document.body.dispatchEvent(new app.window.Event("pointerdown", { bubbles: true }));
+  await app.settle();
+  expect(select.dataset.open).toBe("false");
+});
+
+test("collapsed dashboard selects expose their selected labels without changing their action names", async () => {
+  const { app, light, dark } = await paletteSelects();
+  const description = (trigger: HTMLButtonElement) =>
+    app.document.getElementById(trigger.getAttribute("aria-describedby") ?? "");
+
+  expect(light.getAttribute("aria-label")).toBe("Light palette");
+  expect(description(light)?.textContent).toBe("Parang Light");
+  expect(dark.getAttribute("aria-label")).toBe("Dark palette");
+  expect(description(dark)?.textContent).toBe("Parang Dark");
+  expect(description(dark)?.id).not.toBe(description(light)?.id);
+
+  light.click();
+  await app.click("#appearance-light [data-value=xcode-light]");
+  expect(light.getAttribute("aria-expanded")).toBe("false");
+  expect(light.getAttribute("aria-label")).toBe("Light palette");
+  expect(description(light)?.textContent).toBe("Xcode Light");
+});
+
+test("the Overview filter is one icon-only funnel accented only for an applied repository restriction", async () => {
+  const app = await createDashboardApp();
+  const trigger = app.document.querySelector<HTMLButtonElement>("#board-filter-trigger")!;
+  const actions = app.document.querySelector<HTMLElement>("#board-actions")!;
+  expect(trigger.parentElement).toBe(actions);
+  expect(trigger.nextElementSibling?.id).toBe("manage-workers");
+  expect(trigger.closest(".section-head")?.querySelector("h2")?.textContent).toBe("Pull requests");
+  expect(trigger.getAttribute("aria-label")).toBe("Filter pull requests");
+  expect(trigger.getAttribute("aria-haspopup")).toBe("dialog");
+  expect(trigger.classList.contains("icon-btn")).toBe(true);
+  expect(trigger.classList.contains("compact")).toBe(false);
+  expect(trigger.textContent?.trim()).toBe("");
+  expect(trigger.querySelector("svg")).not.toBeNull();
+  expect(trigger.dataset.active).toBe("false");
+  expect(trigger.hasAttribute("aria-describedby")).toBe(false);
+
+  // Sort-only never highlights the funnel.
+  await app.openBoardFilter();
+  await app.click("#board-sort-toggle");
+  await app.applyFilter();
+  expect(app.client.state.cardSortDirection).toBe("asc");
+  expect(trigger.dataset.active).toBe("false");
+  expect(trigger.hasAttribute("aria-describedby")).toBe(false);
+
+  // A draft restriction is not applied state; Cancel leaves the funnel neutral.
+  await app.openBoardFilter();
+  await app.toggleFilterRepository("acme/api", true);
+  await app.cancelFilter();
+  expect(trigger.dataset.active).toBe("false");
+
+  await app.openBoardFilter();
+  await app.toggleFilterRepository("acme/api", true);
+  await app.applyFilter();
+  expect(trigger.dataset.active).toBe("true");
+  const note = app.document.getElementById(trigger.getAttribute("aria-describedby") ?? "");
+  expect(note?.textContent).toBe("Filters applied");
+  expect(note?.classList.contains("sr-only")).toBe(true);
+  expect(trigger.textContent?.trim()).toBe("");
+
+  await app.openBoardFilter();
+  await app.selectAllRepositories();
+  await app.applyFilter();
+  expect(trigger.dataset.active).toBe("false");
+  expect(trigger.hasAttribute("aria-describedby")).toBe(false);
+});
+
+test("the active funnel accent keeps forced-colors and coarse-pointer support", () => {
+  expect(dashboardStyles).toContain(
+    ".filter-trigger[data-active=true]{color:var(--accent);border-color:var(--accent)}",
+  );
+  const forced = dashboardStyles.slice(dashboardStyles.indexOf("@media (forced-colors:active)"));
+  expect(forced).toContain(".filter-trigger[data-active=true]{border:2px solid Highlight;color:Highlight}");
+  const coarse = dashboardStyles.slice(
+    dashboardStyles.indexOf("@media (pointer:coarse)"),
+    dashboardStyles.indexOf("@media (forced-colors:active)"),
+  );
+  expect(coarse).toContain(
+    ".icon-btn,.icon-button,.icon-btn.compact,.card-top-actions .icon-button{width:44px;height:44px",
+  );
+  expect(coarse).toContain(".filter-option{min-height:44px");
+  expect(dashboardStyles).not.toContain(".board-controls");
+});
+
+test("palette tap survives WebKit's ancestor focus before click", async () => {
+  const { app, storage } = await paletteSelects();
+  expect(app.document.documentElement.dataset.theme).toBe("parang-light");
   app.document.querySelector<HTMLButtonElement>('[data-appearance-mode="dark"]')!.click();
   const trigger = app.document.querySelector<HTMLButtonElement>("#appearance-dark .ui-select-trigger")!;
   trigger.click();
@@ -238,11 +351,11 @@ test("palette tap survives WebKit's ancestor focus before click", async () => {
 });
 
 test("pointer focus changes cannot dismiss a select before its option click", async () => {
-  const app = await createDashboardApp();
-  const trigger = app.document.querySelector<HTMLButtonElement>("#board-sort-trigger")!;
+  const { app, light: trigger } = await paletteSelects();
   const root = trigger.closest<HTMLElement>(".ui-select")!;
   const menu = root.querySelector<HTMLElement>(".ui-select-menu")!;
-  const outside = app.document.querySelector<HTMLElement>("#appearance")!;
+  // #appearance contains the palette select, so the outside target is the Overview action instead.
+  const outside = app.document.querySelector<HTMLElement>("#manage-workers")!;
   const ancestor = root.parentElement!;
   const pointer = (target: Element, type: string, pointerType = "touch", pointerId = 7, button = 0) => {
     const event = new app.window.Event(type, { bubbles: true });
@@ -256,7 +369,7 @@ test("pointer focus changes cannot dismiss a select before its option click", as
   const focusOutside = () => outside.dispatchEvent(new app.window.Event("focusin", { bubbles: true }));
 
   trigger.click();
-  const option = menu.querySelector<HTMLButtonElement>('[data-value="asc"]')!;
+  const option = menu.querySelector<HTMLButtonElement>('[data-value="xcode-light"]')!;
   pointer(option, "pointerdown");
   pointer(option, "pointerup");
   await new Promise((resolve) => setTimeout(resolve, 30));
@@ -264,15 +377,15 @@ test("pointer focus changes cannot dismiss a select before its option click", as
   expect(menu.hidden).toBe(false);
   option.click();
   expect(menu.hidden).toBe(true);
-  expect(root.querySelector(".ui-select-label")?.textContent).toBe("Least recently updated");
+  expect(root.querySelector(".ui-select-label")?.textContent).toBe("Xcode Light");
 
   trigger.click();
-  pointer(menu.querySelector('[data-value="desc"]')!, "pointerdown");
+  pointer(menu.querySelector('[data-value="parang-light"]')!, "pointerdown");
   focusOutside();
   expect(menu.hidden).toBe(true);
 
   trigger.click();
-  pointer(menu.querySelector('[data-value="desc"]')!, "pointerdown");
+  pointer(menu.querySelector('[data-value="parang-light"]')!, "pointerdown");
   pointer(menu, "pointerup", "touch", 8);
   pointer(menu, "pointercancel", "touch", 8);
   await new Promise((resolve) => setTimeout(resolve, 10));
@@ -283,14 +396,14 @@ test("pointer focus changes cannot dismiss a select before its option click", as
   expect(menu.hidden).toBe(true);
 
   trigger.click();
-  pointer(menu.querySelector('[data-value="desc"]')!, "pointerdown");
+  pointer(menu.querySelector('[data-value="parang-light"]')!, "pointerdown");
   pointer(menu, "pointerup");
   await new Promise((resolve) => setTimeout(resolve, 550));
   ancestor.dispatchEvent(new app.window.Event("focusin", { bubbles: true }));
   expect(menu.hidden).toBe(true);
 
   trigger.click();
-  const nextOption = menu.querySelector<HTMLButtonElement>('[data-value="desc"]')!;
+  const nextOption = menu.querySelector<HTMLButtonElement>('[data-value="parang-light"]')!;
   pointer(nextOption, "pointerdown", "touch", 7);
   pointer(nextOption, "pointerup", "touch", 7);
   await new Promise((resolve) => setTimeout(resolve, 300));
@@ -300,7 +413,7 @@ test("pointer focus changes cannot dismiss a select before its option click", as
   ancestor.dispatchEvent(new app.window.Event("focusin", { bubbles: true }));
   expect(menu.hidden).toBe(false);
   nextOption.click();
-  expect(root.querySelector(".ui-select-label")?.textContent).toBe("Recently updated");
+  expect(root.querySelector(".ui-select-label")?.textContent).toBe("Parang Light");
 
   trigger.click();
   pointer(outside, "pointerdown");
@@ -312,34 +425,34 @@ test("pointer focus changes cannot dismiss a select before its option click", as
   expect(menu.hidden).toBe(true);
 
   trigger.click();
-  pointer(menu.querySelector('[data-value="asc"]')!, "pointerdown", "mouse", 7, 2);
+  pointer(menu.querySelector('[data-value="xcode-light"]')!, "pointerdown", "mouse", 7, 2);
   ancestor.dispatchEvent(new app.window.Event("focusin", { bubbles: true }));
   expect(menu.hidden).toBe(true);
 
   trigger.click();
-  const mouseTarget = menu.querySelector<HTMLButtonElement>('[data-value="asc"]')!;
+  const mouseTarget = menu.querySelector<HTMLButtonElement>('[data-value="xcode-light"]')!;
   pointer(mouseTarget, "pointerdown", "mouse");
   ancestor.dispatchEvent(new app.window.Event("focusin", { bubbles: true }));
   expect(menu.hidden).toBe(false);
   pointer(mouseTarget, "pointerup", "mouse");
   mouseTarget.click();
   expect(menu.hidden).toBe(true);
-  expect(root.querySelector(".ui-select-label")?.textContent).toBe("Least recently updated");
+  expect(root.querySelector(".ui-select-label")?.textContent).toBe("Xcode Light");
 
   trigger.click();
-  pointer(menu.querySelector('[data-value="desc"]')!, "pointerdown", "mouse");
+  pointer(menu.querySelector('[data-value="parang-light"]')!, "pointerdown", "mouse");
   pointer(menu, "pointerup", "mouse");
   await new Promise((resolve) => setTimeout(resolve, 550));
   ancestor.dispatchEvent(new app.window.Event("focusin", { bubbles: true }));
   expect(menu.hidden).toBe(true);
 
   trigger.click();
-  pointer(menu.querySelector('[data-value="desc"]')!, "pointerdown", "mouse");
+  pointer(menu.querySelector('[data-value="parang-light"]')!, "pointerdown", "mouse");
   focusOutside();
   expect(menu.hidden).toBe(true);
 
   trigger.click();
-  pointer(menu.querySelector('[data-value="desc"]')!, "pointerdown");
+  pointer(menu.querySelector('[data-value="parang-light"]')!, "pointerdown");
   const escapeKey = new app.window.Event("keydown", { bubbles: true, cancelable: true });
   Object.defineProperty(escapeKey, "key", { value: "Escape" });
   menu.dispatchEvent(escapeKey);
@@ -347,7 +460,7 @@ test("pointer focus changes cannot dismiss a select before its option click", as
   expect(app.document.activeElement).toBe(trigger);
 
   trigger.click();
-  pointer(menu.querySelector('[data-value="desc"]')!, "pointerdown");
+  pointer(menu.querySelector('[data-value="parang-light"]')!, "pointerdown");
   const tab = new app.window.Event("keydown", { bubbles: true, cancelable: true });
   Object.defineProperty(tab, "key", { value: "Tab" });
   menu.dispatchEvent(tab);
@@ -355,7 +468,7 @@ test("pointer focus changes cannot dismiss a select before its option click", as
 
   for (const key of ["Tab", "Escape"]) {
     trigger.click();
-    pointer(menu.querySelector('[data-value="desc"]')!, "pointerdown");
+    pointer(menu.querySelector('[data-value="parang-light"]')!, "pointerdown");
     pointer(menu, "pointercancel");
     const event = new app.window.Event("keydown", { bubbles: true, cancelable: true });
     Object.defineProperty(event, "key", { value: key });
@@ -363,16 +476,15 @@ test("pointer focus changes cannot dismiss a select before its option click", as
     expect(menu.hidden).toBe(true);
   }
   trigger.click();
-  const mouseOption = menu.querySelector<HTMLButtonElement>('[data-value="desc"]')!;
+  const mouseOption = menu.querySelector<HTMLButtonElement>('[data-value="parang-light"]')!;
   pointer(mouseOption, "pointerdown", "mouse");
   mouseOption.click();
-  expect(root.querySelector(".ui-select-label")?.textContent).toBe("Recently updated");
+  expect(root.querySelector(".ui-select-label")?.textContent).toBe("Parang Light");
   expect(menu.hidden).toBe(true);
 });
 
 test("dashboard select fits the sticky header and a panned, shrinking visual viewport", async () => {
-  const app = await createDashboardApp();
-  const trigger = app.document.querySelector<HTMLButtonElement>("#board-sort-trigger")!;
+  const { app, light: trigger, dark } = await paletteSelects();
   const root = trigger.closest<HTMLElement>(".ui-select")!;
   const menu = root.querySelector<HTMLElement>(".ui-select-menu")!;
   const header = app.document.querySelector<HTMLElement>(".topbar")!;
@@ -431,7 +543,7 @@ test("dashboard select fits the sticky header and a panned, shrinking visual vie
     expect(menu.getBoundingClientRect().top).toBeGreaterThanOrEqual(158);
     expect(app.document.activeElement).toBe(options[1]!);
 
-    app.document.querySelector<HTMLButtonElement>("#board-repository-trigger")!.click();
+    dark.click();
     expect(menu.hidden).toBe(true);
     expect(trigger.getAttribute("aria-expanded")).toBe("false");
   } finally {

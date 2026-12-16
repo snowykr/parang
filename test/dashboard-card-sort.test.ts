@@ -46,8 +46,9 @@ test("card timestamps sort numerically, keep ties stable and unknown times last 
 test("sort choice works before the initial request completes and survives empty data", async () => {
   const app = await createDashboardApp();
   app.client.drawCards(emptyDashboardStatus);
-  await app.click("#board-sort .ui-select-trigger");
-  await app.click("#board-sort .ui-select-option[data-value='asc']");
+  await app.openBoardFilter();
+  await app.click("#board-sort-toggle");
+  await app.applyFilter();
   expect(app.client.state.cardSortDirection).toBe("asc");
   app.client.drawCards({
     ...emptyDashboardStatus,
@@ -60,17 +61,116 @@ test("sort choice works before the initial request completes and survives empty 
   expect(app.client.state.cardSortDirection).toBe("asc");
 });
 
-test("sort toggle redraws each lane without refreshing data, changing controls or clearing status", async () => {
+function sortToggle(app: Awaited<ReturnType<typeof createDashboardApp>>) {
+  const button = app.document.querySelector<HTMLButtonElement>("#board-filter-dialog #board-sort-toggle")!;
+  return {
+    button,
+    pressed: button.getAttribute("aria-pressed"),
+    label: button.getAttribute("aria-label"),
+    title: button.title,
+    text: button.textContent,
+  };
+}
+
+test("the dialog sort button cycles newest and oldest first with matching pressed state and action names", async () => {
+  const app = await createDashboardApp();
+  await app.openBoardFilter();
+  const newest = sortToggle(app);
+  expect(newest.button.closest("[role=group]")?.getAttribute("aria-labelledby")).toBe("board-sort-label");
+  expect(app.document.querySelector("#board-sort-label")?.textContent).toBe("Sort");
+  expect(newest.button.tagName).toBe("BUTTON");
+  expect(newest.button.querySelector("svg")).not.toBeNull();
+  expect(newest).toMatchObject({
+    pressed: "false",
+    label: "Newest first; sort PR cards oldest first",
+    title: "Newest changes first. Switch to oldest changes first.",
+    text: "Newest first",
+  });
+  expect(app.document.querySelector("#board-filter-dialog select, #board-filter-dialog .ui-select")).toBeNull();
+
+  await app.click("#board-sort-toggle");
+  expect(sortToggle(app)).toMatchObject({
+    pressed: "true",
+    label: "Oldest first; sort PR cards newest first",
+    title: "Oldest changes first. Switch to newest changes first.",
+    text: "Oldest first",
+  });
+  // Only a draft: the applied direction is unchanged until Apply.
+  expect(app.client.state.cardSortDirection).toBe("desc");
+
+  await app.click("#board-sort-toggle");
+  expect(sortToggle(app)).toMatchObject({ pressed: "false", text: "Newest first" });
+  await app.cancelFilter();
+});
+
+test("sort apply redraws each lane without refreshing data, changing other controls or clearing status", async () => {
   const app = await createDashboardApp();
   const before = app.document.querySelector("#board")?.textContent;
   const requests = app.requests.length;
   const message = app.document.querySelector("#message")?.textContent;
-  await app.click("#board-sort .ui-select-trigger");
-  await app.click("#board-sort .ui-select-option[data-value='asc']");
+  await app.openBoardFilter();
+  await app.click("#board-sort-toggle");
+  expect(app.document.querySelector("#board")?.textContent).toBe(before);
+  await app.applyFilter();
   expect(app.requests.length).toBe(requests);
   expect(app.document.querySelector("#message")?.textContent).toBe(message);
   expect(app.document.querySelector("#board")?.textContent).not.toBe(before);
-  expect(app.document.querySelector("#board-sort .ui-select-label")?.textContent).toBe("Least recently updated");
+  expect(app.client.state.cardSortDirection).toBe("asc");
+  expect(app.document.querySelector("#board-filter-trigger")?.getAttribute("data-active")).toBe("false");
+  expect(app.document.activeElement?.id).toBe("board-filter-trigger");
+
+  await app.openBoardFilter();
+  expect(sortToggle(app)).toMatchObject({ pressed: "true", text: "Oldest first" });
+  await app.cancelFilter();
+});
+
+test("Cancel and Escape discard sort and repository drafts while Apply commits both together", async () => {
+  const app = await createDashboardApp();
+  const apiLink = '#board a[href="https://github.com/acme/api/pull/131"]';
+  const cliLink = '#board a[href="https://github.com/acme/cli/pull/319"]';
+  const before = app.document.querySelector("#board")?.textContent;
+
+  for (const discard of [() => app.cancelFilter(), () => app.escapeFilter()]) {
+    await app.openBoardFilter();
+    await app.click("#board-sort-toggle");
+    await app.toggleFilterRepository("acme/cli", true);
+    await discard();
+    expect(app.document.querySelector("#board-filter-dialog")?.hasAttribute("open")).toBe(false);
+    expect(app.document.activeElement?.id).toBe("board-filter-trigger");
+    expect(app.client.state.cardSortDirection).toBe("desc");
+    expect(app.document.querySelector("#board")?.textContent).toBe(before);
+    expect(app.document.querySelector("#board-filter-trigger")?.getAttribute("data-active")).toBe("false");
+
+    await app.openBoardFilter();
+    expect(sortToggle(app)).toMatchObject({ pressed: "false", text: "Newest first" });
+    expect(app.filterRepositoryRows().some((row) => row.checked)).toBe(false);
+    await app.cancelFilter();
+  }
+
+  await app.openBoardFilter();
+  await app.click("#board-sort-toggle");
+  await app.toggleFilterRepository("acme/cli", true);
+  await app.applyFilter();
+  expect(app.client.state.cardSortDirection).toBe("asc");
+  expect(app.document.querySelector(cliLink)).not.toBeNull();
+  expect(app.document.querySelector(apiLink)).toBeNull();
+  expect(app.document.querySelector("#board-filter-trigger")?.getAttribute("data-active")).toBe("true");
+
+  // Reopening starts from the applied state; discarding a widened draft keeps the filter.
+  await app.openBoardFilter();
+  expect(sortToggle(app)).toMatchObject({ pressed: "true", text: "Oldest first" });
+  expect(
+    app
+      .filterRepositoryRows()
+      .filter((row) => row.checked)
+      .map((row) => row.id),
+  ).toEqual(["acme/cli"]);
+  await app.selectAllRepositories();
+  await app.click("#board-sort-toggle");
+  await app.escapeFilter();
+  expect(app.client.state.cardSortDirection).toBe("asc");
+  expect(app.document.querySelector(apiLink)).toBeNull();
+  expect(app.document.querySelector("#board-filter-trigger")?.getAttribute("data-active")).toBe("true");
 });
 
 test("rendered repository labels refresh independently of PR links, sorting and durable action keys", async () => {
