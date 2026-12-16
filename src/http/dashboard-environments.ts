@@ -204,6 +204,7 @@ export function projectComputeEnvironment(v: DashboardComputeEnvironment): Dashb
     running: v.running,
     reserved: v.reserved,
     unresolved: v.unresolved,
+    hasHeldWorktrees: v.hasHeldWorktrees,
     status: v.status,
     lastContact: v.lastContact,
     effectiveExecutionMode: v.effectiveExecutionMode,
@@ -240,7 +241,7 @@ export const dashboardEnvironmentsHtml = `<section id="review-compute-environmen
 </section>`;
 
 export const dashboardEnvironmentsScript = `
-let environmentSequence=0,environmentInFlight=0;
+let environmentSequence=0,environmentInFlight=0,environmentReadFailed=false;
 const environmentCards=new Map(),environmentDirty=new Set(),environmentPending=new Set(),environmentReloads=new Map();
 function environmentSummary(value){const sum=key=>value.environments.reduce((total,row)=>total+row[key],0);return 'Review lanes: '+sum('onlineLanes')+' online / '+sum('configuredLanes')+' configured · '+sum('running')+' running · '+sum('availableLanes')+' available · '+sum('reserved')+' reserved · '+sum('unresolved')+' unresolved'+(value.admissionHold?.held?' · admission held: '+value.admissionHold.reasons.join(', '):'')}
 function environmentDisclosure(label,className='worker-section'){
@@ -356,7 +357,7 @@ async function environmentMutation(value,id,feedback,apply){
   environmentPending.add(id);environmentReloads.delete(id);environmentSequence++;
   let ownsPending=true;
   const record=environmentCards.get(id);
-  record?.syncAdmission();
+  record?.syncPending();
   const [expected,saved]=environmentResponses[value.action];
   const updatesAdmission=value.action==='update'&&typeof value.patch.enabled==='boolean';
   const success=updatesAdmission
@@ -395,10 +396,10 @@ async function environmentMutation(value,id,feedback,apply){
     // Invalidate reads started before the acknowledgement. The drain banner lives in Overview status.
     if(updatesAdmission)void refreshWorkerActivity();
     if(value.action==='test'||value.action==='retry'){
-      environmentPending.delete(id);ownsPending=false;record?.syncAdmission();
+      environmentPending.delete(id);ownsPending=false;record?.syncPending();
     }
     await refreshEnvironments(true,id);
-  }finally{if(ownsPending){environmentPending.delete(id);record?.syncAdmission();}}
+  }finally{if(ownsPending){environmentPending.delete(id);record?.syncPending();}}
 }
 function discardEnvironmentCard(id,card){
   if(card.contains(document.activeElement))$('refresh-environments').focus({preventScroll:true});
@@ -418,13 +419,22 @@ function renderEnvironment(row,hold){
   admission.title='Turn off admission to drain. Existing work is not stopped.';
   state.append(status,admissionLabel);head.append(title,state);card.append(head);
   const capacity=document.createElement('div');capacity.className='worker-capacity';
-  const {details:usage,summary:usageSummary}=environmentDisclosure('','');usageSummary.className='capacity-trigger';
+  const usageSummary=document.createElement('button');usageSummary.type='button';usageSummary.className='capacity-trigger';
+  const chevron=iconSvg('chevronRight');chevron.classList.add('chev');
   const usageCount=document.createElement('strong'),used=document.createElement('small');used.textContent='Used';
-  usageSummary.prepend(usageCount,used);
+  usageSummary.append(usageCount,used,chevron);
   const breakdown=document.createElement('div');breakdown.className='capacity-breakdown';
   const counts={};
   for(const key of ['running','reserved','unresolved']){counts[key]=document.createElement('span');breakdown.append(counts[key]);}
-  usage.append(breakdown);capacity.append(usage);head.append(capacity);
+  breakdown.id='worker-usage-'+encodeURIComponent(row.id);breakdown.hidden=true;
+  usageSummary.setAttribute('aria-controls',breakdown.id);
+  usageSummary.setAttribute('aria-expanded','false');
+  usageSummary.onclick=()=>{
+    if(!live)return;
+    breakdown.hidden=!breakdown.hidden;
+    usageSummary.setAttribute('aria-expanded',String(!breakdown.hidden));
+  };
+  capacity.append(usageSummary);head.append(capacity);card.append(breakdown);
   function note(className,root=card){const p=document.createElement('p');p.className=className;root.append(p);return p;}
   const stamp=document.createElement('div');stamp.className='worker-stamp';card.append(stamp);
   const runtimeNote=note('worker-meta',stamp),contact=note('worker-meta',stamp),observed=note('worker-meta',stamp);
@@ -452,7 +462,7 @@ function renderEnvironment(row,hold){
   const requeueResults=document.createElement('div');requeueResults.setAttribute('role','status');
   const requeueMessage=document.createElement('p');requeueMessage.className='inline-message';requeueMessage.setAttribute('role','status');requeueMessage.hidden=true;
   requeueSection.append(requeueButton,discardPending,requeueMessage,requeueResults);card.append(requeueSection);
-  let live=row,testConnection,retry,approve,remove,confirmCapacity,localConfirmation=false,confirming=false,edits=0,lastContact;
+  let live=row,testConnection,retry,approve,remove,removalHint,confirmCapacity,localConfirmation=false,confirming=false,edits=0,lastContact;
   let requeueBusy=false,requeueRefreshing=false,trackedProbe=null,notice={text:'',error:false};
   const probeCopy={
     pending:' requested; checking saved settings… If this takes too long, use Reload saved settings to allow another request; it does not cancel this one.',
@@ -743,7 +753,6 @@ function renderEnvironment(row,hold){
       availability(testConnection,stale||trackedProbe?.state==='pending');
       availability(retry,stale||trackedProbe?.state==='pending');
       availability(approve,stale||!live.hostKeyCandidate,!live.hostKeyCandidate);
-      availability(remove,stale||occupied()>0);
     }
     if(confirmCapacity){
       availability(confirmCapacity,stale||!localConfirmation,!localConfirmation);
@@ -754,8 +763,48 @@ function renderEnvironment(row,hold){
     else if(requeueMessage.textContent===lockMessage)environmentMessage(requeueMessage,'');
     availability(requeueButton,stale||requeueBusy||requeueRefreshing||!!pending||!!storageProblem||!lockAvailable||environmentPending.has(row.id),live.enabled);
     availability(discardPending,requeueBusy||requeueRefreshing||confirming||!!storageProblem||!lockAvailable,!pending||trustedRequest===JSON.stringify(pending));
-    syncAdmission();
+    syncAdmission();syncRemoval();
   }
+  // Remove stays focusable while blocked (aria-disabled, never native disabled) so every reason can be explained.
+  function removalReasons(){
+    const reasons=[];
+    const valid=typeof live.hasHeldWorktrees==='boolean'&&[live.running,live.reserved,live.unresolved].every(count=>Number.isSafeInteger(count)&&count>=0);
+    if(environmentReadFailed||!valid)reasons.push('Worker status is unavailable. Refresh workers to check again.');
+    if(hasStaleSettings())reasons.push('Settings changed. Reload saved settings.');
+    if(environmentPending.has(row.id))reasons.push('A worker request is in progress. Wait for it to finish.');
+    if(!environmentReadFailed&&valid){
+      if(occupied()>0)reasons.push('Work is still assigned. Turn off admission and wait for running, reserved, and unresolved work to finish.');
+      if(live.hasHeldWorktrees)reasons.push('Worktrees are still held. Check them with parang worktree list and resolve them before removing this worker.');
+    }
+    return reasons;
+  }
+  function placeRemovalHint(){
+    removalHint.style.removeProperty('--hint-shift');removalHint.dataset.side='top';
+    if(typeof removalHint.getBoundingClientRect!=='function')return;
+    const box=removalHint.getBoundingClientRect(),margin=8,width=document.documentElement.clientWidth||window.innerWidth;
+    if(!box.width)return;
+    if(box.top<margin)removalHint.dataset.side='bottom';
+    const shift=box.left<margin?margin-box.left:box.right>width-margin?width-margin-box.right:0;
+    if(shift)removalHint.style.setProperty('--hint-shift',Math.round(shift)+'px');
+  }
+  function showRemovalHint(){
+    if(!remove||remove.getAttribute('aria-disabled')!=='true'||!removalHint.hidden)return;
+    removalHint.hidden=false;placeRemovalHint();
+  }
+  function hideRemovalHint(){if(removalHint)removalHint.hidden=true;}
+  function syncRemoval(){
+    if(!remove)return;
+    if(!live){hideRemovalHint();remove.removeAttribute('aria-describedby');return;}
+    const reasons=removalReasons();
+    if(!reasons.length){
+      hideRemovalHint();remove.removeAttribute('aria-describedby');remove.removeAttribute('aria-disabled');return;
+    }
+    const text=reasons.join(' ');
+    if(removalHint.textContent!==text)removalHint.textContent=text;
+    remove.setAttribute('aria-disabled','true');remove.setAttribute('aria-describedby',removalHint.id);
+    if(!removalHint.hidden)placeRemovalHint();
+  }
+  function syncPending(){syncAdmission();syncRemoval();}
   function syncDraft(){
     const settingsChanged=Object.keys(environmentPatch(fields,row)).length>0;
     draft.hidden=!settingsChanged&&!resume?.checked;
@@ -850,30 +899,45 @@ function renderEnvironment(row,hold){
       return mutate('approve-host-key',{fingerprint});
     });
     remove=button('remove','Remove',async()=>{
-      if(!live||hasStaleSettings()||occupied()>0||environmentPending.has(row.id))return;
+      if(!live)return;
+      syncRemoval();
+      // A blocked activation (mouse, keyboard or touch) only explains why.
+      if(remove.getAttribute('aria-disabled')==='true'){showRemovalHint();return;}
       const revision=row.revision;
       if(!await confirmWorkerAction(remove,{
         title:'Remove '+row.label+'?',copy:'This removes the worker from the registry. Existing or unresolved work and held worktrees prevent removal.',
         confirmLabel:'Remove worker',
       }))return;
       if(!live)return;
-      if(occupied()>0||live.revision!==revision||row.revision!==revision){
+      // Re-check against the latest read: anything that appeared while the confirmation was open cancels the request.
+      if(removalReasons().length||environmentCards.get(row.id)?.card!==card||live.revision!==revision||row.revision!==revision){
+        syncRemoval();
         feedback('Worker status or saved settings changed. Review the current worker before removing it.',true);
         return;
       }
       return mutate('remove');
     },'btn btn-danger');
+    const removal=document.createElement('span');removal.className='worker-removal';
+    removalHint=document.createElement('span');removalHint.className='worker-hint';
+    removalHint.id='worker-remove-hint-'+encodeURIComponent(row.id);removalHint.setAttribute('role','tooltip');removalHint.hidden=true;
+    remove.replaceWith(removal);removal.append(remove,removalHint);
+    const hoverStart=event=>{if(event.pointerType!=='touch')showRemovalHint();};
+    const hoverEnd=event=>{if(event.pointerType!=='touch'&&document.activeElement!==remove)hideRemovalHint();};
+    remove.addEventListener('pointerenter',hoverStart);remove.addEventListener('mouseenter',hoverStart);
+    remove.addEventListener('pointerleave',hoverEnd);remove.addEventListener('mouseleave',hoverEnd);
+    remove.addEventListener('focus',showRemovalHint);remove.addEventListener('blur',hideRemovalHint);
   }
   function markRemoved(){
     live=null;trackedProbe=null;environmentReloads.delete(row.id);
     environmentMessage(staleSettings,'');
     feedback('Worker removed. Settings are shown for reference only.');
-    capacity.hidden=true;stamp.hidden=true;requeueButton.hidden=true;requeueButton.disabled=true;discardPending.hidden=true;discardPending.disabled=true;
+    capacity.hidden=true;breakdown.hidden=true;usageSummary.disabled=true;usageSummary.setAttribute('aria-expanded','false');
+    stamp.hidden=true;requeueButton.hidden=true;requeueButton.disabled=true;discardPending.hidden=true;discardPending.disabled=true;
     for(const node of [diagnostic,pinned,candidate])showNote(node,'');
     status.textContent='Removed';status.className='badge tone-neutral';
     if(!draft.hidden)draft.textContent='Unsaved draft retained. This worker no longer exists.';
     reload.textContent='Discard removed worker settings';
-    syncAdmission();
+    syncAdmission();syncRemoval();
     for(const control of form.querySelectorAll('input,select,button'))if(control!==reload){
       if(control===document.activeElement&&control.matches('input:not([type=checkbox])'))control.readOnly=true;
       availability(control,true,control.hidden);
@@ -914,7 +978,7 @@ function renderEnvironment(row,hold){
     updateStatus(current);
   }
   update(row,hold,false);
-  return {card,update,markRemoved,syncAdmission,refreshRequeues,trackProbe(kind,revision,generation){
+  return {card,update,markRemoved,syncPending,syncRemoval,refreshRequeues,trackProbe(kind,revision,generation){
       trackedProbe={kind,revision,generation,state:'pending'};
       feedback('');
       if(live){reconcileProbe(live);updateStatus(live);}
@@ -958,10 +1022,13 @@ async function refreshEnvironments(force=false,activeId){
     environmentMessage($('environment-hold'),value.admissionHold.held?'Admission held: '+value.admissionHold.reasons.join(', ')+'. Saved limits are unchanged.':'');
     const message=$('environment-message');
     if(message.classList.contains('error'))environmentMessage(message,'');
+    environmentReadFailed=false;
     renderEnvironments(value,activeId);
-    for(const record of environmentCards.values())if(!record.removed)void record.refreshRequeues();
+    for(const record of environmentCards.values())if(!record.removed){record.syncRemoval();void record.refreshRequeues();}
   }catch(error){
     if(sequence!==environmentSequence)return;
+    environmentReadFailed=true;
+    for(const record of environmentCards.values())record.syncRemoval();
     $('environment-summary').textContent='Review capacity unavailable';
     for(const [id,intent] of environmentReloads)if(!environmentPending.has(id)){
       intent.feedback(error.message+'. Draft retained; reload still pending.',true);

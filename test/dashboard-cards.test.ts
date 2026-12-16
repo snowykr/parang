@@ -191,13 +191,13 @@ test("Overview tiles follow the full filtered board snapshot through controls an
   expect(app.document.querySelectorAll("#board .lane")[1]?.textContent).toContain("CI failed");
   await app.click("#board .lane:first-child .lane-more");
   check(["7", "2", "2", "1"]);
-  await app.click("#board-show .ui-select-trigger");
-  await app.click("#board-show .ui-select-option[data-value='all']");
-  await app.click("#board-sort .ui-select-trigger");
-  await app.click("#board-sort .ui-select-option[data-value='asc']");
+  await app.openBoardFilter();
+  await app.click("#board-sort-toggle");
+  await app.applyFilter();
   check(["7", "2", "2", "1"]);
-  await app.click("#board-repository-trigger");
-  await app.click("#board-repository-filter .ui-select-option[data-value='alpha']");
+  await app.openBoardFilter();
+  await app.toggleFilterRepository("alpha", true);
+  await app.applyFilter();
   check(["5", "1", "1", "0"]);
   status = { ...emptyDashboardStatus, cards: board.slice(1), queueDepth: 0, reviewActivity: null };
   await app.client.refresh();
@@ -232,13 +232,14 @@ test("Overview tiles follow the full filtered board snapshot through controls an
     "Could not refresh worker activity. Current drain status is unknown.",
   );
   status = saved;
-  await app.click("#board-repository-trigger");
-  await app.click("#board-repository-filter .ui-select-option[data-value='beta']");
+  await app.openBoardFilter();
+  await app.toggleFilterRepository("alpha", false);
+  await app.toggleFilterRepository("beta", true);
+  await app.applyFilter();
   check(["2", "1", "1", "1"]);
-  const clear = [...app.document.querySelectorAll<HTMLButtonElement>(".board-controls button")].find(
-    (button) => button.textContent === "Clear filters",
-  )!;
-  clear.click();
+  await app.openBoardFilter();
+  await app.selectAllRepositories();
+  await app.applyFilter();
   check(["6", "2", "2", "1"]);
   status = { ...emptyDashboardStatus, cards: [make(inactive, 9, "beta"), ...board.slice(0, 8)], queueDepth: 0 };
   await app.client.refresh(true);
@@ -296,7 +297,6 @@ test("Overview renders the observed author for each lane through filtering and r
     ...(authorLogin === undefined ? {} : { authorLogin }),
   }));
   app.preview.state.cards.splice(0, app.preview.state.cards.length, ...selected, ...missing);
-  app.client.state.showAllCards = true;
   app.requests.length = 0;
   await app.client.refresh(true);
   expect(app.requests).toEqual(["GET /dashboard/api/status"]);
@@ -342,12 +342,14 @@ test("Overview renders the observed author for each lane through filtering and r
     }
   };
   check();
-  app.document.querySelector<HTMLButtonElement>("#board-repository-trigger")!.click();
-  const option = [...app.document.querySelectorAll<HTMLElement>('[role="option"]')].find((node) =>
-    node.textContent?.includes("owner/a-very-long-repository-name-for-wrapping"),
-  );
-  if (!option) throw new Error("Missing repository filter option");
-  option.click();
+  await app.openBoardFilter();
+  expect(app.filterRepositoryRows()).toEqual([
+    { id: "author-test", label: "owner/a-very-long-repository-name-for-wrapping", checked: false },
+  ]);
+  await app.toggleFilterRepository("author-test", true);
+  // Checking the only observed repository is an explicit full selection, which is All.
+  expect(app.filterRepositoryRows()[0]?.checked).toBeFalse();
+  await app.applyFilter();
   check();
   app.requests.length = 0;
   await app.client.refresh(true);
@@ -355,40 +357,55 @@ test("Overview renders the observed author for each lane through filtering and r
   check();
 });
 
-test("Overview mobile controls align independently of desktop and other toolbars", async () => {
+test("Overview header keeps one icon-only filter trigger beside Manage workers at every width", async () => {
   const mobileRules = dashboardStyles.split("@media (max-width:767px){")[1]!.split("@media")[0]!;
-  expect(mobileRules).toContain("#manage-workers{margin-left:auto}");
-  expect(mobileRules).toContain(".board-controls{width:100%;margin-left:0;flex-direction:column;align-items:flex-end}");
-  expect(mobileRules).toContain(".board-controls .field-group{width:100%;justify-content:flex-end}");
-  expect(mobileRules).toContain(".board-controls .field-group > div{flex:0 1 200px;min-width:0}");
-  expect(mobileRules).toContain(".board-controls .btn{max-width:100%}");
+  expect(mobileRules).toContain(".section-actions{margin-left:auto}");
+  expect(dashboardStyles).not.toContain(".board-controls");
+  expect(dashboardStyles).not.toContain("#board-repository-filter");
+  const coarseRules = dashboardStyles.split("@media (pointer:coarse){")[1]!.split("@media")[0]!;
+  expect(coarseRules).toContain(
+    ".icon-btn,.icon-button,.icon-btn.compact,.card-top-actions .icon-button{width:44px;height:44px;min-width:44px;min-height:44px}",
+  );
+  expect(coarseRules).toContain(".filter-option{min-height:44px;align-items:center}");
+  const forcedRules = dashboardStyles.split("@media (forced-colors:active){")[1]!.split("@media")[0]!;
+  expect(forcedRules).toContain(".filter-trigger[data-active=true]{border:2px solid Highlight;color:Highlight}");
+  expect(dashboardStyles).toContain(":focus-visible{outline:2px solid var(--focus);outline-offset:2px}");
+  expect(dashboardStyles).toContain(
+    ".filter-trigger[data-active=true]{color:var(--accent);border-color:var(--accent)}",
+  );
 
   const app = await createDashboardApp();
   await app.client.refresh(true);
-  const controls = app.document.querySelector(".board-controls")!;
-  const triggers = [...controls.querySelectorAll<HTMLButtonElement>(".ui-select-trigger")];
-  expect(triggers.map((trigger) => trigger.getAttribute("aria-label"))).toEqual([
-    "Repository",
-    "Sort pull requests",
-    "Show cards per lane",
-  ]);
-  const clear = controls.querySelector<HTMLButtonElement>(".btn")!;
-  expect(clear.hidden).toBeTrue();
-  triggers[0]!.click();
-  const option = controls.querySelector<HTMLButtonElement>('.ui-select-option[data-value]:not([data-value=""])');
-  expect(option).not.toBeNull();
-  option!.click();
-  expect(clear.hidden).toBeFalse();
-  clear.click();
-  expect(clear.hidden).toBeTrue();
-  expect(app.document.activeElement).toBe(triggers[0]!);
+  for (const removed of [
+    "#board-show",
+    "#board-sort",
+    "#board-sort-trigger",
+    "#board-repository-filter",
+    ".board-controls",
+  ])
+    expect(app.document.querySelector(removed)).toBeNull();
+  const actions = app.document.querySelector(".section-head #board-actions")!;
+  expect([...actions.children].map((child) => child.id)).toEqual(["board-filter-trigger", "manage-workers"]);
+  const trigger = actions.querySelector<HTMLButtonElement>("#board-filter-trigger")!;
+  expect(trigger.classList.contains("icon-btn")).toBeTrue();
+  expect(trigger.classList.contains("compact")).toBeFalse();
+  expect(trigger.getAttribute("aria-label")).toBe("Filter pull requests");
+  expect(trigger.getAttribute("aria-haspopup")).toBe("dialog");
+  expect(trigger.textContent).toBe("");
+  expect(trigger.querySelector("svg")?.getAttribute("aria-hidden")).toBe("true");
+  expect(trigger.dataset.active).toBe("false");
+  expect(trigger.hasAttribute("aria-describedby")).toBeFalse();
+  expect(app.document.querySelector(".section-head h2")?.textContent).toBe("Pull requests");
+  expect(app.document.querySelector(".section-head #environment-summary")).not.toBeNull();
 });
 
-test("mobile Overview repository values and options retain distinguishable long names", async () => {
-  const mobileRules = dashboardStyles.split("@media (max-width:767px){")[1]!.split("@media")[0]!;
-  expect(mobileRules).toContain(
-    "#board-repository-filter .ui-select-label,#board-repository-filter .option-label{min-width:0;overflow:visible;white-space:normal;overflow-wrap:anywhere}",
+test("mobile Overview filter dialog keeps long repository names distinguishable", async () => {
+  expect(dashboardStyles).toContain(".filter-option span{min-width:0;overflow-wrap:anywhere}");
+  expect(dashboardStyles).toContain(".filter-dialog{width:min(480px,calc(100vw - 32px));overflow:hidden}");
+  expect(dashboardStyles).toContain(
+    ".filter-dialog-body{flex:1 1 auto;min-height:0;overflow-y:auto;overscroll-behavior:contain}",
   );
+  expect(dashboardStyles).toContain(".filter-dialog .dialog-actions{flex:none;");
   const app = await createDashboardApp();
   const card = app.preview.state.cards[0]!;
   const prefix = "owner/" + "unbroken-common-prefix".repeat(4);
@@ -399,12 +416,406 @@ test("mobile Overview repository values and options retain distinguishable long 
     ...labels.map((repositoryLabel, index) => ({ ...card, repositoryId: `long-${index}`, repositoryLabel })),
   );
   await app.client.refresh(true);
-  const filter = app.document.querySelector("#board-repository-filter")!;
-  filter.querySelector<HTMLButtonElement>(".ui-select-trigger")!.click();
-  const options = [...filter.querySelectorAll<HTMLElement>(".ui-select-option .option-label")];
-  expect(options.map((option) => option.textContent)).toEqual(["All repositories", ...labels]);
-  options[1]!.closest<HTMLButtonElement>(".ui-select-option")!.click();
-  expect(filter.querySelector(".ui-select-label")?.textContent).toBe(labels[0]!);
+  await app.openBoardFilter();
+  expect(app.filterRepositoryRows()).toEqual([
+    { id: "long-0", label: labels[0]!, checked: false },
+    { id: "long-1", label: labels[1]!, checked: false },
+  ]);
+  await app.toggleFilterRepository("long-0", true);
+  await app.applyFilter();
+  const links = [...app.document.querySelectorAll("#board .card a.pr-link")];
+  expect(links.length).toBeGreaterThan(0);
+  expect(links.every((link) => link.textContent?.startsWith(labels[0]! + " #"))).toBeTrue();
+  await app.openBoardFilter();
+  expect(app.filterRepositoryRows().map((row) => row.checked)).toEqual([true, false]);
+  await app.cancelFilter();
+});
+
+const filterStatus = (cards: readonly DashboardCard[]) => ({ ...emptyDashboardStatus, cards, queueDepth: 0 });
+function filterCardFactory(templates: readonly DashboardCard[]) {
+  const pick = (kind: string, lane: string) => {
+    const template = templates.find((card) => card.kind === kind && card.lane === lane);
+    if (!template) throw new Error(`Missing ${kind} ${lane} fixture`);
+    return template;
+  };
+  const kinds = {
+    running: pick("RUNNING", "In progress"),
+    queued: pick("QUEUED", "Queued"),
+    completed: pick("COMPLETED", "Completed"),
+  };
+  return (kind: keyof typeof kinds, repositoryId: string, repositoryLabel: string, number: number) => {
+    const template = kinds[kind];
+    return {
+      ...template,
+      repositoryId,
+      repositoryLabel,
+      pullRequestNumber: number,
+      pullRequestUrl: `https://github.com/${repositoryId}/pull/${number}`,
+      ...("jobId" in template ? { jobId: `job-${repositoryId}-${number}` } : {}),
+    } as DashboardCard;
+  };
+}
+function filterBoardView(app: Awaited<ReturnType<typeof createDashboardApp>>) {
+  const trigger = app.document.querySelector<HTMLButtonElement>("#board-filter-trigger")!;
+  return {
+    trigger,
+    dialog: app.document.querySelector<HTMLDialogElement>("#board-filter-dialog")!,
+    /** Repository IDs of the rendered cards, from each PR link. */
+    visible: () =>
+      [
+        ...new Set(
+          [...app.document.querySelectorAll("#board .card a.pr-link")].map(
+            (link) => new URL(link.getAttribute("href")!).pathname.split("/")[1]!,
+          ),
+        ),
+      ].sort(),
+    /** Lane counts (matching count when restricted) and the summary tiles; #308 requires them to agree. */
+    counts: () => {
+      const lanes = [...app.document.querySelectorAll("#board .lane")].map(
+        (lane) =>
+          lane.querySelector(".lane-count .match")?.textContent ?? lane.querySelector(".lane-count")?.textContent,
+      );
+      const tiles = ["active", "queued", "completed", "inactive"].map(
+        (id) => app.document.querySelector(`#metric-${id}`)?.textContent,
+      );
+      expect(tiles).toEqual(lanes);
+      return lanes;
+    },
+    active: () => {
+      const described = trigger.getAttribute("aria-describedby");
+      const note = described ? app.document.getElementById(described) : null;
+      return { data: trigger.dataset.active, note: note?.textContent ?? null, hidden: note?.className ?? null };
+    },
+  };
+}
+
+test("Overview filter dialog applies a repository union, discards drafts and normalizes full selections", async () => {
+  const app = await createDashboardApp();
+  const make = filterCardFactory(app.preview.state.cards);
+  const all = [
+    make("running", "alpha", "acme/alpha", 1),
+    make("queued", "alpha", "acme/alpha", 2),
+    make("completed", "beta", "acme/beta", 3),
+    make("running", "gamma", "acme/gamma", 4),
+    make("completed", "gamma", "acme/gamma", 5),
+    make("queued", "dup-1", "acme/shared", 6),
+    make("completed", "dup-2", "acme/shared", 7),
+  ];
+  let polls = 0;
+  app.hooks.push((path) => {
+    if (path !== "/dashboard/api/status") return undefined;
+    polls++;
+    return Promise.resolve(Response.json(filterStatus(all)));
+  });
+  await app.client.refresh(true);
+  const view = filterBoardView(app);
+  const everyone = ["alpha", "beta", "dup-1", "dup-2", "gamma"];
+  expect(view.visible()).toEqual(everyone);
+  expect(view.counts()).toEqual(["2", "2", "3", "0"]);
+
+  await app.openBoardFilter();
+  expect(view.dialog.hasAttribute("open")).toBeTrue();
+  const title = app.document.getElementById(view.dialog.getAttribute("aria-labelledby")!);
+  expect(title?.textContent).toBe("Filter pull requests");
+  expect(app.document.activeElement?.id).toBe("board-sort-toggle");
+  expect(view.dialog.querySelector("legend")?.textContent).toBe("Repositories");
+  const allRow = view.dialog.querySelector<HTMLInputElement>(".filter-field > .filter-option input")!;
+  expect(allRow.closest("label")?.textContent).toBe("All repositories");
+  expect(allRow.type).toBe("checkbox");
+  expect(allRow.checked).toBeTrue();
+  expect(
+    [...view.dialog.querySelectorAll<HTMLInputElement>(".filter-repository-list input")].every(
+      (input) => input.type === "checkbox" && input.closest("label") !== null,
+    ),
+  ).toBeTrue();
+  // Duplicate names stay distinguishable by repository ID; unique names do not.
+  expect(app.filterRepositoryRows()).toEqual([
+    { id: "alpha", label: "acme/alpha", checked: false },
+    { id: "beta", label: "acme/beta", checked: false },
+    { id: "gamma", label: "acme/gamma", checked: false },
+    { id: "dup-1", label: "acme/shared (dup-1)", checked: false },
+    { id: "dup-2", label: "acme/shared (dup-2)", checked: false },
+  ]);
+
+  // A + B but not C: the union spans every lane, and nothing changes before Apply.
+  await app.toggleFilterRepository("alpha", true);
+  await app.toggleFilterRepository("beta", true);
+  expect(allRow.checked).toBeFalse();
+  expect(view.visible()).toEqual(everyone);
+  expect(view.active().data).toBe("false");
+  const pollsBeforeApply = polls;
+  await app.applyFilter();
+  expect(polls).toBe(pollsBeforeApply);
+  expect(view.dialog.hasAttribute("open")).toBeFalse();
+  expect(app.document.activeElement).toBe(view.trigger);
+  expect(view.visible()).toEqual(["alpha", "beta"]);
+  expect(view.counts()).toEqual(["1", "1", "1", "0"]);
+  expect([...app.document.querySelectorAll("#board .lane .empty")].map((node) => node.textContent)).toEqual([
+    "No matching reviews",
+  ]);
+  expect(view.active()).toEqual({ data: "true", note: "Filters applied", hidden: "sr-only" });
+  expect(view.trigger.textContent).toBe("");
+
+  // A hash transition can select another tab even while the modal is open.
+  await app.openBoardFilter();
+  await app.toggleFilterRepository("gamma", true);
+  await app.click('[data-tab="repositories"]');
+  expect(view.dialog.hasAttribute("open")).toBeFalse();
+  expect(app.document.activeElement?.getAttribute("data-tab")).toBe("repositories");
+  await app.click('[data-tab="overview"]');
+  expect(view.visible()).toEqual(["alpha", "beta"]);
+
+  // Cancel discards a deselection; reopening shows the applied selection again.
+  await app.openBoardFilter();
+  expect(
+    app
+      .filterRepositoryRows()
+      .filter((row) => row.checked)
+      .map((row) => row.id),
+  ).toEqual(["alpha", "beta"]);
+  await app.toggleFilterRepository("beta", false);
+  await app.cancelFilter();
+  expect(app.document.activeElement).toBe(view.trigger);
+  expect(view.visible()).toEqual(["alpha", "beta"]);
+
+  // Escape discards an addition the same way.
+  await app.openBoardFilter();
+  expect(
+    app
+      .filterRepositoryRows()
+      .filter((row) => row.checked)
+      .map((row) => row.id),
+  ).toEqual(["alpha", "beta"]);
+  await app.toggleFilterRepository("gamma", true);
+  await app.escapeFilter();
+  expect(view.dialog.hasAttribute("open")).toBeFalse();
+  expect(app.document.activeElement).toBe(view.trigger);
+  expect(view.visible()).toEqual(["alpha", "beta"]);
+
+  // Explicitly checking every observed repository is All, on user action.
+  await app.openBoardFilter();
+  for (const id of ["gamma", "dup-1", "dup-2"]) await app.toggleFilterRepository(id, true);
+  const reopenedAll = view.dialog.querySelector<HTMLInputElement>(".filter-field > .filter-option input")!;
+  expect(reopenedAll.checked).toBeTrue();
+  expect(app.filterRepositoryRows().every((row) => !row.checked)).toBeTrue();
+  await app.applyFilter();
+  expect(view.visible()).toEqual(everyone);
+  expect(view.active()).toEqual({ data: "false", note: null, hidden: null });
+
+  // Deselecting the last repository also returns the draft to All.
+  await app.openBoardFilter();
+  await app.toggleFilterRepository("dup-1", true);
+  await app.toggleFilterRepository("dup-1", false);
+  expect(view.dialog.querySelector<HTMLInputElement>(".filter-field > .filter-option input")!.checked).toBeTrue();
+  // A duplicate label selects only its own repository ID.
+  await app.toggleFilterRepository("dup-2", true);
+  await app.applyFilter();
+  expect(view.visible()).toEqual(["dup-2"]);
+  expect(view.counts()).toEqual(["0", "0", "1", "0"]);
+
+  // The one-step All reset inside the dialog clears any restriction.
+  await app.openBoardFilter();
+  await app.toggleFilterRepository("alpha", true);
+  await app.selectAllRepositories();
+  expect(app.filterRepositoryRows().every((row) => !row.checked)).toBeTrue();
+  await app.applyFilter();
+  expect(view.visible()).toEqual(everyone);
+  expect(view.counts()).toEqual(["2", "2", "3", "0"]);
+  expect(view.active().data).toBe("false");
+});
+
+test("Overview filter polling keeps retained IDs, drafts and focus without widening the view", async () => {
+  const app = await createDashboardApp();
+  const make = filterCardFactory(app.preview.state.cards);
+  const base = [
+    make("running", "alpha", "acme/alpha", 1),
+    make("completed", "beta", "acme/beta", 2),
+    make("queued", "dup-1", "acme/shared", 3),
+    make("completed", "dup-2", "acme/shared", 4),
+  ];
+  let status: unknown = filterStatus(base);
+  let polls = 0;
+  app.hooks.push((path) => {
+    if (path !== "/dashboard/api/status") return undefined;
+    polls++;
+    return Promise.resolve(Response.json(status));
+  });
+  await app.client.refresh(true);
+  const view = filterBoardView(app);
+
+  // New repositories appear automatically while All is applied.
+  status = filterStatus([...base, make("queued", "omega", "acme/omega", 5)]);
+  await app.client.refresh();
+  expect(view.visible()).toEqual(["alpha", "beta", "dup-1", "dup-2", "omega"]);
+
+  await app.openBoardFilter();
+  await app.toggleFilterRepository("dup-2", true);
+  await app.applyFilter();
+  expect(view.visible()).toEqual(["dup-2"]);
+
+  // The selected repository loses its last card and another repository appears: no silent widening.
+  status = filterStatus([
+    ...base.filter((card) => card.repositoryId !== "dup-2"),
+    make("completed", "zeta", "acme/zeta", 6),
+  ]);
+  await app.client.refresh();
+  expect(view.visible()).toEqual([]);
+  expect(view.counts()).toEqual(["0", "0", "0", "0"]);
+  expect([...app.document.querySelectorAll("#board .lane .empty")].map((node) => node.textContent)).toEqual(
+    Array(4).fill("No matching reviews"),
+  );
+  expect(view.active().data).toBe("true");
+
+  // The retained ID keeps its row, its check and its last known (still duplicate) name.
+  await app.openBoardFilter();
+  expect(app.filterRepositoryRows()).toEqual([
+    { id: "alpha", label: "acme/alpha", checked: false },
+    { id: "beta", label: "acme/beta", checked: false },
+    { id: "dup-1", label: "acme/shared (dup-1)", checked: false },
+    { id: "dup-2", label: "acme/shared (dup-2)", checked: true },
+    { id: "zeta", label: "acme/zeta", checked: false },
+  ]);
+
+  // A background poll while the dialog is open neither resets the draft nor moves focus.
+  await app.toggleFilterRepository("zeta", true);
+  const focused = app.document.activeElement;
+  const board = app.document.querySelector("#board")!.innerHTML;
+  const pollsWhileOpen = polls;
+  status = filterStatus([...base, make("completed", "zeta", "acme/zeta", 6), make("running", "zeta", "acme/zeta", 7)]);
+  await app.client.refresh();
+  expect(app.client.state.refreshPending).toBeTrue();
+  expect(polls).toBe(pollsWhileOpen);
+  expect(view.dialog.hasAttribute("open")).toBeTrue();
+  expect(app.document.activeElement).toBe(focused);
+  expect(app.document.querySelector("#board")!.innerHTML).toBe(board);
+  expect(
+    app
+      .filterRepositoryRows()
+      .filter((row) => row.checked)
+      .map((row) => row.id),
+  ).toEqual(["dup-2", "zeta"]);
+
+  // Cancel discards the draft and runs the deferred poll against the applied selection.
+  await app.cancelFilter();
+  expect(polls).toBe(pollsWhileOpen + 1);
+  expect(app.client.state.refreshPending).toBeFalse();
+  expect(app.document.activeElement).toBe(view.trigger);
+  expect(view.visible()).toEqual(["dup-2"]);
+  expect(view.active().data).toBe("true");
+
+  // A restriction that matches every remaining repository after a poll shrinks stays a restriction.
+  await app.openBoardFilter();
+  await app.toggleFilterRepository("dup-2", false);
+  await app.toggleFilterRepository("alpha", true);
+  await app.applyFilter();
+  status = filterStatus([make("running", "alpha", "acme/alpha", 1)]);
+  await app.client.refresh();
+  expect(view.visible()).toEqual(["alpha"]);
+  expect(view.active().data).toBe("true");
+  expect(app.document.querySelector("#board .lane-count .match")).not.toBeNull();
+  status = filterStatus([make("running", "alpha", "acme/alpha", 1), make("queued", "new", "acme/new", 8)]);
+  await app.client.refresh();
+  expect(view.visible()).toEqual(["alpha"]);
+  await app.openBoardFilter();
+  expect(app.filterRepositoryRows()).toEqual([
+    { id: "alpha", label: "acme/alpha", checked: true },
+    { id: "new", label: "acme/new", checked: false },
+  ]);
+  await app.cancelFilter();
+});
+
+test("Overview filter sort is a draft toggle and never marks the trigger active", async () => {
+  const app = await createDashboardApp();
+  await app.client.refresh(true);
+  const view = filterBoardView(app);
+  const toggle = () => app.document.querySelector<HTMLButtonElement>("#board-sort-toggle")!;
+  const describe = () => ({
+    text: toggle().textContent,
+    pressed: toggle().getAttribute("aria-pressed"),
+    label: toggle().getAttribute("aria-label"),
+    title: toggle().title,
+  });
+  const newest = {
+    text: "Newest first",
+    pressed: "false",
+    label: "Newest first; sort PR cards oldest first",
+    title: "Newest changes first. Switch to oldest changes first.",
+  };
+  const oldest = {
+    text: "Oldest first",
+    pressed: "true",
+    label: "Oldest first; sort PR cards newest first",
+    title: "Oldest changes first. Switch to newest changes first.",
+  };
+  await app.openBoardFilter();
+  expect(toggle().closest('[role="group"]')?.getAttribute("aria-labelledby")).toBe("board-sort-label");
+  expect(toggle().querySelector("svg")?.getAttribute("aria-hidden")).toBe("true");
+  expect(describe()).toEqual(newest);
+  await app.click("#board-sort-toggle");
+  expect(describe()).toEqual(oldest);
+  await app.click("#board-sort-toggle");
+  expect(describe()).toEqual(newest);
+  await app.click("#board-sort-toggle");
+  await app.cancelFilter();
+  expect(app.client.state.cardSortDirection).toBe("desc");
+
+  await app.openBoardFilter();
+  expect(describe()).toEqual(newest);
+  const before = app.document.querySelector("#board")!.textContent;
+  await app.click("#board-sort-toggle");
+  await app.applyFilter();
+  expect(app.client.state.cardSortDirection).toBe("asc");
+  expect(app.document.querySelector("#board")!.textContent).not.toBe(before);
+  expect(view.active()).toEqual({ data: "false", note: null, hidden: null });
+  await app.openBoardFilter();
+  expect(describe()).toEqual(oldest);
+  await app.cancelFilter();
+});
+
+test("Overview filter keeps expanded lanes through sorting and polling but resets them for a new repository set", async () => {
+  const app = await createDashboardApp();
+  const make = filterCardFactory(app.preview.state.cards);
+  const cards = [
+    ...Array.from({ length: 7 }, (_, index) => make("running", "alpha", "acme/alpha", index + 1)),
+    ...Array.from({ length: 6 }, (_, index) => make("completed", "beta", "acme/beta", index + 20)),
+    make("running", "beta", "acme/beta", 30),
+  ];
+  const status = filterStatus(cards);
+  app.hooks.push((path) => (path === "/dashboard/api/status" ? Promise.resolve(Response.json(status)) : undefined));
+  await app.client.refresh(true);
+  const view = filterBoardView(app);
+  const more = () =>
+    [...app.document.querySelectorAll<HTMLButtonElement>("#board .lane-more")].map((button) => ({
+      label: button.getAttribute("aria-label"),
+      expanded: button.getAttribute("aria-expanded"),
+    }));
+  const cardCount = () => app.document.querySelectorAll("#board .card").length;
+  expect(more()).toEqual([
+    { label: "Show 3 more in In progress", expanded: "false" },
+    { label: "Show 1 more in Completed", expanded: "false" },
+  ]);
+  await app.click("#board .lane:first-child .lane-more");
+  expect(cardCount()).toBe(8 + 5);
+
+  await app.openBoardFilter();
+  await app.click("#board-sort-toggle");
+  await app.applyFilter();
+  expect(more()[0]).toEqual({ label: "Show fewer in In progress", expanded: "true" });
+  await app.client.refresh();
+  expect(more()[0]?.expanded).toBe("true");
+  // Re-applying the same repository set is not a change.
+  await app.openBoardFilter();
+  await app.applyFilter();
+  expect(more()[0]?.expanded).toBe("true");
+
+  await app.openBoardFilter();
+  await app.toggleFilterRepository("alpha", true);
+  await app.applyFilter();
+  expect(more()).toEqual([{ label: "Show 2 more in In progress", expanded: "false" }]);
+  expect(view.counts()).toEqual(["7", "0", "0", "0"]);
+  expect(cardCount()).toBe(5);
+  const hrefs = [...app.document.querySelectorAll("#board .card a.pr-link")].map((link) => link.getAttribute("href"));
+  expect(new Set(hrefs).size).toBe(hrefs.length);
 });
 
 test("dashboard preview mutations do not leak to another fixture", () => {
@@ -863,6 +1274,8 @@ test("late old-policy CI keeps queued controls and deferral history without clai
       gate: { kind: "RETRYING", retryNotBefore },
       ciObservation: { status: "FAILED", running: false, requirePassedCi: true, policyCurrent: true },
     });
+    // The retry deferral keeps its own gate; failed CI does not replace it with a wait reason.
+    expect(status.cards.find((card) => card.pullRequestNumber === 623)).not.toHaveProperty("waitReason");
     app.client.drawCards(status);
     const rendered = overviewCard(app.document, "https://github.com/acme/cards/pull/623");
     expect(rendered.closest(".lane")?.querySelector("h3")?.textContent).toBe("Inactive");
@@ -1243,11 +1656,13 @@ test("fresh queued CI overrides historical-free gates, while optional and manual
     });
     const confirmed = repositories.captureDashboardHeadRead(repository.id, 610);
     expect(repositories.commitDashboardHeadRead(repository.id, 610, confirmed, sha)).toBe(true);
+    // #370: settled failed required CI is the only obstacle, so it is the named CI FAILED gate.
     expect(cards(repositories).find((card) => card.pullRequestNumber === 610)).toMatchObject({
       kind: "QUEUED",
       lane: "Inactive",
       jobId: queued.id,
-      gate: { kind: "NONE" },
+      gate: { kind: "CI_FAILED", tag: "CI FAILED", copy: CI_FAILED_WAIT },
+      waitReason: CI_FAILED_WAIT,
       ciObservation: { status: "FAILED", running: false, requirePassedCi: true, policyCurrent: true },
     });
 
@@ -1778,6 +2193,8 @@ test("ownerless pending automatic publications retain only fresh exact-head CI a
       else expect(card).not.toHaveProperty("ciObservation");
       if (scenario.lane === "Inactive") {
         expect(card).not.toHaveProperty("jobId");
+        // Ownerless publication authority is not a queued CI wait.
+        expect(card).not.toHaveProperty("waitReason");
         expect(card).not.toHaveProperty("retryable");
         expect(card).not.toHaveProperty("unresolvedPost");
         app.client.drawCards({ ...repositories.dashboardStatus(), cards: projected });
@@ -5653,4 +6070,365 @@ test("dashboard renderer consumes the typed card projection", async () => {
   expect(html).not.toContain("statusName(");
   expect(html).not.toContain("const baseCard=card");
   expect(html).not.toContain("const renderCard=card");
+});
+
+const CI_FAILED_WAIT = "Waiting for required CI to pass; the review starts when it does.";
+function confirmDashboardHead(repositories: Repositories, number: number, sha: string): void {
+  const read = repositories.captureDashboardHeadRead(repository.id, number);
+  expect(repositories.commitDashboardHeadRead(repository.id, number, read, sha)).toBe(true);
+}
+function drawOnly(app: Awaited<ReturnType<typeof createDashboardApp>>, repositories: Repositories, number: number) {
+  const status = repositories.dashboardStatus();
+  const selected = status.cards.filter((card) => card.pullRequestNumber === number);
+  expect(selected).toHaveLength(1);
+  app.client.drawCards({ ...status, cards: selected });
+  const rendered = overviewCard(app.document, selected[0]!.pullRequestUrl);
+  const laneOf = (name: string) =>
+    [...app.document.querySelectorAll("#board .lane")].find((node) => node.querySelector("h3")?.textContent === name);
+  return {
+    card: selected[0]!,
+    rendered,
+    lane: rendered.closest(".lane")?.querySelector("h3")?.textContent,
+    count: (name: string) => laneOf(name)?.querySelector(".lane-count")?.textContent,
+    badge: rendered.querySelector(".card-state .badge"),
+    reasons: [...rendered.querySelectorAll(".card-reason, .reason-box")].map((node) => node.textContent),
+  };
+}
+
+test("#370 a queued job held by settled failed required CI shows the CI FAILED gate and its reason", async () => {
+  const app = await createDashboardApp();
+  const { database, repositories } = fixture();
+  try {
+    const sha = head("a");
+    const number = 700;
+    const queued = queueAutomaticJob(database, repositories, number, sha);
+    const record = (status: "PASSED" | "FAILED", running = false, current = true) =>
+      repositories.recordCiSnapshot(repository.id, number, sha, status, undefined, running, undefined, {
+        ...identity,
+        ...(current ? {} : { reviewConfigId: "1".repeat(64) }),
+        displayCiObservedAt: new Date().toISOString(),
+      });
+    const expectCiFailed = () => {
+      const view = drawOnly(app, repositories, number);
+      expect(view.card).toMatchObject({
+        kind: "QUEUED",
+        lane: "Inactive",
+        jobId: queued.id,
+        cancellable: true,
+        gate: { kind: "CI_FAILED", tag: "CI FAILED", copy: CI_FAILED_WAIT },
+        tag: "CI FAILED",
+        copy: CI_FAILED_WAIT,
+        ciObservation: { status: "FAILED", running: false, requirePassedCi: true, policyCurrent: true },
+      });
+      expect(view.card).not.toHaveProperty("retryNotBefore");
+      expect(view.lane).toBe("Inactive");
+      expect(view.count("Inactive")).toBe("1");
+      expect(view.badge?.textContent).toBe("CI failed");
+      expect(view.badge?.classList.contains("tone-danger")).toBeTrue();
+      // The reason is shown exactly once, and never as the generic queue copy.
+      expect(view.reasons).toEqual([CI_FAILED_WAIT]);
+      expect(view.rendered.textContent?.split(CI_FAILED_WAIT)).toHaveLength(2);
+      expect(view.rendered.textContent).not.toContain("Queued for review.");
+      expect(view.rendered.querySelector('[aria-label^="Stop review"]')).not.toBeNull();
+      expect(view.rendered.querySelector('[aria-label^="Retry review"]')).toBeNull();
+      expect(view.rendered.querySelector('[aria-label^="Dismiss"], [aria-label^="Hide"]')).toBeNull();
+    };
+    const expectQueued = (gate: "NONE" | "CI_RUNNING", badge: string) => {
+      const view = drawOnly(app, repositories, number);
+      expect(view.card).toMatchObject({ kind: "QUEUED", lane: "Queued", jobId: queued.id, gate: { kind: gate } });
+      expect(view.lane).toBe("Queued");
+      expect(view.badge?.textContent).toBe(badge);
+      expect(view.reasons).toEqual([]);
+      expect(view.rendered.textContent).not.toContain(CI_FAILED_WAIT);
+    };
+
+    record("FAILED");
+    // Without a confirmed current head the failure is not authoritative and manufactures no gate.
+    expect(drawOnly(app, repositories, number).card).toMatchObject({ lane: "Queued", gate: { kind: "NONE" } });
+    confirmDashboardHead(repositories, number, sha);
+    expectCiFailed();
+    // Failed checks that are still running stay in the ordinary CI-running gate.
+    record("FAILED", true);
+    expectQueued("CI_RUNNING", "CI in progress");
+    record("FAILED");
+    expectCiFailed();
+    // An observation evaluated under another policy is not evidence of a current failure.
+    record("FAILED", false, false);
+    expect(drawOnly(app, repositories, number).card).toMatchObject({ lane: "Queued", gate: { kind: "NONE" } });
+    expect(drawOnly(app, repositories, number).reasons).toEqual([]);
+    record("PASSED");
+    expectQueued("NONE", "Ready");
+    expect(
+      database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(queued.id)
+        ?.state,
+    ).toBe("QUEUED");
+  } finally {
+    database.close();
+  }
+});
+
+test("#370 failed CI is not a wait reason when CI is optional or the head moved", async () => {
+  const app = await createDashboardApp();
+  const { database, repositories } = fixture(false);
+  try {
+    const a = head("a"),
+      b = head("b");
+    const optional = queueAutomaticJob(database, repositories, 701, a, false);
+    repositories.recordCiSnapshot(repository.id, 701, a, "FAILED", undefined, false, undefined, {
+      ...identity,
+      displayCiObservedAt: new Date().toISOString(),
+    });
+    confirmDashboardHead(repositories, 701, a);
+    const view = drawOnly(app, repositories, 701);
+    expect(view.card).toMatchObject({ kind: "QUEUED", lane: "Queued", jobId: optional.id, gate: { kind: "NONE" } });
+    expect(view.reasons).toEqual([]);
+
+    const required = queueAutomaticJob(database, repositories, 702, a);
+    repositories.recordCiSnapshot(repository.id, 702, a, "FAILED", undefined, false, undefined, {
+      ...identity,
+      displayCiObservedAt: new Date().toISOString(),
+    });
+    confirmDashboardHead(repositories, 702, a);
+    expect(drawOnly(app, repositories, 702).card).toMatchObject({ jobId: required.id, gate: { kind: "CI_FAILED" } });
+    // A force-push confirmed by a newer read clears the gate; a late read of the old head cannot restore it.
+    const late = repositories.captureDashboardHeadRead(repository.id, 702);
+    confirmDashboardHead(repositories, 702, b);
+    expect(repositories.commitDashboardHeadRead(repository.id, 702, late, a)).toBe(false);
+    const moved = drawOnly(app, repositories, 702);
+    expect(moved.card).toMatchObject({ kind: "QUEUED", lane: "Queued", jobId: required.id, gate: { kind: "NONE" } });
+    expect(moved.reasons).toEqual([]);
+  } finally {
+    database.close();
+  }
+});
+
+test.each([
+  false,
+  true,
+])("#324 a queued job held for CI approval moves to Inactive with only the neutral badge, running=%s", async (running) => {
+  const app = await createDashboardApp();
+  const { database, repositories } = fixture();
+  try {
+    const sha = head("c");
+    const number = 703;
+    const queued = queueAutomaticJob(database, repositories, number, sha);
+    const record = (
+      status: "PENDING" | "PASSED" | "FAILED",
+      checksRunning: boolean,
+      approvalWaiting: boolean,
+      current = true,
+    ) =>
+      repositories.recordCiSnapshot(
+        repository.id,
+        number,
+        sha,
+        status,
+        undefined,
+        checksRunning,
+        undefined,
+        {
+          ...identity,
+          ...(current ? {} : { reviewConfigId: "1".repeat(64) }),
+          displayCiObservedAt: new Date().toISOString(),
+        },
+        approvalWaiting,
+      );
+    const expectHeld = () => {
+      const view = drawOnly(app, repositories, number);
+      expect(view.card).toMatchObject({
+        kind: "QUEUED",
+        lane: "Inactive",
+        jobId: queued.id,
+        cancellable: true,
+        gate: { kind: running ? "CI_RUNNING" : "NONE" },
+        ciObservation: { status: "PENDING", running, policyCurrent: true, ciApprovalWaiting: true },
+      });
+      expect(view.lane).toBe("Inactive");
+      expect(view.count("Inactive")).toBe("1");
+      expect(view.count("Queued")).toBe("0");
+      expect(view.badge?.textContent).toBe("CI APPROVAL WAITING");
+      expect(view.badge?.classList.contains("tone-neutral")).toBeTrue();
+      expect(view.rendered.querySelectorAll(".card-state .badge")).toHaveLength(1);
+      // The badge is the reason: no extra copy, banner, Retry or dismissal.
+      expect(view.reasons).toEqual([]);
+      expect(view.rendered.textContent).not.toContain("Waiting for CI checks to finish.");
+      expect(view.rendered.textContent).not.toContain(CI_FAILED_WAIT);
+      expect(view.rendered.querySelector('[aria-label^="Stop review"]')).not.toBeNull();
+      expect(view.rendered.querySelector('[aria-label^="Retry review"]')).toBeNull();
+      expect(view.rendered.querySelector('[aria-label^="Dismiss"], [aria-label^="Hide"]')).toBeNull();
+    };
+    const expectQueued = (badge: string) => {
+      const view = drawOnly(app, repositories, number);
+      expect(view.card).toMatchObject({ kind: "QUEUED", lane: "Queued", jobId: queued.id });
+      expect(view.lane).toBe("Queued");
+      expect(view.badge?.textContent).toBe(badge);
+      expect(view.reasons).toEqual([]);
+    };
+
+    record("PASSED", false, false);
+    confirmDashboardHead(repositories, number, sha);
+    expectQueued("Ready");
+    record("PENDING", running, true);
+    expectHeld();
+    // An unchanged repeated observation keeps the card's updated time.
+    const heldAt = drawOnly(app, repositories, number).card.updatedAt;
+    await Bun.sleep(5);
+    record("PENDING", running, true);
+    expectHeld();
+    expect(drawOnly(app, repositories, number).card.updatedAt).toBe(heldAt);
+    // Ordinary CI in progress stays Queued while CI is required.
+    record("PENDING", true, false);
+    expectQueued("CI in progress");
+    expect(drawOnly(app, repositories, number).card).toMatchObject({ gate: { kind: "CI_RUNNING" } });
+    record("PENDING", running, true);
+    expectHeld();
+    // A hold observed under another policy is not current evidence.
+    record("PENDING", running, true, false);
+    expect(drawOnly(app, repositories, number).card).toMatchObject({ lane: "Queued", jobId: queued.id });
+    expect(drawOnly(app, repositories, number).badge?.textContent).not.toBe("CI APPROVAL WAITING");
+    record("PENDING", running, true);
+    expectHeld();
+    // Approval followed by a settled failure becomes the CI FAILED gate.
+    record("FAILED", false, false);
+    expect(drawOnly(app, repositories, number).card).toMatchObject({
+      lane: "Inactive",
+      gate: { kind: "CI_FAILED", tag: "CI FAILED", copy: CI_FAILED_WAIT },
+    });
+    expect(drawOnly(app, repositories, number).badge?.textContent).toBe("CI failed");
+    record("PASSED", false, false);
+    expectQueued("Ready");
+    expect(
+      database.sqlite.query<{ state: string }, [string]>("SELECT state FROM review_jobs WHERE id = ?").get(queued.id)
+        ?.state,
+    ).toBe("QUEUED");
+  } finally {
+    database.close();
+  }
+});
+
+test("#324 a requested review held for CI approval moves to Inactive and back as evidence changes", async () => {
+  const app = await createDashboardApp();
+  const { database, repositories } = fixture();
+  try {
+    const a = head("d"),
+      b = head("e");
+    const number = 704;
+    repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
+      repositoryId: repository.id,
+      pullRequestNumber: number,
+      headSha: a,
+      source: "poll",
+    });
+    const record = (sha: string, running: boolean, approvalWaiting: boolean) =>
+      repositories.recordCiSnapshot(
+        repository.id,
+        number,
+        sha,
+        "PENDING",
+        undefined,
+        running,
+        undefined,
+        { ...identity, displayCiObservedAt: new Date().toISOString() },
+        approvalWaiting,
+      );
+    const expectHeld = () => {
+      const view = drawOnly(app, repositories, number);
+      expect(view.card).toMatchObject({ lane: "Inactive", headSha: a });
+      expect(view.card).not.toHaveProperty("jobId");
+      expect(view.lane).toBe("Inactive");
+      expect(view.count("Inactive")).toBe("1");
+      expect(view.count("Queued")).toBe("0");
+      expect(view.badge?.textContent).toBe("CI APPROVAL WAITING");
+      expect(view.badge?.classList.contains("tone-neutral")).toBeTrue();
+      expect(view.reasons).toEqual([]);
+      expect(view.rendered.querySelector('[aria-label^="Retry review"]')).toBeNull();
+      expect(view.rendered.querySelector('[aria-label^="Dismiss"], [aria-label^="Hide"]')).toBeNull();
+      return view.card;
+    };
+
+    record(a, false, true);
+    // Unconfirmed head evidence keeps the tag but cannot manufacture the Inactive hold.
+    expect(drawOnly(app, repositories, number).card).toMatchObject({
+      kind: "REQUESTED_AWAITING_CI",
+      lane: "Queued",
+      tag: "CI APPROVAL WAITING",
+    });
+    confirmDashboardHead(repositories, number, a);
+    expect(expectHeld()).toMatchObject({
+      kind: "REQUESTED_AWAITING_CI",
+      tag: "CI APPROVAL WAITING",
+      copy: "Review requested · awaiting CI observation.",
+    });
+    // Approval beats ordinary running checks.
+    record(a, true, true);
+    expect(expectHeld()).toMatchObject({
+      kind: "QUEUED",
+      gate: { kind: "CI_RUNNING" },
+      ciObservation: { status: "PENDING", running: true, policyCurrent: true, ciApprovalWaiting: true },
+    });
+    record(a, true, false);
+    const running = drawOnly(app, repositories, number);
+    expect(running.card).toMatchObject({ kind: "QUEUED", lane: "Queued", gate: { kind: "CI_RUNNING" } });
+    expect(running.badge?.textContent).toBe("CI in progress");
+    record(a, false, false);
+    expect(drawOnly(app, repositories, number).card).toMatchObject({
+      kind: "REQUESTED_AWAITING_CI",
+      lane: "Queued",
+      tag: "REVIEW REQUESTED",
+    });
+    record(a, false, true);
+    expectHeld();
+    // A force-push confirmed by a newer read releases the hold; the late old-head read cannot restore it.
+    const late = repositories.captureDashboardHeadRead(repository.id, number);
+    repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
+      repositoryId: repository.id,
+      pullRequestNumber: number,
+      headSha: b,
+      source: "poll",
+    });
+    confirmDashboardHead(repositories, number, b);
+    expect(repositories.commitDashboardHeadRead(repository.id, number, late, a)).toBe(false);
+    const moved = drawOnly(app, repositories, number);
+    expect(moved.card).toMatchObject({ lane: "Queued", headSha: b });
+    expect(moved.badge?.textContent).not.toBe("CI APPROVAL WAITING");
+    expect(moved.reasons).toEqual([]);
+  } finally {
+    database.close();
+  }
+});
+
+test("#324 CI Off never turns an approval hold into an Inactive blocker", async () => {
+  const app = await createDashboardApp();
+  const { database, repositories } = fixture(false);
+  try {
+    const sha = head("f");
+    const queued = queueAutomaticJob(database, repositories, 705, sha, false);
+    repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
+      repositoryId: repository.id,
+      pullRequestNumber: 706,
+      headSha: sha,
+      source: "poll",
+    });
+    for (const number of [705, 706]) {
+      repositories.recordCiSnapshot(
+        repository.id,
+        number,
+        sha,
+        "PENDING",
+        undefined,
+        false,
+        undefined,
+        { ...identity, displayCiObservedAt: new Date().toISOString() },
+        true,
+      );
+      confirmDashboardHead(repositories, number, sha);
+    }
+    expect(drawOnly(app, repositories, 705).card).toMatchObject({ kind: "QUEUED", lane: "Queued", jobId: queued.id });
+    expect(drawOnly(app, repositories, 706).card).toMatchObject({ lane: "Queued" });
+  } finally {
+    database.close();
+  }
 });

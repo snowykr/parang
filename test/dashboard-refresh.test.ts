@@ -100,7 +100,74 @@ test.each([
   expect(statuses).toEqual([409]);
   expect(app.preview.state.cards).toContain(replacement);
   expect(app.document.querySelector(label)).not.toBeNull();
-  expect(app.document.activeElement?.id).toBe("board-sort-trigger");
+  expect(app.document.activeElement?.id).toBe("board-filter-trigger");
+});
+
+test("background refresh waits behind the Overview filter dialog and never widens an applied filter", async () => {
+  const app = await createDashboardApp();
+  const statusRequests = () => app.requests.filter((request) => request === "GET /dashboard/api/status").length;
+  const template = app.preview.state.cards.find((card) => card.kind === "QUEUED" && card.repositoryId === "acme/cli")!;
+  const added = {
+    ...template,
+    repositoryId: "acme/new",
+    repositoryLabel: "acme/new",
+    pullRequestNumber: 900,
+    pullRequestUrl: "https://github.com/acme/new/pull/900",
+    jobId: "job-queued-new-900",
+  } as (typeof app.preview.state.cards)[number];
+  const addedLink = `#board a[href="${added.pullRequestUrl}"]`;
+
+  await app.openBoardFilter();
+  expect(app.document.querySelector("#board-filter-dialog")?.hasAttribute("open")).toBe(true);
+  expect(app.document.activeElement?.id).toBe("board-sort-toggle");
+  await app.click("#board-sort-toggle");
+  await app.toggleFilterRepository("acme/cli", true);
+  const draft = app.filterRepositoryRows();
+  const before = statusRequests();
+
+  app.preview.state.cards.push(added);
+  await app.client.refresh();
+  await app.settle();
+  expect(statusRequests()).toBe(before);
+  expect(app.client.state.refreshPending).toBe(true);
+  expect(app.filterRepositoryRows()).toEqual(draft);
+  expect(app.document.querySelector("#board-sort-toggle")?.getAttribute("aria-pressed")).toBe("true");
+  expect(app.document.activeElement?.id).toBe("board-sort-toggle");
+  expect(app.client.state.cardSortDirection).toBe("desc");
+
+  await app.applyFilter();
+  expect(app.document.querySelector("#board-filter-dialog")?.hasAttribute("open")).toBe(false);
+  expect(statusRequests()).toBe(before + 1);
+  expect(app.client.state.refreshPending).toBe(false);
+  expect(app.client.state.cardSortDirection).toBe("asc");
+  expect(app.document.activeElement?.id).toBe("board-filter-trigger");
+  // A repository first seen while filtered stays out of the applied view.
+  expect(app.document.querySelector(addedLink)).toBeNull();
+  expect(app.document.querySelector('#board a[href="https://github.com/acme/cli/pull/319"]')).not.toBeNull();
+  expect(app.document.querySelector('#board a[href="https://github.com/acme/api/pull/131"]')).toBeNull();
+
+  await app.client.refresh();
+  await app.settle();
+  expect(statusRequests()).toBe(before + 2);
+  expect(app.document.querySelector(addedLink)).toBeNull();
+  expect(app.document.querySelector("#board-filter-trigger")?.getAttribute("data-active")).toBe("true");
+
+  await app.openBoardFilter();
+  expect(app.filterRepositoryRows().find((row) => row.id === "acme/new")).toEqual({
+    id: "acme/new",
+    label: "acme/new",
+    checked: false,
+  });
+  expect(
+    app
+      .filterRepositoryRows()
+      .filter((row) => row.checked)
+      .map((row) => row.id),
+  ).toEqual(["acme/cli"]);
+  await app.selectAllRepositories();
+  await app.applyFilter();
+  expect(app.document.querySelector(addedLink)).not.toBeNull();
+  expect(app.document.querySelector('#board a[href="https://github.com/acme/api/pull/131"]')).not.toBeNull();
 });
 
 test("repository management waits for acknowledgement and reloads after a stale CAS", async () => {
@@ -355,6 +422,9 @@ class WorkerElement {
   reportValidity() {
     return true;
   }
+  getAttribute(name: string) {
+    return this.attributes.get(name) ?? null;
+  }
   removeAttribute(name: string) {
     this.attributes.delete(name);
   }
@@ -580,6 +650,7 @@ const localWorker: DashboardComputeEnvironment = {
   running: 2,
   reserved: 1,
   unresolved: 0,
+  hasHeldWorktrees: false,
   status: "offline",
   connection: null,
   lastContact: null,
@@ -1294,6 +1365,9 @@ test.each([
   const root = node("environments");
   const card = root.children[0]!;
   const remove = workerAction(card, "remove");
+  expect(node("environment-message").textContent).toBe("");
+  expect(workerNodes(card).find((item) => item.className === "worker-hint")?.textContent).toBe("");
+  expect(remove.getAttribute("aria-disabled")).toBeNull();
   (focus === "Remove" ? remove : card).focus();
   const removal = remove.onclick!();
   for (let tick = 0; tick < 4; tick++) await Promise.resolve();
@@ -1477,7 +1551,7 @@ test.each(["dirty input", "Test connection button"])("polling updates a worker w
   requests[3]!.resolve(workerSnapshot([revised]));
   await reconfigured;
   expect(workerNodes(card).some((node) => node.textContent === "Unverified host key: SHA256:reconfigured")).toBeTrue();
-  expect(workerAction(card, "remove").disabled).toBeTrue();
+  expect(workerAction(card, "remove").getAttribute("aria-disabled")).toBe("true");
   expect(approve.disabled).toBeTrue();
   await approve.onclick!();
   expect(requests).toHaveLength(4);
@@ -1542,7 +1616,7 @@ test("environment cards distinguish disabled/offline capacity and restrict Local
   expect(localNodes.some((node) => node.textContent === "Disabled · draining")).toBeTrue();
   expect(localNodes.some((node) => node.textContent === "3/3")).toBeTrue();
   const remoteNodes = workerNodes(remote!);
-  expect(remoteNodes.find((node) => node.textContent === "Remove")!.disabled).toBeTrue();
+  expect(remoteNodes.find((node) => node.textContent === "Remove")!.getAttribute("aria-disabled")).toBe("true");
   expect(remoteNodes.some((node) => node.textContent === "Approve host key")).toBeTrue();
   expect(remoteNodes.some((node) => node.textContent === "<img onerror=alert(1)>")).toBeTrue();
   expect(remoteNodes.some((node) => node.textContent === " · SSH")).toBeTrue();

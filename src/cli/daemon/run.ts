@@ -302,7 +302,7 @@ export function createDashboardControls(
           }),
     },
     sessions: {
-      list: () => repositories.dashboardReviewExecutions(),
+      history: (request) => repositories.dashboardReviewExecutionHistory(request),
     },
   };
 }

@@ -1,0 +1,156 @@
+{
+  "schema": 1,
+  "repository": "snowykr/parang",
+  "version": "0.5.6",
+  "date": "2026-12-16",
+  "previous": {
+    "tag": "v0.5.5",
+    "commit": "28a878744ca103b332e739658dcdbc22daabe510",
+    "source": "33b403b6b057ffa64a8591dd13d439fe247174d0"
+  },
+  "mainBase": "28a878744ca103b332e739658dcdbc22daabe510",
+  "source": "144c01a3f3f1ad4b83697684967a917c6aa72cd1",
+  "pullRequests": [
+    {
+      "number": 373,
+      "title": "ci: allow 45 minutes for the full ARM64 test job",
+      "commit": "9f6292f48e4acf209ee664ecfc7dec938914ed8f"
+    },
+    {
+      "number": 374,
+      "title": "fix(dashboard): tighten authored cards and simplify review links",
+      "commit": "e3dc178b2d235ea1175d718b5f4a8a3009368739"
+    },
+    {
+      "number": 375,
+      "title": "fix(settings): stabilize capacity details and explain worker removal blockers",
+      "commit": "9d2826444a311d6541cfc14b772cf0bf020fddca"
+    },
+    {
+      "number": 388,
+      "title": "fix(queue): distinguish CI holds and source preparation waits",
+      "commit": "1308ff48177f6ed8fad7214bd2a397bb08cdf8d6"
+    },
+    {
+      "number": 389,
+      "title": "feat(overview): filter repositories and expand each lane independently",
+      "commit": "34d469e4a5df41800aa516274ddf2ce06671bd45"
+    },
+    {
+      "number": 390,
+      "title": "feat(reviews): browse execution history by time range with stable paging and live updates",
+      "commit": "ffa6d12d944eb6b04884c00aa613f07eb82322fd"
+    },
+    {
+      "number": 392,
+      "title": "fix(reviews): reject membership swaps and disable invalidated navigation",
+      "commit": "144c01a3f3f1ad4b83697684967a917c6aa72cd1"
+    }
+  ],
+  "reviewedCommits": [],
+  "issues": {
+    "resolved": [
+      {
+        "number": 265,
+        "title": "Dashboard Overview: remove redundant queue copy, show execution environments, and fix card spacing",
+        "kind": "fix",
+        "pullRequests": [
+          374
+        ]
+      },
+      {
+        "number": 324,
+        "title": "Dashboard Overview: move CI APPROVAL WAITING cards to Inactive",
+        "kind": "fix",
+        "pullRequests": [
+          388
+        ]
+      },
+      {
+        "number": 331,
+        "title": "Dashboard Reviews: remove the external-link icon and keep Stop pinned to the PR cell edge",
+        "kind": "fix",
+        "pullRequests": [
+          374
+        ]
+      },
+      {
+        "number": 332,
+        "title": "Dashboard Overview: remove the global Show selector and keep per-lane expansion",
+        "kind": "change",
+        "pullRequests": [
+          389
+        ]
+      },
+      {
+        "number": 333,
+        "title": "Dashboard Overview: put repository multi-select and the original sort toggle inside a filter dialog",
+        "kind": "change",
+        "pullRequests": [
+          389
+        ]
+      },
+      {
+        "number": 334,
+        "title": "Worker Settings: explain disabled Remove and include held worktrees in removal eligibility",
+        "kind": "fix",
+        "pullRequests": [
+          375
+        ]
+      },
+      {
+        "number": 335,
+        "title": "Reviews history API: query the full selected time range with server-side filters and pagination",
+        "kind": "change",
+        "pullRequests": [
+          390,
+          392
+        ]
+      },
+      {
+        "number": 336,
+        "title": "Dashboard Reviews: move controls into Filters and browse seven days by default at 50 attempts per page",
+        "kind": "change",
+        "pullRequests": [
+          390,
+          392
+        ]
+      },
+      {
+        "number": 359,
+        "title": "Queue: show when a review waits only for repository source preparation",
+        "kind": "fix",
+        "pullRequests": [
+          388
+        ]
+      },
+      {
+        "number": 369,
+        "title": "CI: Test (arm64) runs into its 30-minute job limit",
+        "kind": "fix",
+        "pullRequests": [
+          373
+        ]
+      },
+      {
+        "number": 370,
+        "title": "Dashboard: a review waiting for failed required CI is shown as QUEUED in Inactive",
+        "kind": "fix",
+        "pullRequests": [
+          388,
+          389
+        ]
+      },
+      {
+        "number": 372,
+        "title": "Dashboard Settings: keep the Used pill and worker controls stationary when expanding capacity",
+        "kind": "fix",
+        "pullRequests": [
+          375
+        ]
+      }
+    ],
+    "related": []
+  },
+  "compatibility": "Schema stays at 120. No database migration is required from 0.5.5. Update the controller and workers together and reload open dashboard tabs for the paginated history API."
+}

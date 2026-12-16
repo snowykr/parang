@@ -17,6 +17,18 @@ export interface DashboardApp {
   settle(): Promise<void>;
   click(selector: string): Promise<void>;
   input(selector: string, value: string): Promise<void>;
+  /** Opens the Overview filter dialog through its funnel trigger. */
+  openBoardFilter(): Promise<void>;
+  /** Checks or unchecks a repository row in the open filter dialog by repository ID. */
+  toggleFilterRepository(repositoryId: string, checked: boolean): Promise<void>;
+  /** Checks the one-step "All repositories" row in the open filter dialog. */
+  selectAllRepositories(): Promise<void>;
+  /** Repository rows of the open filter dialog, in display order. */
+  filterRepositoryRows(): Array<{ id: string; label: string; checked: boolean }>;
+  applyFilter(): Promise<void>;
+  cancelFilter(): Promise<void>;
+  /** Dispatches the native Escape `cancel` event on the open filter dialog. */
+  escapeFilter(): Promise<void>;
 }
 
 export interface DashboardClient {
@@ -26,13 +38,25 @@ export interface DashboardClient {
   refreshSessions(force?: boolean): Promise<void>;
   refreshRepositories(): Promise<void>;
   refreshEnvironments(force?: boolean, activeId?: string): Promise<void>;
-  renderExecutionTable(sessions: readonly unknown[], retained?: Set<string>, expanded?: Set<string>): Element;
+  /** retained maps a read-only row's execution key to the reason shown beside it. */
+  renderExecutionTable(sessions: readonly unknown[], retained?: Map<string, string>, expanded?: Set<string>): Element;
+  /** Applied Reviews query and the displayed server page (`page` is null before the first page). */
   executionHistory: {
-    latest: unknown[] | null;
-    page: number;
-    rows: unknown[];
+    query: {
+      repositoryIds: string[];
+      state: string;
+      environment: string;
+      period: string;
+      pageSize: number;
+      order: string;
+    };
+    fresh: boolean;
+    page: { pageToken: string; total: number; offset: number; hasPrevious: boolean; hasNext: boolean } | null;
+    rows: Array<{ jobId: string; attempt: number }>;
+    retained: Map<string, string>;
+    error: string;
+    notice: string;
     expanded: Set<string>;
-    newResults: boolean;
   };
   sortedCards(cards: readonly unknown[], direction?: string): unknown[];
   selectTab(name: string, persist?: boolean): void;
@@ -77,9 +101,8 @@ export async function createDashboardApp(
   const html = await response.text();
   const { window, document } = parseHTML(html);
 
-  const dialogs: Array<{ open: boolean; showModal?: () => void; close?: () => void }> = [];
-  for (const dialog of document.querySelectorAll("dialog")) {
-    const node = dialog as HTMLDialogElement;
+  // linkedom has no HTMLDialogElement; parsed and script-created dialogs share these stubs.
+  const stubDialog = (node: HTMLDialogElement) => {
     Object.defineProperty(node, "open", {
       configurable: true,
       get() {
@@ -96,8 +119,17 @@ export async function createDashboardApp(
     node.close = () => {
       node.removeAttribute("open");
     };
-    dialogs.push(node);
-  }
+  };
+  for (const dialog of document.querySelectorAll("dialog")) stubDialog(dialog as HTMLDialogElement);
+  const createElement = document.createElement.bind(document);
+  Object.defineProperty(document, "createElement", {
+    configurable: true,
+    value: (name: string) => {
+      const element = createElement(name);
+      if (name.toLowerCase() === "dialog") stubDialog(element as unknown as HTMLDialogElement);
+      return element;
+    },
+  });
 
   const activeElement = { current: null as Element | null };
   Object.defineProperty(document, "activeElement", {
@@ -277,6 +309,19 @@ return {refresh,drawCards,renderExecutionHistory,refreshSessions,refreshReposito
     }
   };
   await settle();
+  const openFilter = () => {
+    const dialog = document.querySelector<HTMLDialogElement>(".filter-dialog[open]");
+    if (!dialog) throw new Error("no open filter dialog");
+    return dialog;
+  };
+  const filterOptions = () => [
+    ...openFilter().querySelectorAll<HTMLInputElement>(".filter-repository-list .filter-option input"),
+  ];
+  const change = async (input: HTMLInputElement, checked: boolean) => {
+    input.checked = checked;
+    input.dispatchEvent(new window.Event("change", { bubbles: true }));
+    await settle();
+  };
   return {
     document: document as unknown as Document,
     window: window as unknown as Window & typeof globalThis,
@@ -298,6 +343,49 @@ return {refresh,drawCards,renderExecutionHistory,refreshSessions,refreshReposito
       element.value = value;
       element.dispatchEvent(new window.Event("input", { bubbles: true }));
       element.dispatchEvent(new window.Event("change", { bubbles: true }));
+      await settle();
+    },
+    async openBoardFilter() {
+      const trigger = document.querySelector<HTMLButtonElement>("#board-filter-trigger");
+      if (!trigger) throw new Error("missing #board-filter-trigger");
+      trigger.click();
+      await settle();
+    },
+    async toggleFilterRepository(repositoryId, checked) {
+      const input = filterOptions().find((candidate) => candidate.value === repositoryId);
+      if (!input) throw new Error(`missing filter repository ${repositoryId}`);
+      await change(input, checked);
+    },
+    async selectAllRepositories() {
+      const input = openFilter().querySelector<HTMLInputElement>(".filter-field > .filter-option input");
+      if (!input) throw new Error("missing All repositories option");
+      await change(input, true);
+    },
+    filterRepositoryRows() {
+      return filterOptions().map((input) => ({
+        id: input.value,
+        label: input.closest("label")?.textContent ?? "",
+        checked: input.checked,
+      }));
+    },
+    async applyFilter() {
+      const button = [...openFilter().querySelectorAll<HTMLButtonElement>(".dialog-actions button")].find(
+        (candidate) => candidate.textContent === "Apply",
+      );
+      if (!button) throw new Error("missing Apply");
+      button.click();
+      await settle();
+    },
+    async cancelFilter() {
+      const button = [...openFilter().querySelectorAll<HTMLButtonElement>(".dialog-actions button")].find(
+        (candidate) => candidate.textContent === "Cancel",
+      );
+      if (!button) throw new Error("missing Cancel");
+      button.click();
+      await settle();
+    },
+    async escapeFilter() {
+      openFilter().dispatchEvent(new window.Event("cancel", { cancelable: true }));
       await settle();
     },
   };

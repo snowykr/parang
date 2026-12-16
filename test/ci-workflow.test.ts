@@ -13,7 +13,8 @@ type Job = {
   if?: string;
   permissions?: unknown;
   "runs-on": string;
-  strategy?: { "fail-fast"?: boolean; matrix: { include: Record<string, string>[] } };
+  "timeout-minutes": number | string;
+  strategy?: { "fail-fast"?: boolean; matrix: { include: { name: string; runner: string; timeout: number }[] } };
   env: Record<string, string>;
   steps: Step[];
 };
@@ -68,13 +69,14 @@ describe("CI workflow contracts", () => {
     const job = workflow.jobs.test!;
     expect(job.name).toBe(`\${{ matrix.name }}`);
     expect(job["runs-on"]).toBe(`\${{ matrix.runner }}`);
+    expect(job["timeout-minutes"]).toBe(`\${{ matrix.timeout }}`);
     // With fail-fast off, a failing leg lets its sibling finish instead of leaving it CANCELLED.
     expect(job.strategy).toEqual({
       "fail-fast": false,
       matrix: {
         include: [
-          { name: "Test", runner: "ubuntu-24.04" },
-          { name: "Test (arm64)", runner: "ubuntu-24.04-arm" },
+          { name: "Test", runner: "ubuntu-24.04", timeout: 30 },
+          { name: "Test (arm64)", runner: "ubuntu-24.04-arm", timeout: 45 },
         ],
       },
     });
