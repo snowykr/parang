@@ -8684,6 +8684,16 @@ export class RepositoryWork extends RepositoryLifecycle {
       observedAt: row.observed_at,
     }));
   }
+  private latestReviewObservation(repositoryId: string, pullRequestNumber: number) {
+    return this.database.sqlite
+      .query<
+        { head_sha: string; status: "RESOLVED" | "STALE" | "MERGED"; submitted_at: string | null },
+        [string, number]
+      >(
+        "SELECT head_sha, status, submitted_at FROM completed_review_snapshots WHERE repository_id = ? AND pull_request_number = ? ORDER BY rowid DESC LIMIT 1",
+      )
+      .get(repositoryId, pullRequestNumber);
+  }
   dismissMergedCompletedReview(
     repositoryId: string,
     pullRequestNumber: number,
@@ -8701,14 +8711,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         .query<{ id: string }, [string]>("SELECT id FROM repositories WHERE id = ?")
         .get(repositoryId);
       if (!repository) return "not_found";
-      const current = this.database.sqlite
-        .query<
-          { head_sha: string; status: "RESOLVED" | "STALE" | "MERGED"; submitted_at: string | null },
-          [string, number]
-        >(
-          "SELECT head_sha, status, submitted_at FROM completed_review_snapshots WHERE repository_id = ? AND pull_request_number = ? ORDER BY rowid DESC LIMIT 1",
-        )
-        .get(repositoryId, pullRequestNumber);
+      const current = this.latestReviewObservation(repositoryId, pullRequestNumber);
       if (!current) return "not_found";
       // The card's generation is its exact submission time: a saved target of an
       // older merged review of the same head never hides a newer one.
@@ -8779,14 +8782,22 @@ export class RepositoryWork extends RepositoryLifecycle {
           card.pullRequestNumber === pullRequestNumber,
       );
       const projectedCurrent = projected.find((card) => card.headSha.toLowerCase() === headSha.toLowerCase());
-      const snapshotCurrent = this.latestCompletedSnapshotForHead(repositoryId, pullRequestNumber, headSha);
-      if (snapshotCurrent?.status === "MERGED") return "conflict";
-      const current =
-        projectedCurrent === undefined
-          ? snapshotCurrent === null
-            ? undefined
-            : { headSha: snapshotCurrent.head_sha, submittedAt: snapshotCurrent.submitted_at }
-          : { headSha: projectedCurrent.headSha, submittedAt: projectedCurrent.submittedAt };
+      // A live job or a dismissal can suppress the card. In that case consult
+      // the PR's current observation, never history selected by the caller's SHA.
+      let current: { headSha: string; submittedAt: string } | undefined = projectedCurrent;
+      if (!current) {
+        const latest = this.latestReviewObservation(repositoryId, pullRequestNumber);
+        if (projected.length > 0) return "conflict";
+        if (latest) {
+          if (
+            latest.status !== "RESOLVED" ||
+            latest.head_sha.toLowerCase() !== headSha.toLowerCase() ||
+            !latest.submitted_at
+          )
+            return "conflict";
+          current = { headSha: latest.head_sha, submittedAt: latest.submitted_at };
+        }
+      }
       const request = this.database.sqlite
         .query<{ request_epoch: string | null; observed_at: string }, [string, number]>(
           "SELECT request_epoch, observed_at FROM review_requests WHERE repository_id = ? AND pull_request_number = ?",
@@ -8807,7 +8818,7 @@ export class RepositoryWork extends RepositoryLifecycle {
             "SELECT 1 AS found FROM completed_review_card_dismissals WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?) LIMIT 1",
           )
           .get(repositoryId, pullRequestNumber, headSha);
-        return projected.length === 0 && !priorDismissal ? "not_found" : "conflict";
+        return priorDismissal ? "conflict" : "not_found";
       }
 
       const dismissedAt = now();

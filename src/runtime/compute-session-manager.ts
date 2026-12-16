@@ -632,8 +632,12 @@ export class ComputeSessionManager implements RemoteReviewCompute {
             capabilityProbe?.attachment === session.attachment ? capabilityProbe?.generation : undefined;
           const probeGeneration = immediateProbe ? probe?.generation : generation;
           session.attachmentProbeGeneration = probeGeneration;
+          const channel = session.channel;
           session.operation = this.reconcile(session, false, generation, probeGeneration)
             .catch(async () => {
+              // Intentional removal also rejects a pending reconciliation. Its
+              // callback no longer owns the attachment or its diagnostic.
+              if (this.stopped || this.sessions.get(key) !== session || session.channel !== channel) return;
               await this.detach(
                 session!,
                 "Compute journal reconciliation failed",
