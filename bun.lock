@@ -5,10 +5,10 @@
     "": {
       "name": "parang",
       "dependencies": {
-        "@gajae-code/agent-core": "0.22.2",
-        "@gajae-code/ai": "0.22.2",
-        "@gajae-code/coding-agent": "0.22.2",
-        "@gajae-code/utils": "0.22.2",
+        "@gajae-code/agent-core": "0.23.0",
+        "@gajae-code/ai": "0.23.0",
+        "@gajae-code/coding-agent": "0.23.0",
+        "@gajae-code/utils": "0.23.0",
         "undici": "7.30.1",
       },
       "devDependencies": {
@@ -26,7 +26,7 @@
     "zod": "4.6.7",
   },
   "packages": {
-    "@agentclientprotocol/sdk": ["@agentclientprotocol/sdk@1.3.0", "", { "peerDependencies": { "zod": "^3.25.0 || ^4.0.0" } }, "sha512-i3h/efaeuMUFAO1HSfo97QZQnnvMd7wWBYtBsdL6UMZg3a78sk3Ffya5Xu7C7tYsXomXoDXJBAzQF2PcFKAhIQ=="],
+    "@agentclientprotocol/sdk": ["@agentclientprotocol/sdk@2.13.2", "", { "peerDependencies": { "@modelcontextprotocol/server": "^2.4.0", "zod": "^3.25.76 || ^4.0.0" }, "optionalPeers": ["@modelcontextprotocol/server"] }, "sha512-In+QiV+B2u5O4vC1TVTxRojsy+aFI8wdFJOUC7x9n2MdUzpRv6G2mR1O8kxAYhoIChVyTrrfTbi/cCcumWgqSQ=="],
 
     "@anthropic-ai/sdk": ["@anthropic-ai/sdk@0.94.0", "", { "dependencies": { "json-schema-to-ts": "^3.1.1" }, "peerDependencies": { "zod": "^3.25.0 || ^4.0.0" }, "optionalPeers": ["zod"], "bin": { "anthropic-ai-sdk": "bin/cli" } }, "sha512-OVlCttk5MyeTGtrWX5+F3MJOfEMDuEjK8+rm9aQMDfRPWndVMbhk37QG8WLnVbcc7huyUGngVMjT7iMN2llySA=="],
 
@@ -66,29 +66,29 @@
 
     "@dabh/diagnostics": ["@dabh/diagnostics@2.0.8", "", { "dependencies": { "@so-ric/colorspace": "^1.1.6", "enabled": "2.0.x", "kuler": "^2.0.0" } }, "sha512-R4MSXTVnuMzGD7bzHdW2ZhhdPC/igELENcq5IjEverBvq5hn1SXCWcsi6eSsdWP0/Ur+SItRRjAktmdoX/8R/Q=="],
 
-    "@gajae-code/agent-core": ["@gajae-code/agent-core@0.22.2", "", { "dependencies": { "@gajae-code/ai": "0.22.2", "@gajae-code/utils": "0.22.2", "@opentelemetry/api": "^1.9.0" } }, "sha512-CAi7jAAQGb+W5+tFFG2aXk9XFCIy8MkzRUFwZJXqT9EAnMgDZX2iKaBMpsLkAn2E5VmAtDYz/40e6EvzYIqfOg=="],
+    "@gajae-code/agent-core": ["@gajae-code/agent-core@0.23.0", "", { "dependencies": { "@gajae-code/ai": "0.23.0", "@gajae-code/utils": "0.23.0", "@opentelemetry/api": "^1.9.0" } }, "sha512-OD4H3hjwPW+upnTyzdCa4HIvmkIMlQZ5aeUh2nqJ7ip/zwPEV7n76hI54bQmyxvxgrUXxywHBBTZEd9RSF7fjw=="],
 
-    "@gajae-code/ai": ["@gajae-code/ai@0.22.2", "", { "dependencies": { "@agentclientprotocol/sdk": "1.3.0", "@anthropic-ai/sdk": "^0.94.0", "@bufbuild/protobuf": "^2.12.0", "@gajae-code/natives": "0.22.2", "@gajae-code/utils": "0.22.2", "openai": "^6.36.0", "partial-json": "^0.1.7", "zod": "4.4.3" }, "bin": { "pi-ai": "src/cli.ts" } }, "sha512-NAupgHtZCf5FaLesTW6FqLXjEppuPDUYyDwEacRyyvKK4oV6XBzR8UiyX+Q/XweG5MkdgV/qqwnt7BdbA+Gexw=="],
+    "@gajae-code/ai": ["@gajae-code/ai@0.23.0", "", { "dependencies": { "@agentclientprotocol/sdk": "2.13.2", "@anthropic-ai/sdk": "^0.94.0", "@bufbuild/protobuf": "^2.12.0", "@gajae-code/natives": "0.23.0", "@gajae-code/utils": "0.23.0", "openai": "^6.36.0", "partial-json": "^0.1.7", "zod": "4.4.3" }, "bin": { "pi-ai": "src/cli.ts" } }, "sha512-Nst2CQyJq+kdIy+VyrZFBHihLv01yNJoQh+6aUN8kzPoQLqJQlW2YuT+LSgIs/zt1mhcUxPkQoM0DobwNXyHOQ=="],
 
-    "@gajae-code/coding-agent": ["@gajae-code/coding-agent@0.22.2", "", { "dependencies": { "@agentclientprotocol/sdk": "1.3.0", "@babel/parser": "^7.29.3", "@gajae-code/agent-core": "0.22.2", "@gajae-code/ai": "0.22.2", "@gajae-code/natives": "0.22.2", "@gajae-code/stats": "0.22.2", "@gajae-code/tui": "0.22.2", "@gajae-code/utils": "0.22.2", "@mozilla/readability": "^0.6.0", "@puppeteer/browsers": "^2.13.0", "@types/turndown": "5.0.6", "@xterm/headless": "^6.0.0", "chalk": "^5.6.2", "commander": "14.0.3", "diff": "^9.0.0", "exifr": "7.1.3", "fast-xml-parser": "5.10.1", "fflate": "0.8.2", "handlebars": "^4.7.9", "jsonc-parser": "3.3.1", "jszip": "3.10.1", "linkedom": "^0.18.12", "lru-cache": "11.3.6", "mammoth": "1.12.0", "marked": "18.0.6", "music-metadata": "11.14.0", "puppeteer-core": "^24.42.0", "rss-parser": "3.13.0", "turndown": "7.2.4", "turndown-plugin-gfm": "1.0.2", "zod": "4.4.3" }, "bin": { "gjc": "bin/gjc.js", "가재씨": "bin/gajaessi.js" } }, "sha512-oj8ZgVMCUvY0dBnl0AN0zjkyc12UdyhlCKEyRJpIB88vq2qH5njQeL3Qm+zhW38PQH2YzXMw+u9MnzLppcVJiQ=="],
+    "@gajae-code/coding-agent": ["@gajae-code/coding-agent@0.23.0", "", { "dependencies": { "@agentclientprotocol/sdk": "2.13.2", "@babel/parser": "^7.29.3", "@gajae-code/agent-core": "0.23.0", "@gajae-code/ai": "0.23.0", "@gajae-code/natives": "0.23.0", "@gajae-code/stats": "0.23.0", "@gajae-code/tui": "0.23.0", "@gajae-code/utils": "0.23.0", "@mozilla/readability": "^0.6.0", "@puppeteer/browsers": "^2.13.0", "@types/turndown": "5.0.6", "@xterm/headless": "^6.0.0", "chalk": "^5.6.2", "commander": "14.0.3", "diff": "^9.0.0", "exifr": "7.1.3", "fast-xml-parser": "5.10.1", "fflate": "0.8.2", "handlebars": "^4.7.9", "jsonc-parser": "3.3.1", "jszip": "3.10.1", "linkedom": "^0.18.12", "lru-cache": "11.3.6", "mammoth": "1.12.0", "marked": "18.0.6", "music-metadata": "11.14.0", "puppeteer-core": "^24.42.0", "rss-parser": "3.13.0", "turndown": "7.2.4", "turndown-plugin-gfm": "1.0.2", "zod": "4.4.3" }, "bin": { "gjc": "bin/gjc.js", "가재씨": "bin/gajaessi.js" } }, "sha512-L2NFn4/zzlA4+3jjWfcit1SPpw32gMMxSq/ii7fpOWti3LaTDiCZkpOxUA5CkK7g9Zshn+9Wuu1jPCVJRU7Zaw=="],
 
-    "@gajae-code/natives": ["@gajae-code/natives@0.22.2", "", { "optionalDependencies": { "@gajae-code/natives-darwin-arm64": "0.22.2", "@gajae-code/natives-darwin-x64": "0.22.2", "@gajae-code/natives-linux-arm64": "0.22.2", "@gajae-code/natives-linux-x64": "0.22.2", "@gajae-code/natives-win32-x64": "0.22.2" } }, "sha512-p209smzPQLwJCYDeNQmEYSbh5rZHwj8YHnDfG8UQTD+pZ5s4lvAd2TzaLJ9dXprUEOXyL661g42ngqnW6P4prA=="],
+    "@gajae-code/natives": ["@gajae-code/natives@0.23.0", "", { "optionalDependencies": { "@gajae-code/natives-darwin-arm64": "0.23.0", "@gajae-code/natives-darwin-x64": "0.23.0", "@gajae-code/natives-linux-arm64": "0.23.0", "@gajae-code/natives-linux-x64": "0.23.0", "@gajae-code/natives-win32-x64": "0.23.0" } }, "sha512-ZV9hTdA9/9yRayl5ii543o3s5D9WN3IwaQEohcURl1AIBBJ0uEBHnSYV9mQo0dTQgEsJnoLPZaehaWNNUhHf7A=="],
 
-    "@gajae-code/natives-darwin-arm64": ["@gajae-code/natives-darwin-arm64@0.22.2", "", { "os": "darwin", "cpu": "arm64" }, "sha512-/EPrk+QC5kGpBFuvBHKUCbQ31i9qSKgPNsU4Jq5ZmdRtD++7p/gnzKHCkVCzhzuH21OEPbMCqzt6IQh/Vz+1qg=="],
+    "@gajae-code/natives-darwin-arm64": ["@gajae-code/natives-darwin-arm64@0.23.0", "", { "os": "darwin", "cpu": "arm64" }, "sha512-zZ2Sdd4E82R55Vt/zBJjTy2uu5tk8Uxm4HpdhS0umfP6JWjlDyo4+EqFUl8Phu2vCJ55bsLrDl6E1p57bBtGTQ=="],
 
-    "@gajae-code/natives-darwin-x64": ["@gajae-code/natives-darwin-x64@0.22.2", "", { "os": "darwin", "cpu": "x64" }, "sha512-jelrKh0nFYAoZ90Kh9p7OKxEtf2P8dshZHaNMBbcOI9OWMiUqcGdFh6VQ9oLeRe4fqb6JSiMCHZiFK2Oqd0HiQ=="],
+    "@gajae-code/natives-darwin-x64": ["@gajae-code/natives-darwin-x64@0.23.0", "", { "os": "darwin", "cpu": "x64" }, "sha512-9CUN3lEb9h70SIHe02gCmdbtYgXvVMsXNLDBsg6lXAwqBGQDTLpSC7B1raLEt0oFqZu5Q2uEH3jVLFhMfA8akA=="],
 
-    "@gajae-code/natives-linux-arm64": ["@gajae-code/natives-linux-arm64@0.22.2", "", { "os": "linux", "cpu": "arm64" }, "sha512-mTLVSBTJUGd8v6QcbLKUdXeJTt50PcdWkNl7DphKJ4zoV6bi/ggL6vbAR1a/hkCSPgSh97n7kIbgMgb3qX0Keg=="],
+    "@gajae-code/natives-linux-arm64": ["@gajae-code/natives-linux-arm64@0.23.0", "", { "os": "linux", "cpu": "arm64" }, "sha512-+UosvbBcXSz5Z/kD0MkAlafy5jwQfqZh+kZ6M/gmIHzHSDCfdjaDJPTAaCne2bUsE/K7rbVqucMKD/kMFtbvDA=="],
 
-    "@gajae-code/natives-linux-x64": ["@gajae-code/natives-linux-x64@0.22.2", "", { "os": "linux", "cpu": "x64" }, "sha512-QNyZ4M51Q4BmblqowkSUbZ3c2aJ/Y7XVa/iqgAsiIZ49xhg/lLihxo3zDNnJnRWS2PDtXue7suf8jcJeroxdDA=="],
+    "@gajae-code/natives-linux-x64": ["@gajae-code/natives-linux-x64@0.23.0", "", { "os": "linux", "cpu": "x64" }, "sha512-sLU3eklo9BTJPQ1Lor+OzomU0TbOY0JSVKSRtK0lwDKAZvZmKsu33bCcSt/2kaDsTp/Q9b/oOCywe3eFNX8p3Q=="],
 
-    "@gajae-code/natives-win32-x64": ["@gajae-code/natives-win32-x64@0.22.2", "", { "os": "win32", "cpu": "x64" }, "sha512-xc4GvaTF7wIZ8axM6U+UbsTyDAkAROPKBbokSROc4tcXKxzEQG+SAni5gvQanJetqFM6iq4Zl0pPEEZXgkFTNw=="],
+    "@gajae-code/natives-win32-x64": ["@gajae-code/natives-win32-x64@0.23.0", "", { "os": "win32", "cpu": "x64" }, "sha512-eB07gKjfHNEfcNnv1Albl+fkG7zBZ4kVez+xeu4L+EHwmELZQRdmhebnQsX1bG/siXDWALTuUWez8I4MrZ1J/g=="],
 
-    "@gajae-code/stats": ["@gajae-code/stats@0.22.2", "", { "dependencies": { "@gajae-code/ai": "0.22.2", "@gajae-code/utils": "0.22.2", "@tailwindcss/node": "^4.2.4", "chart.js": "^4.5.1", "date-fns": "^4.1.0", "lucide-react": "^1.14.0", "react": "19.2.5", "react-chartjs-2": "^5.3.1", "react-dom": "19.2.5", "tailwindcss": "^4.2.4" }, "bin": { "gjc-stats": "src/index.ts" } }, "sha512-cgRkXzVw14kMLoS52yLzUNPyOpmiO50qvIJJIPSXXVUzxACIxHC62xqE5cpWx5IA21BIEXh/J4bmIAwFUz3x/A=="],
+    "@gajae-code/stats": ["@gajae-code/stats@0.23.0", "", { "dependencies": { "@gajae-code/ai": "0.23.0", "@gajae-code/utils": "0.23.0", "@tailwindcss/node": "^4.2.4", "chart.js": "^4.5.1", "date-fns": "^4.1.0", "lucide-react": "^1.14.0", "react": "19.2.5", "react-chartjs-2": "^5.3.1", "react-dom": "19.2.5", "tailwindcss": "^4.2.4" }, "bin": { "gjc-stats": "src/index.ts" } }, "sha512-ydjx7A4/XzNj0f2Nv8RFqyVNFh1rhUrl5A+jiyewX5qwBaUR1vFnbSu/gQAlx5xkjpELluKuO59qujI/1KqPIw=="],
 
-    "@gajae-code/tui": ["@gajae-code/tui@0.22.2", "", { "dependencies": { "@gajae-code/natives": "0.22.2", "@gajae-code/utils": "0.22.2", "lru-cache": "11.3.6", "marked": "18.0.6" } }, "sha512-rmcplQZyZdZq1TR0CjolO2AC3yIq9XH6zgn1fkPmMIiYr+fBuW09AhFJ44LaJe9/TUGLx6/r0DY2DhHbYC5qOQ=="],
+    "@gajae-code/tui": ["@gajae-code/tui@0.23.0", "", { "dependencies": { "@gajae-code/natives": "0.23.0", "@gajae-code/utils": "0.23.0", "lru-cache": "11.3.6", "marked": "18.0.6" } }, "sha512-z130LPO5LkLZXqekp2BeJ2tD7kkgb4E7kQrwwDvAqYMi4y5d5RWV8RsN8aTXBdlqScaxIGw6vqOxMfuZfg+MtQ=="],
 
-    "@gajae-code/utils": ["@gajae-code/utils@0.22.2", "", { "dependencies": { "@gajae-code/natives": "0.22.2", "handlebars": "^4.7.9", "winston": "^3.19.0", "winston-daily-rotate-file": "^5.0.0" } }, "sha512-MCODqlx9g93b3eBAwmhKb7kPN+T0SjwXzNpp97WTu+fW6HdocO+q0txkGc4sQ/xq09Al6OSxirKtc/ZT0eywmg=="],
+    "@gajae-code/utils": ["@gajae-code/utils@0.23.0", "", { "dependencies": { "@gajae-code/natives": "0.23.0", "handlebars": "^4.7.9", "winston": "^3.19.0", "winston-daily-rotate-file": "^5.0.0" } }, "sha512-FWXhIBID48JtvwlQDhvSWR89A8qtbB9SmpikjrQ8CAJZCFML44dhM+c8H53Xem4LOayJEoYW1GJBPxKmVpS5gw=="],
 
     "@jridgewell/gen-mapping": ["@jridgewell/gen-mapping@0.3.13", "", { "dependencies": { "@jridgewell/sourcemap-codec": "^1.5.0", "@jridgewell/trace-mapping": "^0.3.24" } }, "sha512-2kkt/7niJ6MgEPxF0bYdQ6etZaA+fQvDcLKckhy1yIQOzaoKjBBjSj63/aLVjYE3qhRt5dvM+uUyfCg6UKCBbA=="],
 

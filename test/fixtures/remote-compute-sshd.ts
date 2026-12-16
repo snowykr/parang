@@ -348,7 +348,7 @@ async function runResidentFixture(root: string, environmentId: string, coordinat
   const { acquireNativeFileLock } = await import("../../src/runtime/native-child-process.js");
   const { createSupervisedCommandRunner } = await import("../../src/runtime/production-command.js");
   const { ResidentReviewAgent } = await import("../../src/runtime/resident-review-agent.js");
-  const { computeRuntimeDigest, COMPUTE_REQUIRED_CAPABILITIES } = await import(
+  const { computeRuntimeDigest, COMPUTE_REQUIRED_CAPABILITIES, COMPUTE_SDK_VERSION } = await import(
     "../../src/runtime/compute-agent-channel.js"
   );
   const { createAgentReviewExecutor } = await import("../../src/runtime/agent-review-execution.js");
@@ -394,9 +394,9 @@ async function runResidentFixture(root: string, environmentId: string, coordinat
     agentId: "isolated-ssh-agent",
     agentIncarnation: "isolated-ssh-incarnation",
     runtimeVersion: "integration-1",
-    sdkVersion: "0.22.2",
+    sdkVersion: COMPUTE_SDK_VERSION,
     policyDigest: coordinator ? gjcReviewPolicyDigest() : sha256Hex("controlled-provider-policy"),
-    runtimeDigest: computeRuntimeDigest("integration-1", "0.22.2"),
+    runtimeDigest: computeRuntimeDigest("integration-1", COMPUTE_SDK_VERSION),
     presets: ["controlled-provider"],
     capabilities: coordinator
       ? COMPUTE_REQUIRED_CAPABILITIES

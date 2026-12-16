@@ -42,7 +42,7 @@ warning and ignores them; the dashboard's repository list (or
 `parang repo list --json`) shows what the database holds.
 ### Stop and requeue work on a disabled worker
 
-Drain admitted reviews before upgrading. Update SSH residents together with the controller and worker. A resident must advertise `operator-requeue-v1` even if its runtime and SDK versions match. Without it, the worker blocks the connection before reconciliation or new placement. Preserve the original resident's private state and verify a successful handshake and journal reconciliation before restoring capacity.
+The bundled GJC SDK is pinned to 0.23.0. It does not use or update a separately installed GJC CLI. Check configured model APIs before switching: the SDK no longer accepts `google-gemini-cli`. A resident advertising an older SDK cannot accept new reviews. Drain admitted reviews before upgrading. Update SSH residents together with the controller and worker. A resident must advertise `operator-requeue-v1` even if its runtime and SDK versions match. Without it, the worker blocks the connection before reconciliation or new placement. Preserve the original resident's private state and verify a successful handshake and journal reconciliation before restoring capacity.
 
 Use HTTPS or localhost for Web Locks. Do not use this action to recover a crashed or disconnected worker. Reconnect the original worker and reconcile its journal first. While termination is being checked, no other review of that PR can start, even on a new commit. Lost termination evidence can block the PR indefinitely.
 
@@ -411,7 +411,7 @@ data and completes, or that ends failed with that submission intact: its last yi
 is a successful one with data that the SDK's placeholder check (mirrored by
 `placeholderYield`) does not flag, with no setup or retry failure. The SDK still
 stores that data as the critic's output, so the axis counts as completed, and the
-diagnostics count it as `submitted_then_failed`. In SDK 0.22.2 a successful yield
+diagnostics count it as `submitted_then_failed`. In SDK 0.23.0 a successful yield
 ends the critic, so a provider failure on a later request cannot happen; the cases
 left in the SDK source are a parent abort that lands after the yield and a task output `schema` the
 coordinator set that the data misses (the yield tool accepts it on the second
