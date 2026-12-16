@@ -4353,6 +4353,52 @@ test("#329 review dismiss refuses a malformed merged generation before the adapt
       expect(jsonError(conflict.output).error.code).toBe("CONFLICT");
     }
     expect(await card(9)).toBeUndefined();
+    // Manual admission can change the PR's current head before discovery
+    // records another completion or assignment ingress writes a request.
+    markLocalReady(repositories);
+    for (const number of [11, 12]) {
+      const old = { ...completed, pullRequestNumber: number };
+      repositories.recordCompletedReviewSnapshot({ ...old, status: "RESOLVED", reviewState: "APPROVED" });
+      expect(await card(number)).toMatchObject(old);
+      const target = await file(`manual-${number}.json`, old);
+      if (number === 12)
+        expect((await run(["review", "dismiss", "completed", "--target", target, "--confirm", "--json"])).code).toBe(0);
+      const headSha = "b".repeat(40);
+      const ci = recordCurrentCiSnapshot(repositories, "widget", number, headSha, "PASSED");
+      const job = repositories.enqueueReviewForPassedHead(
+        "widget",
+        number,
+        headSha,
+        {
+          baseSha: "a".repeat(40),
+          reviewConfigId: "c".repeat(64),
+          policyDigest: "d".repeat(64),
+          observedDescriptionDigest: "d".repeat(64),
+          projectionDigest: "e".repeat(64),
+        },
+        ci,
+        true,
+        0,
+        "manual",
+      );
+      if (!job) throw new Error("expected manual review");
+      if (number === 11) expect(repositories.claimNextReviewJob()?.id).toBe(job.id);
+      const active = { headSha, kind: number === 11 ? "RUNNING" : "QUEUED", jobId: job.id };
+      expect(await card(number)).toMatchObject(active);
+      const dismissals = () =>
+        database.sqlite
+          .query("SELECT * FROM completed_review_card_dismissals WHERE repository_id=? AND pull_request_number=?")
+          .all("widget", number);
+      const before = dismissals();
+      expect(before).toHaveLength(number === 11 ? 0 : 1);
+      for (const suffix of paths) {
+        const stale = await run(["review", "dismiss", "completed", "--target", target, "--confirm", ...suffix]);
+        expect(stale.code).toBe(4);
+        expect(jsonError(stale.output).error.code).toBe("CONFLICT");
+        expect(dismissals()).toEqual(before);
+        expect(await card(number)).toMatchObject(active);
+      }
+    }
     for (const number of [10, 9]) {
       const first = { ...completed, pullRequestNumber: number };
       if (number === 10) {
@@ -4378,7 +4424,7 @@ test("#329 review dismiss refuses a malformed merged generation before the adapt
       database.sqlite
         .query("SELECT COUNT(*) AS count FROM completed_review_card_dismissals WHERE repository_id = 'widget'")
         .get(),
-    ).toEqual({ count: 1 });
+    ).toEqual({ count: 2 });
   } finally {
     database.close();
     await rm(directory, { recursive: true, force: true });
