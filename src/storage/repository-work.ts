@@ -5385,6 +5385,7 @@ export class RepositoryWork extends RepositoryLifecycle {
     }[],
     terminalExactHeadKeys: ReadonlySet<string>,
     includeMergeability: boolean,
+    inspectCompletion?: { repositoryId: string; pullRequestNumber: number },
   ): readonly DashboardCard[] {
     const terminalPullRequestKeys = new Set(
       [...terminalExactHeadKeys].map((key) => key.slice(0, key.lastIndexOf(":"))),
@@ -6924,6 +6925,13 @@ export class RepositoryWork extends RepositoryLifecycle {
             "MERGED"
         )
           return false;
+        // The dismissal command must see the selected card even on an exact
+        // retry. A prior remote snapshot need not describe this local result.
+        if (
+          inspectCompletion?.repositoryId === card.repositoryId &&
+          inspectCompletion.pullRequestNumber === card.pullRequestNumber
+        )
+          return true;
         const dismissal = completedDismissals.find(
           (candidate) =>
             candidate.repository_id === card.repositoryId &&
@@ -7923,6 +7931,7 @@ export class RepositoryWork extends RepositoryLifecycle {
   private readDashboardStatus(
     includeMergeability: boolean,
     everyRequest = false,
+    inspectCompletion?: { repositoryId: string; pullRequestNumber: number },
   ): Omit<DashboardStatus, "reviewActivity"> {
     // SQLite reads a negative LIMIT as no limit.
     const requestLimit = everyRequest ? -1 : DASHBOARD_JOB_LIMIT;
@@ -8177,6 +8186,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       rawCompletedReviews.map(({ dismissed: _dismissed, ...review }) => review),
       terminalPullRequestKeys,
       includeMergeability,
+      inspectCompletion,
     );
     const cardByKey = new Map(cards.map((card) => [`${card.repositoryId}:${card.pullRequestNumber}`, card]));
     const jobs = [...new Map([...rawJobs, ...rawInactive].map((job) => [job.id, job] as const)).values()];
@@ -8867,7 +8877,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         .query<{ id: string }, [string]>("SELECT id FROM repositories WHERE id = ?")
         .get(repositoryId);
       if (!repository) return "not_found";
-      const projected = this.readDashboardStatus(true).cards.filter(
+      const projected = this.readDashboardStatus(true, false, { repositoryId, pullRequestNumber }).cards.filter(
         (card): card is DashboardCompletedCard =>
           card.kind === "COMPLETED" &&
           card.lane === "Completed" &&
@@ -8875,7 +8885,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           card.pullRequestNumber === pullRequestNumber,
       );
       const projectedCurrent = projected.find((card) => card.headSha.toLowerCase() === headSha.toLowerCase());
-      // A live job or a dismissal can suppress the card. In that case consult
+      // A live job can suppress the card. In that case consult
       // the PR's current observation, never history selected by the caller's SHA.
       let current: { headSha: string; submittedAt: string } | undefined = projectedCurrent;
       if (!current) {
