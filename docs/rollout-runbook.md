@@ -1419,7 +1419,7 @@ to 0.5.4 (see [Recovery and rollback](#recovery-and-rollback)).
 
 ### Checking a resident after an upgrade
 
-Run `parang review-agent probe` as the worker account from the new entrypoint with the configured roots. A running resident must match the probing CLI's version and full build revision. If neither build records a revision, only the versions are compared. If just one revision is known, the probe cannot verify the build and fails. It never replaces a resident. Drain the worker and follow the switch procedure before stopping an old resident.
+Run `parang review-agent probe` as the worker account from the new entrypoint with the configured roots. A running resident must match the probing CLI's version and full build revision. When neither build records a revision, the probe skips only that comparison. The runtime and SDK versions, configured environment ID, review policy and required capabilities must still match. If just one revision is known, the probe cannot verify the build and fails. It never replaces a resident. Drain the worker and follow the switch procedure before stopping an old resident.
 
 For local provisioning failures, read the probe's second stderr line for the failing check, path and system error code when available. A missing GJC directory requires provisioning the worker's provider directory, not changing a socket or deleting a journal. Check root ownership, socket permissions and the configured root manifest separately.
 

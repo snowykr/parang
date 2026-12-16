@@ -106,7 +106,7 @@ function hello(runtimeVersion: string, runtimeRevision = parangRevision()): Hell
   return {
     version: 1,
     type: "hello",
-    environmentId: "untrusted-environment-marker",
+    environmentId: "probe-environment",
     agentId: "untrusted-agent-marker",
     agentIncarnation: "untrusted-incarnation-marker",
     runtimeVersion,
@@ -322,6 +322,31 @@ test("#368 unknown revisions cannot prove equality to a known build", () => {
   expect(() => verifyResidentBuild(unknown, unknown)).not.toThrow();
   expect(() => verifyResidentBuild({ ...known, revision: `${"a".repeat(39)}b` }, known)).toThrow();
 });
+
+for (const [field, overrides] of [
+  ["SDK", { sdkVersion: "0.22.2" }],
+  ["policy", { policyDigest: "0".repeat(64) }],
+  [
+    "capabilities",
+    { capabilities: hello(parangVersion()).capabilities.filter((c) => c !== COMPUTE_REQUIRED_CAPABILITIES[0]) },
+  ],
+  ["environment", { environmentId: "untrusted-environment-marker" }],
+] as const)
+  linuxOnly(`#368 a same-version resident with incompatible ${field} is not ready`, async () => {
+    const roots = await provision();
+    await writeManifest(roots);
+    await listenResident(roots, { ...hello(parangVersion()), ...overrides });
+    const result = await probe(roots);
+    expect(result.code).toBe(1);
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toContain(field);
+    expect(result.stderr).toMatch(/stop/i);
+    if (field === "SDK") {
+      expect(result.stderr).toContain("0.22.2");
+      expect(result.stderr).toContain(COMPUTE_SDK_VERSION);
+    }
+    expectNoUntrustedPayload(result.stderr);
+  });
 
 linuxOnly("#368 a same-version resident of another revision is not ready", async () => {
   const roots = await provision();

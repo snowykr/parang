@@ -77,6 +77,15 @@ export function verifyResidentBuild(resident: ReviewAgentBuild, local: ReviewAge
   if (resident.revision !== local.revision) throw new ResidentBuildError("mismatch", resident, local);
 }
 
+class IncompatibleResidentError extends Error {
+  constructor(
+    readonly field: "SDK" | "environment" | "policy" | "capabilities",
+    readonly sdkVersion?: string,
+  ) {
+    super(`Incompatible resident ${field}`);
+  }
+}
+
 const ROOT_STAGE_DIAGNOSTICS: Record<ComputeRootStage, string> = {
   "agent-directory": "Provision the executor environment identity and host-local GJC provider directory.",
   "runtime-root":
@@ -97,6 +106,8 @@ export function reviewAgentFailureDiagnostic(error: unknown): string {
     return error.reason === "mismatch"
       ? "Resident roots differ from the configured roots; stop the existing resident before changing roots."
       : "Resident roots record is unsafe or unavailable; stop the existing resident so the next attach records the configured roots.";
+  if (error instanceof IncompatibleResidentError)
+    return `Resident ${error.field} does not match this executor; check the configuration and stop the old resident after draining its work.`;
   if (error instanceof ResidentBuildError)
     return error.reason === "mismatch"
       ? "Resident review agent build differs from this executor; stop the existing resident so the next attach starts this build."
@@ -148,6 +159,8 @@ export function reviewAgentProbeDetail(error: unknown): string | undefined {
   if (error instanceof ComputeRootError) return located([`stage=${error.stage}`], error.path);
   if (error instanceof ResidentSocketError) return located(["stage=resident-socket"], error.path);
   if (error instanceof ResidentRootsError) return located(["stage=resident-roots"], error.path);
+  if (error instanceof IncompatibleResidentError && error.sdkVersion !== undefined)
+    return `resident SDK=${safeDetailField(error.sdkVersion)}; executor SDK=${COMPUTE_SDK_VERSION}`;
   if (error instanceof ResidentBuildError) {
     const build = (name: string, value: ReviewAgentBuild): string =>
       `${name} version=${safeDetailField(value.version)} revision=${value.revision === undefined ? "unknown" : safeDetailField(value.revision)}`;
@@ -500,6 +513,14 @@ export async function runReviewAgent(args: readonly string[]): Promise<number> {
           { version: hello.runtimeVersion, revision },
           { version: parangVersion(), revision: parangRevision() },
         );
+        // Local installs can share the same package version and have no revision.
+        // The controller still requires a compatible SDK, policy and feature set.
+        if (hello.sdkVersion !== COMPUTE_SDK_VERSION) throw new IncompatibleResidentError("SDK", hello.sdkVersion);
+        if (hello.environmentId !== process.env.PARANG_REVIEW_ENVIRONMENT_ID)
+          throw new IncompatibleResidentError("environment");
+        if (hello.policyDigest !== gjcReviewPolicyDigest()) throw new IncompatibleResidentError("policy");
+        if (!COMPUTE_REQUIRED_CAPABILITIES.every((capability) => hello.capabilities.includes(capability)))
+          throw new IncompatibleResidentError("capabilities");
       }
       process.stdout.write(`${JSON.stringify(hello)}\n`);
       return 0;
