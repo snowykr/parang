@@ -4353,6 +4353,27 @@ test("#329 review dismiss refuses a malformed merged generation before the adapt
       expect(jsonError(conflict.output).error.code).toBe("CONFLICT");
     }
     expect(await card(9)).toBeUndefined();
+    for (const number of [10, 9]) {
+      const first = { ...completed, pullRequestNumber: number };
+      if (number === 10) {
+        repositories.recordCompletedReviewSnapshot({ ...first, status: "RESOLVED", reviewState: "APPROVED" });
+        expect(await card(number)).toMatchObject(first);
+      }
+      const oldFile = await file(`superseded-${number}.json`, first);
+      const next = {
+        repositoryId: "widget",
+        pullRequestNumber: number,
+        headSha: "b".repeat(40),
+        submittedAt: new Date(Date.parse(completedAt) + 1000).toISOString(),
+      };
+      repositories.recordCompletedReviewSnapshot({ ...next, status: "RESOLVED", reviewState: "APPROVED" });
+      for (const suffix of paths) {
+        expect(await card(number)).toMatchObject(next);
+        const stale = await run(["review", "dismiss", "completed", "--target", oldFile, "--confirm", ...suffix]);
+        expect(stale.code).toBe(4);
+        expect(jsonError(stale.output).error.code).toBe("CONFLICT");
+      }
+    }
     expect(
       database.sqlite
         .query("SELECT COUNT(*) AS count FROM completed_review_card_dismissals WHERE repository_id = 'widget'")
