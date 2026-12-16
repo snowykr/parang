@@ -1,10 +1,12 @@
 import { expect, test } from "bun:test";
-import { sha256Hex } from "../src/contracts/canonical.js";
+import { canonicalizeJson, sha256Hex } from "../src/contracts/canonical.js";
+import { REVIEW_RESULT_ERROR_CODES, ReviewResultError } from "../src/review/analysis.js";
 import {
   encodeReviewAgentFrame,
   parseReviewAgentMessage,
   parseReviewAgentResult,
   parseReviewAttemptDescriptor,
+  parseReviewResultRejection,
   REVIEW_AGENT_MAX_AUTHORIZATION_MS,
   REVIEW_AGENT_MAX_CONTEXT_BYTES,
   REVIEW_AGENT_MAX_DIAGNOSTIC_BYTES,
@@ -16,6 +18,7 @@ import {
   type ReviewAttemptDescriptor,
   reviewAgentResultDigest,
   reviewAttemptDescriptorDigest,
+  reviewResultRejectionDiagnostic,
 } from "../src/runtime/review-agent-protocol.js";
 
 function descriptor(): ReviewAttemptDescriptor {
@@ -527,4 +530,137 @@ test("custody release frames fence stable host identity and never accept deletio
     outcome: "refused",
     drained: false,
   });
+});
+
+// #380: a worker-side result rejection travels as a closed v1 diagnostic token on the
+// existing negative category, never as free text, a model-derived path or a returned value.
+const BASE_REJECTED = "result_rejected:v1:commit_binding:baseSha";
+const HEAD_REJECTED = "result_rejected:v1:commit_binding:headSha";
+const INVALID_RESULT = "result_rejected:v1:invalid_result";
+function rejected(diagnostic: string, category: ReviewAgentResult["category"] = "analysis_process_failed") {
+  return { category, analysis: null, diagnostic, sourceDigest: null, synthesisDigest: null } as ReviewAgentResult;
+}
+/** The canonical digest without the shared validator, so a malformed frame can reach the parser. */
+function unvalidatedDigest(value: unknown): string {
+  return sha256Hex(canonicalizeJson(value as Parameters<typeof canonicalizeJson>[0]));
+}
+
+test("result rejection maps only the commit binding field to a closed token and every other rule to invalid_result", () => {
+  expect(reviewResultRejectionDiagnostic(new ReviewResultError("commit_binding", "baseSha"))).toBe(BASE_REJECTED);
+  expect(reviewResultRejectionDiagnostic(new ReviewResultError("commit_binding", "headSha"))).toBe(HEAD_REJECTED);
+  const paths: Partial<Record<(typeof REVIEW_RESULT_ERROR_CODES)[number], string>> = {
+    schema_version: "schemaVersion",
+    missing_field: "summary",
+    not_list: "findings",
+    text_too_long: "findings[2].explanation",
+    evidence_path: "findings[0].evidence.path",
+    evidence_line: "findings[29].evidence.startLine",
+    axis_unknown: "findings[1].axes[3]",
+    verdict_mismatch: "axes.A1.verdict",
+  };
+  for (const code of REVIEW_RESULT_ERROR_CODES) {
+    if (code === "commit_binding") continue;
+    const diagnostic = reviewResultRejectionDiagnostic(new ReviewResultError(code, paths[code]));
+    // The rule and location stay worker-local; only the closed class crosses the wire.
+    expect({ code, diagnostic }).toEqual({ code, diagnostic: INVALID_RESULT });
+  }
+  for (const diagnostic of [BASE_REJECTED, HEAD_REJECTED, INVALID_RESULT])
+    expect(parseReviewAgentResult(rejected(diagnostic))).toEqual(rejected(diagnostic));
+});
+
+test("the shared rejection parser structures exactly the closed tokens and leaves other diagnostics generic", () => {
+  expect(parseReviewResultRejection(BASE_REJECTED)).toEqual({ rule: "commit_binding", field: "baseSha" });
+  expect(parseReviewResultRejection(HEAD_REJECTED)).toEqual({ rule: "commit_binding", field: "headSha" });
+  expect(parseReviewResultRejection(INVALID_RESULT)).toEqual({ rule: "invalid_result" });
+  for (const generic of ["", "Review execution analysis_process_failed", "failed", "commit_binding baseSha"]) {
+    expect(parseReviewResultRejection(generic)).toBeNull();
+    // Absent information keeps the existing generic process failure.
+    expect(parseReviewAgentResult(rejected(generic))).toEqual(rejected(generic));
+  }
+});
+
+test("result digests bind the rejection token so a replay cannot swap the rejected field", () => {
+  const digests = [BASE_REJECTED, HEAD_REJECTED, INVALID_RESULT, "Review execution analysis_process_failed"].map(
+    (diagnostic) => reviewAgentResultDigest(rejected(diagnostic)),
+  );
+  expect(new Set(digests).size).toBe(4);
+  const message = {
+    version: 1 as const,
+    type: "result" as const,
+    attemptId: "claim-1",
+    descriptorDigest: "d".repeat(64),
+    agentIncarnation: "boot-1",
+    result: rejected(BASE_REJECTED),
+    resultDigest: digests[0]!,
+  };
+  expect(parseReviewAgentMessage(message)).toEqual(message);
+  expect(new ReviewAgentFrameDecoder().push(encodeReviewAgentFrame(message))).toEqual([message]);
+  expect(() => parseReviewAgentMessage({ ...message, result: rejected(HEAD_REJECTED) })).toThrow("digest mismatch");
+});
+
+const MALFORMED_REJECTIONS = [
+  "result_rejected:",
+  "result_rejected:v1",
+  "result_rejected:v1:",
+  "result_rejected:v1:commit_binding",
+  "result_rejected:v1:commit_binding:",
+  "result_rejected:v1:commit_binding:schemaVersion",
+  "result_rejected:v1:commit_binding:summary",
+  "result_rejected:v1:commit_binding:findings[0].title",
+  "result_rejected:v1:commit_binding:BASESHA",
+  "result_rejected:v1:commit_binding:baseSha:",
+  "result_rejected:v1:commit_binding:baseSha:extra",
+  `result_rejected:v1:commit_binding:baseSha:${"d".repeat(40)}`,
+  "result_rejected:v1:commit_binding:baseSha ",
+  "result_rejected:v1:commit_binding:baseSha\n",
+  "result_rejected:v1:commit_binding:headSha,baseSha",
+  "result_rejected:v1:invalid_result:",
+  "result_rejected:v1:invalid_result:missing_field",
+  "result_rejected:v1:invalid_result:summary",
+  "result_rejected:v1:not_json",
+  "result_rejected:v1:schema_version:schemaVersion",
+  "result_rejected:v1:raw:Review result is not bound to the admitted commits",
+  "result_rejected:v2:commit_binding:baseSha",
+  "result_rejected:v2:invalid_result",
+  "result_rejected:V1:invalid_result",
+];
+
+test("malformed reserved rejection tokens are refused at the shared parser, the result and the frame", () => {
+  for (const diagnostic of MALFORMED_REJECTIONS) {
+    expect({ diagnostic, parsed: parseReviewResultRejection(diagnostic) }).toEqual({ diagnostic, parsed: null });
+    expect(() => parseReviewAgentResult(rejected(diagnostic))).toThrow();
+    const result = rejected(diagnostic);
+    const message = {
+      version: 1,
+      type: "result",
+      attemptId: "claim-1",
+      descriptorDigest: "d".repeat(64),
+      agentIncarnation: "boot-1",
+      result,
+      resultDigest: unvalidatedDigest(result),
+    };
+    expect(() => parseReviewAgentMessage(message)).toThrow();
+    expect(() => new ReviewAgentFrameDecoder().push(rawFrame(canonicalizeJson(message as never)))).toThrow();
+  }
+});
+
+test("a valid rejection token is refused on any category except analysis_process_failed", () => {
+  for (const diagnostic of [BASE_REJECTED, HEAD_REJECTED, INVALID_RESULT]) {
+    for (const category of ["checkout_policy_blocked", "pr_checkout_rejected", "environment_fault"] as const) {
+      expect(() => parseReviewAgentResult(rejected(diagnostic, category))).toThrow();
+      const result = rejected(diagnostic, category);
+      expect(() =>
+        parseReviewAgentMessage({
+          version: 1,
+          type: "result",
+          attemptId: "claim-1",
+          descriptorDigest: "d".repeat(64),
+          agentIncarnation: "boot-1",
+          result,
+          resultDigest: unvalidatedDigest(result),
+        }),
+      ).toThrow();
+    }
+    expect(() => parseReviewAgentResult({ ...result(), diagnostic })).toThrow();
+  }
 });

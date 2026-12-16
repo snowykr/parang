@@ -29,6 +29,7 @@ import {
   type ReviewAgentResult,
   type ReviewAttemptDescriptor,
   reviewAttemptDescriptorDigest,
+  reviewResultRejectionDiagnostic,
 } from "./review-agent-protocol.js";
 import { createReviewDiagnosticStore } from "./review-diagnostic-store.js";
 import { linkReviewObjectFiles } from "./review-object-transfer.js";
@@ -1091,7 +1092,10 @@ export function createAgentReviewExecutor(options: {
             diagnostic:
               error instanceof CheckoutPolicyBlockedError
                 ? JSON.stringify(error.checkoutPolicyBlock)
-                : `Review execution ${category}`,
+                : error instanceof ReviewResultError
+                  ? // Closed token only: the rule detail and path stay in the worker-local diagnostic.
+                    reviewResultRejectionDiagnostic(error)
+                  : `Review execution ${category}`,
             sourceDigest: null,
             synthesisDigest: null,
           };

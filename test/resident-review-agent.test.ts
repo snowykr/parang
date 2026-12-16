@@ -5597,6 +5597,10 @@ for (const scenario of [
   "diagnostic-success",
   "diagnostic-session-failure",
   "diagnostic-parse-failure",
+  "diagnostic-base-rejected",
+  "diagnostic-base-missing",
+  "diagnostic-head-rejected",
+  "diagnostic-invalid-result",
   "checkpoint-session-write",
   "checkpoint-session-fsync",
   "checkpoint-parse-write",
@@ -5625,13 +5629,49 @@ for (const scenario of [
       const checkpointScenario = scenario.startsWith("checkpoint-");
       const operatorStop = scenario === "operator-stop" || scenario.startsWith("checkpoint-stop-");
       const diagnosticScenario = scenario.startsWith("diagnostic-") || (checkpointScenario && !operatorStop);
+      const validAnalysis = {
+        schemaVersion: 1,
+        headSha,
+        baseSha,
+        summary: "Reviewed",
+        findings: [],
+        verification: [],
+        limitations: [],
+        axes: Object.fromEntries(["A1", "A2", "A3", "A4", "A5"].map((axis) => [axis, { coverage: "fixture" }])),
+      };
+      // #380: a valid terminal handoff whose analysis the worker rejects at the parse boundary.
+      const wrongSha = "d".repeat(headSha.length);
+      const withoutBase = Object.fromEntries(Object.entries(validAnalysis).filter(([key]) => key !== "baseSha"));
+      const terminalAnalysis =
+        scenario === "diagnostic-parse-failure"
+          ? "{}"
+          : scenario === "diagnostic-base-rejected"
+            ? JSON.stringify({ ...validAnalysis, baseSha: wrongSha })
+            : scenario === "diagnostic-base-missing"
+              ? JSON.stringify(withoutBase)
+              : scenario === "diagnostic-head-rejected"
+                ? JSON.stringify({ ...validAnalysis, headSha: wrongSha })
+                : scenario === "diagnostic-invalid-result"
+                  ? JSON.stringify({ ...validAnalysis, schemaVersion: 2 })
+                  : JSON.stringify(validAnalysis);
+      const expectedDiagnostic: Partial<Record<typeof scenario, string>> = {
+        "diagnostic-success": "",
+        "diagnostic-session-failure": "Review execution analysis_process_failed",
+        // Binding is checked head first, so an empty object names headSha.
+        "diagnostic-parse-failure": "result_rejected:v1:commit_binding:headSha",
+        "diagnostic-base-rejected": "result_rejected:v1:commit_binding:baseSha",
+        "diagnostic-base-missing": "result_rejected:v1:commit_binding:baseSha",
+        "diagnostic-head-rejected": "result_rejected:v1:commit_binding:headSha",
+        // schema_version shares the binding message locally but is not a commit binding field.
+        "diagnostic-invalid-result": "result_rejected:v1:invalid_result",
+      };
       const diagnosticChild = `
         import { writeFileSync } from 'node:fs';
         import { ReviewDiagnosticsObserver } from ${JSON.stringify(fileURLToPath(new URL("../src/runtime/gjc-review-diagnostics.ts", import.meta.url)))};
         import { sendReviewTerminalAnalysis } from ${JSON.stringify(fileURLToPath(new URL("../src/runtime/review-terminal-handoff.ts", import.meta.url)))};
         const observer = new ReviewDiagnosticsObserver((snapshot) => writeFileSync(process.env.PARANG_REVIEW_DIAGNOSTIC_PATH, JSON.stringify(snapshot)));
         observer.finish(${JSON.stringify(scenario === "diagnostic-session-failure" ? "error" : "completed")}, ${scenario !== "diagnostic-session-failure"});
-        if (${scenario !== "diagnostic-session-failure"}) await sendReviewTerminalAnalysis(process.env.PARANG_REVIEW_TERMINAL_SOCKET, ${JSON.stringify(scenario === "diagnostic-parse-failure" ? "{}" : JSON.stringify({ schemaVersion: 1, headSha, baseSha, summary: "Reviewed", findings: [], verification: [], limitations: [], axes: Object.fromEntries(["A1", "A2", "A3", "A4", "A5"].map((axis) => [axis, { coverage: "fixture" }])) }))});
+        if (${scenario !== "diagnostic-session-failure"}) await sendReviewTerminalAnalysis(process.env.PARANG_REVIEW_TERMINAL_SOCKET, ${JSON.stringify(terminalAnalysis)});
         process.exit(${scenario === "diagnostic-session-failure" ? 1 : 0});
       `;
       const analysis = diagnosticScenario
@@ -5774,6 +5814,13 @@ for (const scenario of [
         expect(result.result.category).toBe(
           scenario === "diagnostic-success" || checkpointScenario ? "analysis_completed" : "analysis_process_failed",
         );
+        if (!checkpointScenario) {
+          // Exact closed token or generic text: no rule detail, path, returned SHA or raw output on the wire.
+          expect(result.result.diagnostic).toBe(expectedDiagnostic[scenario]!);
+          expect(result.result.analysis).toBe(scenario === "diagnostic-success" ? terminalAnalysis : null);
+          expect(JSON.stringify(result)).not.toContain(wrongSha);
+          expect(result.resultDigest).toBe(reviewAgentResultDigest(result.result));
+        }
         const diagnosticPath = join(
           f.runtimeRoot,
           "workspaces",
@@ -5790,6 +5837,19 @@ for (const scenario of [
             terminalAssistantAccepted: scenario !== "diagnostic-session-failure",
           },
         });
+        // The precise rule and location stay in the worker-local diagnostic only.
+        if (scenario === "diagnostic-base-rejected" || scenario === "diagnostic-base-missing")
+          expect(diagnostic).toMatchObject({
+            resultRejected: true,
+            resultRejectionRule: "commit_binding",
+            resultRejectionPath: "baseSha",
+          });
+        if (scenario === "diagnostic-invalid-result")
+          expect(diagnostic).toMatchObject({
+            resultRejected: true,
+            resultRejectionRule: "schema_version",
+            resultRejectionPath: "schemaVersion",
+          });
         if (checkpointScenario) {
           expect(await readFile(join(f.root, "checkpoint-injected"), "utf8")).toBe(
             scenario.endsWith("-fsync") ? "fsync" : "write",

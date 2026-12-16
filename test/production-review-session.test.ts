@@ -568,6 +568,7 @@ test.each([
   "blocked_environment_only",
   "blocked_digest",
   "process_failed",
+  "result_rejected",
   "environment_fault",
   "unavailable",
   "deadline",
@@ -788,6 +789,12 @@ test.each([
             result,
             delivery: { ...delivery, resultDigest: "0".repeat(64) },
           };
+        if (scenario === "result_rejected")
+          return {
+            kind: "analysis_process_failed",
+            reason: "Review result rejected: commit binding (baseSha)",
+            resultRejection: { rule: "commit_binding", field: "baseSha" },
+          };
         if (scenario === "process_failed") return { kind: "analysis_process_failed", reason: "GJC exited 1" };
         return { kind: "analysis_completed", stdout, result, delivery };
       },
@@ -910,6 +917,7 @@ test.each([
               ? "controller_preparation_failed"
               : scenario === "malformed" ||
                   scenario === "process_failed" ||
+                  scenario === "result_rejected" ||
                   scenario === "admission_before_cap" ||
                   citationScenario
                 ? "review_analysis_failed"
@@ -925,6 +933,14 @@ test.each([
       if (scenario === "success" || scenario === "evidence_slow")
         expect(execution.completion?.kind).toBe("completed_publication");
       else expect(execution.completion?.code).toBe(expectedCode);
+      if (scenario === "result_rejected") {
+        expect(execution.completion?.retry).toBe("defer");
+        expect(execution.detail).toMatchObject({
+          error: "Review result rejected: commit binding (baseSha)",
+          resultRejection: { rule: "commit_binding", field: "baseSha" },
+        });
+      }
+      if (scenario === "process_failed") expect(execution.detail).not.toHaveProperty("resultRejection");
       if (scenario === "rejected") expect(execution.completion?.retry).toBe("none");
       if (scenario === "blocked") {
         expect(execution).toHaveProperty("checkoutPolicyNoticePublisher");
