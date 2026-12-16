@@ -10806,3 +10806,98 @@ test.each([
     database.close();
   }
 });
+
+test("#310 late successful periodic reconcile from a removed session cannot republish Ready over deliberate idle", async () => {
+  const { database, store, channels, manager, eligible, ...initial } = attachedRemoteFixture();
+  let remote = initial.remote;
+  // Deterministic seam for the ordinary periodic cadence: min(10s, liveness/2) with liveness 100s.
+  const now = performance.now.bind(performance);
+  let offset = 0;
+  const clock = spyOn(performance, "now").mockImplementation(() => now() + offset);
+  const waitFor = ComputeAgentChannel.prototype.waitFor;
+  let acksDelivered = 0;
+  const release = Promise.withResolvers<void>();
+  let channel: TransportFixture | undefined;
+  let write: TransportFixture["write"] | undefined;
+  try {
+    await manager.poll();
+    await until(() => store.get(remote.id)?.status === "ready");
+    channel = channels[0]!;
+    const priorReconciles = channel.messages.filter((m) => m.type === "reconcile").length;
+    // Observe only: count acknowledgements actually delivered to a reconcile waiter.
+    ComputeAgentChannel.prototype.waitFor = function (this: ComputeAgentChannel, matches, timeoutMs) {
+      const response = waitFor.call(this, matches, timeoutMs);
+      response.then(
+        (message) => {
+          if (message.type === "reconcile_ack") acksDelivered++;
+        },
+        () => {},
+      );
+      return response;
+    };
+    // Hold the transport write completion of the next reconcile frame; the fixture
+    // has already emitted its ack while handling the write.
+    let armed = true;
+    let held = false;
+    write = channel.write.bind(channel);
+    const original = write;
+    channel.write = async (bytes) => {
+      await original(bytes);
+      if (armed && channel!.messages.at(-1)?.type === "reconcile") {
+        armed = false;
+        held = true;
+        await release.promise;
+      }
+    };
+    // Ordinary periodic reconcile: no probe request, no explicit generation.
+    offset = 10_001;
+    await manager.poll();
+    await until(() => held);
+    await until(() => acksDelivered === 1);
+    expect(channel.messages.filter((m) => m.type === "reconcile")).toHaveLength(priorReconciles + 1);
+    expect(store.pendingProbes()).toEqual([]);
+
+    // Intentional removal while the reconcile write is still in flight.
+    remote = store.update(remote.id, store.get(remote.id)!.revision, { enabled: false });
+    await manager.poll();
+    await until(() => channel!.ended);
+    expect(store.get(remote.id)).toMatchObject({
+      enabled: false,
+      onlineLanes: 0,
+      availableLanes: 0,
+      diagnostic: "Not monitored while disabled and idle",
+    });
+
+    // The removed session's write now succeeds; its reconcile continues with a valid ack.
+    release.resolve();
+    for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve));
+    expect(store.get(remote.id)).toMatchObject({
+      enabled: false,
+      onlineLanes: 0,
+      availableLanes: 0,
+      diagnostic: "Not monitored while disabled and idle",
+    });
+    expect(store.get(remote.id)?.status).not.toBe("ready");
+    expect(eligible()).toBeFalse();
+
+    // Re-enabling exposes no lanes until a new authenticated handshake reconciles.
+    remote = store.update(remote.id, remote.revision, { enabled: true });
+    expect(remote).toMatchObject({ enabled: true, status: "reconciling", onlineLanes: 0, availableLanes: 0 });
+    for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve));
+    expect(store.get(remote.id)).toMatchObject({ status: "reconciling", onlineLanes: 0, availableLanes: 0 });
+    expect(eligible()).toBeFalse();
+    expect(channels).toHaveLength(1);
+    await manager.poll();
+    await until(() => store.get(remote.id)?.status === "ready");
+    expect(channels).toHaveLength(2);
+    expect(channels[1]!.messages.some((m) => m.type === "reconcile")).toBeTrue();
+    expect(store.get(remote.id)).toMatchObject({ revision: remote.revision, onlineLanes: 2, availableLanes: 2 });
+  } finally {
+    release.resolve();
+    ComputeAgentChannel.prototype.waitFor = waitFor;
+    if (channel && write) channel.write = write;
+    await manager.stop();
+    clock.mockRestore();
+    database.close();
+  }
+});
