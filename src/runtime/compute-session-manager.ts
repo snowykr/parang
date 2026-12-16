@@ -2947,6 +2947,16 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       session.blocked = previousBlocked;
       if (previousBlock) session.admissionBlock = previousBlock;
       else delete session.admissionBlock;
+      // The losing probe cannot publish a result, but its channel is gone. Revoke
+      // only this attachment's Ready row without touching the successor request.
+      if (channel && session.hello && this.sessions.get(session.key) === session) {
+        this.options.store.withdrawObservation(
+          session.environment.id,
+          session.environment,
+          this.observation(session, "offline", "Compute transport disconnected"),
+          "owned-ready",
+        );
+      }
     }
     for (const reservation of this.reservations(session)) {
       this.unresolve(reservation);
