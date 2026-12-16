@@ -917,20 +917,23 @@ export class ComputeEnvironmentStore {
    * save may have carried this executor's evidence to a newer revision after the reporter
    * read its revision; the loss then lands on that revision instead of being refused as
    * stale. Only the same transport identity whose current evidence is owned by the
-   * reporting incarnation may be withdrawn; anything else keeps the exact revision check. */
+   * reporting incarnation may be withdrawn. A superseded probe may only retract its
+   * own Ready row, even when the settings revision has not changed. */
   withdrawObservation(
     id: string,
     configuration: ComputeEnvironmentConfiguration,
     observation: ComputeEnvironmentObservation,
+    scope: "current" | "owned-ready" = "current",
   ): boolean {
     if (observation.status === "ready" || observation.ready)
       throw new ComputeEnvironmentValidationError("Withdrawal cannot publish readiness");
     return this.database.transaction(() => {
-      if (this.recordObservation(id, observation)) return true;
+      if (scope === "current" && this.recordObservation(id, observation)) return true;
       const row = this.row(id);
       if (
         row === null ||
-        row.revision <= observation.configurationRevision ||
+        row.revision < observation.configurationRevision ||
+        (row.revision === observation.configurationRevision && scope === "current") ||
         observation.agentIncarnation === "unverified"
       )
         return false;
@@ -942,11 +945,12 @@ export class ComputeEnvironmentStore {
       if (computeEnvironmentConfigurationIdentity(current) !== computeEnvironmentConfigurationIdentity(configuration))
         return false;
       const owned = this.database.sqlite
-        .query<{ owned: number }, [string, number, string]>(
+        .query<{ owned: number }, [string, number, string, number]>(
           `SELECT EXISTS (SELECT 1 FROM compute_environment_observations
-          WHERE environment_id=? AND configuration_revision=? AND agent_incarnation=? AND coordinator_block=0) AS owned`,
+          WHERE environment_id=? AND configuration_revision=? AND agent_incarnation=? AND coordinator_block=0
+            AND (?=0 OR (status='ready' AND ready=1))) AS owned`,
         )
-        .get(id, row.revision, observation.agentIncarnation)!.owned;
+        .get(id, row.revision, observation.agentIncarnation, Number(scope === "owned-ready"))!.owned;
       if (owned !== 1) return false;
       return this.recordObservation(id, { ...observation, configurationRevision: row.revision });
     });
