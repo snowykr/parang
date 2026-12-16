@@ -507,8 +507,8 @@ async function createProductionRoleRuntime(
         throw error;
       }
     }
-    // Writer contention is expected under load and is counted, not logged per
-    // event: once per contended phase, and once per read whose persistence it lost.
+    // Count each contended write attempt by phase, including retries, but
+    // count at most one skipped write per affected authenticated read.
     let contended = false;
     const optionalWrite = <R>(phase: DashboardHeadPhase, operation: () => R): R | undefined => {
       try {
