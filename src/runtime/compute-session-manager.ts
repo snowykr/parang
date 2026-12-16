@@ -473,10 +473,16 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         // racing asynchronous close must wait for the next verified session.
         if (!session.environment.enabled && session.ready)
           this.observe(session, "offline", SSH_DISABLED_IDLE_DIAGNOSTIC);
-        if (session.channel) this.traceAttachmentDetach(session, "attachment_removed");
+        const channel = session.channel;
+        if (channel) this.traceAttachmentDetach(session, "attachment_removed");
+        // A delivered ACK can outlive close while its write is still pending.
+        // Invalidate the attachment before any continuation can publish again.
+        delete session.channel;
+        session.ready = false;
+        session.journalReconciled = false;
         this.sessions.delete(key);
         session.abort.abort();
-        void session.channel?.close().catch(() => {});
+        void channel?.close().catch(() => {});
       }
       for (const [key, environment] of wanted) {
         let session = this.sessions.get(key);
