@@ -1417,6 +1417,12 @@ to 0.5.4 (see [Recovery and rollback](#recovery-and-rollback)).
    0.5.4 does not show the result of a test, so a disabled environment only shows
    offline afterwards.
 
+### Checking a resident after an upgrade
+
+Run `parang review-agent probe` as the worker account from the new entrypoint with the configured roots. A running resident must match the probing CLI's version and full build revision. If neither build records a revision, only the versions are compared. If just one revision is known, the probe cannot verify the build and fails. It never replaces a resident. Drain the worker and follow the switch procedure before stopping an old resident.
+
+For local provisioning failures, read the probe's second stderr line for the failing check, path and system error code when available. A missing GJC directory requires provisioning the worker's provider directory, not changing a socket or deleting a journal. Check root ownership, socket permissions and the configured root manifest separately.
+
 ### Diagnosing a remote attempt without a result
 
 Correlate the run ID with the reservation's claim token and the resident journal's attempt ID. Compare descriptor, environment and agent identity before interpreting timestamps; a later attempt on the same PR is not the same execution. Read the first attempt-scoped failure in the worker journal, not just the last environment observation. Check these facts separately:

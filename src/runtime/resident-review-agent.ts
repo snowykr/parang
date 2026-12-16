@@ -97,6 +97,8 @@ export interface ResidentReviewAgentOptions {
   agentId: string;
   agentIncarnation: string;
   runtimeVersion: string;
+  /** Full build commit captured once at startup; omitted from hello when the build cannot tell it. */
+  runtimeRevision?: string;
   sdkVersion: string;
   policyDigest: string;
   runtimeDigest: string;
@@ -262,6 +264,7 @@ export class ResidentReviewAgent {
       agentId,
       agentIncarnation,
       runtimeVersion,
+      runtimeRevision,
       sdkVersion,
       policyDigest,
       presets,
@@ -274,6 +277,7 @@ export class ResidentReviewAgent {
       agentId,
       agentIncarnation,
       runtimeVersion,
+      ...(runtimeRevision === undefined ? {} : { runtimeRevision }),
       sdkVersion,
       policyDigest,
       presets,

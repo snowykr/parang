@@ -353,11 +353,46 @@ export async function ensurePrivateComputeDirectory(path: string): Promise<strin
   return privateComputeDirectory(path, true);
 }
 
+/** Which executor root a verification failed on; `path` is the path that was checked, never file content. */
+export type ComputeRootStage = "agent-directory" | "runtime-root" | "workspace-root" | "cache-root" | "private-state";
+
+/** Keeps the original message (and errno cause) of a root verification failure, adding where it happened. */
+export class ComputeRootError extends Error {
+  constructor(
+    readonly stage: ComputeRootStage,
+    readonly path: string,
+    cause: unknown,
+  ) {
+    super(cause instanceof Error ? cause.message : "Compute root verification failed", { cause });
+    this.name = "ComputeRootError";
+  }
+}
+
+async function atStage<T>(stage: ComputeRootStage, path: string, check: () => Promise<T>): Promise<T> {
+  try {
+    return await check();
+  } catch (error) {
+    throw error instanceof ComputeRootError ? error : new ComputeRootError(stage, path, error);
+  }
+}
+
+async function verifiedComputeRoot(stage: ComputeRootStage, path: string): Promise<string> {
+  return atStage(
+    stage,
+    path,
+    async () => (await validateComputeLinuxRoot(await ensurePrivateComputeDirectory(path))).resolvedPath,
+  );
+}
+
 /** Provisioned provider state must already exist; validation never mutates it. */
 export async function validateProvisionedComputeAgentDirectory(path: string): Promise<string> {
   if (process.platform !== "linux")
     throw new Error("Filesystem verification must run inside the Linux execution environment");
-  return (await validateComputeLinuxRoot(await privateComputeDirectory(path, false))).resolvedPath;
+  return atStage(
+    "agent-directory",
+    path,
+    async () => (await validateComputeLinuxRoot(await privateComputeDirectory(path, false))).resolvedPath,
+  );
 }
 
 export async function prepareComputeAgentRoots(
@@ -365,8 +400,7 @@ export async function prepareComputeAgentRoots(
 ): Promise<Required<ComputeAgentRootOptions> & { readonly temporaryRoot: string }> {
   if (process.platform !== "linux")
     throw new Error("Filesystem verification must run inside the Linux execution environment");
-  const runtimeRoot = (await validateComputeLinuxRoot(await ensurePrivateComputeDirectory(input.runtimeRoot)))
-    .resolvedPath;
+  const runtimeRoot = await verifiedComputeRoot("runtime-root", input.runtimeRoot);
   let workspaceRoot = input.workspaceRoot ?? posix.join(runtimeRoot, "workspaces");
   let cacheRoot = input.cacheRoot ?? posix.join(runtimeRoot, "source-cache");
   const temporaryRoot = posix.join(runtimeRoot, "tmp");
@@ -380,8 +414,8 @@ export async function prepareComputeAgentRoots(
       throw new Error("Workspace/cache roots must not overlap private agent state");
   }
   if (overlaps(workspaceRoot, cacheRoot)) throw new Error("Workspace and cache roots must not overlap");
-  workspaceRoot = (await validateComputeLinuxRoot(await ensurePrivateComputeDirectory(workspaceRoot))).resolvedPath;
-  cacheRoot = (await validateComputeLinuxRoot(await ensurePrivateComputeDirectory(cacheRoot))).resolvedPath;
+  workspaceRoot = await verifiedComputeRoot("workspace-root", workspaceRoot);
+  cacheRoot = await verifiedComputeRoot("cache-root", cacheRoot);
   // Journals and their SQLite companions live directly in runtimeRoot. Validate
   // each allocation directory too: a child may be a separate bind mount.
   for (const root of [
@@ -389,7 +423,7 @@ export async function prepareComputeAgentRoots(
     posix.join(workspaceRoot, ".review-diagnostics"),
     ...["evidence", "diagnostics"].map((name) => posix.join(runtimeRoot, name)),
   ]) {
-    await validateComputeLinuxRoot(await ensurePrivateComputeDirectory(root));
+    await verifiedComputeRoot("private-state", root);
   }
   return { runtimeRoot, workspaceRoot, cacheRoot, temporaryRoot };
 }

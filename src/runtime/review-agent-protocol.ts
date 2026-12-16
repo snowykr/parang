@@ -165,6 +165,8 @@ export type ReviewAgentMessage =
       agentId: string;
       agentIncarnation: string;
       runtimeVersion: string;
+      /** Full commit the resident was built from; absent when its build cannot tell it, or from older residents. */
+      runtimeRevision?: string;
       sdkVersion: string;
       clockSampleMs?: number;
       policyDigest: string;
@@ -454,8 +456,14 @@ export function parseReviewAgentMessage(value: unknown): ReviewAgentMessage {
         "presets",
         "capabilities",
         ...(Object.hasOwn(record, "clockSampleMs") ? ["clockSampleMs"] : []),
+        ...(Object.hasOwn(record, "runtimeRevision") ? ["runtimeRevision"] : []),
       ]);
       if (Object.hasOwn(record, "clockSampleMs")) integer(record.clockSampleMs, 1, Number.MAX_SAFE_INTEGER);
+      if (
+        Object.hasOwn(record, "runtimeRevision") &&
+        (typeof record.runtimeRevision !== "string" || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(record.runtimeRevision))
+      )
+        fail("Invalid runtime revision");
       for (const key of ["environmentId", "agentId", "agentIncarnation"]) identity(record[key]);
       for (const key of ["runtimeVersion", "sdkVersion"]) {
         text(record[key], 128);
