@@ -4481,7 +4481,7 @@ test("endpoint replacement rejects a late failed probe from the old session", as
     await f.manager.poll();
     await until(() => oldCalls === 2);
     remote = store.update(remote.id, remote.revision, { connection: { host: "new-worker" } });
-    expect(remote).toMatchObject({ status: "offline", onlineLanes: 0, availableLanes: 0 });
+    expect(remote).toMatchObject({ status: "reconciling", onlineLanes: 0, availableLanes: 0 });
     expect(remote.diagnostic).not.toBe(oldFailure.message);
     await f.manager.poll();
     await until(() => store.get(remote.id)?.diagnostic === newFailure.message);
@@ -10408,5 +10408,195 @@ test("a valid rejection token for another attempt identity is never mapped to th
   } finally {
     f.abort.abort();
     await f.manager.stop();
+  }
+});
+
+function attachedRemoteFixture() {
+  const database = new ParangDatabase(":memory:");
+  const store = new Repositories(database).computeEnvironments;
+  const remote = store.add({
+    label: "Remote",
+    connection: { host: "worker", entrypoint: "/opt/parang/bin/parang" },
+    laneLimit: 2,
+  });
+  database.sqlite
+    .query("UPDATE compute_environments SET pinned_host_key_json=? WHERE id=?")
+    .run(JSON.stringify(environments.pinnedHostKey), remote.id);
+  const channels: TransportFixture[] = [];
+  const f = fixture({
+    options: {
+      store,
+      livenessTimeoutMs: 100_000,
+      connect: async () => {
+        const channel = new TransportFixture((message, transport) => {
+          if (message.type === "reconcile") transport.emit({ version: 1, type: "reconcile_ack", attempts: [] });
+        });
+        channels.push(channel);
+        queueMicrotask(() => channel.emit({ ...hello, environmentId: remote.id }));
+        return channel;
+      },
+    },
+  });
+  const evidence = () =>
+    database.sqlite
+      .query<{ agent_incarnation: string; heartbeat_at: string; expires_at: string }, [string]>(
+        "SELECT agent_incarnation,heartbeat_at,expires_at FROM compute_environment_observations WHERE environment_id=?",
+      )
+      .get(remote.id);
+  const eligible = () => store.listEligible().some((row) => row.id === remote.id);
+  return { database, store, remote, channels, manager: f.manager, evidence, eligible };
+}
+
+test("#310 a scheduling-only SSH edit keeps the attached executor ready before the next poll without extending expiry", async () => {
+  const { database, store, channels, manager, evidence, eligible, ...initial } = attachedRemoteFixture();
+  let remote = initial.remote;
+  try {
+    await manager.poll();
+    await until(() => store.get(remote.id)?.status === "ready");
+    remote = store.get(remote.id)!;
+    const before = evidence();
+    remote = store.update(remote.id, remote.revision, { priority: 7, laneLimit: 3 });
+    expect(remote).toMatchObject({ status: "ready", priority: 7, onlineLanes: 3, availableLanes: 3 });
+    expect(eligible()).toBeTrue();
+    expect(evidence()).toEqual(before);
+    remote = store.update(remote.id, remote.revision, { label: "Renamed", laneLimit: 1 });
+    expect(remote).toMatchObject({ status: "ready", onlineLanes: 1, availableLanes: 1 });
+    expect(evidence()).toEqual(before);
+    expect(store.get(remote.id, new Date(Date.parse(before!.expires_at) + 1).toISOString())?.status).toBe("offline");
+    await manager.poll();
+    expect(store.get(remote.id)).toMatchObject({
+      status: "ready",
+      revision: remote.revision,
+      onlineLanes: 1,
+      availableLanes: 1,
+    });
+    expect(channels).toHaveLength(1);
+    // A genuine disconnect after a later unpolled edit is still reported, not masked by carried evidence.
+    remote = store.update(remote.id, remote.revision, { priority: 8 });
+    await channels[0]!.close();
+    await until(() => store.get(remote.id)?.status === "offline");
+    expect(store.get(remote.id)).toMatchObject({ onlineLanes: 0, availableLanes: 0 });
+    expect(eligible()).toBeFalse();
+  } finally {
+    await manager.stop();
+    database.close();
+  }
+});
+
+test("#310 stopping the coordinator after an unpolled scheduling edit withdraws carried readiness", async () => {
+  const { database, store, manager, eligible, ...initial } = attachedRemoteFixture();
+  let remote = initial.remote;
+  try {
+    await manager.poll();
+    await until(() => store.get(remote.id)?.status === "ready");
+    remote = store.update(remote.id, store.get(remote.id)!.revision, { priority: 4 });
+    await manager.stop();
+    expect(store.get(remote.id)).toMatchObject({ status: "offline", onlineLanes: 0, availableLanes: 0 });
+    expect(eligible()).toBeFalse();
+  } finally {
+    await manager.stop();
+    database.close();
+  }
+});
+
+test("#310 a disabled idle SSH worker is unmonitored without a heartbeat failure and re-enables through reconciling", async () => {
+  const { database, store, channels, manager, eligible, ...initial } = attachedRemoteFixture();
+  let remote = initial.remote;
+  try {
+    await manager.poll();
+    await until(() => store.get(remote.id)?.status === "ready");
+    remote = store.update(remote.id, store.get(remote.id)!.revision, { enabled: false });
+    expect(remote).toMatchObject({ enabled: false, onlineLanes: 0, availableLanes: 0 });
+    expect(eligible()).toBeFalse();
+    await manager.poll();
+    await until(() => channels[0]!.ended);
+    // Time passes while the disabled worker is deliberately unmonitored.
+    database.sqlite
+      .query("UPDATE compute_environment_observations SET heartbeat_at=?,expires_at=? WHERE environment_id=?")
+      .run(new Date(Date.now() - 120_000).toISOString(), new Date(Date.now() - 60_000).toISOString(), remote.id);
+    await manager.poll();
+    const idle = store.get(remote.id)!;
+    expect(idle).toMatchObject({ enabled: false, onlineLanes: 0, availableLanes: 0 });
+    expect(idle.diagnostic ?? "").not.toMatch(/heartbeat/i);
+    expect(channels).toHaveLength(1);
+    remote = store.update(remote.id, remote.revision, { enabled: true });
+    expect(remote).toMatchObject({ enabled: true, status: "reconciling", onlineLanes: 0, availableLanes: 0 });
+    expect(eligible()).toBeFalse();
+    await manager.poll();
+    await until(() => store.get(remote.id)?.status === "ready");
+    expect(store.get(remote.id)).toMatchObject({ revision: remote.revision, onlineLanes: 2, availableLanes: 2 });
+    expect(channels).toHaveLength(2);
+  } finally {
+    await manager.stop();
+    database.close();
+  }
+});
+
+/** Commits `edit` as if from a second writer immediately before the manager's
+ * first observation write after arming, i.e. after the manager has already read
+ * the revision it reports against. Wraps every store observation writer (current
+ * or future) so an atomic withdrawal is interleaved at the same boundary. */
+function interleaveBeforeObservationWrite(store: object, edit: () => void) {
+  const state = { armed: false, fired: false };
+  const prototype = Object.getPrototypeOf(store) as Record<string, unknown>;
+  for (const name of Object.getOwnPropertyNames(prototype)) {
+    const original = prototype[name];
+    if (name === "constructor" || typeof original !== "function") continue;
+    if (!/observ|withdraw|retract|offline/i.test(name) || /^carry/.test(name)) continue;
+    Object.defineProperty(store, name, {
+      configurable: true,
+      value(this: unknown, ...args: unknown[]) {
+        if (state.armed && !state.fired) {
+          state.fired = true;
+          edit();
+        }
+        return (original as (...values: unknown[]) => unknown).apply(this, args);
+      },
+    });
+  }
+  return state;
+}
+
+test.each([
+  "coordinator stop",
+  "transport disconnect",
+])("#057reg #310 a lane edit committed between revision adoption and the %s offline write cannot leave Ready", async (cause) => {
+  const { database, store, channels, manager, eligible, evidence, ...initial } = attachedRemoteFixture();
+  let remote = initial.remote;
+  try {
+    await manager.poll();
+    await until(() => store.get(remote.id)?.status === "ready");
+    remote = store.get(remote.id)!;
+    const before = evidence()!;
+    let edited = remote;
+    const race = interleaveBeforeObservationWrite(store, () => {
+      // A second writer saves a lane change; the scheduling-only edit carries Ready to r+1.
+      edited = store.update(remote.id, remote.revision, { laneLimit: 1 });
+      expect(edited).toMatchObject({ revision: remote.revision + 1, status: "ready", onlineLanes: 1 });
+    });
+    race.armed = true;
+    if (cause === "coordinator stop") await manager.stop();
+    else {
+      await channels[0]!.close();
+      await until(() => race.fired);
+    }
+    expect(race.fired).toBeTrue();
+    // The save is kept, but the attachment that carried readiness is gone.
+    const after = store.get(remote.id)!;
+    expect(after).toMatchObject({
+      revision: edited.revision,
+      laneLimit: 1,
+      status: "offline",
+      onlineLanes: 0,
+      availableLanes: 0,
+    });
+    expect(eligible()).toBeFalse();
+    // Not even until the original heartbeat expiry.
+    const beforeExpiry = new Date(Date.parse(before.expires_at) - 1).toISOString();
+    expect(store.get(remote.id, beforeExpiry)).toMatchObject({ status: "offline", onlineLanes: 0 });
+    expect(store.listEligible(beforeExpiry).some((row) => row.id === remote.id)).toBeFalse();
+  } finally {
+    await manager.stop();
+    database.close();
   }
 });

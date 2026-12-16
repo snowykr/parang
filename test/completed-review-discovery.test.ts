@@ -1010,7 +1010,7 @@ test("terminal completed reviews leave revalidation while new open evidence rema
       reviewState: "CHANGES_REQUESTED",
       submittedAt: reviewAt,
     });
-    expect(repositories.dismissMergedCompletedReview(repository.id, 30, mergedHead)).toBe("dismissed");
+    expect(repositories.dismissMergedCompletedReview(repository.id, 30, mergedHead, reviewAt)).toBe("dismissed");
     expect(repositories.listOpenCompletedReviewSnapshots()).toEqual([]);
     repositories.recordCompletedReviewSnapshot({
       repositoryId: repository.id,

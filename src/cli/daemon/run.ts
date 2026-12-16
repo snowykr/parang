@@ -261,8 +261,8 @@ export function createDashboardControls(
       repositories.cancelDashboardQueuedJob(jobId, "cancelled_by_dashboard", queuedAt, afterAttempt).outcome,
     retry: async (jobId, unresolvedPostHead, unknownResult) =>
       repositoryLifecycle.retryReview?.(jobId, unresolvedPostHead, unknownResult) ?? "terminal",
-    dismissMerged: (repositoryId, pullRequestNumber, headSha) =>
-      repositories.dismissMergedCompletedReview(repositoryId, pullRequestNumber, headSha),
+    dismissMerged: (repositoryId, pullRequestNumber, headSha, submittedAt) =>
+      repositories.dismissMergedCompletedReview(repositoryId, pullRequestNumber, headSha, submittedAt),
     dismissCompleted: (repositoryId, pullRequestNumber, headSha, submittedAt, dismissalEpoch) =>
       repositories.dismissCompletedCard(repositoryId, pullRequestNumber, headSha, submittedAt, dismissalEpoch),
     dismissStopped: (jobId, stopToken) => repositories.dismissStoppedCard(jobId, stopToken),

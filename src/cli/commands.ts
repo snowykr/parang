@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { GjcPresetError } from "../config/gjc-preset.js";
 import { ConfigError, loadConfigFile } from "../config/load.js";
@@ -6,6 +7,10 @@ import {
   type ControlErrorCode,
   type ControlOperation,
   type ControlService,
+  parseReviewDismissal,
+  reviewAttemptsDefaultLimit,
+  reviewAttemptsMaximumLimit,
+  reviewDismissalKinds,
 } from "../control/protocol.js";
 import { isGitHubPublicationLogin } from "../github-user/types.js";
 import { parseGitHubPullRequestUrl, parseGitHubRepositorySlug } from "../ingress/github.js";
@@ -19,7 +24,7 @@ import { defaultUpdateDeps, runUpdateCommand, type UpdateDeps, type UpdateResult
 import { migrateDatabaseCopy } from "./update/migrate-copy.js";
 import { renderUpdateResult } from "./update/render.js";
 import { UpdateError } from "./update/system.js";
-import { listHeldWorktrees, releaseHeldWorktree } from "./worktree-release.js";
+import { listHeldWorktrees, releaseHeldWorktree, releaseHeldWorktreesInBulk } from "./worktree-release.js";
 
 export interface CliIo {
   writeStdout(value: string): void;
@@ -140,6 +145,26 @@ const pathValue: ValueParser = (raw, label) => {
   if (raw.length === 0) throw new CliUsageError(`${label} must not be empty`);
   return raw;
 };
+/** A small JSON file holding one object, such as a card identity copied from status --json. */
+const jsonObjectFileValue: ValueParser = (raw, label) => {
+  let text: string;
+  try {
+    text = readFileSync(pathValue(raw, label) as string, "utf8");
+  } catch (error) {
+    if (error instanceof CliUsageError) throw error;
+    throw new CliUsageError(`${label} must name a readable JSON file`);
+  }
+  if (text.length > 65_536) throw new CliUsageError(`${label} must be at most 64 KiB`);
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    throw new CliUsageError(`${label} must contain valid JSON`);
+  }
+  if (value === null || typeof value !== "object" || Array.isArray(value))
+    throw new CliUsageError(`${label} must contain one JSON object`);
+  return value;
+};
 /** A path the update runner reads later from another directory: made absolute against this shell's directory. */
 const absolutePathValue: ValueParser = (raw, label) => resolve(pathValue(raw, label) as string);
 function timestampValue(raw: string, label: string): string {
@@ -236,6 +261,19 @@ const environmentOptions = [
   option("workspace-root", "Remote workspace directory"),
   option("cache-root", "Remote cache directory"),
 ];
+/** Update-only resets: each removes a saved optional connection field, as a cleared dashboard field does. */
+const clearableConnectionOptions = [
+  ["user", "SSH user"],
+  ["port", "SSH port"],
+  ["distro", "WSL distribution"],
+  ["entrypoint", "remote agent entrypoint"],
+  ["runtime-path", "remote runtime path"],
+  ["workspace-root", "remote workspace directory"],
+  ["cache-root", "remote cache directory"],
+] as const;
+const environmentClearOptions = clearableConnectionOptions.map(([name, description]) =>
+  flag(`clear-${name}`, `Remove the saved ${description} override`),
+);
 const environmentTarget = [
   positional("id", "Environment id"),
   positional("revision", "Current settings revision", positiveIntegerValue),
@@ -255,6 +293,7 @@ function environmentPatch(options: Readonly<Record<string, unknown>>): Record<st
     "cache-root": "cacheRoot",
   })) {
     if (options[option] !== undefined) connection[field] = options[option];
+    else if (options[`clear-${option}`] === true) connection[field] = null;
   }
   if (Object.keys(connection).length) changes.connection = connection;
   for (const [option, field] of Object.entries({
@@ -464,6 +503,65 @@ const controlCommands: readonly OperationalCommand[] = [
   },
   {
     kind: "control",
+    path: ["review", "attempts"],
+    usage: "review attempts [--repo <id>] [--job <job-id>] [--limit <n>] [--offset <n>]",
+    summary: "List every durable review attempt with its environment, newest start first.",
+    details: [
+      "Read-only: each row is the dashboard Reviews projection of one attempt (job, attempt, state, times, environment, outcome), without errors, tokens or private paths.",
+      "Reaches attempts older than the dashboard's latest-200 feed; review show carries the latest attempt's environment too.",
+      `Default limit is ${reviewAttemptsDefaultLimit} (1..${reviewAttemptsMaximumLimit}); offset defaults to 0. Filters apply before pagination.`,
+    ],
+    operation: "review.attempts",
+    positionals: noPositionals,
+    options: [
+      option("repo", "Filter by repository id", stringValue, "id"),
+      option("job", "Filter by review job id", stringValue, "job-id"),
+      option(
+        "limit",
+        `Maximum attempts (default ${reviewAttemptsDefaultLimit})`,
+        integerValue(1, reviewAttemptsMaximumLimit),
+        `1..${reviewAttemptsMaximumLimit}`,
+      ),
+      option("offset", "Skip attempts after filtering (default 0)", nonnegativeIntegerValue, "nonnegative-int"),
+    ],
+    input: ({ options }) => ({
+      ...(options.repo === undefined ? {} : { repositoryId: options.repo as string }),
+      ...(options.job === undefined ? {} : { jobId: options.job as string }),
+      ...(options.limit === undefined ? {} : { limit: options.limit as number }),
+      ...(options.offset === undefined ? {} : { offset: options.offset as number }),
+    }),
+  },
+  {
+    kind: "control",
+    path: ["review", "dismiss"],
+    usage: "review dismiss <completed|stopped|merged> --target <file> --confirm",
+    summary: "Hide one dashboard card by its exact identity, as the dashboard's dismiss does.",
+    details: [
+      "Copy the card's identity from status --json into a JSON file holding exactly these fields:",
+      "completed: {repositoryId, pullRequestNumber, headSha, submittedAt, dismissalEpoch}; stopped: {jobId, stopToken}; merged: {repositoryId, pullRequestNumber, headSha, submittedAt}.",
+      "Hiding never cancels, retries, deletes or rewrites review history. --confirm is required.",
+      "Returns {status: dismissed, kind, target}, also when the card was already dismissed. A stale identity returns CONFLICT; read status again. An unknown card returns NOT_FOUND.",
+    ],
+    operation: "review.dismiss",
+    positionals: [positional("kind", "completed, stopped or merged", enumValue(reviewDismissalKinds))],
+    options: [
+      option("target", "JSON file with the card's exact identity", jsonObjectFileValue, "file"),
+      flag("confirm", "Confirm hiding the card"),
+    ],
+    validate: ({ positionals, options }) => {
+      if (options.target === undefined) throw new CliUsageError("review dismiss requires --target <file>");
+      if (options.confirm !== true) throw new CliUsageError("review dismiss requires --confirm");
+      try {
+        parseReviewDismissal({ kind: positionals[0], target: options.target });
+      } catch (error) {
+        if (error instanceof ControlError) throw new CliUsageError(error.message);
+        throw error;
+      }
+    },
+    input: ({ positionals, options }) => parseReviewDismissal({ kind: positionals[0], target: options.target }),
+  },
+  {
+    kind: "control",
     path: ["repo", "list"],
     usage: "repo list",
     summary: "List repositories.",
@@ -616,12 +714,25 @@ const controlCommands: readonly OperationalCommand[] = [
     path: ["env", "update"],
     usage: "env update <id> <revision> [--lanes <n>] [--priority <n>]",
     summary: "Change environment settings at the specified revision.",
-    details: ["Lowering capacity drains existing attempts."],
+    details: [
+      "Lowering capacity drains existing attempts.",
+      "Omitted options keep their saved values. A --clear-<field> flag removes that saved SSH/WSL override in the same revision-bound patch; it cannot be combined with a value for the same field. --mode auto resets the execution mode; host cannot be cleared.",
+      "Example: parang env update <id> <revision> --mode native --clear-distro",
+    ],
     operation: "env.update",
     positionals: environmentTarget,
-    options: [...environmentOptions, option("label", "Operator label"), option("host", "SSH host or alias")],
+    options: [
+      ...environmentOptions,
+      option("label", "Operator label"),
+      option("host", "SSH host or alias"),
+      ...environmentClearOptions,
+    ],
     validate: ({ options }) => {
       if (!Object.keys(options).length) throw new CliUsageError("env update requires at least one change");
+      for (const [name] of clearableConnectionOptions) {
+        if (options[name] !== undefined && options[`clear-${name}`] !== undefined)
+          throw new CliUsageError(`--${name} and --clear-${name} cannot be combined`);
+      }
     },
     input: ({ positionals, options }) => ({
       id: positionals[0],
@@ -733,6 +844,8 @@ const localCommands: readonly LocalCommand[] = [
       "reason materialization_failed: a failed checkout left a partial tree QUARANTINED and its review claim no longer runs.",
       "reason release_retry: an operator release was interrupted. Resolve the filesystem error, then rerun worktree release with the listed checkout name, not its quarantine name.",
       "reason no_drain_proof: the record predates execution-drain receipts, so no automatic cleanup can prove its processes exited.",
+      "Environment custody rows add attemptState (the review_runs state of that exact attempt, never the job's final state; null when absent), resultAccepted (an accepted, sealed result whose digest matches the custody), holdReason, and bulkEligible. custodyDisposition is the registered policy, not the attempt outcome.",
+      "holdReason, first match wins: release_requested, attempt_live, attempt_missing, publication_unresolved, disposition_conflict, operator_hold, manual, not_drained, drain_unverified, owner_unverified, release_refused, result_accepted, acceptance_unverified, result_not_accepted. Only result_not_accepted (a drained, verified attempt that ended without an accepted result) is bulkEligible.",
     ],
     positionals: noPositionals,
     options: [option("environment", "Stable compute environment ID", (raw) => raw)],
@@ -763,6 +876,33 @@ const localCommands: readonly LocalCommand[] = [
         positionals[0] as string,
         options.environment as string | undefined,
       ),
+  },
+  {
+    kind: "local",
+    path: ["worktree", "release-bulk"],
+    usage: "worktree release-bulk --environment <id> [--confirm <digest>]",
+    summary: "Preview, then confirm, release requests for every bulk-eligible environment checkout.",
+    details: [
+      "Run on the deployment host. Without --confirm it only reads: it returns the sorted custodyIds that worktree list marks bulkEligible (holdReason result_not_accepted) and an opaque confirmation for exactly that set.",
+      "With --confirm, every previewed custody becomes an operator release request in one transaction. If any row was added, released, accepted, or changed since the preview, or the confirmation belongs to another environment or was already used, nothing changes (CONFLICT); preview again.",
+      "Nothing is deleted here and drain alone is not authority: each request reaches only the owning host, which verifies its drain and marker; only a fenced host acknowledgement reclaims a checkout. Rows held for any other reason stay untouched; release them one by one with worktree release <custody-id> --environment <id> after inspection.",
+    ],
+    positionals: noPositionals,
+    options: [
+      option("environment", "Stable compute environment ID", (raw) => raw),
+      option("confirm", "Confirmation returned by the preview", (raw) => raw, "digest"),
+    ],
+    writesOutput: true,
+    run: async ({ options }, dependencies) => {
+      const environmentId = options.environment as string | undefined;
+      if (environmentId === undefined || environmentId === "")
+        throw new CliUsageError("--environment is required: bulk release is scoped to one compute environment");
+      return releaseHeldWorktreesInBulk(
+        dependencies.shell ?? process.env,
+        environmentId,
+        options.confirm as string | undefined,
+      );
+    },
   },
   {
     kind: "local",

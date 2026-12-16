@@ -192,7 +192,13 @@ test("control service failures are diagnosed once without exposing details or mi
     list: () => [],
     status: () => undefined,
   };
-  const reviews = { repository: () => null, observedHead: () => null, list: () => [], get: () => undefined };
+  const reviews = {
+    repository: () => null,
+    observedHead: () => null,
+    list: () => [],
+    get: () => undefined,
+    attempts: () => [],
+  };
   const diagnostic: { component: string; error: unknown }[] = [];
   const logs: string[] = [];
   const logger = new StructuredLogger({ write: (entry) => logs.push(entry) });

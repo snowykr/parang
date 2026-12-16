@@ -1,4 +1,6 @@
 import { expect, spyOn, test } from "bun:test";
+import { createDashboardControls } from "../src/cli/daemon/run.js";
+import type { RepositoryCliApi } from "../src/cli/repository-api.js";
 import { canonicalizeJson, sha256Hex } from "../src/contracts/canonical.js";
 import { createControlService } from "../src/control/service.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
@@ -8,6 +10,7 @@ import { createControlReviewReader } from "../src/storage/control-reviews.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import {
+  type DashboardReviewExecution,
   makeDescriptionSnapshotKey,
   publicationActionKeyV2,
   publicationBodyDigestV2,
@@ -369,7 +372,13 @@ test("manual readmission projects only the current evidence epoch without changi
     if (!oldEpoch) throw new Error("Expected old evidence epoch");
     const action = database.sqlite.query("SELECT * FROM action_reservations WHERE id = ?").get(old.actionId);
     const reader = createControlReviewReader(database);
-    expect(reader.get(old.id)?.latestAttempt).toEqual({ number: 1, state: "FAILED", verdict: null });
+    expect(reader.get(old.id)?.latestAttempt).toEqual({
+      number: 1,
+      state: "FAILED",
+      verdict: null,
+      environmentId: "local",
+      environmentLabel: "Local",
+    });
     const description = createDescriptionObservationV1({ title: "Publication", body: "Review publication fence" });
     const fingerprint = sha256Hex(canonicalizeJson({ headSha, status: "PASSED", running: false }));
     const admitted = repositories.admitReviewIngress("manual", "fresh-projection", "fresh-projection-payload", () =>
@@ -430,7 +439,13 @@ test("manual readmission projects only the current evidence epoch without changi
     expect((status as { currentJob: object }).currentJob).not.toHaveProperty("latestAttempt");
     const current = repositories.claimNextReviewJob();
     expect(current).toMatchObject({ id: old.id, state: "RUNNING" });
-    expect(reader.get(old.id)?.latestAttempt).toEqual({ number: 2, state: "RUNNING", verdict: null });
+    expect(reader.get(old.id)?.latestAttempt).toEqual({
+      number: 2,
+      state: "RUNNING",
+      verdict: null,
+      environmentId: "local",
+      environmentLabel: "Local",
+    });
     expect(database.sqlite.query("SELECT * FROM review_runs WHERE id = ?").get(old.claimToken)).toEqual(run);
     expect(database.sqlite.query("SELECT * FROM action_reservations WHERE id = ?").get(old.actionId)).toEqual(action);
   } finally {
@@ -1071,6 +1086,601 @@ test("#370 review show and status name a failed required CI wait with the card's
     expect(await show()).toMatchObject({ id: job.id, state: "CANCELLED", completionCode: "head_changed" });
     expect(await show()).not.toHaveProperty("waitReason");
     expect(await status()).toMatchObject({ currentJob: null });
+  } finally {
+    database.close();
+  }
+});
+
+function readOnlyService(database: ParangDatabase, configured: ReturnType<typeof repository>) {
+  const forbidden = () => {
+    throw new Error("Read only");
+  };
+  return createControlService(
+    new Proxy({} as DashboardControl, { get: forbidden }),
+    { list: () => [configured], add: forbidden, remove: forbidden, status: forbidden },
+    createControlReviewReader(database),
+  );
+}
+
+function totalChanges(database: ParangDatabase) {
+  return database.sqlite.query("SELECT total_changes() AS count").get();
+}
+
+test("#329 review show, list and status carry the latest attempt's environment like the Reviews projection", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = repository("placed", "acme", "placed");
+    repositories.upsertRepository(configured);
+    const job = enqueue(repositories, configured.id, 7);
+    markLocalReady(repositories);
+    const claim = repositories.claimNextReviewJob();
+    if (claim?.id !== job.id || !claim.claimToken) throw new Error("Expected claim for placed review fixture");
+    repositories.completeReviewJob(job.id, claim.claimToken, "APPROVED", { code: "review_completed" });
+    database.sqlite.query("UPDATE review_runs SET environment_id = 'local' WHERE job_id = ?").run(job.id);
+    // The label is read from the environment, not copied onto the attempt.
+    database.sqlite.query("UPDATE compute_environments SET label = 'Laptop lane' WHERE id = 'local'").run();
+    const service = readOnlyService(database, configured);
+
+    // The dashboard Reviews feed already names the environment of this attempt.
+    expect(repositories.dashboardReviewExecutions().find((execution) => execution.jobId === job.id)).toMatchObject({
+      attempt: 1,
+      environmentId: "local",
+      environmentLabel: "Laptop lane",
+    });
+    const latestAttempt = {
+      number: 1,
+      state: "COMPLETED",
+      verdict: "APPROVED",
+      environmentId: "local",
+      environmentLabel: "Laptop lane",
+    };
+    const before = totalChanges(database);
+    expect(
+      ((await service.execute("review.show", { jobId: job.id })) as { latestAttempt?: unknown }).latestAttempt,
+    ).toEqual(latestAttempt);
+    expect(await service.execute("review.list", { repositoryId: configured.id })).toMatchObject([
+      { id: job.id, latestAttempt },
+    ]);
+    expect(await service.execute("review.status", { url: "https://github.com/acme/placed/pull/7" })).toMatchObject({
+      latestJob: { id: job.id, latestAttempt },
+      history: { jobs: [{ id: job.id, latestAttempt }] },
+    });
+    expect(totalChanges(database)).toEqual(before);
+
+    // An attempt without a recorded environment does not borrow one.
+    database.sqlite.query("UPDATE review_runs SET environment_id = NULL WHERE job_id = ?").run(job.id);
+    const unplaced = (
+      (await service.execute("review.show", { jobId: job.id })) as {
+        latestAttempt?: { number: number; environmentId?: string | null; environmentLabel?: string | null };
+      }
+    ).latestAttempt;
+    expect(unplaced).toMatchObject({ number: 1, state: "COMPLETED", verdict: "APPROVED" });
+    expect(unplaced?.environmentId ?? null).toBeNull();
+    expect(unplaced?.environmentLabel ?? null).toBeNull();
+  } finally {
+    database.close();
+  }
+});
+
+test("#329 review attempts pages every durable attempt through the sanitized Reviews projection", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const alpha = repository("repo-a", "acme", "alpha");
+    const beta = repository("repo-b", "acme", "beta");
+    repositories.upsertRepository(alpha);
+    repositories.upsertRepository(beta);
+    const many = enqueue(repositories, alpha.id, 1);
+    const pair = enqueue(repositories, beta.id, 2);
+    const secret = "credential=private-token";
+    const base = Date.UTC(2026, 9, 13);
+    const at = (milliseconds: number) => new Date(base + milliseconds).toISOString();
+    const insert = database.sqlite.query(`INSERT INTO review_runs
+      (id, job_id, attempt, state, started_at, finished_at, error, evidence_epoch, environment_id)
+      SELECT ?, id, ?, ?, ?, ?, ?, evidence_epoch, ? FROM review_jobs WHERE id = ?`);
+    // More attempts than the dashboard's latest-200 feed holds, all retained by one job.
+    for (let attempt = 1; attempt <= 205; attempt += 1)
+      insert.run(
+        `many-${attempt}`,
+        attempt,
+        attempt % 2 === 0 ? "CANCELLED" : "FAILED",
+        at(attempt * 10),
+        at(attempt * 10 + 5),
+        secret,
+        attempt % 2 === 0 ? null : "local",
+        many.id,
+      );
+    // Two attempts of one job, interleaved with the other job's attempts.
+    insert.run("pair-1", 1, "FAILED", at(1_005), at(1_006), secret, "local", pair.id);
+    insert.run("pair-2", 2, "COMPLETED", at(3_000), at(3_001), null, null, pair.id);
+    const localLabel = repositories.computeEnvironments.get("local")?.label;
+    if (localLabel === undefined) throw new Error("Expected the local compute environment");
+
+    const service = readOnlyService(database, alpha);
+    const attempts = async (input: Readonly<Record<string, unknown>>) =>
+      (await service.execute("review.attempts", input)) as DashboardReviewExecution[];
+    const key = (row: { readonly jobId: string; readonly attempt: number }) => `${row.jobId}#${row.attempt}`;
+    const range = (from: number, to: number) =>
+      Array.from({ length: from - to + 1 }, (_, index) => `${many.id}#${from - index}`);
+    // Newest start first; job id and attempt order ties.
+    const expected = [`${pair.id}#2`, ...range(205, 101), `${pair.id}#1`, ...range(100, 1)];
+    const before = totalChanges(database);
+
+    const all = await attempts({ limit: 500 });
+    expect(all.map(key)).toEqual(expected);
+    const pages = [
+      ...(await attempts({ limit: 100 })),
+      ...(await attempts({ limit: 100, offset: 100 })),
+      ...(await attempts({ limit: 100, offset: 200 })),
+    ];
+    expect(pages).toEqual(all);
+    expect((await attempts({ limit: 100, offset: 200 })).map(key)).toEqual(expected.slice(200));
+    expect(await attempts({ limit: 10, offset: 207 })).toEqual([]);
+    expect((await attempts({ jobId: many.id, limit: 500 })).map(key)).toEqual([...range(205, 1)]);
+    expect((await attempts({ jobId: many.id, limit: 2, offset: 203 })).map(key)).toEqual([
+      `${many.id}#2`,
+      `${many.id}#1`,
+    ]);
+    expect((await attempts({ repositoryId: beta.id })).map(key)).toEqual([`${pair.id}#2`, `${pair.id}#1`]);
+    expect((await attempts({ repositoryId: alpha.id, limit: 3 })).map(key)).toEqual(range(205, 203));
+    expect(await attempts({ repositoryId: beta.id, jobId: many.id })).toEqual([]);
+
+    // The same shared per-attempt projection as dashboard Reviews, without its latest-200 cap.
+    const feed = repositories.dashboardReviewExecutions();
+    expect(feed).toHaveLength(200);
+    const dashboard = new Map(feed.map((execution) => [key(execution), execution]));
+    const windowed = all.slice(0, 200);
+    expect(windowed).toEqual(windowed.map((row) => dashboard.get(key(row))!));
+    expect(all.find((row) => key(row) === `${pair.id}#1`)).toEqual({
+      jobId: pair.id,
+      repositoryId: beta.id,
+      repositoryLabel: "acme/beta",
+      environmentId: "local",
+      environmentLabel: localLabel,
+      pullRequestNumber: 2,
+      pullRequestUrl: "https://github.com/acme/beta/pull/2",
+      headSha,
+      attempt: 1,
+      state: "FAILED",
+      startedAt: at(1_005),
+      finishedAt: at(1_006),
+      cancellable: false,
+      summary: "Review execution failed.",
+    });
+    expect(all.find((row) => key(row) === `${pair.id}#2`)).not.toHaveProperty("environmentId");
+    expect(all.find((row) => key(row) === `${many.id}#2`)).not.toHaveProperty("environmentLabel");
+
+    // Retained rows carry no author until metadata is observed, then the latest observed author.
+    expect(all.some((row) => Object.hasOwn(row, "authorLogin"))).toBeFalse();
+    database.sqlite
+      .query(
+        "INSERT INTO pull_request_metadata (repository_id, pull_request_number, author_login, observed_at) VALUES (?, 2, 'octocat', ?)",
+      )
+      .run(beta.id, at(4_000));
+    expect((await attempts({ repositoryId: beta.id })).map((row) => row.authorLogin)).toEqual(["octocat", "octocat"]);
+    expect((await attempts({ jobId: many.id, limit: 1 }))[0]).not.toHaveProperty("authorLogin");
+
+    const allowed = new Set([
+      "jobId",
+      "environmentId",
+      "environmentLabel",
+      "repositoryId",
+      "repositoryLabel",
+      "authorLogin",
+      "pullRequestNumber",
+      "pullRequestUrl",
+      "headSha",
+      "attempt",
+      "state",
+      "startedAt",
+      "finishedAt",
+      "cancellable",
+      "summary",
+      "outcomeCode",
+      "firstFailure",
+      "result",
+    ]);
+    for (const row of all) expect(Object.keys(row).filter((name) => !allowed.has(name))).toEqual([]);
+    const encoded = JSON.stringify(all);
+    expect(encoded).not.toContain(secret);
+    expect(encoded).not.toContain("claimToken");
+    expect(encoded).not.toContain("many-1");
+
+    for (const input of [
+      { limit: 0 },
+      { limit: 501 },
+      { limit: 1.5 },
+      { limit: "10" },
+      { offset: -1 },
+      { offset: 1.5 },
+      { repositoryId: "" },
+      { repositoryId: " repo-a" },
+      { jobId: "" },
+      { jobId: 7 },
+      { state: "FAILED" },
+      { pullRequestNumber: 2 },
+    ])
+      await expect(attempts(input)).rejects.toMatchObject({ code: "USAGE" });
+    // Reads do not write; only the metadata fixture above changed the database.
+    expect((totalChanges(database) as { count: number }).count).toBe((before as { count: number }).count + 1);
+  } finally {
+    database.close();
+  }
+});
+
+test("#329 review dismiss hides exactly one captured card identity per kind without lifecycle changes", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = repository("dismiss", "acme", "dismiss");
+    repositories.upsertRepository(configured);
+    const lifecycle = { list: async () => [configured] } as unknown as RepositoryCliApi;
+    const controls = createDashboardControls(
+      repositories,
+      lifecycle,
+      {} as Parameters<typeof createDashboardControls>[2],
+    );
+    const reader = createControlReviewReader(database);
+    const service = createControlService(controls, lifecycle, reader);
+    const dismiss = (input: Readonly<Record<string, unknown>>) => service.execute("review.dismiss", input);
+
+    // Stopped: an operator stop of a running review.
+    const stoppedJob = enqueue(repositories, configured.id, 12);
+    markLocalReady(repositories);
+    const claim = repositories.claimNextReviewJob();
+    if (claim?.id !== stoppedJob.id) throw new Error("Expected claim for stopped card fixture");
+    expect(repositories.cancelDashboardJob(stoppedJob.id, "cancelled_by_dashboard").outcome).toBe("cancelled");
+    // Completed: a verified review of the current head.
+    const completedHead = "1".repeat(40);
+    const completedAt = new Date().toISOString();
+    repositories.recordCompletedReviewSnapshot({
+      repositoryId: configured.id,
+      pullRequestNumber: 11,
+      headSha: completedHead,
+      status: "RESOLVED",
+      reviewState: "CHANGES_REQUESTED",
+      submittedAt: completedAt,
+    });
+    // Merged without a fix.
+    const mergedHead = "3".repeat(40);
+    repositories.recordCompletedReviewSnapshot({
+      repositoryId: configured.id,
+      pullRequestNumber: 13,
+      headSha: mergedHead,
+      status: "MERGED",
+      reviewState: "CHANGES_REQUESTED",
+      submittedAt: "2026-08-20T00:00:00.000Z",
+    });
+
+    type Card = Readonly<Record<string, unknown>> & { readonly kind: string; readonly pullRequestNumber: number };
+    const card = async (pullRequestNumber: number) =>
+      ((await service.execute("status", {})) as { cards: Card[] }).cards.find(
+        (item) => item.repositoryId === configured.id && item.pullRequestNumber === pullRequestNumber,
+      );
+    // Identities are captured from status, exactly as the dashboard card carries them.
+    const completedCard = await card(11);
+    const stoppedCard = await card(12);
+    expect(completedCard).toMatchObject({ kind: "COMPLETED", headSha: completedHead, submittedAt: completedAt });
+    expect(stoppedCard).toMatchObject({ kind: "INACTIVE", jobId: stoppedJob.id });
+    const mergedAt = "2026-08-20T00:00:00.000Z";
+    expect(await card(13)).toMatchObject({ kind: "COMPLETED", headSha: mergedHead, submittedAt: mergedAt });
+    if (typeof completedCard?.dismissalEpoch !== "string" || typeof stoppedCard?.stopToken !== "string")
+      throw new Error("Expected status to expose dismissal identities");
+    const completed = {
+      repositoryId: configured.id,
+      pullRequestNumber: 11,
+      headSha: completedHead,
+      submittedAt: completedAt,
+      dismissalEpoch: completedCard.dismissalEpoch,
+    };
+    const stopped = { jobId: stoppedJob.id, stopToken: stoppedCard.stopToken };
+    const merged = { repositoryId: configured.id, pullRequestNumber: 13, headSha: mergedHead, submittedAt: mergedAt };
+    const lifecycleRows = () => ({
+      jobs: database.sqlite.query("SELECT * FROM review_jobs ORDER BY id").all(),
+      runs: database.sqlite.query("SELECT * FROM review_runs ORDER BY id").all(),
+      requests: database.sqlite.query("SELECT * FROM review_requests ORDER BY rowid").all(),
+    });
+    const history = lifecycleRows();
+
+    // Strict per-kind validation; nothing is resolved behind the operator's back.
+    const before = totalChanges(database);
+    for (const input of [
+      {},
+      { kind: "stopped" },
+      { target: stopped },
+      { kind: "queued", target: stopped },
+      { kind: "STOPPED", target: stopped },
+      { kind: "stopped", target: stopped, confirm: true },
+      { kind: "stopped", target: [stopped] },
+      { kind: "stopped", target: JSON.stringify(stopped) },
+      { kind: "stopped", target: { ...stopped, repositoryId: configured.id } },
+      { kind: "stopped", target: { jobId: stoppedJob.id } },
+      { kind: "stopped", target: completed },
+      { kind: "completed", target: merged },
+      { kind: "merged", target: completed },
+      { kind: "completed", target: { ...completed, pullRequestNumber: "11" } },
+      { kind: "completed", target: { ...completed, pullRequestNumber: 0 } },
+      { kind: "completed", target: { ...completed, dismissalEpoch: "" } },
+      { kind: "merged", target: { ...merged, headSha: "not-a-sha" } },
+      { kind: "merged", target: { repositoryId: configured.id, pullRequestNumber: 13 } },
+      { kind: "merged", target: { repositoryId: configured.id, pullRequestNumber: 13, headSha: mergedHead } },
+      { kind: "merged", target: { ...merged, submittedAt: "" } },
+      { kind: "merged", target: { ...merged, submittedAt: 20260820 } },
+      { kind: "merged", target: { ...merged, submittedAt: ` ${mergedAt}` } },
+    ])
+      await expect(dismiss(input)).rejects.toMatchObject({ code: "USAGE" });
+    expect(totalChanges(database)).toEqual(before);
+
+    // An adapter that is not wired is unavailable, not silently handled.
+    const { dismissCompleted: _completed, dismissStopped: _stopped, ...partial } = controls;
+    const limited = createControlService(partial as DashboardControl, lifecycle, reader);
+    for (const input of [
+      { kind: "completed", target: completed },
+      { kind: "stopped", target: stopped },
+    ])
+      await expect(limited.execute("review.dismiss", input)).rejects.toMatchObject({ code: "UNAVAILABLE" });
+
+    // Stopped: a stale stop token conflicts; the exact one hides only the card.
+    await expect(dismiss({ kind: "stopped", target: { ...stopped, stopToken: "stale-stop" } })).rejects.toMatchObject({
+      code: "CONFLICT",
+    });
+    await expect(dismiss({ kind: "stopped", target: { ...stopped, jobId: "missing-job" } })).rejects.toMatchObject({
+      code: "NOT_FOUND",
+    });
+    expect(await dismiss({ kind: "stopped", target: stopped })).toEqual({
+      status: "dismissed",
+      kind: "stopped",
+      target: stopped,
+    });
+    // A repeat submission is already handled: the same outcome, no second record.
+    expect(await dismiss({ kind: "stopped", target: stopped })).toEqual({
+      status: "dismissed",
+      kind: "stopped",
+      target: stopped,
+    });
+    expect(
+      database.sqlite
+        .query("SELECT COUNT(*) AS count FROM audit_log WHERE event_type = 'dashboard.stopped_card_dismissed'")
+        .get(),
+    ).toEqual({ count: 1 });
+    expect(await card(12)).toBeUndefined();
+    expect(reader.get(stoppedJob.id)).toMatchObject({ state: "CANCELLED" });
+
+    // Completed: stale submission time or request epoch conflicts; a missing repository is not found.
+    await expect(
+      dismiss({ kind: "completed", target: { ...completed, submittedAt: "2000-01-01T00:00:00.000Z" } }),
+    ).rejects.toMatchObject({ code: "CONFLICT" });
+    await expect(
+      dismiss({ kind: "completed", target: { ...completed, dismissalEpoch: "2000-01-01T00:00:00.000Z" } }),
+    ).rejects.toMatchObject({ code: "CONFLICT" });
+    await expect(
+      dismiss({ kind: "completed", target: { ...completed, repositoryId: "missing" } }),
+    ).rejects.toMatchObject({ code: "NOT_FOUND" });
+    expect(await dismiss({ kind: "completed", target: completed })).toEqual({
+      status: "dismissed",
+      kind: "completed",
+      target: completed,
+    });
+    expect(await dismiss({ kind: "completed", target: completed })).toEqual({
+      status: "dismissed",
+      kind: "completed",
+      target: completed,
+    });
+    expect(await card(11)).toBeUndefined();
+
+    expect(lifecycleRows()).toEqual(history);
+
+    // #298: a later merge without a fix of the hidden head is merged evidence, not the completed card.
+    repositories.recordCompletedReviewSnapshot({
+      repositoryId: configured.id,
+      pullRequestNumber: 11,
+      headSha: completedHead,
+      status: "MERGED",
+      reviewState: "CHANGES_REQUESTED",
+      submittedAt: completedAt,
+    });
+    const observed = lifecycleRows();
+    await expect(dismiss({ kind: "completed", target: completed })).rejects.toMatchObject({ code: "CONFLICT" });
+    const mergedLater = {
+      repositoryId: configured.id,
+      pullRequestNumber: 11,
+      headSha: completedHead,
+      submittedAt: completedAt,
+    };
+    expect(await dismiss({ kind: "merged", target: mergedLater })).toEqual({
+      status: "dismissed",
+      kind: "merged",
+      target: mergedLater,
+    });
+
+    // Merged: another head or a stale submission time conflicts; an unknown pull request is not found.
+    await expect(dismiss({ kind: "merged", target: { ...merged, headSha: "4".repeat(40) } })).rejects.toMatchObject({
+      code: "CONFLICT",
+    });
+    await expect(
+      dismiss({ kind: "merged", target: { ...merged, submittedAt: "2000-01-01T00:00:00.000Z" } }),
+    ).rejects.toMatchObject({ code: "CONFLICT" });
+    expect(await card(13)).toMatchObject({ kind: "COMPLETED", headSha: mergedHead, submittedAt: mergedAt });
+    await expect(dismiss({ kind: "merged", target: { ...merged, pullRequestNumber: 99 } })).rejects.toMatchObject({
+      code: "NOT_FOUND",
+    });
+    expect(await dismiss({ kind: "merged", target: merged })).toEqual({
+      status: "dismissed",
+      kind: "merged",
+      target: merged,
+    });
+    expect(await dismiss({ kind: "merged", target: merged })).toEqual({
+      status: "dismissed",
+      kind: "merged",
+      target: merged,
+    });
+    expect(
+      database.sqlite
+        .query(
+          "SELECT COUNT(*) AS count FROM audit_log WHERE event_type = 'dashboard.merged_review_dismissed' AND subject = ?",
+        )
+        .get(`13:${mergedHead}`),
+    ).toEqual({ count: 1 });
+    expect(await card(13)).toBeUndefined();
+
+    // Hiding cards never cancels, retries, deletes or rewrites review history.
+    expect(lifecycleRows()).toEqual(observed);
+  } finally {
+    database.close();
+  }
+});
+
+test("#057reg merged dismissal binds the card's submittedAt so a same-head stale replay conflicts", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = repository("merged-replay", "acme", "merged-replay");
+    repositories.upsertRepository(configured);
+    const lifecycle = { list: async () => [configured] } as unknown as RepositoryCliApi;
+    const controls = createDashboardControls(
+      repositories,
+      lifecycle,
+      {} as Parameters<typeof createDashboardControls>[2],
+    );
+    const service = createControlService(controls, lifecycle, createControlReviewReader(database));
+    const dismiss = (input: Readonly<Record<string, unknown>>) => service.execute("review.dismiss", input);
+    const head = "3".repeat(40);
+    const merge = (submittedAt: string) =>
+      repositories.recordCompletedReviewSnapshot({
+        repositoryId: configured.id,
+        pullRequestNumber: 13,
+        headSha: head,
+        status: "MERGED",
+        reviewState: "CHANGES_REQUESTED",
+        submittedAt,
+      });
+    type Card = Readonly<Record<string, unknown>> & { readonly pullRequestNumber: number };
+    const card = async () =>
+      ((await service.execute("status", {})) as { cards: Card[] }).cards.find(
+        (item) => item.repositoryId === configured.id && item.pullRequestNumber === 13,
+      );
+    const dismissals = () =>
+      database.sqlite
+        .query("SELECT head_sha, submitted_at FROM merged_review_dismissals WHERE repository_id = ?")
+        .all(configured.id);
+    const audits = () =>
+      database.sqlite
+        .query("SELECT COUNT(*) AS count FROM audit_log WHERE event_type = 'dashboard.merged_review_dismissed'")
+        .get();
+
+    // The first merged review of this head; its card names its generation.
+    const firstAt = "2026-08-20T00:00:00.000Z";
+    merge(firstAt);
+    expect(await card()).toMatchObject({ mergedWithoutFix: true, headSha: head, submittedAt: firstAt });
+    const saved = { repositoryId: configured.id, pullRequestNumber: 13, headSha: head, submittedAt: firstAt };
+    expect(await dismiss({ kind: "merged", target: saved })).toEqual({
+      status: "dismissed",
+      kind: "merged",
+      target: saved,
+    });
+    // An identical retransmission is idempotent.
+    expect(await dismiss({ kind: "merged", target: saved })).toEqual({
+      status: "dismissed",
+      kind: "merged",
+      target: saved,
+    });
+    expect(await card()).toBeUndefined();
+    expect(audits()).toEqual({ count: 1 });
+
+    // A newer merged review of the same head is a new card.
+    const secondAt = "2026-08-21T00:00:00.000Z";
+    merge(secondAt);
+    expect(await card()).toMatchObject({ mergedWithoutFix: true, headSha: head, submittedAt: secondAt });
+    const recorded = dismissals();
+    const before = totalChanges(database);
+
+    // Replaying the saved first-generation target must not hide the new card.
+    await expect(dismiss({ kind: "merged", target: saved })).rejects.toMatchObject({ code: "CONFLICT" });
+    // A target without any generation (the pre-fix field set) is refused before storage.
+    const { submittedAt: _generation, ...legacy } = saved;
+    await expect(dismiss({ kind: "merged", target: legacy })).rejects.toMatchObject({ code: "USAGE" });
+    expect(totalChanges(database)).toEqual(before);
+    expect(dismissals()).toEqual(recorded);
+    expect(audits()).toEqual({ count: 1 });
+    expect(await card()).toMatchObject({ submittedAt: secondAt });
+
+    // The identity status reports now hides it, once.
+    const current = { ...saved, submittedAt: secondAt };
+    expect(await dismiss({ kind: "merged", target: current })).toEqual({
+      status: "dismissed",
+      kind: "merged",
+      target: current,
+    });
+    expect(await dismiss({ kind: "merged", target: current })).toEqual({
+      status: "dismissed",
+      kind: "merged",
+      target: current,
+    });
+    expect(await card()).toBeUndefined();
+    expect(dismissals()).toEqual([{ head_sha: head, submitted_at: secondAt }]);
+    expect(audits()).toEqual({ count: 2 });
+    // After the newer dismissal, the older target is still stale, not an alias of the current one.
+    await expect(dismiss({ kind: "merged", target: saved })).rejects.toMatchObject({ code: "CONFLICT" });
+  } finally {
+    database.close();
+  }
+});
+
+test("#057reg review attempts does not offer Stop for a publication-fenced live attempt", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const open = requestPublication(repositories, database, 110, false);
+    const fenced = requestPublication(repositories, database, 111, true);
+    const lifecycle = { list: async () => [] } as unknown as RepositoryCliApi;
+    const controls = createDashboardControls(
+      repositories,
+      lifecycle,
+      {} as Parameters<typeof createDashboardControls>[2],
+    );
+    const service = createControlService(controls, lifecycle, createControlReviewReader(database));
+    const attempt = async (jobId: string) =>
+      ((await service.execute("review.attempts", { jobId })) as DashboardReviewExecution[]).map(
+        ({ jobId: id, attempt: attemptNumber, state, cancellable, summary }) => ({
+          id,
+          attempt: attemptNumber,
+          state,
+          cancellable,
+          summary,
+        }),
+      );
+    const stale = "Running attempt no longer owns a live claim.";
+
+    // An unfenced live claim is Stop-able on every surface.
+    expect(await attempt(open.id)).toEqual([
+      { id: open.id, attempt: 1, state: "RUNNING", cancellable: true, summary: "Review is running." },
+    ]);
+    expect(await service.execute("review.show", { jobId: open.id })).toMatchObject({
+      cancellable: true,
+      cancellation: { kind: "execution", attempt: 1 },
+    });
+
+    // A fenced live claim: review show refuses Stop, and so does Stop itself.
+    expect(await service.execute("review.show", { jobId: fenced.id })).toMatchObject({
+      state: "RUNNING",
+      cancellable: false,
+      cancellation: null,
+    });
+    await expect(service.execute("review.cancel", { jobId: fenced.id, attempt: 1 })).rejects.toMatchObject({
+      code: "CONFLICT",
+    });
+    expect(database.sqlite.query("SELECT state, claim_token FROM review_jobs WHERE id = ?").get(fenced.id)).toEqual({
+      state: "RUNNING",
+      claim_token: fenced.claimToken,
+    });
+    // The attempt history agrees with show and Stop, without calling the still-live claim stale.
+    const [row] = await attempt(fenced.id);
+    expect(row).toMatchObject({ id: fenced.id, attempt: 1, state: "RUNNING", cancellable: false });
+    expect(row?.summary).not.toBe(stale);
+    const feed = repositories.dashboardReviewExecutions().find((execution) => execution.jobId === fenced.id);
+    expect(feed).toMatchObject({ attempt: 1, state: "RUNNING", cancellable: false });
+    expect(feed?.summary).not.toBe(stale);
   } finally {
     database.close();
   }

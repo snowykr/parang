@@ -4,9 +4,11 @@ import type { RepositoryConfig } from "../src/config/types.js";
 import {
   ControlError,
   type ControlOperation,
+  type ControlReviewAttemptFilter,
   type ControlReviewFilter,
   type ControlReviewJob,
   type ControlReviewReader,
+  reviewAttemptsDefaultLimit,
 } from "../src/control/protocol.js";
 import { createControlService } from "../src/control/service.js";
 import type { GhGateway } from "../src/github-user/gh-gateway.js";
@@ -133,6 +135,7 @@ function fixture(
       const value = dashboard.jobs.find((candidate) => candidate.id === jobId);
       return value === undefined ? undefined : reviewJobView(value, dashboard.cards);
     },
+    attempts: () => [],
   };
   return { service: createControlService(controls, lifecycle, reviews), controls, lifecycle, reviews };
 }
@@ -401,6 +404,9 @@ test("manual review response excludes durable jobs whose output host differs fro
         return [wrongHost];
       },
       get: () => undefined,
+      attempts: () => {
+        throw new Error("Unexpected review attempt read");
+      },
     },
   });
   expect(await service.execute("review.request", { url: pullRequestUrl })).toEqual({
@@ -436,6 +442,9 @@ test("review list forwards only public repository, state, and pagination filters
       return rows;
     },
     get: () => undefined,
+    attempts: () => {
+      throw new Error("Unexpected review attempt read");
+    },
   };
   const { service } = fixture({ reviews });
   expect(
@@ -464,6 +473,75 @@ test("review list forwards only public repository, state, and pagination filters
     await expectControlError("review.list", invalid, "USAGE", service);
 });
 
+test("#057reg review attempts refuses explicit null paging while omitted paging still defaults", async () => {
+  const filters: ControlReviewAttemptFilter[] = [];
+  const { service } = fixture({
+    reviews: {
+      repository: () => null,
+      observedHead: () => null,
+      list: () => {
+        throw new Error("Unexpected review list read");
+      },
+      get: () => undefined,
+      attempts: (filter) => {
+        filters.push(filter);
+        return [];
+      },
+    },
+  });
+  // Omission is the only way to ask for the default page.
+  expect(await service.execute("review.attempts", {})).toEqual([]);
+  expect(await service.execute("review.attempts", { jobId: "job-7", limit: 25, offset: 50 })).toEqual([]);
+  expect(filters).toEqual([
+    { limit: reviewAttemptsDefaultLimit, offset: 0 },
+    { jobId: "job-7", limit: 25, offset: 50 },
+  ]);
+  // An explicit null is a malformed value, not an omitted one.
+  for (const invalid of [
+    { limit: null },
+    { offset: null },
+    { limit: null, offset: null },
+    { jobId: "job-7", limit: null },
+    { jobId: "job-7", limit: 25, offset: null },
+  ])
+    await expectControlError("review.attempts", invalid, "USAGE", service);
+  expect(filters).toHaveLength(2);
+});
+
+test("#057reg merged review dismissal requires and forwards the card's submittedAt", async () => {
+  const calls: unknown[][] = [];
+  const { service } = fixture({
+    controls: {
+      dismissMerged: (...args: unknown[]) => {
+        calls.push(args);
+        return "dismissed" as const;
+      },
+    },
+  });
+  const head = "a".repeat(40);
+  const submittedAt = "2026-08-21T00:00:00.000Z";
+  const current = { repositoryId: repository.id, pullRequestNumber: 7, headSha: head, submittedAt };
+  expect(await service.execute("review.dismiss", { kind: "merged", target: current })).toEqual({
+    status: "dismissed",
+    kind: "merged",
+    target: current,
+  });
+  expect(calls).toEqual([[repository.id, 7, head, submittedAt]]);
+  // A target saved before the card carried its generation (no submittedAt) is refused, not resolved
+  // against whatever merged snapshot is newest now.
+  const { submittedAt: _omitted, ...legacy } = current;
+  for (const target of [
+    legacy,
+    { ...current, submittedAt: "" },
+    { ...current, submittedAt: " 2026-08-21T00:00:00.000Z" },
+    { ...current, submittedAt: 1_755_734_400_000 },
+    { ...current, submittedAt: null },
+    { ...current, dismissalEpoch: submittedAt },
+  ])
+    await expectControlError("review.dismiss", { kind: "merged", target }, "USAGE", service);
+  expect(calls).toHaveLength(1);
+});
+
 test("review list accepts public BLOCKED while rejecting card-only and malformed states", async () => {
   const filters: ControlReviewFilter[] = [];
   const { service } = fixture({
@@ -474,6 +552,9 @@ test("review list accepts public BLOCKED while rejecting card-only and malformed
       list: (filter) => {
         filters.push(filter);
         return [];
+      },
+      attempts: () => {
+        throw new Error("Unexpected review attempt read");
       },
     },
   });
@@ -583,6 +664,9 @@ test("review priority changes a queued job by id or pull-request URL and maps re
     get: (jobId) => {
       const value = jobs.find((candidate) => candidate.id === jobId);
       return value === undefined ? undefined : reviewJobView(value, []);
+    },
+    attempts: () => {
+      throw new Error("Unexpected review attempt read");
     },
   };
   const { service } = fixture({

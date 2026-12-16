@@ -196,7 +196,14 @@ interface EnvironmentRow {
   revision: number;
   connection_json: string | null;
   pinned_host_key_json: string | null;
+  created_at: string;
 }
+/** Bounded window for a transition that needs fresh SSH verification. It starts at
+ * the actual transition (new setup, connection/key change or re-enable without
+ * current authority) and is never extended by a later scheduling-only save. */
+const SSH_VERIFICATION_WINDOW_MS = 120_000;
+const SSH_VERIFICATION_DIAGNOSTIC = "Verifying the executor for the saved configuration";
+export const SSH_DISABLED_IDLE_DIAGNOSTIC = "Not monitored while disabled and idle";
 const controlCharacters = /[\u0000-\u001f\u007f]/;
 function text(value: unknown, name: string, maximum = 4096): asserts value is string {
   if (typeof value !== "string" || value.length === 0 || value.length > maximum || controlCharacters.test(value))
@@ -265,6 +272,15 @@ function connection(value: SSHConnection): SSHConnection {
     ...(value.cacheRoot === undefined ? {} : { cacheRoot: value.cacheRoot }),
   };
 }
+/** A final saved connection must be launchable: Linux landings reject a distribution
+ * override and Windows landings reject native, so native plus a distribution never runs.
+ * Checked on the merged result at write time only, so persisted rows stay readable. */
+function assertRunnableConnection(value: SSHConnection): void {
+  if (value.executionMode === "native" && value.wslDistribution !== undefined)
+    throw new ComputeEnvironmentValidationError(
+      "Native execution cannot use a WSL distribution; clear the distribution",
+    );
+}
 function validatePatch(patch: ComputeEnvironmentPatch): void {
   if (
     patch === null ||
@@ -326,6 +342,75 @@ export class ComputeEnvironmentStore {
     const row = this.row(id);
     if (row === null || row.revision !== revision) throw new ComputeEnvironmentRevisionConflictError();
     return row;
+  }
+  /** Rebind still-valid evidence of the same executor to the next settings
+   * revision. Heartbeat, expiry, incarnation and identity are never touched, so a
+   * save cannot extend freshness; late reports for the old revision stay refused. */
+  private carryObservation(id: string, from: number, accept: "any" | "verified" | "verifying"): boolean {
+    const observed = this.database.sqlite
+      .query<
+        {
+          heartbeat_at: string;
+          expires_at: string;
+          status: string;
+          ready: number;
+          compatible: number;
+          reconciled: number;
+        },
+        [string, number]
+      >(
+        "SELECT heartbeat_at,expires_at,status,ready,compatible,reconciled FROM compute_environment_observations WHERE environment_id=? AND configuration_revision=?",
+      )
+      .get(id, from);
+    const at = Date.now();
+    if (
+      observed === null ||
+      !(Date.parse(observed.heartbeat_at) <= at && Date.parse(observed.expires_at) > at) ||
+      (accept === "verified" &&
+        !(
+          observed.status === "ready" &&
+          observed.ready === 1 &&
+          observed.compatible === 1 &&
+          observed.reconciled === 1
+        )) ||
+      (accept === "verifying" && !(observed.status === "reconciling" && observed.ready === 0))
+    )
+      return false;
+    return (
+      this.database.sqlite
+        .query(
+          "UPDATE compute_environment_observations SET configuration_revision=? WHERE environment_id=? AND configuration_revision=?",
+        )
+        .run(from + 1, id, from).changes === 1
+    );
+  }
+  /** Zero-slot Reconciling until the coordinator verifies the current revision.
+   * Keeps the last actual heartbeat, agent identity and incarnation (supervised
+   * attempts stay bound to them) and never claims contact. */
+  private markVerifying(id: string, revision: number): void {
+    const at = new Date();
+    const timestamp = at.toISOString();
+    this.database.sqlite
+      .query(`INSERT INTO compute_environment_observations
+      (environment_id,configuration_revision,agent_incarnation,status,ready,compatible,reconciled,heartbeat_at,expires_at,diagnostic,coordinator_block)
+      SELECT id,?,'unverified','reconciling',0,0,0,CASE WHEN julianday(created_at)<=julianday(?) THEN created_at ELSE ? END,?,?,0
+      FROM compute_environments WHERE id=? AND kind='ssh' AND revision=? AND removed_at IS NULL
+      ON CONFLICT(environment_id) DO UPDATE SET configuration_revision=excluded.configuration_revision,
+      status='reconciling',ready=0,reconciled=0,diagnostic=excluded.diagnostic,coordinator_block=0,
+      effective_execution_mode=NULL,effective_wsl_distribution=NULL,expires_at=excluded.expires_at,
+      heartbeat_at=CASE WHEN julianday(compute_environment_observations.heartbeat_at)<=julianday(?)
+        THEN compute_environment_observations.heartbeat_at ELSE ? END`)
+      .run(
+        revision,
+        timestamp,
+        timestamp,
+        new Date(at.getTime() + SSH_VERIFICATION_WINDOW_MS).toISOString(),
+        SSH_VERIFICATION_DIAGNOSTIC,
+        id,
+        revision,
+        timestamp,
+        timestamp,
+      );
   }
   private hasLegacyClaims(): boolean {
     return (
@@ -427,6 +512,17 @@ export class ComputeEnvironmentStore {
       observed.reconciled === 1 &&
       (row.kind === "local" || row.pinned_host_key_json !== null);
     const online = row.enabled === 1 && verified ? row.lane_limit : 0;
+    const created = Date.parse(row.created_at);
+    // A new SSH worker has never been verified; that is pending setup, not an outage.
+    const awaitingFirstVerification =
+      row.kind === "ssh" &&
+      row.enabled === 1 &&
+      observed === null &&
+      created <= Date.parse(at) &&
+      created + SSH_VERIFICATION_WINDOW_MS > Date.parse(at);
+    // The coordinator deliberately stops watching an idle disabled worker, so
+    // missing evidence there is not an executor heartbeat failure.
+    const unmonitored = row.kind === "ssh" && row.enabled === 0 && !fresh && counts.occupied === 0 && counts.held === 0;
     return {
       ...(probe?.state ? { probe: { ...probe, state: probe.state } } : {}),
       id: row.id,
@@ -447,15 +543,25 @@ export class ComputeEnvironmentStore {
       reserved: counts.reserved,
       unresolved: counts.unresolved,
       hasHeldWorktrees: counts.held === 1,
-      status: materialConfigurationOccupied ? "reconciling" : fresh ? observed.status : "offline",
+      status: materialConfigurationOccupied
+        ? "reconciling"
+        : fresh
+          ? observed.status
+          : awaitingFirstVerification
+            ? "reconciling"
+            : "offline",
       lastContact: (row.kind === "local" ? observed?.heartbeat_at : observed?.peer_contact_at) ?? null,
       diagnostic: materialConfigurationOccupied
         ? "Draining executions from the previous configuration"
         : fresh
           ? observed.diagnostic
-          : observed === null
-            ? "No executor heartbeat"
-            : "Executor heartbeat expired or configuration changed",
+          : unmonitored
+            ? SSH_DISABLED_IDLE_DIAGNOSTIC
+            : awaitingFirstVerification
+              ? SSH_VERIFICATION_DIAGNOSTIC
+              : observed === null
+                ? "No executor heartbeat"
+                : "Executor heartbeat expired or configuration changed",
       effectiveExecutionMode: verified ? observed.effective_execution_mode : null,
       effectiveWslDistribution:
         verified && observed.effective_execution_mode === "wsl" ? observed.effective_wsl_distribution : null,
@@ -490,6 +596,7 @@ export class ComputeEnvironmentStore {
     validatePatch(input);
     text(input.label, "label", 200);
     const endpoint = connection(input.connection);
+    assertRunnableConnection(endpoint);
     const id = randomUUID();
     const at = new Date().toISOString();
     this.database.sqlite
@@ -514,8 +621,12 @@ export class ComputeEnvironmentStore {
       const old = this.requireRevision(id, expectedRevision);
       if (old.kind === "local" && patch.connection !== undefined)
         throw new ComputeEnvironmentValidationError("Local does not have an SSH connection");
-      const nextConnection =
-        patch.connection === undefined ? old.connection_json : JSON.stringify(connection(patch.connection));
+      let nextConnection = old.connection_json;
+      if (patch.connection !== undefined) {
+        const next = connection(patch.connection);
+        assertRunnableConnection(next);
+        nextConnection = JSON.stringify(next);
+      }
       const endpointChanged =
         computeEnvironmentConfigurationIdentity({
           connection: old.connection_json === null ? null : (JSON.parse(old.connection_json) as SSHConnection),
@@ -533,7 +644,8 @@ export class ComputeEnvironmentStore {
           )
           .run(id);
       // Reservations retain the exact old connection/key snapshot for recovery.
-      // A new revision cannot receive work until separately reconciled and ready.
+      // The revision is settings concurrency only: still-valid evidence of an
+      // unchanged executor carries over below; anything else must be reverified.
       this.database.sqlite
         .query(
           "UPDATE compute_environments SET label=?,enabled=?,lane_limit=?,priority=?,connection_json=?,pinned_host_key_json=?,revision=revision+1,updated_at=? WHERE id=?",
@@ -548,11 +660,26 @@ export class ComputeEnvironmentStore {
           new Date().toISOString(),
           id,
         );
-      if (!endpointChanged && old.kind === "ssh") {
-        this.database.sqlite
-          .query(`UPDATE compute_environment_observations SET configuration_revision=?
+      const enabled = patch.enabled === undefined ? old.enabled === 1 : patch.enabled;
+      if (old.kind === "local") {
+        // The Local executor is unchanged by any settings edit.
+        this.carryObservation(id, old.revision, "any");
+      } else if (endpointChanged) {
+        if (enabled) this.markVerifying(id, old.revision + 1);
+      } else {
+        const carriedBlock =
+          this.database.sqlite
+            .query(`UPDATE compute_environment_observations SET configuration_revision=?
           WHERE environment_id=? AND configuration_revision=? AND coordinator_block=1 AND status='blocked'`)
-          .run(old.revision + 1, id, old.revision);
+            .run(old.revision + 1, id, old.revision).changes === 1;
+        const pinned = old.pinned_host_key_json !== null;
+        if (!carriedBlock) {
+          if (old.enabled === 0 && enabled) {
+            // Re-enabling keeps only current authenticated authority; otherwise verify first.
+            if (!(pinned && this.carryObservation(id, old.revision, "verified")))
+              this.markVerifying(id, old.revision + 1);
+          } else this.carryObservation(id, old.revision, pinned ? "any" : "verifying");
+        }
       }
       return this.get(id)!;
     });
@@ -651,9 +778,12 @@ export class ComputeEnvironmentStore {
             "UPDATE compute_environment_observations SET peer_contact_at=NULL,peer_target=NULL WHERE environment_id=?",
           )
           .run(id);
+      const row = this.row(id)!;
       this.database.sqlite
         .query("UPDATE compute_environments SET pinned_host_key_json=?,revision=revision+1,updated_at=? WHERE id=?")
         .run(JSON.stringify(candidate), new Date().toISOString(), id);
+      if (!keyChanged) this.carryObservation(id, row.revision, "any");
+      else if (row.enabled === 1) this.markVerifying(id, row.revision + 1);
       return this.get(id)!;
     });
   }
@@ -781,6 +911,45 @@ export class ComputeEnvironmentStore {
         observation.heartbeatAt,
         observation.peerTarget,
       );
+    });
+  }
+  /** Publish an attachment's loss (never readiness) as one atomic write. A scheduling-only
+   * save may have carried this executor's evidence to a newer revision after the reporter
+   * read its revision; the loss then lands on that revision instead of being refused as
+   * stale. Only the same transport identity whose current evidence is owned by the
+   * reporting incarnation may be withdrawn; anything else keeps the exact revision check. */
+  withdrawObservation(
+    id: string,
+    configuration: ComputeEnvironmentConfiguration,
+    observation: ComputeEnvironmentObservation,
+  ): boolean {
+    if (observation.status === "ready" || observation.ready)
+      throw new ComputeEnvironmentValidationError("Withdrawal cannot publish readiness");
+    return this.database.transaction(() => {
+      if (this.recordObservation(id, observation)) return true;
+      const row = this.row(id);
+      if (
+        row === null ||
+        row.kind !== "ssh" ||
+        row.revision <= observation.configurationRevision ||
+        observation.agentIncarnation === "unverified"
+      )
+        return false;
+      const current = {
+        connection: row.connection_json === null ? null : (JSON.parse(row.connection_json) as SSHConnection),
+        pinnedHostKey:
+          row.pinned_host_key_json === null ? null : (JSON.parse(row.pinned_host_key_json) as PinnedHostKey),
+      };
+      if (computeEnvironmentConfigurationIdentity(current) !== computeEnvironmentConfigurationIdentity(configuration))
+        return false;
+      const owned = this.database.sqlite
+        .query<{ owned: number }, [string, number, string]>(
+          `SELECT EXISTS (SELECT 1 FROM compute_environment_observations
+          WHERE environment_id=? AND configuration_revision=? AND agent_incarnation=? AND coordinator_block=0) AS owned`,
+        )
+        .get(id, row.revision, observation.agentIncarnation)!.owned;
+      if (owned !== 1) return false;
+      return this.recordObservation(id, { ...observation, configurationRevision: row.revision });
     });
   }
   recordObservation(id: string, observation: ComputeEnvironmentObservation): boolean {

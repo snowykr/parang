@@ -57,6 +57,7 @@ import type {
   DashboardQueuedCard,
   DashboardReviewActivity,
   DashboardReviewExecution,
+  DashboardReviewExecutionFilter,
   DashboardStatus,
   DismissCompletedCardOutcome,
   DismissMergedReviewOutcome,
@@ -479,7 +480,8 @@ type DashboardReviewExecutionRow = {
   outcome_code: string | null;
   error: string | null;
   detail_json: string | null;
-  cancellable: number;
+  live_claim: number;
+  publication_fenced: number;
 };
 /**
  * Deferrals that wait out a GitHub rate limit: the limit itself, and the identity
@@ -982,7 +984,14 @@ function dashboardExecutionDiagnosis(row: DashboardReviewExecutionRow): { outcom
   if (row.state === "BLOCKED")
     return { outcomeCode: "checkout_policy_blocked", summary: CHECKOUT_POLICY_BLOCK_SUMMARY };
   if (row.state === "RUNNING")
-    return { summary: row.cancellable === 1 ? "Review is running." : "Running attempt no longer owns a live claim." };
+    return {
+      summary:
+        row.live_claim !== 1
+          ? "Running attempt no longer owns a live claim."
+          : row.publication_fenced === 1
+            ? "Review is publishing its result and can no longer be stopped."
+            : "Review is running.",
+    };
   if (row.state === "COMPLETED") {
     return {
       ...(row.outcome_kind === "review_submitted" && row.outcome_code === "gjc_formal_review_submitted"
@@ -1101,7 +1110,11 @@ const DASHBOARD_EXECUTION_SELECT = `SELECT runs.job_id, jobs.repository_id, runs
   CASE WHEN runs.state = 'RUNNING' AND jobs.state = 'RUNNING'
     AND runs.id = jobs.claim_token AND runs.evidence_epoch = jobs.evidence_epoch
     AND runs.request_epoch IS jobs.request_epoch AND runs.ci_fingerprint IS jobs.ci_fingerprint
-    AND jobs.lease_expires_at > ? THEN 1 ELSE 0 END AS cancellable`;
+    AND jobs.lease_expires_at > ? THEN 1 ELSE 0 END AS live_claim,
+  -- The same publication fence that makes Stop refuse the job: a live claim past it is not Stop-able.
+  EXISTS (SELECT 1 FROM action_reservations AS actions
+    WHERE actions.owner_job_id = jobs.id AND actions.owner_job_epoch IS jobs.evidence_epoch
+      AND actions.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED','ABSENT')) AS publication_fenced`;
 const DASHBOARD_EXECUTION_JOINS = `JOIN review_jobs AS jobs ON jobs.id = runs.job_id
   JOIN repositories ON repositories.id = jobs.repository_id
   LEFT JOIN pull_request_metadata AS pr_metadata ON pr_metadata.repository_id = jobs.repository_id
@@ -1135,13 +1148,49 @@ function dashboardExecution(row: DashboardReviewExecutionRow): DashboardReviewEx
     state: row.state,
     startedAt: row.started_at,
     ...(row.finished_at === null ? {} : { finishedAt: row.finished_at }),
-    cancellable: row.cancellable === 1,
+    cancellable: row.live_claim === 1 && row.publication_fenced === 0,
     ...(row.first_failure_stage === null || row.first_failure_reason === null
       ? {}
       : { firstFailure: { stage: row.first_failure_stage, reason: row.first_failure_reason } }),
     ...dashboardExecutionDiagnosis(row),
     ...(result === undefined ? {} : { result, summary: "Review submitted to GitHub." }),
   };
+}
+
+/**
+ * Every durable attempt through the shared per-attempt projection, without the
+ * dashboard feed's cap. Repository and job predicates apply before the page;
+ * order is the paged Reviews order: normalized start newest first, then job ID
+ * and attempt ascending. An unparseable start sorts last. Never writes.
+ */
+export function readDashboardReviewExecutionPage(
+  database: ParangDatabase,
+  filter: DashboardReviewExecutionFilter,
+): readonly DashboardReviewExecution[] {
+  if (!Number.isSafeInteger(filter.limit) || filter.limit < 1)
+    throw new TypeError("Review attempt limit must be a positive integer");
+  if (!Number.isSafeInteger(filter.offset) || filter.offset < 0)
+    throw new TypeError("Review attempt offset must be a nonnegative integer");
+  const predicates: string[] = [];
+  const parameters: (string | number)[] = [now()];
+  if (filter.repositoryId !== undefined) {
+    predicates.push("jobs.repository_id = ?");
+    parameters.push(filter.repositoryId);
+  }
+  if (filter.jobId !== undefined) {
+    predicates.push("runs.job_id = ?");
+    parameters.push(filter.jobId);
+  }
+  parameters.push(filter.limit, filter.offset);
+  return database.sqlite
+    .query<DashboardReviewExecutionRow, (string | number)[]>(`${DASHBOARD_EXECUTION_SELECT}
+      FROM review_runs AS runs
+      ${DASHBOARD_EXECUTION_JOINS}
+      ${predicates.length === 0 ? "" : `WHERE ${predicates.join(" AND ")}`}
+      ORDER BY strftime('%Y-%m-%dT%H:%M:%fZ', runs.started_at) DESC, runs.job_id, runs.attempt
+      LIMIT ? OFFSET ?`)
+    .all(...parameters)
+    .map(dashboardExecution);
 }
 
 function publicationVerdictFromAction(
@@ -8638,11 +8687,14 @@ export class RepositoryWork extends RepositoryLifecycle {
     repositoryId: string,
     pullRequestNumber: number,
     headSha: string,
+    submittedAt: string,
   ): DismissMergedReviewOutcome {
     if (!Number.isSafeInteger(pullRequestNumber) || pullRequestNumber < 1)
       throw new TypeError("merged review pull request number must be a positive safe integer");
     if (!/^[0-9a-f]{40}$/i.test(headSha))
       throw new TypeError("merged review head SHA must be a 40-character Git commit ID");
+    if (typeof submittedAt !== "string" || submittedAt.length === 0)
+      throw new TypeError("merged review submitted time must be the card's exact submittedAt");
     return this.database.transaction((): DismissMergedReviewOutcome => {
       const repository = this.database.sqlite
         .query<{ id: string }, [string]>("SELECT id FROM repositories WHERE id = ?")
@@ -8657,8 +8709,10 @@ export class RepositoryWork extends RepositoryLifecycle {
         )
         .get(repositoryId, pullRequestNumber);
       if (!current) return "not_found";
-      const submittedAt = current.submitted_at;
-      if (current.status !== "MERGED" || current.head_sha !== headSha || submittedAt === null) return "conflict";
+      // The card's generation is its exact submission time: a saved target of an
+      // older merged review of the same head never hides a newer one.
+      if (current.status !== "MERGED" || current.head_sha !== headSha || current.submitted_at !== submittedAt)
+        return "conflict";
       const dismissal = this.database.sqlite
         .query<{ head_sha: string; submitted_at: string }, [string, number]>(
           "SELECT head_sha, submitted_at FROM merged_review_dismissals WHERE repository_id = ? AND pull_request_number = ?",

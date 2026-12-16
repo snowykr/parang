@@ -13,7 +13,9 @@ import {
   parseControllerWorktreeName,
 } from "../src/runtime/gjc-controller-worktree.js";
 import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
+import type { ReviewWorktreeCustodyMessage } from "../src/runtime/review-agent-protocol.js";
 import { ParangDatabase } from "../src/storage/database.js";
+import { RemoteWorktreeCustody } from "../src/storage/remote-worktree-custody.js";
 import { Repositories } from "../src/storage/repositories.js";
 import { migrations } from "../src/storage/schema.js";
 import {
@@ -1307,6 +1309,277 @@ test("environment worktree commands list stable custody IDs and only queue relea
     ]);
     expect(existsSync(join(f.workspaceRoot, names.materialized, "README.md"))).toBeTrue();
     expect(state(f, names.materialized)?.state).toBe("MATERIALIZED");
+  } finally {
+    f.database.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
+/**
+ * One remote attempt with its claim, reservation and attempt row, recorded through the resident
+ * custody path so its drain receipt is genuine. `review_runs.id = attempt_id = claim_token`.
+ */
+function seedRemoteAttempt(
+  f: Fixture,
+  environment: { readonly id: string; readonly revision: number; readonly connection: unknown },
+  pullRequestNumber: number,
+  attempt: {
+    readonly run?: "RUNNING" | "COMPLETED" | "FAILED" | "CANCELLED";
+    readonly reservation?: "RUNNING" | "RELEASED";
+    readonly disposition?: "normal_success" | "operator_hold";
+    readonly drained?: boolean;
+    readonly accepted?: boolean;
+  },
+) {
+  const claimToken = `remote-claim-${pullRequestNumber}`;
+  const jobId = `remote-job-${pullRequestNumber}`;
+  const descriptorDigest = pullRequestNumber.toString(16).padStart(64, "0");
+  const now = new Date().toISOString();
+  f.database.sqlite
+    .query(`INSERT INTO review_jobs(id,repository_id,pull_request_number,head_sha,base_sha,review_config_id,state,requested_at)
+    VALUES (?,?,?,?,?,?,'CANCELLED',?)`)
+    .run(jobId, repository.id, pullRequestNumber, "a".repeat(40), "b".repeat(40), repository.reviewConfigId, now);
+  f.database.sqlite
+    .query(`INSERT INTO compute_environment_reservations
+    (claim_token,job_id,environment_id,configuration_revision,configuration_json,state,agent_id,agent_incarnation,descriptor_digest,reserved_at,updated_at)
+    VALUES (?,?,?,?,?,?,'agent-one','boot-one',?,?,?)`)
+    .run(
+      claimToken,
+      jobId,
+      environment.id,
+      environment.revision,
+      JSON.stringify({ connection: environment.connection, pinnedHostKey: null }),
+      attempt.reservation ?? "RELEASED",
+      descriptorDigest,
+      now,
+      now,
+    );
+  if (attempt.run)
+    f.database.sqlite
+      .query("INSERT INTO review_runs (id,job_id,attempt,state,started_at,environment_id) VALUES (?,?,1,?,?,?)")
+      .run(claimToken, jobId, attempt.run, now, environment.id);
+  if (attempt.accepted)
+    f.database.sqlite
+      .query(`UPDATE compute_environment_reservations SET started_at=?,accepted_at=?,result_digest=?,seal_identity_digest=?
+      WHERE claim_token=?`)
+      .run(now, now, "e".repeat(64), "f".repeat(64), claimToken);
+  const message: ReviewWorktreeCustodyMessage = {
+    version: 1,
+    type: "worktree_custody",
+    environmentId: environment.id,
+    agentIncarnation: "boot-one",
+    attemptId: claimToken,
+    descriptorDigest,
+    markerDigest: "d".repeat(64),
+    workspaceRoot: "/host-only/workspaces",
+    checkoutName: `remote-checkout-${pullRequestNumber}`,
+    drained: attempt.drained ?? true,
+    ...(attempt.disposition ? { custodyDisposition: attempt.disposition } : {}),
+    ...(attempt.accepted ? { resultDigest: "e".repeat(64) } : {}),
+  };
+  expect(new RemoteWorktreeCustody(f.database).recordHeld(message, claimToken, "boot-one")).toBeTrue();
+  const { custody_id: custodyId } = f.database.sqlite
+    .query<{ custody_id: string }, [string]>("SELECT custody_id FROM remote_worktree_custody WHERE attempt_id=?")
+    .get(claimToken)!;
+  return { claimToken, jobId, custodyId };
+}
+
+test("worktree release-bulk help names the read-only preview and the exact confirmation", async () => {
+  let help = "";
+  expect(
+    await runCli(["worktree", "release-bulk", "--help"], {
+      io: { writeStdout: (value) => (help += value), writeStderr: () => {} },
+    }),
+  ).toBe(0);
+  expect(help).toContain("worktree release-bulk --environment <id> [--confirm <digest>]");
+});
+
+test("environment worktree list shows why each remote checkout is held, and release-bulk previews then confirms exactly the eligible set", async () => {
+  const f = fixture();
+  try {
+    const environment = f.repositories.computeEnvironments.add({
+      label: "WSL",
+      connection: { host: "wsl.example" },
+    });
+    const other = f.repositories.computeEnvironments.add({
+      label: "Other",
+      connection: { host: "other.example" },
+    });
+    const rows = {
+      failed: seedRemoteAttempt(f, environment, 71, { run: "FAILED", disposition: "normal_success" }),
+      cancelled: seedRemoteAttempt(f, environment, 72, { run: "CANCELLED", disposition: "normal_success" }),
+      acceptedCancelled: seedRemoteAttempt(f, environment, 73, {
+        run: "CANCELLED",
+        disposition: "normal_success",
+        accepted: true,
+      }),
+      running: seedRemoteAttempt(f, environment, 74, {
+        run: "RUNNING",
+        reservation: "RUNNING",
+        disposition: "normal_success",
+        drained: false,
+      }),
+      manual: seedRemoteAttempt(f, environment, 75, { run: "FAILED" }),
+      operatorHold: seedRemoteAttempt(f, environment, 76, { run: "FAILED", disposition: "operator_hold" }),
+      publication: seedRemoteAttempt(f, environment, 77, { run: "CANCELLED", disposition: "normal_success" }),
+    };
+    addOwnedAction(f, { id: rows.publication.jobId }, 77);
+    f.database.sqlite
+      .query("UPDATE action_reservations SET owner_claim_token=? WHERE id='held-action'")
+      .run(rows.publication.claimToken);
+    const foreign = seedRemoteAttempt(f, other, 78, { run: "FAILED", disposition: "normal_success" });
+    const expected: Record<keyof typeof rows, Record<string, unknown>> = {
+      failed: { attemptState: "FAILED", resultAccepted: false, holdReason: "result_not_accepted", bulkEligible: true },
+      cancelled: {
+        attemptState: "CANCELLED",
+        resultAccepted: false,
+        holdReason: "result_not_accepted",
+        bulkEligible: true,
+      },
+      acceptedCancelled: {
+        attemptState: "CANCELLED",
+        resultAccepted: true,
+        holdReason: "result_accepted",
+        bulkEligible: false,
+      },
+      running: { attemptState: "RUNNING", resultAccepted: false, holdReason: "attempt_live", bulkEligible: false },
+      manual: {
+        attemptState: "FAILED",
+        resultAccepted: false,
+        holdReason: "manual",
+        bulkEligible: false,
+        custodyDisposition: "manual",
+      },
+      operatorHold: {
+        attemptState: "FAILED",
+        resultAccepted: false,
+        holdReason: "operator_hold",
+        bulkEligible: false,
+        custodyDisposition: "operator_hold",
+      },
+      publication: {
+        attemptState: "CANCELLED",
+        resultAccepted: false,
+        holdReason: "publication_unresolved",
+        bulkEligible: false,
+      },
+    };
+    const run = async (...argv: string[]) => {
+      let stdout = "";
+      let stderr = "";
+      const code = await runCli([...argv, "--json"], {
+        shell: { HOME: f.directory, PARANG_DATABASE_PATH: f.path },
+        io: { writeStdout: (value) => (stdout += value), writeStderr: (value) => (stderr += value) },
+      });
+      return { code, out: stdout ? JSON.parse(stdout) : undefined, err: stderr ? JSON.parse(stderr) : undefined };
+    };
+    const expectProjections = (worktrees: readonly { custodyId?: string }[]) => {
+      const byCustody = new Map(worktrees.map((held) => [held.custodyId, held]));
+      for (const [name, projection] of Object.entries(expected))
+        expect({ name, ...byCustody.get(rows[name as keyof typeof rows].custodyId) }).toMatchObject({
+          name,
+          environmentId: environment.id,
+          state: "HELD",
+          custodyDisposition: "normal_success",
+          ...projection,
+        });
+    };
+
+    const listed = await run("worktree", "list", "--environment", environment.id);
+    expect(listed.code).toBe(0);
+    expect(listed.out.data.worktrees).toHaveLength(Object.keys(rows).length);
+    expectProjections(listed.out.data.worktrees);
+    // The deployment-wide list carries the same remote projections next to controller checkouts.
+    const all = await runWorktreeCli(f, "list");
+    expect(all.code).toBe(0);
+    expectProjections(all.out.data.worktrees);
+
+    const missing = await run("worktree", "release-bulk");
+    expect(missing.code).toBe(2);
+    expect(missing.err.error.code).toBe("USAGE");
+
+    const snapshot = () => f.database.sqlite.query("SELECT * FROM remote_worktree_custody ORDER BY custody_id").all();
+    const before = snapshot();
+    const eligible = [rows.failed.custodyId, rows.cancelled.custodyId].sort();
+    const preview = await run("worktree", "release-bulk", "--environment", environment.id);
+    expect(preview.code).toBe(0);
+    expect(preview.out).toEqual({
+      ok: true,
+      data: { environmentId: environment.id, custodyIds: eligible, confirmation: expect.any(String) },
+    });
+    const { confirmation } = preview.out.data as { confirmation: string };
+    expect(snapshot()).toEqual(before);
+    expect((await run("worktree", "release-bulk", "--environment", environment.id)).out).toEqual(preview.out);
+
+    const foreignPreview = await run("worktree", "release-bulk", "--environment", other.id);
+    expect(foreignPreview.out.data.custodyIds).toEqual([foreign.custodyId]);
+    const crossed = await run("worktree", "release-bulk", "--environment", other.id, "--confirm", confirmation);
+    expect(crossed.code).toBe(4);
+    expect(crossed.err.error.code).toBe("CONFLICT");
+    const wrong = await run("worktree", "release-bulk", "--environment", environment.id, "--confirm", "not-a-digest");
+    expect(wrong.code).toBe(4);
+    expect(wrong.err.error.code).toBe("CONFLICT");
+    expect(snapshot()).toEqual(before);
+
+    const confirmed = await run("worktree", "release-bulk", "--environment", environment.id, "--confirm", confirmation);
+    expect(confirmed.code).toBe(0);
+    expect(confirmed.out).toEqual({
+      ok: true,
+      data: {
+        environmentId: environment.id,
+        outcome: "requested",
+        releases: eligible.map((custodyId) => ({ custodyId, requestId: expect.any(String) })),
+      },
+    });
+    const after = await run("worktree", "list", "--environment", environment.id);
+    const byCustody = new Map(
+      (after.out.data.worktrees as { custodyId: string }[]).map((held) => [held.custodyId, held]),
+    );
+    for (const release of confirmed.out.data.releases as { custodyId: string; requestId: string }[])
+      expect(byCustody.get(release.custodyId)).toMatchObject({
+        state: "RELEASE_REQUESTED",
+        releaseRequestId: release.requestId,
+        holdReason: "release_requested",
+        bulkEligible: false,
+      });
+    for (const name of ["acceptedCancelled", "running", "manual", "operatorHold", "publication"] as const)
+      expect(byCustody.get(rows[name].custodyId)).toMatchObject({
+        state: "HELD",
+        releaseRequestId: null,
+        ...expected[name],
+      });
+    expect(
+      f.database.sqlite
+        .query("SELECT DISTINCT release_origin FROM remote_worktree_custody WHERE release_request_id IS NOT NULL")
+        .all(),
+    ).toEqual([{ release_origin: "operator" }]);
+    expect((await run("worktree", "list", "--environment", other.id)).out.data.worktrees).toMatchObject([
+      { custodyId: foreign.custodyId, state: "HELD", bulkEligible: true },
+    ]);
+
+    // A replayed confirmation is stale and changes nothing.
+    const requestedSnapshot = snapshot();
+    const replay = await run("worktree", "release-bulk", "--environment", environment.id, "--confirm", confirmation);
+    expect(replay.code).toBe(4);
+    expect(replay.err.error.code).toBe("CONFLICT");
+    expect(snapshot()).toEqual(requestedSnapshot);
+    expect((await run("worktree", "release-bulk", "--environment", environment.id)).out.data.custodyIds).toEqual([]);
+
+    // The explicit single release keeps its envelope for a row bulk never selects.
+    const single = await run("worktree", "release", rows.manual.custodyId, "--environment", environment.id);
+    expect(single).toEqual({
+      code: 0,
+      out: {
+        ok: true,
+        data: {
+          custodyId: rows.manual.custodyId,
+          environmentId: environment.id,
+          requestId: expect.any(String),
+          outcome: "requested",
+        },
+      },
+      err: undefined,
+    });
   } finally {
     f.database.close();
     rmSync(f.directory, { recursive: true, force: true });

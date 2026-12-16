@@ -11262,8 +11262,23 @@ test("merged review dismissal is exact-epoch, idempotent, and reopens only on ne
       submittedAt: mergedAt,
     });
     expect(repositories.dashboardStatus().completedReviews).toHaveLength(1);
-    expect(repositories.dismissMergedCompletedReview(repository.id, 21, mergedHead)).toBe("dismissed");
-    expect(repositories.dismissMergedCompletedReview(repository.id, 21, mergedHead)).toBe("dismissed");
+    const mergedDismissalAudits = () =>
+      database.sqlite
+        .query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM audit_log WHERE event_type = ?")
+        .get("dashboard.merged_review_dismissed");
+    // The card's generation is its exact submittedAt; a missing, malformed, or stale one never hides it.
+    expect(() =>
+      repositories.dismissMergedCompletedReview(repository.id, 21, mergedHead, undefined as unknown as string),
+    ).toThrow(TypeError);
+    expect(() => repositories.dismissMergedCompletedReview(repository.id, 21, mergedHead, "")).toThrow(TypeError);
+    expect(repositories.dismissMergedCompletedReview(repository.id, 21, mergedHead, "not-a-time")).toBe("conflict");
+    expect(repositories.dismissMergedCompletedReview(repository.id, 21, mergedHead, "2026-08-19T00:00:00.000Z")).toBe(
+      "conflict",
+    );
+    expect(repositories.dashboardStatus().completedReviews).toHaveLength(1);
+    expect(mergedDismissalAudits()).toEqual({ count: 0 });
+    expect(repositories.dismissMergedCompletedReview(repository.id, 21, mergedHead, mergedAt)).toBe("dismissed");
+    expect(repositories.dismissMergedCompletedReview(repository.id, 21, mergedHead, mergedAt)).toBe("dismissed");
     expect(repositories.dashboardStatus().completedReviews).toEqual([]);
     expect(
       database.sqlite
@@ -11280,7 +11295,7 @@ test("merged review dismissal is exact-epoch, idempotent, and reopens only on ne
       submittedAt: mergedAt,
     });
     expect(repositories.dashboardStatus().completedReviews).toEqual([]);
-    expect(repositories.dismissMergedCompletedReview(repository.id, 21, "b".repeat(40))).toBe("conflict");
+    expect(repositories.dismissMergedCompletedReview(repository.id, 21, "b".repeat(40), mergedAt)).toBe("conflict");
 
     repositories.recordCompletedReviewSnapshot({
       repositoryId: repository.id,
@@ -11290,7 +11305,7 @@ test("merged review dismissal is exact-epoch, idempotent, and reopens only on ne
       staleReason: "closed",
     });
     expect(repositories.dashboardStatus().completedReviews).toEqual([]);
-    expect(repositories.dismissMergedCompletedReview(repository.id, 21, mergedHead)).toBe("conflict");
+    expect(repositories.dismissMergedCompletedReview(repository.id, 21, mergedHead, mergedAt)).toBe("conflict");
     repositories.recordCompletedReviewSnapshot({
       repositoryId: repository.id,
       pullRequestNumber: 21,
@@ -11313,10 +11328,16 @@ test("merged review dismissal is exact-epoch, idempotent, and reopens only on ne
     expect(repositories.dashboardStatus().completedReviews).toMatchObject([
       { pullRequestNumber: 21, headSha: "e".repeat(40), tag: "MERGED WITHOUT FIX" },
     ]);
-    expect(repositories.dismissMergedCompletedReview(repository.id, 99, mergedHead)).toBe("not_found");
-    expect(repositories.dismissMergedCompletedReview("missing", 21, mergedHead)).toBe("not_found");
-    expect(() => repositories.dismissMergedCompletedReview(repository.id, 0, mergedHead)).toThrow(TypeError);
-    expect(() => repositories.dismissMergedCompletedReview(repository.id, 21, "bad")).toThrow(TypeError);
+    // A saved older generation never hides the newer merged card.
+    expect(repositories.dismissMergedCompletedReview(repository.id, 21, "e".repeat(40), mergedAt)).toBe("conflict");
+    expect(repositories.dashboardStatus().completedReviews).toMatchObject([
+      { pullRequestNumber: 21, headSha: "e".repeat(40), submittedAt: "2026-08-22T00:00:00.000Z" },
+    ]);
+    expect(mergedDismissalAudits()).toEqual({ count: 1 });
+    expect(repositories.dismissMergedCompletedReview(repository.id, 99, mergedHead, mergedAt)).toBe("not_found");
+    expect(repositories.dismissMergedCompletedReview("missing", 21, mergedHead, mergedAt)).toBe("not_found");
+    expect(() => repositories.dismissMergedCompletedReview(repository.id, 0, mergedHead, mergedAt)).toThrow(TypeError);
+    expect(() => repositories.dismissMergedCompletedReview(repository.id, 21, "bad", mergedAt)).toThrow(TypeError);
   } finally {
     database.close();
   }
@@ -11342,7 +11363,9 @@ test("dismissed merged evidence never places its terminal job in Inactive", () =
       reviewState: "CHANGES_REQUESTED",
       submittedAt: "2026-08-20T00:00:00.000Z",
     });
-    expect(repositories.dismissMergedCompletedReview(repository.id, 22, headSha)).toBe("dismissed");
+    expect(repositories.dismissMergedCompletedReview(repository.id, 22, headSha, "2026-08-20T00:00:00.000Z")).toBe(
+      "dismissed",
+    );
     expect(repositories.dashboardStatus().jobs).toEqual([]);
   } finally {
     database.close();
@@ -11512,8 +11535,8 @@ test("configured lanes require current reconciled readiness and every independen
 
     markLocalReady(repositories);
     const changed = repositories.computeEnvironments.update("local", local.revision, { laneLimit: 2 });
-    expect(changed).toMatchObject({ laneLimit: 2, onlineLanes: 0, availableLanes: 0 });
-    expect(repositories.claimNextReviewJob()).toBeNull();
+    expect(changed).toMatchObject({ laneLimit: 2, onlineLanes: 2, availableLanes: 2 });
+    expect(repositories.computeEnvironments.listEligible()).toContainEqual(changed);
     const now = Date.now();
     expect(
       repositories.computeEnvironments.recordObservation("local", {
@@ -11527,7 +11550,7 @@ test("configured lanes require current reconciled readiness and every independen
         expiresAt: new Date(now + 60_000).toISOString(),
       }),
     ).toBeFalse();
-    expect(repositories.claimNextReviewJob()).toBeNull();
+    expect(repositories.computeEnvironments.get("local")).toEqual(changed);
 
     repositories.computeEnvironments.setAdmissionHold("operator_pause", true);
     repositories.computeEnvironments.setAdmissionHold("update", true);

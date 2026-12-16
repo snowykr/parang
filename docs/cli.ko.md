@@ -12,11 +12,13 @@
 | `parang review list` / `review show <job-id>` | 리뷰 작업 목록(최신순)과 취소 식별자를 포함한 작업 하나 |
 | `parang review cancel <job-id>` / `review retry <job-id>` | 리뷰 중지, 새 시도 대기열 추가(`--unresolved-post`는 확정되지 않은 POST를 정리) |
 | `parang review priority <job-id\|url> <level>` | 대기 중인 리뷰의 우선순위 변경(`critical`, `high`, `normal`, `low` 또는 -100..100) |
+| `parang review attempts` | 모든 durable 리뷰 시도와 실행 환경, 시작 시각 최신순([아래](#리뷰-시도-이력)) |
+| `parang review dismiss <completed\|stopped\|merged> --target <file> --confirm` | `status --json`이 보고한 정확한 식별자로 Overview 카드 하나 숨기기([아래](#overview-카드-숨기기)) |
 | `parang repo list` / `show` / `add` / `update` / `remove` | 저장소 목록과 저장소별 정책 |
 | `parang env list` / `show` / `add` / `update` / `remove` | Local·SSH 실행 용량, 배정 우선순위, 저장된 연결 설정([아래](#컴퓨트-환경)) |
 | `parang env test` / `retry` / `approve-host-key` / `confirm-local` | 연결 검사·재연결 요청, 검증한 SSH 키 승인, 업그레이드 후 Local 용량 확인 |
 | `parang update ...` | 사용자 유닛 배포의 업데이트·롤백([README](../README.ko.md#업데이트)) |
-| `parang worktree list [--environment <id>]` / `worktree release <checkout-name-or-custody-id> [--environment <id>]` | 운영자 해제를 기다리는 리뷰 체크아웃 목록과, 확인한 뒤 하나를 지우는 해제([아래](#보류된-리뷰-체크아웃)) |
+| `parang worktree list [--environment <id>]` / `worktree release <checkout-name-or-custody-id> [--environment <id>]` / `worktree release-bulk --environment <id> [--confirm <digest>]` | 운영자 해제를 기다리는 리뷰 체크아웃 목록, 확인한 뒤 하나를 지우는 해제, 미리보기 후 환경의 일괄 해제 대상 묶음에 대한 해제 요청([아래](#보류된-리뷰-체크아웃)) |
 | `parang config validate <path>` | 설정 파일 검사(`PARANG_GJC_AGENT_DIR`가 있으면 프리셋도) |
 | `parang version` | 버전과 소스 리비전 |
 | `parang daemon` / `parang review-worker` | 두 서비스 프로세스 |
@@ -73,6 +75,11 @@ parang review list --state BLOCKED
 parang review show '<job-id>' --json
 parang review priority '<job-id>' high --json
 parang review priority https://github.com/YOUR_ORG/YOUR_REPO/pull/123 -20 --json
+parang review attempts --repo YOUR_ORG/YOUR_REPO --limit 50 --offset 0 --json
+parang review attempts --job '<job-id>' --json
+parang status --json
+# 먼저 status --json에서 읽은 카드 식별자를 파일로 저장합니다(Overview 카드 숨기기 참고).
+parang review dismiss stopped --target stopped.json --confirm --json
 parang env list --json
 parang env show local --json
 # 방금 읽은 revision을 사용합니다. Local만 drain합니다.
@@ -100,6 +107,61 @@ CLI와 대시보드는 기존 명시적 수동 리뷰 접수 동작을 포함해
 `review priority <job-id|url> <level>`은 대기 중인 리뷰의 우선순위를 바꿉니다. 대시보드 Queued 카드의 우선순위 메뉴와 같으며, 우선순위가 높은 리뷰를 먼저 가져갑니다. level은 대소문자와 관계없이 `critical`(100), `high`(50), `normal`(0), `low`(-50) 중 하나이거나 -100부터 100까지의 정수입니다(음수는 옵션이 아니라 값으로 읽습니다). PR URL을 주면 그 PR의 대기 중인 리뷰를 가리키며, 저장소가 목록에 있든 임의 저장소 수동 리뷰로 기록되었든 같습니다. 성공하면 `{status: updated, jobId, priority}`를 반환합니다. 작업이 없거나 PR에 대기 중인 리뷰가 없으면 `NOT_FOUND`(종료 코드 3), 리뷰가 이미 실행 중이거나 끝났으면 `CONFLICT`(종료 코드 4)로 끝납니다. `review list`와 `review show`는 각 작업의 `priority`를 보여 줍니다.
 
 리뷰 조회는 대시보드의 제한된 활성 카드 목록이 아닌 완료 작업을 포함한 durable job을 조회합니다. `review list --limit 200 --offset 0`으로 최신 요청부터 페이지를 조회하며 limit 최댓값은 500입니다. 필터는 페이지 분할 전에 적용하고 `review show <job-id>`는 페이지 범위와 무관합니다. 대시로 시작하는 id는 옵션을 먼저 놓고 `--`로 구분하세요. 예: `parang repo show --json -- -widget`.
+
+`review list`, `review show`, `review status`의 `latestAttempt`는 job의 현재 evidence epoch에서 가장 최근 시도이며 `{number, state, verdict, environmentId, environmentLabel}`입니다. `environmentId`와 `environmentLabel`은 그 시도가 실행된 환경으로, 같은 run 행에서 읽고 대시보드 Reviews 피드와 같은 라벨을 씁니다(예: `"environmentId": "local", "environmentLabel": "Local"`). 시도에 기록된 환경이 없으면 두 필드 모두 없습니다.
+
+### 리뷰 시도 이력
+
+`parang review attempts [--repo <id>] [--job <job-id>] [--limit <n>] [--offset <n>]`는 읽기 전용이며, 대시보드 **Reviews → Review executions**가 쓰는 정제된 시도별 projection으로 durable 시도를 시도당 한 행씩 보여 줍니다. 각 행에는 `jobId`, `attempt`, `repositoryId`, `repositoryLabel`(owner/name이 유효할 때), `pullRequestNumber`, `pullRequestUrl`, `headSha`, `authorLogin`(마지막으로 관찰한 PR 작성자, 메타데이터가 없으면 생략), `environmentId`와 `environmentLabel`(기록이 없으면 생략), `state`(`RUNNING`, `COMPLETED`, `FAILED`, `CANCELLED`, `BLOCKED`), `startedAt`, `finishedAt`(종료 후), `cancellable`, 기록된 경우 `outcomeCode`와 `firstFailure` `{stage, reason}`, `summary`, 제출된 리뷰의 `result` `{reviewState, headSha, submittedAt, reviewUrl}`가 들어갑니다. 오류, 토큰, 프롬프트, 비공개 경로, 보호된 진단은 포함하지 않습니다. 한 job의 두 시도는 같은 `jobId`에 attempt `1`, `2`인 두 행입니다. job에 조치할 때는 `review show <job-id>`를 쓰세요. `review cancel`이 받는 것은 `cancellable`이 아니라 그 `cancellation` 식별자입니다.
+
+- **범위.** `--repo`는 URL이 아닌 저장소 id(`repo list`에 표시되는 값), `--job`은 리뷰 job id이며 둘 다 정확히 일치해야 합니다. 함께 쓰면 AND로 결합하고 페이지 분할 전에 적용합니다. 일치하는 것이 없으면 `NOT_FOUND`가 아니라 `[]`를 반환합니다. 시간 범위는 없습니다. 대시보드의 선택 기간(기본 7일)과 달리 DB에 남아 있는 모든 시도에 닿습니다.
+- **순서.** 정규화한 UTC `startedAt` 최신순, 같으면 `jobId` 오름차순, 그다음 `attempt` 오름차순입니다. 시작 시각을 해석할 수 없는 시도는 맨 뒤에 둡니다.
+- **한도.** `--limit` 기본값은 200이고 1..500을 받으며, `--offset` 기본값은 0입니다. 한 번 호출에 한 페이지만 반환하며 무제한 덤프가 아닙니다. 범위를 벗어난 값은 CLI에서, 그리고 데몬에서 다시 `USAGE`(종료 코드 2)로 거부합니다.
+- **일관성.** 매 호출이 그 시점의 DB를 읽습니다. 새 시도가 시작되면 이후 offset이 밀리므로, 고정된 집합이 필요하면 `--offset 0`부터 다시 읽거나 `--job`으로 좁히세요. 사람용 출력은 `--json`의 `data`와 같은 JSON 배열을 출력합니다.
+
+```bash
+parang review attempts --json
+parang review attempts --repo widget --limit 100 --offset 100 --json
+parang review attempts --job job-1 --json
+# {"ok":true,"data":[{"jobId":"job-1","repositoryId":"widget","environmentId":"local","environmentLabel":"Local","attempt":2,"state":"COMPLETED",...},{"jobId":"job-1","attempt":1,"state":"FAILED",...}]}
+```
+
+### Overview 카드 숨기기
+
+`parang review dismiss <completed|stopped|merged> --target <file> --confirm`는 Overview의 숨기기·닫기 버튼과 같은 동작을 정확히 한 카드 식별자에 대해 수행합니다. 그 카드를 숨기기만 하며 취소, Retry, 삭제, 리뷰 이력 변경, GitHub 요청은 하지 않습니다. 숨김은 데몬의 durable 상태이므로 CLI에서 숨긴 카드는 다음 대시보드 새로고침에서, 대시보드에서 숨긴 카드는 `status`에서 사라집니다. 필터, 테마, 펼침, 포커스 같은 브라우저 로컬 설정은 데몬 상태가 아니며 CLI 명령이 없습니다.
+
+`parang status --json`(`data.cards[]`)에서 카드를 읽고, 종류별 대상 필드만 보고된 값 그대로 담은 JSON 파일(64 KiB 이하, 객체 하나)을 만드세요. `kind`를 포함한 추가 필드, 빠진 필드, 잘못된 타입은 아무것도 보내기 전에 `USAGE`(종료 코드 2)로 실패하며, 데몬도 다시 검증합니다.
+
+| 종류 | `status --json`의 카드 | 대상 필드 |
+| :--- | :--- | :--- |
+| `completed` | `kind: "COMPLETED"`, `lane: "Completed"`(**Hide completed card**) | `repositoryId`, `pullRequestNumber`, `headSha`, `submittedAt`, `dismissalEpoch` |
+| `stopped` | `jobId`와 `stopToken`이 있는 `kind: "INACTIVE"`, `tag: "STOPPED"`(**Hide stopped card**) | `jobId`, `stopToken` |
+| `merged` | `kind: "COMPLETED"`, `mergedWithoutFix: true`, 태그 `MERGED WITHOUT FIX`(**Dismiss merged review**) | `repositoryId`, `pullRequestNumber`, `headSha`, `submittedAt` |
+
+```bash
+# status --json 카드: {"kind":"INACTIVE","tag":"STOPPED","repositoryId":"widget","pullRequestNumber":12,"jobId":"job-12","stopToken":"3f2b6c1e-8d4a-4f0e-9c1a-2b7d5e6f8a90",...}
+printf '%s' '{"jobId":"job-12","stopToken":"3f2b6c1e-8d4a-4f0e-9c1a-2b7d5e6f8a90"}' > stopped.json
+parang review dismiss stopped --target stopped.json --confirm --json
+# {"ok":true,"data":{"status":"dismissed","kind":"stopped","target":{"jobId":"job-12","stopToken":"3f2b6c1e-8d4a-4f0e-9c1a-2b7d5e6f8a90"}}}
+
+# status --json 카드: {"kind":"COMPLETED","lane":"Completed","repositoryId":"widget","pullRequestNumber":11,"headSha":"1111111111111111111111111111111111111111","submittedAt":"2026-12-15T09:30:00.000Z","dismissalEpoch":"2026-12-15T09:00:00.000Z",...}
+printf '%s' '{"repositoryId":"widget","pullRequestNumber":11,"headSha":"1111111111111111111111111111111111111111","submittedAt":"2026-12-15T09:30:00.000Z","dismissalEpoch":"2026-12-15T09:00:00.000Z"}' > completed.json
+parang review dismiss completed --target completed.json --confirm --json
+
+# status --json 카드: {"kind":"COMPLETED","tag":"MERGED WITHOUT FIX","mergedWithoutFix":true,"repositoryId":"widget","pullRequestNumber":8,"headSha":"8888888888888888888888888888888888888888","submittedAt":"2026-12-14T12:00:00.000Z",...}
+printf '%s' '{"repositoryId":"widget","pullRequestNumber":8,"headSha":"8888888888888888888888888888888888888888","submittedAt":"2026-12-14T12:00:00.000Z"}' > merged.json
+parang review dismiss merged --target merged.json --confirm --endpoint https://parang.example.test --json
+```
+
+결과:
+
+- `{status: "dismissed", kind, target}`(종료 코드 0)는 제출한 식별자를 그대로 돌려줍니다. CLI든 대시보드든 이미 숨긴 같은 식별자를 다시 보내면 이미 처리된 것으로 같은 결과를 반환하고 새로 기록하지 않습니다.
+- `CONFLICT`(종료 코드 4): 식별자가 더 이상 카드와 맞지 않으며 아무것도 숨기지 않습니다. stopped는 `stopToken`이 job의 현재 중지가 아니거나 그 PR의 리뷰가 다시 대기·실행 중인 경우, completed는 `submittedAt`이나 `dismissalEpoch`가 현재 카드와 다르거나(더 새로운 요청이나 리뷰) 그 head가 이후 수정 없이 머지된 경우, merged는 그 PR의 최신 완료 리뷰가 `headSha`와 `submittedAt`이 모두 일치하는 수정 없이 머지된 리뷰가 아닌 경우입니다. `parang status --json`을 다시 읽고 지금 보고되는 식별자를 쓰세요. 이 명령은 최신 카드를 대신 골라 주지 않습니다.
+- `NOT_FOUND`(종료 코드 3): job(stopped)이나 저장소를 모르거나, PR에 숨길 완료 리뷰가 없습니다.
+- `USAGE`(종료 코드 2): `--confirm`이나 `--target`이 없거나, JSON 파일을 읽을 수 없거나 유효하지 않거나, 대상이 종류별 필드와 정확히 같지 않습니다.
+- `UNAVAILABLE`(종료 코드 5): 데몬에 completed 또는 stopped 숨기기 어댑터가 없습니다.
+
+completed 카드를 숨겨도 같은 head에 나중에 생기는 **MERGED WITHOUT FIX** 카드는 숨겨지지 않습니다. 그 카드는 별도 식별자를 가지며, 그 카드에 `completed`로 보내면 충돌합니다. `merged`로 닫으세요.
 
 ### 체크아웃 정책 차단
 
@@ -129,7 +191,7 @@ parang env approve-host-key <id> <revision> <fingerprint>
 parang env confirm-local <revision> <lanes> [--resume-admission]
 ```
 
-`env list`나 `env show`에서 고정 ID와 현재 설정 revision을 읽습니다. 변경은 오래된 revision을 `CONFLICT`로 거부하므로 매 변경 후 다시 조회하세요. Add 기본값은 **1레인**, 우선순위 **0**입니다. Add/update는 `--lanes 0..32`, `--priority -100..100`(또는 `critical`, `high`, `normal`, `low`: 100, 50, 0, -50), `--enabled true|false`, SSH 전용 `--user`, `--port 1..65535`, `--mode auto|native|wsl`, `--distro`, `--entrypoint`, `--runtime-path`, `--workspace-root`, `--cache-root`를 받습니다. Update는 `--label`, `--host`도 받으며 한 가지 이상 변경해야 합니다. 일부 SSH 필드만 수정해도 생략한 필드는 기존 값을 유지합니다. `--runtime-path`는 **Bun 실행 파일이 아닌** 실행 호스트의 비공개 런타임·상태 디렉터리입니다. 명시적인 entrypoint와 디렉터리는 WSL에서도 절대 Linux 경로여야 합니다.
+`env list`나 `env show`에서 고정 ID와 현재 설정 revision을 읽습니다. 변경은 오래된 revision을 `CONFLICT`로 거부하므로 매 변경 후 다시 조회하세요. Add 기본값은 **1레인**, 우선순위 **0**입니다. Add/update는 `--lanes 0..32`, `--priority -100..100`(또는 `critical`, `high`, `normal`, `low`: 100, 50, 0, -50), `--enabled true|false`, SSH 전용 `--user`, `--port 1..65535`, `--mode auto|native|wsl`, `--distro`, `--entrypoint`, `--runtime-path`, `--workspace-root`, `--cache-root`를 받습니다. Update는 `--label`, `--host`도 받으며 한 가지 이상 변경해야 합니다. 일부 SSH 필드만 수정해도 생략한 필드는 기존 값을 유지합니다. 환경을 다시 만들지 않고 저장된 SSH/WSL 재정의 값을 지우려면 update에 `--clear-user`, `--clear-port`, `--clear-distro`, `--clear-entrypoint`, `--clear-runtime-path`, `--clear-workspace-root`, `--clear-cache-root`를 사용합니다. 각 플래그는 대시보드에서 필드를 비울 때와 똑같이 해당 선택 연결 필드 하나를 같은 revision 기준 patch 안에서 삭제합니다. 빈 문자열은 초기화가 아닙니다. 같은 필드의 값 지정과 지우기는 함께 쓸 수 없고, host는 지울 수 없으며, 실행 모드 초기화는 `--mode auto`입니다. SSH 연결이 없는 Local은 연결 지우기를 `USAGE`로 거부합니다. 결과 연결은 다른 수정과 같이 검증되며 새 호스트 검증과 준비 상태 확인이 필요합니다. `--runtime-path`는 **Bun 실행 파일이 아닌** 실행 호스트의 비공개 런타임·상태 디렉터리입니다. 명시적인 entrypoint와 디렉터리는 WSL에서도 절대 Linux 경로여야 합니다.
 
 ```bash
 parang env add "Linux reviews" review-host --lanes 2 --priority high --mode native --json
@@ -145,6 +207,8 @@ parang env retry '<id>' <revision> --json
 parang env show '<id>' --json
 # host·user·mode 등 생략한 연결 설정은 유지합니다.
 parang env update '<id>' <revision> --port 2222 --json
+# 명시한 WSL 배포판에서 벗어나기: native 모드로 바꾸고 저장된 배포판을 한 revision에서 삭제합니다.
+parang env update '<id>' <revision> --mode native --clear-distro --json
 ```
 
 등록은 실행 호스트를 설치하거나 준비 완료로 인증하지 않습니다. `test`는 제한된 검사, `retry`는 재연결을 요청하며 `requested`는 연결 성공이 아닙니다. 키 승인은 해당 revision에 저장된 후보와 일치해야 합니다. 키가 바뀌면 실행을 차단하며, 인증하려는 그 연결만 믿고 승인하지 마세요. 연결 변경은 pin을 무효화해 새 검증이 필요하고, 남은 체크아웃 custody가 있으면 연결 변경·제거가 거부될 수 있습니다. `remove`는 미해결 예약이나 보존 custody가 없는 유휴 SSH 환경에만 가능합니다.
@@ -155,7 +219,7 @@ SSH 계정의 비대화형 실행 환경은 독립적으로 준비합니다. PAT
 
 `env list`는 전체 `admissionHold` 사유도 반환합니다. `update` hold는 저장 한도를 바꾸지 않고 모든 새 실행을 막습니다. 업그레이드한 DB는 Local 0레인과 `local_confirmation`을 유지하며, `env confirm-local <revision> <lanes>`로 명시적으로 용량을 확인해야 합니다. 이는 confirmation hold만 해제하고 `update`나 이전 `operator_pause`는 해제하지 않습니다. 후자도 명시적으로 해제할 때만 `--resume-admission`을 추가하세요. 일반 레인 수정은 hold를 해제하지 않으며, 확인은 준비 완료의 증명도 아닙니다. 스키마 경계를 넘는 업그레이드는 [새 프로세스 updater](rollout-runbook.md#compute-environment-cutover)를 사용하세요.
 
-**대시보드와 동일한 제어:** Overview의 **Manage workers**는 Settings → **Review compute environments**로 이동합니다. 같은 enabled·레인·우선순위·SSH 수정, 검사·재연결·검증 키 승인·유휴 환경 제거·Local 확인을 제공합니다. Configured는 저장한 목표 용량이고, online은 현재 호환되고 재조정된 준비 상태(SSH는 pin도)를 요구하며, available은 실행·예약·미해결 수를 빼고 admission hold 중에는 0입니다. 합계에 offline 한도가 있다고 실행 가능한 용량은 아닙니다. 환경 우선순위는 실행 호스트를 선택하고, 리뷰 우선순위는 대기 PR 순서를 정합니다. 어느 쪽도 용량을 만들거나 실행 중 리뷰를 선점하지 않습니다.
+**대시보드와 동일한 제어:** Overview의 **Manage workers**는 Settings → **Review compute environments**로 이동합니다. 같은 enabled·레인·우선순위·SSH 수정(선택 SSH 필드 비우기는 `env update --clear-<field>`), 검사·재연결·검증 키 승인·유휴 환경 제거·Local 확인을 제공합니다. Configured는 저장한 목표 용량이고, online은 현재 호환되고 재조정된 준비 상태(SSH는 pin도)를 요구하며, available은 실행·예약·미해결 수를 빼고 admission hold 중에는 0입니다. 합계에 offline 한도가 있다고 실행 가능한 용량은 아닙니다. 환경 우선순위는 실행 호스트를 선택하고, 리뷰 우선순위는 대기 PR 순서를 정합니다. 어느 쪽도 용량을 만들거나 실행 중 리뷰를 선점하지 않습니다.
 
 ### 보류된 리뷰 체크아웃
 
@@ -178,6 +242,19 @@ parang worktree list --environment '<environment-id>' --json
 
 필터 없는 목록에는 기존 로컬 기록과 환경별 보존 기록이 함께 나옵니다. `--environment`는 기존 컨트롤러 로컬 이름이 아닌 환경 custody를 선택합니다. 해제는 `outcome: requested`와 요청 ID를 반환하는 멱등적인 영속 요청이며, **삭제 완료의 증명이 아닙니다**. 소유 실행 호스트가 drain·마커 일치를 확인하고 fencing된 확인 응답을 보내야 `RECLAIMED`가 됩니다. 호스트가 offline이거나 마커가 안전하지 않으면 pending·held로 남습니다. 컨트롤러 경로를 지우지 않으며 원격이 보고한 경로가 로컬 삭제 권한을 주지도 않습니다. 기존 로컬 기록의 수동 디렉터리 삭제 우회 절차를 환경 custody에 적용하지 마세요. 필터 명령은 절대 `PARANG_DATABASE_PATH`와 배포 DB 소유 계정을 요구하지만 원격 경로나 컨트롤러 workspace root 접근은 필요 없습니다. 모든 worktree 명령은 **배포 호스트 전용**이며 원격 HTTPS 제어 동작이 아닙니다.
 
+`worktree list`의 환경 custody 행(필터 여부와 무관)은 정책과 별도로 보류 사유도 보여 줍니다. `custodyDisposition`은 호스트가 등록한 정책일 뿐(`normal_success`가 기본값) 결과가 아닙니다. `attemptState`는 작업의 최종 상태가 아니라 바로 그 시도(`attempt_id`)의 `review_runs` 상태이므로, 나중에 성공한 작업의 이전 실패 시도가 성공으로 보이지 않습니다. 시도 행이 없으면 `null`입니다. `resultAccepted`는 소유 예약에 시작·수락·봉인된 결과가 있고 그 digest가 custody와 일치할 때만 true입니다. `holdReason`은 빠진 해제 전제 조건 중 첫 번째를 다음 순서로 나타냅니다: `release_requested`, `attempt_live`, `attempt_missing`, `publication_unresolved`, `disposition_conflict`, `operator_hold`, `manual`, `not_drained`, `drain_unverified`, `owner_unverified`, `release_refused`, `result_accepted`, `acceptance_unverified`, `result_not_accepted`. 수락 증거가 불완전하거나 서로 맞지 않으면 `acceptance_unverified`로 표시하고 일괄 해제에서 제외합니다. custody에 남은 결과 digest는 컨트롤러가 바로 그 결과를 영속적으로 거부했을 때만 미수락으로 봅니다. 즉 같은 시도·작업·환경·소유자·원 incarnation·descriptor·결과 digest에 대한 `controller_rejected_analysis` 영수증이 있고, 시작되었으며 수락 시각·봉인·수락 digest가 없고 완료되지 않은 시도여야 합니다. 그 밖의 남은 digest는 영수증이 불일치하거나 부분적이어도 `acceptance_unverified`입니다. 거부는 자동 해제 권한을 주지 않습니다. 자동 해제는 여전히 정확히 수락된 결과와 검증된 drain을 요구하며, drain만으로는 삭제 권한이 생기지 않습니다. `bulkEligible`은 `result_not_accepted`일 때만 true입니다. 즉 소유자가 확인되고 drain이 검증되었지만 수락된 결과 없이 끝난(예: 실패·취소) 시도입니다.
+
+이 행들은 배포 호스트에서 두 단계로 함께 해제할 수 있습니다.
+
+```bash
+# 읽기 전용 미리보기: 정렬된 일괄 해제 대상 custody ID와 바로 그 묶음에 대한 불투명 확인값.
+parang worktree release-bulk --environment '<environment-id>' --json
+# 미리보기한 묶음만 정확히 해제 요청합니다.
+parang worktree release-bulk --environment '<environment-id>' --confirm '<confirmation>' --json
+```
+
+미리보기는 아무것도 바꾸지 않으며, 변화가 없으면 같은 결과를 반복합니다. `--environment`는 필수입니다(사용 오류, 종료 코드 2). 확인은 `outcome: requested`와 미리보기한 행마다 `{custodyId, requestId}`를 반환합니다. 각 행은 한 트랜잭션에서 운영자 해제 요청이 되며, 단건 해제와 같이 호스트 검증과 fencing된 확인 응답으로만 완료됩니다. 미리보기 이후 행이 추가·해제·수락·변경되었거나, 확인값이 잘못되었거나 다른 환경의 것이거나 이미 사용되었다면 아무것도 요청하지 않고 `CONFLICT`(종료 코드 4)로 실패합니다. 다시 미리보기하세요. 재연결이나 reconcile에서 호스트가 바뀌지 않은 custody를 다시 보내도 아무것도 바뀌지 않으며 확인값도 유효합니다. 첫 drain이나 새로 남은 결과 digest 같은 새 증거만 확인값을 만료시킵니다. 다른 사유로 보류된 행, 기존 자동 요청, 다른 환경의 행은 건드리지 않으니 하나씩 확인해 해제하세요. 어떤 경로도 체크아웃을 스스로 지우지 않습니다. worker는 로컬 workspace 유무와 관계없이 시작할 때 `environment worktree custody awaits release`로 개수, 일괄 해제 대상 개수, 보류 사유별·환경별 개수, 최대 20개의 custody ID(호스트 경로는 제외)를 기록하며, 아무것도 요청하지 않습니다.
+
 저장소 정책의 소유자는 DB이며 TOML로 설정하지 않습니다. 변경은 SQLite에 영속적으로 저장되며 재시작해도 바뀌지 않습니다. `repo list`와 `repo show`는 일반 출력과 `--json` 출력 모두에서 `autoSelfReview` 스케줄링 설정을 반환합니다. `repo update`는 지정한 필드만 바꾸고, 생략한 설정은 저장된 값을 유지합니다. `repo add`는 위의 등록 옵션만 받으며 정책 플래그는 받지 않습니다. 등록 후 `repo update`로 변경하세요.
 
 **자동 자기 리뷰는 신규 등록에서 기본 ON**입니다. 이 설정을 처음 도입한 마이그레이션은 비활성화되었거나 목록에서 제거된 행을 포함한 모든 기존 저장소를 ON으로 초기화했지만, 이후 업그레이드는 OFF를 포함한 저장값을 유지합니다. 마이그레이션 자체는 작업을 대기열에 넣지 않습니다. 자동 자기 리뷰가 ON인 상태에서 첫 탐색이 성공하면, 인증된 GitHub 계정이 작성한 기존 OPEN·비초안 PR도 리뷰 요청 없이 일반 CI·리뷰 경로에 들어갈 수 있어 대기열과 GitHub API 부하가 늘어날 수 있습니다. 목록 등록·enabled·CI 조건은 계속 적용됩니다. 자기 리뷰는 항상 일반 이슈 댓글이 아닌, 커밋에 묶인 네이티브 `COMMENT` 리뷰와 본문의 검토 결과를 사용합니다.
@@ -190,7 +267,8 @@ parang worktree list --environment '<environment-id>' --json
 
 | 명령 | 반영 시점 |
 | :--- | :--- |
-| `status`, `review list/show/status`, `repo list/show`, `env list/show` | DB를 바로 읽음. 환경 조회는 실행 호스트에 연결하지 않음 |
+| `status`, `review list/show/status/attempts`, `repo list/show`, `env list/show` | DB를 바로 읽음. 환경 조회는 실행 호스트에 연결하지 않음 |
+| `review dismiss` | 카드를 바로 숨김. `status`와 다음 대시보드 새로고침에 반영되며 리뷰·워커·GitHub 상태는 바꾸지 않음 |
 | `env add/update/remove/confirm-local` | revision을 확인해 즉시 저장. 새 claim에는 현재 준비 상태·용량과 admission hold 해제가 필요하며, 한도 감소·비활성화는 취소 없이 drain |
 | `env test/retry/approve-host-key` | 검사·재연결 요청 또는 검증한 키 승인을 저장. 접수 성공을 준비 완료로 해석하지 말고 이후 관측을 확인 |
 | `review priority` | 준비된 용량과 admission hold 조건을 충족한 다음 claim |

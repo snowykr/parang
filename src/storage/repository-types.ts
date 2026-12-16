@@ -995,6 +995,13 @@ export interface DashboardReviewExecution {
     readonly reviewUrl: string;
   };
 }
+/** Selects durable attempts for the paged per-attempt projection; predicates apply before the page. */
+export interface DashboardReviewExecutionFilter {
+  readonly repositoryId?: string;
+  readonly jobId?: string;
+  readonly limit: number;
+  readonly offset: number;
+}
 export interface DashboardCompletedReview {
   readonly repositoryId: string;
   readonly pullRequestNumber: number;

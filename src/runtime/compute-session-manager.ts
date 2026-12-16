@@ -976,6 +976,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
   ): boolean {
     const reconciling = status === "reconciling";
     if (this.stopped && status !== "offline") return false;
+    this.adoptCurrentRevision(session);
     // Stopping interrupts the attachment. The worker did not fail; the next coordinator answers the probe.
     if (this.stopped) probeGeneration = null;
     if (probeGeneration != null && this.pendingProbe(session)?.generation !== probeGeneration) return false;
@@ -1023,9 +1024,31 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         { connection: session.environment.connection, pinnedHostKey: session.environment.pinnedHostKey },
         recorded,
       );
+    } else if (recorded.status !== "ready" && this.sessions.get(session.key) === session) {
+      // A save can carry this attachment's readiness to a newer revision after the
+      // adoption above; the owning attachment's loss must withdraw it in the same transaction.
+      recordedSuccessfully = this.options.store.withdrawObservation(
+        session.environment.id,
+        { connection: session.environment.connection, pinnedHostKey: session.environment.pinnedHostKey },
+        recorded,
+      );
     } else recordedSuccessfully = this.options.store.recordObservation(session.environment.id, recorded);
     if (recordedSuccessfully && revalidated) delete session.admissionBlock;
     return recordedSuccessfully;
+  }
+  /** A scheduling-only edit carries this attachment's evidence to a newer revision
+   * before the next poll. Report against that revision so a failure or shutdown
+   * withdraws the carried readiness instead of being refused as stale. */
+  private adoptCurrentRevision(session: Session): void {
+    if (this.sessions.get(session.key) !== session) return;
+    const current = this.options.store.get(session.environment.id);
+    if (
+      current !== null &&
+      current.kind === "ssh" &&
+      current.revision !== session.environment.revision &&
+      this.key(current.id, current) === session.key
+    )
+      session.environment = current;
   }
   /** False while the resolved target is still unrecorded, so contact must not be recorded for it yet. */
   private bindPeerTarget(id: string, key: string, revision: number): boolean {

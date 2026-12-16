@@ -4089,8 +4089,8 @@ for (const hideBeforeMerge of [false, true]) {
       expect(
         repositories.dashboardStatus().completedReviews.filter((item) => item.pullRequestNumber === number),
       ).toMatchObject([{ tag: "MERGED WITHOUT FIX", headSha: sha, submittedAt }]);
-      expect(repositories.dismissMergedCompletedReview(repository.id, number, sha)).toBe("dismissed");
-      expect(repositories.dismissMergedCompletedReview(repository.id, number, sha)).toBe("dismissed");
+      expect(repositories.dismissMergedCompletedReview(repository.id, number, sha, submittedAt)).toBe("dismissed");
+      expect(repositories.dismissMergedCompletedReview(repository.id, number, sha, submittedAt)).toBe("dismissed");
       expect(cards(repositories).filter((item) => item.pullRequestNumber === number)).toEqual([]);
       // Even after explicit merged dismissal, the historical snapshot cannot authorize a stale completed hide.
       expect(hide()).toBe("conflict");
@@ -4134,7 +4134,9 @@ test("a completed hide cannot mask merged evidence backed by a local formal publ
       "conflict",
     );
     expect(current()).toMatchObject({ kind: "COMPLETED", lane: "Inactive", tag: "MERGED WITHOUT FIX" });
-    expect(repositories.dismissMergedCompletedReview(repository.id, number, sha)).toBe("dismissed");
+    expect(repositories.dismissMergedCompletedReview(repository.id, number, sha, snapshot.submittedAt)).toBe(
+      "dismissed",
+    );
     expect(current()).toBeUndefined();
   } finally {
     database.close();
@@ -4812,18 +4814,19 @@ test("dismissing merged-without-fix evidence does not resurrect the old manual f
   try {
     const sha = head("e");
     failManualReview(repositories, 55, sha);
+    const submittedAt = new Date().toISOString();
     repositories.recordCompletedReviewSnapshot({
       repositoryId: repository.id,
       pullRequestNumber: 55,
       headSha: sha,
       status: "MERGED",
       reviewState: "CHANGES_REQUESTED",
-      submittedAt: new Date().toISOString(),
+      submittedAt,
     });
     expect(cards(repositories).filter((card) => card.pullRequestNumber === 55)).toMatchObject([
       { tag: "MERGED WITHOUT FIX" },
     ]);
-    expect(repositories.dismissMergedCompletedReview(repository.id, 55, sha)).toBe("dismissed");
+    expect(repositories.dismissMergedCompletedReview(repository.id, 55, sha, submittedAt)).toBe("dismissed");
     expect(cards(repositories).filter((card) => card.pullRequestNumber === 55)).toEqual([]);
     expect(cards(repositories).filter((card) => card.pullRequestNumber === 55)).toEqual([]);
   } finally {

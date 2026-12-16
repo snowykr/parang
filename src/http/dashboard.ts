@@ -190,6 +190,7 @@ export interface DashboardControl {
     repositoryId: string,
     pullRequestNumber: number,
     headSha: string,
+    submittedAt: string,
   ) => "dismissed" | "not_found" | "conflict";
   readonly dismissCompleted?: (
     repositoryId: string,
@@ -1062,7 +1063,9 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
     }
     if (path === "/dashboard/api/dismiss") {
       if (
-        !exactKeys(body, ["repositoryId", "pullRequestNumber", "headSha"]) ||
+        !exactKeys(body, ["repositoryId", "pullRequestNumber", "headSha", "submittedAt"]) ||
+        !validText(body.submittedAt, 64) ||
+        !Number.isFinite(Date.parse(body.submittedAt)) ||
         !validId(body.repositoryId) ||
         typeof body.pullRequestNumber !== "number" ||
         !Number.isSafeInteger(body.pullRequestNumber) ||
@@ -1070,15 +1073,21 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
         typeof body.headSha !== "string" ||
         !/^[0-9a-f]{40}$/i.test(body.headSha)
       ) {
-        return json({ error: "repositoryId, pullRequestNumber and headSha are required" }, 400);
+        return json({ error: "repositoryId, pullRequestNumber, headSha and submittedAt are required" }, 400);
       }
-      const result = options.controls.dismissMerged(body.repositoryId, body.pullRequestNumber, body.headSha);
+      const result = options.controls.dismissMerged(
+        body.repositoryId,
+        body.pullRequestNumber,
+        body.headSha,
+        body.submittedAt,
+      );
       return result === "dismissed"
         ? json({
             status: result,
             repositoryId: body.repositoryId,
             pullRequestNumber: body.pullRequestNumber,
             headSha: body.headSha,
+            submittedAt: body.submittedAt,
           })
         : json({ error: result }, result === "not_found" ? 404 : 409);
     }

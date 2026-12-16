@@ -12,6 +12,8 @@ Details behind step 5 of the [README](../README.md#5-add-a-repository-and-manage
 
 Open **Manage workers** from Overview, expand **Edit environment**, edit the lane limit, then choose **Save settings**. A saved limit of 10 does not mean 10 lanes are immediately available. Each worker's **Used** button in the card header shows occupied/configured lanes; selecting it opens or closes a separate row directly below the header that breaks down Running, Reserved, and Unresolved lanes. Expanding the row never resizes or rearranges the header, each worker toggles independently, and the open row, its focus and its counts stay in place as polling updates them. Overview reports how many lanes are available across workers. The switch next to a worker's status controls new admissions, not reviews already running.
 
+Changing the label, priority or lane limit of an unchanged worker preserves its current health observation without extending its expiry. Reducing capacity below current use does not stop reviews. No new work is assigned until usage falls below the new limit. An SSH worker that needs a new connection or identity check shows **Reconciling** with no available lanes while verification starts. An idle worker with admission off is not expected to send heartbeats; active work still needs supervision.
+
 ## Remove an SSH worker
 
 **Remove** in **Edit environment** removes an SSH worker from the registry after one confirmation; Local cannot be removed. An enabled, idle worker can be removed directly; you do not need to turn off admission first. While removal is blocked, Remove stays focusable but does nothing except explain why: hover, focus or tap it to see every current reason, and press Escape or move away to close the explanation. Reasons are:

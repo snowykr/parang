@@ -1,9 +1,10 @@
 import { redactLogFields } from "../observability/logger.js";
-import type {
-  ComputeEnvironment,
-  ComputeEnvironmentInput,
-  ComputeEnvironmentPatch,
-  SSHConnection,
+import {
+  type ComputeEnvironment,
+  type ComputeEnvironmentInput,
+  type ComputeEnvironmentPatch,
+  SSH_DISABLED_IDLE_DIAGNOSTIC,
+  type SSHConnection,
 } from "../storage/compute-environments.js";
 
 export type DashboardComputeEnvironment = Omit<ComputeEnvironment, "pinnedHostKey" | "hostKeyCandidate"> & {
@@ -729,7 +730,10 @@ function renderEnvironment(row,hold){
     const tone=draining?'warn':!live.enabled?'neutral':live.status==='ready'?'ok':live.status==='blocked'?'danger':'warn';
     if(status.textContent!==statusText)status.textContent=statusText;
     status.className='badge tone-'+tone;
-    showNote(observed,live.enabled?'':'Runtime: '+label);
+    // Only the server decides that an idle disabled SSH worker is deliberately unmonitored.
+    // Local heartbeat loss and fresh failed observations remain a runtime report.
+    const unmonitored=!live.enabled&&live.kind==='ssh'&&live.status==='offline'&&live.diagnostic===${JSON.stringify(SSH_DISABLED_IDLE_DIAGNOSTIC)};
+    showNote(observed,live.enabled||unmonitored?'':'Runtime: '+label);
     const occupiedText=occupied()+'/'+live.configuredLanes;
     if(usageCount.textContent!==occupiedText)usageCount.textContent=occupiedText;
     for(const key of Object.keys(counts)){
