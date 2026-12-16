@@ -4504,6 +4504,51 @@ test.each([
   }
 });
 
+test.each([
+  false,
+  true,
+])("#329 hiding an older Local publication stays stale through same-head live review, prior observation=%s", async (prior) => {
+  const { database, repositories } = fixture(false);
+  try {
+    const number = 357;
+    const sha = head("8");
+    if (prior)
+      repositories.recordCompletedReviewSnapshot({
+        repositoryId: repository.id,
+        pullRequestNumber: number,
+        headSha: sha,
+        status: "STALE",
+        staleReason: "new_request",
+        observedAt: new Date(Date.now() - 1000).toISOString(),
+      });
+    const current = () => cards(repositories).find((c) => c.pullRequestNumber === number);
+    const publish = (digit: string) => {
+      const publication = materialize(repositories, publicationIdentity(number, sha, digit), "formal verdict");
+      setPublicationState(database, publication.action, "CONFIRMED");
+      const card = current();
+      if (card?.kind !== "COMPLETED") throw new Error("expected local completion");
+      return card;
+    };
+    const first = publish("5");
+    const hide = () =>
+      repositories.dismissCompletedCard(repository.id, number, sha, first.submittedAt, first.dismissalEpoch);
+    expect(hide()).toBe("dismissed");
+    await Bun.sleep(2);
+    const second = publish("6");
+    expect(second.submittedAt).not.toBe(first.submittedAt);
+    expect(hide()).toBe("conflict");
+    const ci = recordCurrentCiSnapshot(repositories, repository.id, number, sha, "PASSED");
+    const job = repositories.enqueueReviewForPassedHead(repository.id, number, sha, identity, ci, true, 0, "manual");
+    if (!job) throw new Error("expected manual job");
+    expect(repositories.claimNextReviewJob()?.id).toBe(job.id);
+    expect(current()).toMatchObject({ kind: "RUNNING", jobId: job.id });
+    expect(hide()).toBe("conflict");
+    expect(current()).toMatchObject({ kind: "RUNNING", jobId: job.id });
+  } finally {
+    database.close();
+  }
+});
+
 test("a completed hide cannot mask merged evidence backed by a local formal publication", () => {
   const { database, repositories } = fixture(false);
   try {
