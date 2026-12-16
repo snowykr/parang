@@ -857,15 +857,17 @@ variables unset, and `PARANG_DASHBOARD_TRUST_TAILNET` off, when the operator UI
 is not required.
 
 The Reviews tab's **Review executions** table reads durable `review_runs`, not
-the legacy controller-session store. It lists up to 200 worker attempts with
-active work first, each named by its repository's `owner/name`, exact-attempt
+the legacy controller-session store. It pages through the selected time range by start time
+(newest first by default), with 50, 100 or 200 attempts per page. Each row
+shows its repository's `owner/name`, exact-attempt
 start/finish timestamps, safe outcome summaries,
 and verified GitHub review links. Times are rendered in the browser's local time
 zone; missing terminal timestamps remain explicitly unrecorded. COMMENT reviews
 are not approvals, and execution completion alone is not publication proof.
 The visible tab polls every five seconds; a refresh failure preserves prior rows
-with a stale-data warning. `GET /dashboard/api/sessions` now returns this execution
-projection. Both Reviews and Overview stop running work through
+with a stale-data warning. `GET /dashboard/api/sessions` returns a page or an update for its exact attempts.
+After upgrading from 0.5.5, reload open dashboard tabs in the browser; the old
+inline client expects an array and the Reviews Refresh button cannot replace it. Both Reviews and Overview stop running work through
 `POST /dashboard/api/cancel` with required `{jobId, attempt}`. An omitted or invalid
 attempt is rejected with 400; a stale attempt returns 409 without changing work.
 Overview cancels waiting work separately through `POST /dashboard/api/cancel-queued`

@@ -487,6 +487,34 @@ test("history choices keep every repository shown on the page usable beyond the 
   }
 });
 
+test("history refuses equal-sum membership swaps before a page boundary", () => {
+  const fixture = historyFixture();
+  try {
+    const { database, repositories } = fixture;
+    for (let i = 1; i <= 53; i++)
+      fixture.addRun(
+        "swap-" + i,
+        fixture.jobs[0]!,
+        i === 2 || i === 3 ? "CANCELLED" : "FAILED",
+        new Date(ANCHOR_MS - i * 1000).toISOString(),
+        "local",
+      );
+    database.sqlite.exec(
+      "UPDATE review_runs SET rowid=1000+rowid; UPDATE review_runs SET rowid=CAST(substr(id,6) AS INTEGER) WHERE id LIKE 'swap-%'",
+    );
+    const page = readPage(repositories, { kind: "fresh", query: { states: ["FAILED"] } });
+    expect(page.total).toBe(51);
+    database.sqlite.exec(
+      "UPDATE review_runs SET state=CASE WHEN rowid IN (1,4) THEN 'COMPLETED' ELSE 'FAILED' END WHERE rowid BETWEEN 1 AND 4",
+    );
+    expect(
+      historyError(() => readPage(repositories, { kind: "navigate", direction: "next", pageToken: page.pageToken })),
+    ).toBe("results_changed");
+  } finally {
+    fixture.database.close();
+  }
+});
+
 test("history refuses navigation after membership changes and marks stale displayed rows", () => {
   const fixture = historyFixture();
   try {

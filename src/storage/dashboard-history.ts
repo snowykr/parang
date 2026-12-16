@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { isValidRepositoryId } from "../config/load.js";
 import { isGitHubRepositoryName, isGitHubRepositoryOwner } from "../github-user/types.js";
 import { publicCheckoutPolicyBlockedRunSql } from "./checkout-policy-projection.js";
@@ -337,8 +337,6 @@ interface WindowGroupRow {
   environment_label: string | null;
   state: DashboardHistoryState;
   count: number;
-  rowid_sum: number;
-  rowid_mix: number;
 }
 
 /**
@@ -449,7 +447,7 @@ export class DashboardExecutionHistory {
         .query<{ high_water: number }, []>("SELECT coalesce(max(rowid), 0) AS high_water FROM review_runs")
         .get()?.high_water ?? 0;
     const groups = this.windowGroups(range, highWater);
-    const { total, fingerprint } = this.membership(query, groups);
+    const { total, fingerprint } = this.membership(query, range, highWater);
     const keys = this.keys(query, range, highWater, undefined);
     return this.page(
       {
@@ -475,7 +473,7 @@ export class DashboardExecutionHistory {
     )
       return invalid(`no ${direction} history page`);
     const groups = this.windowGroups(handle.range, handle.highWater);
-    const { fingerprint } = this.membership(handle.query, groups);
+    const { fingerprint } = this.membership(handle.query, handle.range, handle.highWater);
     if (fingerprint !== handle.fingerprint)
       throw new DashboardHistoryError("results_changed", "history results changed; start a fresh query");
     const keys = this.keys(handle.query, handle.range, handle.highWater, { boundary, direction });
@@ -551,8 +549,7 @@ export class DashboardExecutionHistory {
     return this.sqlite
       .query<WindowGroupRow, [number, string, string]>(`SELECT w.repository_id, min(w.owner) AS owner,
           min(w.name) AS name, w.environment_id, min(environments.label) AS environment_label,
-          w.public_state AS state, count(*) AS count, sum(w.run_rowid) AS rowid_sum,
-          sum((w.run_rowid * 2654435761) % 4294967291) AS rowid_mix
+          w.public_state AS state, count(*) AS count
         FROM (${windowSql("runs.rowid <= ?")}) AS w
         LEFT JOIN compute_environments AS environments ON environments.id = w.environment_id
         WHERE w.started_key >= ? AND w.started_key <= ?
@@ -560,21 +557,22 @@ export class DashboardExecutionHistory {
       .all(highWater, range.cutoff, range.anchor);
   }
 
-  /** Matching total and a membership fingerprint over the run rowids of matching groups. */
-  private membership(
-    query: DashboardHistoryQuery,
-    groups: readonly WindowGroupRow[],
-  ): { readonly total: number; readonly fingerprint: string } {
+  /** Hash exact ordering keys in canonical rowid order. Stream bounded blocks
+   * only on fresh reads and navigation, never on a displayed-page poll. */
+  private membership(query: DashboardHistoryQuery, range: DashboardHistoryRange, highWater: number) {
+    const filters = filterSql(query);
+    const digest = createHash("sha256");
     let total = 0;
-    let sum = 0;
-    let mix = 0;
-    for (const group of groups) {
-      if (!matchesQuery(query, group.repository_id, group.environment_id, group.state)) continue;
-      total += group.count;
-      sum += group.rowid_sum;
-      mix += group.rowid_mix;
+    const blocks = this.sqlite.query<{ items: string; size: number }, (string | number)[]>(`SELECT count(*) AS size,
+      json_group_array(json_array(w.run_rowid,w.started_key,w.job_id,w.attempt) ORDER BY w.run_rowid) AS items
+      FROM (${windowSql("runs.rowid <= ?")}) AS w
+      WHERE w.started_key BETWEEN ? AND ?${filters.sql}
+      GROUP BY (w.run_rowid >> 9) ORDER BY (w.run_rowid >> 9)`);
+    for (const block of blocks.iterate(highWater, range.cutoff, range.anchor, ...filters.params)) {
+      digest.update(block.items);
+      total += block.size;
     }
-    return { total, fingerprint: `${total}:${sum}:${mix}` };
+    return { total, fingerprint: digest.digest("hex") };
   }
 
   private choices(
