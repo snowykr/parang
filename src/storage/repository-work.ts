@@ -8851,16 +8851,20 @@ export class RepositoryWork extends RepositoryLifecycle {
         // A same-head rereview can suppress a still-current completion.
         const latest = this.latestReviewObservation(repositoryId, pullRequestNumber, headSha);
         if (latest) {
-          if (latest.head_sha.toLowerCase() !== headSha.toLowerCase()) return "conflict";
-          if (latest.status === "RESOLVED" && latest.submitted_at) {
+          const sameHead = latest.head_sha.toLowerCase() === headSha.toLowerCase();
+          const local = inspection.local;
+          if (sameHead && latest.status === "RESOLVED" && latest.submitted_at) {
             current = { headSha: latest.head_sha, submittedAt: latest.submitted_at };
           } else if (
-            latest.status === "STALE" &&
+            local &&
+            local.headSha.toLowerCase() === headSha.toLowerCase() &&
+            local.submittedAt === submittedAt &&
+            latest.status !== "MERGED" &&
             !["closed", "merged", "merged_with_fix"].includes(latest.stale_reason ?? "") &&
-            Date.parse(latest.observed_at) <= Date.parse(submittedAt)
+            Date.parse(latest.observed_at) <= Date.parse(local.submittedAt)
           ) {
-            // An older nonterminal observation cannot invalidate a later Local completion.
-            // It is not evidence for a new dismissal: only an exact receipt counts.
+            // Skipping an inconclusive poll may reveal an even older head.
+            // Only a receipt for the selected Local generation can outlive it.
             replayOnly = true;
           } else return "conflict";
         }
