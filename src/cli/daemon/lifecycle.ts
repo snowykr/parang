@@ -1327,9 +1327,29 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
             }
             unique.add(key);
           }
-          for (const observation of discovered) {
+          const managed = () => {
             const live = repositories.getRepository(stored.id);
-            if (!live || live.managed === false || live.managementRevision !== stored.managementRevision) break;
+            return live && live.managed !== false && live.managementRevision === stored.managementRevision;
+          };
+          const reconcile = async (observation: CompletedReviewObservation) => {
+            if (observation.status === "RESOLVED") return;
+            repositories.clearReviewRequest(
+              observation.repositoryId,
+              observation.pullRequestNumber,
+              observation.status === "MERGED" ? "Pull request was merged" : "Pull request was closed",
+              observation.headSha,
+            );
+            await runtime.reconcileClosedPullRequest?.(
+              repository,
+              observation.pullRequestNumber,
+              observation.status,
+              observation.headSha,
+            );
+          };
+          // Finish independent verified results before making any additional GET.
+          const contested: CompletedReviewObservation[] = [];
+          for (const observation of discovered) {
+            if (!managed()) break;
             if (
               !repositories.recordDiscoveredCompletedReview(
                 observation,
@@ -1337,20 +1357,8 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
                 submissions.get(observation.pullRequestNumber),
               )
             ) {
-              // A delayed pre-close webhook and a genuine reopen look identical
-              // locally. Recheck once, fencing the second read independently.
-              if (observation.staleReason !== "closed" || !runtime.confirmPullRequestClosure) continue;
-              const fence = repositories.completedReviewHighWater();
-              const closed = await runtime.confirmPullRequestClosure(
-                repository,
-                observation.pullRequestNumber,
-                observation.headSha,
-              );
-              if (stopped) return;
-              const current = repositories.getRepository(stored.id);
-              if (!current || current.managed === false || current.managementRevision !== stored.managementRevision)
-                break;
-              if (!closed || !repositories.recordDiscoveredCompletedReview(observation, fence)) continue;
+              if (observation.staleReason === "closed") contested.push(observation);
+              continue;
             }
             const closedPullRequest =
               observation.status === "MERGED" ||
@@ -1359,20 +1367,37 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
                   observation.staleReason === "merged" ||
                   observation.staleReason === "merged_with_fix"));
             if (closedPullRequest) {
-              repositories.clearReviewRequest(
-                observation.repositoryId,
-                observation.pullRequestNumber,
-                observation.status === "MERGED" ? "Pull request was merged" : "Pull request was closed",
-                observation.headSha,
-              );
-              await runtime.reconcileClosedPullRequest?.(
-                repository,
-                observation.pullRequestNumber,
-                observation.status,
-                observation.headSha,
-              );
+              await reconcile(observation);
               if (stopped) return;
             }
+          }
+          // Distinguish delayed pre-close webhooks from genuine reopens with
+          // one independently fenced read. Never report a failed pass as healthy.
+          let recheckFailed = false;
+          for (const observation of contested) {
+            if (!runtime.confirmPullRequestClosure || !managed()) break;
+            const fence = repositories.completedReviewHighWater();
+            let closed: boolean;
+            try {
+              closed = await runtime.confirmPullRequestClosure(
+                repository,
+                observation.pullRequestNumber,
+                observation.headSha,
+              );
+            } catch (error) {
+              repositoryFailed(repository.id, "completed_reviews", error);
+              recheckFailed = true;
+              continue;
+            }
+            if (stopped) return;
+            if (!managed()) break;
+            if (!closed || !repositories.recordDiscoveredCompletedReview(observation, fence)) continue;
+            await reconcile(observation);
+            if (stopped) return;
+          }
+          if (recheckFailed) {
+            runtime.metrics?.api("discover_completed", "failure");
+            continue;
           }
           if (scope === "all") repositories.recordDiscoveryHealth(repository.id, "completed_reviews", "success");
           runtime.metrics?.api("discover_completed", "success");
