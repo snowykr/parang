@@ -252,6 +252,12 @@ export interface ControlPlaneRuntime {
       readonly deferHeadEffect?: (effect: () => void) => void;
     },
   ) => Promise<AutomaticReviewEligibility>;
+  /** Recheck an ambiguous closure after a concurrent review and dismissal. */
+  readonly confirmPullRequestClosure?: (
+    repository: RepositoryConfig,
+    pullRequestNumber: number,
+    headSha: string,
+  ) => Promise<boolean>;
   /** Reconciles controller work and worktrees after GitHub reports a closed PR. */
   readonly reconcileClosedPullRequest?: (
     repository: RepositoryConfig,
@@ -1330,8 +1336,22 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
                 readFences.get(observation.pullRequestNumber),
                 submissions.get(observation.pullRequestNumber),
               )
-            )
-              continue;
+            ) {
+              // A delayed pre-close webhook and a genuine reopen look identical
+              // locally. Recheck once, fencing the second read independently.
+              if (observation.staleReason !== "closed" || !runtime.confirmPullRequestClosure) continue;
+              const fence = repositories.completedReviewHighWater();
+              const closed = await runtime.confirmPullRequestClosure(
+                repository,
+                observation.pullRequestNumber,
+                observation.headSha,
+              );
+              if (stopped) return;
+              const current = repositories.getRepository(stored.id);
+              if (!current || current.managed === false || current.managementRevision !== stored.managementRevision)
+                break;
+              if (!closed || !repositories.recordDiscoveredCompletedReview(observation, fence)) continue;
+            }
             const closedPullRequest =
               observation.status === "MERGED" ||
               (observation.status === "STALE" &&

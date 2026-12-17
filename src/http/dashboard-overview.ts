@@ -396,7 +396,14 @@ async function runBoardAction(action, { label = null, announcement, identity, tr
     redrawBoardActions();
     say(message, entry.warning, true);
   }, boardActionResponseLimitMs);
+  const focusedHide = !label && trigger && document.activeElement === boardFocusTarget(trigger, null);
   redrawBoardActions();
+  if (focusedHide && document.activeElement === boardFilter.trigger) {
+    // Only the Hide that moved focus here may reclaim it. Tabbing away,
+    // even briefly, cancels restoration for this action.
+    displacedHide = { key: action.key, trigger };
+    boardFilter.trigger.addEventListener('blur', clearDisplacedHide, { once: true });
+  }
   const status = $('board-action-status');
   if (status) status.textContent = announcement;
   let failure = null;
@@ -489,6 +496,8 @@ function sortedCards(cards, direction) {
   });
 }
 
+let displacedHide = null;
+function clearDisplacedHide() { displacedHide = null; }
 function renderCardBoard(cards) {
   const groups = new Map([['In progress', []], ['Queued', []], ['Completed', []], ['Inactive', []]]);
   // Pending Hides leave the view before grouping, so counts, Top 5 and empty states use the same cards.
@@ -573,6 +582,11 @@ function renderCardBoard(cards) {
   for (const [id, total] of counts) $(id).textContent = String(total);
   if (keptSelect?.root.isConnected && keptSelect.root.contains(focused)) focused.focus({ preventScroll: true });
   else if (focusKey) boardFocusTarget(focused).focus({ preventScroll: true });
+  else if (displacedHide && focused === boardFilter.trigger) {
+    const restored = boardFocusTarget(displacedHide.trigger, null);
+    if (restored || !boardActions.has(displacedHide.key)) clearDisplacedHide();
+    restored?.focus({ preventScroll: true });
+  }
   syncBoardMetricTiles();
 }
 
