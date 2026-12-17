@@ -8837,6 +8837,24 @@ export class RepositoryWork extends RepositoryLifecycle {
       )
       .get(repositoryId, pullRequestNumber, completionHead ?? null);
   }
+  // A same-head open poll can establish reopening without proving a formal
+  // verdict. It must fall between the closure and the selected Local result.
+  private observedReopening(
+    repositoryId: string,
+    pullRequestNumber: number,
+    local: { headSha: string; submittedAt: string },
+    closedAt: string,
+  ): boolean {
+    return (
+      this.database.sqlite
+        .query(`SELECT 1 FROM completed_review_snapshots
+      WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?)
+        AND status = 'STALE' AND stale_reason = 'not_resolved'
+        AND julianday(observed_at) > julianday(?) AND julianday(observed_at) <= julianday(?)
+      LIMIT 1`)
+        .get(repositoryId, pullRequestNumber, local.headSha, closedAt, local.submittedAt) != null
+    );
+  }
   dismissMergedCompletedReview(
     repositoryId: string,
     pullRequestNumber: number,
@@ -8956,8 +8974,10 @@ export class RepositoryWork extends RepositoryLifecycle {
             local.headSha.toLowerCase() === headSha.toLowerCase() &&
             local.submittedAt === submittedAt &&
             latest.status !== "MERGED" &&
-            !["closed", "merged", "merged_with_fix"].includes(latest.stale_reason ?? "") &&
-            Date.parse(latest.observed_at) <= Date.parse(local.submittedAt)
+            !["merged", "merged_with_fix"].includes(latest.stale_reason ?? "") &&
+            Date.parse(latest.observed_at) <= Date.parse(local.submittedAt) &&
+            (latest.stale_reason !== "closed" ||
+              this.observedReopening(repositoryId, pullRequestNumber, local, latest.observed_at))
           ) {
             // Skipping an inconclusive poll may reveal an even older head.
             // Only a receipt for the selected Local generation can outlive it.
