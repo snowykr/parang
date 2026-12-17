@@ -1302,7 +1302,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
                 coverage.pullRequestNumber === number &&
                 coverage.verifiedCommentReview === true
               )
-                repositories.recordDiscoveredCompletedReview(coverage, readFences.get(number));
+                repositories.recordDiscoveredCompletedReview(coverage, readFences.get(number), submittedAt);
             },
           );
           if (stopped) break;
