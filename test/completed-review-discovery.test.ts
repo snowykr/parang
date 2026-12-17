@@ -931,11 +931,24 @@ test.each([
   }
 });
 
-test("#329 an already-read unmarked COMMENT hidden from its first webhook cannot fence the effective same-head APPROVED", async () => {
+test.each([
+  "during requests",
+  "before flush",
+])("#329 an already-read unmarked COMMENT hidden %s cannot fence verified history or the effective APPROVED", async (when) => {
   const database = new ParangDatabase(":memory:");
   try {
+    let onRequests: (() => Promise<void>) | undefined;
     const { runtime, repositories, number, pr, reviews, diagnostics, sweep, card, latest, hide, receipts } =
-      await sameHeadSweepFixture(database, true);
+      await sameHeadSweepFixture(database, true, (gateway) => ({
+        ...gateway,
+        getPullRequestReviewRequests: async (ref) => {
+          const result = await gateway.getPullRequestReviewRequests!(ref);
+          const hook = onRequests;
+          onRequests = undefined;
+          await hook?.();
+          return result;
+        },
+      }));
     const approvedAt = reviewAt;
     const commentedAt = "2026-08-21T00:01:00.000Z";
     const approval = review("APPROVED", pr.headRefOid, approvedAt);
@@ -974,9 +987,13 @@ test("#329 an already-read unmarked COMMENT hidden from its first webhook cannot
     expect(receipts()).toEqual([]);
 
     // The authenticated read already includes T2, yet still selects T1 as the effective verdict.
-    reviews.set(number, [approval, comment]);
+    const prior = {
+      ...review("COMMENTED", pr.headRefOid, new Date(Date.parse(approvedAt) - 60000).toISOString()),
+      body: canonicalBody(pr.headRefOid),
+    };
+    reviews.set(number, [prior, approval, comment]);
     let saved: ReturnType<typeof receipts> = [];
-    await sweep(async () => {
+    const deliver = async () => {
       // T2's first delivery lands unverified as RESOLVED/COMMENTED and the operator hides it.
       await dispatchDaemonWebhook(repositories, runtime, commentWebhook);
       expect(latest()).toMatchObject({ head_sha: pr.headRefOid, review_state: "COMMENTED", submitted_at: commentedAt });
@@ -986,8 +1003,17 @@ test("#329 an already-read unmarked COMMENT hidden from its first webhook cannot
       expect(saved).toHaveLength(1);
       expect(saved[0]).toMatchObject({ head_sha: pr.headRefOid, submitted_at: commentedAt });
       expect(card()).toBeUndefined();
-    });
+    };
+    if (when === "during requests") onRequests = deliver;
+    await sweep(when === "before flush" ? deliver : undefined);
     expect(saved).toHaveLength(1);
+    expect(
+      database.sqlite
+        .query(
+          "SELECT submitted_at FROM completed_review_snapshots WHERE repository_id = ? AND pull_request_number = ? AND verified_comment_review = 1",
+        )
+        .get(repository.id, number),
+    ).toEqual({ submitted_at: prior.submittedAt });
 
     // Hiding an already-read non-verdict must not drop the effective T1 approval.
     expect(latest()).toEqual({
