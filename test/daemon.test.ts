@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { expect, spyOn, test } from "bun:test";
+import { expect, setSystemTime, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8076,9 +8076,26 @@ test("webhook claims are heartbeated and stale owners cannot complete", async ()
         pull_request: { number: 7, head: { sha: headSha } },
       },
     };
+    // Keep the real heartbeat timer, but do not make its first tick race an
+    // eight-millisecond wall-clock deadline on a preempted test process.
+    const started = Date.now();
+    setSystemTime(started);
+    const heartbeat = repositories.heartbeatWebhookDeliveryClaim.bind(repositories);
+    const renewed = Promise.withResolvers<void>();
+    repositories.heartbeatWebhookDeliveryClaim = (...args) => {
+      heartbeat(...args);
+      renewed.resolve();
+    };
     const dispatch = dispatchDaemonWebhook(repositories, runtime, webhook);
     await refreshStarted;
-    await Bun.sleep(20);
+    await renewed.promise;
+    setSystemTime(started + 20);
+    const claim = database.sqlite
+      .query<{ claim_expires_at: string }, [string]>(
+        "SELECT claim_expires_at FROM webhook_deliveries WHERE delivery_id = ?",
+      )
+      .get(webhook.deliveryId);
+    expect(Date.parse(claim!.claim_expires_at)).toBeGreaterThan(Date.now());
     await dispatchDaemonWebhook(repositories, runtime, webhook);
     expect(refreshes).toBe(1);
     releaseRefresh();
@@ -8086,9 +8103,10 @@ test("webhook claims are heartbeated and stale owners cannot complete", async ()
     await dispatchDaemonWebhook(repositories, runtime, webhook);
     expect(refreshes).toBe(1);
 
-    const heartbeat = repositories.heartbeatWebhookDeliveryClaim.bind(repositories);
+    const revoked = Promise.withResolvers<void>();
     repositories.heartbeatWebhookDeliveryClaim = (deliveryId, claimToken, leaseMs) => {
       repositories.releaseWebhookDeliveryClaim(deliveryId, claimToken);
+      revoked.resolve();
       heartbeat(deliveryId, claimToken, leaseMs);
     };
     const lost = { ...webhook, deliveryId: "lost-heartbeat" };
@@ -8098,7 +8116,7 @@ test("webhook claims are heartbeated and stale owners cannot complete", async ()
         {
           ...runtime,
           refreshCi: async () => {
-            await Bun.sleep(10);
+            await revoked.promise;
             return undefined;
           },
         },
@@ -8109,6 +8127,7 @@ test("webhook claims are heartbeated and stale owners cannot complete", async ()
     await dispatchDaemonWebhook(repositories, runtime, lost);
     expect(refreshes).toBe(2);
   } finally {
+    setSystemTime();
     database.close();
   }
 });
