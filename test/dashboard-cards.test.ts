@@ -4499,6 +4499,15 @@ test.each([
   try {
     const number = 355;
     const sha = head("8");
+    // Discovery saw a previous head before this Local review was submitted.
+    repositories.recordCompletedReviewSnapshot({
+      repositoryId: repository.id,
+      pullRequestNumber: number,
+      headSha: head("7"),
+      status: "STALE",
+      staleReason: "not_resolved",
+      observedAt: new Date(Date.now() - 2000).toISOString(),
+    });
     repositories.recordCompletedReviewSnapshot({
       repositoryId: repository.id,
       pullRequestNumber: number,
@@ -4545,9 +4554,18 @@ test.each([
     observe("not_resolved", 0);
     expect(hide()).toBe("already_dismissed");
     expect(history()).toEqual(before);
-    observe("new_request", 1);
+    if (staleReason === "not_resolved") {
+      repositories.recordCompletedReviewSnapshot({
+        repositoryId: repository.id,
+        pullRequestNumber: number,
+        headSha: head("6"),
+        status: "STALE",
+        staleReason: "not_resolved",
+        observedAt: new Date(Date.parse(otherTime) + 1).toISOString(),
+      });
+    } else observe("new_request", 1);
     expect(hide()).toBe("conflict");
-    // A subsequent inconclusive read must not erase the new request.
+    // A subsequent inconclusive read cannot undo a different head or a new request.
     observe("not_resolved", 2);
     expect(hide()).toBe("conflict");
     expect(history()).toEqual(before);
