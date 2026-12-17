@@ -1368,7 +1368,7 @@ async function createProductionRoleRuntime(
     repository: RepositoryConfig,
     scope: "all" | "terminal_candidates" = "all",
     beginRead?: (pullRequestNumber: number) => void,
-    bufferEvidence?: (
+    retainEvidence?: (
       number: number,
       submittedAt: string | undefined,
       coverage: CompletedReviewObservation | undefined,
@@ -1533,11 +1533,12 @@ async function createProductionRoleRuntime(
         );
         // Even a stale outcome can positively identify which submission the
         // authenticated read already saw, without publishing it as a verdict.
-        if (bufferEvidence) bufferEvidence(pullRequestNumber, latestReview?.submittedAt, coverage);
-        else if (coverage)
-          writeWhileManagementCurrent(repository.id, managementCurrent, () =>
-            options.repositories.recordCompletedReviewSnapshot(coverage),
-          );
+        if (coverage) {
+          writeWhileManagementCurrent(repository.id, managementCurrent, () => {
+            if (retainEvidence) retainEvidence(pullRequestNumber, latestReview?.submittedAt, coverage);
+            else options.repositories.recordCompletedReviewSnapshot(coverage);
+          });
+        } else retainEvidence?.(pullRequestNumber, latestReview?.submittedAt, undefined);
         if (latestReview?.state.toUpperCase() === "DISMISSED") {
           return {
             repositoryId: repository.id,
