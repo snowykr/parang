@@ -422,11 +422,9 @@ async function runBoardAction(action, { label = null, announcement, identity, tr
     if (entry.stale) entry.warning = 'Waiting for a fresh review status for ' + identity + '.';
   }
   redrawBoardActions();
-  if (failure) {
-    say(message, errorPrefix + failure.message, true);
-    const focused = document.activeElement;
-    if (trigger && (!focused || focused === document.body || !focused.isConnected)) boardFocusTarget(trigger).focus({ preventScroll: true });
-  }
+  // The redraw restores only focus displaced by this action. A user who
+  // blurred the board while the request was pending keeps their new focus.
+  if (failure) say(message, errorPrefix + failure.message, true);
   await refresh(true, failure ? failure.message : '');
   return !failure;
 }

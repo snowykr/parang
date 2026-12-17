@@ -823,6 +823,7 @@ test.each([
   "409",
   "drop",
   "moved",
+  "body",
 ])("#057edge a failed Hide returns keyboard focus unless the user moved it: %s", async (outcome) => {
   const app = await createDashboardApp();
   const post = app.hold("/dashboard/api/dismiss-completed");
@@ -838,13 +839,18 @@ test.each([
     filter.dispatchEvent(new app.window.Event("blur"));
     app.document.querySelector<HTMLElement>("#board a.pr-link")!.focus();
     filter.focus();
+  } else if (outcome === "body") {
+    filter.blur();
+    filter.dispatchEvent(new app.window.Event("blur"));
+    expect(app.document.activeElement === app.document.body).toBeTrue();
   }
-  if (outcome === "drop") await post.drop();
+  if (outcome === "drop" || outcome === "body") await post.drop();
   else await post.release(Response.json({ error: "not applied" }, { status: 409 }));
   await app.settle();
   const restored = app.document.querySelector<HTMLButtonElement>(selector)!;
   expect(restored?.isConnected).toBeTrue();
-  expect(app.document.activeElement === (outcome === "moved" ? filter : restored)).toBeTrue();
+  const expected = outcome === "body" ? app.document.body : outcome === "moved" ? filter : restored;
+  expect(app.document.activeElement === expected).toBeTrue();
 });
 
 test("Overview hide restores only the same action after a redraw", async () => {
