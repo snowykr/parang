@@ -1112,6 +1112,25 @@ export function signalBoundRunner(base: CommandRunner, signal: AbortSignal): Com
 /** Lock waits reported by the runtime for one job, by phase. */
 const LOCK_PHASES: readonly SourcePhase[] = ["lock_wait", "seed_lock_wait", "writeback_lock_wait"];
 
+export async function acquireLane(
+  gate: AdjustableGate,
+  signal: AbortSignal,
+  timing: { admissionWaitMs: number; arrivalToAdmissionMs: number | null },
+  arrival: number,
+  requested = arrival,
+): Promise<() => void> {
+  try {
+    const release = await gate.acquire(signal);
+    const admitted = now();
+    timing.admissionWaitMs = admitted - requested;
+    timing.arrivalToAdmissionMs = admitted - arrival;
+    return release;
+  } catch (error) {
+    timing.admissionWaitMs = now() - requested;
+    throw error;
+  }
+}
+
 async function runJob(
   ctx: RunContext,
   job: JobPlan,
@@ -1165,7 +1184,7 @@ async function runJob(
   const state = {
     permitWaitMs: 0,
     admissionWaitMs: 0,
-    arrivalToAdmissionMs: 0,
+    arrivalToAdmissionMs: null as number | null,
     prepareMs: 0,
     materializeMs: 0,
     cleanupMs: null as number | null,
@@ -1204,13 +1223,18 @@ async function runJob(
     else state.cleanupMs = await run();
   };
   let release: (() => void) | undefined;
+  const acquirePermit = async (acquire: () => Promise<() => void>, start: number) => {
+    try {
+      return await acquire();
+    } finally {
+      state.permitWaitMs = now() - start;
+    }
+  };
   let releasePermit: (() => void) | undefined;
   try {
     await jobScope.run(recorder, async () => {
       if (ctx.role === "local") {
-        release = await gate.acquire(signal);
-        state.admissionWaitMs = now() - arrival;
-        state.arrivalToAdmissionMs = state.admissionWaitMs;
+        release = await acquireLane(gate, signal, state, arrival);
         ctx.collector.phase(ctx.role, "admission_wait", "ok", state.admissionWaitMs);
         state.cacheEntryPresentAtStart = await exists(controllerCachePath(ctx, repo));
         const credential: GitHubUserCredential = {
@@ -1251,12 +1275,8 @@ async function runJob(
             }),
         );
       } else if (ctx.role === "controller_evidence") {
-        release = await gate.acquire(signal);
-        const admitted = now();
-        state.admissionWaitMs = admitted - arrival;
-        state.arrivalToAdmissionMs = state.admissionWaitMs;
-        const releaseSlot = await ctx.evidenceSlots.acquire(repo.nodeId, signal);
-        state.permitWaitMs = now() - admitted;
+        release = await acquireLane(gate, signal, state, arrival);
+        const releaseSlot = await acquirePermit(() => ctx.evidenceSlots.acquire(repo.nodeId, signal), now());
         ctx.collector.phase(ctx.role, "admission_wait", "ok", state.permitWaitMs);
         try {
           state.cacheEntryPresentAtStart = await exists(controllerCachePath(ctx, repo));
@@ -1305,8 +1325,7 @@ async function runJob(
           releaseSlot();
         }
       } else {
-        releasePermit = await ctx.permits.acquire(repo.nodeId, signal);
-        state.permitWaitMs = now() - arrival;
+        releasePermit = await acquirePermit(() => ctx.permits.acquire(repo.nodeId, signal), arrival);
         ctx.collector.phase(ctx.role, "admission_wait", "ok", state.permitWaitMs);
         state.cacheEntryPresentAtStart = await exists(residentCachePath(ctx, repo));
         const identity: ReviewSourceIdentity = {
@@ -1356,10 +1375,7 @@ async function runJob(
         state.lockWaitMs = runtimeLockWaitMs();
         releasePermit();
         releasePermit = undefined;
-        const laneRequested = now();
-        release = await gate.acquire(signal);
-        state.admissionWaitMs = now() - laneRequested;
-        state.arrivalToAdmissionMs = now() - arrival;
+        release = await acquireLane(gate, signal, state, arrival, now());
         // The resident's own materialization; it times `link` and `checkout` through `observation`.
         const checkout = join(paths.checkouts, attemptId);
         const custodyMarker = agentWorktreeMarker("benchmark", attemptId, "benchmark");
@@ -1423,7 +1439,7 @@ async function runJob(
       arrivalMs: round(arrival - phaseStart),
       permitWaitMs: round(state.permitWaitMs),
       admissionWaitMs: round(state.admissionWaitMs),
-      arrivalToAdmissionMs: round(state.arrivalToAdmissionMs),
+      arrivalToAdmissionMs: state.arrivalToAdmissionMs === null ? null : round(state.arrivalToAdmissionMs),
       prepareMs: round(state.prepareMs),
       materializeMs: round(state.materializeMs),
       cleanupMs: state.cleanupMs === null ? null : round(state.cleanupMs),

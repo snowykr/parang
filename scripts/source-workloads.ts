@@ -957,8 +957,9 @@ export interface JobResult {
   /**
    * Arrival to lane admission, whatever happened in between: Local and controller evidence wait
    * only for the lane; SSH first waits for a preparation permit and prepares the source.
+   * Null if the job never acquired a lane; the interrupted wait is still recorded.
    */
-  readonly arrivalToAdmissionMs: number;
+  readonly arrivalToAdmissionMs: number | null;
   readonly prepareMs: number;
   readonly materializeMs: number;
   /** Null while held: its cleanup is part of the phase's deferred cleanup. */

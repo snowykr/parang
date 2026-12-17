@@ -9,6 +9,7 @@ import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import {
+  acquireLane,
   localHeldMarker,
   localHeldVerdict,
   releaseHeldRows,
@@ -305,6 +306,23 @@ describe("#057reg Local held rows check their custody marker", () => {
 });
 
 describe("#057reg arrival-to-admission is reported apart from the lane wait", () => {
+  test("#382 interrupted waits are elapsed time but not an admission", async () => {
+    const gate = new AdjustableGate(0);
+    const signal = new AbortController();
+    const timing = { admissionWaitMs: 0, arrivalToAdmissionMs: null as number | null };
+    const requested = performance.now() - 100;
+    const pending = acquireLane(gate, signal.signal, timing, requested - 500, requested);
+    signal.abort();
+    await expect(pending).rejects.toThrow();
+    expect(timing.admissionWaitMs).toBeGreaterThanOrEqual(100);
+    expect(timing.arrivalToAdmissionMs).toBeNull();
+    expect(gate.waiting).toBe(0);
+    gate.setLimit(1);
+    const release = await acquireLane(gate, new AbortController().signal, timing, requested - 500, requested);
+    expect(timing.arrivalToAdmissionMs).toBeCloseTo(timing.admissionWaitMs + 500);
+    release();
+  });
+
   test("#057reg p50/p95 of arrival to admission cover permit wait and preparation, per class too", () => {
     // SSH-like rows: the lane gate is immediate, but admission comes after permit wait and preparation.
     const jobs = Array.from({ length: 20 }, (_, index) =>
