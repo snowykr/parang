@@ -1275,6 +1275,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
         if (stored.managed === false) continue;
         try {
           const repository = policyRepository(stored);
+          const sweepHighWater = repositories.completedReviewHighWater();
           const discovered = await runtime.discoverCompletedReviews(repository, scope);
           if (stopped) break;
           const current = repositories.getRepository(stored.id);
@@ -1301,7 +1302,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
           for (const observation of discovered) {
             const live = repositories.getRepository(stored.id);
             if (!live || live.managed === false || live.managementRevision !== stored.managementRevision) break;
-            repositories.recordCompletedReviewSnapshot(observation);
+            repositories.recordCompletedReviewSnapshot(observation, sweepHighWater);
             const closedPullRequest =
               observation.status === "MERGED" ||
               (observation.status === "STALE" &&

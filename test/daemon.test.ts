@@ -5629,6 +5629,68 @@ test("delayed review-requested webhook is fresh-validated and cannot resurrect c
     database.close();
   }
 });
+test.each([
+  "stale_head",
+  "new_request",
+  "dismissed",
+] as const)("#329 buffered %s cannot supersede a Remote receipt confirmed during the sweep", async (staleReason) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const target = { repositoryId: repository.id, pullRequestNumber: 7, headSha };
+    const submittedAt = "2026-08-21T00:01:00.000Z";
+    repositories.recordCompletedReviewSnapshot({
+      ...target,
+      headSha: "9".repeat(40),
+      status: "RESOLVED",
+      reviewState: "CHANGES_REQUESTED",
+      submittedAt: "2026-08-21T00:00:00.000Z",
+    });
+    const hide = () => repositories.dismissCompletedCard(repository.id, 7, headSha, submittedAt, submittedAt);
+    const history = () => database.sqlite.query("SELECT * FROM completed_review_card_dismissals").all();
+    let saved: ReturnType<typeof history> = [];
+    const stop = startControlPlaneLifecycle(repositories, {
+      refreshCi: async () => undefined,
+      discoverCompletedReviews: async () => {
+        const buffered = { ...target, status: "STALE" as const, staleReason };
+        // The submitted-review handler records the new verdict while discovery is waiting on a different PR.
+        repositories.recordCompletedReviewSnapshot({
+          ...target,
+          status: "RESOLVED",
+          reviewState: "APPROVED",
+          submittedAt,
+        });
+        expect(repositories.dashboardStatus().cards).toMatchObject([
+          { completionSource: "REMOTE_VERIFIED", submittedAt },
+        ]);
+        expect(hide()).toBe("dismissed");
+        saved = history();
+        return [buffered, { ...buffered, pullRequestNumber: 8 }];
+      },
+      discoverOpenPullRequests: async () => [],
+      reconciliationIntervalMs: 60000,
+      reviewPollIntervalMs: 60000,
+    });
+    try {
+      await stop.startupReady;
+    } finally {
+      await stop();
+    }
+    expect(saved).toHaveLength(1);
+    expect(hide()).toBe("already_dismissed");
+    expect(history()).toEqual(saved);
+    expect(
+      database.sqlite.query("SELECT stale_reason FROM completed_review_snapshots WHERE pull_request_number = 8").get(),
+    ).toEqual({ stale_reason: staleReason });
+    repositories.recordCompletedReviewSnapshot({ ...target, status: "STALE", staleReason });
+    expect(hide()).toBe("conflict");
+    expect(history()).toEqual(saved);
+  } finally {
+    database.close();
+  }
+});
+
 test("startup preserves completed-first ordering and periodic discovery publishes a new request first", async () => {
   const database = new ParangDatabase(":memory:");
   try {
