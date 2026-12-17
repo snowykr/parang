@@ -5633,6 +5633,7 @@ test.each([
   "stale_head",
   "new_request",
   "dismissed",
+  "closed",
 ] as const)("#329 buffered %s cannot supersede a Remote receipt confirmed during the sweep", async (staleReason) => {
   const database = new ParangDatabase(":memory:");
   try {
@@ -5648,11 +5649,17 @@ test.each([
       submittedAt: "2026-08-21T00:00:00.000Z",
     });
     const hide = () => repositories.dismissCompletedCard(repository.id, 7, headSha, submittedAt, submittedAt);
-    const history = () => database.sqlite.query("SELECT * FROM completed_review_card_dismissals").all();
+    const history = () =>
+      database.sqlite.query("SELECT * FROM completed_review_card_dismissals WHERE pull_request_number=7").all();
     let saved: ReturnType<typeof history> = [];
+    const closed: number[] = [];
     const stop = startControlPlaneLifecycle(repositories, {
       refreshCi: async () => undefined,
-      discoverCompletedReviews: async () => {
+      reconcileClosedPullRequest: async (_, number) => {
+        closed.push(number);
+      },
+      discoverCompletedReviews: async (_repo, _scope, beginRead?: (number: number) => void) => {
+        beginRead?.(7);
         const buffered = { ...target, status: "STALE" as const, staleReason };
         // The submitted-review handler records the new verdict while discovery is waiting on a different PR.
         repositories.recordCompletedReviewSnapshot({
@@ -5666,6 +5673,18 @@ test.each([
         ]);
         expect(hide()).toBe("dismissed");
         saved = history();
+        // The next PR in this sweep is read after its verdict and dismissal.
+        repositories.recordCompletedReviewSnapshot({
+          ...target,
+          pullRequestNumber: 8,
+          status: "RESOLVED",
+          reviewState: "APPROVED",
+          submittedAt,
+        });
+        expect(repositories.dismissCompletedCard(repository.id, 8, headSha, submittedAt, submittedAt)).toBe(
+          "dismissed",
+        );
+        beginRead?.(8);
         return [buffered, { ...buffered, pullRequestNumber: 8 }];
       },
       discoverOpenPullRequests: async () => [],
@@ -5681,8 +5700,14 @@ test.each([
     expect(hide()).toBe("already_dismissed");
     expect(history()).toEqual(saved);
     expect(
-      database.sqlite.query("SELECT stale_reason FROM completed_review_snapshots WHERE pull_request_number = 8").get(),
+      database.sqlite
+        .query(
+          "SELECT stale_reason FROM completed_review_snapshots WHERE pull_request_number = 8 ORDER BY rowid DESC LIMIT 1",
+        )
+        .get(),
     ).toEqual({ stale_reason: staleReason });
+    expect(closed).toEqual(staleReason === "closed" ? [8] : []);
+    expect(repositories.dismissCompletedCard(repository.id, 8, headSha, submittedAt, submittedAt)).toBe("conflict");
     repositories.recordCompletedReviewSnapshot({ ...target, status: "STALE", staleReason });
     expect(hide()).toBe("conflict");
     expect(history()).toEqual(saved);
