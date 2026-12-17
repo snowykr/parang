@@ -8594,7 +8594,7 @@ export class RepositoryWork extends RepositoryLifecycle {
   recordDiscoveredCompletedReview(
     snapshot: CompletedReviewObservation,
     readHighWater: { verdict: number; dismissal: number } | undefined,
-    evidence?: { submittedAt: string | undefined; coverage: CompletedReviewObservation | undefined },
+    lastSeenSubmission?: string,
   ): boolean {
     return this.database.transaction(() => {
       if (
@@ -8605,7 +8605,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       ) {
         // A late webhook can repeat an already known verdict or deliver a
         // previously unseen but older submission. Neither supersedes this read.
-        const observedSubmission = snapshot.status === "RESOLVED" ? snapshot.submittedAt : evidence?.submittedAt;
+        const observedSubmission = snapshot.status === "RESOLVED" ? snapshot.submittedAt : lastSeenSubmission;
         const newer = this.database.sqlite
           .query<{ id: string }, [string, number, number, number, number, string | null]>(`
           SELECT s.id FROM completed_review_snapshots s
@@ -8632,17 +8632,6 @@ export class RepositoryWork extends RepositoryLifecycle {
           );
         if (newer) return false;
       }
-      // Retain this read's verified history only after checking the fence. It
-      // must never look like an independent webhook or become a transient card.
-      const coverage = evidence?.coverage;
-      if (
-        coverage &&
-        coverage.repositoryId === snapshot.repositoryId &&
-        coverage.pullRequestNumber === snapshot.pullRequestNumber &&
-        coverage.headSha === snapshot.headSha &&
-        coverage.verifiedCommentReview === true
-      )
-        this.recordCompletedReviewSnapshot(coverage);
       this.recordCompletedReviewSnapshot(snapshot);
       return true;
     });

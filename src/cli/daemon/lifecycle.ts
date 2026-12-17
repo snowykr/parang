@@ -210,7 +210,7 @@ export interface ControlPlaneRuntime {
     repository: RepositoryConfig,
     scope?: "all" | "terminal_candidates",
     beginRead?: (pullRequestNumber: number) => void,
-    bufferEvidence?: (
+    retainEvidence?: (
       number: number,
       submittedAt: string | undefined,
       coverage: CompletedReviewObservation | undefined,
@@ -1282,15 +1282,22 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
         try {
           const repository = policyRepository(stored);
           const readFences = new Map<number, ReturnType<Repositories["completedReviewHighWater"]>>();
-          const evidence = new Map<
-            number,
-            { submittedAt: string | undefined; coverage: CompletedReviewObservation | undefined }
-          >();
+          const submissions = new Map<number, string>();
           const discovered = await runtime.discoverCompletedReviews(
             repository,
             scope,
             (number) => readFences.set(number, repositories.completedReviewHighWater()),
-            (number, submittedAt, coverage) => evidence.set(number, { submittedAt, coverage }),
+            (number, submittedAt, coverage) => {
+              if (submittedAt) submissions.set(number, submittedAt);
+              // A sibling candidate can abort the batch after this PR has been verified.
+              if (
+                coverage &&
+                coverage.repositoryId === repository.id &&
+                coverage.pullRequestNumber === number &&
+                coverage.verifiedCommentReview === true
+              )
+                repositories.recordDiscoveredCompletedReview(coverage, readFences.get(number));
+            },
           );
           if (stopped) break;
           const current = repositories.getRepository(stored.id);
@@ -1321,7 +1328,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
               !repositories.recordDiscoveredCompletedReview(
                 observation,
                 readFences.get(observation.pullRequestNumber),
-                evidence.get(observation.pullRequestNumber),
+                submissions.get(observation.pullRequestNumber),
               )
             )
               continue;
