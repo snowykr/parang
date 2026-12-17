@@ -4490,11 +4490,12 @@ test.each([
 });
 
 test.each([
-  "new_request",
-  "not_resolved",
-  "stale_head",
-  "dismissed",
-])("#329 an exact hidden Local completion replays despite a prior stale observation: %s", (staleReason) => {
+  ["not_resolved", "new_request"],
+  ["not_resolved", "not_resolved"],
+  ["not_resolved", "stale_head"],
+  ["not_resolved", "dismissed"],
+  ["closed", "not_resolved"],
+])("#329 exact hidden Local replay after %s on the previous head and %s on this head", (previousReason, staleReason) => {
   const { database, repositories } = fixture(false);
   try {
     const number = 355;
@@ -4505,7 +4506,7 @@ test.each([
       pullRequestNumber: number,
       headSha: head("7"),
       status: "STALE",
-      staleReason: "not_resolved",
+      staleReason: previousReason,
       observedAt: new Date(Date.now() - 2000).toISOString(),
     });
     repositories.recordCompletedReviewSnapshot({
@@ -4554,7 +4555,8 @@ test.each([
     observe("not_resolved", 0);
     expect(hide()).toBe("already_dismissed");
     expect(history()).toEqual(before);
-    if (staleReason === "not_resolved") {
+    if (previousReason === "closed") observe("closed", 1);
+    else if (staleReason === "not_resolved") {
       repositories.recordCompletedReviewSnapshot({
         repositoryId: repository.id,
         pullRequestNumber: number,
