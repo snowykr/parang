@@ -8222,6 +8222,8 @@ test("#379 the pending layer is an inset, theme-aware card overlay with a 20px s
   expect(layer).toContain("position:absolute");
   expect(layer).toContain("inset:0");
   expect(layer).toContain("border-radius:inherit");
+  // Pending feedback must not intercept navigation to the underlying PR.
+  expect(layer).toContain("pointer-events:none");
   expect(layer).not.toContain("backdrop-filter");
   expect(layer).not.toMatch(/(^|;)opacity:/);
   const group = cssDeclarations(".card-pending-status");

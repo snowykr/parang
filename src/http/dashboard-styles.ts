@@ -165,7 +165,7 @@ div.metric[tabindex="-1"]:focus{outline:none}
 .card{position:relative;background:var(--surface);border:1px solid var(--line);border-radius:var(--radius-card);padding:12px;margin-top:8px;min-width:0;overflow-wrap:anywhere}
 .card:hover{border-color:var(--control)}
 /* #379 pending Retry/Stop: an inset layer inside the card; canvas darkens dark themes and tints light ones. */
-.card-pending{position:absolute;inset:0;z-index:2;display:grid;place-items:center;padding:8px;border-radius:inherit;background:color-mix(in srgb,var(--canvas) 62%,transparent)}
+.card-pending{position:absolute;inset:0;pointer-events:none;z-index:2;display:grid;place-items:center;padding:8px;border-radius:inherit;background:color-mix(in srgb,var(--canvas) 62%,transparent)}
 .card-pending-status{display:inline-flex;align-items:center;gap:8px;max-width:100%;padding:8px 14px;border:1px solid var(--line);border-radius:999px;background:var(--overlay);color:var(--text);box-shadow:0 4px 16px #0000002e}
 .card-pending-spinner{flex:none;width:20px;height:20px;border:2.5px solid color-mix(in srgb,var(--text) 28%,transparent);border-top-color:var(--text);border-radius:50%;animation:card-pending-spin .8s linear infinite}
 .card-pending-label{font-size:16px;font-weight:600;line-height:1.25;color:var(--text);white-space:nowrap}
