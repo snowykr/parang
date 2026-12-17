@@ -795,6 +795,142 @@ test.each([
   }
 });
 
+test.each([
+  "still-closed",
+  "reopened",
+] as const)("#329 an APPROVED webhook hidden during a buffered CLOSED sweep fences closure only when the PR is %s at flush", async (variant) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    // The fixture PR's live GitHub state; it is the only PR the fixture gateway serves.
+    let state = "OPEN";
+    // Counts PR reads after the buffered sweep's hook and before the next phase's open-PR listing.
+    let flushing = false;
+    let revalidations = 0;
+    const { runtime, repositories, number, pr, reviews, diagnostics, sweep, card, latest, hide, receipts } =
+      await sameHeadSweepFixture(database, true, (gateway) => ({
+        ...gateway,
+        // GitHub lists only open PRs; reviewed-by:@me still lists the closed one.
+        listOpenPullRequests: async (ref) => {
+          flushing = false;
+          return state === "OPEN" ? gateway.listOpenPullRequests!(ref) : [];
+        },
+        getPullRequest: async (ref) => {
+          if (flushing) revalidations += 1;
+          return { ...(await gateway.getPullRequest(ref)), state };
+        },
+      }));
+    const reconciled = spyOn(runtime, "reconcileClosedPullRequest");
+    const changesAt = reviewAt;
+    // The still-closed approval predates the close; the reopened one follows the reopen.
+    const approvedAt = variant === "still-closed" ? "2026-08-21T00:01:00.000Z" : "2026-08-22T00:01:00.000Z";
+    const changes = review("CHANGES_REQUESTED", pr.headRefOid, changesAt);
+    const approval = review("APPROVED", pr.headRefOid, approvedAt);
+    // GitHub's first delivery of the approval, held back until the CLOSED read has completed.
+    const approvalWebhook = {
+      deliveryId: `approval-${variant}`,
+      event: "pull_request_review",
+      payload: {
+        action: "submitted",
+        number,
+        repository: { full_name: repository.externalId, html_url: "https://github.com/acme/widget" },
+        sender: { login: "reviewer" },
+        review: {
+          id: approval.id,
+          state: "approved",
+          commit_id: pr.headRefOid,
+          submitted_at: approvedAt,
+          user: { login: "reviewer" },
+        },
+        pull_request: {
+          number,
+          head: { sha: pr.headRefOid },
+          base: { sha: pr.baseRefOid },
+          html_url: `https://github.com/acme/widget/pull/${number}`,
+        },
+      },
+    };
+
+    // A prior CHANGES_REQUESTED snapshot keeps the PR in the completed-review sweep.
+    reviews.set(number, [changes]);
+    await sweep();
+    expect(latest()).toEqual({
+      head_sha: pr.headRefOid,
+      status: "RESOLVED",
+      review_state: "CHANGES_REQUESTED",
+      stale_reason: null,
+      submitted_at: changesAt,
+    });
+    expect(receipts()).toEqual([]);
+    reconciled.mockClear();
+
+    // GitHub reports the PR CLOSED at the unchanged head when the sweep reads it.
+    state = "CLOSED";
+    if (variant === "still-closed") reviews.set(number, [changes, approval]);
+    let saved: ReturnType<typeof receipts> = [];
+    await sweep(async () => {
+      if (variant === "reopened") {
+        // The same PR is reopened after the original read and newly approved.
+        state = "OPEN";
+        reviews.set(number, [changes, approval]);
+      }
+      await dispatchDaemonWebhook(repositories, runtime, approvalWebhook);
+      expect(latest()).toMatchObject({ head_sha: pr.headRefOid, review_state: "APPROVED", submitted_at: approvedAt });
+      expect(card()).toMatchObject({ kind: "COMPLETED", headSha: pr.headRefOid, submittedAt: approvedAt });
+      expect(hide(approvedAt)).toBe("dismissed");
+      saved = receipts();
+      expect(saved).toHaveLength(1);
+      expect(saved[0]).toMatchObject({ head_sha: pr.headRefOid, submitted_at: approvedAt });
+      expect(card()).toBeUndefined();
+      flushing = true;
+    });
+    expect(saved).toHaveLength(1);
+    // The contested closure is revalidated by exactly one authenticated PR read.
+    expect(revalidations).toBe(1);
+
+    if (variant === "still-closed") {
+      // A delayed pre-close approval is not reopening evidence: the confirmed closure lands.
+      expect(latest()).toMatchObject({ head_sha: pr.headRefOid, status: "STALE", stale_reason: "closed" });
+      expect(repositories.hasEffectiveFormalReview(repository.id, number, pr.headRefOid)).toBeFalse();
+      expect(reconciled).toHaveBeenCalledTimes(1);
+      expect(reconciled).toHaveBeenCalledWith(
+        expect.objectContaining({ id: repository.id }),
+        number,
+        "STALE",
+        pr.headRefOid,
+      );
+    } else {
+      // The genuine reopen keeps the hidden approval effective and runs no closure reconciliation.
+      expect(latest()).toEqual({
+        head_sha: pr.headRefOid,
+        status: "RESOLVED",
+        review_state: "APPROVED",
+        stale_reason: null,
+        submitted_at: approvedAt,
+      });
+      expect(card()).toBeUndefined();
+      expect(repositories.hasEffectiveFormalReview(repository.id, number, pr.headRefOid)).toBeTrue();
+      expect(reconciled).not.toHaveBeenCalled();
+    }
+    expect(receipts()).toEqual(saved);
+
+    // The next unchanged sweep agrees with GitHub and leaves the receipt immutable.
+    await sweep();
+    if (variant === "still-closed") {
+      expect(latest()).toMatchObject({ status: "STALE", stale_reason: "closed" });
+      expect(repositories.hasEffectiveFormalReview(repository.id, number, pr.headRefOid)).toBeFalse();
+    } else {
+      expect(latest()).toMatchObject({ status: "RESOLVED", review_state: "APPROVED", submitted_at: approvedAt });
+      expect(card()).toBeUndefined();
+      expect(repositories.hasEffectiveFormalReview(repository.id, number, pr.headRefOid)).toBeTrue();
+      expect(reconciled).not.toHaveBeenCalled();
+    }
+    expect(receipts()).toEqual(saved);
+    expect(diagnostics).toEqual([]);
+  } finally {
+    database.close();
+  }
+});
+
 test("#329 an already-read unmarked COMMENT hidden from its first webhook cannot fence the effective same-head APPROVED", async () => {
   const database = new ParangDatabase(":memory:");
   try {
