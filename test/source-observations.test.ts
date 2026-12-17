@@ -13,6 +13,7 @@ import {
   observeSourcePhase,
   observeSourceTransfer,
   type SourceEvent,
+  type SourceObservation,
   type SourceObservationSnapshot,
   type SourcePhase,
   type SourceRole,
@@ -415,3 +416,59 @@ test("a busy resident cache is bypassed for both the seed and the write-back whi
     await rm(f.root, { recursive: true, force: true });
   }
 }, 30_000);
+
+for (const waitPhase of ["seed_lock_wait", "writeback_lock_wait"] as const) {
+  test(`a throwing ${waitPhase} observer never leaks the resident cache lock, so the next review reuses the cache`, async () => {
+    const f = await residentFixture();
+    try {
+      await prepareDirectComputeSource(residentInput(f, "warm-up"));
+      const collector = createSourceObservationCollector();
+      const base = collector.observation("ssh_resident");
+      let thrown = 0;
+      const throwing: SourceObservation = {
+        role: base.role,
+        observer: {
+          phase(role, phase, outcome, durationMs) {
+            // Throw only once the real lock is held: the acquired wait reports "ok".
+            if (phase === waitPhase && outcome === "ok" && thrown === 0) {
+              thrown += 1;
+              throw new Error("observer broke");
+            }
+            base.observer.phase(role, phase, outcome, durationMs);
+          },
+          event: (role, event, count) => base.observer.event(role, event, count),
+          transfer: (role, kind, files, bytes) => base.observer.transfer(role, kind, files, bytes),
+        },
+      };
+      const input = residentInput(f, "throwing-observer");
+      const verifySeed = async (target: string) => {
+        expect(await runReviewObjectGit(target, "rev-parse", "refs/parang/cache/head")).toBe(f.headSha);
+      };
+      await prepareDirectComputeSource({
+        ...input,
+        observation: throwing,
+        fetch: waitPhase === "seed_lock_wait" ? input.fetch : verifySeed,
+      });
+      expect(thrown).toBe(1);
+
+      // A leaked flock makes this zero-wait acquisition fail immediately instead of hanging the test.
+      const release = await acquireNativeFileLock(join(f.cacheRoot, "cache.lock"), 0, { closeOnExec: true });
+      release();
+
+      collector.reset();
+      await prepareDirectComputeSource({
+        ...residentInput(f, "after-throw"),
+        observation: base,
+        fetch: verifySeed,
+      });
+      const snapshot = collector.snapshot();
+      expect(phaseCount(snapshot, "ssh_resident", "seed_lock_wait", "ok")).toBe(1);
+      expect(phaseCount(snapshot, "ssh_resident", "writeback_lock_wait", "ok")).toBe(1);
+      expect(eventCount(snapshot, "ssh_resident", "seed_hit")).toBe(1);
+      expect(eventCount(snapshot, "ssh_resident", "bypass_busy")).toBe(0);
+      expect(eventCount(snapshot, "ssh_resident", "writeback_busy")).toBe(0);
+    } finally {
+      await rm(f.root, { recursive: true, force: true });
+    }
+  }, 30_000);
+}

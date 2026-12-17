@@ -150,14 +150,17 @@ async function withCache<T>(
     }
     return undefined;
   });
-  if (waitPhase) sourcePhaseEnd(observation, waitPhase, release ? "ok" : "bypassed", waitStart);
   // Mutable cache state is optional. A busy cache delays another lane by at most
   // `waitMs`; cold verification uses only attempt-owned evidence.
-  if (!release) return cold();
+  if (!release) {
+    if (waitPhase) sourcePhaseEnd(observation, waitPhase, "bypassed", waitStart);
+    return cold();
+  }
   const custody = join(root, "parang-source-cache-active");
   let ownsCustody = false;
   let unresolvedDrain = false;
   try {
+    if (waitPhase) sourcePhaseEnd(observation, waitPhase, "ok", waitStart);
     input.signal?.throwIfAborted();
     if (input.hasDrainProof && !(await clearCacheCustody(root, input.hasDrainProof)))
       throw new Error("Source cache retains unresolved supervisor custody");

@@ -184,6 +184,21 @@ describe("workload generation", () => {
     expect(mostCommon(reversal.jobs.slice(200))).toBe(3);
   });
 
+  test("hot_one_hit preflights the repository cap with an actionable --jobs bound", () => {
+    for (const [windows, limit] of [
+      [1, 511],
+      [2, 255],
+    ] as const) {
+      const generate = (jobsPerWindow: number) =>
+        generateWorkload(spec({ pattern: "hot_one_hit", windows, jobsPerWindow }));
+      for (const jobs of [limit + 1, 2_000])
+        expect(() => generate(jobs)).toThrow(new RegExp(`hot_one_hit.*512.*--jobs ${limit} `));
+      const accepted = generate(limit);
+      expect(accepted.jobs).toHaveLength(limit * windows);
+      expect(accepted.repositories.length).toBeLessThanOrEqual(512);
+    }
+  });
+
   test("holdout suites use unseen identities and their own counts", () => {
     const options = {
       profile: "quick",

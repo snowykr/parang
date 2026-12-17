@@ -18,7 +18,7 @@ import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { copyFile, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { arch, cpus, platform, release, tmpdir, totalmem } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import type { CommandRequest, CommandRunner, GitHubUserCredential } from "../src/github-user/types.js";
 import { materializeVerifiedReviewCheckout } from "../src/runtime/agent-review-execution.js";
 import { prepareDirectComputeSource } from "../src/runtime/compute-source-cache.js";
@@ -147,13 +147,14 @@ const USAGE = `Usage: bun scripts/benchmark-source.ts [options]
   --lanes <list>              Fixed lane counts (default 1,4,10,20)
   --capacity-schedule <list>  Changing lanes, e.g. 10,2,0,10; "none" disables (default 10,2,0,10)
   --zero-hold-ms <n>          Duration of each zero-capacity step (default 1000)
-  --jobs <n>                  Jobs per window (1-2000)
+  --jobs <n>                  Jobs per window (1-2000; hot_one_hit: 511, or 255 with holdout_window)
   --repeats <n>               Fresh cold+warm repetitions per configuration (1-20)
   --inter-arrival-ms <n>      Mean exponential inter-arrival gap; 0 queues everything at once (default 20)
   --job-timeout-ms <n>        Abort one job after this long (default 600000)
   --max-fixture-bytes <n>     Generated content budget across all fixtures
   --root <dir>                Scratch parent (default: the system temp dir). Each run creates and uses only
-                              a new unique parang-bench-XXXXXX child; existing contents are never touched
+                              a new unique parang-bench-XXXXXX child. Use a private path or sticky temp dir.
+                              Canonical ancestors must be owned by this user or root, and sticky if shared.
   --keep                      Keep this run's scratch child (fixtures and run directories); without it only
                               that child is removed, on success or failure. The path is logged to stderr
   --out <file>                Write the JSON report here instead of stdout
@@ -1557,6 +1558,38 @@ const UNKNOWNS = [
   "Fixture remotes hold every commit from the start; PR metadata responses are synthetic.",
 ];
 
+/** Validate from the filesystem root down, before creating even a missing parent.
+ * Sticky directories protect our entries in shared locations such as /tmp. */
+async function scratchParent(path: string): Promise<string> {
+  const uid = process.geteuid?.();
+  if (uid === undefined) throw new Error("Cannot verify scratch parent ownership");
+  const missing: string[] = [];
+  let existing = resolve(path);
+  let canonical: string;
+  while (true) {
+    try {
+      canonical = await realpath(existing);
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT" || existing === "/") throw error;
+      missing.push(basename(existing));
+      existing = dirname(existing);
+    }
+  }
+  let directory = "/";
+  for (const part of canonical.split("/")) {
+    directory = join(directory, part);
+    const stat = await lstat(directory);
+    if (!stat.isDirectory() || (stat.uid !== uid && stat.uid !== 0) || (stat.mode & 0o022 && !(stat.mode & 0o1000)))
+      throw new Error("Unsafe scratch parent: use a private directory or a trusted sticky temporary directory");
+  }
+  for (const part of missing.reverse()) {
+    directory = join(directory, part);
+    await mkdir(directory, { mode: 0o700 });
+  }
+  return directory;
+}
+
 /**
  * Runs `body` in a fresh scratch directory this run owns: a unique `mkdtemp` child of
  * `parent` (default: the system temp dir). `parent` is never cleared; only the owned child is
@@ -1568,8 +1601,8 @@ export async function withScratchRoot<T>(
   keep: boolean,
   body: (root: string) => Promise<T>,
 ): Promise<T> {
-  const base = parent === undefined ? tmpdir() : await privateDirectory(parent);
-  const owned = await mkdtemp(join(await realpath(base), "parang-bench-"));
+  const base = await scratchParent(parent ?? tmpdir());
+  const owned = await mkdtemp(join(base, "parang-bench-"));
   try {
     return await body(owned);
   } finally {

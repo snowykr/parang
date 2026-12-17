@@ -5,7 +5,7 @@
  * directory under the OS temporary directory that the test itself removes.
  */
 import { describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import {
@@ -15,6 +15,7 @@ import {
   releaseHeldRows,
   scratchFilesystem,
   signalBoundRunner,
+  withScratchRoot,
 } from "../scripts/benchmark-source.js";
 import {
   AdjustableGate,
@@ -28,6 +29,30 @@ import {
 } from "../scripts/source-workloads.js";
 import type { CommandRequest, CommandResult, CommandRunner } from "../src/github-user/types.js";
 import { controllerWorktreeMarker, controllerWorktreeMarkerName } from "../src/runtime/gjc-controller-worktree.js";
+
+test("#382 refuses replaceable scratch parents before creating directories and accepts sticky temporary storage", async () => {
+  const fixture = await mkdtemp(join(tmpdir(), "parang-parent-"));
+  const shared = join(fixture, "shared");
+  const nested = join(shared, "nested");
+  let calls = 0;
+  const run = (path: string) => withScratchRoot(path, false, async () => ++calls);
+  try {
+    await mkdir(shared);
+    await chmod(shared, 0o777);
+    await expect(run(shared)).rejects.toThrow("scratch parent");
+    await expect(run(nested)).rejects.toThrow("scratch parent");
+    expect(await readdir(shared)).toEqual([]);
+    await mkdir(nested, { mode: 0o700 });
+    await chmod(shared, 0o770);
+    await expect(run(nested)).rejects.toThrow("scratch parent");
+    expect(calls).toBe(0);
+    await chmod(shared, 0o1777);
+    expect(await run(shared)).toBe(1);
+    expect(await readdir(shared)).toEqual(["nested"]);
+  } finally {
+    await rm(fixture, { recursive: true, force: true });
+  }
+});
 
 test("#382 scratch filesystem follows the open directory across escaped and stacked mount points", () => {
   const info = [

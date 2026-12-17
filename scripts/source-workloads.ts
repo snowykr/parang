@@ -234,6 +234,11 @@ export function validateWorkloadSpec(spec: WorkloadSpec): void {
   assertInteger(spec.repositories, 1, MAX_REPOSITORIES, "repositories");
   assertInteger(spec.jobsPerWindow, 1, MAX_JOBS_PER_WINDOW, "jobsPerWindow");
   assertInteger(spec.windows, 1, MAX_WINDOWS, "windows");
+  // Reserve repository zero for hot draws; every other draw can require a new repository.
+  if (spec.pattern === "hot_one_hit" && spec.jobsPerWindow * spec.windows >= MAX_REPOSITORIES)
+    throw new RangeError(
+      `hot_one_hit supports at most ${MAX_REPOSITORIES} repositories; use --jobs ${Math.floor((MAX_REPOSITORIES - 1) / spec.windows)} or fewer for ${spec.windows} window(s)`,
+    );
   assertFinite(spec.skew, 0, 4, "skew");
   assertFinite(spec.heldProbability, 0, 1, "heldProbability");
   assertFinite(spec.baseAdvanceProbability, 0, 1, "baseAdvanceProbability");
