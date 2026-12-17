@@ -4249,14 +4249,22 @@ test.each([
     expect(hide()).toBe("already_dismissed");
     const otherTime = new Date(Date.parse(local.submittedAt) + 1000).toISOString();
     expect(repositories.dismissCompletedCard(repository.id, number, sha, otherTime, otherTime)).toBe("conflict");
-    repositories.recordCompletedReviewSnapshot({
-      repositoryId: repository.id,
-      pullRequestNumber: number,
-      headSha: sha,
-      status: "STALE",
-      staleReason: "new_request",
-      observedAt: otherTime,
-    });
+    const observe = (reason: string, offset: number) =>
+      repositories.recordCompletedReviewSnapshot({
+        repositoryId: repository.id,
+        pullRequestNumber: number,
+        headSha: sha,
+        status: "STALE",
+        staleReason: reason,
+        observedAt: new Date(Date.parse(otherTime) + offset).toISOString(),
+      });
+    observe("not_resolved", 0);
+    expect(hide()).toBe("already_dismissed");
+    expect(history()).toEqual(before);
+    observe("new_request", 1);
+    expect(hide()).toBe("conflict");
+    // A subsequent inconclusive read must not erase the new request.
+    observe("not_resolved", 2);
     expect(hide()).toBe("conflict");
     expect(history()).toEqual(before);
     expect(current()).toMatchObject({ kind: "RUNNING", jobId: job.id });

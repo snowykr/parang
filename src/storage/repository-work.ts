@@ -8719,7 +8719,9 @@ export class RepositoryWork extends RepositoryLifecycle {
       observedAt: row.observed_at,
     }));
   }
-  private latestReviewObservation(repositoryId: string, pullRequestNumber: number) {
+  private latestReviewObservation(repositoryId: string, pullRequestNumber: number, completionHead?: string) {
+    // For completed-card replay, skip inconclusive polls of that same head.
+    // Keep prior superseding evidence even when a later poll sees no review.
     return this.database.sqlite
       .query<
         {
@@ -8729,11 +8731,15 @@ export class RepositoryWork extends RepositoryLifecycle {
           observed_at: string;
           stale_reason: string | null;
         },
-        [string, number]
+        [string, number, string | null]
       >(
-        "SELECT head_sha, status, submitted_at, observed_at, stale_reason FROM completed_review_snapshots WHERE repository_id = ? AND pull_request_number = ? ORDER BY rowid DESC LIMIT 1",
+        `SELECT head_sha, status, submitted_at, observed_at, stale_reason FROM completed_review_snapshots
+         WHERE repository_id = ?1 AND pull_request_number = ?2
+           AND (?3 IS NULL OR lower(head_sha) <> lower(?3) OR status <> 'STALE'
+             OR stale_reason IN ('closed', 'merged', 'merged_with_fix', 'dismissed', 'new_request', 'stale_head'))
+         ORDER BY rowid DESC LIMIT 1`,
       )
-      .get(repositoryId, pullRequestNumber);
+      .get(repositoryId, pullRequestNumber, completionHead ?? null);
   }
   dismissMergedCompletedReview(
     repositoryId: string,
@@ -8843,7 +8849,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           .get(repositoryId, pullRequestNumber, headSha, now());
         if (otherHead) return "conflict";
         // A same-head rereview can suppress a still-current completion.
-        const latest = this.latestReviewObservation(repositoryId, pullRequestNumber);
+        const latest = this.latestReviewObservation(repositoryId, pullRequestNumber, headSha);
         if (latest) {
           if (latest.head_sha.toLowerCase() !== headSha.toLowerCase()) return "conflict";
           if (latest.status === "RESOLVED" && latest.submitted_at) {
