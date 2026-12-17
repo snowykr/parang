@@ -2514,10 +2514,12 @@ running across the upgrade keeps the generic blue **In progress** badge, neither
 **Preparing** nor an admitted phase, until it has a result or its own review
 publication handoff; a drained upgrade avoids this. Only a review publication of
 the card's exact head and evidence epoch, bound to that card's own claim, shows
-**Finalizing**; a CI-failure notice or an action without that claim does not. A refused or
-failed admission write only logs `unable to record local review execution
-admission` and leaves the card **Preparing**; it never stops, retries or delays the
-review. Do not insert, edit or delete admission rows to change a badge.
+**Finalizing**; a CI-failure notice or an action without that claim does not. If another writer blocks the Local checkpoint, the card can remain
+**Preparing** until the worker records the original handoff. The worker retries
+only that display write every 250 ms while the session is running. Exceptions
+log `unable to record local review execution admission` once per handoff. If
+storage stays unavailable, a result can supersede preparation directly. This
+never stops, retries or delays the review. Do not insert, edit or delete admission rows to change a badge.
 
 SSH residents and the bundled SDK change in the same release; follow
 [Upgrading from 0.5.6 to 0.5.7](#upgrading-from-056-to-057) for the full order.
