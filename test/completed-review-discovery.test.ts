@@ -564,6 +564,96 @@ test("startup verifies every new authored admission beyond the bounded completed
   }
 });
 
+test("#329 a hidden native COMMENT replayed by a fresh sweep cannot fence a newer same-head APPROVED", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = { ...repository, githubHost: "github.com", policyDigest: gjcReviewPolicyDigest() };
+    repositories.upsertRepository(configured);
+    const number = 29;
+    const pr = { ...pullRequest(number, "OPEN", head("d")), requestedReviewers: [] };
+    const commentedAt = reviewAt;
+    const approvedAt = "2026-08-21T00:01:00.000Z";
+    const comment = { ...review("COMMENTED", pr.headRefOid, commentedAt), body: canonicalBody(pr.headRefOid) };
+    const approval = review("APPROVED", pr.headRefOid, approvedAt);
+    const reviews = new Map<number, readonly PullRequestReview[]>([[number, [comment]]]);
+    const runtime = await createProductionControlRuntime({
+      config,
+      repositories,
+      environment: { PARANG_GITHUB_USER_TOKEN: "token" },
+      seams: {
+        gateway: gatewayFor(new Map([[number, pr]]), reviews, new Map(), new Map([[number, undefined]])),
+        runReviewSession: async () => {
+          throw new Error("discovery test must not launch review sessions");
+        },
+      },
+    });
+    const diagnostics: unknown[] = [];
+    // One enabled polling sweep through the daemon's fenced persistence.
+    const sweep = async (): Promise<void> => {
+      const stop = startDaemonLifecycle(
+        repositories,
+        { ...runtime, reconciliationIntervalMs: 600_000, diagnose: ({ error }) => diagnostics.push(error) },
+        createProductionPassedReviewDispatcher(repositories, gjcReviewPolicyDigest()),
+      );
+      try {
+        await stop.startupReady;
+      } finally {
+        await stop();
+      }
+    };
+    const card = () => (repositories.dashboardStatus().cards ?? []).find((item) => item.pullRequestNumber === number);
+    const latest = () =>
+      database.sqlite
+        .query(
+          "SELECT head_sha, status, review_state, stale_reason, submitted_at FROM completed_review_snapshots WHERE pull_request_number = ? ORDER BY rowid DESC LIMIT 1",
+        )
+        .get(number);
+    const hideComment = () =>
+      repositories.dismissCompletedCard(repository.id, number, pr.headRefOid, commentedAt, commentedAt);
+    const receipts = () =>
+      database.sqlite.query("SELECT * FROM completed_review_card_dismissals WHERE pull_request_number = ?").all(number);
+
+    // The account's branded native COMMENT on another author's PR is discovered and hidden.
+    await sweep();
+    expect(card()).toMatchObject({ kind: "COMPLETED", headSha: pr.headRefOid, submittedAt: commentedAt });
+    expect(hideComment()).toBe("dismissed");
+    const saved = receipts();
+    expect(saved).toHaveLength(1);
+    expect(card()).toBeUndefined();
+
+    // The same account approves the unchanged head before the next sweep starts; no race is involved.
+    reviews.set(number, [comment, approval]);
+    await sweep();
+    expect(latest()).toEqual({
+      head_sha: pr.headRefOid,
+      status: "RESOLVED",
+      review_state: "APPROVED",
+      stale_reason: null,
+      submitted_at: approvedAt,
+    });
+    expect(card()).toMatchObject({
+      kind: "COMPLETED",
+      headSha: pr.headRefOid,
+      submittedAt: approvedAt,
+      completionSource: "REMOTE_VERIFIED",
+    });
+    expect(hideComment()).toBe("conflict");
+    expect(receipts()).toEqual(saved);
+
+    // A later genuine stale observation on the same head still lands behind the replayed COMMENT.
+    reviews.set(number, [comment, { ...approval, state: "DISMISSED" }]);
+    await sweep();
+    expect(latest()).toMatchObject({ head_sha: pr.headRefOid, status: "STALE", stale_reason: "dismissed" });
+    const afterStale = card();
+    expect(afterStale?.kind === "COMPLETED" ? afterStale.submittedAt : undefined).not.toBe(approvedAt);
+    expect(receipts()).toEqual(saved);
+    expect(diagnostics).toEqual([]);
+  } finally {
+    database.close();
+  }
+});
+
 test.each([
   "admission",
   "background_scan",

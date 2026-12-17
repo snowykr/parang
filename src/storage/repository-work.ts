@@ -8458,10 +8458,12 @@ export class RepositoryWork extends RepositoryLifecycle {
       );
     return id;
   }
-  completedReviewHighWater(): number {
+  completedReviewHighWater() {
     return this.database.sqlite
-      .query<{ high_water: number }, []>("SELECT COALESCE(MAX(rowid), 0) AS high_water FROM completed_review_snapshots")
-      .get()!.high_water;
+      .query<{ verdict: number; dismissal: number }, []>(`SELECT
+        COALESCE((SELECT MAX(rowid) FROM completed_review_snapshots), 0) AS verdict,
+        COALESCE((SELECT MAX(rowid) FROM completed_review_card_dismissals), 0) AS dismissal`)
+      .get()!;
   }
   recordCompletedReviewSnapshot(snapshot: CompletedReviewObservation | CompletedReviewSnapshot): string {
     if (!Number.isSafeInteger(snapshot.pullRequestNumber) || snapshot.pullRequestNumber < 1)
@@ -8493,7 +8495,10 @@ export class RepositoryWork extends RepositoryLifecycle {
   // Discovery buffers observations across PRs. A PR can reopen, change head
   // and acquire a new verdict before the batch flushes. Order reads by PR,
   // not by the old head. Only an irreversible merge wins over a racing receipt.
-  recordDiscoveredCompletedReview(snapshot: CompletedReviewObservation, readHighWater: number | undefined): boolean {
+  recordDiscoveredCompletedReview(
+    snapshot: CompletedReviewObservation,
+    readHighWater: { verdict: number; dismissal: number } | undefined,
+  ): boolean {
     return this.database.transaction(() => {
       if (
         readHighWater !== undefined &&
@@ -8501,16 +8506,18 @@ export class RepositoryWork extends RepositoryLifecycle {
         snapshot.staleReason !== "merged" &&
         snapshot.staleReason !== "merged_with_fix"
       ) {
+        // The candidate read itself can re-record a historical COMMENT. Its
+        // old receipt is not a concurrent hide and cannot fence a new verdict.
         const newer = this.database.sqlite
-          .query<{ id: string }, [string, number, number]>(`
+          .query<{ id: string }, [string, number, number, number]>(`
           SELECT s.id FROM completed_review_snapshots s
           JOIN completed_review_card_dismissals d ON d.repository_id = s.repository_id
             AND d.pull_request_number = s.pull_request_number AND lower(d.head_sha) = lower(s.head_sha)
             AND d.submitted_at = s.submitted_at
-          WHERE s.repository_id = ? AND s.pull_request_number = ? AND s.rowid > ?
+          WHERE s.repository_id = ? AND s.pull_request_number = ? AND s.rowid > ? AND d.rowid > ?
             AND s.status = 'RESOLVED'
           LIMIT 1`)
-          .get(snapshot.repositoryId, snapshot.pullRequestNumber, readHighWater);
+          .get(snapshot.repositoryId, snapshot.pullRequestNumber, readHighWater.verdict, readHighWater.dismissal);
         if (newer) return false;
       }
       this.recordCompletedReviewSnapshot(snapshot);
@@ -8967,7 +8974,8 @@ export class RepositoryWork extends RepositoryLifecycle {
       this.database.sqlite
         .query(`INSERT INTO completed_review_card_dismissals (repository_id, pull_request_number, head_sha, submitted_at, request_epoch, dismissed_at)
         VALUES (?, ?, ?, ?, ?, ?)
-        ON CONFLICT(repository_id, pull_request_number, head_sha, submitted_at) DO UPDATE SET request_epoch = excluded.request_epoch, dismissed_at = excluded.dismissed_at`)
+        ON CONFLICT(repository_id, pull_request_number, head_sha, submitted_at) DO UPDATE SET
+          rowid = excluded.rowid, request_epoch = excluded.request_epoch, dismissed_at = excluded.dismissed_at`)
         .run(repositoryId, pullRequestNumber, current.headSha, current.submittedAt, requestEpoch, dismissedAt);
       return "dismissed";
     });

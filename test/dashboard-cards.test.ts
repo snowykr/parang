@@ -4065,6 +4065,7 @@ test("completed-card dismissal fences same-head request epochs and preserves exa
       "dismissed",
     );
     const firstDismissal = row();
+    const firstFence = repositories.completedReviewHighWater();
     expect(firstDismissal?.request_epoch).toBe(firstEpoch);
     // #329: an exact replay is acknowledged as already handled, distinct from a fresh dismissal.
     expect(repositories.dismissCompletedCard(repository.id, number, sha, submittedAt, card.dismissalEpoch)).toBe(
@@ -4077,6 +4078,7 @@ test("completed-card dismissal fences same-head request epochs and preserves exa
       repositories.dismissCompletedCard(repository.id, number, sha, "2026-08-20T12:00:00.000Z", card.dismissalEpoch),
     ).toBe("conflict");
     expect(row()).toEqual(firstDismissal);
+    expect(repositories.completedReviewHighWater()).toEqual(firstFence);
     request(nextEpoch);
     expect(
       repositories.dashboardStatus().completedReviews.some((review) => review.pullRequestNumber === number),
@@ -4090,11 +4092,14 @@ test("completed-card dismissal fences same-head request epochs and preserves exa
     ).toBeTrue();
     expect(repositories.dismissCompletedCard(repository.id, number, sha, submittedAt, nextEpoch)).toBe("dismissed");
     const freshDismissal = row();
+    const freshFence = repositories.completedReviewHighWater();
+    expect(freshFence.dismissal).toBeGreaterThan(firstFence.dismissal);
     expect(freshDismissal?.request_epoch).toBe(nextEpoch);
     expect(repositories.dismissCompletedCard(repository.id, number, sha, submittedAt, nextEpoch)).toBe(
       "already_dismissed",
     );
     expect(row()).toEqual(freshDismissal);
+    expect(repositories.completedReviewHighWater()).toEqual(freshFence);
   } finally {
     database.close();
   }

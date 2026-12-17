@@ -1276,7 +1276,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
         if (stored.managed === false) continue;
         try {
           const repository = policyRepository(stored);
-          const readFences = new Map<number, number>();
+          const readFences = new Map<number, ReturnType<Repositories["completedReviewHighWater"]>>();
           const discovered = await runtime.discoverCompletedReviews(repository, scope, (number) => {
             readFences.set(number, repositories.completedReviewHighWater());
           });
