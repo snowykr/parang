@@ -9,6 +9,33 @@ A release is the annotated tag `vX.Y.Z` on `main` and its GitHub release; see
 
 ## [Unreleased]
 
+## [0.5.7] - 2026-12-17
+
+### Review visibility
+
+- Overview distinguishes **Preparing**, **In progress** and **Finalizing** for the current review attempt. Publication retries and reconciliation keep their details. (#376)
+- Status badges use sentence case, keeping acronyms such as CI, without repeating the same reason below them. (#377)
+- When the board wraps, choose a summary tile to jump to its lane. (#378)
+- Retry and Stop show progress on the affected card. Confirmed Hide removes the card immediately and restores it if the server explicitly rejects the action. (#379)
+- `review attempts` lists individual executions, including the worker when known, and `review show` reports the latest attempt's worker. The CLI can dismiss a completed, stopped or merged card using the exact target from the status response. Dismissing a card does not cancel the review. (#329)
+
+### Operational reliability
+
+- Editing a worker's name, lane limit or priority no longer discards current health evidence for an unchanged executor. (#310)
+- `env update` can clear individual SSH connection overrides without resetting other settings. (#326)
+- `review-agent probe` identifies the failing provisioning step. With no resident listening, success verifies only the installed CLI. With a running resident, it checks version, available revision evidence, SDK, required capabilities, environment and review policy. Two unversioned source revisions cannot be distinguished by revision alone. (#367, #368)
+- When an SSH worker rejects a returned analysis, the controller now reports a commit-binding failure or another invalid result separately from a failed process. Such results are still never published. (#380)
+- `worktree list` separates the hold reason and attempt outcome from the registered cleanup policy, and worker startup logs held environment checkouts. `worktree release-bulk` previews the eligible set before requesting operator release with a matching confirmation. No new automatic deletion policy is enabled. (#365)
+- Completed-review discovery retries a busy dashboard head confirmation once without waiting or repeating the GitHub read. The controller and worker count conflicts during optional dashboard head writes separately from pull request reads that skipped a write. A conflict before a required read starts does not count as a skipped write for a completed read. (#366)
+- An offline benchmark compares cold and warm Git preparation on synthetic repositories. This release does not change cache strategy. (#382)
+- The bundled GJC SDK is 0.23.0. A review now waits while GJC delivers an awaited critic task instead of ending early. This makes no claim about review deadlines or long-running critics. (#269)
+
+### Upgrade notes
+
+- Back up the database before migrating from schema 120 to 121. The new checkpoint is specific to a Local attempt; old rows do not acquire synthetic start times.
+- Record the current settings, set every environment to zero lanes and drain. Stop each SSH resident and preserve its 0.5.6 runtime and separate workspace roots before switching the controller, worker and residents to matching builds. Upgrade SSH residents manually; `parang update` does not switch them. Repeat the probe against each running resident and confirm environment readiness before restoring lanes. Remove `google-gemini-cli` from configured model APIs on the controller and every worker before upgrading. The standalone GJC CLI is unchanged. Reopen or refresh dashboard tabs after the upgrade.
+- Never run 0.5.6 against schema 121 or roots used by 0.5.7. For user units, only the matching `parang update --rollback` snapshot is supported; it replaces subsequent jobs and settings. Restore SSH runtimes and roots separately. System units have no supported post-migration rollback. See the [upgrade and rollback procedure](https://github.com/snowykr/parang/blob/v0.5.7/docs/rollout-runbook.md#upgrading-from-056-to-057).
+
 ## [0.5.6] - 2026-12-16
 
 ### Dashboard usability and review history
