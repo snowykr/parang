@@ -8594,6 +8594,7 @@ export class RepositoryWork extends RepositoryLifecycle {
   recordDiscoveredCompletedReview(
     snapshot: CompletedReviewObservation,
     readHighWater: { verdict: number; dismissal: number } | undefined,
+    coverage?: CompletedReviewObservation,
   ): boolean {
     return this.database.transaction(() => {
       if (
@@ -8602,8 +8603,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         snapshot.staleReason !== "merged" &&
         snapshot.staleReason !== "merged_with_fix"
       ) {
-        // The candidate read itself can re-record a historical COMMENT. Its
-        // old receipt is not a concurrent hide and cannot fence a new verdict.
+        // A refreshed historical verdict with a pre-existing receipt is not a concurrent hide.
         const newer = this.database.sqlite
           .query<{ id: string }, [string, number, number, number]>(`
           SELECT s.id FROM completed_review_snapshots s
@@ -8616,6 +8616,16 @@ export class RepositoryWork extends RepositoryLifecycle {
           .get(snapshot.repositoryId, snapshot.pullRequestNumber, readHighWater.verdict, readHighWater.dismissal);
         if (newer) return false;
       }
+      // Retain this read's verified history only after checking the fence. It
+      // must never look like an independent webhook or become a transient card.
+      if (
+        coverage &&
+        coverage.repositoryId === snapshot.repositoryId &&
+        coverage.pullRequestNumber === snapshot.pullRequestNumber &&
+        coverage.headSha === snapshot.headSha &&
+        coverage.verifiedCommentReview === true
+      )
+        this.recordCompletedReviewSnapshot(coverage);
       this.recordCompletedReviewSnapshot(snapshot);
       return true;
     });
