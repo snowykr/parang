@@ -8,7 +8,13 @@ import { describe, expect, test } from "bun:test";
 import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import { localHeldMarker, localHeldVerdict, releaseHeldRows, signalBoundRunner } from "../scripts/benchmark-source.js";
+import {
+  localHeldMarker,
+  localHeldVerdict,
+  releaseHeldRows,
+  scratchFilesystem,
+  signalBoundRunner,
+} from "../scripts/benchmark-source.js";
 import {
   AdjustableGate,
   acceptanceFailures,
@@ -21,6 +27,19 @@ import {
 } from "../scripts/source-workloads.js";
 import type { CommandRequest, CommandResult, CommandRunner } from "../src/github-user/types.js";
 import { controllerWorktreeMarker, controllerWorktreeMarkerName } from "../src/runtime/gjc-controller-worktree.js";
+
+test("#382 scratch filesystem follows the open directory across escaped and stacked mount points", () => {
+  const info = [
+    "10 1 8:1 / / rw - ext4 /dev/sda rw",
+    "15 10 8:2 / /data/space\\040mount rw - xfs /dev/sdb rw",
+    "150 15 0:9 / /data/space\\040mount rw - tmpfs tmpfs rw",
+  ].join("\n");
+  expect(scratchFilesystem("pos:\t0\nmnt_id:\t15\nino:\t10\n", info)).toBe("xfs");
+  expect(scratchFilesystem("mnt_id: 150", info)).toBe("tmpfs");
+  expect(scratchFilesystem("mnt_id: 1", info)).toBe("unknown");
+  expect(scratchFilesystem("", info)).toBe("unknown");
+  expect(scratchFilesystem("mnt_id: 15", `${info}\n${info}`)).toBe("unknown");
+});
 
 const job = (overrides: Partial<JobResult>): JobResult => ({
   sequence: 0,

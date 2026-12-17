@@ -16,7 +16,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
-import { copyFile, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { copyFile, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { arch, cpus, platform, release, tmpdir, totalmem } from "node:os";
 import { basename, join } from "node:path";
 import type { CommandRequest, CommandRunner, GitHubUserCredential } from "../src/github-user/types.js";
@@ -418,18 +418,27 @@ function counterDelta(before: CounterSnapshot, after: CounterSnapshot, clockTick
   };
 }
 
+/** Use the kernel's opened mount, not a prefix match on escaped or stacked mount paths. */
+export function scratchFilesystem(fdInfo: string, mountInfo: string): string {
+  const id = /^mnt_id:\s+(\d+)$/mu.exec(fdInfo)?.[1];
+  if (!id) return "unknown";
+  const mounts = mountInfo.split("\n").filter((line) => line.startsWith(`${id} `));
+  if (mounts.length !== 1) return "unknown";
+  return mounts[0]!.split(" - ")[1]?.split(" ")[0] || "unknown";
+}
+
 async function filesystemType(path: string): Promise<string> {
   if (platform() !== "linux") return "unknown";
-  let best = { length: -1, type: "unknown" };
-  for (const line of (await readFile("/proc/self/mountinfo", "utf8").catch(() => "")).split("\n")) {
-    const [left, right] = line.split(" - ");
-    const mount = left?.split(" ")[4];
-    const type = right?.split(" ")[0];
-    if (!mount || !type) continue;
-    if ((path === mount || path.startsWith(mount.endsWith("/") ? mount : `${mount}/`)) && mount.length > best.length)
-      best = { length: mount.length, type };
+  const directory = await open(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  try {
+    const [fdInfo, mountInfo] = await Promise.all([
+      readFile(`/proc/self/fdinfo/${directory.fd}`, "utf8").catch(() => ""),
+      readFile("/proc/self/mountinfo", "utf8").catch(() => ""),
+    ]);
+    return scratchFilesystem(fdInfo, mountInfo);
+  } finally {
+    await directory.close();
   }
-  return best.type;
 }
 
 async function reflinkSupported(directory: string): Promise<boolean> {
