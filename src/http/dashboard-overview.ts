@@ -96,12 +96,10 @@ function renderTypedCard(item, openNotices) {
   const [label, tone] = overviewCardBadge(item);
   const stateBadge = badge(label, tone);
   cardState.append(stateBadge);
-  // Finalizing replaces the publication tag; its specific retry or reconciliation
-  // reason stays reachable without a fourth phase or an extra visible row.
+  // Keep a single phase badge and show publication detail without requiring hover.
   if ((item.kind === 'PUBLICATION_RETRYING' || item.kind === 'PUBLICATION_RECONCILING') && item.phase === 'Finalizing') {
-    stateBadge.title = item.copy;
     const publicationDetail = document.createElement('span');
-    publicationDetail.className = 'sr-only';
+    publicationDetail.className = 'card-publication';
     publicationDetail.textContent = item.copy;
     cardState.append(publicationDetail);
   }
@@ -783,9 +781,15 @@ async function confirmStop() {
   if (pending) {
     closeStop();
     const identity = (job.repositoryLabel ?? 'Repository unavailable') + ' #' + job.pullRequestNumber;
-    say(fromReviews ? $('review-message') : message, 'A Stop for ' + identity + ' is already in progress from Overview; it was not sent again.' +
-      (pending.stale ? ' No response yet. Displayed reviews may be out of date.' : ''), pending.stale);
-    if (fromReviews) void pending.done.then(() => refreshSessions(true, false));
+    const notice = fromReviews ? $('review-message') : message;
+    const waiting = 'A Stop for ' + identity + ' is already in progress from Overview; it was not sent again.' +
+      (pending.stale ? ' No response yet. Displayed reviews may be out of date.' : '');
+    say(notice, waiting, pending.stale);
+    if (fromReviews) void pending.done.then((failure) => {
+      if (notice.textContent === waiting)
+        say(notice, failure ? 'Unable to stop this work: ' + failure.message : 'Stop accepted for ' + identity + '.', Boolean(failure));
+      return refreshSessions(true, false);
+    });
     return;
   }
   let failure;

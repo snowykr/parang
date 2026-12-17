@@ -183,7 +183,7 @@ div.metric[tabindex="-1"]:focus{outline:none}
 .card-state{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:9px}
 .card-identity:has(> .author) + .card-state{margin-top:4px}
 .card-state .badge{white-space:normal}
-.card-environment{min-width:0;max-width:100%;color:var(--muted);font-size:12px;overflow-wrap:anywhere}
+.card-environment,.card-publication{min-width:0;max-width:100%;color:var(--muted);font-size:12px;overflow-wrap:anywhere}
 .card-reason{color:var(--muted);font-size:12px;line-height:1.45;margin-top:6px;overflow-wrap:anywhere}
 .card-meta{color:var(--faint);font-size:12px;margin-top:6px;display:flex;gap:8px;flex-wrap:wrap;font-variant-numeric:tabular-nums}
 .reason-box{border:1px solid var(--line);background:var(--raised);border-radius:6px;padding:7px 8px;margin-top:8px;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;line-height:1.45;color:var(--muted);overflow-wrap:anywhere;white-space:pre-wrap}

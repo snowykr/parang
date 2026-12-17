@@ -1541,6 +1541,38 @@ function accessibleDetail(rendered: Element): string {
   ]);
   return [(rendered.textContent ?? "").replace(badge, ""), ...labelled].join("\n");
 }
+/**
+ * Rendered text a sighted keyboard or touch user sees on the card besides the phase
+ * badges: screen-reader-only, hidden, and attribute-only (`title`, `aria-label`) text
+ * does not count, whatever element carries the visible text.
+ */
+function visibleDetail(rendered: Element): string {
+  const visuallyHidden = (element: Element): boolean => {
+    if (element.hasAttribute("hidden")) return true;
+    if (
+      /(^|\s)(sr-only|visually-hidden|screen-reader-only|screen-reader-text)(\s|$)/.test(
+        element.getAttribute("class") ?? "",
+      )
+    )
+      return true;
+    const style = (element.getAttribute("style") ?? "").replace(/\s+/g, "").toLowerCase();
+    return /display:none|visibility:hidden|clip:rect\(0/.test(style);
+  };
+  const parts: string[] = [];
+  const walk = (node: Node): void => {
+    if (node.nodeType === 3) {
+      parts.push(node.textContent ?? "");
+      return;
+    }
+    if (node.nodeType !== 1) return;
+    const element = node as Element;
+    if (visuallyHidden(element)) return;
+    if (element.matches(".card-state .badge")) return;
+    for (const child of element.childNodes) walk(child);
+  };
+  walk(rendered);
+  return parts.join(" ");
+}
 function readySsh(repositories: Repositories, label: string, laneLimit: number) {
   const store = repositories.computeEnvironments;
   const ssh = store.add({ label, priority: 1, laneLimit, connection: { host: `${label}.test` } });
@@ -5137,6 +5169,10 @@ test("#057edge #376 this claim's own review publication in deferred retry or amb
     expect(retryCard.textContent).toContain("Retry after");
     expect(retryCard.textContent).not.toMatch(/Approved|Completed/);
     expect(accessibleDetail(retryCard)).toMatch(/publication retry/i);
+    // Base showed the retry distinction as visible badge text; under Finalizing it must stay
+    // visible beside the single phase badge, not only in a `title` or screen-reader-only text.
+    expect(visibleDetail(retryCard)).toMatch(/publication retry/i);
+    expect(retryCard.querySelectorAll(".card-state .badge")).toHaveLength(1);
 
     const reconciling = 768;
     const reconcilingUrl = `https://github.com/acme/cards/pull/${reconciling}`;
@@ -5162,6 +5198,9 @@ test("#057edge #376 this claim's own review publication in deferred retry or amb
     const reconcilingCard = overviewCard(app.document, reconcilingUrl);
     expect(reconcilingCard.textContent).not.toMatch(/Approved|Completed/);
     expect(accessibleDetail(reconcilingCard)).toMatch(/reconciliation/i);
+    expect(visibleDetail(reconcilingCard)).toMatch(/reconciliation/i);
+    expect(visibleDetail(reconcilingCard)).not.toMatch(/publication retry/i);
+    expect(reconcilingCard.querySelectorAll(".card-state .badge")).toHaveLength(1);
   } finally {
     database.close();
   }
