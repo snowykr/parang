@@ -682,7 +682,12 @@ export class AdjustableGate {
   #active = 0;
   readonly #waiters: (() => void)[] = [];
 
-  constructor(limit: number) {
+  #draining = false;
+
+  constructor(
+    limit: number,
+    private readonly onAdmit?: () => void,
+  ) {
     assertInteger(limit, 0, 1_024, "gate limit");
     this.#limit = limit;
   }
@@ -735,9 +740,18 @@ export class AdjustableGate {
   }
 
   #drain(): void {
-    while (this.#active < this.#limit && this.#waiters.length > 0) {
-      this.#active += 1;
-      this.#waiters.shift()!();
+    // A grant can change the limit synchronously. Apply it before granting
+    // the next waiter, without recursively draining from setLimit().
+    if (this.#draining) return;
+    this.#draining = true;
+    try {
+      while (this.#active < this.#limit && this.#waiters.length > 0) {
+        this.#active += 1;
+        this.#waiters.shift()!();
+        this.onAdmit?.();
+      }
+    } finally {
+      this.#draining = false;
     }
   }
 }

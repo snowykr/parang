@@ -1109,7 +1109,6 @@ async function runJob(
   attemptId: string,
   phaseStart: number,
   gate: AdjustableGate,
-  onAdmit: () => void,
   held: Held[],
   measurement: MeasurementTally,
 ): Promise<JobResult> {
@@ -1201,7 +1200,6 @@ async function runJob(
     await jobScope.run(recorder, async () => {
       if (ctx.role === "local") {
         release = await gate.acquire(signal);
-        onAdmit();
         state.admissionWaitMs = now() - arrival;
         state.arrivalToAdmissionMs = state.admissionWaitMs;
         ctx.collector.phase(ctx.role, "admission_wait", "ok", state.admissionWaitMs);
@@ -1245,7 +1243,6 @@ async function runJob(
         );
       } else if (ctx.role === "controller_evidence") {
         release = await gate.acquire(signal);
-        onAdmit();
         const admitted = now();
         state.admissionWaitMs = admitted - arrival;
         state.arrivalToAdmissionMs = state.admissionWaitMs;
@@ -1352,7 +1349,6 @@ async function runJob(
         releasePermit = undefined;
         const laneRequested = now();
         release = await gate.acquire(signal);
-        onAdmit();
         state.admissionWaitMs = now() - laneRequested;
         state.arrivalToAdmissionMs = now() - arrival;
         // The resident's own materialization; it times `link` and `checkout` through `observation`.
@@ -1447,7 +1443,6 @@ async function runPhase(
     ctx.capacity.lanes.length === 1
       ? [{ lanes: ctx.capacity.lanes[0]! }]
       : capacityPlan(ctx.capacity.lanes, jobs.length, ctx.options.zeroHoldMs);
-  const gate = new AdjustableGate(plan[0]!.lanes);
   const timers: ReturnType<typeof setTimeout>[] = [];
   const capacitySteps: { atMs: number; lanes: number }[] = [];
   const before = await readCounters(ctx.runRoot, ctx.options.blockDevice);
@@ -1458,23 +1453,23 @@ async function runPhase(
   const enter = (next: number): void => {
     step = next;
     const current = plan[step]!;
-    gate.setLimit(current.lanes);
     capacitySteps.push({ atMs: Math.round(now() - start), lanes: current.lanes });
+    gate.setLimit(current.lanes);
     if (current.holdMs !== undefined)
       timers.push(
         setTimeout(() => enter(advanceCapacity(plan, Math.min(step + 1, plan.length - 1), admitted)), current.holdMs),
       );
   };
-  enter(0);
-  const onAdmit = (): void => {
+  const gate = new AdjustableGate(0, () => {
     admitted += 1;
     const next = advanceCapacity(plan, step, admitted);
     if (next !== step) enter(next);
-  };
+  });
+  enter(advanceCapacity(plan, 0, admitted));
   const held: Held[] = [];
   const tally = emptyMeasurementTally();
   const results = await Promise.all(
-    jobs.map((job) => runJob(ctx, job, `${phase[0]}${repeat}n${job.sequence}`, start, gate, onAdmit, held, tally)),
+    jobs.map((job) => runJob(ctx, job, `${phase[0]}${repeat}n${job.sequence}`, start, gate, held, tally)),
   );
   for (const timer of timers) clearTimeout(timer);
   const wallMs = Math.max(0, ...results.map((job) => job.finishedMs));

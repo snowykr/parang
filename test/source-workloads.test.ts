@@ -327,6 +327,76 @@ describe("admission and capacity", () => {
     expect(gate.active).toBe(0);
   });
 
+  test("#057reg a queued 1,20,0,1 burst freezes grants after admission 8 until the zero-lane hold ends", async () => {
+    const plan = capacityPlan([1, 20, 0, 1], 12, 500);
+    expect(plan).toEqual([
+      { lanes: 1, untilAdmitted: 4 },
+      { lanes: 20, untilAdmitted: 8 },
+      { lanes: 0, holdMs: 500 },
+      { lanes: 1 },
+    ]);
+    let step = 0;
+    let admitted = 0;
+    // The admission is counted when the gate grants the permit, not when the grantee resumes.
+    const gate = new AdjustableGate(plan[0]!.lanes, () => {
+      admitted += 1;
+      const next = advanceCapacity(plan, step, admitted);
+      if (next === step) return;
+      step = next;
+      gate.setLimit(plan[step]!.lanes);
+    });
+    const permits: ((() => void) | undefined)[] = Array.from({ length: 12 }, () => undefined);
+    const order: number[] = [];
+    const pending = Array.from({ length: 12 }, (_, index) =>
+      gate.acquire().then((release) => {
+        permits[index] = release;
+        order.push(index + 1);
+      }),
+    );
+    const granted = (): number[] => permits.flatMap((permit, index) => (permit ? [index + 1] : []));
+    await Bun.sleep(0);
+    expect(admitted).toBe(1);
+    expect(granted()).toEqual([1]);
+    for (const index of [0, 1]) {
+      permits[index]!();
+      await pending[index + 1];
+      expect(admitted).toBe(index + 2);
+    }
+    // Releasing #3 grants #4, which opens 20 lanes; the synchronous drain must stop at #8's quota.
+    permits[2]!();
+    expect(admitted).toBe(8);
+    await Promise.resolve();
+    expect(step).toBe(2);
+    expect(gate.limit).toBe(0);
+    expect(gate.active).toBe(5);
+    expect(gate.waiting).toBe(4);
+    expect(granted()).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+    for (const index of [3, 4, 5, 6, 7]) permits[index]!();
+    await Bun.sleep(0);
+    // Free lanes during the zero-lane hold still grant nothing: #9 has no permit before the hold ends.
+    expect(gate.active).toBe(0);
+    expect(gate.waiting).toBe(4);
+    expect(admitted).toBe(8);
+    expect(permits[8]).toBeUndefined();
+    step = advanceCapacity(plan, step + 1, admitted);
+    expect(step).toBe(3);
+    gate.setLimit(plan[step]!.lanes);
+    await Bun.sleep(0);
+    expect(admitted).toBe(9);
+    expect(granted()).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    expect(gate.active).toBe(1);
+    expect(gate.waiting).toBe(3);
+    for (const index of [8, 9, 10]) {
+      permits[index]!();
+      await Bun.sleep(0);
+      expect(admitted).toBe(index + 2);
+    }
+    permits[11]!();
+    await Promise.all(pending);
+    expect(order).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    expect(gate.active).toBe(0);
+  });
+
   test("preparation permits bound host and repository concurrency", async () => {
     const permits = new PreparationPermits(4, 2);
     const a1 = await permits.acquire("a");
