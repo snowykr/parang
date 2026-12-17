@@ -5243,6 +5243,50 @@ test("#057edge a Reviews Stop deduped onto a never-answered Overview Stop can st
   }
 });
 
+test("#057edge an explicit 409 for an Overview Stop that a Reviews Stop was deduped onto is reported in Reviews without a second POST", async () => {
+  const app = await createDashboardApp();
+  const session = app.preview.state.sessions.find((row) => row.state === "RUNNING" && row.cancellable === true);
+  if (!session) throw new Error("Missing running Reviews fixture");
+  // The Overview card and the Reviews row name the same job and execution attempt.
+  const index = app.preview.state.cards.findIndex((card) => card.jobId === "job-running-api-128");
+  app.preview.state.cards.splice(index, 1, {
+    ...app.preview.state.cards[index]!,
+    jobId: session.jobId,
+    cancellation: { kind: "execution", attempt: session.attempt },
+  } as DashboardCard);
+  await app.client.refresh(true);
+  const target = { jobId: session.jobId, attempt: session.attempt };
+  const cancelPost = app.hold("/dashboard/api/cancel");
+
+  await app.click(`#board [aria-label="Stop review for acme/api #128"]`);
+  await app.click("#stop-confirm");
+  expect(cancelPost.bodies).toEqual([target]);
+  expect(reg057Feedback(reg057Card(app, "acme/api", 128)).text).toBe("Stopping…");
+
+  await app.click("[data-tab=reviews]");
+  const label = `${session.repositoryLabel} #${session.pullRequestNumber}`;
+  await app.click(`#sessions button[aria-label="Stop review ${label}"]`);
+  if (app.document.querySelector<HTMLDialogElement>("#stop-dialog")?.open) await app.click("#stop-confirm");
+  expect(cancelPost.bodies).toEqual([target]);
+  const reviewMessage = () => app.document.querySelector("#review-message");
+  expect(reviewMessage()?.textContent).toContain("already in progress from Overview");
+
+  // The shared Stop is explicitly rejected while the operator is still on Reviews.
+  const rejection = "This execution attempt is no longer running.";
+  await cancelPost.release(Response.json({ error: rejection }, { status: 409 }));
+  await app.settle();
+
+  // Reviews reports the rejection where the operator is, and no longer claims the Stop is in progress.
+  expect(reviewMessage()?.textContent).toContain("Unable to stop this work: " + rejection);
+  expect(reviewMessage()?.textContent).not.toContain("already in progress");
+  expect(reviewMessage()?.classList.contains("error")).toBeTrue();
+  expect(reg057Feedback(reg057Card(app, "acme/api", 128))).toEqual(reg057Idle);
+  // The rejection is never resent from either entry point.
+  expect(cancelPost.bodies).toEqual([target]);
+  expect(app.requests.filter((request) => request === "POST /dashboard/api/cancel")).toHaveLength(1);
+  expect(app.preview.state.writes.filter((write) => write.startsWith("cancel:"))).toEqual([]);
+});
+
 test.each([
   "drop",
   "503",

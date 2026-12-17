@@ -5630,11 +5630,16 @@ test("delayed review-requested webhook is fresh-validated and cannot resurrect c
   }
 });
 test.each([
-  "stale_head",
-  "new_request",
-  "dismissed",
-  "closed",
-] as const)("#329 buffered %s cannot supersede a Remote receipt confirmed during the sweep", async (staleReason) => {
+  ["stale_head", headSha],
+  ["new_request", headSha],
+  ["dismissed", headSha],
+  ["closed", headSha],
+  ["closed", "9".repeat(40)],
+  ["not_resolved", "9".repeat(40)],
+  ["stale_head", "9".repeat(40)],
+  ["new_request", "9".repeat(40)],
+  ["dismissed", "9".repeat(40)],
+] as const)("#329 buffered %s at %s cannot supersede a Remote receipt confirmed during the sweep", async (staleReason, observedHead) => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
@@ -5660,7 +5665,7 @@ test.each([
       },
       discoverCompletedReviews: async (_repo, _scope, beginRead?: (number: number) => void) => {
         beginRead?.(7);
-        const buffered = { ...target, status: "STALE" as const, staleReason };
+        const buffered = { ...target, headSha: observedHead, status: "STALE" as const, staleReason };
         // The submitted-review handler records the new verdict while discovery is waiting on a different PR.
         repositories.recordCompletedReviewSnapshot({
           ...target,
@@ -5708,7 +5713,7 @@ test.each([
     ).toEqual({ stale_reason: staleReason });
     expect(closed).toEqual(staleReason === "closed" ? [8] : []);
     expect(repositories.dismissCompletedCard(repository.id, 8, headSha, submittedAt, submittedAt)).toBe("conflict");
-    repositories.recordCompletedReviewSnapshot({ ...target, status: "STALE", staleReason });
+    repositories.recordCompletedReviewSnapshot({ ...target, headSha: observedHead, status: "STALE", staleReason });
     expect(hide()).toBe("conflict");
     expect(history()).toEqual(saved);
   } finally {
