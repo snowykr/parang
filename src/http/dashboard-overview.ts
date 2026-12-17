@@ -1,6 +1,6 @@
 /** Frontend-only dashboard asset; assembled into the single page script. */
 export const dashboardOverviewScript = String.raw`
-const hideActionIdentities = new WeakMap();
+const boardActionIdentities = new WeakMap();
 function renderTypedCard(item, openNotices) {
   const queued = item.kind === 'QUEUED' || item.kind === 'CONFLICTING';
   const identity = (item.repositoryLabel ?? 'Repository unavailable') + ' #' + item.pullRequestNumber;
@@ -46,14 +46,15 @@ function renderTypedCard(item, openNotices) {
     return button;
   };
   if (stopAction) {
-    addAction('stop', 'stop', 'Stop review', (button) => {
+    const stop = addAction('stop', 'stop', 'Stop review', (button) => {
       const busy = cardAction();
       if (busy) return guardedBoardAction(identity, busy);
       openStop(item, button, 'board');
     }, 'danger');
+    boardActionIdentities.set(stop, stopAction.key);
   }
   if (retryAction) {
-    addAction('retry', 'retry', 'Retry review', async (button) => {
+    const retry = addAction('retry', 'retry', 'Retry review', async (button) => {
       const busy = cardAction();
       if (busy) return guardedBoardAction(identity, busy);
       if (item.unresolvedPost === true) {
@@ -63,7 +64,7 @@ function renderTypedCard(item, openNotices) {
           const confirmed = await confirmDialog({
             title: 'Retry review for ' + identity + '?',
             copy: 'Check the pull request on GitHub first. Retry only if no Parang review was posted for this head. Retrying may post a second review.',
-            confirmLabel: 'Retry review',
+            confirmLabel: 'Retry review', trigger: button, fallback: () => boardFocusTarget(button),
           });
           if (!confirmed) { resumeBoardRefresh(); return; }
         } catch (error) {
@@ -75,6 +76,7 @@ function renderTypedCard(item, openNotices) {
       await runBoardAction(retryAction, { label: 'Retrying…', announcement: 'Retrying review for ' + identity, identity, trigger: button });
       resumeBoardRefresh();
     });
+    boardActionIdentities.set(retry, retryAction.key);
   }
   // A Hide shown again after its response limit stays guarded until its outcome is known.
   const unlessBusy = (hide, open) => (trigger) => {
@@ -89,7 +91,7 @@ function renderTypedCard(item, openNotices) {
         hide.path === '/dashboard/api/dismiss-completed' ? 'Hide completed card' : 'Hide stopped card',
         unlessBusy(hide, (trigger) => confirmHideCard(identity, trigger, hide, item)));
     if (boardActions.has(hide.key)) button.setAttribute('aria-disabled', 'true');
-    hideActionIdentities.set(button, hide.key);
+    boardActionIdentities.set(button, hide.key);
   }
   const cardState = document.createElement('div');
   cardState.className = 'card-state';
@@ -353,14 +355,14 @@ function guardedBoardAction(identity, entry) {
 }
 
 let boardCardMutations = 0;
-function boardFocusTarget(trigger) {
-  const action = hideActionIdentities.get(trigger);
+function boardFocusTarget(trigger, fallback = boardFilter.trigger) {
+  const action = boardActionIdentities.get(trigger);
   return Array.from($('board').querySelectorAll('[data-board-focus]')).find((node) => {
     if (node.dataset.boardFocus !== trigger.dataset.boardFocus) return false;
     if (!action) return true;
-    return hideActionIdentities.get(node) === action &&
+    return boardActionIdentities.get(node) === action &&
       !node.disabled && !node.closest('[hidden]') && node.getClientRects().length;
-  }) ?? boardFilter.trigger;
+  }) ?? fallback;
 }
 async function confirmHideCard(identity, trigger, hide, item) {
   if (document.querySelector('dialog[open]') || boardActions.has(hide.key) || pendingCardAction(item)) return;
@@ -857,7 +859,8 @@ function closeBoardDialog(id, resume) {
   hideDialog($(id));
   const trigger = state.focusReturn;
   state.focusReturn = null;
-  const target = trigger?.isConnected ? trigger : document.querySelector('.tab[aria-selected="true"]');
+  const tab = document.querySelector('.tab[aria-selected="true"]');
+  const target = trigger?.isConnected ? trigger : boardActionIdentities.has(trigger) ? boardFocusTarget(trigger, tab) : tab;
   target?.focus({ preventScroll: true });
   if (resume) resumeBoardRefresh();
 }

@@ -5372,3 +5372,53 @@ test("#057edge a pending Retry does not lock Hide on a newer stop of the same jo
   expect(hidePost.bodies).toEqual([{ jobId: "job-stopped-cli-119", stopToken: "stop-token-second-generation" }]);
   expect(retryPost.bodies).toHaveLength(1);
 });
+
+test.each([
+  "deadline",
+  "409",
+])("#057edge Escape after a Retry %s redraws the board under another card's open Stop dialog restores focus to that card's live Stop", async (outcome) => {
+  const { app, clock } = await reg057ClockedApp();
+  const retry = reg057Actions[0]!;
+  const stopLabel = "Stop review for acme/api #128";
+  const liveStop = () =>
+    reg057Card(app, "acme/api", 128).querySelector<HTMLButtonElement>(`button[aria-label="${stopLabel}"]`)!;
+  const retryPost = app.hold(retry.path);
+  const cancelPost = app.hold("/dashboard/api/cancel");
+
+  // Card A: Retry is sent and left pending.
+  await retry.activate(app);
+  expect(retryPost.bodies).toHaveLength(1);
+  expect(reg057Feedback(reg057Card(app, retry.repository, retry.number)).text).toBe(retry.label);
+
+  // Card B: Stop is opened from the keyboard but not confirmed.
+  const opener = liveStop();
+  opener.focus();
+  opener.click();
+  await app.settle();
+  const dialog = app.document.querySelector<HTMLDialogElement>("#stop-dialog")!;
+  expect(dialog.open).toBeTrue();
+  expect(dialog.textContent).toContain("Stop review acme/api #128?");
+
+  // The Retry settles while the dialog is open, and the board is redrawn underneath it.
+  if (outcome === "deadline") await clock.tick(reg057ResponseLimitMs);
+  else await retryPost.release(Response.json({ error: "This review can no longer be retried." }, { status: 409 }));
+  await app.settle();
+  expect(reg057Feedback(reg057Card(app, retry.repository, retry.number))).toEqual(reg057Idle);
+  expect(dialog.open).toBeTrue();
+
+  // Escape returns focus to card B's live Stop for the same exact action, not the Overview tab.
+  dialog.dispatchEvent(new app.window.Event("cancel", { cancelable: true }));
+  await app.settle();
+  expect(dialog.open).toBeFalse();
+  const stop = liveStop();
+  expect(stop.isConnected).toBeTrue();
+  expect(stop.getAttribute("aria-disabled")).not.toBe("true");
+  expect(app.document.activeElement).toBe(stop);
+  expect(app.document.activeElement?.getAttribute("aria-label")).toBe(stopLabel);
+
+  // Closing the dialog never sends a Stop.
+  expect(cancelPost.bodies).toEqual([]);
+  expect(app.requests.filter((request) => request === "POST /dashboard/api/cancel")).toHaveLength(0);
+  expect(app.preview.state.writes.filter((write) => write.startsWith("cancel:"))).toEqual([]);
+  expect(retryPost.bodies).toHaveLength(1);
+});
