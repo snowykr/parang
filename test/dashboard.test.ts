@@ -29,7 +29,7 @@ import {
   UnresolvedPostSettleError,
 } from "../src/storage/repository-types.js";
 import { markLocalReady, setLocalLaneLimit } from "./fixtures/compute-environment.js";
-import { createDashboardApp } from "./fixtures/dashboard-app.js";
+import { createDashboardApp, createFakeClock, type DashboardApp, type FakeClock } from "./fixtures/dashboard-app.js";
 import { createDashboardHistoryMock, createDashboardPreview, emptyDashboardStatus } from "./fixtures/dashboard-ui.js";
 import { deferClaimedReview, recordCurrentCiSnapshot, seedRepositories } from "./fixtures/repositories.js";
 
@@ -768,7 +768,7 @@ test("dashboard keeps the external PR link and card actions accessible", async (
 test("dashboard stopped hide requires an observed stop token and waits for durable dismissal before refreshing", async () => {
   const app = await createDashboardApp();
   const stopped = overviewCard(app.document, "acme/cli", 119);
-  expect(stopped.querySelector(".card-state .badge")?.textContent).toBe("STOPPED");
+  expect(stopped.querySelector(".card-state .badge")?.textContent).toBe("Stopped");
   const hide = stopped.querySelector<HTMLButtonElement>(".card-top-actions .icon-btn");
   expect(hide?.getAttribute("aria-label")).toContain("Hide stopped card for acme/cli #119");
   expect(hide?.getAttribute("aria-label")).not.toContain("undefined");
@@ -777,7 +777,7 @@ test("dashboard stopped hide requires an observed stop token and waits for durab
   await app.click('dialog[aria-labelledby="confirm-dialog-title"] .btn-danger');
   expect(app.preview.state.writes).toContain("hide-stopped:job-stopped-cli-119:stop-token-119");
   expect(app.document.querySelector(overviewPrLink("acme/cli", 119))).toBeNull();
-  expect([...app.document.querySelectorAll("#board .card")].some((card) => card.textContent?.includes("STOPPED"))).toBe(
+  expect([...app.document.querySelectorAll("#board .card")].some((card) => card.textContent?.includes("Stopped"))).toBe(
     false,
   );
 
@@ -817,6 +817,40 @@ test("Overview hide confirmations preserve identity, focus, and cancel without w
   }
   expect(dashboardStyles).toContain(".dialog-actions{flex-direction:column-reverse}");
   expect(dashboardStyles).toContain(".dialog-actions .btn{width:100%}");
+});
+
+test.each([
+  "409",
+  "drop",
+  "moved",
+  "body",
+])("#057edge a failed Hide returns keyboard focus unless the user moved it: %s", async (outcome) => {
+  const app = await createDashboardApp();
+  const post = app.hold("/dashboard/api/dismiss-completed");
+  const selector = '[aria-label="Hide completed card for acme/api #308"]';
+  const opener = app.document.querySelector<HTMLButtonElement>(selector)!;
+  opener.focus();
+  await confirmBoardHide(app, "completed", "acme/api", 308);
+  expect(opener.isConnected).toBeFalse();
+  const filter = app.document.querySelector<HTMLButtonElement>("#board-filter-trigger")!;
+  expect(app.document.activeElement?.id).toBe(filter.id);
+  if (outcome === "moved") {
+    // The fixture's focus() changes activeElement without dispatching native blur.
+    filter.dispatchEvent(new app.window.Event("blur"));
+    app.document.querySelector<HTMLElement>("#board a.pr-link")!.focus();
+    filter.focus();
+  } else if (outcome === "body") {
+    filter.blur();
+    filter.dispatchEvent(new app.window.Event("blur"));
+    expect(app.document.activeElement === app.document.body).toBeTrue();
+  }
+  if (outcome === "drop" || outcome === "body") await post.drop();
+  else await post.release(Response.json({ error: "not applied" }, { status: 409 }));
+  await app.settle();
+  const restored = app.document.querySelector<HTMLButtonElement>(selector)!;
+  expect(restored?.isConnected).toBeTrue();
+  const expected = outcome === "body" ? app.document.body : outcome === "moved" ? filter : restored;
+  expect(app.document.activeElement === expected).toBeTrue();
 });
 
 test("Overview hide restores only the same action after a redraw", async () => {
@@ -948,7 +982,7 @@ test("Overview late reconciliation cannot overwrite a newer hide error", async (
   expect(app.document.querySelector("#message")?.textContent).toBe("newer failure");
 });
 
-test("Overview hide leaves the card visible while its successful POST is pending", async () => {
+test("Overview hide removes the card at once while its successful POST is pending", async () => {
   const app = await createDashboardApp();
   let releasePost!: (response: Response) => void;
   app.hooks.push((path) =>
@@ -960,7 +994,7 @@ test("Overview hide leaves the card visible while its successful POST is pending
   );
   await app.click('[aria-label="Hide completed card for acme/api #308"]');
   await app.click('dialog[aria-labelledby="confirm-dialog-title"] .btn-danger');
-  expect(app.document.querySelector(overviewPrLink("acme/api", 308))).not.toBeNull();
+  expect(app.document.querySelector(overviewPrLink("acme/api", 308))).toBeNull();
   const index = app.preview.state.cards.findIndex((card) => card.pullRequestNumber === 308);
   app.preview.state.cards.splice(index, 1);
   releasePost(Response.json({ ok: true }));
@@ -1089,12 +1123,12 @@ test("Overview merged dismissal retains its single warning and exact identity", 
 test("dashboard conflicting cards keep only the accessible red status tag and queued job actions", async () => {
   const app = await createDashboardApp();
   const conflicts = [...app.document.querySelectorAll("#board .card")].filter((card) =>
-    card.textContent?.includes("CONFLICTING"),
+    card.textContent?.includes("Conflicting"),
   );
   expect(conflicts).toHaveLength(1);
   const card = overviewCard(app.document, "acme/api", 80);
   expect(card.closest(".lane")?.querySelector("h3")?.textContent).toBe("Inactive");
-  expect(card.querySelector(".badge.tone-danger")?.textContent).toBe("CONFLICTING");
+  expect(card.querySelector(".badge.tone-danger")?.textContent).toBe("Conflicting");
   expect(card.querySelector(".badge.tone-danger")?.className).not.toContain("verdict-");
   expect(card.textContent).not.toContain("Changes requested");
   expect(card.textContent).not.toContain("Approved");
@@ -1111,8 +1145,8 @@ test("dashboard PR cards render four static queued status badges", async () => {
   const badges = [...app.document.querySelectorAll("#board .card .badge")].map((badge) => badge.textContent);
   expect(badges).toContain("CI in progress");
   expect(badges).toContain("Ready");
-  expect(badges).toContain("CONFLICTING");
-  expect(badges).toContain("CI APPROVAL WAITING");
+  expect(badges).toContain("Conflicting");
+  expect(badges).toContain("CI approval waiting");
   expect(badges).toContain("In progress");
   expect(badges).toContain("Approved");
   expect(badges).toContain("Changes requested");
@@ -1183,7 +1217,7 @@ test("Overview omits routine queue and publication descriptions, keeping badges 
         copy: "Publication retry is deferred.",
         retryNotBefore: publicationRetryAt,
       },
-      badge: "PUBLICATION RETRY",
+      badge: "Publication retry",
       retryAt: publicationRetryAt,
     },
     {
@@ -1196,7 +1230,7 @@ test("Overview omits routine queue and publication descriptions, keeping badges 
         jobId: "job-reconciling",
         unresolvedPost: true,
       },
-      badge: "PUBLICATION RECONCILIATION",
+      badge: "Publication reconciliation",
     },
     {
       item: {
@@ -1315,13 +1349,13 @@ test("Overview keeps running placement beside the badge and omits it when unassi
 test("Overview retains Inactive diagnostics and keeps multiple header actions out of the body", async () => {
   const app = await createDashboardApp();
   const failed = overviewCard(app.document, "snowykr/kadai-calendar-with-an-unusually-long-repository-name", 74);
-  expect(failed.querySelector(".card-state .badge")?.textContent).toBe("FAILED");
+  expect(failed.querySelector(".card-state .badge")?.textContent).toBe("Failed");
   expect(failed.querySelector(".reason-box.error")?.textContent).toContain("Review execution timed out after 30m");
   expect(failed.querySelector('[aria-label^="Retry review for "]')).not.toBeNull();
 
   await app.click("#board .lane:has(a[href='https://github.com/acme/api/pull/129']) .lane-more");
   const blocked = overviewCard(app.document, "acme/api", 305);
-  expect(blocked.querySelector(".card-state .badge")?.textContent).toBe("BLOCKED");
+  expect(blocked.querySelector(".card-state .badge")?.textContent).toBe("Blocked");
   expect(blocked.querySelector(".reason-box")?.textContent).toContain("Checkout policy blocked analysis");
   expect(blocked.querySelector(".checkout-policy-notice summary")?.textContent).toBe("Notice reported.");
   expect(blocked.querySelector(".checkout-policy-notice a")?.getAttribute("href")).toBe(
@@ -1354,7 +1388,7 @@ test("Overview retains Inactive diagnostics and keeps multiple header actions ou
   ];
   app.client.drawCards({ ...emptyDashboardStatus, cards });
   const stoppedCard = overviewCard(app.document, "acme/cli", 119);
-  expect(stoppedCard.querySelector(".card-state .badge")?.textContent).toBe("STOPPED");
+  expect(stoppedCard.querySelector(".card-state .badge")?.textContent).toBe("Stopped");
   expect(
     [...stoppedCard.querySelectorAll(".overview-card-head > .card-top-actions button")].map((button) =>
       button.getAttribute("aria-label"),
@@ -1365,10 +1399,10 @@ test("Overview retains Inactive diagnostics and keeps multiple header actions ou
   expect(stoppedReason?.textContent).toBe("Stopped by operator.");
 
   const cancelled = overviewCard(app.document, "acme/overview", 10);
-  expect(cancelled.querySelector(".card-state .badge")?.textContent).toBe("CANCELLED");
+  expect(cancelled.querySelector(".card-state .badge")?.textContent).toBe("Cancelled");
   expect(cancelled.querySelector(".reason-box")?.textContent).toBe("Superseded by a newer PR head.");
   const owner = overviewCard(app.document, "acme/overview", 11);
-  expect(owner.querySelector(".card-state .badge")?.textContent).toBe("OWNER CONFIRMATION REQUIRED");
+  expect(owner.querySelector(".card-state .badge")?.textContent).toBe("Owner confirmation required");
   expect(owner.querySelector(".card-reason")?.textContent).toBe("No formal verdict was published.");
 });
 
@@ -4345,4 +4379,1080 @@ test("dashboard distinguishes observed terminal CI from an unobserved request", 
       { kind: "CI_BLOCKED", tag: "CI BLOCKED", copy: "CI checks are not authorized for review.", ciStatus: "FAILED" },
     ],
   });
+});
+
+// #378 layout simulation. linkedom has no layout engine, so the page script receives a
+// simulated computed style: `#board` resolves `grid-template-columns` to the requested number
+// of tracks and `.metrics` stays at four tracks (the metric grid may not wrap with the board).
+// Every other element resolves to "". A layout change updates that state, the viewport width,
+// fires every ResizeObserver and matchMedia listener, and dispatches `resize`, so any of those
+// triggers can re-read the board. matchMedia never matches: viewport queries are not the source.
+interface SimulatedBoardLayout {
+  columns: number;
+  readonly observers: Array<{ callback: (entries: unknown[], observer: unknown) => void; targets: Set<unknown> }>;
+  readonly queries: Array<{
+    media: string;
+    listeners: Set<(event: unknown) => void>;
+    onchange: ((event: unknown) => void) | null;
+  }>;
+  readonly api: {
+    getComputedStyle: (element: Element | null) => unknown;
+    matchMedia: (media: string) => unknown;
+    ResizeObserver: unknown;
+  };
+}
+const simulatedBoardLayouts = new Map<string, SimulatedBoardLayout>();
+let simulatedBoardLayoutSequence = 0;
+const overviewMetricTiles = [
+  { id: "active", label: "Active reviews", lane: "In progress" },
+  { id: "queued", label: "Queued", lane: "Queued" },
+  { id: "completed", label: "Completed", lane: "Completed" },
+  { id: "inactive", label: "Inactive", lane: "Inactive" },
+] as const;
+type OverviewMetricTile = (typeof overviewMetricTiles)[number];
+
+function simulatedBoardLayout(columns: number): SimulatedBoardLayout {
+  const layout = { columns, observers: [], queries: [] } as unknown as SimulatedBoardLayout;
+  const tracks = (count: number) => Array.from({ length: count }, () => `${Math.floor(1104 / count)}px`).join(" ");
+  class ResizeObserverSimulation {
+    readonly targets = new Set<unknown>();
+    constructor(readonly callback: (entries: unknown[], observer: unknown) => void) {
+      layout.observers.push(this);
+    }
+    observe(target: unknown) {
+      this.targets.add(target);
+    }
+    unobserve(target: unknown) {
+      this.targets.delete(target);
+    }
+    disconnect() {
+      this.targets.clear();
+    }
+  }
+  (layout as { api: SimulatedBoardLayout["api"] }).api = {
+    getComputedStyle: (element) => {
+      const count =
+        element?.id === "board" || element?.classList?.contains("board")
+          ? layout.columns
+          : element?.classList?.contains("metrics")
+            ? 4
+            : 0;
+      const values: Record<string, string> = {
+        display: count ? "grid" : "block",
+        "grid-template-columns": count ? tracks(count) : "none",
+      };
+      return {
+        display: values.display,
+        gridTemplateColumns: values["grid-template-columns"],
+        getPropertyValue: (name: string) => values[name] ?? "",
+      };
+    },
+    matchMedia: (media) => {
+      const query: (typeof layout.queries)[number] = {
+        media,
+        listeners: new Set<(event: unknown) => void>(),
+        onchange: null,
+      };
+      layout.queries.push(query);
+      return {
+        get matches() {
+          return false;
+        },
+        media,
+        get onchange() {
+          return query.onchange;
+        },
+        set onchange(value: ((event: unknown) => void) | null) {
+          query.onchange = value;
+        },
+        addEventListener: (_type: string, listener: (event: unknown) => void) => query.listeners.add(listener),
+        removeEventListener: (_type: string, listener: (event: unknown) => void) => query.listeners.delete(listener),
+        addListener: (listener: (event: unknown) => void) => query.listeners.add(listener),
+        removeListener: (listener: (event: unknown) => void) => query.listeners.delete(listener),
+        dispatchEvent: () => false,
+      };
+    },
+    ResizeObserver: ResizeObserverSimulation,
+  };
+  return layout;
+}
+
+async function createBoardLayoutApp(
+  columns: number,
+  width: number,
+  options: { holdFirstStatus?: boolean; cards?: (cards: DashboardCard[]) => DashboardCard[] } = {},
+) {
+  const key = String(++simulatedBoardLayoutSequence);
+  const layout = simulatedBoardLayout(columns);
+  simulatedBoardLayouts.set(key, layout);
+  (globalThis as Record<string, unknown>).__parangBoardLayouts = simulatedBoardLayouts;
+  const base = createDashboardPreview();
+  if (options.cards) base.state.cards.splice(0, base.state.cards.length, ...options.cards([...base.state.cards]));
+  const prefix =
+    `const __parangLayout = globalThis.__parangBoardLayouts.get(${JSON.stringify(key)}).api;\n` +
+    "getComputedStyle = __parangLayout.getComputedStyle;\n" +
+    "matchMedia = __parangLayout.matchMedia;\n" +
+    "ResizeObserver = __parangLayout.ResizeObserver;\n";
+  const preview: ReturnType<typeof createDashboardPreview> = {
+    ...base,
+    handler: async (request: Request) => {
+      const response = await base.handler(request);
+      if (new URL(request.url).pathname !== "/dashboard") return response;
+      const html = await response.text();
+      const main = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)]
+        .map((match) => match[1]!)
+        .sort((left, right) => right.length - left.length)[0]!;
+      const target = `<script>${main}</script>`;
+      return new Response(
+        html.replace(target, () => `<script>${prefix}${main}</script>`),
+        { status: response.status, headers: { "content-type": response.headers.get("content-type") ?? "text/html" } },
+      );
+    },
+  };
+  let releaseStatus = () => {};
+  let holding = options.holdFirstStatus === true;
+  const gate = new Promise<void>((resolve) => {
+    releaseStatus = () => {
+      holding = false;
+      resolve();
+    };
+  });
+  const hook = (path: string, init: RequestInit) => {
+    if (!holding || path !== "/dashboard/api/status") return undefined;
+    const headers = new Headers(init.headers);
+    headers.set("authorization", preview.auth);
+    return gate.then(() =>
+      preview.handler(new Request(new URL(path, "http://localhost/dashboard"), { ...init, headers })),
+    );
+  };
+  const app = await createDashboardApp(undefined, preview, undefined, hook);
+  const win = app.window as unknown as Record<string, unknown> & Window;
+  for (const [name, value] of Object.entries(layout.api))
+    Object.defineProperty(win, name, { configurable: true, value });
+  const focusCalls: Array<{ target: Element; options: unknown }> = [];
+  const scrolls: Array<{ kind: string; target?: Element; args: unknown[] }> = [];
+  const proto = app.window.HTMLElement.prototype as unknown as {
+    focus: (options?: unknown) => void;
+    scrollIntoView: (...args: unknown[]) => void;
+  };
+  const focus = proto.focus;
+  proto.focus = function (this: Element, focusOptions?: unknown) {
+    focusCalls.push({ target: this, options: focusOptions });
+    focus.call(this, focusOptions);
+  };
+  proto.scrollIntoView = function (this: Element, ...args: unknown[]) {
+    scrolls.push({ kind: "scrollIntoView", target: this, args });
+  };
+  for (const name of ["scrollTo", "scrollBy", "scroll"]) {
+    Object.defineProperty(win, name, {
+      configurable: true,
+      value: (...args: unknown[]) => scrolls.push({ kind: name, args }),
+    });
+  }
+  const setLayout = async (nextColumns: number, nextWidth: number) => {
+    layout.columns = nextColumns;
+    Object.defineProperty(win, "innerWidth", { configurable: true, value: nextWidth });
+    for (const observer of layout.observers) {
+      if (!observer.targets.size) continue;
+      observer.callback(
+        [...observer.targets].map((target) => ({ target, contentRect: { width: nextWidth, height: 900 } })),
+        observer,
+      );
+    }
+    for (const query of layout.queries) {
+      const event = { matches: false, media: query.media };
+      for (const listener of query.listeners) listener(event);
+      query.onchange?.(event);
+    }
+    app.window.dispatchEvent(new app.window.Event("resize"));
+    await app.settle();
+  };
+  await setLayout(columns, width);
+  return { app, layout, focusCalls, scrolls, setLayout, releaseStatus };
+}
+
+function overviewTile(app: Awaited<ReturnType<typeof createDashboardApp>>, tile: OverviewMetricTile) {
+  const value = app.document.getElementById(`metric-${tile.id}`);
+  if (!value) throw new Error(`missing #metric-${tile.id}`);
+  const element = value.closest(".metric");
+  if (!element) throw new Error(`missing tile for #metric-${tile.id}`);
+  const control =
+    element.tagName === "BUTTON"
+      ? element
+      : (element.closest("button") ?? element.querySelector("button") ?? element.closest("[role='button']"));
+  return { value, element, control, label: element.querySelector(".metric-label") };
+}
+function overviewLaneHeading(app: Awaited<ReturnType<typeof createDashboardApp>>, lane: string) {
+  return [...app.document.querySelectorAll("#board .lane h3")].find((node) => node.textContent === lane) ?? null;
+}
+function overviewAccessibleName(app: Awaited<ReturnType<typeof createDashboardApp>>, element: Element): string {
+  const labelledBy = element.getAttribute("aria-labelledby");
+  if (labelledBy)
+    return labelledBy
+      .split(/\s+/)
+      .map((id) => app.document.getElementById(id)?.textContent ?? "")
+      .join(" ");
+  return element.getAttribute("aria-label") ?? element.textContent ?? "";
+}
+function expectStaticOverviewTiles(app: Awaited<ReturnType<typeof createDashboardApp>>) {
+  const metrics = app.document.querySelector(".metrics")!;
+  expect(metrics.closest("button, [role='button'], a[href]")).toBeNull();
+  expect(metrics.querySelectorAll("button, [role='button'], a[href]")).toHaveLength(0);
+  expect(
+    [...metrics.querySelectorAll("[tabindex]")].filter((node) => node.getAttribute("tabindex") !== "-1"),
+  ).toHaveLength(0);
+  expect([...metrics.querySelectorAll(".metric")].map((node) => node.tagName)).toEqual(["DIV", "DIV", "DIV", "DIV"]);
+  for (const tile of overviewMetricTiles) expect(overviewTile(app, tile).control).toBeNull();
+}
+function clickInside(app: Awaited<ReturnType<typeof createDashboardApp>>, node: Element) {
+  node.dispatchEvent(new app.window.Event("click", { bubbles: true, cancelable: true }));
+}
+function overviewCounts(app: Awaited<ReturnType<typeof createDashboardApp>>) {
+  return overviewMetricTiles.map((tile) => app.document.getElementById(`metric-${tile.id}`)?.textContent);
+}
+
+/** Activates one tile by tapping `where` and asserts it focused and scrolled to its lane exactly once. */
+async function expectTileJumps(
+  view: Awaited<ReturnType<typeof createBoardLayoutApp>>,
+  tile: OverviewMetricTile,
+  where: "label" | "value" | "tile",
+) {
+  const { app, focusCalls, scrolls } = view;
+  const { value, element, control, label } = overviewTile(app, tile);
+  expect(control?.tagName).toBe("BUTTON");
+  expect((control as HTMLButtonElement).type).toBe("button");
+  expect((control as HTMLButtonElement).disabled).toBe(false);
+  expect(control!.getAttribute("tabindex")).not.toBe("-1");
+  // The whole tile is the hit target: label and number live inside the native button.
+  expect(control!.contains(label!)).toBe(true);
+  expect(control!.contains(value)).toBe(true);
+  const count = value.textContent ?? "";
+  expect(count).toMatch(/^\d+$/);
+  const name = overviewAccessibleName(app, control!);
+  expect(name).toContain(tile.lane);
+  expect(name).toMatch(new RegExp(`(^|\\D)${count}(\\D|$)`));
+  const counts = overviewCounts(app);
+  const requests = app.requests.length;
+  const hash = app.location.hash;
+  const selectedTab = () => app.document.querySelector('.tab[aria-selected="true"]');
+  const tab = selectedTab();
+  focusCalls.length = 0;
+  scrolls.length = 0;
+  clickInside(app, where === "label" ? label! : where === "value" ? value : element);
+  await app.settle();
+  const heading = overviewLaneHeading(app, tile.lane);
+  expect(heading).not.toBeNull();
+  expect(heading!.isConnected).toBe(true);
+  expect(app.document.activeElement).toBe(heading!);
+  expect(heading!.getAttribute("tabindex")).toBe("-1");
+  expect(focusCalls.filter((call) => call.target === heading)).toEqual([
+    { target: heading!, options: expect.objectContaining({ preventScroll: true }) },
+  ]);
+  expect(scrolls).toHaveLength(1);
+  expect(app.requests.length).toBe(requests);
+  expect(app.location.hash).toBe(hash);
+  expect(overviewCounts(app)).toEqual(counts);
+  expect(selectedTab()).toBe(tab);
+}
+function pressKey(app: Awaited<ReturnType<typeof createDashboardApp>>, node: Element, key: string) {
+  for (const type of ["keydown", "keyup"]) {
+    const event = new app.window.Event(type, { bubbles: true, cancelable: true });
+    Object.defineProperty(event, "key", { value: key });
+    node.dispatchEvent(event);
+  }
+}
+
+test("#378 four-column Overview metric tiles stay static for mouse and keyboard", async () => {
+  const view = await createBoardLayoutApp(4, 1440);
+  const { app, focusCalls, scrolls } = view;
+  expectStaticOverviewTiles(app);
+  const before = app.document.activeElement;
+  const requests = app.requests.length;
+  for (const tile of overviewMetricTiles) {
+    const { value, element, label } = overviewTile(app, tile);
+    for (const node of [label!, value, element]) clickInside(app, node);
+    for (const key of ["Enter", " "]) pressKey(app, element, key);
+  }
+  await app.settle();
+  expect(app.document.activeElement).toBe(before);
+  expect(focusCalls.filter((call) => call.target.closest("#board"))).toHaveLength(0);
+  expect(scrolls).toHaveLength(0);
+  expect(app.requests.length).toBe(requests);
+  expect(overviewCounts(app).every((count) => /^\d+$/.test(count ?? ""))).toBe(true);
+});
+
+test.each([
+  ["two-column", 2, 1024],
+  ["one-column", 1, 390],
+] as const)("#378 %s Overview tiles are native buttons that focus and scroll to their lane", async (_name, columns, width) => {
+  const view = await createBoardLayoutApp(columns, width);
+  const { app, scrolls } = view;
+  const wheres = ["label", "value", "tile", "label"] as const;
+  for (const [index, tile] of overviewMetricTiles.entries()) await expectTileJumps(view, tile, wheres[index]!);
+  // Native activation: Enter/Space become a button click in the browser, so a key event alone
+  // must not jump (a custom key handler would jump twice for one key press).
+  const queued = overviewTile(app, overviewMetricTiles[1]).control!;
+  scrolls.length = 0;
+  for (const key of ["Enter", " "]) pressKey(app, queued, key);
+  await app.settle();
+  expect(scrolls).toHaveLength(0);
+});
+
+test("#378 an empty filtered lane is still a one-column jump target when its tile reads 0", async () => {
+  const view = await createBoardLayoutApp(1, 390, {
+    cards: (cards) => cards.filter((card) => card.lane !== "Completed"),
+  });
+  const completed = overviewMetricTiles[2];
+  expect(view.app.document.getElementById("metric-completed")?.textContent).toBe("0");
+  await expectTileJumps(view, completed, "label");
+});
+
+test("#378 the computed board columns, not viewport width or the metric grid, decide interactivity", async () => {
+  // Desktop-wide viewport whose board still wraps to two columns (metric grid keeps four).
+  const wrapped = await createBoardLayoutApp(2, 1440);
+  for (const tile of overviewMetricTiles) expect(overviewTile(wrapped.app, tile).control?.tagName).toBe("BUTTON");
+  await expectTileJumps(wrapped, overviewMetricTiles[3], "value");
+  // Narrow viewport whose board still has four columns.
+  const unwrapped = await createBoardLayoutApp(4, 390);
+  expectStaticOverviewTiles(unwrapped.app);
+});
+
+test("#378 tiles follow 4 to 2 to 1 to 4 layout changes and polling without stale or automatic jumps", async () => {
+  const view = await createBoardLayoutApp(4, 1440);
+  const { app, scrolls, setLayout } = view;
+  expectStaticOverviewTiles(app);
+  await setLayout(2, 1024);
+  expect(scrolls).toHaveLength(0);
+  for (const tile of overviewMetricTiles) expect(overviewTile(app, tile).control?.tagName).toBe("BUTTON");
+  await setLayout(1, 390);
+  expect(scrolls).toHaveLength(0);
+  await expectTileJumps(view, overviewMetricTiles[3], "tile");
+  const counts = overviewCounts(app);
+  // Polling rebuilds the board: no automatic jump, focus stays on the current Inactive heading.
+  scrolls.length = 0;
+  await app.client.refresh(true);
+  await app.client.refresh(true);
+  await app.settle();
+  expect(scrolls).toHaveLength(0);
+  expect(overviewCounts(app)).toEqual(counts);
+  const inactiveHeading = overviewLaneHeading(app, "Inactive")!;
+  expect(app.document.activeElement).toBe(inactiveHeading);
+  expect(inactiveHeading.isConnected).toBe(true);
+  // The tile resolves the replaced heading at activation and jumps once, not once per render.
+  await expectTileJumps(view, overviewMetricTiles[1], "label");
+  // Widening while a tile is focused leaves no hidden or detached focus target.
+  const queued = overviewTile(app, overviewMetricTiles[1]).control as HTMLElement;
+  queued.focus();
+  scrolls.length = 0;
+  await setLayout(4, 1440);
+  expect(scrolls).toHaveLength(0);
+  expectStaticOverviewTiles(app);
+  const active = app.document.activeElement!;
+  expect(active.isConnected).toBe(true);
+  expect(active.closest(".metrics button")).toBeNull();
+  expect(active.closest("[hidden]")).toBeNull();
+});
+
+test("#378 no tile target exists before the first board render", async () => {
+  const view = await createBoardLayoutApp(2, 1024, { holdFirstStatus: true });
+  const { app, scrolls, setLayout } = view;
+  expect(app.document.querySelectorAll("#board .lane")).toHaveLength(0);
+  expectStaticOverviewTiles(app);
+  await setLayout(1, 390);
+  expectStaticOverviewTiles(app);
+  view.releaseStatus();
+  await app.settle();
+  expect(app.document.querySelectorAll("#board .lane")).toHaveLength(4);
+  expect(scrolls).toHaveLength(0);
+  for (const tile of overviewMetricTiles) expect(overviewTile(app, tile).control?.tagName).toBe("BUTTON");
+  await expectTileJumps(view, overviewMetricTiles[0], "value");
+});
+
+// #379 confirmed Hide removes the exact card from the same filtered view before any response.
+type HideKind = "completed" | "stopped" | "merged";
+const hideEndpoints: Record<HideKind, string> = {
+  completed: "/dashboard/api/dismiss-completed",
+  stopped: "/dashboard/api/dismiss-stopped",
+  merged: "/dashboard/api/dismiss",
+};
+async function confirmBoardHide(app: DashboardApp, kind: HideKind, repository: string, number: number) {
+  if (kind === "merged") {
+    await app.click(`#board [aria-label="Dismiss merged review for ${repository} #${number}"]`);
+    await app.click("#dismiss-confirm");
+    return;
+  }
+  await app.click(`#board [aria-label="Hide ${kind} card for ${repository} #${number}"]`);
+  await app.click('dialog[aria-labelledby="confirm-dialog-title"][open] .btn-danger');
+}
+function boardLane(app: DashboardApp, name: string) {
+  const lane = [...app.document.querySelectorAll("#board .lane")].find(
+    (candidate) => candidate.querySelector("h3")?.textContent === name,
+  );
+  if (!lane) throw new Error(`Missing lane ${name}`);
+  return {
+    count: lane.querySelector(".lane-count")?.textContent ?? null,
+    cards: [...lane.querySelectorAll(".card a.pr-link")].map((link) => link.textContent),
+    more: lane.querySelector(".lane-more")?.textContent ?? null,
+    empty: lane.querySelector(".empty")?.textContent ?? null,
+  };
+}
+function metricText(app: DashboardApp, id: string): string | null | undefined {
+  return app.document.querySelector(`#${id}`)?.textContent;
+}
+function boardHasCard(app: DashboardApp, repository: string, number: number): boolean {
+  return app.document.querySelector(overviewPrLink(repository, number)) !== null;
+}
+
+test("#379 every Hide path removes the exact card at once and backfills Top 5 before delayed responses", async () => {
+  for (const target of [
+    {
+      kind: "completed",
+      repository: "acme/api",
+      number: 308,
+      lane: "Completed",
+      metric: "metric-completed",
+      counts: ["2", "1"],
+    },
+    {
+      kind: "stopped",
+      repository: "acme/cli",
+      number: 119,
+      lane: "Inactive",
+      metric: "metric-inactive",
+      counts: ["6", "5"],
+    },
+    {
+      kind: "merged",
+      repository: "acme/cli",
+      number: 305,
+      lane: "Inactive",
+      metric: "metric-inactive",
+      counts: ["6", "5"],
+    },
+  ] as const) {
+    const app = await createDashboardApp();
+    const post = app.hold(hideEndpoints[target.kind]);
+    const status = app.hold("/dashboard/api/status");
+    expect(boardLane(app, target.lane).count).toBe(target.counts[0]);
+    const inactive = target.lane === "Inactive";
+    if (inactive) {
+      // The sixth Inactive card starts outside Top 5.
+      expect(boardHasCard(app, "acme/api", 305)).toBeFalse();
+      expect(boardLane(app, "Inactive").more).toBe("Show 1 more");
+    }
+    const otherCards = boardLane(app, target.lane).cards.filter(
+      (label) => label !== `${target.repository} #${target.number}`,
+    );
+    await confirmBoardHide(app, target.kind, target.repository, target.number);
+    expect(app.document.querySelector("dialog[open]")).toBeNull();
+    expect(boardHasCard(app, target.repository, target.number)).toBeFalse();
+    expect(boardLane(app, target.lane).count).toBe(target.counts[1]);
+    expect(metricText(app, target.metric)).toBe(target.counts[1]);
+    expect(app.document.querySelector("#board .card-pending, #board [aria-busy='true']")).toBeNull();
+    for (const label of otherCards) expect(boardLane(app, target.lane).cards).toContain(label);
+    if (inactive) {
+      expect(boardHasCard(app, "acme/api", 305)).toBeTrue();
+      expect(boardLane(app, "Inactive").more).toBeNull();
+    }
+    expect(post.bodies).toHaveLength(1);
+    await post.release();
+    expect(status.pending).toBeGreaterThanOrEqual(1);
+    expect(boardHasCard(app, target.repository, target.number)).toBeFalse();
+    while (status.pending) await status.release();
+    expect(boardHasCard(app, target.repository, target.number)).toBeFalse();
+    expect(boardLane(app, target.lane).count).toBe(target.counts[1]);
+  }
+});
+
+test("#379 pending Hides keep lane expansion and filters and recompute filtered counts and empty states", async () => {
+  const app = await createDashboardApp();
+  const post = app.hold("/dashboard/api/dismiss-completed");
+  app.hold("/dashboard/api/status");
+  const inactiveMore = [...app.document.querySelectorAll<HTMLButtonElement>("#board .lane-more")].find((button) =>
+    button.getAttribute("aria-label")?.endsWith("in Inactive"),
+  )!;
+  inactiveMore.click();
+  await app.settle();
+  expect(boardLane(app, "Inactive").more).toBe("Show fewer");
+  await confirmBoardHide(app, "completed", "acme/api", 308);
+  expect(boardLane(app, "Inactive").more).toBe("Show fewer");
+  expect(boardLane(app, "Inactive").cards).toHaveLength(6);
+  expect(boardLane(app, "Completed").count).toBe("1");
+
+  await app.openBoardFilter();
+  await app.toggleFilterRepository("acme/api", true);
+  await app.applyFilter();
+  // The pending Hide still applies to the newly filtered view.
+  expect(boardHasCard(app, "acme/api", 308)).toBeFalse();
+  expect(boardLane(app, "Completed").count).toBe("1 / 1");
+  expect(boardLane(app, "Inactive").count).toBe("3 / 6");
+  await confirmBoardHide(app, "completed", "acme/api", 120);
+  expect(boardLane(app, "Completed")).toMatchObject({ count: "0 / 0", cards: [], empty: "No matching reviews" });
+  expect(metricText(app, "metric-completed")).toBe("0");
+  expect(boardLane(app, "Inactive").count).toBe("3 / 6");
+  expect(post.bodies).toHaveLength(2);
+});
+
+test("#379 a rejected Hide restores only its card while stale polls and other pending Hides stay hidden", async () => {
+  const app = await createDashboardApp();
+  const completed = app.hold("/dashboard/api/dismiss-completed");
+  const stopped = app.hold("/dashboard/api/dismiss-stopped");
+  const status = app.hold("/dashboard/api/status");
+  const poll = app.client.refresh(true);
+  await app.settle();
+  expect(status.pending).toBe(1);
+  await confirmBoardHide(app, "completed", "acme/api", 308);
+  // A second target can be hidden while the first is pending.
+  await confirmBoardHide(app, "stopped", "acme/cli", 119);
+  expect(boardHasCard(app, "acme/api", 308)).toBeFalse();
+  expect(boardHasCard(app, "acme/cli", 119)).toBeFalse();
+  expect([completed.bodies.length, stopped.bodies.length]).toEqual([1, 1]);
+
+  // A read started before either Hide cannot resurrect them.
+  await status.release();
+  await poll;
+  expect(boardHasCard(app, "acme/api", 308)).toBeFalse();
+  expect(boardHasCard(app, "acme/cli", 119)).toBeFalse();
+
+  await completed.release(Response.json({ error: "stale card" }, { status: 409 }));
+  expect(boardHasCard(app, "acme/api", 308)).toBeTrue();
+  expect(boardHasCard(app, "acme/cli", 119)).toBeFalse();
+  expect(app.document.querySelector("#message")?.textContent).toContain("stale card");
+  expect(status.pending).toBeGreaterThanOrEqual(1);
+  while (status.pending) await status.release();
+  expect(boardHasCard(app, "acme/api", 308)).toBeTrue();
+  expect(boardHasCard(app, "acme/cli", 119)).toBeFalse();
+  expect(app.document.querySelector("#message")?.textContent).toContain("stale card");
+  expect(boardLane(app, "Completed").count).toBe("2");
+  expect(boardLane(app, "Inactive").count).toBe("5");
+
+  await stopped.release();
+  expect(status.pending).toBeGreaterThanOrEqual(1);
+  while (status.pending) await status.release();
+  expect(boardHasCard(app, "acme/cli", 119)).toBeFalse();
+  expect(boardHasCard(app, "acme/api", 308)).toBeTrue();
+  expect(boardLane(app, "Inactive").count).toBe("5");
+});
+
+test("#379 Hide keeps an acknowledged removal after a failed refresh and reconciles a lost response", async () => {
+  const acknowledged = await createDashboardApp();
+  const post = acknowledged.hold("/dashboard/api/dismiss-completed");
+  const status = acknowledged.hold("/dashboard/api/status");
+  await confirmBoardHide(acknowledged, "completed", "acme/api", 308);
+  await post.release();
+  await status.release(Response.json({ error: "Status storage is busy." }, { status: 503 }));
+  expect(boardHasCard(acknowledged, "acme/api", 308)).toBeFalse();
+  expect(boardLane(acknowledged, "Completed").count).toBe("1");
+  expect(acknowledged.document.querySelector("#message")?.textContent).toContain(
+    "Displayed reviews may be out of date.",
+  );
+
+  const lost = await createDashboardApp();
+  const lostPost = lost.hold("/dashboard/api/dismiss-stopped");
+  const lostStatus = lost.hold("/dashboard/api/status");
+  await confirmBoardHide(lost, "stopped", "acme/cli", 119);
+  await lostPost.drop();
+  // Unknown outcome: stay hidden and reconcile before any duplicate Hide.
+  expect(lostStatus.pending).toBeGreaterThanOrEqual(1);
+  expect(boardHasCard(lost, "acme/cli", 119)).toBeFalse();
+  while (lostStatus.pending) await lostStatus.release();
+  // The server still reports the card, so the authoritative read shows it again.
+  expect(boardHasCard(lost, "acme/cli", 119)).toBeTrue();
+  lostStatus.stop();
+  await confirmBoardHide(lost, "stopped", "acme/cli", 119);
+  expect(lostPost.bodies).toHaveLength(2);
+});
+
+// #057reg stalled Overview action responses are bounded on a fake clock; held requests are the
+// controllable Promises (answered, dropped or left unanswered by the test).
+const reg057ResponseLimitMs = 30_000;
+const reg057PollMs = 5_000;
+const reg057FailedRepository = "snowykr/kadai-calendar-with-an-unusually-long-repository-name";
+async function reg057ClockedApp(): Promise<{ app: DashboardApp; clock: FakeClock }> {
+  const clock = createFakeClock();
+  const app = await createDashboardApp(undefined, undefined, undefined, undefined, clock);
+  return { app, clock };
+}
+function reg057Card(app: DashboardApp, repository: string, number: number): HTMLElement {
+  const card = app.document.querySelector(overviewPrLink(repository, number))?.closest<HTMLElement>(".card");
+  if (!card) throw new Error(`Missing Overview card for ${repository} #${number}`);
+  return card;
+}
+function reg057Feedback(card: Element): { busy: boolean; text: string | null; spinner: boolean } {
+  return {
+    busy: card.getAttribute("aria-busy") === "true",
+    text: card.querySelector(".card-pending")?.textContent?.trim() ?? null,
+    spinner: card.querySelector(".card-pending .card-pending-spinner") !== null,
+  };
+}
+const reg057Idle = { busy: false, text: null, spinner: false };
+/** A guarded re-activation may replace the exact warning; either way it names the target and stays out of date. */
+function reg057ExpectUnconfirmed(app: DashboardApp, identity: string) {
+  expect(reg057Message(app)).toContain(identity);
+  expect(reg057Message(app)).toContain("Displayed reviews may be out of date.");
+}
+function reg057StatusReads(app: DashboardApp): number {
+  return app.requests.filter((request) => request === "GET /dashboard/api/status").length;
+}
+function reg057Message(app: DashboardApp): string {
+  return app.document.querySelector("#message")?.textContent ?? "";
+}
+type Reg057Action = {
+  repository: string;
+  number: number;
+  path: string;
+  label: string;
+  trigger: string;
+  response: () => Response;
+  activate(app: DashboardApp): Promise<void>;
+};
+const reg057Actions: Reg057Action[] = [
+  {
+    repository: reg057FailedRepository,
+    number: 74,
+    path: "/dashboard/api/retry",
+    label: "Retrying…",
+    trigger: `Retry review for ${reg057FailedRepository} #74`,
+    response: () => Response.json({ status: "requeued", jobId: "job-failed-long-74" }, { status: 202 }),
+    async activate(app) {
+      reg057Card(app, this.repository, this.number)
+        .querySelector<HTMLButtonElement>(`[aria-label="${this.trigger}"]`)!
+        .click();
+      await app.settle();
+      // A guarded activation may open nothing; one that opens a confirmation is confirmed.
+      if (app.document.querySelector("dialog[open]"))
+        await app.click("dialog[open] .btn-danger, dialog[open] .btn-primary");
+    },
+  },
+  {
+    repository: "acme/api",
+    number: 128,
+    path: "/dashboard/api/cancel",
+    label: "Stopping…",
+    trigger: "Stop review for acme/api #128",
+    response: () => Response.json({ status: "cancelled", jobId: "job-running-api-128" }),
+    async activate(app) {
+      reg057Card(app, this.repository, this.number)
+        .querySelector<HTMLButtonElement>(`[aria-label="${this.trigger}"]`)!
+        .click();
+      await app.settle();
+      if (app.document.querySelector<HTMLDialogElement>("#stop-dialog")?.open) await app.click("#stop-confirm");
+    },
+  },
+];
+function reg057TriggerDisabled(app: DashboardApp, action: Reg057Action): boolean {
+  return (
+    reg057Card(app, action.repository, action.number)
+      .querySelector(`[aria-label="${action.trigger}"]`)
+      ?.getAttribute("aria-disabled") === "true"
+  );
+}
+
+test("#057reg Retry and Stop with a 2xx POST and a stalled status GET stop the spinner at the response limit, keep the guard and recover on the next poll", async () => {
+  for (const action of reg057Actions) {
+    const { app, clock } = await reg057ClockedApp();
+    const post = app.hold(action.path);
+    const status = app.hold("/dashboard/api/status");
+    await action.activate(app);
+    expect(reg057Feedback(reg057Card(app, action.repository, action.number))).toEqual({
+      busy: true,
+      text: action.label,
+      spinner: true,
+    });
+    expect(post.bodies).toHaveLength(1);
+
+    // The POST is acknowledged; the authoritative status read never answers.
+    await post.release(action.response());
+    expect(status.pending).toBe(1);
+    expect(reg057Feedback(reg057Card(app, action.repository, action.number)).busy).toBeTrue();
+    await clock.tick(reg057ResponseLimitMs - 1);
+    expect(reg057Feedback(reg057Card(app, action.repository, action.number))).toEqual({
+      busy: true,
+      text: action.label,
+      spinner: true,
+    });
+
+    // At the limit the spinner and busy state end, the warning names the target and the guard stays.
+    await clock.tick(1);
+    expect(reg057Feedback(reg057Card(app, action.repository, action.number))).toEqual(reg057Idle);
+    expect(app.document.querySelector('#board [aria-busy="true"], #board .card-pending')).toBeNull();
+    expect(reg057Message(app)).toContain("Displayed reviews may be out of date.");
+    expect(reg057TriggerDisabled(app, action)).toBeTrue();
+    await action.activate(app);
+    expect(post.bodies).toHaveLength(1);
+    expect(app.document.querySelector("dialog[open]")).toBeNull();
+
+    // The stalled read no longer blocks polling: the next interval reads status and releases the target.
+    status.stop();
+    const reads = reg057StatusReads(app);
+    await clock.tick(reg057PollMs);
+    expect(reg057StatusReads(app)).toBeGreaterThan(reads);
+    expect(reg057Feedback(reg057Card(app, action.repository, action.number))).toEqual(reg057Idle);
+    expect(reg057TriggerDisabled(app, action)).toBeFalse();
+
+    // The stalled read answering late changes nothing.
+    if (status.pending) await status.release();
+    expect(reg057Feedback(reg057Card(app, action.repository, action.number))).toEqual(reg057Idle);
+    expect(reg057TriggerDisabled(app, action)).toBeFalse();
+    expect(post.bodies).toHaveLength(1);
+  }
+});
+
+test("#057reg Retry and Stop with a stalled POST drop the spinner at the response limit and keep guard and warning across successful polls until the late response", async () => {
+  for (const action of reg057Actions) {
+    const { app, clock } = await reg057ClockedApp();
+    const post = app.hold(action.path);
+    const identity = `${action.repository} #${action.number}`;
+    await action.activate(app);
+    await clock.tick(reg057ResponseLimitMs - 1);
+    expect(reg057Feedback(reg057Card(app, action.repository, action.number))).toEqual({
+      busy: true,
+      text: action.label,
+      spinner: true,
+    });
+    await clock.tick(1);
+    expect(reg057Feedback(reg057Card(app, action.repository, action.number))).toEqual(reg057Idle);
+    expect(reg057Message(app)).toContain(`No response yet for ${identity}.`);
+    expect(reg057TriggerDisabled(app, action)).toBeTrue();
+    await action.activate(app);
+    expect(post.bodies).toHaveLength(1);
+
+    // A successful poll is not a response to the POST: it keeps the guard and the warning.
+    const reads = reg057StatusReads(app);
+    await clock.tick(reg057PollMs);
+    expect(reg057StatusReads(app)).toBeGreaterThan(reads);
+    expect(reg057Feedback(reg057Card(app, action.repository, action.number))).toEqual(reg057Idle);
+    expect(reg057TriggerDisabled(app, action)).toBeTrue();
+    reg057ExpectUnconfirmed(app, identity);
+
+    // A late acknowledgement must not restart the spinner while the status read is held.
+    const status = app.hold("/dashboard/api/status");
+    await post.release(action.response());
+    expect(status.pending).toBeGreaterThanOrEqual(1);
+    expect(reg057Feedback(reg057Card(app, action.repository, action.number))).toEqual(reg057Idle);
+    expect(reg057TriggerDisabled(app, action)).toBeTrue();
+    while (status.pending) await status.release();
+    expect(reg057Feedback(reg057Card(app, action.repository, action.number))).toEqual(reg057Idle);
+    expect(reg057TriggerDisabled(app, action)).toBeFalse();
+    expect(post.bodies).toHaveLength(1);
+  }
+});
+
+async function reg057AttemptHide(app: DashboardApp, kind: HideKind, repository: string, number: number) {
+  const label =
+    kind === "merged"
+      ? `Dismiss merged review for ${repository} #${number}`
+      : `Hide ${kind} card for ${repository} #${number}`;
+  const trigger = app.document.querySelector<HTMLElement>(`#board [aria-label="${label}"]`);
+  if (!trigger) throw new Error(`Missing ${label}`);
+  trigger.click();
+  await app.settle();
+  const confirm = app.document.querySelector<HTMLElement>(
+    'dialog[open] #dismiss-confirm, dialog[aria-labelledby="confirm-dialog-title"][open] .btn-danger',
+  );
+  if (confirm) {
+    confirm.click();
+    await app.settle();
+  }
+}
+
+test("#057reg a stalled Hide POST shows the card again at the response limit, blocks a duplicate Hide and keeps its warning across successful polls", async () => {
+  for (const target of [
+    { kind: "completed", repository: "acme/api", number: 308, lane: "Completed", counts: ["2", "1"] },
+    { kind: "stopped", repository: "acme/cli", number: 119, lane: "Inactive", counts: ["6", "5"] },
+    { kind: "merged", repository: "acme/cli", number: 305, lane: "Inactive", counts: ["6", "5"] },
+  ] as const) {
+    const { app, clock } = await reg057ClockedApp();
+    const post = app.hold(hideEndpoints[target.kind]);
+    const identity = `${target.repository} #${target.number}`;
+    await confirmBoardHide(app, target.kind, target.repository, target.number);
+    expect(boardHasCard(app, target.repository, target.number)).toBeFalse();
+    expect(boardLane(app, target.lane).count).toBe(target.counts[1]);
+    expect(app.document.querySelector('#board [aria-busy="true"], #board .card-pending')).toBeNull();
+    await clock.tick(reg057ResponseLimitMs - 1);
+    expect(boardHasCard(app, target.repository, target.number)).toBeFalse();
+
+    // The optimistic removal is bounded: the unconfirmed card returns with a warning.
+    await clock.tick(1);
+    expect(boardHasCard(app, target.repository, target.number)).toBeTrue();
+    expect(boardLane(app, target.lane).count).toBe(target.counts[0]);
+    expect(reg057Message(app)).toContain(`No response yet for ${identity}.`);
+    expect(app.document.querySelector('#board [aria-busy="true"], #board .card-pending')).toBeNull();
+    await reg057AttemptHide(app, target.kind, target.repository, target.number);
+    expect(post.bodies).toHaveLength(1);
+    expect(app.document.querySelector("dialog[open]")).toBeNull();
+
+    const reads = reg057StatusReads(app);
+    await clock.tick(reg057PollMs);
+    expect(reg057StatusReads(app)).toBeGreaterThan(reads);
+    expect(boardHasCard(app, target.repository, target.number)).toBeTrue();
+    reg057ExpectUnconfirmed(app, identity);
+
+    // The late success is reconciled by a fresh read in which the server no longer reports the card.
+    await post.release();
+    expect(boardHasCard(app, target.repository, target.number)).toBeFalse();
+    expect(boardLane(app, target.lane).count).toBe(target.counts[1]);
+    expect(post.bodies).toHaveLength(1);
+  }
+});
+
+test("#057reg a pending merged Dismiss hides only its submittedAt evidence; a newer review on the same head and epoch stays visible and counted", async () => {
+  const app = await createDashboardApp();
+  const post = app.hold("/dashboard/api/dismiss");
+  await confirmBoardHide(app, "merged", "acme/cli", 305);
+  expect(boardHasCard(app, "acme/cli", 305)).toBeFalse();
+  expect(boardLane(app, "Inactive").count).toBe("5");
+  expect(metricText(app, "metric-inactive")).toBe("5");
+
+  // The same evidence read again stays hidden while the Dismiss is pending.
+  await app.client.refresh(true);
+  await app.settle();
+  expect(boardHasCard(app, "acme/cli", 305)).toBeFalse();
+  expect(boardLane(app, "Inactive").count).toBe("5");
+
+  // New merged evidence: same repository, PR, head and dismissal epoch, later submittedAt.
+  const cards = app.preview.state.cards;
+  const index = cards.findIndex((card) => card.repositoryId === "acme/cli" && card.pullRequestNumber === 305);
+  const original = cards[index]!;
+  if (original.kind !== "COMPLETED" || !original.mergedWithoutFix) throw new Error("expected merged card");
+  const newer = { ...original, submittedAt: new Date(Date.parse(original.submittedAt) + 60_000).toISOString() };
+  expect(newer.dismissalEpoch).toBe(original.dismissalEpoch);
+  expect(newer.headSha).toBe(original.headSha);
+  cards.splice(index, 1, newer as DashboardCard);
+  await app.client.refresh(true);
+  await app.settle();
+  expect(boardHasCard(app, "acme/cli", 305)).toBeTrue();
+  expect(boardLane(app, "Inactive").count).toBe("6");
+  expect(metricText(app, "metric-inactive")).toBe("6");
+  expect(app.document.querySelector('#board [aria-label="Dismiss merged review for acme/cli #305"]')).not.toBeNull();
+
+  // The old Dismiss succeeding later does not hide the newer evidence.
+  await post.release(Response.json({ status: "dismissed" }));
+  expect(boardHasCard(app, "acme/cli", 305)).toBeTrue();
+  expect(boardLane(app, "Inactive").count).toBe("6");
+  expect(post.bodies).toHaveLength(1);
+});
+
+test("#057edge a Reviews Stop deduped onto a never-answered Overview Stop can still be closed by Close or Escape after the response limit, and polling resumes", async () => {
+  for (const close of ["button", "escape"] as const) {
+    const { app, clock } = await reg057ClockedApp();
+    const session = app.preview.state.sessions.find((row) => row.state === "RUNNING" && row.cancellable === true);
+    if (!session) throw new Error("Missing running Reviews fixture");
+    // The Overview card and the Reviews row name the same job and execution attempt.
+    const index = app.preview.state.cards.findIndex((card) => card.jobId === "job-running-api-128");
+    app.preview.state.cards.splice(index, 1, {
+      ...app.preview.state.cards[index]!,
+      jobId: session.jobId,
+      cancellation: { kind: "execution", attempt: session.attempt },
+    } as DashboardCard);
+    await app.client.refresh(true);
+    const cancelPost = app.hold("/dashboard/api/cancel");
+
+    await app.click(`#board [aria-label="Stop review for acme/api #128"]`);
+    await app.click("#stop-confirm");
+    expect(cancelPost.bodies).toEqual([{ jobId: session.jobId, attempt: session.attempt }]);
+
+    await app.click("[data-tab=reviews]");
+    const label = `${session.repositoryLabel} #${session.pullRequestNumber}`;
+    await app.click(`#sessions button[aria-label="Stop review ${label}"]`);
+    if (app.document.querySelector<HTMLDialogElement>("#stop-dialog")?.open) await app.click("#stop-confirm");
+    expect(cancelPost.bodies).toHaveLength(1);
+
+    // The Overview POST never answers; past the response limit the operator can still leave.
+    await clock.tick(reg057ResponseLimitMs + 5_000);
+    if (close === "button") await app.click("#stop-close");
+    else {
+      app.document.querySelector("#stop-dialog")!.dispatchEvent(new app.window.Event("cancel", { cancelable: true }));
+      await app.settle();
+    }
+    expect(app.document.querySelector("dialog[open]")).toBeNull();
+    expect(cancelPost.bodies).toHaveLength(1);
+    expect(cancelPost.pending).toBe(1);
+
+    // No lingering modal blocks regular Overview polling.
+    const reads = reg057StatusReads(app);
+    await clock.tick(reg057PollMs);
+    expect(reg057StatusReads(app)).toBeGreaterThan(reads);
+    expect(cancelPost.bodies).toHaveLength(1);
+  }
+});
+
+test("#057edge an explicit 409 for an Overview Stop that a Reviews Stop was deduped onto is reported in Reviews without a second POST", async () => {
+  const app = await createDashboardApp();
+  const session = app.preview.state.sessions.find((row) => row.state === "RUNNING" && row.cancellable === true);
+  if (!session) throw new Error("Missing running Reviews fixture");
+  // The Overview card and the Reviews row name the same job and execution attempt.
+  const index = app.preview.state.cards.findIndex((card) => card.jobId === "job-running-api-128");
+  app.preview.state.cards.splice(index, 1, {
+    ...app.preview.state.cards[index]!,
+    jobId: session.jobId,
+    cancellation: { kind: "execution", attempt: session.attempt },
+  } as DashboardCard);
+  await app.client.refresh(true);
+  const target = { jobId: session.jobId, attempt: session.attempt };
+  const cancelPost = app.hold("/dashboard/api/cancel");
+
+  await app.click(`#board [aria-label="Stop review for acme/api #128"]`);
+  await app.click("#stop-confirm");
+  expect(cancelPost.bodies).toEqual([target]);
+  expect(reg057Feedback(reg057Card(app, "acme/api", 128)).text).toBe("Stopping…");
+
+  await app.click("[data-tab=reviews]");
+  const label = `${session.repositoryLabel} #${session.pullRequestNumber}`;
+  await app.click(`#sessions button[aria-label="Stop review ${label}"]`);
+  if (app.document.querySelector<HTMLDialogElement>("#stop-dialog")?.open) await app.click("#stop-confirm");
+  expect(cancelPost.bodies).toEqual([target]);
+  const reviewMessage = () => app.document.querySelector("#review-message");
+  expect(reviewMessage()?.textContent).toContain("already in progress from Overview");
+
+  // The shared Stop is explicitly rejected while the operator is still on Reviews.
+  const rejection = "This execution attempt is no longer running.";
+  await cancelPost.release(Response.json({ error: rejection }, { status: 409 }));
+  await app.settle();
+
+  // Reviews reports the rejection where the operator is, and no longer claims the Stop is in progress.
+  expect(reviewMessage()?.textContent).toContain("Unable to stop this work: " + rejection);
+  expect(reviewMessage()?.textContent).not.toContain("already in progress");
+  expect(reviewMessage()?.classList.contains("error")).toBeTrue();
+  expect(reg057Feedback(reg057Card(app, "acme/api", 128))).toEqual(reg057Idle);
+  // The rejection is never resent from either entry point.
+  expect(cancelPost.bodies).toEqual([target]);
+  expect(app.requests.filter((request) => request === "POST /dashboard/api/cancel")).toHaveLength(1);
+  expect(app.preview.state.writes.filter((write) => write.startsWith("cancel:"))).toEqual([]);
+});
+
+test.each([
+  "drop",
+  "503",
+])("#057edge unacknowledged Hide recovers after early %s and stalled refresh", async (outcome) => {
+  const { app, clock } = await reg057ClockedApp();
+  const post = app.hold("/dashboard/api/dismiss-completed");
+  await confirmBoardHide(app, "completed", "acme/api", 308);
+  const status = app.hold("/dashboard/api/status");
+  if (outcome === "drop") await post.drop();
+  else await post.release(Response.json({ error: "Busy" }, { status: 503 }));
+  expect(status.pending).toBeGreaterThanOrEqual(1);
+  expect(boardHasCard(app, "acme/api", 308)).toBeFalse();
+  await clock.tick(reg057ResponseLimitMs);
+  expect(boardHasCard(app, "acme/api", 308)).toBeTrue();
+  expect(boardLane(app, "Completed").count).toBe("2");
+  await reg057AttemptHide(app, "completed", "acme/api", 308);
+  expect(post.bodies).toHaveLength(1);
+});
+
+test("#057edge a Hide restored at the response limit stays visible after a late transport failure or 5xx and a failed or timed-out status read", async () => {
+  for (const outcome of [
+    { post: "drop", read: "503" },
+    { post: "503", read: "timeout" },
+  ] as const) {
+    const { app, clock } = await reg057ClockedApp();
+    const post = app.hold("/dashboard/api/dismiss-completed");
+    await confirmBoardHide(app, "completed", "acme/api", 308);
+    expect(boardHasCard(app, "acme/api", 308)).toBeFalse();
+    await clock.tick(reg057ResponseLimitMs);
+    expect(boardHasCard(app, "acme/api", 308)).toBeTrue();
+    expect(boardLane(app, "Completed").count).toBe("2");
+
+    // The POST fails without the server applying any write; the confirming read is held.
+    const status = app.hold("/dashboard/api/status");
+    if (outcome.post === "drop") await post.drop();
+    else await post.release(Response.json({ error: "Dashboard storage is busy." }, { status: 503 }));
+    expect(app.preview.state.writes.filter((write) => write.startsWith("hide-completed:"))).toEqual([]);
+    expect(boardHasCard(app, "acme/api", 308)).toBeTrue();
+    expect(boardLane(app, "Completed").count).toBe("2");
+
+    if (outcome.read === "503") {
+      expect(status.pending).toBeGreaterThanOrEqual(1);
+      while (status.pending) await status.release(Response.json({ error: "Status storage is busy." }, { status: 503 }));
+    } else {
+      await clock.tick(reg057ResponseLimitMs);
+    }
+    // Without a successful acknowledgement the restored card is not hidden again.
+    expect(boardHasCard(app, "acme/api", 308)).toBeTrue();
+    expect(boardLane(app, "Completed").count).toBe("2");
+    expect(post.bodies).toHaveLength(1);
+  }
+});
+
+test("#057edge a pending Retry does not lock Hide on a newer stop of the same job and head", async () => {
+  const app = await createDashboardApp();
+  const cards = app.preview.state.cards;
+  const index = cards.findIndex((card) => card.jobId === "job-stopped-cli-119");
+  const stopped = cards[index]!;
+  if (stopped.kind !== "INACTIVE" || stopped.tag !== "STOPPED") throw new Error("Missing stopped review fixture");
+  // Retry and Hide are both offered; the newest update keeps the card in the visible Inactive Top 5.
+  cards.splice(index, 1, { ...stopped, retryable: true, updatedAt: new Date().toISOString() } as DashboardCard);
+  await app.client.refresh(true);
+  const retryPost = app.hold("/dashboard/api/retry");
+  const hidePost = app.hold("/dashboard/api/dismiss-stopped");
+  await app.click('#board [aria-label="Retry review for acme/cli #119"]');
+  expect(retryPost.bodies).toEqual([{ jobId: "job-stopped-cli-119" }]);
+  expect(reg057Feedback(reg057Card(app, "acme/cli", 119)).text).toBe("Retrying…");
+
+  // Same job and head, requeued and stopped again: a newer generation with its own stop token.
+  const newer = {
+    ...cards[index]!,
+    stopToken: "stop-token-second-generation",
+    updatedAt: new Date(Date.now() + 60_000).toISOString(),
+  } as DashboardCard;
+  expect(newer.jobId).toBe(stopped.jobId);
+  expect(newer.headSha).toBe(stopped.headSha);
+  cards.splice(index, 1, newer);
+  await app.client.refresh(true);
+  await app.settle();
+  expect(reg057Feedback(reg057Card(app, "acme/cli", 119))).toEqual(reg057Idle);
+
+  await reg057AttemptHide(app, "stopped", "acme/cli", 119);
+  expect(hidePost.bodies).toEqual([{ jobId: "job-stopped-cli-119", stopToken: "stop-token-second-generation" }]);
+  expect(retryPost.bodies).toHaveLength(1);
+});
+
+test.each([
+  "deadline",
+  "409",
+])("#057edge Escape after a Retry %s redraws the board under another card's open Stop dialog restores focus to that card's live Stop", async (outcome) => {
+  const { app, clock } = await reg057ClockedApp();
+  const retry = reg057Actions[0]!;
+  const stopLabel = "Stop review for acme/api #128";
+  const liveStop = () =>
+    reg057Card(app, "acme/api", 128).querySelector<HTMLButtonElement>(`button[aria-label="${stopLabel}"]`)!;
+  const retryPost = app.hold(retry.path);
+  const cancelPost = app.hold("/dashboard/api/cancel");
+
+  // Card A: Retry is sent and left pending.
+  await retry.activate(app);
+  expect(retryPost.bodies).toHaveLength(1);
+  expect(reg057Feedback(reg057Card(app, retry.repository, retry.number)).text).toBe(retry.label);
+
+  // Card B: Stop is opened from the keyboard but not confirmed.
+  const opener = liveStop();
+  opener.focus();
+  opener.click();
+  await app.settle();
+  const dialog = app.document.querySelector<HTMLDialogElement>("#stop-dialog")!;
+  expect(dialog.open).toBeTrue();
+  expect(dialog.textContent).toContain("Stop review acme/api #128?");
+
+  // The Retry settles while the dialog is open, and the board is redrawn underneath it.
+  if (outcome === "deadline") await clock.tick(reg057ResponseLimitMs);
+  else await retryPost.release(Response.json({ error: "This review can no longer be retried." }, { status: 409 }));
+  await app.settle();
+  expect(reg057Feedback(reg057Card(app, retry.repository, retry.number))).toEqual(reg057Idle);
+  expect(dialog.open).toBeTrue();
+
+  // Escape returns focus to card B's live Stop for the same exact action, not the Overview tab.
+  dialog.dispatchEvent(new app.window.Event("cancel", { cancelable: true }));
+  await app.settle();
+  expect(dialog.open).toBeFalse();
+  const stop = liveStop();
+  expect(stop.isConnected).toBeTrue();
+  expect(stop.getAttribute("aria-disabled")).not.toBe("true");
+  expect(app.document.activeElement).toBe(stop);
+  expect(app.document.activeElement?.getAttribute("aria-label")).toBe(stopLabel);
+
+  // Closing the dialog never sends a Stop.
+  expect(cancelPost.bodies).toEqual([]);
+  expect(app.requests.filter((request) => request === "POST /dashboard/api/cancel")).toHaveLength(0);
+  expect(app.preview.state.writes.filter((write) => write.startsWith("cancel:"))).toEqual([]);
+  expect(retryPost.bodies).toHaveLength(1);
 });

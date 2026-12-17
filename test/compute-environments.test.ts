@@ -25,6 +25,7 @@ import { createControlReviewReader } from "../src/storage/control-reviews.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import { COMPUTE_ENVIRONMENT_SCHEMA_VERSION, migrations, SCHEMA_VERSION } from "../src/storage/schema.js";
+import { markLocalReady } from "./fixtures/compute-environment.js";
 import { createDashboardApp } from "./fixtures/dashboard-app.js";
 
 function withStore(use: (store: ComputeEnvironmentStore, database: ParangDatabase) => void): void {
@@ -1894,6 +1895,331 @@ function startPreparation(store: ComputeEnvironmentStore, claimToken: string): v
   ).toBeTrue();
   expect(store.transitionReservation(claimToken, "DISPATCHING", "RUNNING")).toBeTrue();
 }
+
+test("#376 concurrent SSH attempts on one host each show only their own Preparing or In progress evidence", async () => {
+  const app = await createDashboardApp();
+  await withPreparationQueue(20, async ({ database, store, repositories, remote, enqueue }) => {
+    const started = enqueue("widget", 1);
+    const preparing = enqueue("gadget", 2);
+    const claims = [repositories.claimNextReviewJob(), repositories.claimNextReviewJob()];
+    const tokenOf = (jobId: string): string => {
+      const claim = claims.find((candidate) => candidate?.id === jobId);
+      if (!claim?.claimToken || claim.environmentId !== remote.id)
+        throw new Error(`Expected an SSH claim for ${jobId}`);
+      return claim.claimToken;
+    };
+    const startedToken = tokenOf(started.id);
+    const preparingToken = tokenOf(preparing.id);
+    const waiting = enqueue("widget", 3);
+    const cardOf = (jobId: string) => repositories.dashboardStatus().cards.find((card) => card.jobId === jobId);
+    const phase = (jobId: string) => (cardOf(jobId) as { readonly phase?: unknown } | undefined)?.phase;
+    const badge = (jobId: string) => {
+      const dashboard = repositories.dashboardStatus();
+      app.client.drawCards(dashboard);
+      const card = dashboard.cards.find((item) => item.jobId === jobId);
+      const rendered = app.document.querySelector(`#board a.pr-link[href="${card!.pullRequestUrl}"]`)?.closest(".card");
+      const node = rendered?.querySelector(".card-state .badge");
+      return {
+        text: node?.textContent,
+        tones: (node?.getAttribute("class") ?? "").split(/\s+/).filter((name) => name.startsWith("tone-")),
+        environment: rendered?.querySelector(".card-state .card-environment")?.textContent,
+      };
+    };
+
+    for (const jobId of [started.id, preparing.id]) {
+      expect(cardOf(jobId)).toMatchObject({ kind: "RUNNING", lane: "In progress", environmentLabel: "Linux" });
+      expect(phase(jobId)).toBe("Preparing");
+    }
+    expect(cardOf(waiting.id)).toMatchObject({ kind: "QUEUED", lane: "Queued" });
+    expect(cardOf(waiting.id)).not.toHaveProperty("phase");
+
+    const agent = { agentId: "agent-1", agentIncarnation: "worker-1" };
+    expect(
+      store.transitionReservation(startedToken, "RESERVED", "DISPATCHING", {
+        ...agent,
+        descriptorDigest: "d".repeat(64),
+      }),
+    ).toBeTrue();
+    expect(
+      store.transitionReservation(preparingToken, "RESERVED", "DISPATCHING", {
+        ...agent,
+        descriptorDigest: "e".repeat(64),
+      }),
+    ).toBeTrue();
+    expect([phase(started.id), phase(preparing.id)]).toEqual(["Preparing", "Preparing"]);
+    // Only the authenticated start of this exact attempt admits execution.
+    expect(store.transitionReservation(startedToken, "DISPATCHING", "RUNNING")).toBeTrue();
+    expect([phase(started.id), phase(preparing.id)]).toEqual(["In progress", "Preparing"]);
+    expect(badge(started.id)).toEqual({ text: "In progress", tones: ["tone-info"], environment: "Linux" });
+    expect(badge(preparing.id)).toEqual({ text: "Preparing", tones: ["tone-warn"], environment: "Linux" });
+
+    // Drain proofs release slots; neither invents a start nor erases a proven one.
+    expect(
+      store.recordReservationDrain(preparingToken, {
+        environmentId: remote.id,
+        ...agent,
+        descriptorDigest: "e".repeat(64),
+        evidence: "not_started",
+      }),
+    ).toBeTrue();
+    expect(phase(preparing.id)).toBe("Preparing");
+    expect(
+      store.recordReservationDrain(startedToken, {
+        environmentId: remote.id,
+        ...agent,
+        descriptorDigest: "d".repeat(64),
+        evidence: "authenticated_drain",
+      }),
+    ).toBeTrue();
+    expect(store.listReservations(remote.id).map((reservation) => reservation.state)).toEqual(["RELEASED", "RELEASED"]);
+    expect(phase(started.id)).toBe("In progress");
+    expect(cardOf(started.id)).toMatchObject({ kind: "RUNNING", cancellation: { kind: "execution", attempt: 1 } });
+
+    // Start evidence of a run that no longer matches the job's evidence epoch is not current.
+    database.sqlite.query("UPDATE review_runs SET evidence_epoch = 'different' WHERE id = ?").run(startedToken);
+    expect(phase(started.id)).toBeUndefined();
+  });
+});
+
+/** One Local review attempt and its rendered dashboard card, shared by #376 phase tests. */
+function localPhaseFixture(app: Awaited<ReturnType<typeof createDashboardApp>>) {
+  const repositoryId = "acme/widget";
+  const headSha = "a".repeat(40);
+  const baseSha = "b".repeat(40);
+  const reviewConfigId = "c".repeat(64);
+  const policyDigest = "d".repeat(64);
+  const enqueue = (repositories: Repositories, number: number) => {
+    repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
+      repositoryId,
+      pullRequestNumber: number,
+      headSha,
+      source: "poll",
+    });
+    const description = createDescriptionObservationV1({ title: "Migration", body: `widget #${number}` });
+    const digests = {
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+    };
+    repositories.insertOrGetReviewDescriptionSnapshot({
+      repositoryId,
+      pullRequestNumber: number,
+      headSha,
+      baseSha,
+      ...digests,
+      projection: description.projection,
+    });
+    const job = repositories.recordCiAndEnqueue(repositoryId, number, headSha, "PASSED", undefined, {
+      baseSha,
+      reviewConfigId,
+      policyDigest,
+      ...digests,
+    });
+    if (!job) throw new Error("Expected a queued review");
+    return job;
+  };
+  // The same durable evidence a Local attempt has throughout checkout and GJC analysis:
+  // dispatch fence (started_at), result producer and open command custody.
+  const runLocal = (repositories: Repositories, jobId: string): string => {
+    const claimed = repositories.claimNextReviewJob();
+    if (claimed?.id !== jobId || !claimed.claimToken || claimed.environmentId !== "local")
+      throw new Error(`Expected a Local claim for ${jobId}`);
+    expect(repositories.reserveLocalExecution(jobId, claimed.claimToken, "e".repeat(64))).toBeTrue();
+    expect(repositories.openLocalResultHandoff(jobId, claimed.claimToken)).toBeTrue();
+    repositories.beginLocalCommandCustody(jobId, claimed.claimToken);
+    return claimed.claimToken;
+  };
+  const view = (repositories: Repositories, jobId: string) => {
+    const dashboard = repositories.dashboardStatus();
+    app.client.drawCards(dashboard);
+    const card = dashboard.cards.find((item) => item.jobId === jobId);
+    const rendered = card
+      ? app.document.querySelector(`#board a.pr-link[href="${card.pullRequestUrl}"]`)?.closest(".card")
+      : undefined;
+    const node = rendered?.querySelector(".card-state .badge");
+    return {
+      kind: card?.kind,
+      lane: card?.lane,
+      phase: (card as { readonly phase?: unknown } | undefined)?.phase,
+      badge: node?.textContent,
+      tones: (node?.getAttribute("class") ?? "").split(/\s+/).filter((name) => name.startsWith("tone-")),
+      environment: rendered?.querySelector(".card-state .card-environment")?.textContent,
+    };
+  };
+  return { repositoryId, reviewConfigId, policyDigest, enqueue, runLocal, view };
+}
+
+test("#057reg #376 a Local attempt already running when v121 migrates keeps the generic In progress badge while a post-upgrade preparation with the same evidence is Preparing", async () => {
+  const app = await createDashboardApp();
+  const directory = await mkdtemp(join(tmpdir(), "parang-local-phase-v121-"));
+  const path = join(directory, "state.sqlite");
+  const { repositoryId, reviewConfigId, policyDigest, enqueue, runLocal, view } = localPhaseFixture(app);
+  try {
+    // Authentic v120 schema, built from its own migrations rather than by reversing v121 DDL.
+    const sqlite = new Database(path, { create: true, strict: true });
+    let legacy: { readonly id: string };
+    let legacyToken: string;
+    let database: ParangDatabase;
+    try {
+      sqlite.exec("PRAGMA journal_mode = WAL; BEGIN IMMEDIATE;");
+      sqlite.exec("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);");
+      for (const migration of migrations.filter((candidate) => candidate.version <= 120)) {
+        const rewritesSchema = migration.version === 72 || migration.version === 108;
+        if (rewritesSchema) sqlite.exec("PRAGMA legacy_alter_table = ON");
+        sqlite.exec(migration.sql);
+        if (rewritesSchema) sqlite.exec("PRAGMA legacy_alter_table = OFF");
+        sqlite.query("INSERT INTO schema_migrations VALUES (?, ?)").run(migration.version, "2026-01-01T00:00:00.000Z");
+      }
+      sqlite.exec("COMMIT; PRAGMA foreign_keys = ON;");
+      expect(
+        sqlite.query("SELECT name FROM sqlite_master WHERE name = 'local_execution_admissions_v1'").get(),
+      ).toBeNull();
+      database = new ParangDatabase(path, sqlite);
+    } catch (error) {
+      sqlite.close();
+      throw error;
+    }
+    try {
+      const repositories = new Repositories(database);
+      repositories.upsertRepository({
+        id: repositoryId,
+        provider: "github",
+        externalId: repositoryId,
+        owner: "acme",
+        name: "widget",
+        defaultBranch: "main",
+        enabled: true,
+        githubHost: "github.com",
+        reviewConfigId,
+        policyDigest,
+        requirePassedCi: false,
+      });
+      const store = repositories.computeEnvironments;
+      store.confirmLocal(store.get("local")!.revision, { laneLimit: 2 });
+      expect(store.admissionHold().held).toBeFalse();
+      markLocalReady(repositories);
+      legacy = enqueue(repositories, 1);
+      // A v120 worker is already analysing: it has no admission checkpoint to write.
+      legacyToken = runLocal(repositories, legacy.id);
+    } finally {
+      database.close();
+    }
+
+    await Bun.sleep(5);
+    // The daemon's own open applies v121 to the live attempt's database.
+    database = new ParangDatabase(path);
+    try {
+      expect(database.sqlite.query("SELECT max(version) AS version FROM schema_migrations").get()).toEqual({
+        version: SCHEMA_VERSION,
+      });
+      const repositories = new Repositories(database);
+      expect(database.sqlite.query("SELECT state, claim_token FROM review_jobs WHERE id = ?").get(legacy.id)).toEqual({
+        state: "RUNNING",
+        claim_token: legacyToken,
+      });
+      expect(
+        database.sqlite.query("SELECT 1 FROM local_execution_admissions_v1 WHERE claim_token = ?").get(legacyToken),
+      ).toBeNull();
+      const legacyView = view(repositories, legacy.id);
+      // Unknown pre-v121 admission is not proof of preparation: the generic blue badge stays.
+      expect(legacyView).toMatchObject({
+        kind: "RUNNING",
+        lane: "In progress",
+        badge: "In progress",
+        tones: ["tone-info"],
+        environment: "Local",
+      });
+      expect(legacyView.phase).toBeUndefined();
+
+      // Control: an attempt claimed after the upgrade with identical durable evidence
+      // has not reached its runner handoff, so it is Preparing.
+      await Bun.sleep(5);
+      const current = enqueue(repositories, 2);
+      const currentToken = runLocal(repositories, current.id);
+      expect(view(repositories, current.id)).toMatchObject({
+        kind: "RUNNING",
+        lane: "In progress",
+        phase: "Preparing",
+        badge: "Preparing",
+        tones: ["tone-warn"],
+        environment: "Local",
+      });
+      // Its own runner handoff admits only that attempt; the legacy card is unchanged.
+      expect(repositories.recordLocalExecutionAdmission(current.id, currentToken)).toBeTrue();
+      expect(view(repositories, current.id)).toMatchObject({
+        phase: "In progress",
+        badge: "In progress",
+        tones: ["tone-info"],
+      });
+      expect(view(repositories, legacy.id)).toEqual(legacyView);
+    } finally {
+      database.close();
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("#057edge #376 the display-only Local runner handoff does not wait for another SQLite writer and records normally once it releases", async () => {
+  const app = await createDashboardApp();
+  const directory = await mkdtemp(join(tmpdir(), "parang-local-phase-lock-"));
+  const path = join(directory, "state.sqlite");
+  const { repositoryId, reviewConfigId, policyDigest, enqueue, runLocal, view } = localPhaseFixture(app);
+  const database = new ParangDatabase(path);
+  // An independent connection, as the daemon and review worker share one file.
+  const writer = new Database(path);
+  const busyTimeout = () => database.sqlite.query<{ timeout: number }, []>("PRAGMA busy_timeout").get()!.timeout;
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({
+      id: repositoryId,
+      provider: "github",
+      externalId: repositoryId,
+      owner: "acme",
+      name: "widget",
+      defaultBranch: "main",
+      enabled: true,
+      githubHost: "github.com",
+      reviewConfigId,
+      policyDigest,
+      requirePassedCi: false,
+    });
+    const store = repositories.computeEnvironments;
+    store.confirmLocal(store.get("local")!.revision, { laneLimit: 2 });
+    markLocalReady(repositories);
+    const job = enqueue(repositories, 1);
+    const token = runLocal(repositories, job.id);
+    expect(view(repositories, job.id)).toMatchObject({ phase: "Preparing", badge: "Preparing" });
+    const configured = busyTimeout();
+    expect(configured).toBeGreaterThan(0);
+
+    writer.exec("BEGIN IMMEDIATE");
+    const start = performance.now();
+    // A refused display write is a miss, not a launch delay or an error for the runner.
+    expect(repositories.recordLocalExecutionAdmission(job.id, token)).toBeFalse();
+    expect(performance.now() - start).toBeLessThan(250);
+    expect(busyTimeout()).toBe(configured);
+    writer.exec("ROLLBACK");
+    expect(
+      database.sqlite.query("SELECT 1 FROM local_execution_admissions_v1 WHERE claim_token = ?").get(token),
+    ).toBeNull();
+    expect(view(repositories, job.id)).toMatchObject({ phase: "Preparing", badge: "Preparing", tones: ["tone-warn"] });
+
+    // With the writer gone the same handoff records once, keeping the connection's wait policy.
+    expect(repositories.recordLocalExecutionAdmission(job.id, token)).toBeTrue();
+    expect(busyTimeout()).toBe(configured);
+    expect(view(repositories, job.id)).toMatchObject({
+      phase: "In progress",
+      badge: "In progress",
+      tones: ["tone-info"],
+    });
+    expect(repositories.recordLocalExecutionAdmission(job.id, token)).toBeTrue();
+  } finally {
+    writer.close();
+    database.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
 
 test("#359 a review waiting only on its repository's source preparations says so in Overview and CLI", async () => {
   const app = await createDashboardApp();

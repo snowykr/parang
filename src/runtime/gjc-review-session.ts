@@ -58,6 +58,11 @@ export interface GjcReviewSessionInput {
   readonly baseSha: string;
   readonly readonlyContext: string;
   readonly environment: Readonly<Record<string, string | undefined>>;
+  /**
+   * Display-only: policy checks, critic injection and the sandbox are ready and the
+   * checkout is being handed to the GJC runner. Must not throw or gate execution.
+   */
+  readonly onRunnerHandoff?: () => void;
   readonly diagnostics?: {
     readonly executionPath: string;
     readonly retainTerminalAnalysis: (text: string) => void;
@@ -263,6 +268,7 @@ export async function runGjcReviewSession(input: GjcReviewSessionInput): Promise
     });
     providerView = sandbox.provider;
     dispatchAttempted = true;
+    input.onRunnerHandoff?.();
     const result = await input
       .runner({
         command: sandbox.command,

@@ -1,6 +1,6 @@
 /** Frontend-only dashboard asset; assembled into the single page script. */
 export const dashboardClientCore = String.raw`
-const $=id=>document.getElementById(id), state={busy:0,dialogJob:null,dismissJob:null,lastStatus:null,refreshPending:false,focusReturn:null,refreshSequence:0,refreshInFlight:0,cardSortDirection:'desc'};
+const $=id=>document.getElementById(id), state={busy:0,dialogJob:null,dialogSource:null,dismissJob:null,lastStatus:null,refreshPending:false,focusReturn:null,refreshSequence:0,refreshInFlight:0,cardSortDirection:'desc'};
 const message=$('message');
 function say(node,text,error=false){node.textContent=text;node.classList.toggle('error',error)}
 async function call(path,options={}){const response=await fetch(path,{credentials:'same-origin',...options});let body=null;try{body=await response.json()}catch{}if(!response.ok){const message=body&&typeof body.error==='string'?body.error:'Request failed ('+response.status+')';const error=new Error(body&&typeof body.diagnosticId==='string'?message+' [diagnostic '+body.diagnosticId+']':message);error.status=response.status;if(typeof body?.code==='string')error.code=body.code;throw error}return body}

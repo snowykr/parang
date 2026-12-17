@@ -2666,6 +2666,35 @@ async function createProductionRoleRuntime(
       let remotePolicyEvidenceDrained = true;
       let remoteDelivery: RemoteReviewDelivery | undefined;
       let remoteResult: ReviewAgentResult | undefined;
+      // Retry only the display checkpoint, never the runner. Each nonblocking
+      // write must still match the original live Local claim and reservation.
+      let admissionRetry: ReturnType<typeof setInterval> | undefined;
+      const stopAdmissionRetry = () => clearInterval(admissionRetry);
+      const recordLocalExecutionAdmission = () => {
+        if (admissionRetry !== undefined) return;
+        const admittedAt = new Date().toISOString();
+        let warned = false;
+        const persist = () => {
+          try {
+            return options.repositories.recordLocalExecutionAdmission(job.id, attemptId, admittedAt);
+          } catch (error) {
+            if (!warned) {
+              warned = true;
+              new StructuredLogger().warn("unable to record local review execution admission", {
+                jobId: job.id,
+                error,
+              });
+            }
+            return false;
+          }
+        };
+        if (!persist()) {
+          admissionRetry = setInterval(() => {
+            if (persist()) stopAdmissionRetry();
+          }, 250);
+          admissionRetry.unref();
+        }
+      };
       const worktreeName = controllerWorktreeName({
         repository: { owner: repository.owner, name: repository.name },
         pullRequestNumber: job.pullRequestNumber,
@@ -3154,7 +3183,11 @@ async function createProductionRoleRuntime(
             };
             if (!remote && (diagnostics === undefined || options.seams?.runReviewSession !== undefined))
               onLocalProducerStarted();
-            if (!remote && options.seams?.runReviewSession !== undefined) onLocalExecutionStarted();
+            if (!remote && options.seams?.runReviewSession !== undefined) {
+              onLocalExecutionStarted();
+              // The session seam stands in for the sandboxed runner handoff.
+              recordLocalExecutionAdmission();
+            }
             const session = (
               remote
                 ? runRemote()
@@ -3166,6 +3199,7 @@ async function createProductionRoleRuntime(
                     pullRequestUrl,
                     headSha: job.headSha,
                     baseSha: job.baseSha,
+                    onRunnerHandoff: recordLocalExecutionAdmission,
                     ...(diagnostics === undefined
                       ? {}
                       : {
@@ -3195,11 +3229,15 @@ async function createProductionRoleRuntime(
                   })
             ).then(
               (result) => {
+                stopAdmissionRetry();
                 if (!remote) onLocalResult();
                 diagnostics?.captureResult(result.stdout);
                 return { kind: "ended" as const, result };
               },
-              (error: unknown) => ({ kind: "failed" as const, error }),
+              (error: unknown) => {
+                stopAdmissionRetry();
+                return { kind: "failed" as const, error };
+              },
             );
             if (!remote) startClosureMonitor();
             const first = await Promise.race([session, timeout.promise, observedClosure.promise]);
@@ -3759,6 +3797,7 @@ async function createProductionRoleRuntime(
           }
           throw error;
         } finally {
+          stopAdmissionRetry();
           clearTimeout(timeoutTimer);
           clearTimeout(remotePreparationTimer);
           pollingAborter.abort();

@@ -323,9 +323,9 @@ function nativePublication(f: ReturnType<typeof fixture>, job: ReviewJob) {
 
 describe("waiting mergeability immutable migration and read-only capture", () => {
   test("retains immutable migrations 98 through 100 alongside later migrations", () => {
-    expect(SCHEMA_VERSION).toBe(120);
+    expect(SCHEMA_VERSION).toBe(121);
     expect(migrations.filter(({ version }) => version > 99).map(({ version }) => version)).toEqual([
-      100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120,
+      100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121,
     ]);
     expect(sha256Hex(migrations.find(({ version }) => version === 98)!.sql)).toBe(
       "8230a429915e52c34c48c5255c233e1fed94c0e5dfb90d0a7ef815b7927b715a",
@@ -1607,7 +1607,7 @@ describe("canonical waiting selection and stronger states", () => {
     badge("CI failed");
     expect(f.observe(f.capture())).toBe("applied");
     expect(f.card()).toMatchObject({ kind: "CONFLICTING", lane: "Inactive", tag: "CONFLICTING" });
-    badge("CONFLICTING");
+    badge("Conflicting");
     expect(f.repositories.dashboardStatus().cards.filter((card) => card.pullRequestNumber === 7)).toHaveLength(1);
     expect(f.observe(f.capture(), "MERGEABLE")).toBe("applied");
     expect(f.card()).toMatchObject({ kind: hasJob ? "QUEUED" : "CI_BLOCKED", lane: "Inactive" });
