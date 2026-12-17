@@ -1367,6 +1367,12 @@ async function createProductionRoleRuntime(
   const discoverCompletedReviews = async (
     repository: RepositoryConfig,
     scope: "all" | "terminal_candidates" = "all",
+    beginRead?: (pullRequestNumber: number) => void,
+    retainEvidence?: (
+      number: number,
+      submittedAt: string | undefined,
+      coverage: CompletedReviewObservation | undefined,
+    ) => void,
   ): Promise<readonly CompletedReviewObservation[]> => {
     const management = options.repositories.getRepository(repository.id);
     const managementCurrent = () => {
@@ -1485,6 +1491,7 @@ async function createProductionRoleRuntime(
       try {
         if (!managementCurrent()) return undefined;
         const pr = { owner: repository.owner, repo: repository.name, number: pullRequestNumber };
+        beginRead?.(pullRequestNumber);
         const current = await dashboardHeadRead(
           repository.id,
           pullRequestNumber,
@@ -1510,21 +1517,29 @@ async function createProductionRoleRuntime(
           selfReview || !current.requestedReviewers.some((login) => login.toLowerCase() === viewerLogin);
         // A later review on H2 must not erase verified COMMENT coverage when
         // the current head returns to H1, even without any prior local history.
-        if (commentReviewAllowed)
-          writeWhileManagementCurrent(repository.id, managementCurrent, () =>
-            retainHeadCommentCompletion(repository, pullRequestNumber, headSha, reviews),
-          );
+        const coverage = commentReviewAllowed
+          ? headCommentCompletion(repository, pullRequestNumber, headSha, reviews)
+          : undefined;
         const latestRequest = requests
           .filter((request) => request.login.toLowerCase() === viewerLogin)
           .sort((left, right) => Date.parse(right.requestedAt) - Date.parse(left.requestedAt))[0];
+        const viewerReviews = reviews.filter((review) => review.login?.toLowerCase() === viewerLogin);
         const latestReview = newestReviewOccurrence(
-          reviews.filter(
+          viewerReviews.filter(
             (review) =>
-              review.login?.toLowerCase() === viewerLogin &&
-              (["APPROVED", "CHANGES_REQUESTED", "DISMISSED"].includes(review.state) ||
-                (commentReviewAllowed && isCommentReviewCompletion(review))),
+              ["APPROVED", "CHANGES_REQUESTED", "DISMISSED"].includes(review.state) ||
+              (commentReviewAllowed && isCommentReviewCompletion(review)),
           ),
         );
+        // A dismissal or ordinary comment can date a read without qualifying
+        // as an effective verdict. Its delayed webhook is not newer evidence.
+        const lastSeenSubmission = newestReviewOccurrence(viewerReviews)?.submittedAt;
+        if (coverage) {
+          writeWhileManagementCurrent(repository.id, managementCurrent, () => {
+            if (retainEvidence) retainEvidence(pullRequestNumber, lastSeenSubmission, coverage);
+            else options.repositories.recordCompletedReviewSnapshot(coverage);
+          });
+        } else retainEvidence?.(pullRequestNumber, lastSeenSubmission, undefined);
         if (latestReview?.state.toUpperCase() === "DISMISSED") {
           return {
             repositoryId: repository.id,
@@ -4468,6 +4483,23 @@ async function createProductionRoleRuntime(
     refreshCiBatch,
     refreshWaitingMergeability,
     discoverCompletedReviews,
+    async confirmPullRequestClosure(repository, pullRequestNumber, headSha) {
+      const managementCurrent = captureManagement(repository.id);
+      if (!managementCurrent()) return false;
+      const current = await dashboardHeadRead(
+        repository.id,
+        pullRequestNumber,
+        () => gateway.getPullRequest({ owner: repository.owner, repo: repository.name, number: pullRequestNumber }),
+        (result) => result.headRefOid,
+        undefined,
+        managementCurrent,
+      );
+      return (
+        managementCurrent() &&
+        current.state.toUpperCase() === "CLOSED" &&
+        current.headRefOid.toLowerCase() === headSha.toLowerCase()
+      );
+    },
     async resolvePullRequest(repository, pullRequestNumber) {
       const managementCurrent = captureManagement(repository.id);
       if (!managementCurrent()) throw new RepositoryPausedError(repository.id);

@@ -682,14 +682,17 @@ export function createDashboardPreview(): DashboardPreview {
       if (state.failCancel) throw new Error("Cancellation failed upstream");
       return removeCard((card) => card.jobId === jobId) === "dismissed" ? "cancelled" : "not_found";
     },
-    dismissMerged: (repositoryId: string, pullRequestNumber: number, headSha: string) => {
-      state.writes.push(`dismiss:${repositoryId}:${pullRequestNumber}:${headSha}`);
-      return removeCard(
-        (card) =>
-          card.repositoryId === repositoryId &&
-          card.pullRequestNumber === pullRequestNumber &&
-          card.headSha === headSha,
+    dismissMerged: (repositoryId: string, pullRequestNumber: number, headSha: string, submittedAt: string) => {
+      state.writes.push(`dismiss:${repositoryId}:${pullRequestNumber}:${headSha}:${submittedAt}`);
+      const card = state.cards.find(
+        (candidate) =>
+          candidate.kind === "COMPLETED" &&
+          candidate.repositoryId === repositoryId &&
+          candidate.pullRequestNumber === pullRequestNumber,
       );
+      if (!card) return "not_found";
+      if (card.kind !== "COMPLETED" || card.headSha !== headSha || card.submittedAt !== submittedAt) return "conflict";
+      return removeCard((candidate) => candidate === card);
     },
     dismissCompleted: (
       repositoryId: string,

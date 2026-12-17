@@ -80,7 +80,7 @@ export function startReviewWorkerLifecycle(
     const local = repositories.computeEnvironments.get("local");
     if (!local) throw new Error("Built-in local compute environment is missing");
     const timestamp = Date.now();
-    repositories.computeEnvironments.recordObservation("local", {
+    const observation = {
       configurationRevision: local.revision,
       agentIncarnation: localIncarnation,
       status: online ? localReadiness.status : "offline",
@@ -90,7 +90,9 @@ export function startReviewWorkerLifecycle(
       ...(online && localReadiness.status !== "ready" ? { diagnostic: localReadiness.diagnostic } : {}),
       heartbeatAt: new Date(timestamp).toISOString(),
       expiresAt: new Date(timestamp + 30_000).toISOString(),
-    });
+    } as const;
+    if (observation.ready) repositories.computeEnvironments.recordObservation("local", observation);
+    else repositories.computeEnvironments.withdrawObservation("local", local, observation);
   };
   const probeLocal = (): void => {
     if (!runtime.probeLocalReadiness || stopped || localProbeRunning || Date.now() < nextLocalProbeAt) return;

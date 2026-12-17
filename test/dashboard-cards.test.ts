@@ -3062,6 +3062,51 @@ test("a stopped card remains actionable until a merged completion is projected",
   }
 });
 
+test("#329 an expired other-head assignment cannot veto hiding the current completed card", () => {
+  const { database, repositories } = fixture(false);
+  try {
+    const number = 358;
+    const first = head("3");
+    const next = head("4");
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: number,
+      headSha: first,
+      source: "poll",
+      requestAuthority: "assignment",
+    });
+    const queued = repositories.recordCiAndEnqueue(repository.id, number, first, "PASSED", undefined, identity);
+    const claimed = repositories.claimNextReviewJob();
+    if (!queued || !claimed?.claimToken || claimed.id !== queued.id) throw new Error("expected an assignment claim");
+    expect(claimed.requestAuthority).toBe("assignment");
+    repositories.clearReviewRequest(repository.id, number, "review_request_removed", first);
+    const submittedAt = new Date(Date.now() + 1000).toISOString();
+    repositories.recordCompletedReviewSnapshot({
+      repositoryId: repository.id,
+      pullRequestNumber: number,
+      headSha: next,
+      status: "RESOLVED",
+      reviewState: "APPROVED",
+      submittedAt,
+    });
+    const current = () => cards(repositories).find((c) => c.pullRequestNumber === number);
+    expect(current()).toMatchObject({ kind: "RUNNING", headSha: first });
+    database.sqlite
+      .query("UPDATE review_jobs SET lease_expires_at='2000-01-01T00:00:00.000Z' WHERE id=?")
+      .run(claimed.id);
+    const visible = current();
+    if (visible?.kind !== "COMPLETED") throw new Error("expected current completed card");
+    expect(visible.headSha).toBe(next);
+    const hide = () =>
+      repositories.dismissCompletedCard(repository.id, number, next, submittedAt, visible.dismissalEpoch);
+    expect(hide()).toBe("dismissed");
+    expect(current()).toBeUndefined();
+    expect(hide()).toBe("already_dismissed");
+  } finally {
+    database.close();
+  }
+});
+
 test("expired or mismatched running ownership is not projected as an active review", () => {
   const { database, repositories } = fixture(false);
   try {
@@ -4020,11 +4065,20 @@ test("completed-card dismissal fences same-head request epochs and preserves exa
       "dismissed",
     );
     const firstDismissal = row();
+    const firstFence = repositories.completedReviewHighWater();
     expect(firstDismissal?.request_epoch).toBe(firstEpoch);
+    // #329: an exact replay is acknowledged as already handled, distinct from a fresh dismissal.
     expect(repositories.dismissCompletedCard(repository.id, number, sha, submittedAt, card.dismissalEpoch)).toBe(
-      "dismissed",
+      "already_dismissed",
     );
+    expect(repositories.dismissCompletedCard(repository.id, number, sha, "not-a-time", card.dismissalEpoch)).toBe(
+      "conflict",
+    );
+    expect(
+      repositories.dismissCompletedCard(repository.id, number, sha, "2026-08-20T12:00:00.000Z", card.dismissalEpoch),
+    ).toBe("conflict");
     expect(row()).toEqual(firstDismissal);
+    expect(repositories.completedReviewHighWater()).toEqual(firstFence);
     request(nextEpoch);
     expect(
       repositories.dashboardStatus().completedReviews.some((review) => review.pullRequestNumber === number),
@@ -4038,9 +4092,14 @@ test("completed-card dismissal fences same-head request epochs and preserves exa
     ).toBeTrue();
     expect(repositories.dismissCompletedCard(repository.id, number, sha, submittedAt, nextEpoch)).toBe("dismissed");
     const freshDismissal = row();
+    const freshFence = repositories.completedReviewHighWater();
+    expect(freshFence.dismissal).toBeGreaterThan(firstFence.dismissal);
     expect(freshDismissal?.request_epoch).toBe(nextEpoch);
-    expect(repositories.dismissCompletedCard(repository.id, number, sha, submittedAt, nextEpoch)).toBe("dismissed");
+    expect(repositories.dismissCompletedCard(repository.id, number, sha, submittedAt, nextEpoch)).toBe(
+      "already_dismissed",
+    );
     expect(row()).toEqual(freshDismissal);
+    expect(repositories.completedReviewHighWater()).toEqual(freshFence);
   } finally {
     database.close();
   }
@@ -4078,7 +4137,7 @@ for (const hideBeforeMerge of [false, true]) {
         repositories.dismissCompletedCard(repository.id, number, sha, submittedAt, card.dismissalEpoch);
       if (hideBeforeMerge) {
         expect(hide()).toBe("dismissed");
-        expect(hide()).toBe("dismissed");
+        expect(hide()).toBe("already_dismissed");
         expect(cards(repositories).filter((item) => item.pullRequestNumber === number)).toEqual([]);
       }
       repositories.recordCompletedReviewSnapshot({ ...snapshot, status: "MERGED" });
@@ -4089,8 +4148,10 @@ for (const hideBeforeMerge of [false, true]) {
       expect(
         repositories.dashboardStatus().completedReviews.filter((item) => item.pullRequestNumber === number),
       ).toMatchObject([{ tag: "MERGED WITHOUT FIX", headSha: sha, submittedAt }]);
-      expect(repositories.dismissMergedCompletedReview(repository.id, number, sha)).toBe("dismissed");
-      expect(repositories.dismissMergedCompletedReview(repository.id, number, sha)).toBe("dismissed");
+      expect(repositories.dismissMergedCompletedReview(repository.id, number, sha, submittedAt)).toBe("dismissed");
+      expect(repositories.dismissMergedCompletedReview(repository.id, number, sha, submittedAt)).toBe(
+        "already_dismissed",
+      );
       expect(cards(repositories).filter((item) => item.pullRequestNumber === number)).toEqual([]);
       // Even after explicit merged dismissal, the historical snapshot cannot authorize a stale completed hide.
       expect(hide()).toBe("conflict");
@@ -4099,6 +4160,196 @@ for (const hideBeforeMerge of [false, true]) {
     }
   });
 }
+
+test.each([
+  false,
+  true,
+])("#329 a retained request cannot authorize a stale completion over a manual queue, replay=%s", (replay) => {
+  const { database, repositories } = fixture(false);
+  try {
+    const number = 356;
+    const first = head("9");
+    const next = head("8");
+    const epoch = "2026-08-22T00:00:00.000Z";
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: number,
+      headSha: first,
+      source: "poll",
+      requestAuthority: "assignment",
+      requestedAt: epoch,
+      requestEpoch: epoch,
+    });
+    const submittedAt = new Date().toISOString();
+    repositories.recordCompletedReviewSnapshot({
+      repositoryId: repository.id,
+      pullRequestNumber: number,
+      headSha: first,
+      status: "RESOLVED",
+      reviewState: "APPROVED",
+      submittedAt,
+    });
+    database.sqlite.query("UPDATE repositories SET enabled=0 WHERE id=?").run(repository.id);
+    const current = () => cards(repositories).find((card) => card.pullRequestNumber === number);
+    expect(current()).toMatchObject({ kind: "COMPLETED", headSha: first, submittedAt, dismissalEpoch: epoch });
+    const hide = () => repositories.dismissCompletedCard(repository.id, number, first, submittedAt, epoch);
+    if (replay) expect(hide()).toBe("dismissed");
+    database.sqlite.query("UPDATE repositories SET enabled=1 WHERE id=?").run(repository.id);
+    const ci = recordCurrentCiSnapshot(repositories, repository.id, number, next, "PASSED");
+    const job = repositories.enqueueReviewForPassedHead(repository.id, number, next, identity, ci, true, 0, "manual");
+    expect(job).toMatchObject({ state: "QUEUED", headSha: next });
+    expect(current()).toMatchObject({ headSha: first });
+    expect(current()?.jobId).toBeUndefined();
+    const history = () => database.sqlite.query("SELECT * FROM completed_review_card_dismissals").all();
+    const before = history();
+    expect(hide()).toBe("conflict");
+    expect(history()).toEqual(before);
+    expect(repositories.getActiveReviewJobForHead(repository.id, number, next)?.id).toBe(job!.id);
+  } finally {
+    database.close();
+  }
+});
+
+test.each([
+  ["not_resolved", "new_request"],
+  ["not_resolved", "not_resolved"],
+  ["not_resolved", "stale_head"],
+  ["not_resolved", "dismissed"],
+  ["closed", "not_resolved"],
+  ["closed", "buffered"],
+])("#329 exact hidden Local replay after %s on the previous head and %s on this head", async (previousReason, staleReason) => {
+  const { database, repositories } = fixture(false);
+  try {
+    const number = 355;
+    const sha = head("8");
+    // Discovery saw a previous head before this Local review was submitted.
+    repositories.recordCompletedReviewSnapshot({
+      repositoryId: repository.id,
+      pullRequestNumber: number,
+      headSha: head("7"),
+      status: "STALE",
+      staleReason: previousReason,
+      observedAt: new Date(Date.now() - 2000).toISOString(),
+    });
+    const observeOpen = (reason: string, at: number) =>
+      repositories.recordCompletedReviewSnapshot({
+        repositoryId: repository.id,
+        pullRequestNumber: number,
+        headSha: sha,
+        status: "STALE",
+        staleReason: reason,
+        observedAt: new Date(at).toISOString(),
+      });
+    if (staleReason !== "buffered") observeOpen(staleReason, Date.now() - 1000);
+    const publication = materialize(
+      repositories,
+      publicationIdentity(number, sha, "5", "CHANGES_REQUESTED"),
+      "formal verdict",
+    );
+    setPublicationState(database, publication.action, "CONFIRMED");
+    if (staleReason === "buffered") {
+      // Discovery can persist its open result after a concurrent Local confirmation.
+      await Bun.sleep(2);
+      observeOpen("not_resolved", Date.now());
+    }
+    const current = () => cards(repositories).find((card) => card.pullRequestNumber === number);
+    const local = current();
+    if (local?.kind !== "COMPLETED") throw new Error("expected local completion");
+    expect(local.completionSource).toBe("LOCAL_VERIFIED");
+    const hide = () =>
+      repositories.dismissCompletedCard(repository.id, number, sha, local.submittedAt, local.dismissalEpoch);
+    expect(hide()).toBe("dismissed");
+    expect(current()).toBeUndefined();
+    expect(hide()).toBe("already_dismissed");
+    expect(current()).toBeUndefined();
+    const ci = recordCurrentCiSnapshot(repositories, repository.id, number, sha, "PASSED");
+    const job = repositories.enqueueReviewForPassedHead(repository.id, number, sha, identity, ci, true, 0, "manual");
+    if (!job) throw new Error("expected same-head manual admission");
+    expect(repositories.claimNextReviewJob()?.id).toBe(job.id);
+    const history = () => database.sqlite.query("SELECT * FROM completed_review_card_dismissals").all();
+    const before = history();
+    expect(current()).toMatchObject({ kind: "RUNNING", jobId: job.id });
+    expect(hide()).toBe("already_dismissed");
+    const otherTime = new Date(Date.parse(local.submittedAt) + 1000).toISOString();
+    expect(repositories.dismissCompletedCard(repository.id, number, sha, otherTime, otherTime)).toBe("conflict");
+    const observe = (reason: string, offset: number) =>
+      repositories.recordCompletedReviewSnapshot({
+        repositoryId: repository.id,
+        pullRequestNumber: number,
+        headSha: sha,
+        status: "STALE",
+        staleReason: reason,
+        observedAt: new Date(Date.parse(otherTime) + offset).toISOString(),
+      });
+    observe("not_resolved", 0);
+    expect(hide()).toBe("already_dismissed");
+    expect(history()).toEqual(before);
+    if (previousReason === "closed") observe("closed", 1);
+    else if (staleReason === "not_resolved") {
+      repositories.recordCompletedReviewSnapshot({
+        repositoryId: repository.id,
+        pullRequestNumber: number,
+        headSha: head("6"),
+        status: "STALE",
+        staleReason: "not_resolved",
+        observedAt: new Date(Date.parse(otherTime) + 1).toISOString(),
+      });
+    } else observe("new_request", 1);
+    expect(hide()).toBe("conflict");
+    // A subsequent inconclusive read cannot undo a different head or a new request.
+    observe("not_resolved", 2);
+    expect(hide()).toBe("conflict");
+    expect(history()).toEqual(before);
+    expect(current()).toMatchObject({ kind: "RUNNING", jobId: job.id });
+  } finally {
+    database.close();
+  }
+});
+
+test.each([
+  false,
+  true,
+])("#329 hiding an older Local publication stays stale through same-head live review, prior observation=%s", async (prior) => {
+  const { database, repositories } = fixture(false);
+  try {
+    const number = 357;
+    const sha = head("8");
+    if (prior)
+      repositories.recordCompletedReviewSnapshot({
+        repositoryId: repository.id,
+        pullRequestNumber: number,
+        headSha: sha,
+        status: "STALE",
+        staleReason: "new_request",
+        observedAt: new Date(Date.now() - 1000).toISOString(),
+      });
+    const current = () => cards(repositories).find((c) => c.pullRequestNumber === number);
+    const publish = (digit: string) => {
+      const publication = materialize(repositories, publicationIdentity(number, sha, digit), "formal verdict");
+      setPublicationState(database, publication.action, "CONFIRMED");
+      const card = current();
+      if (card?.kind !== "COMPLETED") throw new Error("expected local completion");
+      return card;
+    };
+    const first = publish("5");
+    const hide = () =>
+      repositories.dismissCompletedCard(repository.id, number, sha, first.submittedAt, first.dismissalEpoch);
+    expect(hide()).toBe("dismissed");
+    await Bun.sleep(2);
+    const second = publish("6");
+    expect(second.submittedAt).not.toBe(first.submittedAt);
+    expect(hide()).toBe("conflict");
+    const ci = recordCurrentCiSnapshot(repositories, repository.id, number, sha, "PASSED");
+    const job = repositories.enqueueReviewForPassedHead(repository.id, number, sha, identity, ci, true, 0, "manual");
+    if (!job) throw new Error("expected manual job");
+    expect(repositories.claimNextReviewJob()?.id).toBe(job.id);
+    expect(current()).toMatchObject({ kind: "RUNNING", jobId: job.id });
+    expect(hide()).toBe("conflict");
+    expect(current()).toMatchObject({ kind: "RUNNING", jobId: job.id });
+  } finally {
+    database.close();
+  }
+});
 
 test("a completed hide cannot mask merged evidence backed by a local formal publication", () => {
   const { database, repositories } = fixture(false);
@@ -4134,7 +4385,9 @@ test("a completed hide cannot mask merged evidence backed by a local formal publ
       "conflict",
     );
     expect(current()).toMatchObject({ kind: "COMPLETED", lane: "Inactive", tag: "MERGED WITHOUT FIX" });
-    expect(repositories.dismissMergedCompletedReview(repository.id, number, sha)).toBe("dismissed");
+    expect(repositories.dismissMergedCompletedReview(repository.id, number, sha, snapshot.submittedAt)).toBe(
+      "dismissed",
+    );
     expect(current()).toBeUndefined();
   } finally {
     database.close();
@@ -4193,7 +4446,7 @@ test("completed-card dismissal rejects a stale same-head completion identity", (
       "dismissed",
     );
     expect(repositories.dismissCompletedCard(repository.id, 352, sha, oldSubmittedAt, oldSubmittedAt)).toBe(
-      "dismissed",
+      "already_dismissed",
     );
     recordCompletion(newSubmittedAt);
     expect(cards(repositories).filter((card) => card.pullRequestNumber === 352)).toMatchObject([
@@ -4215,7 +4468,7 @@ test("completed-card dismissal rejects a stale same-head completion identity", (
     );
     expect(cards(repositories).some((card) => card.pullRequestNumber === 352)).toBeFalse();
     expect(repositories.dismissCompletedCard(repository.id, 352, sha, newSubmittedAt, newSubmittedAt)).toBe(
-      "dismissed",
+      "already_dismissed",
     );
   } finally {
     database.close();
@@ -4240,7 +4493,7 @@ test("completed-card dismissal targets the exact locally verified projection", (
     expect(cards(repositories).some((card) => card.pullRequestNumber === 35)).toBeFalse();
     expect(
       repositories.dismissCompletedCard(repository.id, 35, sha, completion.submittedAt, completion.dismissalEpoch),
-    ).toBe("dismissed");
+    ).toBe("already_dismissed");
   } finally {
     database.close();
   }
@@ -4812,18 +5065,19 @@ test("dismissing merged-without-fix evidence does not resurrect the old manual f
   try {
     const sha = head("e");
     failManualReview(repositories, 55, sha);
+    const submittedAt = new Date().toISOString();
     repositories.recordCompletedReviewSnapshot({
       repositoryId: repository.id,
       pullRequestNumber: 55,
       headSha: sha,
       status: "MERGED",
       reviewState: "CHANGES_REQUESTED",
-      submittedAt: new Date().toISOString(),
+      submittedAt,
     });
     expect(cards(repositories).filter((card) => card.pullRequestNumber === 55)).toMatchObject([
       { tag: "MERGED WITHOUT FIX" },
     ]);
-    expect(repositories.dismissMergedCompletedReview(repository.id, 55, sha)).toBe("dismissed");
+    expect(repositories.dismissMergedCompletedReview(repository.id, 55, sha, submittedAt)).toBe("dismissed");
     expect(cards(repositories).filter((card) => card.pullRequestNumber === 55)).toEqual([]);
     expect(cards(repositories).filter((card) => card.pullRequestNumber === 55)).toEqual([]);
   } finally {

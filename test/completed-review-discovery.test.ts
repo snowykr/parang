@@ -3,7 +3,7 @@ import { expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { startDaemonLifecycle } from "../src/cli/daemon/lifecycle.js";
+import { dispatchDaemonWebhook, startDaemonLifecycle } from "../src/cli/daemon/lifecycle.js";
 import { createProductionPassedReviewDispatcher } from "../src/cli/daemon/run.js";
 import type { GhGateway, PullRequestData, PullRequestReview } from "../src/github-user/gh-gateway.js";
 import type { CommandResult } from "../src/github-user/types.js";
@@ -564,6 +564,672 @@ test("startup verifies every new authored admission beyond the bounded completed
   }
 });
 
+// #329 production fixture: one same-head PR read by the real production runtime
+// and persisted by enabled daemon sweeps through the fenced completion flush.
+async function sameHeadSweepFixture(
+  database: ParangDatabase,
+  useWebhook = false,
+  seam: (gateway: GhGateway) => GhGateway = (gateway) => gateway,
+) {
+  const repositories = new Repositories(database);
+  repositories.upsertRepository({
+    ...repository,
+    githubHost: "github.com",
+    policyDigest: gjcReviewPolicyDigest(),
+    ...(useWebhook ? { useWebhook: true } : {}),
+  });
+  const number = 29;
+  const pr = { ...pullRequest(number, "OPEN", head("d")), requestedReviewers: [] };
+  const reviews = new Map<number, readonly PullRequestReview[]>([[number, []]]);
+  const runtime = await createProductionControlRuntime({
+    config,
+    repositories,
+    environment: { PARANG_GITHUB_USER_TOKEN: "token" },
+    seams: {
+      gateway: seam(gatewayFor(new Map([[number, pr]]), reviews, new Map(), new Map([[number, undefined]]))),
+      runReviewSession: async () => {
+        throw new Error("discovery test must not launch review sessions");
+      },
+    },
+  });
+  const diagnostics: unknown[] = [];
+  // One enabled polling sweep; the hook runs after every read and before the flush.
+  const sweep = async (beforeFlush?: () => void | Promise<void>): Promise<void> => {
+    const stop = startDaemonLifecycle(
+      repositories,
+      {
+        ...runtime,
+        reconciliationIntervalMs: 600_000,
+        diagnose: ({ error }) => diagnostics.push(error),
+        discoverCompletedReviews: async (...args) => {
+          const result = await runtime.discoverCompletedReviews!(...args);
+          await beforeFlush?.();
+          return result;
+        },
+      },
+      createProductionPassedReviewDispatcher(repositories, gjcReviewPolicyDigest()),
+    );
+    try {
+      await stop.startupReady;
+    } finally {
+      await stop();
+    }
+  };
+  const card = () => (repositories.dashboardStatus().cards ?? []).find((item) => item.pullRequestNumber === number);
+  const latest = () =>
+    database.sqlite
+      .query(
+        "SELECT head_sha, status, review_state, stale_reason, submitted_at FROM completed_review_snapshots WHERE pull_request_number = ? ORDER BY rowid DESC LIMIT 1",
+      )
+      .get(number);
+  const hide = (submittedAt: string) =>
+    repositories.dismissCompletedCard(repository.id, number, pr.headRefOid, submittedAt, submittedAt);
+  const receipts = () =>
+    database.sqlite.query("SELECT * FROM completed_review_card_dismissals WHERE pull_request_number = ?").all(number);
+  return { repositories, runtime, number, pr, reviews, diagnostics, sweep, card, latest, hide, receipts };
+}
+
+test.each([
+  "before",
+  "during",
+] as const)("#329 a native COMMENT hidden %s a fresh sweep cannot fence a newer same-head APPROVED", async (when) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const {
+      number,
+      pr,
+      reviews,
+      diagnostics,
+      sweep,
+      card,
+      latest,
+      hide: dismiss,
+      receipts,
+    } = await sameHeadSweepFixture(database);
+    const commentedAt = reviewAt;
+    const approvedAt = "2026-08-21T00:01:00.000Z";
+    const comment = { ...review("COMMENTED", pr.headRefOid, commentedAt), body: canonicalBody(pr.headRefOid) };
+    const approval = review("APPROVED", pr.headRefOid, approvedAt);
+    reviews.set(number, [comment]);
+    const hideComment = () => dismiss(commentedAt);
+
+    // The account's branded native COMMENT on another author's PR is discovered and hidden.
+    await sweep();
+    expect(card()).toMatchObject({ kind: "COMPLETED", headSha: pr.headRefOid, submittedAt: commentedAt });
+    let saved: ReturnType<typeof receipts> = [];
+    const hide = () => {
+      expect(hideComment()).toBe("dismissed");
+      saved = receipts();
+      expect(saved).toHaveLength(1);
+      expect(card()).toBeUndefined();
+    };
+    if (when === "before") hide();
+    // Approval predates the read even if the old card is hidden while the result is buffered.
+    reviews.set(number, [comment, approval]);
+    await sweep(when === "during" ? hide : undefined);
+    expect(latest()).toEqual({
+      head_sha: pr.headRefOid,
+      status: "RESOLVED",
+      review_state: "APPROVED",
+      stale_reason: null,
+      submitted_at: approvedAt,
+    });
+    expect(card()).toMatchObject({
+      kind: "COMPLETED",
+      headSha: pr.headRefOid,
+      submittedAt: approvedAt,
+      completionSource: "REMOTE_VERIFIED",
+    });
+    expect(hideComment()).toBe("conflict");
+    expect(receipts()).toEqual(saved);
+
+    // A later genuine stale observation on the same head still lands behind the replayed COMMENT.
+    reviews.set(number, [comment, { ...approval, state: "DISMISSED" }]);
+    await sweep();
+    expect(latest()).toMatchObject({ head_sha: pr.headRefOid, status: "STALE", stale_reason: "dismissed" });
+    const afterStale = card();
+    expect(afterStale?.kind === "COMPLETED" ? afterStale.submittedAt : undefined).not.toBe(approvedAt);
+    expect(receipts()).toEqual(saved);
+    expect(diagnostics).toEqual([]);
+  } finally {
+    database.close();
+  }
+});
+
+test.each([
+  "re-observed",
+  "first-sighting",
+  "dismissed",
+] as const)("#329 a delayed %s APPROVED webhook hidden during a buffered sweep cannot fence the later GitHub state", async (variant) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const { runtime, repositories, number, pr, reviews, diagnostics, sweep, card, latest, hide, receipts } =
+      await sameHeadSweepFixture(database, true);
+    const approvedAt = reviewAt;
+    const changesAt = "2026-08-21T00:01:00.000Z";
+    const approval = review("APPROVED", pr.headRefOid, approvedAt);
+    const changes = review("CHANGES_REQUESTED", pr.headRefOid, changesAt);
+    // GitHub's first delivery of T1's submission, held back until T2's sweep has read.
+    const delayedApproval = {
+      deliveryId: `delayed-approval-${variant}`,
+      event: "pull_request_review",
+      payload: {
+        action: "submitted",
+        number,
+        repository: { full_name: repository.externalId, html_url: "https://github.com/acme/widget" },
+        sender: { login: "reviewer" },
+        review: {
+          id: approval.id,
+          state: "approved",
+          commit_id: pr.headRefOid,
+          submitted_at: approvedAt,
+          user: { login: "reviewer" },
+        },
+        pull_request: {
+          number,
+          head: { sha: pr.headRefOid },
+          base: { sha: pr.baseRefOid },
+          html_url: `https://github.com/acme/widget/pull/${number}`,
+        },
+      },
+    };
+
+    if (variant === "re-observed") {
+      // The enabled webhook repository's sweep already knows T1 at the unchanged head.
+      reviews.set(number, [approval]);
+      await sweep();
+      expect(latest()).toMatchObject({ head_sha: pr.headRefOid, review_state: "APPROVED", submitted_at: approvedAt });
+      expect(card()).toMatchObject({ kind: "COMPLETED", headSha: pr.headRefOid, submittedAt: approvedAt });
+    } else {
+      // The delayed webhook will be T1's first local sighting.
+      expect(latest()).toBeNull();
+      expect(card()).toBeUndefined();
+    }
+    expect(receipts()).toEqual([]);
+
+    // The read already includes T1's dismissal or a later verdict before the delayed webhook arrives.
+    reviews.set(number, variant === "dismissed" ? [{ ...approval, state: "DISMISSED" }] : [approval, changes]);
+    let saved: ReturnType<typeof receipts> = [];
+    await sweep(async () => {
+      await dispatchDaemonWebhook(repositories, runtime, delayedApproval);
+      expect(latest()).toMatchObject({ head_sha: pr.headRefOid, review_state: "APPROVED", submitted_at: approvedAt });
+      expect(card()).toMatchObject({ kind: "COMPLETED", headSha: pr.headRefOid, submittedAt: approvedAt });
+      expect(hide(approvedAt)).toBe("dismissed");
+      saved = receipts();
+      expect(saved).toHaveLength(1);
+      expect(saved[0]).toMatchObject({ head_sha: pr.headRefOid, submitted_at: approvedAt });
+      expect(card()).toBeUndefined();
+    });
+    expect(saved).toHaveLength(1);
+
+    if (variant === "dismissed") {
+      expect(latest()).toMatchObject({ status: "STALE", stale_reason: "dismissed" });
+      expect(repositories.hasEffectiveFormalReview(repository.id, number, pr.headRefOid)).toBeFalse();
+      expect(hide(approvedAt)).toBe("conflict");
+      expect(receipts()).toEqual(saved);
+      expect(diagnostics).toEqual([]);
+      return;
+    }
+    // T2 was submitted after T1 and read by the sweep, so hiding T1 cannot suppress it.
+    expect(latest()).toEqual({
+      head_sha: pr.headRefOid,
+      status: "RESOLVED",
+      review_state: "CHANGES_REQUESTED",
+      stale_reason: null,
+      submitted_at: changesAt,
+    });
+    expect(card()).toMatchObject({ kind: "COMPLETED", headSha: pr.headRefOid, submittedAt: changesAt });
+    expect(hide(approvedAt)).toBe("conflict");
+    expect(receipts()).toEqual(saved);
+
+    // A redelivery and the next unchanged sweep keep T2 visible and T1's receipt immutable.
+    await dispatchDaemonWebhook(repositories, runtime, delayedApproval);
+    await sweep();
+    expect(latest()).toMatchObject({ review_state: "CHANGES_REQUESTED", submitted_at: changesAt });
+    expect(card()).toMatchObject({ kind: "COMPLETED", headSha: pr.headRefOid, submittedAt: changesAt });
+    expect(hide(approvedAt)).toBe("conflict");
+    expect(receipts()).toEqual(saved);
+    expect(diagnostics).toEqual([]);
+  } finally {
+    database.close();
+  }
+});
+
+// GitHub's first delivery of an APPROVED submission, held back by the contested-closure tests.
+function approvalWebhook(deliveryId: string, pr: PullRequestData, approval: PullRequestReview) {
+  return {
+    deliveryId,
+    event: "pull_request_review",
+    payload: {
+      action: "submitted",
+      number: pr.number,
+      repository: { full_name: repository.externalId, html_url: "https://github.com/acme/widget" },
+      sender: { login: "reviewer" },
+      review: {
+        id: approval.id,
+        state: "approved",
+        commit_id: pr.headRefOid,
+        submitted_at: approval.submittedAt,
+        user: { login: "reviewer" },
+      },
+      pull_request: {
+        number: pr.number,
+        head: { sha: pr.headRefOid },
+        base: { sha: pr.baseRefOid },
+        html_url: `https://github.com/acme/widget/pull/${pr.number}`,
+      },
+    },
+  };
+}
+
+test.each([
+  "still-closed",
+  "reopened",
+] as const)("#329 an APPROVED webhook hidden during a buffered CLOSED sweep fences closure only when the PR is %s at flush", async (variant) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    // The fixture PR's live GitHub state; it is the only PR the fixture gateway serves.
+    let state = "OPEN";
+    // Counts PR reads after the buffered sweep's hook and before the next phase's open-PR listing.
+    let flushing = false;
+    let revalidations = 0;
+    const { runtime, repositories, number, pr, reviews, diagnostics, sweep, card, latest, hide, receipts } =
+      await sameHeadSweepFixture(database, true, (gateway) => ({
+        ...gateway,
+        // GitHub lists only open PRs; reviewed-by:@me still lists the closed one.
+        listOpenPullRequests: async (ref) => {
+          flushing = false;
+          return state === "OPEN" ? gateway.listOpenPullRequests!(ref) : [];
+        },
+        getPullRequest: async (ref) => {
+          if (flushing) revalidations += 1;
+          return { ...(await gateway.getPullRequest(ref)), state };
+        },
+      }));
+    const reconciled = spyOn(runtime, "reconcileClosedPullRequest");
+    const changesAt = reviewAt;
+    // The still-closed approval predates the close; the reopened one follows the reopen.
+    const approvedAt = variant === "still-closed" ? "2026-08-21T00:01:00.000Z" : "2026-08-22T00:01:00.000Z";
+    const changes = review("CHANGES_REQUESTED", pr.headRefOid, changesAt);
+    const approval = review("APPROVED", pr.headRefOid, approvedAt);
+    // GitHub's first delivery of the approval, held back until the CLOSED read has completed.
+    const delayedApproval = approvalWebhook(`approval-${variant}`, pr, approval);
+
+    // A prior CHANGES_REQUESTED snapshot keeps the PR in the completed-review sweep.
+    reviews.set(number, [changes]);
+    await sweep();
+    expect(latest()).toEqual({
+      head_sha: pr.headRefOid,
+      status: "RESOLVED",
+      review_state: "CHANGES_REQUESTED",
+      stale_reason: null,
+      submitted_at: changesAt,
+    });
+    expect(receipts()).toEqual([]);
+    reconciled.mockClear();
+
+    // GitHub reports the PR CLOSED at the unchanged head when the sweep reads it.
+    state = "CLOSED";
+    if (variant === "still-closed") reviews.set(number, [changes, approval]);
+    let saved: ReturnType<typeof receipts> = [];
+    await sweep(async () => {
+      if (variant === "reopened") {
+        // The same PR is reopened after the original read and newly approved.
+        state = "OPEN";
+        reviews.set(number, [changes, approval]);
+      }
+      await dispatchDaemonWebhook(repositories, runtime, delayedApproval);
+      expect(latest()).toMatchObject({ head_sha: pr.headRefOid, review_state: "APPROVED", submitted_at: approvedAt });
+      expect(card()).toMatchObject({ kind: "COMPLETED", headSha: pr.headRefOid, submittedAt: approvedAt });
+      expect(hide(approvedAt)).toBe("dismissed");
+      saved = receipts();
+      expect(saved).toHaveLength(1);
+      expect(saved[0]).toMatchObject({ head_sha: pr.headRefOid, submitted_at: approvedAt });
+      expect(card()).toBeUndefined();
+      flushing = true;
+    });
+    expect(saved).toHaveLength(1);
+    // The contested closure is revalidated by exactly one authenticated PR read.
+    expect(revalidations).toBe(1);
+
+    if (variant === "still-closed") {
+      // A delayed pre-close approval is not reopening evidence: the confirmed closure lands.
+      expect(latest()).toMatchObject({ head_sha: pr.headRefOid, status: "STALE", stale_reason: "closed" });
+      expect(repositories.hasEffectiveFormalReview(repository.id, number, pr.headRefOid)).toBeFalse();
+      expect(reconciled).toHaveBeenCalledTimes(1);
+      expect(reconciled).toHaveBeenCalledWith(
+        expect.objectContaining({ id: repository.id }),
+        number,
+        "STALE",
+        pr.headRefOid,
+      );
+    } else {
+      // The genuine reopen keeps the hidden approval effective and runs no closure reconciliation.
+      expect(latest()).toEqual({
+        head_sha: pr.headRefOid,
+        status: "RESOLVED",
+        review_state: "APPROVED",
+        stale_reason: null,
+        submitted_at: approvedAt,
+      });
+      expect(card()).toBeUndefined();
+      expect(repositories.hasEffectiveFormalReview(repository.id, number, pr.headRefOid)).toBeTrue();
+      expect(reconciled).not.toHaveBeenCalled();
+    }
+    expect(receipts()).toEqual(saved);
+
+    // The next unchanged sweep agrees with GitHub and leaves the receipt immutable.
+    await sweep();
+    if (variant === "still-closed") {
+      expect(latest()).toMatchObject({ status: "STALE", stale_reason: "closed" });
+      expect(repositories.hasEffectiveFormalReview(repository.id, number, pr.headRefOid)).toBeFalse();
+    } else {
+      expect(latest()).toMatchObject({ status: "RESOLVED", review_state: "APPROVED", submitted_at: approvedAt });
+      expect(card()).toBeUndefined();
+      expect(repositories.hasEffectiveFormalReview(repository.id, number, pr.headRefOid)).toBeTrue();
+      expect(reconciled).not.toHaveBeenCalled();
+    }
+    expect(receipts()).toEqual(saved);
+    expect(diagnostics).toEqual([]);
+  } finally {
+    database.close();
+  }
+});
+
+test("#329 a failed closure recheck for a contested PR cannot discard a peer's already-read closure", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    // A is the fixture PR; B is a second PR this account reviewed. Both close at unchanged heads.
+    let state = "OPEN";
+    let flushing = false;
+    let rechecks = 0;
+    const peer = { ...pullRequest(31, "OPEN", head("e")), requestedReviewers: [] };
+    const peerRef = {
+      number: peer.number,
+      headSha: peer.headRefOid,
+      baseSha: peer.baseRefOid,
+      authorLogin: peer.authorLogin,
+      requestedReviewers: [],
+    };
+    const changesAt = reviewAt;
+    const approvedAt = "2026-08-21T00:01:00.000Z";
+    const peerChanges = review("CHANGES_REQUESTED", peer.headRefOid, changesAt);
+    const { runtime, repositories, number, pr, reviews, diagnostics, sweep, card, latest, hide, receipts } =
+      await sameHeadSweepFixture(database, true, (gateway) => ({
+        ...gateway,
+        listOpenPullRequests: async (ref) => {
+          flushing = false;
+          return state === "OPEN" ? [...(await gateway.listOpenPullRequests!(ref)), peerRef] : [];
+        },
+        listReviewedByMePullRequests: async (ref) => [...(await gateway.listReviewedByMePullRequests!(ref)), peerRef],
+        getPullRequest: async (ref) => {
+          if (ref.number === peer.number) return { ...peer, state };
+          if (flushing) {
+            // Only A's closure confirmation, issued after the batch was read, fails.
+            rechecks += 1;
+            throw new Error("HTTP 503: Service Unavailable (https://api.github.com/graphql)");
+          }
+          return { ...(await gateway.getPullRequest(ref)), state };
+        },
+        getPullRequestReviews: async (ref) =>
+          ref.number === peer.number ? [peerChanges] : gateway.getPullRequestReviews!(ref),
+        getPullRequestReviewRequests: async (ref) =>
+          ref.number === peer.number ? [] : gateway.getPullRequestReviewRequests!(ref),
+      }));
+    // Buffered results are deterministic: A's contested closure precedes B's.
+    const discover = runtime.discoverCompletedReviews!;
+    const order: number[][] = [];
+    spyOn(runtime, "discoverCompletedReviews").mockImplementation(async (...args) => {
+      const result = await discover(...args);
+      const sorted = [
+        ...result.filter((observation) => observation.pullRequestNumber === number),
+        ...result.filter((observation) => observation.pullRequestNumber !== number),
+      ];
+      order.push(sorted.map((observation) => observation.pullRequestNumber));
+      return sorted;
+    });
+    const reconciled = spyOn(runtime, "reconcileClosedPullRequest");
+    const peerCard = () =>
+      (repositories.dashboardStatus().cards ?? []).find((item) => item.pullRequestNumber === peer.number);
+    const peerLatest = () =>
+      database.sqlite
+        .query(
+          "SELECT head_sha, status, review_state, stale_reason, submitted_at FROM completed_review_snapshots WHERE pull_request_number = ? ORDER BY rowid DESC LIMIT 1",
+        )
+        .get(peer.number);
+    const changes = review("CHANGES_REQUESTED", pr.headRefOid, changesAt);
+    const approval = review("APPROVED", pr.headRefOid, approvedAt);
+
+    // Both PRs are initially reviewed and shown as Completed.
+    reviews.set(number, [changes]);
+    await sweep();
+    expect(latest()).toMatchObject({ head_sha: pr.headRefOid, status: "RESOLVED", review_state: "CHANGES_REQUESTED" });
+    expect(peerLatest()).toMatchObject({
+      head_sha: peer.headRefOid,
+      status: "RESOLVED",
+      review_state: "CHANGES_REQUESTED",
+    });
+    expect(peerCard()).toMatchObject({ kind: "COMPLETED", headSha: peer.headRefOid, submittedAt: changesAt });
+    expect(receipts()).toEqual([]);
+    expect(diagnostics).toEqual([]);
+    reconciled.mockClear();
+
+    // Both read CLOSED; A's delayed pre-close approval is delivered and hidden before the flush.
+    state = "CLOSED";
+    reviews.set(number, [changes, approval]);
+    let saved: ReturnType<typeof receipts> = [];
+    await sweep(async () => {
+      await dispatchDaemonWebhook(repositories, runtime, approvalWebhook("approval-peer-closure", pr, approval));
+      expect(card()).toMatchObject({ kind: "COMPLETED", headSha: pr.headRefOid, submittedAt: approvedAt });
+      expect(hide(approvedAt)).toBe("dismissed");
+      saved = receipts();
+      expect(saved).toHaveLength(1);
+      expect(card()).toBeUndefined();
+      flushing = true;
+    });
+    expect(order.at(-1)).toEqual([number, peer.number]);
+    expect(rechecks).toBe(1);
+
+    // B's independently read closure is persisted and reconciled despite A's failed recheck.
+    expect(peerLatest()).toMatchObject({ head_sha: peer.headRefOid, status: "STALE", stale_reason: "closed" });
+    expect(peerCard()).toBeUndefined();
+    expect(reconciled).toHaveBeenCalledWith(
+      expect.objectContaining({ id: repository.id }),
+      peer.number,
+      "STALE",
+      peer.headRefOid,
+    );
+    // A's unconfirmed closure does not land, and its dismissal receipt is unchanged.
+    expect(latest()).toMatchObject({ head_sha: pr.headRefOid, status: "RESOLVED", review_state: "APPROVED" });
+    expect(reconciled).not.toHaveBeenCalledWith(expect.anything(), number, expect.anything(), expect.anything());
+    expect(receipts()).toEqual(saved);
+    // The failed recheck is still reported.
+    expect(
+      database.sqlite
+        .query(
+          "SELECT last_error_kind FROM discovery_health WHERE repository_id = ? AND component = 'completed_reviews'",
+        )
+        .get(repository.id),
+    ).toEqual({ last_error_kind: "transient" });
+    expect(diagnostics).toContainEqual(expect.objectContaining({ message: expect.stringContaining("503") }));
+  } finally {
+    database.close();
+  }
+});
+
+test.each([
+  "during requests",
+  "before flush",
+])("#329 an already-read unmarked COMMENT hidden %s cannot fence verified history or the effective APPROVED", async (when) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    let onRequests: (() => Promise<void>) | undefined;
+    const { runtime, repositories, number, pr, reviews, diagnostics, sweep, card, latest, hide, receipts } =
+      await sameHeadSweepFixture(database, true, (gateway) => ({
+        ...gateway,
+        getPullRequestReviewRequests: async (ref) => {
+          const result = await gateway.getPullRequestReviewRequests!(ref);
+          const hook = onRequests;
+          onRequests = undefined;
+          await hook?.();
+          return result;
+        },
+      }));
+    const approvedAt = reviewAt;
+    const commentedAt = "2026-08-21T00:01:00.000Z";
+    const approval = review("APPROVED", pr.headRefOid, approvedAt);
+    // An ordinary reviewer COMMENT without the parang marker is never formal review evidence.
+    const comment = { ...review("COMMENTED", pr.headRefOid, commentedAt), body: "A normal review comment" };
+    const commentWebhook = {
+      deliveryId: "ordinary-comment",
+      event: "pull_request_review",
+      payload: {
+        action: "submitted",
+        number,
+        repository: { full_name: repository.externalId, html_url: "https://github.com/acme/widget" },
+        sender: { login: "reviewer" },
+        review: {
+          id: comment.id,
+          state: "commented",
+          body: comment.body,
+          commit_id: pr.headRefOid,
+          submitted_at: commentedAt,
+          user: { login: "reviewer" },
+        },
+        pull_request: {
+          number,
+          head: { sha: pr.headRefOid },
+          base: { sha: pr.baseRefOid },
+          html_url: `https://github.com/acme/widget/pull/${number}`,
+        },
+      },
+    };
+
+    reviews.set(number, [approval]);
+    await sweep();
+    expect(latest()).toMatchObject({ head_sha: pr.headRefOid, review_state: "APPROVED", submitted_at: approvedAt });
+    expect(card()).toMatchObject({ kind: "COMPLETED", headSha: pr.headRefOid, submittedAt: approvedAt });
+    expect(repositories.hasEffectiveFormalReview(repository.id, number, pr.headRefOid)).toBeTrue();
+    expect(receipts()).toEqual([]);
+
+    // The authenticated read already includes T2, yet still selects T1 as the effective verdict.
+    const prior = {
+      ...review("COMMENTED", pr.headRefOid, new Date(Date.parse(approvedAt) - 60000).toISOString()),
+      body: canonicalBody(pr.headRefOid),
+    };
+    reviews.set(number, [prior, approval, comment]);
+    let saved: ReturnType<typeof receipts> = [];
+    const deliver = async () => {
+      // T2's first delivery lands unverified as RESOLVED/COMMENTED and the operator hides it.
+      await dispatchDaemonWebhook(repositories, runtime, commentWebhook);
+      expect(latest()).toMatchObject({ head_sha: pr.headRefOid, review_state: "COMMENTED", submitted_at: commentedAt });
+      expect(card()).toMatchObject({ kind: "COMPLETED", headSha: pr.headRefOid, submittedAt: commentedAt });
+      expect(hide(commentedAt)).toBe("dismissed");
+      saved = receipts();
+      expect(saved).toHaveLength(1);
+      expect(saved[0]).toMatchObject({ head_sha: pr.headRefOid, submitted_at: commentedAt });
+      expect(card()).toBeUndefined();
+    };
+    if (when === "during requests") onRequests = deliver;
+    await sweep(when === "before flush" ? deliver : undefined);
+    expect(saved).toHaveLength(1);
+    expect(
+      database.sqlite
+        .query(
+          "SELECT submitted_at FROM completed_review_snapshots WHERE repository_id = ? AND pull_request_number = ? AND verified_comment_review = 1",
+        )
+        .get(repository.id, number),
+    ).toEqual({ submitted_at: prior.submittedAt });
+
+    // Hiding an already-read non-verdict must not drop the effective T1 approval.
+    expect(latest()).toEqual({
+      head_sha: pr.headRefOid,
+      status: "RESOLVED",
+      review_state: "APPROVED",
+      stale_reason: null,
+      submitted_at: approvedAt,
+    });
+    expect(card()).toMatchObject({
+      kind: "COMPLETED",
+      headSha: pr.headRefOid,
+      submittedAt: approvedAt,
+      completionSource: "REMOTE_VERIFIED",
+    });
+    expect(repositories.hasEffectiveFormalReview(repository.id, number, pr.headRefOid)).toBeTrue();
+    expect(receipts()).toEqual(saved);
+
+    // The next unchanged sweep keeps T1 effective and T2's receipt immutable.
+    await sweep();
+    expect(latest()).toMatchObject({ review_state: "APPROVED", submitted_at: approvedAt });
+    expect(card()).toMatchObject({ kind: "COMPLETED", headSha: pr.headRefOid, submittedAt: approvedAt });
+    expect(repositories.hasEffectiveFormalReview(repository.id, number, pr.headRefOid)).toBeTrue();
+    expect(receipts()).toEqual(saved);
+    expect(diagnostics).toEqual([]);
+  } finally {
+    database.close();
+  }
+});
+
+test("#329 a peer candidate's transient 503 cannot discard an already verified COMMENT or report a healthy sweep", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    // PR B is listed by reviewed-by:@me beside A; its read fails only after A's
+    // authenticated exact-head COMMENT read has completed.
+    const peer = 31;
+    let releasePeer!: () => void;
+    const commentRead = new Promise<void>((resolve) => {
+      releasePeer = resolve;
+    });
+    let peerReads = 0;
+    const { repositories, number, pr, reviews, diagnostics, sweep, card, latest } = await sameHeadSweepFixture(
+      database,
+      false,
+      (gateway) => ({
+        ...gateway,
+        listReviewedByMePullRequests: async (ref) => [
+          ...(await gateway.listReviewedByMePullRequests!(ref)),
+          { number: peer, headSha: head("e"), baseSha: head("b"), authorLogin: "author", requestedReviewers: [] },
+        ],
+        getPullRequest: async (ref) => {
+          if (ref.number !== peer) return gateway.getPullRequest(ref);
+          peerReads += 1;
+          await commentRead;
+          throw new Error("HTTP 503: Service Unavailable (https://api.github.com/graphql)");
+        },
+        getPullRequestReviewRequests: async (ref) => {
+          const requests = await gateway.getPullRequestReviewRequests!(ref);
+          // A macrotask runs after A's synchronous evidence handling completes.
+          if (ref.number === number) setImmediate(releasePeer);
+          return requests;
+        },
+      }),
+    );
+    reviews.set(number, [{ ...review("COMMENTED", pr.headRefOid), body: canonicalBody(pr.headRefOid) }]);
+
+    await sweep();
+
+    expect(peerReads).toBe(1);
+    expect(latest()).toMatchObject({
+      head_sha: pr.headRefOid,
+      status: "RESOLVED",
+      review_state: "COMMENTED",
+      submitted_at: reviewAt,
+    });
+    expect(card()).toMatchObject({ kind: "COMPLETED", headSha: pr.headRefOid, submittedAt: reviewAt });
+    expect(repositories.hasEffectiveFormalReview(repository.id, number, pr.headRefOid)).toBeTrue();
+    expect(
+      database.sqlite
+        .query(
+          "SELECT last_error_kind, last_success_at FROM discovery_health WHERE repository_id = ? AND component = 'completed_reviews'",
+        )
+        .get(repository.id),
+    ).toEqual({ last_error_kind: "transient", last_success_at: null });
+    expect(diagnostics).toContainEqual(expect.objectContaining({ message: expect.stringContaining("503") }));
+  } finally {
+    database.close();
+  }
+});
+
 test.each([
   "admission",
   "background_scan",
@@ -1010,7 +1676,7 @@ test("terminal completed reviews leave revalidation while new open evidence rema
       reviewState: "CHANGES_REQUESTED",
       submittedAt: reviewAt,
     });
-    expect(repositories.dismissMergedCompletedReview(repository.id, 30, mergedHead)).toBe("dismissed");
+    expect(repositories.dismissMergedCompletedReview(repository.id, 30, mergedHead, reviewAt)).toBe("dismissed");
     expect(repositories.listOpenCompletedReviewSnapshots()).toEqual([]);
     repositories.recordCompletedReviewSnapshot({
       repositoryId: repository.id,

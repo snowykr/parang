@@ -4,7 +4,12 @@ import { ConfigError } from "../config/load.js";
 import { ControlError } from "../control/protocol.js";
 import { ControllerWorktreeCustody, type HeldControllerWorktree } from "../storage/controller-worktree-custody.js";
 import { DatabaseSchemaError, ParangDatabase } from "../storage/database.js";
-import { type HeldRemoteWorktree, RemoteWorktreeCustody } from "../storage/remote-worktree-custody.js";
+import {
+  type OperatorHeldRemoteWorktree,
+  type RemoteBulkReleaseConfirmation,
+  type RemoteBulkReleasePreview,
+  RemoteWorktreeCustody,
+} from "../storage/remote-worktree-custody.js";
 import { releaseHeldControllerWorktree } from "../workers/cleanup.js";
 import { deploymentEnvironment } from "./local-control.js";
 
@@ -87,12 +92,35 @@ async function withRemoteCustody<T>(shell: Environment, operation: (custody: Rem
 export function listHeldWorktrees(
   shell: Environment,
   environmentId?: string,
-): Promise<readonly (HeldControllerWorktree | HeldRemoteWorktree)[]> {
-  if (environmentId !== undefined) return withRemoteCustody(shell, (custody) => custody.listHeld(environmentId));
+): Promise<readonly (HeldControllerWorktree | OperatorHeldRemoteWorktree)[]> {
+  if (environmentId !== undefined)
+    return withRemoteCustody(shell, (custody) => custody.listHeldForOperator(environmentId));
   return withCustody(shell, async (custody, workspaceRoot) => [
     ...custody.listHeldForOperator(workspaceRoot).map((held) => ({ ...held, environmentId: "local" })),
-    ...(await withRemoteCustody(shell, (remote) => remote.listHeld())),
+    ...(await withRemoteCustody(shell, (remote) => remote.listHeldForOperator())),
   ]);
+}
+
+/**
+ * Without a confirmation this only reads: it names the exact eligible set and an opaque digest of it.
+ * With one, every selected custody becomes an operator release request, or nothing changes when the
+ * set or its evidence moved since the preview. Hosts still verify drain and marker before deleting.
+ */
+export function releaseHeldWorktreesInBulk(
+  shell: Environment,
+  environmentId: string,
+  confirmation?: string,
+): Promise<RemoteBulkReleasePreview | RemoteBulkReleaseConfirmation> {
+  return withRemoteCustody(shell, (custody) => {
+    if (confirmation === undefined) return custody.previewBulkRelease(environmentId);
+    const confirmed = custody.confirmBulkRelease(environmentId, confirmation);
+    if (!confirmed)
+      throw new ControlError(
+        "CONFLICT",
+        "The confirmation does not match this environment's current eligible set; nothing was requested. Run worktree release-bulk --environment <id> again to preview",
+      );
+    return confirmed;
+  });
 }
 
 const refusals = {

@@ -8,7 +8,12 @@ import {
   parseGitHubRepositorySlug,
 } from "../ingress/github.js";
 import { isSafeControlCompletionCode } from "../storage/control-reviews.js";
-import { type JobState, type PublicReviewState, UnresolvedPostSettleError } from "../storage/repository-types.js";
+import {
+  type DismissCardOutcome,
+  type JobState,
+  type PublicReviewState,
+  UnresolvedPostSettleError,
+} from "../storage/repository-types.js";
 import { executeEnvironmentOperation, isEnvironmentOperation } from "./environments.js";
 import {
   ControlError,
@@ -16,7 +21,10 @@ import {
   type ControlReviewFilter,
   type ControlReviewReader,
   type ControlService,
+  parseReviewDismissal,
   type RepositoryPolicyPatch,
+  reviewAttemptsDefaultLimit,
+  reviewAttemptsMaximumLimit,
 } from "./protocol.js";
 
 const publicReviewStates = [
@@ -303,6 +311,48 @@ async function executeOperation(
         ...(Object.hasOwn(input, "offset") ? { offset: offset as number } : {}),
       };
       return reviews.list(filter);
+    }
+    case "review.attempts": {
+      if (!exactKeys(input, ["repositoryId", "jobId", "limit", "offset"], []))
+        usage("review.attempts accepts only repositoryId, jobId, limit and offset");
+      // Only an omitted field takes its default; an explicit null is a malformed value.
+      const limit = Object.hasOwn(input, "limit") ? input.limit : reviewAttemptsDefaultLimit;
+      const offset = Object.hasOwn(input, "offset") ? input.offset : 0;
+      if (Object.hasOwn(input, "repositoryId") && !validRepositoryId(input.repositoryId))
+        usage("repositoryId is invalid");
+      if (Object.hasOwn(input, "jobId") && !validText(input.jobId, 256)) usage("jobId is invalid");
+      if (typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1 || limit > reviewAttemptsMaximumLimit)
+        usage(`limit must be an integer between 1 and ${reviewAttemptsMaximumLimit}`);
+      if (typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0)
+        usage("offset must be a nonnegative safe integer");
+      return reviews.attempts({
+        ...(Object.hasOwn(input, "repositoryId") ? { repositoryId: input.repositoryId as string } : {}),
+        ...(Object.hasOwn(input, "jobId") ? { jobId: input.jobId as string } : {}),
+        limit,
+        offset,
+      });
+    }
+    case "review.dismiss": {
+      const dismissal = parseReviewDismissal(input);
+      let outcome: DismissCardOutcome;
+      if (dismissal.kind === "stopped") {
+        if (controls.dismissStopped === undefined) unavailable("Stopped card dismissal is unavailable");
+        outcome = controls.dismissStopped(dismissal.target.jobId, dismissal.target.stopToken);
+      } else if (dismissal.kind === "completed") {
+        if (controls.dismissCompleted === undefined) unavailable("Completed card dismissal is unavailable");
+        const { repositoryId, pullRequestNumber, headSha, submittedAt, dismissalEpoch } = dismissal.target;
+        outcome = controls.dismissCompleted(repositoryId, pullRequestNumber, headSha, submittedAt, dismissalEpoch);
+      } else {
+        const { repositoryId, pullRequestNumber, headSha, submittedAt } = dismissal.target;
+        outcome = controls.dismissMerged(repositoryId, pullRequestNumber, headSha, submittedAt);
+      }
+      if (outcome === "not_found") notFound(`No ${dismissal.kind} card matches the target`);
+      if (outcome === "conflict")
+        throw new ControlError(
+          "CONFLICT",
+          `The ${dismissal.kind} card no longer matches the target; read status again and use its current identity`,
+        );
+      return { status: outcome, kind: dismissal.kind, target: dismissal.target };
     }
     case "review.show": {
       if (!exactKeys(input, ["jobId"]) || !validText(input.jobId, 256)) usage("jobId is required");

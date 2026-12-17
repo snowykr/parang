@@ -543,7 +543,7 @@ $('dismiss-confirm').onclick = async () => {
   let failure;
   confirm.disabled = true;
   try {
-    await call('/dashboard/api/dismiss', jsonOptions({ repositoryId: job.repositoryId, pullRequestNumber: job.pullRequestNumber, headSha: job.headSha }));
+    await call('/dashboard/api/dismiss', jsonOptions({ repositoryId: job.repositoryId, pullRequestNumber: job.pullRequestNumber, headSha: job.headSha, submittedAt: job.submittedAt }));
   } catch (error) {
     failure = error;
   } finally {

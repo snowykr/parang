@@ -1079,7 +1079,11 @@ test("Overview merged dismissal retains its single warning and exact identity", 
   trigger.click();
   await app.settle();
   await app.click("#dismiss-confirm");
-  expect(app.preview.state.writes).toEqual([`dismiss:${card.repositoryId}:${card.pullRequestNumber}:${card.headSha}`]);
+  if (card.kind !== "COMPLETED") throw new Error("expected the merged completed card");
+  expect(app.preview.state.writes).toEqual([
+    `dismiss:${card.repositoryId}:${card.pullRequestNumber}:${card.headSha}:${card.submittedAt}`,
+  ]);
+  expect(app.preview.state.cards).not.toContain(card);
 });
 
 test("dashboard conflicting cards keep only the accessible red status tag and queued job actions", async () => {
@@ -1386,11 +1390,13 @@ test("dashboard rejects cross-origin and malformed mutation bodies", async () =>
 
 test("dashboard merged-review dismissal enforces auth, origin, body, and outcomes", async () => {
   const headSha = "a".repeat(40);
-  const calls: Array<{ repositoryId: string; pullRequestNumber: number; headSha: string }> = [];
+  const submittedAt = "2026-08-20T00:01:00.123+09:00";
+  const target = { repositoryId: "repo", pullRequestNumber: 7, headSha, submittedAt };
+  const calls: Array<{ repositoryId: string; pullRequestNumber: number; headSha: string; submittedAt: string }> = [];
   let outcome: "dismissed" | "not_found" | "conflict" = "dismissed";
   const dashboard = handler({
-    dismissMerged: (repositoryId, pullRequestNumber, headSha) => {
-      calls.push({ repositoryId, pullRequestNumber, headSha });
+    dismissMerged: (repositoryId, pullRequestNumber, headSha, submittedAt) => {
+      calls.push({ repositoryId, pullRequestNumber, headSha, submittedAt });
       return outcome;
     },
   });
@@ -1411,26 +1417,28 @@ test("dashboard merged-review dismissal enforces auth, origin, body, and outcome
       )
     ).status,
   ).toBe(401);
-  expect(
-    (await dashboard(request({ repositoryId: "repo", pullRequestNumber: 7, headSha }, "https://attacker.example")))
-      .status,
-  ).toBe(403);
-  expect((await dashboard(request({ repositoryId: "repo", pullRequestNumber: 7, headSha, extra: true }))).status).toBe(
-    400,
-  );
-  expect((await dashboard(request({ repositoryId: "repo", pullRequestNumber: 0, headSha }))).status).toBe(400);
-  expect((await dashboard(request({ repositoryId: "repo", pullRequestNumber: 7, headSha: "bad" }))).status).toBe(400);
-  expect(await (await dashboard(request({ repositoryId: "repo", pullRequestNumber: 7, headSha }))).json()).toEqual({
-    status: "dismissed",
-    repositoryId: "repo",
-    pullRequestNumber: 7,
-    headSha,
+  expect((await dashboard(request(target, "https://attacker.example"))).status).toBe(403);
+  expect((await dashboard(request({ ...target, extra: true }))).status).toBe(400);
+  expect((await dashboard(request({ ...target, pullRequestNumber: 0 }))).status).toBe(400);
+  expect((await dashboard(request({ ...target, headSha: "bad" }))).status).toBe(400);
+  // The merged card's generation is required: a missing or malformed submittedAt is refused before the adapter.
+  const { submittedAt: _generation, ...legacy } = target;
+  const refused = await dashboard(request(legacy));
+  expect(refused.status).toBe(400);
+  expect(await refused.json()).toEqual({
+    error: "repositoryId, pullRequestNumber, headSha and submittedAt are required",
   });
+  for (const malformed of [null, 7, "", "not-a-time", "x".repeat(65)])
+    expect((await dashboard(request({ ...target, submittedAt: malformed }))).status).toBe(400);
+  expect(calls).toEqual([]);
+  expect(await (await dashboard(request(target))).json()).toEqual({ status: "dismissed", ...target });
   outcome = "not_found";
-  expect((await dashboard(request({ repositoryId: "repo", pullRequestNumber: 7, headSha }))).status).toBe(404);
+  expect((await dashboard(request(target))).status).toBe(404);
+  // A stale generation is the adapter's conflict, never a silent dismissal.
   outcome = "conflict";
-  expect((await dashboard(request({ repositoryId: "repo", pullRequestNumber: 7, headSha }))).status).toBe(409);
-  expect(calls).toHaveLength(3);
+  const stale = { ...target, submittedAt: "2026-08-19T00:00:00.000Z" };
+  expect((await dashboard(request(stale))).status).toBe(409);
+  expect(calls).toEqual([target, target, stale]);
   expect(
     (
       await dashboard(
@@ -1599,6 +1607,35 @@ test("dashboard stopped-card dismissal enforces auth, origin, exact stop identit
     expect(await response.json()).toEqual({ error: result });
   }
   expect(calls).toEqual([...validIdentities, stopIdentity, stopIdentity]);
+});
+
+test("#329 dashboard dismissal endpoints answer an idempotent replay as success with the unchanged wire format", async () => {
+  const headSha = "a".repeat(40);
+  const submittedAt = "2026-08-20T00:01:00.123+09:00";
+  const dismissalEpoch = "2026-08-19T23:02:00.456+09:00";
+  const merged = { repositoryId: "repo", pullRequestNumber: 7, headSha, submittedAt };
+  const completed = { ...merged, dismissalEpoch };
+  const stopped = { jobId: "stopped-job", stopToken: "stop-S1" };
+  const dashboard = handler({
+    dismissMerged: () => "already_dismissed",
+    dismissCompleted: () => "already_dismissed",
+    dismissStopped: () => "already_dismissed",
+  });
+  const request = (path: string, body: unknown) =>
+    new Request(`http://localhost/dashboard/api/${path}`, {
+      method: "POST",
+      headers: { authorization: auth, "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  for (const [path, body, expected] of [
+    ["dismiss", merged, { status: "dismissed", ...merged }],
+    ["dismiss-completed", completed, { status: "dismissed", repositoryId: "repo", pullRequestNumber: 7, headSha }],
+    ["dismiss-stopped", stopped, { status: "dismissed", ...stopped }],
+  ] as const) {
+    const response = await dashboard(request(path, body));
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual(expected);
+  }
 });
 
 test("dashboard stopped-card dismissal forwards a delayed observed token instead of the latest stop identity", async () => {
