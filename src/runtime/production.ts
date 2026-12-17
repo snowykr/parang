@@ -1368,7 +1368,11 @@ async function createProductionRoleRuntime(
     repository: RepositoryConfig,
     scope: "all" | "terminal_candidates" = "all",
     beginRead?: (pullRequestNumber: number) => void,
-    deferCoverage?: (coverage: CompletedReviewObservation) => void,
+    bufferEvidence?: (
+      number: number,
+      submittedAt: string | undefined,
+      coverage: CompletedReviewObservation | undefined,
+    ) => void,
   ): Promise<readonly CompletedReviewObservation[]> => {
     const management = options.repositories.getRepository(repository.id);
     const managementCurrent = () => {
@@ -1513,16 +1517,9 @@ async function createProductionRoleRuntime(
           selfReview || !current.requestedReviewers.some((login) => login.toLowerCase() === viewerLogin);
         // A later review on H2 must not erase verified COMMENT coverage when
         // the current head returns to H1, even without any prior local history.
-        if (commentReviewAllowed) {
-          const coverage = headCommentCompletion(repository, pullRequestNumber, headSha, reviews);
-          if (coverage) {
-            if (deferCoverage) deferCoverage(coverage);
-            else
-              writeWhileManagementCurrent(repository.id, managementCurrent, () =>
-                options.repositories.recordCompletedReviewSnapshot(coverage),
-              );
-          }
-        }
+        const coverage = commentReviewAllowed
+          ? headCommentCompletion(repository, pullRequestNumber, headSha, reviews)
+          : undefined;
         const latestRequest = requests
           .filter((request) => request.login.toLowerCase() === viewerLogin)
           .sort((left, right) => Date.parse(right.requestedAt) - Date.parse(left.requestedAt))[0];
@@ -1534,6 +1531,13 @@ async function createProductionRoleRuntime(
                 (commentReviewAllowed && isCommentReviewCompletion(review))),
           ),
         );
+        // Even a stale outcome can positively identify which submission the
+        // authenticated read already saw, without publishing it as a verdict.
+        if (bufferEvidence) bufferEvidence(pullRequestNumber, latestReview?.submittedAt, coverage);
+        else if (coverage)
+          writeWhileManagementCurrent(repository.id, managementCurrent, () =>
+            options.repositories.recordCompletedReviewSnapshot(coverage),
+          );
         if (latestReview?.state.toUpperCase() === "DISMISSED") {
           return {
             repositoryId: repository.id,

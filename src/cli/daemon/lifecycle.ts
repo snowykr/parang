@@ -210,7 +210,11 @@ export interface ControlPlaneRuntime {
     repository: RepositoryConfig,
     scope?: "all" | "terminal_candidates",
     beginRead?: (pullRequestNumber: number) => void,
-    deferCoverage?: (coverage: CompletedReviewObservation) => void,
+    bufferEvidence?: (
+      number: number,
+      submittedAt: string | undefined,
+      coverage: CompletedReviewObservation | undefined,
+    ) => void,
   ) => Promise<readonly CompletedReviewObservation[]>;
   /** Bounded read-only recovery of durably fenced publication attempts. */
   readonly reconcilePublications?: () => Promise<void>;
@@ -1278,12 +1282,15 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
         try {
           const repository = policyRepository(stored);
           const readFences = new Map<number, ReturnType<Repositories["completedReviewHighWater"]>>();
-          const coverage = new Map<number, CompletedReviewObservation>();
+          const evidence = new Map<
+            number,
+            { submittedAt: string | undefined; coverage: CompletedReviewObservation | undefined }
+          >();
           const discovered = await runtime.discoverCompletedReviews(
             repository,
             scope,
             (number) => readFences.set(number, repositories.completedReviewHighWater()),
-            (comment) => coverage.set(comment.pullRequestNumber, comment),
+            (number, submittedAt, coverage) => evidence.set(number, { submittedAt, coverage }),
           );
           if (stopped) break;
           const current = repositories.getRepository(stored.id);
@@ -1314,7 +1321,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
               !repositories.recordDiscoveredCompletedReview(
                 observation,
                 readFences.get(observation.pullRequestNumber),
-                coverage.get(observation.pullRequestNumber),
+                evidence.get(observation.pullRequestNumber),
               )
             )
               continue;
