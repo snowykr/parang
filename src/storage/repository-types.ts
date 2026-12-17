@@ -1041,6 +1041,8 @@ export interface DashboardCardBase {
   readonly cancellable: boolean;
   readonly cancellation?: DashboardCancellationTarget;
   readonly retryable?: boolean;
+  /** Latest attempt for scoping Retry feedback, not retry authority. Zero before the first claim. */
+  readonly retryAttempt?: number;
   /**
    * Retry is refused only because a review POST of the head is unresolved: the card offers Retry behind a
    * confirmation that the operator checked the pull request on GitHub and no review of this head was posted.

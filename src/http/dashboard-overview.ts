@@ -307,7 +307,7 @@ function overviewCardBadge(item) {
 function boardRetryAction(item) {
   if (!item.jobId || (item.retryable !== true && item.unresolvedPost !== true)) return null;
   const body = item.unresolvedPost === true ? { jobId: item.jobId, unresolvedPost: true, headSha: item.headSha } : { jobId: item.jobId };
-  const generation = [item.kind, item.tag ?? null, item.stopToken ?? null];
+  const generation = [item.kind, item.tag, item.stopToken, item.retryAttempt, item.evidenceEpoch];
   return { key: JSON.stringify(['retry', item.jobId, item.headSha, generation]), request: { path: '/dashboard/api/retry', body } };
 }
 function boardStopAction(item) {

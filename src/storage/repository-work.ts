@@ -5928,7 +5928,10 @@ export class RepositoryWork extends RepositoryLifecycle {
     const actionFields = (
       job: DashboardCardJobRow,
       allowCancellation = true,
-    ): Pick<DashboardCard, "jobId" | "priority" | "cancellable" | "cancellation" | "retryable" | "unresolvedPost"> => {
+    ): Pick<
+      DashboardCard,
+      "jobId" | "priority" | "cancellable" | "cancellation" | "retryable" | "retryAttempt" | "unresolvedPost"
+    > => {
       let cancellation: DashboardCancellationTarget | undefined;
       if (allowCancellation && job.publication_fenced === 0) {
         if (
@@ -5954,8 +5957,8 @@ export class RepositoryWork extends RepositoryLifecycle {
         priority: job.priority,
         cancellable: cancellation !== undefined,
         ...(cancellation === undefined ? {} : { cancellation }),
-        ...(retry === "retryable" ? { retryable: true } : {}),
-        ...(retry === "blocked_publication_unresolved" ? { unresolvedPost: true } : {}),
+        ...(retry === "retryable" ? { retryable: true, retryAttempt: job.max_attempt } : {}),
+        ...(retry === "blocked_publication_unresolved" ? { unresolvedPost: true, retryAttempt: job.max_attempt } : {}),
       };
     };
     const runningCard = (job: DashboardCardJobRow, requestedAt?: string): DashboardCard => ({
