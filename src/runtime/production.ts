@@ -4500,6 +4500,23 @@ async function createProductionRoleRuntime(
     refreshCiBatch,
     refreshWaitingMergeability,
     discoverCompletedReviews,
+    async confirmPullRequestClosure(repository, pullRequestNumber, headSha) {
+      const managementCurrent = captureManagement(repository.id);
+      if (!managementCurrent()) return false;
+      const current = await dashboardHeadRead(
+        repository.id,
+        pullRequestNumber,
+        () => gateway.getPullRequest({ owner: repository.owner, repo: repository.name, number: pullRequestNumber }),
+        (result) => result.headRefOid,
+        undefined,
+        managementCurrent,
+      );
+      return (
+        managementCurrent() &&
+        current.state.toUpperCase() === "CLOSED" &&
+        current.headRefOid.toLowerCase() === headSha.toLowerCase()
+      );
+    },
     async resolvePullRequest(repository, pullRequestNumber) {
       const managementCurrent = captureManagement(repository.id);
       if (!managementCurrent()) throw new RepositoryPausedError(repository.id);
