@@ -566,7 +566,11 @@ test("startup verifies every new authored admission beyond the bounded completed
 
 // #329 production fixture: one same-head PR read by the real production runtime
 // and persisted by enabled daemon sweeps through the fenced completion flush.
-async function sameHeadSweepFixture(database: ParangDatabase, useWebhook = false) {
+async function sameHeadSweepFixture(
+  database: ParangDatabase,
+  useWebhook = false,
+  seam: (gateway: GhGateway) => GhGateway = (gateway) => gateway,
+) {
   const repositories = new Repositories(database);
   repositories.upsertRepository({
     ...repository,
@@ -582,7 +586,7 @@ async function sameHeadSweepFixture(database: ParangDatabase, useWebhook = false
     repositories,
     environment: { PARANG_GITHUB_USER_TOKEN: "token" },
     seams: {
-      gateway: gatewayFor(new Map([[number, pr]]), reviews, new Map(), new Map([[number, undefined]])),
+      gateway: seam(gatewayFor(new Map([[number, pr]]), reviews, new Map(), new Map([[number, undefined]]))),
       runReviewSession: async () => {
         throw new Error("discovery test must not launch review sessions");
       },
@@ -786,6 +790,66 @@ test.each([
     expect(hide(approvedAt)).toBe("conflict");
     expect(receipts()).toEqual(saved);
     expect(diagnostics).toEqual([]);
+  } finally {
+    database.close();
+  }
+});
+
+test("#329 a peer candidate's transient 503 cannot discard an already verified COMMENT or report a healthy sweep", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    // PR B is listed by reviewed-by:@me beside A; its read fails only after A's
+    // authenticated exact-head COMMENT read has completed.
+    const peer = 31;
+    let releasePeer!: () => void;
+    const commentRead = new Promise<void>((resolve) => {
+      releasePeer = resolve;
+    });
+    let peerReads = 0;
+    const { repositories, number, pr, reviews, diagnostics, sweep, card, latest } = await sameHeadSweepFixture(
+      database,
+      false,
+      (gateway) => ({
+        ...gateway,
+        listReviewedByMePullRequests: async (ref) => [
+          ...(await gateway.listReviewedByMePullRequests!(ref)),
+          { number: peer, headSha: head("e"), baseSha: head("b"), authorLogin: "author", requestedReviewers: [] },
+        ],
+        getPullRequest: async (ref) => {
+          if (ref.number !== peer) return gateway.getPullRequest(ref);
+          peerReads += 1;
+          await commentRead;
+          throw new Error("HTTP 503: Service Unavailable (https://api.github.com/graphql)");
+        },
+        getPullRequestReviewRequests: async (ref) => {
+          const requests = await gateway.getPullRequestReviewRequests!(ref);
+          // A macrotask runs after A's synchronous evidence handling completes.
+          if (ref.number === number) setImmediate(releasePeer);
+          return requests;
+        },
+      }),
+    );
+    reviews.set(number, [{ ...review("COMMENTED", pr.headRefOid), body: canonicalBody(pr.headRefOid) }]);
+
+    await sweep();
+
+    expect(peerReads).toBe(1);
+    expect(latest()).toMatchObject({
+      head_sha: pr.headRefOid,
+      status: "RESOLVED",
+      review_state: "COMMENTED",
+      submitted_at: reviewAt,
+    });
+    expect(card()).toMatchObject({ kind: "COMPLETED", headSha: pr.headRefOid, submittedAt: reviewAt });
+    expect(repositories.hasEffectiveFormalReview(repository.id, number, pr.headRefOid)).toBeTrue();
+    expect(
+      database.sqlite
+        .query(
+          "SELECT last_error_kind, last_success_at FROM discovery_health WHERE repository_id = ? AND component = 'completed_reviews'",
+        )
+        .get(repository.id),
+    ).toEqual({ last_error_kind: "transient", last_success_at: null });
+    expect(diagnostics).toContainEqual(expect.objectContaining({ message: expect.stringContaining("503") }));
   } finally {
     database.close();
   }
