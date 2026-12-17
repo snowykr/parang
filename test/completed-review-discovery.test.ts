@@ -776,7 +776,10 @@ test("startup verifies every new authored admission beyond the bounded completed
   }
 });
 
-test("#329 a hidden native COMMENT replayed by a fresh sweep cannot fence a newer same-head APPROVED", async () => {
+test.each([
+  "before",
+  "during",
+] as const)("#329 a native COMMENT hidden %s a fresh sweep cannot fence a newer same-head APPROVED", async (when) => {
   const database = new ParangDatabase(":memory:");
   try {
     const repositories = new Repositories(database);
@@ -802,10 +805,19 @@ test("#329 a hidden native COMMENT replayed by a fresh sweep cannot fence a newe
     });
     const diagnostics: unknown[] = [];
     // One enabled polling sweep through the daemon's fenced persistence.
-    const sweep = async (): Promise<void> => {
+    const sweep = async (beforeFlush?: () => void): Promise<void> => {
       const stop = startDaemonLifecycle(
         repositories,
-        { ...runtime, reconciliationIntervalMs: 600_000, diagnose: ({ error }) => diagnostics.push(error) },
+        {
+          ...runtime,
+          reconciliationIntervalMs: 600_000,
+          diagnose: ({ error }) => diagnostics.push(error),
+          discoverCompletedReviews: async (...args) => {
+            const result = await runtime.discoverCompletedReviews!(...args);
+            beforeFlush?.();
+            return result;
+          },
+        },
         createProductionPassedReviewDispatcher(repositories, gjcReviewPolicyDigest()),
       );
       try {
@@ -829,14 +841,17 @@ test("#329 a hidden native COMMENT replayed by a fresh sweep cannot fence a newe
     // The account's branded native COMMENT on another author's PR is discovered and hidden.
     await sweep();
     expect(card()).toMatchObject({ kind: "COMPLETED", headSha: pr.headRefOid, submittedAt: commentedAt });
-    expect(hideComment()).toBe("dismissed");
-    const saved = receipts();
-    expect(saved).toHaveLength(1);
-    expect(card()).toBeUndefined();
-
-    // The same account approves the unchanged head before the next sweep starts; no race is involved.
+    let saved: ReturnType<typeof receipts> = [];
+    const hide = () => {
+      expect(hideComment()).toBe("dismissed");
+      saved = receipts();
+      expect(saved).toHaveLength(1);
+      expect(card()).toBeUndefined();
+    };
+    if (when === "before") hide();
+    // Approval predates the read even if the old card is hidden while the result is buffered.
     reviews.set(number, [comment, approval]);
-    await sweep();
+    await sweep(when === "during" ? hide : undefined);
     expect(latest()).toEqual({
       head_sha: pr.headRefOid,
       status: "RESOLVED",
