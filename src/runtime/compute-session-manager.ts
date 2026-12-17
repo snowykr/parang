@@ -6,6 +6,7 @@ import {
   type ComputeProbeRequest,
   type ComputeReservation,
   computeEnvironmentConfigurationIdentity,
+  SSH_DISABLED_IDLE_DIAGNOSTIC,
 } from "../storage/compute-environments.js";
 import type { RemoteWorktreeCustody } from "../storage/remote-worktree-custody.js";
 import {
@@ -46,6 +47,7 @@ import {
   DIRECT_HOST_PREPARATIONS,
   DIRECT_PREPARATION_DRAIN_MARGIN_MS,
   expiredWithoutAnalysisResult,
+  parseReviewResultRejection,
   REVIEW_AGENT_MAX_ANALYSIS_BYTES,
   REVIEW_AGENT_MAX_AUTHORIZATION_MS,
   REVIEW_AGENT_MAX_PREPARATION_MS,
@@ -56,6 +58,7 @@ import {
   type ReviewExecutionClock,
   reviewAgentResultDigest,
   reviewAttemptDescriptorDigest,
+  reviewResultRejectionReason,
 } from "./review-agent-protocol.js";
 import type { ReviewSourceFailure } from "./review-source-identity.js";
 
@@ -466,10 +469,20 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       }
       for (const [key, session] of this.sessions) {
         if (wanted.has(key)) continue;
-        if (session.channel) this.traceAttachmentDetach(session, "attachment_removed");
+        // Remove carried authority while we still own the attachment. A re-enable
+        // racing asynchronous close must wait for the next verified session.
+        if (!session.environment.enabled && session.ready)
+          this.observe(session, "offline", SSH_DISABLED_IDLE_DIAGNOSTIC);
+        const channel = session.channel;
+        if (channel) this.traceAttachmentDetach(session, "attachment_removed");
+        // A delivered ACK can outlive close while its write is still pending.
+        // Invalidate the attachment before any continuation can publish again.
+        delete session.channel;
+        session.ready = false;
+        session.journalReconciled = false;
         this.sessions.delete(key);
         session.abort.abort();
-        void session.channel?.close().catch(() => {});
+        void channel?.close().catch(() => {});
       }
       for (const [key, environment] of wanted) {
         let session = this.sessions.get(key);
@@ -531,7 +544,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         // Refresh scheduling readiness without consuming an explicit journal probe.
         if (session.ready) {
           if (session.admissionBlock) this.observe(session, "ready", undefined, null);
-          else this.options.store.recordObservation(environment.id, this.observation(session, "ready"));
+          else this.recordPlacement(session, this.observation(session, "ready"));
         }
         const capabilityProbe =
           probe !== undefined && !session.admissionQuarantined ? session.capabilityProbe : undefined;
@@ -625,8 +638,12 @@ export class ComputeSessionManager implements RemoteReviewCompute {
             capabilityProbe?.attachment === session.attachment ? capabilityProbe?.generation : undefined;
           const probeGeneration = immediateProbe ? probe?.generation : generation;
           session.attachmentProbeGeneration = probeGeneration;
+          const channel = session.channel;
           session.operation = this.reconcile(session, false, generation, probeGeneration)
             .catch(async () => {
+              // Intentional removal also rejects a pending reconciliation. Its
+              // callback no longer owns the attachment or its diagnostic.
+              if (this.stopped || this.sessions.get(key) !== session || session.channel !== channel) return;
               await this.detach(
                 session!,
                 "Compute journal reconciliation failed",
@@ -742,7 +759,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         if (policyMismatch) session.admissionIncompatibility = { kind: "policy" };
         else session.admissionIncompatibility ??= { kind: "preset", admittedPreset: input.preset };
         // Withdraw placement on this exact session, without changing supervision or consuming a probe.
-        this.options.store.recordObservation(session.environment.id, this.observation(session, "ready"));
+        this.recordPlacement(session, this.observation(session, "ready"));
       }
       throw failure("assignment_incompatible", "Executor is incompatible with the admitted review configuration");
     }
@@ -974,6 +991,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
   ): boolean {
     const reconciling = status === "reconciling";
     if (this.stopped && status !== "offline") return false;
+    this.adoptCurrentRevision(session);
     // Stopping interrupts the attachment. The worker did not fail; the next coordinator answers the probe.
     if (this.stopped) probeGeneration = null;
     if (probeGeneration != null && this.pendingProbe(session)?.generation !== probeGeneration) return false;
@@ -1021,9 +1039,30 @@ export class ComputeSessionManager implements RemoteReviewCompute {
         { connection: session.environment.connection, pinnedHostKey: session.environment.pinnedHostKey },
         recorded,
       );
-    } else recordedSuccessfully = this.options.store.recordObservation(session.environment.id, recorded);
+    } else recordedSuccessfully = this.recordPlacement(session, recorded);
     if (recordedSuccessfully && revalidated) delete session.admissionBlock;
     return recordedSuccessfully;
+  }
+  /** Even an attached channel's Ready refresh can become Blocked on a preset
+   * or policy mismatch. Only losses may follow the same owner across a save. */
+  private recordPlacement(session: Session, observation: ComputeEnvironmentObservation): boolean {
+    if (observation.status !== "ready" && this.sessions.get(session.key) === session)
+      return this.options.store.withdrawObservation(session.environment.id, session.environment, observation);
+    return this.options.store.recordObservation(session.environment.id, observation);
+  }
+  /** A scheduling-only edit carries this attachment's evidence to a newer revision
+   * before the next poll. Report against that revision so a failure or shutdown
+   * withdraws the carried readiness instead of being refused as stale. */
+  private adoptCurrentRevision(session: Session): void {
+    if (this.sessions.get(session.key) !== session) return;
+    const current = this.options.store.get(session.environment.id);
+    if (
+      current !== null &&
+      current.kind === "ssh" &&
+      current.revision !== session.environment.revision &&
+      this.key(current.id, current) === session.key
+    )
+      session.environment = current;
   }
   /** False while the resolved target is still unrecorded, so contact must not be recorded for it yet. */
   private bindPeerTarget(id: string, key: string, revision: number): boolean {
@@ -1216,7 +1255,7 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       else this.receive(session, message, matchedWaiter, () => this.notePeerContact(session, target, receivedAt));
     });
     void channel.closed.then((error) => {
-      if (!this.stopped && session.channel === channel)
+      if (!this.stopped && this.sessions.get(session.key) === session && session.channel === channel)
         void this.detach(
           session,
           "Compute transport disconnected",
@@ -1763,6 +1802,16 @@ export class ComputeSessionManager implements RemoteReviewCompute {
           probeGeneration ?? capabilityProbeGeneration,
         );
     if (!published) {
+      // A superseded probe cannot complete its successor, but a newly
+      // unresolved journal still disqualifies this attachment for placement.
+      if (!ready && session.ready && this.sessions.get(session.key) === session) {
+        this.options.store.withdrawObservation(
+          session.environment.id,
+          session.environment,
+          this.observation(session, "reconciling", "Waiting for unresolved executions to drain"),
+          "owned-ready",
+        );
+      }
       if (previousQuarantine) session.admissionQuarantined = previousQuarantine;
       else delete session.admissionQuarantined;
       if (previousIncompatibility) session.admissionIncompatibility = previousIncompatibility;
@@ -2279,9 +2328,14 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       }
     } else if (result.category === "pr_checkout_rejected")
       outcome = { kind: result.category, reason: "Remote pull request checkout was rejected" };
-    else if (result.category === "analysis_process_failed")
-      outcome = { kind: result.category, reason: "Remote analysis process failed" };
-    else if (result.category === "environment_fault")
+    else if (result.category === "analysis_process_failed") {
+      // The shared parser already refused malformed or miscategorized tokens, and the
+      // canonical result digest binds the token to this exact attempt's receipt.
+      const resultRejection = parseReviewResultRejection(result.diagnostic);
+      outcome = resultRejection
+        ? { kind: result.category, reason: reviewResultRejectionReason(resultRejection), resultRejection }
+        : { kind: result.category, reason: "Remote analysis process failed" };
+    } else if (result.category === "environment_fault")
       outcome = { kind: result.category, reason: "Remote executor reported an environment fault" };
     else return;
     if (
@@ -2912,6 +2966,16 @@ export class ComputeSessionManager implements RemoteReviewCompute {
       session.blocked = previousBlocked;
       if (previousBlock) session.admissionBlock = previousBlock;
       else delete session.admissionBlock;
+      // The losing probe cannot publish a result, but its channel is gone. Revoke
+      // only this attachment's Ready row without touching the successor request.
+      if (channel && session.hello && this.sessions.get(session.key) === session) {
+        this.options.store.withdrawObservation(
+          session.environment.id,
+          session.environment,
+          this.observation(session, "offline", "Compute transport disconnected"),
+          "owned-ready",
+        );
+      }
     }
     for (const reservation of this.reservations(session)) {
       this.unresolve(reservation);

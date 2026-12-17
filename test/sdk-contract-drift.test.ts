@@ -7,6 +7,7 @@ import {
   ProviderAuthSchema,
   ProviderDiscoverySchema,
 } from "@gajae-code/coding-agent/config/models-config-schema";
+import { COMPUTE_SDK_VERSION } from "../src/runtime/compute-agent-channel.js";
 import { CREDENTIAL_RANKING_MODES } from "../src/runtime/credential-ranking-mode.js";
 import { REVIEW_MODELS_VIEW_FIELDS, REVIEW_SETTINGS_VIEW_FIELDS } from "../src/runtime/gjc-review-provider-view.js";
 
@@ -19,6 +20,17 @@ import { REVIEW_MODELS_VIEW_FIELDS, REVIEW_SETTINGS_VIEW_FIELDS } from "../src/r
  * rejecting a valid review (the round-7 ranking-mode defect) or silently
  * dropping a field from the mounted view.
  */
+
+test("the advertised worker SDK matches the four exact installed package pins", async () => {
+  const manifest = await Bun.file(join(import.meta.dir, "../package.json")).json();
+  for (const name of ["agent-core", "ai", "coding-agent", "utils"]) {
+    const pkg = `@gajae-code/${name}`;
+    const installed = await Bun.file(join(import.meta.dir, "../node_modules", pkg, "package.json")).json();
+    expect(manifest.dependencies[pkg]).toBe("0.23.0");
+    expect(installed.version).toBe(manifest.dependencies[pkg]);
+    expect(COMPUTE_SDK_VERSION).toBe(installed.version);
+  }
+});
 
 const AI_ROOT = dirname(Bun.resolveSync("@gajae-code/ai/package.json", import.meta.dir));
 const CODING_AGENT_ROOT = dirname(Bun.resolveSync("@gajae-code/coding-agent/package.json", import.meta.dir));

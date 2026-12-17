@@ -42,7 +42,7 @@ warning and ignores them; the dashboard's repository list (or
 `parang repo list --json`) shows what the database holds.
 ### Stop and requeue work on a disabled worker
 
-Drain admitted reviews before upgrading. Update SSH residents together with the controller and worker. A resident must advertise `operator-requeue-v1` even if its runtime and SDK versions match. Without it, the worker blocks the connection before reconciliation or new placement. Preserve the original resident's private state and verify a successful handshake and journal reconciliation before restoring capacity.
+SDK and version upgrades of residents are covered in [Upgrading from 0.5.6 to 0.5.7](#upgrading-from-056-to-057). A resident must advertise `operator-requeue-v1` even if its runtime and SDK versions match. Without it, the worker blocks the connection before reconciliation or new placement. Preserve the original resident's private state and verify a successful handshake and journal reconciliation before restoring capacity.
 
 Use HTTPS or localhost for Web Locks. Do not use this action to recover a crashed or disconnected worker. Reconnect the original worker and reconcile its journal first. While termination is being checked, no other review of that PR can start, even on a new commit. Lost termination evidence can block the PR indefinitely.
 
@@ -411,7 +411,7 @@ data and completes, or that ends failed with that submission intact: its last yi
 is a successful one with data that the SDK's placeholder check (mirrored by
 `placeholderYield`) does not flag, with no setup or retry failure. The SDK still
 stores that data as the critic's output, so the axis counts as completed, and the
-diagnostics count it as `submitted_then_failed`. In SDK 0.22.2 a successful yield
+diagnostics count it as `submitted_then_failed`. In SDK 0.23.0 a successful yield
 ends the critic, so a provider failure on a later request cannot happen; the cases
 left in the SDK source are a parent abort that lands after the yield and a task output `schema` the
 coordinator set that the data misses (the yield tool accepts it on the second
@@ -519,6 +519,54 @@ The control-plane `/metrics` endpoint covers observation/ingress. Worker executi
 metrics are separate at `http://127.0.0.1:8788/metrics`; change the port with
 `PARANG_WORKER_METRICS_PORT`. Scrape both processes to retain execution counters.
 The worker metrics listener does not serve the dashboard or accept webhook traffic.
+
+Dashboard head evidence uses non-blocking writes. A concurrent SQLite writer can
+prevent recording a newly observed PR head; a later successful read refreshes
+it. A missing confirmation may temporarily hide a status badge. Reads requiring
+an admitted capture defer instead of certifying an untracked response. The
+controller and review worker each report `parang_dashboard_head_contention_total`
+by caller and write phase, including repeat collisions. Completed discovery
+immediately retries a busy confirmation once with the original generation and
+management revision, without waiting or repeating the GitHub read. A successful
+retry increments `parang_dashboard_head_recovered_total`. Reads still missing
+persistence after contention count once in `parang_dashboard_head_skipped_total`
+instead of warning on every collision. Compare rates on both
+endpoints. The caller is the reader that encountered the lock, **not** proof
+of which transaction held it. A conflict on the controller database is not
+caused by a writer to a resident's separate journal.
+
+### Measuring source preparation offline
+
+Use an isolated Linux checkout with frozen dependencies, a fresh scratch path on the filesystem being measured, and no production service or data. This replay uses synthetic Git repositories, not GitHub or a model. The three roles run independently. A Local attempt includes its controller checkout. Controller evidence prepares a graph for a remote attempt; SSH resident prepares and materializes it. They are not three comparable implementations of one operation.
+
+```sh
+bun scripts/benchmark-source.ts --root "$PWD/ext4-workload" --patterns skew \
+  --jobs 12 --repeats 2 --sets development,holdout_unseen --lanes 1,4,10,20 \
+  --capacity-schedule 10,2,0,10 --out report.json
+```
+
+`--root` names a scratch parent on the filesystem being measured; it is created if missing but never cleared. Use a private directory or a sticky temporary directory such as `/tmp`. The resolved parent and its ancestors must belong to the current user or root; group- or world-writable directories must be sticky. The `hot_one_hit` pattern reserves room for up to 512 repositories: pass at most `--jobs 511`, or `--jobs 255` when including `holdout_window`. Each run creates and uses only a new `parang-bench-XXXXXX` child and removes that child afterwards unless `--keep` is given. Use `--help` for the full profile, seed, size and arrival controls. Keep the same fixture refs, capacity plan, platform and sampling settings on each side of an optimization comparison. Compare like temperatures; a warm replay is not a candidate optimization. Retain `repeatComparisons`, `byRepositoryClass`, the per-command and bypass counts, and the `acceptance` block. Reject any verification error or contamination. Hold out `holdout_window`, unseen identities and a separate machine; do not tune to the acceptance runs. A 12-job window cannot demonstrate saturation at 20 lanes.
+
+**Baseline, 2026-12-17.** Measured on the benchmark branch at `cc741ee7` with its frozen GJC 0.22.2 dependencies, not the integrated 0.23.0 release build. Linux x86-64 WSL2 (kernel 6.18.58.1), ext4, AMD Ryzen 7 5700X3D with 16 logical CPUs, Bun 1.4.2, Git 2.53.0. Reflink was unavailable and no storage optimization was enabled. The command above ran with `--root` set to an existing parent that already held a marker file; the marker was still present afterwards. It completed 60 runs and 1,440 synthetic jobs. Its `acceptance` total was 0: no failed jobs, verification failures, contaminated held attempts, held-check errors, unchecked held rows, or held-row cleanup failures. Byte attribution used the runtime source: 2,271 Git fetch commands, with no unattributed fetches or unmatched observations. Only ext4 results from this run are reported here. They are not comparable to a tmpfs or any other filesystem run.
+
+Below: ext4, four lanes, development window. Each row is a 12-job phase of a paired cold/warm run. The report numbers repeats 0 and 1; they are shown as 1 and 2. Times are ms. Admission is elapsed time from arrival to lane admission. For Local and controller evidence, that is the lane wait. For SSH, it also includes permit wait and source preparation. Admission ends at lane admission, not at review start. Preparation excludes checkout materialization but includes the runtime's two object-store scans per observed fetch (4,542 scans in the whole run), which cannot be subtracted. Benchmark-only verification and footprint scans are excluded from preparation but included in throughput. Class wait is the sum of permit wait, lane wait and cache lock wait. Writes are process `write_bytes` in KiB. Growth is the sum of each job's receiving object-store growth in KiB. It is **not** network transfer or wire bytes. Peaks are sampled allocated KiB / inodes / process RSS MiB. Fetch is the Git command count. The four Local rows recorded zero direct-fetch fallbacks. That counter does not apply to the other roles.
+
+| Role / repeat | Cache | Admission p50/p95 | Preparation p50/p95 | Wait p95 small/medium | Writes | Growth | Peaks | Fetch | Jobs/s |
+|---|---|---:|---:|---:|---:|---:|---|---:|---:|
+| Local 1 | cold | 537/1130 | 477/697 | 1382/538 | 64 | 760 | 7352/1631/78 | 24 | 5.74 |
+| Local 1 | warm | 447/1071 | 376/630 | 1148/447 | 48 | 0 | 7348/1637/79 | 24 | 6.44 |
+| Local 2 | cold | 541/1125 | 475/697 | 1376/541 | 64 | 760 | 6388/1396/76 | 24 | 5.75 |
+| Local 2 | warm | 449/1069 | 375/628 | 1144/449 | 48 | 0 | 7300/1611/77 | 24 | 6.47 |
+| Evidence 1 | cold | 993/2648 | 563/689 | 3521/1389 | 128 | 760 | 2040/320/83 | 24 | 2.79 |
+| Evidence 1 | warm | 896/2480 | 564/769 | 3254/1293 | 96 | 0 | 2036/319/84 | 24 | 2.97 |
+| Evidence 2 | cold | 996/2648 | 563/686 | 3523/1392 | 128 | 760 | 2040/320/84 | 24 | 2.78 |
+| Evidence 2 | warm | 896/2484 | 564/768 | 3254/1291 | 96 | 0 | 2036/319/83 | 24 | 2.97 |
+| SSH 1 | cold | 1134/3672 | 721/1459 | 2439/0 | 2452 | 989 | 4636/1062/98 | 15 | 2.80 |
+| SSH 1 | warm | 2109/4158 | 1122/1871 | 3336/1208 | 5528 | 551 | 10160/2312/102 | 2 | 2.52 |
+| SSH 2 | cold | 1142/3536 | 735/1500 | 2286/0 | 2252 | 989 | 4936/1135/100 | 15 | 2.88 |
+| SSH 2 | warm | 1782/4315 | 1179/1782 | 3496/884 | 6004 | 560 | 7356/1742/101 | 3 | 2.43 |
+
+In both repeats, warm SSH ran fewer fetch commands than cold SSH but had worse admission, preparation p95 and throughput. Fewer fetch commands and smaller growth against a local fixture do not show any network saving. These observations include sampling overhead, concurrent Git activity and cache maintenance. They do not isolate a cause or establish a production speedup. Process I/O is not total device traffic. Use `--block-device` only for a dedicated measured device; no device was attributed here. Fetch timing includes negotiation and payload together. The fixture is local, so real network, model session startup and supervisor/ledger cleanup cost are unknown. The report separates hard links from logical copies, includes deferred cleanup and eviction, and lists its measurement limitations in `unknowns`; read them with the numbers. Collect actual session and reclaim observations separately before extrapolating to a live deployment.
 
 ### User-service installation
 
@@ -1344,6 +1392,9 @@ Without `--yes` it asks for confirmation, which needs a terminal (otherwise:
 
 ### Moving remote workers to 0.5.5
 
+> **Historical 0.5.4 → 0.5.5 procedure only.** For the current release use
+> [Upgrading from 0.5.6 to 0.5.7](#upgrading-from-056-to-057).
+
 From 0.5.5 a worker fetches the review source from GitHub itself, and the
 controller no longer sends it over SSH. Workers from before 0.5.5 cannot take
 reviews from a 0.5.5 controller, nor the reverse, and there is no fallback to
@@ -1381,7 +1432,9 @@ the old transfer. Switch both sides together:
    `--workspace-root` and `--cache-root` if they are set. Without
    them it checks a different, default directory. The output must show
    `"runtimeVersion":"0.5.5"`. If it fails just when the controller starts the
-   resident, run it again. The probe also checks the GitHub login for the
+   resident, run it again. A probe that finds no running resident prints the
+   probing CLI's own handshake and proves only the installed version (see
+   [Checking a resident after an upgrade](#checking-a-resident-after-an-upgrade)). The probe also checks the GitHub login for the
    configured host; repository access is checked by the first fetch.
 7. Update the controller and go on only when it runs 0.5.5. An environment test
    that the old version answers is used up without success.
@@ -1417,6 +1470,96 @@ to 0.5.4 (see [Recovery and rollback](#recovery-and-rollback)).
    0.5.4 does not show the result of a test, so a disabled environment only shows
    offline afterwards.
 
+### Upgrading from 0.5.6 to 0.5.7
+
+Start only after the `v0.5.7` GitHub release is published; never deploy a
+candidate branch or an unpublished tag. 0.5.7 bundles GJC SDK 0.23.0 (0.5.6:
+0.22.2) and migrates the database from schema 120 to 121
+([In progress phase display upgrade](#in-progress-phase-display-upgrade-schema-121)).
+The bundled SDK does not use or update a separately installed GJC CLI. The
+controller accepts a resident only when its handshake reports exactly the
+controller's runtime version and SDK version, the same environment ID and review
+policy, and every required capability, including `operator-requeue-v1`. Any
+difference in either direction, older or newer, leaves that resident unable to
+take reviews; there is no mixed 0.5.6/0.5.7 operation. `parang update` moves
+only the controller's user units, never an SSH resident, so switch the residents
+by hand together with the controller:
+
+1. Before switching, remove `google-gemini-cli` from every configured model API
+   in the controller's and each worker's provider directory: SDK 0.23.0 rejects
+   it. On each SSH worker, as the resident account, check that
+   `gh api --hostname <host> repos/<owner>/<name>` still works.
+2. Drain. Record `parang env show <id>` for every environment (enabled state and
+   lanes), set every environment to **0** lanes with
+   `parang env update <id> <revision> --lanes 0` (Local alone is insufficient),
+   and wait on 0.5.6 until no review is running, reserved or unresolved.
+3. Install 0.5.7 on each SSH worker next to 0.5.6 (for example
+   `bun run install:local --prefix <new prefix>` from a checkout of the `v0.5.7`
+   tag). Move away the file the SSH connection runs (its `entrypoint`, or every
+   `parang` on the account's noninteractive PATH, inside the selected WSL
+   distribution in WSL mode); otherwise the controller restarts the old resident
+   about a second after it ends. End the `review-agent serve` process with
+   `SIGTERM`, wait until it is gone, and copy its whole runtime root and a
+   separate workspace root. Keep these copies for rollback. Then put 0.5.7 at
+   the same path so the connection settings and approved host key stay valid.
+4. First verification, on each worker. As the resident account, run
+   `parang review-agent probe` from that path with the SSH connection's
+   environment (including `PARANG_REVIEW_ENVIRONMENT_ID` and
+   `PARANG_CONFIG_PATH`) and its `--runtime-root`, `--workspace-root` and
+   `--cache-root`. The output must show `"runtimeVersion":"0.5.7"` and
+   `"sdkVersion":"0.23.0"`. This proves the installed CLI; it proves a resident
+   only while a `review-agent serve` process of that account is running (see
+   [Checking a resident after an upgrade](#checking-a-resident-after-an-upgrade)).
+5. Update the controller and continue only when it runs 0.5.7.
+   - User units: `parang update --to v0.5.7 --yes` (not `--now`) only schedules
+     the update; wait until `parang update --status` reports `completed` and
+     `parang update --check` shows 0.5.7.
+   - System units: follow
+     [Manual shared-database upgrades](#manual-shared-database-upgrades): stop the
+     worker, then the control plane; back up the database with its `-wal`/`-shm`
+     files, GJC state, configuration and environment; put both roles on the
+     same 0.5.7 build; start only the control plane, confirm the schema 121
+     migration and stable startup, then start the worker.
+6. Second verification, through the controller. Once the controller has
+   started the 0.5.7 resident, repeat the probe of step 4: with a resident
+   running it must succeed against it. For enabled Local, wait until
+   `parang env show local` reports `ready` after worker startup. Local is
+   checked automatically; `env test` only accepts SSH environments.
+   For each SSH environment, read the current revision with `parang env show <id>`,
+   run `parang env test <id> <revision>` and wait for that probe generation to
+   succeed in `env show`. An enabled environment must also be `ready`; a disabled
+   one goes offline again after the test.
+   Restore the recorded enabled state and lanes with fresh revisions and follow
+   one review on Local and on each enabled SSH worker to its published result.
+
+Rollback keeps the controller, worker and every resident on one build and SDK:
+
+1. Set every environment to **0** lanes and drain as in step 2. On user units,
+   check `parang update --status` first; cancel an update that has not ended, or
+   wait for its end.
+2. On each SSH worker, move the entrypoint away, end the 0.5.7 resident, move
+   its current roots away and restore the 0.5.6 copies and the old entrypoint.
+   Do not run 0.5.6 against roots that 0.5.7 used.
+3. Storage. User units: only if `parang update --check` shows 0.5.7, run
+   `parang update --rollback` and wait for its end in `parang update --status`.
+   It restores the matched 0.5.6 runtime and database backup taken by that
+   update, replaces the jobs and settings recorded since, and cancels reviews of
+   heads published since. System units: there is no supported rollback once the
+   control plane has migrated to schema 121. 0.5.6 refuses that database, and a
+   pre-upgrade database copy must not be restored as a fallback; recover forward
+   with a compatible build, or restore only through a separate offline recovery
+   plan with both roles stopped. Before migration (startup failed before schema
+   121), keep the worker stopped and redeploy 0.5.6 for both roles. Never delete
+   migration rows, admission rows or receipts to force an older build.
+4. Probe each SSH worker (step 4, expecting 0.5.6 and SDK 0.22.2), check
+   Local readiness and SSH tests as in step 6, then restore the recorded lanes.
+
+### Checking a resident after an upgrade
+
+Run `parang review-agent probe` as the worker account from the new entrypoint with the configured roots. When no resident is listening, the probe does not start one and does not fail for that reason: it prints the probing CLI's own handshake, which proves only the installed version and SDK. Confirm that a `review-agent serve` process of that account is running before treating a successful probe as resident evidence. A running resident must match the probing CLI's version and full build revision. When neither build records a revision, the probe skips only that comparison. The runtime and SDK versions, configured environment ID, review policy and required capabilities must still match. If just one revision is known, the probe cannot verify the build and fails. It never replaces a resident. Drain the worker and follow the switch procedure before stopping an old resident.
+
+For local provisioning failures, read the probe's second stderr line for the failing check, path and system error code when available. A missing GJC directory requires provisioning the worker's provider directory, not changing a socket or deleting a journal. Check root ownership, socket permissions and the configured root manifest separately.
+
 ### Diagnosing a remote attempt without a result
 
 Correlate the run ID with the reservation's claim token and the resident journal's attempt ID. Compare descriptor, environment and agent identity before interpreting timestamps; a later attempt on the same PR is not the same execution. Read the first attempt-scoped failure in the worker journal, not just the last environment observation. Check these facts separately:
@@ -1426,6 +1569,7 @@ Correlate the run ID with the reservation's claim token and the resident journal
 - A descriptor records what was offered. A supervisor heartbeat can come from Git source preparation. Neither records a review start.
 - `not_started` proves no supervised child launched; `supervisor_drained` proves physical termination. Neither receipt by itself says whether the resident recorded a result or whether logical start admission occurred. Reconciliation checks the resident's terminal record and result digest separately. An absent row (`unknown`) is not a no-result receipt.
 - An `environment_fault` blocks new placement on that worker session. It does not cancel healthy siblings. An ordinary reconnect can resume supervision without restoring placement. Once outstanding supervision and delivery are finished, request a fresh operator probe; admission requires a compatible agent and successful journal reconciliation.
+- `Review result rejected: commit binding (baseSha)` or `(headSha)` means the analysis returned but failed validation against that attempt's commits. `resultRejection` in the controller's attempt detail and log records the rule and, for commit binding, the field. `invalid_result` identifies other validation failures. Neither diagnosis permits publishing the result or rewriting its commits. A generic `Remote analysis process failed` without this metadata does not establish a specific cause, especially on older attempts. A later successful retry does not change that evidence.
 - A matching accepted or negative result has its own receipt. Drain alone is not permission to acknowledge a result, publish, retry, or delete a checkout. Inspect custody separately.
 
 For an exact run with `controller_preparation_timeout`, look for its late-drain diagnosis on a read-only controller database connection. Bind `:attempt_id` to the original run ID (the old reservation's claim token), not the job ID or current claim:
@@ -2350,6 +2494,46 @@ on an unproven upgraded schema or remove migration/display rows to force it.
 No new deployment command, operator setting, capacity assumption, SDK deadline or
 cleanup procedure is introduced here. This guidance is not a release, deployment
 or full-verification claim.
+
+## In progress phase display upgrade (schema 121)
+
+Upgrading from 0.5.6 advances schema 120 to 121. Migration 121 adds
+`local_execution_admissions_v1`, one immutable row per Local attempt
+(`claim_token`, `job_id`, `attempt`, `admitted_at`) recorded when that exact live
+attempt hands its sandboxed checkout to the GJC runner. It is display evidence for
+the Overview **Preparing**, **In progress** and **Finalizing** badges (see
+"In progress phases" in `docs/dashboard.md`), not execution, custody, result or
+publication authority. The migration never invents an admission: it records each
+Local attempt already running at that moment in
+`local_execution_admission_unknown_v1` (`claim_token`, `job_id`, `attempt`), an
+immutable migration-only table that marks its admission as unknown. SSH phases reuse the existing reservation `started_at` and
+`accepted_at` evidence and need no new data.
+
+Use the existing [update](#updating) or
+[manual shared-database upgrade](#manual-shared-database-upgrades) procedure: drain
+admitted reviews, stop both roles, keep a consistent backup, start the migrating
+control plane, then the matching worker. The Local admission is written by the
+worker's review runtime, so an older worker never records it. A Local attempt still
+running across the upgrade keeps the generic blue **In progress** badge, neither
+**Preparing** nor an admitted phase, until it has a result or its own review
+publication handoff; a drained upgrade avoids this. Only a review publication of
+the card's exact head and evidence epoch, bound to that card's own claim, shows
+**Finalizing**; a CI-failure notice or an action without that claim does not. If another writer blocks the Local checkpoint, the card can remain
+**Preparing** until the worker records the original handoff. The worker retries
+only that display write every 250 ms while the session is running. Exceptions
+log `unable to record local review execution admission` once per handoff. If
+storage stays unavailable, a result can supersede preparation directly. This
+never stops, retries or delays the review. Do not insert, edit or delete admission rows to change a badge.
+
+SSH residents and the bundled SDK change in the same release; follow
+[Upgrading from 0.5.6 to 0.5.7](#upgrading-from-056-to-057) for the full order.
+There is no schema downgrade and never an older binary on schema 121. On user
+units, roll back only with `parang update --rollback` to the matched runtime and
+database backup of that update. On system units there is no supported rollback
+after migration: do not restore a pre-upgrade database copy as a fallback; use a
+separate offline recovery plan with both roles stopped (see
+[Recovery and rollback](#recovery-and-rollback)). No operator setting, concurrency
+default, scheduler, SDK deadline or cleanup procedure changes.
 
 ## Appendix: upgrading a schema-82 deployment by hand
 

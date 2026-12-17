@@ -4,7 +4,7 @@ import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { sha256Hex } from "../src/contracts/canonical.js";
+import { canonicalizeJson, sha256Hex } from "../src/contracts/canonical.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import {
   nativeAnalysisDigest,
@@ -189,6 +189,10 @@ class RegistryFixture {
       };
     }
     return true;
+  }
+  withdrawObservation(id: string, _configuration: unknown, observation: ComputeEnvironmentObservation) {
+    if (observation.ready || observation.configurationRevision !== this.environment.revision) return false;
+    return this.recordObservation(id, observation);
   }
   recordAdmissionBlock(id: string, _configuration: unknown, observation: ComputeEnvironmentObservation) {
     return this.recordObservation(id, observation);
@@ -4481,7 +4485,7 @@ test("endpoint replacement rejects a late failed probe from the old session", as
     await f.manager.poll();
     await until(() => oldCalls === 2);
     remote = store.update(remote.id, remote.revision, { connection: { host: "new-worker" } });
-    expect(remote).toMatchObject({ status: "offline", onlineLanes: 0, availableLanes: 0 });
+    expect(remote).toMatchObject({ status: "reconciling", onlineLanes: 0, availableLanes: 0 });
     expect(remote.diagnostic).not.toBe(oldFailure.message);
     await f.manager.poll();
     await until(() => store.get(remote.id)?.diagnostic === newFailure.message);
@@ -5260,6 +5264,54 @@ test("same-version resident without operator cancellation cannot reconcile or re
   expect(
     f.transports[0]!.messages.some((message) => message.type === "reconcile" || message.type === "direct_start"),
   ).toBeFalse();
+});
+
+test.each([
+  "preset",
+  "policy",
+  "poll",
+] as const)("#310 scheduling saves cannot preserve Ready when %s becomes incompatible", async (mode) => {
+  const database = new ParangDatabase(":memory:");
+  const repositories = seedControllerAttempt(database, descriptorDigest, false, "agent", true);
+  const store = repositories.computeEnvironments;
+  let preset = "review-luna";
+  const { manager, transports } = fixture({
+    options: { ...controllerCallbacks(repositories), readPreset: async () => preset, livenessTimeoutMs: 30000 },
+  });
+  try {
+    await manager.poll();
+    await until(() => store.get("remote")?.status === "ready");
+    if (mode === "poll") {
+      const race = interleaveBeforeObservationWrite(store, () => {
+        store.update("remote", 2, { laneLimit: 2 });
+      });
+      race.armed = true;
+      preset = "review-sol";
+      await manager.poll();
+      expect(race.fired).toBeTrue();
+    } else {
+      expect(
+        store.reserve({ jobId: "job", claimToken: "attempt", environmentId: "remote", configurationRevision: 2 }),
+      ).toBeTrue();
+      const saved = store.update("remote", 2, { laneLimit: 2 });
+      expect(saved.status).toBe("ready");
+      const generation = store.requestProbe("remote", saved.revision, "test");
+      await expect(
+        manager.execute({
+          ...computeInput(await evidence()),
+          ...(mode === "preset" ? { preset: "review-sol" } : { policyDigest: "b".repeat(64) }),
+        }),
+      ).rejects.toMatchObject({ reason: "assignment_incompatible" });
+      expect(store.get("remote")?.probe).toMatchObject({ generation, state: "pending" });
+      expect(store.listReservations("remote")[0]).toMatchObject({ state: "RESERVED", descriptorDigest: null });
+    }
+    expect(store.get("remote")).toMatchObject({ revision: 3, status: "blocked", onlineLanes: 0, availableLanes: 0 });
+    expect(store.listEligible().some((row) => row.id === "remote")).toBeFalse();
+    expect(transports[0]!.ended).toBeFalse();
+  } finally {
+    await manager.stop();
+    database.close();
+  }
 });
 
 for (const mismatch of ["policy", "preset"] as const) {
@@ -10255,5 +10307,597 @@ test("admitted no-result closure requires exact durable original drain and fence
     journal.close();
     f.abort.abort();
     await f.completion.catch(() => {});
+  }
+});
+
+// #380: the controller keeps the negative outcome and retry policy, but names a worker-side
+// result rejection from the closed v1 token instead of reporting a process failure.
+function rejectedResult(
+  diagnostic: string,
+  category: "analysis_process_failed" | "environment_fault" | "pr_checkout_rejected" = "analysis_process_failed",
+) {
+  return { category, analysis: null, diagnostic, sourceDigest: null, synthesisDigest: null };
+}
+for (const [diagnostic, reason] of [
+  ["result_rejected:v1:commit_binding:baseSha", "Review result rejected: commit binding (baseSha)"],
+  ["result_rejected:v1:commit_binding:headSha", "Review result rejected: commit binding (headSha)"],
+  ["result_rejected:v1:invalid_result", "Review result rejected: invalid result"],
+  ["Review execution analysis_process_failed", "Remote analysis process failed"],
+  [`private /home/review/.ssh/id_ed25519 baseSha ${"d".repeat(40)}`, "Remote analysis process failed"],
+] as const) {
+  test(`analysis_process_failed records exact bounded controller diagnostic: ${diagnostic.slice(0, 48)}`, async () => {
+    const f = await runningAttempt();
+    try {
+      const negative = rejectedResult(diagnostic);
+      const resultDigest = reviewAgentResultDigest(negative);
+      f.emit(negative);
+      const outcome = await f.completion;
+      expect(outcome.kind).toBe("analysis_process_failed");
+      if (outcome.kind !== "analysis_process_failed") throw new Error("Expected negative outcome");
+      expect(outcome.reason).toBe(reason);
+      const receipt = f.registry.negatives.get("attempt");
+      expect(receipt).toMatchObject({
+        claimToken: "attempt",
+        agentId: "agent",
+        agentIncarnation: "incarnation",
+        descriptorDigest: f.registry.reservations[0]!.descriptorDigest!,
+        resultDigest,
+        outcome: { kind: "analysis_process_failed", reason },
+      });
+      // Only controller-authored, closed text: never a path, returned value or executor free text.
+      const stored = JSON.stringify(receipt!.outcome);
+      for (const leaked of ["private", "/home", ".ssh", "d".repeat(40)]) expect(stored).not.toContain(leaked);
+      expect(Buffer.byteLength(reason)).toBeLessThanOrEqual(128);
+      expect(f.registry.accepted.size).toBe(0);
+      await until(() =>
+        f.transports[0]!.messages.some((frame) => frame.type === "result_ack" && frame.resultDigest === resultDigest),
+      );
+      // A rejected result is not an environment fault: the environment is not quarantined.
+      expect(f.registry.observations.at(-1)?.status).not.toBe("blocked");
+      // Exact duplicate delivery ACKs again without rewriting the first receipt.
+      f.emit(negative);
+      await until(
+        () =>
+          f.transports[0]!.messages.filter(
+            (frame) => frame.type === "result_ack" && frame.resultDigest === resultDigest,
+          ).length === 2,
+      );
+      expect(f.registry.negatives.get("attempt")).toEqual(receipt);
+      // A different token for the same attempt is a conflicting result, never a replacement.
+      const swapped = rejectedResult(
+        diagnostic === "result_rejected:v1:commit_binding:headSha"
+          ? "result_rejected:v1:commit_binding:baseSha"
+          : "result_rejected:v1:commit_binding:headSha",
+      );
+      f.emit(swapped);
+      await Bun.sleep(20);
+      expect(
+        f.transports[0]!.messages.some(
+          (frame) => frame.type === "result_ack" && frame.resultDigest === reviewAgentResultDigest(swapped),
+        ),
+      ).toBeFalse();
+      expect(f.registry.negatives.get("attempt")).toEqual(receipt);
+    } finally {
+      f.abort.abort();
+      await f.manager.stop();
+    }
+  });
+}
+
+function rawResultFrame(result: ReturnType<typeof rejectedResult>, descriptorDigest: string): Buffer {
+  const message = {
+    version: 1,
+    type: "result",
+    attemptId: "attempt",
+    descriptorDigest,
+    agentIncarnation: "incarnation",
+    result,
+    resultDigest: sha256Hex(canonicalizeJson(result)),
+  };
+  const body = Buffer.from(canonicalizeJson(message));
+  const header = Buffer.alloc(4);
+  header.writeUInt32BE(body.length);
+  return Buffer.concat([header, body]);
+}
+for (const [label, result] of [
+  ["unknown field", rejectedResult("result_rejected:v1:commit_binding:schemaVersion")],
+  ["model path", rejectedResult("result_rejected:v1:commit_binding:findings[0].title")],
+  ["returned value", rejectedResult(`result_rejected:v1:commit_binding:baseSha:${"d".repeat(40)}`)],
+  ["trailing data", rejectedResult("result_rejected:v1:invalid_result:missing_field")],
+  ["unknown version", rejectedResult("result_rejected:v2:commit_binding:baseSha")],
+  ["unknown rule", rejectedResult("result_rejected:v1:not_json")],
+  ["other category", rejectedResult("result_rejected:v1:commit_binding:baseSha", "environment_fault")],
+  ["checkout category", rejectedResult("result_rejected:v1:invalid_result", "pr_checkout_rejected")],
+] as const) {
+  test(`malformed result rejection metadata is never recorded or acknowledged: ${label}`, async () => {
+    const f = await runningAttempt();
+    try {
+      // A protocol failure may lose the attachment, but never settles a recorded negative result.
+      let resolvedKind: string | undefined;
+      void f.completion.then(
+        (outcome) => (resolvedKind = outcome.kind),
+        () => {},
+      );
+      const transport = f.transports[0]! as unknown as { controller: ReadableStreamDefaultController<Uint8Array> };
+      transport.controller.enqueue(rawResultFrame(result, f.registry.reservations[0]!.descriptorDigest!));
+      await Bun.sleep(50);
+      expect(resolvedKind).not.toBe("analysis_process_failed");
+      expect(f.registry.negatives.size).toBe(0);
+      expect(f.registry.accepted.size).toBe(0);
+      expect(f.transports.flatMap((item) => item.messages).some((frame) => frame.type === "result_ack")).toBeFalse();
+      expect(f.registry.reservations[0]!.state).not.toBe("RELEASED");
+      expect(JSON.stringify(f.registry.observations)).not.toContain("result_rejected");
+    } finally {
+      f.abort.abort();
+      await f.completion.catch(() => {});
+      await f.manager.stop();
+    }
+  });
+}
+
+test("a valid rejection token for another attempt identity is never mapped to the live attempt", async () => {
+  const f = await runningAttempt();
+  try {
+    const negative = rejectedResult("result_rejected:v1:commit_binding:baseSha");
+    f.transports[0]!.emit({
+      version: 1,
+      type: "result",
+      attemptId: "attempt",
+      descriptorDigest: "f".repeat(64),
+      agentIncarnation: "incarnation",
+      result: negative,
+      resultDigest: reviewAgentResultDigest(negative),
+    });
+    await Bun.sleep(20);
+    expect(f.registry.negatives.size).toBe(0);
+    expect(f.transports[0]!.messages.some((frame) => frame.type === "result_ack")).toBeFalse();
+    f.emit(negative);
+    const outcome = await f.completion;
+    expect(outcome).toMatchObject({
+      kind: "analysis_process_failed",
+      reason: "Review result rejected: commit binding (baseSha)",
+    });
+  } finally {
+    f.abort.abort();
+    await f.manager.stop();
+  }
+});
+
+function attachedRemoteFixture(timeoutOnProbe = false) {
+  const database = new ParangDatabase(":memory:");
+  const store = new Repositories(database).computeEnvironments;
+  const remote = store.add({
+    label: "Remote",
+    connection: { host: "worker", entrypoint: "/opt/parang/bin/parang" },
+    laneLimit: 2,
+  });
+  database.sqlite
+    .query("UPDATE compute_environments SET pinned_host_key_json=? WHERE id=?")
+    .run(JSON.stringify(environments.pinnedHostKey), remote.id);
+  const channels: TransportFixture[] = [];
+  const f = fixture({
+    options: {
+      store,
+      livenessTimeoutMs: 100_000,
+      ...(timeoutOnProbe ? { responseTimeoutMs: 100 } : {}),
+      connect: async () => {
+        let initial = true;
+        const channel = new TransportFixture((message, transport) => {
+          if (message.type === "reconcile" && (initial || !timeoutOnProbe)) {
+            initial = false;
+            transport.emit({ version: 1, type: "reconcile_ack", attempts: [] });
+          }
+        });
+        channels.push(channel);
+        queueMicrotask(() => channel.emit({ ...hello, environmentId: remote.id }));
+        return channel;
+      },
+    },
+  });
+  const evidence = () =>
+    database.sqlite
+      .query<{ agent_incarnation: string; heartbeat_at: string; expires_at: string }, [string]>(
+        "SELECT agent_incarnation,heartbeat_at,expires_at FROM compute_environment_observations WHERE environment_id=?",
+      )
+      .get(remote.id);
+  const eligible = () => store.listEligible().some((row) => row.id === remote.id);
+  return { database, store, remote, channels, manager: f.manager, evidence, eligible };
+}
+
+test.each([
+  "revision",
+  "generation",
+  "replacement",
+] as const)("#310 a failed probe losing its %s withdraws only its own readiness without completing a successor", async (race) => {
+  const { database, store, manager, channels, remote, eligible } = attachedRemoteFixture(true);
+  try {
+    await manager.poll();
+    await until(() => store.get(remote.id)?.status === "ready");
+    const revision = store.get(remote.id)!.revision;
+    store.requestProbe(remote.id, revision, "test");
+    const complete = store.completeProbe.bind(store);
+    let successor: number | undefined;
+    store.completeProbe = (id, generation, observation) => {
+      if (observation.status === "offline") {
+        const edited = race === "generation" ? store.get(id)! : store.update(id, revision, { laneLimit: 1 });
+        if (race === "replacement") {
+          database.sqlite
+            .query("UPDATE compute_environment_observations SET agent_incarnation='new-owner' WHERE environment_id=?")
+            .run(id);
+        }
+        successor = store.requestProbe(id, edited.revision, "test");
+      }
+      return complete(id, generation, observation);
+    };
+    await manager.poll();
+    await until(() => channels[0]!.ended);
+    expect(successor).toBeDefined();
+    expect(store.get(remote.id)).toMatchObject({
+      probe: { generation: successor, state: "pending" },
+      ...(race === "replacement"
+        ? { status: "ready", availableLanes: 1, onlineLanes: 1 }
+        : { status: "offline", availableLanes: 0, onlineLanes: 0 }),
+    });
+    expect(eligible()).toBe(race === "replacement");
+  } finally {
+    await manager.stop();
+    database.close();
+  }
+});
+
+test("#310 a superseded probe reporting an unresolved execution withdraws readiness without claiming its successor", async () => {
+  const database = new ParangDatabase(":memory:");
+  const store = seedControllerAttempt(database, descriptorDigest, false, "agent", true).computeEnvironments;
+  let polls = 0;
+  let generation: number | undefined;
+  const { manager, transports } = fixture({
+    options: { store, livenessTimeoutMs: 30_000 },
+    onMessage(message, transport) {
+      if (message.type !== "reconcile") return;
+      if (++polls === 1) transport.emit({ version: 1, type: "reconcile_ack", attempts: [] });
+      else {
+        const saved = store.update("remote", 2, { priority: 7 });
+        generation = store.requestProbe("remote", saved.revision, "test");
+        transport.emit({
+          version: 1,
+          type: "reconcile_ack",
+          attempts: [{ attemptId: "orphan", descriptorDigest, state: "running", resultDigest: null }],
+        });
+      }
+    },
+  });
+  try {
+    await manager.poll();
+    await until(() => store.get("remote")?.status === "ready");
+    expect(
+      store.reserve({ jobId: "job", claimToken: "attempt", environmentId: "remote", configurationRevision: 2 }),
+    ).toBeTrue();
+    expect(store.get("remote")?.availableLanes).toBe(2);
+    store.requestProbe("remote", 2, "test");
+    await manager.poll();
+    await until(() => transports[0]!.messages.some((m) => m.type === "cancel"));
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(generation).toBeDefined();
+    expect(store.get("remote")).toMatchObject({
+      revision: 3,
+      status: "reconciling",
+      availableLanes: 0,
+      onlineLanes: 0,
+      probe: { generation, state: "pending" },
+    });
+    expect(transports[0]!.ended).toBeFalse();
+  } finally {
+    await manager.stop();
+    database.close();
+  }
+});
+
+test("#310 a scheduling-only SSH edit keeps the attached executor ready before the next poll without extending expiry", async () => {
+  const { database, store, channels, manager, evidence, eligible, ...initial } = attachedRemoteFixture();
+  let remote = initial.remote;
+  try {
+    await manager.poll();
+    await until(() => store.get(remote.id)?.status === "ready");
+    remote = store.get(remote.id)!;
+    const before = evidence();
+    remote = store.update(remote.id, remote.revision, { priority: 7, laneLimit: 3 });
+    expect(remote).toMatchObject({ status: "ready", priority: 7, onlineLanes: 3, availableLanes: 3 });
+    expect(eligible()).toBeTrue();
+    expect(evidence()).toEqual(before);
+    remote = store.update(remote.id, remote.revision, { label: "Renamed", laneLimit: 1 });
+    expect(remote).toMatchObject({ status: "ready", onlineLanes: 1, availableLanes: 1 });
+    expect(evidence()).toEqual(before);
+    expect(store.get(remote.id, new Date(Date.parse(before!.expires_at) + 1).toISOString())?.status).toBe("offline");
+    await manager.poll();
+    expect(store.get(remote.id)).toMatchObject({
+      status: "ready",
+      revision: remote.revision,
+      onlineLanes: 1,
+      availableLanes: 1,
+    });
+    expect(channels).toHaveLength(1);
+    // A genuine disconnect after a later unpolled edit is still reported, not masked by carried evidence.
+    remote = store.update(remote.id, remote.revision, { priority: 8 });
+    await channels[0]!.close();
+    await until(() => store.get(remote.id)?.status === "offline");
+    expect(store.get(remote.id)).toMatchObject({ onlineLanes: 0, availableLanes: 0 });
+    expect(eligible()).toBeFalse();
+  } finally {
+    await manager.stop();
+    database.close();
+  }
+});
+
+test("#310 stopping the coordinator after an unpolled scheduling edit withdraws carried readiness", async () => {
+  const { database, store, manager, eligible, ...initial } = attachedRemoteFixture();
+  let remote = initial.remote;
+  try {
+    await manager.poll();
+    await until(() => store.get(remote.id)?.status === "ready");
+    remote = store.update(remote.id, store.get(remote.id)!.revision, { priority: 4 });
+    await manager.stop();
+    expect(store.get(remote.id)).toMatchObject({ status: "offline", onlineLanes: 0, availableLanes: 0 });
+    expect(eligible()).toBeFalse();
+  } finally {
+    await manager.stop();
+    database.close();
+  }
+});
+
+test("#310 disabling during a pending probe keeps the deliberate idle diagnostic after close", async () => {
+  const { database, store, remote, channels, manager } = attachedRemoteFixture(true);
+  try {
+    await manager.poll();
+    await until(() => store.get(remote.id)?.status === "ready");
+    const revision = store.get(remote.id)!.revision;
+    store.requestProbe(remote.id, revision, "test");
+    await manager.poll();
+    await until(() => channels[0]!.messages.filter((m) => m.type === "reconcile").length === 2);
+    store.update(remote.id, revision, { enabled: false });
+    await manager.poll();
+    await until(() => channels[0]!.ended);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(store.get(remote.id)).toMatchObject({
+      enabled: false,
+      availableLanes: 0,
+      diagnostic: "Not monitored while disabled and idle",
+    });
+  } finally {
+    await manager.stop();
+    database.close();
+  }
+});
+
+test("#310 re-enabling an idle SSH worker during delayed detach cannot reuse the removed attachment", async () => {
+  const { database, store, manager, channels, remote, eligible } = attachedRemoteFixture();
+  const release = Promise.withResolvers<void>();
+  try {
+    await manager.poll();
+    await until(() => store.get(remote.id)?.status === "ready");
+    const channel = channels[0]!;
+    const close = channel.close.bind(channel);
+    const disabled = store.update(remote.id, store.get(remote.id)!.revision, { enabled: false });
+    const closing = Promise.withResolvers<ComputeEnvironment>();
+    channel.close = async () => {
+      if (store.get(remote.id)?.enabled === false)
+        closing.resolve(store.update(remote.id, disabled.revision, { enabled: true }));
+      await release.promise;
+      await close();
+    };
+    await manager.poll();
+    const enabled = await closing.promise;
+    expect(channel.ended).toBeFalse();
+    expect(enabled).toMatchObject({ status: "reconciling", onlineLanes: 0, availableLanes: 0 });
+    expect(eligible()).toBeFalse();
+    release.resolve();
+    await until(() => channel.ended);
+    await manager.poll();
+    await until(() => store.get(remote.id)?.status === "ready");
+    expect(channels).toHaveLength(2);
+  } finally {
+    release.resolve();
+    await manager.stop();
+    database.close();
+  }
+});
+
+test.each([
+  false,
+  true,
+])("#310 a disabled idle SSH worker re-enables through reconciling after detach, expired=%s", async (expired) => {
+  const { database, store, channels, manager, eligible, ...initial } = attachedRemoteFixture();
+  let remote = initial.remote;
+  try {
+    await manager.poll();
+    await until(() => store.get(remote.id)?.status === "ready");
+    remote = store.update(remote.id, store.get(remote.id)!.revision, { enabled: false });
+    expect(remote).toMatchObject({ enabled: false, onlineLanes: 0, availableLanes: 0 });
+    expect(eligible()).toBeFalse();
+    await manager.poll();
+    await until(() => channels[0]!.ended);
+    // Closing the session removes authority immediately, even before the heartbeat expires.
+    if (expired)
+      database.sqlite
+        .query("UPDATE compute_environment_observations SET heartbeat_at=?,expires_at=? WHERE environment_id=?")
+        .run(new Date(Date.now() - 120_000).toISOString(), new Date(Date.now() - 60_000).toISOString(), remote.id);
+    await manager.poll();
+    const idle = store.get(remote.id)!;
+    expect(idle).toMatchObject({ enabled: false, onlineLanes: 0, availableLanes: 0 });
+    expect(idle.diagnostic ?? "").not.toMatch(/heartbeat/i);
+    expect(channels).toHaveLength(1);
+    remote = store.update(remote.id, remote.revision, { enabled: true });
+    expect(remote).toMatchObject({ enabled: true, status: "reconciling", onlineLanes: 0, availableLanes: 0 });
+    expect(eligible()).toBeFalse();
+    await manager.poll();
+    await until(() => store.get(remote.id)?.status === "ready");
+    expect(store.get(remote.id)).toMatchObject({ revision: remote.revision, onlineLanes: 2, availableLanes: 2 });
+    expect(channels).toHaveLength(2);
+  } finally {
+    await manager.stop();
+    database.close();
+  }
+});
+
+/** Commits `edit` as if from a second writer immediately before the manager's
+ * first observation write after arming, i.e. after the manager has already read
+ * the revision it reports against. Wraps every store observation writer (current
+ * or future) so an atomic withdrawal is interleaved at the same boundary. */
+function interleaveBeforeObservationWrite(store: object, edit: () => void) {
+  const state = { armed: false, fired: false };
+  const prototype = Object.getPrototypeOf(store) as Record<string, unknown>;
+  for (const name of Object.getOwnPropertyNames(prototype)) {
+    const original = prototype[name];
+    if (name === "constructor" || typeof original !== "function") continue;
+    if (!/observ|withdraw|retract|offline/i.test(name) || /^carry/.test(name)) continue;
+    Object.defineProperty(store, name, {
+      configurable: true,
+      value(this: unknown, ...args: unknown[]) {
+        if (state.armed && !state.fired) {
+          state.fired = true;
+          edit();
+        }
+        return (original as (...values: unknown[]) => unknown).apply(this, args);
+      },
+    });
+  }
+  return state;
+}
+
+test.each([
+  "coordinator stop",
+  "transport disconnect",
+])("#057reg #310 a lane edit committed between revision adoption and the %s offline write cannot leave Ready", async (cause) => {
+  const { database, store, channels, manager, eligible, evidence, ...initial } = attachedRemoteFixture();
+  let remote = initial.remote;
+  try {
+    await manager.poll();
+    await until(() => store.get(remote.id)?.status === "ready");
+    remote = store.get(remote.id)!;
+    const before = evidence()!;
+    let edited = remote;
+    const race = interleaveBeforeObservationWrite(store, () => {
+      // A second writer saves a lane change; the scheduling-only edit carries Ready to r+1.
+      edited = store.update(remote.id, remote.revision, { laneLimit: 1 });
+      expect(edited).toMatchObject({ revision: remote.revision + 1, status: "ready", onlineLanes: 1 });
+    });
+    race.armed = true;
+    if (cause === "coordinator stop") await manager.stop();
+    else {
+      await channels[0]!.close();
+      await until(() => race.fired);
+    }
+    expect(race.fired).toBeTrue();
+    // The save is kept, but the attachment that carried readiness is gone.
+    const after = store.get(remote.id)!;
+    expect(after).toMatchObject({
+      revision: edited.revision,
+      laneLimit: 1,
+      status: "offline",
+      onlineLanes: 0,
+      availableLanes: 0,
+    });
+    expect(eligible()).toBeFalse();
+    // Not even until the original heartbeat expiry.
+    const beforeExpiry = new Date(Date.parse(before.expires_at) - 1).toISOString();
+    expect(store.get(remote.id, beforeExpiry)).toMatchObject({ status: "offline", onlineLanes: 0 });
+    expect(store.listEligible(beforeExpiry).some((row) => row.id === remote.id)).toBeFalse();
+  } finally {
+    await manager.stop();
+    database.close();
+  }
+});
+
+test("#310 late successful periodic reconcile from a removed session cannot republish Ready over deliberate idle", async () => {
+  const { database, store, channels, manager, eligible, ...initial } = attachedRemoteFixture();
+  let remote = initial.remote;
+  // Deterministic seam for the ordinary periodic cadence: min(10s, liveness/2) with liveness 100s.
+  const now = performance.now.bind(performance);
+  let offset = 0;
+  const clock = spyOn(performance, "now").mockImplementation(() => now() + offset);
+  const waitFor = ComputeAgentChannel.prototype.waitFor;
+  let acksDelivered = 0;
+  const release = Promise.withResolvers<void>();
+  let channel: TransportFixture | undefined;
+  let write: TransportFixture["write"] | undefined;
+  try {
+    await manager.poll();
+    await until(() => store.get(remote.id)?.status === "ready");
+    channel = channels[0]!;
+    const priorReconciles = channel.messages.filter((m) => m.type === "reconcile").length;
+    // Observe only: count acknowledgements actually delivered to a reconcile waiter.
+    ComputeAgentChannel.prototype.waitFor = function (this: ComputeAgentChannel, matches, timeoutMs) {
+      const response = waitFor.call(this, matches, timeoutMs);
+      response.then(
+        (message) => {
+          if (message.type === "reconcile_ack") acksDelivered++;
+        },
+        () => {},
+      );
+      return response;
+    };
+    // Hold the transport write completion of the next reconcile frame; the fixture
+    // has already emitted its ack while handling the write.
+    let armed = true;
+    let held = false;
+    write = channel.write.bind(channel);
+    const original = write;
+    channel.write = async (bytes) => {
+      await original(bytes);
+      if (armed && channel!.messages.at(-1)?.type === "reconcile") {
+        armed = false;
+        held = true;
+        await release.promise;
+      }
+    };
+    // Ordinary periodic reconcile: no probe request, no explicit generation.
+    offset = 10_001;
+    await manager.poll();
+    await until(() => held);
+    await until(() => acksDelivered === 1);
+    expect(channel.messages.filter((m) => m.type === "reconcile")).toHaveLength(priorReconciles + 1);
+    expect(store.pendingProbes()).toEqual([]);
+
+    // Intentional removal while the reconcile write is still in flight.
+    remote = store.update(remote.id, store.get(remote.id)!.revision, { enabled: false });
+    await manager.poll();
+    await until(() => channel!.ended);
+    expect(store.get(remote.id)).toMatchObject({
+      enabled: false,
+      onlineLanes: 0,
+      availableLanes: 0,
+      diagnostic: "Not monitored while disabled and idle",
+    });
+
+    // The removed session's write now succeeds; its reconcile continues with a valid ack.
+    release.resolve();
+    for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve));
+    expect(store.get(remote.id)).toMatchObject({
+      enabled: false,
+      onlineLanes: 0,
+      availableLanes: 0,
+      diagnostic: "Not monitored while disabled and idle",
+    });
+    expect(store.get(remote.id)?.status).not.toBe("ready");
+    expect(eligible()).toBeFalse();
+
+    // Re-enabling exposes no lanes until a new authenticated handshake reconciles.
+    remote = store.update(remote.id, remote.revision, { enabled: true });
+    expect(remote).toMatchObject({ enabled: true, status: "reconciling", onlineLanes: 0, availableLanes: 0 });
+    for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve));
+    expect(store.get(remote.id)).toMatchObject({ status: "reconciling", onlineLanes: 0, availableLanes: 0 });
+    expect(eligible()).toBeFalse();
+    expect(channels).toHaveLength(1);
+    await manager.poll();
+    await until(() => store.get(remote.id)?.status === "ready");
+    expect(channels).toHaveLength(2);
+    expect(channels[1]!.messages.some((m) => m.type === "reconcile")).toBeTrue();
+    expect(store.get(remote.id)).toMatchObject({ revision: remote.revision, onlineLanes: 2, availableLanes: 2 });
+  } finally {
+    release.resolve();
+    ComputeAgentChannel.prototype.waitFor = waitFor;
+    if (channel && write) channel.write = write;
+    await manager.stop();
+    clock.mockRestore();
+    database.close();
   }
 });

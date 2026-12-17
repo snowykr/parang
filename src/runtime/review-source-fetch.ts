@@ -6,6 +6,12 @@ import {
   type ReviewSourceIdentity,
   reviewSourceIdentityFromPullRequest,
 } from "./review-source-identity.js";
+import {
+  observeFetchedObjects,
+  observeSourceEvent,
+  observeSourcePhase,
+  type SourceObservation,
+} from "./source-observations.js";
 
 /** Only this account's own `gh` login is used: no prompt, inherited token or system configuration. */
 const sourceEnvironment = (home: string, path: string) => ({
@@ -48,6 +54,13 @@ const fetchUnreadable = ({ stderr }: CommandResult): boolean =>
     stderr,
   );
 
+/** Carries a non-zero Git exit through a timed phase so it is recorded as an error, then unwrapped. */
+class FetchExit extends Error {
+  constructor(readonly result: CommandResult) {
+    super("Review source fetch exited non-zero");
+  }
+}
+
 export async function fetchReviewSource(input: {
   readonly identity: ReviewSourceIdentity;
   readonly approvedHost: string;
@@ -57,9 +70,10 @@ export async function fetchReviewSource(input: {
   readonly signal: AbortSignal;
   readonly home: string;
   readonly path: string;
+  readonly observation?: SourceObservation;
 }): Promise<void> {
   const identity = parseReviewSourceIdentity(input.identity, input.approvedHost);
-  const { signal, gitDir, git } = input;
+  const { signal, gitDir, git, observation } = input;
   const env = sourceEnvironment(input.home, input.path);
   const run = async (request: Omit<CommandRequest, "env" | "signal">): Promise<CommandResult> => {
     signal.throwIfAborted();
@@ -97,7 +111,8 @@ export async function fetchReviewSource(input: {
     )
       throw new Error("Unsafe review source repository configuration");
   }
-  const metadata = async (): Promise<unknown> => {
+  const metadata = (): Promise<unknown> => observeSourcePhase(observation, "metadata", readMetadata, signal);
+  const readMetadata = async (): Promise<unknown> => {
     const result = await run({
       command: "gh",
       timeoutMs: 30_000,
@@ -139,7 +154,25 @@ export async function fetchReviewSource(input: {
     }
   };
   const url = `https://${identity.host}/${identity.owner}/${identity.name}.git`;
-  const fetch = async (ref: string): Promise<CommandResult> =>
+  // One timed phase per Git command; a non-zero exit is an error outcome even though it may fall back.
+  const fetch = (ref: string): Promise<CommandResult> =>
+    observation === undefined
+      ? fetchCommand(ref)
+      : observeSourcePhase(
+          observation,
+          "fetch",
+          () =>
+            observeFetchedObjects(observation, gitDir, async () => {
+              const result = await fetchCommand(ref);
+              if (result.exitCode !== 0) throw new FetchExit(result);
+              return result;
+            }),
+          signal,
+        ).catch((error: unknown) => {
+          if (error instanceof FetchExit) return error.result;
+          throw error;
+        });
+  const fetchCommand = async (ref: string): Promise<CommandResult> =>
     run({
       command: "git",
       // The resident's hard cap ends this operation. Git itself gives up a transfer that stands still.
@@ -189,7 +222,11 @@ export async function fetchReviewSource(input: {
   const fetchError = (result: CommandResult, message: string) =>
     new ReviewSourceFetchError(fetchUnreadable(result) ? "unreadable" : "failed", message);
   const ensure = async (oid: string, fallback: () => Promise<string>): Promise<void> => {
-    if (await hasObject(oid)) return;
+    if (await hasObject(oid)) {
+      observeSourceEvent(observation, "fetch_skipped_present");
+      return;
+    }
+    observeSourceEvent(observation, "fetch_exact");
     const result = await fetch(oid);
     if (result.exitCode !== 0) {
       // Fall back only when the server explicitly says this exact object is
@@ -198,9 +235,16 @@ export async function fetchReviewSource(input: {
         /^(?:fatal: )?(?:remote error: )?(?:upload-pack: )?(?:not our ref|(?:error: Server does not allow request for )?unadvertised object) ([a-f0-9]{40,64})\s*$/im.exec(
           result.stderr,
         );
-      if (unavailable?.[1] !== oid) throw fetchError(result, "Unable to fetch review source object");
+      if (unavailable?.[1] !== oid) {
+        observeSourceEvent(observation, "fetch_failed");
+        throw fetchError(result, "Unable to fetch review source object");
+      }
+      observeSourceEvent(observation, "fetch_ref_fallback");
       const refResult = await fetch(await fallback());
-      if (refResult.exitCode !== 0) throw fetchError(refResult, "Unable to fetch review source ref");
+      if (refResult.exitCode !== 0) {
+        observeSourceEvent(observation, "fetch_failed");
+        throw fetchError(refResult, "Unable to fetch review source ref");
+      }
     }
     if (!(await hasObject(oid))) throw new Error("Exact review source object is unavailable");
   };

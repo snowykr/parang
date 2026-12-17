@@ -97,6 +97,8 @@ export interface ResidentReviewAgentOptions {
   agentId: string;
   agentIncarnation: string;
   runtimeVersion: string;
+  /** Full build commit captured once at startup; omitted from hello when the build cannot tell it. */
+  runtimeRevision?: string;
   sdkVersion: string;
   policyDigest: string;
   runtimeDigest: string;
@@ -262,6 +264,7 @@ export class ResidentReviewAgent {
       agentId,
       agentIncarnation,
       runtimeVersion,
+      runtimeRevision,
       sdkVersion,
       policyDigest,
       presets,
@@ -277,7 +280,10 @@ export class ResidentReviewAgent {
       sdkVersion,
       policyDigest,
       presets,
-      capabilities,
+      // The v1 hello envelope rejects additional fields. Build identity is an
+      // optional assertion in the extensible capability list, not a new key.
+      capabilities:
+        runtimeRevision === undefined ? capabilities : [...capabilities, `runtime-revision-v1:${runtimeRevision}`],
       ...(capabilities.includes("execution-clock-v1") ? { clockSampleMs: this.projectedWall() } : {}),
     });
     const decoder = new ReviewAgentFrameDecoder();

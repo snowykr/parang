@@ -1,6 +1,6 @@
 /** Frontend-only dashboard asset; assembled into the single page script. */
 export const dashboardOverviewScript = String.raw`
-const hideActionIdentities = new WeakMap();
+const boardActionIdentities = new WeakMap();
 function renderTypedCard(item, openNotices) {
   const queued = item.kind === 'QUEUED' || item.kind === 'CONFLICTING';
   const identity = (item.repositoryLabel ?? 'Repository unavailable') + ' #' + item.pullRequestNumber;
@@ -33,17 +33,30 @@ function renderTypedCard(item, openNotices) {
   cardSummary.append(identityWrap);
   const topActions = document.createElement('div');
   topActions.className = 'card-top-actions';
+  const retryAction = boardRetryAction(item);
+  const stopAction = boardStopAction(item);
+  // Every Overview action on a card, Hide included, waits while one of its exact targets is unsettled.
+  const cardAction = () => pendingCardAction(item);
+  const shownAction = cardAction();
   const addAction = (key, icon, label, onClick, variant) => {
     const button = iconButton({ icon, label: label + ' for ' + identity, tooltip: label, onClick: () => onClick(button), variant });
     button.dataset.boardFocus = focusKey + ':' + key;
+    if (shownAction) button.setAttribute('aria-disabled', 'true');
     topActions.append(button);
     return button;
   };
-  if (item.cancellable && item.jobId && (queued || item.kind === 'RUNNING')) {
-    addAction('stop', 'stop', 'Stop review', (button) => openStop(item, button), 'danger');
+  if (stopAction) {
+    const stop = addAction('stop', 'stop', 'Stop review', (button) => {
+      const busy = cardAction();
+      if (busy) return guardedBoardAction(identity, busy);
+      openStop(item, button, 'board');
+    }, 'danger');
+    boardActionIdentities.set(stop, stopAction.key);
   }
-  if (item.jobId && (item.retryable === true || item.unresolvedPost === true)) {
-    addAction('retry', 'retry', 'Retry review', async (button) => {
+  if (retryAction) {
+    const retry = addAction('retry', 'retry', 'Retry review', async (button) => {
+      const busy = cardAction();
+      if (busy) return guardedBoardAction(identity, busy);
       if (item.unresolvedPost === true) {
         if (document.querySelector('dialog[open]')) return;
         try {
@@ -51,36 +64,47 @@ function renderTypedCard(item, openNotices) {
           const confirmed = await confirmDialog({
             title: 'Retry review for ' + identity + '?',
             copy: 'Check the pull request on GitHub first. Retry only if no Parang review was posted for this head. Retrying may post a second review.',
-            confirmLabel: 'Retry review',
+            confirmLabel: 'Retry review', trigger: button, fallback: () => boardFocusTarget(button),
           });
           if (!confirmed) { resumeBoardRefresh(); return; }
         } catch (error) {
           say(message, error.message, true);
           return;
         }
-        await mutateBoardCard('/dashboard/api/retry', { jobId: item.jobId, unresolvedPost: true, headSha: item.headSha });
-      } else {
-        await mutateBoardCard('/dashboard/api/retry', { jobId: item.jobId });
+        if (cardAction()) { resumeBoardRefresh(); return; }
       }
+      await runBoardAction(retryAction, { label: 'Retrying…', announcement: 'Retrying review for ' + identity, identity, trigger: button });
+      resumeBoardRefresh();
     });
+    boardActionIdentities.set(retry, retryAction.key);
   }
-  if (item.kind === 'COMPLETED' && item.mergedWithoutFix) {
-    addAction('dismiss', 'close', 'Dismiss merged review', (button) => openDismiss(item, button));
-  }
-  if (item.kind === 'COMPLETED' && item.lane === 'Completed') {
-    const body = { repositoryId: item.repositoryId, pullRequestNumber: item.pullRequestNumber, headSha: item.headSha, submittedAt: item.submittedAt, dismissalEpoch: item.dismissalEpoch };
-    const button = addAction('hide-completed', 'close', 'Hide completed card', (trigger) => confirmHideCard(identity, trigger, '/dashboard/api/dismiss-completed', body));
-    hideActionIdentities.set(button, { path: '/dashboard/api/dismiss-completed', body, headSha: item.headSha });
-  }
-  if (item.kind === 'INACTIVE' && item.tag === 'STOPPED' && item.jobId && item.stopToken) {
-    const body = { jobId: item.jobId, stopToken: item.stopToken };
-    const button = addAction('hide-stopped', 'close', 'Hide stopped card', (trigger) => confirmHideCard(identity, trigger, '/dashboard/api/dismiss-stopped', body));
-    hideActionIdentities.set(button, { path: '/dashboard/api/dismiss-stopped', body, headSha: item.headSha });
+  // A Hide shown again after its response limit stays guarded until its outcome is known.
+  const unlessBusy = (hide, open) => (trigger) => {
+    const busy = cardAction() ?? boardActions.get(hide.key);
+    if (busy) return guardedBoardAction(identity, busy);
+    open(trigger);
+  };
+  for (const hide of boardHideActions(item)) {
+    const button = hide.path === '/dashboard/api/dismiss'
+      ? addAction('dismiss', 'close', 'Dismiss merged review', unlessBusy(hide, (trigger) => openDismiss(item, trigger)))
+      : addAction(hide.path === '/dashboard/api/dismiss-completed' ? 'hide-completed' : 'hide-stopped', 'close',
+        hide.path === '/dashboard/api/dismiss-completed' ? 'Hide completed card' : 'Hide stopped card',
+        unlessBusy(hide, (trigger) => confirmHideCard(identity, trigger, hide, item)));
+    if (boardActions.has(hide.key)) button.setAttribute('aria-disabled', 'true');
+    boardActionIdentities.set(button, hide.key);
   }
   const cardState = document.createElement('div');
   cardState.className = 'card-state';
   const [label, tone] = overviewCardBadge(item);
-  cardState.append(badge(label, tone));
+  const stateBadge = badge(label, tone);
+  cardState.append(stateBadge);
+  // Keep a single phase badge and show publication detail without requiring hover.
+  if ((item.kind === 'PUBLICATION_RETRYING' || item.kind === 'PUBLICATION_RECONCILING') && item.phase === 'Finalizing') {
+    const publicationDetail = document.createElement('span');
+    publicationDetail.className = 'card-publication';
+    publicationDetail.textContent = item.copy;
+    cardState.append(publicationDetail);
+  }
   if (item.kind === 'RUNNING' && typeof item.environmentLabel === 'string' && item.environmentLabel.trim()) {
     const placement = document.createElement('span');
     placement.className = 'card-environment';
@@ -99,7 +123,11 @@ function renderTypedCard(item, openNotices) {
     : item.kind === 'OWNER_CONFIRMATION' ? 'No formal verdict was published.'
     : item.kind === 'QUEUED' && typeof item.waitReason === 'string' ? item.waitReason
     : null;
-  if (reason && reason.trim() && reason !== item.tag && reason.replace(/\.$/, '') !== label) {
+  const restatesBadge = (text) => {
+    const normalized = text.trim().replace(/\.$/, '').toLowerCase();
+    return normalized === String(item.tag ?? '').toLowerCase() || normalized === label.toLowerCase();
+  };
+  if (reason && reason.trim() && !restatesBadge(reason)) {
     const detail = document.createElement('p');
     detail.className = inactive ? 'reason-box' + (item.tag === 'FAILED' ? ' error' : '') : 'card-reason';
     detail.textContent = reason;
@@ -186,6 +214,12 @@ function renderTypedCard(item, openNotices) {
         { value: '0', label: 'Normal' }, { value: '-50', label: 'Low' },
       ],
       onChange: async (value) => {
+        const busy = cardAction();
+        if (busy) {
+          priority.setValue(String(item.priority));
+          guardedBoardAction(identity, busy);
+          return;
+        }
         const saved = await mutateBoardCard('/dashboard/api/priority', { jobId: item.jobId, priority: Number(value) });
         if (!saved) priority.setValue(String(item.priority));
       },
@@ -194,16 +228,42 @@ function renderTypedCard(item, openNotices) {
     actions.append(priority.element);
     el.append(actions);
   }
+  // An unsettled Retry/Stop draws one layer inside the original card; a stale one keeps only the guard.
+  if (shownAction && !shownAction.stale) {
+    el.setAttribute('aria-busy', 'true');
+    const layer = document.createElement('div');
+    layer.className = 'card-pending';
+    const status = document.createElement('div');
+    status.className = 'card-pending-status';
+    const spinner = document.createElement('span');
+    spinner.className = 'card-pending-spinner';
+    spinner.setAttribute('aria-hidden', 'true');
+    const pendingLabel = document.createElement('span');
+    pendingLabel.className = 'card-pending-label';
+    pendingLabel.textContent = shownAction.label;
+    status.append(spinner, pendingLabel);
+    layer.append(status);
+    el.append(layer);
+  }
   return el;
 }
 
+const inactiveBadgeLabels = { FAILED: 'Failed', STOPPED: 'Stopped', CANCELLED: 'Cancelled', BLOCKED: 'Blocked' };
 function overviewCardBadge(item) {
   switch (item.kind) {
-    case 'CONFLICTING': return ['CONFLICTING', 'danger'];
+    case 'CONFLICTING': return ['Conflicting', 'danger'];
     case 'CI_BLOCKED': return ['CI failed', 'danger'];
-    case 'RUNNING': return ['In progress', 'info'];
+    case 'RUNNING':
+      if (item.phase === 'Preparing') return ['Preparing', 'warn'];
+      if (item.phase === 'Finalizing') return ['Finalizing', 'ok'];
+      // Admitted execution, and the lane-level fallback for unknown legacy evidence.
+      return ['In progress', 'info'];
+    case 'PUBLICATION_RETRYING':
+    case 'PUBLICATION_RECONCILING':
+      if (item.phase === 'Finalizing') return ['Finalizing', 'ok'];
+      return [item.kind === 'PUBLICATION_RETRYING' ? 'Publication retry' : 'Publication reconciliation', 'neutral'];
     case 'REQUESTED_AWAITING_CI':
-      if (item.tag === 'CI APPROVAL WAITING') return ['CI APPROVAL WAITING', 'neutral'];
+      if (item.tag === 'CI APPROVAL WAITING') return ['CI approval waiting', 'neutral'];
       return item.ciRunning === true ? ['CI in progress', 'warn'] : ['Review requested', 'neutral'];
     case 'REQUESTED_AWAITING_ADMISSION':
       if (item.ciRunning === true) return ['CI in progress', 'warn'];
@@ -211,7 +271,7 @@ function overviewCardBadge(item) {
     case 'QUEUED': {
       const ci = item.ciObservation;
       if (ci?.ciApprovalWaiting === true && ci.policyCurrent === true && ci.status === 'PENDING') {
-        return ['CI APPROVAL WAITING', 'neutral'];
+        return ['CI approval waiting', 'neutral'];
       }
       if (item.gate.kind === 'CI_FAILED') return ['CI failed', 'danger'];
       if (item.gate.kind === 'CI_RUNNING' || (ci?.policyCurrent === true && ci.running === true)) return ['CI in progress', 'warn'];
@@ -228,35 +288,147 @@ function overviewCardBadge(item) {
       if (item.tag === 'APPROVED') return ['Approved', 'ok'];
       if (item.tag === 'COMMENTED') return ['Commented', 'neutral'];
       break;
+    case 'OWNER_CONFIRMATION': return ['Owner confirmation required', 'neutral'];
+    case 'INACTIVE':
+      if (Object.hasOwn(inactiveBadgeLabels, item.tag)) return [inactiveBadgeLabels[item.tag], 'neutral'];
+      break;
   }
-  return [item.tag, 'neutral'];
+  // Canonical tags stay machine tokens; an unmapped one is never shown as the badge.
+  return ['Unknown state', 'neutral'];
+}
+
+/*
+ * Exact action targets. Keys stay in memory only (stop tokens never reach the DOM) and capture
+ * the identity the server checks plus the displayed evidence, so a force-push, new job, new
+ * execution attempt, new merged review (submittedAt) or new completed evidence epoch is a different target.
+ * A Retry is scoped to the displayed generation: a later stop of the same job and head (new stopToken)
+ * is a different target.
+ */
+function boardRetryAction(item) {
+  if (!item.jobId || (item.retryable !== true && item.unresolvedPost !== true)) return null;
+  const body = item.unresolvedPost === true ? { jobId: item.jobId, unresolvedPost: true, headSha: item.headSha } : { jobId: item.jobId };
+  const generation = [item.kind, item.tag, item.stopToken, item.retryAttempt, item.evidenceEpoch];
+  return { key: JSON.stringify(['retry', item.jobId, item.headSha, generation]), request: { path: '/dashboard/api/retry', body } };
+}
+function boardStopAction(item) {
+  const queued = item.kind === 'QUEUED' || item.kind === 'CONFLICTING';
+  if (!item.cancellable || !item.jobId || !(queued || item.kind === 'RUNNING')) return null;
+  try {
+    const request = cancellationRequest(item);
+    return { key: JSON.stringify(['stop', request.path, request.body]), request };
+  } catch (error) {
+    return { key: null, request: null, error };
+  }
+}
+/** The unsettled Retry or Stop entry of this card's exact targets, from any entry point. */
+function pendingCardAction(item) {
+  return [boardRetryAction(item), boardStopAction(item)].map((action) => action?.key && boardActions.get(action.key)).find(Boolean) ?? null;
+}
+function boardHideActions(item) {
+  const actions = [];
+  const add = (path, body, evidence = null) =>
+    actions.push({ path, key: JSON.stringify(['hide', path, body, item.headSha, evidence]), request: { path, body } });
+  if (item.kind === 'COMPLETED' && item.mergedWithoutFix) {
+    add('/dashboard/api/dismiss', { repositoryId: item.repositoryId, pullRequestNumber: item.pullRequestNumber, headSha: item.headSha, submittedAt: item.submittedAt });
+  }
+  if (item.kind === 'COMPLETED' && item.lane === 'Completed') {
+    add('/dashboard/api/dismiss-completed', { repositoryId: item.repositoryId, pullRequestNumber: item.pullRequestNumber, headSha: item.headSha, submittedAt: item.submittedAt, dismissalEpoch: item.dismissalEpoch });
+  }
+  if (item.kind === 'INACTIVE' && item.tag === 'STOPPED' && item.jobId && item.stopToken) {
+    add('/dashboard/api/dismiss-stopped', { jobId: item.jobId, stopToken: item.stopToken });
+  }
+  return actions;
+}
+/**
+ * A Hide removes its card until its outcome is known, except that an unanswered POST past the
+ * response limit shows the card again; an acknowledged Hide stays removed until a fresh read. A card
+ * shown again is removed again only by a successful (2xx) acknowledgement, never by a failure.
+ */
+function boardCardHidden(item) {
+  return boardActions.size > 0 && boardHideActions(item).some((hide) => {
+    const entry = boardActions.get(hide.key);
+    return entry !== undefined && (entry.acknowledged || !entry.stale);
+  });
+}
+function guardedBoardAction(identity, entry) {
+  if (entry.stale) say(message, 'The last action for ' + identity + ' is not confirmed yet. Displayed reviews may be out of date.', true);
 }
 
 let boardCardMutations = 0;
-function boardFocusTarget(trigger) {
-  const action = hideActionIdentities.get(trigger);
+function boardFocusTarget(trigger, fallback = boardFilter.trigger) {
+  const action = boardActionIdentities.get(trigger);
   return Array.from($('board').querySelectorAll('[data-board-focus]')).find((node) => {
     if (node.dataset.boardFocus !== trigger.dataset.boardFocus) return false;
     if (!action) return true;
-    const candidate = hideActionIdentities.get(node);
-    return candidate?.path === action.path && candidate.headSha === action.headSha &&
-      JSON.stringify(candidate.body) === JSON.stringify(action.body) &&
+    return boardActionIdentities.get(node) === action &&
       !node.disabled && !node.closest('[hidden]') && node.getClientRects().length;
-  }) ?? boardFilter.trigger;
+  }) ?? fallback;
 }
-async function confirmHideCard(identity, trigger, path, body) {
-  if (document.querySelector('dialog[open]') || boardCardMutations) return;
+async function confirmHideCard(identity, trigger, hide, item) {
+  if (document.querySelector('dialog[open]') || boardActions.has(hide.key) || pendingCardAction(item)) return;
   const confirmed = await confirmDialog({
     title: 'Hide card for ' + identity + '?',
     copy: 'This hides the card from Overview. It does not delete the pull request or review, or stop or requeue anything.',
     cancelLabel: 'Keep visible', confirmLabel: 'Hide card', trigger,
     fallback: () => boardFocusTarget(trigger),
   });
-  if (!confirmed) { resumeBoardRefresh(); return; }
-  await mutateBoardCard(path, body, true);
+  if (!confirmed || boardActions.has(hide.key) || pendingCardAction(item)) { resumeBoardRefresh(); return; }
+  await runBoardAction(hide, { announcement: 'Hiding card for ' + identity, identity, trigger });
   resumeBoardRefresh();
 }
-async function mutateBoardCard(path, body, reconcileOnError = false) {
+/**
+ * Runs one exact-target Overview action. The target is locked and drawn synchronously; an explicit
+ * 4xx rejection releases it at once, while success or an unknown outcome keeps it until a status
+ * read started after settlement renders (see releaseSettledBoardActions).
+ */
+async function runBoardAction(action, { label = null, announcement, identity, trigger = null, errorPrefix = '' }) {
+  let finishPost;
+  // Resolves with the POST failure (or null) so another entry point to the same target can wait for it.
+  const done = new Promise((resolve) => { finishPost = resolve; });
+  const entry = { label, announcement, settledAt: null, acknowledged: false, stale: false, warning: '', timer: 0, done };
+  boardActions.set(action.key, entry);
+  // One limit covers the POST and the status read that confirms it; the guard outlives it.
+  entry.timer = setTimeout(() => {
+    if (boardActions.get(action.key) !== entry || entry.stale) return;
+    entry.stale = true;
+    entry.warning = (entry.settledAt === null ? 'No response yet for ' : 'Could not confirm the action for ') +
+      identity + '. Displayed reviews may be out of date.';
+    redrawBoardActions();
+    say(message, entry.warning, true);
+  }, boardActionResponseLimitMs);
+  const focusedHide = !label && trigger && document.activeElement === boardFocusTarget(trigger, null);
+  redrawBoardActions();
+  if (focusedHide && document.activeElement === boardFilter.trigger) {
+    // Only the Hide that moved focus here may reclaim it. Tabbing away,
+    // even briefly, cancels restoration for this action.
+    displacedHide = { key: action.key, trigger };
+    boardFilter.trigger.addEventListener('blur', clearDisplacedHide, { once: true });
+  }
+  const status = $('board-action-status');
+  if (status) status.textContent = announcement;
+  let failure = null;
+  try {
+    await call(action.request.path, jsonOptions(action.request.body));
+  } catch (error) {
+    failure = error;
+  }
+  finishPost(failure);
+  if (failure && Number.isInteger(failure.status) && failure.status >= 400 && failure.status < 500) {
+    releaseBoardAction(action.key, entry);
+  } else {
+    // A late acknowledgement can confirm a Hide, but never restarts expired feedback.
+    entry.settledAt = state.refreshSequence;
+    entry.acknowledged = failure === null;
+    if (entry.stale) entry.warning = 'Waiting for a fresh review status for ' + identity + '.';
+  }
+  redrawBoardActions();
+  // The redraw restores only focus displaced by this action. A user who
+  // blurred the board while the request was pending keeps their new focus.
+  if (failure) say(message, errorPrefix + failure.message, true);
+  await refresh(true, failure ? failure.message : '');
+  return !failure;
+}
+async function mutateBoardCard(path, body) {
   boardCardMutations++;
   try {
     await call(path, jsonOptions(body));
@@ -264,7 +436,6 @@ async function mutateBoardCard(path, body, reconcileOnError = false) {
     return true;
   } catch (error) {
     say(message, error.message, true);
-    if (reconcileOnError) void refresh(true, error.message);
     return false;
   } finally {
     boardCardMutations--;
@@ -323,28 +494,42 @@ function sortedCards(cards, direction) {
   });
 }
 
+let displacedHide = null;
+function clearDisplacedHide() { displacedHide = null; }
 function renderCardBoard(cards) {
   const groups = new Map([['In progress', []], ['Queued', []], ['Completed', []], ['Inactive', []]]);
-  for (const item of sortedCards(cards, state.cardSortDirection)) groups.get(item.lane)?.push(item);
+  // Pending Hides leave the view before grouping, so counts, Top 5 and empty states use the same cards.
+  for (const item of sortedCards(cards, state.cardSortDirection)) if (!boardCardHidden(item)) groups.get(item.lane)?.push(item);
   const board = $('board');
   const focused = document.activeElement;
   const focusKey = board.contains(focused) ? focused.dataset.boardFocus : null;
   const openNotices = new Set(Array.from(board.querySelectorAll('[data-board-notice][open]'), node => node.dataset.boardNotice));
+  // An open Priority menu is carried into the new board while its card and value are unchanged.
+  const openMenu = board.querySelector('.ui-select[data-open=true]');
+  const keptSelect = openMenu && {
+    root: openMenu,
+    key: openMenu.querySelector('.ui-select-trigger')?.dataset.boardFocus,
+    value: openMenu.querySelector('.ui-select-label')?.textContent,
+  };
   const lanes = [];
   const repositoryIds = new Set(boardRepositoryIds);
   const counts = new Map();
-  const metricIds = { 'In progress': 'metric-active', Queued: 'metric-queued', Completed: 'metric-completed', Inactive: 'metric-inactive' };
   groups.forEach((items, name) => {
+    const { metricId, headingId } = boardLaneTargets.get(name);
     const lane = document.createElement('section');
     lane.className = 'lane';
     const head = document.createElement('div');
     head.className = 'lane-head';
     const label = document.createElement('h3');
+    label.id = headingId;
+    // Metric tile jump target; a stable focus key restores it by identity after polling.
+    label.setAttribute('tabindex', '-1');
+    label.dataset.boardFocus = 'lane-heading:' + name;
     label.textContent = name;
     const count = document.createElement('span');
     count.className = 'lane-count';
     const matching = repositoryIds.size ? items.filter((item) => repositoryIds.has(item.repositoryId)) : items;
-    counts.set(metricIds[name], matching.length);
+    counts.set(metricId, matching.length);
     if (repositoryIds.size) {
       const match = document.createElement('span');
       match.className = 'match';
@@ -385,10 +570,93 @@ function renderCardBoard(cards) {
     }
     lanes.push(lane);
   });
+  if (keptSelect?.key) {
+    const replacement = lanes.flatMap((lane) => Array.from(lane.querySelectorAll('.ui-select-trigger')))
+      .find((trigger) => trigger.dataset.boardFocus === keptSelect.key);
+    if (replacement && replacement.querySelector('.ui-select-label')?.textContent === keptSelect.value)
+      replacement.closest('.ui-select').replaceWith(keptSelect.root);
+  }
   board.replaceChildren(...lanes);
   for (const [id, total] of counts) $(id).textContent = String(total);
-  if (focusKey) boardFocusTarget(focused).focus({ preventScroll: true });
+  if (keptSelect?.root.isConnected && keptSelect.root.contains(focused)) focused.focus({ preventScroll: true });
+  else if (focusKey) boardFocusTarget(focused).focus({ preventScroll: true });
+  else if (displacedHide && focused === boardFilter.trigger) {
+    const restored = boardFocusTarget(displacedHide.trigger, null);
+    if (restored || !boardActions.has(displacedHide.key)) clearDisplacedHide();
+    restored?.focus({ preventScroll: true });
+  }
+  syncBoardMetricTiles();
 }
+
+// Metric tiles jump to their lane only while the rendered board wraps; the computed
+// board grid is the single source of truth, never viewport width or the metric grid.
+const boardLaneTargets = new Map([
+  ['In progress', { metricId: 'metric-active', headingId: 'board-lane-active-heading' }],
+  ['Queued', { metricId: 'metric-queued', headingId: 'board-lane-queued-heading' }],
+  ['Completed', { metricId: 'metric-completed', headingId: 'board-lane-completed-heading' }],
+  ['Inactive', { metricId: 'metric-inactive', headingId: 'board-lane-inactive-heading' }],
+]);
+/** Rendered board track count; null while the board has no layout (e.g. hidden tab). */
+function boardColumnCount(board) {
+  if (!board.getClientRects().length) return null;
+  const tracks = String(getComputedStyle(board).getPropertyValue('grid-template-columns') || '')
+    .replace(/\[[^\]]*\]/g, ' ').trim();
+  // Only resolved track lists count; an unresolved value is not a layout fact.
+  if (!tracks || tracks === 'none' || /[(]/.test(tracks)) return 0;
+  return tracks.split(/\s+/).length;
+}
+function syncBoardMetricTiles() {
+  const board = $('board');
+  const columns = boardColumnCount(board);
+  if (columns === null) return;
+  const lanes = board.querySelectorAll('.lane').length;
+  const wrapped = columns > 0 && lanes > 0 && columns < lanes;
+  for (const [lane, { metricId, headingId }] of boardLaneTargets) {
+    const value = $(metricId);
+    let tile = value.closest('.metric');
+    const interactive = wrapped && $(headingId) !== null;
+    if ((tile.tagName === 'BUTTON') !== interactive) tile = swapMetricTile(tile, interactive, lane);
+    if (!interactive) continue;
+    const label = tile.querySelector('.metric-label')?.textContent ?? lane;
+    const name = label + ': ' + value.textContent + '. Go to ' + lane + ' lane';
+    if (tile.getAttribute('aria-label') !== name) tile.setAttribute('aria-label', name);
+  }
+}
+function swapMetricTile(tile, interactive, lane) {
+  const next = document.createElement(interactive ? 'button' : 'div');
+  next.className = tile.className;
+  next.append(...Array.from(tile.childNodes));
+  if (interactive) {
+    next.type = 'button';
+    next.addEventListener('click', () => jumpToBoardLane(lane));
+  }
+  const focused = document.activeElement === tile;
+  tile.replaceWith(next);
+  if (focused) {
+    // Keep keyboard position on the same tile without leaving a detached or hidden target.
+    if (!interactive) {
+      next.setAttribute('tabindex', '-1');
+      next.addEventListener('blur', () => next.removeAttribute('tabindex'), { once: true });
+    }
+    next.focus({ preventScroll: true });
+  }
+  return next;
+}
+function jumpToBoardLane(lane) {
+  // Resolve at activation: polling replaces every lane heading.
+  const heading = $(boardLaneTargets.get(lane).headingId);
+  if (!heading?.isConnected) return;
+  heading.focus({ preventScroll: true });
+  const section = heading.closest('.lane') ?? heading;
+  const bar = document.querySelector('.topbar');
+  // Explicit offset below the measured sticky bar; scrollTo ignores scroll-padding, so it applies once.
+  const offset = (bar ? bar.getBoundingClientRect().height : 0) + 12;
+  const scrolled = Number.isFinite(window.scrollY) ? window.scrollY : 0;
+  window.scrollTo({ top: Math.max(0, Math.round(section.getBoundingClientRect().top + scrolled - offset)) });
+}
+new ResizeObserver(() => syncBoardMetricTiles()).observe($('board'));
+window.addEventListener('resize', () => syncBoardMetricTiles());
+document.addEventListener('visibilitychange', () => { if (!document.hidden) syncBoardMetricTiles(); });
 
 function applyBoardFilters(next) {
   // Lane expansion survives polling and sorting, but not a different repository set.
@@ -445,27 +713,63 @@ function refreshWorkerActivity() {
   setDrainNotice('Refreshing worker activity…');
   return refresh(true);
 }
+/** Unsettled Overview actions by exact target key; see runBoardAction. */
+const boardActions = new Map();
+const boardActionResponseLimitMs = 30000;
+function redrawBoardActions() {
+  if (state.lastStatus) renderCardBoard(state.lastStatus.cards);
+}
+function releaseBoardAction(key, entry) {
+  clearTimeout(entry.timer);
+  boardActions.delete(key);
+  const status = $('board-action-status');
+  if (status && status.textContent === entry.announcement) status.textContent = '';
+}
+/** Only a successful read started after an action settled is authoritative for it. */
+function releaseSettledBoardActions(sequence) {
+  for (const [key, entry] of boardActions)
+    if (entry.settledAt !== null && entry.settledAt < sequence) releaseBoardAction(key, entry);
+}
+/** A failed read stops the animation but keeps the guard against a duplicate action. */
+function staleSettledBoardActions(sequence) {
+  let changed = false;
+  for (const entry of boardActions.values()) {
+    if (entry.settledAt === null || entry.settledAt >= sequence || entry.stale) continue;
+    entry.stale = true;
+    changed = true;
+  }
+  if (changed) redrawBoardActions();
+}
 async function refresh(force = false, hideError = '') {
   if (!force && overviewRefreshBlocked()) { state.refreshPending = true; return; }
   if (!force && state.refreshInFlight !== 0) return;
   state.refreshPending = false;
   const requestSequence = ++state.refreshSequence;
   state.refreshInFlight = requestSequence;
+  // A status read that never answers is abandoned so it cannot hold the spinner or block polling.
+  const reading = new AbortController();
+  const limit = setTimeout(() => reading.abort(), boardActionResponseLimitMs);
   try {
-    const status = await call('/dashboard/api/status', { method: 'GET' });
+    const status = await call('/dashboard/api/status', { method: 'GET', signal: reading.signal });
     if (requestSequence !== state.refreshSequence) return;
     if (!force && overviewRefreshBlocked()) { state.refreshPending = true; return; }
     const notice = hideError && message.textContent;
+    if (Array.isArray(status?.cards)) releaseSettledBoardActions(requestSequence);
     drawCards(status);
-    if (notice) say(message, notice, true);
-  } catch (error) {
+    // A read is not a response to an unanswered action: its warning stays until that outcome is known.
+    const unanswered = notice || Array.from(boardActions.values(), (entry) => entry.warning).find(Boolean);
+    if (unanswered) say(message, unanswered, true);
+  } catch (failure) {
+    const error = reading.signal.aborted ? new Error('Dashboard status did not respond.') : failure;
     if (requestSequence === state.refreshSequence) {
+      staleSettledBoardActions(requestSequence);
       if ($('disabled-environment-drain')?.hidden === false)
         setDrainNotice('Could not refresh worker activity. Current drain status is unknown.');
       if (!hideError || !message.textContent)
         say(message, error.message + (state.lastStatus ? ' Displayed reviews may be out of date.' : ''), true);
     }
   } finally {
+    clearTimeout(limit);
     if (state.refreshInFlight === requestSequence) state.refreshInFlight = 0;
   }
 }
@@ -483,7 +787,25 @@ async function confirmStop() {
   const job = state.dialogJob;
   const confirm = $('stop-confirm');
   if (!job || confirm.disabled) return;
+  if (state.dialogSource === 'board') return confirmBoardStop(job);
   const fromReviews = job.attempt !== undefined;
+  // The same exact target already submitted from Overview is never sent twice, and the
+  // confirmation never waits on it: it closes at once and Reviews refreshes when that Stop answers.
+  const pending = boardActions.get(boardStopAction(job)?.key);
+  if (pending) {
+    closeStop();
+    const identity = (job.repositoryLabel ?? 'Repository unavailable') + ' #' + job.pullRequestNumber;
+    const notice = fromReviews ? $('review-message') : message;
+    const waiting = 'A Stop for ' + identity + ' is already in progress from Overview; it was not sent again.' +
+      (pending.stale ? ' No response yet. Displayed reviews may be out of date.' : '');
+    say(notice, waiting, pending.stale);
+    if (fromReviews) void pending.done.then((failure) => {
+      if (notice.textContent === waiting)
+        say(notice, failure ? 'Unable to stop this work: ' + failure.message : 'Stop accepted for ' + identity + '.', Boolean(failure));
+      return refreshSessions(true, false);
+    });
+    return;
+  }
   let failure;
   confirm.disabled = true;
   try {
@@ -499,9 +821,28 @@ async function confirmStop() {
   if (fromReviews) await refreshSessions(true, false);
   if (failure) say(fromReviews ? $('review-message') : message, 'Unable to stop this work: ' + failure.message, true);
 }
-function openStop(job, trigger = document.activeElement) {
+/** Overview Stop: close the confirmation at once and acknowledge on the original card. */
+function confirmBoardStop(job) {
+  const identity = (job.repositoryLabel ?? 'Repository unavailable') + ' #' + job.pullRequestNumber;
+  const action = boardStopAction(job);
+  const trigger = state.focusReturn;
+  closeStop(false);
+  if (!action?.key) {
+    say(message, 'Unable to stop this work: ' + (action?.error?.message ?? 'Cancellation identity is missing. Refresh the dashboard before stopping work.'), true);
+    resumeBoardRefresh();
+    return;
+  }
+  if (!boardActions.has(action.key)) {
+    void runBoardAction(action, { label: 'Stopping…', announcement: 'Stopping review for ' + identity, identity, trigger, errorPrefix: 'Unable to stop this work: ' })
+      .then(resumeBoardRefresh);
+  }
+  resumeBoardRefresh();
+}
+/** Source 'board' is an Overview card; the Reviews table keeps its own submit-then-close path. */
+function openStop(job, trigger = document.activeElement, source = 'reviews') {
   if (document.querySelector('dialog[open]')) return;
   state.dialogJob = job;
+  state.dialogSource = source;
   state.focusReturn = trigger instanceof HTMLElement && trigger !== document.body ? trigger : null;
   $('stop-copy').textContent = 'Stop review ' + (job.repositoryLabel ?? 'Repository unavailable') + ' #' + job.pullRequestNumber + '? ' +
     (job.cancellation?.kind === 'queued' ? 'Only this queued request will be cancelled. If it starts or is retried, refresh and try again.'
@@ -511,6 +852,7 @@ function openStop(job, trigger = document.activeElement) {
 function closeStop(resume = true) {
   if ($('stop-confirm').disabled) return;
   state.dialogJob = null;
+  state.dialogSource = null;
   closeBoardDialog('stop-dialog', resume);
 }
 function openDismiss(job, trigger = document.activeElement) {
@@ -522,7 +864,6 @@ function openDismiss(job, trigger = document.activeElement) {
   showDialog($('dismiss-dialog'), $('dismiss-close'));
 }
 function closeDismiss(resume = true) {
-  if ($('dismiss-confirm').disabled) return;
   state.dismissJob = null;
   closeBoardDialog('dismiss-dialog', resume);
 }
@@ -530,7 +871,8 @@ function closeBoardDialog(id, resume) {
   hideDialog($(id));
   const trigger = state.focusReturn;
   state.focusReturn = null;
-  const target = trigger?.isConnected ? trigger : document.querySelector('.tab[aria-selected="true"]');
+  const tab = document.querySelector('.tab[aria-selected="true"]');
+  const target = trigger?.isConnected ? trigger : boardActionIdentities.has(trigger) ? boardFocusTarget(trigger, tab) : tab;
   target?.focus({ preventScroll: true });
   if (resume) resumeBoardRefresh();
 }
@@ -538,20 +880,15 @@ function closeBoardDialog(id, resume) {
 $('stop-confirm').onclick = confirmStop;
 $('dismiss-confirm').onclick = async () => {
   const job = state.dismissJob;
-  const confirm = $('dismiss-confirm');
-  if (!job || confirm.disabled) return;
-  let failure;
-  confirm.disabled = true;
-  try {
-    await call('/dashboard/api/dismiss', jsonOptions({ repositoryId: job.repositoryId, pullRequestNumber: job.pullRequestNumber, headSha: job.headSha }));
-  } catch (error) {
-    failure = error;
-  } finally {
-    confirm.disabled = false;
-    closeDismiss(false);
+  if (!job) return;
+  const hide = boardHideActions(job).find((action) => action.path === '/dashboard/api/dismiss');
+  const trigger = state.focusReturn;
+  closeDismiss(false);
+  if (hide && !boardActions.has(hide.key) && !pendingCardAction(job)) {
+    const identity = (job.repositoryLabel ?? 'Repository unavailable') + ' #' + job.pullRequestNumber;
+    await runBoardAction(hide, { announcement: 'Dismissing merged review for ' + identity, identity, trigger });
   }
-  await refresh(true);
-  if (failure) say(message, failure.message, true);
+  resumeBoardRefresh();
 };
 for (const [name, close] of [['stop', closeStop], ['dismiss', closeDismiss]]) {
   const dialog = $(name + '-dialog');

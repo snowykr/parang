@@ -33,6 +33,13 @@ import {
   retainRepositoryEvidence,
 } from "../src/runtime/repository-object-cache.js";
 import { runReviewObjectGit, verifyReviewObjectGraph } from "../src/runtime/review-object-transfer.js";
+import {
+  createSourceObservationCollector,
+  type SourceEvent,
+  type SourceObservation,
+  type SourceObservationSnapshot,
+  type SourcePhase,
+} from "../src/runtime/source-observations.js";
 import { cleanupStaleArtifacts, cleanupStaleWorkspaces } from "../src/workers/cleanup.js";
 
 async function command(args: readonly string[], cwd?: string, env?: Record<string, string>): Promise<string> {
@@ -1268,6 +1275,261 @@ test("a cleanup failure and an eviction failure are both reported", async () => 
     } finally {
       await chmod(owner, 0o700);
     }
+  } finally {
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+const role = "controller_evidence" as const;
+const phases = (snapshot: SourceObservationSnapshot, phase: SourcePhase, outcome?: string) =>
+  snapshot.phases
+    .filter(
+      (series) => series.role === role && series.phase === phase && (outcome ?? series.outcome) === series.outcome,
+    )
+    .reduce((sum, series) => sum + series.count, 0);
+const events = (snapshot: SourceObservationSnapshot, event: SourceEvent) =>
+  snapshot.events.find((entry) => entry.role === role && entry.event === event)?.count ?? 0;
+const transferred = (snapshot: SourceObservationSnapshot, kind: string) =>
+  snapshot.transfers.find((entry) => entry.role === role && entry.kind === kind);
+
+/** Bare-only cache preparation, as in remote dispatch. */
+function populateBare(
+  f: Fixture,
+  pr: 1 | 2,
+  options: {
+    readonly workspaceRoot?: string;
+    readonly attemptId?: string;
+    readonly checkoutGitDir?: string;
+    readonly observation?: SourceObservation;
+    readonly signal?: AbortSignal;
+    readonly git?: (gitDir: string, ...args: string[]) => Promise<string>;
+  } = {},
+) {
+  return populateFromRepositoryCache({
+    workspaceRoot: options.workspaceRoot ?? f.workspace,
+    host: "github.com",
+    repository: { owner: "acme", name: "widget" },
+    url: f.remote,
+    pullRequestNumber: pr,
+    headSha: f.heads[pr - 1]!,
+    baseSha: f.base,
+    git: options.git ?? ((gitDir, ...args) => command(args, undefined, { GIT_DIR: gitDir })),
+    ...(options.attemptId === undefined ? {} : { attemptId: options.attemptId }),
+    ...(options.checkoutGitDir === undefined ? {} : { checkoutGitDir: options.checkoutGitDir }),
+    ...(options.observation === undefined ? {} : { observation: options.observation }),
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
+  });
+}
+
+function expectNoSensitiveNames(snapshot: SourceObservationSnapshot, f: Fixture, attempts: readonly string[]) {
+  const text = JSON.stringify(snapshot);
+  for (const secret of [f.root, "acme", "widget", "github.com", f.base, ...f.heads, ...attempts])
+    expect(text).not.toContain(secret);
+}
+
+test("controller cache observations separate cold creation, warm fetch, checkout links and evidence retention", async () => {
+  const f = await fixture();
+  try {
+    const collector = createSourceObservationCollector();
+    const observation = collector.observation(role);
+    const checkoutGitDir = join(f.root, "checkout.git");
+    await command(["init", "--bare", "--quiet", checkoutGitDir]);
+    await populateBare(f, 1, { attemptId: "attempt-secret-1", checkoutGitDir, observation });
+    let snapshot = collector.snapshot();
+    expect(events(snapshot, "cache_created")).toBe(1);
+    expect(phases(snapshot, "lock_wait", "ok")).toBe(1);
+    // One timed phase per Git fetch command: the head, then the base.
+    expect(phases(snapshot, "fetch", "ok")).toBe(2);
+    expect(phases(snapshot, "fetch", "error")).toBe(0);
+    expect(phases(snapshot, "verify", "ok")).toBe(1);
+    expect(phases(snapshot, "gc")).toBe(0);
+    expect(phases(snapshot, "link", "ok")).toBe(1);
+    const coldFetched = transferred(snapshot, "fetched")!;
+    expect(coldFetched.operations).toBe(2);
+    expect(coldFetched.files).toBeGreaterThan(0);
+    expect(coldFetched.bytes).toBeGreaterThan(0);
+    // Linking into the checkout writes no object data: every cached object file is a hard link.
+    const linked = transferred(snapshot, "hardlink")!;
+    expect(linked.files).toBeGreaterThan(0);
+    expect(linked.bytes).toBeGreaterThan(0);
+    expect(transferred(snapshot, "stream")).toBeUndefined();
+    expect(transferred(snapshot, "reflink")).toBeUndefined();
+    expect(snapshot.events.map((entry) => entry.event)).not.toContain("fetch_ref_fallback");
+    expectNoSensitiveNames(snapshot, f, ["attempt-secret-1"]);
+
+    collector.reset();
+    await populateBare(f, 2, { observation });
+    snapshot = collector.snapshot();
+    expect(events(snapshot, "cache_created")).toBe(0);
+    // A warm cache still runs both fetch commands, but only the new pull request's objects arrive.
+    expect(phases(snapshot, "fetch", "ok")).toBe(2);
+    const warmFetched = transferred(snapshot, "fetched")!;
+    expect(warmFetched.operations).toBe(2);
+    expect(warmFetched.bytes).toBeGreaterThan(0);
+    expect(warmFetched.bytes).toBeLessThan(coldFetched.bytes);
+    expect(phases(snapshot, "link")).toBe(0);
+    expect(transferred(snapshot, "hardlink")).toBeUndefined();
+
+    collector.reset();
+    const location = {
+      workspaceRoot: f.workspace,
+      host: "github.com",
+      repository: { owner: "acme", name: "widget" },
+      attemptId: "attempt-secret-1",
+    };
+    const evidence = await retainRepositoryEvidence({ ...location, headSha: f.heads[0], baseSha: f.base, observation });
+    snapshot = collector.snapshot();
+    expect(phases(snapshot, "retain_lock_wait", "ok")).toBe(1);
+    expect(phases(snapshot, "retain", "ok")).toBe(1);
+    // Graph verification runs after the lock is released and is its own phase.
+    expect(phases(snapshot, "verify", "ok")).toBe(1);
+    expect(transferred(snapshot, "hardlink")!.files).toBeGreaterThan(0);
+    expect(snapshot.phases.every((series) => series.role === role)).toBe(true);
+    expectNoSensitiveNames(snapshot, f, ["attempt-secret-1", evidence.generationId]);
+    await releaseRepositoryEvidence({ ...location, generationId: evidence.generationId });
+  } finally {
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test("observing a controller cache preparation runs exactly the same Git commands", async () => {
+  const f = await fixture();
+  try {
+    // Paths differ only in the workspace directory name.
+    const record =
+      (calls: string[]) =>
+      (gitDir: string, ...args: string[]) => {
+        calls.push(`${gitDir.replace(/\/(?:plain|observed)\//, "/workspace/")} ${args.join(" ")}`);
+        return command(args, undefined, { GIT_DIR: gitDir });
+      };
+    const plain: string[] = [];
+    const observed: string[] = [];
+    const plainRoot = join(f.root, "plain");
+    const observedRoot = join(f.root, "observed");
+    await populateBare(f, 1, { workspaceRoot: plainRoot, attemptId: "same", git: record(plain) });
+    const collector = createSourceObservationCollector();
+    await populateBare(f, 1, {
+      workspaceRoot: observedRoot,
+      attemptId: "same",
+      git: record(observed),
+      observation: collector.observation(role),
+    });
+    expect(observed).toEqual(plain);
+    expect(plain.length).toBeGreaterThan(0);
+    const cache = (root: string) => join(root, repositoryCacheDirectoryName, "github.com", "acme", "widget.git");
+    const refs = (root: string) =>
+      command(["for-each-ref", "--format=%(refname) %(objectname)"], undefined, { GIT_DIR: cache(root) });
+    expect(await refs(observedRoot)).toBe(await refs(plainRoot));
+  } finally {
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test("a failed wait observer cannot strand the acquired cache lock", async () => {
+  const f = await fixture();
+  try {
+    const observation = createSourceObservationCollector().observation(role);
+    const failed = new Error("observer failed");
+    const observer = {
+      ...observation.observer,
+      phase() {
+        throw failed;
+      },
+    };
+    await expect(populateBare(f, 1, { observation: { role, observer } })).rejects.toBe(failed);
+    await populateBare(f, 1, { signal: AbortSignal.timeout(3000) });
+    await lstat(join(f.cache, "objects"));
+  } finally {
+    await rm(f.root, { recursive: true, force: true });
+  }
+}, 10000);
+
+test("a failed cache fetch is the same error observed or not and records the fallback and the kept cache", async () => {
+  const f = await fixture();
+  try {
+    const outage = new Error("GitHub outage");
+    const failingFetch = (gitDir: string, ...args: string[]) =>
+      args[0] === "fetch" ? Promise.reject(outage) : command(args, undefined, { GIT_DIR: gitDir });
+    await expect(populateBare(f, 1, { workspaceRoot: join(f.root, "plain"), git: failingFetch })).rejects.toBe(outage);
+    const collector = createSourceObservationCollector();
+    const observation = collector.observation(role);
+    await expect(populateBare(f, 1, { git: failingFetch, observation })).rejects.toBe(outage);
+    // Both keep the cache, which is still a repository.
+    await lstat(join(f.root, "plain", repositoryCacheDirectoryName, "github.com", "acme", "widget.git", "objects"));
+    await lstat(join(f.cache, "objects"));
+    const snapshot = collector.snapshot();
+    expect(phases(snapshot, "fetch", "error")).toBe(2);
+    expect(phases(snapshot, "fetch", "ok")).toBe(0);
+    expect(phases(snapshot, "verify")).toBe(0);
+    expect(events(snapshot, "fetch_ref_fallback")).toBe(1);
+    expect(events(snapshot, "fetch_failed")).toBe(1);
+    expect(events(snapshot, "cache_kept")).toBe(1);
+    expect(events(snapshot, "cache_discarded")).toBe(0);
+    // Nothing arrived, but both attempts are still counted.
+    expect(transferred(snapshot, "fetched")).toMatchObject({ operations: 2, files: 0, bytes: 0 });
+    expect(JSON.stringify(snapshot)).not.toContain("outage");
+  } finally {
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test("a cancelled cache lock wait is an aborted outcome, not a held cache", async () => {
+  const f = await fixture();
+  try {
+    await mkdir(join(f.cache, ".."), { recursive: true });
+    const release = await acquireNativeFileLock(join(f.cache, "..", "widget.lock"), 0);
+    try {
+      const aborter = new AbortController();
+      const collector = createSourceObservationCollector();
+      const pending = populateBare(f, 1, { signal: aborter.signal, observation: collector.observation(role) });
+      await Bun.sleep(200);
+      aborter.abort(new Error("review cancelled"));
+      await expect(pending).rejects.toThrow("review cancelled");
+      const snapshot = collector.snapshot();
+      expect(phases(snapshot, "lock_wait", "aborted")).toBe(1);
+      expect(phases(snapshot, "lock_wait", "ok")).toBe(0);
+      expect(events(snapshot, "cache_held")).toBe(0);
+      expect(phases(snapshot, "fetch")).toBe(0);
+    } finally {
+      release();
+    }
+  } finally {
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test("discard and eviction record pinned, discarded and evicted caches", async () => {
+  const f = await fixture();
+  try {
+    const collector = createSourceObservationCollector();
+    const observation = collector.observation(role);
+    const location = {
+      workspaceRoot: f.workspace,
+      host: "github.com",
+      repository: { owner: "acme", name: "widget" },
+      attemptId: "pinned-attempt",
+    };
+    await populateBare(f, 1, { attemptId: location.attemptId });
+    const evidence = await retainRepositoryEvidence({ ...location, headSha: f.heads[0], baseSha: f.base });
+    await discardRepositoryCache({ ...location, observation });
+    await lstat(join(f.cache, "objects"));
+    expect(events(collector.snapshot(), "cache_pinned")).toBe(1);
+    expect(events(collector.snapshot(), "cache_discarded")).toBe(0);
+    await releaseRepositoryEvidence({ ...location, generationId: evidence.generationId });
+    await discardRepositoryCache({ ...location, observation });
+    await expect(lstat(f.cache)).rejects.toThrow();
+    expect(events(collector.snapshot(), "cache_discarded")).toBe(1);
+
+    collector.reset();
+    await populateBare(f, 1);
+    const old = new Date("2000-01-01T00:00:00.000Z");
+    await utimes(join(f.cache, "..", "widget.lock"), old, old);
+    expect(await evictInactiveRepositoryCaches(f.workspace, Date.now(), 1, observation)).toBe(1);
+    await expect(lstat(f.cache)).rejects.toThrow();
+    const snapshot = collector.snapshot();
+    expect(phases(snapshot, "evict", "ok")).toBe(1);
+    expect(events(snapshot, "evicted_stale")).toBe(1);
+    expectNoSensitiveNames(snapshot, f, ["pinned-attempt"]);
   } finally {
     await rm(f.root, { recursive: true, force: true });
   }

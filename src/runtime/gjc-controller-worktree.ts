@@ -6,6 +6,7 @@ import { join, resolve, sep } from "node:path";
 import { canonicalizeJson, sha256Hex } from "../contracts/canonical.js";
 import type { CommandRunner, GitHubUserCredential } from "../github-user/types.js";
 import { StructuredLogger } from "../observability/logger.js";
+import { NativeFileLockUnavailableError } from "./native-child-process.js";
 import {
   discardRepositoryCache,
   isRepositoryCacheHeld,
@@ -13,6 +14,15 @@ import {
 } from "./repository-object-cache.js";
 import { finalizeReviewDiagnosticsForCleanup } from "./review-diagnostic-store.js";
 import { isReviewObjectDrainUnresolved } from "./review-object-transfer.js";
+import {
+  observeFetchedObjects,
+  observeSourceEvent,
+  observeSourcePhase,
+  type SourceObservation,
+  sourceOutcomeOf,
+  sourcePhaseEnd,
+  sourcePhaseStart,
+} from "./source-observations.js";
 
 export interface ControllerWorktreeLease {
   readonly path: string;
@@ -318,6 +328,29 @@ export async function reclaimAuthorizedControllerWorktree(input: {
   readonly name: string;
   readonly quarantineName: string;
   readonly marker: { readonly text: string; readonly digest: string };
+  /**
+   * Opt-in benchmark observation (#382), timed as `reclaim`: `removed`/`gone` is `ok`,
+   * `refused` is `bypassed` (nothing deleted). Production never passes it.
+   */
+  readonly observation?: SourceObservation;
+}): Promise<"removed" | "gone" | "refused"> {
+  const start = sourcePhaseStart(input.observation);
+  if (start === undefined) return reclaimControllerWorktree(input);
+  try {
+    const outcome = await reclaimControllerWorktree(input);
+    sourcePhaseEnd(input.observation, "reclaim", outcome === "refused" ? "bypassed" : "ok", start);
+    return outcome;
+  } catch (error) {
+    sourcePhaseEnd(input.observation, "reclaim", sourceOutcomeOf(error), start);
+    throw error;
+  }
+}
+
+async function reclaimControllerWorktree(input: {
+  readonly workspaceRoot: string;
+  readonly name: string;
+  readonly quarantineName: string;
+  readonly marker: { readonly text: string; readonly digest: string };
 }): Promise<"removed" | "gone" | "refused"> {
   const root = normalizedRoot(input.workspaceRoot);
   if (
@@ -494,7 +527,14 @@ export async function createControllerWorktree(input: {
   readonly signal?: AbortSignal;
   /** Overrides the repository cache's pack limit (tests). */
   readonly repositoryCachePackLimit?: number;
+  /**
+   * Opt-in benchmark observation (#382). Forwarded to the repository cache; the checkout's own
+   * direct fetches, exact-commit verification and `git checkout` are timed as `fetch`, `verify`
+   * and `checkout`. Production never passes it.
+   */
+  readonly observation?: SourceObservation;
 }): Promise<ControllerWorktreeLease> {
+  const observation = input.observation;
   const root = normalizedRoot(input.workspaceRoot);
   const name = controllerWorktreeName(input);
   if (!/^[0-9a-f]{40,64}$/i.test(input.headSha) || !/^[0-9a-f]{40,64}$/i.test(input.baseSha))
@@ -576,6 +616,7 @@ export async function createControllerWorktree(input: {
         git: (gitDir, ...args) => runGit(gitDir, args),
         ...(input.signal === undefined ? {} : { signal: input.signal }),
         ...(input.repositoryCachePackLimit === undefined ? {} : { packLimit: input.repositoryCachePackLimit }),
+        ...(observation === undefined ? {} : { observation }),
       });
       cached = true;
     } catch (error) {
@@ -583,29 +624,40 @@ export async function createControllerWorktree(input: {
       // failure and the distinct hold seen by its waiters.
       if (isReviewObjectDrainUnresolved(error) || isRepositoryCacheHeld(error)) throw error;
       input.signal?.throwIfAborted();
+      // A busy lock is a bypass; a broken cache already reported kept/pinned/discarded.
+      if (error instanceof NativeFileLockUnavailableError) observeSourceEvent(observation, "bypass_busy");
       new StructuredLogger().warn("repository object cache failed; fetching the review checkout directly", {
         repository: `${input.repository.owner}/${input.repository.name}`,
         pullRequestNumber: input.pullRequestNumber,
         error: error instanceof Error ? error.message : String(error),
       });
     }
-    const fetchDirectly = async (): Promise<void> => {
+    // Without an observation this is exactly `git("fetch", ...)`.
+    const fetchCommand = (refspec: string): Promise<string> =>
+      observeSourcePhase(
+        observation,
+        "fetch",
+        () => observeFetchedObjects(observation, metadataPath, () => git("fetch", "--no-tags", "origin", refspec)),
+        input.signal,
+      );
+    const fetchWithFallback = async (refspec: string, fallback: string): Promise<void> => {
       try {
-        await git("fetch", "--no-tags", "origin", input.headSha);
+        await fetchCommand(refspec);
       } catch (error) {
         if (isReviewObjectDrainUnresolved(error)) throw error;
         input.signal?.throwIfAborted();
-        await git("fetch", "--no-tags", "origin", `refs/pull/${input.pullRequestNumber}/head`);
-      }
-      try {
-        await git("fetch", "--no-tags", "origin", input.baseSha);
-      } catch (error) {
-        if (isReviewObjectDrainUnresolved(error)) throw error;
-        input.signal?.throwIfAborted();
-        await git("fetch", "--no-tags", "origin", "HEAD");
+        observeSourceEvent(observation, "fetch_ref_fallback");
+        await fetchCommand(fallback).catch((fallbackError: unknown) => {
+          observeSourceEvent(observation, "fetch_failed");
+          throw fallbackError;
+        });
       }
     };
-    const verifyAndCheckOut = async (fromCache: boolean): Promise<void> => {
+    const fetchDirectly = async (): Promise<void> => {
+      await fetchWithFallback(input.headSha, `refs/pull/${input.pullRequestNumber}/head`);
+      await fetchWithFallback(input.baseSha, "HEAD");
+    };
+    const verifyCommits = async (fromCache: boolean): Promise<void> => {
       if (
         (await git("rev-parse", "--verify", "--end-of-options", `${input.headSha}^{commit}`)).toLowerCase() !==
         input.headSha.toLowerCase()
@@ -628,7 +680,15 @@ export async function createControllerWorktree(input: {
       // three trees, not their history; rev-list fails on any missing object.
       if (fromCache)
         await git("rev-list", "--objects", "--no-walk", "--quiet", input.baseSha, mergeBase, input.headSha);
-      await git("checkout", "--detach", "--force", input.headSha);
+    };
+    const verifyAndCheckOut = async (fromCache: boolean): Promise<void> => {
+      await observeSourcePhase(observation, "verify", () => verifyCommits(fromCache), input.signal);
+      await observeSourcePhase(
+        observation,
+        "checkout",
+        () => git("checkout", "--detach", "--force", input.headSha),
+        input.signal,
+      );
       if (
         (await git("rev-parse", "--verify", "--end-of-options", "HEAD^{commit}")).toLowerCase() !==
         input.headSha.toLowerCase()
@@ -641,6 +701,7 @@ export async function createControllerWorktree(input: {
     } catch (error) {
       if (!cached || isReviewObjectDrainUnresolved(error)) throw error;
       input.signal?.throwIfAborted();
+      observeSourceEvent(observation, "bypass_corrupt");
       // The cache had the exact commits but not every object they reach. Its
       // objects are dropped from the checkout, which is fetched directly, and
       // the next review rebuilds the cache.
@@ -654,6 +715,7 @@ export async function createControllerWorktree(input: {
         host,
         repository: input.repository,
         ...(input.signal === undefined ? {} : { signal: input.signal }),
+        ...(observation === undefined ? {} : { observation }),
       }).catch((discardError: unknown) => {
         if (isRepositoryCacheHeld(discardError) || isReviewObjectDrainUnresolved(discardError)) throw discardError;
       });

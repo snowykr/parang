@@ -995,6 +995,13 @@ export interface DashboardReviewExecution {
     readonly reviewUrl: string;
   };
 }
+/** Selects durable attempts for the paged per-attempt projection; predicates apply before the page. */
+export interface DashboardReviewExecutionFilter {
+  readonly repositoryId?: string;
+  readonly jobId?: string;
+  readonly limit: number;
+  readonly offset: number;
+}
 export interface DashboardCompletedReview {
   readonly repositoryId: string;
   readonly pullRequestNumber: number;
@@ -1034,6 +1041,8 @@ export interface DashboardCardBase {
   readonly cancellable: boolean;
   readonly cancellation?: DashboardCancellationTarget;
   readonly retryable?: boolean;
+  /** Latest attempt for scoping Retry feedback, not retry authority. Zero before the first claim. */
+  readonly retryAttempt?: number;
   /**
    * Retry is refused only because a review POST of the head is unresolved: the card offers Retry behind a
    * confirmation that the operator checked the pull request on GitHub and no review of this head was posted.
@@ -1396,6 +1405,15 @@ export function queuedCiHold(evidence: QueuedCiEvidence): QueuedCiHold | undefin
   return undefined;
 }
 
+/**
+ * Display-only phase of one In progress card, derived from the exact current attempt's
+ * evidence. Preparing: claimed, before verified execution admission. In progress:
+ * execution admitted, no result or publication handoff yet. Finalizing: result obtained
+ * or publication handoff, retry or reconciliation; never a verdict or publication proof.
+ * It grants no execution, cancellation, retry or publication authority.
+ */
+export type DashboardActivePhase = "Preparing" | "In progress" | "Finalizing";
+
 export interface DashboardRunningCard extends DashboardCardBase {
   readonly kind: "RUNNING";
   readonly lane: "In progress";
@@ -1404,6 +1422,8 @@ export interface DashboardRunningCard extends DashboardCardBase {
   readonly claimEpoch: string;
   /** Display label for the current placement, not proof that execution started. */
   readonly environmentLabel?: string;
+  /** Absent when the attempt's evidence is unknown (legacy or no longer current). */
+  readonly phase?: DashboardActivePhase;
 }
 
 export interface DashboardPublicationReconcilingCard extends DashboardCardBase {
@@ -1411,6 +1431,7 @@ export interface DashboardPublicationReconcilingCard extends DashboardCardBase {
   readonly lane: "In progress";
   readonly tag: "PUBLICATION RECONCILIATION";
   readonly copy: "Publication requires reconciliation.";
+  readonly phase?: "Finalizing";
 }
 
 export interface DashboardPublicationRetryingCard extends DashboardCardBase {
@@ -1419,6 +1440,7 @@ export interface DashboardPublicationRetryingCard extends DashboardCardBase {
   readonly tag: "PUBLICATION RETRY";
   readonly copy: "Publication retry is deferred.";
   readonly retryNotBefore?: string;
+  readonly phase?: "Finalizing";
 }
 
 export interface DashboardOwnerConfirmationCard extends DashboardCardBase {
@@ -1501,9 +1523,17 @@ export interface DashboardRequestedReview {
   readonly ciDisposition?: RequestedReviewCiDisposition;
   readonly ciStatus?: CiStatus;
 }
-export type DismissMergedReviewOutcome = "dismissed" | "not_found" | "conflict";
+/**
+ * Outcome of hiding one dashboard card by its exact identity. `already_dismissed`
+ * is an exact replay of a recorded dismissal: nothing is written, and a stale
+ * identity is still a `conflict`.
+ */
+export type DismissCardOutcome = "dismissed" | "already_dismissed" | "not_found" | "conflict";
+export type DismissMergedReviewOutcome = DismissCardOutcome;
 /** Dashboard-only completed-card presentation dismissal; it never changes PR or review lifecycle state. */
-export type DismissCompletedCardOutcome = "dismissed" | "not_found" | "conflict";
+export type DismissCompletedCardOutcome = DismissCardOutcome;
+/** Hiding a stopped card never releases its execution stop. */
+export type DismissStoppedCardOutcome = DismissCardOutcome;
 export class RepositoryPausedError extends Error {
   constructor(readonly repositoryId: string) {
     super(`Repository ${repositoryId} is paused`);

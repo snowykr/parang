@@ -12,11 +12,13 @@
 | `parang review list` / `review show <job-id>` | Review jobs, newest first, and one job with its cancellation identity |
 | `parang review cancel <job-id>` / `review retry <job-id>` | Stop a review; queue a fresh attempt (`--unresolved-post` settles an unresolved POST) |
 | `parang review priority <job-id\|url> <level>` | Change a queued review's priority (`critical`, `high`, `normal`, `low` or -100..100) |
+| `parang review attempts` | Every durable review attempt with its environment, newest start first ([below](#review-attempts)) |
+| `parang review dismiss <completed\|stopped\|merged> --target <file> --confirm` | Hide one Overview card by the exact identity `status --json` reports ([below](#hiding-overview-cards)) |
 | `parang repo list` / `show` / `add` / `update` / `remove` | The repository list and each repository's policy |
 | `parang env list` / `show` / `add` / `update` / `remove` | Local and SSH execution capacity, dispatch priority and saved connection settings ([below](#compute-environments)) |
 | `parang env test` / `retry` / `approve-host-key` / `confirm-local` | Request connection checks, approve a verified SSH key, and confirm post-upgrade Local capacity |
 | `parang update ...` | Update or roll back the user-unit deployment ([README](../README.md#updating)) |
-| `parang worktree list [--environment <id>]` / `worktree release <checkout-name-or-custody-id> [--environment <id>]` | Review checkouts that wait for an operator release, and removing one after inspection ([below](#held-review-checkouts)) |
+| `parang worktree list [--environment <id>]` / `worktree release <checkout-name-or-custody-id> [--environment <id>]` / `worktree release-bulk --environment <id> [--confirm <digest>]` | Review checkouts that wait for an operator release, removing one after inspection, and requesting release of an environment's bulk-eligible set after a preview ([below](#held-review-checkouts)) |
 | `parang config validate <path>` | Check a configuration file (and the preset, when `PARANG_GJC_AGENT_DIR` is set) |
 | `parang version` | Version and source revision |
 | `parang daemon` / `parang review-worker` | The two service processes |
@@ -73,6 +75,11 @@ parang review list --state BLOCKED
 parang review show '<job-id>' --json
 parang review priority '<job-id>' high --json
 parang review priority https://github.com/YOUR_ORG/YOUR_REPO/pull/123 -20 --json
+parang review attempts --repo YOUR_ORG/YOUR_REPO --limit 50 --offset 0 --json
+parang review attempts --job '<job-id>' --json
+parang status --json
+# Write the card identity read from status --json to a file first (see Hiding Overview cards).
+parang review dismiss stopped --target stopped.json --confirm --json
 parang env list --json
 parang env show local --json
 # Replace <revision> with the revision just read; this drains Local only.
@@ -100,6 +107,62 @@ If a stopped local or remote attempt ended physically but its result is unknown 
 `review priority <job-id|url> <level>` changes the priority of a queued review, as the priority menu on a Queued dashboard card does; a higher priority is claimed first. The level is `critical` (100), `high` (50), `normal` (0) or `low` (-50), in any case, or an integer from -100 to 100 (a negative number is a value, not an option). A pull-request URL names that pull request's queued review, whether its repository is listed or was recorded by a manual review of any repository. It returns `{status: updated, jobId, priority}`; it fails with `NOT_FOUND` (exit 3) when the job is unknown or the pull request has no queued review, and with `CONFLICT` (exit 4) when the review is already running or has finished. `review list` and `review show` report each job's `priority`.
 
 Review reads query durable jobs, including completed work, rather than the dashboard's bounded active-card feed. `review list --limit 200 --offset 0` pages newest requests first (maximum limit 500); filters apply before pagination. `review show <job-id>` is independent of page boundaries. For a literal id beginning with a dash, put options first and use `--`, for example `parang repo show --json -- -widget`.
+
+`latestAttempt` in `review list`, `review show` and `review status` is the newest attempt of the job's current evidence epoch, `{number, state, verdict, environmentId, environmentLabel}`. `environmentId` and `environmentLabel` name the environment that attempt ran in, from the same run row and with the same label as the dashboard Reviews feed (for example `"environmentId": "local", "environmentLabel": "Local"`); both are absent when the attempt recorded no environment.
+
+### Review attempts
+
+`parang review attempts [--repo <id>] [--job <job-id>] [--limit <n>] [--offset <n>]` is read-only and lists durable attempts, one row per attempt, through the sanitized per-attempt projection that dashboard **Reviews → Review executions** uses. A row has `jobId`, `attempt`, `repositoryId`, `repositoryLabel` (when the owner/name is valid), `pullRequestNumber`, `pullRequestUrl`, `headSha`, `authorLogin` (the latest observed pull-request author; absent when that metadata is missing), `environmentId` and `environmentLabel` (absent when none was recorded), `state` (`RUNNING`, `COMPLETED`, `FAILED`, `CANCELLED` or `BLOCKED`), `startedAt`, `finishedAt` (once ended), `cancellable`, `outcomeCode` and `firstFailure` `{stage, reason}` when recorded, `summary`, and `result` `{reviewState, headSha, submittedAt, reviewUrl}` for a submitted review. Errors, tokens, prompts, private paths and protected diagnostics are never included. Two attempts of one job are two rows with the same `jobId` and attempts `1` and `2`. To act on a job use `review show <job-id>`: its `cancellation` identity, not `cancellable`, is what `review cancel` accepts.
+
+- **Scope.** `--repo` takes a repository id (as `repo list` shows it, not a URL) and `--job` a review job id; both are exact matches, combine with AND and apply before pagination. An id that matches nothing returns `[]`, not `NOT_FOUND`. There is no time window: unlike the dashboard's selected period (seven days by default), it reaches every attempt still in the database.
+- **Order.** Normalized UTC `startedAt`, newest first; ties by `jobId` ascending, then `attempt` ascending. An attempt whose start time cannot be parsed sorts last.
+- **Limits.** `--limit` defaults to 200 and accepts 1..500; `--offset` defaults to 0. One call returns at most one page; it is not an unbounded dump. A value outside these bounds fails with `USAGE` (exit 2) in the CLI and again in the daemon.
+- **Consistency.** Every call reads the database at that moment. A newly started attempt shifts later offsets, so re-read from `--offset 0`, or narrow with `--job`, when you need a fixed set. Human output prints the same JSON array as the `--json` `data`.
+
+```bash
+parang review attempts --json
+parang review attempts --repo widget --limit 100 --offset 100 --json
+parang review attempts --job job-1 --json
+# {"ok":true,"data":[{"jobId":"job-1","repositoryId":"widget","environmentId":"local","environmentLabel":"Local","attempt":2,"state":"COMPLETED",...},{"jobId":"job-1","attempt":1,"state":"FAILED",...}]}
+```
+
+### Hiding Overview cards
+
+`parang review dismiss <completed|stopped|merged> --target <file> --confirm` does what the Overview hide and dismiss buttons do, for exactly one card identity. It only hides that card: it never cancels, retries, deletes or rewrites review history and makes no GitHub request. The hide is durable daemon state, so a CLI hide disappears from the dashboard on its next refresh and a dashboard hide disappears from `status`. Browser-local preferences (filters, theme, expansion, focus) are not daemon state and have no CLI command.
+
+Read the card from `parang status --json` (`data.cards[]`) and write a JSON file, at most 64 KiB and holding one object, with exactly the target fields of its kind and their values as reported. Extra fields, including `kind`, missing fields and wrong types fail with `USAGE` (exit 2) before anything is sent; the daemon validates again.
+
+| Kind | Card in `status --json` | Target fields |
+| :--- | :--- | :--- |
+| `completed` | `kind: "COMPLETED"`, `lane: "Completed"` (**Hide completed card**) | `repositoryId`, `pullRequestNumber`, `headSha`, `submittedAt`, `dismissalEpoch` |
+| `stopped` | `kind: "INACTIVE"`, `tag: "STOPPED"` with `jobId` and `stopToken` (**Hide stopped card**) | `jobId`, `stopToken` |
+| `merged` | `kind: "COMPLETED"`, `mergedWithoutFix: true`, tag `MERGED WITHOUT FIX` (**Dismiss merged review**) | `repositoryId`, `pullRequestNumber`, `headSha`, `submittedAt` |
+
+```bash
+# status --json card: {"kind":"INACTIVE","tag":"STOPPED","repositoryId":"widget","pullRequestNumber":12,"jobId":"job-12","stopToken":"3f2b6c1e-8d4a-4f0e-9c1a-2b7d5e6f8a90",...}
+printf '%s' '{"jobId":"job-12","stopToken":"3f2b6c1e-8d4a-4f0e-9c1a-2b7d5e6f8a90"}' > stopped.json
+parang review dismiss stopped --target stopped.json --confirm --json
+# {"ok":true,"data":{"status":"dismissed","kind":"stopped","target":{"jobId":"job-12","stopToken":"3f2b6c1e-8d4a-4f0e-9c1a-2b7d5e6f8a90"}}}
+
+# status --json card: {"kind":"COMPLETED","lane":"Completed","repositoryId":"widget","pullRequestNumber":11,"headSha":"1111111111111111111111111111111111111111","submittedAt":"2026-12-15T09:30:00.000Z","dismissalEpoch":"2026-12-15T09:00:00.000Z",...}
+printf '%s' '{"repositoryId":"widget","pullRequestNumber":11,"headSha":"1111111111111111111111111111111111111111","submittedAt":"2026-12-15T09:30:00.000Z","dismissalEpoch":"2026-12-15T09:00:00.000Z"}' > completed.json
+parang review dismiss completed --target completed.json --confirm --json
+
+# status --json card: {"kind":"COMPLETED","tag":"MERGED WITHOUT FIX","mergedWithoutFix":true,"repositoryId":"widget","pullRequestNumber":8,"headSha":"8888888888888888888888888888888888888888","submittedAt":"2026-12-14T12:00:00.000Z",...}
+printf '%s' '{"repositoryId":"widget","pullRequestNumber":8,"headSha":"8888888888888888888888888888888888888888","submittedAt":"2026-12-14T12:00:00.000Z"}' > merged.json
+parang review dismiss merged --target merged.json --confirm --endpoint https://parang.example.test --json
+```
+
+Outcomes:
+
+- `{status: "dismissed", kind, target}` (exit 0) hid the card and echoes the submitted identity.
+- `{status: "already_dismissed", kind, target}` (exit 0): that exact identity was already hidden, from the CLI or the dashboard; nothing new is recorded. Human output prints the same object as the `--json` `data`.
+- `CONFLICT` (exit 4): the identity no longer matches the card, and nothing is hidden. Stopped: `stopToken` is not the job's current stop, or a review of that pull request is queued or running again. Completed: the current job or completion is for a different `headSha`, `submittedAt` or `dismissalEpoch` differs from the current card (a newer request or review), or that head was since merged without a fix. Merged: the pull request's newest completed review is not merged without a fix at exactly that `headSha` and `submittedAt`. Run `parang status --json` again and use the identity it now reports; the command never resolves the latest card for you.
+- `NOT_FOUND` (exit 3): the job (stopped) or repository is unknown, or the pull request has no completed review to hide.
+- `USAGE` (exit 2): a missing `--confirm` or `--target`, an unreadable or invalid JSON file, a target that is not exactly its kind's fields, or a `merged` `submittedAt` that is not a parseable time (the dashboard's dismiss rule; the value is compared as given, never normalized). Nothing reaches the daemon's dismissal.
+- `UNAVAILABLE` (exit 5): the daemon has no completed or stopped dismissal adapter.
+
+Hiding a completed card does not hide a later **MERGED WITHOUT FIX** card for the same head: that card has its own identity, and a `completed` submission for it conflicts. Dismiss it with `merged`.
 
 ### Checkout-policy blocks
 
@@ -129,7 +192,7 @@ parang env approve-host-key <id> <revision> <fingerprint>
 parang env confirm-local <revision> <lanes> [--resume-admission]
 ```
 
-Read the stable ID and current settings revision with `env list` or `env show`. Mutations reject stale revisions (`CONFLICT`); reload after every change. Add defaults to **one lane**, priority **0**. Add/update accept `--lanes 0..32`, `--priority -100..100` (or `critical`, `high`, `normal`, `low`: 100, 50, 0, -50), `--enabled true|false`, and SSH-only `--user`, `--port 1..65535`, `--mode auto|native|wsl`, `--distro`, `--entrypoint`, `--runtime-path`, `--workspace-root`, `--cache-root`. Update also accepts `--label` and `--host` and requires at least one supplied change. Omitted fields, including SSH fields in a sparse edit, keep their saved values. `--runtime-path` names the executor's private runtime/state directory, **not the Bun executable**; explicit entrypoint and directory paths are absolute Linux paths, including under WSL.
+Read the stable ID and current settings revision with `env list` or `env show`. Mutations reject stale revisions (`CONFLICT`); reload after every change. Add defaults to **one lane**, priority **0**. Add/update accept `--lanes 0..32`, `--priority -100..100` (or `critical`, `high`, `normal`, `low`: 100, 50, 0, -50), `--enabled true|false`, and SSH-only `--user`, `--port 1..65535`, `--mode auto|native|wsl`, `--distro`, `--entrypoint`, `--runtime-path`, `--workspace-root`, `--cache-root`. Update also accepts `--label` and `--host` and requires at least one supplied change. Omitted fields, including SSH fields in a sparse edit, keep their saved values. To remove a saved SSH/WSL override without recreating the environment, update also accepts `--clear-user`, `--clear-port`, `--clear-distro`, `--clear-entrypoint`, `--clear-runtime-path`, `--clear-workspace-root` and `--clear-cache-root`. Each deletes that one optional connection field in the same revision-bound patch, exactly like clearing the field in the dashboard; an empty string is not a reset. A clear cannot be combined with a value for the same field, the host cannot be cleared, `--mode auto` is the execution-mode reset, and Local, which has no SSH connection, refuses connection clears (`USAGE`). The resulting connection is validated as any other edit and still needs fresh host verification and readiness. `--runtime-path` names the executor's private runtime/state directory, **not the Bun executable**; explicit entrypoint and directory paths are absolute Linux paths, including under WSL.
 
 ```bash
 parang env add "Linux reviews" review-host --lanes 2 --priority high --mode native --json
@@ -145,6 +208,8 @@ parang env retry '<id>' <revision> --json
 parang env show '<id>' --json
 # A sparse SSH edit preserves the host, user, mode and other omitted settings.
 parang env update '<id>' <revision> --port 2222 --json
+# Leave an explicit WSL distribution: native mode, saved distribution removed, one revision.
+parang env update '<id>' <revision> --mode native --clear-distro --json
 ```
 
 Registration neither provisions nor certifies an executor. `test` requests a bounded test and `retry` requests reconnection; a `requested` response is not a successful connection. Host-key approval must match the saved candidate at that revision. A changed key fails closed; never approve it from the connection being authenticated alone. Connection changes invalidate the pin and require fresh verification; retained checkout custody can prevent such edits or removal. `remove` works only for idle SSH environments with no unresolved reservations or retained custody.
@@ -155,7 +220,7 @@ Provision the SSH account's noninteractive launch environment independently: an 
 
 `env list` also reports installation-wide `admissionHold` reasons. `update` holds all new starts without rewriting saved limits. An upgraded database retains `local_confirmation` with Local at zero until `env confirm-local <revision> <lanes>` explicitly confirms capacity. This clears only the confirmation hold, not `update` or a migrated `operator_pause`; add `--resume-admission` only to explicitly clear the latter too. A normal lane edit does not clear holds, and confirmation does not prove readiness. Cross-cutover upgrades must use the [fresh-process updater](rollout-runbook.md#compute-environment-cutover).
 
-**Dashboard parity:** Overview's **Manage workers** opens Settings → **Review compute environments**. The cards expose the same enabled/lanes/priority/SSH edits, test, retry, verified-key approval, idle removal and Local confirmation. Configured lanes are saved desired capacity; online lanes require fresh compatible, reconciled readiness and a pin for SSH; available lanes subtract running, reserved and unresolved work and are zero while admission is held. Aggregate totals do not make offline limits available. Higher environment priority chooses among eligible executors; review priority orders queued PRs. Neither creates capacity nor preempts running work.
+**Dashboard parity:** Overview's **Manage workers** opens Settings → **Review compute environments**. The cards expose the same enabled/lanes/priority/SSH edits (a cleared optional SSH field is `env update --clear-<field>`), test, retry, verified-key approval, idle removal and Local confirmation. Configured lanes are saved desired capacity; online lanes require fresh compatible, reconciled readiness and a pin for SSH; available lanes subtract running, reserved and unresolved work and are zero while admission is held. Aggregate totals do not make offline limits available. Higher environment priority chooses among eligible executors; review priority orders queued PRs. Neither creates capacity nor preempts running work.
 
 ### Held review checkouts
 
@@ -178,6 +243,19 @@ parang worktree list --environment '<environment-id>' --json
 
 Without a filter, list includes both legacy local and environment-scoped retained records. `--environment` selects environment custody, not legacy controller-local names. Its release returns `outcome: requested` and a request ID: this is an idempotent durable request, **not proof of deletion**. The owning executor must verify drain and the matching marker and send a fenced acknowledgement before custody becomes `RECLAIMED`; an offline host or unsafe marker leaves it pending/held. No controller path is deleted and no remote-reported path authorizes local deletion. Do not apply the legacy manual-directory-removal workaround to an environment custody record. Filtered commands require an absolute `PARANG_DATABASE_PATH` and the deployment database owner; they do not require access to remote paths or the controller workspace root. All worktree commands are **deployment-host-only**, not remote HTTPS control operations.
 
+Each environment custody row in `worktree list` (filtered or not) also says why it is held, separately from its policy. `custodyDisposition` is only the policy the host registered (`normal_success` is the default), not the outcome. `attemptState` is the `review_runs` state of that exact attempt (`attempt_id`), never the job's final state, so an earlier failed attempt of a job that later succeeded is not shown as successful; it is `null` when the attempt row is missing. `resultAccepted` is true only when the owning reservation has a started, accepted and sealed result whose digest matches the custody. `holdReason` names the first missing release prerequisite, in this order: `release_requested`, `attempt_live`, `attempt_missing`, `publication_unresolved`, `disposition_conflict`, `operator_hold`, `manual`, `not_drained`, `drain_unverified`, `owner_unverified`, `release_refused`, `result_accepted`, `acceptance_unverified`, `result_not_accepted`. Partial or inconsistent acceptance evidence is `acceptance_unverified` and excludes the attempt from bulk release. A result digest retained in custody counts as not accepted only when the controller durably rejected exactly that result: a `controller_rejected_analysis` receipt for the same attempt, job, environment, owner, original incarnation, descriptor and result digest, on a started attempt with no accepted time, seal or accepted digest that did not complete. Any other retained digest, including one with a mismatched or partial receipt, stays `acceptance_unverified`. A rejection never authorizes automatic release. Automatic release still requires an exact accepted result and verified drain; drain alone never authorizes deletion. `bulkEligible` is true only for `result_not_accepted`: a drained, verified attempt of a known owner that ended (failed or cancelled, for example) without an accepted result.
+
+Those rows can be released together, on the deployment host, in two steps:
+
+```bash
+# Read-only preview: the sorted bulk-eligible custody IDs and an opaque confirmation for exactly that set.
+parang worktree release-bulk --environment '<environment-id>' --json
+# Request release of exactly the previewed set.
+parang worktree release-bulk --environment '<environment-id>' --confirm '<confirmation>' --json
+```
+
+The preview changes nothing and repeats identically while nothing changes. `--environment` is required (usage error, exit 2). The confirmation returns `outcome: requested` and one `{custodyId, requestId}` per previewed row; each becomes an operator release request in one transaction, with the same host-verified, fenced completion as a single release. If any row was added, released, accepted or otherwise changed since the preview, or the confirmation is malformed, belongs to another environment or was already used, nothing is requested and the command fails with `CONFLICT` (exit 4): preview again. A host resending unchanged custody on reconnect or reconcile changes nothing and keeps the confirmation valid; only new evidence, such as a first drain or a newly retained result digest, makes it stale. Rows held for any other reason, including existing automatic requests and other environments, are left untouched; inspect and release them one at a time. Nothing deletes a checkout on its own: a worker start logs `environment worktree custody awaits release` with the count, bulk-eligible count, counts per hold reason and per environment, and at most 20 custody IDs (never host paths), whether or not a local workspace exists, and requests nothing.
+
 Repository policy is database-owned, not configured in TOML: edits are durable in SQLite, and restarting never changes them. `repo list` and `repo show` return the `autoSelfReview` scheduling setting in both normal and `--json` output. `repo update` changes only supplied fields; omitted settings keep their saved values. `repo add` accepts only its registration options above, not policy flags; use `repo update` after registration.
 
 **Auto self-review defaults ON for new registrations.** The migration that introduced this setting initialized all existing repositories ON, including disabled or unlisted rows; later upgrades preserve saved values, including OFF. Migration itself queues nothing. On the first successful discovery with auto self-review ON, existing eligible OPEN, non-draft PRs authored by the authenticated GitHub account can enter the normal CI/review pipeline even without a review request; this can increase queue and GitHub API load. Listing/enabled and CI gates still apply. Self-authored reviews always use a commit-bound native `COMMENT` review with a textual verdict, not an issue comment.
@@ -190,7 +268,8 @@ On the host, a command's change is a durable row that the daemon and the review 
 
 | Command | Takes effect |
 | :--- | :--- |
-| `status`, `review list/show/status`, `repo list/show`, `env list/show` | Reads the database at once; environment reads do not connect to executors |
+| `status`, `review list/show/status/attempts`, `repo list/show`, `env list/show` | Reads the database at once; environment reads do not connect to executors |
+| `review dismiss` | The card is hidden at once, for `status` and the next dashboard refresh; no review, worker or GitHub state changes |
 | `env add/update/remove/confirm-local` | Saves revision-fenced settings immediately; new claims require current readiness, capacity and no admission hold. Lowering lanes or disabling drains without cancellation |
 | `env test/retry/approve-host-key` | Saves a probe/reconnection request or a verified key approval; inspect later observations rather than treating acceptance as readiness |
 | `review priority` | The next eligible claim, subject to ready capacity and admission holds |

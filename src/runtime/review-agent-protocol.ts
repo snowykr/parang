@@ -1,4 +1,5 @@
 import { canonicalizeJson, type JsonValue, sha256Hex } from "../contracts/canonical.js";
+import type { ReviewResultError } from "../review/analysis.js";
 import { DEFAULT_LEASE_MS } from "../storage/lease.js";
 import {
   parseReviewSourceIdentity,
@@ -412,10 +413,59 @@ export function expiredWithoutAnalysisResult(descriptorDigest: string): ReviewAg
     synthesisDigest: null,
   };
 }
+/**
+ * Closed classification of a final result the worker rejected at its parse boundary.
+ * Only the commit binding field is named; every other rule stays worker-local.
+ */
+export type ReviewResultRejection =
+  | { readonly rule: "commit_binding"; readonly field: "baseSha" | "headSha" }
+  | { readonly rule: "invalid_result" };
+/** Every diagnostic with this prefix is reserved for the closed v1 tokens below. */
+const REVIEW_RESULT_REJECTION_PREFIX = "result_rejected:";
+const REVIEW_RESULT_REJECTION_TOKENS = {
+  "result_rejected:v1:commit_binding:baseSha": { rule: "commit_binding", field: "baseSha" },
+  "result_rejected:v1:commit_binding:headSha": { rule: "commit_binding", field: "headSha" },
+  "result_rejected:v1:invalid_result": { rule: "invalid_result" },
+} as const satisfies Readonly<Record<string, ReviewResultRejection>>;
+/** Wire token for a `ReviewResultError`; its rule detail and path never cross the wire. */
+export function reviewResultRejectionDiagnostic(error: Pick<ReviewResultError, "code" | "path">): string {
+  return error.code === "commit_binding" && (error.path === "baseSha" || error.path === "headSha")
+    ? `result_rejected:v1:commit_binding:${error.path}`
+    : "result_rejected:v1:invalid_result";
+}
+/** Exactly one of the closed tokens, otherwise null (absent or generic information). */
+export function parseReviewResultRejection(diagnostic: string): ReviewResultRejection | null {
+  if (!Object.hasOwn(REVIEW_RESULT_REJECTION_TOKENS, diagnostic)) return null;
+  const rejection = REVIEW_RESULT_REJECTION_TOKENS[diagnostic as keyof typeof REVIEW_RESULT_REJECTION_TOKENS];
+  return rejection.rule === "commit_binding"
+    ? { rule: rejection.rule, field: rejection.field }
+    : { rule: rejection.rule };
+}
+/** Validates a decoded rejection value (e.g. from a durable receipt) against the closed set. */
+export function isReviewResultRejection(value: unknown): value is ReviewResultRejection {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record).sort().join(",");
+  return record.rule === "invalid_result"
+    ? keys === "rule"
+    : record.rule === "commit_binding" &&
+        keys === "field,rule" &&
+        (record.field === "baseSha" || record.field === "headSha");
+}
+/** Controller-authored operator text for a rejection; bounded and free of executor data. */
+export function reviewResultRejectionReason(rejection: ReviewResultRejection): string {
+  return rejection.rule === "commit_binding"
+    ? `Review result rejected: commit binding (${rejection.field})`
+    : "Review result rejected: invalid result";
+}
 export function parseReviewAgentResult(value: unknown): ReviewAgentResult {
   const record = object(value, ["category", "analysis", "diagnostic", "sourceDigest", "synthesisDigest"]);
   member(record.category, outcomes);
   text(record.diagnostic, REVIEW_AGENT_MAX_DIAGNOSTIC_BYTES, true);
+  if ((record.diagnostic as string).startsWith(REVIEW_RESULT_REJECTION_PREFIX)) {
+    if (parseReviewResultRejection(record.diagnostic as string) === null) fail("Invalid result rejection token");
+    if (record.category !== "analysis_process_failed") fail("Result rejection requires analysis_process_failed");
+  }
   if (record.category === "analysis_completed") {
     text(record.analysis, REVIEW_AGENT_MAX_ANALYSIS_BYTES);
     digest(record.sourceDigest);

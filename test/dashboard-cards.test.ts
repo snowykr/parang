@@ -19,7 +19,7 @@ import {
 } from "../src/storage/repository-types.js";
 import { runOneReview } from "../src/workers/scheduler.js";
 import { markLocalReady, setLocalLaneLimit } from "./fixtures/compute-environment.js";
-import { createDashboardApp } from "./fixtures/dashboard-app.js";
+import { createDashboardApp, type DashboardApp } from "./fixtures/dashboard-app.js";
 import { createDashboardPreview, emptyDashboardStatus } from "./fixtures/dashboard-ui.js";
 import { recordCurrentCiSnapshot } from "./fixtures/repositories.js";
 
@@ -1485,7 +1485,7 @@ test("Overview shows only the exact current reserved placement across a Local to
       expect(body).not.toContain(secret);
     }
     app.client.drawCards(status);
-    expect(rendered().querySelector(".card-state .badge")?.textContent).toBe("In progress");
+    expect(rendered().querySelector(".card-state .badge")?.textContent).toBe("Preparing");
     expect(rendered().querySelector(".card-state .card-environment")?.textContent).toBe(label);
 
     // A released or absent current reservation must not borrow the older unresolved Local slot.
@@ -1499,6 +1499,274 @@ test("Overview shows only the exact current reserved placement across a Local to
     expect(card()).not.toHaveProperty("environmentLabel");
     app.client.drawCards(repositories.dashboardStatus());
     expect(rendered().querySelector(".card-environment")).toBeNull();
+  } finally {
+    database.close();
+  }
+});
+
+/** #376 display-only phase of a card, read without widening the typed projection. */
+function phaseOf(card: DashboardCard | undefined): unknown {
+  return card === undefined ? undefined : (card as DashboardCard & { readonly phase?: unknown }).phase;
+}
+/** Everything the phase must not change: kind, tag, lane, actions, placement and timestamps. */
+function withoutPhase(card: DashboardCard | undefined): Record<string, unknown> {
+  if (card === undefined) throw new Error("Expected a dashboard card");
+  const { phase: _phase, ...rest } = card as DashboardCard & { readonly phase?: unknown };
+  return rest;
+}
+function renderedPhase(
+  app: Awaited<ReturnType<typeof createDashboardApp>>,
+  repositories: Repositories,
+  pullRequestUrl: string,
+) {
+  app.client.drawCards(repositories.dashboardStatus());
+  const rendered = overviewCard(app.document, pullRequestUrl);
+  const badges = [...rendered.querySelectorAll(".card-state .badge")];
+  return {
+    lane: rendered.closest(".lane")?.querySelector("h3")?.textContent,
+    badges: badges.map((badge) => badge.textContent),
+    tones: badges.flatMap((badge) =>
+      (badge.getAttribute("class") ?? "").split(/\s+/).filter((name) => name.startsWith("tone-")),
+    ),
+    environment: rendered.querySelector(".card-state .card-environment")?.textContent ?? null,
+    stop: rendered.querySelector('[aria-label^="Stop review"]') !== null,
+  };
+}
+/** Text a screen reader can reach on the card besides the phase badge itself. */
+function accessibleDetail(rendered: Element): string {
+  const badge = rendered.querySelector(".card-state .badge")?.textContent ?? "";
+  const labelled = [rendered, ...rendered.querySelectorAll("[aria-label], [title]")].flatMap((node) => [
+    node.getAttribute("aria-label") ?? "",
+    node.getAttribute("title") ?? "",
+  ]);
+  return [(rendered.textContent ?? "").replace(badge, ""), ...labelled].join("\n");
+}
+/**
+ * Rendered text a sighted keyboard or touch user sees on the card besides the phase
+ * badges: screen-reader-only, hidden, and attribute-only (`title`, `aria-label`) text
+ * does not count, whatever element carries the visible text.
+ */
+function visibleDetail(rendered: Element): string {
+  const visuallyHidden = (element: Element): boolean => {
+    if (element.hasAttribute("hidden")) return true;
+    if (
+      /(^|\s)(sr-only|visually-hidden|screen-reader-only|screen-reader-text)(\s|$)/.test(
+        element.getAttribute("class") ?? "",
+      )
+    )
+      return true;
+    const style = (element.getAttribute("style") ?? "").replace(/\s+/g, "").toLowerCase();
+    return /display:none|visibility:hidden|clip:rect\(0/.test(style);
+  };
+  const parts: string[] = [];
+  const walk = (node: Node): void => {
+    if (node.nodeType === 3) {
+      parts.push(node.textContent ?? "");
+      return;
+    }
+    if (node.nodeType !== 1) return;
+    const element = node as Element;
+    if (visuallyHidden(element)) return;
+    if (element.matches(".card-state .badge")) return;
+    for (const child of element.childNodes) walk(child);
+  };
+  walk(rendered);
+  return parts.join(" ");
+}
+function readySsh(repositories: Repositories, label: string, laneLimit: number) {
+  const store = repositories.computeEnvironments;
+  const ssh = store.add({ label, priority: 1, laneLimit, connection: { host: `${label}.test` } });
+  const encoded = Buffer.concat([Buffer.from("0000000b7373682d6564323535313900000020", "hex"), Buffer.alloc(32, 2)]);
+  const key = {
+    publicKey: `ssh-ed25519 ${encoded.toString("base64")}`,
+    fingerprint: `SHA256:${createHash("sha256").update(encoded).digest("base64").replace(/=+$/, "")}`,
+  };
+  expect(store.recordHostKeyCandidate(ssh.id, ssh.revision, key)).toBeTrue();
+  const approved = store.approveHostKey(ssh.id, ssh.revision, key.fingerprint);
+  expect(
+    store.recordObservation(ssh.id, {
+      configurationRevision: approved.revision,
+      agentIncarnation: `${label}-incarnation`,
+      status: "ready",
+      ready: true,
+      compatible: true,
+      reconciled: true,
+      heartbeatAt: new Date().toISOString(),
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    }),
+  ).toBeTrue();
+  return approved;
+}
+
+test("#376 a Local card stays Preparing through claim, dispatch custody and result handoff and is Finalizing on its own result", async () => {
+  const app = await createDashboardApp();
+  const { database, repositories } = fixture();
+  try {
+    const number = 761;
+    const pullRequestUrl = `https://github.com/acme/cards/pull/${number}`;
+    const { claimed } = queueAutomaticClaim(database, repositories, number, head("a"));
+    const claimToken = claimed.claimToken!;
+    const card = () => cards(repositories).find((candidate) => candidate.pullRequestNumber === number);
+    const baseline = withoutPhase(card());
+    expect(baseline).toMatchObject({
+      kind: "RUNNING",
+      lane: "In progress",
+      tag: "IN PROGRESS",
+      jobId: claimed.id,
+      environmentLabel: "Local",
+      cancellation: { kind: "execution", attempt: 1 },
+    });
+    expect(phaseOf(card())).toBe("Preparing");
+    const preparing = renderedPhase(app, repositories, pullRequestUrl);
+    expect(preparing).toMatchObject({
+      lane: "In progress",
+      badges: ["Preparing"],
+      tones: ["tone-warn"],
+      environment: "Local",
+    });
+
+    // The Local dispatch fence writes started_at before any checkout: custody, not analysis.
+    expect(repositories.reserveLocalExecution(claimed.id, claimToken, "a".repeat(64))).toBeTrue();
+    expect(repositories.computeEnvironments.listReservations("local")).toMatchObject([
+      { claimToken, state: "RUNNING", startedAt: expect.any(String) },
+    ]);
+    expect(phaseOf(card())).toBe("Preparing");
+    // The result producer is registered before the worktree exists.
+    expect(repositories.openLocalResultHandoff(claimed.id, claimToken)).toBeTrue();
+    expect(phaseOf(card())).toBe("Preparing");
+    expect(withoutPhase(card())).toEqual(baseline);
+    expect(renderedPhase(app, repositories, pullRequestUrl)).toEqual(preparing);
+
+    // A skipped In progress is not invented: the exact attempt's RESULT finalizes it.
+    expect(repositories.recordLocalResult(claimed.id, claimToken)).toBeTrue();
+    expect(phaseOf(card())).toBe("Finalizing");
+    expect(withoutPhase(card())).toEqual(baseline);
+    expect(renderedPhase(app, repositories, pullRequestUrl)).toEqual({
+      ...preparing,
+      badges: ["Finalizing"],
+      tones: ["tone-ok"],
+    });
+
+    // Releasing the lane neither proves nor revokes the recorded result.
+    expect(repositories.computeEnvironments.releaseLocalReservationUnlessChecking(claimToken)).toBeTrue();
+    expect(card()).toMatchObject({
+      kind: "RUNNING",
+      jobId: claimed.id,
+      cancellation: { kind: "execution", attempt: 1 },
+    });
+    expect(phaseOf(card())).toBe("Finalizing");
+
+    const handler = createDashboardHandler({
+      controls: {
+        status: () => repositories.dashboardStatus(),
+        setPriority: () => "updated",
+        cancel: async () => "cancelled",
+        dismissMerged: () => "dismissed",
+      },
+    });
+    const response = await handler(new Request("http://localhost/dashboard/api/status"));
+    const status = JSON.parse(await response.text()) as ReturnType<Repositories["dashboardStatus"]>;
+    expect(status.cards.find((candidate) => candidate.pullRequestNumber === number)).toMatchObject({
+      kind: "RUNNING",
+      phase: "Finalizing",
+    });
+  } finally {
+    database.close();
+  }
+});
+
+test("#376 an SSH card is In progress only after authenticated start, keeps it through transport loss and resets for a new attempt", async () => {
+  const app = await createDashboardApp();
+  const { database, repositories } = fixture();
+  try {
+    setLocalLaneLimit(repositories, 0);
+    const ssh = readySsh(repositories, "snowin-wsl", 2);
+    const store = repositories.computeEnvironments;
+    const number = 762;
+    const pullRequestUrl = `https://github.com/acme/cards/pull/${number}`;
+    const { claimed } = queueAutomaticClaim(database, repositories, number, head("a"));
+    const first = claimed.claimToken!;
+    expect(claimed.environmentId).toBe(ssh.id);
+    const card = () => cards(repositories).find((candidate) => candidate.pullRequestNumber === number);
+    const baseline = withoutPhase(card());
+    expect(baseline).toMatchObject({
+      kind: "RUNNING",
+      jobId: claimed.id,
+      environmentLabel: "snowin-wsl",
+      cancellation: { kind: "execution", attempt: 1 },
+    });
+    expect(phaseOf(card())).toBe("Preparing");
+    const preparing = renderedPhase(app, repositories, pullRequestUrl);
+    expect(preparing).toMatchObject({ badges: ["Preparing"], tones: ["tone-warn"], environment: "snowin-wsl" });
+
+    // Descriptor dispatch is still preparation; the start ACK is execution admission.
+    expect(
+      store.transitionReservation(first, "RESERVED", "DISPATCHING", { descriptorDigest: "a".repeat(64) }),
+    ).toBeTrue();
+    expect(phaseOf(card())).toBe("Preparing");
+    expect(store.transitionReservation(first, "DISPATCHING", "RUNNING")).toBeTrue();
+    expect(phaseOf(card())).toBe("In progress");
+    expect(withoutPhase(card())).toEqual(baseline);
+    expect(renderedPhase(app, repositories, pullRequestUrl)).toEqual({
+      ...preparing,
+      badges: ["In progress"],
+      tones: ["tone-info"],
+    });
+
+    // EOF/reconnect proves neither a result nor lost execution for the same attempt.
+    expect(store.transitionReservation(first, "RUNNING", "UNRESOLVED")).toBeTrue();
+    expect(phaseOf(card())).toBe("In progress");
+
+    expect(repositories.requeueInterruptedReviewJob(claimed.id, first, { code: "interrupted" })).toBeTrue();
+    expect(card()).toMatchObject({ kind: "QUEUED", jobId: claimed.id });
+    expect(card()).not.toHaveProperty("phase");
+
+    const replacement = repositories.claimNextReviewJob();
+    if (!replacement?.claimToken) throw new Error("expected a new SSH attempt");
+    const second = replacement.claimToken;
+    expect(replacement).toMatchObject({ id: claimed.id, environmentId: ssh.id });
+    expect(second).not.toBe(first);
+    expect(card()).toMatchObject({ kind: "RUNNING", cancellation: { kind: "execution", attempt: 2 } });
+    // A new attempt never borrows the previous attempt's start, even when it arrives late.
+    expect(phaseOf(card())).toBe("Preparing");
+    expect(store.transitionReservation(first, "UNRESOLVED", "RUNNING")).toBeTrue();
+    expect(phaseOf(card())).toBe("Preparing");
+    expect(renderedPhase(app, repositories, pullRequestUrl)).toMatchObject({
+      badges: ["Preparing"],
+      tones: ["tone-warn"],
+      environment: "snowin-wsl",
+    });
+
+    expect(
+      store.transitionReservation(second, "RESERVED", "DISPATCHING", { descriptorDigest: "b".repeat(64) }),
+    ).toBeTrue();
+    expect(phaseOf(card())).toBe("Preparing");
+    expect(store.transitionReservation(second, "DISPATCHING", "RUNNING")).toBeTrue();
+    expect(phaseOf(card())).toBe("In progress");
+    // A verified drain releases the slot, but the attempt still has no result.
+    expect(store.releaseReservation(second, "drained")).toBeTrue();
+    expect(card()).toMatchObject({ kind: "RUNNING", jobId: claimed.id });
+    expect(phaseOf(card())).toBe("In progress");
+  } finally {
+    database.close();
+  }
+});
+
+test("#376 a legacy Running card with no placement evidence keeps the generic blue In progress", async () => {
+  const app = await createDashboardApp();
+  const { database, repositories } = fixture();
+  try {
+    const number = 763;
+    const { claimed } = queueAutomaticClaim(database, repositories, number, head("a"));
+    if (!claimed.claimToken) throw new Error("Missing attempt identity");
+    database.sqlite.query("UPDATE review_runs SET environment_id = NULL WHERE id = ?").run(claimed.claimToken);
+    const card = cards(repositories).find((candidate) => candidate.pullRequestNumber === number);
+    expect(card).toMatchObject({ kind: "RUNNING", jobId: claimed.id });
+    expect(card).not.toHaveProperty("phase");
+    expect(renderedPhase(app, repositories, `https://github.com/acme/cards/pull/${number}`)).toMatchObject({
+      badges: ["In progress"],
+      tones: ["tone-info"],
+    });
   } finally {
     database.close();
   }
@@ -1612,6 +1880,54 @@ function setPublicationState(
       publication.intentId,
       publication.identityDigest,
     );
+}
+/** A native review publication of a fresh claim's exact head and epoch, bound to that claim. */
+function boundReviewPublication(repositories: Repositories, pullRequestNumber: number, sha: string) {
+  expect(
+    repositories.recordCiAndEnqueue(repository.id, pullRequestNumber, sha, "PASSED", undefined, identity),
+  ).not.toBeNull();
+  const claimed = repositories.claimNextReviewJob();
+  if (claimed?.pullRequestNumber !== pullRequestNumber || !claimed.claimToken || !claimed.evidenceEpoch)
+    throw new Error(`expected a current claim for #${pullRequestNumber}`);
+  const reviewIdentity: PublicationIntentV2Identity = {
+    channel: "review",
+    repositoryId: repository.id,
+    pullRequestNumber,
+    headSha: sha,
+    baseSha,
+    verdict: "APPROVED",
+    evidenceEpoch: claimed.evidenceEpoch,
+    ...(claimed.requestEpoch === undefined ? {} : { requestEpoch: claimed.requestEpoch }),
+    ...(claimed.ciFingerprint === undefined ? {} : { ciFingerprint: claimed.ciFingerprint }),
+    reviewConfigId,
+    policyDigest: repository.policyDigest,
+    observedDescriptionDigest: identity.observedDescriptionDigest,
+    projectionDigest: identity.projectionDigest,
+    descriptionSnapshotKey: makeDescriptionSnapshotKey({
+      repositoryId: repository.id,
+      pullRequestNumber,
+      headSha: sha,
+      baseSha,
+      observedDescriptionDigest: identity.observedDescriptionDigest,
+    }),
+  };
+  const body = `## Verdict\n\n**APPROVED**\n\nNo blocking findings.\n\nparang @parang-reviewer\n\n${publicationMarkerV2(reviewIdentity)}`;
+  const sha256 = (value: string) => createHash("sha256").update(value).digest("hex");
+  const action = repositories.materializePublicationIntentV2({
+    ...reviewIdentity,
+    body,
+    publisherUserId: "12345",
+    publisherLogin: "parang-reviewer",
+    publisherHost: "github.com",
+    nativeAuthority: {
+      jobId: claimed.id,
+      jobClaimToken: claimed.claimToken,
+      sourceSnapshotDigest: sha256("source snapshot"),
+      acceptedSynthesisDigest: sha256("accepted synthesis"),
+      bodyDigest: sha256(body),
+    },
+  });
+  return { claimed, action };
 }
 
 test("dashboard emits one queued CI-running card for a deferred row", async () => {
@@ -3062,6 +3378,51 @@ test("a stopped card remains actionable until a merged completion is projected",
   }
 });
 
+test("#329 an expired other-head assignment cannot veto hiding the current completed card", () => {
+  const { database, repositories } = fixture(false);
+  try {
+    const number = 358;
+    const first = head("3");
+    const next = head("4");
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: number,
+      headSha: first,
+      source: "poll",
+      requestAuthority: "assignment",
+    });
+    const queued = repositories.recordCiAndEnqueue(repository.id, number, first, "PASSED", undefined, identity);
+    const claimed = repositories.claimNextReviewJob();
+    if (!queued || !claimed?.claimToken || claimed.id !== queued.id) throw new Error("expected an assignment claim");
+    expect(claimed.requestAuthority).toBe("assignment");
+    repositories.clearReviewRequest(repository.id, number, "review_request_removed", first);
+    const submittedAt = new Date(Date.now() + 1000).toISOString();
+    repositories.recordCompletedReviewSnapshot({
+      repositoryId: repository.id,
+      pullRequestNumber: number,
+      headSha: next,
+      status: "RESOLVED",
+      reviewState: "APPROVED",
+      submittedAt,
+    });
+    const current = () => cards(repositories).find((c) => c.pullRequestNumber === number);
+    expect(current()).toMatchObject({ kind: "RUNNING", headSha: first });
+    database.sqlite
+      .query("UPDATE review_jobs SET lease_expires_at='2000-01-01T00:00:00.000Z' WHERE id=?")
+      .run(claimed.id);
+    const visible = current();
+    if (visible?.kind !== "COMPLETED") throw new Error("expected current completed card");
+    expect(visible.headSha).toBe(next);
+    const hide = () =>
+      repositories.dismissCompletedCard(repository.id, number, next, submittedAt, visible.dismissalEpoch);
+    expect(hide()).toBe("dismissed");
+    expect(current()).toBeUndefined();
+    expect(hide()).toBe("already_dismissed");
+  } finally {
+    database.close();
+  }
+});
+
 test("expired or mismatched running ownership is not projected as an active review", () => {
   const { database, repositories } = fixture(false);
   try {
@@ -4020,11 +4381,20 @@ test("completed-card dismissal fences same-head request epochs and preserves exa
       "dismissed",
     );
     const firstDismissal = row();
+    const firstFence = repositories.completedReviewHighWater();
     expect(firstDismissal?.request_epoch).toBe(firstEpoch);
+    // #329: an exact replay is acknowledged as already handled, distinct from a fresh dismissal.
     expect(repositories.dismissCompletedCard(repository.id, number, sha, submittedAt, card.dismissalEpoch)).toBe(
-      "dismissed",
+      "already_dismissed",
     );
+    expect(repositories.dismissCompletedCard(repository.id, number, sha, "not-a-time", card.dismissalEpoch)).toBe(
+      "conflict",
+    );
+    expect(
+      repositories.dismissCompletedCard(repository.id, number, sha, "2026-08-20T12:00:00.000Z", card.dismissalEpoch),
+    ).toBe("conflict");
     expect(row()).toEqual(firstDismissal);
+    expect(repositories.completedReviewHighWater()).toEqual(firstFence);
     request(nextEpoch);
     expect(
       repositories.dashboardStatus().completedReviews.some((review) => review.pullRequestNumber === number),
@@ -4038,9 +4408,14 @@ test("completed-card dismissal fences same-head request epochs and preserves exa
     ).toBeTrue();
     expect(repositories.dismissCompletedCard(repository.id, number, sha, submittedAt, nextEpoch)).toBe("dismissed");
     const freshDismissal = row();
+    const freshFence = repositories.completedReviewHighWater();
+    expect(freshFence.dismissal).toBeGreaterThan(firstFence.dismissal);
     expect(freshDismissal?.request_epoch).toBe(nextEpoch);
-    expect(repositories.dismissCompletedCard(repository.id, number, sha, submittedAt, nextEpoch)).toBe("dismissed");
+    expect(repositories.dismissCompletedCard(repository.id, number, sha, submittedAt, nextEpoch)).toBe(
+      "already_dismissed",
+    );
     expect(row()).toEqual(freshDismissal);
+    expect(repositories.completedReviewHighWater()).toEqual(freshFence);
   } finally {
     database.close();
   }
@@ -4078,7 +4453,7 @@ for (const hideBeforeMerge of [false, true]) {
         repositories.dismissCompletedCard(repository.id, number, sha, submittedAt, card.dismissalEpoch);
       if (hideBeforeMerge) {
         expect(hide()).toBe("dismissed");
-        expect(hide()).toBe("dismissed");
+        expect(hide()).toBe("already_dismissed");
         expect(cards(repositories).filter((item) => item.pullRequestNumber === number)).toEqual([]);
       }
       repositories.recordCompletedReviewSnapshot({ ...snapshot, status: "MERGED" });
@@ -4089,8 +4464,10 @@ for (const hideBeforeMerge of [false, true]) {
       expect(
         repositories.dashboardStatus().completedReviews.filter((item) => item.pullRequestNumber === number),
       ).toMatchObject([{ tag: "MERGED WITHOUT FIX", headSha: sha, submittedAt }]);
-      expect(repositories.dismissMergedCompletedReview(repository.id, number, sha)).toBe("dismissed");
-      expect(repositories.dismissMergedCompletedReview(repository.id, number, sha)).toBe("dismissed");
+      expect(repositories.dismissMergedCompletedReview(repository.id, number, sha, submittedAt)).toBe("dismissed");
+      expect(repositories.dismissMergedCompletedReview(repository.id, number, sha, submittedAt)).toBe(
+        "already_dismissed",
+      );
       expect(cards(repositories).filter((item) => item.pullRequestNumber === number)).toEqual([]);
       // Even after explicit merged dismissal, the historical snapshot cannot authorize a stale completed hide.
       expect(hide()).toBe("conflict");
@@ -4099,6 +4476,196 @@ for (const hideBeforeMerge of [false, true]) {
     }
   });
 }
+
+test.each([
+  false,
+  true,
+])("#329 a retained request cannot authorize a stale completion over a manual queue, replay=%s", (replay) => {
+  const { database, repositories } = fixture(false);
+  try {
+    const number = 356;
+    const first = head("9");
+    const next = head("8");
+    const epoch = "2026-08-22T00:00:00.000Z";
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: number,
+      headSha: first,
+      source: "poll",
+      requestAuthority: "assignment",
+      requestedAt: epoch,
+      requestEpoch: epoch,
+    });
+    const submittedAt = new Date().toISOString();
+    repositories.recordCompletedReviewSnapshot({
+      repositoryId: repository.id,
+      pullRequestNumber: number,
+      headSha: first,
+      status: "RESOLVED",
+      reviewState: "APPROVED",
+      submittedAt,
+    });
+    database.sqlite.query("UPDATE repositories SET enabled=0 WHERE id=?").run(repository.id);
+    const current = () => cards(repositories).find((card) => card.pullRequestNumber === number);
+    expect(current()).toMatchObject({ kind: "COMPLETED", headSha: first, submittedAt, dismissalEpoch: epoch });
+    const hide = () => repositories.dismissCompletedCard(repository.id, number, first, submittedAt, epoch);
+    if (replay) expect(hide()).toBe("dismissed");
+    database.sqlite.query("UPDATE repositories SET enabled=1 WHERE id=?").run(repository.id);
+    const ci = recordCurrentCiSnapshot(repositories, repository.id, number, next, "PASSED");
+    const job = repositories.enqueueReviewForPassedHead(repository.id, number, next, identity, ci, true, 0, "manual");
+    expect(job).toMatchObject({ state: "QUEUED", headSha: next });
+    expect(current()).toMatchObject({ headSha: first });
+    expect(current()?.jobId).toBeUndefined();
+    const history = () => database.sqlite.query("SELECT * FROM completed_review_card_dismissals").all();
+    const before = history();
+    expect(hide()).toBe("conflict");
+    expect(history()).toEqual(before);
+    expect(repositories.getActiveReviewJobForHead(repository.id, number, next)?.id).toBe(job!.id);
+  } finally {
+    database.close();
+  }
+});
+
+test.each([
+  ["not_resolved", "new_request"],
+  ["not_resolved", "not_resolved"],
+  ["not_resolved", "stale_head"],
+  ["not_resolved", "dismissed"],
+  ["closed", "not_resolved"],
+  ["closed", "buffered"],
+])("#329 exact hidden Local replay after %s on the previous head and %s on this head", async (previousReason, staleReason) => {
+  const { database, repositories } = fixture(false);
+  try {
+    const number = 355;
+    const sha = head("8");
+    // Discovery saw a previous head before this Local review was submitted.
+    repositories.recordCompletedReviewSnapshot({
+      repositoryId: repository.id,
+      pullRequestNumber: number,
+      headSha: head("7"),
+      status: "STALE",
+      staleReason: previousReason,
+      observedAt: new Date(Date.now() - 2000).toISOString(),
+    });
+    const observeOpen = (reason: string, at: number) =>
+      repositories.recordCompletedReviewSnapshot({
+        repositoryId: repository.id,
+        pullRequestNumber: number,
+        headSha: sha,
+        status: "STALE",
+        staleReason: reason,
+        observedAt: new Date(at).toISOString(),
+      });
+    if (staleReason !== "buffered") observeOpen(staleReason, Date.now() - 1000);
+    const publication = materialize(
+      repositories,
+      publicationIdentity(number, sha, "5", "CHANGES_REQUESTED"),
+      "formal verdict",
+    );
+    setPublicationState(database, publication.action, "CONFIRMED");
+    if (staleReason === "buffered") {
+      // Discovery can persist its open result after a concurrent Local confirmation.
+      await Bun.sleep(2);
+      observeOpen("not_resolved", Date.now());
+    }
+    const current = () => cards(repositories).find((card) => card.pullRequestNumber === number);
+    const local = current();
+    if (local?.kind !== "COMPLETED") throw new Error("expected local completion");
+    expect(local.completionSource).toBe("LOCAL_VERIFIED");
+    const hide = () =>
+      repositories.dismissCompletedCard(repository.id, number, sha, local.submittedAt, local.dismissalEpoch);
+    expect(hide()).toBe("dismissed");
+    expect(current()).toBeUndefined();
+    expect(hide()).toBe("already_dismissed");
+    expect(current()).toBeUndefined();
+    const ci = recordCurrentCiSnapshot(repositories, repository.id, number, sha, "PASSED");
+    const job = repositories.enqueueReviewForPassedHead(repository.id, number, sha, identity, ci, true, 0, "manual");
+    if (!job) throw new Error("expected same-head manual admission");
+    expect(repositories.claimNextReviewJob()?.id).toBe(job.id);
+    const history = () => database.sqlite.query("SELECT * FROM completed_review_card_dismissals").all();
+    const before = history();
+    expect(current()).toMatchObject({ kind: "RUNNING", jobId: job.id });
+    expect(hide()).toBe("already_dismissed");
+    const otherTime = new Date(Date.parse(local.submittedAt) + 1000).toISOString();
+    expect(repositories.dismissCompletedCard(repository.id, number, sha, otherTime, otherTime)).toBe("conflict");
+    const observe = (reason: string, offset: number) =>
+      repositories.recordCompletedReviewSnapshot({
+        repositoryId: repository.id,
+        pullRequestNumber: number,
+        headSha: sha,
+        status: "STALE",
+        staleReason: reason,
+        observedAt: new Date(Date.parse(otherTime) + offset).toISOString(),
+      });
+    observe("not_resolved", 0);
+    expect(hide()).toBe("already_dismissed");
+    expect(history()).toEqual(before);
+    if (previousReason === "closed") observe("closed", 1);
+    else if (staleReason === "not_resolved") {
+      repositories.recordCompletedReviewSnapshot({
+        repositoryId: repository.id,
+        pullRequestNumber: number,
+        headSha: head("6"),
+        status: "STALE",
+        staleReason: "not_resolved",
+        observedAt: new Date(Date.parse(otherTime) + 1).toISOString(),
+      });
+    } else observe("new_request", 1);
+    expect(hide()).toBe("conflict");
+    // A subsequent inconclusive read cannot undo a different head or a new request.
+    observe("not_resolved", 2);
+    expect(hide()).toBe("conflict");
+    expect(history()).toEqual(before);
+    expect(current()).toMatchObject({ kind: "RUNNING", jobId: job.id });
+  } finally {
+    database.close();
+  }
+});
+
+test.each([
+  false,
+  true,
+])("#329 hiding an older Local publication stays stale through same-head live review, prior observation=%s", async (prior) => {
+  const { database, repositories } = fixture(false);
+  try {
+    const number = 357;
+    const sha = head("8");
+    if (prior)
+      repositories.recordCompletedReviewSnapshot({
+        repositoryId: repository.id,
+        pullRequestNumber: number,
+        headSha: sha,
+        status: "STALE",
+        staleReason: "new_request",
+        observedAt: new Date(Date.now() - 1000).toISOString(),
+      });
+    const current = () => cards(repositories).find((c) => c.pullRequestNumber === number);
+    const publish = (digit: string) => {
+      const publication = materialize(repositories, publicationIdentity(number, sha, digit), "formal verdict");
+      setPublicationState(database, publication.action, "CONFIRMED");
+      const card = current();
+      if (card?.kind !== "COMPLETED") throw new Error("expected local completion");
+      return card;
+    };
+    const first = publish("5");
+    const hide = () =>
+      repositories.dismissCompletedCard(repository.id, number, sha, first.submittedAt, first.dismissalEpoch);
+    expect(hide()).toBe("dismissed");
+    await Bun.sleep(2);
+    const second = publish("6");
+    expect(second.submittedAt).not.toBe(first.submittedAt);
+    expect(hide()).toBe("conflict");
+    const ci = recordCurrentCiSnapshot(repositories, repository.id, number, sha, "PASSED");
+    const job = repositories.enqueueReviewForPassedHead(repository.id, number, sha, identity, ci, true, 0, "manual");
+    if (!job) throw new Error("expected manual job");
+    expect(repositories.claimNextReviewJob()?.id).toBe(job.id);
+    expect(current()).toMatchObject({ kind: "RUNNING", jobId: job.id });
+    expect(hide()).toBe("conflict");
+    expect(current()).toMatchObject({ kind: "RUNNING", jobId: job.id });
+  } finally {
+    database.close();
+  }
+});
 
 test("a completed hide cannot mask merged evidence backed by a local formal publication", () => {
   const { database, repositories } = fixture(false);
@@ -4134,7 +4701,9 @@ test("a completed hide cannot mask merged evidence backed by a local formal publ
       "conflict",
     );
     expect(current()).toMatchObject({ kind: "COMPLETED", lane: "Inactive", tag: "MERGED WITHOUT FIX" });
-    expect(repositories.dismissMergedCompletedReview(repository.id, number, sha)).toBe("dismissed");
+    expect(repositories.dismissMergedCompletedReview(repository.id, number, sha, snapshot.submittedAt)).toBe(
+      "dismissed",
+    );
     expect(current()).toBeUndefined();
   } finally {
     database.close();
@@ -4193,7 +4762,7 @@ test("completed-card dismissal rejects a stale same-head completion identity", (
       "dismissed",
     );
     expect(repositories.dismissCompletedCard(repository.id, 352, sha, oldSubmittedAt, oldSubmittedAt)).toBe(
-      "dismissed",
+      "already_dismissed",
     );
     recordCompletion(newSubmittedAt);
     expect(cards(repositories).filter((card) => card.pullRequestNumber === 352)).toMatchObject([
@@ -4215,7 +4784,7 @@ test("completed-card dismissal rejects a stale same-head completion identity", (
     );
     expect(cards(repositories).some((card) => card.pullRequestNumber === 352)).toBeFalse();
     expect(repositories.dismissCompletedCard(repository.id, 352, sha, newSubmittedAt, newSubmittedAt)).toBe(
-      "dismissed",
+      "already_dismissed",
     );
   } finally {
     database.close();
@@ -4240,7 +4809,7 @@ test("completed-card dismissal targets the exact locally verified projection", (
     expect(cards(repositories).some((card) => card.pullRequestNumber === 35)).toBeFalse();
     expect(
       repositories.dismissCompletedCard(repository.id, 35, sha, completion.submittedAt, completion.dismissalEpoch),
-    ).toBe("dismissed");
+    ).toBe("already_dismissed");
   } finally {
     database.close();
   }
@@ -4368,6 +4937,300 @@ test("deferred publication projects an explicit retry gate and retry time", () =
       },
     ]);
     expect(cards(repositories).find((card) => card.pullRequestNumber === 35)).not.toHaveProperty("environmentLabel");
+  } finally {
+    database.close();
+  }
+});
+
+test("#376 a live publication handoff and its recovery are Finalizing on the same Running card", async () => {
+  const app = await createDashboardApp();
+  const { database, repositories } = fixture(false);
+  try {
+    const sha = head("c");
+    const number = 764;
+    const pullRequestUrl = `https://github.com/acme/cards/pull/${number}`;
+    expect(repositories.recordCiAndEnqueue(repository.id, number, sha, "PASSED", undefined, identity)).not.toBeNull();
+    const claimed = repositories.claimNextReviewJob();
+    if (!claimed?.claimToken || !claimed.evidenceEpoch) throw new Error("expected current claim");
+    const card = () => cards(repositories).find((candidate) => candidate.pullRequestNumber === number);
+    expect(phaseOf(card())).toBe("Preparing");
+    // A same-head CI-failure notice is not this claim's review publication, even
+    // when its owner columns name the job, its epoch or its exact claim.
+    const notice = materialize(
+      repositories,
+      {
+        ...publicationIdentity(number, sha, "4"),
+        evidenceEpoch: claimed.evidenceEpoch,
+        ...(claimed.requestEpoch === undefined ? {} : { requestEpoch: claimed.requestEpoch }),
+        ...(claimed.ciFingerprint === undefined ? {} : { ciFingerprint: claimed.ciFingerprint }),
+      },
+      `notice ${number}`,
+    );
+    for (const ownerClaim of [null, claimed.claimToken]) {
+      database.sqlite
+        .query(
+          "UPDATE action_reservations SET owner_job_id = ?, owner_job_epoch = ?, owner_claim_token = ? WHERE id = ?",
+        )
+        .run(claimed.id, claimed.evidenceEpoch, ownerClaim, notice.action.actionId);
+      expect(phaseOf(card())).toBe("Preparing");
+    }
+    database.sqlite
+      .query(
+        "UPDATE action_reservations SET owner_job_id = NULL, owner_job_epoch = NULL, owner_claim_token = NULL WHERE id = ?",
+      )
+      .run(notice.action.actionId);
+
+    // The exact native review publication of this claim is the handoff.
+    const nativeIdentity: PublicationIntentV2Identity = {
+      channel: "review",
+      repositoryId: repository.id,
+      pullRequestNumber: number,
+      headSha: sha,
+      baseSha,
+      verdict: "APPROVED",
+      evidenceEpoch: claimed.evidenceEpoch,
+      ...(claimed.requestEpoch === undefined ? {} : { requestEpoch: claimed.requestEpoch }),
+      ...(claimed.ciFingerprint === undefined ? {} : { ciFingerprint: claimed.ciFingerprint }),
+      reviewConfigId,
+      policyDigest: repository.policyDigest,
+      observedDescriptionDigest: identity.observedDescriptionDigest,
+      projectionDigest: identity.projectionDigest,
+      descriptionSnapshotKey: makeDescriptionSnapshotKey({
+        repositoryId: repository.id,
+        pullRequestNumber: number,
+        headSha: sha,
+        baseSha,
+        observedDescriptionDigest: identity.observedDescriptionDigest,
+      }),
+    };
+    const nativeBody = `## Verdict\n\n**APPROVED**\n\nNo blocking findings.\n\nparang @parang-reviewer\n\n${publicationMarkerV2(nativeIdentity)}`;
+    const sha256 = (value: string) => createHash("sha256").update(value).digest("hex");
+    repositories.materializePublicationIntentV2({
+      ...nativeIdentity,
+      body: nativeBody,
+      publisherUserId: "12345",
+      publisherLogin: "parang-reviewer",
+      publisherHost: "github.com",
+      nativeAuthority: {
+        jobId: claimed.id,
+        jobClaimToken: claimed.claimToken,
+        sourceSnapshotDigest: sha256("source snapshot"),
+        acceptedSynthesisDigest: sha256("accepted synthesis"),
+        bodyDigest: sha256(nativeBody),
+      },
+    });
+    const current = {
+      kind: "RUNNING",
+      lane: "In progress",
+      tag: "IN PROGRESS",
+      publicationState: "PENDING",
+      jobId: claimed.id,
+      headSha: sha,
+    };
+    expect(card()).toMatchObject({ ...current, environmentLabel: "Local", phase: "Finalizing" });
+    expect(renderedPhase(app, repositories, pullRequestUrl)).toMatchObject({
+      lane: "In progress",
+      badges: ["Finalizing"],
+      tones: ["tone-ok"],
+      environment: "Local",
+    });
+    const rendered = overviewCard(app.document, pullRequestUrl);
+    expect(rendered.textContent).not.toMatch(/Approved|Completed/);
+
+    database.sqlite.query("UPDATE review_runs SET phase = 'publication_recovery' WHERE id = ?").run(claimed.claimToken);
+    expect(card()).toMatchObject({ ...current, phase: "Finalizing" });
+    expect(card()).not.toHaveProperty("environmentLabel");
+  } finally {
+    database.close();
+  }
+});
+
+test("#057edge #376 a CI-failure notice in deferred retry or ambiguous reconciliation keeps its generic publication badge, retry time and lane rules", async () => {
+  const app = await createDashboardApp();
+  const { database, repositories } = fixture(false);
+  try {
+    const retrying = 765;
+    const retryingUrl = `https://github.com/acme/cards/pull/${retrying}`;
+    const intent = materialize(repositories, publicationIdentity(retrying, head("d"), "5"), `deferred ${retrying}`);
+    const reservation = repositories.reservePublicationIntentV2(intent.action.intentId, intent.action.actionId);
+    if (!reservation) throw new Error("expected deferred publication reservation");
+    const retryNotBefore = "2026-08-22T00:35:00.000Z";
+    expect(
+      repositories.deferPublicationReservationV2(
+        intent.action.intentId,
+        intent.action.actionId,
+        reservation.claimToken,
+        retryNotBefore,
+        "rate limited",
+      ),
+    ).toBeTrue();
+    expect(cards(repositories).filter((card) => card.pullRequestNumber === retrying)).toMatchObject([
+      {
+        kind: "PUBLICATION_RETRYING",
+        lane: "In progress",
+        publicationState: "DEFERRED",
+        tag: "PUBLICATION RETRY",
+        copy: "Publication retry is deferred.",
+        retryNotBefore,
+      },
+    ]);
+    // A CI-failure notice is not a review result or review publication.
+    expect(cards(repositories).find((card) => card.pullRequestNumber === retrying)).not.toHaveProperty("phase");
+    expect(renderedPhase(app, repositories, retryingUrl)).toMatchObject({
+      lane: "In progress",
+      badges: ["Publication retry"],
+      tones: ["tone-neutral"],
+    });
+    expect(overviewCard(app.document, retryingUrl).textContent).toContain("Retry after");
+
+    const reconciling = 766;
+    const reconcilingUrl = `https://github.com/acme/cards/pull/${reconciling}`;
+    const sha = head("9");
+    const epochA = materialize(repositories, publicationIdentity(reconciling, sha, "6"), "epoch A");
+    setPublicationState(database, epochA.action, "AMBIGUOUS");
+    expect(cards(repositories).filter((card) => card.pullRequestNumber === reconciling)).toMatchObject([
+      {
+        kind: "PUBLICATION_RECONCILING",
+        lane: "In progress",
+        publicationState: "AMBIGUOUS",
+        tag: "PUBLICATION RECONCILIATION",
+      },
+    ]);
+    expect(cards(repositories).find((card) => card.pullRequestNumber === reconciling)).not.toHaveProperty("phase");
+    expect(renderedPhase(app, repositories, reconcilingUrl)).toMatchObject({
+      lane: "In progress",
+      badges: ["Publication reconciliation"],
+      tones: ["tone-neutral"],
+    });
+
+    // Terminal absence leaves the lane, and a new epoch's queued publication has no live phase.
+    const work = repositories.claimPublicationReconciliationWork(1)[0];
+    if (!work) throw new Error("expected reconciliation work");
+    expect(repositories.applyPublicationReconciliationObservation({ ...work, observation: "NOT_OBSERVED" })).toBe(
+      "inconclusive",
+    );
+    database.sqlite
+      .query("UPDATE action_reservations SET updated_at = '2000-01-01T00:00:00.000Z' WHERE id = ?")
+      .run(work.actionId);
+    const confirmedAbsence = repositories.claimPublicationReconciliationWork(1)[0];
+    if (!confirmedAbsence) throw new Error("expected repeated reconciliation work");
+    expect(
+      repositories.applyPublicationReconciliationObservation({ ...confirmedAbsence, observation: "NOT_OBSERVED" }),
+    ).toBe("absent");
+    expect(cards(repositories).filter((card) => card.pullRequestNumber === reconciling)).toEqual([]);
+    materialize(repositories, publicationIdentity(reconciling, sha, "7"), "epoch B");
+    const queued = cards(repositories).filter((card) => card.pullRequestNumber === reconciling);
+    expect(queued).toMatchObject([{ kind: "QUEUED", publicationState: "PENDING" }]);
+    expect(queued[0]).not.toHaveProperty("phase");
+  } finally {
+    database.close();
+  }
+});
+
+test("#057edge #376 this claim's own review publication in deferred retry or ambiguous reconciliation is Finalizing with its reason and retry time", async () => {
+  const app = await createDashboardApp();
+  const { database, repositories } = fixture(false);
+  try {
+    const retrying = 767;
+    const retryingUrl = `https://github.com/acme/cards/pull/${retrying}`;
+    const { claimed, action: deferred } = boundReviewPublication(repositories, retrying, head("d"));
+    // A review publication is reserved only by its own live claim.
+    const reservation = repositories.reservePublicationIntentV2(deferred.intentId, deferred.actionId, {
+      jobId: claimed.id,
+      jobEpoch: claimed.evidenceEpoch!,
+      jobClaimToken: claimed.claimToken!,
+    });
+    if (!reservation) throw new Error("expected deferred review publication reservation");
+    const retryNotBefore = "2999-01-01T00:00:00.000Z";
+    expect(
+      repositories.deferPublicationReservationV2(
+        deferred.intentId,
+        deferred.actionId,
+        reservation.claimToken,
+        retryNotBefore,
+        "rate limited",
+      ),
+    ).toBeTrue();
+    expect(
+      repositories.deferReviewJob(claimed.id, claimed.claimToken!, completion("review_session_stale"), retryNotBefore),
+    ).toBeTrue();
+    expect(cards(repositories).filter((card) => card.pullRequestNumber === retrying)).toMatchObject([
+      {
+        kind: "PUBLICATION_RETRYING",
+        lane: "In progress",
+        publicationState: "DEFERRED",
+        tag: "PUBLICATION RETRY",
+        copy: "Publication retry is deferred.",
+        retryNotBefore,
+        phase: "Finalizing",
+      },
+    ]);
+    expect(renderedPhase(app, repositories, retryingUrl)).toMatchObject({
+      lane: "In progress",
+      badges: ["Finalizing"],
+      tones: ["tone-ok"],
+    });
+    const retryCard = overviewCard(app.document, retryingUrl);
+    expect(retryCard.textContent).toContain("Retry after");
+    expect(retryCard.textContent).not.toMatch(/Approved|Completed/);
+    expect(accessibleDetail(retryCard)).toMatch(/publication retry/i);
+    // Base showed the retry distinction as visible badge text; under Finalizing it must stay
+    // visible beside the single phase badge, not only in a `title` or screen-reader-only text.
+    expect(visibleDetail(retryCard)).toMatch(/publication retry/i);
+    expect(retryCard.querySelectorAll(".card-state .badge")).toHaveLength(1);
+
+    const reconciling = 768;
+    const reconcilingUrl = `https://github.com/acme/cards/pull/${reconciling}`;
+    const ambiguous = boundReviewPublication(repositories, reconciling, head("9"));
+    setPublicationState(database, ambiguous.action, "AMBIGUOUS");
+    database.sqlite
+      .query("UPDATE review_jobs SET lease_expires_at = '2000-01-01T00:00:00.000Z' WHERE id = ?")
+      .run(ambiguous.claimed.id);
+    expect(cards(repositories).filter((card) => card.pullRequestNumber === reconciling)).toMatchObject([
+      {
+        kind: "PUBLICATION_RECONCILING",
+        lane: "In progress",
+        publicationState: "AMBIGUOUS",
+        tag: "PUBLICATION RECONCILIATION",
+        phase: "Finalizing",
+      },
+    ]);
+    expect(renderedPhase(app, repositories, reconcilingUrl)).toMatchObject({
+      lane: "In progress",
+      badges: ["Finalizing"],
+      tones: ["tone-ok"],
+    });
+    const reconcilingCard = overviewCard(app.document, reconcilingUrl);
+    expect(reconcilingCard.textContent).not.toMatch(/Approved|Completed/);
+    expect(accessibleDetail(reconcilingCard)).toMatch(/reconciliation/i);
+    expect(visibleDetail(reconcilingCard)).toMatch(/reconciliation/i);
+    expect(visibleDetail(reconcilingCard)).not.toMatch(/publication retry/i);
+    expect(reconcilingCard.querySelectorAll(".card-state .badge")).toHaveLength(1);
+  } finally {
+    database.close();
+  }
+});
+
+test("#376 an orphaned pending publication and its remote completion never carry a live phase", () => {
+  const { database, repositories } = fixture(false);
+  try {
+    const number = 767;
+    const sha = head("9");
+    materialize(repositories, publicationIdentity(number, sha, "4"), `pending ${number}`);
+    const orphan = cards(repositories).filter((card) => card.pullRequestNumber === number);
+    expect(orphan).toMatchObject([{ kind: "QUEUED", publicationState: "PENDING" }]);
+    expect(orphan[0]).not.toHaveProperty("phase");
+    repositories.recordCompletedReviewSnapshot({
+      repositoryId: repository.id,
+      pullRequestNumber: number,
+      headSha: sha,
+      status: "RESOLVED",
+      reviewState: "APPROVED",
+      submittedAt: "2026-08-22T00:40:00.000Z",
+    });
+    const completed = cards(repositories).filter((card) => card.pullRequestNumber === number);
+    expect(completed).toMatchObject([{ kind: "COMPLETED", reviewState: "APPROVED" }]);
+    expect(completed[0]).not.toHaveProperty("phase");
   } finally {
     database.close();
   }
@@ -4812,18 +5675,19 @@ test("dismissing merged-without-fix evidence does not resurrect the old manual f
   try {
     const sha = head("e");
     failManualReview(repositories, 55, sha);
+    const submittedAt = new Date().toISOString();
     repositories.recordCompletedReviewSnapshot({
       repositoryId: repository.id,
       pullRequestNumber: 55,
       headSha: sha,
       status: "MERGED",
       reviewState: "CHANGES_REQUESTED",
-      submittedAt: new Date().toISOString(),
+      submittedAt,
     });
     expect(cards(repositories).filter((card) => card.pullRequestNumber === 55)).toMatchObject([
       { tag: "MERGED WITHOUT FIX" },
     ]);
-    expect(repositories.dismissMergedCompletedReview(repository.id, 55, sha)).toBe("dismissed");
+    expect(repositories.dismissMergedCompletedReview(repository.id, 55, sha, submittedAt)).toBe("dismissed");
     expect(cards(repositories).filter((card) => card.pullRequestNumber === 55)).toEqual([]);
     expect(cards(repositories).filter((card) => card.pullRequestNumber === 55)).toEqual([]);
   } finally {
@@ -5463,7 +6327,7 @@ test.each([false, true])("Overview renders queued CI badges from stored running=
       jobId: queued.id,
       ciObservation: { status: "PENDING", running, policyCurrent: true, ciApprovalWaiting: true },
     });
-    expect(rendered().querySelector(".card-state .badge.tone-neutral")?.textContent).toBe("CI APPROVAL WAITING");
+    expect(rendered().querySelector(".card-state .badge.tone-neutral")?.textContent).toBe("CI approval waiting");
     expect(rendered().querySelector(".card-reason")).toBeNull();
   } finally {
     database.close();
@@ -6063,7 +6927,8 @@ test("dashboard renderer consumes the typed card projection", async () => {
   const renderer = html.slice(rendererStart, rendererEnd);
   expect(renderer.indexOf("addAction('stop'")).toBeLessThan(renderer.indexOf("addAction('retry'"));
   expect(renderer.indexOf("addAction('retry'")).toBeLessThan(renderer.indexOf("addAction('dismiss'"));
-  expect(renderer.indexOf("addAction('dismiss'")).toBeLessThan(renderer.indexOf("addAction('hide-completed'"));
+  expect(renderer.indexOf("addAction('dismiss'")).toBeLessThan(renderer.indexOf("addAction(hide.path"));
+  expect(renderer).toContain("'hide-completed' : 'hide-stopped'");
   expect(renderer).not.toMatch(/textContent='(?:Stop|Retry|Restart|Dismiss)'/);
   expect(html).not.toContain("priorityLabels");
   expect(html).not.toContain("jobsFrom(status)");
@@ -6246,7 +7111,7 @@ test.each([
       expect(view.lane).toBe("Inactive");
       expect(view.count("Inactive")).toBe("1");
       expect(view.count("Queued")).toBe("0");
-      expect(view.badge?.textContent).toBe("CI APPROVAL WAITING");
+      expect(view.badge?.textContent).toBe("CI approval waiting");
       expect(view.badge?.classList.contains("tone-neutral")).toBeTrue();
       expect(view.rendered.querySelectorAll(".card-state .badge")).toHaveLength(1);
       // The badge is the reason: no extra copy, banner, Retry or dismissal.
@@ -6285,7 +7150,7 @@ test.each([
     // A hold observed under another policy is not current evidence.
     record("PENDING", running, true, false);
     expect(drawOnly(app, repositories, number).card).toMatchObject({ lane: "Queued", jobId: queued.id });
-    expect(drawOnly(app, repositories, number).badge?.textContent).not.toBe("CI APPROVAL WAITING");
+    expect(drawOnly(app, repositories, number).badge?.textContent).not.toBe("CI approval waiting");
     record("PENDING", running, true);
     expectHeld();
     // Approval followed by a settled failure becomes the CI FAILED gate.
@@ -6339,7 +7204,7 @@ test("#324 a requested review held for CI approval moves to Inactive and back as
       expect(view.lane).toBe("Inactive");
       expect(view.count("Inactive")).toBe("1");
       expect(view.count("Queued")).toBe("0");
-      expect(view.badge?.textContent).toBe("CI APPROVAL WAITING");
+      expect(view.badge?.textContent).toBe("CI approval waiting");
       expect(view.badge?.classList.contains("tone-neutral")).toBeTrue();
       expect(view.reasons).toEqual([]);
       expect(view.rendered.querySelector('[aria-label^="Retry review"]')).toBeNull();
@@ -6392,7 +7257,7 @@ test("#324 a requested review held for CI approval moves to Inactive and back as
     expect(repositories.commitDashboardHeadRead(repository.id, number, late, a)).toBe(false);
     const moved = drawOnly(app, repositories, number);
     expect(moved.card).toMatchObject({ lane: "Queued", headSha: b });
-    expect(moved.badge?.textContent).not.toBe("CI APPROVAL WAITING");
+    expect(moved.badge?.textContent).not.toBe("CI approval waiting");
     expect(moved.reasons).toEqual([]);
   } finally {
     database.close();
@@ -6431,4 +7296,1108 @@ test("#324 CI Off never turns an approval hold into an Inactive blocker", async 
   } finally {
     database.close();
   }
+});
+
+// #377: status badges read in sentence case at the display boundary; CI/SSH stay acronyms and
+// the canonical uppercase tags stay on the wire.
+function sentenceCaseCard(number: number, fields: Record<string, unknown>): DashboardCard {
+  return {
+    repositoryId: "repo-acme-api",
+    repositoryLabel: "acme/api",
+    pullRequestNumber: number,
+    pullRequestUrl: `https://github.com/acme/api/pull/${number}`,
+    headSha: head(String(number % 10)),
+    authorLogin: "octocat",
+    updatedAt: new Date(Date.now() - number * 1000).toISOString(),
+    cancellable: false,
+    ...fields,
+  } as unknown as DashboardCard;
+}
+const approvalCopy = "Review requested · awaiting CI observation.";
+const sentenceCaseBadges: ReadonlyArray<readonly [string, DashboardCard, string, string]> = [
+  [
+    "conflict",
+    sentenceCaseCard(3771, {
+      kind: "CONFLICTING",
+      lane: "Inactive",
+      tag: "CONFLICTING",
+      copy: "Pull request has merge conflicts.",
+      baseSha,
+      mergeabilityObservedAt: new Date().toISOString(),
+    }),
+    "Conflicting",
+    "danger",
+  ],
+  [
+    "request-derived CI approval",
+    sentenceCaseCard(3772, {
+      kind: "REQUESTED_AWAITING_CI",
+      lane: "Inactive",
+      tag: "CI APPROVAL WAITING",
+      copy: approvalCopy,
+      ciRunning: false,
+      ciStatus: "PENDING",
+    }),
+    "CI approval waiting",
+    "neutral",
+  ],
+  [
+    "queued current CI approval",
+    sentenceCaseCard(3773, {
+      kind: "QUEUED",
+      lane: "Inactive",
+      jobId: "job-377-approval",
+      gate: { kind: "NONE", tag: "QUEUED", copy: "Queued for review." },
+      ciObservation: {
+        status: "PENDING",
+        running: false,
+        requirePassedCi: true,
+        policyCurrent: true,
+        ciApprovalWaiting: true,
+      },
+      tag: "QUEUED",
+      copy: "Queued for review.",
+    }),
+    "CI approval waiting",
+    "neutral",
+  ],
+  ...(
+    [
+      ["STOPPED", "Stopped", "Operator stopped this review."],
+      ["BLOCKED", "Blocked", "Checkout policy blocked this review."],
+      ["FAILED", "Failed", "Review runtime exited with code 1."],
+      ["CANCELLED", "Cancelled", "Required CI was cancelled."],
+    ] as const
+  ).map(
+    ([tag, label, reason], index) =>
+      [
+        `inactive ${tag}`,
+        sentenceCaseCard(3774 + index, { kind: "INACTIVE", lane: "Inactive", tag, copy: reason, reason }),
+        label,
+        "neutral",
+      ] as const,
+  ),
+  [
+    "publication retry",
+    sentenceCaseCard(3778, {
+      kind: "PUBLICATION_RETRYING",
+      lane: "In progress",
+      tag: "PUBLICATION RETRY",
+      copy: "Publication retry is deferred.",
+    }),
+    "Publication retry",
+    "neutral",
+  ],
+  [
+    "publication reconciliation",
+    sentenceCaseCard(3779, {
+      kind: "PUBLICATION_RECONCILING",
+      lane: "In progress",
+      tag: "PUBLICATION RECONCILIATION",
+      copy: "Publication requires reconciliation.",
+    }),
+    "Publication reconciliation",
+    "neutral",
+  ],
+  [
+    "owner confirmation",
+    sentenceCaseCard(3780, {
+      kind: "OWNER_CONFIRMATION",
+      lane: "Inactive",
+      tag: "OWNER CONFIRMATION REQUIRED",
+      copy: "Owner confirmation required; no formal verdict was published.",
+      reasonCode: "owner_confirmation",
+      treeId: head("e"),
+      findingCount: 2,
+      createdAt: new Date().toISOString(),
+      retryable: false,
+    }),
+    "Owner confirmation required",
+    "neutral",
+  ],
+  [
+    "unknown kind",
+    sentenceCaseCard(3781, { kind: "FUTURE_STATE", lane: "Inactive", tag: "FUTURE STATE", copy: "Future." }),
+    "Unknown state",
+    "neutral",
+  ],
+  [
+    "unknown completed tag",
+    sentenceCaseCard(3782, {
+      kind: "COMPLETED",
+      lane: "Completed",
+      tag: "DISMISSED",
+      copy: "Review completed.",
+      reviewState: "DISMISSED",
+      submittedAt: new Date().toISOString(),
+      dismissalEpoch: "epoch-377",
+    }),
+    "Unknown state",
+    "neutral",
+  ],
+  // Already sentence case or acronym-led: preserved exactly.
+  [
+    "CI blocked",
+    sentenceCaseCard(3783, {
+      kind: "CI_BLOCKED",
+      lane: "Inactive",
+      tag: "CI BLOCKED",
+      copy: "CI checks are not authorized for review.",
+      ciStatus: "FAILED",
+    }),
+    "CI failed",
+    "danger",
+  ],
+  [
+    "requested CI running",
+    sentenceCaseCard(3784, {
+      kind: "REQUESTED_AWAITING_CI",
+      lane: "Queued",
+      tag: "REVIEW REQUESTED",
+      copy: approvalCopy,
+      ciRunning: true,
+      ciStatus: "PENDING",
+    }),
+    "CI in progress",
+    "warn",
+  ],
+  [
+    "requested without CI",
+    sentenceCaseCard(3785, {
+      kind: "REQUESTED_AWAITING_CI",
+      lane: "Queued",
+      tag: "REVIEW REQUESTED",
+      copy: approvalCopy,
+      ciRunning: false,
+    }),
+    "Review requested",
+    "neutral",
+  ],
+  [
+    "admission ready",
+    sentenceCaseCard(3786, {
+      kind: "REQUESTED_AWAITING_ADMISSION",
+      lane: "Queued",
+      tag: "CI OBSERVED",
+      copy: "CI observed · awaiting admission.",
+      ciRunning: false,
+      ciStatus: "PASSED",
+    }),
+    "Ready",
+    "ok",
+  ],
+  [
+    "running",
+    sentenceCaseCard(3787, {
+      kind: "RUNNING",
+      lane: "In progress",
+      tag: "IN PROGRESS",
+      copy: "Review is running.",
+      claimEpoch: "epoch-377-running",
+      environmentLabel: "SSH lab · OCI",
+    }),
+    "In progress",
+    "info",
+  ],
+  ...(
+    [
+      ["CHANGES REQUESTED", "Changes requested", "danger"],
+      ["APPROVED", "Approved", "ok"],
+      ["COMMENTED", "Commented", "neutral"],
+      ["MERGED WITHOUT FIX", "Merged without a fix", "merged"],
+    ] as const
+  ).map(
+    ([tag, label, tone], index) =>
+      [
+        `completed ${tag}`,
+        sentenceCaseCard(3788 + index, {
+          kind: "COMPLETED",
+          lane: "Completed",
+          tag,
+          copy: tag === "MERGED WITHOUT FIX" ? "Merged without a fix." : "Review completed.",
+          reviewState:
+            tag === "CHANGES REQUESTED"
+              ? "CHANGES_REQUESTED"
+              : tag === "MERGED WITHOUT FIX"
+                ? "CHANGES_REQUESTED"
+                : tag,
+          submittedAt: new Date().toISOString(),
+          dismissalEpoch: `epoch-377-${index}`,
+        }),
+        label,
+        tone,
+      ] as const,
+  ),
+];
+
+test.each([
+  "initial render",
+  "passive refresh",
+] as const)("#377 Overview status badges use sentence case, keep CI acronyms and tones on %s", async (path) => {
+  const preview = createDashboardPreview();
+  const rows = sentenceCaseBadges.map(([, card]) => card);
+  if (path === "initial render") preview.state.cards.splice(0, preview.state.cards.length, ...rows);
+  const app = await createDashboardApp(undefined, preview);
+  if (path === "passive refresh") {
+    preview.state.cards.splice(0, preview.state.cards.length, ...rows);
+    await app.client.refresh();
+    await app.settle();
+  }
+  while (app.document.querySelector('#board .lane-more[aria-expanded="false"]'))
+    await app.click('#board .lane-more[aria-expanded="false"]');
+  const rendered = sentenceCaseBadges.map(([name, card]) => {
+    const node = overviewCard(app.document, card.pullRequestUrl);
+    const badge = node.querySelector(".card-state .badge");
+    return {
+      name,
+      text: badge?.textContent,
+      accessibleName: badge?.getAttribute("aria-label") ?? badge?.textContent,
+      tone: badge?.className,
+      rawTagShown: node.textContent?.includes(card.tag) ? card.tag : null,
+    };
+  });
+  expect(rendered).toEqual(
+    sentenceCaseBadges.map(([name, , label, tone]) => ({
+      name,
+      text: label,
+      accessibleName: label,
+      tone: `badge tone-${tone}`,
+      rawTagShown: null,
+    })),
+  );
+  // Display only: the status contract keeps the canonical uppercase tags.
+  const status = (await (
+    await app.preview.handler(
+      new Request("http://localhost/dashboard/api/status", { headers: { authorization: app.preview.auth } }),
+    )
+  ).json()) as { cards: DashboardCard[] };
+  const tags = (cards: readonly DashboardCard[]) => cards.map((card) => `${card.pullRequestNumber}:${card.tag}`).sort();
+  expect(tags(status.cards)).toEqual(tags(rows));
+  // The running placement label keeps its own casing.
+  expect(
+    overviewCard(
+      app.document,
+      sentenceCaseBadges.find(([name]) => name === "running")![1].pullRequestUrl,
+    ).querySelector(".card-environment")?.textContent,
+  ).toBe("SSH lab · OCI");
+});
+
+test("#377 reason rows de-duplicate both the machine tag and the sentence-case badge label", async () => {
+  const preview = createDashboardPreview();
+  const inactive = (number: number, tag: string, reason: string) =>
+    sentenceCaseCard(number, { kind: "INACTIVE", lane: "Inactive", tag, copy: reason, reason });
+  const cards = [
+    inactive(3801, "STOPPED", "STOPPED"),
+    inactive(3802, "STOPPED", "Stopped."),
+    inactive(3803, "BLOCKED", "Blocked"),
+    inactive(3804, "CANCELLED", "Cancelled."),
+    inactive(3805, "FAILED", "Review runtime exited with code 1."),
+    sentenceCaseCard(3806, {
+      kind: "CONFLICTING",
+      lane: "Inactive",
+      tag: "CONFLICTING",
+      copy: "Pull request has merge conflicts.",
+      baseSha,
+      mergeabilityObservedAt: new Date().toISOString(),
+    }),
+  ];
+  preview.state.cards.splice(0, preview.state.cards.length, ...cards);
+  const app = await createDashboardApp(undefined, preview);
+  await app.click("#board .lane-more");
+  const view = cards.map((card) => {
+    const node = overviewCard(app.document, card.pullRequestUrl);
+    return {
+      number: card.pullRequestNumber,
+      badge: node.querySelector(".card-state .badge")?.textContent,
+      reasons: [...node.querySelectorAll(".card-reason, .reason-box")].map((row) => row.textContent),
+    };
+  });
+  expect(view).toEqual([
+    { number: 3801, badge: "Stopped", reasons: [] },
+    { number: 3802, badge: "Stopped", reasons: [] },
+    { number: 3803, badge: "Blocked", reasons: [] },
+    { number: 3804, badge: "Cancelled", reasons: [] },
+    { number: 3805, badge: "Failed", reasons: ["Review runtime exited with code 1."] },
+    { number: 3806, badge: "Conflicting", reasons: [] },
+  ]);
+});
+
+test("#377 Overview, Reviews and Settings badges show no all-caps words except real acronyms", async () => {
+  const app = await createDashboardApp();
+  const acronyms = new Set(["CI", "SSH", "WSL", "OCI"]);
+  const shouting = (root: ParentNode) =>
+    [...root.querySelectorAll(".badge")]
+      .map((node) => node.textContent ?? "")
+      .filter((text) => (text.match(/\b[A-Z]{2,}\b/g) ?? []).some((word) => !acronyms.has(word)));
+  expect(app.document.querySelectorAll("#board .badge").length).toBeGreaterThan(0);
+  expect(shouting(app.document.querySelector("#board")!)).toEqual([]);
+  const reviews = app.client.renderExecutionTable(app.preview.state.sessions);
+  expect(reviews.querySelectorAll(".badge").length).toBeGreaterThan(0);
+  expect(shouting(reviews)).toEqual([]);
+  await app.client.refreshEnvironments(true);
+  const settings = app.document.querySelector("#review-compute-environments")!;
+  expect(settings.querySelectorAll(".badge").length).toBeGreaterThan(0);
+  expect(shouting(settings)).toEqual([]);
+  // The SSH worker kind stays an acronym in Settings.
+  expect(settings.textContent).toContain(" · SSH");
+  expect(settings.textContent).not.toMatch(/ · Ssh\b/);
+});
+
+// #379 Overview Retry/Stop acknowledge on the exact card before either delayed response.
+const failedRepository = "snowykr/kadai-calendar-with-an-unusually-long-repository-name";
+const retryLabel = `Retry review for ${failedRepository} #74`;
+function boardCardFor(app: DashboardApp, repository: string, number: number): HTMLElement | null {
+  return (
+    app.document
+      .querySelector(`#board .card a.pr-link[href="https://github.com/${repository}/pull/${number}"]`)
+      ?.closest<HTMLElement>(".card") ?? null
+  );
+}
+function requireBoardCard(app: DashboardApp, repository: string, number: number): HTMLElement {
+  const card = boardCardFor(app, repository, number);
+  if (!card) throw new Error(`Missing Overview card for ${repository} #${number}`);
+  return card;
+}
+/** The in-card pending layer: busy state, centered label and decorative spinner. */
+function cardFeedback(card: Element): { busy: boolean; text: string | null; spinner: boolean } {
+  return {
+    busy: card.getAttribute("aria-busy") === "true",
+    text: card.querySelector(".card-pending")?.textContent?.trim() ?? null,
+    spinner: card.querySelector('.card-pending .card-pending-spinner[aria-hidden="true"]') !== null,
+  };
+}
+const idleFeedback = { busy: false, text: null, spinner: false };
+function postCount(app: DashboardApp, path: string): number {
+  return app.requests.filter((request) => request === `POST ${path}`).length;
+}
+function cardSlot(card: Element): { lane: string | null | undefined; index: number } {
+  return {
+    lane: card.closest(".lane")?.querySelector("h3")?.textContent,
+    index: [...card.parentElement!.children].indexOf(card),
+  };
+}
+function retryButton(app: DashboardApp): HTMLButtonElement | null {
+  return (
+    boardCardFor(app, failedRepository, 74)?.querySelector<HTMLButtonElement>(`[aria-label="${retryLabel}"]`) ?? null
+  );
+}
+function stopTrigger(app: DashboardApp, repository: string, number: number): HTMLButtonElement | null {
+  return (
+    boardCardFor(app, repository, number)?.querySelector<HTMLButtonElement>(
+      `[aria-label="Stop review for ${repository} #${number}"]`,
+    ) ?? null
+  );
+}
+function actionStatus(app: DashboardApp): Element {
+  const status = app.document.querySelector("#board-action-status");
+  if (!status) throw new Error("Missing #board-action-status");
+  return status;
+}
+const nextFrame = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+test("#379 Retry shows Retrying… on the exact card before delayed POST and status, and sends one POST", async () => {
+  const app = await createDashboardApp();
+  const post = app.hold("/dashboard/api/retry");
+  const status = app.hold("/dashboard/api/status");
+  const before = requireBoardCard(app, failedRepository, 74);
+  const slot = cardSlot(before);
+  const button = retryButton(app)!;
+  button.focus();
+  const started = performance.now();
+  // Repeated pointer/keyboard activation in the same task must lock synchronously.
+  button.click();
+  button.click();
+  await nextFrame();
+  const firstFeedbackMs = performance.now() - started;
+  const pending = requireBoardCard(app, failedRepository, 74);
+  expect(cardFeedback(pending)).toEqual({ busy: true, text: "Retrying…", spinner: true });
+  expect(firstFeedbackMs).toBeLessThan(100);
+  expect(post.pending).toBe(1);
+  retryButton(app)?.click();
+  await app.settle();
+  expect(postCount(app, "/dashboard/api/retry")).toBe(1);
+  expect(post.bodies).toEqual([{ jobId: "job-failed-long-74" }]);
+  // The layer is inside the original card: same lane, slot, identity and workflow badge.
+  expect(cardSlot(pending)).toEqual(slot);
+  expect(pending.querySelector("a.pr-link")?.textContent).toBe(`${failedRepository} #74`);
+  expect(pending.querySelector(".card-state .badge")?.textContent).toBe("Failed");
+  expect(pending.textContent).not.toMatch(/Queued|Ready|In progress/);
+  // One announcement with PR identity, outside the busy subtree.
+  const announcement = actionStatus(app);
+  expect(announcement.getAttribute("role")).toBe("status");
+  expect(announcement.closest("#board")).toBeNull();
+  expect(announcement.closest('[aria-busy="true"]')).toBeNull();
+  expect(announcement.textContent).toContain(`Retrying review for ${failedRepository} #74`);
+  // Other cards stay usable.
+  expect(cardFeedback(requireBoardCard(app, "acme/api", 128))).toEqual(idleFeedback);
+  stopTrigger(app, "acme/api", 128)!.click();
+  await app.settle();
+  expect(app.document.querySelector<HTMLDialogElement>("#stop-dialog")?.open).toBeTrue();
+  await app.click("#stop-close");
+
+  // 202 requeued is not execution: an authoritative read starts at once and the layer stays until it renders.
+  await post.release(Response.json({ status: "requeued", jobId: "job-failed-long-74" }, { status: 202 }));
+  expect(status.pending).toBeGreaterThanOrEqual(1);
+  expect(cardFeedback(requireBoardCard(app, failedRepository, 74)).text).toBe("Retrying…");
+  while (status.pending) await status.release();
+  expect(cardFeedback(requireBoardCard(app, failedRepository, 74))).toEqual(idleFeedback);
+  expect(app.document.querySelector('#board [aria-busy="true"]')).toBeNull();
+  expect(postCount(app, "/dashboard/api/retry")).toBe(1);
+
+  // Fast success adds no wait: the next activation settles with the first fresh read.
+  post.stop();
+  status.stop();
+  retryButton(app)!.click();
+  await app.settle();
+  expect(postCount(app, "/dashboard/api/retry")).toBe(2);
+  expect(cardFeedback(requireBoardCard(app, failedRepository, 74))).toEqual(idleFeedback);
+});
+
+test("#379 unresolved-POST Retry keeps its warning and shows Retrying… only after confirmation", async () => {
+  const app = await createDashboardApp();
+  const index = app.preview.state.cards.findIndex((card) => card.pullRequestNumber === 74);
+  const original = app.preview.state.cards[index]!;
+  app.preview.state.cards.splice(index, 1, { ...original, retryable: false, unresolvedPost: true } as DashboardCard);
+  await app.client.refresh(true);
+  const post = app.hold("/dashboard/api/retry");
+  const dialogSelector = 'dialog[aria-labelledby="confirm-dialog-title"]';
+  for (const close of ["cancel", "escape"] as const) {
+    retryButton(app)!.click();
+    await app.settle();
+    expect(app.document.querySelector(`${dialogSelector}[open]`)?.textContent).toContain("may post a second review");
+    expect(cardFeedback(requireBoardCard(app, failedRepository, 74))).toEqual(idleFeedback);
+    if (close === "cancel") await app.click(`${dialogSelector}[open] .dialog-actions button:first-child`);
+    else {
+      app.document
+        .querySelector(`${dialogSelector}[open]`)!
+        .dispatchEvent(new app.window.Event("cancel", { cancelable: true }));
+      await app.settle();
+    }
+    expect(postCount(app, "/dashboard/api/retry")).toBe(0);
+    expect(cardFeedback(requireBoardCard(app, failedRepository, 74))).toEqual(idleFeedback);
+  }
+  retryButton(app)!.click();
+  await app.settle();
+  const confirm = app.document.querySelector<HTMLButtonElement>(`${dialogSelector}[open] .btn-danger`)!;
+  confirm.click();
+  confirm.click();
+  await nextFrame();
+  expect(app.document.querySelector(`${dialogSelector}[open]`)).toBeNull();
+  expect(cardFeedback(requireBoardCard(app, failedRepository, 74))).toEqual({
+    busy: true,
+    text: "Retrying…",
+    spinner: true,
+  });
+  retryButton(app)?.click();
+  await app.settle();
+  expect(app.document.querySelector(`${dialogSelector}[open]`)).toBeNull();
+  expect(post.bodies).toEqual([{ jobId: "job-failed-long-74", unresolvedPost: true, headSha: original.headSha }]);
+});
+
+test("#379 Stop closes the confirmation at once and shows Stopping… for running and queued targets", async () => {
+  for (const [repository, number, path, body] of [
+    ["acme/api", 128, "/dashboard/api/cancel", { jobId: "job-running-api-128", attempt: 1 }],
+    ["acme/api", 131, "/dashboard/api/cancel-queued", { jobId: "job-queued-api-131", afterAttempt: 0 }],
+  ] as const) {
+    const app = await createDashboardApp();
+    const post = app.hold(path);
+    const status = app.hold("/dashboard/api/status");
+    const slot = cardSlot(requireBoardCard(app, repository, number));
+    // Cancel and Escape perform zero POSTs and change nothing.
+    stopTrigger(app, repository, number)!.click();
+    await app.settle();
+    await app.click("#stop-close");
+    stopTrigger(app, repository, number)!.click();
+    await app.settle();
+    app.document.querySelector("#stop-dialog")!.dispatchEvent(new app.window.Event("cancel", { cancelable: true }));
+    await app.settle();
+    expect(post.bodies).toEqual([]);
+    expect(cardFeedback(requireBoardCard(app, repository, number))).toEqual(idleFeedback);
+
+    stopTrigger(app, repository, number)!.click();
+    await app.settle();
+    const started = performance.now();
+    app.document.querySelector<HTMLButtonElement>("#stop-confirm")!.click();
+    await nextFrame();
+    expect(performance.now() - started).toBeLessThan(100);
+    expect(app.document.querySelector<HTMLDialogElement>("#stop-dialog")?.open).toBeFalse();
+    const pending = requireBoardCard(app, repository, number);
+    expect(cardFeedback(pending)).toEqual({ busy: true, text: "Stopping…", spinner: true });
+    expect(cardSlot(pending)).toEqual(slot);
+    expect(pending.querySelector(".card-state .badge")?.textContent).not.toMatch(/stopped|cancelled/i);
+    expect(actionStatus(app).textContent).toContain(`Stopping review for ${repository} #${number}`);
+    // The pending target cannot be stopped twice.
+    app.document.querySelector<HTMLButtonElement>("#stop-confirm")!.click();
+    stopTrigger(app, repository, number)?.click();
+    await app.settle();
+    expect(app.document.querySelector<HTMLDialogElement>("#stop-dialog")?.open).toBeFalse();
+    expect(post.bodies).toHaveLength(1);
+    expect(post.bodies[0]).toMatchObject(body);
+    if (path === "/dashboard/api/cancel-queued") expect(post.bodies[0]).toHaveProperty("queuedAt");
+
+    await post.release();
+    expect(status.pending).toBeGreaterThanOrEqual(1);
+    expect(cardFeedback(requireBoardCard(app, repository, number)).text).toBe("Stopping…");
+    while (status.pending) await status.release();
+    expect(boardCardFor(app, repository, number)).toBeNull();
+    expect(app.document.querySelector('#board [aria-busy="true"]')).toBeNull();
+  }
+});
+
+test("#379 explicit 409, 404 and denied rejections restore only the target, report, refresh and allow a new action", async () => {
+  for (const code of [409, 404, 403]) {
+    const app = await createDashboardApp();
+    const post = app.hold("/dashboard/api/retry");
+    const stopPost = app.hold("/dashboard/api/cancel");
+    stopTrigger(app, "acme/api", 128)!.click();
+    await app.settle();
+    await app.click("#stop-confirm");
+    const button = retryButton(app)!;
+    button.focus();
+    button.click();
+    await app.settle();
+    const readsBefore = app.requests.filter((request) => request === "GET /dashboard/api/status").length;
+    await post.release(Response.json({ error: `retry rejected ${code}` }, { status: code }));
+    expect(cardFeedback(requireBoardCard(app, failedRepository, 74))).toEqual(idleFeedback);
+    expect(app.document.querySelector("#message")?.textContent).toContain(`retry rejected ${code}`);
+    expect(app.requests.filter((request) => request === "GET /dashboard/api/status").length).toBeGreaterThan(
+      readsBefore,
+    );
+    // The unrelated pending Stop keeps its own layer.
+    expect(cardFeedback(requireBoardCard(app, "acme/api", 128)).text).toBe("Stopping…");
+    expect(app.document.activeElement).toBe(retryButton(app));
+    retryButton(app)!.click();
+    await app.settle();
+    expect(post.bodies).toHaveLength(2);
+    expect(stopPost.bodies).toHaveLength(1);
+  }
+});
+
+test("#379 a lost Retry response reconciles with a fresh read before another Retry is possible", async () => {
+  const app = await createDashboardApp();
+  const post = app.hold("/dashboard/api/retry");
+  const status = app.hold("/dashboard/api/status");
+  retryButton(app)!.click();
+  await app.settle();
+  await post.drop();
+  expect(status.pending).toBeGreaterThanOrEqual(1);
+  retryButton(app)?.click();
+  await app.settle();
+  expect(post.bodies).toHaveLength(1);
+  while (status.pending) await status.release();
+  expect(cardFeedback(requireBoardCard(app, failedRepository, 74))).toEqual(idleFeedback);
+  retryButton(app)!.click();
+  await app.settle();
+  expect(post.bodies).toHaveLength(2);
+});
+
+test("#379 a failed refresh after an acknowledged Retry stays stale and guarded until a real read succeeds", async () => {
+  const app = await createDashboardApp();
+  const post = app.hold("/dashboard/api/retry");
+  const status = app.hold("/dashboard/api/status");
+  retryButton(app)!.click();
+  await app.settle();
+  await post.release(Response.json({ status: "requeued", jobId: "job-failed-long-74" }, { status: 202 }));
+  await status.release(Response.json({ error: "Status storage is busy." }, { status: 503 }));
+  const card = requireBoardCard(app, failedRepository, 74);
+  // No indefinite animation or permanent busy state, but the existing stale treatment.
+  expect(cardFeedback(card).spinner).toBeFalse();
+  expect(cardFeedback(card).busy).toBeFalse();
+  expect(app.document.querySelector("#message")?.textContent).toContain("Displayed reviews may be out of date.");
+  // The acknowledged write is not undone and cannot be resubmitted from the stale board.
+  retryButton(app)?.click();
+  await app.settle();
+  expect(post.bodies).toHaveLength(1);
+  // A failed read is not a confirmed snapshot; only a later successful read releases the guard.
+  const failedAgain = app.client.refresh(true);
+  await status.release(Response.json({ error: "Status storage is busy." }, { status: 503 }));
+  await failedAgain;
+  retryButton(app)?.click();
+  await app.settle();
+  expect(post.bodies).toHaveLength(1);
+  status.stop();
+  await app.client.refresh();
+  await app.settle();
+  retryButton(app)!.click();
+  await app.settle();
+  expect(post.bodies).toHaveLength(2);
+});
+
+test("#379 a status read started before Retry settled cannot release the pending card", async () => {
+  const app = await createDashboardApp();
+  const status = app.hold("/dashboard/api/status");
+  const post = app.hold("/dashboard/api/retry");
+  const poll = app.client.refresh(true);
+  await app.settle();
+  expect(status.pending).toBe(1);
+  retryButton(app)!.click();
+  await app.settle();
+  await post.release(Response.json({ status: "requeued", jobId: "job-failed-long-74" }, { status: 202 }));
+  // Answer the read that started before settlement first.
+  await status.release();
+  await poll;
+  expect(cardFeedback(requireBoardCard(app, failedRepository, 74)).text).toBe("Retrying…");
+  // Coalesced or not, a read started after settlement must follow.
+  expect(status.pending).toBeGreaterThanOrEqual(1);
+  while (status.pending) await status.release();
+  expect(cardFeedback(requireBoardCard(app, failedRepository, 74))).toEqual(idleFeedback);
+});
+
+test("#379 concurrent targets survive filters, and a force-push or new attempt never inherits a layer", async () => {
+  const app = await createDashboardApp();
+  const retryPost = app.hold("/dashboard/api/retry");
+  const stopPost = app.hold("/dashboard/api/cancel");
+  retryButton(app)!.click();
+  await app.settle();
+  stopTrigger(app, "acme/api", 128)!.click();
+  await app.settle();
+  await app.click("#stop-confirm");
+  expect(cardFeedback(requireBoardCard(app, failedRepository, 74)).text).toBe("Retrying…");
+  expect(cardFeedback(requireBoardCard(app, "acme/api", 128)).text).toBe("Stopping…");
+  expect(cardFeedback(requireBoardCard(app, "acme/cli", 76))).toEqual(idleFeedback);
+
+  // Filter changes re-render from the same registry.
+  await app.openBoardFilter();
+  await app.toggleFilterRepository("acme/cli", true);
+  await app.applyFilter();
+  expect(boardCardFor(app, failedRepository, 74)).toBeNull();
+  expect(app.document.querySelector('#board [aria-busy="true"]')).toBeNull();
+  await app.openBoardFilter();
+  await app.selectAllRepositories();
+  await app.applyFilter();
+  expect(cardFeedback(requireBoardCard(app, failedRepository, 74)).text).toBe("Retrying…");
+  expect(cardFeedback(requireBoardCard(app, "acme/api", 128)).text).toBe("Stopping…");
+
+  // A newer head/job for #74 and a newer attempt for #128 are different targets.
+  const previewCards = app.preview.state.cards;
+  const failedIndex = previewCards.findIndex((card) => card.pullRequestNumber === 74);
+  previewCards.splice(failedIndex, 1, {
+    ...previewCards[failedIndex]!,
+    headSha: head("9"),
+    jobId: "job-failed-long-74-force-push",
+  } as DashboardCard);
+  const runningIndex = previewCards.findIndex((card) => card.jobId === "job-running-api-128");
+  previewCards.splice(runningIndex, 1, {
+    ...previewCards[runningIndex]!,
+    cancellation: { kind: "execution", attempt: 2 },
+  } as DashboardCard);
+  await app.client.refresh(true);
+  expect(cardFeedback(requireBoardCard(app, failedRepository, 74))).toEqual(idleFeedback);
+  expect(cardFeedback(requireBoardCard(app, "acme/api", 128))).toEqual(idleFeedback);
+  retryButton(app)!.click();
+  await app.settle();
+  expect(retryPost.bodies).toEqual([{ jobId: "job-failed-long-74" }, { jobId: "job-failed-long-74-force-push" }]);
+  expect(cardFeedback(requireBoardCard(app, failedRepository, 74)).text).toBe("Retrying…");
+
+  // Rejecting the old attempt's Stop neither restores nor clears anything on the new attempt.
+  await stopPost.release(Response.json({ error: "attempt changed" }, { status: 409 }));
+  expect(app.document.querySelector("#message")?.textContent).toContain("attempt changed");
+  expect(cardFeedback(requireBoardCard(app, "acme/api", 128))).toEqual(idleFeedback);
+  // Settling the old Retry leaves the newer Retry pending.
+  await retryPost.release(Response.json({ error: "job superseded" }, { status: 409 }));
+  expect(cardFeedback(requireBoardCard(app, failedRepository, 74)).text).toBe("Retrying…");
+  stopTrigger(app, "acme/api", 128)!.click();
+  await app.settle();
+  await app.click("#stop-confirm");
+  expect(stopPost.bodies).toEqual([
+    { jobId: "job-running-api-128", attempt: 1 },
+    { jobId: "job-running-api-128", attempt: 2 },
+  ]);
+});
+
+/**
+ * A real manual review of one exact head that fails `failures` times. Each operator Retry is admitted
+ * the way the dashboard admits it (a fresh manual request epoch) and reuses the same job row. Returns
+ * the storage projection after every failure with the job's latest run attempt.
+ */
+function realFailedRetryCards(failures: number): Array<{ card: DashboardCard; maxAttempt: number | null }> {
+  const { database, repositories } = fixture(false);
+  try {
+    const number = 379;
+    const sha = head("c");
+    const snapshotId = recordCurrentCiSnapshot(repositories, repository.id, number, sha, "PASSED");
+    const queued = repositories.enqueueReviewForPassedHead(
+      repository.id,
+      number,
+      sha,
+      identity,
+      snapshotId,
+      true,
+      0,
+      "manual",
+    );
+    if (!queued) throw new Error("expected a queued manual review");
+    const projected: Array<{ card: DashboardCard; maxAttempt: number | null }> = [];
+    for (let failure = 1; failure <= failures; failure++) {
+      if (failure > 1) {
+        expect(repositories.operatorRetryDisposition(queued.id).outcome).toBe("retryable");
+        expect(
+          repositories.retryOperatorReview(queued.id, stopTokenOf(repositories, queued.id), sha, () =>
+            repositories.enqueueReviewForPassedHead(
+              repository.id,
+              number,
+              sha,
+              { ...identity, requestEpoch: new Date(Date.now() + failure * 1_000).toISOString() },
+              undefined,
+              true,
+              0,
+              "manual",
+            ),
+          ),
+        ).toBe("requeued");
+      }
+      const claimed = repositories.claimNextReviewJob();
+      if (!claimed?.claimToken) throw new Error(`expected claim ${failure} of the failed review`);
+      expect(claimed.id).toBe(queued.id);
+      repositories.failReviewJob(claimed.id, claimed.claimToken, "controller_summary_rejected");
+      const selected = cards(repositories).filter((card) => card.pullRequestNumber === number);
+      expect(selected).toHaveLength(1);
+      const maxAttempt =
+        database.sqlite
+          .query<{ attempt: number | null }, [string]>(
+            "SELECT MAX(attempt) AS attempt FROM review_runs WHERE job_id = ?",
+          )
+          .get(queued.id)?.attempt ?? null;
+      projected.push({ card: selected[0]!, maxAttempt });
+    }
+    return projected;
+  } finally {
+    database.close();
+  }
+}
+
+test("#379 a real failed retryable job card exposes retryAttempt from the job's latest attempt", () => {
+  const [first, second] = realFailedRetryCards(2);
+  expect(first!.card).toMatchObject({
+    kind: "INACTIVE",
+    lane: "Inactive",
+    tag: "FAILED",
+    headSha: head("c"),
+    retryable: true,
+    retryAttempt: 1,
+  });
+  expect(first!.maxAttempt).toBe(1);
+  expect(first!.card).toMatchObject({ evidenceEpoch: expect.any(String) });
+  // The retried attempt failed again on the same job row, head, tag and (absent) stop token.
+  expect(second!.card).toMatchObject({
+    kind: "INACTIVE",
+    lane: "Inactive",
+    tag: "FAILED",
+    jobId: first!.card.jobId,
+    headSha: first!.card.headSha,
+    retryable: true,
+    retryAttempt: 2,
+  });
+  expect(second!.maxAttempt).toBe(2);
+  expect(first!.card).not.toHaveProperty("stopToken");
+  expect(second!.card).not.toHaveProperty("stopToken");
+});
+
+test.each([
+  ["retryAttempt", "requeued", false],
+  ["retryAttempt", "rejected", false],
+  ["evidenceEpoch", "requeued", false],
+  ["evidenceEpoch", "rejected", false],
+  ["retryAttempt", "rejected", true],
+  ["evidenceEpoch", "requeued", true],
+] as const)("#379 a held Retry never locks a newer failed attempt of the same job and head (%s changes, late %s, unresolvedPost=%s)", async (changed, late, unresolved) => {
+  const projected = realFailedRetryCards(1)[0]!.card;
+  if (projected.kind !== "INACTIVE" || projected.tag !== "FAILED" || !projected.jobId)
+    throw new Error("expected failed job");
+  expect(projected.retryAttempt).toBe(1);
+  // Storage projects an unresolved review POST instead of, never beside, an ordinary Retry.
+  const { retryable: _retryable, ...withoutRetryable } = projected;
+  const failed = unresolved ? { ...withoutRetryable, unresolvedPost: true } : projected;
+  const jobId = projected.jobId;
+  const expectedBody = unresolved ? { jobId, unresolvedPost: true, headSha: failed.headSha } : { jobId };
+  const app = await createDashboardApp();
+  const replace = async (card: DashboardCard) => {
+    const cardsNow = app.preview.state.cards;
+    // The storage card takes the fixture's failed #74 slot, then replaces itself.
+    const index = cardsNow.findIndex(
+      (candidate) => candidate.jobId === "job-failed-long-74" || candidate.pullRequestUrl === failed.pullRequestUrl,
+    );
+    expect(index).toBeGreaterThanOrEqual(0);
+    cardsNow.splice(index, 1, card);
+    await app.client.refresh(true);
+  };
+  const storageCard = () => {
+    const card = app.document
+      .querySelector(`#board .card a.pr-link[href="${failed.pullRequestUrl}"]`)
+      ?.closest<HTMLElement>(".card");
+    if (!card) throw new Error(`Missing Overview card for ${failed.pullRequestUrl}`);
+    return card;
+  };
+  const retry = () => storageCard().querySelector<HTMLButtonElement>('[aria-label^="Retry review for "]');
+  const activateRetry = async () => {
+    retry()!.click();
+    await app.settle();
+    if (!unresolved) return;
+    const confirm = app.document.querySelector<HTMLButtonElement>(
+      'dialog[aria-labelledby="confirm-dialog-title"][open] .btn-danger',
+    );
+    if (!confirm) throw new Error("Missing unresolved-POST Retry confirmation");
+    confirm.click();
+    await app.settle();
+  };
+  await replace(failed);
+  const post = app.hold("/dashboard/api/retry");
+  await activateRetry();
+  expect(cardFeedback(storageCard())).toEqual({ busy: true, text: "Retrying…", spinner: true });
+  expect(post.bodies).toEqual([expectedBody]);
+
+  // The held Retry was admitted; the next attempt then failed on the same job, head, tag and stop token.
+  const newer =
+    changed === "retryAttempt" ? { ...failed, retryAttempt: 2 } : { ...failed, evidenceEpoch: "f".repeat(64) };
+  await replace(newer);
+  // The newer failure inherits none of the old Retry's feedback and accepts its own Retry.
+  expect(cardFeedback(storageCard())).toEqual(idleFeedback);
+  expect(storageCard().querySelector(".card-pending")).toBeNull();
+  expect(retry()!.getAttribute("aria-disabled")).toBeNull();
+  await activateRetry();
+  expect(post.bodies).toEqual([expectedBody, expectedBody]);
+  expect(cardFeedback(storageCard())).toEqual({ busy: true, text: "Retrying…", spinner: true });
+
+  // The old attempt's late answer neither clears nor settles the newer pending Retry.
+  await post.release(
+    late === "requeued"
+      ? Response.json({ status: "requeued", jobId }, { status: 202 })
+      : Response.json({ error: "job superseded" }, { status: 409 }),
+  );
+  expect(post.pending).toBe(1);
+  expect(cardFeedback(storageCard())).toEqual({ busy: true, text: "Retrying…", spinner: true });
+  retry()?.click();
+  await app.settle();
+  expect(app.document.querySelector('dialog[aria-labelledby="confirm-dialog-title"][open]')).toBeNull();
+  expect(post.bodies).toHaveLength(2);
+});
+
+test("#379 Reviews table Stop keeps its own path without a card layer", async () => {
+  const app = await createDashboardApp();
+  await app.click("[data-tab=reviews]");
+  const stop = app.document.querySelector<HTMLButtonElement>('#sessions button[aria-label^="Stop review "]');
+  if (!stop) throw new Error("Missing Reviews Stop");
+  const post = app.hold("/dashboard/api/cancel");
+  stop.click();
+  await app.settle();
+  await app.click("#stop-confirm");
+  expect(post.bodies).toHaveLength(1);
+  expect(app.document.querySelector("#sessions .card-pending, #sessions [aria-busy='true']")).toBeNull();
+  expect(app.document.querySelector("#board .card-pending")).toBeNull();
+  const sessionReads = app.requests.filter((request) => request.startsWith("GET /dashboard/api/sessions")).length;
+  await post.release(Response.json({ error: "attempt finished" }, { status: 409 }));
+  expect(app.document.querySelector("#review-message")?.textContent).toContain("attempt finished");
+  expect(app.requests.filter((request) => request.startsWith("GET /dashboard/api/sessions")).length).toBeGreaterThan(
+    sessionReads,
+  );
+});
+
+/** Declarations of every rule whose selector list contains `selector`, whitespace removed; comments are not selectors. */
+function cssDeclarations(selector: string, css = dashboardStyles): string {
+  const found: string[] = [];
+  for (const match of css.replace(/\/\*[\s\S]*?\*\//g, "").matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+    if (match[1]!.split(",").some((part) => part.trim() === selector)) found.push(match[2]!);
+  }
+  return found.join(";").replace(/\s+/g, "");
+}
+function reducedMotionCss(): string {
+  const blocks: string[] = [];
+  const opener = "@media (prefers-reduced-motion:reduce){";
+  for (let start = dashboardStyles.indexOf(opener); start >= 0; start = dashboardStyles.indexOf(opener, start + 1)) {
+    let depth = 1;
+    let end = start + opener.length;
+    while (depth > 0 && end < dashboardStyles.length) {
+      if (dashboardStyles[end] === "{") depth++;
+      else if (dashboardStyles[end] === "}") depth--;
+      end++;
+    }
+    blocks.push(dashboardStyles.slice(start + opener.length, end - 1));
+  }
+  return blocks.join("\n");
+}
+
+test("#379 the pending layer is an inset, theme-aware card overlay with a 20px spinner and 16px/600 label", () => {
+  expect(cssDeclarations(".card")).toContain("position:relative");
+  const layer = cssDeclarations(".card-pending");
+  expect(layer).toContain("position:absolute");
+  expect(layer).toContain("inset:0");
+  expect(layer).toContain("border-radius:inherit");
+  // Pending feedback must not intercept navigation to the underlying PR.
+  expect(layer).toContain("pointer-events:none");
+  expect(layer).not.toContain("backdrop-filter");
+  expect(layer).not.toMatch(/(^|;)opacity:/);
+  const group = cssDeclarations(".card-pending-status");
+  expect(group).toContain("gap:8px");
+  const spinner = cssDeclarations(".card-pending-spinner");
+  expect(spinner).toContain("width:20px");
+  expect(spinner).toContain("height:20px");
+  expect(spinner).toMatch(/border(-width)?:2\.5px/);
+  const label = cssDeclarations(".card-pending-label");
+  expect(label).toContain("font-size:16px");
+  expect(label).toContain("font-weight:600");
+  expect(cssDeclarations(".card-pending-spinner", reducedMotionCss())).toContain("animation:none");
+});
+
+test("#379 the pending layer DOM keeps the label and spinner grouped and the spinner decorative", async () => {
+  const app = await createDashboardApp();
+  app.hold("/dashboard/api/retry");
+  retryButton(app)!.click();
+  await app.settle();
+  const layer = requireBoardCard(app, failedRepository, 74).querySelector(".card-pending");
+  expect(layer?.parentElement?.classList.contains("card")).toBeTrue();
+  const group = layer?.querySelector(".card-pending-status");
+  expect(group?.querySelector('.card-pending-spinner[aria-hidden="true"]')).not.toBeNull();
+  expect(group?.querySelector(".card-pending-label")?.textContent).toBe("Retrying…");
+});
+
+// 0.5.7 post-integration regressions: one exact target stays locked from every entry point,
+// and an unrelated keyboard Priority menu survives another card's settled action.
+function keyEvent(app: DashboardApp, key: string): Event {
+  const event = new app.window.Event("keydown", { bubbles: true, cancelable: true });
+  Object.defineProperty(event, "key", { value: key });
+  return event;
+}
+/** Enter on a focused native button activates it; linkedom does not synthesize that click. */
+function pressEnter(app: DashboardApp, button: HTMLElement): void {
+  button.focus();
+  if (button.dispatchEvent(keyEvent(app, "Enter"))) button.click();
+}
+const openConfirmDialog = 'dialog[aria-labelledby="confirm-dialog-title"][open]';
+
+test("#057reg a pending Retry blocks a keyboard Hide on the same stopped card until it settles", async () => {
+  const app = await createDashboardApp();
+  const index = app.preview.state.cards.findIndex((card) => card.jobId === "job-stopped-cli-119");
+  const stopped = app.preview.state.cards[index]!;
+  if (stopped.kind !== "INACTIVE" || stopped.tag !== "STOPPED") throw new Error("Missing stopped review fixture");
+  // Both Retry and Hide are offered; the newest update keeps the card in the visible Inactive Top 5.
+  app.preview.state.cards.splice(index, 1, {
+    ...stopped,
+    retryable: true,
+    updatedAt: new Date().toISOString(),
+  } as DashboardCard);
+  await app.client.refresh(true);
+  const retryLabel119 = "Retry review for acme/cli #119";
+  const hideLabel119 = "Hide stopped card for acme/cli #119";
+  const button = (label: string) =>
+    boardCardFor(app, "acme/cli", 119)?.querySelector<HTMLButtonElement>(`[aria-label="${label}"]`) ?? null;
+  expect(button(retryLabel119)).not.toBeNull();
+  expect(button(hideLabel119)).not.toBeNull();
+  const retryPost = app.hold("/dashboard/api/retry");
+  const hidePost = app.hold("/dashboard/api/dismiss-stopped");
+
+  pressEnter(app, button(retryLabel119)!);
+  await app.settle();
+  expect(retryPost.bodies).toEqual([{ jobId: "job-stopped-cli-119" }]);
+  expect(cardFeedback(requireBoardCard(app, "acme/cli", 119)).text).toBe("Retrying…");
+
+  // Tab from Retry reaches Hide next in the card header; Enter, then confirm if a dialog is offered.
+  const retry = button(retryLabel119)!;
+  const hide = button(hideLabel119)!;
+  expect(retry.nextElementSibling).toBe(hide);
+  pressEnter(app, hide);
+  await app.settle();
+  const confirm = app.document.querySelector<HTMLButtonElement>(`${openConfirmDialog} .btn-danger`);
+  if (confirm) pressEnter(app, confirm);
+  await app.settle();
+  expect(postCount(app, "/dashboard/api/dismiss-stopped")).toBe(0);
+  expect(hidePost.bodies).toEqual([]);
+  expect(app.document.querySelector(openConfirmDialog)).toBeNull();
+  expect(cardFeedback(requireBoardCard(app, "acme/cli", 119)).text).toBe("Retrying…");
+
+  // An explicit rejection releases the card; Hide then sends exactly its own target once.
+  await retryPost.release(Response.json({ error: "retry rejected" }, { status: 409 }));
+  expect(cardFeedback(requireBoardCard(app, "acme/cli", 119))).toEqual(idleFeedback);
+  pressEnter(app, button(hideLabel119)!);
+  await app.settle();
+  pressEnter(app, app.document.querySelector<HTMLButtonElement>(`${openConfirmDialog} .btn-danger`)!);
+  await app.settle();
+  expect(hidePost.bodies).toEqual([{ jobId: "job-stopped-cli-119", stopToken: stopped.stopToken }]);
+  expect(retryPost.bodies).toHaveLength(1);
+});
+
+test("#057reg a pending Overview Stop blocks a duplicate Stop of the same attempt from Reviews", async () => {
+  const app = await createDashboardApp();
+  const session = app.preview.state.sessions.find((row) => row.state === "RUNNING" && row.cancellable === true);
+  if (!session) throw new Error("Missing running Reviews fixture");
+  // The Overview card and the Reviews row name the same job and execution attempt.
+  const index = app.preview.state.cards.findIndex((card) => card.jobId === "job-running-api-128");
+  app.preview.state.cards.splice(index, 1, {
+    ...app.preview.state.cards[index]!,
+    jobId: session.jobId,
+    cancellation: { kind: "execution", attempt: session.attempt },
+  } as DashboardCard);
+  await app.client.refresh(true);
+  const target = { jobId: session.jobId, attempt: session.attempt };
+  const cancelPost = app.hold("/dashboard/api/cancel");
+
+  stopTrigger(app, "acme/api", 128)!.click();
+  await app.settle();
+  await app.click("#stop-confirm");
+  expect(cancelPost.bodies).toEqual([target]);
+  expect(cardFeedback(requireBoardCard(app, "acme/api", 128)).text).toBe("Stopping…");
+
+  await app.click("[data-tab=reviews]");
+  const label = `${session.repositoryLabel} #${session.pullRequestNumber}`;
+  const reviewsStop = app.document.querySelector<HTMLButtonElement>(
+    `#sessions button[aria-label="Stop review ${label}"]`,
+  );
+  if (!reviewsStop) throw new Error(`Missing Reviews Stop for ${label}`);
+  reviewsStop.click();
+  await app.settle();
+  // Confirming (when a confirmation is offered) must not send the same cancellation again.
+  await app.click("#stop-confirm");
+  expect(cancelPost.bodies).toEqual([target]);
+  expect(postCount(app, "/dashboard/api/cancel")).toBe(1);
+
+  await cancelPost.release();
+  await app.settle();
+  expect(postCount(app, "/dashboard/api/cancel")).toBe(1);
+  expect(app.preview.state.writes.filter((write) => write.startsWith("cancel:"))).toEqual([
+    `cancel:${session.jobId}:${session.attempt}`,
+  ]);
+});
+
+test("#057reg a delayed 409 on another card keeps an open keyboard Priority menu and its focused option", async () => {
+  const app = await createDashboardApp();
+  const retryPost = app.hold("/dashboard/api/retry");
+  const status = app.hold("/dashboard/api/status");
+  retryButton(app)!.click();
+  await app.settle();
+  expect(cardFeedback(requireBoardCard(app, failedRepository, 74)).text).toBe("Retrying…");
+
+  const priorityLabel = "Priority for acme/api #131";
+  const trigger = () =>
+    requireBoardCard(app, "acme/api", 131).querySelector<HTMLButtonElement>(
+      `.ui-select-trigger[aria-label="${priorityLabel}"]`,
+    );
+  trigger()!.focus();
+  trigger()!.dispatchEvent(keyEvent(app, "ArrowDown"));
+  await app.settle();
+  const menuOpen = () => {
+    const current = trigger();
+    const menu = current?.closest(".ui-select")?.querySelector('[role="listbox"]');
+    return {
+      expanded: current?.getAttribute("aria-expanded"),
+      hidden: menu ? (menu as HTMLElement).hidden : null,
+      focusedOption:
+        menu?.contains(app.document.activeElement) === true ? app.document.activeElement?.textContent?.trim() : null,
+    };
+  };
+  const opened = { expanded: "true", hidden: false, focusedOption: "Normal" };
+  expect(menuOpen()).toEqual(opened);
+
+  // The other card's explicit rejection, and the read that follows it, leave the menu and focus alone.
+  await retryPost.release(Response.json({ error: "retry rejected" }, { status: 409 }));
+  expect(app.document.querySelector("#message")?.textContent).toContain("retry rejected");
+  expect(cardFeedback(requireBoardCard(app, failedRepository, 74))).toEqual(idleFeedback);
+  expect(menuOpen()).toEqual(opened);
+  while (status.pending) await status.release();
+  expect(menuOpen()).toEqual(opened);
+
+  // The keyboard user can still finish the interaction: Escape returns focus to the trigger.
+  app.document.activeElement!.dispatchEvent(keyEvent(app, "Escape"));
+  await app.settle();
+  expect(trigger()!.getAttribute("aria-expanded")).toBe("false");
+  expect(app.document.activeElement).toBe(trigger());
+  expect(app.preview.state.writes.filter((write) => write.startsWith("priority:"))).toEqual([]);
 });

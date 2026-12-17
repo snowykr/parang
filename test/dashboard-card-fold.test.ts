@@ -214,7 +214,10 @@ test("the board header has one filter trigger before Manage workers and no globa
   expect([...panel.querySelectorAll("button")].some((button) => button.textContent?.trim() === "Clear filters")).toBe(
     false,
   );
-  expect(app.document.querySelector("#message")?.nextElementSibling?.id).toBe("board");
+  const actionStatus = app.document.querySelector("#message")?.nextElementSibling;
+  expect(actionStatus?.id).toBe("board-action-status");
+  expect(actionStatus?.getAttribute("aria-live")).toBe("polite");
+  expect(actionStatus?.nextElementSibling?.id).toBe("board");
 
   // Before the first status response the dialog offers only All repositories.
   app.client.drawCards(emptyDashboardStatus);

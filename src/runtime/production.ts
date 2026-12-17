@@ -23,7 +23,7 @@ import { type MutationTarget, PublicationFailure, reconcilePublishedVerdict } fr
 import { classifyGhError, isTransientGhError, RateLimitGate, rateLimitDeadline } from "../github-user/rate-limit.js";
 import type { CommandRunner, GitHubUserCredential } from "../github-user/types.js";
 import { StructuredLogger } from "../observability/logger.js";
-import type { ControlPlaneMetrics } from "../observability/metrics.js";
+import type { ControlPlaneMetrics, DashboardHeadCaller, DashboardHeadPhase } from "../observability/metrics.js";
 import {
   nativeAnalysisDigest,
   parseNativeReviewAnalysis,
@@ -450,6 +450,7 @@ async function createProductionRoleRuntime(
   let deferredDashboardReadSequence = 0;
   class DashboardHeadReadNotAdmitted extends Error {}
   const dashboardHeadRead = async <T>(
+    caller: DashboardHeadCaller,
     repositoryId: string,
     pullRequestNumber: number,
     read: () => Promise<T>,
@@ -506,7 +507,10 @@ async function createProductionRoleRuntime(
         throw error;
       }
     }
-    const optionalWrite = <R>(operation: () => R): R | undefined => {
+    // Count each contended write attempt by phase, including retries, but
+    // count at most one skipped write per affected authenticated read.
+    let contended = false;
+    const optionalWrite = <R>(phase: DashboardHeadPhase, operation: () => R): R | undefined => {
       try {
         return operation();
       } catch (error) {
@@ -516,12 +520,8 @@ async function createProductionRoleRuntime(
           !(error instanceof Error && /database (?:table )?is locked/i.test(error.message))
         )
           throw error;
-        new StructuredLogger().warn("dashboard current-head persistence contended", {
-          component: "completed-review-discovery",
-          repositoryId,
-          pullRequestNumber,
-          error,
-        });
+        contended = true;
+        options.metrics?.dashboardHeadContention(caller, phase);
         return undefined;
       }
     };
@@ -536,7 +536,7 @@ async function createProductionRoleRuntime(
           : undefined;
       const generation =
         nonce !== undefined && managementRevision !== undefined && (!managementCurrent || managementCurrent())
-          ? optionalWrite(() =>
+          ? optionalWrite("capture", () =>
               options.repositories.captureDashboardHeadRead(repositoryId, pullRequestNumber, managementRevision, nonce),
             )
           : undefined;
@@ -554,7 +554,7 @@ async function createProductionRoleRuntime(
       }
       const invalidate = () => {
         if (managementRevision === undefined || (managementCurrent && !managementCurrent())) return true;
-        return optionalWrite(() =>
+        return optionalWrite("invalidate", () =>
           options.repositories.invalidateDashboardHeadRead(repositoryId, pullRequestNumber, managementRevision),
         );
       };
@@ -570,7 +570,7 @@ async function createProductionRoleRuntime(
           managementRevision !== undefined &&
           (!managementCurrent || managementCurrent())
         ) {
-          const committed = optionalWrite(() =>
+          const confirm = () =>
             options.repositories.commitDashboardHeadRead(
               repositoryId,
               pullRequestNumber,
@@ -578,19 +578,34 @@ async function createProductionRoleRuntime(
               sha,
               managementRevision,
               provisional ? "revoke-only" : activeDashboardReads.get(key) === token ? "confirm" : "settle",
-            ),
-          );
+            );
+          let committed = optionalWrite("commit", confirm);
+          // A short WAL transaction may already have ended. Retry once without
+          // waiting, recapturing the generation, or issuing another GitHub read.
+          if (
+            committed === undefined &&
+            caller === "completed_discovery" &&
+            !provisional &&
+            activeDashboardReads.get(key) === token &&
+            (!managementCurrent || managementCurrent())
+          ) {
+            committed = optionalWrite("commit", confirm);
+            if (committed) {
+              contended = false;
+              options.metrics?.dashboardHeadRecovered(caller);
+            }
+          }
           // A busy writer must not leave a carried conflict visible after a
           // positive read. A false CAS may already have revoked stale evidence.
           if (
             committed === undefined &&
-            optionalWrite(() =>
+            optionalWrite("revoke", () =>
               options.repositories.revokeCarriedDashboardHead(repositoryId, pullRequestNumber, generation, sha),
             ) !== true
           ) {
             // The marker may fail while a newer confirmation commits. Never
             // remove its shared epoch; retry only a generation-guarded revocation.
-            optionalWrite(() =>
+            optionalWrite("revoke", () =>
               options.repositories.commitDashboardHeadRead(
                 repositoryId,
                 pullRequestNumber,
@@ -613,12 +628,16 @@ async function createProductionRoleRuntime(
         const observed = rejectedHead?.();
         commit(typeof observed === "string" ? observed : observed?.provisional, true);
         throw error;
+      } finally {
+        // A required capture can fail before any authenticated GET is attempted.
+        if (contended) options.metrics?.dashboardHeadSkipped(caller);
       }
     } finally {
       if (activeDashboardReads.get(key) === token) activeDashboardReads.delete(key);
     }
   };
   const observeCoherentPullRequest = async (
+    caller: DashboardHeadCaller,
     readGateway: GhGateway,
     repository: Pick<RepositoryConfig, "id" | "owner" | "name" | "ciSource" | "reviewConfigId">,
     pullRequestNumber: number,
@@ -664,6 +683,7 @@ async function createProductionRoleRuntime(
       assertManagement();
       if (readGateway.getCoherentPullRequestObservation !== undefined) {
         return await dashboardHeadRead(
+          caller,
           repository.id,
           pullRequestNumber,
           () =>
@@ -683,6 +703,7 @@ async function createProductionRoleRuntime(
       // authenticated read contract locally rather than falling back to a
       // head/base-only observation.
       return await dashboardHeadRead(
+        caller,
         repository.id,
         pullRequestNumber,
         async () => {
@@ -756,6 +777,7 @@ async function createProductionRoleRuntime(
     deferEffect?: (effect: () => void) => void,
   ): Promise<Pick<CoherentPullRequestObservation, "pullRequest">> => {
     const { pullRequest } = await observeCoherentPullRequest(
+      "open_discovery",
       readGateway,
       repository,
       pullRequestNumber,
@@ -1114,6 +1136,7 @@ async function createProductionRoleRuntime(
       );
       if (!managementCurrent() || decision.kind !== "requested") return notRequested;
       const current = await dashboardHeadRead(
+        "review_request",
         repository.id,
         pullRequestNumber,
         () => readGateway.getPullRequest({ owner: repository.owner, repo: repository.name, number: pullRequestNumber }),
@@ -1141,6 +1164,7 @@ async function createProductionRoleRuntime(
       return { requested: true, requestEpoch: decision.requestEpoch, requestAuthority: "assignment" };
     }
     const coherent = await observeCoherentPullRequest(
+      "review_request",
       readGateway,
       repository,
       pullRequestNumber,
@@ -1367,6 +1391,12 @@ async function createProductionRoleRuntime(
   const discoverCompletedReviews = async (
     repository: RepositoryConfig,
     scope: "all" | "terminal_candidates" = "all",
+    beginRead?: (pullRequestNumber: number) => void,
+    retainEvidence?: (
+      number: number,
+      submittedAt: string | undefined,
+      coverage: CompletedReviewObservation | undefined,
+    ) => void,
   ): Promise<readonly CompletedReviewObservation[]> => {
     const management = options.repositories.getRepository(repository.id);
     const managementCurrent = () => {
@@ -1485,7 +1515,9 @@ async function createProductionRoleRuntime(
       try {
         if (!managementCurrent()) return undefined;
         const pr = { owner: repository.owner, repo: repository.name, number: pullRequestNumber };
+        beginRead?.(pullRequestNumber);
         const current = await dashboardHeadRead(
+          "completed_discovery",
           repository.id,
           pullRequestNumber,
           () => gateway.getPullRequest(pr),
@@ -1510,21 +1542,29 @@ async function createProductionRoleRuntime(
           selfReview || !current.requestedReviewers.some((login) => login.toLowerCase() === viewerLogin);
         // A later review on H2 must not erase verified COMMENT coverage when
         // the current head returns to H1, even without any prior local history.
-        if (commentReviewAllowed)
-          writeWhileManagementCurrent(repository.id, managementCurrent, () =>
-            retainHeadCommentCompletion(repository, pullRequestNumber, headSha, reviews),
-          );
+        const coverage = commentReviewAllowed
+          ? headCommentCompletion(repository, pullRequestNumber, headSha, reviews)
+          : undefined;
         const latestRequest = requests
           .filter((request) => request.login.toLowerCase() === viewerLogin)
           .sort((left, right) => Date.parse(right.requestedAt) - Date.parse(left.requestedAt))[0];
+        const viewerReviews = reviews.filter((review) => review.login?.toLowerCase() === viewerLogin);
         const latestReview = newestReviewOccurrence(
-          reviews.filter(
+          viewerReviews.filter(
             (review) =>
-              review.login?.toLowerCase() === viewerLogin &&
-              (["APPROVED", "CHANGES_REQUESTED", "DISMISSED"].includes(review.state) ||
-                (commentReviewAllowed && isCommentReviewCompletion(review))),
+              ["APPROVED", "CHANGES_REQUESTED", "DISMISSED"].includes(review.state) ||
+              (commentReviewAllowed && isCommentReviewCompletion(review)),
           ),
         );
+        // A dismissal or ordinary comment can date a read without qualifying
+        // as an effective verdict. Its delayed webhook is not newer evidence.
+        const lastSeenSubmission = newestReviewOccurrence(viewerReviews)?.submittedAt;
+        if (coverage) {
+          writeWhileManagementCurrent(repository.id, managementCurrent, () => {
+            if (retainEvidence) retainEvidence(pullRequestNumber, lastSeenSubmission, coverage);
+            else options.repositories.recordCompletedReviewSnapshot(coverage);
+          });
+        } else retainEvidence?.(pullRequestNumber, lastSeenSubmission, undefined);
         if (latestReview?.state.toUpperCase() === "DISMISSED") {
           return {
             repositoryId: repository.id,
@@ -1783,6 +1823,7 @@ async function createProductionRoleRuntime(
       }
       // Display-only authenticated PR reads neither observe CI nor admit work.
       const pr = await dashboardHeadRead(
+        "waiting_mergeability",
         repository.id,
         authority.pullRequestNumber,
         () =>
@@ -1844,6 +1885,7 @@ async function createProductionRoleRuntime(
         const displayCiObservedAt = new Date().toISOString();
         try {
           coherent = await observeCoherentPullRequest(
+            "ci_refresh_batch",
             gateway,
             repository,
             entry.pullRequestNumber,
@@ -1982,6 +2024,7 @@ async function createProductionRoleRuntime(
       if (repository.provider !== "github")
         throw new TypeError(`Unsupported production provider ${repository.provider}`);
       const pr = await dashboardHeadRead(
+        "ci_refresh",
         repository.id,
         pullRequestNumber,
         () =>
@@ -2039,6 +2082,7 @@ async function createProductionRoleRuntime(
       }
       const displayCiObservedAt = new Date().toISOString();
       const coherent = await observeCoherentPullRequest(
+        "ci_refresh",
         readGateway,
         repository,
         pullRequestNumber,
@@ -2332,11 +2376,17 @@ async function createProductionRoleRuntime(
       // (fixed text and digests) is kept, as for a failed review.
       const deferredAnalysis = (error: unknown): import("../workers/scheduler.js").ReviewExecution => {
         const message = error instanceof Error ? error.message : String(error);
+        const resultRejection =
+          error instanceof RemoteReviewOutcomeError && error.outcome.kind === "analysis_process_failed"
+            ? error.outcome.resultRejection
+            : undefined;
+        const failure = { error: message, ...(resultRejection && { resultRejection }) };
         new StructuredLogger().warn("review analysis failed; the review runs again", {
           jobId: job.id,
-          error: message,
+          attemptId: job.claimToken,
+          ...failure,
         });
-        const detail = { phase: "controller", code: "review_analysis_failed", error: message, preset } as const;
+        const detail = { phase: "controller", code: "review_analysis_failed", ...failure, preset } as const;
         return {
           detail,
           completion: executionCompletion(job, "runtime_failure", detail.code, detail, "defer", "controller"),
@@ -2546,7 +2596,8 @@ async function createProductionRoleRuntime(
         );
       let coherent: CoherentPullRequestObservation;
       onPreparationStage("github_snapshot");
-      const observe = () => observeCoherentPullRequest(gateway, repository, job.pullRequestNumber, job.headSha);
+      const observe = () =>
+        observeCoherentPullRequest("review_snapshot", gateway, repository, job.pullRequestNumber, job.headSha);
       try {
         // A description edit landing inside this read is read once more: the
         // review analyses the description it then sees.
@@ -2645,6 +2696,35 @@ async function createProductionRoleRuntime(
       let remotePolicyEvidenceDrained = true;
       let remoteDelivery: RemoteReviewDelivery | undefined;
       let remoteResult: ReviewAgentResult | undefined;
+      // Retry only the display checkpoint, never the runner. Each nonblocking
+      // write must still match the original live Local claim and reservation.
+      let admissionRetry: ReturnType<typeof setInterval> | undefined;
+      const stopAdmissionRetry = () => clearInterval(admissionRetry);
+      const recordLocalExecutionAdmission = () => {
+        if (admissionRetry !== undefined) return;
+        const admittedAt = new Date().toISOString();
+        let warned = false;
+        const persist = () => {
+          try {
+            return options.repositories.recordLocalExecutionAdmission(job.id, attemptId, admittedAt);
+          } catch (error) {
+            if (!warned) {
+              warned = true;
+              new StructuredLogger().warn("unable to record local review execution admission", {
+                jobId: job.id,
+                error,
+              });
+            }
+            return false;
+          }
+        };
+        if (!persist()) {
+          admissionRetry = setInterval(() => {
+            if (persist()) stopAdmissionRetry();
+          }, 250);
+          admissionRetry.unref();
+        }
+      };
       const worktreeName = controllerWorktreeName({
         repository: { owner: repository.owner, name: repository.name },
         pullRequestNumber: job.pullRequestNumber,
@@ -3133,7 +3213,11 @@ async function createProductionRoleRuntime(
             };
             if (!remote && (diagnostics === undefined || options.seams?.runReviewSession !== undefined))
               onLocalProducerStarted();
-            if (!remote && options.seams?.runReviewSession !== undefined) onLocalExecutionStarted();
+            if (!remote && options.seams?.runReviewSession !== undefined) {
+              onLocalExecutionStarted();
+              // The session seam stands in for the sandboxed runner handoff.
+              recordLocalExecutionAdmission();
+            }
             const session = (
               remote
                 ? runRemote()
@@ -3145,6 +3229,7 @@ async function createProductionRoleRuntime(
                     pullRequestUrl,
                     headSha: job.headSha,
                     baseSha: job.baseSha,
+                    onRunnerHandoff: recordLocalExecutionAdmission,
                     ...(diagnostics === undefined
                       ? {}
                       : {
@@ -3174,11 +3259,15 @@ async function createProductionRoleRuntime(
                   })
             ).then(
               (result) => {
+                stopAdmissionRetry();
                 if (!remote) onLocalResult();
                 diagnostics?.captureResult(result.stdout);
                 return { kind: "ended" as const, result };
               },
-              (error: unknown) => ({ kind: "failed" as const, error }),
+              (error: unknown) => {
+                stopAdmissionRetry();
+                return { kind: "failed" as const, error };
+              },
             );
             if (!remote) startClosureMonitor();
             const first = await Promise.race([session, timeout.promise, observedClosure.promise]);
@@ -3738,6 +3827,7 @@ async function createProductionRoleRuntime(
           }
           throw error;
         } finally {
+          stopAdmissionRetry();
           clearTimeout(timeoutTimer);
           clearTimeout(remotePreparationTimer);
           pollingAborter.abort();
@@ -4462,6 +4552,24 @@ async function createProductionRoleRuntime(
     refreshCiBatch,
     refreshWaitingMergeability,
     discoverCompletedReviews,
+    async confirmPullRequestClosure(repository, pullRequestNumber, headSha) {
+      const managementCurrent = captureManagement(repository.id);
+      if (!managementCurrent()) return false;
+      const current = await dashboardHeadRead(
+        "completed_discovery",
+        repository.id,
+        pullRequestNumber,
+        () => gateway.getPullRequest({ owner: repository.owner, repo: repository.name, number: pullRequestNumber }),
+        (result) => result.headRefOid,
+        undefined,
+        managementCurrent,
+      );
+      return (
+        managementCurrent() &&
+        current.state.toUpperCase() === "CLOSED" &&
+        current.headRefOid.toLowerCase() === headSha.toLowerCase()
+      );
+    },
     async resolvePullRequest(repository, pullRequestNumber) {
       const managementCurrent = captureManagement(repository.id);
       if (!managementCurrent()) throw new RepositoryPausedError(repository.id);
@@ -4480,6 +4588,7 @@ async function createProductionRoleRuntime(
       if (!managementCurrent()) throw new RepositoryPausedError(repository.id);
       if (initial.state !== "OPEN") return { closed: true } as const;
       const coherent = await observeCoherentPullRequest(
+        "resolve_pull_request",
         gateway,
         repository,
         pullRequestNumber,
@@ -4612,6 +4721,7 @@ async function createProductionRoleRuntime(
           const current =
             coherent?.pullRequest ??
             (await dashboardHeadRead(
+              "open_discovery",
               repository.id,
               pr.number,
               () =>

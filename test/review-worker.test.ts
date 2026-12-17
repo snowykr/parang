@@ -2362,6 +2362,45 @@ test("worker periodically terminalizes an expired interrupted claim without a re
   }
 });
 
+test("#310 Local shutdown withdraws its readiness across a concurrent scheduling save", async () => {
+  const f = fixture();
+  const stop = startReviewWorkerLifecycle(f.worker, {
+    executeReview: async () => {
+      throw new Error("no jobs expected");
+    },
+    reviewPollIntervalMs: 60_000,
+  });
+  try {
+    await stop.startupReady;
+    const store = f.worker.computeEnvironments;
+    const get = store.get.bind(store);
+    const original = get("local")!;
+    expect(original.status).toBe("ready");
+    const hook = spyOn(store, "get").mockImplementationOnce((id) => {
+      const snapshot = get(id)!;
+      f.control.computeEnvironments.update("local", snapshot.revision, { priority: original.priority + 1 });
+      return snapshot;
+    });
+    try {
+      await stop();
+    } finally {
+      hook.mockRestore();
+    }
+    expect(get("local")).toMatchObject({
+      revision: original.revision + 1,
+      status: "offline",
+      onlineLanes: 0,
+      availableLanes: 0,
+    });
+    expect(store.listEligible().some((row) => row.id === "local")).toBeFalse();
+  } finally {
+    await stop();
+    f.controlDb.close();
+    f.workerDb.close();
+    rmSync(f.directory, { recursive: true, force: true });
+  }
+});
+
 test("immediate shutdown drains startup without claiming queued work", async () => {
   const f = fixture();
   enqueue(f.control);
@@ -3948,6 +3987,65 @@ test.skipIf(process.platform !== "linux")(
     }
   },
 );
+
+for (const reason of ["expired", "fault"] as const) {
+  test.each([
+    false,
+    true,
+  ])(`#310 ${reason} reservation withdraws carried readiness but not a replacement, replaced=%s`, (replaced) => {
+    const f = fixture();
+    try {
+      const remote = readyRemote(f.control, 10, 2);
+      enqueue(f.control);
+      const job = f.worker.claimNextReviewJob()!;
+      expect(job.environmentId).toBe(remote.id);
+      const store = f.control.computeEnvironments;
+      expect(
+        f.worker.computeEnvironments.transitionReservation(job.claimToken!, "RESERVED", "DISPATCHING", {
+          descriptorDigest: "a".repeat(64),
+        }),
+      ).toBeTrue();
+      const saved = store.update(remote.id, remote.revision, { priority: 9 });
+      expect(saved).toMatchObject({ status: "ready", availableLanes: 1 });
+      if (replaced)
+        expect(
+          store.recordObservation(remote.id, {
+            configurationRevision: saved.revision,
+            agentIncarnation: "replacement",
+            status: "ready",
+            ready: true,
+            compatible: true,
+            reconciled: true,
+            heartbeatAt: new Date().toISOString(),
+            expiresAt: new Date(Date.now() + 60000).toISOString(),
+          }),
+        ).toBeTrue();
+      const generation = store.requestProbe(remote.id, saved.revision, "test");
+      if (reason === "expired") {
+        f.controlDb.sqlite
+          .query("UPDATE review_jobs SET lease_expires_at=? WHERE id=?")
+          .run("2000-01-01T00:00:00.000Z", job.id);
+        expect(f.worker.reconcileExpiredLeases().recoveredReviewJobs).toBe(1);
+      } else expect(f.worker.retryReviewEnvironmentFailure(job.id, job.claimToken!)).toBeTrue();
+      expect(store.listReservations(remote.id)[0]).toMatchObject({
+        claimToken: job.claimToken,
+        configurationRevision: remote.revision,
+        state: reason === "expired" ? "UNRESOLVED" : "DISPATCHING",
+      });
+      expect(store.get(remote.id)).toMatchObject({
+        revision: saved.revision,
+        status: replaced ? "ready" : reason === "expired" ? "offline" : "blocked",
+        availableLanes: replaced ? 1 : 0,
+        probe: { generation, state: "pending" },
+      });
+      expect(store.listEligible().some((worker) => worker.id === remote.id)).toBe(replaced);
+    } finally {
+      f.workerDb.close();
+      f.controlDb.close();
+      rmSync(f.directory, { recursive: true, force: true });
+    }
+  });
+}
 
 test("expired dispatched remote retries with a new claim while preserving ambiguous physical occupancy", () => {
   const f = fixture();

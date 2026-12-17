@@ -357,7 +357,7 @@ test("hiding a stopped card persists without releasing Stop or changing review h
     expect(f.repositories.dismissStoppedCard("missing", stopToken)).toBe("not_found");
     expect(f.repositories.dismissStoppedCard(f.claimed.id, "wrong-stop")).toBe("conflict");
     expect(f.repositories.dismissStoppedCard(f.claimed.id, stopToken)).toBe("dismissed");
-    expect(f.repositories.dismissStoppedCard(f.claimed.id, stopToken)).toBe("dismissed");
+    expect(f.repositories.dismissStoppedCard(f.claimed.id, stopToken)).toBe("already_dismissed");
     expect(f.repositories.dashboardStatus().cards).toEqual([]);
     expect(f.database.sqlite.query("SELECT * FROM review_jobs").all()).toEqual(jobs);
     expect(f.database.sqlite.query("SELECT * FROM review_runs").all()).toEqual(runs);
@@ -371,6 +371,7 @@ test("hiding a stopped card persists without releasing Stop or changing review h
       const repositories = new Repositories(reopened);
       expect(repositories.dashboardStatus().cards).toEqual([]);
       expect(stopTokenOf(repositories, f.claimed.id)).toBe(stopToken);
+      expect(repositories.dismissStoppedCard(f.claimed.id, stopToken)).toBe("already_dismissed");
       markLocalReady(repositories);
       expect(repositories.claimNextReviewJob()).toBeNull();
     } finally {

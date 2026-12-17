@@ -9,9 +9,12 @@ if (args[0] === "review-agent") {
     agent = await import("./review-agent.js");
     process.exitCode = await agent.runReviewAgent(args.slice(1));
   } catch (error) {
-    process.stderr.write(
-      `${agent?.reviewAgentFailureDiagnostic(error) ?? "Review agent command failed; verify executor configuration and readiness."}\n`,
-    );
+    const diagnostic =
+      agent?.reviewAgentFailureDiagnostic(error) ??
+      "Review agent command failed; verify executor configuration and readiness.";
+    // Only the operator-run probe adds its sanitized checked path, errno code or builds; other commands stay one line.
+    const detail = args[1] === "probe" ? agent?.reviewAgentProbeDetail(error) : undefined;
+    process.stderr.write(`${diagnostic}\n${detail === undefined ? "" : `${detail}\n`}`);
     process.exitCode = 1;
   }
 } else {

@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { expect, spyOn, test } from "bun:test";
+import { expect, setSystemTime, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -2042,7 +2042,7 @@ for (const scheduling of ["disabled", "removed"] as const) {
 
         database = new ParangDatabase(path);
         const repositories = new Repositories(database);
-        expect(SCHEMA_VERSION).toBe(120);
+        expect(SCHEMA_VERSION).toBe(121);
         expect(repositories.computeEnvironments.admissionHold().reasons).toContain("local_confirmation");
         const local = repositories.computeEnvironments.get("local")!;
         repositories.computeEnvironments.confirmLocal(local.revision, { laneLimit: 3 });
@@ -5629,6 +5629,98 @@ test("delayed review-requested webhook is fresh-validated and cannot resurrect c
     database.close();
   }
 });
+test.each([
+  ["stale_head", headSha],
+  ["new_request", headSha],
+  ["dismissed", headSha],
+  ["closed", headSha],
+  ["closed", "9".repeat(40)],
+  ["not_resolved", "9".repeat(40)],
+  ["stale_head", "9".repeat(40)],
+  ["new_request", "9".repeat(40)],
+  ["dismissed", "9".repeat(40)],
+] as const)("#329 buffered %s at %s cannot supersede a Remote receipt confirmed during the sweep", async (staleReason, observedHead) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository(repository);
+    const target = { repositoryId: repository.id, pullRequestNumber: 7, headSha };
+    const submittedAt = "2026-08-21T00:01:00.000Z";
+    repositories.recordCompletedReviewSnapshot({
+      ...target,
+      headSha: "9".repeat(40),
+      status: "RESOLVED",
+      reviewState: "CHANGES_REQUESTED",
+      submittedAt: "2026-08-21T00:00:00.000Z",
+    });
+    const hide = () => repositories.dismissCompletedCard(repository.id, 7, headSha, submittedAt, submittedAt);
+    const history = () =>
+      database.sqlite.query("SELECT * FROM completed_review_card_dismissals WHERE pull_request_number=7").all();
+    let saved: ReturnType<typeof history> = [];
+    const closed: number[] = [];
+    const stop = startControlPlaneLifecycle(repositories, {
+      refreshCi: async () => undefined,
+      reconcileClosedPullRequest: async (_, number) => {
+        closed.push(number);
+      },
+      discoverCompletedReviews: async (_repo, _scope, beginRead?: (number: number) => void) => {
+        beginRead?.(7);
+        const buffered = { ...target, headSha: observedHead, status: "STALE" as const, staleReason };
+        // The submitted-review handler records the new verdict while discovery is waiting on a different PR.
+        repositories.recordCompletedReviewSnapshot({
+          ...target,
+          status: "RESOLVED",
+          reviewState: "APPROVED",
+          submittedAt,
+        });
+        expect(repositories.dashboardStatus().cards).toMatchObject([
+          { completionSource: "REMOTE_VERIFIED", submittedAt },
+        ]);
+        expect(hide()).toBe("dismissed");
+        saved = history();
+        // The next PR in this sweep is read after its verdict and dismissal.
+        repositories.recordCompletedReviewSnapshot({
+          ...target,
+          pullRequestNumber: 8,
+          status: "RESOLVED",
+          reviewState: "APPROVED",
+          submittedAt,
+        });
+        expect(repositories.dismissCompletedCard(repository.id, 8, headSha, submittedAt, submittedAt)).toBe(
+          "dismissed",
+        );
+        beginRead?.(8);
+        return [buffered, { ...buffered, pullRequestNumber: 8 }];
+      },
+      discoverOpenPullRequests: async () => [],
+      reconciliationIntervalMs: 60000,
+      reviewPollIntervalMs: 60000,
+    });
+    try {
+      await stop.startupReady;
+    } finally {
+      await stop();
+    }
+    expect(saved).toHaveLength(1);
+    expect(hide()).toBe("already_dismissed");
+    expect(history()).toEqual(saved);
+    expect(
+      database.sqlite
+        .query(
+          "SELECT stale_reason FROM completed_review_snapshots WHERE pull_request_number = 8 ORDER BY rowid DESC LIMIT 1",
+        )
+        .get(),
+    ).toEqual({ stale_reason: staleReason });
+    expect(closed).toEqual(staleReason === "closed" ? [8] : []);
+    expect(repositories.dismissCompletedCard(repository.id, 8, headSha, submittedAt, submittedAt)).toBe("conflict");
+    repositories.recordCompletedReviewSnapshot({ ...target, headSha: observedHead, status: "STALE", staleReason });
+    expect(hide()).toBe("conflict");
+    expect(history()).toEqual(saved);
+  } finally {
+    database.close();
+  }
+});
+
 test("startup preserves completed-first ordering and periodic discovery publishes a new request first", async () => {
   const database = new ParangDatabase(":memory:");
   try {
@@ -7984,9 +8076,26 @@ test("webhook claims are heartbeated and stale owners cannot complete", async ()
         pull_request: { number: 7, head: { sha: headSha } },
       },
     };
+    // Keep the real heartbeat timer, but do not make its first tick race an
+    // eight-millisecond wall-clock deadline on a preempted test process.
+    const started = Date.now();
+    setSystemTime(started);
+    const heartbeat = repositories.heartbeatWebhookDeliveryClaim.bind(repositories);
+    const renewed = Promise.withResolvers<void>();
+    repositories.heartbeatWebhookDeliveryClaim = (...args) => {
+      heartbeat(...args);
+      renewed.resolve();
+    };
     const dispatch = dispatchDaemonWebhook(repositories, runtime, webhook);
     await refreshStarted;
-    await Bun.sleep(20);
+    await renewed.promise;
+    setSystemTime(started + 20);
+    const claim = database.sqlite
+      .query<{ claim_expires_at: string }, [string]>(
+        "SELECT claim_expires_at FROM webhook_deliveries WHERE delivery_id = ?",
+      )
+      .get(webhook.deliveryId);
+    expect(Date.parse(claim!.claim_expires_at)).toBeGreaterThan(Date.now());
     await dispatchDaemonWebhook(repositories, runtime, webhook);
     expect(refreshes).toBe(1);
     releaseRefresh();
@@ -7994,9 +8103,10 @@ test("webhook claims are heartbeated and stale owners cannot complete", async ()
     await dispatchDaemonWebhook(repositories, runtime, webhook);
     expect(refreshes).toBe(1);
 
-    const heartbeat = repositories.heartbeatWebhookDeliveryClaim.bind(repositories);
+    const revoked = Promise.withResolvers<void>();
     repositories.heartbeatWebhookDeliveryClaim = (deliveryId, claimToken, leaseMs) => {
       repositories.releaseWebhookDeliveryClaim(deliveryId, claimToken);
+      revoked.resolve();
       heartbeat(deliveryId, claimToken, leaseMs);
     };
     const lost = { ...webhook, deliveryId: "lost-heartbeat" };
@@ -8006,7 +8116,7 @@ test("webhook claims are heartbeated and stale owners cannot complete", async ()
         {
           ...runtime,
           refreshCi: async () => {
-            await Bun.sleep(10);
+            await revoked.promise;
             return undefined;
           },
         },
@@ -8017,6 +8127,7 @@ test("webhook claims are heartbeated and stale owners cannot complete", async ()
     await dispatchDaemonWebhook(repositories, runtime, lost);
     expect(refreshes).toBe(2);
   } finally {
+    setSystemTime();
     database.close();
   }
 });

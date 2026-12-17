@@ -170,15 +170,10 @@ export async function runReviewProcess(
   const { session, eventBus } = await (async () => {
     const agentDir = process.env.GJC_CODING_AGENT_DIR;
     if (!agentDir) throw new ReviewConfigurationError("Review SDK requires its dedicated provider state directory");
-    const [{ SessionManager }, { createAgentSession }, { usePostmortemSignalExitAuthority }] = await Promise.all([
+    const [{ SessionManager }, { createAgentSession }] = await Promise.all([
       import("@gajae-code/coding-agent"),
       import("@gajae-code/coding-agent/sdk"),
-      import("@gajae-code/coding-agent/lsp/client"),
     ]);
-    // The SDK's LSP module answers SIGTERM/SIGINT with `process.exit(0)` once its
-    // clients are shut down, which made a killed review exit 0 with no result.
-    // Leave the exit status to the SDK's postmortem handler (143/130).
-    usePostmortemSignalExitAuthority();
     credentialState = credentials === undefined ? undefined : await createReviewCredentialState(credentials);
     return createAgentSession({
       ...GJC_REVIEW_EXECUTION_POLICY,
@@ -351,7 +346,11 @@ export async function runReviewProcess(
       const deadline = Date.now() + 30_000;
       for (;;) {
         await session.waitForIdle();
-        if (!session.getAsyncJobSnapshot()?.delivery.queued || aborted || Date.now() > deadline) return;
+        if (aborted || observationFailure) return;
+        // An awaited task pauses the coordinator without entering the ordinary
+        // delivery queue. Let the SDK wake it; the review watchdog still applies.
+        if (!session.isAwaitingJobs && (!session.getAsyncJobSnapshot()?.delivery.queued || Date.now() > deadline))
+          return;
         await Bun.sleep(100);
       }
     };
