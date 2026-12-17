@@ -1367,6 +1367,7 @@ async function createProductionRoleRuntime(
   const discoverCompletedReviews = async (
     repository: RepositoryConfig,
     scope: "all" | "terminal_candidates" = "all",
+    beginRead?: (pullRequestNumber: number) => void,
   ): Promise<readonly CompletedReviewObservation[]> => {
     const management = options.repositories.getRepository(repository.id);
     const managementCurrent = () => {
@@ -1485,6 +1486,7 @@ async function createProductionRoleRuntime(
       try {
         if (!managementCurrent()) return undefined;
         const pr = { owner: repository.owner, repo: repository.name, number: pullRequestNumber };
+        beginRead?.(pullRequestNumber);
         const current = await dashboardHeadRead(
           repository.id,
           pullRequestNumber,

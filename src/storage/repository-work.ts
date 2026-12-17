@@ -8463,10 +8463,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       .query<{ high_water: number }, []>("SELECT COALESCE(MAX(rowid), 0) AS high_water FROM completed_review_snapshots")
       .get()!.high_water;
   }
-  recordCompletedReviewSnapshot(
-    snapshot: CompletedReviewObservation | CompletedReviewSnapshot,
-    sweepHighWater?: number,
-  ): string {
+  recordCompletedReviewSnapshot(snapshot: CompletedReviewObservation | CompletedReviewSnapshot): string {
     if (!Number.isSafeInteger(snapshot.pullRequestNumber) || snapshot.pullRequestNumber < 1)
       throw new TypeError("completed review pull request number must be a positive safe integer");
     if (!/^[0-9a-f]{40}$/i.test(snapshot.headSha))
@@ -8490,14 +8487,18 @@ export class RepositoryWork extends RepositoryLifecycle {
       )
         throw new TypeError("completed review requires a canonical publisher principal and host");
     }
+    return this.database.transaction(() => this.writeCompletedReviewSnapshot(snapshot));
+  }
+
+  // Discovery buffers observations across PRs. A previously closed PR can
+  // reopen and acquire a new verdict before the batch flushes. Defer a racing
+  // invalidation and its side effects to a fresh read. Merges are irreversible.
+  recordDiscoveredCompletedReview(snapshot: CompletedReviewObservation, readHighWater: number | undefined): boolean {
     return this.database.transaction(() => {
-      // A sweep buffers open-PR observations across candidates. A webhook can
-      // publish a verdict and the operator can hide it before the sweep flushes.
-      // Defer a racing invalidation to the next sweep, never a closure or merge.
       if (
-        sweepHighWater !== undefined &&
+        readHighWater !== undefined &&
         snapshot.status === "STALE" &&
-        ["stale_head", "new_request", "dismissed"].includes(snapshot.staleReason ?? "")
+        ["stale_head", "new_request", "dismissed", "closed"].includes(snapshot.staleReason ?? "")
       ) {
         const newer = this.database.sqlite
           .query<{ id: string }, [string, number, number, string]>(`
@@ -8508,10 +8509,11 @@ export class RepositoryWork extends RepositoryLifecycle {
           WHERE s.repository_id = ? AND s.pull_request_number = ? AND s.rowid > ?
             AND lower(s.head_sha) = lower(?) AND s.status = 'RESOLVED'
           ORDER BY s.rowid DESC LIMIT 1`)
-          .get(snapshot.repositoryId, snapshot.pullRequestNumber, sweepHighWater, snapshot.headSha);
-        if (newer) return newer.id;
+          .get(snapshot.repositoryId, snapshot.pullRequestNumber, readHighWater, snapshot.headSha);
+        if (newer) return false;
       }
-      return this.writeCompletedReviewSnapshot(snapshot);
+      this.recordCompletedReviewSnapshot(snapshot);
+      return true;
     });
   }
 
