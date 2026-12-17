@@ -8490,26 +8490,27 @@ export class RepositoryWork extends RepositoryLifecycle {
     return this.database.transaction(() => this.writeCompletedReviewSnapshot(snapshot));
   }
 
-  // Discovery buffers observations across PRs. A previously closed PR can
-  // reopen and acquire a new verdict before the batch flushes. Defer a racing
-  // invalidation and its side effects to a fresh read. Merges are irreversible.
+  // Discovery buffers observations across PRs. A PR can reopen, change head
+  // and acquire a new verdict before the batch flushes. Order reads by PR,
+  // not by the old head. Only an irreversible merge wins over a racing receipt.
   recordDiscoveredCompletedReview(snapshot: CompletedReviewObservation, readHighWater: number | undefined): boolean {
     return this.database.transaction(() => {
       if (
         readHighWater !== undefined &&
-        snapshot.status === "STALE" &&
-        ["stale_head", "new_request", "dismissed", "closed"].includes(snapshot.staleReason ?? "")
+        snapshot.status !== "MERGED" &&
+        snapshot.staleReason !== "merged" &&
+        snapshot.staleReason !== "merged_with_fix"
       ) {
         const newer = this.database.sqlite
-          .query<{ id: string }, [string, number, number, string]>(`
+          .query<{ id: string }, [string, number, number]>(`
           SELECT s.id FROM completed_review_snapshots s
           JOIN completed_review_card_dismissals d ON d.repository_id = s.repository_id
             AND d.pull_request_number = s.pull_request_number AND lower(d.head_sha) = lower(s.head_sha)
             AND d.submitted_at = s.submitted_at
           WHERE s.repository_id = ? AND s.pull_request_number = ? AND s.rowid > ?
-            AND lower(s.head_sha) = lower(?) AND s.status = 'RESOLVED'
-          ORDER BY s.rowid DESC LIMIT 1`)
-          .get(snapshot.repositoryId, snapshot.pullRequestNumber, readHighWater, snapshot.headSha);
+            AND s.status = 'RESOLVED'
+          LIMIT 1`)
+          .get(snapshot.repositoryId, snapshot.pullRequestNumber, readHighWater);
         if (newer) return false;
       }
       this.recordCompletedReviewSnapshot(snapshot);
