@@ -1518,10 +1518,13 @@ by hand together with the controller:
      migration and stable startup, then start the worker.
 6. Second verification, through the controller. Once the controller has
    started the 0.5.7 resident, repeat the probe of step 4: with a resident
-   running it must succeed against it. Then, for each environment, read the
-   current revision with `parang env show <id>`, run
-   `parang env test <id> <revision>` and wait for readiness (for a disabled
-   environment, `env show` must report the test under `probe` as `succeeded`).
+   running it must succeed against it. For enabled Local, wait until
+   `parang env show local` reports `ready` after worker startup. Local is
+   checked automatically; `env test` only accepts SSH environments.
+   For each SSH environment, read the current revision with `parang env show <id>`,
+   run `parang env test <id> <revision>` and wait for that probe generation to
+   succeed in `env show`. An enabled environment must also be `ready`; a disabled
+   one goes offline again after the test.
    Restore the recorded enabled state and lanes with fresh revisions and follow
    one review on Local and on each enabled SSH worker to its published result.
 
@@ -1544,8 +1547,8 @@ Rollback keeps the controller, worker and every resident on one build and SDK:
    plan with both roles stopped. Before migration (startup failed before schema
    121), keep the worker stopped and redeploy 0.5.6 for both roles. Never delete
    migration rows, admission rows or receipts to force an older build.
-4. Probe each worker (step 4, expecting 0.5.6 and SDK 0.22.2), test each
-   environment as in step 6 and restore its recorded lanes.
+4. Probe each SSH worker (step 4, expecting 0.5.6 and SDK 0.22.2), check
+   Local readiness and SSH tests as in step 6, then restore the recorded lanes.
 
 ### Checking a resident after an upgrade
 
