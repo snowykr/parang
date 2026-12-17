@@ -7925,6 +7925,173 @@ test("#379 concurrent targets survive filters, and a force-push or new attempt n
   ]);
 });
 
+/**
+ * A real manual review of one exact head that fails `failures` times. Each operator Retry is admitted
+ * the way the dashboard admits it (a fresh manual request epoch) and reuses the same job row. Returns
+ * the storage projection after every failure with the job's latest run attempt.
+ */
+function realFailedRetryCards(failures: number): Array<{ card: DashboardCard; maxAttempt: number | null }> {
+  const { database, repositories } = fixture(false);
+  try {
+    const number = 379;
+    const sha = head("c");
+    const snapshotId = recordCurrentCiSnapshot(repositories, repository.id, number, sha, "PASSED");
+    const queued = repositories.enqueueReviewForPassedHead(
+      repository.id,
+      number,
+      sha,
+      identity,
+      snapshotId,
+      true,
+      0,
+      "manual",
+    );
+    if (!queued) throw new Error("expected a queued manual review");
+    const projected: Array<{ card: DashboardCard; maxAttempt: number | null }> = [];
+    for (let failure = 1; failure <= failures; failure++) {
+      if (failure > 1) {
+        expect(repositories.operatorRetryDisposition(queued.id).outcome).toBe("retryable");
+        expect(
+          repositories.retryOperatorReview(queued.id, stopTokenOf(repositories, queued.id), sha, () =>
+            repositories.enqueueReviewForPassedHead(
+              repository.id,
+              number,
+              sha,
+              { ...identity, requestEpoch: new Date(Date.now() + failure * 1_000).toISOString() },
+              undefined,
+              true,
+              0,
+              "manual",
+            ),
+          ),
+        ).toBe("requeued");
+      }
+      const claimed = repositories.claimNextReviewJob();
+      if (!claimed?.claimToken) throw new Error(`expected claim ${failure} of the failed review`);
+      expect(claimed.id).toBe(queued.id);
+      repositories.failReviewJob(claimed.id, claimed.claimToken, "controller_summary_rejected");
+      const selected = cards(repositories).filter((card) => card.pullRequestNumber === number);
+      expect(selected).toHaveLength(1);
+      const maxAttempt =
+        database.sqlite
+          .query<{ attempt: number | null }, [string]>(
+            "SELECT MAX(attempt) AS attempt FROM review_runs WHERE job_id = ?",
+          )
+          .get(queued.id)?.attempt ?? null;
+      projected.push({ card: selected[0]!, maxAttempt });
+    }
+    return projected;
+  } finally {
+    database.close();
+  }
+}
+
+test("#379 a real failed retryable job card exposes retryAttempt from the job's latest attempt", () => {
+  const [first, second] = realFailedRetryCards(2);
+  expect(first!.card).toMatchObject({
+    kind: "INACTIVE",
+    lane: "Inactive",
+    tag: "FAILED",
+    headSha: head("c"),
+    retryable: true,
+    retryAttempt: 1,
+  });
+  expect(first!.maxAttempt).toBe(1);
+  expect(first!.card).toMatchObject({ evidenceEpoch: expect.any(String) });
+  // The retried attempt failed again on the same job row, head, tag and (absent) stop token.
+  expect(second!.card).toMatchObject({
+    kind: "INACTIVE",
+    lane: "Inactive",
+    tag: "FAILED",
+    jobId: first!.card.jobId,
+    headSha: first!.card.headSha,
+    retryable: true,
+    retryAttempt: 2,
+  });
+  expect(second!.maxAttempt).toBe(2);
+  expect(first!.card).not.toHaveProperty("stopToken");
+  expect(second!.card).not.toHaveProperty("stopToken");
+});
+
+test.each([
+  ["retryAttempt", "requeued", false],
+  ["retryAttempt", "rejected", false],
+  ["evidenceEpoch", "requeued", false],
+  ["evidenceEpoch", "rejected", false],
+  ["retryAttempt", "rejected", true],
+  ["evidenceEpoch", "requeued", true],
+] as const)("#379 a held Retry never locks a newer failed attempt of the same job and head (%s changes, late %s, unresolvedPost=%s)", async (changed, late, unresolved) => {
+  const projected = realFailedRetryCards(1)[0]!.card;
+  if (projected.kind !== "INACTIVE" || projected.tag !== "FAILED" || !projected.jobId)
+    throw new Error("expected failed job");
+  expect(projected.retryAttempt).toBe(1);
+  // Storage projects an unresolved review POST instead of, never beside, an ordinary Retry.
+  const { retryable: _retryable, ...withoutRetryable } = projected;
+  const failed = unresolved ? { ...withoutRetryable, unresolvedPost: true } : projected;
+  const jobId = projected.jobId;
+  const expectedBody = unresolved ? { jobId, unresolvedPost: true, headSha: failed.headSha } : { jobId };
+  const app = await createDashboardApp();
+  const replace = async (card: DashboardCard) => {
+    const cardsNow = app.preview.state.cards;
+    // The storage card takes the fixture's failed #74 slot, then replaces itself.
+    const index = cardsNow.findIndex(
+      (candidate) => candidate.jobId === "job-failed-long-74" || candidate.pullRequestUrl === failed.pullRequestUrl,
+    );
+    expect(index).toBeGreaterThanOrEqual(0);
+    cardsNow.splice(index, 1, card);
+    await app.client.refresh(true);
+  };
+  const storageCard = () => {
+    const card = app.document
+      .querySelector(`#board .card a.pr-link[href="${failed.pullRequestUrl}"]`)
+      ?.closest<HTMLElement>(".card");
+    if (!card) throw new Error(`Missing Overview card for ${failed.pullRequestUrl}`);
+    return card;
+  };
+  const retry = () => storageCard().querySelector<HTMLButtonElement>('[aria-label^="Retry review for "]');
+  const activateRetry = async () => {
+    retry()!.click();
+    await app.settle();
+    if (!unresolved) return;
+    const confirm = app.document.querySelector<HTMLButtonElement>(
+      'dialog[aria-labelledby="confirm-dialog-title"][open] .btn-danger',
+    );
+    if (!confirm) throw new Error("Missing unresolved-POST Retry confirmation");
+    confirm.click();
+    await app.settle();
+  };
+  await replace(failed);
+  const post = app.hold("/dashboard/api/retry");
+  await activateRetry();
+  expect(cardFeedback(storageCard())).toEqual({ busy: true, text: "Retrying…", spinner: true });
+  expect(post.bodies).toEqual([expectedBody]);
+
+  // The held Retry was admitted; the next attempt then failed on the same job, head, tag and stop token.
+  const newer =
+    changed === "retryAttempt" ? { ...failed, retryAttempt: 2 } : { ...failed, evidenceEpoch: "f".repeat(64) };
+  await replace(newer);
+  // The newer failure inherits none of the old Retry's feedback and accepts its own Retry.
+  expect(cardFeedback(storageCard())).toEqual(idleFeedback);
+  expect(storageCard().querySelector(".card-pending")).toBeNull();
+  expect(retry()!.getAttribute("aria-disabled")).toBeNull();
+  await activateRetry();
+  expect(post.bodies).toEqual([expectedBody, expectedBody]);
+  expect(cardFeedback(storageCard())).toEqual({ busy: true, text: "Retrying…", spinner: true });
+
+  // The old attempt's late answer neither clears nor settles the newer pending Retry.
+  await post.release(
+    late === "requeued"
+      ? Response.json({ status: "requeued", jobId }, { status: 202 })
+      : Response.json({ error: "job superseded" }, { status: 409 }),
+  );
+  expect(post.pending).toBe(1);
+  expect(cardFeedback(storageCard())).toEqual({ busy: true, text: "Retrying…", spinner: true });
+  retry()?.click();
+  await app.settle();
+  expect(app.document.querySelector('dialog[aria-labelledby="confirm-dialog-title"][open]')).toBeNull();
+  expect(post.bodies).toHaveLength(2);
+});
+
 test("#379 Reviews table Stop keeps its own path without a card layer", async () => {
   const app = await createDashboardApp();
   await app.click("[data-tab=reviews]");
