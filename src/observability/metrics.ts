@@ -202,8 +202,15 @@ export class ControlPlaneMetrics {
   dashboardHeadContention(caller: DashboardHeadCaller, phase: DashboardHeadPhase): void {
     this.registry.counter(
       "parang_dashboard_head_contention_total",
-      "Dashboard current-head writes skipped because another SQLite writer held the lock",
+      "Dashboard current-head write attempts that encountered SQLite writer contention",
       { caller, phase },
+    );
+  }
+  dashboardHeadRecovered(caller: DashboardHeadCaller): void {
+    this.registry.counter(
+      "parang_dashboard_head_recovered_total",
+      "Dashboard current-head confirmations recovered on the same read after writer contention",
+      { caller },
     );
   }
   /** One authenticated PR read whose dashboard current-head persistence was lost to writer contention. */

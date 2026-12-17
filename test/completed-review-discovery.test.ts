@@ -255,7 +255,7 @@ test.each([
     expect(calls).toEqual(["get"]);
     expect(warn.mock.calls.map(([message]) => message)).not.toContain(contendedMessage);
     expect(sample(registry, "parang_dashboard_head_contention_total", { caller: "completed_discovery", phase })).toBe(
-      1,
+      phase === "commit" ? 2 : 1,
     );
     expect(sample(registry, "parang_dashboard_head_skipped_total", { caller: "completed_discovery" })).toBe(1);
     // Bounded labels only: repository and PR identities stay out of metrics.
@@ -484,14 +484,19 @@ test.each([
     expect(sample(registry, "parang_dashboard_head_contention_total", { caller: "completed_discovery", phase })).toBe(
       1,
     );
-    expect(sample(registry, "parang_dashboard_head_skipped_total", { caller: "completed_discovery" })).toBe(1);
+    const skipped = () => sample(registry, "parang_dashboard_head_skipped_total", { caller: "completed_discovery" });
+    const recovered = () =>
+      sample(registry, "parang_dashboard_head_recovered_total", { caller: "completed_discovery" });
     const persisted = () =>
       (
         database.sqlite
           .query("SELECT head_sha FROM dashboard_current_heads WHERE repository_id = ? AND pull_request_number = 1")
           .get(repository.id) as { head_sha: string | null } | null
       )?.head_sha ?? null;
-    expect(persisted()).toBeNull();
+    // Only a successful, fenced GET can be retried at commit. Never recapture a completed read.
+    expect(persisted()).toBe(phase === "commit" ? pr.headRefOid : null);
+    expect(skipped()).toBe(phase === "capture" ? 1 : undefined);
+    expect(recovered()).toBe(phase === "commit" ? 1 : undefined);
 
     // The next uncontended pass persists the head without inflating loss accounting.
     await runtime.discoverCompletedReviews!(repository);
@@ -499,7 +504,8 @@ test.each([
     expect(sample(registry, "parang_dashboard_head_contention_total", { caller: "completed_discovery", phase })).toBe(
       1,
     );
-    expect(sample(registry, "parang_dashboard_head_skipped_total", { caller: "completed_discovery" })).toBe(1);
+    expect(skipped()).toBe(phase === "capture" ? 1 : undefined);
+    expect(recovered()).toBe(phase === "commit" ? 1 : undefined);
   } finally {
     unlock();
     warn.mockRestore();

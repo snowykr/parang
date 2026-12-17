@@ -525,8 +525,12 @@ prevent recording a newly observed PR head; a later successful read refreshes
 it. A missing confirmation may temporarily hide a status badge. Reads requiring
 an admitted capture defer instead of certifying an untracked response. The
 controller and review worker each report `parang_dashboard_head_contention_total`
-by caller and write phase, and `parang_dashboard_head_skipped_total` once per
-affected read, instead of warning on every collision. Compare rates on both
+by caller and write phase, including repeat collisions. Completed discovery
+immediately retries a busy confirmation once with the original generation and
+management revision, without waiting or repeating the GitHub read. A successful
+retry increments `parang_dashboard_head_recovered_total`. Reads still missing
+persistence after contention count once in `parang_dashboard_head_skipped_total`
+instead of warning on every collision. Compare rates on both
 endpoints. The caller is the reader that encountered the lock, **not** proof
 of which transaction held it. A conflict on the controller database is not
 caused by a writer to a resident's separate journal.

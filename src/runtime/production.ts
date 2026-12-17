@@ -570,7 +570,7 @@ async function createProductionRoleRuntime(
           managementRevision !== undefined &&
           (!managementCurrent || managementCurrent())
         ) {
-          const committed = optionalWrite("commit", () =>
+          const confirm = () =>
             options.repositories.commitDashboardHeadRead(
               repositoryId,
               pullRequestNumber,
@@ -578,8 +578,23 @@ async function createProductionRoleRuntime(
               sha,
               managementRevision,
               provisional ? "revoke-only" : activeDashboardReads.get(key) === token ? "confirm" : "settle",
-            ),
-          );
+            );
+          let committed = optionalWrite("commit", confirm);
+          // A short WAL transaction may already have ended. Retry once without
+          // waiting, recapturing the generation, or issuing another GitHub read.
+          if (
+            committed === undefined &&
+            caller === "completed_discovery" &&
+            !provisional &&
+            activeDashboardReads.get(key) === token &&
+            (!managementCurrent || managementCurrent())
+          ) {
+            committed = optionalWrite("commit", confirm);
+            if (committed) {
+              contended = false;
+              options.metrics?.dashboardHeadRecovered(caller);
+            }
+          }
           // A busy writer must not leave a carried conflict visible after a
           // positive read. A false CAS may already have revoked stale evidence.
           if (
