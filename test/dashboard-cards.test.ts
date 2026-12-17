@@ -3062,6 +3062,51 @@ test("a stopped card remains actionable until a merged completion is projected",
   }
 });
 
+test("#329 an expired other-head assignment cannot veto hiding the current completed card", () => {
+  const { database, repositories } = fixture(false);
+  try {
+    const number = 358;
+    const first = head("3");
+    const next = head("4");
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: number,
+      headSha: first,
+      source: "poll",
+      requestAuthority: "assignment",
+    });
+    const queued = repositories.recordCiAndEnqueue(repository.id, number, first, "PASSED", undefined, identity);
+    const claimed = repositories.claimNextReviewJob();
+    if (!queued || !claimed?.claimToken || claimed.id !== queued.id) throw new Error("expected an assignment claim");
+    expect(claimed.requestAuthority).toBe("assignment");
+    repositories.clearReviewRequest(repository.id, number, "review_request_removed", first);
+    const submittedAt = new Date(Date.now() + 1000).toISOString();
+    repositories.recordCompletedReviewSnapshot({
+      repositoryId: repository.id,
+      pullRequestNumber: number,
+      headSha: next,
+      status: "RESOLVED",
+      reviewState: "APPROVED",
+      submittedAt,
+    });
+    const current = () => cards(repositories).find((c) => c.pullRequestNumber === number);
+    expect(current()).toMatchObject({ kind: "RUNNING", headSha: first });
+    database.sqlite
+      .query("UPDATE review_jobs SET lease_expires_at='2000-01-01T00:00:00.000Z' WHERE id=?")
+      .run(claimed.id);
+    const visible = current();
+    if (visible?.kind !== "COMPLETED") throw new Error("expected current completed card");
+    expect(visible.headSha).toBe(next);
+    const hide = () =>
+      repositories.dismissCompletedCard(repository.id, number, next, submittedAt, visible.dismissalEpoch);
+    expect(hide()).toBe("dismissed");
+    expect(current()).toBeUndefined();
+    expect(hide()).toBe("already_dismissed");
+  } finally {
+    database.close();
+  }
+});
+
 test("expired or mismatched running ownership is not projected as an active review", () => {
   const { database, repositories } = fixture(false);
   try {
