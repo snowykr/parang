@@ -8590,7 +8590,7 @@ export class RepositoryWork extends RepositoryLifecycle {
 
   // Discovery buffers observations across PRs. A PR can reopen, change head
   // and acquire a new verdict before the batch flushes. Order reads by PR,
-  // not by the old head. Only an irreversible merge wins over a racing receipt.
+  // not by the old head. A merge or demonstrably newer submission still wins.
   recordDiscoveredCompletedReview(
     snapshot: CompletedReviewObservation,
     readHighWater: { verdict: number; dismissal: number } | undefined,
@@ -8603,17 +8603,33 @@ export class RepositoryWork extends RepositoryLifecycle {
         snapshot.staleReason !== "merged" &&
         snapshot.staleReason !== "merged_with_fix"
       ) {
-        // A refreshed historical verdict with a pre-existing receipt is not a concurrent hide.
+        // A late webhook can repeat an already known verdict or deliver a
+        // previously unseen but older submission. Neither supersedes this read.
+        const resolvedAt = snapshot.status === "RESOLVED" ? snapshot.submittedAt : undefined;
         const newer = this.database.sqlite
-          .query<{ id: string }, [string, number, number, number]>(`
+          .query<{ id: string }, [string, number, number, number, number, string | null]>(`
           SELECT s.id FROM completed_review_snapshots s
           JOIN completed_review_card_dismissals d ON d.repository_id = s.repository_id
             AND d.pull_request_number = s.pull_request_number AND lower(d.head_sha) = lower(s.head_sha)
             AND d.submitted_at = s.submitted_at
           WHERE s.repository_id = ? AND s.pull_request_number = ? AND s.rowid > ? AND d.rowid > ?
             AND s.status = 'RESOLVED'
+            AND NOT EXISTS (
+              SELECT 1 FROM completed_review_snapshots prior
+              WHERE prior.repository_id = s.repository_id AND prior.pull_request_number = s.pull_request_number
+                AND prior.rowid <= ? AND prior.status = 'RESOLVED'
+                AND lower(prior.head_sha) = lower(s.head_sha) AND prior.submitted_at = s.submitted_at
+            )
+            AND COALESCE(julianday(s.submitted_at) > julianday(?), 1)
           LIMIT 1`)
-          .get(snapshot.repositoryId, snapshot.pullRequestNumber, readHighWater.verdict, readHighWater.dismissal);
+          .get(
+            snapshot.repositoryId,
+            snapshot.pullRequestNumber,
+            readHighWater.verdict,
+            readHighWater.dismissal,
+            readHighWater.verdict,
+            resolvedAt ?? null,
+          );
         if (newer) return false;
       }
       // Retain this read's verified history only after checking the fence. It
