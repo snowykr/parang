@@ -660,6 +660,27 @@ test.concurrent(
 );
 
 test.concurrent(
+  "an awaited task batch resumes on SDK delivery without spending host steering turns",
+  async () => {
+    const launch: Turn = {
+      tools: [
+        {
+          name: "task",
+          arguments: { agent: "critic", tasks: tasks.map((task) => ({ ...task, await: true })), spawnPlan: SPAWN_PLAN },
+        },
+      ],
+    };
+    const result = await runRealReview([launch, final], async (...args) => {
+      await Bun.sleep(400);
+      return yieldingCritic(...args);
+    });
+    expect(steeringSent(result)).toEqual([]);
+    expectAdmitted(result, 0);
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
   "a correct five-critic run through the real SDK task executor is admitted",
   async () => {
     const result = await runRealReview([initialTask, awaitCritics, final]);

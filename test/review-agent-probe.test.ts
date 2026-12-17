@@ -1,0 +1,379 @@
+import { afterEach, expect, test } from "bun:test";
+import { chmod, chown, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { createServer, type Server, type Socket } from "node:net";
+import { homedir, tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { verifyResidentBuild } from "../src/cli/review-agent.js";
+import { COMPUTE_REQUIRED_CAPABILITIES, COMPUTE_SDK_VERSION } from "../src/runtime/compute-agent-channel.js";
+import { validateComputeLinuxRoot } from "../src/runtime/compute-wsl.js";
+import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
+import { encodeReviewAgentFrame, type ReviewAgentMessage } from "../src/runtime/review-agent-protocol.js";
+import { parangRevision, parangVersion } from "../src/version.js";
+
+// The review-agent CLI verifies its private roots through /proc and kernel mount identity, so only a
+// Linux host can exercise the real process end to end (#367, #368).
+const linuxOnly = test.skipIf(process.platform !== "linux");
+
+const bin = fileURLToPath(new URL("../src/cli/bin.ts", import.meta.url));
+const ROOT_OR_SOCKET_MESSAGE =
+  "Executor private roots or resident socket are unsafe, unavailable, or differ from the active configuration.";
+const PROVISION_MESSAGE = "Provision the executor environment identity and host-local GJC provider directory";
+const GH_MARKER = "gh-untrusted-output-marker";
+const MANIFEST_MARKER = "untrusted-manifest-marker";
+type Hello = Extract<ReviewAgentMessage, { type: "hello" }>;
+
+const cleanups: Array<() => Promise<void>> = [];
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+});
+
+interface Provisioned {
+  readonly base: string;
+  readonly runtimeRoot: string;
+  readonly agentDir: string;
+  readonly env: Record<string, string>;
+  readonly socketPath: string;
+  readonly manifest: string;
+}
+
+/** A private durable base: container /tmp may be tmpfs, which compute roots refuse by design. */
+async function durableBase(): Promise<string> {
+  const reasons: string[] = [];
+  for (const parent of [tmpdir(), homedir()]) {
+    const base = await realpath(await mkdtemp(join(parent, ".parang-probe-")));
+    try {
+      await validateComputeLinuxRoot(base);
+      cleanups.push(async () => {
+        await chmod(join(base, "runtime"), 0o700).catch(() => {});
+        await rm(base, { recursive: true, force: true });
+      });
+      return base;
+    } catch (error) {
+      reasons.push(String(error));
+      await rm(base, { recursive: true, force: true });
+    }
+  }
+  throw new Error(`No durable private Linux test root is available: ${reasons.join("; ")}`);
+}
+
+async function provision(options: { readonly agentDir?: "missing" } = {}): Promise<Provisioned> {
+  const base = await durableBase();
+  const runtimeRoot = join(base, "runtime");
+  const home = join(base, "home");
+  const gjcHome = join(home, ".gjc");
+  // Mirrors the reported case: ~/.gjc exists (a tmpfs) but the provisioned agent directory is absent.
+  const agentDir = join(gjcHome, "agent");
+  const fakeBin = join(base, "bin");
+  for (const directory of [runtimeRoot, home, gjcHome, fakeBin]) await mkdir(directory, { mode: 0o700 });
+  if (options.agentDir !== "missing") await mkdir(agentDir, { mode: 0o700 });
+  // A signed-in gh: `gh api user --silent` exits 0. Its output is untrusted and must never be relayed.
+  await writeFile(
+    join(fakeBin, "gh"),
+    `#!/bin/sh\nprintf '%s\\n' '${GH_MARKER}'\nprintf '%s\\n' '${GH_MARKER}' >&2\nexit 0\n`,
+    { mode: 0o700 },
+  );
+  const config = join(base, "config.json");
+  await writeFile(config, JSON.stringify({ providers: {} }), { mode: 0o600 });
+  const manifest = JSON.stringify({
+    runtimeRoot,
+    workspaceRoot: join(runtimeRoot, "workspaces"),
+    cacheRoot: join(runtimeRoot, "source-cache"),
+    agentDir,
+  });
+  return {
+    base,
+    runtimeRoot,
+    agentDir,
+    socketPath: join(runtimeRoot, "agent.sock"),
+    manifest,
+    env: {
+      PATH: `${fakeBin}:/usr/bin:/bin`,
+      HOME: home,
+      LANG: "C.UTF-8",
+      PARANG_REVIEW_ENVIRONMENT_ID: "probe-environment",
+      PARANG_GJC_AGENT_DIR: agentDir,
+      PARANG_CONFIG_PATH: config,
+    },
+  };
+}
+
+async function writeManifest(roots: Provisioned, content: string = roots.manifest): Promise<void> {
+  await writeFile(join(roots.runtimeRoot, "roots.json"), content, { mode: 0o600 });
+}
+
+function hello(runtimeVersion: string, runtimeRevision = parangRevision()): Hello {
+  return {
+    version: 1,
+    type: "hello",
+    environmentId: "probe-environment",
+    agentId: "untrusted-agent-marker",
+    agentIncarnation: "untrusted-incarnation-marker",
+    runtimeVersion,
+    sdkVersion: COMPUTE_SDK_VERSION,
+    policyDigest: gjcReviewPolicyDigest(),
+    presets: ["review-luna"],
+    capabilities: [
+      ...COMPUTE_REQUIRED_CAPABILITIES,
+      ...(runtimeRevision === undefined ? [] : [`runtime-revision-v1:${runtimeRevision}`]),
+    ],
+  };
+}
+
+/** A resident stand-in on the real socket path that greets each connection with one framed hello. */
+async function listenResident(roots: Provisioned, greeting?: Hello, mode = 0o600): Promise<Server> {
+  const connections = new Set<Socket>();
+  const server = createServer((socket) => {
+    connections.add(socket);
+    socket.on("error", () => {});
+    socket.on("close", () => connections.delete(socket));
+    if (greeting) socket.write(encodeReviewAgentFrame(greeting));
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(roots.socketPath, () => {
+      server.off("error", reject);
+      resolve();
+    });
+  });
+  cleanups.push(
+    () =>
+      new Promise<void>((resolve) => {
+        for (const socket of connections) socket.destroy();
+        server.close(() => resolve());
+      }),
+  );
+  await chmod(roots.socketPath, mode);
+  return server;
+}
+
+async function probe(roots: Provisioned): Promise<{ code: number; stdout: string; stderr: string }> {
+  const child = Bun.spawn(
+    [process.execPath, "--no-env-file", bin, "review-agent", "probe", "--runtime-root", roots.runtimeRoot],
+    { cwd: roots.base, stdin: "ignore", stdout: "pipe", stderr: "pipe", env: roots.env },
+  );
+  const [stdout, stderr, code] = await Promise.all([
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+    child.exited,
+  ]);
+  return { code, stdout, stderr };
+}
+
+/** The short operator message: the first diagnostic line, before any probe cause detail. */
+function operatorMessage(stderr: string): string {
+  return stderr.split("\n")[0]!.trim();
+}
+
+function expectNoUntrustedPayload(output: string): void {
+  for (const marker of [
+    GH_MARKER,
+    MANIFEST_MARKER,
+    "untrusted-environment-marker",
+    "untrusted-agent-marker",
+    "untrusted-incarnation-marker",
+    gjcReviewPolicyDigest(),
+  ])
+    expect(output).not.toContain(marker);
+}
+
+async function missingAgentDirectory() {
+  const roots = await provision({ agentDir: "missing" });
+  return { roots, result: await probe(roots) };
+}
+
+async function unreadableRuntimeRoot() {
+  const roots = await provision();
+  await chmod(roots.runtimeRoot, 0o000);
+  return { roots, result: await probe(roots) };
+}
+
+async function publicSocket() {
+  const roots = await provision();
+  await writeManifest(roots);
+  await listenResident(roots, hello(parangVersion()), 0o666);
+  return { roots, result: await probe(roots) };
+}
+
+async function mismatchedManifest() {
+  const roots = await provision();
+  await writeManifest(
+    roots,
+    JSON.stringify({ ...JSON.parse(roots.manifest), workspaceRoot: `/home/${MANIFEST_MARKER}/workspaces` }),
+  );
+  await listenResident(roots, hello(parangVersion()));
+  return { roots, result: await probe(roots) };
+}
+
+linuxOnly(
+  "#367 probe reports a missing GJC agent directory as provisioning, with its errno code and path",
+  async () => {
+    const { roots, result } = await missingAgentDirectory();
+    expect(result.code).toBe(1);
+    expect(result.stdout).toBe("");
+    expect(operatorMessage(result.stderr)).toContain(PROVISION_MESSAGE);
+    expect(result.stderr).not.toContain(ROOT_OR_SOCKET_MESSAGE);
+    expect(result.stderr).toContain("ENOENT");
+    expect(result.stderr).toContain(roots.agentDir);
+    expectNoUntrustedPayload(result.stdout + result.stderr);
+  },
+  20_000,
+);
+
+linuxOnly(
+  "#367 probe reports an unreadable runtime root as a runtime-root failure and shows its path",
+  async () => {
+    const { roots, result } = await unreadableRuntimeRoot();
+    expect(result.code).toBe(1);
+    expect(result.stdout).toBe("");
+    expect(operatorMessage(result.stderr)).toMatch(/runtime root/i);
+    expect(operatorMessage(result.stderr)).not.toContain(PROVISION_MESSAGE);
+    expect(operatorMessage(result.stderr)).not.toMatch(/socket|manifest/i);
+    expect(result.stderr).toContain(roots.runtimeRoot);
+    expectNoUntrustedPayload(result.stdout + result.stderr);
+  },
+  20_000,
+);
+
+linuxOnly(
+  "#367 probe reports a non-private resident socket as a socket failure and shows its path",
+  async () => {
+    const { roots, result } = await publicSocket();
+    expect(result.code).toBe(1);
+    expect(result.stdout).toBe("");
+    expect(operatorMessage(result.stderr)).toMatch(/socket/i);
+    expect(operatorMessage(result.stderr)).not.toMatch(/manifest|runtime root/i);
+    expect(result.stderr).toContain(roots.socketPath);
+    expectNoUntrustedPayload(result.stdout + result.stderr);
+  },
+  20_000,
+);
+
+test.skipIf(process.platform !== "linux" || process.getuid?.() !== 0)(
+  "#367 probe reports a resident socket of another owner as a socket failure",
+  async () => {
+    const roots = await provision();
+    await writeManifest(roots);
+    await listenResident(roots, hello(parangVersion()));
+    await chown(roots.socketPath, 65_534, 65_534);
+    const result = await probe(roots);
+    expect(result.code).toBe(1);
+    expect(result.stdout).toBe("");
+    expect(operatorMessage(result.stderr)).toMatch(/socket/i);
+    expect(operatorMessage(result.stderr)).not.toMatch(/manifest|runtime root/i);
+    expect(result.stderr).toContain(roots.socketPath);
+    expectNoUntrustedPayload(result.stdout + result.stderr);
+  },
+  20_000,
+);
+
+linuxOnly(
+  "#367 probe reports a roots manifest mismatch as differing resident roots without echoing the manifest",
+  async () => {
+    const { result } = await mismatchedManifest();
+    expect(result.code).toBe(1);
+    expect(result.stdout).toBe("");
+    expect(operatorMessage(result.stderr)).toMatch(/roots/i);
+    expect(operatorMessage(result.stderr)).toMatch(/stop/i);
+    expect(operatorMessage(result.stderr)).not.toMatch(/socket/i);
+    expectNoUntrustedPayload(result.stdout + result.stderr);
+  },
+  20_000,
+);
+
+linuxOnly(
+  "#367 missing agent dir, runtime root, socket and manifest failures each have their own operator message",
+  async () => {
+    const messages: string[] = [];
+    for (const scenario of [missingAgentDirectory, unreadableRuntimeRoot, publicSocket, mismatchedManifest]) {
+      const { result } = await scenario();
+      expect(result.code).toBe(1);
+      messages.push(operatorMessage(result.stderr));
+    }
+    expect(messages).not.toContain(ROOT_OR_SOCKET_MESSAGE);
+    expect(new Set(messages).size).toBe(messages.length);
+  },
+  60_000,
+);
+
+linuxOnly(
+  "#368 probe fails against a resident of an older version and names both versions",
+  async () => {
+    const roots = await provision();
+    await writeManifest(roots);
+    await listenResident(roots, hello("0.5.4"));
+    const result = await probe(roots);
+    expect(result.code).not.toBe(0);
+    // The mismatched hello is not readiness evidence and must not be printed as such.
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toContain("0.5.4");
+    expect(result.stderr).toContain(parangVersion());
+    expect(result.stderr).toMatch(/stop/i);
+    expectNoUntrustedPayload(result.stdout + result.stderr);
+  },
+  20_000,
+);
+
+test("#368 unknown revisions cannot prove equality to a known build", () => {
+  const known = { version: parangVersion(), revision: "a".repeat(40) };
+  const unknown = { ...known, revision: undefined };
+  expect(() => verifyResidentBuild(known, unknown)).toThrow();
+  expect(() => verifyResidentBuild(unknown, known)).toThrow();
+  expect(() => verifyResidentBuild(unknown, unknown)).not.toThrow();
+  expect(() => verifyResidentBuild({ ...known, revision: `${"a".repeat(39)}b` }, known)).toThrow();
+});
+
+for (const [field, overrides] of [
+  ["SDK", { sdkVersion: "0.22.2" }],
+  ["policy", { policyDigest: "0".repeat(64) }],
+  [
+    "capabilities",
+    { capabilities: hello(parangVersion()).capabilities.filter((c) => c !== COMPUTE_REQUIRED_CAPABILITIES[0]) },
+  ],
+  ["environment", { environmentId: "untrusted-environment-marker" }],
+] as const)
+  linuxOnly(`#368 a same-version resident with incompatible ${field} is not ready`, async () => {
+    const roots = await provision();
+    await writeManifest(roots);
+    await listenResident(roots, { ...hello(parangVersion()), ...overrides });
+    const result = await probe(roots);
+    expect(result.code).toBe(1);
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toContain(field);
+    expect(result.stderr).toMatch(/stop/i);
+    if (field === "SDK") {
+      expect(result.stderr).toContain("0.22.2");
+      expect(result.stderr).toContain(COMPUTE_SDK_VERSION);
+    }
+    expectNoUntrustedPayload(result.stderr);
+  });
+
+linuxOnly("#368 a same-version resident of another revision is not ready", async () => {
+  const roots = await provision();
+  await writeManifest(roots);
+  const runtimeRevision = "f".repeat(40);
+  await listenResident(roots, hello(parangVersion(), runtimeRevision));
+  const result = await probe(roots);
+  expect(result.code).toBe(1);
+  expect(result.stdout).toBe("");
+  expect(result.stderr).toContain(runtimeRevision);
+  expectNoUntrustedPayload(result.stderr);
+});
+
+linuxOnly(
+  "#368 probe against a resident of the same version prints its hello unchanged and succeeds",
+  async () => {
+    const roots = await provision();
+    await writeManifest(roots);
+    const greeting = hello(parangVersion());
+    await listenResident(roots, greeting);
+    const result = await probe(roots);
+    expect(result.stderr).toBe("");
+    expect(result.code).toBe(0);
+    expect(result.stdout.endsWith("\n")).toBe(true);
+    expect(result.stdout.trimEnd().split("\n")).toHaveLength(1);
+    expect(JSON.parse(result.stdout)).toEqual(greeting);
+    expect(result.stdout).not.toContain(GH_MARKER);
+  },
+  20_000,
+);

@@ -2,7 +2,7 @@ import type { ControlReviewJob, ControlReviewReader } from "../control/protocol.
 import { publicCheckoutPolicyBlockedJobSql, publicCheckoutPolicyBlockedRunSql } from "./checkout-policy-projection.js";
 import type { ParangDatabase } from "./database.js";
 import type { JobState } from "./repository-types.js";
-import { readQueuedJobWaitReasons } from "./repository-work.js";
+import { readDashboardReviewExecutionPage, readQueuedJobWaitReasons } from "./repository-work.js";
 
 interface ControlReviewRow {
   readonly id: string;
@@ -31,6 +31,8 @@ interface ControlReviewRow {
   readonly attempt_number: number | null;
   readonly attempt_state: Exclude<JobState, "QUEUED"> | null;
   readonly attempt_verdict: string | null;
+  readonly attempt_environment_id: string | null;
+  readonly attempt_environment_label: string | null;
   readonly publication_id: string | null;
   readonly publication_native_state: string | null;
   readonly publication_target: string | null;
@@ -77,6 +79,7 @@ const reviewProjection = `SELECT jobs.id, jobs.repository_id, jobs.pull_request_
       AND actions.state IN ('POST_FENCED','AMBIGUOUS','RECONCILING','CONFIRMED','ABSENT'))
     AS publication_fenced,
   latest_run.attempt AS attempt_number, latest_run.state AS attempt_state, latest_run.verdict AS attempt_verdict,
+  latest_run.environment_id AS attempt_environment_id, attempt_environment.label AS attempt_environment_label,
   publication.id AS publication_id, publication.state AS publication_native_state,
   publication.publication_target, intent.verdict AS publication_verdict
   FROM review_jobs AS jobs
@@ -85,6 +88,7 @@ const reviewProjection = `SELECT jobs.id, jobs.repository_id, jobs.pull_request_
     SELECT runs.id FROM review_runs AS runs
     WHERE runs.job_id = jobs.id AND runs.evidence_epoch = jobs.evidence_epoch
     ORDER BY runs.attempt DESC, runs.id DESC LIMIT 1)
+  LEFT JOIN compute_environments AS attempt_environment ON attempt_environment.id = latest_run.environment_id
   LEFT JOIN action_reservations AS publication ON publication.id = (
     SELECT id FROM action_reservations WHERE owner_job_id = jobs.id
       AND owner_job_epoch IS jobs.evidence_epoch ORDER BY updated_at DESC, id DESC LIMIT 1)
@@ -199,6 +203,8 @@ function mapRow(row: ControlReviewRow): ControlReviewJob {
             number: row.attempt_number,
             state: row.attempt_blocked === 1 ? "BLOCKED" : row.attempt_state,
             verdict: row.attempt_blocked === 1 ? null : row.attempt_verdict,
+            ...(row.attempt_environment_id === null ? {} : { environmentId: row.attempt_environment_id }),
+            ...(row.attempt_environment_label === null ? {} : { environmentLabel: row.attempt_environment_label }),
           },
         }),
     ...(row.publication_id === null || row.publication_native_state === null || row.publication_verdict === null
@@ -312,6 +318,9 @@ export function createControlReviewReader(database: ParangDatabase): ControlRevi
           LIMIT ? OFFSET ?`)
         .all(...parameters);
       return mapRows(database, rows);
+    },
+    attempts(filter) {
+      return readDashboardReviewExecutionPage(database, filter);
     },
     get(jobId) {
       const row = database.sqlite

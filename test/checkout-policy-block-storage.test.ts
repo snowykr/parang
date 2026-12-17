@@ -464,7 +464,13 @@ test("a real manual block with NULL request epoch remains receipt-backed BLOCKED
       expect.objectContaining({
         id: job.id,
         state: "BLOCKED",
-        latestAttempt: { number: 1, state: "BLOCKED", verdict: null },
+        latestAttempt: {
+          number: 1,
+          state: "BLOCKED",
+          verdict: null,
+          environmentId: "local",
+          environmentLabel: "Local",
+        },
       }),
     ]);
     expect(reader.list({ state: "CANCELLED" })).toEqual([]);
@@ -972,7 +978,13 @@ test("control list and show project only receipt-backed blocks, excluding them f
         completionCode: "checkout_policy_blocked",
         cancellable: false,
         cancellation: null,
-        latestAttempt: { number: 1, state: "BLOCKED", verdict: null },
+        latestAttempt: {
+          number: 1,
+          state: "BLOCKED",
+          verdict: null,
+          environmentId: "local",
+          environmentLabel: "Local",
+        },
       }),
     ]);
     expect(reader.list({ state: "CANCELLED" })).toEqual([]);

@@ -18,6 +18,7 @@ import {
   type CoherentPullRequestObservationFailure,
   createDescriptionObservationV1,
 } from "../src/github-user/pr-intent.js";
+import { ControlPlaneMetrics, PrometheusMetrics } from "../src/observability/metrics.js";
 import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { createProductionControlRuntime } from "../src/runtime/production.js";
 import { ParangDatabase } from "../src/storage/database.js";
@@ -76,7 +77,7 @@ afterEach(() => {
  * An open, requested pull request with a real merge conflict whose required CI
  * never starts: every authenticated read returns CONFLICTING and pending checks.
  */
-async function conflictingRequestFixture(databasePath = ":memory:") {
+async function conflictingRequestFixture(databasePath = ":memory:", metrics?: ControlPlaneMetrics) {
   const database = new ParangDatabase(databasePath);
   databases.push(database);
   const repositories = new Repositories(database);
@@ -133,6 +134,7 @@ async function conflictingRequestFixture(databasePath = ":memory:") {
   const runtime = await createProductionControlRuntime({
     config: { providers: { github: {} } },
     repositories,
+    ...(metrics && { metrics }),
     environment: { PARANG_GITHUB_USER_TOKEN: "token" },
     seams: { gateway },
   });
@@ -385,6 +387,26 @@ test("a real dashboard fence link I/O failure remains unavailable", async () => 
     database.close();
     await rm(directory, { recursive: true, force: true });
   }
+});
+
+test("#366 a blocked capture without a GET counts contention but not skipped read persistence", async () => {
+  const registry = new PrometheusMetrics();
+  const f = await conflictingRequestFixture(":memory:", new ControlPlaneMetrics(registry));
+  const authority = f.repositories.captureWaitingMergeabilityAuthority(repository.id, 7, headSha);
+  if (!authority) throw new Error("missing waiting authority");
+  let gets = 0;
+  f.duringGet(() => {
+    gets++;
+  });
+  f.repositories.captureDashboardHeadRead = () => {
+    throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
+  };
+  await f.runtime.refreshWaitingMergeability!(repository, authority);
+  expect(gets).toBe(0);
+  expect(registry.render()).toContain(
+    'parang_dashboard_head_contention_total{caller="waiting_mergeability",phase="capture"} 1',
+  );
+  expect(registry.render()).not.toContain("parang_dashboard_head_skipped_total");
 });
 
 test("an unavailable dashboard fence still records explicit MERGEABLE evidence for conflict notices", async () => {

@@ -1,0 +1,154 @@
+{
+  "schema": 1,
+  "repository": "snowykr/parang",
+  "version": "0.5.7",
+  "date": "2026-12-17",
+  "previous": {
+    "tag": "v0.5.6",
+    "commit": "3f0120df2ff1bf078679d1a278eede1d2584089c",
+    "source": "144c01a3f3f1ad4b83697684967a917c6aa72cd1"
+  },
+  "mainBase": "3f0120df2ff1bf078679d1a278eede1d2584089c",
+  "source": "a4b9fc2cc399a4f267913ca72559f75c7e2afa2c",
+  "pullRequests": [
+    {
+      "number": 395,
+      "title": "Verify SSH resident builds, distinguish rejected results and update GJC SDK to 0.23.0",
+      "commit": "6c065366356c38e580f6061eff98570049c2793d"
+    },
+    {
+      "number": 400,
+      "title": "Preserve worker health and expose exact review and checkout controls",
+      "commit": "ad5efa675f8ef7a6702b3a94b25775d0fe19cb33"
+    },
+    {
+      "number": 401,
+      "title": "Show review phases and immediate keyboard-accessible board feedback",
+      "commit": "7c7760a20f5cf8758942b3e6b545fe57b13ff592"
+    },
+    {
+      "number": 404,
+      "title": "Measure dashboard write contention and benchmark source preparation offline",
+      "commit": "a4b9fc2cc399a4f267913ca72559f75c7e2afa2c"
+    }
+  ],
+  "reviewedCommits": [],
+  "issues": {
+    "resolved": [
+      {
+        "number": 269,
+        "title": "Upgrade the bundled GJC SDK from 0.22.2 to 0.23.0",
+        "kind": "change",
+        "pullRequests": [
+          395
+        ]
+      },
+      {
+        "number": 310,
+        "title": "Worker settings: changing Local lanes briefly reports Offline and drops eligible capacity to zero",
+        "kind": "fix",
+        "pullRequests": [
+          400
+        ]
+      },
+      {
+        "number": 326,
+        "title": "CLI env update: clear saved SSH and WSL overrides without recreating a worker",
+        "kind": "change",
+        "pullRequests": [
+          400
+        ]
+      },
+      {
+        "number": 329,
+        "title": "CLI review: expose attempt history and exact Overview card dismissals",
+        "kind": "change",
+        "pullRequests": [
+          400
+        ]
+      },
+      {
+        "number": 365,
+        "title": "Remote checkouts of successful reviews stay HELD instead of being released automatically",
+        "kind": "fix",
+        "pullRequests": [
+          400
+        ]
+      },
+      {
+        "number": 366,
+        "title": "Controller: 'dashboard current-head persistence contended' warnings about 76 an hour",
+        "kind": "change",
+        "pullRequests": [
+          404
+        ]
+      },
+      {
+        "number": 367,
+        "title": "review-agent diagnostics: a missing GJC agent directory is reported as unsafe roots or socket",
+        "kind": "fix",
+        "pullRequests": [
+          395
+        ]
+      },
+      {
+        "number": 368,
+        "title": "review-agent probe succeeds against a running resident of another version",
+        "kind": "fix",
+        "pullRequests": [
+          395
+        ]
+      },
+      {
+        "number": 376,
+        "title": "Dashboard Overview: show Preparing, In progress and Finalizing within the In progress lane",
+        "kind": "change",
+        "pullRequests": [
+          401
+        ]
+      },
+      {
+        "number": 377,
+        "title": "Dashboard: use sentence case for Conflicting and all other all-caps status badges",
+        "kind": "fix",
+        "pullRequests": [
+          401
+        ]
+      },
+      {
+        "number": 378,
+        "title": "Dashboard Overview: jump from a summary metric to its lane only when the board wraps",
+        "kind": "change",
+        "pullRequests": [
+          401
+        ]
+      },
+      {
+        "number": 379,
+        "title": "Dashboard Overview: give Retry and Stop immediate in-card feedback and hide confirmed cards instantly",
+        "kind": "change",
+        "pullRequests": [
+          401
+        ]
+      },
+      {
+        "number": 380,
+        "title": "SSH diagnostics: a rejected review result is reported as a process failure even when GJC completed",
+        "kind": "fix",
+        "pullRequests": [
+          395
+        ]
+      },
+      {
+        "number": 382,
+        "title": "perf(review): measure source preparation I/O and replay multi-repository workloads before changing checkout strategy",
+        "kind": "change",
+        "pullRequests": [
+          404
+        ]
+      }
+    ],
+    "related": []
+  },
+  "compatibility": "Database schema 120 advances to 121 for the Local review session checkpoint. Back up the database before upgrading. Set every environment to zero lanes, drain, stop SSH residents and preserve their runtimes and workspace roots. Upgrade the controller, worker and SSH residents together with GJC SDK 0.23.0. Remove `google-gemini-cli` from configured model APIs on the controller and every worker before upgrading. Upgrade SSH residents manually; `parang update` does not switch them. A mismatched runtime or SDK cannot accept new work. Refresh previously open dashboards. Never reuse schema 121 or upgraded roots with 0.5.6. User units require the matching update rollback snapshot, which replaces later jobs and settings; restore SSH runtimes and roots manually. System units have no supported rollback after migration."
+}

@@ -137,6 +137,10 @@ textarea.field{min-height:88px;padding:9px 10px;resize:vertical}
 /* Overview */
 .metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:var(--space-3);margin:0 0 var(--space-5)}
 .metric{background:var(--surface);border:1px solid var(--line);border-radius:var(--radius-card);padding:var(--space-4)}
+/* Only a wrapped board turns a tile into a lane jump; it keeps the static tile look. */
+button.metric{display:block;width:100%;margin:0;text-align:left;font:inherit;color:inherit;-webkit-appearance:none;appearance:none}
+button.metric:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+div.metric[tabindex="-1"]:focus{outline:none}
 .metric-label{color:var(--muted);font-size:12px}
 .metric-value{font-size:28px;line-height:1.1;font-weight:650;letter-spacing:-.03em;margin-top:6px;font-variant-numeric:tabular-nums}
 .metric-note{color:var(--faint);font-size:12px;margin-top:4px}
@@ -154,10 +158,18 @@ textarea.field{min-height:88px;padding:9px 10px;resize:vertical}
 .board{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:var(--space-3);align-items:start}
 .lane{min-height:150px;background:color-mix(in srgb,var(--surface) 60%,var(--canvas));border:1px solid var(--line);border-radius:var(--radius-card);padding:10px;min-width:0}
 .lane-head{display:flex;justify-content:space-between;align-items:center;gap:8px;color:var(--muted);font-size:12px;font-weight:560;letter-spacing:.02em;padding:2px 2px 8px}
+.lane-head h3{outline:none}
+.lane-head h3:focus-visible{outline:2px solid var(--focus);outline-offset:2px;border-radius:4px}
 .lane-count{color:var(--faint);font-variant-numeric:tabular-nums}
 .lane-count .match{color:var(--text)}
-.card{background:var(--surface);border:1px solid var(--line);border-radius:var(--radius-card);padding:12px;margin-top:8px;min-width:0;overflow-wrap:anywhere}
+.card{position:relative;background:var(--surface);border:1px solid var(--line);border-radius:var(--radius-card);padding:12px;margin-top:8px;min-width:0;overflow-wrap:anywhere}
 .card:hover{border-color:var(--control)}
+/* #379 pending Retry/Stop: an inset layer inside the card; canvas darkens dark themes and tints light ones. */
+.card-pending{position:absolute;inset:0;pointer-events:none;z-index:2;display:grid;place-items:center;padding:8px;border-radius:inherit;background:color-mix(in srgb,var(--canvas) 62%,transparent)}
+.card-pending-status{display:inline-flex;align-items:center;gap:8px;max-width:100%;padding:8px 14px;border:1px solid var(--line);border-radius:999px;background:var(--overlay);color:var(--text);box-shadow:0 4px 16px #0000002e}
+.card-pending-spinner{flex:none;width:20px;height:20px;border:2.5px solid color-mix(in srgb,var(--text) 28%,transparent);border-top-color:var(--text);border-radius:50%;animation:card-pending-spin .8s linear infinite}
+.card-pending-label{font-size:16px;font-weight:600;line-height:1.25;color:var(--text);white-space:nowrap}
+@keyframes card-pending-spin{to{transform:rotate(360deg)}}
 /* Status follows the title in the first column; actions only size the header as a whole. */
 .overview-card-head{display:grid;grid-template-columns:minmax(0,1fr);grid-auto-flow:column;align-items:start;column-gap:8px}
 .overview-card-head .card-top-actions{margin-left:0}
@@ -171,7 +183,7 @@ textarea.field{min-height:88px;padding:9px 10px;resize:vertical}
 .card-state{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:9px}
 .card-identity:has(> .author) + .card-state{margin-top:4px}
 .card-state .badge{white-space:normal}
-.card-environment{min-width:0;max-width:100%;color:var(--muted);font-size:12px;overflow-wrap:anywhere}
+.card-environment,.card-publication{min-width:0;max-width:100%;color:var(--muted);font-size:12px;overflow-wrap:anywhere}
 .card-reason{color:var(--muted);font-size:12px;line-height:1.45;margin-top:6px;overflow-wrap:anywhere}
 .card-meta{color:var(--faint);font-size:12px;margin-top:6px;display:flex;gap:8px;flex-wrap:wrap;font-variant-numeric:tabular-nums}
 .reason-box{border:1px solid var(--line);background:var(--raised);border-radius:6px;padding:7px 8px;margin-top:8px;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;line-height:1.45;color:var(--muted);overflow-wrap:anywhere;white-space:pre-wrap}
@@ -401,8 +413,11 @@ input,select,textarea,.field{font-size:16px}
 .btn,.icon-btn,.icon-button{border:1px solid ButtonText}
 .filter-trigger[data-active=true]{border:2px solid Highlight;color:Highlight}
 .worker-hint{border:1px solid CanvasText}
+.card-pending-status{border:1px solid CanvasText;background:Canvas;color:CanvasText}
+.card-pending-spinner{border-color:GrayText;border-top-color:CanvasText}
 }
 @media (prefers-reduced-motion:reduce){
 *,*::before,*::after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important;scroll-behavior:auto!important}
+.card-pending-spinner{animation:none}
 }
 `;

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { constants } from "node:fs";
-import { lstat, mkdtemp, open, rename, rm, statfs, writeFile } from "node:fs/promises";
+import { constants, type Stats } from "node:fs";
+import { type FileHandle, lstat, mkdtemp, open, rename, rm, statfs, writeFile } from "node:fs/promises";
 import { connect, type Socket } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -12,6 +12,8 @@ import {
 } from "../runtime/compute-agent-channel.js";
 import {
   type ComputeAgentRootOptions,
+  ComputeRootError,
+  type ComputeRootStage,
   computeAgentRootArguments,
   prepareComputeAgentRoots,
   validateProvisionedComputeAgentDirectory,
@@ -19,10 +21,100 @@ import {
 import { gjcReviewPolicyDigest } from "../runtime/gjc-review-session.js";
 import { ResidentReviewAgent } from "../runtime/resident-review-agent.js";
 import { ReviewAgentFrameDecoder, type ReviewAgentMessage } from "../runtime/review-agent-protocol.js";
-import { parangVersion } from "../version.js";
+import { parangRevision, parangVersion } from "../version.js";
+
+/** The resident socket exists but is not a private socket of this account, or refused connection unusually. */
+class ResidentSocketError extends Error {
+  constructor(
+    readonly path: string,
+    message: string,
+    cause?: unknown,
+  ) {
+    super(message, { cause });
+    this.name = "ResidentSocketError";
+  }
+}
+
+/** The running resident's roots manifest is absent, unsafe or names other roots. Never carries its content. */
+class ResidentRootsError extends Error {
+  constructor(
+    readonly reason: "mismatch" | "unsafe" | "unavailable",
+    readonly path: string,
+    message: string,
+    cause?: unknown,
+  ) {
+    super(message, { cause });
+    this.name = "ResidentRootsError";
+  }
+}
+
+interface ReviewAgentBuild {
+  readonly version: string;
+  readonly revision: string | undefined;
+}
+
+/** The resident answering probe is not provably this executor's build. */
+class ResidentBuildError extends Error {
+  constructor(
+    readonly reason: "mismatch" | "unverifiable",
+    readonly resident: ReviewAgentBuild,
+    readonly local: ReviewAgentBuild,
+  ) {
+    super(reason === "mismatch" ? "Resident build differs" : "Resident build cannot be verified");
+    this.name = "ResidentBuildError";
+  }
+}
+
+/**
+ * Version first, then the full revision. Both builds without a revision are compared by version
+ * alone; a revision known on only one side cannot prove the same build.
+ */
+export function verifyResidentBuild(resident: ReviewAgentBuild, local: ReviewAgentBuild): void {
+  if (resident.version !== local.version) throw new ResidentBuildError("mismatch", resident, local);
+  if (resident.revision === undefined && local.revision === undefined) return;
+  if (resident.revision === undefined || local.revision === undefined)
+    throw new ResidentBuildError("unverifiable", resident, local);
+  if (resident.revision !== local.revision) throw new ResidentBuildError("mismatch", resident, local);
+}
+
+class IncompatibleResidentError extends Error {
+  constructor(
+    readonly field: "SDK" | "environment" | "policy" | "capabilities",
+    readonly sdkVersion?: string,
+  ) {
+    super(`Incompatible resident ${field}`);
+  }
+}
+
+const ROOT_STAGE_DIAGNOSTICS: Record<ComputeRootStage, string> = {
+  "agent-directory": "Provision the executor environment identity and host-local GJC provider directory.",
+  "runtime-root":
+    "Executor runtime root is unsafe or unavailable; repair it as a private mode 0700 directory owned by this account on Linux-backed durable storage.",
+  "workspace-root":
+    "Executor workspace root is unsafe or unavailable; repair it as a private mode 0700 directory owned by this account on Linux-backed durable storage.",
+  "cache-root":
+    "Executor source cache root is unsafe or unavailable; repair it as a private mode 0700 directory owned by this account on Linux-backed durable storage.",
+  "private-state":
+    "Executor private state directory is unsafe or unavailable; repair it as a private mode 0700 directory owned by this account.",
+};
 
 export function reviewAgentFailureDiagnostic(error: unknown): string {
+  if (error instanceof ComputeRootError) return ROOT_STAGE_DIAGNOSTICS[error.stage];
+  if (error instanceof ResidentSocketError)
+    return "Executor resident socket is unsafe or unavailable; it must be a mode 0600 socket owned by this account.";
+  if (error instanceof ResidentRootsError)
+    return error.reason === "mismatch"
+      ? "Resident roots differ from the configured roots; stop the existing resident before changing roots."
+      : "Resident roots record is unsafe or unavailable; stop the existing resident so the next attach records the configured roots.";
+  if (error instanceof IncompatibleResidentError)
+    return `Resident ${error.field} does not match this executor; check the configuration and stop the old resident after draining its work.`;
+  if (error instanceof ResidentBuildError)
+    return error.reason === "mismatch"
+      ? "Resident review agent build differs from this executor; stop the existing resident so the next attach starts this build."
+      : "Resident review agent build cannot be verified against this executor; stop the existing resident so the next attach starts this build.";
   const message = error instanceof Error ? error.message : "";
+  if (/PARANG_REVIEW_ENVIRONMENT_ID|PARANG_GJC_AGENT_DIR/.test(message))
+    return "Provision the executor environment identity and host-local GJC provider directory.";
   if (/GitHub login/.test(message))
     return "Executor GitHub login did not work; check that gh is installed, signed in as this account and able to reach GitHub.";
   if (/preset|profile/i.test(message)) return "Executor GJC preset is unavailable; check its host-local configuration.";
@@ -32,12 +124,49 @@ export function reviewAgentFailureDiagnostic(error: unknown): string {
   if (/Linux|glibc|library/i.test(message)) return "Executor requires supported Linux glibc and native supervision.";
   if (/root|private|mount|directory|socket|journal/i.test(message))
     return "Executor private roots or resident socket are unsafe, unavailable, or differ from the active configuration.";
-  if (/PARANG_REVIEW_ENVIRONMENT_ID|PARANG_GJC_AGENT_DIR/.test(message))
-    return "Provision the executor environment identity and host-local GJC provider directory.";
   if (/fixed review-agent|unique named/.test(message))
     return "Use only fixed review-agent attach, probe, or capabilities commands and named root arguments.";
   if (/disk|GiB/.test(message)) return "Executor requires at least 1 GiB available on each configured filesystem.";
   return "Review agent command failed; verify executor configuration and readiness.";
+}
+
+function safeDetailField(value: string): string {
+  const escaped = value.replace(/[\p{C}\\]/gu, (character) =>
+    character === "\\" ? "\\\\" : `\\u{${character.codePointAt(0)!.toString(16)}}`,
+  );
+  return escaped.length > 512 ? `${escaped.slice(0, 512)}...` : escaped;
+}
+
+function errnoCode(error: unknown): string | undefined {
+  let current = error;
+  for (let depth = 0; depth < 8 && current instanceof Error; depth++) {
+    const code = (current as NodeJS.ErrnoException).code;
+    if (typeof code === "string" && /^E[A-Z0-9]{1,31}$/.test(code)) return code;
+    current = current.cause;
+  }
+  return undefined;
+}
+
+/**
+ * The probe-only second stderr line: the checked path, errno code or both builds. Fixed fields only,
+ * escaped and bounded; never a raw exception message, file content or environment value.
+ */
+export function reviewAgentProbeDetail(error: unknown): string | undefined {
+  const located = (fields: string[], path: string): string => {
+    const code = errnoCode(error);
+    return [...fields, `path=${safeDetailField(path)}`, ...(code === undefined ? [] : [`code=${code}`])].join(" ");
+  };
+  if (error instanceof ComputeRootError) return located([`stage=${error.stage}`], error.path);
+  if (error instanceof ResidentSocketError) return located(["stage=resident-socket"], error.path);
+  if (error instanceof ResidentRootsError) return located(["stage=resident-roots"], error.path);
+  if (error instanceof IncompatibleResidentError && error.sdkVersion !== undefined)
+    return `resident SDK=${safeDetailField(error.sdkVersion)}; executor SDK=${COMPUTE_SDK_VERSION}`;
+  if (error instanceof ResidentBuildError) {
+    const build = (name: string, value: ReviewAgentBuild): string =>
+      `${name} version=${safeDetailField(value.version)} revision=${value.revision === undefined ? "unknown" : safeDetailField(value.revision)}`;
+    return `${build("resident", error.resident)}; ${build("executor", error.local)}`;
+  }
+  return undefined;
 }
 
 export function parseReviewAgentArguments(
@@ -76,14 +205,29 @@ function rootManifest(roots: AgentRoots): string {
     agentDir: roots.agentDir,
   });
 }
+/** Every failure, including an absent manifest, is a ResidentRootsError: never "no resident". */
 export async function verifyReviewAgentRootManifest(roots: AgentRoots): Promise<void> {
-  const file = await open(join(roots.runtimeRoot, "roots.json"), constants.O_RDONLY | constants.O_NOFOLLOW);
+  const path = join(roots.runtimeRoot, "roots.json");
+  let file: FileHandle;
+  try {
+    file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  } catch (error) {
+    throw new ResidentRootsError("unavailable", path, "Resident root manifest is unavailable", error);
+  }
   try {
     const stat = await file.stat();
     if (!stat.isFile() || stat.uid !== process.getuid?.() || (stat.mode & 0o777) !== 0o600 || stat.size > 16_384)
-      throw new Error("Unsafe resident root manifest");
+      throw new ResidentRootsError("unsafe", path, "Unsafe resident root manifest");
     if ((await file.readFile("utf8")) !== rootManifest(roots))
-      throw new Error("Resident roots differ from configured roots; stop the existing resident before changing roots");
+      throw new ResidentRootsError(
+        "mismatch",
+        path,
+        "Resident roots differ from configured roots; stop the existing resident before changing roots",
+      );
+  } catch (error) {
+    throw error instanceof ResidentRootsError
+      ? error
+      : new ResidentRootsError("unavailable", path, "Resident root manifest could not be read", error);
   } finally {
     await file.close();
   }
@@ -100,15 +244,24 @@ export async function recordReviewAgentRootManifest(roots: AgentRoots): Promise<
 function connectionUnavailable(error: unknown): boolean {
   return ["ENOENT", "ECONNREFUSED"].includes((error as NodeJS.ErrnoException).code ?? "");
 }
+/** Only a raw ENOENT/ECONNREFUSED from socket lstat/connect means "no resident"; all else is typed. */
 async function attachSocket(path: string, roots: AgentRoots): Promise<Socket> {
-  const stat = await lstat(path);
+  let stat: Stats;
+  try {
+    stat = await lstat(path);
+  } catch (error) {
+    if (connectionUnavailable(error)) throw error;
+    throw new ResidentSocketError(path, "Resident socket could not be inspected", error);
+  }
   if (!stat.isSocket() || stat.uid !== process.getuid?.() || (stat.mode & 0o777) !== 0o600)
-    throw new Error("Resident socket is not private");
+    throw new ResidentSocketError(path, "Resident socket is not private");
   const socket = await new Promise<Socket>((resolve, reject) => {
     const socket = connect(path);
-    socket.once("error", reject);
+    const failed = (error: Error): void =>
+      reject(connectionUnavailable(error) ? error : new ResidentSocketError(path, "Resident socket refused", error));
+    socket.once("error", failed);
     socket.once("connect", () => {
-      socket.off("error", reject);
+      socket.off("error", failed);
       resolve(socket);
     });
   });
@@ -117,7 +270,7 @@ async function attachSocket(path: string, roots: AgentRoots): Promise<Socket> {
     return socket;
   } catch (error) {
     socket.destroy();
-    throw new Error("Resident root configuration could not be verified", { cause: error });
+    throw error;
   }
 }
 async function identity(root: string): Promise<string> {
@@ -350,6 +503,25 @@ export async function runReviewAgent(args: readonly string[]): Promise<number> {
           reject(new Error("Resident readiness handshake closed"));
         });
       });
+      // A resident of another build is not readiness evidence for this executor; it is never stopped here.
+      if (command === "probe") {
+        const revisions = hello.capabilities.filter((value) => value.startsWith("runtime-revision-v1:"));
+        const revision = revisions[0]?.slice("runtime-revision-v1:".length);
+        if (revisions.length > 1 || (revision !== undefined && !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(revision)))
+          throw new Error("Resident readiness handshake is invalid");
+        verifyResidentBuild(
+          { version: hello.runtimeVersion, revision },
+          { version: parangVersion(), revision: parangRevision() },
+        );
+        // Local installs can share the same package version and have no revision.
+        // The controller still requires a compatible SDK, policy and feature set.
+        if (hello.sdkVersion !== COMPUTE_SDK_VERSION) throw new IncompatibleResidentError("SDK", hello.sdkVersion);
+        if (hello.environmentId !== process.env.PARANG_REVIEW_ENVIRONMENT_ID)
+          throw new IncompatibleResidentError("environment");
+        if (hello.policyDigest !== gjcReviewPolicyDigest()) throw new IncompatibleResidentError("policy");
+        if (!COMPUTE_REQUIRED_CAPABILITIES.every((capability) => hello.capabilities.includes(capability)))
+          throw new IncompatibleResidentError("capabilities");
+      }
       process.stdout.write(`${JSON.stringify(hello)}\n`);
       return 0;
     }
@@ -371,6 +543,8 @@ export async function runReviewAgent(args: readonly string[]): Promise<number> {
     const settings = await prepare(roots, release.fd);
     const agentId = await identity(runtimeRoot);
     const runtimeVersion = parangVersion();
+    // Captured once: a later checkout or REVISION change must not alter what this process reports.
+    const runtimeRevision = parangRevision();
     const capabilities = [
       ...COMPUTE_REQUIRED_CAPABILITIES,
       "admission-fence-v1",
@@ -415,6 +589,7 @@ export async function runReviewAgent(args: readonly string[]): Promise<number> {
       agentId,
       agentIncarnation: randomUUID(),
       runtimeVersion,
+      ...(runtimeRevision === undefined ? {} : { runtimeRevision }),
       sdkVersion: COMPUTE_SDK_VERSION,
       policyDigest: gjcReviewPolicyDigest(),
       runtimeDigest: computeRuntimeDigest(runtimeVersion, COMPUTE_SDK_VERSION),

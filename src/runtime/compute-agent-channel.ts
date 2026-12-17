@@ -2,7 +2,7 @@ import { canonicalizeJson, sha256Hex } from "../contracts/canonical.js";
 import type { ComputeSshSession } from "./compute-ssh.js";
 import { encodeReviewAgentFrame, ReviewAgentFrameDecoder, type ReviewAgentMessage } from "./review-agent-protocol.js";
 
-export const COMPUTE_SDK_VERSION = "0.22.2";
+export const COMPUTE_SDK_VERSION = "0.23.0";
 export const COMPUTE_REQUIRED_CAPABILITIES = [
   "linux-glibc",
   "bwrap",

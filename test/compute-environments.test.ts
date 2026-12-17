@@ -25,6 +25,7 @@ import { createControlReviewReader } from "../src/storage/control-reviews.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import { COMPUTE_ENVIRONMENT_SCHEMA_VERSION, migrations, SCHEMA_VERSION } from "../src/storage/schema.js";
+import { markLocalReady } from "./fixtures/compute-environment.js";
 import { createDashboardApp } from "./fixtures/dashboard-app.js";
 
 function withStore(use: (store: ComputeEnvironmentStore, database: ParangDatabase) => void): void {
@@ -300,7 +301,7 @@ test("a maintained admission block survives scheduling edits without inventing c
     });
     expect(store.get(remote.id, new Date(start + 3001).toISOString())?.status).toBe("offline");
     remote = store.update(remote.id, remote.revision, { connection: { host: "replacement" } });
-    expect(remote.status).toBe("offline");
+    expect(remote).toMatchObject({ status: "reconciling", onlineLanes: 0, availableLanes: 0 });
     expect(
       store.renewAdmissionBlock(
         remote.id,
@@ -775,7 +776,8 @@ test("readiness requires fresh revision-fenced reconciled compatible evidence, i
       laneLimit: 3,
     });
     const updated = store.update("local", 1, { laneLimit: 5 });
-    expect(store.get("local")?.onlineLanes).toBe(0);
+    // The unchanged executor's still-fresh evidence carries; the old revision stays refused.
+    expect(store.get("local")?.onlineLanes).toBe(5);
     expect(store.recordObservation("local", observation(1))).toBeFalse();
     for (const gate of ["ready", "compatible", "reconciled"] as const) {
       expect(store.recordObservation("local", observation(updated.revision, { [gate]: false }))).toBeTrue();
@@ -812,8 +814,10 @@ test("probe requests are durable generations and stale probe completions cannot 
     expect(store.pendingProbes()).toEqual([]);
     const third = store.requestProbe("local", 1, "test");
     store.update("local", 1, { laneLimit: 4 });
-    expect(store.completeProbe("local", third, observation(1))).toBeFalse();
-    expect(store.get("local")?.onlineLanes).toBe(0);
+    expect(store.pendingProbes()).toEqual([]);
+    expect(store.completeProbe("local", third, observation(1, { status: "blocked", ready: false }))).toBeFalse();
+    // Only the carried, unexpired evidence of the completed probe remains.
+    expect(store.get("local")).toMatchObject({ status: "ready", onlineLanes: 4 });
   });
 });
 
@@ -1472,7 +1476,7 @@ for (const kind of ["local", "ssh"] as const) {
       }
       expect(store.get(environment.id)).toMatchObject({ running: 2, availableLanes: 0 });
       environment = store.update(environment.id, environment.revision, { laneLimit: 3 });
-      expect(environment.availableLanes).toBe(0); // New revision still needs coordinator reconciliation.
+      expect(environment.availableLanes).toBe(1); // Unchanged executor evidence carries; the limit applies at once.
       store.recordObservation(environment.id, observation(environment.revision, { effectiveExecutionMode: "native" }));
       expect(store.get(environment.id)).toMatchObject({
         running: 2,
@@ -1892,6 +1896,331 @@ function startPreparation(store: ComputeEnvironmentStore, claimToken: string): v
   expect(store.transitionReservation(claimToken, "DISPATCHING", "RUNNING")).toBeTrue();
 }
 
+test("#376 concurrent SSH attempts on one host each show only their own Preparing or In progress evidence", async () => {
+  const app = await createDashboardApp();
+  await withPreparationQueue(20, async ({ database, store, repositories, remote, enqueue }) => {
+    const started = enqueue("widget", 1);
+    const preparing = enqueue("gadget", 2);
+    const claims = [repositories.claimNextReviewJob(), repositories.claimNextReviewJob()];
+    const tokenOf = (jobId: string): string => {
+      const claim = claims.find((candidate) => candidate?.id === jobId);
+      if (!claim?.claimToken || claim.environmentId !== remote.id)
+        throw new Error(`Expected an SSH claim for ${jobId}`);
+      return claim.claimToken;
+    };
+    const startedToken = tokenOf(started.id);
+    const preparingToken = tokenOf(preparing.id);
+    const waiting = enqueue("widget", 3);
+    const cardOf = (jobId: string) => repositories.dashboardStatus().cards.find((card) => card.jobId === jobId);
+    const phase = (jobId: string) => (cardOf(jobId) as { readonly phase?: unknown } | undefined)?.phase;
+    const badge = (jobId: string) => {
+      const dashboard = repositories.dashboardStatus();
+      app.client.drawCards(dashboard);
+      const card = dashboard.cards.find((item) => item.jobId === jobId);
+      const rendered = app.document.querySelector(`#board a.pr-link[href="${card!.pullRequestUrl}"]`)?.closest(".card");
+      const node = rendered?.querySelector(".card-state .badge");
+      return {
+        text: node?.textContent,
+        tones: (node?.getAttribute("class") ?? "").split(/\s+/).filter((name) => name.startsWith("tone-")),
+        environment: rendered?.querySelector(".card-state .card-environment")?.textContent,
+      };
+    };
+
+    for (const jobId of [started.id, preparing.id]) {
+      expect(cardOf(jobId)).toMatchObject({ kind: "RUNNING", lane: "In progress", environmentLabel: "Linux" });
+      expect(phase(jobId)).toBe("Preparing");
+    }
+    expect(cardOf(waiting.id)).toMatchObject({ kind: "QUEUED", lane: "Queued" });
+    expect(cardOf(waiting.id)).not.toHaveProperty("phase");
+
+    const agent = { agentId: "agent-1", agentIncarnation: "worker-1" };
+    expect(
+      store.transitionReservation(startedToken, "RESERVED", "DISPATCHING", {
+        ...agent,
+        descriptorDigest: "d".repeat(64),
+      }),
+    ).toBeTrue();
+    expect(
+      store.transitionReservation(preparingToken, "RESERVED", "DISPATCHING", {
+        ...agent,
+        descriptorDigest: "e".repeat(64),
+      }),
+    ).toBeTrue();
+    expect([phase(started.id), phase(preparing.id)]).toEqual(["Preparing", "Preparing"]);
+    // Only the authenticated start of this exact attempt admits execution.
+    expect(store.transitionReservation(startedToken, "DISPATCHING", "RUNNING")).toBeTrue();
+    expect([phase(started.id), phase(preparing.id)]).toEqual(["In progress", "Preparing"]);
+    expect(badge(started.id)).toEqual({ text: "In progress", tones: ["tone-info"], environment: "Linux" });
+    expect(badge(preparing.id)).toEqual({ text: "Preparing", tones: ["tone-warn"], environment: "Linux" });
+
+    // Drain proofs release slots; neither invents a start nor erases a proven one.
+    expect(
+      store.recordReservationDrain(preparingToken, {
+        environmentId: remote.id,
+        ...agent,
+        descriptorDigest: "e".repeat(64),
+        evidence: "not_started",
+      }),
+    ).toBeTrue();
+    expect(phase(preparing.id)).toBe("Preparing");
+    expect(
+      store.recordReservationDrain(startedToken, {
+        environmentId: remote.id,
+        ...agent,
+        descriptorDigest: "d".repeat(64),
+        evidence: "authenticated_drain",
+      }),
+    ).toBeTrue();
+    expect(store.listReservations(remote.id).map((reservation) => reservation.state)).toEqual(["RELEASED", "RELEASED"]);
+    expect(phase(started.id)).toBe("In progress");
+    expect(cardOf(started.id)).toMatchObject({ kind: "RUNNING", cancellation: { kind: "execution", attempt: 1 } });
+
+    // Start evidence of a run that no longer matches the job's evidence epoch is not current.
+    database.sqlite.query("UPDATE review_runs SET evidence_epoch = 'different' WHERE id = ?").run(startedToken);
+    expect(phase(started.id)).toBeUndefined();
+  });
+});
+
+/** One Local review attempt and its rendered dashboard card, shared by #376 phase tests. */
+function localPhaseFixture(app: Awaited<ReturnType<typeof createDashboardApp>>) {
+  const repositoryId = "acme/widget";
+  const headSha = "a".repeat(40);
+  const baseSha = "b".repeat(40);
+  const reviewConfigId = "c".repeat(64);
+  const policyDigest = "d".repeat(64);
+  const enqueue = (repositories: Repositories, number: number) => {
+    repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
+      repositoryId,
+      pullRequestNumber: number,
+      headSha,
+      source: "poll",
+    });
+    const description = createDescriptionObservationV1({ title: "Migration", body: `widget #${number}` });
+    const digests = {
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+    };
+    repositories.insertOrGetReviewDescriptionSnapshot({
+      repositoryId,
+      pullRequestNumber: number,
+      headSha,
+      baseSha,
+      ...digests,
+      projection: description.projection,
+    });
+    const job = repositories.recordCiAndEnqueue(repositoryId, number, headSha, "PASSED", undefined, {
+      baseSha,
+      reviewConfigId,
+      policyDigest,
+      ...digests,
+    });
+    if (!job) throw new Error("Expected a queued review");
+    return job;
+  };
+  // The same durable evidence a Local attempt has throughout checkout and GJC analysis:
+  // dispatch fence (started_at), result producer and open command custody.
+  const runLocal = (repositories: Repositories, jobId: string): string => {
+    const claimed = repositories.claimNextReviewJob();
+    if (claimed?.id !== jobId || !claimed.claimToken || claimed.environmentId !== "local")
+      throw new Error(`Expected a Local claim for ${jobId}`);
+    expect(repositories.reserveLocalExecution(jobId, claimed.claimToken, "e".repeat(64))).toBeTrue();
+    expect(repositories.openLocalResultHandoff(jobId, claimed.claimToken)).toBeTrue();
+    repositories.beginLocalCommandCustody(jobId, claimed.claimToken);
+    return claimed.claimToken;
+  };
+  const view = (repositories: Repositories, jobId: string) => {
+    const dashboard = repositories.dashboardStatus();
+    app.client.drawCards(dashboard);
+    const card = dashboard.cards.find((item) => item.jobId === jobId);
+    const rendered = card
+      ? app.document.querySelector(`#board a.pr-link[href="${card.pullRequestUrl}"]`)?.closest(".card")
+      : undefined;
+    const node = rendered?.querySelector(".card-state .badge");
+    return {
+      kind: card?.kind,
+      lane: card?.lane,
+      phase: (card as { readonly phase?: unknown } | undefined)?.phase,
+      badge: node?.textContent,
+      tones: (node?.getAttribute("class") ?? "").split(/\s+/).filter((name) => name.startsWith("tone-")),
+      environment: rendered?.querySelector(".card-state .card-environment")?.textContent,
+    };
+  };
+  return { repositoryId, reviewConfigId, policyDigest, enqueue, runLocal, view };
+}
+
+test("#057reg #376 a Local attempt already running when v121 migrates keeps the generic In progress badge while a post-upgrade preparation with the same evidence is Preparing", async () => {
+  const app = await createDashboardApp();
+  const directory = await mkdtemp(join(tmpdir(), "parang-local-phase-v121-"));
+  const path = join(directory, "state.sqlite");
+  const { repositoryId, reviewConfigId, policyDigest, enqueue, runLocal, view } = localPhaseFixture(app);
+  try {
+    // Authentic v120 schema, built from its own migrations rather than by reversing v121 DDL.
+    const sqlite = new Database(path, { create: true, strict: true });
+    let legacy: { readonly id: string };
+    let legacyToken: string;
+    let database: ParangDatabase;
+    try {
+      sqlite.exec("PRAGMA journal_mode = WAL; BEGIN IMMEDIATE;");
+      sqlite.exec("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);");
+      for (const migration of migrations.filter((candidate) => candidate.version <= 120)) {
+        const rewritesSchema = migration.version === 72 || migration.version === 108;
+        if (rewritesSchema) sqlite.exec("PRAGMA legacy_alter_table = ON");
+        sqlite.exec(migration.sql);
+        if (rewritesSchema) sqlite.exec("PRAGMA legacy_alter_table = OFF");
+        sqlite.query("INSERT INTO schema_migrations VALUES (?, ?)").run(migration.version, "2026-01-01T00:00:00.000Z");
+      }
+      sqlite.exec("COMMIT; PRAGMA foreign_keys = ON;");
+      expect(
+        sqlite.query("SELECT name FROM sqlite_master WHERE name = 'local_execution_admissions_v1'").get(),
+      ).toBeNull();
+      database = new ParangDatabase(path, sqlite);
+    } catch (error) {
+      sqlite.close();
+      throw error;
+    }
+    try {
+      const repositories = new Repositories(database);
+      repositories.upsertRepository({
+        id: repositoryId,
+        provider: "github",
+        externalId: repositoryId,
+        owner: "acme",
+        name: "widget",
+        defaultBranch: "main",
+        enabled: true,
+        githubHost: "github.com",
+        reviewConfigId,
+        policyDigest,
+        requirePassedCi: false,
+      });
+      const store = repositories.computeEnvironments;
+      store.confirmLocal(store.get("local")!.revision, { laneLimit: 2 });
+      expect(store.admissionHold().held).toBeFalse();
+      markLocalReady(repositories);
+      legacy = enqueue(repositories, 1);
+      // A v120 worker is already analysing: it has no admission checkpoint to write.
+      legacyToken = runLocal(repositories, legacy.id);
+    } finally {
+      database.close();
+    }
+
+    await Bun.sleep(5);
+    // The daemon's own open applies v121 to the live attempt's database.
+    database = new ParangDatabase(path);
+    try {
+      expect(database.sqlite.query("SELECT max(version) AS version FROM schema_migrations").get()).toEqual({
+        version: SCHEMA_VERSION,
+      });
+      const repositories = new Repositories(database);
+      expect(database.sqlite.query("SELECT state, claim_token FROM review_jobs WHERE id = ?").get(legacy.id)).toEqual({
+        state: "RUNNING",
+        claim_token: legacyToken,
+      });
+      expect(
+        database.sqlite.query("SELECT 1 FROM local_execution_admissions_v1 WHERE claim_token = ?").get(legacyToken),
+      ).toBeNull();
+      const legacyView = view(repositories, legacy.id);
+      // Unknown pre-v121 admission is not proof of preparation: the generic blue badge stays.
+      expect(legacyView).toMatchObject({
+        kind: "RUNNING",
+        lane: "In progress",
+        badge: "In progress",
+        tones: ["tone-info"],
+        environment: "Local",
+      });
+      expect(legacyView.phase).toBeUndefined();
+
+      // Control: an attempt claimed after the upgrade with identical durable evidence
+      // has not reached its runner handoff, so it is Preparing.
+      await Bun.sleep(5);
+      const current = enqueue(repositories, 2);
+      const currentToken = runLocal(repositories, current.id);
+      expect(view(repositories, current.id)).toMatchObject({
+        kind: "RUNNING",
+        lane: "In progress",
+        phase: "Preparing",
+        badge: "Preparing",
+        tones: ["tone-warn"],
+        environment: "Local",
+      });
+      // Its own runner handoff admits only that attempt; the legacy card is unchanged.
+      expect(repositories.recordLocalExecutionAdmission(current.id, currentToken)).toBeTrue();
+      expect(view(repositories, current.id)).toMatchObject({
+        phase: "In progress",
+        badge: "In progress",
+        tones: ["tone-info"],
+      });
+      expect(view(repositories, legacy.id)).toEqual(legacyView);
+    } finally {
+      database.close();
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("#057edge #376 the display-only Local runner handoff does not wait for another SQLite writer and records normally once it releases", async () => {
+  const app = await createDashboardApp();
+  const directory = await mkdtemp(join(tmpdir(), "parang-local-phase-lock-"));
+  const path = join(directory, "state.sqlite");
+  const { repositoryId, reviewConfigId, policyDigest, enqueue, runLocal, view } = localPhaseFixture(app);
+  const database = new ParangDatabase(path);
+  // An independent connection, as the daemon and review worker share one file.
+  const writer = new Database(path);
+  const busyTimeout = () => database.sqlite.query<{ timeout: number }, []>("PRAGMA busy_timeout").get()!.timeout;
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({
+      id: repositoryId,
+      provider: "github",
+      externalId: repositoryId,
+      owner: "acme",
+      name: "widget",
+      defaultBranch: "main",
+      enabled: true,
+      githubHost: "github.com",
+      reviewConfigId,
+      policyDigest,
+      requirePassedCi: false,
+    });
+    const store = repositories.computeEnvironments;
+    store.confirmLocal(store.get("local")!.revision, { laneLimit: 2 });
+    markLocalReady(repositories);
+    const job = enqueue(repositories, 1);
+    const token = runLocal(repositories, job.id);
+    expect(view(repositories, job.id)).toMatchObject({ phase: "Preparing", badge: "Preparing" });
+    const configured = busyTimeout();
+    expect(configured).toBeGreaterThan(0);
+
+    writer.exec("BEGIN IMMEDIATE");
+    const start = performance.now();
+    // A refused display write is a miss, not a launch delay or an error for the runner.
+    expect(repositories.recordLocalExecutionAdmission(job.id, token)).toBeFalse();
+    expect(performance.now() - start).toBeLessThan(250);
+    expect(busyTimeout()).toBe(configured);
+    writer.exec("ROLLBACK");
+    expect(
+      database.sqlite.query("SELECT 1 FROM local_execution_admissions_v1 WHERE claim_token = ?").get(token),
+    ).toBeNull();
+    expect(view(repositories, job.id)).toMatchObject({ phase: "Preparing", badge: "Preparing", tones: ["tone-warn"] });
+
+    // With the writer gone the same handoff records once, keeping the connection's wait policy.
+    expect(repositories.recordLocalExecutionAdmission(job.id, token)).toBeTrue();
+    expect(busyTimeout()).toBe(configured);
+    expect(view(repositories, job.id)).toMatchObject({
+      phase: "In progress",
+      badge: "In progress",
+      tones: ["tone-info"],
+    });
+    expect(repositories.recordLocalExecutionAdmission(job.id, token)).toBeTrue();
+  } finally {
+    writer.close();
+    database.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("#359 a review waiting only on its repository's source preparations says so in Overview and CLI", async () => {
   const app = await createDashboardApp();
   await withPreparationQueue(20, async ({ database, store, repositories, remote, enqueue, show, status }) => {
@@ -2119,4 +2448,411 @@ test("#388 a queued replacement of an operator-stopped head is not attributed to
     const current = (await status("widget", 3)).currentJob;
     if (current?.id === replacement) expect(current.waitReason).not.toBe(PREPARATION_WAIT);
   });
+});
+
+type ObservationEvidence = {
+  readonly agent_incarnation: string;
+  readonly heartbeat_at: string;
+  readonly expires_at: string;
+  readonly peer_contact_at: string | null;
+};
+function observationEvidence(database: ParangDatabase, id: string): ObservationEvidence | null {
+  return database.sqlite
+    .query<ObservationEvidence, [string]>(
+      "SELECT agent_incarnation,heartbeat_at,expires_at,peer_contact_at FROM compute_environment_observations WHERE environment_id=?",
+    )
+    .get(id);
+}
+const isEligible = (store: ComputeEnvironmentStore, id: string) => store.listEligible().some((row) => row.id === id);
+
+test("#310 Local lane, priority, label and repeated saves keep fresh readiness without extending heartbeat or expiry", () => {
+  withStore((store, database) => {
+    const heartbeatAt = new Date(Date.now() - 5_000).toISOString();
+    const expiresAt = new Date(Date.now() + 25_000).toISOString();
+    expect(store.recordObservation("local", observation(1, { heartbeatAt, expiresAt }))).toBeTrue();
+    expect(store.get("local")).toMatchObject({ status: "ready", onlineLanes: 3, availableLanes: 3 });
+    const before = observationEvidence(database, "local");
+    let local = store.get("local")!;
+    const edits: ReadonlyArray<readonly [Parameters<ComputeEnvironmentStore["update"]>[2], number]> = [
+      [{ laneLimit: 2 }, 2],
+      [{ priority: 4 }, 2],
+      [{ label: "Local box" }, 2],
+      [{ laneLimit: 2 }, 2],
+      [{ laneLimit: 2, priority: 4 }, 2],
+      [{ laneLimit: 5 }, 5],
+    ];
+    for (const [patch, lanes] of edits) {
+      const revision = local.revision;
+      local = store.update("local", revision, patch);
+      expect(local.revision).toBe(revision + 1);
+      expect(local).toMatchObject({
+        status: "ready",
+        configuredLanes: lanes,
+        onlineLanes: lanes,
+        availableLanes: lanes,
+        diagnostic: null,
+        lastContact: heartbeatAt,
+      });
+      expect(store.get("local")).toMatchObject({ status: "ready", onlineLanes: lanes, availableLanes: lanes });
+      expect(isEligible(store, "local")).toBeTrue();
+      expect(observationEvidence(database, "local")).toEqual(before);
+    }
+    // Zero admits nothing; a later increase reuses the same unexpired evidence, never a fabricated heartbeat.
+    local = store.update("local", local.revision, { laneLimit: 0 });
+    expect(local).toMatchObject({ configuredLanes: 0, onlineLanes: 0, availableLanes: 0 });
+    expect(isEligible(store, "local")).toBeFalse();
+    local = store.update("local", local.revision, { laneLimit: 2 });
+    expect(local).toMatchObject({ status: "ready", onlineLanes: 2, availableLanes: 2, lastContact: heartbeatAt });
+    expect(observationEvidence(database, "local")).toEqual(before);
+    // Saves never extend freshness: the original expiry still ends readiness.
+    expect(store.get("local", new Date(Date.parse(expiresAt) - 1).toISOString())?.status).toBe("ready");
+    expect(store.get("local", new Date(Date.parse(expiresAt) + 1).toISOString())).toMatchObject({
+      status: "offline",
+      onlineLanes: 0,
+      availableLanes: 0,
+    });
+  });
+});
+
+test("#310 the Local mutation response and the next GET agree on immediately applied capacity", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const store = new ComputeEnvironmentStore(database);
+    const controls = createEnvironmentControls(store);
+    expect(store.recordObservation("local", observation(1))).toBeTrue();
+    const updated = (await executeEnvironmentOperation(controls, "env.update", {
+      id: "local",
+      expectedRevision: 1,
+      patch: { laneLimit: 2 },
+    })) as { environment: Record<string, unknown> };
+    expect(updated.environment).toMatchObject({
+      status: "ready",
+      revision: 2,
+      configuredLanes: 2,
+      onlineLanes: 2,
+      availableLanes: 2,
+      diagnostic: null,
+    });
+    expect(await executeEnvironmentOperation(controls, "env.show", { id: "local" })).toEqual(updated.environment);
+    const confirmed = (await executeEnvironmentOperation(controls, "env.confirm-local", {
+      id: "local",
+      expectedRevision: 2,
+      laneLimit: 1,
+      priority: 3,
+    })) as { environment: Record<string, unknown> };
+    expect(confirmed.environment).toMatchObject({
+      status: "ready",
+      revision: 3,
+      priority: 3,
+      onlineLanes: 1,
+      availableLanes: 1,
+    });
+    const listed = (await executeEnvironmentOperation(controls, "env.list", {})) as {
+      environments: Array<Record<string, unknown>>;
+    };
+    expect(listed.environments.find((row) => row.id === "local")).toMatchObject({
+      status: "ready",
+      onlineLanes: 1,
+      availableLanes: 1,
+    });
+  } finally {
+    database.close();
+  }
+});
+
+test("#310 stale Local writes, late observations and old-revision reservations stay refused after a scheduling edit", () => {
+  withStore((store, database) => {
+    const heartbeatAt = new Date(Date.now() - 1_000).toISOString();
+    expect(store.recordObservation("local", observation(1, { heartbeatAt }))).toBeTrue();
+    const local = store.update("local", 1, { laneLimit: 2 });
+    expect(() => store.update("local", 1, { laneLimit: 4 })).toThrow(ComputeEnvironmentRevisionConflictError);
+    expect(() => store.requestProbe("local", 1, "test")).toThrow(ComputeEnvironmentRevisionConflictError);
+    // A late report bound to the previous revision cannot replace carried evidence, even with a newer heartbeat.
+    expect(
+      store.recordObservation(
+        "local",
+        observation(1, { status: "blocked", ready: false, diagnostic: "late previous revision" }),
+      ),
+    ).toBeFalse();
+    // An older heartbeat for the current revision cannot roll the evidence back.
+    expect(
+      store.recordObservation(
+        "local",
+        observation(local.revision, {
+          heartbeatAt: new Date(Date.parse(heartbeatAt) - 10_000).toISOString(),
+          status: "blocked",
+          ready: false,
+          diagnostic: "older heartbeat",
+        }),
+      ),
+    ).toBeFalse();
+    expect(store.get("local")).toMatchObject({
+      status: "ready",
+      onlineLanes: 2,
+      availableLanes: 2,
+      diagnostic: null,
+      lastContact: heartbeatAt,
+    });
+    const claim = liveClaim(database, 1);
+    expect(store.reserve({ ...claim, environmentId: "local", configurationRevision: 1 })).toBeFalse();
+    expect(store.reserve({ ...claim, environmentId: "local", configurationRevision: local.revision })).toBeTrue();
+    expect(store.listReservations("local")).toMatchObject([
+      { claimToken: claim.claimToken, configurationRevision: local.revision, agentIncarnation: "worker-1" },
+    ]);
+  });
+});
+
+test("#310 scheduling edits never revive expired or not-ready Local evidence", () => {
+  withStore((store, database) => {
+    expect(
+      store.recordObservation(
+        "local",
+        observation(1, {
+          heartbeatAt: new Date(Date.now() - 60_000).toISOString(),
+          expiresAt: new Date(Date.now() - 1).toISOString(),
+        }),
+      ),
+    ).toBeTrue();
+    const expired = observationEvidence(database, "local");
+    let local = store.update("local", 1, { laneLimit: 2 });
+    expect(local).toMatchObject({ status: "offline", onlineLanes: 0, availableLanes: 0 });
+    expect(observationEvidence(database, "local")).toEqual(expired);
+    for (const gate of ["ready", "compatible", "reconciled"] as const) {
+      expect(store.recordObservation("local", observation(local.revision, { [gate]: false }))).toBeTrue();
+      local = store.update("local", local.revision, { priority: local.priority + 1 });
+      expect(local).toMatchObject({ onlineLanes: 0, availableLanes: 0 });
+      expect(isEligible(store, "local")).toBeFalse();
+    }
+    expect(
+      store.recordObservation(
+        "local",
+        observation(local.revision, { status: "blocked", ready: false, diagnostic: "Busy" }),
+      ),
+    ).toBeTrue();
+    local = store.update("local", local.revision, { laneLimit: 3 });
+    expect(local).toMatchObject({ status: "blocked", diagnostic: "Busy", onlineLanes: 0, availableLanes: 0 });
+  });
+});
+
+test("#310 lowering Local below occupancy keeps all work, admits nothing, and resumes only below the new limit", () => {
+  withStore((store, database) => {
+    expect(store.recordObservation("local", observation(1))).toBeTrue();
+    const claims = [1, 2, 3].map((number) => {
+      const claim = liveClaim(database, number);
+      expect(store.reserve({ ...claim, environmentId: "local", configurationRevision: 1 })).toBeTrue();
+      return claim;
+    });
+    expect(
+      store.transitionReservation(claims[0]!.claimToken, "RESERVED", "DISPATCHING", {
+        descriptorDigest: "a".repeat(64),
+      }),
+    ).toBeTrue();
+    expect(store.transitionReservation(claims[0]!.claimToken, "DISPATCHING", "RUNNING")).toBeTrue();
+    let local = store.update("local", 1, { laneLimit: 2 });
+    expect(local).toMatchObject({
+      status: "ready",
+      configuredLanes: 2,
+      onlineLanes: 2,
+      running: 1,
+      reserved: 2,
+      availableLanes: 0,
+    });
+    expect(store.get("local")).toMatchObject({ status: "ready", onlineLanes: 2, availableLanes: 0 });
+    expect(
+      store
+        .listReservations("local")
+        .map((row) => row.state)
+        .sort(),
+    ).toEqual(["RESERVED", "RESERVED", "RUNNING"]);
+    expect(isEligible(store, "local")).toBeFalse();
+    expect(store.releaseReservation(claims[1]!.claimToken, "not_dispatched")).toBeTrue();
+    expect(store.get("local")).toMatchObject({ status: "ready", onlineLanes: 2, availableLanes: 0 });
+    expect(isEligible(store, "local")).toBeFalse();
+    expect(store.releaseReservation(claims[2]!.claimToken, "not_dispatched")).toBeTrue();
+    expect(store.get("local")).toMatchObject({ status: "ready", onlineLanes: 2, availableLanes: 1 });
+    expect(isEligible(store, "local")).toBeTrue();
+    // A RUNNING claim without a reservation would trigger the unrelated legacy admission hold.
+    const extra = liveClaim(database, 4);
+    expect(store.reserve({ ...extra, environmentId: "local", configurationRevision: local.revision })).toBeTrue();
+    expect(store.get("local")).toMatchObject({ running: 1, reserved: 1, availableLanes: 0 });
+    store.setAdmissionHold("operator_pause", true);
+    local = store.update("local", local.revision, { laneLimit: 4 });
+    expect(local).toMatchObject({ status: "ready", onlineLanes: 4, availableLanes: 0 });
+    store.setAdmissionHold("operator_pause", false);
+    expect(store.get("local")).toMatchObject({ status: "ready", onlineLanes: 4, availableLanes: 2 });
+  });
+});
+
+test("#310 SSH scheduling-only edits retain an unchanged authenticated identity without extending expiry", () => {
+  withStore((store, database) => {
+    let remote = readyRemote(store, 2);
+    const before = observationEvidence(database, remote.id)!;
+    const edits: ReadonlyArray<Parameters<ComputeEnvironmentStore["update"]>[2]> = [
+      { priority: 5 },
+      { laneLimit: 3 },
+      { label: "Renamed" },
+      { priority: 5 },
+      { connection: { host: "worker" } },
+      { laneLimit: 1 },
+    ];
+    for (const patch of edits) {
+      remote = store.update(remote.id, remote.revision, patch);
+      expect(remote).toMatchObject({
+        status: "ready",
+        onlineLanes: remote.laneLimit,
+        availableLanes: remote.laneLimit,
+        diagnostic: null,
+      });
+      expect(remote.pinnedHostKey).not.toBeNull();
+      expect(isEligible(store, remote.id)).toBeTrue();
+      expect(observationEvidence(database, remote.id)).toEqual(before);
+    }
+    expect(store.recordObservation(remote.id, observation(remote.revision - 1))).toBeFalse();
+    expect(store.get(remote.id, new Date(Date.parse(before.expires_at) + 1).toISOString())).toMatchObject({
+      status: "offline",
+      onlineLanes: 0,
+      availableLanes: 0,
+    });
+  });
+});
+
+test("#310 lowering SSH below occupancy keeps drain status on the unchanged executor", () => {
+  withStore((store, database) => {
+    let remote = readyRemote(store, 2);
+    const claims = [1, 2].map((number) => {
+      const claim = liveClaim(database, number);
+      expect(store.reserve({ ...claim, environmentId: remote.id, configurationRevision: remote.revision })).toBeTrue();
+      return claim;
+    });
+    remote = store.update(remote.id, remote.revision, { laneLimit: 1 });
+    expect(remote).toMatchObject({ status: "ready", onlineLanes: 1, reserved: 2, availableLanes: 0 });
+    expect(store.listReservations(remote.id).map((row) => row.state)).toEqual(["RESERVED", "RESERVED"]);
+    expect(store.releaseReservation(claims[0]!.claimToken, "not_dispatched")).toBeTrue();
+    expect(store.get(remote.id)).toMatchObject({ status: "ready", availableLanes: 0 });
+    expect(store.releaseReservation(claims[1]!.claimToken, "not_dispatched")).toBeTrue();
+    expect(store.get(remote.id)).toMatchObject({ status: "ready", onlineLanes: 1, availableLanes: 1 });
+  });
+});
+
+test("#310 SSH endpoint and host-key changes report bounded reconciling with zero eligible slots until verified", () => {
+  withStore((store) => {
+    let remote = readyRemote(store, 2);
+    const previous = remote.revision;
+    remote = store.update(remote.id, remote.revision, { connection: { host: "replacement" } });
+    expect(remote).toMatchObject({ status: "reconciling", pinnedHostKey: null, onlineLanes: 0, availableLanes: 0 });
+    expect(remote.diagnostic ?? "").not.toMatch(/heartbeat/i);
+    expect(isEligible(store, remote.id)).toBeFalse();
+    expect(store.recordObservation(remote.id, observation(previous))).toBeFalse();
+    expect(store.get(remote.id)).toMatchObject({ status: "reconciling", availableLanes: 0 });
+    expect(store.get(remote.id, new Date(Date.now() + 3_600_000).toISOString())).toMatchObject({
+      status: "offline",
+      onlineLanes: 0,
+      availableLanes: 0,
+    });
+    const key = hostKey();
+    expect(store.recordHostKeyCandidate(remote.id, remote.revision, key)).toBeTrue();
+    remote = store.approveHostKey(remote.id, remote.revision, key.fingerprint);
+    expect(remote).toMatchObject({ status: "reconciling", onlineLanes: 0, availableLanes: 0 });
+    expect(isEligible(store, remote.id)).toBeFalse();
+    expect(store.recordObservation(remote.id, observation(remote.revision))).toBeTrue();
+    expect(store.get(remote.id)).toMatchObject({ status: "ready", onlineLanes: 2, availableLanes: 2 });
+  });
+});
+
+test("#310 disabled idle SSH shows no spurious heartbeat failure and re-enabling without authority needs verification", () => {
+  withStore((store, database) => {
+    let remote = readyRemote(store, 2);
+    remote = store.update(remote.id, remote.revision, { enabled: false });
+    expect(remote).toMatchObject({ enabled: false, onlineLanes: 0, availableLanes: 0 });
+    expect(isEligible(store, remote.id)).toBeFalse();
+    for (const at of [undefined, new Date(Date.now() + 3_600_000).toISOString()]) {
+      const idle = store.get(remote.id, at)!;
+      expect(idle).toMatchObject({ enabled: false, onlineLanes: 0, availableLanes: 0 });
+      expect(idle.diagnostic ?? "").not.toMatch(/heartbeat/i);
+    }
+    // The unmonitored disabled worker's evidence expires before it is re-enabled.
+    database.sqlite
+      .query("UPDATE compute_environment_observations SET heartbeat_at=?,expires_at=? WHERE environment_id=?")
+      .run(new Date(Date.now() - 120_000).toISOString(), new Date(Date.now() - 60_000).toISOString(), remote.id);
+    remote = store.update(remote.id, remote.revision, { enabled: true });
+    expect(remote).toMatchObject({ enabled: true, status: "reconciling", onlineLanes: 0, availableLanes: 0 });
+    expect(isEligible(store, remote.id)).toBeFalse();
+    expect(store.recordObservation(remote.id, observation(remote.revision))).toBeTrue();
+    expect(store.get(remote.id)).toMatchObject({ status: "ready", onlineLanes: 2, availableLanes: 2 });
+  });
+});
+
+test("#057reg #326 a merged connection can never save native mode with a WSL distribution", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const store = new ComputeEnvironmentStore(database);
+    const controls = createEnvironmentControls(store);
+    const saved = () => database.sqlite.query("SELECT * FROM compute_environments ORDER BY id").all();
+    let wsl = store.add({
+      label: "Windows",
+      connection: { host: "windows-worker", executionMode: "wsl", wslDistribution: "Ubuntu" },
+    });
+    const native = store.add({ label: "Linux", connection: { host: "linux-worker", executionMode: "native" } });
+    const before = saved();
+    const usage = { code: "USAGE" };
+    // CLI `env update <id> <rev> --mode native` and a dashboard mode-only change send this patch;
+    // the omitted distribution would survive the merge, and neither SSH landing can run it.
+    await expect(
+      executeEnvironmentOperation(controls, "env.update", {
+        id: wsl.id,
+        expectedRevision: wsl.revision,
+        patch: { connection: { executionMode: "native" } },
+      }),
+    ).rejects.toMatchObject(usage);
+    // Adding a distribution to a native worker is the same final combination.
+    await expect(
+      executeEnvironmentOperation(controls, "env.update", {
+        id: native.id,
+        expectedRevision: native.revision,
+        patch: { connection: { wslDistribution: "Debian" } },
+      }),
+    ).rejects.toMatchObject(usage);
+    // The shared store boundary rejects the final combination for every caller.
+    expect(() =>
+      store.update(wsl.id, wsl.revision, {
+        connection: { host: "windows-worker", executionMode: "native", wslDistribution: "Ubuntu" },
+      }),
+    ).toThrow(ComputeEnvironmentValidationError);
+    expect(() =>
+      store.add({ label: "Bad", connection: { host: "bad", executionMode: "native", wslDistribution: "Ubuntu" } }),
+    ).toThrow(ComputeEnvironmentValidationError);
+    await expect(
+      executeEnvironmentOperation(controls, "env.add", {
+        label: "Bad",
+        connection: { host: "bad", executionMode: "native", wslDistribution: "Ubuntu" },
+      }),
+    ).rejects.toMatchObject(usage);
+    expect(saved()).toEqual(before);
+
+    // Auto keeps the distribution: it is honored on a Windows landing.
+    const auto = (await executeEnvironmentOperation(controls, "env.update", {
+      id: wsl.id,
+      expectedRevision: wsl.revision,
+      patch: { connection: { executionMode: "auto" } },
+    })) as { environment: { revision: number; connection: unknown } };
+    expect(auto.environment.connection).toEqual({
+      host: "windows-worker",
+      executionMode: "auto",
+      wslDistribution: "Ubuntu",
+    });
+    wsl = store.get(wsl.id)!;
+    // `--mode native --clear-distro` is the valid single revision-bound switch.
+    const cleared = (await executeEnvironmentOperation(controls, "env.update", {
+      id: wsl.id,
+      expectedRevision: wsl.revision,
+      patch: { connection: { executionMode: "native", wslDistribution: null } },
+    })) as { environment: { revision: number; connection: unknown } };
+    expect(cleared.environment).toMatchObject({
+      revision: wsl.revision + 1,
+      connection: { host: "windows-worker", executionMode: "native" },
+    });
+    expect(store.get(wsl.id)!.connection).not.toHaveProperty("wslDistribution");
+  } finally {
+    database.close();
+  }
 });

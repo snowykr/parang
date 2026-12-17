@@ -3,8 +3,10 @@ import { createHash } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createControlClient } from "../src/cli/control-client.js";
 import { portFromEnvironment, requiredEnvironment } from "../src/cli/daemon/process.js";
-import { reconcileRepositoryPolicies, runDaemon } from "../src/cli/daemon/run.js";
+import { createDashboardControls, reconcileRepositoryPolicies, runDaemon } from "../src/cli/daemon/run.js";
+import { createLocalControlService } from "../src/cli/local-control.js";
 import { type CliDependencies, type CliIo, runCli } from "../src/cli/main.js";
 import { policyReviewConfigId } from "../src/cli/policy-identity.js";
 import {
@@ -17,6 +19,7 @@ import {
 } from "../src/cli/repository-api.js";
 import { ConfigError, loadConfigText, parseConfig } from "../src/config/load.js";
 import type { ParangConfig, RepositoryConfig } from "../src/config/types.js";
+import { createEnvironmentControls } from "../src/control/environments.js";
 import {
   ControlError,
   type ControlOperation,
@@ -28,10 +31,14 @@ import type { GhGateway, PullRequestCheck } from "../src/github-user/gh-gateway.
 import { getPullRequestRestChecks } from "../src/github-user/gh-gateway-pr.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import type { CommandRunner } from "../src/github-user/types.js";
-import type { DashboardControl } from "../src/http/dashboard.js";
+import { createControlHandler } from "../src/http/control.js";
+import { createDashboardHandler, type DashboardControl } from "../src/http/dashboard.js";
+import { parseComputeEnvironmentMutation } from "../src/http/dashboard-environments.js";
 import { StructuredLogger } from "../src/observability/logger.js";
 import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { ciAuthorizationFingerprint } from "../src/runtime/production-command.js";
+import { ComputeEnvironmentStore } from "../src/storage/compute-environments.js";
+import { createControlReviewReader } from "../src/storage/control-reviews.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import {
@@ -44,6 +51,7 @@ import {
 } from "../src/storage/repository-types.js";
 import { markLocalReady, setLocalLaneLimit } from "./fixtures/compute-environment.js";
 import { recordCurrentCiSnapshot, seedRepositories } from "./fixtures/repositories.js";
+import { testTls } from "./fixtures/tls.js";
 
 function fakeIo(): { io: CliIo; stdout: string[]; stderr: string[] } {
   const stdout: string[] = [];
@@ -3171,6 +3179,1281 @@ test("production lifecycle adapter uses GitHub USER runner and durable webhook s
     expect(calls.some((args) => args.includes("--input"))).toBeTrue();
     expect(calls.some((args) => args.includes("PATCH"))).toBeTrue();
     expect(calls.some((args) => args.includes("DELETE"))).toBeTrue();
+  } finally {
+    database.close();
+  }
+});
+
+const clearableEnvironmentFields = [
+  { flag: "user", field: "user", set: "deploy" },
+  { flag: "port", field: "port", set: "2222" },
+  { flag: "distro", field: "wslDistribution", set: "Debian" },
+  { flag: "entrypoint", field: "entrypoint", set: "/opt/other/agent" },
+  { flag: "runtime-path", field: "runtimePath", set: "/opt/other" },
+  { flag: "workspace-root", field: "workspaceRoot", set: "/srv/other-reviews" },
+  { flag: "cache-root", field: "cacheRoot", set: "/srv/other-cache" },
+] as const;
+const fullWorkerConnection = {
+  host: "review-host",
+  user: "reviewer",
+  port: 2200,
+  executionMode: "wsl",
+  wslDistribution: "Ubuntu",
+  entrypoint: "/opt/parang/agent",
+  runtimePath: "/opt/parang",
+  workspaceRoot: "/srv/reviews",
+  cacheRoot: "/srv/cache",
+} as const;
+
+test("env update clear flags submit only explicit nullable connection fields", async () => {
+  const output = fakeIo();
+  const { control, calls } = fakeControl(() => ({ status: "updated" }));
+  const run = (args: readonly string[]) =>
+    runCli(["env", "update", "worker-1", "4", ...args, "--json"], { control, io: output.io });
+
+  for (const { flag, field } of clearableEnvironmentFields) {
+    expect(await run([`--clear-${flag}`])).toBe(0);
+    expect(calls.at(-1)).toEqual({
+      operation: "env.update",
+      input: { id: "worker-1", expectedRevision: 4, patch: { connection: { [field]: null } } },
+    });
+  }
+  // The issue's example: leave an explicit WSL distribution without recreating the worker.
+  expect(await run(["--mode", "native", "--clear-distro"])).toBe(0);
+  expect(calls.at(-1)?.input).toEqual({
+    id: "worker-1",
+    expectedRevision: 4,
+    patch: { connection: { executionMode: "native", wslDistribution: null } },
+  });
+  expect(await run(["--user", "deploy", "--clear-port", "--lanes", "2"])).toBe(0);
+  expect(calls.at(-1)?.input).toEqual({
+    id: "worker-1",
+    expectedRevision: 4,
+    patch: { laneLimit: 2, connection: { user: "deploy", port: null } },
+  });
+  expect(await run(["--label", "Renamed", ...clearableEnvironmentFields.map(({ flag }) => `--clear-${flag}`)])).toBe(0);
+  expect(calls.at(-1)?.input).toEqual({
+    id: "worker-1",
+    expectedRevision: 4,
+    patch: {
+      label: "Renamed",
+      connection: Object.fromEntries(clearableEnvironmentFields.map(({ field }) => [field, null])),
+    },
+  });
+  // --mode auto remains the execution-mode reset; it is a value, not a cleared key.
+  expect(await run(["--mode", "auto"])).toBe(0);
+  expect(calls.at(-1)?.input).toEqual({
+    id: "worker-1",
+    expectedRevision: 4,
+    patch: { connection: { executionMode: "auto" } },
+  });
+  expect(output.stderr).toEqual([]);
+  expect(calls).toHaveLength(clearableEnvironmentFields.length + 4);
+});
+
+test("env clear flags reject collisions, host and mode clears, add usage and values before control", async () => {
+  const output = fakeIo();
+  const { control, calls } = fakeControl(() => ({ status: "updated" }));
+  const update = ["env", "update", "worker-1", "4"];
+  // Each clear is a supported update on its own, so the rejections below are not unknown-option refusals.
+  for (const { flag } of clearableEnvironmentFields)
+    expect(await runCli([...update, `--clear-${flag}`, "--json"], { control, io: output.io })).toBe(0);
+  expect(calls).toHaveLength(clearableEnvironmentFields.length);
+  expect(output.stderr).toEqual([]);
+
+  const invalid: (readonly string[])[] = [
+    ...clearableEnvironmentFields.flatMap(({ flag, set }) => [
+      [...update, `--${flag}`, set, `--clear-${flag}`],
+      [...update, `--clear-${flag}`, `--${flag}`, set],
+      [...update, `--clear-${flag}`, `--${flag}`, set, "--lanes", "2"],
+      ["env", "add", "Worker", "review-host", `--clear-${flag}`],
+    ]),
+    [...update, "--clear-host"],
+    [...update, "--host", "other-host", "--clear-host"],
+    [...update, "--clear-mode"],
+    [...update, "--clear-label"],
+    [...update, "--clear-distro", "--clear-distro"],
+    [...update, "--clear-distro", "true"],
+    [...update, "--clear-port", "2222"],
+    [...update, "--distro", ""],
+    ["env", "update", "worker-1", "0", "--clear-distro"],
+    ["env", "update", "worker-1", "--clear-distro"],
+    ["env", "show", "worker-1", "--clear-distro"],
+    ["env", "test", "worker-1", "4", "--clear-distro"],
+  ];
+  for (const argv of invalid) expect(await runCli([...argv, "--json"], { control, io: output.io })).toBe(2);
+  expect(calls).toHaveLength(clearableEnvironmentFields.length);
+  expect(output.stdout).toHaveLength(clearableEnvironmentFields.length);
+  expect(output.stderr).toHaveLength(invalid.length);
+  for (const line of output.stderr) expect(JSON.parse(line).error.code).toBe("USAGE");
+
+  const human = fakeIo();
+  expect(await runCli([...update, "--distro", "Debian", "--clear-distro"], { control, io: human.io })).toBe(2);
+  expect(human.stdout).toEqual([]);
+  expect(human.stderr).toHaveLength(1);
+  expect(human.stderr[0]).toStartWith("USAGE: ");
+  expect(calls).toHaveLength(clearableEnvironmentFields.length);
+});
+
+test("env add and update help list every supported option and only update lists clear flags", async () => {
+  const output = fakeIo();
+  const dependencies: CliDependencies = {
+    io: output.io,
+    get control(): ControlService {
+      throw new Error("Help must not select a control service");
+    },
+  };
+  const setOptions = [
+    "--lanes",
+    "--priority",
+    "--enabled",
+    "--user",
+    "--port",
+    "--mode",
+    "--distro",
+    "--entrypoint",
+    "--runtime-path",
+    "--workspace-root",
+    "--cache-root",
+  ];
+  for (const argv of [
+    ["env", "update", "--help"],
+    ["help", "env", "update"],
+  ]) {
+    expect(await runCli(argv, dependencies)).toBe(0);
+    const help = output.stdout.at(-1)!;
+    expect(help).toContain("Usage: parang env update");
+    for (const name of [...setOptions, "--label", "--host"]) expect(help).toContain(`${name} <`);
+    for (const { flag } of clearableEnvironmentFields) expect(help).toContain(`--clear-${flag}`);
+    expect(help).not.toContain("--clear-host");
+    expect(help).not.toContain("--clear-mode");
+  }
+  expect(await runCli(["env", "add", "--help"], dependencies)).toBe(0);
+  const addHelp = output.stdout.at(-1)!;
+  for (const name of setOptions) expect(addHelp).toContain(`${name} <`);
+  expect(addHelp).not.toContain("--clear-");
+  expect(output.stderr).toEqual([]);
+});
+
+async function withEnvironmentDeployment(
+  run: (fixture: {
+    readonly database: ParangDatabase;
+    readonly store: ComputeEnvironmentStore;
+    readonly directory: string;
+    readonly path: string;
+  }) => Promise<void>,
+): Promise<void> {
+  const directory = await mkdtemp(join(tmpdir(), "parang-env-clear-"));
+  const path = join(directory, "parang.sqlite");
+  const database = new ParangDatabase(path);
+  try {
+    await run({ database, store: new ComputeEnvironmentStore(database), directory, path });
+  } finally {
+    database.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+}
+
+function recordingControl(service: ControlService) {
+  const calls: { operation: ControlOperation; input: Readonly<Record<string, unknown>> }[] = [];
+  const control: ControlService = {
+    async execute(operation, input) {
+      calls.push({ operation, input });
+      return await service.execute(operation, input);
+    },
+  };
+  return { control, calls };
+}
+
+test("deployment-host env update clears saved SSH and WSL overrides in one revision-bound patch", async () => {
+  await withEnvironmentDeployment(async ({ store, directory, path }) => {
+    const { control, calls } = recordingControl(
+      createLocalControlService({ shell: { HOME: directory, PARANG_DATABASE_PATH: path } }),
+    );
+    const output = fakeIo();
+    const cli = async (args: readonly string[], json = true) => {
+      const before = { stdout: output.stdout.length, stderr: output.stderr.length };
+      const exit = await runCli(json ? [...args, "--json"] : args, { control, io: output.io });
+      return {
+        exit,
+        stdout: output.stdout.slice(before.stdout).join(""),
+        stderr: output.stderr.slice(before.stderr).join(""),
+      };
+    };
+    const worker = store.add({
+      label: "WSL worker",
+      laneLimit: 2,
+      priority: 10,
+      enabled: true,
+      connection: fullWorkerConnection,
+    });
+    const { wslDistribution: _distro, ...connection } = fullWorkerConnection;
+    const expectedAfterDistro = { ...connection, executionMode: "native" as const };
+
+    const target = ["env", "update", worker.id, String(worker.revision)];
+    const cleared = await cli([...target, "--mode", "native", "--clear-distro"]);
+    expect(cleared.stderr).toBe("");
+    expect(cleared.exit).toBe(0);
+    expect(calls.at(-1)?.input).toEqual({
+      id: worker.id,
+      expectedRevision: worker.revision,
+      patch: { connection: { executionMode: "native", wslDistribution: null } },
+    });
+    const updated = JSON.parse(cleared.stdout).data;
+    expect(updated.status).toBe("updated");
+    expect(updated.environment).toMatchObject({
+      id: worker.id,
+      label: "WSL worker",
+      laneLimit: 2,
+      priority: 10,
+      enabled: true,
+      revision: worker.revision + 1,
+    });
+    expect(updated.environment.connection).toEqual(expectedAfterDistro);
+
+    // A later show and the stored launch configuration both drop the override instead of storing "" or "null".
+    const shown = await cli(["env", "show", worker.id]);
+    expect(shown.exit).toBe(0);
+    expect(JSON.parse(shown.stdout).data.connection).toEqual(expectedAfterDistro);
+    expect(store.get(worker.id)?.connection).toEqual(expectedAfterDistro);
+    expect(store.get(worker.id)?.connection).not.toHaveProperty("wslDistribution");
+
+    // Stale revision: the original revision is refused as a conflict and nothing changes.
+    const stale = await cli(["env", "update", worker.id, String(worker.revision), "--clear-user"]);
+    expect(stale.exit).toBe(4);
+    expect(JSON.parse(stale.stderr).error.code).toBe("CONFLICT");
+    expect(store.get(worker.id)).toMatchObject({ revision: worker.revision + 1, connection: expectedAfterDistro });
+
+    // Every remaining override in one patch alongside an unrelated setting; host and mode stay.
+    const rest = clearableEnvironmentFields.filter(({ flag }) => flag !== "distro");
+    const all = await cli([
+      "env",
+      "update",
+      worker.id,
+      String(worker.revision + 1),
+      "--lanes",
+      "3",
+      ...rest.map(({ flag }) => `--clear-${flag}`),
+    ]);
+    expect(all.stderr).toBe("");
+    expect(all.exit).toBe(0);
+    expect(calls.at(-1)?.input).toEqual({
+      id: worker.id,
+      expectedRevision: worker.revision + 1,
+      patch: { laneLimit: 3, connection: Object.fromEntries(rest.map(({ field }) => [field, null])) },
+    });
+    expect(JSON.parse(all.stdout).data.environment).toMatchObject({
+      label: "WSL worker",
+      laneLimit: 3,
+      priority: 10,
+      enabled: true,
+      revision: worker.revision + 2,
+      connection: { host: "review-host", executionMode: "native" },
+    });
+    expect(store.get(worker.id)?.connection).toEqual({ host: "review-host", executionMode: "native" });
+
+    // Human output keeps the existing readable result format and reports the cleared state.
+    const second = store.add({ label: "Second", connection: fullWorkerConnection });
+    const human = await cli(["env", "update", second.id, String(second.revision), "--clear-user"], false);
+    expect(human.exit).toBe(0);
+    expect(human.stderr).toBe("");
+    const readout = JSON.parse(human.stdout);
+    expect(readout.status).toBe("updated");
+    expect(readout.environment.connection).not.toHaveProperty("user");
+    expect(readout.environment.connection).toMatchObject({
+      host: "review-host",
+      port: 2200,
+      wslDistribution: "Ubuntu",
+    });
+    expect(human.stdout).not.toContain('"user"');
+
+    // Local has no SSH connection: the existing Local validation still refuses connection clears.
+    const local = store.get("local")!;
+    const localClear = await cli(["env", "update", "local", String(local.revision), "--clear-user"]);
+    expect(localClear.exit).toBe(2);
+    expect(JSON.parse(localClear.stderr).error.code).toBe("USAGE");
+    expect(calls.at(-1)).toEqual({
+      operation: "env.update",
+      input: { id: "local", expectedRevision: local.revision, patch: { connection: { user: null } } },
+    });
+    expect(store.get("local")).toMatchObject({ revision: local.revision, connection: null });
+  });
+});
+
+test("CLI clears match dashboard null patches and lose to a conflicting dashboard save", async () => {
+  await withEnvironmentDeployment(async ({ store, directory, path }) => {
+    const controls = createEnvironmentControls(store);
+    const { control, calls } = recordingControl(
+      createLocalControlService({ shell: { HOME: directory, PARANG_DATABASE_PATH: path } }),
+    );
+    const output = fakeIo();
+    const viaDashboard = store.add({ label: "Dashboard", connection: fullWorkerConnection });
+    const viaCli = store.add({ label: "Dashboard", connection: fullWorkerConnection });
+    const dashboardPatch = { connection: { executionMode: "native", wslDistribution: null, port: null } };
+    const dashboard = (await controls.mutateComputeEnvironment(
+      parseComputeEnvironmentMutation({
+        action: "update",
+        id: viaDashboard.id,
+        expectedRevision: viaDashboard.revision,
+        patch: dashboardPatch,
+      }),
+    )) as { environment: { connection: unknown; revision: number } };
+    expect(
+      await runCli(
+        [
+          ...["env", "update", viaCli.id, String(viaCli.revision)],
+          ...["--mode", "native", "--clear-distro", "--clear-port", "--json"],
+        ],
+        { control, io: output.io },
+      ),
+    ).toBe(0);
+    expect(output.stderr).toEqual([]);
+    expect(calls.at(-1)?.input.patch).toEqual(dashboardPatch);
+    expect(JSON.parse(output.stdout.at(-1)!).data.environment.connection).toEqual(dashboard.environment.connection);
+    expect(store.get(viaCli.id)?.connection).toEqual(store.get(viaDashboard.id)?.connection);
+
+    // A dashboard save at the shared revision wins; the CLI clear at the old revision is a conflict.
+    const current = store.get(viaCli.id)!;
+    await controls.mutateComputeEnvironment(
+      parseComputeEnvironmentMutation({
+        action: "update",
+        id: current.id,
+        expectedRevision: current.revision,
+        patch: { label: "Saved in dashboard" },
+      }),
+    );
+    expect(
+      await runCli(["env", "update", current.id, String(current.revision), "--clear-entrypoint", "--json"], {
+        control,
+        io: output.io,
+      }),
+    ).toBe(4);
+    expect(JSON.parse(output.stderr.at(-1)!).error.code).toBe("CONFLICT");
+    expect(calls.at(-1)?.input).toEqual({
+      id: current.id,
+      expectedRevision: current.revision,
+      patch: { connection: { entrypoint: null } },
+    });
+    expect(store.get(current.id)).toMatchObject({
+      label: "Saved in dashboard",
+      revision: current.revision + 1,
+      connection: { entrypoint: "/opt/parang/agent" },
+    });
+  });
+});
+
+test("authenticated --endpoint env update applies the same clears, conflicts and adapter errors", async () => {
+  await withEnvironmentDeployment(async ({ store }) => {
+    const token = "fixture-control-token-0123456789abcdef";
+    const serve = (controls: Partial<DashboardControl>) =>
+      Bun.serve({
+        tls: testTls,
+        port: 0,
+        hostname: "127.0.0.1",
+        fetch: createControlHandler({
+          token,
+          service: createControlService(
+            controls as DashboardControl,
+            {} as RepositoryCliApi,
+            {} as ControlReviewReader,
+          ),
+        }),
+      });
+    const server = serve(createEnvironmentControls(store));
+    const unavailable = serve({ listComputeEnvironments: createEnvironmentControls(store).listComputeEnvironments });
+    try {
+      const endpoints: (string | undefined)[] = [];
+      const output = fakeIo();
+      const dependencies = (clientToken = token): CliDependencies => ({
+        io: output.io,
+        createControl: (endpoint) => {
+          endpoints.push(endpoint);
+          if (!endpoint) throw new Error("expected --endpoint");
+          return createControlClient({ endpoint, token: clientToken, ca: testTls.cert });
+        },
+      });
+      const remote = (args: readonly string[], origin = server.url.origin, clientToken = token) =>
+        runCli([...args, "--endpoint", origin, "--json"], dependencies(clientToken));
+      const worker = store.add({ label: "Remote", connection: fullWorkerConnection });
+      const { wslDistribution: _distro, ...rest } = fullWorkerConnection;
+      const expected = { ...rest, executionMode: "native" as const };
+
+      expect(
+        await remote(["env", "update", worker.id, String(worker.revision), "--mode", "native", "--clear-distro"]),
+      ).toBe(0);
+      expect(output.stderr).toEqual([]);
+      expect(JSON.parse(output.stdout.at(-1)!).data.environment).toMatchObject({
+        revision: worker.revision + 1,
+        connection: expected,
+      });
+      expect(store.get(worker.id)?.connection).toEqual(expected);
+
+      expect(await remote(["env", "update", worker.id, String(worker.revision), "--clear-user"])).toBe(4);
+      expect(JSON.parse(output.stderr.at(-1)!).error.code).toBe("CONFLICT");
+      const local = store.get("local")!;
+      expect(await remote(["env", "update", "local", String(local.revision), "--clear-port"])).toBe(2);
+      expect(JSON.parse(output.stderr.at(-1)!).error.code).toBe("USAGE");
+      const current = ["env", "update", worker.id, String(worker.revision + 1), "--clear-user"];
+      expect(await remote(current, server.url.origin, `${token}x`)).toBe(5);
+      expect(JSON.parse(output.stderr.at(-1)!).error.code).toBe("UNAUTHORIZED");
+      expect(await remote(current, unavailable.url.origin)).toBe(5);
+      expect(JSON.parse(output.stderr.at(-1)!).error.code).toBe("UNAVAILABLE");
+      expect(store.get(worker.id)).toMatchObject({ revision: worker.revision + 1, connection: expected });
+      expect(store.get("local")).toMatchObject({ revision: local.revision, connection: null });
+      expect(endpoints).toEqual([
+        server.url.origin,
+        server.url.origin,
+        server.url.origin,
+        server.url.origin,
+        unavailable.url.origin,
+      ]);
+    } finally {
+      server.stop(true);
+      unavailable.stop(true);
+    }
+  });
+});
+
+test("#329 review attempts and review dismiss route exact payloads after strict local validation", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "parang-review-dismiss-"));
+  try {
+    const head = "a".repeat(40);
+    const identities = {
+      completed: {
+        repositoryId: "widget",
+        pullRequestNumber: 7,
+        headSha: head,
+        submittedAt: "2026-12-15T00:00:00.000Z",
+        dismissalEpoch: "2026-12-14T00:00:00.000Z",
+      },
+      stopped: { jobId: "job-1", stopToken: "stop-1" },
+      merged: { repositoryId: "widget", pullRequestNumber: 7, headSha: head, submittedAt: "2026-12-15T00:00:00.000Z" },
+    } as const;
+    const file = async (name: string, content: unknown) => {
+      const path = join(directory, name);
+      await writeFile(path, typeof content === "string" ? content : JSON.stringify(content));
+      return path;
+    };
+    const cases: {
+      readonly argv: readonly string[];
+      readonly operation: ControlOperation;
+      readonly input: Readonly<Record<string, unknown>>;
+    }[] = [
+      { argv: ["review", "attempts", "--json"], operation: "review.attempts", input: {} },
+      {
+        argv: [
+          "review",
+          "attempts",
+          "--repo",
+          "widget",
+          "--job",
+          "job-1",
+          "--limit",
+          "25",
+          "--offset",
+          "200",
+          "--json",
+        ],
+        operation: "review.attempts",
+        input: { repositoryId: "widget", jobId: "job-1", limit: 25, offset: 200 },
+      },
+      {
+        argv: ["--json", "review", "attempts", "--job", "job-2"],
+        operation: "review.attempts",
+        input: { jobId: "job-2" },
+      },
+    ];
+    for (const kind of ["completed", "stopped", "merged"] as const)
+      cases.push({
+        argv: [
+          "review",
+          "dismiss",
+          kind,
+          "--target",
+          await file(`${kind}.json`, identities[kind]),
+          "--confirm",
+          "--json",
+        ],
+        operation: "review.dismiss",
+        input: { kind, target: identities[kind] },
+      });
+    cases.push({
+      argv: [
+        "--json",
+        "review",
+        "dismiss",
+        "stopped",
+        "--confirm",
+        "--target",
+        await file("first.json", identities.stopped),
+      ],
+      operation: "review.dismiss",
+      input: { kind: "stopped", target: identities.stopped },
+    });
+    const output = fakeIo();
+    const { control, calls } = fakeControl((operation, input) => ({ operation, input }));
+    for (const item of cases) expect(await runCli(item.argv, { control, io: output.io })).toBe(0);
+    expect(calls).toEqual(cases.map(({ operation, input }) => ({ operation, input })));
+    expect(output.stderr).toEqual([]);
+    expect(output.stdout.map((line) => JSON.parse(line))).toEqual(
+      cases.map(({ operation, input }) => ({ ok: true, data: { operation, input } })),
+    );
+
+    const stopped = await file("stopped.json", identities.stopped);
+    const invalid: readonly (readonly string[])[] = [
+      ["review", "attempts", "--limit", "0"],
+      ["review", "attempts", "--limit", "501"],
+      ["review", "attempts", "--limit", "1.5"],
+      ["review", "attempts", "--offset", "-1"],
+      ["review", "attempts", "--repo", "widget", "--repo", "other"],
+      ["review", "attempts", "--job", ""],
+      ["review", "attempts", "--state", "FAILED"],
+      ["review", "attempts", "job-1"],
+      // Explicit confirmation and an exact identity file are required.
+      ["review", "dismiss", "stopped", "--target", stopped],
+      ["review", "dismiss", "stopped", "--target", stopped, "--confirm", "true"],
+      ["review", "dismiss", "stopped", "--confirm"],
+      ["review", "dismiss", "--target", stopped, "--confirm"],
+      ["review", "dismiss", "queued", "--target", stopped, "--confirm"],
+      ["review", "dismiss", "STOPPED", "--target", stopped, "--confirm"],
+      ["review", "dismiss", "stopped", "--target", join(directory, "missing.json"), "--confirm"],
+      ["review", "dismiss", "stopped", "--target", await file("malformed.json", "{"), "--confirm"],
+      ["review", "dismiss", "stopped", "--target", await file("array.json", [identities.stopped]), "--confirm"],
+      [
+        "review",
+        "dismiss",
+        "stopped",
+        "--target",
+        await file("extra.json", { ...identities.stopped, repositoryId: "widget" }),
+        "--confirm",
+      ],
+      ["review", "dismiss", "stopped", "--target", await file("partial.json", { jobId: "job-1" }), "--confirm"],
+      // Another kind's identity is not reinterpreted.
+      ["review", "dismiss", "stopped", "--target", await file("other-kind.json", identities.completed), "--confirm"],
+      [
+        "review",
+        "dismiss",
+        "merged",
+        "--target",
+        await file("completed-as-merged.json", identities.completed),
+        "--confirm",
+      ],
+      [
+        "review",
+        "dismiss",
+        "completed",
+        "--target",
+        await file("merged-as-completed.json", identities.merged),
+        "--confirm",
+      ],
+      [
+        "review",
+        "dismiss",
+        "merged",
+        "--target",
+        await file("string-number.json", { ...identities.merged, pullRequestNumber: "7" }),
+        "--confirm",
+      ],
+      [
+        "review",
+        "dismiss",
+        "merged",
+        "--target",
+        await file("short-head.json", { ...identities.merged, headSha: "abc" }),
+        "--confirm",
+      ],
+      // A merged identity names its exact card generation.
+      [
+        "review",
+        "dismiss",
+        "merged",
+        "--target",
+        await file("merged-without-generation.json", {
+          repositoryId: identities.merged.repositoryId,
+          pullRequestNumber: identities.merged.pullRequestNumber,
+          headSha: identities.merged.headSha,
+        }),
+        "--confirm",
+      ],
+      [
+        "review",
+        "dismiss",
+        "merged",
+        "--target",
+        await file("merged-empty-generation.json", { ...identities.merged, submittedAt: "" }),
+        "--confirm",
+      ],
+      [
+        "review",
+        "dismiss",
+        "merged",
+        "--target",
+        await file("merged-numeric-generation.json", { ...identities.merged, submittedAt: 1 }),
+        "--confirm",
+      ],
+      // #329: a malformed generation is invalid input, as on the dashboard.
+      [
+        "review",
+        "dismiss",
+        "merged",
+        "--target",
+        await file("merged-malformed-generation.json", { ...identities.merged, submittedAt: "not-a-time" }),
+        "--confirm",
+      ],
+      // A whole status card is not one exact identity.
+      [
+        "review",
+        "dismiss",
+        "stopped",
+        "--target",
+        await file("card.json", { kind: "INACTIVE", lane: "Inactive", ...identities.stopped }),
+        "--confirm",
+      ],
+    ];
+    const failures = fakeIo();
+    const rejected = fakeControl();
+    for (const argv of invalid)
+      expect(await runCli([...argv, "--json"], { control: rejected.control, io: failures.io })).toBe(2);
+    expect(rejected.calls).toEqual([]);
+    expect(failures.stdout).toEqual([]);
+    expect(failures.stderr).toHaveLength(invalid.length);
+    for (const line of failures.stderr) expect(JSON.parse(line).error.code).toBe("USAGE");
+
+    const help = fakeIo();
+    expect(await runCli(["--help"], { io: help.io })).toBe(0);
+    expect(help.stdout.at(-1)).toContain("review attempts");
+    expect(help.stdout.at(-1)).toContain("review dismiss");
+    expect(await runCli(["review", "attempts", "--help"], { io: help.io })).toBe(0);
+    for (const text of ["Usage: parang review attempts", "--repo", "--job", "--limit", "--offset"])
+      expect(help.stdout.at(-1)).toContain(text);
+    expect(await runCli(["help", "review", "dismiss"], { io: help.io })).toBe(0);
+    for (const text of [
+      "Usage: parang review dismiss <completed|stopped|merged> --target <file> --confirm",
+      "dismissalEpoch",
+      "stopToken",
+      "status --json",
+      "already_dismissed",
+    ])
+      expect(help.stdout.at(-1)).toContain(text);
+    expect(help.stderr).toEqual([]);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("#329 host and authenticated endpoint share review attempts and dismiss outcomes with dashboard refresh", async () => {
+  const database = new ParangDatabase(":memory:");
+  const directory = await mkdtemp(join(tmpdir(), "parang-review-history-"));
+  try {
+    const repositories = new Repositories(database);
+    const head = "a".repeat(40);
+    const base = "b".repeat(40);
+    const identity = { reviewConfigId: "c".repeat(64), policyDigest: "d".repeat(64) };
+    repositories.upsertRepository({
+      id: "widget",
+      provider: "github",
+      externalId: "acme/widget",
+      owner: "acme",
+      name: "widget",
+      defaultBranch: "main",
+      enabled: true,
+      githubHost: "github.com",
+      requirePassedCi: false,
+      ...identity,
+    });
+    const description = createDescriptionObservationV1({ title: "History", body: "Review attempts fixture" });
+    repositories.insertOrGetReviewDescriptionSnapshot({
+      repositoryId: "widget",
+      pullRequestNumber: 7,
+      headSha: head,
+      baseSha: base,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+      projection: description.projection,
+    });
+    const job = repositories.recordCiAndEnqueue("widget", 7, head, "PASSED", undefined, {
+      baseSha: base,
+      ...identity,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+    });
+    if (!job) throw new Error("Expected review job to be queued");
+    markLocalReady(repositories);
+    if (repositories.claimNextReviewJob()?.id !== job.id) throw new Error("Expected claim for stopped review fixture");
+    expect(repositories.cancelDashboardJob(job.id, "cancelled_by_dashboard").outcome).toBe("cancelled");
+    database.sqlite.query("UPDATE review_runs SET environment_id = 'local' WHERE job_id = ?").run(job.id);
+    const localLabel = repositories.computeEnvironments.get("local")?.label;
+    if (localLabel === undefined) throw new Error("Expected the local compute environment");
+    const mergedHead = "e".repeat(40);
+    repositories.recordCompletedReviewSnapshot({
+      repositoryId: "widget",
+      pullRequestNumber: 8,
+      headSha: mergedHead,
+      status: "MERGED",
+      reviewState: "CHANGES_REQUESTED",
+      submittedAt: "2026-08-20T00:00:00.000Z",
+    });
+
+    const lifecycle = { list: async () => [] } as unknown as RepositoryCliApi;
+    const controls = createDashboardControls(
+      repositories,
+      lifecycle,
+      {} as Parameters<typeof createDashboardControls>[2],
+    );
+    const host = createControlService(controls, lifecycle, createControlReviewReader(database));
+    const token = "control-token-for-review-history-parity";
+    const handler = createControlHandler({ token, service: host });
+    const endpoint = "https://parang.test";
+    const remote = createControlClient({
+      endpoint,
+      token,
+      fetch: async (url, init) => handler(new Request(url, init)),
+    });
+    const dashboard = createDashboardHandler({ controls });
+    const run = async (argv: readonly string[]) => {
+      const output = fakeIo();
+      const code = await runCli(argv, {
+        io: output.io,
+        createControl: (value) => {
+          if (value === undefined) return host;
+          expect(value).toBe(endpoint);
+          return remote;
+        },
+      });
+      return { code, output };
+    };
+    const data = (result: Awaited<ReturnType<typeof run>>) => {
+      expect(result.output.stderr).toEqual([]);
+      expect(result.code).toBe(0);
+      return (JSON.parse(result.output.stdout[0]!) as { ok: true; data: unknown }).data;
+    };
+    const both = async (argv: readonly string[]) => {
+      const local = data(await run([...argv, "--json"]));
+      expect(data(await run([...argv, "--endpoint", endpoint, "--json"]))).toEqual(local);
+      return local;
+    };
+    const dashboardCards = async () =>
+      (
+        (await (await dashboard(new Request("http://localhost/dashboard/api/status"))).json()) as {
+          cards: { kind: string; pullRequestNumber: number; jobId?: string }[];
+        }
+      ).cards;
+
+    // Attempts carry the environment; review show fills its latest attempt from the same run.
+    const attempts = await both(["review", "attempts", "--job", job.id]);
+    expect(attempts).toMatchObject([
+      { jobId: job.id, attempt: 1, state: "CANCELLED", environmentId: "local", environmentLabel: localLabel },
+    ]);
+    expect(await both(["review", "show", job.id])).toMatchObject({
+      id: job.id,
+      latestAttempt: { number: 1, state: "CANCELLED", environmentId: "local", environmentLabel: localLabel },
+    });
+    // Human output carries the same data.
+    const human = await run(["review", "attempts", "--job", job.id]);
+    expect(human.code).toBe(0);
+    expect(JSON.parse(human.output.stdout[0]!)).toEqual(attempts);
+    // The daemon validates again behind the authenticated endpoint.
+    await expect(remote.execute("review.attempts", { limit: 0 })).rejects.toMatchObject({ code: "USAGE" });
+    await expect(remote.execute("review.dismiss", { kind: "stopped", target: {} })).rejects.toMatchObject({
+      code: "USAGE",
+    });
+
+    // The stop identity is discoverable from status on either path.
+    const status = (await both(["status"])) as { cards: { kind: string; jobId?: string; stopToken?: string }[] };
+    const stoppedCard = status.cards.find((card) => card.kind === "INACTIVE" && card.jobId === job.id);
+    if (typeof stoppedCard?.stopToken !== "string") throw new Error("Expected status to expose the stop identity");
+    const stopped = { jobId: job.id, stopToken: stoppedCard.stopToken };
+    const target = join(directory, "stopped.json");
+    await writeFile(target, JSON.stringify(stopped));
+    const stale = join(directory, "stale.json");
+    await writeFile(stale, JSON.stringify({ ...stopped, stopToken: "stale-stop" }));
+
+    for (const argv of [
+      ["review", "dismiss", "stopped", "--target", stale, "--confirm", "--json"],
+      ["review", "dismiss", "stopped", "--target", stale, "--confirm", "--endpoint", endpoint, "--json"],
+    ]) {
+      const conflict = await run(argv);
+      expect(conflict.code).toBe(4);
+      expect(jsonError(conflict.output).error.code).toBe("CONFLICT");
+    }
+    const unconfirmed = await run([
+      "review",
+      "dismiss",
+      "stopped",
+      "--target",
+      target,
+      "--endpoint",
+      endpoint,
+      "--json",
+    ]);
+    expect(unconfirmed.code).toBe(2);
+    expect(await dashboardCards()).toContainEqual(expect.objectContaining({ kind: "INACTIVE", jobId: job.id }));
+
+    // CLI dismissal is reflected on dashboard refresh; a repeat over the endpoint is already handled.
+    expect(data(await run(["review", "dismiss", "stopped", "--target", target, "--confirm", "--json"]))).toEqual({
+      status: "dismissed",
+      kind: "stopped",
+      target: stopped,
+    });
+    expect(
+      data(
+        await run(["review", "dismiss", "stopped", "--target", target, "--confirm", "--endpoint", endpoint, "--json"]),
+      ),
+    ).toEqual({ status: "already_dismissed", kind: "stopped", target: stopped });
+    expect((await dashboardCards()).some((card) => card.jobId === job.id)).toBeFalse();
+    expect(
+      database.sqlite
+        .query("SELECT COUNT(*) AS count FROM audit_log WHERE event_type = 'dashboard.stopped_card_dismissed'")
+        .get(),
+    ).toEqual({ count: 1 });
+
+    // Dashboard dismissal is reflected in CLI status, and the CLI then reports it as handled.
+    const merged = {
+      repositoryId: "widget",
+      pullRequestNumber: 8,
+      headSha: mergedHead,
+      submittedAt: "2026-08-20T00:00:00.000Z",
+    };
+    expect(
+      ((await both(["status"])) as { cards: { pullRequestNumber: number }[] }).cards.some(
+        (card) => card.pullRequestNumber === 8,
+      ),
+    ).toBeTrue();
+    const response = await dashboard(
+      new Request("http://localhost/dashboard/api/dismiss", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(merged),
+      }),
+    );
+    expect(response.status).toBe(200);
+    expect(
+      ((await both(["status"])) as { cards: { pullRequestNumber: number }[] }).cards.some(
+        (card) => card.pullRequestNumber === 8,
+      ),
+    ).toBeFalse();
+    const mergedTarget = join(directory, "merged.json");
+    await writeFile(mergedTarget, JSON.stringify(merged));
+    expect(
+      data(
+        await run([
+          "review",
+          "dismiss",
+          "merged",
+          "--target",
+          mergedTarget,
+          "--confirm",
+          "--endpoint",
+          endpoint,
+          "--json",
+        ]),
+      ),
+    ).toEqual({ status: "already_dismissed", kind: "merged", target: merged });
+    const missing = join(directory, "missing-merged.json");
+    await writeFile(missing, JSON.stringify({ ...merged, pullRequestNumber: 99 }));
+    const notFound = await run([
+      "review",
+      "dismiss",
+      "merged",
+      "--target",
+      missing,
+      "--confirm",
+      "--endpoint",
+      endpoint,
+      "--json",
+    ]);
+    expect(notFound.code).toBe(3);
+    expect(jsonError(notFound.output).error.code).toBe("NOT_FOUND");
+  } finally {
+    database.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("#057reg review dismiss merged binds the saved card generation on local and authenticated paths", async () => {
+  const database = new ParangDatabase(":memory:");
+  const directory = await mkdtemp(join(tmpdir(), "parang-merged-replay-"));
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({
+      id: "widget",
+      provider: "github",
+      externalId: "acme/widget",
+      owner: "acme",
+      name: "widget",
+      defaultBranch: "main",
+      enabled: true,
+      githubHost: "github.com",
+      requirePassedCi: false,
+      reviewConfigId: "c".repeat(64),
+      policyDigest: "d".repeat(64),
+    });
+    const head = "e".repeat(40);
+    const merge = (submittedAt: string) =>
+      repositories.recordCompletedReviewSnapshot({
+        repositoryId: "widget",
+        pullRequestNumber: 8,
+        headSha: head,
+        status: "MERGED",
+        reviewState: "CHANGES_REQUESTED",
+        submittedAt,
+      });
+    const lifecycle = { list: async () => [] } as unknown as RepositoryCliApi;
+    const controls = createDashboardControls(
+      repositories,
+      lifecycle,
+      {} as Parameters<typeof createDashboardControls>[2],
+    );
+    const host = createControlService(controls, lifecycle, createControlReviewReader(database));
+    const token = "control-token-for-merged-replay-fixture";
+    const handler = createControlHandler({ token, service: host });
+    const endpoint = "https://parang.test";
+    const remote = createControlClient({
+      endpoint,
+      token,
+      fetch: async (url, init) => handler(new Request(url, init)),
+    });
+    const run = async (argv: readonly string[]) => {
+      const output = fakeIo();
+      const code = await runCli(argv, {
+        io: output.io,
+        createControl: (value) => {
+          if (value === undefined) return host;
+          expect(value).toBe(endpoint);
+          return remote;
+        },
+      });
+      return { code, output };
+    };
+    const paths = [["--json"], ["--endpoint", endpoint, "--json"]] as const;
+    const mergedCard = async () =>
+      (
+        (await host.execute("status", {})) as {
+          cards: { pullRequestNumber: number; submittedAt?: string; mergedWithoutFix?: boolean }[];
+        }
+      ).cards.find((card) => card.pullRequestNumber === 8);
+    const file = async (name: string, content: unknown) => {
+      const path = join(directory, name);
+      await writeFile(path, JSON.stringify(content));
+      return path;
+    };
+
+    // Save the first merged card's identity exactly as status reports it.
+    const firstAt = "2026-08-20T00:00:00.000Z";
+    merge(firstAt);
+    expect(await mergedCard()).toMatchObject({ mergedWithoutFix: true, submittedAt: firstAt });
+    const saved = { repositoryId: "widget", pullRequestNumber: 8, headSha: head, submittedAt: firstAt };
+    const savedFile = await file("saved.json", saved);
+    // A newer merged review of the same head opens a new card before the saved file is replayed.
+    const secondAt = "2026-08-21T00:00:00.000Z";
+    merge(secondAt);
+    expect(await mergedCard()).toMatchObject({ submittedAt: secondAt });
+
+    // The replayed file is stale on both paths and the new card stays.
+    for (const suffix of paths) {
+      const conflict = await run(["review", "dismiss", "merged", "--target", savedFile, "--confirm", ...suffix]);
+      expect(conflict.code).toBe(4);
+      expect(jsonError(conflict.output).error.code).toBe("CONFLICT");
+    }
+    // A file without the generation field (the pre-fix identity) is refused before any call,
+    // and the daemon refuses the same payload sent directly.
+    const { submittedAt: _generation, ...legacy } = saved;
+    const legacyFile = await file("legacy.json", legacy);
+    for (const suffix of paths) {
+      const refused = await run(["review", "dismiss", "merged", "--target", legacyFile, "--confirm", ...suffix]);
+      expect(refused.code).toBe(2);
+      expect(jsonError(refused.output).error.code).toBe("USAGE");
+    }
+    await expect(remote.execute("review.dismiss", { kind: "merged", target: legacy })).rejects.toMatchObject({
+      code: "USAGE",
+    });
+    expect(await mergedCard()).toMatchObject({ submittedAt: secondAt });
+    expect(database.sqlite.query("SELECT COUNT(*) AS count FROM merged_review_dismissals").get()).toEqual({ count: 0 });
+
+    // The current identity dismisses on the host; the repeat over the endpoint is already handled.
+    const current = { ...saved, submittedAt: secondAt };
+    const currentFile = await file("current.json", current);
+    for (const [suffix, status] of [
+      [paths[0], "dismissed"],
+      [paths[1], "already_dismissed"],
+    ] as const) {
+      const result = await run(["review", "dismiss", "merged", "--target", currentFile, "--confirm", ...suffix]);
+      expect(result.output.stderr).toEqual([]);
+      expect(result.code).toBe(0);
+      expect(JSON.parse(result.output.stdout[0]!).data).toEqual({
+        status,
+        kind: "merged",
+        target: current,
+      });
+    }
+    expect(await mergedCard()).toBeUndefined();
+    expect(
+      database.sqlite
+        .query("SELECT COUNT(*) AS count FROM audit_log WHERE event_type = 'dashboard.merged_review_dismissed'")
+        .get(),
+    ).toEqual({ count: 1 });
+
+    // The merged identity in help names the generation field.
+    const help = fakeIo();
+    expect(await runCli(["help", "review", "dismiss"], { io: help.io })).toBe(0);
+    expect(help.stdout.at(-1)).toContain("merged: {repositoryId, pullRequestNumber, headSha, submittedAt}");
+  } finally {
+    database.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("#329 review dismiss refuses a malformed merged generation before the adapter and reports completed replays on both paths", async () => {
+  const database = new ParangDatabase(":memory:");
+  const directory = await mkdtemp(join(tmpdir(), "parang-dismiss-outcomes-"));
+  try {
+    const repositories = new Repositories(database);
+    repositories.upsertRepository({
+      id: "widget",
+      provider: "github",
+      externalId: "acme/widget",
+      owner: "acme",
+      name: "widget",
+      defaultBranch: "main",
+      enabled: true,
+      githubHost: "github.com",
+      requirePassedCi: false,
+      reviewConfigId: "c".repeat(64),
+      policyDigest: "d".repeat(64),
+    });
+    const mergedHead = "e".repeat(40);
+    const mergedAt = "2026-08-21T00:00:00.000Z";
+    repositories.recordCompletedReviewSnapshot({
+      repositoryId: "widget",
+      pullRequestNumber: 8,
+      headSha: mergedHead,
+      status: "MERGED",
+      reviewState: "CHANGES_REQUESTED",
+      submittedAt: mergedAt,
+    });
+    const completedHead = "f".repeat(40);
+    const completedAt = new Date().toISOString();
+    repositories.recordCompletedReviewSnapshot({
+      repositoryId: "widget",
+      pullRequestNumber: 9,
+      headSha: completedHead,
+      status: "RESOLVED",
+      reviewState: "CHANGES_REQUESTED",
+      submittedAt: completedAt,
+    });
+    const lifecycle = { list: async () => [] } as unknown as RepositoryCliApi;
+    const real = createDashboardControls(repositories, lifecycle, {} as Parameters<typeof createDashboardControls>[2]);
+    const mergedCalls: unknown[][] = [];
+    const controls: DashboardControl = {
+      ...real,
+      dismissMerged: (...args) => {
+        mergedCalls.push(args);
+        return real.dismissMerged(...args);
+      },
+    };
+    const host = createControlService(controls, lifecycle, createControlReviewReader(database));
+    const token = "control-token-for-dismiss-outcomes";
+    const handler = createControlHandler({ token, service: host });
+    const endpoint = "https://parang.test";
+    const remote = createControlClient({
+      endpoint,
+      token,
+      fetch: async (url, init) => handler(new Request(url, init)),
+    });
+    const run = async (argv: readonly string[]) => {
+      const output = fakeIo();
+      const code = await runCli(argv, {
+        io: output.io,
+        createControl: (value) => {
+          if (value === undefined) return host;
+          expect(value).toBe(endpoint);
+          return remote;
+        },
+      });
+      return { code, output };
+    };
+    const paths = [["--json"], ["--endpoint", endpoint, "--json"]] as const;
+    const file = async (name: string, content: unknown) => {
+      const path = join(directory, name);
+      await writeFile(path, JSON.stringify(content));
+      return path;
+    };
+    type Card = { pullRequestNumber: number; submittedAt?: string; dismissalEpoch?: string };
+    const card = async (pullRequestNumber: number) =>
+      ((await host.execute("status", {})) as { cards: Card[] }).cards.find(
+        (item) => item.pullRequestNumber === pullRequestNumber,
+      );
+    const merged = { repositoryId: "widget", pullRequestNumber: 8, headSha: mergedHead, submittedAt: mergedAt };
+    expect(await card(8)).toMatchObject({ submittedAt: mergedAt });
+
+    // A malformed generation is USAGE on the host and over the authenticated endpoint; the adapter is never called.
+    for (const submittedAt of ["not-a-time", "2026-13-01T00:00:00.000Z"]) {
+      const target = { ...merged, submittedAt };
+      const malformedFile = await file("merged-malformed.json", target);
+      for (const suffix of paths) {
+        const refused = await run(["review", "dismiss", "merged", "--target", malformedFile, "--confirm", ...suffix]);
+        expect(refused.code).toBe(2);
+        expect(jsonError(refused.output).error.code).toBe("USAGE");
+      }
+      await expect(host.execute("review.dismiss", { kind: "merged", target })).rejects.toMatchObject({
+        code: "USAGE",
+      });
+      await expect(remote.execute("review.dismiss", { kind: "merged", target })).rejects.toMatchObject({
+        code: "USAGE",
+      });
+    }
+    expect(mergedCalls).toEqual([]);
+
+    // A valid older generation reaches the adapter and stays a stale CONFLICT on both paths.
+    const staleFile = await file("merged-stale.json", { ...merged, submittedAt: "2026-08-20T00:00:00.000Z" });
+    for (const suffix of paths) {
+      const conflict = await run(["review", "dismiss", "merged", "--target", staleFile, "--confirm", ...suffix]);
+      expect(conflict.code).toBe(4);
+      expect(jsonError(conflict.output).error.code).toBe("CONFLICT");
+    }
+    expect(mergedCalls).toHaveLength(2);
+    expect(await card(8)).toMatchObject({ submittedAt: mergedAt });
+
+    // Completed: a fresh dismissal, then exact replays on both paths are already handled; a stale epoch conflicts.
+    const completedCard = await card(9);
+    if (typeof completedCard?.dismissalEpoch !== "string") throw new Error("Expected a completed card identity");
+    const completed = {
+      repositoryId: "widget",
+      pullRequestNumber: 9,
+      headSha: completedHead,
+      submittedAt: completedAt,
+      dismissalEpoch: completedCard.dismissalEpoch,
+    };
+    const completedFile = await file("completed.json", completed);
+    const staleCompletedFile = await file("completed-stale.json", {
+      ...completed,
+      dismissalEpoch: "2000-01-01T00:00:00.000Z",
+    });
+    for (const [suffix, status] of [
+      [paths[0], "dismissed"],
+      [paths[1], "already_dismissed"],
+      [paths[0], "already_dismissed"],
+    ] as const) {
+      const result = await run(["review", "dismiss", "completed", "--target", completedFile, "--confirm", ...suffix]);
+      expect(result.output.stderr).toEqual([]);
+      expect(result.code).toBe(0);
+      expect(JSON.parse(result.output.stdout[0]!).data).toEqual({ status, kind: "completed", target: completed });
+    }
+    for (const suffix of paths) {
+      const conflict = await run([
+        "review",
+        "dismiss",
+        "completed",
+        "--target",
+        staleCompletedFile,
+        "--confirm",
+        ...suffix,
+      ]);
+      expect(conflict.code).toBe(4);
+      expect(jsonError(conflict.output).error.code).toBe("CONFLICT");
+    }
+    expect(await card(9)).toBeUndefined();
+    // Manual admission can change the PR's current head before discovery
+    // records another completion or assignment ingress writes a request.
+    markLocalReady(repositories);
+    for (const number of [11, 12]) {
+      const old = { ...completed, pullRequestNumber: number };
+      repositories.recordCompletedReviewSnapshot({ ...old, status: "RESOLVED", reviewState: "APPROVED" });
+      expect(await card(number)).toMatchObject(old);
+      const target = await file(`manual-${number}.json`, old);
+      if (number === 12)
+        expect((await run(["review", "dismiss", "completed", "--target", target, "--confirm", "--json"])).code).toBe(0);
+      const headSha = "b".repeat(40);
+      const ci = recordCurrentCiSnapshot(repositories, "widget", number, headSha, "PASSED");
+      const job = repositories.enqueueReviewForPassedHead(
+        "widget",
+        number,
+        headSha,
+        {
+          baseSha: "a".repeat(40),
+          reviewConfigId: "c".repeat(64),
+          policyDigest: "d".repeat(64),
+          observedDescriptionDigest: "d".repeat(64),
+          projectionDigest: "e".repeat(64),
+        },
+        ci,
+        true,
+        0,
+        "manual",
+      );
+      if (!job) throw new Error("expected manual review");
+      if (number === 11) expect(repositories.claimNextReviewJob()?.id).toBe(job.id);
+      const active = { headSha, kind: number === 11 ? "RUNNING" : "QUEUED", jobId: job.id };
+      expect(await card(number)).toMatchObject(active);
+      const dismissals = () =>
+        database.sqlite
+          .query("SELECT * FROM completed_review_card_dismissals WHERE repository_id=? AND pull_request_number=?")
+          .all("widget", number);
+      const before = dismissals();
+      expect(before).toHaveLength(number === 11 ? 0 : 1);
+      for (const suffix of paths) {
+        const stale = await run(["review", "dismiss", "completed", "--target", target, "--confirm", ...suffix]);
+        expect(stale.code).toBe(4);
+        expect(jsonError(stale.output).error.code).toBe("CONFLICT");
+        expect(dismissals()).toEqual(before);
+        expect(await card(number)).toMatchObject(active);
+      }
+    }
+    for (const number of [10, 9]) {
+      const first = { ...completed, pullRequestNumber: number };
+      if (number === 10) {
+        repositories.recordCompletedReviewSnapshot({ ...first, status: "RESOLVED", reviewState: "APPROVED" });
+        expect(await card(number)).toMatchObject(first);
+      }
+      const oldFile = await file(`superseded-${number}.json`, first);
+      const next = {
+        repositoryId: "widget",
+        pullRequestNumber: number,
+        headSha: "b".repeat(40),
+        submittedAt: new Date(Date.parse(completedAt) + 1000).toISOString(),
+      };
+      repositories.recordCompletedReviewSnapshot({ ...next, status: "RESOLVED", reviewState: "APPROVED" });
+      for (const suffix of paths) {
+        expect(await card(number)).toMatchObject(next);
+        const stale = await run(["review", "dismiss", "completed", "--target", oldFile, "--confirm", ...suffix]);
+        expect(stale.code).toBe(4);
+        expect(jsonError(stale.output).error.code).toBe("CONFLICT");
+      }
+    }
+    expect(
+      database.sqlite
+        .query("SELECT COUNT(*) AS count FROM completed_review_card_dismissals WHERE repository_id = 'widget'")
+        .get(),
+    ).toEqual({ count: 2 });
+  } finally {
+    database.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("#057reg review attempts refuses explicit null paging behind the authenticated endpoint", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const lifecycle = { list: async () => [] } as unknown as RepositoryCliApi;
+    const controls = createDashboardControls(
+      new Repositories(database),
+      lifecycle,
+      {} as Parameters<typeof createDashboardControls>[2],
+    );
+    const token = "control-token-for-null-paging-fixture";
+    const handler = createControlHandler({
+      token,
+      service: createControlService(controls, lifecycle, createControlReviewReader(database)),
+    });
+    const remote = createControlClient({
+      endpoint: "https://parang.test",
+      token,
+      fetch: async (url, init) => handler(new Request(url, init)),
+    });
+    // Omission is the default page; JSON null is a malformed value.
+    expect(await remote.execute("review.attempts", {})).toEqual([]);
+    for (const input of [{ limit: null }, { offset: null }, { limit: null, offset: null }])
+      await expect(remote.execute("review.attempts", input)).rejects.toMatchObject({ code: "USAGE" });
   } finally {
     database.close();
   }

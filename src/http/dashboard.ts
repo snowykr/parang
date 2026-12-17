@@ -21,6 +21,7 @@ import {
   type DashboardCard,
   type DashboardReviewActivity,
   type DashboardReviewExecution,
+  type DismissCardOutcome,
   type RepositoryManagementUpdate,
   type RetryReviewOutcome,
   UnresolvedPostSettleError,
@@ -190,15 +191,16 @@ export interface DashboardControl {
     repositoryId: string,
     pullRequestNumber: number,
     headSha: string,
-  ) => "dismissed" | "not_found" | "conflict";
+    submittedAt: string,
+  ) => DismissCardOutcome;
   readonly dismissCompleted?: (
     repositoryId: string,
     pullRequestNumber: number,
     headSha: string,
     submittedAt: string,
     dismissalEpoch: string,
-  ) => "dismissed" | "not_found" | "conflict";
-  readonly dismissStopped?: (jobId: string, stopToken: string) => "dismissed" | "not_found" | "conflict";
+  ) => DismissCardOutcome;
+  readonly dismissStopped?: (jobId: string, stopToken: string) => DismissCardOutcome;
   readonly listComputeEnvironments?: () => DashboardComputeEnvironmentList | Promise<DashboardComputeEnvironmentList>;
   readonly mutateComputeEnvironment?: (mutation: ComputeEnvironmentMutation) => unknown | Promise<unknown>;
   readonly listEnvironmentRequeueTargets?: (
@@ -646,6 +648,7 @@ function renderDashboard(): string {
 <div class="notice" id="update-hold" role="status" hidden><span class="notice-icon" aria-hidden="true">!</span><p></p></div>
 <div class="section-head"><div><h2>Pull requests</h2><div class="section-meta" id="environment-summary" role="status">Review capacity loading…</div></div><div class="section-actions" id="board-actions"><a class="btn" id="manage-workers" href="#repositories/review-compute-environments">Manage workers</a></div></div>
 <p class="inline-message" id="message" role="status" aria-live="polite">Loading dashboard…</p>
+<p class="sr-only" id="board-action-status" role="status" aria-live="polite"></p>
 <div id="board" class="board"></div>
 </section>
 <section class="tab-panel" id="panel-reviews" data-panel="reviews" role="tabpanel" aria-labelledby="tab-reviews">
@@ -1062,7 +1065,9 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
     }
     if (path === "/dashboard/api/dismiss") {
       if (
-        !exactKeys(body, ["repositoryId", "pullRequestNumber", "headSha"]) ||
+        !exactKeys(body, ["repositoryId", "pullRequestNumber", "headSha", "submittedAt"]) ||
+        !validText(body.submittedAt, 64) ||
+        !Number.isFinite(Date.parse(body.submittedAt)) ||
         !validId(body.repositoryId) ||
         typeof body.pullRequestNumber !== "number" ||
         !Number.isSafeInteger(body.pullRequestNumber) ||
@@ -1070,15 +1075,22 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
         typeof body.headSha !== "string" ||
         !/^[0-9a-f]{40}$/i.test(body.headSha)
       ) {
-        return json({ error: "repositoryId, pullRequestNumber and headSha are required" }, 400);
+        return json({ error: "repositoryId, pullRequestNumber, headSha and submittedAt are required" }, 400);
       }
-      const result = options.controls.dismissMerged(body.repositoryId, body.pullRequestNumber, body.headSha);
-      return result === "dismissed"
+      const result = options.controls.dismissMerged(
+        body.repositoryId,
+        body.pullRequestNumber,
+        body.headSha,
+        body.submittedAt,
+      );
+      // An exact replay is the same idempotent success for the dashboard.
+      return result === "dismissed" || result === "already_dismissed"
         ? json({
-            status: result,
+            status: "dismissed",
             repositoryId: body.repositoryId,
             pullRequestNumber: body.pullRequestNumber,
             headSha: body.headSha,
+            submittedAt: body.submittedAt,
           })
         : json({ error: result }, result === "not_found" ? 404 : 409);
     }
@@ -1108,9 +1120,9 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
         body.submittedAt,
         body.dismissalEpoch,
       );
-      return result === "dismissed"
+      return result === "dismissed" || result === "already_dismissed"
         ? json({
-            status: result,
+            status: "dismissed",
             repositoryId: body.repositoryId,
             pullRequestNumber: body.pullRequestNumber,
             headSha: body.headSha,
@@ -1123,8 +1135,8 @@ export function createDashboardHandler(options: DashboardHandlerOptions): Dashbo
       if (!exactKeys(body, ["jobId", "stopToken"]) || !validJobId(body.jobId) || !validJobId(body.stopToken))
         return json({ error: "jobId and stopToken are required" }, 400);
       const result = options.controls.dismissStopped(body.jobId, body.stopToken);
-      return result === "dismissed"
-        ? json({ status: result, jobId: body.jobId, stopToken: body.stopToken })
+      return result === "dismissed" || result === "already_dismissed"
+        ? json({ status: "dismissed", jobId: body.jobId, stopToken: body.stopToken })
         : json({ error: result }, result === "not_found" ? 404 : 409);
     }
     if (path === "/dashboard/api/reviews") {

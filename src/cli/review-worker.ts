@@ -245,6 +245,29 @@ export async function runReviewWorker(configPath: string, runtime?: ReviewWorker
           release: "parang worktree release <checkout-name>",
         });
     }
+    // Environment custody waits on the controller ledger regardless of the local workspace. The summary is
+    // bounded and carries stable IDs and reasons only, never host paths; it requests and deletes nothing.
+    const heldRemote = new RemoteWorktreeCustody(database).listHeldForOperator();
+    if (heldRemote.length > 0) {
+      const holdReasons: Record<string, number> = {};
+      const environments = Object.create(null) as Record<string, number>;
+      for (const record of heldRemote) {
+        holdReasons[record.holdReason] = (holdReasons[record.holdReason] ?? 0) + 1;
+        const environmentId = record.environmentId.slice(0, 200);
+        if (environmentId in environments || Object.keys(environments).length < 20)
+          environments[environmentId] = (environments[environmentId] ?? 0) + 1;
+      }
+      new StructuredLogger().warn("environment worktree custody awaits release", {
+        component: "review-worker",
+        count: heldRemote.length,
+        bulkEligible: heldRemote.filter((record) => record.bulkEligible).length,
+        holdReasons,
+        environments,
+        custodyIds: heldRemote.slice(0, 20).map((record) => record.custodyId.slice(0, 200)),
+        inspect: "parang worktree list --environment <id>",
+        release: "parang worktree release-bulk --environment <id>",
+      });
+    }
     const supervisedRunner = createSupervisedCommandRunner(releaseLock.fd);
     if (runtime === undefined) {
       const attemptLogger = new StructuredLogger().child({ component: "remote-review" });

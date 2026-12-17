@@ -21,6 +21,7 @@ import { buildGjcReviewSandbox } from "./gjc-review-sandbox.js";
 import { CommandNotStartedError, DrainedReviewAbortError, DrainedReviewBudgetError } from "./production-command.js";
 import { acquireReviewAuthBroker } from "./review-auth-broker.js";
 import { startReviewTerminalHandoff, type TerminalHandoffRejection } from "./review-terminal-handoff.js";
+import { type SourceObservation, sourceOutcomeOf, sourcePhaseEnd, sourcePhaseStart } from "./source-observations.js";
 import { removeTreeBestEffort } from "./tree-cleanup.js";
 
 export const GJC_REVIEW_PROMPT = readFileSync(new URL("./gjc-review-prompt.txt", import.meta.url), "utf8");
@@ -58,6 +59,11 @@ export interface GjcReviewSessionInput {
   readonly baseSha: string;
   readonly readonlyContext: string;
   readonly environment: Readonly<Record<string, string | undefined>>;
+  /**
+   * Display-only: policy checks, critic injection and the sandbox are ready and the
+   * checkout is being handed to the GJC runner. Must not throw or gate execution.
+   */
+  readonly onRunnerHandoff?: () => void;
   readonly diagnostics?: {
     readonly executionPath: string;
     readonly retainTerminalAnalysis: (text: string) => void;
@@ -78,6 +84,12 @@ export interface GjcReviewSessionInput {
   readonly signal?: AbortSignal;
   /** Receives the redacted output tail of a failed review process; defaults to the worker journal. */
   readonly logger?: StructuredLogger;
+  /**
+   * Opt-in benchmark observation (#382): `session_setup` from entry until the review process is
+   * dispatched (checkout policy, critic file, terminal handoff, sandbox). Model execution and
+   * teardown are never included. Production never passes it.
+   */
+  readonly observation?: SourceObservation;
 }
 export interface GjcReviewSessionResult {
   readonly stdout: string;
@@ -193,6 +205,21 @@ export async function assertGjcCheckoutPolicy(source: {
 }
 
 export async function runGjcReviewSession(input: GjcReviewSessionInput): Promise<GjcReviewSessionResult> {
+  let setupStart = sourcePhaseStart(input.observation);
+  if (setupStart === undefined) return runSession(input);
+  try {
+    return await runSession(input, () => {
+      sourcePhaseEnd(input.observation, "session_setup", "ok", setupStart);
+      setupStart = undefined;
+    });
+  } catch (error) {
+    // Only a failure before dispatch is a setup failure; the model session's own outcome is not recorded.
+    sourcePhaseEnd(input.observation, "session_setup", sourceOutcomeOf(error, input.signal), setupStart);
+    throw error;
+  }
+}
+
+async function runSession(input: GjcReviewSessionInput, setupEnded?: () => void): Promise<GjcReviewSessionResult> {
   assertHeadSha(input.headSha);
   assertHeadSha(input.baseSha);
   const command = process.execPath;
@@ -263,6 +290,8 @@ export async function runGjcReviewSession(input: GjcReviewSessionInput): Promise
     });
     providerView = sandbox.provider;
     dispatchAttempted = true;
+    input.onRunnerHandoff?.();
+    setupEnded?.();
     const result = await input
       .runner({
         command: sandbox.command,
