@@ -11,5 +11,13 @@
     "skipLibCheck": true,
     "types": ["bun-types"]
   },
-  "include": ["src/**/*.ts", "contracts/**/*.ts", "test/**/*.ts", "scripts/release.ts", "scripts/release/**/*.ts"]
+  "include": [
+    "src/**/*.ts",
+    "contracts/**/*.ts",
+    "test/**/*.ts",
+    "scripts/release.ts",
+    "scripts/release/**/*.ts",
+    "scripts/benchmark-source.ts",
+    "scripts/source-workloads.ts"
+  ]
 }

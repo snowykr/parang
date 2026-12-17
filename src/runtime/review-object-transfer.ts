@@ -2,6 +2,7 @@ import { constants, createReadStream, createWriteStream } from "node:fs";
 import { copyFile, link, lstat, mkdir, readdir, realpath, rm } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import { pipeline } from "node:stream/promises";
+import { observeSourcePhase, observeSourceTransfer, type SourceObservation } from "./source-observations.js";
 
 export type ReviewObjectGit = (gitDir: string, ...args: string[]) => Promise<string>;
 
@@ -148,6 +149,17 @@ export async function verifyReviewObjectGraph(input: {
   readonly baseSha: string;
   readonly git?: ReviewObjectGit;
   readonly signal?: AbortSignal;
+  readonly observation?: SourceObservation;
+}): Promise<ReviewObjectGraph> {
+  return observeSourcePhase(input.observation, "verify", () => verifyGraph(input), input.signal);
+}
+
+async function verifyGraph(input: {
+  readonly gitDir: string;
+  readonly headSha: string;
+  readonly baseSha: string;
+  readonly git?: ReviewObjectGit;
+  readonly signal?: AbortSignal;
 }): Promise<ReviewObjectGraph> {
   const git = input.git ?? runReviewObjectGit;
   validateReviewObjectId(input.headSha);
@@ -173,10 +185,15 @@ async function copyObjectFile(
   target: string,
   signal?: AbortSignal,
   onProgress?: () => void,
+  totals?: ObjectTransferTotals,
 ): Promise<void> {
   try {
     await copyFile(source, target, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE_FORCE);
     onProgress?.();
+    if (totals) {
+      totals.reflinkFiles += 1;
+      totals.reflinkBytes += await observedSize(target);
+    }
     return;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "EEXIST") throw error;
@@ -184,10 +201,32 @@ async function copyObjectFile(
     await rm(target, { force: true });
   }
   const read = createReadStream(source, { highWaterMark: 1024 ** 2 });
-  if (onProgress) read.on("data", () => onProgress());
+  if (onProgress || totals)
+    read.on("data", (chunk: string | Buffer) => {
+      onProgress?.();
+      if (totals) totals.streamBytes += chunk.length;
+    });
   await pipeline(read, createWriteStream(target, { flags: "wx", mode: 0o400 }), {
     ...(signal === undefined ? {} : { signal }),
   });
+  if (totals) totals.streamFiles += 1;
+}
+
+/** Measurement never changes the outcome of the transfer itself. */
+function observedSize(path: string): Promise<number> {
+  return lstat(path).then(
+    (metadata) => metadata.size,
+    () => 0,
+  );
+}
+
+interface ObjectTransferTotals {
+  hardlinkFiles: number;
+  hardlinkBytes: number;
+  reflinkFiles: number;
+  reflinkBytes: number;
+  streamFiles: number;
+  streamBytes: number;
 }
 
 /** Take immutable objects, never config, refs, alternates, or a mutable checkout. */
@@ -198,6 +237,34 @@ export async function linkReviewObjectFiles(
   signal?: AbortSignal,
   mode: "link" | "copy" = "link",
   onProgress?: () => void,
+  observation?: SourceObservation,
+): Promise<void> {
+  const totals: ObjectTransferTotals | undefined =
+    observation === undefined
+      ? undefined
+      : { hardlinkFiles: 0, hardlinkBytes: 0, reflinkFiles: 0, reflinkBytes: 0, streamFiles: 0, streamBytes: 0 };
+  try {
+    await transferObjectFiles(sourceGitDir, targetGitDir, git, signal, mode, onProgress, totals);
+  } finally {
+    // Partial work before a failure is still I/O that happened.
+    if (totals) {
+      if (mode === "link") observeSourceTransfer(observation, "hardlink", totals.hardlinkFiles, totals.hardlinkBytes);
+      else {
+        observeSourceTransfer(observation, "reflink", totals.reflinkFiles, totals.reflinkBytes);
+        observeSourceTransfer(observation, "stream", totals.streamFiles, totals.streamBytes);
+      }
+    }
+  }
+}
+
+async function transferObjectFiles(
+  sourceGitDir: string,
+  targetGitDir: string,
+  git: ReviewObjectGit,
+  signal: AbortSignal | undefined,
+  mode: "link" | "copy",
+  onProgress: (() => void) | undefined,
+  totals: ObjectTransferTotals | undefined,
 ): Promise<void> {
   await assertIsolatedReviewObjectRepository(sourceGitDir, git, signal);
   for (const entry of await readdir(join(sourceGitDir, "objects"), { withFileTypes: true })) {
@@ -217,8 +284,16 @@ export async function linkReviewObjectFiles(
         continue;
       // A worker's attempt copy is later linked into the review checkout, so it
       // must not share inodes with the cache that seeds other attempts.
-      if (mode === "copy") await copyObjectFile(join(source, file.name), join(target, file.name), signal, onProgress);
-      else await link(join(source, file.name), join(target, file.name));
+      if (mode === "copy")
+        await copyObjectFile(join(source, file.name), join(target, file.name), signal, onProgress, totals);
+      else {
+        await link(join(source, file.name), join(target, file.name));
+        if (totals) {
+          // A hard link shares the inode: logical bytes only, no data written.
+          totals.hardlinkFiles += 1;
+          totals.hardlinkBytes += await observedSize(join(target, file.name));
+        }
+      }
     }
   }
 }

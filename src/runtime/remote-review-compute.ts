@@ -11,6 +11,7 @@ import {
 } from "./repository-object-cache.js";
 import type { ReviewAgentResult, ReviewResultRejection } from "./review-agent-protocol.js";
 import { isReviewObjectDrainUnresolved, reviewObjectGitCommand } from "./review-object-transfer.js";
+import { observeSourcePhase, type SourceObservation } from "./source-observations.js";
 
 export type { ControllerSourcePreparationStage } from "./repository-object-cache.js";
 
@@ -239,15 +240,26 @@ export async function prepareRemoteReviewEvidence(input: {
   readonly signal: AbortSignal;
   readonly preparationDeadlineMs?: number;
   readonly onPreparationStage?: (stage: ControllerSourcePreparationStage) => void;
+  /** Opt-in benchmark observations (#382): the whole call is timed as `prepare`. Production never passes it. */
+  readonly observation?: SourceObservation;
 }): Promise<RetainedRepositoryEvidence> {
+  return observeSourcePhase(input.observation, "prepare", () => prepareRemoteEvidence(input), input.signal);
+}
+
+async function prepareRemoteEvidence(
+  input: Parameters<typeof prepareRemoteReviewEvidence>[0],
+): Promise<RetainedRepositoryEvidence> {
   const host = input.credential.host ?? "github.com";
   if (!/^[A-Za-z0-9.-]+(?::[0-9]+)?$/.test(host)) throw new TypeError("GitHub host is invalid");
   const auth = Buffer.from(`x-access-token:${input.credential.token}`).toString("base64");
   const commandDeadline =
     input.preparationDeadlineMs === undefined ? {} : { deadlineMs: input.preparationDeadlineMs, timeoutMs: null };
   try {
+    // `observation` is named explicitly so the cache phases cannot be dropped by a change to the spread.
+    const observation = input.observation === undefined ? {} : { observation: input.observation };
     await populateFromRepositoryCache({
       ...input,
+      ...observation,
       host,
       url: `https://${host}/${input.repository.owner}/${input.repository.name}.git`,
       git: async (gitDir, ...args) => {
@@ -279,6 +291,7 @@ export async function prepareRemoteReviewEvidence(input: {
     });
     return await retainRepositoryEvidence({
       ...input,
+      ...observation,
       host,
       git: async (gitDir, args, signal) => {
         const result = await input.runner({

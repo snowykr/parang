@@ -6,6 +6,12 @@ import type { CommandRequest, CommandResult } from "../src/github-user/types.js"
 import { runReviewObjectGit, verifyReviewObjectGraph } from "../src/runtime/review-object-transfer.js";
 import { checkReviewSourceLogin, fetchReviewSource } from "../src/runtime/review-source-fetch.js";
 import type { ReviewSourceIdentity } from "../src/runtime/review-source-identity.js";
+import {
+  createSourceObservationCollector,
+  type SourceEvent,
+  type SourceObservationSnapshot,
+  type SourcePhase,
+} from "../src/runtime/source-observations.js";
 
 const identity: ReviewSourceIdentity = {
   host: "github.com",
@@ -368,4 +374,231 @@ test("preserves cancellation and unresolved native drain without exposing ordina
       },
     }),
   ).rejects.toThrow("Review source command failed");
+});
+
+const phases = (snapshot: SourceObservationSnapshot, phase: SourcePhase, outcome?: string) =>
+  snapshot.phases
+    .filter((series) => series.phase === phase && (outcome ?? series.outcome) === series.outcome)
+    .reduce((sum, series) => sum + series.count, 0);
+const events = (snapshot: SourceObservationSnapshot, event: SourceEvent) =>
+  snapshot.events.find((entry) => entry.event === event)?.count ?? 0;
+
+function expectNoSensitiveNames(snapshot: SourceObservationSnapshot) {
+  const text = JSON.stringify(snapshot);
+  for (const secret of [
+    "acme",
+    "widget",
+    "github.com",
+    "R_123",
+    "refs/",
+    identity.headSha,
+    identity.baseSha,
+    "/private/source.git",
+    "/service",
+    "secret",
+  ])
+    expect(text).not.toContain(secret);
+}
+
+test("observed fetches time metadata and each Git fetch separately and run the same commands", async () => {
+  const plain = fixture();
+  await fetchReviewSource(plain.input);
+  const observed = fixture();
+  const collector = createSourceObservationCollector();
+  await fetchReviewSource({ ...observed.input, observation: collector.observation("ssh_resident") });
+  expect(observed.calls.map(({ command, args }) => [command, ...args])).toEqual(
+    plain.calls.map(({ command, args }) => [command, ...args]),
+  );
+  expect(observed.localCalls).toEqual(plain.localCalls);
+  const snapshot = collector.snapshot();
+  expect(snapshot.phases.every((series) => series.role === "ssh_resident")).toBe(true);
+  // Two authoritative metadata reads; one Git command per exact object.
+  expect(phases(snapshot, "metadata", "ok")).toBe(2);
+  expect(phases(snapshot, "fetch", "ok")).toBe(2);
+  expect(phases(snapshot, "fetch", "error")).toBe(0);
+  expect(events(snapshot, "fetch_exact")).toBe(2);
+  expect(events(snapshot, "fetch_skipped_present")).toBe(0);
+  // This fixture writes no object files, so nothing is counted as fetched.
+  expect(snapshot.transfers).toEqual([{ role: "ssh_resident", kind: "fetched", operations: 2, files: 0, bytes: 0 }]);
+  expectNoSensitiveNames(snapshot);
+});
+
+test("objects already present skip Git transfer and are counted, not timed as fetches", async () => {
+  const f = fixture();
+  f.objects.add(identity.headSha);
+  f.objects.add(identity.baseSha);
+  const collector = createSourceObservationCollector();
+  await fetchReviewSource({ ...f.input, observation: collector.observation("local") });
+  const snapshot = collector.snapshot();
+  expect(events(snapshot, "fetch_skipped_present")).toBe(2);
+  expect(events(snapshot, "fetch_exact")).toBe(0);
+  expect(phases(snapshot, "fetch")).toBe(0);
+  expect(phases(snapshot, "metadata", "ok")).toBe(2);
+  expect(snapshot.transfers).toEqual([]);
+});
+
+test("a refused exact fetch is an error phase followed by a counted ref fallback", async () => {
+  const f = fixture();
+  f.setFetch((ref) => {
+    if (ref === identity.headSha || ref === identity.baseSha)
+      return { exitCode: 1, stdout: "", stderr: `fatal: remote error: upload-pack: not our ref ${ref}` };
+    if (ref === "refs/pull/42/head") f.objects.add(identity.headSha);
+    if (ref === "refs/heads/main") f.objects.add(identity.baseSha);
+    return ok();
+  });
+  const collector = createSourceObservationCollector();
+  await fetchReviewSource({ ...f.input, observation: collector.observation("ssh_resident") });
+  expect(f.calls.filter((c) => c.command === "git").map((c) => c.args.at(-1))).toEqual([
+    identity.headSha,
+    "refs/pull/42/head",
+    identity.baseSha,
+    "refs/heads/main",
+  ]);
+  const snapshot = collector.snapshot();
+  expect(phases(snapshot, "fetch", "error")).toBe(2);
+  expect(phases(snapshot, "fetch", "ok")).toBe(2);
+  expect(events(snapshot, "fetch_exact")).toBe(2);
+  expect(events(snapshot, "fetch_ref_fallback")).toBe(2);
+  expect(events(snapshot, "fetch_failed")).toBe(0);
+  expect(snapshot.transfers[0]).toMatchObject({ kind: "fetched", operations: 4 });
+  expectNoSensitiveNames(snapshot);
+});
+
+test("fetch and metadata failures are the same errors observed or not and are recorded as error outcomes", async () => {
+  const denied = () => {
+    const f = fixture();
+    f.setFetch(() => ({ exitCode: 1, stdout: "secret", stderr: "secret authentication failure" }));
+    return f;
+  };
+  const plainError = await fetchReviewSource(denied().input).catch((error: unknown) => error);
+  const collector = createSourceObservationCollector();
+  const observed = denied();
+  const observation = collector.observation("local");
+  const observedError = await fetchReviewSource({ ...observed.input, observation }).catch((error: unknown) => error);
+  expect(plainError).toMatchObject({ name: "ReviewSourceFetchError" });
+  expect(observedError).toMatchObject({
+    name: "ReviewSourceFetchError",
+    failure: (plainError as { failure: string }).failure,
+  });
+  expect((observedError as Error).message).toBe((plainError as Error).message);
+  expect(observed.calls.filter((c) => c.command === "git")).toHaveLength(1);
+  let snapshot = collector.snapshot();
+  expect(phases(snapshot, "fetch", "error")).toBe(1);
+  expect(events(snapshot, "fetch_failed")).toBe(1);
+  expect(events(snapshot, "fetch_ref_fallback")).toBe(0);
+  expectNoSensitiveNames(snapshot);
+
+  collector.reset();
+  const unreadable = fixture();
+  const { runner } = unreadable.input;
+  await expect(
+    fetchReviewSource({
+      ...unreadable.input,
+      observation,
+      runner: async (request) =>
+        request.command === "gh" ? { exitCode: 1, stdout: "", stderr: "gh: Not Found (HTTP 404)\n" } : runner(request),
+    }),
+  ).rejects.toMatchObject({ name: "ReviewSourceFetchError", failure: "unreadable" });
+  snapshot = collector.snapshot();
+  expect(phases(snapshot, "metadata", "error")).toBe(1);
+  expect(phases(snapshot, "fetch")).toBe(0);
+});
+
+test("a fetch cancelled while running is an aborted outcome", async () => {
+  const f = fixture();
+  const aborter = new AbortController();
+  const { runner } = f.input;
+  const collector = createSourceObservationCollector();
+  const run = fetchReviewSource({
+    ...f.input,
+    signal: aborter.signal,
+    observation: collector.observation("ssh_resident"),
+    runner: async (request) => {
+      if (request.command === "git") {
+        aborter.abort(new Error("review cancelled"));
+        return { exitCode: 143, stdout: "", stderr: "" };
+      }
+      return runner(request);
+    },
+  });
+  await expect(run).rejects.toThrow("review cancelled");
+  const snapshot = collector.snapshot();
+  expect(phases(snapshot, "metadata", "ok")).toBe(1);
+  expect(phases(snapshot, "fetch", "aborted")).toBe(1);
+  expect(phases(snapshot, "fetch", "error")).toBe(0);
+});
+
+test("a real observed Git fetch records the object store growth of each command", async () => {
+  const root = await mkdtemp(join(tmpdir(), "parang-fetch-observed-"));
+  try {
+    const gitDir = join(root, "attempt.git");
+    const source = join(root, "source.git");
+    for (const dir of [source, gitDir]) await runReviewObjectGit(dir, "init", "--bare", "--quiet", "--template=", dir);
+    const tree = await runReviewObjectGit(source, "mktree");
+    const commit = (...parents: string[]) =>
+      runReviewObjectGit(
+        source,
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "commit-tree",
+        tree,
+        ...parents,
+        "-m",
+        "fixture",
+      );
+    // The base is the head's parent, so the head fetch brings it along.
+    const baseSha = await commit();
+    const headSha = await commit("-p", baseSha);
+    const f = fixture();
+    const collector = createSourceObservationCollector();
+    await fetchReviewSource({
+      ...f.input,
+      identity: { ...identity, headSha, baseSha },
+      gitDir,
+      git: runReviewObjectGit,
+      observation: collector.observation("ssh_resident"),
+      runner: async (request) => {
+        if (request.command === "gh")
+          return ok(JSON.stringify({ ...pr(), base: { ...pr().base, sha: baseSha }, head: { sha: headSha } }));
+        const args = [
+          "-c",
+          "protocol.file.allow=always",
+          "-c",
+          "fetch.unpackLimit=1",
+          ...request.args.slice(0, -2),
+          source,
+          request.args.at(-1)!,
+        ];
+        const child = Bun.spawn(["git", ...args], {
+          cwd: "/",
+          env: { ...request.env, HOME: root, PATH: process.env.PATH },
+          stdin: "ignore",
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [exitCode, stdout, stderr] = await Promise.all([
+          child.exited,
+          new Response(child.stdout).text(),
+          new Response(child.stderr).text(),
+        ]);
+        return { exitCode, stdout, stderr };
+      },
+    });
+    expect(await runReviewObjectGit(gitDir, "rev-parse", "refs/parang/head")).toBe(headSha);
+    const snapshot = collector.snapshot();
+    expect(phases(snapshot, "fetch", "ok")).toBe(1);
+    expect(events(snapshot, "fetch_exact")).toBe(1);
+    // The head fetch brings the base too, so the base is already present.
+    expect(events(snapshot, "fetch_skipped_present")).toBe(1);
+    const [fetched] = snapshot.transfers;
+    expect(fetched).toMatchObject({ role: "ssh_resident", kind: "fetched", operations: 1 });
+    expect(fetched!.files).toBeGreaterThan(0);
+    expect(fetched!.bytes).toBeGreaterThan(0);
+    expect(JSON.stringify(snapshot)).not.toContain(root);
+    expect(JSON.stringify(snapshot)).not.toContain(headSha);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });

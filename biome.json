@@ -11,6 +11,8 @@
       "src/**/*.ts",
       "test/**/*.ts",
       "contracts/**/*.ts",
+      "scripts/benchmark-source.ts",
+      "scripts/source-workloads.ts",
       "scripts/release.ts",
       "scripts/release/**/*.ts",
       "*.json",

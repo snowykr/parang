@@ -108,6 +108,19 @@ export class PrometheusMetrics {
   }
 }
 
+/** Runtime paths that persist the dashboard current head after an authenticated PR read. */
+export type DashboardHeadCaller =
+  | "completed_discovery"
+  | "ci_refresh"
+  | "ci_refresh_batch"
+  | "waiting_mergeability"
+  | "review_request"
+  | "open_discovery"
+  | "review_snapshot"
+  | "resolve_pull_request";
+/** Optional dashboard current-head writes that give up instead of waiting for a busy SQLite writer. */
+export type DashboardHeadPhase = "capture" | "invalidate" | "commit" | "revoke";
+
 /**
  * Fixed-name control-plane measurements. Labels deliberately describe only
  * bounded operational dimensions; repository IDs, PR numbers, SHA values,
@@ -184,5 +197,28 @@ export class ControlPlaneMetrics {
   }
   worktreeReclaim(outcome: "removed" | "active" | "ambiguous" | "refused" | "failed"): void {
     this.registry.counter("parang_worktree_reclaims_total", "Controller worktree reclaim decisions", { outcome });
+  }
+  /** One contended optional write; a single read may contend in several phases. */
+  dashboardHeadContention(caller: DashboardHeadCaller, phase: DashboardHeadPhase): void {
+    this.registry.counter(
+      "parang_dashboard_head_contention_total",
+      "Dashboard current-head write attempts that encountered SQLite writer contention",
+      { caller, phase },
+    );
+  }
+  dashboardHeadRecovered(caller: DashboardHeadCaller): void {
+    this.registry.counter(
+      "parang_dashboard_head_recovered_total",
+      "Dashboard current-head confirmations recovered on the same read after writer contention",
+      { caller },
+    );
+  }
+  /** One authenticated PR read whose dashboard current-head persistence was lost to writer contention. */
+  dashboardHeadSkipped(caller: DashboardHeadCaller): void {
+    this.registry.counter(
+      "parang_dashboard_head_skipped_total",
+      "Authenticated PR reads whose dashboard current-head persistence was skipped under writer contention",
+      { caller },
+    );
   }
 }
