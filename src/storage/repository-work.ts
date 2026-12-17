@@ -8741,13 +8741,14 @@ export class RepositoryWork extends RepositoryLifecycle {
       )
       .get(repositoryId, pullRequestNumber, completionHead ?? null);
   }
-  // A same-head open poll can establish reopening without proving a formal
-  // verdict. It must fall between the closure and the selected Local result.
+  // Discovery may flush an open poll after the Local result. It must have
+  // established reopening by the time the operator hid this exact card.
   private observedReopening(
     repositoryId: string,
     pullRequestNumber: number,
     local: { headSha: string; submittedAt: string },
     closedAt: string,
+    dismissedAt: string,
   ): boolean {
     return (
       this.database.sqlite
@@ -8756,7 +8757,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         AND status = 'STALE' AND stale_reason = 'not_resolved'
         AND julianday(observed_at) > julianday(?) AND julianday(observed_at) <= julianday(?)
       LIMIT 1`)
-        .get(repositoryId, pullRequestNumber, local.headSha, closedAt, local.submittedAt) != null
+        .get(repositoryId, pullRequestNumber, local.headSha, closedAt, dismissedAt) != null
     );
   }
   dismissMergedCompletedReview(
@@ -8850,8 +8851,12 @@ export class RepositoryWork extends RepositoryLifecycle {
         card.headSha.toLowerCase() !== headSha.toLowerCase()
       )
         return "conflict";
+      const dismissed = this.database.sqlite
+        .query<{ dismissed_at: string }, [string, number, string, string, string]>(
+          "SELECT dismissed_at FROM completed_review_card_dismissals WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?) AND submitted_at = ? AND request_epoch = ? LIMIT 1",
+        )
+        .get(repositoryId, pullRequestNumber, headSha, submittedAt, dismissalEpoch);
       let current: { headSha: string; submittedAt: string } | undefined;
-      let replayOnly = false;
       if (card?.kind === "COMPLETED" && card.lane === "Completed") current = card;
       else {
         // A retained assignment can mask a newer manual queue. Before using
@@ -8873,20 +8878,29 @@ export class RepositoryWork extends RepositoryLifecycle {
           const local = inspection.local;
           if (sameHead && latest.status === "RESOLVED" && latest.submitted_at) {
             current = { headSha: latest.head_sha, submittedAt: latest.submitted_at };
-          } else if (
-            local &&
-            local.headSha.toLowerCase() === headSha.toLowerCase() &&
-            local.submittedAt === submittedAt &&
-            latest.status !== "MERGED" &&
-            !["merged", "merged_with_fix"].includes(latest.stale_reason ?? "") &&
-            Date.parse(latest.observed_at) <= Date.parse(local.submittedAt) &&
-            (latest.stale_reason !== "closed" ||
-              this.observedReopening(repositoryId, pullRequestNumber, local, latest.observed_at))
-          ) {
+          } else {
             // Skipping an inconclusive poll may reveal an even older head.
             // Only a receipt for the selected Local generation can outlive it.
-            replayOnly = true;
-          } else return "conflict";
+            if (
+              !dismissed ||
+              !local ||
+              latest.status === "MERGED" ||
+              ["merged", "merged_with_fix"].includes(latest.stale_reason ?? "") ||
+              !(Date.parse(latest.observed_at) <= Date.parse(local.submittedAt))
+            )
+              return "conflict";
+            if (
+              latest.stale_reason === "closed" &&
+              !this.observedReopening(
+                repositoryId,
+                pullRequestNumber,
+                local,
+                latest.observed_at,
+                dismissed.dismissed_at,
+              )
+            )
+              return "conflict";
+          }
         }
       }
       const request = this.database.sqlite
@@ -8897,11 +8911,6 @@ export class RepositoryWork extends RepositoryLifecycle {
       const requestEpoch = request?.request_epoch ?? request?.observed_at ?? current?.submittedAt ?? submittedAt;
       if (requestEpoch !== dismissalEpoch) return "conflict";
       if (current !== undefined && current.submittedAt !== submittedAt) return "conflict";
-      const dismissed = this.database.sqlite
-        .query<{ found: number }, [string, number, string, string, string]>(
-          "SELECT 1 AS found FROM completed_review_card_dismissals WHERE repository_id = ? AND pull_request_number = ? AND lower(head_sha) = lower(?) AND submitted_at = ? AND request_epoch = ? LIMIT 1",
-        )
-        .get(repositoryId, pullRequestNumber, headSha, submittedAt, dismissalEpoch);
       if (dismissed) {
         if (
           !current &&
@@ -8912,7 +8921,6 @@ export class RepositoryWork extends RepositoryLifecycle {
           return "conflict";
         return "already_dismissed";
       }
-      if (replayOnly) return "conflict";
       if (current === undefined) {
         const priorDismissal = this.database.sqlite
           .query<{ found: number }, [string, number, string]>(
