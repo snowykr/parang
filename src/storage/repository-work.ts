@@ -8458,7 +8458,15 @@ export class RepositoryWork extends RepositoryLifecycle {
       );
     return id;
   }
-  recordCompletedReviewSnapshot(snapshot: CompletedReviewObservation | CompletedReviewSnapshot): string {
+  completedReviewHighWater(): number {
+    return this.database.sqlite
+      .query<{ high_water: number }, []>("SELECT COALESCE(MAX(rowid), 0) AS high_water FROM completed_review_snapshots")
+      .get()!.high_water;
+  }
+  recordCompletedReviewSnapshot(
+    snapshot: CompletedReviewObservation | CompletedReviewSnapshot,
+    sweepHighWater?: number,
+  ): string {
     if (!Number.isSafeInteger(snapshot.pullRequestNumber) || snapshot.pullRequestNumber < 1)
       throw new TypeError("completed review pull request number must be a positive safe integer");
     if (!/^[0-9a-f]{40}$/i.test(snapshot.headSha))
@@ -8482,7 +8490,29 @@ export class RepositoryWork extends RepositoryLifecycle {
       )
         throw new TypeError("completed review requires a canonical publisher principal and host");
     }
-    return this.database.transaction(() => this.writeCompletedReviewSnapshot(snapshot));
+    return this.database.transaction(() => {
+      // A sweep buffers open-PR observations across candidates. A webhook can
+      // publish a verdict and the operator can hide it before the sweep flushes.
+      // Defer a racing invalidation to the next sweep, never a closure or merge.
+      if (
+        sweepHighWater !== undefined &&
+        snapshot.status === "STALE" &&
+        ["stale_head", "new_request", "dismissed"].includes(snapshot.staleReason ?? "")
+      ) {
+        const newer = this.database.sqlite
+          .query<{ id: string }, [string, number, number, string]>(`
+          SELECT s.id FROM completed_review_snapshots s
+          JOIN completed_review_card_dismissals d ON d.repository_id = s.repository_id
+            AND d.pull_request_number = s.pull_request_number AND lower(d.head_sha) = lower(s.head_sha)
+            AND d.submitted_at = s.submitted_at
+          WHERE s.repository_id = ? AND s.pull_request_number = ? AND s.rowid > ?
+            AND lower(s.head_sha) = lower(?) AND s.status = 'RESOLVED'
+          ORDER BY s.rowid DESC LIMIT 1`)
+          .get(snapshot.repositoryId, snapshot.pullRequestNumber, sweepHighWater, snapshot.headSha);
+        if (newer) return newer.id;
+      }
+      return this.writeCompletedReviewSnapshot(snapshot);
+    });
   }
 
   private writeCompletedReviewSnapshot(snapshot: CompletedReviewObservation | CompletedReviewSnapshot): string {
