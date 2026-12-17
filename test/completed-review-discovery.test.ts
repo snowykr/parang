@@ -907,7 +907,8 @@ test.each([
 test.each([
   "re-observed",
   "first-sighting",
-] as const)("#329 a delayed %s APPROVED webhook hidden during a buffered same-head CHANGES_REQUESTED sweep cannot fence it", async (variant) => {
+  "dismissed",
+] as const)("#329 a delayed %s APPROVED webhook hidden during a buffered sweep cannot fence the later GitHub state", async (variant) => {
   const database = new ParangDatabase(":memory:");
   try {
     const { runtime, repositories, number, pr, reviews, diagnostics, sweep, card, latest, hide, receipts } =
@@ -954,8 +955,8 @@ test.each([
     }
     expect(receipts()).toEqual([]);
 
-    // The same reviewer submits T2; the sweep reads it, and T1's delayed delivery lands before the flush.
-    reviews.set(number, [approval, changes]);
+    // The read already includes T1's dismissal or a later verdict before the delayed webhook arrives.
+    reviews.set(number, variant === "dismissed" ? [{ ...approval, state: "DISMISSED" }] : [approval, changes]);
     let saved: ReturnType<typeof receipts> = [];
     await sweep(async () => {
       await dispatchDaemonWebhook(repositories, runtime, delayedApproval);
@@ -969,6 +970,14 @@ test.each([
     });
     expect(saved).toHaveLength(1);
 
+    if (variant === "dismissed") {
+      expect(latest()).toMatchObject({ status: "STALE", stale_reason: "dismissed" });
+      expect(repositories.hasEffectiveFormalReview(repository.id, number, pr.headRefOid)).toBeFalse();
+      expect(hide(approvedAt)).toBe("conflict");
+      expect(receipts()).toEqual(saved);
+      expect(diagnostics).toEqual([]);
+      return;
+    }
     // T2 was submitted after T1 and read by the sweep, so hiding T1 cannot suppress it.
     expect(latest()).toEqual({
       head_sha: pr.headRefOid,
