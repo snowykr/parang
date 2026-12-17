@@ -795,6 +795,93 @@ test.each([
   }
 });
 
+test("#329 an already-read unmarked COMMENT hidden from its first webhook cannot fence the effective same-head APPROVED", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const { runtime, repositories, number, pr, reviews, diagnostics, sweep, card, latest, hide, receipts } =
+      await sameHeadSweepFixture(database, true);
+    const approvedAt = reviewAt;
+    const commentedAt = "2026-08-21T00:01:00.000Z";
+    const approval = review("APPROVED", pr.headRefOid, approvedAt);
+    // An ordinary reviewer COMMENT without the parang marker is never formal review evidence.
+    const comment = { ...review("COMMENTED", pr.headRefOid, commentedAt), body: "A normal review comment" };
+    const commentWebhook = {
+      deliveryId: "ordinary-comment",
+      event: "pull_request_review",
+      payload: {
+        action: "submitted",
+        number,
+        repository: { full_name: repository.externalId, html_url: "https://github.com/acme/widget" },
+        sender: { login: "reviewer" },
+        review: {
+          id: comment.id,
+          state: "commented",
+          body: comment.body,
+          commit_id: pr.headRefOid,
+          submitted_at: commentedAt,
+          user: { login: "reviewer" },
+        },
+        pull_request: {
+          number,
+          head: { sha: pr.headRefOid },
+          base: { sha: pr.baseRefOid },
+          html_url: `https://github.com/acme/widget/pull/${number}`,
+        },
+      },
+    };
+
+    reviews.set(number, [approval]);
+    await sweep();
+    expect(latest()).toMatchObject({ head_sha: pr.headRefOid, review_state: "APPROVED", submitted_at: approvedAt });
+    expect(card()).toMatchObject({ kind: "COMPLETED", headSha: pr.headRefOid, submittedAt: approvedAt });
+    expect(repositories.hasEffectiveFormalReview(repository.id, number, pr.headRefOid)).toBeTrue();
+    expect(receipts()).toEqual([]);
+
+    // The authenticated read already includes T2, yet still selects T1 as the effective verdict.
+    reviews.set(number, [approval, comment]);
+    let saved: ReturnType<typeof receipts> = [];
+    await sweep(async () => {
+      // T2's first delivery lands unverified as RESOLVED/COMMENTED and the operator hides it.
+      await dispatchDaemonWebhook(repositories, runtime, commentWebhook);
+      expect(latest()).toMatchObject({ head_sha: pr.headRefOid, review_state: "COMMENTED", submitted_at: commentedAt });
+      expect(card()).toMatchObject({ kind: "COMPLETED", headSha: pr.headRefOid, submittedAt: commentedAt });
+      expect(hide(commentedAt)).toBe("dismissed");
+      saved = receipts();
+      expect(saved).toHaveLength(1);
+      expect(saved[0]).toMatchObject({ head_sha: pr.headRefOid, submitted_at: commentedAt });
+      expect(card()).toBeUndefined();
+    });
+    expect(saved).toHaveLength(1);
+
+    // Hiding an already-read non-verdict must not drop the effective T1 approval.
+    expect(latest()).toEqual({
+      head_sha: pr.headRefOid,
+      status: "RESOLVED",
+      review_state: "APPROVED",
+      stale_reason: null,
+      submitted_at: approvedAt,
+    });
+    expect(card()).toMatchObject({
+      kind: "COMPLETED",
+      headSha: pr.headRefOid,
+      submittedAt: approvedAt,
+      completionSource: "REMOTE_VERIFIED",
+    });
+    expect(repositories.hasEffectiveFormalReview(repository.id, number, pr.headRefOid)).toBeTrue();
+    expect(receipts()).toEqual(saved);
+
+    // The next unchanged sweep keeps T1 effective and T2's receipt immutable.
+    await sweep();
+    expect(latest()).toMatchObject({ review_state: "APPROVED", submitted_at: approvedAt });
+    expect(card()).toMatchObject({ kind: "COMPLETED", headSha: pr.headRefOid, submittedAt: approvedAt });
+    expect(repositories.hasEffectiveFormalReview(repository.id, number, pr.headRefOid)).toBeTrue();
+    expect(receipts()).toEqual(saved);
+    expect(diagnostics).toEqual([]);
+  } finally {
+    database.close();
+  }
+});
+
 test("#329 a peer candidate's transient 503 cannot discard an already verified COMMENT or report a healthy sweep", async () => {
   const database = new ParangDatabase(":memory:");
   try {

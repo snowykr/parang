@@ -1523,22 +1523,23 @@ async function createProductionRoleRuntime(
         const latestRequest = requests
           .filter((request) => request.login.toLowerCase() === viewerLogin)
           .sort((left, right) => Date.parse(right.requestedAt) - Date.parse(left.requestedAt))[0];
+        const viewerReviews = reviews.filter((review) => review.login?.toLowerCase() === viewerLogin);
         const latestReview = newestReviewOccurrence(
-          reviews.filter(
+          viewerReviews.filter(
             (review) =>
-              review.login?.toLowerCase() === viewerLogin &&
-              (["APPROVED", "CHANGES_REQUESTED", "DISMISSED"].includes(review.state) ||
-                (commentReviewAllowed && isCommentReviewCompletion(review))),
+              ["APPROVED", "CHANGES_REQUESTED", "DISMISSED"].includes(review.state) ||
+              (commentReviewAllowed && isCommentReviewCompletion(review)),
           ),
         );
-        // Even a stale outcome can positively identify which submission the
-        // authenticated read already saw, without publishing it as a verdict.
+        // A dismissal or ordinary comment can date a read without qualifying
+        // as an effective verdict. Its delayed webhook is not newer evidence.
+        const lastSeenSubmission = newestReviewOccurrence(viewerReviews)?.submittedAt;
         if (coverage) {
           writeWhileManagementCurrent(repository.id, managementCurrent, () => {
-            if (retainEvidence) retainEvidence(pullRequestNumber, latestReview?.submittedAt, coverage);
+            if (retainEvidence) retainEvidence(pullRequestNumber, lastSeenSubmission, coverage);
             else options.repositories.recordCompletedReviewSnapshot(coverage);
           });
-        } else retainEvidence?.(pullRequestNumber, latestReview?.submittedAt, undefined);
+        } else retainEvidence?.(pullRequestNumber, lastSeenSubmission, undefined);
         if (latestReview?.state.toUpperCase() === "DISMISSED") {
           return {
             repositoryId: repository.id,

@@ -8509,7 +8509,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       ) {
         // A late webhook can repeat an already known verdict or deliver a
         // previously unseen but older submission. Neither supersedes this read.
-        const observedSubmission = snapshot.status === "RESOLVED" ? snapshot.submittedAt : lastSeenSubmission;
+        const observedSubmission = lastSeenSubmission ?? snapshot.submittedAt;
         const newer = this.database.sqlite
           .query<{ id: string }, [string, number, number, number, number, string | null]>(`
           SELECT s.id FROM completed_review_snapshots s
