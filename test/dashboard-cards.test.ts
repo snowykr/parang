@@ -4495,7 +4495,8 @@ test.each([
   ["not_resolved", "stale_head"],
   ["not_resolved", "dismissed"],
   ["closed", "not_resolved"],
-])("#329 exact hidden Local replay after %s on the previous head and %s on this head", (previousReason, staleReason) => {
+  ["closed", "buffered"],
+])("#329 exact hidden Local replay after %s on the previous head and %s on this head", async (previousReason, staleReason) => {
   const { database, repositories } = fixture(false);
   try {
     const number = 355;
@@ -4509,20 +4510,27 @@ test.each([
       staleReason: previousReason,
       observedAt: new Date(Date.now() - 2000).toISOString(),
     });
-    repositories.recordCompletedReviewSnapshot({
-      repositoryId: repository.id,
-      pullRequestNumber: number,
-      headSha: sha,
-      status: "STALE",
-      staleReason,
-      observedAt: new Date(Date.now() - 1000).toISOString(),
-    });
+    const observeOpen = (reason: string, at: number) =>
+      repositories.recordCompletedReviewSnapshot({
+        repositoryId: repository.id,
+        pullRequestNumber: number,
+        headSha: sha,
+        status: "STALE",
+        staleReason: reason,
+        observedAt: new Date(at).toISOString(),
+      });
+    if (staleReason !== "buffered") observeOpen(staleReason, Date.now() - 1000);
     const publication = materialize(
       repositories,
       publicationIdentity(number, sha, "5", "CHANGES_REQUESTED"),
       "formal verdict",
     );
     setPublicationState(database, publication.action, "CONFIRMED");
+    if (staleReason === "buffered") {
+      // Discovery can persist its open result after a concurrent Local confirmation.
+      await Bun.sleep(2);
+      observeOpen("not_resolved", Date.now());
+    }
     const current = () => cards(repositories).find((card) => card.pullRequestNumber === number);
     const local = current();
     if (local?.kind !== "COMPLETED") throw new Error("expected local completion");
