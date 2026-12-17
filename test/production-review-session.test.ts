@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
@@ -1214,6 +1215,128 @@ test("#376 production Local review is Preparing through checkout, In progress at
     }
   } finally {
     database.close();
+  }
+});
+
+test("#057reg #376 a production Local runner handoff whose admission writes are refused by another SQLite writer still reaches In progress while the runner is held", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "parang-local-handoff-busy-"));
+  const path = join(directory, "state.sqlite");
+  const database = new ParangDatabase(path);
+  // An independent connection to the same file, as the daemon and review worker share one database.
+  const writer = new Database(path);
+  const runner = Promise.withResolvers<void>();
+  let review: ReturnType<typeof runOneReview> | undefined;
+  try {
+    const repositories = new Repositories(database);
+    markLocalReady(repositories);
+    const requestedAt = new Date().toISOString();
+    const job = admitNativeJob(repositories, repository, requestedAt, false);
+    repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha,
+      source: "poll",
+      requestedAt,
+      requestEpoch: requestedAt,
+    });
+    // The first admission writes meet a real external writer and are refused
+    // (SQLITE_BUSY, no busy wait); later writes run against a free database.
+    const refusals = 2;
+    const attempts: boolean[] = [];
+    const record = repositories.recordLocalExecutionAdmission.bind(repositories);
+    const timestamps: (string | undefined)[] = [];
+    repositories.recordLocalExecutionAdmission = (jobId, claimToken, admittedAt) => {
+      timestamps.push(admittedAt);
+      if (attempts.length >= refusals) {
+        const recorded = record(jobId, claimToken, admittedAt);
+        attempts.push(recorded);
+        return recorded;
+      }
+      writer.exec("BEGIN IMMEDIATE");
+      try {
+        const recorded = record(jobId, claimToken, admittedAt);
+        attempts.push(recorded);
+        return recorded;
+      } finally {
+        writer.exec("ROLLBACK");
+      }
+    };
+    const admitted = () =>
+      database.sqlite.query("SELECT 1 FROM local_execution_admissions_v1 WHERE job_id = ?").get(job.id) !== null;
+    const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
+    const gateway = nativeGateway({
+      verifyUser: async () => ({ login: "reviewer" }),
+      getPullRequest: async () => pullRequest,
+      getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+      listOpenPullRequests: async () => [{ number: 7, headSha, baseSha, requestedReviewers: ["reviewer"] }],
+      getPullRequestReviewRequests: async () => [{ login: "reviewer", requestedAt }],
+      getPullRequestReviews: async () => [],
+      run: async () => ({
+        exitCode: 0,
+        stdout: JSON.stringify({ submitted_at: new Date().toISOString() }),
+        stderr: "",
+      }),
+    } as unknown as GhGateway);
+    const held = Promise.withResolvers<void>();
+    const runtime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} } },
+      repositories,
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "github-token",
+        PARANG_WORKSPACE_ROOT: fixtureWorkspaceRoot,
+        PARANG_GJC_AGENT_DIR: "/gjc-agent",
+      },
+      seams: {
+        gateway,
+        createWorktree: async () => ({ path: "/reviews/pr7", cleanup: async () => {} }),
+        // The session seam stands in for the sandboxed GJC runner handoff; it stays
+        // running until the test has observed the card.
+        runReviewSession: async () => {
+          held.resolve();
+          await runner.promise;
+          return { stdout: analysisOutput(), stderr: "" };
+        },
+      },
+    });
+    review = runOneReview(repositories, runtime.executeReview);
+    await Promise.race([held.promise, review]);
+    // The handoff happened and its first write was genuinely refused by the other writer.
+    expect(attempts[0]).toBeFalse();
+
+    // Without any write from the test, the held attempt converges to In progress
+    // within a few 250ms retry intervals.
+    const deadline = performance.now() + 3_000;
+    while (observeCardPhase(repositories, job.id, "analysis").phase !== "In progress" && performance.now() < deadline)
+      await Bun.sleep(25);
+    expect(observeCardPhase(repositories, job.id, "analysis")).toEqual({
+      at: "analysis",
+      kind: "RUNNING",
+      phase: "In progress",
+      environmentLabel: "Local",
+    });
+    expect(admitted()).toBeTrue();
+    expect(attempts.slice(0, refusals)).toEqual([false, false]);
+    expect(attempts.at(-1)).toBeTrue();
+    expect(timestamps[0]).toBeDefined();
+    expect(new Set(timestamps).size).toBe(1);
+    // The runner was never delayed: it is still held while the card is corrected.
+    expect(database.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(job.id)).toEqual({
+      state: "RUNNING",
+    });
+
+    runner.resolve();
+    expect(await review).toBeTrue();
+    for (const card of repositories.dashboardStatus().cards.filter((item) => item.pullRequestNumber === 7)) {
+      expect(card.lane).not.toBe("In progress");
+      expect(card).not.toHaveProperty("phase");
+    }
+  } finally {
+    runner.resolve();
+    await review;
+    writer.close();
+    database.close();
+    await rm(directory, { recursive: true, force: true });
   }
 });
 

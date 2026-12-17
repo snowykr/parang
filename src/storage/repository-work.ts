@@ -2625,7 +2625,7 @@ export class RepositoryWork extends RepositoryLifecycle {
    * Display-only checkpoint: this exact live Local attempt handed its sandboxed
    * checkout to the GJC runner. It grants no execution, custody or result authority.
    */
-  recordLocalExecutionAdmission(jobId: string, claimToken: string): boolean {
+  recordLocalExecutionAdmission(jobId: string, claimToken: string, admittedAt = now()): boolean {
     // One guarded INSERT is atomic. A busy writer must not delay runner launch.
     return (
       this.database.tryWithoutBusyWait(() => {
@@ -2637,7 +2637,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           AND EXISTS (SELECT 1 FROM compute_environment_reservations r
             WHERE r.claim_token=run.id AND r.job_id=run.job_id AND r.environment_id='local' AND r.state<>'RELEASED')
         ON CONFLICT(claim_token) DO NOTHING`)
-          .run(now(), claimToken, jobId);
+          .run(admittedAt, claimToken, jobId);
         if (inserted.changes === 1) return true;
         return (
           this.database.sqlite
