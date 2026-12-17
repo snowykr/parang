@@ -4519,6 +4519,7 @@ async function createProductionRoleRuntime(
       const managementCurrent = captureManagement(repository.id);
       if (!managementCurrent()) return false;
       const current = await dashboardHeadRead(
+        "completed_discovery",
         repository.id,
         pullRequestNumber,
         () => gateway.getPullRequest({ owner: repository.owner, repo: repository.name, number: pullRequestNumber }),
