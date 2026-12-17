@@ -209,6 +209,7 @@ export interface ControlPlaneRuntime {
   readonly discoverCompletedReviews?: (
     repository: RepositoryConfig,
     scope?: "all" | "terminal_candidates",
+    beginRead?: (pullRequestNumber: number) => void,
   ) => Promise<readonly CompletedReviewObservation[]>;
   /** Bounded read-only recovery of durably fenced publication attempts. */
   readonly reconcilePublications?: () => Promise<void>;
@@ -1275,8 +1276,10 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
         if (stored.managed === false) continue;
         try {
           const repository = policyRepository(stored);
-          const sweepHighWater = repositories.completedReviewHighWater();
-          const discovered = await runtime.discoverCompletedReviews(repository, scope);
+          const readFences = new Map<number, number>();
+          const discovered = await runtime.discoverCompletedReviews(repository, scope, (number) => {
+            readFences.set(number, repositories.completedReviewHighWater());
+          });
           if (stopped) break;
           const current = repositories.getRepository(stored.id);
           if (!current || current.managed === false || current.managementRevision !== stored.managementRevision)
@@ -1302,7 +1305,10 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
           for (const observation of discovered) {
             const live = repositories.getRepository(stored.id);
             if (!live || live.managed === false || live.managementRevision !== stored.managementRevision) break;
-            repositories.recordCompletedReviewSnapshot(observation, sweepHighWater);
+            if (
+              !repositories.recordDiscoveredCompletedReview(observation, readFences.get(observation.pullRequestNumber))
+            )
+              continue;
             const closedPullRequest =
               observation.status === "MERGED" ||
               (observation.status === "STALE" &&
