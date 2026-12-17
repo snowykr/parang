@@ -819,6 +819,34 @@ test("Overview hide confirmations preserve identity, focus, and cancel without w
   expect(dashboardStyles).toContain(".dialog-actions .btn{width:100%}");
 });
 
+test.each([
+  "409",
+  "drop",
+  "moved",
+])("#057edge a failed Hide returns keyboard focus unless the user moved it: %s", async (outcome) => {
+  const app = await createDashboardApp();
+  const post = app.hold("/dashboard/api/dismiss-completed");
+  const selector = '[aria-label="Hide completed card for acme/api #308"]';
+  const opener = app.document.querySelector<HTMLButtonElement>(selector)!;
+  opener.focus();
+  await confirmBoardHide(app, "completed", "acme/api", 308);
+  expect(opener.isConnected).toBeFalse();
+  const filter = app.document.querySelector<HTMLButtonElement>("#board-filter-trigger")!;
+  expect(app.document.activeElement?.id).toBe(filter.id);
+  if (outcome === "moved") {
+    // The fixture's focus() changes activeElement without dispatching native blur.
+    filter.dispatchEvent(new app.window.Event("blur"));
+    app.document.querySelector<HTMLElement>("#board a.pr-link")!.focus();
+    filter.focus();
+  }
+  if (outcome === "drop") await post.drop();
+  else await post.release(Response.json({ error: "not applied" }, { status: 409 }));
+  await app.settle();
+  const restored = app.document.querySelector<HTMLButtonElement>(selector)!;
+  expect(restored?.isConnected).toBeTrue();
+  expect(app.document.activeElement === (outcome === "moved" ? filter : restored)).toBeTrue();
+});
+
 test("Overview hide restores only the same action after a redraw", async () => {
   for (const kind of ["completed", "stopped"] as const) {
     for (const close of ["cancel", "escape"] as const) {
