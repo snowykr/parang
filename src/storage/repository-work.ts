@@ -8908,13 +8908,6 @@ export class RepositoryWork extends RepositoryLifecycle {
         .query<{ id: string }, [string]>("SELECT id FROM repositories WHERE id = ?")
         .get(repositoryId);
       if (!repository) return "not_found";
-      // An assignment for the old head can mask a new manual queue on the
-      // board. Check the durable jobs, not just the selected card.
-      const otherHead = this.database.sqlite
-        .query(`SELECT 1 FROM review_jobs WHERE repository_id=? AND pull_request_number=?
-          AND state IN ('QUEUED','RUNNING') AND lower(head_sha)<>lower(?) LIMIT 1`)
-        .get(repositoryId, pullRequestNumber, headSha);
-      if (otherHead) return "conflict";
       const inspection: CompletionInspection = { repositoryId, pullRequestNumber };
       const card = this.readDashboardStatus(true, false, inspection).cards.find(
         (item) => item.repositoryId === repositoryId && item.pullRequestNumber === pullRequestNumber,
@@ -8930,6 +8923,18 @@ export class RepositoryWork extends RepositoryLifecycle {
       let replayOnly = false;
       if (card?.kind === "COMPLETED" && card.lane === "Completed") current = card;
       else {
+        // A retained assignment can mask a newer manual queue. Before using
+        // history instead of a Completed card, check durable work ownership.
+        // A RUNNING row without a live claim does not own the PR.
+        const otherHead = this.database.sqlite
+          .query(`SELECT 1 FROM review_jobs AS jobs
+            WHERE jobs.repository_id = ? AND jobs.pull_request_number = ? AND lower(jobs.head_sha) <> lower(?)
+              AND (jobs.state = 'QUEUED' OR (jobs.state = 'RUNNING' AND jobs.lease_expires_at > ?
+                AND EXISTS (SELECT 1 FROM review_runs AS run
+                  WHERE run.id = jobs.claim_token AND run.job_id = jobs.id AND run.state = 'RUNNING')))
+            LIMIT 1`)
+          .get(repositoryId, pullRequestNumber, headSha, now());
+        if (otherHead) return "conflict";
         // A same-head rereview can suppress a still-current completion.
         const latest = this.latestReviewObservation(repositoryId, pullRequestNumber);
         if (latest) {
