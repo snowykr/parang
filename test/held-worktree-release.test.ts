@@ -23,6 +23,7 @@ import {
   cleanupStaleArtifacts,
   releaseHeldControllerWorktree,
 } from "../src/workers/cleanup.js";
+import { ciProof } from "./fixtures/ci-rollup.js";
 import { markLocalReady, setLocalLaneLimit } from "./fixtures/compute-environment.js";
 
 const repositorySettings = {
@@ -33,6 +34,7 @@ const repositorySettings = {
   name: "widget",
   defaultBranch: "main",
   enabled: true,
+  requirePassedCi: false,
 };
 const repository = {
   ...repositorySettings,
@@ -110,6 +112,7 @@ async function seed(
     undefined,
     {
       baseSha: "b".repeat(40),
+      ...ciProof("SUCCESS", "SATISFIED"),
       reviewConfigId: repository.reviewConfigId,
       policyDigest: repository.policyDigest,
       observedDescriptionDigest: description.observedDescriptionDigest,

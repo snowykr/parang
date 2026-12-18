@@ -98,6 +98,16 @@ export interface LegacyRepositoryHostBindingV1 extends LegacyRepositoryHostBindi
 }
 
 export type CiStatus = "PENDING" | "PASSED" | "FAILED" | "CANCELLED";
+export type CiRollupState = "SUCCESS" | "FAILURE" | "ERROR" | "PENDING" | "EXPECTED" | null;
+export type CiPolicyResult = "SATISFIED" | "NO_EVIDENCE" | "MISSING" | "DUPLICATE" | "UNSATISFIED";
+export type CiActivity = "queued" | "pending" | "in_progress";
+/** Persisted evaluator proof. Activity is display-only and never part of any fingerprint. */
+export interface CiProofFields {
+  readonly ciEvaluatorVersion: 1;
+  readonly rollupState: CiRollupState;
+  readonly ciPolicyResult: CiPolicyResult;
+  readonly ciActivity?: CiActivity;
+}
 export type JobState = "QUEUED" | "RUNNING" | "COMPLETED" | "FAILED" | "CANCELLED";
 export type Verdict = "OWNER_CONFIRMATION_REQUIRED" | "CHANGES_REQUESTED" | "APPROVED";
 
@@ -879,6 +889,10 @@ export interface RepositoryInput {
   readonly useWebhook?: boolean;
   readonly ciSource?: "rest_check_runs" | "graphql_status_check_rollup";
   readonly requirePassedCi?: boolean;
+  /** Monotonic policy-edit revision; false<->true CI policy transitions advance it. */
+  readonly ciPolicyRevision?: number;
+  /** Last CI-strengthening generation; passed-CI identity uses it, never the switch. */
+  readonly ciEnforcementGeneration?: number;
   readonly requiredCiChecks?: readonly string[];
   /** New automatic self admission defaults ON; OFF leaves admitted work intact. */
   readonly autoSelfReview?: boolean;
@@ -1251,6 +1265,24 @@ export interface WaitingMergeabilityObservation {
   readonly noChecks?: boolean;
 }
 
+export interface DashboardCiProofFields {
+  readonly ciEvaluatorVersion?: 1;
+  readonly rollupState?: CiRollupState;
+  readonly ciPolicyResult?: CiPolicyResult;
+  readonly ciActivity?: CiActivity;
+}
+
+export interface DashboardCiObservation extends DashboardCiProofFields {
+  readonly status: CiStatus;
+  readonly running: boolean;
+  /** Effective requirement for this request authority, including manual admission bypass. */
+  readonly requirePassedCi: boolean;
+  /** Current-policy evidence or an explicit manual CI-policy bypass. */
+  readonly policyCurrent: boolean;
+  /** Display-only: the head's workflows await maintainer approval, whatever else is pending. */
+  readonly ciApprovalWaiting?: true;
+}
+
 export interface DashboardConflictingCard extends DashboardCardBase {
   readonly kind: "CONFLICTING";
   readonly lane: "Inactive";
@@ -1267,7 +1299,7 @@ export interface DashboardConflictingCard extends DashboardCardBase {
   readonly error?: string;
 }
 
-export interface DashboardRequestedAwaitingCiCard extends DashboardCardBase {
+export interface DashboardRequestedAwaitingCiCard extends DashboardCardBase, DashboardCiProofFields {
   readonly kind: "REQUESTED_AWAITING_CI";
   /** Inactive only while confirmed current-head evidence shows required CI held for approval. */
   readonly lane: "Queued" | "Inactive";
@@ -1277,9 +1309,11 @@ export interface DashboardRequestedAwaitingCiCard extends DashboardCardBase {
   /** Whether current-head CI is pending or running; stale request metadata is not evidence. */
   readonly ciRunning: boolean;
   readonly ciStatus?: CiStatus;
+  /** Proof-bearing current-head observation, when an evaluator-versioned row exists. */
+  readonly ciObservation?: DashboardCiObservation;
 }
 
-export interface DashboardRequestedAwaitingAdmissionCard extends DashboardCardBase {
+export interface DashboardRequestedAwaitingAdmissionCard extends DashboardCardBase, DashboardCiProofFields {
   readonly kind: "REQUESTED_AWAITING_ADMISSION";
   readonly lane: "Queued";
   readonly tag: "CI OBSERVED";
@@ -1287,14 +1321,17 @@ export interface DashboardRequestedAwaitingAdmissionCard extends DashboardCardBa
   /** Whether current-head CI is still running, independent of its terminal status. */
   readonly ciRunning: boolean;
   readonly ciStatus: CiStatus;
+  readonly ciObservation?: DashboardCiObservation;
 }
 
-export interface DashboardCiBlockedCard extends DashboardCardBase {
+export interface DashboardCiBlockedCard extends DashboardCardBase, DashboardCiProofFields {
   readonly kind: "CI_BLOCKED";
   readonly lane: "Queued" | "Inactive";
   readonly tag: "CI BLOCKED";
   readonly copy: "CI checks are not authorized for review.";
   readonly ciStatus: Exclude<CiStatus, "PASSED" | "PENDING">;
+  readonly ciRunning?: boolean;
+  readonly ciObservation?: DashboardCiObservation;
 }
 
 export type DashboardQueuedGate =
@@ -1309,6 +1346,7 @@ export type DashboardQueuedGate =
       readonly tag: "CI RUNNING";
       readonly copy: "Waiting for CI checks to finish.";
       readonly retryNotBefore?: string;
+      readonly ciActivity?: CiActivity;
     }
   | {
       /** Settled current-policy required CI failed on the confirmed current head. */
@@ -1316,6 +1354,7 @@ export type DashboardQueuedGate =
       readonly tag: "CI FAILED";
       readonly copy: (typeof QUEUED_WAIT_REASONS)["CI_FAILED"];
       readonly retryNotBefore?: string;
+      readonly ciActivity?: CiActivity;
     }
   | {
       /** Deferred until a GitHub rate limit (or the identity read it blocked) clears. */
@@ -1344,23 +1383,16 @@ export type DashboardQueuedGate =
       readonly retryNotBefore?: never;
     };
 
-export interface DashboardQueuedCard extends DashboardCardBase {
+export interface DashboardQueuedCard extends DashboardCardBase, DashboardCiProofFields {
   readonly kind: "QUEUED";
   readonly lane: "Queued" | "Inactive";
   readonly gate: DashboardQueuedGate;
   /** Explicit admission bypass for a known manual queue, never inferred from missing CI evidence. */
   readonly ciBypass?: true;
+  readonly ciRunning?: boolean;
+  readonly ciStatus?: CiStatus;
   /** Latest exact-head CI evidence; eligibility is never inferred from job history. */
-  readonly ciObservation?: {
-    readonly status: CiStatus;
-    readonly running: boolean;
-    /** Effective requirement for this request authority, including manual admission bypass. */
-    readonly requirePassedCi: boolean;
-    /** Current-policy evidence or an explicit manual CI-policy bypass. */
-    readonly policyCurrent: boolean;
-    /** Display-only: the head's workflows await maintainer approval, whatever else is pending. */
-    readonly ciApprovalWaiting?: true;
-  };
+  readonly ciObservation?: DashboardCiObservation;
   readonly tag: DashboardQueuedGate["tag"];
   readonly copy: DashboardQueuedGate["copy"];
   readonly retryNotBefore?: string;
@@ -1385,7 +1417,7 @@ export type QueuedWaitReason = (typeof QUEUED_WAIT_REASONS)[QueuedWaitReasonCode
  * after checking it against the confirmed current head, that head's freshness and the CI
  * observation's own display freshness.
  */
-export interface QueuedCiEvidence {
+export interface QueuedCiEvidence extends Partial<CiProofFields> {
   readonly status: CiStatus;
   readonly running: boolean;
   /** Effective requirement: false for CI Off and for a manual admission bypass. */
@@ -1395,12 +1427,15 @@ export interface QueuedCiEvidence {
 }
 /**
  * What holds a review on CI, shared by the Overview lanes and the CLI wait reason.
+ * A v1 FAILURE/ERROR rollup outranks unfinished activity; legacy rows keep their old order.
  * APPROVAL_WAITING outranks running checks; only a settled FAILED is a named wait reason;
  * CANCELLED keeps its existing Inactive placement without a reason. CI Off never holds.
  */
 export type QueuedCiHold = "APPROVAL_WAITING" | "FAILED" | "CANCELLED";
 export function queuedCiHold(evidence: QueuedCiEvidence): QueuedCiHold | undefined {
   if (!evidence.requirePassedCi || !evidence.policyCurrent) return undefined;
+  if (evidence.ciEvaluatorVersion === 1 && (evidence.rollupState === "FAILURE" || evidence.rollupState === "ERROR"))
+    return "FAILED";
   if (evidence.status === "PENDING" && evidence.ciApprovalWaiting) return "APPROVAL_WAITING";
   if (evidence.running) return undefined;
   if (evidence.status === "FAILED") return "FAILED";
@@ -1698,6 +1733,21 @@ export interface ReviewIdentity {
   readonly ciFingerprint?: string;
   readonly observedDescriptionDigest?: string;
   readonly projectionDigest?: string;
+}
+
+/**
+ * Domain-separated non-proof fingerprint for a PR-only admission while passed CI
+ * is not required. It occupies the existing 64-hex identity field without
+ * claiming any CI conclusion; no consumer may interpret it as PASSED evidence.
+ */
+export function optionalCiFingerprint(headSha: string, baseSha: string): string {
+  return sha256Hex(
+    canonicalizeJson({
+      kind: "ci-not-required-v1",
+      headSha: headSha.toLowerCase(),
+      baseSha: baseSha.toLowerCase(),
+    }),
+  );
 }
 
 /**

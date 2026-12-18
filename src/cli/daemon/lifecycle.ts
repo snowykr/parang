@@ -13,10 +13,18 @@ import type { ReviewIngressDispatcher } from "../../ingress/dispatch.js";
 import { durableGitHubTargets, githubWebhookReviewIntent } from "../../ingress/github.js";
 import { StructuredLogger } from "../../observability/logger.js";
 import type { ControlPlaneMetrics } from "../../observability/metrics.js";
-import type { Repositories, ReviewJob } from "../../storage/repositories.js";
+import type {
+  PolicyRelaxationCandidate,
+  PolicyRelaxationWakeup,
+  Repositories,
+  RepositoryInput,
+  ReviewJob,
+} from "../../storage/repositories.js";
 import {
   type CompletedReviewObservation,
+  makeDescriptionSnapshotKey,
   type PendingCiObservation,
+  RepositoryPausedError,
   WAITING_MERGEABILITY_POLL_CYCLE_SIZE,
   WAITING_MERGEABILITY_POLL_INTERVAL_MS,
   type WaitingMergeabilityAuthority,
@@ -26,7 +34,9 @@ import { type DiscoveryHealthComponent, REVIEW_REQUEST_RECONCILIATION_LIMIT } fr
 import {
   type CiObservation,
   captureWaitingMergeability,
+  ciProofMetadata,
   failedCheckNames,
+  isPrOnlyCiObservation,
   persistCiObservationSnapshot,
   persistWaitingMergeability,
   processCiObservation,
@@ -188,6 +198,15 @@ function activeAdmittedReviewJob(
 
 /** Reconciliation cadences an unchanged failed head with nothing running stays out of the CI window. */
 export const UNCHANGED_FAILED_CI_BACKOFF_CADENCES = 5;
+
+/** How often the durable policy-relaxation wakeup worker polls its table. */
+const POLICY_RELAXATION_POLL_INTERVAL_MS = 250;
+/** At most this many repositories are revalidated concurrently. */
+const POLICY_RELAXATION_REPOSITORY_CONCURRENCY = 4;
+/** Bounded candidate batch per repository pass. */
+const POLICY_RELAXATION_CANDIDATE_BATCH = 4;
+const POLICY_RELAXATION_RETRY_DELAY_MS = 1_000;
+const POLICY_RELAXATION_MAX_RETRY_DELAY_MS = 30_000;
 
 /**
  * How a CI read may use what earlier reads learned. Only the lifecycle's routine
@@ -1077,7 +1096,11 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
           resetCoherentDiagnostics("discovery", repository.id);
           runtime.metrics?.api("discover_open", "success");
         } catch (error) {
-          if (!managementCurrent() && coherentDiagnosticFields(error) !== undefined) continue;
+          if (
+            !managementCurrent() &&
+            (error instanceof RepositoryPausedError || coherentDiagnosticFields(error) !== undefined)
+          )
+            continue;
           failedRepositoryId = stored.id;
           repositoryFailed(stored.id, reading, error, "discovery");
           failedRepositoryId = undefined;
@@ -1157,14 +1180,18 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
       if (managementRevision === undefined) repositories.withManagedRepository(pending.repositoryId, applyCurrent);
       else repositories.withManagedRepositoryRevision(pending.repositoryId, managementRevision, applyCurrent);
     };
-    if (effective.status === "PASSED" && !effective.running && dispatchPassedReview) {
+    const ciPassed =
+      requiresPassedCi(repository) &&
+      requiresPassedCi(current) &&
+      effective.status === "PASSED" &&
+      !effective.running &&
+      !isPrOnlyCiObservation(effective);
+    if (ciPassed && dispatchPassedReview) {
       await dispatchPassedReview(effective, guard);
       if (stopped) return;
     } else
       guard(() => {
-        if (effective.status === "CANCELLED" && !requiresPassedCi(repository))
-          persistCiObservationSnapshot(repositories, effective);
-        else if (effective.status === "PASSED" && !effective.running)
+        if (ciPassed || (effective.status === "CANCELLED" && !requiresPassedCi(repository)))
           persistCiObservationSnapshot(repositories, effective);
         else processCiObservation(repositories, effective);
       });
@@ -1469,6 +1496,250 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
       refreshingCi = false;
     }
   };
+  const policyRelaxationRepository = (wakeup: PolicyRelaxationWakeup): RepositoryInput | undefined => {
+    const stored = repositories.getRepository(wakeup.repositoryId);
+    if (
+      !stored ||
+      stored.managed === false ||
+      stored.enabled === false ||
+      stored.listed === false ||
+      requiresPassedCi(stored) ||
+      stored.ciPolicyRevision !== wakeup.ciPolicyRevision ||
+      stored.managementRevision !== wakeup.managementRevision
+    )
+      return undefined;
+    return stored;
+  };
+  const policyRelaxationRetryDueAt = (delayMs: number): string => new Date(Date.now() + delayMs).toISOString();
+  const processPolicyRelaxationCandidate = async (
+    wakeup: PolicyRelaxationWakeup,
+    candidate: PolicyRelaxationCandidate,
+  ): Promise<
+    | { readonly kind: "done" }
+    | { readonly kind: "retry"; readonly errorCode: string }
+    | { readonly kind: "hold"; readonly reason: "stopped" | "management" | "rate_limited" | "busy" }
+  > => {
+    if (stopped) return { kind: "hold", reason: "stopped" };
+    const stored = policyRelaxationRepository(wakeup);
+    if (!stored) return { kind: "hold", reason: "management" };
+    const managementRevision = stored.managementRevision;
+    const current = policyRepository(stored);
+    const { pullRequestNumber, headSha } = candidate;
+    if (repositories.getActiveReviewJobForHead(stored.id, pullRequestNumber, headSha) !== undefined)
+      return { kind: "done" };
+    const projection = (): ReturnType<Repositories["listOpenReviewRequests"]>[number] | undefined =>
+      repositories
+        .listOpenReviewRequests(stored.id)
+        .find(
+          (request) =>
+            request.pullRequestNumber === pullRequestNumber && request.headSha.toLowerCase() === headSha.toLowerCase(),
+        );
+    const initialProjection = projection();
+    if (initialProjection === undefined) return { kind: "done" };
+    if (
+      initialProjection.headSha.toLowerCase() !== headSha.toLowerCase() ||
+      initialProjection.requestAuthority !== candidate.requestAuthority ||
+      initialProjection.requestEpoch !== candidate.requestEpoch
+    )
+      return { kind: "hold", reason: "management" };
+    const assignmentGeneration = repositories.captureAssignmentMutationGeneration(stored.id, pullRequestNumber);
+    try {
+      const eligibility =
+        runtime.automaticReviewEligibility === undefined
+          ? undefined
+          : await runtime.automaticReviewEligibility(current, pullRequestNumber, headSha);
+      const deferredCoverage = eligibility?.deferredCoverage;
+      if (deferredCoverage !== undefined) repositories.recordCompletedReviewSnapshot(deferredCoverage);
+      if (stopped) return { kind: "hold", reason: "stopped" };
+      const afterEligibility = policyRelaxationRepository(wakeup);
+      if (
+        !afterEligibility ||
+        afterEligibility.managementRevision !== managementRevision ||
+        afterEligibility.reviewConfigId !== stored.reviewConfigId ||
+        afterEligibility.policyDigest !== stored.policyDigest
+      )
+        return { kind: "hold", reason: "management" };
+      if (
+        eligibility !== undefined &&
+        (!eligibility.requested ||
+          (eligibility.requestAuthority !== "assignment" && eligibility.requestAuthority !== "auto_self") ||
+          typeof eligibility.requestEpoch !== "string" ||
+          eligibility.requestEpoch.length === 0)
+      )
+        return { kind: "done" };
+      const observation = await runtime.refreshCi(current, pullRequestNumber, headSha, false, {
+        reuseNegativeCheckDiagnostics: false,
+        waitingMergeabilityLifetimeMs: displayLifetimeMs,
+      });
+      if (stopped) return { kind: "hold", reason: "stopped" };
+      const afterRefresh = policyRelaxationRepository(wakeup);
+      if (
+        !afterRefresh ||
+        afterRefresh.managementRevision !== managementRevision ||
+        afterRefresh.reviewConfigId !== stored.reviewConfigId ||
+        afterRefresh.policyDigest !== stored.policyDigest
+      )
+        return { kind: "hold", reason: "management" };
+      if (observation === undefined) return { kind: "done" };
+      if (
+        observation.repositoryId !== stored.id ||
+        observation.pullRequestNumber !== pullRequestNumber ||
+        observation.headSha.toLowerCase() !== headSha.toLowerCase()
+      )
+        throw new Error("Relaxation refresh did not return the requested exact head");
+      const currentProjection = projection();
+      if (currentProjection === undefined) return { kind: "done" };
+      if (
+        currentProjection.headSha.toLowerCase() !== initialProjection.headSha.toLowerCase() ||
+        currentProjection.requestAuthority !== initialProjection.requestAuthority ||
+        currentProjection.requestEpoch !== initialProjection.requestEpoch
+      )
+        return { kind: "hold", reason: "management" };
+      const freshEligibility =
+        eligibility !== undefined &&
+        (eligibility.requestAuthority === "assignment" || eligibility.requestAuthority === "auto_self")
+          ? eligibility
+          : undefined;
+      const freshAuthority = freshEligibility ?? currentProjection;
+      const requestEpoch = freshAuthority.requestEpoch ?? currentProjection.requestEpoch;
+      const autoSelfReviewUserId = freshAuthority.autoSelfReviewUserId ?? currentProjection.autoSelfReviewUserId;
+      const autoSelfReviewHost = freshAuthority.autoSelfReviewHost ?? currentProjection.autoSelfReviewHost;
+      await applyCiObservation(
+        current,
+        {
+          repositoryId: stored.id,
+          pullRequestNumber,
+          headSha,
+          ...(currentProjection.requestedAt === undefined ? {} : { requestedAt: currentProjection.requestedAt }),
+          ...(requestEpoch === undefined ? {} : { requestEpoch }),
+          requestAuthority: freshEligibility?.requestAuthority ?? currentProjection.requestAuthority,
+          ...(autoSelfReviewUserId === undefined ? {} : { autoSelfReviewUserId }),
+          ...(autoSelfReviewHost === undefined ? {} : { autoSelfReviewHost }),
+          assignmentMutationGeneration: assignmentGeneration,
+        },
+        observation,
+        managementRevision,
+      );
+      return { kind: "done" };
+    } catch (error) {
+      if (stopped) return { kind: "hold", reason: "stopped" };
+      if (isSqliteBusy(error)) return { kind: "hold", reason: "busy" };
+      if (classifyGhError(error) || runtime.rateLimitGate?.isBlocked()) return { kind: "hold", reason: "rate_limited" };
+      if (isGhNotFound(error)) return { kind: "done" };
+      if (error instanceof Error && error.name === "RepositoryPausedError")
+        return { kind: "hold", reason: "management" };
+      return { kind: "retry", errorCode: isTransientGhError(error) ? "transient" : "error" };
+    }
+  };
+  // Settings save commits only the revision-bound wakeup row (no network).
+  // This worker advances its PR keyset cursor with a revision/management CAS
+  // after each observation commits; failures keep a per-PR retry row instead
+  // of consuming success, and a reversal or pause invalidates the CAS. Normal
+  // admission still owns Stop/completed/auto-self/fence/claim decisions.
+  const processPolicyRelaxationWakeup = async (wakeup: PolicyRelaxationWakeup): Promise<void> => {
+    let afterPr = wakeup.afterPr;
+    if (!policyRelaxationRepository(wakeup)) return;
+    const advance = (nextAfterPr: number, options: { complete?: boolean; nextDueAt?: string } = {}): boolean =>
+      repositories.advancePolicyRelaxationWakeup(wakeup.repositoryId, wakeup.ciPolicyRevision, afterPr, nextAfterPr, {
+        ...options,
+        expectedManagementRevision: wakeup.managementRevision,
+      });
+    const reschedule = (delayMs: number): void => {
+      try {
+        repositories.advancePolicyRelaxationWakeup(wakeup.repositoryId, wakeup.ciPolicyRevision, afterPr, afterPr, {
+          nextDueAt: policyRelaxationRetryDueAt(delayMs),
+          expectedManagementRevision: wakeup.managementRevision,
+        });
+      } catch (error) {
+        if (!stopped) diagnose("reconciliation", error);
+      }
+    };
+    let candidates: readonly PolicyRelaxationCandidate[];
+    try {
+      candidates = repositories.listPolicyRelaxationCandidates(
+        wakeup.repositoryId,
+        afterPr,
+        POLICY_RELAXATION_CANDIDATE_BATCH,
+        wakeup.ciPolicyRevision,
+      );
+    } catch (error) {
+      if (!stopped) {
+        diagnose("reconciliation", error);
+        reschedule(POLICY_RELAXATION_RETRY_DELAY_MS);
+      }
+      return;
+    }
+    if (candidates.length === 0) {
+      advance(Math.max(afterPr, wakeup.highWaterPr), { complete: true });
+      return;
+    }
+    for (const candidate of candidates) {
+      if (stopped) return;
+      if (runtime.rateLimitGate?.isBlocked()) {
+        const blockedUntil = runtime.rateLimitGate?.blockedUntil() ?? Date.now() + POLICY_RELAXATION_MAX_RETRY_DELAY_MS;
+        reschedule(Math.max(POLICY_RELAXATION_RETRY_DELAY_MS, blockedUntil - Date.now()));
+        return;
+      }
+      if (candidate.pullRequestNumber > wakeup.highWaterPr) {
+        if (!candidate.retry) break;
+        repositories.clearPolicyRelaxationRetry(
+          wakeup.repositoryId,
+          wakeup.ciPolicyRevision,
+          candidate.pullRequestNumber,
+        );
+        continue;
+      }
+      if (!policyRelaxationRepository(wakeup)) return;
+      const outcome = await processPolicyRelaxationCandidate(wakeup, candidate);
+      if (outcome.kind === "hold") {
+        if (outcome.reason === "management" || outcome.reason === "stopped") return;
+        const blockedUntil = runtime.rateLimitGate?.blockedUntil();
+        reschedule(
+          outcome.reason === "rate_limited"
+            ? Math.max(
+                POLICY_RELAXATION_RETRY_DELAY_MS,
+                (blockedUntil ?? Date.now() + POLICY_RELAXATION_RETRY_DELAY_MS) - Date.now(),
+              )
+            : POLICY_RELAXATION_RETRY_DELAY_MS,
+        );
+        return;
+      }
+      const nextPr = Math.max(afterPr, candidate.pullRequestNumber);
+      if (outcome.kind === "retry") {
+        const delay = Math.min(
+          POLICY_RELAXATION_MAX_RETRY_DELAY_MS,
+          POLICY_RELAXATION_RETRY_DELAY_MS * 2 ** Math.min(candidate.retryAttempts, 5),
+        );
+        const recorded = repositories.recordPolicyRelaxationRetry(
+          wakeup.repositoryId,
+          wakeup.ciPolicyRevision,
+          {
+            pullRequestNumber: candidate.pullRequestNumber,
+            headSha: candidate.headSha,
+            ...(candidate.requestEpoch === undefined ? {} : { requestEpoch: candidate.requestEpoch }),
+          },
+          policyRelaxationRetryDueAt(delay),
+          outcome.errorCode,
+        );
+        if (!recorded) return;
+        if (!advance(nextPr)) return;
+        afterPr = nextPr;
+        continue;
+      }
+      repositories.clearPolicyRelaxationRetry(
+        wakeup.repositoryId,
+        wakeup.ciPolicyRevision,
+        candidate.pullRequestNumber,
+      );
+      if (!advance(nextPr)) return;
+      afterPr = nextPr;
+    }
+    if (stopped) return;
+    if (candidates.length < POLICY_RELAXATION_CANDIDATE_BATCH) {
+      const target = Math.max(afterPr, wakeup.highWaterPr);
+      advance(target, { complete: true });
+    }
+  };
   const refreshWaitingDisplays = async (): Promise<void> => {
     if (stopped || !runtime.refreshWaitingMergeability || runtime.rateLimitGate?.isBlocked()) return;
     const candidates = repositories.listWaitingMergeabilityCandidates(25);
@@ -1739,10 +2010,45 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
   const reconciliationTimer = setInterval(() => {
     if (!stopped && reconciliation === undefined) trackReconciliation(reconcilePeriodically());
   }, runtime.reconciliationIntervalMs ?? WAITING_MERGEABILITY_POLL_INTERVAL_MS);
+  // Relaxation wakeups are independent of normal discovery/CI rotation and
+  // run a bounded concurrent pass per due repository without blocking others.
+  const activePolicyRelaxationRepositories = new Set<string>();
+  const policyRelaxationTick = (): void => {
+    if (stopped || runtime.rateLimitGate?.isBlocked()) return;
+    const available = POLICY_RELAXATION_REPOSITORY_CONCURRENCY - activePolicyRelaxationRepositories.size;
+    if (available <= 0) return;
+    let due: readonly PolicyRelaxationWakeup[];
+    try {
+      due = repositories.listDuePolicyRelaxationWakeups(
+        Math.min(16, POLICY_RELAXATION_REPOSITORY_CONCURRENCY + activePolicyRelaxationRepositories.size),
+      );
+    } catch (error) {
+      if (!stopped) diagnose("reconciliation", error);
+      return;
+    }
+    for (const wakeup of due) {
+      if (stopped || runtime.rateLimitGate?.isBlocked()) break;
+      if (activePolicyRelaxationRepositories.size >= POLICY_RELAXATION_REPOSITORY_CONCURRENCY) break;
+      if (activePolicyRelaxationRepositories.has(wakeup.repositoryId)) continue;
+      activePolicyRelaxationRepositories.add(wakeup.repositoryId);
+      const work = processPolicyRelaxationWakeup(wakeup)
+        .catch((error) => {
+          if (!stopped) diagnose("reconciliation", error);
+        })
+        .finally(() => {
+          activePolicyRelaxationRepositories.delete(wakeup.repositoryId);
+        });
+      track(work);
+    }
+  };
+  const policyRelaxationTimer = setInterval(policyRelaxationTick, POLICY_RELAXATION_POLL_INTERVAL_MS);
+  const policyRelaxationInitialTimer = setTimeout(policyRelaxationTick, 0);
   const stop = async (): Promise<void> => {
     stopped = true;
     noticeAborter.abort(new DOMException("control lifecycle shutdown", "AbortError"));
     clearInterval(reconciliationTimer);
+    clearInterval(policyRelaxationTimer);
+    clearTimeout(policyRelaxationInitialTimer);
     const webhookState = webhookRefreshStates.get(runtime as object);
     if (webhookState !== undefined) {
       webhookState.stopped = true;
@@ -2033,6 +2339,12 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                   });
                 }
               };
+              // Edited PR observations must still detect a newer request or
+              // description admission when PR-only reads write no CI snapshot.
+              const reviewObservationCursor =
+                action === "edited"
+                  ? repositories.captureReviewObservationCursor(repository.id, pending.pullRequestNumber)
+                  : undefined;
               const refreshed = await runtime.refreshCi(
                 policyRepository(repository),
                 pending.pullRequestNumber,
@@ -2158,10 +2470,12 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                         ...(refreshed.ciSnapshotCursor === undefined
                           ? {}
                           : { ciSnapshotCursor: refreshed.ciSnapshotCursor }),
+                        ...(reviewObservationCursor === undefined ? {} : { reviewObservationCursor }),
                         ...(refreshed.running === undefined ? {} : { running: refreshed.running }),
                         ...(refreshed.sourceUrl === undefined ? {} : { sourceUrl: refreshed.sourceUrl }),
                         ...(refreshed.ciApprovalWaiting === true ? { ciApprovalWaiting: true } : {}),
                         ...failedCheckNames(refreshed),
+                        ...ciProofMetadata(refreshed),
                         observedDescriptionDigest: refreshed.observedDescriptionDigest ?? "",
                         projectionDigest: refreshed.projectionDigest ?? "",
                         ...(refreshed.intentProjection === undefined ? {} : { projection: refreshed.intentProjection }),
@@ -2170,8 +2484,9 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                       // this CAS stale rather than transferring old evidence. A read
                       // whose CI state was not stored does not keep its conflict.
                       if (
+                        isPrOnlyCiObservation(refreshed) ||
                         repositories.captureCiObservationCursor(refreshed.repositoryId, refreshed.pullRequestNumber) !==
-                        ciCursorBefore
+                          ciCursorBefore
                       ) {
                         for (const effect of pendingEffects.splice(0)) effect();
                         persistWaitingMergeability(repositories, refreshed);
@@ -2221,6 +2536,7 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                       );
                       apply();
                       if (
+                        isPrOnlyCiObservation(effective) ||
                         repositories.captureCiObservationCursor(repository.id, pending.pullRequestNumber) !== ciBefore
                       )
                         for (const effect of pendingEffects.splice(0)) effect();
@@ -2231,13 +2547,15 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                         { status: effective.status },
                       );
                     });
-                  if (effective.status === "PASSED" && !effective.running && dispatchPassedReview)
-                    await dispatchPassedReview(effective, commit);
+                  const ciPassed =
+                    requiresPassedCi(repository) &&
+                    effective.status === "PASSED" &&
+                    !effective.running &&
+                    !isPrOnlyCiObservation(effective);
+                  if (ciPassed && dispatchPassedReview) await dispatchPassedReview(effective, commit);
                   else
                     commit(() => {
-                      if (effective.status === "CANCELLED" && !requiresPassedCi(repository))
-                        persistCiObservationSnapshot(repositories, effective);
-                      else if (effective.status === "PASSED" && !effective.running)
+                      if (ciPassed || (effective.status === "CANCELLED" && !requiresPassedCi(repository)))
                         persistCiObservationSnapshot(repositories, effective);
                       else processCiObservation(repositories, effective);
                     });
@@ -2283,9 +2601,13 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
             : webhook.event === "check_run"
               ? interpretGitHubCheckRunEvent(configured, webhook)
               : undefined;
-        if (check) {
-          const repository = repositories.getEnabledRepository(check.repositoryId);
-          const hostMatches = repository !== undefined && webhookMatchesRepositoryHost(webhook, repository.githubHost);
+        const checkRepository = check === undefined ? undefined : repositories.getEnabledRepository(check.repositoryId);
+        // A check-only event carries no admission information while passed CI
+        // is optional: skip discovery/debounce work rather than refreshing CI.
+        const handledCheck = check !== undefined && checkRepository !== undefined && requiresPassedCi(checkRepository);
+        if (check && handledCheck && checkRepository) {
+          const repository = checkRepository;
+          const hostMatches = webhookMatchesRepositoryHost(webhook, repository.githubHost);
           const known =
             hostMatches &&
             [
@@ -2300,7 +2622,7 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                 candidate.repositoryId === check.repositoryId &&
                 candidate.headSha.toLowerCase() === check.headSha.toLowerCase(),
             );
-          if (repository?.managed !== false && repository?.useWebhook === true && known) {
+          if (repository.managed !== false && repository.useWebhook === true && known) {
             const state = webhookRefreshStates.get(runtime as object) ?? {
               pending: new Map(),
               timers: new Map(),
@@ -2348,7 +2670,10 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                   !liveBeforeRefresh ||
                   liveBeforeRefresh.managed === false ||
                   liveBeforeRefresh.useWebhook !== true ||
-                  liveBeforeRefresh.managementRevision !== item.managementRevision
+                  liveBeforeRefresh.managementRevision !== item.managementRevision ||
+                  !requiresPassedCi(liveBeforeRefresh) ||
+                  liveBeforeRefresh.reviewConfigId !== item.repository.reviewConfigId ||
+                  liveBeforeRefresh.policyDigest !== item.repository.policyDigest
                 )
                   return;
                 const assignmentGeneration = repositories.captureAssignmentMutationGeneration(
@@ -2366,7 +2691,10 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                       !liveAfterRefresh ||
                       liveAfterRefresh.managed === false ||
                       liveAfterRefresh.useWebhook !== true ||
-                      liveAfterRefresh.managementRevision !== liveBeforeRefresh.managementRevision
+                      liveAfterRefresh.managementRevision !== liveBeforeRefresh.managementRevision ||
+                      !requiresPassedCi(liveAfterRefresh) ||
+                      liveAfterRefresh.reviewConfigId !== item.repository.reviewConfigId ||
+                      liveAfterRefresh.policyDigest !== item.repository.policyDigest
                     )
                       return;
                     if (!observation) return;
@@ -2389,12 +2717,15 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                           return;
                         apply();
                       });
-                    if (effective.status === "PASSED" && !effective.running && dispatchPassedReview)
-                      await dispatchPassedReview(effective, guard);
+                    const ciPassed =
+                      requiresPassedCi(item.repository) &&
+                      effective.status === "PASSED" &&
+                      !effective.running &&
+                      !isPrOnlyCiObservation(effective);
+                    if (ciPassed && dispatchPassedReview) await dispatchPassedReview(effective, guard);
                     else
                       guard(() => {
-                        if (effective.status === "PASSED" && !effective.running)
-                          persistCiObservationSnapshot(repositories, effective);
+                        if (ciPassed) persistCiObservationSnapshot(repositories, effective);
                         else processCiObservation(repositories, effective);
                       });
                   })
@@ -2555,50 +2886,83 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                     for (const effect of effects) effect();
                   return;
                 }
-                const recorded = repositories.recordCiObservationWithAuthority({
-                  repositoryId: repository.id,
-                  pullRequestNumber: ingressIntent.pullRequestNumber,
-                  headSha: observation.headSha,
-                  status: observation.status,
-                  ...(observation.ciSnapshotCursor === undefined
-                    ? {}
-                    : { ciSnapshotCursor: observation.ciSnapshotCursor }),
-                  requestAuthority: fresh.requestAuthority,
-                  running: observation.running === true,
-                  ciApprovalWaiting: observation.ciApprovalWaiting === true,
-                  ...failedCheckNames(observation),
-                  ...(observation.sourceUrl === undefined ? {} : { sourceUrl: observation.sourceUrl }),
-                  identity: {
-                    baseSha: observation.baseSha!,
-                    reviewConfigId: repository.reviewConfigId!,
-                    ...(current.policyDigest === undefined ? {} : { policyDigest: current.policyDigest }),
+                if (isPrOnlyCiObservation(observation)) {
+                  processCiObservation(repositories, {
+                    ...observation,
+                    repositoryId: repository.id,
+                    pullRequestNumber: ingressIntent.pullRequestNumber,
+                    headSha: observation.headSha,
+                    requestAuthority: fresh.requestAuthority,
                     requestEpoch: fresh.requestEpoch,
                     ...(fresh.autoSelfReviewUserId === undefined
                       ? {}
                       : { autoSelfReviewUserId: fresh.autoSelfReviewUserId }),
                     ...(fresh.autoSelfReviewHost === undefined ? {} : { autoSelfReviewHost: fresh.autoSelfReviewHost }),
-                    ...(observation.ciFingerprint === undefined ? {} : { ciFingerprint: observation.ciFingerprint }),
-                    observedDescriptionDigest: observation.observedDescriptionDigest,
-                    projectionDigest: observation.projectionDigest,
-                  },
-                  force: true,
-                  ...(observation.ciFingerprint === undefined
-                    ? {}
-                    : { authorizationFingerprint: observation.ciFingerprint }),
-                  observationPolicy: observation,
-                  descriptionSnapshot: {
+                    ...(repository.reviewConfigId === undefined ? {} : { reviewConfigId: repository.reviewConfigId }),
+                    ...(current.policyDigest === undefined ? {} : { policyDigest: current.policyDigest }),
+                    ...(observation.snapshotKey === undefined && observation.baseSha !== undefined
+                      ? {
+                          snapshotKey: makeDescriptionSnapshotKey({
+                            repositoryId: repository.id,
+                            pullRequestNumber: ingressIntent.pullRequestNumber,
+                            headSha: observation.headSha,
+                            baseSha: observation.baseSha,
+                            observedDescriptionDigest: observation.observedDescriptionDigest!,
+                          }),
+                        }
+                      : {}),
+                  });
+                  for (const effect of effects) effect();
+                  persistWaitingMergeability(repositories, observation);
+                } else {
+                  const recorded = repositories.recordCiObservationWithAuthority({
                     repositoryId: repository.id,
                     pullRequestNumber: ingressIntent.pullRequestNumber,
                     headSha: observation.headSha,
-                    baseSha: observation.baseSha!,
-                    observedDescriptionDigest: observation.observedDescriptionDigest,
-                    projectionDigest: observation.projectionDigest,
-                    projection: observation.intentProjection,
-                  },
-                });
-                if (!recorded.stale && !recorded.paused) {
-                  for (const effect of effects) effect();
-                  persistWaitingMergeability(repositories, observation);
+                    status: observation.status,
+                    ...(observation.ciSnapshotCursor === undefined
+                      ? {}
+                      : { ciSnapshotCursor: observation.ciSnapshotCursor }),
+                    requestAuthority: fresh.requestAuthority,
+                    running: observation.running === true,
+                    ciApprovalWaiting: observation.ciApprovalWaiting === true,
+                    ...failedCheckNames(observation),
+                    ...ciProofMetadata(observation),
+                    ...(observation.sourceUrl === undefined ? {} : { sourceUrl: observation.sourceUrl }),
+                    identity: {
+                      baseSha: observation.baseSha!,
+                      reviewConfigId: repository.reviewConfigId!,
+                      ...(current.policyDigest === undefined ? {} : { policyDigest: current.policyDigest }),
+                      requestEpoch: fresh.requestEpoch,
+                      ...(fresh.autoSelfReviewUserId === undefined
+                        ? {}
+                        : { autoSelfReviewUserId: fresh.autoSelfReviewUserId }),
+                      ...(fresh.autoSelfReviewHost === undefined
+                        ? {}
+                        : { autoSelfReviewHost: fresh.autoSelfReviewHost }),
+                      ...(observation.ciFingerprint === undefined ? {} : { ciFingerprint: observation.ciFingerprint }),
+                      observedDescriptionDigest: observation.observedDescriptionDigest,
+                      projectionDigest: observation.projectionDigest,
+                    },
+                    force: true,
+                    ...(observation.ciFingerprint === undefined
+                      ? {}
+                      : { authorizationFingerprint: observation.ciFingerprint }),
+                    observationPolicy: observation,
+                    descriptionSnapshot: {
+                      repositoryId: repository.id,
+                      pullRequestNumber: ingressIntent.pullRequestNumber,
+                      headSha: observation.headSha,
+                      baseSha: observation.baseSha!,
+                      observedDescriptionDigest: observation.observedDescriptionDigest,
+                      projectionDigest: observation.projectionDigest,
+                      projection: observation.intentProjection,
+                    },
+                  });
+                  if (!recorded.stale && !recorded.paused) {
+                    for (const effect of effects) effect();
+                    persistWaitingMergeability(repositories, observation);
+                  }
                 }
               },
             );
@@ -2663,7 +3027,10 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
           webhook.event === "check_run" ||
           webhook.event === "check_suite"
         ) {
-          runtime.metrics?.webhookEvent(webhook.event, pending || reviewSnapshot || check ? "accepted" : "ignored");
+          runtime.metrics?.webhookEvent(
+            webhook.event,
+            pending || reviewSnapshot || handledCheck ? "accepted" : "ignored",
+          );
         }
         assertClaim();
         repositories.markWebhookProcessed(webhook.deliveryId, claimToken);

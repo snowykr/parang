@@ -30,6 +30,7 @@ import { createControlReviewReader } from "../src/storage/control-reviews.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import { processCiObservation } from "../src/workers/ci-gate.js";
+import { type CiRollupChecks, ciProof, ciRollupChecks } from "./fixtures/ci-rollup.js";
 import { markLocalReady } from "./fixtures/compute-environment.js";
 import { deferClaimedReview } from "./fixtures/repositories.js";
 
@@ -45,10 +46,18 @@ interface Check {
   workflow: null;
   running: boolean;
 }
-const PASSED: Check[] = [{ name: "CI", state: "success", bucket: "pass", link: null, workflow: null, running: false }];
-const RUNNING: Check[] = [
-  { name: "CI", state: "in_progress", bucket: "pending", link: null, workflow: null, running: true },
-];
+const PASSED = ciRollupChecks<Check>("SUCCESS", [
+  { name: "CI", state: "success", bucket: "pass", link: null, workflow: null, running: false },
+]);
+const RUNNING = ciRollupChecks<Check>("PENDING", [
+  { name: "CI", state: "IN_PROGRESS", bucket: "pending", link: null, workflow: null, running: true },
+]);
+const FAILED = ciRollupChecks<Check>("FAILURE", [
+  { name: "CI", state: "failure", bucket: "fail", link: null, workflow: null, running: false },
+]);
+const FAILED_BUILD = ciRollupChecks<Check>("FAILURE", [
+  { name: "broken build", state: "failure", bucket: "fail", link: null, workflow: null, running: false },
+]);
 
 const repositoryRow = (id: string, name: string, useWebhook = false) => ({
   id,
@@ -75,7 +84,7 @@ interface Live {
   draft?: boolean;
   pullRequestState?: string;
   body?: string;
-  checks: Check[];
+  checks: CiRollupChecks<Check>;
   ciApprovalWaiting?: boolean;
   mergeable?: "CONFLICTING" | "MERGEABLE";
   fail?: Error | undefined;
@@ -91,7 +100,7 @@ async function makeWorld(
 ) {
   const database = new ParangDatabase(options.databasePath ?? ":memory:");
   const repositories = new Repositories(database);
-  const live = new Map<string, Live>(names.map((name) => [name, { requested: true, checks: [...PASSED] }]));
+  const live = new Map<string, Live>(names.map((name) => [name, { requested: true, checks: PASSED }]));
   const listed: string[] = [];
   const state = (repo: string): Live => {
     const current = live.get(repo)!;
@@ -120,7 +129,7 @@ async function makeWorld(
         pullRequest: pullRequest(repo),
         checks: (() => {
           if (state(repo).ciFail !== undefined) throw state(repo).ciFail;
-          return [...state(repo).checks];
+          return state(repo).checks;
         })(),
         description: createDescriptionObservationV1({ title: "Fixture", body: state(repo).body ?? "Fixture body" }),
         ...(state(repo).ciApprovalWaiting ? { ciApprovalWaiting: true as const } : {}),
@@ -272,7 +281,7 @@ test.each([
 ] as const)("waiting display authenticated read respects management revision (%s)", async (mode) => {
   const w = await makeWorld(["widget"]);
   try {
-    w.live.get("widget")!.checks = [...RUNNING];
+    w.live.get("widget")!.checks = RUNNING;
     await w.controlPass();
     const authority = w.repositories.captureWaitingMergeabilityAuthority("repo-0", 7, HEAD);
     expect(authority).toBeDefined();
@@ -474,6 +483,7 @@ test.each([
     old.repositories.recordCiSnapshot("repo-0", 7, HEAD, "FAILED", undefined, false, undefined, {
       ...repository,
       displayCiObservedAt: new Date().toISOString(),
+      ...ciProof("FAILURE", "NO_EVIDENCE"),
     });
     const card = () => old.repositories.dashboardStatus().cards.find((value) => value.pullRequestNumber === 7);
     expect(card()).toMatchObject({ lane: "Inactive" });
@@ -564,9 +574,9 @@ test("failed checks after a force-push cannot renew a pre-check dashboard head",
   const w = await makeWorld(["widget"]);
   try {
     const live = w.live.get("widget")!;
-    live.checks = [...RUNNING];
+    live.checks = RUNNING;
     await w.controlPass();
-    live.checks = [{ name: "CI", state: "failure", bucket: "fail", link: null, workflow: null, running: false }];
+    live.checks = FAILED;
     const repository = policyRepository(w.repositories.getRepository("repo-0")!);
     const failure = await w.control.refreshCi(repository, 7, HEAD);
     expect(failure?.status).toBe("FAILED");
@@ -632,11 +642,9 @@ test.each([119_000, 121_000])("buffered CI retains read-time display freshness a
   });
   try {
     setSystemTime(new Date(start));
-    w.live.get("widget")!.checks = [...RUNNING];
+    w.live.get("widget")!.checks = RUNNING;
     await w.controlPass();
-    w.live.get("widget")!.checks = [
-      { name: "CI", state: "failure", bucket: "fail", link: null, workflow: null, running: false },
-    ];
+    w.live.get("widget")!.checks = FAILED;
     const original = w.gateway.getCoherentPullRequestObservation!.bind(w.gateway);
     spyOn(w.gateway, "getCoherentPullRequestObservation").mockImplementation(async (...args) => {
       if (args[0].number === 8) {
@@ -652,7 +660,7 @@ test.each([119_000, 121_000])("buffered CI retains read-time display freshness a
     ]);
     await siblingEntered;
     setSystemTime(new Date(start + delay));
-    w.live.get("widget")!.checks = [...PASSED];
+    w.live.get("widget")!.checks = PASSED;
     const authority = independent.repositories.captureWaitingMergeabilityAuthority("repo-0", 7, HEAD);
     expect(authority).toBeDefined();
     const headRead = spyOn(independent.gateway, "getPullRequest");
@@ -804,7 +812,7 @@ test.each(["head_drift", "description_drift"] as const)(
       const live = w.live.get("widget")!;
       live.requested = false;
       live.authorLogin = "reviewer";
-      live.checks = [...RUNNING];
+      live.checks = RUNNING;
       await w.controlPass();
       const projected = w.repositories.listOpenReviewRequests("repo-0")[0]!;
       expect(projected.requestAuthority).toBe("auto_self");
@@ -853,7 +861,7 @@ test.each(["head_drift", "description_drift"] as const)(
         // The listing and all scheduling flags stay unchanged. Only the
         // authenticated coherent read recovers on the very next light cadence.
         live.coherentFail = undefined;
-        live.checks = [...PASSED];
+        live.checks = PASSED;
         releaseRetry();
         expect(await until(() => w.jobs().length === 1)).toBeTrue();
         expect(passes.slice(0, 2)).toEqual([
@@ -884,12 +892,12 @@ test(
   async () => {
     const w = await makeWorld(["widget"], { useWebhook: true });
     try {
-      w.live.get("widget")!.checks = [...RUNNING];
+      w.live.get("widget")!.checks = RUNNING;
       const daemon = w.startDaemon();
       try {
         await daemon.stop.startupReady;
         expect(w.jobs()).toEqual([]);
-        w.live.get("widget")!.checks = [...PASSED];
+        w.live.get("widget")!.checks = PASSED;
         await daemon.dispatchWebhook({
           deliveryId: "suite-1",
           event: "check_suite",
@@ -1272,7 +1280,7 @@ test.each([
 
 test.each([false, true])("debounced check does not admit withdrawn assignment (%s)", async (withdraw) => {
   const w = await makeWorld(["widget"], { useWebhook: true });
-  w.live.get("widget")!.checks = [...RUNNING];
+  w.live.get("widget")!.checks = RUNNING;
   let armed = false;
   let entered!: () => void;
   let release!: () => void;
@@ -1295,7 +1303,7 @@ test.each([false, true])("debounced check does not admit withdrawn assignment (%
   const daemon = w.startDaemon();
   try {
     await daemon.stop.startupReady;
-    w.live.get("widget")!.checks = [...PASSED];
+    w.live.get("widget")!.checks = PASSED;
     armed = true;
     await daemon.dispatchWebhook({
       deliveryId: `check-race-${withdraw}`,
@@ -1370,14 +1378,23 @@ test("expired webhook heartbeat cannot revive its unreplaced claim", () => {
 
 test("edited webhook final eligibility failure cannot overwrite newer CI author or display", async () => {
   const w = await makeWorld(["widget"], { useWebhook: true });
-  w.live.get("widget")!.checks = [...RUNNING];
+  w.live.get("widget")!.checks = RUNNING;
   const original = w.control.automaticReviewEligibility!.bind(w.control);
   let armed = false;
   let calls = 0;
   let expected!: { ci: unknown[]; author: unknown[]; display: unknown[] };
   spyOn(w.control, "automaticReviewEligibility").mockImplementation(async (...args) => {
     if (armed && ++calls === 2) {
-      w.repositories.recordCiSnapshot("repo-0", 7, HEAD, "FAILED");
+      w.repositories.recordCiSnapshot(
+        "repo-0",
+        7,
+        HEAD,
+        "FAILED",
+        undefined,
+        false,
+        undefined,
+        ciProof("FAILURE", "NO_EVIDENCE"),
+      );
       w.repositories.recordPullRequestAuthor("repo-0", 7, "newer-author");
       const authority = w.repositories.captureWaitingMergeabilityAuthority("repo-0", 7, HEAD);
       if (!authority) throw new Error("expected display authority");
@@ -1522,7 +1539,7 @@ test.each([
       await ready;
       if (["withdrawn", "unseeded-withdrawn", "repeated-withdrawal", "different-head", "auto-self"].includes(mode)) {
         w.live.get("widget")!.requested = false;
-        if (mode === "auto-self") w.live.get("widget")!.checks = [...RUNNING];
+        if (mode === "auto-self") w.live.get("widget")!.checks = RUNNING;
         await daemon.dispatchWebhook({
           deliveryId: "withdraw-concurrent",
           event: "pull_request",
@@ -1551,7 +1568,17 @@ test.each([
           requestedAt: e2,
           source: "poll",
         });
-      if (mode === "ci-replaced") w.repositories.recordCiSnapshot("repo-0", 7, HEAD, "FAILED");
+      if (mode === "ci-replaced")
+        w.repositories.recordCiSnapshot(
+          "repo-0",
+          7,
+          HEAD,
+          "FAILED",
+          undefined,
+          false,
+          undefined,
+          ciProof("FAILURE", "NO_EVIDENCE"),
+        );
       if (["withdrawn", "unseeded-withdrawn", "repeated-withdrawal", "different-head", "auto-self"].includes(mode))
         expect(w.repositories.captureAssignmentMutationGeneration("repo-0", 7)).toBe(generationBefore + 1);
       const projection = w.repositories.captureReviewRequestAuthority("repo-0", 7);
@@ -2027,10 +2054,7 @@ test.each([
     const live = w.live.get("widget")!;
     live.authorLogin = "reviewer";
     live.ciApprovalWaiting = mode === "approval";
-    live.checks =
-      mode === "approval"
-        ? []
-        : [{ name: "broken build", state: "failure", bucket: "fail", link: null, workflow: null, running: false }];
+    live.checks = mode === "approval" ? ciRollupChecks<Check>("EXPECTED", []) : FAILED_BUILD;
     await daemon.dispatchWebhook({
       deliveryId: `metadata-${mode}`,
       event: "pull_request_review",
@@ -2070,7 +2094,7 @@ test.each([
 
 test("review webhook retains ordinary waiting mergeability display", async () => {
   const w = await makeWorld(["widget"], { useWebhook: true });
-  w.live.get("widget")!.checks = [...RUNNING];
+  w.live.get("widget")!.checks = RUNNING;
   const daemon = w.startDaemon();
   try {
     await daemon.stop.startupReady;
@@ -2410,7 +2434,7 @@ test(
     const w = await makeWorld(["widget"], { useWebhook: true });
     w.live.get("widget")!.requested = false;
     w.live.get("widget")!.authorLogin = "reviewer";
-    w.live.get("widget")!.checks = [...RUNNING];
+    w.live.get("widget")!.checks = RUNNING;
     const daemon = w.startDaemon();
     try {
       await daemon.stop.startupReady;
@@ -2422,7 +2446,7 @@ test(
         autoSelfReviewHost: "github.com",
       });
       expect(Number.isFinite(Date.parse(projected.requestEpoch!))).toBeTrue();
-      w.live.get("widget")!.checks = [...PASSED];
+      w.live.get("widget")!.checks = PASSED;
       await daemon.dispatchWebhook({
         deliveryId: "self-ci-passed",
         event: "check_run",
@@ -2477,7 +2501,7 @@ test(
         requestEpoch: before.requestEpoch,
         state: "RUNNING",
       });
-      w.live.get("widget")!.checks = [...RUNNING];
+      w.live.get("widget")!.checks = RUNNING;
       await w.controlPass();
       expect(w.repositories.getActiveReviewJobForHead("repo-0", 7, HEAD)).toMatchObject({
         id: before.id,
@@ -2511,7 +2535,7 @@ for (const state of ["QUEUED", "RUNNING", "RETRY"] as const) {
           live.requested = false;
           live.authorLogin = "reviewer";
         }
-        w.live.get("fresh")!.checks = [...RUNNING];
+        w.live.get("fresh")!.checks = RUNNING;
         await w.controlPass();
         const admitted = w.repositories.getActiveReviewJobForHead("repo-0", 7, HEAD)!;
         expect(admitted).toMatchObject({ requestAuthority: "auto_self", state: "QUEUED" });
@@ -2523,7 +2547,7 @@ for (const state of ["QUEUED", "RUNNING", "RETRY"] as const) {
         const projected = w.repositories.listOpenReviewRequests("repo-0")[0]!;
         for (const repository of w.repositories.listRepositories())
           w.repositories.upsertRepository({ ...repository, autoSelfReview: false });
-        w.live.get("fresh")!.checks = [...PASSED];
+        w.live.get("fresh")!.checks = PASSED;
 
         // The real lifecycle must retain the projection before canonical startup recovery.
         await w.controlPass();
@@ -2766,7 +2790,15 @@ test(
   T,
 );
 
-type Card = { repositoryId?: string; pullRequestNumber?: number; kind?: string; tag?: string };
+type Card = {
+  repositoryId?: string;
+  pullRequestNumber?: number;
+  kind?: string;
+  tag?: string;
+  lane?: string;
+  ciActivity?: string;
+  ciObservation?: unknown;
+};
 const requestCard = async (w: Awaited<ReturnType<typeof makeWorld>>): Promise<Card | undefined> =>
   ((await w.http("/dashboard/api/status")) as { cards: Card[] }).cards.find((card) => card.pullRequestNumber === 7);
 
@@ -2775,9 +2807,32 @@ test(
   async () => {
     const w = await makeWorld(["widget"]);
     try {
-      w.live.get("widget")!.checks = [...RUNNING];
+      w.live.get("widget")!.checks = RUNNING;
       await w.controlPass();
-      expect(await requestCard(w)).toMatchObject({ repositoryId: "repo-0", kind: "QUEUED", tag: "CI RUNNING" });
+      expect(await requestCard(w)).toMatchObject({
+        repositoryId: "repo-0",
+        kind: "REQUESTED_AWAITING_CI",
+        tag: "REVIEW REQUESTED",
+        lane: "Queued",
+        ciActivity: "in_progress",
+        ciObservation: {
+          status: "PENDING",
+          running: true,
+          rollupState: "PENDING",
+          ciEvaluatorVersion: 1,
+          policyCurrent: true,
+        },
+      });
+      // A pre-upgrade observation has no v1 activity proof and leaves the request awaiting CI.
+      w.repositories.recordCiSnapshot("repo-0", 7, HEAD, "PENDING", undefined, true);
+      expect(await requestCard(w)).toMatchObject({
+        repositoryId: "repo-0",
+        kind: "REQUESTED_AWAITING_CI",
+        tag: "REVIEW REQUESTED",
+        lane: "Queued",
+      });
+      expect((await requestCard(w))?.ciActivity).toBeUndefined();
+      expect((await requestCard(w))?.ciObservation).toBeUndefined();
 
       expect((await w.cli(["repo", "update", "repo-0", "--enabled", "false"])).exit).toBe(0);
       await w.controlPass();
@@ -2785,7 +2840,30 @@ test(
 
       expect((await w.cli(["repo", "update", "repo-0", "--enabled", "true"])).exit).toBe(0);
       await w.controlPass();
-      expect(await requestCard(w)).toMatchObject({ repositoryId: "repo-0", kind: "QUEUED", tag: "CI RUNNING" });
+      expect(await requestCard(w)).toMatchObject({
+        repositoryId: "repo-0",
+        kind: "REQUESTED_AWAITING_CI",
+        tag: "REVIEW REQUESTED",
+        lane: "Queued",
+        ciActivity: "in_progress",
+        ciObservation: {
+          status: "PENDING",
+          running: true,
+          rollupState: "PENDING",
+          ciEvaluatorVersion: 1,
+          policyCurrent: true,
+        },
+      });
+      // A pre-upgrade observation has no v1 activity proof and leaves the request awaiting CI.
+      w.repositories.recordCiSnapshot("repo-0", 7, HEAD, "PENDING", undefined, true);
+      expect(await requestCard(w)).toMatchObject({
+        repositoryId: "repo-0",
+        kind: "REQUESTED_AWAITING_CI",
+        tag: "REVIEW REQUESTED",
+        lane: "Queued",
+      });
+      expect((await requestCard(w))?.ciActivity).toBeUndefined();
+      expect((await requestCard(w))?.ciObservation).toBeUndefined();
 
       expect((await w.cli(["repo", "remove", "repo-0"])).exit).toBe(0);
       await w.controlPass();
@@ -2872,7 +2950,7 @@ test(
       const live = w.live.get("widget")!;
       live.requested = false;
       live.authorLogin = "reviewer";
-      live.checks = [...RUNNING];
+      live.checks = RUNNING;
       live.body = SECRET_PR_DESCRIPTION;
       await w.controlPass();
       const before = storedProjection(w);
@@ -2923,7 +3001,7 @@ test(
       const live = w.live.get("widget")!;
       live.requested = false;
       live.authorLogin = "reviewer";
-      live.checks = [...RUNNING];
+      live.checks = RUNNING;
       live.body = SECRET_PR_DESCRIPTION;
       spyOn(w.gateway, "getCoherentPullRequestObservation").mockImplementation(async () => {
         throw new CoherentPullRequestObservationError("expected_head_mismatch");
@@ -3012,7 +3090,7 @@ test(
             });
             return {
               pullRequest: current,
-              checks: [...PASSED],
+              checks: PASSED,
               description: createDescriptionObservationV1({ title: current.title ?? "", body: current.body ?? "" }),
               mergeabilityObservedAt: new Date().toISOString(),
             };
@@ -3096,7 +3174,7 @@ test(
       const live = w.live.get("widget")!;
       live.requested = false;
       live.authorLogin = "reviewer";
-      live.checks = [...RUNNING];
+      live.checks = RUNNING;
       await w.controlPass();
       const before = storedProjection(w);
       w.diagnosticEvents.length = 0;
@@ -3145,7 +3223,7 @@ test(
       const live = w.live.get("widget")!;
       live.requested = false;
       live.authorLogin = "reviewer";
-      live.checks = [...PASSED];
+      live.checks = PASSED;
       live.body = SECRET_PR_DESCRIPTION;
       let mode: "drift" | "ok" = "drift";
       const drifted = "c".repeat(40);
@@ -3165,7 +3243,7 @@ test(
           });
           return {
             pullRequest: current,
-            checks: [...PASSED],
+            checks: PASSED,
             description: createDescriptionObservationV1({ title: current.title ?? "", body: current.body ?? "" }),
             mergeabilityObservedAt: new Date().toISOString(),
           };
@@ -3432,7 +3510,7 @@ test(
           });
           return {
             pullRequest: current,
-            checks: [...RUNNING],
+            checks: RUNNING,
             description: createDescriptionObservationV1({ title: current.title ?? "", body: current.body ?? "" }),
             mergeabilityObservedAt: new Date().toISOString(),
           };
@@ -3543,7 +3621,7 @@ test(
   async () => {
     const w = await makeWorld(["widget"]);
     try {
-      w.live.get("widget")!.checks = [...RUNNING];
+      w.live.get("widget")!.checks = RUNNING;
       w.repositories.upsertReviewRequest({
         repositoryId: "repo-0",
         pullRequestNumber: 7,
@@ -3659,7 +3737,7 @@ test(
           });
           return {
             pullRequest: current,
-            checks: [...RUNNING],
+            checks: RUNNING,
             description: createDescriptionObservationV1({ title: current.title ?? "", body: current.body ?? "" }),
             mergeabilityObservedAt: new Date().toISOString(),
           };

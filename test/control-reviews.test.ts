@@ -23,6 +23,11 @@ const headSha = "a".repeat(40);
 const baseSha = "b".repeat(40);
 const reviewConfigId = "c".repeat(64);
 const policyDigest = "d".repeat(64);
+const passingCiProof = {
+  ciEvaluatorVersion: 1 as const,
+  rollupState: "SUCCESS" as const,
+  ciPolicyResult: "SATISFIED" as const,
+};
 const basicDescription = createDescriptionObservationV1({
   title: "Control review",
   body: "Safe read projection fixture",
@@ -54,13 +59,25 @@ function enqueue(repositories: Repositories, repositoryId: string, pullRequestNu
     projectionDigest: basicDescription.projection.projectionDigest,
     projection: basicDescription.projection,
   });
-  const created = repositories.recordCiAndEnqueue(repositoryId, pullRequestNumber, head, "PASSED", undefined, {
-    baseSha,
-    reviewConfigId,
-    policyDigest,
-    observedDescriptionDigest: basicDescription.observedDescriptionDigest,
-    projectionDigest: basicDescription.projection.projectionDigest,
-  });
+  const created = repositories.recordCiAndEnqueue(
+    repositoryId,
+    pullRequestNumber,
+    head,
+    "PASSED",
+    undefined,
+    {
+      baseSha,
+      reviewConfigId,
+      policyDigest,
+      observedDescriptionDigest: basicDescription.observedDescriptionDigest,
+      projectionDigest: basicDescription.projection.projectionDigest,
+    },
+    false,
+    false,
+    0,
+    undefined,
+    { reviewConfigId, policyDigest, ...passingCiProof },
+  );
   if (!created) throw new Error("Expected review job to be queued");
   return created;
 }
@@ -120,6 +137,7 @@ function requestPublication(
     false,
     0,
     ciFingerprint,
+    { reviewConfigId, policyDigest, ...passingCiProof },
   );
   if (!queued) throw new Error("Expected publication review job to be queued");
   database.sqlite.query("UPDATE review_jobs SET priority = 50 WHERE id = ?").run(queued.id);
@@ -979,7 +997,11 @@ test("#370 review show and status name a failed required CI wait with the card's
         undefined,
         running,
         undefined,
-        { ...policy, displayCiObservedAt: new Date().toISOString() },
+        {
+          ...policy,
+          ...(ciStatus === "PASSED" ? passingCiProof : {}),
+          displayCiObservedAt: new Date().toISOString(),
+        },
         approvalWaiting,
       );
     const confirm = (sha: string) => {

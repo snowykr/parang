@@ -6,6 +6,7 @@ import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { createProductionReviewWorkerRuntime, resolveReviewRequestAuthority } from "../src/runtime/production.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
+import { ciProof } from "./fixtures/ci-rollup.js";
 import { markLocalReady } from "./fixtures/compute-environment.js";
 
 const head = "a".repeat(40);
@@ -181,6 +182,7 @@ test("review admission preserves the effective-review guard despite epoch diverg
       requestEpoch: staleEpoch,
       observedDescriptionDigest: description.observedDescriptionDigest,
       projectionDigest: description.projection.projectionDigest,
+      ...ciProof("SUCCESS", "SATISFIED"),
     });
     expect(queued).not.toBeNull();
     markLocalReady(repositories);
@@ -261,6 +263,7 @@ test("review admission preserves the effective-review guard despite epoch diverg
                             id: "head-commit",
                             oid: head,
                             statusCheckRollup: {
+                              state: "SUCCESS",
                               contexts: {
                                 pageInfo: { hasNextPage: false, endCursor: null },
                                 nodes: [
@@ -343,6 +346,7 @@ test("review admission preserves the effective-review guard despite epoch diverg
       requestEpoch: durableEpoch,
       observedDescriptionDigest: description.observedDescriptionDigest,
       projectionDigest: description.projection.projectionDigest,
+      ...ciProof("SUCCESS", "SATISFIED"),
     });
     expect(r2Queued).not.toBeNull();
     const r2Claimed = repositories.claimNextReviewJob();

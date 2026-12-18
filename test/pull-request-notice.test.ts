@@ -22,6 +22,7 @@ import {
   pullRequestNoticeMarker,
   renderPullRequestNotice,
 } from "../src/workers/pull-request-notice.js";
+import { ciProof, ciRollupChecks } from "./fixtures/ci-rollup.js";
 
 const head = (digit: string): string => digit.repeat(40);
 const baseSha = head("b");
@@ -120,6 +121,14 @@ function world() {
     running = false,
     at = "2026-12-06T05:46:30.000Z",
   ) => {
+    const proof =
+      status === "PASSED"
+        ? ciProof("SUCCESS", "SATISFIED")
+        : status === "FAILED"
+          ? ciProof("FAILURE", "NO_EVIDENCE")
+          : status === "PENDING"
+            ? ciProof("PENDING", "NO_EVIDENCE")
+            : undefined;
     repositories.recordCiAndEnqueue(
       repository.id,
       number,
@@ -135,6 +144,7 @@ function world() {
       undefined,
       false,
       names,
+      proof,
     );
     database.sqlite
       .query(
@@ -1402,7 +1412,9 @@ test("a PR already failing at the upgrade is commented on once a poll pass reads
       ciReads += 1;
       return {
         pullRequest,
-        checks: [{ name: "Test", state: "FAILURE", bucket: "fail", running: false, link: null }],
+        checks: ciRollupChecks("FAILURE", [
+          { name: "Test", state: "FAILURE", bucket: "fail", running: false, link: null },
+        ]),
         description: createDescriptionObservationV1(pullRequest),
         mergeabilityObservedAt: new Date().toISOString(),
       };

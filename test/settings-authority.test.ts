@@ -6,11 +6,20 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runCli } from "../src/cli/main.js";
+import { createProductionRepositoryCliApi } from "../src/cli/repository-api.js";
+import type { GhGateway } from "../src/github-user/gh-gateway.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
-import { setLocalLaneLimit } from "./fixtures/compute-environment.js";
+import { markLocalReady, setLocalLaneLimit } from "./fixtures/compute-environment.js";
+import { recordCurrentCiSnapshot } from "./fixtures/repositories.js";
+
+const passingCiProof = {
+  ciEvaluatorVersion: 1 as const,
+  rollupState: "SUCCESS" as const,
+  ciPolicyResult: "SATISFIED" as const,
+};
 
 const controlEntry = new URL("../src/cli/daemon/run.ts", import.meta.url).href;
 
@@ -32,7 +41,29 @@ if (telegramApi !== undefined) {
   globalThis.fetch = (input, init) => send(String(input).replace("https://api.telegram.org", telegramApi), init);
 }
 const runtime = {
-  refreshCi: async () => undefined,
+  refreshCi: async (repository, pullRequestNumber, headSha) => {
+    const status = process.env.FAKE_CI_STATUS;
+    if (status === undefined) return undefined;
+    return {
+      repositoryId: repository.id,
+      pullRequestNumber,
+      headSha,
+      baseSha: process.env.FAKE_BASE_SHA ?? "b".repeat(40),
+      reviewConfigId: repository.reviewConfigId,
+      policyDigest: repository.policyDigest,
+      status,
+      running: false,
+    };
+  },
+  ...(process.env.FAKE_AUTOMATIC_ELIGIBILITY === "true"
+    ? {
+        automaticReviewEligibility: async () => ({
+          requested: true,
+          requestEpoch: process.env.FAKE_REQUEST_EPOCH ?? "",
+          requestAuthority: "assignment",
+        }),
+      }
+    : {}),
   executeReview: async () => ({ verdict: "APPROVED", detail: {} }),
   diagnose: (diagnostic) => console.error(String(diagnostic.error)),
 };
@@ -128,6 +159,21 @@ const warnings = (stderr: string): string[] =>
     .filter((entry) => entry.level === "warn")
     .map((entry) => entry.message);
 
+const repositoryPolicyGateway: GhGateway = {
+  verifyUser: async () => {
+    throw new Error("unexpected GitHub user verification");
+  },
+  getPullRequest: async () => {
+    throw new Error("unexpected GitHub pull request read");
+  },
+  getPullRequestChecks: async () => {
+    throw new Error("unexpected GitHub checks read");
+  },
+  run: async () => {
+    throw new Error("unexpected GitHub command");
+  },
+};
+
 const widget = {
   id: "widget",
   provider: "github" as const,
@@ -154,13 +200,29 @@ test("writing the same GitHub host differently keeps every review identity and t
   expect(reviewConfigId).toMatch(/^[0-9a-f]{64}$/);
   const queued = withRepositories((repositories) => {
     const description = createDescriptionObservationV1({ title: "Fixture", body: "Same host" });
-    const job = repositories.recordCiAndEnqueue("widget", 7, "a".repeat(40), "PASSED", undefined, {
-      baseSha: "b".repeat(40),
-      reviewConfigId: reviewConfigId!,
-      policyDigest: gjcReviewPolicyDigest(),
-      observedDescriptionDigest: description.observedDescriptionDigest,
-      projectionDigest: description.projection.projectionDigest,
-    });
+    const job = repositories.recordCiAndEnqueue(
+      "widget",
+      7,
+      "a".repeat(40),
+      "PASSED",
+      undefined,
+      {
+        baseSha: "b".repeat(40),
+        reviewConfigId: reviewConfigId!,
+        policyDigest: gjcReviewPolicyDigest(),
+        observedDescriptionDigest: description.observedDescriptionDigest,
+        projectionDigest: description.projection.projectionDigest,
+      },
+      false,
+      false,
+      0,
+      undefined,
+      {
+        reviewConfigId: reviewConfigId!,
+        policyDigest: gjcReviewPolicyDigest(),
+        ...passingCiProof,
+      },
+    );
     if (!job) throw new Error("expected a queued review");
     return job;
   });
@@ -421,6 +483,15 @@ test("settings that change the review identity queue reviews again under it; sch
           observedDescriptionDigest: description.observedDescriptionDigest,
           projectionDigest: description.projection.projectionDigest,
         },
+        false,
+        false,
+        0,
+        undefined,
+        {
+          reviewConfigId: repositories.getRepository(id)!.reviewConfigId!,
+          policyDigest: gjcReviewPolicyDigest(),
+          ...passingCiProof,
+        },
       );
       if (!job) throw new Error("expected a queued review");
       return job.id;
@@ -452,7 +523,8 @@ test("settings that change the review identity queue reviews again under it; sch
       [{ enabled: false }, false],
       [{ enabled: true }, false],
       [{ requiredCiChecks: [] }, false],
-      [{ requirePassedCi: false }, true],
+      [{ requirePassedCi: false }, false],
+      [{ requirePassedCi: true }, true],
       [{ autoSelfReview: false }, false],
       [{ autoSelfReview: true }, false],
       [{ ciSource: "graphql_status_check_rollup" }, true],
@@ -535,4 +607,165 @@ test("dashboard scheduling, CI source and required checks are saved and survive 
   });
   expect(listed).not.toHaveProperty("commentOnSelfReview");
   expect(withRepositories((repositories) => repositories.getRepository(id))).toEqual(edited);
+}, 60_000);
+
+test("dashboard require passed CI relaxation preserves a running review claim and policy identity", async () => {
+  await writeFile(configPath, "[providers.github]\n");
+  const daemon = await startDaemon();
+  const added = await daemon.http("/dashboard/api/repositories", {
+    repositoryUrl: "https://github.com/acme/widget",
+    defaultBranch: "main",
+    enabled: true,
+    requirePassedCi: true,
+    autoSelfReview: true,
+  });
+  const id = (added.body as { id: string }).id;
+  const head = "a".repeat(40);
+  const base = "b".repeat(40);
+  try {
+    const seeded = withRepositories((repositories, database) => {
+      markLocalReady(repositories);
+      const stored = repositories.getRepository(id)!;
+      if (stored.reviewConfigId === undefined) throw new Error("expected stored repository review identity");
+      const description = createDescriptionObservationV1({ title: "Running", body: "Policy relaxation" });
+      const queued = repositories.recordCiAndEnqueue(
+        id,
+        7,
+        head,
+        "PASSED",
+        undefined,
+        {
+          baseSha: base,
+          reviewConfigId: stored.reviewConfigId,
+          policyDigest: gjcReviewPolicyDigest(),
+          observedDescriptionDigest: description.observedDescriptionDigest,
+          projectionDigest: description.projection.projectionDigest,
+        },
+        false,
+        false,
+        0,
+        undefined,
+        {
+          reviewConfigId: stored.reviewConfigId,
+          policyDigest: gjcReviewPolicyDigest(),
+          ...passingCiProof,
+        },
+      );
+      if (!queued) throw new Error("expected a queued review");
+      const claimed = repositories.claimNextReviewJob();
+      if (!claimed?.claimToken) throw new Error("expected a running review");
+      return {
+        jobId: claimed.id,
+        reviewConfigId: stored.reviewConfigId,
+        job: database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(claimed.id),
+        run: database.sqlite.query("SELECT * FROM review_runs WHERE job_id = ?").get(claimed.id),
+      };
+    });
+    expect(
+      await daemon.http("/dashboard/api/repositories/settings", { repositoryId: id, requirePassedCi: false }),
+    ).toMatchObject({
+      status: 200,
+      body: { requirePassedCi: false, reviewsRequeued: false },
+    });
+    withRepositories((repositories, database) => {
+      expect(repositories.getRepository(id)).toMatchObject({
+        requirePassedCi: false,
+        reviewConfigId: seeded.reviewConfigId,
+      });
+      expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(seeded.jobId)).toEqual(seeded.job);
+      expect(database.sqlite.query("SELECT * FROM review_runs WHERE job_id = ?").get(seeded.jobId)).toEqual(seeded.run);
+      expect(
+        database.sqlite
+          .query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM review_jobs WHERE repository_id = ?")
+          .get(id),
+      ).toEqual({ count: 1 });
+    });
+  } finally {
+    await daemon.stop();
+  }
+}, 60_000);
+
+test("a persisted require passed CI relaxation wakes backed-off waiting requests when the daemon restarts", async () => {
+  await writeFile(configPath, "[providers.github]\n");
+  const first = await startDaemon();
+  const added = await first.http("/dashboard/api/repositories", {
+    repositoryUrl: "https://github.com/acme/widget",
+    defaultBranch: "main",
+    enabled: true,
+    requirePassedCi: true,
+    autoSelfReview: true,
+  });
+  const id = (added.body as { id: string }).id;
+  await first.stop();
+  const head = "c".repeat(40);
+  const base = "b".repeat(40);
+  const requestEpoch = "2026-12-01T00:00:00.000Z";
+  let relaxedConfigId = "";
+  const setup = new ParangDatabase(databasePath);
+  try {
+    const repositories = new Repositories(setup);
+    repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
+      repositoryId: id,
+      pullRequestNumber: 8,
+      headSha: head,
+      source: "poll",
+      requestedAt: requestEpoch,
+      requestEpoch,
+    });
+    recordCurrentCiSnapshot(repositories, id, 8, head, "FAILED", undefined, false, "f".repeat(64));
+    recordCurrentCiSnapshot(repositories, id, 8, head, "FAILED", undefined, false, "f".repeat(64));
+    const api = createProductionRepositoryCliApi({
+      config: { providers: {} },
+      repositories,
+      gateway: repositoryPolicyGateway,
+      webhookUrl: "",
+      webhookSecret: "",
+    });
+    const relaxed = await api.update!(id, { requirePassedCi: false });
+    expect(relaxed).toMatchObject({ reviewsRequeued: false, repository: { requirePassedCi: false } });
+    const relaxedRepository = repositories.getRepository(id)!;
+    if (relaxedRepository.reviewConfigId === undefined) throw new Error("expected relaxed repository review identity");
+    relaxedConfigId = relaxedRepository.reviewConfigId;
+  } finally {
+    setup.close();
+  }
+  const second = await startDaemon({
+    FAKE_CI_STATUS: "FAILED",
+    FAKE_BASE_SHA: base,
+    FAKE_AUTOMATIC_ELIGIBILITY: "true",
+    FAKE_REQUEST_EPOCH: requestEpoch,
+  });
+  const observer = new ParangDatabase(databasePath);
+  try {
+    const repositories = new Repositories(observer);
+    expect(repositories.getRepository(id)).toMatchObject({
+      requirePassedCi: false,
+      reviewConfigId: relaxedConfigId,
+    });
+    let waiting: { state: string; review_config_id: string; request_authority: string } | null | undefined;
+    for (let attempt = 0; attempt < 750 && waiting == null; attempt += 1) {
+      waiting = observer.sqlite
+        .query<{ state: string; review_config_id: string; request_authority: string }, [string]>(
+          "SELECT state, review_config_id, request_authority FROM review_jobs WHERE repository_id = ? AND pull_request_number = 8",
+        )
+        .get(id);
+      if (waiting == null) await Bun.sleep(20);
+    }
+    expect(waiting).toMatchObject({
+      state: "QUEUED",
+      review_config_id: relaxedConfigId,
+      request_authority: "assignment",
+    });
+    expect(
+      observer.sqlite
+        .query<{ count: number }, [string]>(
+          "SELECT COUNT(*) AS count FROM review_jobs WHERE repository_id = ? AND pull_request_number = 8",
+        )
+        .get(id),
+    ).toEqual({ count: 1 });
+  } finally {
+    observer.close();
+    await second.stop();
+  }
 }, 60_000);

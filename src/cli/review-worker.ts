@@ -308,6 +308,11 @@ export async function runReviewWorker(configPath: string, runtime?: ReviewWorker
           repositories.settleEnvironmentRequeue(operationId, target, proof, options),
         readOrphanResult: (claimToken) => repositories.readOrphanComputeResult(claimToken),
         recordOrphanResult: (receipt) => repositories.recordOrphanComputeResult(receipt),
+        startExecutionClock: (input) => repositories.startReviewExecutionClock(input),
+        recordExecutionExtension: (input) => repositories.recordReviewExtensionGrant(input),
+        readExecutionExtension: (jobId, claimToken) => repositories.getReviewExtensionGrant(jobId, claimToken),
+        readExecutionDecision: (jobId, claimToken) => repositories.getReviewExtensionDecision(jobId, claimToken),
+        recordExecutionExtensionRejection: (input) => repositories.recordReviewExtensionRejection(input),
       });
       computeSessions.start();
     }

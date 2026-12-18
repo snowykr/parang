@@ -368,7 +368,12 @@ export class ReviewCriticEvidence {
     ]),
   );
 
-  constructor(private readonly statuses: () => ReturnType<AgentSession["getSubagentLifecycleStatuses"]>) {}
+  private readonly reportedAxes = new Set<Axis>();
+
+  constructor(
+    private readonly statuses: () => ReturnType<AgentSession["getSubagentLifecycleStatuses"]>,
+    private readonly onAcceptedAxes?: (axes: readonly ReviewCriticAxis[]) => void,
+  ) {}
 
   private reject(reason: ReviewCriticRejection): never {
     this.failed = true;
@@ -649,6 +654,15 @@ export class ReviewCriticEvidence {
     this.initialComplete = [...this.critics.values()].every(
       (critic) => critic.started && critic.submitted && critic.progressCompleted && critic.lifecycleCompleted,
     );
+    const satisfied = AXES.filter((axis) => {
+      const critic = this.critics.get(axis)!;
+      return critic.started && critic.submitted && critic.progressCompleted && critic.lifecycleCompleted;
+    });
+    const newly = satisfied.filter((axis) => !this.reportedAxes.has(axis));
+    if (newly.length > 0) {
+      for (const axis of newly) this.reportedAxes.add(axis);
+      this.onAcceptedAxes?.(newly);
+    }
   }
 
   /** Counts a critic outcome once per identity and leaves its axis for a replacement. */

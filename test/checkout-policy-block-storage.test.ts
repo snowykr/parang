@@ -30,6 +30,7 @@ import {
 } from "../src/storage/repository-types.js";
 import { migrations } from "../src/storage/schema.js";
 import { runOneReview } from "../src/workers/scheduler.js";
+import { ciProof } from "./fixtures/ci-rollup.js";
 import { markLocalReady } from "./fixtures/compute-environment.js";
 import { seedRepositories } from "./fixtures/repositories.js";
 
@@ -78,6 +79,7 @@ function blockedAttempt(
       name: repositoryId === "checkout-block-repo" ? "widget" : repositoryId,
       defaultBranch: "main",
       enabled: true,
+      requirePassedCi: true,
     },
   ]);
   const repository = repositories.getRepository(repositoryId)!;
@@ -110,7 +112,10 @@ function blockedAttempt(
     observedDescriptionDigest: description.observedDescriptionDigest,
     projectionDigest: description.projection.projectionDigest,
   };
-  const queued = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, identity);
+  const queued = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, {
+    ...identity,
+    ...ciProof("SUCCESS", "SATISFIED"),
+  });
   if (!queued) throw new Error("blocked receipt fixture was not admitted");
   markLocalReady(repositories);
   const environment = remote ? readyRemote(repositories) : undefined;
@@ -780,6 +785,7 @@ test.each([
       undefined,
       {
         ...identity,
+        ...ciProof("SUCCESS", "SATISFIED"),
         requestEpoch,
         ...(churn === "ci" ? { ciFingerprint: "c".repeat(64) } : {}),
         ...(churn === "description"
@@ -901,7 +907,10 @@ test("a new head follows ordinary admission without erasing the old blocked rece
       requestEpoch: identity.requestEpoch,
       requestAuthority: "assignment",
     });
-    const queued = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, identity);
+    const queued = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, {
+      ...identity,
+      ...ciProof("SUCCESS", "SATISFIED"),
+    });
     expect(queued).toMatchObject({ state: "QUEUED", headSha });
     markLocalReady(repositories);
     expect(repositories.claimNextReviewJob()).toMatchObject({ state: "RUNNING", headSha });

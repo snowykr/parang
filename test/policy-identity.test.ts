@@ -15,6 +15,7 @@ import {
 } from "../src/runtime/gjc-review-session.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
+import { ciProof } from "./fixtures/ci-rollup.js";
 import { markLocalReady } from "./fixtures/compute-environment.js";
 import { seedRepositories } from "./fixtures/repositories.js";
 
@@ -83,6 +84,7 @@ test("a deploy that only changes host source keeps queued and running reviews; a
           policyDigest: gjcReviewPolicyDigest(),
           observedDescriptionDigest: description.observedDescriptionDigest,
           projectionDigest: description.projection.projectionDigest,
+          ...ciProof("SUCCESS", "SATISFIED"),
         });
         if (!job) throw new Error("expected an admitted review job");
       };

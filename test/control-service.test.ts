@@ -12,13 +12,13 @@ import {
 } from "../src/control/protocol.js";
 import { createControlService } from "../src/control/service.js";
 import type { GhGateway } from "../src/github-user/gh-gateway.js";
-import { collectPullRequestRollup } from "../src/github-user/gh-gateway-pr.js";
+import { getPullRequestGraphQlChecks } from "../src/github-user/gh-gateway-pr.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { createControlHandler } from "../src/http/control.js";
 import type { DashboardControl, DashboardJob, DashboardStatus } from "../src/http/dashboard.js";
 import { GitHubReviewTargetError, manualGitHubReviewIntent } from "../src/ingress/github.js";
 import { StructuredLogger } from "../src/observability/logger.js";
-import { ciAuthorizationFingerprint, ciStatus } from "../src/runtime/production-command.js";
+import { ciAuthorizationFingerprint, evaluateCi } from "../src/runtime/production-command.js";
 import { createControlReviewReader } from "../src/storage/control-reviews.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
@@ -349,6 +349,21 @@ function syntheticInspectionGateway(input: {
   const gateway = {
     run: async (args: readonly string[]) => {
       runCalls.push([...args]);
+      if (args[0] === "pr" && args[1] === "view") {
+        return result({
+          number: Number(args[2]),
+          author: { login: "author" },
+          reviewRequests: [],
+          headRefOid: head,
+          baseRefOid: base,
+          baseRefName: "main",
+          title: "Queued check inspection",
+          body: "Synthetic GitHub response fixture",
+          state: "OPEN",
+          isDraft: false,
+          mergeable: "MERGEABLE",
+        });
+      }
       if (args[0] === "api" && args[1] === "graphql") {
         const after = args.find((arg) => arg.startsWith("after="))?.slice("after=".length);
         if (failure?.kind === "graphql" && failure.after === after)
@@ -631,13 +646,12 @@ test("#396 production inspection adapter covers pagination, rerun, errors and re
     });
     const pr = { owner: "acme", repo: "widget", number: 7 };
     const observeChecks = async () => {
-      const observation = await collectPullRequestRollup(synthetic.gateway.run, pr, inspectedHead);
-      const checks = observation.contexts.map(({ check }) => check);
+      const checks = await getPullRequestGraphQlChecks(synthetic.gateway.run, pr, inspectedHead);
       return {
         checks,
-        rollupState: observation.rollupState,
+        rollupState: checks.rollupState,
         running: checks.map(({ name, state, running }) => ({ name, state, running })),
-        status: ciStatus(configured, checks),
+        status: evaluateCi(configured, inspectedHead, inspectedBase, checks).status,
         fingerprint: ciAuthorizationFingerprint(configured, inspectedHead, inspectedBase, checks),
       };
     };

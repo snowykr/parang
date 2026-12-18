@@ -36,6 +36,7 @@ import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import { processCiObservation } from "../src/workers/ci-gate.js";
 import { runOneReview } from "../src/workers/scheduler.js";
+import { type CiRollupChecks, ciRollupChecks } from "./fixtures/ci-rollup.js";
 import { markLocalReady } from "./fixtures/compute-environment.js";
 import { seedRepositories } from "./fixtures/repositories.js";
 
@@ -49,8 +50,20 @@ afterAll(async () => {
 
 const BASE = "b".repeat(40);
 const EPOCH = "2026-11-01T00:00:00.000Z";
-const PASSED = [{ name: "CI", state: "success", bucket: "pass", link: null, workflow: null, running: false }];
-const FAILED_CI = [{ name: "CI", state: "failure", bucket: "fail", link: null, workflow: null, running: false }];
+interface Check {
+  name: string;
+  state: string;
+  bucket: string;
+  link: null;
+  workflow: null;
+  running: boolean;
+}
+const PASSED = ciRollupChecks<Check>("SUCCESS", [
+  { name: "CI", state: "success", bucket: "pass", link: null, workflow: null, running: false },
+]);
+const FAILED_CI = ciRollupChecks<Check>("FAILURE", [
+  { name: "CI", state: "failure", bucket: "fail", link: null, workflow: null, running: false },
+]);
 
 const listedBase = {
   id: "repo-1",
@@ -91,7 +104,7 @@ interface Live {
   requested: boolean;
   authorLogin: string;
   reviews: PullRequestReview[];
-  checks: typeof PASSED;
+  checks: CiRollupChecks<Check>;
   state?: "OPEN" | "CLOSED";
 }
 interface Post {
@@ -130,7 +143,7 @@ async function makeWorld(options: { readonly onDisk?: true } = {}) {
       requested,
       authorLogin: "contributor",
       reviews: [],
-      checks: [...PASSED],
+      checks: PASSED,
     });
   const notFound = () => new GhApiError(1, "gh: Not Found (HTTP 404)");
   const live = (pr: PullRequestRef): Live => {
@@ -176,7 +189,7 @@ async function makeWorld(options: { readonly onDisk?: true } = {}) {
       const pullRequest = view(pr);
       return {
         pullRequest,
-        checks: [...live(pr).checks],
+        checks: live(pr).checks,
         description: createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body }),
       };
     },
@@ -571,7 +584,7 @@ test("manual self reviews publish COMMENT with auto self-review off, even when t
       w.pull("acme/widget", number, String(number).repeat(40), requested);
       const pr = w.pulls.get(`acme/widget#${number}`)!;
       pr.authorLogin = "ReViEwEr";
-      pr.checks = [...FAILED_CI];
+      pr.checks = FAILED_CI;
       expect(
         await w.http("/dashboard/api/reviews", { body: { pullRequestUrl: url("acme/widget", number) } }),
       ).toMatchObject({ status: 202 });
@@ -662,7 +675,7 @@ test("chat review requests are manual requests: any accessible repository, no CI
     const review = (slug: string, number: number) => w.chat({ kind: "review", pullRequestUrl: url(slug, number) });
     // Listed with automatic reviews on, but its required CI failed: chat queues it as the dashboard would.
     w.pull("acme/widget", 7, "1".repeat(40), false);
-    w.pulls.get("acme/widget#7")!.checks = [...FAILED_CI];
+    w.pulls.get("acme/widget#7")!.checks = FAILED_CI;
     expect(await review("acme/widget", 7)).toStartWith("Review queued (job ");
     // A repository nobody added is recorded once, unlisted, and reviewed.
     w.pull(ONE_OFF, 8, "2".repeat(40), false);
@@ -1083,7 +1096,9 @@ test("a repository removed on the dashboard stays removed after a restart", asyn
   }
 });
 
-const RUNNING_CI = [{ name: "CI", state: "pending", bucket: "pending", link: null, workflow: null, running: true }];
+const RUNNING_CI = ciRollupChecks<Check>("PENDING", [
+  { name: "CI", state: "pending", bucket: "pending", link: null, workflow: null, running: true },
+]);
 
 /** A queued automatic review of PR 7, then the repository switched off on the dashboard. */
 async function queuedThenSwitchedOff(w: Awaited<ReturnType<typeof makeWorld>>): Promise<string> {
@@ -1110,12 +1125,12 @@ test("switched off: a queued review waits while CI is pending and publishes once
       requestedAt: EPOCH,
     });
 
-    w.pulls.get("acme/widget#7")!.checks = [...RUNNING_CI];
+    w.pulls.get("acme/widget#7")!.checks = RUNNING_CI;
     await w.controlPass();
     expect(await w.work()).toBe(false);
     expect(w.jobs()).toMatchObject([{ id: jobId, state: "QUEUED" }]);
 
-    w.pulls.get("acme/widget#7")!.checks = [...PASSED];
+    w.pulls.get("acme/widget#7")!.checks = PASSED;
     await w.controlPass();
     expect(await w.work()).toBe(true);
     expect(w.jobs()).toMatchObject([{ id: jobId, state: "COMPLETED" }]);
@@ -1133,12 +1148,12 @@ test("switched off: a queued review stays queued while required CI is red and pu
   try {
     expect(listed.requirePassedCi).toBe(true);
     const jobId = await queuedThenSwitchedOff(w);
-    w.pulls.get("acme/widget#7")!.checks = [...FAILED_CI];
+    w.pulls.get("acme/widget#7")!.checks = FAILED_CI;
     await w.controlPass();
     expect(await w.work()).toBe(false);
     expect(w.jobs()).toMatchObject([{ id: jobId, state: "QUEUED" }]);
 
-    w.pulls.get("acme/widget#7")!.checks = [...PASSED];
+    w.pulls.get("acme/widget#7")!.checks = PASSED;
     await w.controlPass();
     expect(await w.work()).toBe(true);
     expect(w.jobs()).toMatchObject([{ id: jobId, state: "COMPLETED" }]);
@@ -1155,7 +1170,7 @@ test("switched off: pending CI of heads without a review does not starve a queue
     for (const [index, number] of [1, 2, 3, 4].entries()) {
       const sha = "abcd"[index]!.repeat(40);
       w.pull("acme/widget", number, sha, true);
-      w.pulls.get(`acme/widget#${number}`)!.checks = [...RUNNING_CI];
+      w.pulls.get(`acme/widget#${number}`)!.checks = RUNNING_CI;
       w.repositories.upsertReviewRequest({
         requestAuthority: "assignment",
         repositoryId: listed.id,
@@ -1178,12 +1193,12 @@ test("switched off: pending CI of heads without a review does not starve a queue
     ).toBe(200);
     expect(w.repositories.listPendingCiObservations(4, true).map((pending) => pending.pullRequestNumber)).toEqual([7]);
 
-    w.pulls.get("acme/widget#7")!.checks = [...RUNNING_CI];
+    w.pulls.get("acme/widget#7")!.checks = RUNNING_CI;
     await w.controlPass();
     expect(await w.work()).toBe(false);
     expect(w.jobs()).toMatchObject([{ id: jobId, state: "QUEUED" }]);
 
-    w.pulls.get("acme/widget#7")!.checks = [...PASSED];
+    w.pulls.get("acme/widget#7")!.checks = PASSED;
     await w.controlPass();
     expect(await w.work()).toBe(true);
     expect(w.jobs()).toMatchObject([{ id: jobId, state: "COMPLETED" }]);
@@ -1203,7 +1218,7 @@ test("switched off while running: CI turning red does not stop the review; it pu
         (await w.http("/dashboard/api/repositories/settings", { body: { repositoryId: listed.id, enabled: false } }))
           .status,
       ).toBe(200);
-      w.pulls.get("acme/widget#7")!.checks = [...FAILED_CI];
+      w.pulls.get("acme/widget#7")!.checks = FAILED_CI;
       await w.controlPass();
       expect(
         w.database.sqlite
@@ -1428,9 +1443,9 @@ test("a dashboard CI-setting change queues the queued and running reviews again 
     await reviewsQueuedAgainAfterIdentityChange(w, async () => {
       expect(
         await w.http("/dashboard/api/repositories/settings", {
-          body: { repositoryId: listed.id, requirePassedCi: false },
+          body: { repositoryId: listed.id, ciSource: "graphql_status_check_rollup" },
         }),
-      ).toMatchObject({ status: 200, body: { reviewsRequeued: true } });
+      ).toMatchObject({ status: 200, body: { ciSource: "graphql_status_check_rollup", reviewsRequeued: true } });
     });
   } finally {
     w.database.close();
@@ -1449,7 +1464,7 @@ test("a deploy with another review policy queues the queued and running reviews 
   }
 });
 
-test("a setting turned off and on again queues a manual review again each time; it publishes once", async () => {
+test("a setting turned off and on again keeps the live manual review on relaxation and queues it again on strengthening; it publishes once", async () => {
   const w = await makeWorld();
   try {
     w.pull("acme/widget", 8, "8".repeat(40), false);
@@ -1457,9 +1472,66 @@ test("a setting turned off and on again queues a manual review again each time; 
       202,
     );
     const [original] = w.jobs();
-    for (const requirePassedCi of [false, true])
+    const originalRow = () => w.database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(original!.id);
+    const queuedRow = originalRow();
+
+    // A true -> false relaxation keeps the execution identity and its live review.
+    expect(
+      await w.http("/dashboard/api/repositories/settings", {
+        body: { repositoryId: listed.id, requirePassedCi: false },
+      }),
+    ).toMatchObject({ status: 200, body: { requirePassedCi: false, reviewsRequeued: false } });
+    expect(stored(w, listed.id)).toMatchObject({
+      requirePassedCi: false,
+      reviewConfigId: listed.reviewConfigId,
+    });
+    expect(originalRow()).toEqual(queuedRow);
+    expect(w.jobs()).toMatchObject([{ id: original!.id, state: "QUEUED", completion_code: null }]);
+    expect((await cards(w)).find((card) => card.pullRequestNumber === 8)).toMatchObject({
+      kind: "QUEUED",
+      jobId: original!.id,
+    });
+
+    // Strengthening to required CI rotates the identity and queues the review again under it.
+    expect(
+      await w.http("/dashboard/api/repositories/settings", {
+        body: { repositoryId: listed.id, requirePassedCi: true },
+      }),
+    ).toMatchObject({ status: 200, body: { requirePassedCi: true, reviewsRequeued: true } });
+    expect(stored(w, listed.id)!.reviewConfigId).not.toBe(listed.reviewConfigId);
+    const jobs = w.jobs();
+    expect(jobs.map((job) => [job.id === original!.id, job.state, job.completion_code, job.request_authority])).toEqual(
+      [
+        [true, "CANCELLED", "superseded_evidence_epoch", "manual"],
+        [false, "QUEUED", null, "manual"],
+      ],
+    );
+    const queued = jobs.find((job) => job.id !== original!.id)!;
+    expect((await cards(w)).find((card) => card.pullRequestNumber === 8)).toMatchObject({
+      kind: "QUEUED",
+      jobId: queued.id,
+    });
+    await w.controlPass();
+    expect(await w.work()).toBe(true);
+    expect(await w.work()).toBe(false);
+    expect(w.posts).toEqual([{ slug: "acme/widget", number: 8, event: "COMMENT" }]);
+    expect((await cards(w)).find((card) => card.pullRequestNumber === 8)).toMatchObject({ kind: "COMPLETED" });
+  } finally {
+    w.database.close();
+  }
+});
+
+test("two dashboard CI-source changes queue the review under each new identity and back under its first row; it publishes once", async () => {
+  const w = await makeWorld();
+  try {
+    w.pull("acme/widget", 8, "8".repeat(40), false);
+    expect((await w.http("/dashboard/api/reviews", { body: { pullRequestUrl: url("acme/widget", 8) } })).status).toBe(
+      202,
+    );
+    const [original] = w.jobs();
+    for (const ciSource of ["graphql_status_check_rollup", "rest_check_runs"] as const)
       expect(
-        await w.http("/dashboard/api/repositories/settings", { body: { repositoryId: listed.id, requirePassedCi } }),
+        await w.http("/dashboard/api/repositories/settings", { body: { repositoryId: listed.id, ciSource } }),
       ).toMatchObject({ status: 200, body: { reviewsRequeued: true } });
     // Back under its first identity, the review is its first row again; the row of the other identity is superseded.
     expect(

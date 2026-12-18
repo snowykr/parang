@@ -12,6 +12,7 @@ import {
   type ReviewCompletion,
 } from "../src/storage/repository-types.js";
 import * as worker from "../src/workers/checkout-policy-notice.js";
+import { ciProof } from "./fixtures/ci-rollup.js";
 import { markLocalReady } from "./fixtures/compute-environment.js";
 
 const databases: ParangDatabase[] = [];
@@ -90,6 +91,7 @@ function fixture() {
     ciFingerprint: sha256Hex("worker-ci"),
     observedDescriptionDigest: description.observedDescriptionDigest,
     projectionDigest: description.projection.projectionDigest,
+    ...ciProof("SUCCESS", "SATISFIED"),
   };
   expect(
     repositories.recordCiAndEnqueue(

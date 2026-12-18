@@ -8,6 +8,7 @@ import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js"
 import { gjcReviewPolicyBinding, gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
+import { ciProof } from "./fixtures/ci-rollup.js";
 
 const workerEntry = new URL("../src/cli/review-worker.ts", import.meta.url).href;
 const controlEntry = new URL("../src/cli/daemon/run.ts", import.meta.url).href;
@@ -155,6 +156,7 @@ test.each([
       name: "widget",
       defaultBranch: "main",
       enabled: true,
+      requirePassedCi: true,
       ciSource: legacyCiIdentity.endsWith("_default")
         ? ("rest_check_runs" as const)
         : ("graphql_status_check_rollup" as const),
@@ -195,6 +197,7 @@ test.each([
       policyDigest,
       observedDescriptionDigest: description.observedDescriptionDigest,
       projectionDigest: description.projection.projectionDigest,
+      ...ciProof("SUCCESS", "SATISFIED"),
     });
     if (!initial) throw new Error("Fixture did not enqueue a pre-rollup automatic review");
     expect(initial).toMatchObject({ state: "QUEUED", requestAuthority: "assignment" });
@@ -318,20 +321,22 @@ try {
       });
     };
     await expectNoClaim(); // The retained older-contract PASSED must not unlock the new policy.
-    for (const [status, running] of [
-      ["FAILED", false],
-      ["PENDING", false],
-      ["PASSED", true],
+    for (const [status, running, proof] of [
+      ["FAILED", false, ciProof("FAILURE", "NO_EVIDENCE")],
+      ["PENDING", false, ciProof("PENDING", "NO_EVIDENCE")],
+      ["PASSED", true, ciProof("SUCCESS", "SATISFIED")],
     ] as const) {
       repositories.recordCiSnapshot(repository.id, 7, headSha, status, undefined, running, undefined, {
         reviewConfigId,
         policyDigest,
+        ...proof,
       });
       await expectNoClaim();
     }
     repositories.recordCiSnapshot(repository.id, 7, headSha, "PASSED", undefined, false, undefined, {
       reviewConfigId,
       policyDigest,
+      ...ciProof("SUCCESS", "SATISFIED"),
     });
     await until(async () => (await records()).some((event) => event.type === "execute"), "fresh-policy exact claim");
     await waitForPolls();
@@ -380,6 +385,7 @@ test("separate entrypoints isolate signals and exact claims, and reject a second
       name: "widget",
       defaultBranch: "main",
       enabled: true,
+      requirePassedCi: false,
       useWebhook: false,
     };
     const reviewConfigId = policyReviewConfigId(repository, "github.com");
@@ -579,6 +585,7 @@ test("a real SIGTERM after a review started drains the worker without the SDK ex
       name: "widget",
       defaultBranch: "main",
       enabled: true,
+      requirePassedCi: false,
       useWebhook: false,
     };
     const reviewConfigId = policyReviewConfigId(repository, "github.com");
