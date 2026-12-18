@@ -9342,6 +9342,126 @@ test("exact refreshCi revokes carried head A before checks and keeps it hidden w
   }
 });
 
+test("deferred A→B→A webhook failure flushes the opening B revocation and clears carried A confirmation", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    markLocalReady(repositories);
+    const configured = { ...repository, requirePassedCi: true, githubHost: "github.com", useWebhook: true };
+    repositories.upsertRepository(configured);
+    const requestedAt = new Date().toISOString();
+    repositories.upsertReviewRequest({
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha,
+      source: "poll",
+      requestAuthority: "assignment",
+      requestedAt,
+      requestEpoch: requestedAt,
+    });
+    repositories.recordCiSnapshot(repository.id, 7, headSha, "FAILED", undefined, false, undefined, {
+      ...configured,
+      displayCiObservedAt: requestedAt,
+    });
+    const generation = repositories.captureDashboardHeadRead(repository.id, 7);
+    expect(repositories.commitDashboardHeadRead(repository.id, 7, generation, headSha)).toBeTrue();
+    const card = () => repositories.dashboardStatus().cards.find((item) => item.pullRequestNumber === 7);
+    expect(card()).toMatchObject({ kind: "CI_BLOCKED", headSha });
+    const ciBefore = database.sqlite.query("SELECT * FROM ci_snapshots").all();
+    const jobsBefore = database.sqlite.query("SELECT * FROM review_jobs").all();
+    const requestsBefore = repositories.listOpenReviewRequests(repository.id);
+    const newHead = "d".repeat(40);
+    const result = (value: unknown) => ({ exitCode: 0, stdout: JSON.stringify(value), stderr: "" });
+    const runner: CommandRunner = async ({ args }) => {
+      const command = args.slice(0, 2).join(" ");
+      switch (command) {
+        case "api user":
+          return result({ id: 101, login: "reviewer" });
+        case "pr view":
+          expect(args[2]).toBe("7");
+          return result({
+            ...pullRequest,
+            headRefOid: newHead,
+            author: { login: pullRequest.authorLogin },
+            reviewRequests: [{ __typename: "User", login: "reviewer" }],
+          });
+        case "api repos/acme/widget/pulls?state=open&per_page=100&page=1":
+          return result([
+            {
+              number: 7,
+              head: { sha: newHead },
+              base: { sha: baseSha },
+              requested_reviewers: [{ login: "reviewer" }],
+              user: { login: pullRequest.authorLogin },
+              draft: false,
+            },
+          ]);
+        case "api repos/acme/widget/pulls/7/reviews?per_page=100":
+        case "api repos/acme/widget/issues/7/timeline?per_page=100":
+          return result([]);
+        case "api graphql": {
+          expect(args).toContain("number=7");
+          const commit = {
+            id: "commit-node-7",
+            oid: headSha,
+            checkSuites: { nodes: [] },
+            statusCheckRollup: {
+              contexts: {
+                pageInfo: { hasNextPage: false, endCursor: null },
+                nodes: [{ __typename: "StatusContext", context: "build", state: "SUCCESS", targetUrl: null }],
+              },
+            },
+          };
+          return result({
+            data: {
+              repository: {
+                pullRequest: {
+                  headRefOid: headSha,
+                  baseRefOid: baseSha,
+                  commits: { nodes: [{ commit }] },
+                },
+              },
+            },
+          });
+        }
+        default:
+          throw new Error(`unexpected deferred A→B→A command: ${args.join(" ")}`);
+      }
+    };
+    const runtime = await createProductionControlRuntime({
+      config: { providers: { github: {} } },
+      repositories,
+      runner,
+      environment: { PARANG_GITHUB_USER_TOKEN: "token" },
+    });
+    await expect(
+      dispatchDaemonWebhook(repositories, runtime, {
+        deliveryId: "deferred-a-b-a-revocation",
+        event: "pull_request",
+        payload: {
+          action: "synchronize",
+          number: 7,
+          repository: { full_name: "acme/widget", html_url: "https://github.com/acme/widget" },
+          pull_request: { number: 7, head: { sha: newHead }, base: { sha: baseSha } },
+        },
+      } as never),
+    ).rejects.toThrow("requested exact SHA");
+    expect(
+      database.sqlite
+        .query(
+          "SELECT head_sha, confirmed_at FROM dashboard_current_heads WHERE repository_id = ? AND pull_request_number = 7",
+        )
+        .get(repository.id),
+    ).toEqual({ head_sha: headSha, confirmed_at: null });
+    expect(card()?.kind).not.toBe("CI_BLOCKED");
+    expect(database.sqlite.query("SELECT * FROM ci_snapshots").all()).toEqual(ciBefore);
+    expect(database.sqlite.query("SELECT * FROM review_jobs").all()).toEqual(jobsBefore);
+    expect(repositories.listOpenReviewRequests(repository.id)).toEqual(requestsBefore);
+  } finally {
+    database.close();
+  }
+});
+
 test("exact refreshCi paused while its closing PR view is in flight records one logical check failure without approval or admission", async () => {
   const database = new ParangDatabase(":memory:");
   try {
@@ -15766,5 +15886,119 @@ test("one accepted deferred read batch settles only its latest observed head", a
     ).toEqual({ confirmed_at: null });
   } finally {
     database.close();
+  }
+});
+
+test("non-bracket REST and GraphQL observation callbacks stay single and a rollup mismatch preserves the confirmed head", async () => {
+  for (const ciSource of ["rest_check_runs", "graphql_status_check_rollup"] as const) {
+    const database = new ParangDatabase(":memory:");
+    try {
+      const repositories = new Repositories(database);
+      markLocalReady(repositories);
+      const configured = { ...repository, ciSource, requirePassedCi: true, githubHost: "github.com" };
+      repositories.upsertRepository(configured);
+      const requestedAt = new Date().toISOString();
+      repositories.upsertReviewRequest({
+        repositoryId: repository.id,
+        pullRequestNumber: 7,
+        headSha,
+        source: "poll",
+        requestAuthority: "assignment",
+        requestedAt,
+        requestEpoch: requestedAt,
+      });
+      repositories.recordCiSnapshot(repository.id, 7, headSha, "FAILED", undefined, false, undefined, {
+        ...configured,
+        displayCiObservedAt: requestedAt,
+      });
+      const generation = repositories.captureDashboardHeadRead(repository.id, 7);
+      expect(repositories.commitDashboardHeadRead(repository.id, 7, generation, headSha)).toBeTrue();
+      const card = () => repositories.dashboardStatus().cards.find((item) => item.pullRequestNumber === 7);
+      const confirmedHead = () =>
+        database.sqlite
+          .query(
+            "SELECT head_sha FROM dashboard_current_heads WHERE repository_id = ? AND pull_request_number = 7 AND confirmed_at IS NOT NULL",
+          )
+          .get(repository.id);
+      expect(card()).toMatchObject({ kind: "CI_BLOCKED", headSha });
+      expect(confirmedHead()).toEqual({ head_sha: headSha });
+      const remote = { rollupHead: headSha };
+      const result = (value: unknown) => ({ exitCode: 0, stdout: JSON.stringify(value), stderr: "" });
+      const runner: CommandRunner = async ({ args }) => {
+        if (args[0] === "api" && args[1] === "user") return result({ id: 101, login: "reviewer" });
+        if (args[0] === "pr" && args[1] === "view") {
+          expect(args[2]).toBe("7");
+          return result({
+            ...pullRequest,
+            author: { login: pullRequest.authorLogin },
+            reviewRequests: [{ __typename: "User", login: "reviewer" }],
+          });
+        }
+        if (args[0] === "api" && args[1] === "graphql") {
+          expect(args).toContain("number=7");
+          const commit = {
+            id: "commit-node-7",
+            oid: remote.rollupHead,
+            statusCheckRollup: {
+              contexts: {
+                pageInfo: { hasNextPage: false, endCursor: null },
+                nodes: [{ __typename: "StatusContext", context: "build", state: "SUCCESS", targetUrl: null }],
+              },
+            },
+          };
+          return result({
+            data: {
+              repository: {
+                pullRequest: {
+                  headRefOid: remote.rollupHead,
+                  baseRefOid: baseSha,
+                  commits: { nodes: [{ commit }] },
+                },
+              },
+            },
+          });
+        }
+        throw new Error(`unexpected non-bracket observation command: ${args.join(" ")}`);
+      };
+      const concrete = createGhGateway({ kind: "github_user", token: "token" }, runner);
+      const observedCallbacks: string[] = [];
+      const track = (onHeadRead?: (headSha: string) => void) => {
+        if (onHeadRead === undefined) return undefined;
+        return (sha: string) => {
+          observedCallbacks.push(sha);
+          onHeadRead(sha);
+        };
+      };
+      const gateway = nativeGateway({
+        ...concrete,
+        getPullRequestRestChecks: async (pr, expectedHeadSha, reuseNegativeDiagnostics, onHeadRead) =>
+          concrete.getPullRequestRestChecks!(pr, expectedHeadSha, reuseNegativeDiagnostics, track(onHeadRead)),
+        getPullRequestGraphQlChecks: async (pr, expectedHeadSha, onHeadRead) =>
+          concrete.getPullRequestGraphQlChecks!(pr, expectedHeadSha, track(onHeadRead)),
+      });
+      const runtime = await createProductionControlRuntime({
+        config: { providers: { github: {} } },
+        repositories,
+        environment: { PARANG_GITHUB_USER_TOKEN: "token" },
+        seams: { gateway },
+      });
+      const refresh = () => runtime.refreshCiBatch!(configured, [{ pullRequestNumber: 7, headSha }]);
+      const passed = await refresh();
+      expect(passed.get(`7:${headSha}`)).toMatchObject({ status: "PASSED", headSha });
+      expect(observedCallbacks).toEqual([headSha]);
+      expect(card()).toMatchObject({ kind: "CI_BLOCKED", headSha });
+      const ciBefore = database.sqlite.query("SELECT * FROM ci_snapshots").all();
+      const jobsBefore = database.sqlite.query("SELECT * FROM review_jobs").all();
+      observedCallbacks.length = 0;
+      remote.rollupHead = "c".repeat(40);
+      await expect(refresh()).rejects.toThrow("requested exact SHA");
+      expect(observedCallbacks).toEqual([]);
+      expect(confirmedHead()).toEqual({ head_sha: headSha });
+      expect(card()).toMatchObject({ kind: "CI_BLOCKED", headSha });
+      expect(database.sqlite.query("SELECT * FROM ci_snapshots").all()).toEqual(ciBefore);
+      expect(database.sqlite.query("SELECT * FROM review_jobs").all()).toEqual(jobsBefore);
+    } finally {
+      database.close();
+    }
   }
 });
