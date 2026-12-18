@@ -1,3 +1,4 @@
+import { isGitHubPublicationLogin } from "../github-user/types.js";
 import type { ParangDatabase } from "./database.js";
 import {
   assertPublicationPayloadV2,
@@ -65,6 +66,9 @@ interface PrePostProofRow {
   readonly intent_confirmed_at: string | null;
   readonly intent_absent_at: string | null;
   readonly intent_released_at: string | null;
+  readonly intent_publisher_user_id: string | null;
+  readonly intent_publisher_login: string | null;
+  readonly intent_publisher_host: string | null;
   readonly owner_job_id: string | null;
   readonly owner_job_repository_id: string | null;
   readonly owner_job_pull_request_number: number | null;
@@ -84,19 +88,39 @@ interface PrePostProofRow {
   readonly owner_run_id: string | null;
   readonly owner_run_job_id: string | null;
   readonly owner_run_evidence_epoch: string | null;
+  readonly owner_run_request_epoch: string | null;
+  readonly owner_run_ci_fingerprint: string | null;
   readonly owner_run_state: string | null;
   readonly owner_run_outcome_kind: string | null;
   readonly owner_run_outcome_code: string | null;
   readonly repository_provider: string | null;
+  readonly repository_github_host: string | null;
   readonly repository_review_config_id: string | null;
   readonly repository_policy_digest: string | null;
   readonly has_source_provenance: number;
   readonly has_independent_provenance: number;
   readonly has_legacy_publisher: number;
+  readonly has_pre_post_publisher_receipt: number;
+  readonly exact_pre_post_publisher_login: string | null;
+  readonly has_remote_seal_conflict: number;
   readonly has_unknown_result_hold: number;
   readonly active_request_head: string | null;
   readonly live_same_head: number;
   readonly live_other_head: number;
+}
+
+function publisherProofIsCurrent(proof: PrePostProofRow): boolean {
+  if (proof.repository_provider !== "github" || proof.repository_github_host === null) return false;
+  if (proof.has_pre_post_publisher_receipt !== 0 && proof.exact_pre_post_publisher_login === null) return false;
+  if (proof.exact_pre_post_publisher_login !== null && !isGitHubPublicationLogin(proof.exact_pre_post_publisher_login))
+    return false;
+  const publisherUserId = proof.intent_publisher_user_id;
+  if (publisherUserId !== null && !/^[1-9][0-9]*$/.test(publisherUserId)) return false;
+  const publisherLogin = proof.intent_publisher_login;
+  if (publisherLogin !== null && !isGitHubPublicationLogin(publisherLogin)) return false;
+  const publisherHost = proof.intent_publisher_host;
+  if (publisherUserId !== null && publisherHost !== null && publisherHost === proof.repository_github_host) return true;
+  return publisherLogin === null && publisherHost === null && proof.exact_pre_post_publisher_login !== null;
 }
 
 function classifyPrePostPair(proof: PrePostProofRow): PublicationPrePostDisposition | undefined {
@@ -225,6 +249,10 @@ function classifyPrePostPair(proof: PrePostProofRow): PublicationPrePostDisposit
     proof.owner_run_id !== proof.action_owner_claim_token ||
     proof.owner_run_job_id !== proof.action_owner_job_id ||
     proof.owner_run_evidence_epoch !== proof.action_owner_job_epoch ||
+    proof.owner_run_request_epoch !== requestEpoch ||
+    proof.owner_run_ci_fingerprint !== ciFingerprint ||
+    proof.has_remote_seal_conflict !== 0 ||
+    !publisherProofIsCurrent(proof) ||
     proof.owner_job_repository_id !== repositoryId ||
     proof.owner_job_pull_request_number !== pullRequestNumber ||
     proof.owner_job_head_sha !== headSha ||
@@ -327,6 +355,9 @@ export function readPrePostDispositions(
         intent.confirmed_at AS intent_confirmed_at,
         intent.absent_at AS intent_absent_at,
         intent.released_at AS intent_released_at,
+        intent.publisher_user_id AS intent_publisher_user_id,
+        intent.publisher_login AS intent_publisher_login,
+        intent.publisher_host AS intent_publisher_host,
         owner_job.id AS owner_job_id,
         owner_job.repository_id AS owner_job_repository_id,
         owner_job.pull_request_number AS owner_job_pull_request_number,
@@ -346,10 +377,13 @@ export function readPrePostDispositions(
         owner_run.id AS owner_run_id,
         owner_run.job_id AS owner_run_job_id,
         owner_run.evidence_epoch AS owner_run_evidence_epoch,
+        owner_run.request_epoch AS owner_run_request_epoch,
+        owner_run.ci_fingerprint AS owner_run_ci_fingerprint,
         owner_run.state AS owner_run_state,
         owner_run.outcome_kind AS owner_run_outcome_kind,
         owner_run.outcome_code AS owner_run_outcome_code,
         repositories.provider AS repository_provider,
+        repositories.github_host AS repository_github_host,
         repositories.review_config_id AS repository_review_config_id,
         repositories.policy_digest AS repository_policy_digest,
         EXISTS (SELECT 1 FROM review_publication_source_provenance_v1 provenance
@@ -360,6 +394,24 @@ export function readPrePostDispositions(
           WHERE legacy.intent_id = intent.id OR legacy.action_id = actions.id)
           OR EXISTS (SELECT 1 FROM legacy_publication_publishers_v2 legacy
             WHERE legacy.intent_id = intent.id OR legacy.action_id = actions.id)) AS has_legacy_publisher,
+        EXISTS (SELECT 1 FROM publication_pre_post_publishers_v1 receipt
+          WHERE receipt.intent_id = intent.id OR receipt.action_id = actions.id) AS has_pre_post_publisher_receipt,
+        (SELECT receipt.publisher_login FROM publication_pre_post_publishers_v1 receipt
+          WHERE receipt.intent_id = intent.id AND receipt.action_id = actions.id
+            AND receipt.repository_id = intent.repository_id
+            AND receipt.identity_digest = intent.identity_digest
+            AND receipt.action_key = intent.action_key
+            AND receipt.body_digest = intent.body_digest AND receipt.marker = intent.marker
+            AND receipt.publisher_host = repositories.github_host
+            AND receipt.reason = 'runtime_pre_post_binding'
+            AND receipt.evidence = 'authenticated_publisher_exact_unfenced_intent'
+          LIMIT 1) AS exact_pre_post_publisher_login,
+        EXISTS (SELECT 1 FROM compute_environment_reservations remote
+          WHERE remote.claim_token = actions.owner_claim_token
+            AND remote.job_id = owner_job.id
+            AND remote.environment_id <> 'local'
+            AND (remote.started_at IS NULL OR remote.accepted_at IS NULL
+              OR remote.seal_identity_digest IS NOT intent.identity_digest)) AS has_remote_seal_conflict,
         EXISTS (SELECT 1 FROM active_local_unknown_result_holds_v1 hold
           WHERE hold.repository_id = actions.repository_id
             AND hold.pull_request_number = actions.pull_request_number
