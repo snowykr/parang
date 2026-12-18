@@ -11842,10 +11842,14 @@ export class RepositoryWork extends RepositoryLifecycle {
       // CI Off leaves CI evidence outside review admission. A late CI change
       // or policy relaxation must not rewrite an existing same-request job's
       // fingerprint, epoch, claim or retry cooldown, or revive a terminal retry.
+      // An epoch-less queued row is a revived identity placeholder, not an
+      // admitted job, so it still needs fresh evidence admitted below.
       const offSameAdmittedIdentity =
         !requireCi &&
         existing !== null &&
         existing !== undefined &&
+        existing.evidence_epoch !== null &&
+        existing.evidence_epoch !== undefined &&
         (existing.policy_digest ?? null) === policyDigest &&
         descriptionIdentityMatches &&
         !(
