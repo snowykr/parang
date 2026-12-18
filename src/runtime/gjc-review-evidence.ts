@@ -586,27 +586,31 @@ export class ReviewCriticEvidence {
         }
       }
       if (axes) {
-        if (scheduled) {
-          this.failures.replacements += axes.length - unstarted.size;
-          this.controlReplacementScheduled = Math.min(Number.MAX_SAFE_INTEGER, this.controlReplacementScheduled + 1);
-          for (const axis of axes)
-            if (!this.controlReplacementAxes.includes(axis)) {
-              this.controlReplacementAxes.push(axis);
-              this.controlReplacementAxes.sort((a, b) => AXES.indexOf(a) - AXES.indexOf(b));
-            }
-        } else {
+        // Axes confirmed scheduled: not a failed receipt, or a child independently
+        // observed before a no-async result. Both summaries count these axes.
+        const scheduledAxes = axes.filter((axis) => {
+          const critic = this.critics.get(axis)!;
+          return critic.id !== null || (scheduled && !unstarted.has(axis));
+        });
+        this.failures.replacements += scheduledAxes.length;
+        this.controlReplacementScheduled = Math.min(
+          Number.MAX_SAFE_INTEGER,
+          this.controlReplacementScheduled + scheduledAxes.length,
+        );
+        for (const axis of scheduledAxes)
+          if (!this.controlReplacementAxes.includes(axis)) {
+            this.controlReplacementAxes.push(axis);
+            this.controlReplacementAxes.sort((a, b) => AXES.indexOf(a) - AXES.indexOf(b));
+          }
+        if (!scheduled)
           for (const axis of axes) {
             const critic = this.critics.get(axis)!;
             // A child reported before the result proves that axis was scheduled.
-            if (critic.id !== null) {
-              this.failures.replacements += 1;
-              continue;
-            }
+            if (critic.id !== null) continue;
             // Nothing was scheduled: the axis returns to its state before the call.
             Object.assign(critic, critic.previous);
             if (critic.id !== null) critic.retired.delete(critic.id);
           }
-        }
       }
       if (!scheduled && (axes || !this.admitted)) {
         this.unscheduled += 1;

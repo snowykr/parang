@@ -208,7 +208,21 @@ function sameRequestVisibility(
   right: ControlReviewRequestVisibility | null,
 ): boolean {
   if (left === null || right === null) return left === right;
-  return left.active === right.active && left.generation === right.generation;
+  return (
+    left.active === right.active &&
+    left.headSha.toLowerCase() === right.headSha.toLowerCase() &&
+    left.generation === right.generation
+  );
+}
+
+function requestVisibilityMatchesObservation(
+  visibility: ControlReviewRequestVisibility | null,
+  observedHead: ControlObservedHead,
+): boolean {
+  // Absent review_requests row is genuinely requestless manual work, not a cleared request.
+  if (visibility === null) return true;
+  if (!visibility.active || observedHead.sha === null) return false;
+  return visibility.headSha.toLowerCase() === observedHead.sha.toLowerCase();
 }
 
 function inputRecord(input: unknown): Readonly<Record<string, unknown>> {
@@ -314,6 +328,10 @@ async function executeOperation(
       };
       if (!shouldInspectCi || inspector === undefined) return result;
       if (observedHead?.sha == null) return { ...result, ciInspection: unknownCiInspection() };
+      const hasRequestVisibility = reviews.inspectionRequestVisibility !== undefined;
+      const requestVisibility = reviews.inspectionRequestVisibility?.(repository.id, target.pullRequestNumber) ?? null;
+      if (hasRequestVisibility && !requestVisibilityMatchesObservation(requestVisibility, observedHead))
+        return { ...result, ciInspection: unknownCiInspection() };
       const request: CiInspectionRequest = {
         repository: { id: repository.id, host: target.host, owner: repository.owner, name: repository.name },
         pullRequestNumber: target.pullRequestNumber,
@@ -321,8 +339,6 @@ async function executeOperation(
         baseSha: currentJob?.baseSha ?? null,
         observedAt: observedHead.observedAt,
       };
-      const hasRequestVisibility = reviews.inspectionRequestVisibility !== undefined;
-      const requestVisibility = reviews.inspectionRequestVisibility?.(repository.id, target.pullRequestNumber) ?? null;
       let inspection: CiInspection;
       try {
         inspection = boundedCiInspection(await inspector(request), new Date().toISOString());
@@ -337,7 +353,7 @@ async function executeOperation(
       } else if (
         hasRequestVisibility &&
         (!sameRequestVisibility(requestVisibility, afterRequestVisibility) ||
-          (observedHead.source === "request_observation" && requestVisibility?.active !== true))
+          !requestVisibilityMatchesObservation(afterRequestVisibility, afterHead))
       ) {
         inspection = unknownCiInspection();
       } else if (afterHead.sha !== null) {

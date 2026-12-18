@@ -1015,24 +1015,15 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
             if (refreshedExactHeads.has(`${request.repositoryId}:${key}`)) continue;
             bootstrapped.add(key);
             refreshedExactHeads.add(`${request.repositoryId}:${key}`);
-            let observation: CiObservation | undefined;
-            try {
-              observation = await runtime.refreshCi(repository, request.pullRequestNumber, request.headSha, false, {
-                reuseNegativeCheckDiagnostics: !fresh,
-                waitingMergeabilityLifetimeMs: displayLifetimeMs,
-                reportCoherentDiagnostic: (repositoryId, error) => {
-                  if (!managementCurrent()) return;
-                  if (supersededPendingHead(repositoryId, request.pullRequestNumber, request.headSha, error)) return;
-                  diagnoseRefreshCoherent(repositoryId, error);
-                },
-              });
-            } catch (error) {
-              if (coherentDiagnosticFields(error) === undefined) throw error;
-              if (stopped || !managementCurrent()) break;
-              if (!supersededPendingHead(request.repositoryId, request.pullRequestNumber, request.headSha, error))
-                diagnoseRefreshCoherent(request.repositoryId, error);
-              continue;
-            }
+            const observation = await runtime.refreshCi(repository, request.pullRequestNumber, request.headSha, false, {
+              reuseNegativeCheckDiagnostics: !fresh,
+              waitingMergeabilityLifetimeMs: displayLifetimeMs,
+              reportCoherentDiagnostic: (repositoryId, error) => {
+                if (!managementCurrent()) return;
+                if (supersededPendingHead(repositoryId, request.pullRequestNumber, request.headSha, error)) return;
+                diagnoseRefreshCoherent(repositoryId, error);
+              },
+            });
             if (stopped || !managementCurrent()) break;
             if (!observation) continue;
             if (
@@ -1072,24 +1063,15 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
               moved.add(pending.pullRequestNumber);
               continue;
             }
-            let observation: CiObservation | undefined;
-            try {
-              observation = await runtime.refreshCi(repository, pending.pullRequestNumber, pending.headSha, false, {
-                reuseNegativeCheckDiagnostics: !fresh,
-                waitingMergeabilityLifetimeMs: displayLifetimeMs,
-                reportCoherentDiagnostic: (repositoryId, error) => {
-                  if (!managementCurrent()) return;
-                  if (supersededPendingHead(repositoryId, pending.pullRequestNumber, pending.headSha, error)) return;
-                  diagnoseRefreshCoherent(repositoryId, error);
-                },
-              });
-            } catch (error) {
-              if (coherentDiagnosticFields(error) === undefined) throw error;
-              if (stopped || !managementCurrent()) break;
-              if (!supersededPendingHead(pending.repositoryId, pending.pullRequestNumber, pending.headSha, error))
-                diagnoseRefreshCoherent(pending.repositoryId, error);
-              continue;
-            }
+            const observation = await runtime.refreshCi(repository, pending.pullRequestNumber, pending.headSha, false, {
+              reuseNegativeCheckDiagnostics: !fresh,
+              waitingMergeabilityLifetimeMs: displayLifetimeMs,
+              reportCoherentDiagnostic: (repositoryId, error) => {
+                if (!managementCurrent()) return;
+                if (supersededPendingHead(repositoryId, pending.pullRequestNumber, pending.headSha, error)) return;
+                diagnoseRefreshCoherent(repositoryId, error);
+              },
+            });
             if (stopped || !managementCurrent()) break;
             if (!observation) continue;
             if (

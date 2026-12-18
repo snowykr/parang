@@ -297,6 +297,7 @@ export function createControlReviewReader(database: ParangDatabase): ControlRevi
       if (row === null) return null;
       return {
         active: row.cleared_at === null,
+        headSha: row.head_sha,
         generation: JSON.stringify([
           row.head_sha,
           row.requested_at,
