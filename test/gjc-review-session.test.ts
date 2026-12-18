@@ -166,6 +166,7 @@ mock.module(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/sdk")
     const handlers = new Map();
     let statuses = [];
     const session = {
+      agent: {},
       state: { messages: [] },
       subscribe: fn => { listener = fn; return () => { listener = undefined; }; },
       getSubagentLifecycleStatuses: () => statuses,
@@ -533,6 +534,7 @@ mock.module(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/sdk")
       declared: credentialPatchPath !== undefined,
     }));
     const session = {
+      agent: {},
       state: { messages: [] },
       subscribe: () => () => {},
       getSubagentLifecycleStatuses: () => [],
@@ -1450,6 +1452,7 @@ mock.module(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/sdk")
     const handlers = new Map();
     let statuses = [];
     const session = {
+      agent: {},
       state: { messages: [] },
       subscribe: fn => { listener = fn; return () => { listener = undefined; }; },
       getSubagentLifecycleStatuses: () => statuses,

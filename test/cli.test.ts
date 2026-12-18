@@ -256,6 +256,112 @@ test("checkout BLOCKED is a public review filter without becoming cancellation",
   expect(calls).toEqual([{ operation: "review.list", input: { state: "BLOCKED" } }]);
 });
 
+test("review show and list expose read-only pre-POST publication classification in both output modes", async () => {
+  const jobs: readonly {
+    readonly id: string;
+    readonly state: string;
+    readonly publicationState?: string;
+    readonly publication: {
+      readonly id: string;
+      readonly state: string;
+      readonly target: string;
+      readonly verdict: string;
+      readonly prePostDisposition?: "LIVE" | "SUPERSEDED_PRE_POST" | "UNKNOWN";
+    };
+  }[] = [
+    {
+      id: "job-live",
+      state: "QUEUED",
+      publicationState: "PENDING",
+      publication: {
+        id: "action-live",
+        state: "PENDING",
+        target: "formal_review",
+        verdict: "APPROVE",
+        prePostDisposition: "LIVE",
+      },
+    },
+    {
+      id: "job-old",
+      state: "CANCELLED",
+      publication: {
+        id: "action-old",
+        state: "PENDING",
+        target: "formal_review",
+        verdict: "APPROVE",
+        prePostDisposition: "SUPERSEDED_PRE_POST",
+      },
+    },
+    {
+      id: "job-unknown",
+      state: "CANCELLED",
+      publicationState: "PENDING",
+      publication: {
+        id: "action-unknown",
+        state: "PENDING",
+        target: "formal_review",
+        verdict: "APPROVE",
+        prePostDisposition: "UNKNOWN",
+      },
+    },
+    {
+      id: "job-confirmed",
+      state: "COMPLETED",
+      publicationState: "COMPLETED",
+      publication: {
+        id: "action-confirmed",
+        state: "CONFIRMED",
+        target: "formal_review",
+        verdict: "APPROVE",
+      },
+    },
+  ];
+  const { control } = fakeControl((operation, input) => {
+    if (operation === "review.show") return jobs.find((job) => job.id === input.jobId);
+    if (operation === "review.list") return jobs;
+    return null;
+  });
+  const run = async (argv: readonly string[]) => {
+    const output = fakeIo();
+    expect(await runCli(argv, { control, io: output.io })).toBe(0);
+    expect(output.stderr).toEqual([]);
+    return output.stdout[0]!;
+  };
+
+  expect(await run(["review", "list"])).toBe(`${JSON.stringify(jobs, null, 2)}\n`);
+  const listed = JSON.parse(await run(["review", "list", "--json"])) as { ok: true; data: typeof jobs };
+  expect(listed).toEqual({ ok: true, data: jobs });
+  expect(listed.data.map((job) => job.publication.prePostDisposition ?? null)).toEqual([
+    "LIVE",
+    "SUPERSEDED_PRE_POST",
+    "UNKNOWN",
+    null,
+  ]);
+  expect(listed.data[1]).not.toHaveProperty("publicationState");
+  expect(listed.data[1]!.publication.state).toBe("PENDING");
+  expect(listed.data[0]!.publicationState).toBe("PENDING");
+  expect(listed.data[2]!.publicationState).toBe("PENDING");
+  expect(listed.data[3]!.publicationState).toBe("COMPLETED");
+  expect(listed.data[3]!.publication).not.toHaveProperty("prePostDisposition");
+
+  for (const job of jobs) {
+    expect(await run(["review", "show", job.id])).toBe(`${JSON.stringify(job, null, 2)}\n`);
+    const shown = JSON.parse(await run(["review", "show", job.id, "--json"])) as { ok: true; data: typeof job };
+    expect(shown).toEqual({ ok: true, data: job });
+  }
+
+  for (const argv of [
+    ["review", "list", "--help"],
+    ["review", "show", "--help"],
+    ["review", "status", "--help"],
+  ]) {
+    const help = await run(argv);
+    expect(help).toContain("prePostDisposition");
+    expect(help).toContain("SUPERSEDED_PRE_POST");
+    expect(help).toContain("publicationState");
+  }
+});
+
 test("review status help documents blocked disposition without accessing the daemon", async () => {
   const output = fakeIo();
   const { control, calls } = fakeControl();

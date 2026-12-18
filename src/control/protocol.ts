@@ -3,6 +3,7 @@ import type { DashboardJob } from "../http/dashboard.js";
 import type {
   DashboardCancellationTarget,
   DashboardReviewExecution,
+  PublicationPrePostDisposition,
   PublicReviewState,
   QueuedWaitReason,
 } from "../storage/repository-types.js";
@@ -83,6 +84,8 @@ export type ControlReviewJob = Omit<DashboardJob, "pullRequestUrl"> & {
     readonly state: string;
     readonly target: string | null;
     readonly verdict: string;
+    /** Present only for a validated native review pair before any POST boundary. */
+    readonly prePostDisposition?: PublicationPrePostDisposition;
   };
 };
 export interface ControlReviewFilter {

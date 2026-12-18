@@ -2325,6 +2325,33 @@ Transient target-observation failures keep unfenced publication retryable; a
 transport error is not evidence that head or authorization changed. Any failure
 after the POST fence remains ambiguous and reconciliation-only.
 
+### Retained pre-POST publication classification
+
+A retained native review intent/action pair stopped before its POST fence can be
+inspected read-only with `parang review list --json`, `parang review show
+<job-id> --json` and `parang review status <url> --json`; the same fields appear
+in default human output. `publication.prePostDisposition` is `LIVE` when the
+exact validated pre-POST pair still matches its running owner job and run with
+an active lease, `SUPERSEDED_PRE_POST` when the pair validates, its exact owner
+job ended `CANCELLED`/`head_changed` with the run ended `CANCELLED`
+(`claim_cancelled`/`head_changed`), and current evidence shows another head on
+the same pull request with no same-head active request or live work, or
+`UNKNOWN` when identity, provenance, ownership or supersession evidence is
+missing, conflicting or ambiguous. `publication.state`
+remains the raw native state; a proven `SUPERSEDED_PRE_POST` pair omits top-level
+`publicationState`, while `LIVE`, `UNKNOWN` and post-boundary states keep the
+existing top-level projection.
+
+This classification is evidence only: it does not authorize publication, retry,
+recovery or mutation. The pair is not retired, released, deleted or migrated,
+and no schema migration or backfill runs. Conflicting or missing provenance
+fails closed to `UNKNOWN` or existing post-boundary behavior. A→B→A (returning
+to an earlier head) can classify an old retained pair as `UNKNOWN` because
+current request and head evidence points back to the old head; prior
+supersession is not permanently reconstructible from current rows alone.
+Inspect with the CLI and do not run SQL cleanup, deletion, replay or manual
+state edits.
+
 The supervised analysis subprocess uses the supported GJC embedding API with an
 in-memory session and a critic-only spawn allowlist. Its parent shell accepts only
 approved git inspection prefixes. Supervised exit observation waits for an explicit

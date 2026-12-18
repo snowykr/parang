@@ -567,6 +567,9 @@ export function assertReviewCompletion(outcome: ReviewCompletion): void {
 
 export type PublicationIntentState = "PENDING" | "DEFERRED" | "AMBIGUOUS" | "RECONCILING" | "COMPLETED" | "RELEASED";
 
+/** Read-only operator classification of a native review pair before any POST boundary. */
+export type PublicationPrePostDisposition = "LIVE" | "SUPERSEDED_PRE_POST" | "UNKNOWN";
+
 /** Canonical, target-independent v2 publication identity. */
 export interface PublicationIntentV2Identity {
   readonly channel: "review" | "ci_failure";
