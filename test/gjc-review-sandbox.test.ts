@@ -521,7 +521,7 @@ test("SDK/core handled-error and fatal diagnostics cannot restore or persist cro
         const fs = require('node:fs');
         const { join } = require('node:path');
         process.env.GJC_CODING_AGENT_DIR = ${JSON.stringify(view)};
-        const { finishExecuteToolSpan } = await import(${JSON.stringify(import.meta.resolve("@gajae-code/agent-core"))});
+        const { finishExecuteToolSpan } = await import(${JSON.stringify(import.meta.resolve("@gajae-code/agent-core/telemetry"))});
         const { recordHandledError, recordFatalCrash } = await import(${JSON.stringify(import.meta.resolve("@gajae-code/utils/postmortem"))});
         const text = 'SYNTHETIC-NEW-ERROR-' + ${JSON.stringify(attempt)};
         const error = new Error(text);
@@ -768,7 +768,8 @@ test("the bundled SDK veto prevents a mutating tool and keeps non-dispatch ident
       `
       (async () => {
         const fs = require("node:fs");
-        const { agentLoop, isNonDispatchedToolEvent } = await import(${JSON.stringify(import.meta.resolve("@gajae-code/agent-core"))});
+        const { agentLoop } = await import(${JSON.stringify(import.meta.resolve("@gajae-code/agent-core/agent-loop"))});
+        const { isNonDispatchedToolEvent } = await import(${JSON.stringify(import.meta.resolve("@gajae-code/agent-core/tool-dispatch-identity"))});
         const { AssistantMessageEventStream, getBundledModel } = await import(${JSON.stringify(import.meta.resolve("@gajae-code/ai"))});
         const model = getBundledModel("google", "gemini-2.5-flash-lite-preview-06-17");
         const proof = ${JSON.stringify(proof)};

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { inspect } from "node:util";
-import { isNonDispatchedToolEvent, markNonDispatchedToolEvent } from "@gajae-code/agent-core";
+import { isNonDispatchedToolEvent, markNonDispatchedToolEvent } from "@gajae-code/agent-core/tool-dispatch-identity";
 import type { AgentSessionEvent } from "@gajae-code/coding-agent/session/agent-session";
 import { finalizeSubprocessOutput, SUBAGENT_WARNING_PLACEHOLDER_YIELD } from "@gajae-code/coding-agent/task/executor";
 import {

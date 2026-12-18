@@ -1,4 +1,6 @@
-import { isNonDispatchedToolEvent } from "@gajae-code/agent-core";
+// Narrow subpath: the SDK barrel imports telemetry, which installs postmortem
+// signal handlers that would exit the review worker with 143 on SIGTERM.
+import { isNonDispatchedToolEvent } from "@gajae-code/agent-core/tool-dispatch-identity";
 import type { FallbackTriggerClass } from "@gajae-code/ai/utils/fallback-transport";
 import type { AgentSession, AgentSessionEvent } from "@gajae-code/coding-agent/session/agent-session";
 
