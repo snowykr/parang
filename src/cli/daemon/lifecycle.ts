@@ -4,6 +4,7 @@ import { isGhNotFound } from "../../github-user/gh-gateway-repository.js";
 import {
   COHERENT_PULL_REQUEST_OBSERVATION_FAILURES,
   CoherentPullRequestObservationError,
+  coherentPullRequestDiagnosticOf,
   type PullRequestIntentProjectionV1,
 } from "../../github-user/pr-intent.js";
 import { classifyGhError, isTransientGhError, type RateLimitGate } from "../../github-user/rate-limit.js";
@@ -54,8 +55,13 @@ const diagnosticReason = /^[a-z0-9_]{1,64}$/;
 const coherentFailureReasons = new Set<string>(COHERENT_PULL_REQUEST_OBSERVATION_FAILURES);
 
 function coherentDiagnosticFields(error: unknown): DiagnosticContext | undefined {
-  if (!(error instanceof CoherentPullRequestObservationError)) return undefined;
-  const diagnostic = error.diagnostic;
+  const typed = error instanceof CoherentPullRequestObservationError ? error : undefined;
+  const diagnostic = coherentPullRequestDiagnosticOf(error);
+  if (diagnostic === undefined) return undefined;
+  const reason =
+    typed?.kind ??
+    (diagnostic.reason !== undefined && coherentFailureReasons.has(diagnostic.reason) ? diagnostic.reason : undefined);
+  if (reason === undefined) return undefined;
   const fields: {
     reason: string;
     phase: DaemonDiagnosticPhase;
@@ -65,8 +71,8 @@ function coherentDiagnosticFields(error: unknown): DiagnosticContext | undefined
     correlationKey?: string;
     coherent: true;
   } = {
-    reason: error.kind,
-    phase: error.kind === "expected_head_mismatch" ? "initial_head" : "reread",
+    reason,
+    phase: reason === "expected_head_mismatch" ? "initial_head" : "reread",
     coherent: true,
   };
   if (diagnostic.phase === "initial_head" || diagnostic.phase === "reread") fields.phase = diagnostic.phase;
@@ -87,6 +93,8 @@ function coherentDiagnosticFields(error: unknown): DiagnosticContext | undefined
 
 function failureReason(error: unknown): string {
   if (error instanceof CoherentPullRequestObservationError) return error.kind;
+  const coherent = coherentDiagnosticFields(error);
+  if (coherent?.reason !== undefined) return coherent.reason;
   if (classifyGhError(error)) return "rate_limited";
   if (isTransientGhError(error)) return "transient";
   if (isGhNotFound(error)) return "not_found";
@@ -676,7 +684,31 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
     error instanceof Error &&
     (/\bSQLITE_BUSY(?:_\w+)?\b/.test(String((error as Error & { code?: string }).code)) ||
       /database is locked/i.test(error.message));
+  const MAX_COALESCED_DIAGNOSTICS_PER_PR = 64;
+  const MAX_COALESCED_DIAGNOSTICS_PER_BUCKET = 256;
   const coalescedCoherentDiagnostics = new Map<string, Set<string>>();
+  const boundedCoalescedBucket = (bucketKey: string, identity: string, prPrefix: string): void => {
+    let bucket = coalescedCoherentDiagnostics.get(bucketKey);
+    if (bucket === undefined) {
+      bucket = new Set<string>();
+      coalescedCoherentDiagnostics.set(bucketKey, bucket);
+    }
+    if (bucket.has(identity)) return;
+    let samePullRequest = 0;
+    for (const key of bucket) if (key.startsWith(prPrefix)) samePullRequest += 1;
+    while (samePullRequest >= MAX_COALESCED_DIAGNOSTICS_PER_PR) {
+      const oldest = [...bucket].find((key) => key.startsWith(prPrefix));
+      if (oldest === undefined) break;
+      bucket.delete(oldest);
+      samePullRequest -= 1;
+    }
+    while (bucket.size >= MAX_COALESCED_DIAGNOSTICS_PER_BUCKET) {
+      const oldest = bucket.values().next().value;
+      if (oldest === undefined) break;
+      bucket.delete(oldest);
+    }
+    bucket.add(identity);
+  };
   const resetCoherentDiagnostics = (
     operation: DaemonDiagnosticOperation,
     repositoryId: string,
@@ -689,7 +721,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
     }
     const bucket = coalescedCoherentDiagnostics.get(bucketKey);
     if (bucket === undefined) return;
-    const prefix = `${pullRequestNumber}\u0000`;
+    const prefix = `${repositoryId.slice(0, 128)}\u0000${pullRequestNumber}\u0000`;
     for (const key of bucket) if (key.startsWith(prefix)) bucket.delete(key);
     if (bucket.size === 0) coalescedCoherentDiagnostics.delete(bucketKey);
   };
@@ -746,10 +778,10 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
       if (passCoherentDiagnosticKeys.has(identity)) return;
       passCoherentDiagnosticKeys.add(identity);
       const bucketKey = `${fields.operation ?? ""}\u0000${fields.repositoryId ?? ""}`;
-      const bucket = coalescedCoherentDiagnostics.get(bucketKey) ?? new Set<string>();
-      if (bucket.has(identity)) return;
-      bucket.add(identity);
-      coalescedCoherentDiagnostics.set(bucketKey, bucket);
+      const existing = coalescedCoherentDiagnostics.get(bucketKey);
+      if (existing?.has(identity)) return;
+      const prPrefix = `${fields.repositoryId ?? ""}\u0000${fields.pullRequestNumber ?? ""}\u0000`;
+      boundedCoalescedBucket(bucketKey, identity, prPrefix);
     }
     if (runtime.diagnose) runtime.diagnose(fields);
     else (runtime.logger ?? new StructuredLogger()).error("daemon worker failed", { ...fields });
@@ -1008,6 +1040,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
           resetCoherentDiagnostics("discovery", repository.id);
           runtime.metrics?.api("discover_open", "success");
         } catch (error) {
+          if (!managementCurrent() && coherentDiagnosticFields(error) !== undefined) continue;
           failedRepositoryId = stored.id;
           repositoryFailed(stored.id, reading, error, "discovery");
           if (reading === "ci") discoveryCiFailures.add(stored.id);

@@ -116,3 +116,72 @@ test("#396 reject ambiguous links, stale attempts, failures and approval waits",
     expect((await f.inspect()).status).toBe("unknown");
   }
 });
+type Context = ReturnType<typeof fixture>["observation"]["contexts"][number];
+const contradictoryContexts: readonly ((contexts: readonly Context[]) => Context[])[] = [
+  // A duplicate check identity must not disappear behind the first matching pair.
+  (contexts) => [
+    ...contexts,
+    { databaseId: 11, check: { name: "test (linux)", state: "SUCCESS", link: `${link}/job/31` } },
+  ],
+  // The successful sibling also cannot be contradicted by another state.
+  (contexts) => [
+    ...contexts,
+    { databaseId: 12, check: { name: "test (linux)", state: "QUEUED", link: `${link}/job/32` } },
+  ],
+  // One check id may not carry two different job links.
+  (contexts) => [
+    ...contexts,
+    { databaseId: 12, check: { name: "test (linux)", state: "SUCCESS", link: `${link}/job/33` } },
+  ],
+  // Two check ids may not claim the same job link.
+  (contexts) => [
+    ...contexts,
+    { databaseId: 13, check: { name: "test (linux)", state: "SUCCESS", link: `${link}/job/32` } },
+  ],
+];
+test.each([
+  "initial",
+  "recheck",
+] as const)("#396 reject contradictory duplicate check identities and job associations on the %s snapshot", async (snapshot) => {
+  for (const mutate of contradictoryContexts) {
+    const f = fixture();
+    const conflicting = mutate(f.observation.contexts.map((context) => ({ ...context, check: { ...context.check } })));
+    let observations = 0;
+    const result = await inspectQueuedCheck(
+      request,
+      async () => {
+        const current = observations;
+        observations += 1;
+        return current === (snapshot === "initial" ? 0 : 1)
+          ? { ...f.observation, contexts: conflicting }
+          : f.observation;
+      },
+      async (path) => {
+        expect(path.startsWith(`${root}/`)).toBeTrue();
+        return f.records[path.slice(root.length + 1)];
+      },
+    );
+    expect(result.status).toBe("unknown");
+  }
+});
+test.each([
+  "initial",
+  "recheck",
+] as const)("#396 keeps reordered equivalent context pages order-independent on %s", async (snapshot) => {
+  const f = fixture();
+  const reordered = [...f.observation.contexts].reverse();
+  let observations = 0;
+  const result = await inspectQueuedCheck(
+    request,
+    async () => {
+      const current = observations;
+      observations += 1;
+      return current === (snapshot === "initial" ? 0 : 1) ? { ...f.observation, contexts: reordered } : f.observation;
+    },
+    async (path) => {
+      expect(path.startsWith(`${root}/`)).toBeTrue();
+      return f.records[path.slice(root.length + 1)];
+    },
+  );
+  expect(result.status).toBe("confirmed");
+});

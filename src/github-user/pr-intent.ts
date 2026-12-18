@@ -156,6 +156,22 @@ export class CoherentPullRequestObservationError extends Error {
   }
 }
 
+const attachedCoherentPullRequestDiagnostics = new WeakMap<Error, CoherentPullRequestObservationDiagnostic>();
+
+/** Carry bounded comparison context on a failure whose propagation must stay unchanged. */
+export function attachCoherentPullRequestDiagnostic<T extends Error>(
+  error: T,
+  input: Parameters<typeof createCoherentPullRequestDiagnostic>[0],
+): T {
+  attachedCoherentPullRequestDiagnostics.set(error, createCoherentPullRequestDiagnostic(input));
+  return error;
+}
+
+export function coherentPullRequestDiagnosticOf(error: unknown): CoherentPullRequestObservationDiagnostic | undefined {
+  if (error instanceof CoherentPullRequestObservationError) return error.diagnostic;
+  return error instanceof Error ? attachedCoherentPullRequestDiagnostics.get(error) : undefined;
+}
+
 export class PullRequestIntentError extends Error {
   constructor(message: string) {
     super(message);

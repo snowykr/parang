@@ -2,6 +2,14 @@ import type { AgentSessionEvent } from "@gajae-code/coding-agent/session/agent-s
 import type { SubagentLifecyclePayload, SubagentProgressPayload } from "@gajae-code/coding-agent/task/types";
 import { sha256Hex } from "../contracts/canonical.js";
 import {
+  emptyReviewControlRecovery,
+  REVIEW_CONTROL_ACTIONS,
+  REVIEW_CONTROL_OUTCOMES,
+  REVIEW_CONTROL_PHASES,
+  REVIEW_CONTROL_PROOFS,
+  REVIEW_CONTROL_RECOVERY_LIMIT,
+  REVIEW_CONTROL_WATCHDOG_REASONS,
+  REVIEW_CRITIC_AXES,
   REVIEW_CRITIC_FAILURE_CAUSES,
   REVIEW_CRITIC_REJECTIONS,
   REVIEW_PROVIDER_FAILURE_CLASSES,
@@ -212,6 +220,7 @@ export class ReviewDiagnosticsObserver {
           number
         >,
       },
+      controlRecovery: emptyReviewControlRecovery(),
     },
     steering: emptySteeringSummary(),
     criticWatchdog: emptyWatchdogCounts(),
@@ -255,7 +264,8 @@ export class ReviewDiagnosticsObserver {
       current?.rejection === summary.rejection &&
       current.unscheduledInitialCalls === summary.unscheduledInitialCalls &&
       current.lastRefusal === summary.lastRefusal &&
-      JSON.stringify(current.criticFailures) === JSON.stringify(summary.criticFailures)
+      JSON.stringify(current.criticFailures) === JSON.stringify(summary.criticFailures) &&
+      JSON.stringify(current.controlRecovery) === JSON.stringify(summary.controlRecovery)
     )
       return;
     this.data.criticEvidence = JSON.parse(JSON.stringify(summary)) as ReviewCriticEvidenceSummary;
@@ -545,6 +555,19 @@ export function parseReviewExecutionDiagnostics(value: unknown): ReviewExecution
   function enumeration(input: unknown, names: readonly string[]): void {
     if (typeof input !== "string" || !names.includes(input)) invalid();
   }
+  function axes(input: unknown): readonly string[] {
+    if (!Array.isArray(input)) return invalid();
+    const result: string[] = [];
+    let previous = -1;
+    for (const value of input) {
+      if (typeof value !== "string") return invalid();
+      const index = REVIEW_CRITIC_AXES.findIndex((axis) => axis === value);
+      if (index <= previous) invalid();
+      previous = index;
+      result.push(value);
+    }
+    return result;
+  }
   function counters(input: unknown, keys: readonly string[]): void {
     const values = object(input, keys);
     for (const key of keys) number(values[key]);
@@ -584,7 +607,7 @@ export function parseReviewExecutionDiagnostics(value: unknown): ReviewExecution
     const evidence = objectWithOptional(
       root.criticEvidence,
       ["rejection", "unscheduledInitialCalls", "lastRefusal"],
-      ["criticFailures"],
+      ["criticFailures", "controlRecovery"],
     );
     if (evidence.rejection !== null) enumeration(evidence.rejection, REVIEW_CRITIC_REJECTIONS);
     number(evidence.unscheduledInitialCalls);
@@ -605,6 +628,38 @@ export function parseReviewExecutionDiagnostics(value: unknown): ReviewExecution
       const byClass = failures.byFailureClass as Record<string, number>;
       if (sumCounters(Object.values(byCause)) !== failures.total) invalid();
       if (sumCounters(Object.values(byClass)) > byCause.retry_exhausted!) invalid();
+    }
+    if (Object.hasOwn(evidence, "controlRecovery")) {
+      const recovery = object(evidence.controlRecovery, [
+        "limit",
+        "omittedAttempts",
+        "attempts",
+        "replacement",
+        "outcome",
+      ]);
+      if (recovery.limit !== REVIEW_CONTROL_RECOVERY_LIMIT) invalid();
+      number(recovery.omittedAttempts);
+      const attempts = recovery.attempts;
+      if (!Array.isArray(attempts) || attempts.length > REVIEW_CONTROL_RECOVERY_LIMIT) return invalid();
+      let previousOrder = 0;
+      for (const value of attempts) {
+        const attempt = object(value, ["order", "phase", "action", "proof", "missingAxes", "watchdog"]);
+        const order = attempt.order;
+        if (typeof order !== "number") return invalid();
+        number(order);
+        if (order <= previousOrder) invalid();
+        previousOrder = order;
+        enumeration(attempt.phase, REVIEW_CONTROL_PHASES);
+        enumeration(attempt.action, REVIEW_CONTROL_ACTIONS);
+        enumeration(attempt.proof, REVIEW_CONTROL_PROOFS);
+        axes(attempt.missingAxes);
+        if (attempt.watchdog !== null) enumeration(attempt.watchdog, REVIEW_CONTROL_WATCHDOG_REASONS);
+      }
+      const replacement = object(recovery.replacement, ["scheduled", "axes"]);
+      number(replacement.scheduled);
+      const replacementAxes = axes(replacement.axes);
+      if ((replacement.scheduled === 0) !== (replacementAxes.length === 0)) invalid();
+      enumeration(recovery.outcome, REVIEW_CONTROL_OUTCOMES);
     }
   }
   if (root.schema !== "parang.review-execution-diagnostics.v2") invalid();

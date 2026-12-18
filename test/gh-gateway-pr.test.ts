@@ -2,6 +2,7 @@ import { expect, spyOn, test } from "bun:test";
 import { canonicalGitHubHost, createGhGateway } from "../src/github-user/gh-gateway.js";
 import {
   type CoherentPullRequestObservation,
+  collectPullRequestRollup,
   getCoherentPullRequestObservation,
   getPullRequest,
   getPullRequestGraphQlChecks,
@@ -621,6 +622,7 @@ function rollup(
   hasNextPage = false,
   endCursor: string | null = null,
   overrides: Readonly<Record<string, unknown>> = {},
+  state?: unknown,
 ) {
   return {
     data: {
@@ -635,7 +637,12 @@ function rollup(
                   id: "commit-id",
                   oid: HEAD_SHA,
                   statusCheckRollup:
-                    nodes === null ? null : { contexts: { nodes, pageInfo: { hasNextPage, endCursor } } },
+                    nodes === null
+                      ? null
+                      : {
+                          ...(state === undefined ? {} : { state }),
+                          contexts: { nodes, pageInfo: { hasNextPage, endCursor } },
+                        },
                 },
               },
             ],
@@ -647,12 +654,15 @@ function rollup(
   };
 }
 
-function rollupPage(nodes: readonly unknown[], hasNextPage = false, endCursor: string | null = null) {
+function rollupPage(nodes: readonly unknown[], hasNextPage = false, endCursor: string | null = null, state?: unknown) {
   return {
     data: {
       node: {
         oid: HEAD_SHA,
-        statusCheckRollup: { contexts: { nodes, pageInfo: { hasNextPage, endCursor } } },
+        statusCheckRollup: {
+          ...(state === undefined ? {} : { state }),
+          contexts: { nodes, pageInfo: { hasNextPage, endCursor } },
+        },
       },
     },
   };
@@ -2034,6 +2044,31 @@ test("both modes reject GraphQL validation errors without REST fallback or passi
     ).rejects.toThrow("GraphQL query returned errors");
     expect(calls.map((args) => args.slice(0, 2))).toEqual([["api", "graphql"]]);
   }
+});
+
+test.each([
+  ["first page", 42, "PENDING"],
+  ["later page", "PENDING", { value: "PENDING" }],
+  ["multiple pages", true, ["PENDING"]],
+] as const)("#396 inspection treats malformed rollup state as unavailable on the %s", async (_label, firstState, nextState) => {
+  const calls: string[][] = [];
+  const observation = await collectPullRequestRollup(
+    async (args) => {
+      calls.push([...args]);
+      if (args.some((arg) => arg.startsWith("after="))) {
+        return result(rollupPage([checkRun(2, "build")], false, null, nextState));
+      }
+      return result(rollup([checkRun(1, "CI")], true, "next", {}, firstState));
+    },
+    PR,
+    HEAD_SHA,
+  );
+  expect(observation.rollupState).toBeNull();
+  expect(observation.contexts.map(({ check }) => check.name)).toEqual(["CI", "build"]);
+  expect(calls.map((args) => args.slice(0, 2))).toEqual([
+    ["api", "graphql"],
+    ["api", "graphql"],
+  ]);
 });
 
 test("both modes reject malformed selection inputs and partial GraphQL responses without REST fallback", async () => {

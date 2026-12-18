@@ -12,10 +12,14 @@ import {
 } from "../src/control/protocol.js";
 import { createControlService } from "../src/control/service.js";
 import type { GhGateway } from "../src/github-user/gh-gateway.js";
+import { collectPullRequestRollup } from "../src/github-user/gh-gateway-pr.js";
+import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { createControlHandler } from "../src/http/control.js";
 import type { DashboardControl, DashboardJob, DashboardStatus } from "../src/http/dashboard.js";
 import { GitHubReviewTargetError, manualGitHubReviewIntent } from "../src/ingress/github.js";
 import { StructuredLogger } from "../src/observability/logger.js";
+import { ciAuthorizationFingerprint, ciStatus } from "../src/runtime/production-command.js";
+import { createControlReviewReader } from "../src/storage/control-reviews.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import type { DashboardCard } from "../src/storage/repository-types.js";
@@ -224,6 +228,257 @@ async function expectControlError(
   await expect(service.execute(operation, input)).rejects.toMatchObject({ code });
 }
 
+type SyntheticInspectionFailure =
+  | { readonly kind: "rest"; readonly path: string; readonly status: number }
+  | { readonly kind: "graphql"; readonly after: string };
+
+function syntheticInspectionGateway(input: {
+  readonly owner?: string;
+  readonly name?: string;
+  readonly head: string;
+  readonly base: string;
+}) {
+  const owner = input.owner ?? "acme";
+  const name = input.name ?? "widget";
+  const slug = `${owner}/${name}`;
+  const root = `repos/${slug}`;
+  const runLink = `https://github.com/${slug}/actions/runs/23`;
+  const checkName = "test (linux)";
+  const completed = { status: "completed", conclusion: "success" } as const;
+  const app = { id: 99, slug: "github-actions" };
+  const head = input.head;
+  const base = input.base;
+  let attempt = 2;
+  let rerunAfter: string | undefined;
+  let failure: SyntheticInspectionFailure | undefined;
+  let onRead: ((path: string) => void) | undefined;
+  const runCalls: string[][] = [];
+  const pullRequestCalls: Array<{ readonly owner: string; readonly repo: string; readonly number: number }> = [];
+  let authCalls = 0;
+  const result = (value: unknown) => ({ exitCode: 0, stdout: JSON.stringify(value), stderr: "" });
+  const runRecord = () => ({
+    id: 23,
+    head_sha: head,
+    check_suite_id: 19,
+    run_attempt: attempt,
+    repository: { full_name: slug },
+    ...completed,
+  });
+  const checkRecord = (id: number, job: number) => ({
+    id,
+    name: checkName,
+    head_sha: head,
+    check_suite: { id: 19 },
+    app,
+    details_url: `${runLink}/job/${job}`,
+    ...(id === 11 ? { status: "queued", conclusion: null } : completed),
+  });
+  const jobRecord = (id: number, checkId: number) => ({
+    id,
+    head_sha: head,
+    run_id: 23,
+    run_attempt: attempt,
+    check_run_url: `https://api.github.com/${root}/check-runs/${checkId}`,
+    ...(id === 31 ? { status: "queued", conclusion: null } : completed),
+  });
+  const context = (id: number, job: number, status: string, conclusion: string | null) => ({
+    __typename: "CheckRun",
+    databaseId: id,
+    name: checkName,
+    status,
+    conclusion,
+    completedAt: conclusion === "SUCCESS" ? "2026-12-18T00:56:44Z" : null,
+    detailsUrl: `${runLink}/job/${job}`,
+    checkSuite: { workflowRun: { workflow: { name: "CI" } } },
+  });
+  const firstPage = {
+    data: {
+      repository: {
+        pullRequest: {
+          headRefOid: head,
+          baseRefOid: base,
+          commits: {
+            nodes: [
+              {
+                commit: {
+                  id: "commit-id",
+                  oid: head,
+                  checkSuites: {
+                    nodes: [{ status: "completed", conclusion: "success", checkRuns: { totalCount: 2 } }],
+                    pageInfo: { hasNextPage: false, endCursor: null },
+                  },
+                  statusCheckRollup: {
+                    state: "PENDING",
+                    contexts: {
+                      nodes: [context(11, 31, "QUEUED", null)],
+                      pageInfo: { hasNextPage: true, endCursor: "next" },
+                    },
+                  },
+                },
+              },
+            ],
+          },
+        },
+      },
+    },
+  };
+  const secondPage = {
+    data: {
+      node: {
+        oid: head,
+        statusCheckRollup: {
+          state: "PENDING",
+          contexts: {
+            nodes: [context(12, 32, "COMPLETED", "SUCCESS")],
+            pageInfo: { hasNextPage: false, endCursor: null },
+          },
+        },
+      },
+    },
+  };
+  const restRecord = (path: string): unknown => {
+    if (path === "check-runs/11") return checkRecord(11, 31);
+    if (path === "check-runs/12") return checkRecord(12, 32);
+    if (path === "check-suites/19") return { id: 19, head_sha: head, app, ...completed };
+    if (path === "actions/runs/23") return runRecord();
+    if (path === `actions/runs/23/attempts/${attempt}`) return runRecord();
+    if (path === "actions/jobs/31") return jobRecord(31, 11);
+    if (path === "actions/jobs/32") return jobRecord(32, 12);
+    throw new Error(`unexpected inspection path: ${path}`);
+  };
+  const gateway = {
+    run: async (args: readonly string[]) => {
+      runCalls.push([...args]);
+      if (args[0] === "api" && args[1] === "graphql") {
+        const after = args.find((arg) => arg.startsWith("after="))?.slice("after=".length);
+        if (failure?.kind === "graphql" && failure.after === after)
+          return result({ errors: [{ type: "RATE_LIMITED", message: "API rate limit exceeded" }] });
+        if (after === "next") return result(secondPage);
+        if (after !== undefined) throw new Error(`unexpected GraphQL cursor ${after}`);
+        return result(firstPage);
+      }
+      if (args[0] === "api" && typeof args[1] === "string" && args[1].startsWith(`${root}/`)) {
+        const path = args[1].slice(root.length + 1);
+        if (args.slice(2).join(" ") !== "--method GET") throw new Error("inspection must only GET");
+        if (failure?.kind === "rest" && failure.path === path)
+          return { exitCode: 1, stdout: "", stderr: `gh: HTTP ${failure.status}` };
+        onRead?.(path);
+        const record = restRecord(path);
+        if (rerunAfter === path) {
+          rerunAfter = undefined;
+          attempt = 3;
+        }
+        return result(record);
+      }
+      throw new Error(`unexpected gh command: ${args.join(" ")}`);
+    },
+    getPullRequest: async (pr: { readonly owner: string; readonly repo: string; readonly number: number }) => {
+      pullRequestCalls.push({ ...pr });
+      return {
+        number: pr.number,
+        authorLogin: "author",
+        requestedReviewers: [],
+        headRefOid: head,
+        baseRefOid: base,
+        baseRefName: "main",
+        title: "Queued check inspection",
+        body: "Synthetic GitHub response fixture",
+        state: "OPEN",
+        isDraft: false,
+        mergeable: "MERGEABLE",
+      };
+    },
+    verifyUser: async () => {
+      authCalls += 1;
+      throw new Error("Inspection must not authenticate");
+    },
+  } as unknown as GhGateway;
+  return {
+    gateway,
+    runCalls,
+    pullRequestCalls,
+    root,
+    runLink,
+    checkName,
+    get authCalls() {
+      return authCalls;
+    },
+    get attempt() {
+      return attempt;
+    },
+    resetCalls() {
+      runCalls.length = 0;
+      pullRequestCalls.length = 0;
+      authCalls = 0;
+    },
+    resetScenario() {
+      attempt = 2;
+      rerunAfter = undefined;
+      failure = undefined;
+      onRead = undefined;
+    },
+    setRerunAfter(path: string | undefined) {
+      rerunAfter = path;
+    },
+    setFailure(value: SyntheticInspectionFailure | undefined) {
+      failure = value;
+    },
+    setOnRead(value: ((path: string) => void) | undefined) {
+      onRead = value;
+    },
+  };
+}
+
+function seedInspectionRepository(
+  repositories: Repositories,
+  input: {
+    readonly id: string;
+    readonly owner: string;
+    readonly name: string;
+    readonly head: string;
+    readonly base: string;
+    readonly pullRequestNumber: number;
+  },
+) {
+  const reviewConfigId = "c".repeat(64);
+  const policyDigest = "d".repeat(64);
+  const configured = {
+    ...repository,
+    id: input.id,
+    externalId: `${input.owner}/${input.name}`,
+    owner: input.owner,
+    name: input.name,
+    githubHost: "github.com",
+    reviewConfigId,
+    policyDigest,
+    requirePassedCi: false,
+    requiredCiChecks: ["test (linux)"],
+  };
+  repositories.upsertRepository(configured);
+  const description = createDescriptionObservationV1({
+    title: "Queued check inspection",
+    body: "Synthetic GitHub inspection fixture",
+  });
+  repositories.insertOrGetReviewDescriptionSnapshot({
+    repositoryId: configured.id,
+    pullRequestNumber: input.pullRequestNumber,
+    headSha: input.head,
+    baseSha: input.base,
+    observedDescriptionDigest: description.observedDescriptionDigest,
+    projectionDigest: description.projection.projectionDigest,
+    projection: description.projection,
+  });
+  const job = repositories.recordCiAndEnqueue(input.id, input.pullRequestNumber, input.head, "PENDING", undefined, {
+    baseSha: input.base,
+    reviewConfigId,
+    policyDigest,
+    observedDescriptionDigest: description.observedDescriptionDigest,
+    projectionDigest: description.projection.projectionDigest,
+  });
+  if (!job) throw new Error("Expected inspection fixture review job");
+  return { configured, job };
+}
+
 test("#396 review status inspects CI only with explicit inspectCi and returns a bounded inspection", async () => {
   const requests: unknown[] = [];
   let inspection: CiInspection = confirmedInspection;
@@ -340,6 +595,283 @@ test("#396 review status discards a confirmation when the observed head changes 
   expect(result).toMatchObject({
     ciInspection: { status: "unknown", reason: null, check: null, workflowRunLink: null, message: null },
   });
+});
+
+test("#396 production inspection adapter covers pagination, rerun, errors and recovery through real storage", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const { configured, job } = seedInspectionRepository(repositories, {
+      id: "inspect-widget",
+      owner: "acme",
+      name: "widget",
+      head: inspectedHead,
+      base: inspectedBase,
+      pullRequestNumber: 7,
+    });
+    const synthetic = syntheticInspectionGateway({ head: inspectedHead, base: inspectedBase });
+    const api = createProductionRepositoryCliApi({
+      config: { providers: {} },
+      repositories,
+      gateway: synthetic.gateway,
+      webhookUrl: "",
+      webhookSecret: "",
+    });
+    const reader = createControlReviewReader(database);
+    const forbidden = () => {
+      throw new Error("Review status is read only");
+    };
+    const service = createControlService(new Proxy({} as DashboardControl, { get: forbidden }), api, reader);
+    const persistentState = () => ({
+      changes: database.sqlite.query("SELECT total_changes() AS count").get(),
+      jobs: database.sqlite.query("SELECT * FROM review_jobs ORDER BY id").all(),
+      snapshots: database.sqlite.query("SELECT * FROM ci_snapshots ORDER BY rowid").all(),
+      runs: database.sqlite.query("SELECT * FROM review_runs ORDER BY rowid").all(),
+      requests: database.sqlite.query("SELECT * FROM review_requests ORDER BY rowid").all(),
+    });
+    const pr = { owner: "acme", repo: "widget", number: 7 };
+    const observeChecks = async () => {
+      const observation = await collectPullRequestRollup(synthetic.gateway.run, pr, inspectedHead);
+      const checks = observation.contexts.map(({ check }) => check);
+      return {
+        checks,
+        rollupState: observation.rollupState,
+        running: checks.map(({ name, state, running }) => ({ name, state, running })),
+        status: ciStatus(configured, checks),
+        fingerprint: ciAuthorizationFingerprint(configured, inspectedHead, inspectedBase, checks),
+      };
+    };
+    synthetic.resetScenario();
+    const checksBefore = await observeChecks();
+    expect(checksBefore.running).toEqual([
+      { name: synthetic.checkName, state: "QUEUED", running: true },
+      { name: synthetic.checkName, state: "SUCCESS", running: false },
+    ]);
+    expect(checksBefore.status).toBe("PENDING");
+    synthetic.resetCalls();
+    const stateBefore = persistentState();
+    const restPaths = () =>
+      synthetic.runCalls
+        .filter((args) => typeof args[1] === "string" && args[1].startsWith(`${synthetic.root}/`))
+        .map((args) => args[1]!.slice(synthetic.root.length + 1));
+    const graphqlCursors = () =>
+      synthetic.runCalls
+        .filter((args) => args[0] === "api" && args[1] === "graphql")
+        .map((args) => args.find((arg) => arg.startsWith("after=")) ?? "initial");
+    const expectReadOnlyCalls = () => {
+      for (const args of synthetic.runCalls) {
+        if (args[0] === "api" && args[1] === "graphql") {
+          expect(args.some((arg) => arg.startsWith("query="))).toBeTrue();
+          expect(args.join(" ").toLowerCase()).not.toContain("mutation");
+        } else {
+          expect(args[0]).toBe("api");
+          expect(args[1]?.startsWith(`${synthetic.root}/`)).toBeTrue();
+          expect(args.slice(2)).toEqual(["--method", "GET"]);
+        }
+      }
+      expect(synthetic.authCalls).toBe(0);
+    };
+    synthetic.resetCalls();
+    const ordinary = await service.execute("review.status", { url: pullRequestUrl });
+    expect(ordinary).not.toHaveProperty("ciInspection");
+    expect(ordinary).toMatchObject({ disposition: "queued", currentJob: { id: job.id, baseSha: inspectedBase } });
+    expect(synthetic.runCalls).toEqual([]);
+    expect(synthetic.pullRequestCalls).toEqual([]);
+    expect(synthetic.authCalls).toBe(0);
+    const requestObservedAt = (ordinary as { observedHead: { observedAt: string } }).observedHead.observedAt;
+    const confirmed = {
+      status: "confirmed",
+      reason: "queued_check_in_successful_actions_attempt",
+      check: { name: synthetic.checkName, link: `${synthetic.runLink}/job/31` },
+      workflowRunLink: synthetic.runLink,
+      observedAt: requestObservedAt,
+      message: ciMessage,
+    };
+    const unknown = {
+      status: "unknown",
+      reason: null,
+      check: null,
+      workflowRunLink: null,
+      observedAt: requestObservedAt,
+      message: null,
+    };
+    const inspectionOf = (result: unknown) => (result as { readonly ciInspection?: unknown }).ciInspection;
+    const expectConfirmedCalls = (attemptNumber = 2) => {
+      expect(restPaths()).toEqual([
+        "check-runs/11",
+        "check-suites/19",
+        "actions/runs/23",
+        `actions/runs/23/attempts/${attemptNumber}`,
+        "check-runs/12",
+        "actions/jobs/32",
+        "actions/jobs/31",
+        "actions/runs/23",
+      ]);
+      expect(graphqlCursors()).toEqual(["initial", "after=next", "initial", "after=next"]);
+      expect(synthetic.pullRequestCalls).toHaveLength(2);
+      expect(synthetic.pullRequestCalls[0]).toEqual(pr);
+      expectReadOnlyCalls();
+    };
+    synthetic.resetScenario();
+    synthetic.resetCalls();
+    const confirmedResult = await service.execute("review.status", { url: pullRequestUrl, inspectCi: true });
+    expect(confirmedResult).toMatchObject({ disposition: "queued" });
+    expect(inspectionOf(confirmedResult)).toEqual(confirmed);
+    expectConfirmedCalls();
+    expect(persistentState()).toEqual(stateBefore);
+
+    synthetic.resetScenario();
+    synthetic.setRerunAfter("actions/jobs/31");
+    synthetic.resetCalls();
+    const rerun = await service.execute("review.status", { url: pullRequestUrl, inspectCi: true });
+    expect(inspectionOf(rerun)).toEqual(unknown);
+    expect(synthetic.attempt).toBe(3);
+    expectReadOnlyCalls();
+    expect(persistentState()).toEqual(stateBefore);
+    synthetic.resetCalls();
+    const rerunRecovered = await service.execute("review.status", { url: pullRequestUrl, inspectCi: true });
+    expect(inspectionOf(rerunRecovered)).toEqual(confirmed);
+    expectConfirmedCalls(3);
+
+    const failures: readonly { readonly failure: SyntheticInspectionFailure }[] = [
+      { failure: { kind: "rest", path: "actions/jobs/32", status: 404 } },
+      { failure: { kind: "rest", path: "check-suites/19", status: 429 } },
+      { failure: { kind: "rest", path: "actions/runs/23", status: 502 } },
+      { failure: { kind: "graphql", after: "next" } },
+    ];
+    for (const { failure } of failures) {
+      synthetic.resetScenario();
+      synthetic.setFailure(failure);
+      synthetic.resetCalls();
+      const failed = await service.execute("review.status", { url: pullRequestUrl, inspectCi: true });
+      expect(inspectionOf(failed)).toEqual(unknown);
+      expectReadOnlyCalls();
+      expect(persistentState()).toEqual(stateBefore);
+      if (failure.kind === "rest") expect(restPaths().at(-1)).toBe(failure.path);
+      else expect(graphqlCursors()).toEqual(["initial", "after=next"]);
+      synthetic.setFailure(undefined);
+      synthetic.resetCalls();
+      const recovered = await service.execute("review.status", { url: pullRequestUrl, inspectCi: true });
+      expect(inspectionOf(recovered)).toEqual(confirmed);
+      expectConfirmedCalls();
+      expect(persistentState()).toEqual(stateBefore);
+    }
+
+    synthetic.resetScenario();
+    synthetic.resetCalls();
+    const ordinaryAfter = await service.execute("review.status", { url: pullRequestUrl });
+    expect(ordinaryAfter).toEqual(ordinary);
+    expect(synthetic.runCalls).toEqual([]);
+    expect(synthetic.pullRequestCalls).toEqual([]);
+    expect(synthetic.authCalls).toBe(0);
+    const checksAfter = await observeChecks();
+    expect(checksAfter).toEqual(checksBefore);
+    synthetic.resetCalls();
+    expect(persistentState()).toEqual(stateBefore);
+    expect(reader.get(job.id)).toMatchObject({
+      id: job.id,
+      state: "QUEUED",
+      headSha: inspectedHead,
+      baseSha: inspectedBase,
+    });
+  } finally {
+    database.close();
+  }
+});
+
+test("#396 production inspection adapter invalidates evidence when the review request clears mid-read", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const { configured, job } = seedInspectionRepository(repositories, {
+      id: "inspect-clear",
+      owner: "acme",
+      name: "inspect-clear",
+      head: inspectedHead,
+      base: inspectedBase,
+      pullRequestNumber: 7,
+    });
+    repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
+      repositoryId: configured.id,
+      pullRequestNumber: 7,
+      headSha: inspectedHead,
+      source: "poll",
+    });
+    database.sqlite
+      .query("UPDATE review_requests SET observed_at = ? WHERE repository_id = ? AND pull_request_number = ?")
+      .run(new Date(Date.now() + 60_000).toISOString(), configured.id, 7);
+    const reader = createControlReviewReader(database);
+    const synthetic = syntheticInspectionGateway({
+      owner: "acme",
+      name: "inspect-clear",
+      head: inspectedHead,
+      base: inspectedBase,
+    });
+    const api = createProductionRepositoryCliApi({
+      config: { providers: {} },
+      repositories,
+      gateway: synthetic.gateway,
+      webhookUrl: "",
+      webhookSecret: "",
+    });
+    const forbidden = () => {
+      throw new Error("Review status is read only");
+    };
+    const service = createControlService(new Proxy({} as DashboardControl, { get: forbidden }), api, reader);
+    const url = "https://github.com/acme/inspect-clear/pull/7";
+    const inspectionOf = (result: unknown) => (result as { readonly ciInspection?: unknown }).ciInspection;
+    expect(await service.execute("review.status", { url })).toMatchObject({
+      disposition: "queued",
+      observedHead: { sha: inspectedHead, source: "request_observation" },
+      currentJob: { id: job.id },
+    });
+    const storedJob = reader.get(job.id);
+    synthetic.resetCalls();
+    const confirmed = await service.execute("review.status", { url, inspectCi: true });
+    expect(inspectionOf(confirmed)).toMatchObject({
+      status: "confirmed",
+      reason: "queued_check_in_successful_actions_attempt",
+      check: { name: synthetic.checkName, link: `${synthetic.runLink}/job/31` },
+      workflowRunLink: synthetic.runLink,
+      message: ciMessage,
+    });
+    expect(synthetic.authCalls).toBe(0);
+    synthetic.resetScenario();
+    synthetic.resetCalls();
+    synthetic.setOnRead((path) => {
+      if (path === "check-runs/11")
+        repositories.clearReviewRequest(configured.id, 7, "review_request_removed", inspectedHead, "assignment");
+    });
+    const inspected = await service.execute("review.status", { url, inspectCi: true });
+    expect(synthetic.runCalls.some((args) => args[1] === `${synthetic.root}/check-runs/11`)).toBeTrue();
+    expect(synthetic.authCalls).toBe(0);
+    expect(
+      database.sqlite
+        .query(
+          "SELECT cleared_at, cleared_reason FROM review_requests WHERE repository_id = ? AND pull_request_number = ?",
+        )
+        .get(configured.id, 7),
+    ).toMatchObject({ cleared_at: expect.any(String), cleared_reason: "review_request_removed" });
+    expect(inspectionOf(inspected)).toMatchObject({
+      status: "unknown",
+      reason: null,
+      check: null,
+      workflowRunLink: null,
+      message: null,
+      observedAt: expect.any(String),
+    });
+    const ordinary = await service.execute("review.status", { url });
+    expect(ordinary).not.toHaveProperty("ciInspection");
+    expect(ordinary).toMatchObject({
+      disposition: "queued",
+      observedHead: { sha: inspectedHead, source: "request_observation" },
+      currentJob: { id: job.id },
+    });
+    expect(reader.get(job.id)).toEqual(storedJob);
+  } finally {
+    database.close();
+  }
 });
 
 test("repo show exposes safe durable webhook reconciliation status", async () => {
