@@ -116,8 +116,14 @@ test("#396 reject ambiguous links, stale attempts, failures and approval waits",
     expect((await f.inspect()).status).toBe("unknown");
   }
 });
-type Context = ReturnType<typeof fixture>["observation"]["contexts"][number];
+type Context = Omit<ReturnType<typeof fixture>["observation"]["contexts"][number], "databaseId"> & {
+  databaseId: number | null;
+};
 const contradictoryContexts: readonly ((contexts: readonly Context[]) => Context[])[] = [
+  (contexts) => [
+    ...contexts,
+    { databaseId: null, check: { name: "test (linux)", state: "SUCCESS", link: `${link}/job/31` } },
+  ],
   // A duplicate check identity must not disappear behind the first matching pair.
   (contexts) => [
     ...contexts,
