@@ -117,11 +117,63 @@ worker's environment. The worker refuses to start when that value is 0, not an
 integer, or above 35791 (the longest timer the platform accepts); restart the
 worker after changing it. The failure detail names the configured minutes. This
 is a safety ceiling, not an investigation target: finish when the review has
-sufficient evidence. The timer starts after controller worktree preparation and
-before native analysis; workspace preparation and final cleanup/drain do not share
-an aggregate worker budget. Concurrent and subsequent reviews each get
-their own timer. The worker scheduler and Linux command supervisor impose no
-additional aggregate execution deadline.
+sufficient evidence. It is the soft deadline, not a hard total cap, because one
+bounded extension may follow. The timer starts after controller worktree
+preparation and before native analysis; workspace preparation and final
+cleanup/drain do not share an aggregate worker budget. Concurrent and subsequent
+reviews each get their own timer. The worker scheduler and Linux command
+supervisor impose no additional aggregate execution deadline.
+
+At the soft deadline the controller enters a bounded 15-second decision before
+cancelling. It checks the exact admitted execution: Local through the host
+progress checker, SSH through a nonce-bound `status_request` sent to the owning
+resident, which keeps a pre-authorized bounded hold for the check. Only a
+`running` verdict with `qualifying_progress` for a still-live claim and matching
+immutable descriptor, incarnation, PR/request/description/policy, with no Stop or
+supersession and an authenticated response within the window, receives the one
+controller-authorized extension of 1,800,000 ms (30 minutes). The extension
+deadline is always anchored at the original soft deadline, never at response
+time. There is no second extension and no extra decision window at the hard cap,
+so the absolute bound is the configured deadline plus 30 minutes (90 minutes by
+default). The immutable clock survives worker restart and reconnect; a reconnect
+replays the same grant without granting again, while a controller restart that
+finds an applied grant without its monotonic state logs
+`compute_attempt_extension_state_lost` and cancels through the existing drain
+path instead of re-granting or resetting the deadline. Stop, expired lease,
+head/base/request/policy supersession, PR closure and terminal results keep
+priority: a terminal result during the check follows normal completion without
+an extension. `stale` (`no_qualifying_progress`), `unknown` (`missing`,
+`uncorrelatable`, `producer_stale`, `unreachable`), no response, or an
+invalid/expired decision uses the existing cancellation path without an
+extension. A review that still exceeds its effective deadline keeps the
+existing `review_session_stale` retry rules, and the timeout detail includes
+`progressReason` when one was observed.
+
+Qualifying progress is host-observed and deduplicated, never inferred from model
+claims or arbitrary traffic. The isolated review process writes a bounded
+`progress` snapshot to its diagnostics checkpoint, normally at the one-second
+cadence and promptly when a child enters retry backoff. The host reads that file
+no faster than once per second, requires a new producer sequence within 5 seconds,
+and accepts only session-bound, monotonic, clock-consistent checkpoints. A
+`milestoneSeq` increments only for a required critic axis accepted by the review
+evidence gate (deduplicated; all five axes in production) and once for the
+forward transition to `validating_or_finalizing` after every required axis is
+complete. With no milestone yet, age is measured from execution start. Heartbeats,
+reconnects, stream chunks, assistant message or tool starts/completions, running
+or unfinished children, retry/backoff phases, watchdog counters, event volume,
+repeated identical snapshots and model claims do not qualify. A fresh producer
+with no qualifying milestone for 10 minutes or more yields `stale`; a missing,
+stale or uncorrelatable producer yields `unknown`; neither extends.
+
+For SSH, the resident hello must advertise the required
+`review_progress_extension_v1` capability (the controller also requires the
+existing capabilities such as `operator-requeue-v1`, `execution-clock-v1` and
+`direct-source-v1`) and handle the nonce-bound `status_request`,
+`status_response`, `extension_grant` and `extension_ack` messages. A resident
+without that capability is rejected as incompatible (`agent_incompatible`), and
+`parang review-agent probe` fails its compatibility check. Update and restart
+the resident with the matching controller and worker build; `parang update`
+updates only the controller's user units, never an SSH resident.
 
 The native subordinate command explicitly uses `timeoutMs: null`, bypassing the
 command runner's 10-minute default without disabling cancellation. No absolute
@@ -132,7 +184,8 @@ leases, so they do not impose a shorter outer budget on native analysis. These
 are SDK defaults, not new Parang configuration options. Ordinary Git/GitHub helper
 commands retain their individual command limits.
 
-Deadline expiry, PR closure, claim revocation, and worker shutdown abort active
+Effective-deadline expiry (the soft deadline unless extended, otherwise the
+hard cap), PR closure, claim revocation, and worker shutdown abort active
 analysis. The host awaits session settlement before workspace cleanup, and the
 supervisor requires descendant drain proof and output EOF before acknowledging
 completion. Cancellation sends SIGTERM and escalates after 250 milliseconds;
@@ -341,6 +394,21 @@ a saturated value is a lower bound, not an exact count. These are observation
 times, not provider compute times or proof of full process drain. Concurrent critics
 share a role aggregate; the last observed role stage can overlap other children.
 Role aggregates alone cannot establish individual child completion or timing.
+
+The rolling `progress` field in execution diagnostic schema v2 is the bounded
+extension-decision checkpoint. It holds its schema version, producer and
+milestone sequences, current phase and phase start, last qualifying milestone
+time, required-axis count, and at most 16 child summaries keyed by SHA-256 of the
+SDK ID with closed role/axis/phase/status/retry fields and host-monotonic times;
+further children are counted in `omittedChildren`. It retains no raw model
+message, prompt, tool argument/output, credential or arbitrary provider error
+text. Rereading an unchanged checkpoint never refreshes freshness or milestone
+age. Decision outcomes are durable in `review_execution_extension_decisions_v1`
+and emitted as `review execution extension decision` (controller/Local) or
+`compute_attempt_progress_decision`, `compute_attempt_extension_ack` and
+`compute_attempt_extension_state_lost` (remote worker), carrying the reason,
+producer/milestone sequences and, where applicable, observed phase, milestone
+age, decision time and grant/hard-deadline fields.
 
 Execution diagnostic schema v2 also retains at most 64 child lifecycle runs:
 SHA-256 of a nonempty, well-formed SDK ID of at most 512 UTF-16 code units, closed role/status,
@@ -1556,7 +1624,7 @@ Rollback keeps the controller, worker and every resident on one build and SDK:
 
 ### Checking a resident after an upgrade
 
-Run `parang review-agent probe` as the worker account from the new entrypoint with the configured roots. When no resident is listening, the probe does not start one and does not fail for that reason: it prints the probing CLI's own handshake, which proves only the installed version and SDK. Confirm that a `review-agent serve` process of that account is running before treating a successful probe as resident evidence. A running resident must match the probing CLI's version and full build revision. When neither build records a revision, the probe skips only that comparison. The runtime and SDK versions, configured environment ID, review policy and required capabilities must still match. If just one revision is known, the probe cannot verify the build and fails. It never replaces a resident. Drain the worker and follow the switch procedure before stopping an old resident.
+Run `parang review-agent probe` as the worker account from the new entrypoint with the configured roots. When no resident is listening, the probe does not start one and does not fail for that reason: it prints the probing CLI's own handshake, which proves only the installed version and SDK. Confirm that a `review-agent serve` process of that account is running before treating a successful probe as resident evidence. A running resident must match the probing CLI's version and full build revision. When neither build records a revision, the probe skips only that comparison. The runtime and SDK versions, configured environment ID, review policy and required capabilities must still match; the required capability set includes `review_progress_extension_v1`. If just one revision is known, the probe cannot verify the build and fails. An older resident without `review_progress_extension_v1` is reported as incompatible, and the controller rejects it as `agent_incompatible`. The probe never replaces a resident. Drain the worker and follow the switch procedure before stopping an old resident.
 
 For local provisioning failures, read the probe's second stderr line for the failing check, path and system error code when available. A missing GJC directory requires provisioning the worker's provider directory, not changing a socket or deleting a journal. Check root ownership, socket permissions and the configured root manifest separately.
 
@@ -1571,6 +1639,7 @@ Correlate the run ID with the reservation's claim token and the resident journal
 - An `environment_fault` blocks new placement on that worker session. It does not cancel healthy siblings. An ordinary reconnect can resume supervision without restoring placement. Once outstanding supervision and delivery are finished, request a fresh operator probe; admission requires a compatible agent and successful journal reconciliation.
 - `Review result rejected: commit binding (baseSha)` or `(headSha)` means the analysis returned but failed validation against that attempt's commits. `resultRejection` in the controller's attempt detail and log records the rule and, for commit binding, the field. `invalid_result` identifies other validation failures. Neither diagnosis permits publishing the result or rewriting its commits. A generic `Remote analysis process failed` without this metadata does not establish a specific cause, especially on older attempts. A later successful retry does not change that evidence.
 - A matching accepted or negative result has its own receipt. Drain alone is not permission to acknowledge a result, publish, retry, or delete a checkout. Inspect custody separately.
+- For `review_session_stale`, inspect `review_execution_extension_decisions_v1` for the exact claim (`outcome`, `reason`, `producer_seq`, `milestone_seq`, `decided_at_ms`, `base_deadline_ms`, `extended_deadline_ms`) and the remote worker's `compute_attempt_progress_decision` event (`verdict`, `reason`, `phase`, `producerSeq`, `milestoneSeq`, `milestoneAgeMs`, `decisionAtMs`, `softDeadlineAtMs`, and grant/hard-deadline fields). `compute_attempt_extension_ack` confirms application (including via reconciliation); `compute_attempt_extension_state_lost` means the controller lost its monotonic grant state across a restart and preserves cancellation rather than granting again. A `stale`/`no_qualifying_progress`, `unknown`/`missing`/`producer_stale`, or no-response rejection is a bounded decision observation, not proof of a stalled or dead process; none extends the execution.
 
 For an exact run with `controller_preparation_timeout`, look for its late-drain diagnosis on a read-only controller database connection. Bind `:attempt_id` to the original run ID (the old reservation's claim token), not the job ID or current claim:
 
@@ -2534,6 +2603,54 @@ after migration: do not restore a pre-upgrade database copy as a fallback; use a
 separate offline recovery plan with both roles stopped (see
 [Recovery and rollback](#recovery-and-rollback)). No operator setting, concurrency
 default, scheduler, SDK deadline or cleanup procedure changes.
+
+## Verified-progress extension upgrade (schema 122)
+
+Schema 122 adds two immutable controller tables. `review_execution_clocks_v1`
+records the original execution clock once for each exact admitted claim (claim
+token, job, attempt, environment, descriptor digest, agent incarnation, and
+started/duration/deadline when admitted), and
+`review_execution_extension_decisions_v1` records at most one controller
+decision for that claim: outcome `granted` or `rejected`, a closed rejection
+reason, and for a grant the nonce, grant ID, producer/milestone sequences, fixed
+30-minute `extension_ms`, decision time, `base_deadline_ms` and
+`extended_deadline_ms = base_deadline_ms + 1800000`. A rejection carries no grant
+ID, producer/milestone sequences, extension duration or extended deadline. Both
+tables reject update and delete, and checks bind a grant to one
+exact execution and to the 15-second decision window. There is no schema
+downgrade.
+
+An SSH resident must advertise the new required capability
+`review_progress_extension_v1` and implement the nonce-bound progress/extension
+messages; an older resident is rejected as `agent_incompatible` and cannot take
+reviews. `parang review-agent probe` checks the same required capability set,
+build and policy. The resident journal also gains immutable
+`agent_execution_extension_grants` and bounded
+`agent_execution_extension_rejections` tables. Use the existing
+[update](#updating) or [manual shared-database upgrade](#manual-shared-database-upgrades)
+procedure with the paired resident switch below. `parang update` moves only the
+controller's user units, never an SSH resident: drain, stop both roles, retain a
+consistent backup, put controller and worker on the same build, update every SSH
+resident to that build, terminate its old `review-agent serve` process so the
+controller starts the new build, then verify `parang review-agent probe`,
+`env test` and Local readiness before restoring lanes. Keep resident runtime-root
+and workspace copies from before the switch and restore them with the matching
+build; do not run an older resident against roots used by the new build. There
+is no mixed-version operation.
+
+There is no schema downgrade and never an older binary on schema 122. On user
+units, roll back only with `parang update --rollback` to the matched runtime and
+database backup of that update, and restore the pre-upgrade resident roots and
+build together. On system units there is no supported rollback once the control
+plane has migrated to schema 122: do not restore a pre-upgrade database copy as
+a fallback; use a separate offline recovery plan with both roles stopped (see
+[Recovery and rollback](#recovery-and-rollback)). Before migration (startup
+failed before schema 122), keep the worker stopped and return both roles and
+residents to the previous matched build. Never delete migration rows, extension
+decisions, grants or receipts to force an older build. This adds no operator
+setting: the extension duration is fixed at 30 minutes,
+`PARANG_REVIEW_DEADLINE_MINUTES` remains the soft deadline, and concurrency,
+scheduler, publication and cleanup procedures are unchanged.
 
 ## Appendix: upgrading a schema-82 deployment by hand
 
