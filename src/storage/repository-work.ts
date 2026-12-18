@@ -7407,10 +7407,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         request.require_passed_ci === 0 &&
         optionalCiHeadConfirmed(request.repository_id, request.pull_request_number, request.head_sha);
       const ciProof =
-        request.require_passed_ci === 1 &&
-        currentPolicyCi &&
-        ci !== undefined &&
-        ci.ci_evaluator_version === 1
+        request.require_passed_ci === 1 && currentPolicyCi && ci !== undefined && ci.ci_evaluator_version === 1
           ? ciProofFromColumns(ci)
           : {};
       const hasCiProof = Object.keys(ciProof).length > 0;
