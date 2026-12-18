@@ -6951,17 +6951,18 @@ export class RepositoryWork extends RepositoryLifecycle {
       const policyDigest = job === undefined ? (fallback?.policyDigest ?? null) : job.current_policy_digest;
       const policyCurrent =
         job?.request_authority === "manual" ? manualBypass : ciPolicyMatchesCurrent(ci, reviewConfigId, policyDigest);
+      const requirePassedCi = manualBypass
+        ? false
+        : job === undefined
+          ? fallback?.requirePassedCi === true
+          : job.require_passed_ci === 1;
       return {
         status: ci.status,
         running: ci.running === 1,
-        requirePassedCi: manualBypass
-          ? false
-          : job === undefined
-            ? fallback?.requirePassedCi === true
-            : job.require_passed_ci === 1,
+        requirePassedCi,
         policyCurrent,
-        ...(ci.ci_approval_waiting === 1 ? { ciApprovalWaiting: true as const } : {}),
-        ...(policyCurrent ? ciProofFromColumns(ci) : {}),
+        ...(requirePassedCi && ci.ci_approval_waiting === 1 ? { ciApprovalWaiting: true as const } : {}),
+        ...(requirePassedCi && policyCurrent ? ciProofFromColumns(ci) : {}),
       };
     };
     // The card's Retry button and the retry itself share one definition.
@@ -7034,6 +7035,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       const currentPolicyCi =
         ci !== undefined && ciPolicyMatchesCurrent(ci, job.current_review_config_id, job.current_policy_digest);
       const ciProof =
+        job.require_passed_ci === 1 &&
         ci !== undefined &&
         sameHead(ci.head_sha, job.head_sha) &&
         ci.ci_evaluator_version === 1 &&
@@ -7405,9 +7407,15 @@ export class RepositoryWork extends RepositoryLifecycle {
         request.require_passed_ci === 0 &&
         optionalCiHeadConfirmed(request.repository_id, request.pull_request_number, request.head_sha);
       const ciProof =
-        currentPolicyCi && ci !== undefined && ci.ci_evaluator_version === 1 ? ciProofFromColumns(ci) : {};
+        request.require_passed_ci === 1 &&
+        currentPolicyCi &&
+        ci !== undefined &&
+        ci.ci_evaluator_version === 1
+          ? ciProofFromColumns(ci)
+          : {};
       const hasCiProof = Object.keys(ciProof).length > 0;
       const proofPolicyHold =
+        request.require_passed_ci === 1 &&
         currentPolicyCi &&
         ci !== undefined &&
         ci.ci_evaluator_version === 1 &&
@@ -7464,6 +7472,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         ci.status === "PENDING" &&
         ci.running === 0;
       if (
+        request.require_passed_ci === 1 &&
         !optionalConfirmed &&
         ci !== undefined &&
         ((currentEvidenceCi && (ci.status === "PENDING" || proofPolicyHold)) || legacyPendingObservation)
@@ -7479,14 +7488,22 @@ export class RepositoryWork extends RepositoryLifecycle {
           ...(hasCiProof ? ciProof : {}),
           ...(proofObservation === undefined ? {} : { ciObservation: proofObservation }),
         };
-      if (!optionalConfirmed && currentEvidenceCi && ci !== undefined)
+      if (
+        ci !== undefined &&
+        !optionalConfirmed &&
+        ((request.require_passed_ci === 1 && currentEvidenceCi) ||
+          (request.require_passed_ci === 0 &&
+            currentPolicyCi &&
+            ci.ci_evaluator_version !== 1 &&
+            ci.status !== "PENDING"))
+      )
         return {
           ...base,
           kind: "REQUESTED_AWAITING_ADMISSION",
           lane: "Queued",
           tag: "CI OBSERVED",
           copy: "CI observed · awaiting admission.",
-          ciRunning: ci.running === 1,
+          ciRunning: request.require_passed_ci === 1 ? ci.running === 1 : false,
           ciStatus: ci.status,
           ...(hasCiProof ? ciProof : {}),
           ...(proofObservation === undefined ? {} : { ciObservation: proofObservation }),
@@ -7769,12 +7786,12 @@ export class RepositoryWork extends RepositoryLifecycle {
       }
       if (currentJob !== undefined && (currentJob.state === "FAILED" || currentJob.state === "CANCELLED")) {
         const strictRunningCi =
+          request.require_passed_ci === 1 &&
           !optionalConfirmed &&
           visibleCi?.running === 1 &&
           sameHead(visibleCi.head_sha, request.head_sha) &&
-          (request.require_passed_ci === 0 ||
-            (visibleCi.ci_evaluator_version === 1 &&
-              ciPolicyMatchesCurrent(visibleCi, request.review_config_id, request.policy_digest)));
+          visibleCi.ci_evaluator_version === 1 &&
+          ciPolicyMatchesCurrent(visibleCi, request.review_config_id, request.policy_digest);
         if (strictRunningCi) cards.set(key, queuedCard(currentJob, ci, requestedAt));
         else cards.set(key, inactiveCard(currentJob, requestedAt));
         continue;

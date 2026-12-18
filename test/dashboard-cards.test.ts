@@ -7805,6 +7805,105 @@ test("#314 CI Off request-only cards never project CI running, approval or failu
   }
 });
 
+test("#314 unconfirmed Off request-only card with v1 in_progress stays Queued and Review requested without a CI tag", async () => {
+  const app = await createDashboardApp();
+  const { database, repositories } = fixture(false);
+  try {
+    const number = 740;
+    const sha = head("c");
+    repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
+      repositoryId: repository.id,
+      pullRequestNumber: number,
+      headSha: sha,
+      source: "poll",
+    });
+    recordCurrentCiSnapshot(
+      repositories,
+      repository.id,
+      number,
+      sha,
+      "PENDING",
+      undefined,
+      true,
+      undefined,
+      {
+        ...identity,
+        displayCiObservedAt: new Date().toISOString(),
+        ciEvaluatorVersion: 1,
+        rollupState: "PENDING",
+        ciPolicyResult: "SATISFIED",
+        ciActivity: "in_progress",
+      },
+      false,
+    );
+    const view = drawOnly(app, repositories, number);
+    expect(view.card).toMatchObject({
+      kind: "REQUESTED_AWAITING_CI",
+      lane: "Queued",
+      headSha: sha,
+      tag: "REVIEW REQUESTED",
+      ciRunning: false,
+    });
+    expect(`${view.lane} · ${view.badge?.textContent}`).toBe("Queued · Review requested");
+    expect(view.badge?.classList.contains("tone-neutral")).toBeTrue();
+    expect(view.card).not.toHaveProperty("ciActivity");
+    expect(view.rendered.textContent).not.toContain("CI in progress");
+    expectNoOptionalCiBlocker(view, { lane: "Queued", kind: "REQUESTED_AWAITING_CI" });
+  } finally {
+    database.close();
+  }
+});
+
+test("#314 unconfirmed Off request-only card with approvalWaiting stays Queued and Review requested without a CI tag", async () => {
+  const app = await createDashboardApp();
+  const { database, repositories } = fixture(false);
+  try {
+    const number = 741;
+    const sha = head("d");
+    repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
+      repositoryId: repository.id,
+      pullRequestNumber: number,
+      headSha: sha,
+      source: "poll",
+    });
+    recordCurrentCiSnapshot(
+      repositories,
+      repository.id,
+      number,
+      sha,
+      "PENDING",
+      undefined,
+      false,
+      undefined,
+      {
+        ...identity,
+        displayCiObservedAt: new Date().toISOString(),
+        ciEvaluatorVersion: 1,
+        rollupState: "PENDING",
+        ciPolicyResult: "SATISFIED",
+      },
+      true,
+    );
+    const view = drawOnly(app, repositories, number);
+    expect(view.card).toMatchObject({
+      kind: "REQUESTED_AWAITING_CI",
+      lane: "Queued",
+      headSha: sha,
+      tag: "REVIEW REQUESTED",
+      ciRunning: false,
+    });
+    expect(`${view.lane} · ${view.badge?.textContent}`).toBe("Queued · Review requested");
+    expect(view.badge?.classList.contains("tone-neutral")).toBeTrue();
+    expect(view.card).not.toHaveProperty("ciActivity");
+    expect(view.rendered.textContent).not.toContain("CI approval waiting");
+    expectNoOptionalCiBlocker(view, { lane: "Queued", kind: "REQUESTED_AWAITING_CI" });
+  } finally {
+    database.close();
+  }
+});
+
 test("#314 CI Off moves a running-CI queued job to In progress only on a real claim", async () => {
   const app = await createDashboardApp();
   const { database, repositories } = fixture(false);
