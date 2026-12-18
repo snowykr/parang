@@ -124,6 +124,10 @@ const contradictoryContexts: readonly ((contexts: readonly Context[]) => Context
     ...contexts,
     { databaseId: null, check: { name: "test (linux)", state: "SUCCESS", link: `${link}/job/31` } },
   ],
+  (contexts) => [
+    ...contexts,
+    { databaseId: 19, check: { name: "other", state: "FAILURE", link: `${link}/job/81`, bucket: "fail" } },
+  ],
   // A duplicate check identity must not disappear behind the first matching pair.
   (contexts) => [
     ...contexts,

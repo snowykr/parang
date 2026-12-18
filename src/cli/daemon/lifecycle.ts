@@ -1080,6 +1080,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
           if (!managementCurrent() && coherentDiagnosticFields(error) !== undefined) continue;
           failedRepositoryId = stored.id;
           repositoryFailed(stored.id, reading, error, "discovery");
+          failedRepositoryId = undefined;
           if (reading === "ci") discoveryCiFailures.add(stored.id);
           runtime.metrics?.api("discover_open", "failure");
         }
@@ -1372,6 +1373,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
               clearCapturedDisplay(authority, seenBases[index]);
             failedRefreshRepositoryId = eligible[0]!.pending.repositoryId;
             repositoryFailed(eligible[0]!.pending.repositoryId, "ci", error, "refresh");
+            failedRefreshRepositoryId = undefined;
             failed.add(eligible[0]!.pending.repositoryId);
           }
         }
@@ -1439,6 +1441,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
           clearCapturedDisplay(displayAuthority, observedBase);
           failedRefreshRepositoryId = pending.repositoryId;
           repositoryFailed(pending.repositoryId, "ci", error, "refresh");
+          failedRefreshRepositoryId = undefined;
           failed.add(pending.repositoryId);
         }
       }
