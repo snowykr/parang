@@ -4702,6 +4702,11 @@ function attachRemoteOwnerReservation(
       owner.jobId,
     );
   expect(changed.changes).toBe(1);
+  expect(
+    database.sqlite
+      .query("UPDATE review_runs SET environment_id = ? WHERE id = ? AND job_id = ?")
+      .run(remote.id, owner.jobClaimToken, owner.jobId).changes,
+  ).toBe(1);
   return remote;
 }
 
@@ -4859,6 +4864,38 @@ for (const fixture of ["running", "cancelled"] as const) {
                   acceptedAt: null,
                 };
         attachRemoteOwnerReservation(database, repositories, owner, reservation);
+        expectStructurallyUnclassifiedPrePost(
+          database,
+          createControlReviewReader(database),
+          owner.jobId,
+          action.actionId,
+        );
+      } finally {
+        database.close();
+      }
+    });
+  }
+  for (const mismatch of ["missing reservation", "local reservation", "local run"] as const) {
+    test(`remote proof mismatch: ${mismatch} for ${fixture} never establishes disposition`, () => {
+      const database = new ParangDatabase(":memory:");
+      try {
+        const repositories = new Repositories(database);
+        const { input, owner } = nativePublication(repositories);
+        const action = repositories.materializePublicationIntentV2(input);
+        if (fixture === "cancelled") observeReviewHead(repositories, headBSha, headBRequestEpoch);
+        attachRemoteOwnerReservation(database, repositories, owner, {
+          state: "RESULT_ACCEPTED",
+          sealIdentityDigest: action.identityDigest,
+          startedAt: remoteProofTimestamp,
+          acceptedAt: remoteProofTimestamp,
+        });
+        const drift =
+          mismatch === "missing reservation"
+            ? "DELETE FROM compute_environment_reservations WHERE claim_token=?"
+            : mismatch === "local run"
+              ? "UPDATE review_runs SET environment_id='local' WHERE id=?"
+              : "UPDATE compute_environment_reservations SET environment_id='local' WHERE claim_token=?";
+        expect(database.sqlite.query(drift).run(owner.jobClaimToken).changes).toBe(1);
         expectStructurallyUnclassifiedPrePost(
           database,
           createControlReviewReader(database),
