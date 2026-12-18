@@ -42,7 +42,7 @@ warning and ignores them; the dashboard's repository list (or
 `parang repo list --json`) shows what the database holds.
 ### Stop and requeue work on a disabled worker
 
-SDK and version upgrades of residents are covered in [Upgrading from 0.5.6 to 0.5.7](#upgrading-from-056-to-057). A resident must advertise `operator-requeue-v1` even if its runtime and SDK versions match. Without it, the worker blocks the connection before reconciliation or new placement. Preserve the original resident's private state and verify a successful handshake and journal reconciliation before restoring capacity.
+SDK and version upgrades of residents are covered in [Upgrading from 0.5.7 to 0.5.8](#upgrading-from-057-to-058). A resident must advertise `operator-requeue-v1` even if its runtime and SDK versions match. Without it, the worker blocks the connection before reconciliation or new placement. Preserve the original resident's private state and verify a successful handshake and journal reconciliation before restoring capacity.
 
 Use HTTPS or localhost for Web Locks. Do not use this action to recover a crashed or disconnected worker. Reconnect the original worker and reconcile its journal first. While termination is being checked, no other review of that PR can start, even on a new commit. Lost termination evidence can block the PR indefinitely.
 
@@ -158,12 +158,17 @@ and accepts only session-bound, monotonic, clock-consistent checkpoints. A
 `milestoneSeq` increments only for a required critic axis accepted by the review
 evidence gate (deduplicated; all five axes in production) and once for the
 forward transition to `validating_or_finalizing` after every required axis is
-complete. With no milestone yet, age is measured from execution start. Heartbeats,
-reconnects, stream chunks, assistant message or tool starts/completions, running
-or unfinished children, retry/backoff phases, watchdog counters, event volume,
+complete. With `milestoneSeq` of 0, or no recorded `lastMilestoneAtMs`,
+`milestoneAgeMs` is null: for a fresh, correlated producer there is no age
+fallback and the verdict is immediately `stale` (`no_qualifying_progress`). Only a new evidence-authoritative qualifying
+milestone within the 10-minute freshness window (`milestoneAgeMs < 600000`) on a
+fresh producer yields `running` (`qualifying_progress`). Heartbeats, reconnects,
+stream chunks, assistant message or tool starts/completions, running or
+unfinished children, retry/backoff phases, watchdog counters, event volume,
 repeated identical snapshots and model claims do not qualify. A fresh producer
-with no qualifying milestone for 10 minutes or more yields `stale`; a missing,
-stale or uncorrelatable producer yields `unknown`; neither extends.
+whose qualifying milestone is 10 minutes old or more yields `stale`
+(`no_qualifying_progress`); a missing, stale or uncorrelatable producer yields
+`unknown`; neither extends.
 
 For SSH, the resident hello must advertise the required
 `review_progress_extension_v1` capability (the controller also requires the
@@ -1461,7 +1466,7 @@ Without `--yes` it asks for confirmation, which needs a terminal (otherwise:
 ### Moving remote workers to 0.5.5
 
 > **Historical 0.5.4 → 0.5.5 procedure only.** For the current release use
-> [Upgrading from 0.5.6 to 0.5.7](#upgrading-from-056-to-057).
+> [Upgrading from 0.5.7 to 0.5.8](#upgrading-from-057-to-058).
 
 From 0.5.5 a worker fetches the review source from GitHub itself, and the
 controller no longer sends it over SSH. Workers from before 0.5.5 cannot take
@@ -1620,6 +1625,109 @@ Rollback keeps the controller, worker and every resident on one build and SDK:
    121), keep the worker stopped and redeploy 0.5.6 for both roles. Never delete
    migration rows, admission rows or receipts to force an older build.
 4. Probe each SSH worker (step 4, expecting 0.5.6 and SDK 0.22.2), check
+   Local readiness and SSH tests as in step 6, then restore the recorded lanes.
+
+### Upgrading from 0.5.7 to 0.5.8
+
+Start only after the `v0.5.8` GitHub release is published; never deploy a
+candidate branch or an unpublished tag. 0.5.8 bundles the same GJC SDK 0.23.0 as
+0.5.7 and migrates the database from schema 121 to 124. Migration 122 adds the
+persisted CI evaluator proof columns on `ci_snapshots` (`ci_evaluator_version`,
+`rollup_state`, `ci_policy_result` and `ci_activity`); legacy rows stay readable
+with NULL proof and cannot authorize new strict work until a fresh evaluator row
+exists. Migration 123 adds `repositories.ci_policy_revision` and
+`repositories.ci_enforcement_generation`, plus the durable
+`repository_policy_wakeups_v1` and `repository_policy_wakeup_retries_v1` tables
+for coalesced re-evaluation of waiting requests after a pure CI policy
+relaxation without an out-of-transaction network read. Migration 124 adds the
+immutable verified-progress execution clocks and extension decisions
+([Verified-progress extension upgrade](#verified-progress-extension-upgrade-schema-124)).
+The bundled SDK does not use or update a separately installed GJC CLI. The
+controller accepts a resident only when its handshake reports exactly the
+controller's runtime version and SDK version, the same environment ID and review
+policy, and every required capability, including `operator-requeue-v1` and
+`review_progress_extension_v1`. Any difference in either direction, older or
+newer, leaves that resident unable to take reviews; there is no mixed
+0.5.7/0.5.8 operation. `parang update` moves only the controller's user units,
+never an SSH resident, so switch the residents by hand together with the
+controller:
+
+1. Before switching, keep `google-gemini-cli` removed from every configured model
+   API in the controller's and each worker's provider directory; SDK 0.23.0 still
+   rejects it. On each SSH worker, as the resident account, check that
+   `gh api --hostname <host> repos/<owner>/<name>` still works.
+2. Drain. Record `parang env show <id>` for every environment (enabled state and
+   lanes), set every environment to **0** lanes with
+   `parang env update <id> <revision> --lanes 0` (Local alone is insufficient),
+   and wait on 0.5.7 until no review is running, reserved or unresolved.
+3. Install 0.5.8 on each SSH worker next to 0.5.7 (for example
+   `bun run install:local --prefix <new prefix>` from a checkout of the `v0.5.8`
+   tag). Move away the file the SSH connection runs (its `entrypoint`, or every
+   `parang` on the account's noninteractive PATH, inside the selected WSL
+   distribution in WSL mode); otherwise the controller restarts the old resident
+   about a second after it ends. End the `review-agent serve` process with
+   `SIGTERM`, wait until it is gone, and copy its whole runtime root and a
+   separate workspace root. Keep these copies for rollback. Then put 0.5.8 at
+   the same path so the connection settings and approved host key stay valid.
+4. First verification, on each worker. As the resident account, run
+   `parang review-agent probe` from that path with the SSH connection's
+   environment (including `PARANG_REVIEW_ENVIRONMENT_ID` and
+   `PARANG_CONFIG_PATH`) and its `--runtime-root`, `--workspace-root` and
+   `--cache-root`. The output must show `"runtimeVersion":"0.5.8"` and
+   `"sdkVersion":"0.23.0"`. The probe checks the same required capability set,
+   including `review_progress_extension_v1`. This proves the installed CLI; it
+   proves a resident only while a `review-agent serve` process of that account
+   is running (see
+   [Checking a resident after an upgrade](#checking-a-resident-after-an-upgrade)).
+5. Update the controller and continue only when it runs 0.5.8.
+   - User units: `parang update --to v0.5.8 --yes` (not `--now`) only schedules
+     the update; wait until `parang update --status` reports `completed` and
+     `parang update --check` shows 0.5.8.
+   - System units: follow
+     [Manual shared-database upgrades](#manual-shared-database-upgrades): stop the
+     worker, then the control plane; back up the database with its `-wal`/`-shm`
+     files, GJC state, configuration and environment; put both roles on the
+     same 0.5.8 build; start only the control plane, confirm the schema 124
+     migration and stable startup, then start the worker.
+6. Second verification, through the controller. Once the controller has
+   started the 0.5.8 resident, repeat the probe of step 4: with a resident
+   running it must succeed against it. For enabled Local, wait until
+   `parang env show local` reports `ready` after worker startup. Local is
+   checked automatically; `env test` only accepts SSH environments.
+   For each SSH environment, read the current revision with `parang env show <id>`,
+   run `parang env test <id> <revision>` and wait for that probe generation to
+   succeed in `env show`. An enabled environment must also be `ready`; a disabled
+   one goes offline again after the test.
+   Restore the recorded enabled state and lanes with fresh revisions and follow
+   one review on Local and on each enabled SSH worker to its published result.
+
+Durable CI policy wakeups and their retries need no manual replay: once the
+control plane runs 0.5.8 it resumes due re-evaluations of waiting requests,
+records bounded retries, and invalidates obsolete wakeups when CI policy is
+strengthened. Do not insert, edit or delete wakeup, retry or evaluator-proof rows
+to force a decision.
+
+Rollback keeps the controller, worker and every resident on one build and SDK:
+
+1. Set every environment to **0** lanes and drain as in step 2. On user units,
+   check `parang update --status` first; cancel an update that has not ended, or
+   wait for its end.
+2. On each SSH worker, move the entrypoint away, end the 0.5.8 resident, move
+   its current roots away and restore the 0.5.7 copies and the old entrypoint.
+   Do not run 0.5.7 against roots that 0.5.8 used.
+3. Storage. User units: only if `parang update --check` shows 0.5.8, run
+   `parang update --rollback` and wait for its end in `parang update --status`.
+   It restores the matched 0.5.7 runtime and database backup taken by that
+   update, replaces the jobs and settings recorded since, and cancels reviews of
+   heads published since. System units: there is no supported rollback once the
+   control plane has migrated to schema 124. 0.5.7 refuses that database, and a
+   pre-upgrade database copy must not be restored as a fallback; recover forward
+   with a compatible build, or restore only through a separate offline recovery
+   plan with both roles stopped. Before migration (startup failed before schema
+   124), keep the worker stopped and redeploy 0.5.7 for both roles. Never delete
+   migration rows, CI evaluator proof, wakeup or retry rows, extension decisions,
+   grants or receipts to force an older build.
+4. Probe each SSH worker (step 4, expecting 0.5.7 and SDK 0.23.0), check
    Local readiness and SSH tests as in step 6, then restore the recorded lanes.
 
 ### Checking a resident after an upgrade
@@ -2644,9 +2752,9 @@ separate offline recovery plan with both roles stopped (see
 [Recovery and rollback](#recovery-and-rollback)). No operator setting, concurrency
 default, scheduler, SDK deadline or cleanup procedure changes.
 
-## Verified-progress extension upgrade (schema 122)
+## Verified-progress extension upgrade (schema 124)
 
-Schema 122 adds two immutable controller tables. `review_execution_clocks_v1`
+Schema 124 adds two immutable controller tables. `review_execution_clocks_v1`
 records the original execution clock once for each exact admitted claim (claim
 token, job, attempt, environment, descriptor digest, agent incarnation, and
 started/duration/deadline when admitted), and
@@ -2658,7 +2766,9 @@ reason, and for a grant the nonce, grant ID, producer/milestone sequences, fixed
 ID, producer/milestone sequences, extension duration or extended deadline. Both
 tables reject update and delete, and checks bind a grant to one
 exact execution and to the 15-second decision window. There is no schema
-downgrade.
+downgrade. 0.5.8 advances schema 121 to 124 through migrations 122 and 123;
+follow [Upgrading from 0.5.7 to 0.5.8](#upgrading-from-057-to-058) for the full
+order.
 
 An SSH resident must advertise the new required capability
 `review_progress_extension_v1` and implement the nonce-bound progress/extension
@@ -2678,14 +2788,14 @@ and workspace copies from before the switch and restore them with the matching
 build; do not run an older resident against roots used by the new build. There
 is no mixed-version operation.
 
-There is no schema downgrade and never an older binary on schema 122. On user
+There is no schema downgrade and never an older binary on schema 124. On user
 units, roll back only with `parang update --rollback` to the matched runtime and
 database backup of that update, and restore the pre-upgrade resident roots and
 build together. On system units there is no supported rollback once the control
-plane has migrated to schema 122: do not restore a pre-upgrade database copy as
+plane has migrated to schema 124: do not restore a pre-upgrade database copy as
 a fallback; use a separate offline recovery plan with both roles stopped (see
 [Recovery and rollback](#recovery-and-rollback)). Before migration (startup
-failed before schema 122), keep the worker stopped and return both roles and
+failed before schema 124), keep the worker stopped and return both roles and
 residents to the previous matched build. Never delete migration rows, extension
 decisions, grants or receipts to force an older build. This adds no operator
 setting: the extension duration is fixed at 30 minutes,

@@ -7330,6 +7330,8 @@ async function softDeadlineProductionFixture(input: {
     let armAuthorizationRead: SoftDeadlineAuthorizationGate | undefined;
     let pendingAuthorizationRead: SoftDeadlineAuthorizationGate | undefined;
     let pendingAuthorizationReadFailure = false;
+    let sessionSettled = false;
+    let postSettlementReadGate: SoftDeadlineAuthorizationGate | undefined;
     let retainTerminalAnalysis: ((text: string) => void) | undefined;
     const runtime = await createProductionReviewWorkerRuntime({
       config: { providers: { github: {} } },
@@ -7351,6 +7353,13 @@ async function softDeadlineProductionFixture(input: {
             return { login: "reviewer" };
           },
           getPullRequest: async () => {
+            const publicationGate = sessionSettled ? postSettlementReadGate : undefined;
+            if (publicationGate !== undefined) {
+              postSettlementReadGate = undefined;
+              publicationGate.reached.resolve();
+              await publicationGate.release.promise;
+              publicationGate.completed.resolve();
+            }
             const gate = pendingAuthorizationRead;
             if (gate !== undefined) {
               const fail = pendingAuthorizationReadFailure;
@@ -7429,6 +7438,7 @@ async function softDeadlineProductionFixture(input: {
       throw error;
     }
     const resolveSession = (stdout = analysisOutput()): void => {
+      sessionSettled = true;
       session.resolve({ stdout, stderr: "" });
     };
     return {
@@ -7440,6 +7450,15 @@ async function softDeadlineProductionFixture(input: {
       checks,
       pending,
       resolveSession,
+      armPostSettlementRead() {
+        const gate = softDeadlineAuthorizationGate();
+        postSettlementReadGate = gate;
+        return {
+          reached: gate.reached.promise,
+          completed: gate.completed.promise,
+          release: () => gate.release.resolve(),
+        };
+      },
       armAuthorizationRead(options: { readonly failGetPullRequest?: boolean } = {}) {
         const gate = softDeadlineAuthorizationGate();
         armAuthorizationRead = gate;
@@ -7780,6 +7799,39 @@ test("#268 a terminal Local result during a soft-deadline decision completes nor
     expect(fixture.posts).toBe(1);
     expect(fixture.clock.active().some((entry) => entry.due >= softDeadlineAt + 30 * 60_000)).toBeFalse();
   } finally {
+    decision.resolve("running");
+    await fixture.dispose();
+  }
+});
+
+test("#268 Local session settlement cannot cancel the execution deadline before publication", async () => {
+  const decision = Promise.withResolvers<SoftDeadlineVerdict>();
+  const fixture = await softDeadlineProductionFixture({
+    progressCheck: () => decision.promise,
+    rejectOnAbort: false,
+  });
+  const publicationRead = fixture.armPostSettlementRead();
+  try {
+    const softDeadlineAt = fixture.clock.base + 60 * 60_000;
+    await fixture.clock.advanceTo(softDeadlineAt);
+    expect(await softDeadlineWaitUntil(() => fixture.checks.length === 1)).toBeTrue();
+    expect(fixture.signal?.aborted).toBeFalse();
+    fixture.resolveSession(analysisOutput());
+    expect(
+      await Promise.race([publicationRead.reached.then(() => true), Bun.sleep(1_000).then(() => false)]),
+    ).toBeTrue();
+    await fixture.clock.advanceTo(softDeadlineAt + 15_000);
+    expect(await softDeadlineWaitUntil(() => fixture.aborted, 250)).toBeTrue();
+    expect(fixture.signal?.aborted).toBeTrue();
+    expect(fixture.posts).toBe(0);
+    publicationRead.release();
+    expect(
+      await Promise.race([publicationRead.completed.then(() => true), Bun.sleep(1_000).then(() => false)]),
+    ).toBeTrue();
+    const execution = await fixture.pending;
+    expect(execution.completion).toMatchObject({ code: "review_session_stale", retry: "defer", phase: "controller" });
+  } finally {
+    publicationRead.release();
     decision.resolve("running");
     await fixture.dispose();
   }

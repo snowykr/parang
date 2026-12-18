@@ -171,11 +171,8 @@ export class LocalReviewExecutionBudget {
    * publication path without extending it.
    */
   markSessionSettled(): void {
-    if (this.state === "deciding") {
-      this.cancel();
-      return;
-    }
     this.active = false;
+    this.observeTerminalDecision();
   }
 
   /**
@@ -184,6 +181,15 @@ export class LocalReviewExecutionBudget {
    * session can settle without extending the deadline.
    */
   markTerminalHandoff(): void {
+    this.observeTerminalDecision();
+  }
+
+  /**
+   * A terminal execution raced a pending decision. Stop any pending
+   * authorization without extending the deadline, but keep the original
+   * bounded decision grace so publication still obeys the execution limit.
+   */
+  private observeTerminalDecision(): void {
     if (this.state !== "deciding") return;
     this.terminalObserved = true;
     if (this.decisionAbort !== undefined && !this.decisionAbort.signal.aborted) this.decisionAbort.abort();
@@ -229,11 +235,13 @@ export class LocalReviewExecutionBudget {
       scheduleDecisionTimeout();
       result.then(
         (progress) => {
+          if (this.state !== "deciding" || decisionAbort.signal.aborted) return;
           if (progress === null) this.reject("unknown", undefined, "missing");
           else this.handleProgress(progress);
         },
         () => {
-          if (this.state === "deciding") this.reject("unknown", undefined, "check_failed");
+          if (this.state === "deciding" && !decisionAbort.signal.aborted && !this.options.reviewAborted.aborted)
+            this.reject("unknown", undefined, "check_failed");
         },
       );
       return;
