@@ -8996,6 +8996,8 @@ async function ciRefreshBracketFixture(
     diagnosticSummary: null as string | null,
     afterError: undefined as Error | undefined,
     onInitialRead: undefined as (() => void) | undefined,
+    onCheckRead: undefined as (() => void) | undefined,
+    onClosingRead: undefined as (() => void) | undefined,
   };
   const result = (value: unknown) => ({ exitCode: 0, stdout: JSON.stringify(value), stderr: "" });
   const runner: CommandRunner = async ({ args }) => {
@@ -9009,6 +9011,7 @@ async function ciRefreshBracketFixture(
         if (calls.length === 1) remote.onInitialRead?.();
         if (afterRollup && remote.afterError) throw remote.afterError;
         expect(args[2]).toBe("7");
+        if (afterRollup) remote.onClosingRead?.();
         return result({
           ...pullRequest,
           author: { login: pullRequest.authorLogin },
@@ -9017,6 +9020,7 @@ async function ciRefreshBracketFixture(
         });
       case "api graphql": {
         expect(args).toContain("number=7");
+        remote.onCheckRead?.();
         const build = { __typename: "StatusContext", context: "build", state: "SUCCESS", targetUrl: null };
         const failedTest = {
           __typename: "CheckRun",
@@ -9090,11 +9094,11 @@ async function ciRefreshBracketFixture(
     environment: { PARANG_GITHUB_USER_TOKEN: "fixture-token" },
   });
   expect(calls).toEqual(["api user"]);
-  const refresh = (reuseNegativeCheckDiagnostics = false) => {
+  const refresh = (reuseNegativeCheckDiagnostics = false, expectedHeadSha = headSha) => {
     calls.length = 0;
-    return runtime.refreshCi(configured, 7, headSha, false, { reuseNegativeCheckDiagnostics });
+    return runtime.refreshCi(configured, 7, expectedHeadSha, false, { reuseNegativeCheckDiagnostics });
   };
-  return { calls, refresh, remote, repositories, requestedAt, registry };
+  return { calls, configured, refresh, remote, repositories, requestedAt, registry };
 }
 
 const ciRefreshBracketCalls = ["pr view", "api graphql", "pr view"];
@@ -9290,6 +9294,87 @@ test("exact refreshCi fences an eligible job admitted while the initial read was
     expect(database.sqlite.query("SELECT status FROM ci_snapshots ORDER BY rowid DESC LIMIT 1").get()).toEqual({
       status: "PENDING",
     });
+  } finally {
+    database.close();
+  }
+});
+
+test("exact refreshCi revokes carried head A before checks and keeps it hidden when the rollup returns A for expected B", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const { calls, configured, refresh, remote, repositories } = await ciRefreshBracketFixture(database);
+    const expectedHead = "d".repeat(40);
+    repositories.recordCiSnapshot(repository.id, 7, headSha, "FAILED", undefined, false, undefined, {
+      ...configured,
+      displayCiObservedAt: new Date().toISOString(),
+    });
+    const generation = repositories.captureDashboardHeadRead(repository.id, 7);
+    expect(repositories.commitDashboardHeadRead(repository.id, 7, generation, headSha)).toBeTrue();
+    const card = () => repositories.dashboardStatus().cards.find((item) => item.pullRequestNumber === 7);
+    const confirmedHead = () =>
+      database.sqlite
+        .query(
+          "SELECT head_sha FROM dashboard_current_heads WHERE repository_id = ? AND pull_request_number = 7 AND confirmed_at IS NOT NULL",
+        )
+        .get(repository.id);
+    expect(card()).toMatchObject({ kind: "CI_BLOCKED", headSha });
+    expect(confirmedHead()).toEqual({ head_sha: headSha });
+    const ciBefore = database.sqlite.query("SELECT * FROM ci_snapshots").all();
+    const jobsBefore = database.sqlite.query("SELECT * FROM review_jobs").all();
+    const requestsBefore = repositories.listOpenReviewRequests(repository.id);
+    remote.before = { headRefOid: expectedHead };
+    remote.rollupHead = headSha;
+    remote.rollupBase = baseSha;
+    let duringChecks: { blocked: boolean; confirmed: unknown } | undefined;
+    remote.onCheckRead = () => {
+      duringChecks = { blocked: card()?.kind === "CI_BLOCKED", confirmed: confirmedHead() };
+    };
+    await expect(refresh(false, expectedHead)).rejects.toThrow("requested exact SHA");
+    expect(calls).toEqual(["pr view", "api graphql"]);
+    expect(duringChecks).toEqual({ blocked: false, confirmed: null });
+    expect(card()?.kind).not.toBe("CI_BLOCKED");
+    expect(confirmedHead()).toBeNull();
+    expect(database.sqlite.query("SELECT * FROM ci_snapshots").all()).toEqual(ciBefore);
+    expect(database.sqlite.query("SELECT * FROM review_jobs").all()).toEqual(jobsBefore);
+    expect(repositories.listOpenReviewRequests(repository.id)).toEqual(requestsBefore);
+  } finally {
+    database.close();
+  }
+});
+
+test("exact refreshCi paused while its closing PR view is in flight records one logical check failure without approval or admission", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const { calls, refresh, remote, repositories, registry } = await ciRefreshBracketFixture(database);
+    const ciBefore = database.sqlite.query("SELECT * FROM ci_snapshots").all();
+    const jobsBefore = database.sqlite.query("SELECT * FROM review_jobs").all();
+    const requestsBefore = repositories.listOpenReviewRequests(repository.id);
+    let pausedDuringClosingRead = false;
+    remote.onClosingRead = () => {
+      expect(calls).toEqual(ciRefreshBracketCalls);
+      pausedDuringClosingRead = true;
+      expect(repositories.setRepositoryManaged(repository.id, false, 0)).toMatchObject({
+        kind: "updated",
+        managed: false,
+      });
+    };
+    await expect(refresh()).rejects.toThrow("is paused");
+    expect(pausedDuringClosingRead).toBeTrue();
+    expect(calls).toEqual(ciRefreshBracketCalls);
+    const metrics = registry.render();
+    expect(metrics.split("\n").filter((line) => line.includes('operation="pr_check_observation"'))).toEqual([
+      'parang_api_requests_total{operation="pr_check_observation",outcome="failure"} 1',
+    ]);
+    expect(metrics).toContain('parang_api_requests_total{operation="refresh_ci",outcome="failure"} 1');
+    expect(metrics).not.toContain('operation="refresh_ci",outcome="success"');
+    expect(database.sqlite.query("SELECT * FROM ci_snapshots").all()).toEqual(ciBefore);
+    expect(database.sqlite.query("SELECT * FROM review_jobs").all()).toEqual(jobsBefore);
+    expect(database.sqlite.query("SELECT COUNT(*) AS count FROM review_runs").get()).toEqual({ count: 0 });
+    expect(database.sqlite.query("SELECT COUNT(*) AS count FROM review_publication_intents").get()).toEqual({
+      count: 0,
+    });
+    expect(database.sqlite.query("SELECT COUNT(*) AS count FROM action_reservations").get()).toEqual({ count: 0 });
+    expect(repositories.listOpenReviewRequests(repository.id)).toEqual(requestsBefore);
   } finally {
     database.close();
   }

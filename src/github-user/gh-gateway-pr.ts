@@ -47,7 +47,7 @@ export type CoherentPullRequestObservation = Readonly<{
 export interface CiRefreshReadOptions {
   readonly enrichWithRestDiagnostics: boolean;
   readonly reuseNegativeDiagnostics: boolean;
-  readonly shouldObserveChecks: (initial: PullRequestData) => boolean;
+  readonly initial: PullRequestData;
   readonly onHeadRead: (headSha: string) => void;
   readonly onBaseRead: (baseSha: string) => void;
   readonly onCheckOutcome: (outcome: "success" | "failure" | "rate_limited") => void;
@@ -592,20 +592,17 @@ export async function getCoherentPullRequestObservation(
   );
 }
 
-/** The only bracket that uses its own initial eligibility read as the coherent before. */
+/** Complete the control refresh using its authenticated eligibility read as the opening view. */
 export async function getPullRequestCiRefreshObservation(
   run: Run,
   pr: PullRequestRef,
   expectedHeadSha: string,
   options: CiRefreshReadOptions,
   negatives: NegativeCheckDiagnostics,
-): Promise<Readonly<{ initial: PullRequestData; coherent?: CoherentPullRequestObservation }>> {
-  const initial = Object.freeze(await getPullRequest(run, pr));
-  options.onHeadRead(initial.headRefOid);
-  options.onBaseRead(initial.baseRefOid);
-  if (!options.shouldObserveChecks(initial)) return { initial };
+): Promise<CoherentPullRequestObservation> {
+  const { initial } = options;
   assertHeadSha(expectedHeadSha);
-  const coherent = await completeCoherentPullRequestObservation(
+  return completeCoherentPullRequestObservation(
     run,
     pr,
     expectedHeadSha,
@@ -625,7 +622,6 @@ export async function getPullRequestCiRefreshObservation(
     options.onHeadRead,
     options.onCheckOutcome,
   );
-  return { initial, coherent };
 }
 
 async function completeCoherentPullRequestObservation(
@@ -648,12 +644,12 @@ async function completeCoherentPullRequestObservation(
   try {
     checks = await observeChecks(pr, expectedHeadSha);
     after = await getPullRequest(run, pr);
+    onHeadRead?.(after.headRefOid);
+    onBaseRead?.(after.baseRefOid);
   } catch (error) {
     onCheckOutcome?.(classifyGhError(error) ? "rate_limited" : "failure");
     throw error;
   }
-  onHeadRead?.(after.headRefOid);
-  onBaseRead?.(after.baseRefOid);
   const mergeabilityObservedAt = new Date(Date.now()).toISOString();
 
   if (after.headRefOid.toLowerCase() !== before.headRefOid.toLowerCase()) {

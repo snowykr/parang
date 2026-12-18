@@ -122,12 +122,12 @@ export interface GhGateway {
     onBaseRead?: (baseSha: string) => void,
     onHeadRead?: (headSha: string) => void,
   ): Promise<CoherentPullRequestObservation>;
-  /** Uses its own initial PR read as the before of the exact single-head CI refresh. */
+  /** Completes a single-head control refresh after the opening view has revoked stale display evidence. */
   getPullRequestCiRefreshObservation?(
     pr: PullRequestRef,
     expectedHeadSha: string,
     options: CiRefreshReadOptions,
-  ): Promise<Readonly<{ initial: PullRequestData; coherent?: CoherentPullRequestObservation }>>;
+  ): Promise<CoherentPullRequestObservation>;
   /**
    * With `reuseNegativeDiagnostics`, a failed check run this gateway already read
    * in full without a needs-human marker, at the same ID and completion time, is
