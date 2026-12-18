@@ -3981,3 +3981,87 @@ test.each(["bootstrap", "discovered"] as const)(
   },
   T,
 );
+
+test(
+  "#399 recordCiSuccess SQLITE_BUSY never labels a prior repository after its handled refresh failure",
+  async () => {
+    const w = await makeWorld(["widget", "gadget"]);
+    try {
+      for (const id of ["repo-0", "repo-1"] as const) {
+        const configured = policyRepository(w.repositories.getRepository(id)!);
+        w.repositories.upsertReviewRequest({
+          repositoryId: id,
+          pullRequestNumber: 7,
+          headSha: HEAD,
+          source: "poll",
+          requestAuthority: "assignment",
+          requestedAt: "2026-09-03T00:00:00.000Z",
+          requestEpoch: "2026-09-03T00:00:00.000Z",
+        });
+        w.repositories.recordCiSnapshot(id, 7, HEAD, "PENDING", undefined, false, undefined, {
+          ...configured,
+          displayCiObservedAt: new Date().toISOString(),
+        });
+      }
+      let armed = false;
+      spyOn(w.control, "refreshCi").mockImplementation(async (repository) => {
+        if (!armed) return undefined;
+        if (repository.id === "repo-0") throw new GhApiError(1, "gh: Server Error (HTTP 502)");
+        return undefined;
+      });
+      const events: Record<string, unknown>[] = [];
+      const runtime: Parameters<typeof startDaemonLifecycle>[1] = {
+        ...w.control,
+        reconciliationIntervalMs: 600_000,
+        diagnose: (diagnostic) => events.push(diagnostic as unknown as Record<string, unknown>),
+      };
+      Reflect.deleteProperty(runtime, "discoverOpenPullRequests");
+      Reflect.deleteProperty(runtime, "refreshCiBatch");
+      const stop = startDaemonLifecycle(
+        w.repositories,
+        runtime,
+        createProductionPassedReviewDispatcher(w.repositories, gjcReviewPolicyDigest()),
+      );
+      try {
+        await stop.startupReady;
+        const recordHealth = w.repositories.recordDiscoveryHealth.bind(w.repositories);
+        let busyWrites = 0;
+        spyOn(w.repositories, "recordDiscoveryHealth").mockImplementation((repositoryId, component, result) => {
+          if (repositoryId === "repo-1" && component === "ci" && result === "success") {
+            busyWrites += 1;
+            throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
+          }
+          recordHealth(repositoryId, component, result);
+        });
+        events.length = 0;
+        armed = true;
+        await stop.refresh();
+        expect(events).toContainEqual(
+          expect.objectContaining({
+            component: "reconciliation",
+            operation: "refresh",
+            repositoryId: "repo-0",
+            reason: "transient",
+            error: expect.any(Error),
+          }),
+        );
+        expect(busyWrites).toBe(1);
+        const busy = events.filter((event) => event.reason === "sqlite_busy");
+        expect(busy).toHaveLength(1);
+        expect(busy[0]).toMatchObject({
+          component: "reconciliation",
+          operation: "refresh",
+          reason: "sqlite_busy",
+          error: expect.any(Error),
+        });
+        expect(busy[0]!.repositoryId === undefined || busy[0]!.repositoryId === "repo-1").toBeTrue();
+        expect(busy[0]!.repositoryId).not.toBe("repo-0");
+      } finally {
+        await stop();
+      }
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);

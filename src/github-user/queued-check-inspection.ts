@@ -3,7 +3,12 @@ import { assertHeadSha, assertPullRequestRef } from "./types.js";
 
 interface Candidate {
   readonly databaseId: number | null;
-  readonly check: { readonly name: string; readonly state: string; readonly link: string | null };
+  readonly check: {
+    readonly name: string;
+    readonly state: string;
+    readonly link: string | null;
+    readonly bucket?: string;
+  };
 }
 interface Observation {
   readonly head: string;
@@ -31,6 +36,7 @@ function consistentContexts(contexts: Observation["contexts"]): boolean {
   const checkIds = new Set<number>();
   const links = new Set<string>();
   for (const { databaseId, check } of contexts) {
+    if (check.bucket === "fail" || check.bucket === "FAIL") return false;
     if (databaseId !== null) {
       if (!Number.isSafeInteger(databaseId) || databaseId < 1 || checkIds.has(databaseId)) return false;
       checkIds.add(databaseId);
