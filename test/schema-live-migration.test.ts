@@ -2467,6 +2467,8 @@ test("v102 adds a display-only CI approval flag that existing CI snapshots read 
       });
       const card = () => repositories.dashboardStatus().cards.find((candidate) => candidate.pullRequestNumber === 7);
       expect(card()).toMatchObject({ kind: "REQUESTED_AWAITING_CI", tag: "REVIEW REQUESTED", ciStatus: "PENDING" });
+      const headRead = repositories.captureDashboardHeadRead(repositoryId, 7);
+      expect(repositories.commitDashboardHeadRead(repositoryId, 7, headRead, headSha)).toBeTrue();
       const pendingSnapshot = repositories.recordCiSnapshot(
         repositoryId,
         7,
@@ -2478,6 +2480,7 @@ test("v102 adds a display-only CI approval flag that existing CI snapshots read 
         {
           reviewConfigId,
           policyDigest,
+          displayCiObservedAt: new Date().toISOString(),
         },
         true,
       );
@@ -2494,7 +2497,47 @@ test("v102 adds a display-only CI approval flag that existing CI snapshots read 
         ci_policy_result: null,
         ci_activity: null,
       });
-      expect(card()).toMatchObject({ kind: "REQUESTED_AWAITING_CI", tag: "CI APPROVAL WAITING" });
+      // #403: unversioned legacy evidence has no approval-waiting display permission,
+      // even when its fresh snapshot carries the display-only flag.
+      expect(card()).toMatchObject({ kind: "REQUESTED_AWAITING_CI", tag: "REVIEW REQUESTED", ciStatus: "PENDING" });
+      const freshSnapshot = repositories.recordCiSnapshot(
+        repositoryId,
+        7,
+        headSha,
+        "PENDING",
+        undefined,
+        false,
+        undefined,
+        {
+          reviewConfigId,
+          policyDigest,
+          displayCiObservedAt: new Date().toISOString(),
+          ciEvaluatorVersion: 1,
+          rollupState: "PENDING",
+          ciPolicyResult: "NO_EVIDENCE",
+        },
+        true,
+      );
+      expect(
+        migrated.sqlite
+          .query(
+            "SELECT ci_approval_waiting, ci_evaluator_version, rollup_state, ci_policy_result, ci_activity FROM ci_snapshots WHERE id = ?",
+          )
+          .get(freshSnapshot),
+      ).toEqual({
+        ci_approval_waiting: 1,
+        ci_evaluator_version: 1,
+        rollup_state: "PENDING",
+        ci_policy_result: "NO_EVIDENCE",
+        ci_activity: null,
+      });
+      // A fresh evaluator-v1 observation has approval-waiting display authority.
+      expect(card()).toMatchObject({
+        kind: "REQUESTED_AWAITING_CI",
+        tag: "CI APPROVAL WAITING",
+        ciEvaluatorVersion: 1,
+        ciStatus: "PENDING",
+      });
       expect(() =>
         migrated.sqlite.query("UPDATE ci_snapshots SET ci_approval_waiting = 2 WHERE id = 'v101-pending'").run(),
       ).toThrow();
