@@ -24,6 +24,7 @@ import {
   type CompletedReviewObservation,
   makeDescriptionSnapshotKey,
   type PendingCiObservation,
+  RepositoryPausedError,
   WAITING_MERGEABILITY_POLL_CYCLE_SIZE,
   WAITING_MERGEABILITY_POLL_INTERVAL_MS,
   type WaitingMergeabilityAuthority,
@@ -1095,7 +1096,11 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
           resetCoherentDiagnostics("discovery", repository.id);
           runtime.metrics?.api("discover_open", "success");
         } catch (error) {
-          if (!managementCurrent() && coherentDiagnosticFields(error) !== undefined) continue;
+          if (
+            !managementCurrent() &&
+            (error instanceof RepositoryPausedError || coherentDiagnosticFields(error) !== undefined)
+          )
+            continue;
           failedRepositoryId = stored.id;
           repositoryFailed(stored.id, reading, error, "discovery");
           if (reading === "ci") discoveryCiFailures.add(stored.id);
