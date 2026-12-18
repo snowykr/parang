@@ -1,3 +1,4 @@
+import { isNonDispatchedToolEvent } from "@gajae-code/agent-core";
 import type { FallbackTriggerClass } from "@gajae-code/ai/utils/fallback-transport";
 import type { AgentSession, AgentSessionEvent } from "@gajae-code/coding-agent/session/agent-session";
 
@@ -243,6 +244,12 @@ export type ReviewCriticGateState =
   | { kind: "await"; settled: boolean };
 const AXES = REVIEW_CRITIC_AXES;
 type Axis = ReviewCriticAxis;
+type PreCohortSubagentAction = "allowed" | "control" | "malformed";
+function preCohortSubagentAction(action: unknown): PreCohortSubagentAction {
+  if (action === "list" || action === "inspect" || action === "await") return "allowed";
+  if (action === "steer" || action === "resume" || action === "pause" || action === "cancel") return "control";
+  return "malformed";
+}
 /** Replacement critics allowed per axis after its initial critic. */
 export const REVIEW_CRITIC_REPLACEMENT_LIMIT = 2;
 interface AxisCritic {
@@ -337,6 +344,11 @@ export class ReviewCriticEvidence {
     };
   }
 
+  /** Whether the five-axis initial cohort has not yet qualified; controls are forbidden until it does. */
+  initialCohortPending(): boolean {
+    return !this.initialComplete;
+  }
+
   /**
    * Axes that have no completed critic and none running: every axis before the
    * initial cohort is scheduled, then the axes whose critic failed and has not
@@ -429,8 +441,11 @@ export class ReviewCriticEvidence {
           this.validatedCalls += 1;
         }
       } else if (event.toolName === "subagent" && !this.initialComplete) {
-        const action = record(event.args)?.action;
-        if (action !== "list" && action !== "inspect" && action !== "await") this.reject("subagent_action");
+        const kind = preCohortSubagentAction(record(event.args)?.action);
+        // Only an exact, SDK-marked synthetic event proves no control reached the
+        // subagent tool. Missing identity, a clone, or a malformed action fails closed.
+        if (kind === "malformed" || (kind === "control" && !isNonDispatchedToolEvent(event)))
+          this.reject("subagent_action");
       }
     }
     if (event.type === "tool_execution_end" && this.pending !== null && event.toolCallId === this.pending.id) {

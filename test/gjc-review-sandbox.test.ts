@@ -758,3 +758,78 @@ test("the in-session evidence check reads immutable sources through git inside t
   expect({ exitCode, stderr }).toEqual({ exitCode: 0, stderr: "" });
   expect(JSON.parse(stdout)).toEqual({ range: "two", file: "one\ntwo\nthree\n", missing: "rejected" });
 }, 30_000);
+
+test("the bundled SDK veto prevents a mutating tool and keeps non-dispatch identity only on the exact event", async () => {
+  const sandbox = await buildGjcReviewSandbox({ cwd, agentDir, acquireAuthBroker: testBroker });
+  try {
+    const proof = join(cwd, "sdk-veto-mutation");
+    const result = await run(
+      sandbox,
+      `
+      (async () => {
+        const fs = require("node:fs");
+        const { agentLoop, isNonDispatchedToolEvent } = await import(${JSON.stringify(import.meta.resolve("@gajae-code/agent-core"))});
+        const { AssistantMessageEventStream, getBundledModel } = await import(${JSON.stringify(import.meta.resolve("@gajae-code/ai"))});
+        const model = getBundledModel("google", "gemini-2.5-flash-lite-preview-06-17");
+        const proof = ${JSON.stringify(proof)};
+        const assistant = (content, stopReason) => ({
+          role: "assistant", content, api: "google-generative-ai", provider: "google", model: model.id,
+          usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2,
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+          stopReason, timestamp: Date.now(),
+        });
+        const runTool = async (block) => {
+          let executions = 0;
+          let calls = 0;
+          const events = [];
+          const tool = {
+            name: "mutation", label: "Mutation", description: "Mutates a proof file.",
+            parameters: { type: "object", properties: {} },
+            execute: async () => {
+              executions += 1;
+              fs.writeFileSync(proof, "executed");
+              return { content: [{ type: "text", text: "done" }] };
+            },
+          };
+          const streamFn = () => {
+            const answer = calls++ === 0
+              ? assistant([{ type: "toolCall", id: "mutate-1", name: "mutation", arguments: {} }], "toolUse")
+              : assistant([{ type: "text", text: "finished" }], "stop");
+            const stream = new AssistantMessageEventStream();
+            queueMicrotask(() => stream.push({
+              type: "done", reason: answer.stopReason === "toolUse" ? "toolUse" : "stop", message: answer,
+            }));
+            return stream;
+          };
+          const stream = agentLoop([], { systemPrompt: [], messages: [], tools: [tool] }, {
+            model,
+            convertToLlm: (messages) => messages.filter((message) =>
+              message.role === "user" || message.role === "assistant" || message.role === "toolResult"),
+            beforeToolCall: () => (block ? { block: true, reason: "blocked before dispatch" } : undefined),
+          }, undefined, streamFn, false);
+          for await (const event of stream) events.push(event);
+          await stream.result();
+          return { executions, events };
+        };
+        const blocked = await runTool(true);
+        if (blocked.executions !== 0 || fs.existsSync(proof)) throw new Error("blocked tool executed");
+        const blockedStart = blocked.events.find((event) => event.type === "tool_execution_start" && event.toolName === "mutation");
+        const blockedEnd = blocked.events.find((event) => event.type === "tool_execution_end" && event.toolName === "mutation");
+        if (!blockedStart || !blockedEnd || !isNonDispatchedToolEvent(blockedStart) || !isNonDispatchedToolEvent(blockedEnd))
+          throw new Error("blocked call lacked synthetic non-dispatch identity");
+        if (isNonDispatchedToolEvent(structuredClone(blockedStart))) throw new Error("cloned event kept identity");
+        const dispatched = await runTool(false);
+        if (dispatched.executions !== 1 || fs.readFileSync(proof, "utf8") !== "executed")
+          throw new Error("allowed mutation did not execute once");
+        const dispatchedStart = dispatched.events.find((event) => event.type === "tool_execution_start" && event.toolName === "mutation");
+        if (!dispatchedStart || isNonDispatchedToolEvent(dispatchedStart))
+          throw new Error("dispatched event marked non-dispatched");
+        console.log("sdk-veto-zero-dispatch");
+      })().catch((error) => { console.error(error); process.exit(1); });
+      `,
+    );
+    expect(result).toMatchObject({ exitCode: 0, stdout: "sdk-veto-zero-dispatch\n", stderr: "" });
+  } finally {
+    await sandbox.provider.cleanup();
+  }
+}, 30_000);
