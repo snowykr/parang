@@ -257,28 +257,29 @@ test("checkout BLOCKED is a public review filter without becoming cancellation",
   expect(calls).toEqual([{ operation: "review.list", input: { state: "BLOCKED" } }]);
 });
 
-test("review show and list expose read-only pre-POST publication classification in both output modes", async () => {
-  const jobs: readonly {
+test("review show, list and status expose read-only pre-POST publication classification in both output modes", async () => {
+  type Job = {
     readonly id: string;
     readonly state: string;
     readonly publicationState?: string;
     readonly publication: {
       readonly id: string;
       readonly state: string;
-      readonly target: string;
+      readonly target: string | null;
       readonly verdict: string;
       readonly prePostDisposition?: "LIVE" | "SUPERSEDED_PRE_POST" | "UNKNOWN";
     };
-  }[] = [
+  };
+  const jobs: readonly Job[] = [
     {
       id: "job-live",
-      state: "QUEUED",
+      state: "RUNNING",
       publicationState: "PENDING",
       publication: {
         id: "action-live",
         state: "PENDING",
-        target: "formal_review",
-        verdict: "APPROVE",
+        target: null,
+        verdict: "APPROVED",
         prePostDisposition: "LIVE",
       },
     },
@@ -288,8 +289,8 @@ test("review show and list expose read-only pre-POST publication classification 
       publication: {
         id: "action-old",
         state: "PENDING",
-        target: "formal_review",
-        verdict: "APPROVE",
+        target: null,
+        verdict: "APPROVED",
         prePostDisposition: "SUPERSEDED_PRE_POST",
       },
     },
@@ -300,9 +301,20 @@ test("review show and list expose read-only pre-POST publication classification 
       publication: {
         id: "action-unknown",
         state: "PENDING",
-        target: "formal_review",
-        verdict: "APPROVE",
+        target: null,
+        verdict: "APPROVED",
         prePostDisposition: "UNKNOWN",
+      },
+    },
+    {
+      id: "job-unclassified",
+      state: "CANCELLED",
+      publicationState: "PENDING",
+      publication: {
+        id: "action-unclassified",
+        state: "PENDING",
+        target: null,
+        verdict: "APPROVED",
       },
     },
     {
@@ -313,13 +325,32 @@ test("review show and list expose read-only pre-POST publication classification 
         id: "action-confirmed",
         state: "CONFIRMED",
         target: "formal_review",
-        verdict: "APPROVE",
+        verdict: "APPROVED",
       },
     },
   ];
-  const { control } = fakeControl((operation, input) => {
+  const status = {
+    repositoryId: "repo",
+    repository: "acme/widget",
+    pullRequestNumber: 7,
+    pullRequestUrl: "https://github.com/acme/widget/pull/7",
+    registration: "registered",
+    freshness: "local_observation_not_live",
+    remoteAccess: "not_checked",
+    disposition: "active",
+    observedHead: {
+      sha: "b".repeat(40),
+      observedAt: "2026-10-12T14:00:00.000Z",
+      source: "request_observation",
+    },
+    currentJob: jobs[0]!,
+    latestJob: jobs[3]!,
+    history: { limit: 20, offset: 0, jobs, hasMore: false },
+  };
+  const { control, calls } = fakeControl((operation, input) => {
     if (operation === "review.show") return jobs.find((job) => job.id === input.jobId);
     if (operation === "review.list") return jobs;
+    if (operation === "review.status") return status;
     return null;
   });
   const run = async (argv: readonly string[]) => {
@@ -337,19 +368,43 @@ test("review show and list expose read-only pre-POST publication classification 
     "SUPERSEDED_PRE_POST",
     "UNKNOWN",
     null,
+    null,
   ]);
   expect(listed.data[1]).not.toHaveProperty("publicationState");
   expect(listed.data[1]!.publication.state).toBe("PENDING");
   expect(listed.data[0]!.publicationState).toBe("PENDING");
   expect(listed.data[2]!.publicationState).toBe("PENDING");
-  expect(listed.data[3]!.publicationState).toBe("COMPLETED");
+  // An unclassifiable PENDING pair stays PENDING with no disposition label.
+  expect(listed.data[3]!.publicationState).toBe("PENDING");
+  expect(listed.data[3]!.publication.state).toBe("PENDING");
   expect(listed.data[3]!.publication).not.toHaveProperty("prePostDisposition");
+  expect(listed.data[4]!.publicationState).toBe("COMPLETED");
+  expect(listed.data[4]!.publication).not.toHaveProperty("prePostDisposition");
 
   for (const job of jobs) {
     expect(await run(["review", "show", job.id])).toBe(`${JSON.stringify(job, null, 2)}\n`);
     const shown = JSON.parse(await run(["review", "show", job.id, "--json"])) as { ok: true; data: typeof job };
     expect(shown).toEqual({ ok: true, data: job });
   }
+
+  const statusUrl = "https://github.com/acme/widget/pull/7";
+  expect(await run(["review", "status", statusUrl])).toBe(`${JSON.stringify(status, null, 2)}\n`);
+  const statusJson = JSON.parse(await run(["review", "status", statusUrl, "--json"])) as {
+    ok: true;
+    data: typeof status;
+  };
+  expect(statusJson).toEqual({ ok: true, data: status });
+  expect(statusJson.data.currentJob.publication.prePostDisposition).toBe("LIVE");
+  expect(statusJson.data.latestJob.publicationState).toBe("PENDING");
+  expect(statusJson.data.latestJob.publication).not.toHaveProperty("prePostDisposition");
+  expect(statusJson.data.history.jobs.map((job) => job.publication.prePostDisposition ?? null)).toEqual([
+    "LIVE",
+    "SUPERSEDED_PRE_POST",
+    "UNKNOWN",
+    null,
+    null,
+  ]);
+  expect(calls.at(-1)).toEqual({ operation: "review.status", input: { url: statusUrl } });
 
   for (const argv of [
     ["review", "list", "--help"],
@@ -360,6 +415,9 @@ test("review show and list expose read-only pre-POST publication classification 
     expect(help).toContain("prePostDisposition");
     expect(help).toContain("SUPERSEDED_PRE_POST");
     expect(help).toContain("publicationState");
+    expect(help).toContain("omits prePostDisposition");
+    expect(help).toContain("not evidence of actionable work");
+    expect(help).toContain("cleared");
   }
 });
 

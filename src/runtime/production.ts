@@ -1956,7 +1956,10 @@ async function createProductionRoleRuntime(
             writeWhileManagementCurrent(repository.id, managementCurrent, () =>
               settleChangedDuringRead(entry.displayAuthority, lifetimeMs, error),
             );
-            read.reportCoherentDiagnostic?.(repository.id, error);
+            // A pending head already superseded by a newer listing is an isolated stale
+            // candidate, not a failed read; only a drift observed across a coherent read
+            // carries a diagnosis.
+            if (error.kind !== "expected_head_mismatch") read.reportCoherentDiagnostic?.(repository.id, error);
             output.set(key, undefined);
             continue;
           }
