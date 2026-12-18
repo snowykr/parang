@@ -52,6 +52,7 @@ import {
 import { parangRevision, parangVersion } from "../../version.js";
 import {
   type CiObservation,
+  ciProofMetadata,
   isPrOnlyCiObservation,
   persistCiObservationSnapshot,
   persistWaitingMergeability,
@@ -423,6 +424,7 @@ export function createProductionPassedReviewDispatcher(
         ...(observation.ciSnapshotCursor === undefined ? {} : { ciSnapshotCursor: observation.ciSnapshotCursor }),
         ...(observation.requestAuthority === undefined ? {} : { requestAuthority: observation.requestAuthority }),
         running: false,
+        ...ciProofMetadata(observation),
         ...(observation.sourceUrl === undefined ? {} : { sourceUrl: observation.sourceUrl }),
         identity: {
           baseSha: observation.baseSha,

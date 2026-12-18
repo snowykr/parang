@@ -11,6 +11,7 @@ import {
   type ReviewJob,
 } from "../storage/repositories.js";
 import {
+  type CiProofFields,
   type CompletedReviewObservation,
   optionalCiFingerprint,
   type WaitingMergeabilityAuthority,
@@ -23,7 +24,7 @@ export interface CiCheckFailure {
   readonly bucket: string;
   readonly link?: string;
 }
-export interface CiObservation {
+export interface CiObservation extends Partial<CiProofFields> {
   /** Conservative time before the authenticated CI read; display freshness only. */
   readonly displayCiObservedAt?: string;
   /** Display only: covers the unchanged-failure backoff and a delayed refresh. */
@@ -118,6 +119,16 @@ export function persistWaitingMergeability(
   }
 }
 
+/** Top-level proof metadata present on an observation; absence stays absence for legacy reads. */
+export function ciProofMetadata(observation: Partial<CiProofFields>): Partial<CiProofFields> {
+  return {
+    ...(observation.ciEvaluatorVersion === undefined ? {} : { ciEvaluatorVersion: observation.ciEvaluatorVersion }),
+    ...(observation.rollupState === undefined ? {} : { rollupState: observation.rollupState }),
+    ...(observation.ciPolicyResult === undefined ? {} : { ciPolicyResult: observation.ciPolicyResult }),
+    ...(observation.ciActivity === undefined ? {} : { ciActivity: observation.ciActivity }),
+  };
+}
+
 /** Display-only names stored with the snapshot, in the same cursor-checked write. */
 export function failedCheckNames(observation: Pick<CiObservation, "failedChecks">): {
   readonly failedCheckNames?: readonly string[];
@@ -143,6 +154,7 @@ export function persistCiObservationSnapshot(
     ciApprovalWaiting: observation.ciApprovalWaiting === true,
     ...failedCheckNames(observation),
     ...(observation.ciFingerprint === undefined ? {} : { authorizationFingerprint: observation.ciFingerprint }),
+    ...ciProofMetadata(observation),
     observationPolicy: observation,
     ...(observation.ciSnapshotCursor === undefined ? {} : { ciSnapshotCursor: observation.ciSnapshotCursor }),
   });
@@ -367,6 +379,7 @@ export function processCiObservation(
     ciApprovalWaiting: observation.ciApprovalWaiting === true,
     ...failedCheckNames(observation),
     ...(observation.ciFingerprint === undefined ? {} : { authorizationFingerprint: observation.ciFingerprint }),
+    ...ciProofMetadata(observation),
     observationPolicy: observation,
     ...(observation.ciSnapshotCursor === undefined ? {} : { ciSnapshotCursor: observation.ciSnapshotCursor }),
     ...(descriptionSnapshot === undefined ? {} : { descriptionSnapshot }),

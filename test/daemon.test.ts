@@ -45,6 +45,7 @@ import {
 } from "../src/storage/repository-types.js";
 import { migrations, SCHEMA_VERSION } from "../src/storage/schema.js";
 import { type CiObservation, processCiObservation } from "../src/workers/ci-gate.js";
+import { ciProof, ciRollupChecks } from "./fixtures/ci-rollup.js";
 import { markLocalReady, setLocalLaneLimit } from "./fixtures/compute-environment.js";
 import { deferClaimedReview, recordCurrentCiSnapshot, seedRepositories } from "./fixtures/repositories.js";
 
@@ -94,11 +95,15 @@ const reviewDescriptionIdentity = {
   observedDescriptionDigest: reviewDescription.observedDescriptionDigest,
   projectionDigest: reviewDescription.projection.projectionDigest,
 } as const;
-const reviewJobIdentity = (baseSha: string, reviewConfigId: string) => ({
+const baseReviewJobIdentity = (baseSha: string, reviewConfigId: string) => ({
   baseSha,
   reviewConfigId,
   policyDigest: repository.policyDigest,
   ...reviewDescriptionIdentity,
+});
+const reviewJobIdentity = (baseSha: string, reviewConfigId: string) => ({
+  ...baseReviewJobIdentity(baseSha, reviewConfigId),
+  ...ciProof("SUCCESS", "SATISFIED"),
 });
 const reviewObservationIdentity = (
   repositoryId: string,
@@ -153,6 +158,10 @@ test.each([
         status,
         running,
         ...identity,
+        ...ciProof(
+          status === "PASSED" ? "SUCCESS" : status === "FAILED" ? "FAILURE" : "PENDING",
+          status === "FAILED" ? "UNSATISFIED" : "SATISFIED",
+        ),
         ...(policy === "missing" ? {} : { policyDigest: policy === "stale" ? "e".repeat(64) : policyDigest }),
       }),
       automaticReviewEligibility: async () => ({
@@ -1580,6 +1589,7 @@ test("a start projects current CI and repairs a missing digest without relabelin
       policyDigest: digest,
       observedDescriptionDigest: description.observedDescriptionDigest,
       projectionDigest: description.projection.projectionDigest,
+      ...ciProof("SUCCESS", "SATISFIED"),
     });
     if (!job) throw new Error("expected seeded-policy review job");
     const currentHead = repositories.captureDashboardHeadRead(configured.id, 7);
@@ -1715,6 +1725,7 @@ test("a start repairs repositories without changing history or operational setti
       policyDigest: oldDigest,
       observedDescriptionDigest: description.observedDescriptionDigest,
       projectionDigest: description.projection.projectionDigest,
+      ...ciProof("SUCCESS", "SATISFIED"),
     });
     if (!historicalJob) throw new Error("expected historical DB-only review job");
     const historicalSnapshotBefore = database.sqlite
@@ -1878,7 +1889,7 @@ for (const scheduling of ["disabled", "removed"] as const) {
             canonicalizeJson(description.projection as unknown as JsonValue),
             timestamp,
           );
-        const checks = [{ name: "Build", state: "success", bucket: "pass", running: false }];
+        const checks = ciRollupChecks("SUCCESS", [{ name: "Build", state: "success", bucket: "pass", running: false }]);
         const ciFingerprint = ciAuthorizationFingerprint(settings, headSha, baseSha, checks);
         const identity = {
           baseSha,
@@ -1890,6 +1901,7 @@ for (const scheduling of ["disabled", "removed"] as const) {
           ciFingerprint,
           observedDescriptionDigest: description.observedDescriptionDigest,
           projectionDigest: description.projection.projectionDigest,
+          ...ciProof("SUCCESS", "SATISFIED"),
         };
         // Seed the exact historical admission shape, not today's admission
         // guards: the actual v96 schema intentionally has no v98 block latch.
@@ -2043,7 +2055,7 @@ for (const scheduling of ["disabled", "removed"] as const) {
 
         database = new ParangDatabase(path);
         const repositories = new Repositories(database);
-        expect(SCHEMA_VERSION).toBe(122);
+        expect(SCHEMA_VERSION).toBe(123);
         expect(repositories.computeEnvironments.admissionHold().reasons).toContain("local_confirmation");
         const local = repositories.computeEnvironments.get("local")!;
         repositories.computeEnvironments.confirmLocal(local.revision, { laneLimit: 3 });
@@ -2063,6 +2075,36 @@ for (const scheduling of ["disabled", "removed"] as const) {
         expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(admitted.id)).toEqual(
           admittedBefore,
         );
+        // v102, v103, v115 and v122 only add display/proof columns, unset for existing rows.
+        const ciMigrated = (ciBefore as Record<string, unknown>[]).map((row) => ({
+          ...row,
+          ci_approval_waiting: 0,
+          failed_checks_json: null,
+          display_ci_observed_at: null,
+          display_ci_lifetime_ms: null,
+          ci_evaluator_version: null,
+          rollup_state: null,
+          ci_policy_result: null,
+          ci_activity: null,
+        }));
+        expect(database.sqlite.query("SELECT * FROM ci_snapshots ORDER BY rowid").all()).toEqual(ciMigrated);
+        // Strict v1 proof cannot be inferred onto a legacy row. Add one deliberate
+        // fresh exact-head observation (under the pre-rotation identity) so startup
+        // can preserve the admitted job while the historical row keeps no proof.
+        const freshSnapshotId = repositories.recordCiSnapshot(
+          settings.id,
+          7,
+          headSha,
+          "PASSED",
+          undefined,
+          false,
+          ciFingerprint,
+          {
+            reviewConfigId: oldReviewConfigId,
+            policyDigest,
+            ...ciProof("SUCCESS", "SATISFIED"),
+          },
+        );
         reconcileRepositoryPolicies(config, repositories);
         const current = repositories.getRepository(settings.id)!;
         expect(current).toMatchObject({
@@ -2081,15 +2123,21 @@ for (const scheduling of ["disabled", "removed"] as const) {
         expect(gjcReviewPolicyBinding()).toEqual(policyBinding);
         expect(gjcReviewPolicyDigest()).toBe(policyDigest);
         expect(ciAuthorizationFingerprint(current, headSha, baseSha, checks)).toBe(ciFingerprint);
-        // v102, v103 and v115 only add display-only columns, unset for existing rows.
-        const ciMigrated = (ciBefore as Record<string, unknown>[]).map((row) => ({
-          ...row,
-          ci_approval_waiting: 0,
-          failed_checks_json: null,
-          display_ci_observed_at: null,
-          display_ci_lifetime_ms: null,
-        }));
-        expect(database.sqlite.query("SELECT * FROM ci_snapshots ORDER BY rowid").all()).toEqual(ciMigrated);
+        // Historical rows keep NULL proof and are never relabeled.
+        expect(database.sqlite.query("SELECT * FROM ci_snapshots WHERE id = ?").get(snapshotId)).toEqual(ciMigrated[0]);
+        const oldConfigCi = database.sqlite
+          .query("SELECT * FROM ci_snapshots WHERE review_config_id = ? ORDER BY rowid")
+          .all(oldReviewConfigId) as Record<string, unknown>[];
+        expect(oldConfigCi).toHaveLength(2);
+        expect(oldConfigCi[0]).toEqual(ciMigrated[0]);
+        expect(oldConfigCi.find((row) => row.id === freshSnapshotId)).toMatchObject({
+          ci_evaluator_version: 1,
+          rollup_state: "SUCCESS",
+          ci_policy_result: "SATISFIED",
+        });
+        expect(
+          database.sqlite.query("SELECT * FROM ci_snapshots WHERE review_config_id = ?").all(newReviewConfigId),
+        ).toEqual([]);
         expect(database.sqlite.query("SELECT * FROM review_description_snapshots").all()).toEqual(descriptionsBefore);
         expect(database.sqlite.query("SELECT * FROM review_requests ORDER BY pull_request_number").all()).toEqual(
           authorityBefore,
@@ -2186,7 +2234,8 @@ for (const scheduling of ["disabled", "removed"] as const) {
           database.sqlite
             .query("SELECT * FROM ci_snapshots WHERE review_config_id = ? ORDER BY rowid")
             .all(oldReviewConfigId),
-        ).toEqual(ciMigrated);
+        ).toEqual(oldConfigCi);
+        expect(database.sqlite.query("SELECT * FROM ci_snapshots WHERE id = ?").get(snapshotId)).toEqual(ciMigrated[0]);
         expect(database.sqlite.query("SELECT * FROM review_description_snapshots").all()).toEqual(descriptionsBefore);
 
         // Neither the schema upgrade nor continuation grants fresh automatic admission.
@@ -2293,6 +2342,7 @@ test("a start applies review identity transitions by queueing work again under t
       policyDigest: digest,
       observedDescriptionDigest: description.observedDescriptionDigest,
       projectionDigest: description.projection.projectionDigest,
+      ...ciProof("SUCCESS", "SATISFIED"),
     });
     if (!previousJob) throw new Error("expected review job under the previous policy identity");
 
@@ -2358,6 +2408,7 @@ test("a start that rotates the identity queues the review again, claimable only 
       requestEpoch,
       ciFingerprint: "1".repeat(64),
       ...reviewDescriptionIdentity,
+      ...ciProof("SUCCESS", "SATISFIED"),
     });
     if (!previousJob) throw new Error("expected sealed review work under the previous DB-only policy");
     expect(
@@ -2404,6 +2455,7 @@ test("a start that rotates the identity queues the review again, claimable only 
       status: "PASSED",
       reviewRequestAt: requestEpoch,
       ciFingerprint: "2".repeat(64),
+      ...ciProof("SUCCESS", "SATISFIED"),
     });
 
     const replacement = database.sqlite
@@ -4007,6 +4059,7 @@ test("stale negative CI evidence cannot insert a description or alter a current-
       requestEpoch,
       observedDescriptionDigest: currentDescription.observedDescriptionDigest,
       projectionDigest: currentDescription.projection.projectionDigest,
+      ...ciProof("SUCCESS", "SATISFIED"),
     });
     if (!currentJob) throw new Error("expected a current-policy job");
     expect(repositories.claimNextReviewJob()).toMatchObject({ id: currentJob.id, state: "RUNNING" });
@@ -4093,6 +4146,7 @@ test("CI policy digests remain opaque while base and review-config identities st
       policyDigest: opaquePolicyDigest,
       reviewRequestAt: requestEpoch,
       ciFingerprint: "e".repeat(64),
+      ...ciProof("SUCCESS", "SATISFIED"),
       snapshotKey: makeDescriptionSnapshotKey({
         repositoryId: configured.id,
         pullRequestNumber: 7,
@@ -4168,6 +4222,7 @@ test("periodic CI policy rotation at the storage boundary does not abort a fresh
           requestEpoch,
           observedDescriptionDigest: currentDescription.observedDescriptionDigest,
           projectionDigest: currentDescription.projection.projectionDigest,
+          ...ciProof("SUCCESS", "SATISFIED"),
         });
         if (!currentJob) throw new Error("expected a current-policy job");
         currentJobId = currentJob.id;
@@ -4320,13 +4375,13 @@ test("a passing or failed CI change on a claimed head neither rewrites nor abort
       requestedAt: requestEpoch,
     });
     const description = createDescriptionObservationV1({ title: "Current", body: "Current policy" });
-    const checksA = [{ name: "build", state: "SUCCESS", bucket: "pass" }];
-    const checksB = [...checksA, { name: "lint", state: "SUCCESS", bucket: "pass" }];
-    const checksFailed = [{ name: "build", state: "FAILURE", bucket: "fail" }, checksB[1]!];
+    const checksA = ciRollupChecks("SUCCESS", [{ name: "build", state: "SUCCESS", bucket: "pass" }]);
+    const checksB = ciRollupChecks("SUCCESS", [...checksA, { name: "lint", state: "SUCCESS", bucket: "pass" }]);
+    const checksFailed = ciRollupChecks("FAILURE", [{ name: "build", state: "FAILURE", bucket: "fail" }, checksB[1]!]);
     const fingerprintA = ciAuthorizationFingerprint(configured, headSha, baseSha, checksA);
     const fingerprintB = ciAuthorizationFingerprint(configured, headSha, baseSha, checksB);
     expect(fingerprintB).not.toBe(fingerprintA);
-    const observation = {
+    const observation: CiObservation = {
       repositoryId: configured.id,
       pullRequestNumber: 7,
       headSha,
@@ -4336,6 +4391,9 @@ test("a passing or failed CI change on a claimed head neither rewrites nor abort
       policyDigest: configured.policyDigest,
       reviewRequestAt: requestEpoch,
       ciFingerprint: fingerprintA,
+      ciEvaluatorVersion: 1 as const,
+      rollupState: "SUCCESS",
+      ciPolicyResult: "SATISFIED",
       ciEvidence: checksA,
       snapshotKey: makeDescriptionSnapshotKey({
         repositoryId: configured.id,
@@ -4390,6 +4448,9 @@ test("a passing or failed CI change on a claimed head neither rewrites nor abort
         status: "FAILED" as const,
         running: false,
         ciFingerprint: ciAuthorizationFingerprint(configured, headSha, baseSha, checksFailed),
+        ciEvaluatorVersion: 1 as const,
+        rollupState: "FAILURE",
+        ciPolicyResult: "UNSATISFIED",
         ciEvidence: checksFailed,
       }),
       executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
@@ -4466,6 +4527,7 @@ test("PR webhook CI policy rotation at the storage boundary does not abort a fre
           requestEpoch,
           observedDescriptionDigest: currentDescription.observedDescriptionDigest,
           projectionDigest: currentDescription.projection.projectionDigest,
+          ...ciProof("SUCCESS", "SATISFIED"),
         });
         if (!currentJob) throw new Error("expected a current-policy job");
         currentJobId = currentJob.id;
@@ -4572,6 +4634,7 @@ test("stale PASSED callback retains captured provenance without admitting stale 
       requestEpoch,
       observedDescriptionDigest: currentDescription.observedDescriptionDigest,
       projectionDigest: currentDescription.projection.projectionDigest,
+      ...ciProof("SUCCESS", "SATISFIED"),
     });
     if (!currentJob) throw new Error("expected a current-policy job");
     expect(repositories.claimNextReviewJob()).toMatchObject({ id: currentJob.id, state: "RUNNING" });
@@ -4705,6 +4768,7 @@ test("edited webhook with an obsolete same-config digest records evidence withou
         requestEpoch,
         observedDescriptionDigest: currentDescription.observedDescriptionDigest,
         projectionDigest: currentDescription.projection.projectionDigest,
+        ...ciProof("SUCCESS", "SATISFIED"),
       });
       if (!currentJob) throw new Error("expected a current-policy job");
       currentJobId = currentJob.id;
@@ -4811,6 +4875,7 @@ test("edited webhook preserves missing source policy fields and cannot cancel cu
       requestEpoch,
       observedDescriptionDigest: currentDescription.observedDescriptionDigest,
       projectionDigest: currentDescription.projection.projectionDigest,
+      ...ciProof("SUCCESS", "SATISFIED"),
     });
     if (!currentJob) throw new Error("expected a current-policy job");
     expect(repositories.claimNextReviewJob()).toMatchObject({ id: currentJob.id, state: "RUNNING" });
@@ -5026,6 +5091,7 @@ for (const scenario of ["unchanged", "changed authority", "display store failure
         ciFingerprint: fingerprint,
         observedDescriptionDigest: before.observedDescriptionDigest,
         projectionDigest: before.projection.projectionDigest,
+        ...ciProof("SUCCESS", "SATISFIED"),
       };
       const queued = repositories.recordCiAndEnqueue(
         configured.id,
@@ -5185,6 +5251,7 @@ test("edited lifecycle ignores generic ingress and is idempotent for unchanged d
       policyDigest: configured.policyDigest,
       observedDescriptionDigest: observation.observedDescriptionDigest,
       projectionDigest: observation.projection.projectionDigest,
+      ...ciProof("SUCCESS", "SATISFIED"),
     });
     if (!initial) throw new Error("expected initial automatic job");
     const webhook = {
@@ -5228,6 +5295,7 @@ test("edited lifecycle ignores generic ingress and is idempotent for unchanged d
             observedDescriptionDigest: observation.observedDescriptionDigest,
             projectionDigest: observation.projection.projectionDigest,
             intentProjection: observation.projection,
+            ...ciProof("SUCCESS", "SATISFIED"),
           };
         },
         executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
@@ -5280,6 +5348,7 @@ test("edited lifecycle supersedes changed automatic identity once and leaves man
       policyDigest: configured.policyDigest,
       observedDescriptionDigest: firstObservation.observedDescriptionDigest,
       projectionDigest: firstObservation.projection.projectionDigest,
+      ...ciProof("SUCCESS", "SATISFIED"),
     });
     if (!initial) throw new Error("expected initial automatic job");
     const webhook = (deliveryId: string) => ({
@@ -5306,10 +5375,12 @@ test("edited lifecycle supersedes changed automatic identity once and leaves man
         baseSha,
         reviewConfigId: configured.reviewConfigId,
         policyDigest: configured.policyDigest,
+        displayCiObservedAt: new Date().toISOString(),
         status: "PASSED" as const,
         observedDescriptionDigest: secondObservation.observedDescriptionDigest,
         projectionDigest: secondObservation.projection.projectionDigest,
         intentProjection: secondObservation.projection,
+        ...ciProof("SUCCESS", "SATISFIED"),
       }),
       executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
     };
@@ -5353,6 +5424,8 @@ test("edited lifecycle supersedes changed automatic identity once and leaves man
         .query<{ policy_digest: string }, [string]>("SELECT policy_digest FROM review_jobs WHERE id = ?")
         .get(initial.id),
     ).toEqual({ policy_digest: configured.policyDigest });
+    const confirmedHead = repositories.captureDashboardHeadRead(configured.id, 7);
+    expect(repositories.commitDashboardHeadRead(configured.id, 7, confirmedHead, headSha)).toBe(true);
     expect(repositories.dashboardStatus().cards).toMatchObject([
       { kind: "QUEUED", ciObservation: { status: "PASSED", policyCurrent: true } },
     ]);
@@ -5390,6 +5463,7 @@ test("edited lifecycle rejects assignment removal observed after the initial che
       policyDigest: configured.policyDigest,
       observedDescriptionDigest: firstObservation.observedDescriptionDigest,
       projectionDigest: firstObservation.projection.projectionDigest,
+      ...ciProof("SUCCESS", "SATISFIED"),
     });
     if (!initial) throw new Error("expected initial automatic job");
     let assignmentChecks = 0;
@@ -5424,6 +5498,7 @@ test("edited lifecycle rejects assignment removal observed after the initial che
           observedDescriptionDigest: secondObservation.observedDescriptionDigest,
           projectionDigest: secondObservation.projection.projectionDigest,
           intentProjection: secondObservation.projection,
+          ...ciProof("SUCCESS", "SATISFIED"),
         }),
         executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
       },
@@ -5875,6 +5950,7 @@ test("request discovery bootstraps exact-head CI and admits the review", async (
         reviewConfigId: repository.reviewConfigId,
         policyDigest: repository.policyDigest,
         ...reviewDescriptionIdentity,
+        ...ciProof("SUCCESS", "SATISFIED"),
       }),
       executeReview: async () => {
         executionStarted();
@@ -5950,6 +6026,7 @@ test("a newer request revalidates a stranded prior-head snapshot and queues the 
           reviewConfigId: repository.reviewConfigId,
           policyDigest: repository.policyDigest,
           ...reviewDescriptionIdentity,
+          ...ciProof("SUCCESS", "SATISFIED"),
         };
       },
       executeReview: async () => {
@@ -5980,7 +6057,14 @@ test("current review request admits a failed CI observation when passed CI is di
     const repositories = new Repositories(database);
     markLocalReady(repositories);
     repositories.upsertRepository(configured);
-    const prior = repositories.recordCiAndEnqueue(configured.id, 7, headSha, "FAILED", undefined, reviewIdentity);
+    const prior = repositories.recordCiAndEnqueue(
+      configured.id,
+      7,
+      headSha,
+      "FAILED",
+      undefined,
+      baseReviewJobIdentity(baseSha, configured.reviewConfigId),
+    );
     if (!prior) throw new Error("expected prior failed-CI job");
     const claimed = repositories.claimNextReviewJob();
     if (!claimed?.claimToken) throw new Error("expected prior job claim");
@@ -6051,7 +6135,14 @@ test("stale pull request webhooks preserve the current head's pending CI observa
     markLocalReady(repositories);
     repositories.upsertRepository({ ...repository, useWebhook: true });
     const currentHead = "c".repeat(40);
-    repositories.recordCiAndEnqueue(repository.id, 7, currentHead, "PENDING", undefined, reviewIdentity);
+    repositories.recordCiAndEnqueue(
+      repository.id,
+      7,
+      currentHead,
+      "PENDING",
+      undefined,
+      baseReviewJobIdentity(baseSha, repository.reviewConfigId),
+    );
     const pendingBefore = repositories.listPendingCiObservations();
     const webhook = {
       deliveryId: "stale-delivery",
@@ -6215,13 +6306,17 @@ test("PENDING webhook observation schedules no review until a PASSED observation
     });
     const statuses: Array<"PENDING" | "PASSED"> = ["PENDING", "PASSED"];
     const runtime = {
-      refreshCi: async () => ({
-        repositoryId: repository.id,
-        pullRequestNumber: 7,
-        headSha,
-        status: statuses.shift() ?? "PASSED",
-        ...reviewObservationIdentity(repository.id, 7, headSha, baseSha, repository.reviewConfigId!),
-      }),
+      refreshCi: async () => {
+        const status = statuses.shift() ?? "PASSED";
+        return {
+          repositoryId: repository.id,
+          pullRequestNumber: 7,
+          headSha,
+          status,
+          ...reviewObservationIdentity(repository.id, 7, headSha, baseSha, repository.reviewConfigId!),
+          ...ciProof(status === "PASSED" ? "SUCCESS" : "PENDING", status === "PASSED" ? "SATISFIED" : "NO_EVIDENCE"),
+        };
+      },
       executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
     };
     const webhook = (deliveryId: string) => ({
@@ -6268,7 +6363,7 @@ test("production PASSED callback binds a PENDING-to-PASSED admission to its fres
       requestEpoch,
     });
     repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PENDING", undefined, {
-      ...reviewIdentity,
+      ...baseReviewJobIdentity(baseSha, repository.reviewConfigId),
       policyDigest,
     });
     const ciFingerprint = "1".repeat(64);
@@ -6285,6 +6380,7 @@ test("production PASSED callback binds a PENDING-to-PASSED admission to its fres
       sourceUrl: "https://ci.example/passed",
       reviewRequestAt: requestEpoch,
       ciFingerprint,
+      ...ciProof("SUCCESS", "SATISFIED"),
     });
 
     const snapshot = database.sqlite
@@ -6360,6 +6456,7 @@ test("production PASSED callback replaces a materially changed PASSED authorizat
       observedDescriptionDigest: first.observedDescriptionDigest,
       projectionDigest: first.projection.projectionDigest,
       intentProjection: first.projection,
+      ...ciProof("SUCCESS", "SATISFIED"),
     });
     await dispatcher({
       repositoryId: repository.id,
@@ -6381,6 +6478,7 @@ test("production PASSED callback replaces a materially changed PASSED authorizat
       observedDescriptionDigest: second.observedDescriptionDigest,
       projectionDigest: second.projection.projectionDigest,
       intentProjection: second.projection,
+      ...ciProof("SUCCESS", "SATISFIED"),
     });
 
     const snapshot = database.sqlite
@@ -6789,19 +6887,26 @@ test("#73: a re-request on a moved head supersedes old-head work that survived a
         requestEpoch: "2026-08-25T00:00:00.000Z",
         requestAuthority: "assignment" as const,
       }),
-      refreshCi: async (_configured: unknown, pullRequestNumber: number, observedHeadSha: string) => ({
-        repositoryId: configured.id,
-        pullRequestNumber,
-        headSha: observedHeadSha,
-        status: observedHeadSha === oldHead ? ("PASSED" as const) : live.newHeadCi,
-        ...reviewObservationIdentity(
-          configured.id,
+      refreshCi: async (_configured: unknown, pullRequestNumber: number, observedHeadSha: string) => {
+        const status = observedHeadSha === oldHead ? ("PASSED" as const) : live.newHeadCi;
+        return {
+          repositoryId: configured.id,
           pullRequestNumber,
-          observedHeadSha,
-          baseSha,
-          configured.reviewConfigId,
-        ),
-      }),
+          headSha: observedHeadSha,
+          status,
+          ...ciProof(
+            status === "PASSED" ? "SUCCESS" : status === "FAILED" ? "FAILURE" : "PENDING",
+            status === "FAILED" ? "UNSATISFIED" : "SATISFIED",
+          ),
+          ...reviewObservationIdentity(
+            configured.id,
+            pullRequestNumber,
+            observedHeadSha,
+            baseSha,
+            configured.reviewConfigId,
+          ),
+        };
+      },
       executeReview: async () => ({ verdict: "APPROVED" as const, detail: {} }),
     };
     let delivery = 0;
@@ -8146,7 +8251,14 @@ test("periodic GitHub observation failures do not stop review scheduling", async
       headSha,
       source: "poll",
     });
-    repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PENDING", undefined, reviewIdentity);
+    repositories.recordCiAndEnqueue(
+      repository.id,
+      7,
+      headSha,
+      "PENDING",
+      undefined,
+      baseReviewJobIdentity(baseSha, repository.reviewConfigId),
+    );
     const diagnostics: unknown[] = [];
     let refreshCalls = 0;
     const stop = startDaemonLifecycle(repositories, {

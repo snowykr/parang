@@ -8,7 +8,7 @@ import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js"
 import type { CommandResult } from "../src/github-user/types.js";
 import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { createProductionControlRuntime } from "../src/runtime/production.js";
-import { ciStatus, isNeedsHuman } from "../src/runtime/production-command.js";
+import { evaluateCi } from "../src/runtime/production-command.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import { markLocalReady } from "./fixtures/compute-environment.js";
@@ -147,6 +147,12 @@ class FakeGitHub {
                         pull.runs === null
                           ? null
                           : {
+                              // Raw GitHub rollup state for the checks this fake publishes.
+                              state: pull.runs.some((run) => run.conclusion === "FAILURE")
+                                ? "FAILURE"
+                                : pull.runs.some((run) => run.conclusion === null)
+                                  ? "PENDING"
+                                  : "SUCCESS",
                               contexts: {
                                 nodes: pull.runs.map((run) => ({
                                   __typename: "CheckRun",
@@ -210,15 +216,12 @@ async function readChecks(github: FakeGitHub, gateway: GhGateway, reuse: boolean
   const calls = github.calls
     .slice(before)
     .filter((call) => call.startsWith("detail") || call.startsWith("annotations"));
-  return { checks: [...checks], calls };
+  return { checks, calls };
 }
 
-/** What admission makes of the checks: needs-human runs do not gate. */
-const admission = (checks: readonly Parameters<typeof isNeedsHuman>[0][]) =>
-  ciStatus(
-    { requiredCiChecks: [] },
-    checks.filter((check) => !isNeedsHuman(check)),
-  );
+/** What exact-head admission makes of the raw rollup and checks; needs-human is policy evidence, not a pass. */
+const admission = (checks: Parameters<typeof evaluateCi>[3]) =>
+  evaluateCi({ requiredCiChecks: [] }, head(7), BASE, checks).status;
 
 test("a failed head's failed-run diagnostics are read once and not again while unchanged; fresh reads always read", async () => {
   const github = new FakeGitHub([
@@ -300,11 +303,9 @@ test("needs-human and admission outcomes are identical with and without the cach
   const scenarios: Record<string, FakeRun[]> = {
     "plain failures": [failed(11), failed(12), failed(13), passed(14)],
     "a needs-human failure beside plain ones": [failed(11), failed(12, ["needs-human"]), failed(13)],
-    "only needs-human failures (admits)": [
-      failed(11, ["needs-human"]),
-      failed(12, [], { summary: "needs-human" }),
-      passed(13),
-    ],
+    // #402: GitHub's raw rollup for failed runs is FAILURE even when every
+    // failure carries a needs-human annotation.
+    "only needs-human failures": [failed(11, ["needs-human"]), failed(12, [], { summary: "needs-human" }), passed(13)],
     // Runs 11 and 12 lie past the budget of 10: never classified without the
     // cache, so they must not be with it either.
     "needs-human past the diagnostic budget": [
@@ -337,24 +338,32 @@ test("needs-human and admission outcomes are identical with and without the cach
       });
     }
   }
-  const admits = new FakeGitHub([{ number: 7, runs: scenarios["only needs-human failures (admits)"]! }]);
-  expect(admission((await readChecks(admits, admits.gateway(), true)).checks)).toBe("PASSED");
+  const needsHumanOnly = new FakeGitHub([{ number: 7, runs: scenarios["only needs-human failures"]! }]);
+  expect(admission((await readChecks(needsHumanOnly, needsHumanOnly.gateway(), true)).checks)).toBe("FAILED");
 });
 
-test("a remembered negative whose output later gains needs-human keeps the failure gating only until a fresh read", async () => {
+test("a remembered negative whose output later gains needs-human keeps FAILED rollup authority while the fresh read reclassifies it", async () => {
   // GitHub can rewrite a completed run's output without a new completion
-  // time. The stale negative cannot admit: it keeps the run failing.
+  // time. The stale negative keeps no needs-human marker until a fresh read.
   const github = new FakeGitHub([{ number: 7, runs: [failed(11), passed(12)] }]);
   const gateway = github.gateway();
   await readChecks(github, gateway, true);
   github.pulls.get(7)!.runs![0] = failed(11, ["needs-human"]);
-  expect(admission((await readChecks(github, gateway, true)).checks)).toBe("FAILED");
-  expect(admission((await readChecks(github, gateway, false)).checks)).toBe("PASSED");
+  const cached = await readChecks(github, gateway, true);
+  expect(cached.calls).toEqual([]);
+  expect(cached.checks[0]?.needsHuman).not.toBe(true);
+  expect(admission(cached.checks)).toBe("FAILED");
+  const fresh = await readChecks(github, gateway, false);
+  expect(fresh.calls).toEqual(["detail 11", "annotations 11"]);
+  expect(fresh.checks[0]?.needsHuman).toBe(true);
+  // #402: needs-human is not a pass; the raw GitHub rollup remains FAILURE.
+  expect(admission(fresh.checks)).toBe("FAILED");
   // The fresh read (an operator's Refresh) replaced what was remembered: the
-  // next routine read reads the run again rather than reverting to FAILED.
+  // next routine read reads the run again because needs-human is never cached.
   const routine = await readChecks(github, gateway, true);
   expect(routine.calls).toEqual(["detail 11", "annotations 11"]);
-  expect(admission(routine.checks)).toBe("PASSED");
+  expect(routine.checks[0]?.needsHuman).toBe(true);
+  expect(admission(routine.checks)).toBe("FAILED");
 });
 
 // ---------------------------------------------------------------------------
@@ -483,14 +492,19 @@ test(
     const otherRest = (segments: readonly string[][]) =>
       segments.flat().filter((call) => /^(list|reviews|timeline|user)/.test(call)).length;
     expect(otherRest(after.segments)).toBe(otherRest(before.segments));
-    // GraphQL-backed reads (`pr view` and the rollup query): a window read is 4,
-    // a full-pass read 6 (discovery's view, then refreshCi's own view and 4).
+    // A pending-window observation still uses four GraphQL-backed reads. A full
+    // pass also uses four: discovery's view, then the eligibility view reused
+    // as the opening bracket, the rollup query, and the closing view.
     const graphQl = (segments: readonly string[][]) =>
-      segments.flat().filter((call) => /^(graphql|view) /.test(call)).length;
+      segments.map((segment) => segment.filter((call) => /^(graphql|view) /.test(call)).length);
+    const observedFailed = new Set([0, 1, ...full]);
+    expect(graphQl(before.segments)).toEqual(all.map(() => 12));
+    expect(graphQl(after.segments)).toEqual(all.map((cadence) => (observedFailed.has(cadence) ? 12 : 4)));
     // Per 24 cadences (48 minutes at the default 2-minute poll interval).
     expect(before.segments.flat().filter((call) => /^(detail|annotations) /.test(call))).toHaveLength(288);
     expect(after.segments.flat().filter((call) => /^(detail|annotations) /.test(call))).toHaveLength(12);
-    expect({ before: graphQl(before.segments), after: graphQl(after.segments) }).toEqual({ before: 324, after: 188 });
+    expect(graphQl(before.segments).reduce((sum, count) => sum + count, 0)).toBe(288);
+    expect(graphQl(after.segments).reduce((sum, count) => sum + count, 0)).toBe(152);
   },
   LIFECYCLE_TIMEOUT_MS,
 );

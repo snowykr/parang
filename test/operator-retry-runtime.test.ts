@@ -36,6 +36,7 @@ import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import { type CiObservation, processCiObservation } from "../src/workers/ci-gate.js";
 import { runOneReview } from "../src/workers/scheduler.js";
+import { type CiRollupChecks, ciRollupChecks } from "./fixtures/ci-rollup.js";
 import { markLocalReady, setLocalLaneLimit } from "./fixtures/compute-environment.js";
 import { isPullRequestSourceRead, pullRequestSourceResponse } from "./fixtures/review-source.js";
 
@@ -62,10 +63,12 @@ interface Check {
   workflow: null;
   running: boolean;
 }
-const PASSED: Check[] = [{ name: "CI", state: "success", bucket: "pass", link: null, workflow: null, running: false }];
-const FAILED_CI: Check[] = [
+const PASSED = ciRollupChecks<Check>("SUCCESS", [
+  { name: "CI", state: "success", bucket: "pass", link: null, workflow: null, running: false },
+]);
+const FAILED_CI = ciRollupChecks<Check>("FAILURE", [
   { name: "CI", state: "failure", bucket: "fail", link: null, workflow: null, running: false },
-];
+]);
 
 const repository = {
   id: "repo-1",
@@ -105,7 +108,7 @@ interface Live {
   body: string;
   state: "OPEN" | "CLOSED" | "MERGED";
   isDraft: boolean;
-  checks: Check[];
+  checks: CiRollupChecks<Check>;
   /** GitHub holds the head's workflows for maintainer approval. */
   ciApprovalWaiting?: boolean;
   failPost: boolean;
@@ -254,7 +257,7 @@ async function makeWorld(
     body: "Review body",
     state: "OPEN",
     isDraft: false,
-    checks: [...PASSED],
+    checks: PASSED,
     failPost: false,
     remoteReviews: [],
     reviews: [],
@@ -267,6 +270,27 @@ async function makeWorld(
   const posts: string[] = [];
   const sessionSignals: (AbortSignal | undefined)[] = [];
   const session: World["session"] = { mode: "ok" };
+  function observedLiveChecks(live: Live) {
+    if (live.ciApprovalWaiting !== true) return live.checks;
+    const observation = [...live.checks] as Check[] & {
+      rollupState?: CiRollupChecks<Check>["rollupState"];
+      ciApprovalWaiting?: true;
+    };
+    if (live.checks.rollupState !== undefined)
+      Object.defineProperty(observation, "rollupState", {
+        value: live.checks.rollupState,
+        enumerable: false,
+        configurable: false,
+        writable: false,
+      });
+    Object.defineProperty(observation, "ciApprovalWaiting", {
+      value: true,
+      enumerable: false,
+      configurable: false,
+      writable: false,
+    });
+    return Object.freeze(observation);
+  }
   const livePullRequest = () => ({
     number: 7,
     headRefOid: live.headSha,
@@ -311,15 +335,12 @@ async function makeWorld(
       const pullRequest = livePullRequest();
       return {
         pullRequest,
-        checks: [...live.checks],
+        checks: observedLiveChecks(live),
         description: createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body }),
         ...(live.ciApprovalWaiting === true ? { ciApprovalWaiting: true as const } : {}),
       };
     },
-    getPullRequestChecks: async () =>
-      live.ciApprovalWaiting === true
-        ? Object.assign([...live.checks], { ciApprovalWaiting: true as const })
-        : [...live.checks],
+    getPullRequestChecks: async () => observedLiveChecks(live),
     listOpenPullRequests: async () =>
       live.state === "OPEN"
         ? [
@@ -710,13 +731,13 @@ async function assigned(
   options: { timeoutMs?: number; remote?: RemoteFixture; requirePassedCi?: boolean; notify?: boolean } = {},
 ): Promise<Built> {
   const w = await makeWorld(options);
-  w.live.checks = history === "pending-then-passed" ? [] : [...PASSED];
+  w.live.checks = history === "pending-then-passed" ? ciRollupChecks<Check>(null, []) : PASSED;
   w.observeRequest();
   if (history === "pending-then-passed") {
     const unproven = await w.control.refreshCi(w.configured, 7, HEAD_A);
     expect(unproven).toMatchObject({ status: "PENDING" });
     expect(processCiObservation(w.repositories, unproven!).job).toBeNull();
-    w.live.checks = [...PASSED];
+    w.live.checks = PASSED;
   }
   const observation = await w.control.refreshCi(w.configured, 7, HEAD_A);
   const admitted = processCiObservation(w.repositories, observation!);
@@ -795,7 +816,7 @@ test.each([
 ] as const)("workflows awaiting approval show CI APPROVAL WAITING and admit once checks pass (%s)", async (_name, coherentObservation) => {
   const w = await makeWorld(coherentObservation === undefined ? {} : { coherentObservation });
   try {
-    w.live.checks = [];
+    w.live.checks = ciRollupChecks<Check>(null, []);
     w.live.ciApprovalWaiting = true;
     w.observeRequest();
     const waiting = await w.control.refreshCi(w.configured, 7, HEAD_A);
@@ -815,7 +836,7 @@ test.each([
     });
 
     w.live.ciApprovalWaiting = false;
-    w.live.checks = [...PASSED];
+    w.live.checks = PASSED;
     const passed = await w.control.refreshCi(w.configured, 7, HEAD_A);
     expect(passed).toMatchObject({ status: "PASSED" });
     expect(passed).not.toHaveProperty("ciApprovalWaiting");
@@ -828,9 +849,11 @@ test.each([
 test("an edited webhook re-records CI with the approval flag", async () => {
   const w = await makeWorld();
   try {
-    w.live.checks = [];
+    w.live.checks = ciRollupChecks<Check>(null, []);
     w.live.ciApprovalWaiting = true;
     w.observeRequest();
+    const head = w.repositories.captureDashboardHeadRead(repository.id, 7);
+    expect(w.repositories.commitDashboardHeadRead(repository.id, 7, head, HEAD_A)).toBeTrue();
     const before = w.database.sqlite.query("SELECT COUNT(*) AS count FROM ci_snapshots").get();
     await deliverEditedWebhook(w, "edited-approval-waiting");
     expect(w.database.sqlite.query("SELECT COUNT(*) AS count FROM ci_snapshots").get()).not.toEqual(before);
@@ -855,7 +878,7 @@ test.each([
     expect(await w.work()).toEqual({ ran: true, threw: "model backend exploded" });
     expect(w.job(admitted.job.id)).toMatchObject({ state: "FAILED" });
     w.session.mode = "ok";
-    w.live.checks = [];
+    w.live.checks = ciRollupChecks<Check>(null, []);
     w.live.ciApprovalWaiting = true;
     expect(await w.http("/dashboard/api/retry", { jobId: admitted.job.id })).toEqual({
       status: 202,
@@ -1244,7 +1267,7 @@ for (const build of [failedRuntime, stoppedFromDashboard] as const)
       const { w, jobId } = await build();
       try {
         // CI went red after the attempt; the retried attempt is the operator's explicit request.
-        w.live.checks = [...FAILED_CI];
+        w.live.checks = FAILED_CI;
         w.session.mode = "ok";
         expect(offersRetry(await w.card())).toBeTrue();
         const beforeRetry = new Date().toISOString();
@@ -2089,9 +2112,9 @@ for (const [change, code] of [
 // review turns out wrong, the operator presses Retry.
 const HEAD_D = "d".repeat(40);
 const EDITED_BODY = "Review body, edited while the review runs";
-const RUNNING_CI: Check[] = [
+const RUNNING_CI = ciRollupChecks<Check>("PENDING", [
   { name: "CI", state: "in_progress", bucket: "pending", link: null, workflow: null, running: true },
-];
+]);
 const LATE_CHECK: Check = {
   name: "lint",
   state: "success",
@@ -2192,7 +2215,7 @@ test(
 
 for (const [change, steps] of [
   ["a check re-runs (passing, pending, passing)", [RUNNING_CI, PASSED]],
-  ["a late extra check appears", [[...PASSED, LATE_CHECK]]],
+  ["a late extra check appears", [ciRollupChecks<Check>("SUCCESS", [...PASSED, LATE_CHECK])]],
   ["required CI turns red", [FAILED_CI]],
 ] as const)
   test(
@@ -2202,7 +2225,7 @@ for (const [change, steps] of [
       try {
         w.session.hook = async () => {
           for (const checks of steps) {
-            w.live.checks = [...checks];
+            w.live.checks = checks;
             await w.poll();
             expect(w.jobs()).toMatchObject([{ id: jobId, state: "RUNNING" }]);
           }
@@ -2289,21 +2312,21 @@ for (const [change, requirePassedCi, apply] of [
     "a check re-run",
     false,
     (w: World) => {
-      w.live.checks = [...RUNNING_CI];
+      w.live.checks = RUNNING_CI;
     },
   ],
   [
     "a check re-run",
     true,
     (w: World) => {
-      w.live.checks = [...RUNNING_CI];
+      w.live.checks = RUNNING_CI;
     },
   ],
   [
     "required CI turning red",
     true,
     (w: World) => {
-      w.live.checks = [...FAILED_CI];
+      w.live.checks = FAILED_CI;
     },
   ],
 ] as const)
@@ -2324,7 +2347,7 @@ for (const [change, requirePassedCi, apply] of [
           ciObservation: { status: running ? "PENDING" : failed ? "FAILED" : "PASSED" },
         });
         // CI passes again; the queued review is claimed only now.
-        w.live.checks = [...PASSED];
+        w.live.checks = PASSED;
         await w.poll();
         expect(await w.work()).toEqual({ ran: true });
         expect(w.jobs().filter((job) => job.state === "COMPLETED")).toHaveLength(1);
@@ -2343,9 +2366,9 @@ test(
     try {
       w.live.onPost = async () => {
         w.live.body = EDITED_BODY;
-        w.live.checks = [...RUNNING_CI];
+        w.live.checks = RUNNING_CI;
         await w.poll();
-        w.live.checks = [...PASSED];
+        w.live.checks = PASSED;
         await w.poll();
         expect(w.actions()).toEqual(["POST_FENCED"]);
       };
@@ -3735,7 +3758,7 @@ test(
   async () => {
     const w = await makeWorld({ requiredCiChecks: ["CI"] });
     try {
-      w.live.checks = [...PASSED, LINT];
+      w.live.checks = ciRollupChecks<Check>("SUCCESS", [...PASSED, LINT]);
       await w.controlPass();
       expect(newestJobRow(w)).toMatchObject({ state: "QUEUED" });
       w.session.mode = "throw";
@@ -3763,7 +3786,7 @@ test(
   async () => {
     const w = await makeWorld({ requiredCiChecks: ["CI"] });
     try {
-      w.live.checks = [...PASSED, LINT];
+      w.live.checks = ciRollupChecks<Check>("SUCCESS", [...PASSED, LINT]);
       await w.controlPass();
       const queued = newestJobRow(w)!;
       expect(queued.state).toBe("QUEUED");
@@ -3822,7 +3845,7 @@ test(
   async () => {
     const w = await makeWorld({ loginPin: "reviewer" });
     try {
-      w.live.checks = [...PASSED];
+      w.live.checks = PASSED;
       w.observeRequest();
       const admitted = processCiObservation(w.repositories, (await w.control.refreshCi(w.configured, 7, HEAD_A))!);
       const jobId = admitted.job!.id;
@@ -4207,7 +4230,11 @@ for (const kind of ["manual", "automatic"] as const)
           const restored = await makeWorld({ database, requested: kind !== "manual" });
           restoredWorlds.push(restored);
           // GitHub is as the new version left it: the review is posted.
-          Object.assign(restored.live, structuredClone({ ...w.live, onPost: undefined, onReserved: undefined }));
+          const cloned = structuredClone({ ...w.live, onPost: undefined, onReserved: undefined });
+          Object.assign(restored.live, {
+            ...cloned,
+            checks: ciRollupChecks<Check>(w.live.checks.rollupState ?? null, cloned.checks),
+          });
           return restored;
         };
         const rolledBack = await restore(true);

@@ -18,6 +18,7 @@ import {
   publicationMarkerV2,
 } from "../src/storage/repository-types.js";
 import { migrations, SCHEMA_VERSION } from "../src/storage/schema.js";
+import { markLocalReady } from "./fixtures/compute-environment.js";
 import { createDashboardApp } from "./fixtures/dashboard-app.js";
 
 const repositoryId = "v37-repo";
@@ -83,7 +84,7 @@ test.each([
   try {
     withCurrentReaderSchema(old, (current) => {
       expect(current.sqlite.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
-        version: 121,
+        version: 122,
       });
       expect(
         current.sqlite
@@ -151,6 +152,9 @@ test("v115 does not treat a delayed legacy FAILED persistence as a fresh CI read
         reviewConfigId,
         policyDigest: "f".repeat(64),
         displayCiObservedAt: new Date(persistedAt).toISOString(),
+        ciEvaluatorVersion: 1,
+        rollupState: "FAILURE",
+        ciPolicyResult: "NO_EVIDENCE",
       });
       expect(card()).toMatchObject({ kind: "CI_BLOCKED", lane: "Inactive" });
       expect(migrated.sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
@@ -163,7 +167,197 @@ test("v115 does not treat a delayed legacy FAILED persistence as a fresh CI read
   }
 });
 
-test("v113 to v120 preserves repository preferences and defaults managed", () => {
+test("v121 legacy PASSED CI stays readable but cannot authorize a new strict claim or cancel existing work", () => {
+  const root = mkdtempSync(join(tmpdir(), "parang-v121-legacy-ci-"));
+  const path = join(root, "db.sqlite");
+  const policyDigest = "f".repeat(64);
+  const legacySnapshotId = "v121-legacy-passed";
+  const runningJobId = "v121-running";
+  const queuedJobId = "v121-queued";
+  const legacyFingerprint = "c".repeat(64);
+  try {
+    const old = historicalDatabase(path, 121);
+    let jobsBefore: unknown[];
+    try {
+      old.sqlite
+        .query(`INSERT INTO repositories (id, provider, external_id, owner, name, default_branch, enabled,
+          require_passed_ci, review_config_id, policy_digest, github_host, created_at, updated_at, managed, management_revision)
+          VALUES (?, 'github', 'acme/v121', 'acme', 'v121', 'main', 1, 1, ?, ?, 'github.com', ?, ?, 1, 0)`)
+        .run(repositoryId, reviewConfigId, policyDigest, timestamp, timestamp);
+      for (const pullRequestNumber of [7, 8]) {
+        old.sqlite
+          .query(`INSERT INTO review_requests
+            (repository_id, pull_request_number, head_sha, requested_at, source, observed_at, request_epoch, request_authority)
+            VALUES (?, ?, ?, ?, 'poll', ?, ?, 'assignment')`)
+          .run(repositoryId, pullRequestNumber, headSha, timestamp, timestamp, timestamp);
+      }
+      old.sqlite
+        .query(`INSERT INTO ci_snapshots
+          (id, repository_id, pull_request_number, head_sha, status, observed_at, running,
+           authorization_fingerprint, review_config_id, policy_digest)
+          VALUES (?, ?, 7, ?, 'PASSED', ?, 0, ?, ?, ?)`)
+        .run(legacySnapshotId, repositoryId, headSha, timestamp, legacyFingerprint, reviewConfigId, policyDigest);
+      old.sqlite
+        .query(`INSERT INTO review_jobs
+          (id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, state, priority,
+           requested_at, observed_description_digest, projection_digest, evidence_epoch, ci_fingerprint,
+           policy_digest, request_authority, request_epoch)
+          VALUES (?, ?, 7, ?, ?, ?, 'QUEUED', 100, ?, ?, ?, ?, ?, ?, 'assignment', ?)`)
+        .run(
+          queuedJobId,
+          repositoryId,
+          headSha,
+          baseSha,
+          reviewConfigId,
+          timestamp,
+          "d".repeat(64),
+          "e".repeat(64),
+          "a".repeat(64),
+          legacyFingerprint,
+          policyDigest,
+          timestamp,
+        );
+      old.sqlite
+        .query(`INSERT INTO review_jobs
+          (id, repository_id, pull_request_number, head_sha, base_sha, review_config_id, state, priority,
+           requested_at, started_at, claim_token, heartbeat_at, lease_expires_at, observed_description_digest,
+           projection_digest, evidence_epoch, policy_digest, request_authority)
+          VALUES (?, ?, 8, ?, ?, ?, 'RUNNING', 0, ?, ?, 'v121-running-claim', ?, '2999-01-01T00:00:00.000Z',
+            ?, ?, ?, ?, 'assignment')`)
+        .run(
+          runningJobId,
+          repositoryId,
+          headSha,
+          baseSha,
+          reviewConfigId,
+          timestamp,
+          timestamp,
+          timestamp,
+          "d".repeat(64),
+          "e".repeat(64),
+          "b".repeat(64),
+          policyDigest,
+        );
+      old.sqlite
+        .query(
+          "INSERT INTO review_runs (id, job_id, attempt, state, started_at) VALUES ('v121-running-claim', ?, 1, 'RUNNING', ?)",
+        )
+        .run(runningJobId, timestamp);
+      jobsBefore = old.sqlite.query("SELECT * FROM review_jobs ORDER BY id").all();
+    } finally {
+      old.close();
+    }
+
+    const migrated = new ParangDatabase(path);
+    try {
+      expect(migrated.sqlite.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
+        version: SCHEMA_VERSION,
+      });
+      expect(
+        migrated.sqlite
+          .query(
+            "SELECT status, ci_evaluator_version, rollup_state, ci_policy_result, ci_activity FROM ci_snapshots WHERE id = ?",
+          )
+          .get(legacySnapshotId),
+      ).toEqual({
+        status: "PASSED",
+        ci_evaluator_version: null,
+        rollup_state: null,
+        ci_policy_result: null,
+        ci_activity: null,
+      });
+      expect(migrated.sqlite.query("SELECT * FROM review_jobs ORDER BY id").all()).toEqual(jobsBefore);
+      const repositories = new Repositories(migrated);
+      const environments = repositories.computeEnvironments;
+      environments.confirmLocal(environments.get("local")!.revision, { laneLimit: 2 });
+      markLocalReady(repositories);
+      expect(environments.admissionHold().held).toBeFalse();
+      // An unreserved running claim holds all lanes independently of CI.
+      expect(
+        environments.reserve({
+          jobId: runningJobId,
+          claimToken: "v121-running-claim",
+          environmentId: "local",
+          configurationRevision: environments.get("local")!.revision,
+        }),
+      ).toBeTrue();
+      expect(environments.listEligible(new Date().toISOString())).toHaveLength(1);
+      // The migrated legacy PASSED row has no v1 proof, so it cannot admit new strict work.
+      expect(repositories.claimNextReviewJob()).toBeNull();
+      expect(
+        migrated.sqlite.query("SELECT state, claim_token FROM review_jobs WHERE id = ?").get(runningJobId),
+      ).toEqual({ state: "RUNNING", claim_token: "v121-running-claim" });
+      expect(migrated.sqlite.query("SELECT state FROM review_runs WHERE id = 'v121-running-claim'").get()).toEqual({
+        state: "RUNNING",
+      });
+      expect(migrated.sqlite.query("SELECT state FROM review_jobs WHERE id = ?").get(queuedJobId)).toEqual({
+        state: "QUEUED",
+      });
+      // A fresh explicit unobserved proof is distinct from the legacy missing column.
+      const unobserved = repositories.recordCiSnapshot(
+        repositoryId,
+        7,
+        headSha,
+        "PENDING",
+        undefined,
+        false,
+        undefined,
+        {
+          reviewConfigId,
+          policyDigest,
+          ciEvaluatorVersion: 1,
+          rollupState: null,
+          ciPolicyResult: "NO_EVIDENCE",
+        },
+      );
+      expect(
+        migrated.sqlite
+          .query(
+            "SELECT ci_evaluator_version, rollup_state, ci_policy_result, ci_activity FROM ci_snapshots WHERE id = ?",
+          )
+          .get(unobserved),
+      ).toEqual({ ci_evaluator_version: 1, rollup_state: null, ci_policy_result: "NO_EVIDENCE", ci_activity: null });
+      expect(
+        migrated.sqlite
+          .query(
+            "SELECT ci_evaluator_version, rollup_state, ci_policy_result, ci_activity FROM ci_snapshots WHERE id = ?",
+          )
+          .get(legacySnapshotId),
+      ).toEqual({ ci_evaluator_version: null, rollup_state: null, ci_policy_result: null, ci_activity: null });
+      expect(repositories.claimNextReviewJob()).toBeNull();
+      const fresh = repositories.recordCiSnapshot(repositoryId, 7, headSha, "PASSED", undefined, false, undefined, {
+        reviewConfigId,
+        policyDigest,
+        ciEvaluatorVersion: 1,
+        rollupState: "SUCCESS",
+        ciPolicyResult: "SATISFIED",
+      });
+      expect(
+        migrated.sqlite
+          .query("SELECT ci_evaluator_version, rollup_state, ci_policy_result FROM ci_snapshots WHERE id = ?")
+          .get(fresh),
+      ).toEqual({
+        ci_evaluator_version: 1,
+        rollup_state: "SUCCESS",
+        ci_policy_result: "SATISFIED",
+      });
+      expect(repositories.claimNextReviewJob()).toMatchObject({ id: queuedJobId, state: "RUNNING" });
+      expect(
+        migrated.sqlite.query("SELECT state, claim_token FROM review_jobs WHERE id = ?").get(runningJobId),
+      ).toEqual({ state: "RUNNING", claim_token: "v121-running-claim" });
+      expect(migrated.sqlite.query("SELECT state FROM review_runs WHERE id = 'v121-running-claim'").get()).toEqual({
+        state: "RUNNING",
+      });
+      expect(migrated.sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    } finally {
+      migrated.close();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("v113 to v122 preserves repository preferences and defaults managed", () => {
   const root = mkdtempSync(join(tmpdir(), "parang-management-v113-"));
   const path = join(root, "db.sqlite");
   const sqlite = new Database(path, { create: true, strict: true });
@@ -201,6 +395,7 @@ test("v113 to v120 preserves repository preferences and defaults managed", () =>
         { version: 119 },
         { version: 120 },
         { version: 121 },
+        { version: 122 },
       ]);
       expect(migrated.sqlite.query("SELECT * FROM dashboard_current_heads").all()).toEqual([]);
       const repositories = new Repositories(migrated);
@@ -322,11 +517,11 @@ test("v116 observations retain their heartbeat without inventing SSH contact", (
     old.close();
   }
 });
-test("v120 opens fresh databases and upgrades v113 through the normal constructor", () => {
+test("v122 opens fresh databases and upgrades v113 through the normal constructor", () => {
   const fresh = new ParangDatabase(":memory:");
   try {
-    expect(SCHEMA_VERSION).toBe(121);
-    expect(fresh.sqlite.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({ version: 121 });
+    expect(SCHEMA_VERSION).toBe(122);
+    expect(fresh.sqlite.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({ version: 122 });
     expect(fresh.sqlite.query("SELECT count(*) AS count FROM dashboard_current_heads").get()).toEqual({ count: 0 });
   } finally {
     fresh.close();
@@ -339,7 +534,7 @@ test("v120 opens fresh databases and upgrades v113 through the normal constructo
     const upgraded = new ParangDatabase(path);
     try {
       expect(upgraded.sqlite.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
-        version: 121,
+        version: 122,
       });
       expect(
         upgraded.sqlite.query("SELECT version FROM schema_migrations WHERE version >= 113 ORDER BY version").all(),
@@ -353,6 +548,7 @@ test("v120 opens fresh databases and upgrades v113 through the normal constructo
         { version: 119 },
         { version: 120 },
         { version: 121 },
+        { version: 122 },
       ]);
       expect(upgraded.sqlite.query("SELECT count(*) AS count FROM dashboard_current_heads").get()).toEqual({
         count: 0,
@@ -366,7 +562,7 @@ test("v120 opens fresh databases and upgrades v113 through the normal constructo
   }
 });
 
-test("v114 to v120 preserves paused repositories and mutation generations without inventing heads", () => {
+test("v114 to v122 preserves paused repositories and mutation generations without inventing heads", () => {
   const root = mkdtempSync(join(tmpdir(), "parang-v114-populated-"));
   const path = join(root, "database.sqlite");
   try {
@@ -400,6 +596,7 @@ test("v114 to v120 preserves paused repositories and mutation generations withou
         { version: 119 },
         { version: 120 },
         { version: 121 },
+        { version: 122 },
       ]);
       expect(upgraded.sqlite.query("SELECT * FROM dashboard_current_heads").all()).toEqual([]);
       expect(upgraded.sqlite.query("PRAGMA foreign_key_check").all()).toEqual([]);
@@ -495,6 +692,10 @@ test("v113 populated failed CI stays neutral after matching head confirmation un
           ...row,
           display_ci_observed_at: null,
           display_ci_lifetime_ms: null,
+          ci_evaluator_version: null,
+          rollup_state: null,
+          ci_policy_result: null,
+          ci_activity: null,
         })),
       };
       expect(rows(upgraded)).toEqual(expectedRows);
@@ -529,6 +730,9 @@ test("v113 populated failed CI stays neutral after matching head confirmation un
         reviewConfigId,
         policyDigest,
         displayCiObservedAt: new Date().toISOString(),
+        ciEvaluatorVersion: 1,
+        rollupState: "FAILURE",
+        ciPolicyResult: "NO_EVIDENCE",
       });
       const refreshed = render();
       expect(refreshed.projected).toMatchObject({ kind: "CI_BLOCKED", lane: "Inactive", ciStatus: "FAILED" });
@@ -2151,6 +2355,10 @@ test("v83 preserves legacy CI evidence without attributing the current repositor
         failed_checks_json: null,
         display_ci_observed_at: null,
         display_ci_lifetime_ms: null,
+        ci_evaluator_version: null,
+        rollup_state: null,
+        ci_policy_result: null,
+        ci_activity: null,
       });
       const repositories = new Repositories(migrated);
       repositories.upsertReviewRequest({
@@ -2239,6 +2447,10 @@ test("v102 adds a display-only CI approval flag that existing CI snapshots read 
           failed_checks_json: null,
           display_ci_observed_at: null,
           display_ci_lifetime_ms: null,
+          ci_evaluator_version: null,
+          rollup_state: null,
+          ci_policy_result: null,
+          ci_activity: null,
         })),
       );
       const repositories = new Repositories(migrated);
@@ -2251,7 +2463,7 @@ test("v102 adds a display-only CI approval flag that existing CI snapshots read 
       });
       const card = () => repositories.dashboardStatus().cards.find((candidate) => candidate.pullRequestNumber === 7);
       expect(card()).toMatchObject({ kind: "REQUESTED_AWAITING_CI", tag: "REVIEW REQUESTED", ciStatus: "PENDING" });
-      repositories.recordCiSnapshot(
+      const pendingSnapshot = repositories.recordCiSnapshot(
         repositoryId,
         7,
         headSha,
@@ -2265,6 +2477,19 @@ test("v102 adds a display-only CI approval flag that existing CI snapshots read 
         },
         true,
       );
+      expect(
+        migrated.sqlite
+          .query(
+            "SELECT ci_approval_waiting, ci_evaluator_version, rollup_state, ci_policy_result, ci_activity FROM ci_snapshots WHERE id = ?",
+          )
+          .get(pendingSnapshot),
+      ).toEqual({
+        ci_approval_waiting: 1,
+        ci_evaluator_version: null,
+        rollup_state: null,
+        ci_policy_result: null,
+        ci_activity: null,
+      });
       expect(card()).toMatchObject({ kind: "REQUESTED_AWAITING_CI", tag: "CI APPROVAL WAITING" });
       expect(() =>
         migrated.sqlite.query("UPDATE ci_snapshots SET ci_approval_waiting = 2 WHERE id = 'v101-pending'").run(),

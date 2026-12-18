@@ -18,6 +18,7 @@ import {
   WAITING_MERGEABILITY_MAX_AGE_MS,
 } from "../src/storage/repository-types.js";
 import { runOneReview } from "../src/workers/scheduler.js";
+import { ciRollupChecks } from "./fixtures/ci-rollup.js";
 import { markLocalReady, setLocalLaneLimit } from "./fixtures/compute-environment.js";
 import { createDashboardApp, type DashboardApp } from "./fixtures/dashboard-app.js";
 import { createDashboardPreview, emptyDashboardStatus } from "./fixtures/dashboard-ui.js";
@@ -43,6 +44,19 @@ const identity = {
   policyDigest: repository.policyDigest,
   observedDescriptionDigest: "d".repeat(64),
   projectionDigest: "e".repeat(64),
+};
+const passingCiProof = {
+  ciEvaluatorVersion: 1 as const,
+  rollupState: "SUCCESS" as const,
+  ciPolicyResult: "SATISFIED" as const,
+};
+const passingCiPolicy = {
+  reviewConfigId,
+  policyDigest: repository.policyDigest,
+  get displayCiObservedAt() {
+    return new Date().toISOString();
+  },
+  ...passingCiProof,
 };
 
 function fixture(requirePassedCi = true): { database: ParangDatabase; repositories: Repositories } {
@@ -940,7 +954,19 @@ test.each([
       projectionDigest: description.projection.projectionDigest,
     };
     const job = hasJob
-      ? repositories.recordCiAndEnqueue(repository.id, 620, sha, "PASSED", undefined, jobIdentity)
+      ? repositories.recordCiAndEnqueue(
+          repository.id,
+          620,
+          sha,
+          "PASSED",
+          undefined,
+          jobIdentity,
+          false,
+          false,
+          0,
+          undefined,
+          passingCiPolicy,
+        )
       : null;
     if (hasJob && !job) throw new Error("Expected a queued job");
     recordCurrentCiSnapshot(repositories, repository.id, 620, sha, ciStatus, undefined, false, undefined, {
@@ -1358,10 +1384,19 @@ function queueAutomaticJob(
     source: "poll",
     requestedAt: new Date().toISOString(),
   });
-  const queued = repositories.recordCiAndEnqueue(repository.id, pullRequestNumber, sha, "PASSED", undefined, {
-    ...identity,
-    policyDigest: gjcReviewPolicyDigest(),
-  });
+  const queued = repositories.recordCiAndEnqueue(
+    repository.id,
+    pullRequestNumber,
+    sha,
+    "PASSED",
+    undefined,
+    identity,
+    false,
+    false,
+    0,
+    undefined,
+    passingCiPolicy,
+  );
   database.sqlite
     .query(
       "INSERT INTO review_description_snapshots (repository_id, pull_request_number, head_sha, base_sha, observed_description_digest, projection_digest, projection_json, observed_at) VALUES (?, ?, ?, ?, ?, ?, '{}', ?)",
@@ -2183,7 +2218,7 @@ test("deferred automatic publication cannot borrow a same-ID manual replacement 
       projectionDigest: description.projection.projectionDigest,
       projection: description.projection,
     });
-    const checks = [{ name: "Required check", state: "SUCCESS", bucket: "pass" }] as const;
+    const checks = ciRollupChecks("SUCCESS", [{ name: "Required check", state: "SUCCESS", bucket: "pass" }]);
     const authorizationFingerprint = ciAuthorizationFingerprint(policy, sha, baseSha, checks);
     const snapshotId = recordCurrentCiSnapshot(
       repositories,
@@ -2194,7 +2229,7 @@ test("deferred automatic publication cannot borrow a same-ID manual replacement 
       undefined,
       false,
       authorizationFingerprint,
-      { reviewConfigId: currentReviewConfigId, policyDigest },
+      { reviewConfigId: currentReviewConfigId, policyDigest, ...passingCiProof },
     );
     const reviewIdentity = {
       baseSha,
@@ -2811,7 +2846,19 @@ test("CI discovery changes do not hide an owned Running card before cancellation
       headSha: sha,
       source: "poll",
     });
-    repositories.recordCiAndEnqueue(repository.id, 8, sha, "PASSED", undefined, identity);
+    repositories.recordCiAndEnqueue(
+      repository.id,
+      8,
+      sha,
+      "PASSED",
+      undefined,
+      identity,
+      false,
+      false,
+      0,
+      undefined,
+      passingCiPolicy,
+    );
     const claimed = repositories.claimNextReviewJob();
     expect(claimed).not.toBeNull();
     recordCurrentCiSnapshot(repositories, repository.id, 8, sha, "PENDING", undefined, true);
@@ -3621,15 +3668,51 @@ test("claim rejects stale or different-head CI snapshots and reopens on newer sa
   const { database, repositories } = fixture();
   try {
     const sha = head("a");
-    repositories.recordCiAndEnqueue(repository.id, 9, sha, "PASSED", undefined, identity);
+    repositories.recordCiAndEnqueue(
+      repository.id,
+      9,
+      sha,
+      "PASSED",
+      undefined,
+      identity,
+      false,
+      false,
+      0,
+      undefined,
+      passingCiPolicy,
+    );
     recordCurrentCiSnapshot(repositories, repository.id, 9, head("d"), "PENDING", undefined, true);
     expect(repositories.claimNextReviewJob()).toBeNull();
 
-    const other = repositories.recordCiAndEnqueue(repository.id, 10, sha, "PASSED", undefined, identity);
+    const other = repositories.recordCiAndEnqueue(
+      repository.id,
+      10,
+      sha,
+      "PASSED",
+      undefined,
+      identity,
+      false,
+      false,
+      0,
+      undefined,
+      passingCiPolicy,
+    );
     expect(other).not.toBeNull();
     recordCurrentCiSnapshot(repositories, repository.id, 10, sha, "PENDING", undefined, true);
     expect(repositories.claimNextReviewJob()).toBeNull();
-    const rearmed = repositories.recordCiAndEnqueue(repository.id, 10, sha, "PASSED", undefined, identity);
+    const rearmed = repositories.recordCiAndEnqueue(
+      repository.id,
+      10,
+      sha,
+      "PASSED",
+      undefined,
+      identity,
+      false,
+      false,
+      0,
+      undefined,
+      passingCiPolicy,
+    );
     expect(rearmed?.id).toBe(other?.id);
     expect(repositories.claimNextReviewJob()?.id).toBe(other?.id);
   } finally {
@@ -3641,7 +3724,19 @@ test("latest same-head CI reversal is the only claim authority after PASSED", ()
   const { database, repositories } = fixture();
   try {
     const sha = head("7");
-    const queued = repositories.recordCiAndEnqueue(repository.id, 15, sha, "PASSED", undefined, identity);
+    const queued = repositories.recordCiAndEnqueue(
+      repository.id,
+      15,
+      sha,
+      "PASSED",
+      undefined,
+      identity,
+      false,
+      false,
+      0,
+      undefined,
+      passingCiPolicy,
+    );
     expect(queued).not.toBeNull();
 
     recordCurrentCiSnapshot(repositories, repository.id, 15, sha, "PENDING", undefined, true);
@@ -3659,6 +3754,7 @@ test("latest same-head CI reversal is the only claim authority after PASSED", ()
       undefined,
       false,
       "f".repeat(64),
+      passingCiPolicy,
     );
     const claimed = repositories.claimNextReviewJob();
     expect(claimed).toMatchObject({ id: queued!.id, state: "RUNNING", ciFingerprint: "f".repeat(64) });
@@ -3678,7 +3774,19 @@ test("a review an earlier release deferred as ci_running is claimed once CI allo
   const { database, repositories } = fixture();
   try {
     const sha = head("8");
-    const queued = repositories.recordCiAndEnqueue(repository.id, 16, sha, "PASSED", undefined, identity);
+    const queued = repositories.recordCiAndEnqueue(
+      repository.id,
+      16,
+      sha,
+      "PASSED",
+      undefined,
+      identity,
+      false,
+      false,
+      0,
+      undefined,
+      passingCiPolicy,
+    );
     expect(queued).not.toBeNull();
     database.sqlite
       .query("UPDATE review_jobs SET completion_code = 'ci_running', error = 'CI is still running' WHERE id = ?")
@@ -3700,7 +3808,19 @@ test("a closed pull request stops its requested queued review as no longer activ
       headSha: sha,
       source: "poll",
     });
-    const queued = repositories.recordCiAndEnqueue(repository.id, 17, sha, "PASSED", undefined, identity);
+    const queued = repositories.recordCiAndEnqueue(
+      repository.id,
+      17,
+      sha,
+      "PASSED",
+      undefined,
+      identity,
+      false,
+      false,
+      0,
+      undefined,
+      passingCiPolicy,
+    );
     expect(queued).not.toBeNull();
     expect(repositories.recordCiAndEnqueue(repository.id, 17, sha, "CANCELLED", undefined, identity)).toBeNull();
     expect(
@@ -6297,8 +6417,22 @@ test.each([false, true])("Overview renders queued CI badges from stored running=
       ...currentIdentity,
       projection: description.projection,
     });
-    const queued = repositories.recordCiAndEnqueue(repository.id, 623, sha, "PASSED", undefined, currentIdentity);
+    const queued = repositories.recordCiAndEnqueue(
+      repository.id,
+      623,
+      sha,
+      "PASSED",
+      undefined,
+      currentIdentity,
+      false,
+      false,
+      0,
+      undefined,
+      passingCiPolicy,
+    );
     if (!queued) throw new Error("expected queued review");
+    const confirmed = repositories.captureDashboardHeadRead(repository.id, 623);
+    expect(repositories.commitDashboardHeadRead(repository.id, 623, confirmed, sha)).toBe(true);
     const pullRequestUrl = drawCard().pullRequestUrl;
     const rendered = () => overviewCard(app.document, pullRequestUrl);
     expect(rendered().querySelector(".card-state .badge.tone-ok")?.textContent).toBe("Ready");
@@ -7440,6 +7574,153 @@ test("#314 CI Off moves a running-CI queued job to In progress only on a real cl
   }
 });
 
+type CiActivity = "queued" | "pending" | "in_progress";
+function recordCiEvaluation(
+  repositories: Repositories,
+  number: number,
+  sha: string,
+  fields: {
+    status: "PENDING" | "FAILED";
+    running: boolean;
+    rollupState: "FAILURE" | "PENDING";
+    ciActivity?: CiActivity;
+  },
+): string {
+  return repositories.recordCiSnapshot(
+    repository.id,
+    number,
+    sha,
+    fields.status,
+    undefined,
+    fields.running,
+    undefined,
+    {
+      ...identity,
+      displayCiObservedAt: new Date().toISOString(),
+      rollupState: fields.rollupState,
+      ciPolicyResult: "SATISFIED",
+      ciEvaluatorVersion: 1,
+      ...(fields.ciActivity === undefined ? {} : { ciActivity: fields.ciActivity }),
+    },
+  );
+}
+
+test("#402 failure rollup outranks unfinished activity on requested and queued cards", async () => {
+  const app = await createDashboardApp();
+  const { database, repositories } = fixture();
+  try {
+    const sha = head("a");
+    const requestedNumber = 710;
+    const queuedNumber = 711;
+    const recordFailure = (number: number) =>
+      recordCiEvaluation(repositories, number, sha, {
+        status: "FAILED",
+        running: true,
+        rollupState: "FAILURE",
+      });
+
+    repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
+      repositoryId: repository.id,
+      pullRequestNumber: requestedNumber,
+      headSha: sha,
+      source: "poll",
+    });
+    recordFailure(requestedNumber);
+    confirmDashboardHead(repositories, requestedNumber, sha);
+    const requested = drawOnly(app, repositories, requestedNumber);
+    expect(requested.card).toMatchObject({
+      kind: "CI_BLOCKED",
+      lane: "Inactive",
+      ciStatus: "FAILED",
+      headSha: sha,
+    });
+    expect(requested.lane).toBe("Inactive");
+    expect(requested.count("Inactive")).toBe("1");
+    expect(requested.count("Queued")).toBe("0");
+    expect(requested.badge?.textContent).toBe("CI failed");
+    expect(requested.badge?.classList.contains("tone-danger")).toBeTrue();
+
+    const queued = queueAutomaticJob(database, repositories, queuedNumber, sha);
+    recordFailure(queuedNumber);
+    confirmDashboardHead(repositories, queuedNumber, sha);
+    const queuedView = drawOnly(app, repositories, queuedNumber);
+    expect(queuedView.card).toMatchObject({
+      kind: "QUEUED",
+      lane: "Inactive",
+      jobId: queued.id,
+      headSha: sha,
+    });
+    expect(queuedView.lane).toBe("Inactive");
+    expect(queuedView.count("Inactive")).toBe("1");
+    expect(queuedView.count("Queued")).toBe("0");
+    expect(queuedView.badge?.textContent).toBe("CI failed");
+    expect(queuedView.badge?.classList.contains("tone-danger")).toBeTrue();
+  } finally {
+    database.close();
+  }
+});
+
+test.each([
+  ["queued", "CI queued", 720],
+  ["pending", "CI pending", 721],
+  ["in_progress", "CI in progress", 722],
+] as const)("#403 pending rollup with %s activity renders %s on requested and queued cards", async (activity, badgeText, requestedNumber) => {
+  const app = await createDashboardApp();
+  const { database, repositories } = fixture();
+  try {
+    const sha = head("b");
+    const queuedNumber = requestedNumber + 10;
+    const recordPending = (number: number) =>
+      recordCiEvaluation(repositories, number, sha, {
+        status: "PENDING",
+        running: true,
+        rollupState: "PENDING",
+        ciActivity: activity,
+      });
+
+    repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
+      repositoryId: repository.id,
+      pullRequestNumber: requestedNumber,
+      headSha: sha,
+      source: "poll",
+    });
+    recordPending(requestedNumber);
+    confirmDashboardHead(repositories, requestedNumber, sha);
+    const requested = drawOnly(app, repositories, requestedNumber);
+    expect(requested.card).toMatchObject({
+      kind: "REQUESTED_AWAITING_CI",
+      lane: "Queued",
+      ciStatus: "PENDING",
+      headSha: sha,
+    });
+    expect(requested.lane).toBe("Queued");
+    expect(requested.count("Queued")).toBe("1");
+    expect(requested.count("Inactive")).toBe("0");
+    expect(requested.badge?.textContent).toBe(badgeText);
+    expect(requested.reasons).toEqual([]);
+
+    const queued = queueAutomaticJob(database, repositories, queuedNumber, sha);
+    recordPending(queuedNumber);
+    confirmDashboardHead(repositories, queuedNumber, sha);
+    const queuedView = drawOnly(app, repositories, queuedNumber);
+    expect(queuedView.card).toMatchObject({
+      kind: "QUEUED",
+      lane: "Queued",
+      jobId: queued.id,
+      headSha: sha,
+    });
+    expect(queuedView.lane).toBe("Queued");
+    expect(queuedView.count("Queued")).toBe("1");
+    expect(queuedView.count("Inactive")).toBe("0");
+    expect(queuedView.badge?.textContent).toBe(badgeText);
+    expect(queuedView.reasons).toEqual([]);
+  } finally {
+    database.close();
+  }
+});
+
 // #377: status badges read in sentence case at the display boundary; CI/SSH stay acronyms and
 // the canonical uppercase tags stay on the wire.
 function sentenceCaseCard(number: number, fields: Record<string, unknown>): DashboardCard {
@@ -7599,6 +7880,7 @@ const sentenceCaseBadges: ReadonlyArray<readonly [string, DashboardCard, string,
       copy: approvalCopy,
       ciRunning: true,
       ciStatus: "PENDING",
+      ciActivity: "in_progress",
     }),
     "CI in progress",
     "warn",

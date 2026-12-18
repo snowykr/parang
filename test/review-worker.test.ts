@@ -73,6 +73,11 @@ const identity = {
   observedDescriptionDigest: description.observedDescriptionDigest,
   projectionDigest: description.projection.projectionDigest,
 };
+const passingCiProof = {
+  ciEvaluatorVersion: 1 as const,
+  rollupState: "SUCCESS" as const,
+  ciPolicyResult: "SATISFIED" as const,
+};
 function fixture() {
   const directory = mkdtempSync(join(tmpdir(), "parang-worker-"));
   const path = join(directory, "shared.sqlite");
@@ -88,7 +93,19 @@ function occupiedLanes(repositories: Repositories): number {
   return repositories.computeEnvironments.listReservations().filter((row) => row.state !== "RELEASED").length;
 }
 function enqueue(repositories: Repositories, number = 7): ReviewJob {
-  const job = repositories.recordCiAndEnqueue(repository.id, number, "a".repeat(40), "PASSED", undefined, identity);
+  const job = repositories.recordCiAndEnqueue(
+    repository.id,
+    number,
+    "a".repeat(40),
+    "PASSED",
+    undefined,
+    identity,
+    false,
+    false,
+    0,
+    undefined,
+    { reviewConfigId: identity.reviewConfigId, policyDigest: identity.policyDigest, ...passingCiProof },
+  );
   if (!job) throw new Error("expected queued job");
   return job;
 }
@@ -2006,6 +2023,7 @@ async function pollCiOnce(repositories: Repositories, live: LiveCi): Promise<voi
     headSha: polledHead,
     status: live.status,
     running: false,
+    ...(live.status === "PASSED" ? passingCiProof : {}),
     reviewRequestAt,
     ciFingerprint: live.ciFingerprint,
     baseSha,
@@ -3239,11 +3257,23 @@ test("remote checkout policy block settles through worker and restart with exact
       projectionDigest: description.projection.projectionDigest,
       projection: description.projection,
     });
-    const queued = f.control.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, {
-      ...identity,
-      baseSha,
-      requestEpoch,
-    })!;
+    const queued = f.control.recordCiAndEnqueue(
+      repository.id,
+      7,
+      headSha,
+      "PASSED",
+      undefined,
+      {
+        ...identity,
+        baseSha,
+        requestEpoch,
+      },
+      false,
+      false,
+      0,
+      undefined,
+      { reviewConfigId: identity.reviewConfigId, policyDigest: identity.policyDigest, ...passingCiProof },
+    )!;
     let claimToken = "";
     expect(
       await runOneReview(f.worker, async (job) => {
