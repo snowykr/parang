@@ -8,7 +8,9 @@
 | :--- | :--- |
 | `parang status` | control plane 상태 |
 | `parang review request <url>` | 계정이 읽을 수 있는 PR의 수동 리뷰를 대기열에 넣음 |
-| `parang review status <url>` | 아무것도 요청하지 않고, daemon이 그 PR에서 마지막으로 관찰한 내용 |
+| `parang review status <url>` | GitHub를 다시 조회하지 않고 daemon이 마지막으로 관찰한 내용을 표시 |
+| `parang review status <url> --inspect-ci` | GitHub에서 대기 중인 체크와 성공한 Actions 실행을 읽기 전용으로 대조 |
+| `ciInspection.reason` | `queued_check_in_successful_actions_attempt`는 같은 시도의 상위 워크플로가 성공했지만 GitHub에서 개별 작업이 아직 대기 중임을 뜻합니다. `status: unknown`은 권한 부족이나 실행 변경 등으로 확인할 수 없다는 뜻입니다. 조회는 CI 판정을 바꾸거나 작업을 재시작하지 않습니다. |
 | `parang review list` / `review show <job-id>` | 리뷰 작업 목록(최신순)과 취소 식별자를 포함한 작업 하나 |
 | `parang review cancel <job-id>` / `review retry <job-id>` | 리뷰 중지, 새 시도 대기열 추가(`--unresolved-post`는 확정되지 않은 POST를 정리) |
 | `parang review priority <job-id\|url> <level>` | 대기 중인 리뷰의 우선순위 변경(`critical`, `high`, `normal`, `low` 또는 -100..100) |
@@ -68,6 +70,7 @@ parang repo update YOUR_ORG/YOUR_REPO --use-webhook false --json
 parang repo update YOUR_ORG/YOUR_REPO --enabled false --json
 parang repo update YOUR_ORG/YOUR_REPO --enabled true --json
 parang review request https://github.com/YOUR_ORG/YOUR_REPO/pull/123 --json
+parang review status https://github.com/YOUR_ORG/YOUR_REPO/pull/123 --inspect-ci --json
 parang review status https://github.com/YOUR_ORG/YOUR_REPO/pull/123 --limit 20 --offset 0 --json
 parang review list --repo YOUR_ORG/YOUR_REPO --state RUNNING --limit 20 --offset 0 --json
 parang review list --repo YOUR_ORG/YOUR_REPO --state QUEUED --limit 20 --offset 0 --json
@@ -95,6 +98,10 @@ parang env update local <revision> --lanes 0 --json
 마지막 요청 관찰과 CI 관찰의 시각이 같은데 head가 서로 다르면, `review status`는 순서를 추측하지 않고 `ambiguous_head`를 보고하며 `observedHead.sha`와 `currentJob`을 null로 둡니다. 마찬가지로 GitHub 호스트가 바인딩되지 않은 저장소의 과거 작업은 호스트를 명시적으로 바인딩할 때까지 `pullRequestUrl`이 null입니다.
 
 게시 필드는 작업의 현재 evidence epoch만 나타냅니다. 작업을 더 새로운 요청에 재사용하면 이전 게시 기록은 보존되지만 CLI 리뷰 조회에는 표시되지 않습니다.
+
+네이티브 리뷰 pre-POST 게시 쌍은 `publication`에 `publication.prePostDisposition`을 추가할 수 있습니다: `LIVE`는 정확히 검증된 pre-POST 쌍이 활성 lease를 가진 실행 중 owner job과 run에 여전히 일치할 때, `SUPERSEDED_PRE_POST`는 쌍이 검증되고 정확한 owner job은 `CANCELLED`/`head_changed`로, run은 `CANCELLED`(`claim_cancelled`/`head_changed`)로 끝났으며 현재 증거가 같은 pull request의 다른 head를 가리키고 같은 head의 활성 요청이나 살아 있는 작업이 없을 때, `UNKNOWN`은 신원·출처·소유권·대체 증거가 없거나 충돌하거나 모호할 때입니다. `publication.state`는 항상 저장된 원본 네이티브 상태를 유지합니다(예: 대체된 쌍의 `PENDING`). 입증된 `SUPERSEDED_PRE_POST` 쌍만 최상위 `publicationState`를 생략하며, `LIVE`, `UNKNOWN` 및 post-boundary 상태는 기존 최상위 projection을 유지합니다. 같은 필드와 라벨이 `review show`, `review list`, `review status`의 job 객체에서 기본 사람용 출력과 `--json`에 동일하게 나타납니다.
+
+이 분류는 읽기 전용 증거이며 게시·재시도·claim·복구·변경 권한이 아닙니다. 기존 게시·admission·조정 보호가 계속 권위입니다. 보존된 쌍은 폐기·해제·삭제·마이그레이션되지 않으며 durable 상태 변경이나 backfill도 없습니다. CLI로만 조회하고 SQL 정리·삭제·재생·직접 상태 수정을 하지 마세요. A→B→A(이전 head로 복귀)는 현재 요청과 head 증거가 다시 이전 head를 가리키므로 오래된 보존 쌍을 `UNKNOWN`으로 분류할 수 있으며, 과거 대체 사실은 현재 행만으로 영구적으로 복구할 수 없습니다. 출처나 증거가 없거나 충돌하면 `UNKNOWN` 또는 기존 post-boundary 동작으로 fail closed하며 `SUPERSEDED_PRE_POST`로 추정하지 않습니다.
 
 `review list`, `review show`, `review status`(`currentJob`, `latestJob`, `history.jobs`)의 `QUEUED` job에는 Overview가 리뷰를 시작하지 않는 이유를 표시할 때 카드와 같은 문구의 `waitReason`이 들어갑니다. 확인된 현재 head에서 필수 CI가 실패로 종료되었으면 `Waiting for required CI to pass; the review starts when it does.`이고, 그렇지 않고 모든 적격 원격 워커가 그 저장소의 소스 준비 한도에 도달했으면 `Waiting for repository source preparation.`입니다. CI 승인 대기를 포함한 그 밖의 대기에는 이 필드가 없습니다. 표시 전용이며 접수나 작업 권한을 주지 않습니다. [필수 CI 실패](dashboard.ko.md#필수-ci-실패)와 [소스 준비 대기](dashboard.ko.md#소스-준비-대기)를 참고하세요.
 

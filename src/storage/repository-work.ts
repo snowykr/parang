@@ -9869,7 +9869,7 @@ export class RepositoryWork extends RepositoryLifecycle {
     headSha: string,
     status: CiStatus,
     sourceUrl?: string,
-    identity?: ReviewIdentity,
+    identity?: ReviewIdentity & Partial<CiProofFields>,
     running = false,
     force = false,
     priority = 0,
@@ -9901,11 +9901,7 @@ export class RepositoryWork extends RepositoryLifecycle {
     }
     return this.database.transaction(() => {
       if (this.getRepository(repositoryId)?.managed === false) throw new RepositoryPausedError(repositoryId);
-      const proof = mergeCiProofInputs(
-        identity as unknown as Partial<CiProofFields> | undefined,
-        observationPolicy,
-        ciProof,
-      );
+      const proof = mergeCiProofInputs(identity, observationPolicy, ciProof);
       const snapshotId = this.recordCiSnapshot(
         repositoryId,
         pullRequestNumber,

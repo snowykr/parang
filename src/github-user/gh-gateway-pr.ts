@@ -8,7 +8,11 @@ import type {
 } from "./gh-gateway.js";
 import { array, boolean, number, object, parseJson, slurpedPaginatedArray, string } from "./gh-gateway-json.js";
 import {
+  type CoherentPullRequestObservationDiagnostic,
   CoherentPullRequestObservationError,
+  type CoherentPullRequestObservationFailure,
+  type CoherentPullRequestObservationPhase,
+  createCoherentPullRequestDiagnostic,
   createDescriptionObservationV1,
   type DescriptionObservationV1,
 } from "./pr-intent.js";
@@ -74,7 +78,7 @@ export type CoherentPullRequestObservation = Readonly<{
 export interface CiRefreshReadOptions {
   readonly enrichWithRestDiagnostics: boolean;
   readonly reuseNegativeDiagnostics: boolean;
-  readonly shouldObserveChecks: (initial: PullRequestData) => boolean;
+  readonly initial: PullRequestData;
   readonly onHeadRead: (headSha: string) => void;
   readonly onBaseRead: (baseSha: string) => void;
   readonly onCheckOutcome: (outcome: "success" | "failure" | "rate_limited") => void;
@@ -628,20 +632,17 @@ export async function getCoherentPullRequestObservation(
   );
 }
 
-/** The only bracket that uses its own initial eligibility read as the coherent before. */
+/** Complete the control refresh using its authenticated eligibility read as the opening view. */
 export async function getPullRequestCiRefreshObservation(
   run: Run,
   pr: PullRequestRef,
   expectedHeadSha: string,
   options: CiRefreshReadOptions,
   negatives: NegativeCheckDiagnostics,
-): Promise<Readonly<{ initial: PullRequestData; coherent?: CoherentPullRequestObservation }>> {
-  const initial = Object.freeze(await getPullRequest(run, pr));
-  options.onHeadRead(initial.headRefOid);
-  options.onBaseRead(initial.baseRefOid);
-  if (!options.shouldObserveChecks(initial)) return { initial };
+): Promise<CoherentPullRequestObservation> {
+  const { initial } = options;
   assertHeadSha(expectedHeadSha);
-  const coherent = await completeCoherentPullRequestObservation(
+  return completeCoherentPullRequestObservation(
     run,
     pr,
     expectedHeadSha,
@@ -661,7 +662,6 @@ export async function getPullRequestCiRefreshObservation(
     options.onHeadRead,
     options.onCheckOutcome,
   );
-  return { initial, coherent };
 }
 
 async function completeCoherentPullRequestObservation(
@@ -674,9 +674,25 @@ async function completeCoherentPullRequestObservation(
   onHeadRead?: (headSha: string) => void,
   onCheckOutcome?: CiRefreshReadOptions["onCheckOutcome"],
 ): Promise<CoherentPullRequestObservation> {
+  const diagnostic = (
+    reason: CoherentPullRequestObservationFailure,
+    phase: CoherentPullRequestObservationPhase,
+    observedHeadSha: string,
+  ): CoherentPullRequestObservationDiagnostic =>
+    createCoherentPullRequestDiagnostic({
+      reason,
+      phase,
+      pullRequestNumber: pr.number,
+      expectedHeadSha,
+      observedHeadSha,
+    });
   const expectedHead = expectedHeadSha.toLowerCase();
   if (before.headRefOid.toLowerCase() !== expectedHead) {
-    throw new CoherentPullRequestObservationError("expected_head_mismatch");
+    throw new CoherentPullRequestObservationError(
+      "expected_head_mismatch",
+      undefined,
+      diagnostic("expected_head_mismatch", "initial_head", before.headRefOid),
+    );
   }
   const description = descriptionObservation(before);
   let checks: PullRequestChecksObservation;
@@ -684,28 +700,44 @@ async function completeCoherentPullRequestObservation(
   try {
     checks = await observeChecks(pr, expectedHeadSha);
     after = await getPullRequest(run, pr);
+    onHeadRead?.(after.headRefOid);
+    onBaseRead?.(after.baseRefOid);
   } catch (error) {
     onCheckOutcome?.(classifyGhError(error) ? "rate_limited" : "failure");
     throw error;
   }
-  onHeadRead?.(after.headRefOid);
-  onBaseRead?.(after.baseRefOid);
   const mergeabilityObservedAt = new Date(Date.now()).toISOString();
 
   if (after.headRefOid.toLowerCase() !== before.headRefOid.toLowerCase()) {
     onCheckOutcome?.("failure");
-    throw new CoherentPullRequestObservationError("head_drift");
+    throw new CoherentPullRequestObservationError(
+      "head_drift",
+      undefined,
+      diagnostic("head_drift", "reread", after.headRefOid),
+    );
   }
   if (after.baseRefOid.toLowerCase() !== before.baseRefOid.toLowerCase()) {
     onCheckOutcome?.("failure");
-    throw new CoherentPullRequestObservationError("base_drift");
+    throw new CoherentPullRequestObservationError(
+      "base_drift",
+      undefined,
+      diagnostic("base_drift", "reread", after.headRefOid),
+    );
   }
   onCheckOutcome?.("success");
   if (after.state !== before.state || after.authorLogin.toLowerCase() !== before.authorLogin.toLowerCase()) {
-    throw new CoherentPullRequestObservationError("state_drift");
+    throw new CoherentPullRequestObservationError(
+      "state_drift",
+      undefined,
+      diagnostic("state_drift", "reread", after.headRefOid),
+    );
   }
   if (after.isDraft !== before.isDraft) {
-    throw new CoherentPullRequestObservationError("draft_drift");
+    throw new CoherentPullRequestObservationError(
+      "draft_drift",
+      undefined,
+      diagnostic("draft_drift", "reread", after.headRefOid),
+    );
   }
   let afterDigest: string | undefined;
   try {
@@ -714,7 +746,11 @@ async function completeCoherentPullRequestObservation(
     // A description that no longer projects has changed too.
   }
   if (afterDigest !== description.observedDescriptionDigest) {
-    throw new CoherentPullRequestObservationError("description_drift", after.baseRefOid);
+    throw new CoherentPullRequestObservationError(
+      "description_drift",
+      after.baseRefOid,
+      diagnostic("description_drift", "reread", after.headRefOid),
+    );
   }
 
   return Object.freeze({
@@ -939,7 +975,7 @@ async function awaitingWorkflowApproval(
   return false;
 }
 
-async function collectPullRequestRollup(
+export async function collectPullRequestRollup(
   run: Run,
   pr: PullRequestRef,
   expectedHeadSha?: string,
@@ -979,7 +1015,8 @@ async function collectPullRequestRollup(
   const headRefOid = observedHead.toLowerCase();
   const baseRefOid = string(pullRequest.baseRefOid, "pullRequest.baseRefOid").toLowerCase();
   assertHeadSha(baseRefOid);
-  onHeadRead?.(observedHead);
+  // Only an authenticated PR view can settle display evidence. A rejected
+  // rollup must not replace the opening view in a deferred webhook buffer.
   if (expectedHeadSha !== undefined && headRefOid !== expectedHeadSha.toLowerCase())
     throw new Error("Pull request head does not match the requested exact SHA");
   const commits = object(pullRequest.commits);

@@ -8,7 +8,7 @@ import {
   getPullRequestRestChecks,
   listOpenPullRequests,
 } from "../src/github-user/gh-gateway-pr.js";
-import { MAX_PR_BODY_BYTES } from "../src/github-user/pr-intent.js";
+import { CoherentPullRequestObservationError, MAX_PR_BODY_BYTES } from "../src/github-user/pr-intent.js";
 import type { CommandResult } from "../src/github-user/types.js";
 import { ciAuthorizationFingerprint, evaluateCi } from "../src/runtime/production-command.js";
 import type { CiRollupState } from "../src/storage/repository-types.js";
@@ -172,6 +172,143 @@ test.each([
   ).rejects.toMatchObject({ kind: code, diagnosticCode: code, baseSha });
   expect(reads).toBe(2);
   expect(checkReads).toBe(1);
+});
+
+const DIAGNOSTIC_SHA_PREFIX_LENGTH = 12;
+const SECRET_PR_TITLE = "SECRET_PR_TITLE_MARKER";
+const SECRET_PR_BODY = "SECRET_PR_BODY_MARKER";
+const coherentDiagnosticKeys = new Set([
+  "pullRequestNumber",
+  "phase",
+  "reason",
+  "expectedHeadPrefix",
+  "observedHeadPrefix",
+  "correlationKey",
+]);
+
+function coherentDiagnostic(error: unknown): Record<string, unknown> {
+  expect(error).toBeInstanceOf(CoherentPullRequestObservationError);
+  const diagnostic = (error as { diagnostic?: unknown }).diagnostic;
+  expect(diagnostic).toBeDefined();
+  expect(typeof diagnostic).toBe("object");
+  const record = diagnostic as Record<string, unknown>;
+  for (const key of Object.keys(record)) expect(coherentDiagnosticKeys.has(key)).toBeTrue();
+  for (const [key, value] of Object.entries(record)) {
+    if (typeof value === "string") expect(value.length).toBeLessThanOrEqual(128);
+  }
+  if (record.correlationKey !== undefined) expect(record.correlationKey).toMatch(/^[A-Za-z0-9:._-]{1,64}$/);
+  const serialized = JSON.stringify(record);
+  expect(serialized).not.toContain(SECRET_PR_TITLE);
+  expect(serialized).not.toContain(SECRET_PR_BODY);
+  expect(serialized).not.toContain(HEAD_SHA);
+  expect(serialized).not.toContain(BASE_SHA);
+  return record;
+}
+
+test("coherent PR observation reports bounded before-read head mismatch diagnostics", async () => {
+  const observed = "c".repeat(40);
+  let reads = 0;
+  let checks = 0;
+  const error = await getCoherentPullRequestObservation(
+    async () => {
+      reads += 1;
+      return {
+        exitCode: 0,
+        stdout: JSON.stringify({
+          ...JSON.parse(pullRequestResponse()),
+          headRefOid: observed,
+          title: SECRET_PR_TITLE,
+          body: SECRET_PR_BODY,
+        }),
+        stderr: "",
+      };
+    },
+    { owner: "acme", repo: "widget", number: 42 },
+    HEAD_SHA,
+    async () => {
+      checks += 1;
+      return [];
+    },
+  ).then(
+    () => undefined,
+    (caught: unknown) => caught,
+  );
+  expect(error).toMatchObject({ kind: "expected_head_mismatch", diagnosticCode: "expected_head_mismatch" });
+  expect(coherentDiagnostic(error)).toMatchObject({
+    pullRequestNumber: 42,
+    phase: "initial_head",
+    reason: "expected_head_mismatch",
+    expectedHeadPrefix: HEAD_SHA.slice(0, DIAGNOSTIC_SHA_PREFIX_LENGTH),
+    observedHeadPrefix: observed.slice(0, DIAGNOSTIC_SHA_PREFIX_LENGTH),
+  });
+  expect(reads).toBe(1);
+  expect(checks).toBe(0);
+});
+
+test("coherent PR gateway reports reread-phase head drift diagnostics", async () => {
+  const observed = "c".repeat(40);
+  let reads = 0;
+  let checks = 0;
+  const gateway = createGhGateway({ kind: "github_user", token: "test-token" }, async ({ args }) => {
+    expect(args.slice(0, 2)).toEqual(["pr", "view"]);
+    reads += 1;
+    return {
+      exitCode: 0,
+      stdout: JSON.stringify({
+        ...JSON.parse(pullRequestResponse()),
+        headRefOid: reads === 1 ? HEAD_SHA : observed,
+        title: SECRET_PR_TITLE,
+        body: SECRET_PR_BODY,
+      }),
+      stderr: "",
+    };
+  });
+  const caught = await gateway.getCoherentPullRequestObservation!(
+    { owner: "acme", repo: "widget", number: 42 },
+    HEAD_SHA,
+    async () => {
+      checks += 1;
+      return [];
+    },
+  ).then(
+    () => undefined,
+    (error: unknown) => error,
+  );
+  expect(caught).toMatchObject({ kind: "head_drift", diagnosticCode: "head_drift" });
+  expect(coherentDiagnostic(caught)).toMatchObject({
+    pullRequestNumber: 42,
+    phase: "reread",
+    reason: "head_drift",
+    expectedHeadPrefix: HEAD_SHA.slice(0, DIAGNOSTIC_SHA_PREFIX_LENGTH),
+    observedHeadPrefix: observed.slice(0, DIAGNOSTIC_SHA_PREFIX_LENGTH),
+  });
+  expect(reads).toBe(2);
+  expect(checks).toBe(1);
+});
+
+test("coherent PR observation omits an unvalidated observed SHA prefix", async () => {
+  const error = await getCoherentPullRequestObservation(
+    async () => ({
+      exitCode: 0,
+      stdout: JSON.stringify({ ...JSON.parse(pullRequestResponse()), headRefOid: "not-a-sha" }),
+      stderr: "",
+    }),
+    { owner: "acme", repo: "widget", number: 42 },
+    HEAD_SHA,
+    async () => [],
+  ).then(
+    () => undefined,
+    (caught: unknown) => caught,
+  );
+  expect(error).toMatchObject({ kind: "expected_head_mismatch", diagnosticCode: "expected_head_mismatch" });
+  const diagnostic = coherentDiagnostic(error);
+  expect(diagnostic).toMatchObject({
+    pullRequestNumber: 42,
+    phase: "initial_head",
+    reason: "expected_head_mismatch",
+    expectedHeadPrefix: HEAD_SHA.slice(0, DIAGNOSTIC_SHA_PREFIX_LENGTH),
+  });
+  expect(Object.hasOwn(diagnostic, "observedHeadPrefix")).toBeFalse();
 });
 
 test("a coherent CI-only seam without mergeability timestamp remains valid CI without display freshness", async () => {

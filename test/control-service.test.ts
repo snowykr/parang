@@ -23,6 +23,50 @@ import { emptyDashboardStatus } from "./fixtures/dashboard-ui.js";
 
 const pullRequestUrl = "https://github.com/acme/widget/pull/7";
 const diagnosticIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const observedAt = "2026-12-18T00:00:00.000Z";
+const inspectedAt = "2026-12-18T01:02:03.000Z";
+const inspectedHead = "a".repeat(40);
+const inspectedBase = "b".repeat(40);
+const ciMessage = "GitHub still reports a queued check for a completed workflow. Required CI is still pending.";
+
+type CiInspection =
+  | {
+      readonly status: "confirmed";
+      readonly reason: "queued_check_in_successful_actions_attempt";
+      readonly check: Readonly<{ readonly name: string; readonly link: string | null }>;
+      readonly workflowRunLink: string | null;
+      readonly observedAt: string;
+      readonly message: string;
+    }
+  | {
+      readonly status: "unknown";
+      readonly reason: null;
+      readonly check: null;
+      readonly workflowRunLink: null;
+      readonly observedAt: string;
+      readonly message: null;
+    };
+
+const confirmedInspection: CiInspection = {
+  status: "confirmed",
+  reason: "queued_check_in_successful_actions_attempt",
+  check: {
+    name: "Affected path validation / test:packages/coding-agent/test/sdk-downgrade-rollback.test.ts",
+    link: "https://github.com/acme/widget/runs/153608939094",
+  },
+  workflowRunLink: "https://github.com/acme/widget/actions/runs/49836882299",
+  observedAt: inspectedAt,
+  message: ciMessage,
+};
+
+const unknownInspection: CiInspection = {
+  status: "unknown",
+  reason: null,
+  check: null,
+  workflowRunLink: null,
+  observedAt: inspectedAt,
+  message: null,
+};
 
 /** Reads the correlation id the handler appends to its diagnostic line. */
 function diagnosticIdFrom(log: string): string {
@@ -87,6 +131,7 @@ function fixture(
     readonly lifecycle?: Partial<RepositoryCliApi>;
     readonly status?: DashboardStatus;
     readonly reviews?: ControlReviewReader;
+    readonly inspectCi?: (request: unknown) => Promise<CiInspection>;
   } = {},
 ) {
   const controls: DashboardControl = {
@@ -137,7 +182,37 @@ function fixture(
     },
     attempts: () => [],
   };
-  return { service: createControlService(controls, lifecycle, reviews), controls, lifecycle, reviews };
+  return {
+    service: createControlService(controls, lifecycle, reviews, options.inspectCi),
+    controls,
+    lifecycle,
+    reviews,
+  };
+}
+
+function statusReader(overrides: Partial<ControlReviewReader> = {}): ControlReviewReader {
+  const queued = job({ headSha: inspectedHead, baseSha: inspectedBase });
+  return {
+    repository: (host, owner, name) =>
+      host === "github.com" && owner.toLowerCase() === "acme" && name.toLowerCase() === "widget"
+        ? { id: repository.id, owner: "acme", name: "widget" }
+        : null,
+    observedHead: () => ({ sha: inspectedHead, observedAt, source: "ci_observation" as const }),
+    list: (filter) =>
+      [queued]
+        .map((value) => reviewJobView(value, []))
+        .filter(
+          (value) =>
+            (filter.repositoryId === undefined || value.repositoryId === filter.repositoryId) &&
+            (filter.state === undefined || value.state === filter.state) &&
+            (filter.pullRequestNumber === undefined || value.pullRequestNumber === filter.pullRequestNumber) &&
+            (filter.headSha === undefined || value.headSha?.toLowerCase() === filter.headSha.toLowerCase()),
+        )
+        .slice(filter.offset ?? 0, (filter.offset ?? 0) + (filter.limit ?? 200)),
+    get: (jobId) => (jobId === queued.id ? reviewJobView(queued, []) : undefined),
+    attempts: () => [],
+    ...overrides,
+  };
 }
 
 async function expectControlError(
@@ -148,6 +223,124 @@ async function expectControlError(
 ): Promise<void> {
   await expect(service.execute(operation, input)).rejects.toMatchObject({ code });
 }
+
+test("#396 review status inspects CI only with explicit inspectCi and returns a bounded inspection", async () => {
+  const requests: unknown[] = [];
+  let inspection: CiInspection = confirmedInspection;
+  const { service } = fixture({
+    reviews: statusReader(),
+    inspectCi: async (request) => {
+      requests.push(request);
+      return inspection;
+    },
+  });
+
+  const ordinary = await service.execute("review.status", { url: pullRequestUrl });
+  expect(ordinary).not.toHaveProperty("ciInspection");
+  expect(requests).toEqual([]);
+
+  const inspected = await service.execute("review.status", { url: pullRequestUrl, inspectCi: true });
+  expect(inspected).toMatchObject({ disposition: "queued" });
+  expect((inspected as { ciInspection: unknown }).ciInspection).toEqual(confirmedInspection);
+  expect(requests).toHaveLength(1);
+  expect(requests[0]).toMatchObject({
+    repository: { id: repository.id, host: "github.com", owner: "acme", name: "widget" },
+    pullRequestNumber: 7,
+    headSha: inspectedHead,
+    baseSha: inspectedBase,
+    observedAt,
+  });
+
+  inspection = unknownInspection;
+  const unknown = await service.execute("review.status", { url: pullRequestUrl, inspectCi: true });
+  expect((unknown as { ciInspection: unknown }).ciInspection).toEqual(unknownInspection);
+  expect(requests).toHaveLength(2);
+});
+
+test("#396 review status rejects malformed inspectCi and reports unavailable inspection data as unknown", async () => {
+  let calls = 0;
+  const { service } = fixture({
+    reviews: statusReader(),
+    inspectCi: async () => {
+      calls += 1;
+      return confirmedInspection;
+    },
+  });
+  for (const input of [
+    { url: pullRequestUrl, inspectCi: "true" },
+    { url: pullRequestUrl, inspectCi: 1 },
+    { url: pullRequestUrl, inspectCi: null },
+    { url: pullRequestUrl, inspectCi: {} },
+    { url: pullRequestUrl, inspectCi: true, unexpected: true },
+    { inspectCi: true },
+    { url: "https://github.com/acme/widget/pull/7?token=secret", inspectCi: true },
+  ])
+    await expectControlError("review.status", input, "USAGE", service);
+  expect(calls).toBe(0);
+
+  // No local head or an ambiguous head leaves GitHub uninspected and reports unknown.
+  for (const observedHead of [null, { sha: null, observedAt, source: "ambiguous" as const }]) {
+    let headCalls = 0;
+    const noHead = fixture({
+      reviews: statusReader({ observedHead: () => observedHead }),
+      inspectCi: async () => {
+        headCalls += 1;
+        return confirmedInspection;
+      },
+    });
+    const result = await noHead.service.execute("review.status", { url: pullRequestUrl, inspectCi: true });
+    expect(result).toMatchObject({
+      ciInspection: { status: "unknown", reason: null, check: null, workflowRunLink: null, message: null },
+    });
+    expect(headCalls).toBe(0);
+  }
+
+  // A failed inspection is unknown and does not leak upstream diagnostics.
+  const rejection = fixture({
+    reviews: statusReader(),
+    inspectCi: async () => {
+      throw new Error("GitHub 403 with token=secret-token");
+    },
+  });
+  const rejected = await rejection.service.execute("review.status", { url: pullRequestUrl, inspectCi: true });
+  expect(rejected).toMatchObject({
+    ciInspection: {
+      status: "unknown",
+      reason: null,
+      check: null,
+      workflowRunLink: null,
+      message: null,
+      observedAt: expect.any(String),
+    },
+  });
+  expect(JSON.stringify(rejected)).not.toContain("secret-token");
+
+  // An unwired inspector is an unavailable capability, like other optional controls.
+  const unwired = fixture({ reviews: statusReader() });
+  await expectControlError("review.status", { url: pullRequestUrl, inspectCi: true }, "UNAVAILABLE", unwired.service);
+});
+
+test("#396 review status discards a confirmation when the observed head changes during inspection", async () => {
+  let head: { readonly sha: string; readonly observedAt: string; readonly source: "ci_observation" } = {
+    sha: inspectedHead,
+    observedAt,
+    source: "ci_observation",
+  };
+  let calls = 0;
+  const { service } = fixture({
+    reviews: statusReader({ observedHead: () => head }),
+    inspectCi: async () => {
+      calls += 1;
+      head = { sha: "c".repeat(40), observedAt: "2026-12-18T00:00:01.000Z", source: "ci_observation" };
+      return confirmedInspection;
+    },
+  });
+  const result = await service.execute("review.status", { url: pullRequestUrl, inspectCi: true });
+  expect(calls).toBe(1);
+  expect(result).toMatchObject({
+    ciInspection: { status: "unknown", reason: null, check: null, workflowRunLink: null, message: null },
+  });
+});
 
 test("repo show exposes safe durable webhook reconciliation status", async () => {
   const base = fixture();
