@@ -1719,14 +1719,17 @@ Rollback keeps the controller, worker and every resident on one build and SDK:
    `parang update --rollback` and wait for its end in `parang update --status`.
    It restores the matched 0.5.7 runtime and database backup taken by that
    update, replaces the jobs and settings recorded since, and cancels reviews of
-   heads published since. System units: there is no supported rollback once the
-   control plane has migrated to schema 124. 0.5.7 refuses that database, and a
-   pre-upgrade database copy must not be restored as a fallback; recover forward
-   with a compatible build, or restore only through a separate offline recovery
-   plan with both roles stopped. Before migration (startup failed before schema
-   124), keep the worker stopped and redeploy 0.5.7 for both roles. Never delete
-   migration rows, CI evaluator proof, wakeup or retry rows, extension decisions,
-   grants or receipts to force an older build.
+   heads published since. System units: there is no supported rollback once any
+   0.5.8 migration has been applied (schema 122 or later). 0.5.7 refuses a
+   database at schema 122, 123 or 124, and a pre-upgrade database copy must not
+   be restored as a fallback. Redeploy 0.5.7 for both roles only when the
+   database is still at schema 121 (startup failed before migration 122 began),
+   keeping the worker stopped. If startup failed after schema 122 or 123 was
+   committed, recover forward by restarting 0.5.8 to complete the remaining
+   migrations through 124, or restore only through a separate offline recovery
+   plan with both roles stopped. Never delete migration rows, CI evaluator proof,
+   wakeup or retry rows, extension decisions, grants or receipts to force an
+   older build.
 4. Probe each SSH worker (step 4, expecting 0.5.7 and SDK 0.23.0), check
    Local readiness and SSH tests as in step 6, then restore the recorded lanes.
 
@@ -2766,7 +2769,7 @@ reason, and for a grant the nonce, grant ID, producer/milestone sequences, fixed
 ID, producer/milestone sequences, extension duration or extended deadline. Both
 tables reject update and delete, and checks bind a grant to one
 exact execution and to the 15-second decision window. There is no schema
-downgrade. 0.5.8 advances schema 121 to 124 through migrations 122 and 123;
+downgrade. 0.5.8 advances schema 121 to 124 through migrations 122–124;
 follow [Upgrading from 0.5.7 to 0.5.8](#upgrading-from-057-to-058) for the full
 order.
 
@@ -2788,17 +2791,20 @@ and workspace copies from before the switch and restore them with the matching
 build; do not run an older resident against roots used by the new build. There
 is no mixed-version operation.
 
-There is no schema downgrade and never an older binary on schema 124. On user
-units, roll back only with `parang update --rollback` to the matched runtime and
-database backup of that update, and restore the pre-upgrade resident roots and
-build together. On system units there is no supported rollback once the control
-plane has migrated to schema 124: do not restore a pre-upgrade database copy as
-a fallback; use a separate offline recovery plan with both roles stopped (see
-[Recovery and rollback](#recovery-and-rollback)). Before migration (startup
-failed before schema 124), keep the worker stopped and return both roles and
-residents to the previous matched build. Never delete migration rows, extension
-decisions, grants or receipts to force an older build. This adds no operator
-setting: the extension duration is fixed at 30 minutes,
+There is no schema downgrade and never an older binary on schema 122 or later.
+On user units, roll back only with `parang update --rollback` to the matched
+runtime and database backup of that update, and restore the pre-upgrade resident
+roots and build together. On system units there is no supported rollback once
+any 0.5.8 migration has been applied (schema 122 or later): 0.5.7 refuses a
+database at schema 122, 123 or 124, so do not restore a pre-upgrade database copy
+as a fallback. Return both roles and residents to the previous matched build
+only when the database is still at schema 121 (startup failed before migration
+122 began), keeping the worker stopped. If startup failed after schema 122 or
+123 was committed, recover forward by restarting 0.5.8 to complete the remaining
+migrations through 124, or use a separate offline recovery plan with both roles
+stopped (see [Recovery and rollback](#recovery-and-rollback)). Never delete
+migration rows, extension decisions, grants or receipts to force an older build.
+This adds no operator setting: the extension duration is fixed at 30 minutes,
 `PARANG_REVIEW_DEADLINE_MINUTES` remains the soft deadline, and concurrency,
 scheduler, publication and cleanup procedures are unchanged.
 
