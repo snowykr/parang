@@ -786,6 +786,28 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
     if (runtime.diagnose) runtime.diagnose(fields);
     else (runtime.logger ?? new StructuredLogger()).error("daemon worker failed", { ...fields });
   };
+  const diagnoseRefreshCoherent = (repositoryId: string, error: unknown): void => {
+    const coherent = coherentDiagnosticFields(error);
+    diagnose("reconciliation", error, {
+      operation: "refresh",
+      repositoryId,
+      ...(coherent ?? { reason: failureReason(error) }),
+    });
+  };
+  const supersededPendingHead = (
+    repositoryId: string,
+    pullRequestNumber: number,
+    headSha: string,
+    error: unknown,
+  ): boolean =>
+    error instanceof CoherentPullRequestObservationError &&
+    error.kind === "expected_head_mismatch" &&
+    repositories
+      .listOpenReviewRequests(repositoryId)
+      .some(
+        (request) =>
+          request.pullRequestNumber === pullRequestNumber && request.headSha.toLowerCase() !== headSha.toLowerCase(),
+      );
   const inFlight = new Set<Promise<void>>();
   const track = (work: Promise<void>): void => {
     inFlight.add(work);
@@ -975,10 +997,24 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
             if (refreshedExactHeads.has(`${request.repositoryId}:${key}`)) continue;
             bootstrapped.add(key);
             refreshedExactHeads.add(`${request.repositoryId}:${key}`);
-            const observation = await runtime.refreshCi(repository, request.pullRequestNumber, request.headSha, false, {
-              reuseNegativeCheckDiagnostics: !fresh,
-              waitingMergeabilityLifetimeMs: displayLifetimeMs,
-            });
+            let observation: CiObservation | undefined;
+            try {
+              observation = await runtime.refreshCi(repository, request.pullRequestNumber, request.headSha, false, {
+                reuseNegativeCheckDiagnostics: !fresh,
+                waitingMergeabilityLifetimeMs: displayLifetimeMs,
+                reportCoherentDiagnostic: (repositoryId, error) => {
+                  if (!managementCurrent()) return;
+                  if (supersededPendingHead(repositoryId, request.pullRequestNumber, request.headSha, error)) return;
+                  diagnoseRefreshCoherent(repositoryId, error);
+                },
+              });
+            } catch (error) {
+              if (coherentDiagnosticFields(error) === undefined) throw error;
+              if (stopped || !managementCurrent()) break;
+              if (!supersededPendingHead(request.repositoryId, request.pullRequestNumber, request.headSha, error))
+                diagnoseRefreshCoherent(request.repositoryId, error);
+              continue;
+            }
             if (stopped || !managementCurrent()) break;
             if (!observation) continue;
             if (
@@ -994,7 +1030,10 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
               observation,
               stored.managementRevision,
             );
+            if (!managementCurrent()) break;
+            resetCoherentDiagnostics("refresh", request.repositoryId, request.pullRequestNumber);
           }
+          if (!managementCurrent()) continue;
           if (ciBootstrapSucceeded) {
             discoveryCiFailures.delete(repository.id);
             repositories.recordDiscoveryHealth(repository.id, "ci", "success");
@@ -1015,10 +1054,24 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
               moved.add(pending.pullRequestNumber);
               continue;
             }
-            const observation = await runtime.refreshCi(repository, pending.pullRequestNumber, pending.headSha, false, {
-              reuseNegativeCheckDiagnostics: !fresh,
-              waitingMergeabilityLifetimeMs: displayLifetimeMs,
-            });
+            let observation: CiObservation | undefined;
+            try {
+              observation = await runtime.refreshCi(repository, pending.pullRequestNumber, pending.headSha, false, {
+                reuseNegativeCheckDiagnostics: !fresh,
+                waitingMergeabilityLifetimeMs: displayLifetimeMs,
+                reportCoherentDiagnostic: (repositoryId, error) => {
+                  if (!managementCurrent()) return;
+                  if (supersededPendingHead(repositoryId, pending.pullRequestNumber, pending.headSha, error)) return;
+                  diagnoseRefreshCoherent(repositoryId, error);
+                },
+              });
+            } catch (error) {
+              if (coherentDiagnosticFields(error) === undefined) throw error;
+              if (stopped || !managementCurrent()) break;
+              if (!supersededPendingHead(pending.repositoryId, pending.pullRequestNumber, pending.headSha, error))
+                diagnoseRefreshCoherent(pending.repositoryId, error);
+              continue;
+            }
             if (stopped || !managementCurrent()) break;
             if (!observation) continue;
             if (
@@ -1033,6 +1086,8 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
               observation,
               stored.managementRevision,
             );
+            if (!managementCurrent()) break;
+            resetCoherentDiagnostics("refresh", pending.repositoryId, pending.pullRequestNumber);
           }
           if (!managementCurrent()) continue;
           appliedListings.set(repository.id, { revision: stored.managementRevision, listing });
@@ -1201,14 +1256,7 @@ export function startDaemonLifecycle<Runtime extends ControlPlaneRuntime>(
     const read: CiReadOptions = {
       reuseNegativeCheckDiagnostics: !fresh,
       waitingMergeabilityLifetimeMs: displayLifetimeMs,
-      reportCoherentDiagnostic: (repositoryId, error) => {
-        const coherent = coherentDiagnosticFields(error);
-        diagnose("reconciliation", error, {
-          operation: "refresh",
-          repositoryId,
-          ...(coherent ?? { reason: failureReason(error) }),
-        });
-      },
+      reportCoherentDiagnostic: (repositoryId, error) => diagnoseRefreshCoherent(repositoryId, error),
     };
     refreshingCi = true;
     let failedRefreshRepositoryId: string | undefined;

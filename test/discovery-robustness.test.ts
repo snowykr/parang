@@ -3439,14 +3439,14 @@ test(
         w.repositories,
         {
           ...w.control,
-          reconciliationIntervalMs: 50,
+          reconciliationIntervalMs: 600_000,
           diagnose: (diagnostic) => events.push(diagnostic as unknown as Record<string, unknown>),
         },
         createProductionPassedReviewDispatcher(w.repositories, gjcReviewPolicyDigest()),
       );
       try {
         await stop.startupReady;
-        expect(await until(() => w.repositories.listOpenReviewRequests("repo-0").length === 2)).toBeTrue();
+        expect(w.repositories.listOpenReviewRequests("repo-0")).toHaveLength(2);
         events.length = 0;
         attempts.set(7, 0);
         attempts.set(8, 0);
@@ -3457,15 +3457,9 @@ test(
             (event) =>
               event.operation === "refresh" && event.reason === "head_drift" && event.pullRequestNumber === number,
           );
-        expect(
-          await until(
-            () =>
-              (attempts.get(7) ?? 0) >= 3 &&
-              (attempts.get(8) ?? 0) >= 3 &&
-              refreshDiagnostics(7).length >= 1 &&
-              refreshDiagnostics(8).length >= 1,
-          ),
-        ).toBeTrue();
+        for (let pass = 0; pass < 3; pass += 1) await stop.refresh();
+        expect(attempts.get(7)).toBe(3);
+        expect(attempts.get(8)).toBe(3);
         expect(refreshDiagnostics(7)).toHaveLength(1);
         expect(refreshDiagnostics(8)).toHaveLength(1);
         expect(refreshDiagnostics(7)[0]).toMatchObject({
@@ -3495,11 +3489,32 @@ test(
 
         modes.set(7, "ok");
         const successesBefore = successes.get(7) ?? 0;
-        expect(await until(() => (successes.get(7) ?? 0) >= successesBefore + 2)).toBeTrue();
+        const siblingSuccesses = successes.get(8) ?? 0;
+        await stop.refresh();
+        await stop.refresh();
+        expect(successes.get(7)).toBe(successesBefore + 2);
+        expect(successes.get(8)).toBe(siblingSuccesses);
+        expect(refreshDiagnostics(7)).toHaveLength(1);
         expect(refreshDiagnostics(8)).toHaveLength(1);
 
         modes.set(7, "drift");
-        expect(await until(() => refreshDiagnostics(7).length >= 2)).toBeTrue();
+        await stop.refresh();
+        expect(refreshDiagnostics(7)).toHaveLength(2);
+        expect(refreshDiagnostics(8)).toHaveLength(1);
+        expect(refreshDiagnostics(7)[1]).toMatchObject({
+          component: "reconciliation",
+          operation: "refresh",
+          repositoryId: "repo-0",
+          pullRequestNumber: 7,
+          phase: "reread",
+          reason: "head_drift",
+          expectedHeadPrefix: heads.get(7)!.slice(0, DIAGNOSTIC_PREFIX_LENGTH),
+          observedHeadPrefix: drifted.get(7)!.slice(0, DIAGNOSTIC_PREFIX_LENGTH),
+          error: expect.any(Error),
+        });
+        await stop.refresh();
+        expect(refreshDiagnostics(7)).toHaveLength(2);
+        expect(refreshDiagnostics(8)).toHaveLength(1);
         await stop();
         expect(refreshDiagnostics(7)).toHaveLength(2);
         expect(refreshDiagnostics(8)).toHaveLength(1);
