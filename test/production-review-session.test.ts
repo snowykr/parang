@@ -61,7 +61,11 @@ import {
   RemoteReviewSourceFetchError,
   verifyRemoteCheckoutPolicyBlock,
 } from "../src/runtime/remote-review-compute.js";
-import { type ReviewAgentResult, reviewAgentResultDigest } from "../src/runtime/review-agent-protocol.js";
+import {
+  type ReviewAgentResult,
+  type ReviewProgressStatus,
+  reviewAgentResultDigest,
+} from "../src/runtime/review-agent-protocol.js";
 import { sendReviewTerminalAnalysis, startReviewTerminalHandoff } from "../src/runtime/review-terminal-handoff.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories, type RepositoryInput, type ReviewJob } from "../src/storage/repositories.js";
@@ -7293,7 +7297,8 @@ async function softDeadlineWaitUntil(condition: () => boolean, timeoutMs = 1_000
 }
 
 async function softDeadlineProductionFixture(input: {
-  readonly progressCheck: (input: SoftDeadlineProgressInput) => SoftDeadlineVerdict | Promise<SoftDeadlineVerdict>;
+  readonly progressCheck?: (input: SoftDeadlineProgressInput) => SoftDeadlineVerdict | Promise<SoftDeadlineVerdict>;
+  readonly localProgressCheck?: () => ReviewProgressStatus;
   readonly rejectOnAbort?: boolean;
 }) {
   const softDeadlineMs = 60 * 60_000;
@@ -7324,6 +7329,8 @@ async function softDeadlineProductionFixture(input: {
     let cleaned = false;
     let armAuthorizationRead: SoftDeadlineAuthorizationGate | undefined;
     let pendingAuthorizationRead: SoftDeadlineAuthorizationGate | undefined;
+    let pendingAuthorizationReadFailure = false;
+    let retainTerminalAnalysis: ((text: string) => void) | undefined;
     const runtime = await createProductionReviewWorkerRuntime({
       config: { providers: { github: {} } },
       repositories,
@@ -7346,10 +7353,13 @@ async function softDeadlineProductionFixture(input: {
           getPullRequest: async () => {
             const gate = pendingAuthorizationRead;
             if (gate !== undefined) {
+              const fail = pendingAuthorizationReadFailure;
               pendingAuthorizationRead = undefined;
+              pendingAuthorizationReadFailure = false;
               gate.reached.resolve();
               await gate.release.promise;
               gate.completed.resolve();
+              if (fail) throw new Error("transient gated pull request read failure");
             }
             return pullRequest;
           },
@@ -7374,6 +7384,7 @@ async function softDeadlineProductionFixture(input: {
         }),
         runReviewSession: async (sessionInput: Parameters<typeof runGjcReviewSession>[0]) => {
           signal = sessionInput.signal;
+          retainTerminalAnalysis = sessionInput.diagnostics?.retainTerminalAnalysis;
           sessionInput.signal?.addEventListener(
             "abort",
             () => {
@@ -7382,13 +7393,18 @@ async function softDeadlineProductionFixture(input: {
             },
             { once: true },
           );
+          if (input.localProgressCheck !== undefined) sessionInput.onProgressCheckReady?.(input.localProgressCheck);
           started.resolve();
           return session.promise;
         },
-        reviewProgressCheck: (checkInput: SoftDeadlineProgressInput) => {
-          checks.push(checkInput);
-          return input.progressCheck(checkInput);
-        },
+        ...(input.progressCheck === undefined
+          ? {}
+          : {
+              reviewProgressCheck: (checkInput: SoftDeadlineProgressInput) => {
+                checks.push(checkInput);
+                return input.progressCheck!(checkInput);
+              },
+            }),
       },
     } as unknown as Parameters<typeof createProductionReviewWorkerRuntime>[0]);
     const clock = softDeadlineClock();
@@ -7424,14 +7440,20 @@ async function softDeadlineProductionFixture(input: {
       checks,
       pending,
       resolveSession,
-      armAuthorizationRead() {
+      armAuthorizationRead(options: { readonly failGetPullRequest?: boolean } = {}) {
         const gate = softDeadlineAuthorizationGate();
         armAuthorizationRead = gate;
+        pendingAuthorizationReadFailure = options.failGetPullRequest === true;
         return {
           reached: gate.reached.promise,
           completed: gate.completed.promise,
           release: () => gate.release.resolve(),
         };
+      },
+      recordLocalResult(text = analysisOutput()): boolean {
+        if (retainTerminalAnalysis === undefined) return false;
+        retainTerminalAnalysis(text);
+        return true;
       },
       get signal(): AbortSignal | undefined {
         return signal;
@@ -7460,6 +7482,29 @@ async function softDeadlineProductionFixture(input: {
     database.close();
     throw error;
   }
+}
+
+function captureSoftDeadlineDecisionLogs() {
+  const entries: Array<Record<string, unknown>> = [];
+  const spy = spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+    for (const arg of args) {
+      if (typeof arg !== "string") continue;
+      for (const line of arg.split("\n")) {
+        if (!line.startsWith("{")) continue;
+        try {
+          const parsed = JSON.parse(line) as {
+            readonly message?: unknown;
+            readonly fields?: Record<string, unknown>;
+          };
+          if (parsed.message === "review execution extension decision" && parsed.fields !== undefined)
+            entries.push(parsed.fields);
+        } catch {
+          // Keep unrelated diagnostics on the same stderr sink out of the capture.
+        }
+      }
+    }
+  });
+  return { entries, restore: () => spy.mockRestore() };
 }
 
 test("#268 a live Local soft-deadline decision holds before abort and grants one 30-minute extension to the exact hard limit", async () => {
@@ -7687,7 +7732,7 @@ test("#268 exact regression: Local terminal handoff during authorization complet
     decision.resolve("running");
     expect(await Promise.race([authorization.reached.then(() => true), Bun.sleep(1_000).then(() => false)])).toBeTrue();
     expect(fixture.signal?.aborted).toBeFalse();
-    expect(fixture.repositories.recordLocalResult(fixture.job.id, claimToken)).toBeTrue();
+    expect(fixture.recordLocalResult()).toBeTrue();
     authorization.release();
     expect(
       await Promise.race([authorization.completed.then(() => true), Bun.sleep(1_000).then(() => false)]),
@@ -7736,6 +7781,152 @@ test("#268 a terminal Local result during a soft-deadline decision completes nor
     expect(fixture.clock.active().some((entry) => entry.due >= softDeadlineAt + 30 * 60_000)).toBeFalse();
   } finally {
     decision.resolve("running");
+    await fixture.dispose();
+  }
+});
+
+test("final boundary: a transient authorization GET failure after exact Local terminal handoff completes normally", async () => {
+  const decision = Promise.withResolvers<SoftDeadlineVerdict>();
+  const fixture = await softDeadlineProductionFixture({
+    progressCheck: () => decision.promise,
+    rejectOnAbort: false,
+  });
+  const claimToken = fixture.job.claimToken!;
+  try {
+    expect(fixture.repositories.openLocalResultHandoff(fixture.job.id, claimToken)).toBeTrue();
+    const softDeadlineAt = fixture.clock.base + 60 * 60_000;
+    await fixture.clock.advanceTo(softDeadlineAt);
+    expect(await softDeadlineWaitUntil(() => fixture.checks.length === 1)).toBeTrue();
+    const authorization = fixture.armAuthorizationRead({ failGetPullRequest: true });
+    decision.resolve("running");
+    expect(await Promise.race([authorization.reached.then(() => true), Bun.sleep(1_000).then(() => false)])).toBeTrue();
+    expect(fixture.signal?.aborted).toBeFalse();
+    expect(fixture.recordLocalResult()).toBeTrue();
+    authorization.release();
+    expect(
+      await Promise.race([authorization.completed.then(() => true), Bun.sleep(1_000).then(() => false)]),
+    ).toBeTrue();
+    await fixture.clock.flush();
+    await Bun.sleep(10);
+    expect(fixture.signal?.aborted).toBeFalse();
+    expect(fixture.repositories.getReviewExtensionGrant(fixture.job.id, claimToken)).toBeNull();
+    fixture.resolveSession(analysisOutput());
+    const execution = await fixture.pending;
+    expect(execution.completion?.kind).toBe("completed_publication");
+    expect(fixture.posts).toBe(1);
+    expect(fixture.signal?.aborted).toBeFalse();
+    expect(fixture.cleaned).toBeTrue();
+    expect(fixture.clock.active().some((entry) => entry.due >= softDeadlineAt + 30 * 60_000)).toBeFalse();
+  } finally {
+    decision.resolve("running");
+    await fixture.dispose();
+  }
+});
+
+test("final boundary: a granted Local extension decision logs the qualifying milestone age", async () => {
+  const logs = captureSoftDeadlineDecisionLogs();
+  const fixture = await softDeadlineProductionFixture({
+    localProgressCheck: () => ({
+      verdict: "running",
+      reason: "qualifying_progress",
+      producerSeq: 7,
+      milestoneSeq: 3,
+      milestoneAgeMs: 12_000,
+      phase: "model_wait_or_stream",
+    }),
+  });
+  try {
+    const claimToken = fixture.job.claimToken!;
+    const softDeadlineAt = fixture.clock.base + 60 * 60_000;
+    await fixture.clock.advanceTo(softDeadlineAt);
+    expect(
+      await softDeadlineWaitUntil(
+        () => fixture.repositories.getReviewExtensionGrant(fixture.job.id, claimToken) !== null,
+      ),
+    ).toBeTrue();
+    expect(await softDeadlineWaitUntil(() => logs.entries.length === 1)).toBeTrue();
+    expect(logs.entries[0]).toMatchObject({
+      jobId: fixture.job.id,
+      attemptId: claimToken,
+      decision: "granted",
+      reason: "qualifying_progress",
+      producerSeq: 7,
+      milestoneSeq: 3,
+      milestoneAgeMs: 12_000,
+    });
+  } finally {
+    logs.restore();
+    await fixture.dispose();
+  }
+});
+
+test("final boundary: a rejected Local extension decision logs the qualifying milestone age", async () => {
+  const logs = captureSoftDeadlineDecisionLogs();
+  const fixture = await softDeadlineProductionFixture({
+    rejectOnAbort: false,
+    localProgressCheck: () => ({
+      verdict: "stale",
+      reason: "no_qualifying_progress",
+      producerSeq: 9,
+      milestoneSeq: 4,
+      milestoneAgeMs: 12_000,
+      phase: "model_wait_or_stream",
+    }),
+  });
+  try {
+    const claimToken = fixture.job.claimToken!;
+    const softDeadlineAt = fixture.clock.base + 60 * 60_000;
+    await fixture.clock.advanceTo(softDeadlineAt);
+    expect(
+      await softDeadlineWaitUntil(
+        () => fixture.repositories.getReviewExtensionDecision(fixture.job.id, claimToken) !== null,
+      ),
+    ).toBeTrue();
+    expect(await softDeadlineWaitUntil(() => logs.entries.length === 1)).toBeTrue();
+    expect(logs.entries[0]).toMatchObject({
+      jobId: fixture.job.id,
+      attemptId: claimToken,
+      decision: "rejected",
+      reason: "stale",
+      observedReason: "no_qualifying_progress",
+      producerSeq: 9,
+      milestoneSeq: 4,
+      milestoneAgeMs: 12_000,
+    });
+  } finally {
+    logs.restore();
+    await fixture.dispose();
+  }
+});
+
+test("final boundary: an unknown Local extension decision logs a null milestone age", async () => {
+  const logs = captureSoftDeadlineDecisionLogs();
+  const fixture = await softDeadlineProductionFixture({
+    rejectOnAbort: false,
+    localProgressCheck: () => ({
+      verdict: "unknown",
+      reason: "missing",
+      producerSeq: 0,
+      milestoneSeq: 0,
+      milestoneAgeMs: null,
+      phase: "unknown",
+    }),
+  });
+  try {
+    const claimToken = fixture.job.claimToken!;
+    const softDeadlineAt = fixture.clock.base + 60 * 60_000;
+    await fixture.clock.advanceTo(softDeadlineAt);
+    expect(await softDeadlineWaitUntil(() => logs.entries.length === 1)).toBeTrue();
+    expect(logs.entries[0]).toMatchObject({
+      jobId: fixture.job.id,
+      attemptId: claimToken,
+      decision: "rejected",
+      reason: "unknown",
+      observedReason: "missing",
+      milestoneAgeMs: null,
+    });
+  } finally {
+    logs.restore();
     await fixture.dispose();
   }
 });

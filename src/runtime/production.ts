@@ -2720,7 +2720,7 @@ async function createProductionRoleRuntime(
       onPreparationDispatched: () => void,
       onLocalExecutionStarted: () => void,
       onLocalProducerStarted: () => void,
-      onLocalResult: () => void,
+      onLocalResult: () => boolean,
       onLocalNoResult: () => void,
       onLocalUnknownResult: () => void,
       onUndrained: (error: UndrainedCommandError) => void,
@@ -3580,8 +3580,14 @@ async function createProductionRoleRuntime(
               const seam = options.seams?.reviewProgressCheck;
               if (seam !== undefined) {
                 const verdict = seam({ jobId: job.id, attemptId, signal });
-                if (typeof verdict === "string") return { verdict, producerSeq: 0, milestoneSeq: 0 };
-                return verdict.then((resolved) => ({ verdict: resolved, producerSeq: 0, milestoneSeq: 0 }));
+                if (typeof verdict === "string")
+                  return { verdict, producerSeq: 0, milestoneSeq: 0, milestoneAgeMs: null };
+                return verdict.then((resolved) => ({
+                  verdict: resolved,
+                  producerSeq: 0,
+                  milestoneSeq: 0,
+                  milestoneAgeMs: null,
+                }));
               }
               if (localProgressCheck === undefined) return null;
               try {
@@ -3591,6 +3597,7 @@ async function createProductionRoleRuntime(
                   reason: status.reason,
                   producerSeq: status.producerSeq,
                   milestoneSeq: status.milestoneSeq,
+                  milestoneAgeMs: status.milestoneAgeMs,
                 };
               } catch {
                 return {
@@ -3598,6 +3605,7 @@ async function createProductionRoleRuntime(
                   reason: "missing",
                   producerSeq: 0,
                   milestoneSeq: 0,
+                  milestoneAgeMs: null,
                 };
               }
             },
@@ -3633,6 +3641,7 @@ async function createProductionRoleRuntime(
                 observedReason: info.progress?.reason,
                 producerSeq: info.progress?.producerSeq,
                 milestoneSeq: info.progress?.milestoneSeq,
+                milestoneAgeMs: info.progress?.milestoneAgeMs ?? null,
                 decisionNowMs: info.decisionNowMs,
               });
             },
@@ -3644,6 +3653,7 @@ async function createProductionRoleRuntime(
                 reason: info.progress.reason ?? "qualifying_progress",
                 producerSeq: info.progress.producerSeq,
                 milestoneSeq: info.progress.milestoneSeq,
+                milestoneAgeMs: info.progress.milestoneAgeMs ?? null,
                 softDeadlineMs: info.softDeadlineMs,
                 extensionDeadlineMs: info.extensionDeadlineMs,
                 decisionNowMs: info.decisionNowMs,
@@ -3963,7 +3973,7 @@ async function createProductionRoleRuntime(
                           diagnostics: {
                             executionPath: diagnostics.executionPath,
                             retainTerminalAnalysis: (text) => {
-                              onLocalResult();
+                              if (onLocalResult()) localExecutionBudget?.markTerminalHandoff();
                               diagnostics!.captureResult(text);
                             },
                             openingLocalHandoff: onLocalProducerStarted,
@@ -4963,7 +4973,9 @@ async function createProductionRoleRuntime(
                   if (!options.repositories.recordLocalResult(job.id, claimToken))
                     throw new Error("Local result handoff lost its exact attempt fence");
                   localResultRecorded = true;
+                  return true;
                 }
+                return options.repositories.recordLocalResult(job.id, claimToken);
               },
               () => {
                 localNoResult = true;

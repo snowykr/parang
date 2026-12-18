@@ -27,6 +27,7 @@ export interface ReviewExecutionProgress {
   readonly reason?: string;
   readonly producerSeq: number;
   readonly milestoneSeq: number;
+  readonly milestoneAgeMs: number | null;
 }
 
 export interface LocalReviewExecutionBudgetOptions {
@@ -101,6 +102,7 @@ export class LocalReviewExecutionBudget {
   private softDeadlineMs = 0;
   private terminalObserved = false;
   private terminalRejectionRecorded = false;
+  private decidingProgress: ReviewExecutionProgress | undefined;
   private active = true;
   private readonly abortListener = (): void => this.cancel();
 
@@ -174,6 +176,18 @@ export class LocalReviewExecutionBudget {
       return;
     }
     this.active = false;
+  }
+
+  /**
+   * The exact Local result handoff was durably recorded. Stop any pending
+   * authorization and keep only the original bounded decision grace so the
+   * session can settle without extending the deadline.
+   */
+  markTerminalHandoff(): void {
+    if (this.state !== "deciding") return;
+    this.terminalObserved = true;
+    if (this.decisionAbort !== undefined && !this.decisionAbort.signal.aborted) this.decisionAbort.abort();
+    this.recordTerminalRejection(this.decidingProgress);
   }
 
   private handleSoftDeadline(): void {
@@ -255,6 +269,7 @@ export class LocalReviewExecutionBudget {
       this.reject("unknown", progress, "unknown");
       return;
     }
+    this.decidingProgress = progress;
     const decisionSignal = decisionAbort.signal;
     let outcome: Promise<LocalExtensionDecision>;
     try {

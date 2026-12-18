@@ -8244,6 +8244,76 @@ test.each([
   }
 });
 
+test.each([
+  "strict request",
+  "queued",
+] as const)("final boundary: legacy fresh CI approval stays Review requested without Inactive authority on %s cards", async (path) => {
+  const app = await createDashboardApp();
+  const { database, repositories } = fixture();
+  try {
+    const sha = head("e");
+    const number = 734;
+    if (path === "strict request") {
+      repositories.upsertReviewRequest({
+        requestAuthority: "assignment",
+        repositoryId: repository.id,
+        pullRequestNumber: number,
+        headSha: sha,
+        source: "poll",
+      });
+    } else {
+      queueAutomaticJob(database, repositories, number, sha);
+    }
+    repositories.recordCiSnapshot(
+      repository.id,
+      number,
+      sha,
+      "PENDING",
+      undefined,
+      false,
+      undefined,
+      {
+        reviewConfigId,
+        policyDigest: repository.policyDigest,
+        displayCiObservedAt: new Date().toISOString(),
+      },
+      true,
+    );
+    confirmDashboardHead(repositories, number, sha);
+    const view = drawOnly(app, repositories, number);
+    expect(view.card).toMatchObject(
+      path === "strict request"
+        ? {
+            kind: "REQUESTED_AWAITING_CI",
+            lane: "Queued",
+            tag: "REVIEW REQUESTED",
+            headSha: sha,
+            ciRunning: false,
+          }
+        : {
+            kind: "QUEUED",
+            lane: "Queued",
+            tag: "QUEUED",
+            headSha: sha,
+            gate: { kind: "NONE" },
+          },
+    );
+    expect(view.card).not.toHaveProperty("ciObservation");
+    expect(view.card).not.toHaveProperty("ciEvaluatorVersion");
+    expect(view.card).not.toHaveProperty("rollupState");
+    expect(view.card).not.toHaveProperty("ciPolicyResult");
+    expect(view.lane).toBe("Queued");
+    expect(view.count("Queued")).toBe("1");
+    expect(view.count("Inactive")).toBe("0");
+    expect(view.badge?.textContent).toBe("Review requested");
+    expect(view.badge?.classList.contains("tone-neutral")).toBeTrue();
+    expect(view.rendered.textContent).not.toContain("CI approval waiting");
+    expect(view.reasons).toEqual([]);
+  } finally {
+    database.close();
+  }
+});
+
 // #377: status badges read in sentence case at the display boundary; CI/SSH stay acronyms and
 // the canonical uppercase tags stay on the wire.
 function sentenceCaseCard(number: number, fields: Record<string, unknown>): DashboardCard {

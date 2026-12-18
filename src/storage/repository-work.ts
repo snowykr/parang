@@ -7472,7 +7472,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           ...base,
           kind: "REQUESTED_AWAITING_CI",
           lane: "Queued",
-          tag: ci.ci_approval_waiting === 1 ? "CI APPROVAL WAITING" : "REVIEW REQUESTED",
+          tag: currentEvidenceCi && ci.ci_approval_waiting === 1 ? "CI APPROVAL WAITING" : "REVIEW REQUESTED",
           copy: "Review requested · awaiting CI observation.",
           ciRunning: ci.running === 1,
           ciStatus: ci.status,
@@ -11579,10 +11579,6 @@ export class RepositoryWork extends RepositoryLifecycle {
           ))
       )
         return null;
-      // An admitted auto-self incarnation drains independently of all scheduling
-      // switches and projection visibility. CI is captured separately and claim
-      // reads its latest evidence without rewriting this attempt on rediscovery.
-      if (continuesAuto) return mapJob(existing);
       const explicitSnapshot =
         !requireCi && typeof snapshotId === "string"
           ? this.database.sqlite
@@ -11674,6 +11670,48 @@ export class RepositoryWork extends RepositoryLifecycle {
             (existing.projection_digest?.toLowerCase() ?? undefined) ===
               (descriptionIdentity.projectionDigest ?? undefined);
       const policyDigest = identity.policyDigest ?? identity.reviewConfigId;
+      // An admitted auto-self incarnation drains independently of all scheduling
+      // switches and projection visibility. CI is captured separately and claim
+      // reads its latest evidence without rewriting this attempt on rediscovery.
+      // A CI-off identity rotation revives its destination row without a
+      // fingerprint, so a fresh authenticated PR-only observation must reseal
+      // that exact continuation before the claim can take it.
+      if (continuesAuto) {
+        const resealsAutoPlaceholder =
+          !requireCi &&
+          existing.state === "QUEUED" &&
+          (existing.ci_fingerprint === null || existing.ci_fingerprint === undefined) &&
+          snapshotId === undefined &&
+          identity.ciFingerprint === optionalCiFingerprint(headSha, identity.baseSha) &&
+          fingerprint !== undefined &&
+          this.autoSelfReviewAdmissionAllowed(repositoryId, pullRequestNumber, headSha, identity, existing);
+        if (!resealsAutoPlaceholder || fingerprint === undefined) return mapJob(existing);
+        const resealEpoch = evidenceEpoch({
+          repositoryId,
+          pullRequestNumber,
+          headSha,
+          baseSha: existing.base_sha,
+          reviewConfigId: existing.review_config_id,
+          policyDigest,
+          ...(existing.request_epoch === null || existing.request_epoch === undefined
+            ? {}
+            : { requestEpoch: existing.request_epoch }),
+          ciFingerprint: fingerprint,
+          ...descriptionIdentity,
+        });
+        const resealed = this.database.sqlite
+          .query(
+            `UPDATE review_jobs SET ci_fingerprint = ?, evidence_epoch = ?, ci_snapshot_id = ?
+             WHERE id = ? AND state = 'QUEUED' AND evidence_epoch IS ? AND ci_fingerprint IS NULL RETURNING id`,
+          )
+          .get(fingerprint, resealEpoch.digest, resolvedSnapshotId, existing.id, existing.evidence_epoch ?? null);
+        if (!resealed) return null;
+        return {
+          ...mapJob(existing),
+          evidenceEpoch: resealEpoch.digest,
+          ciFingerprint: fingerprint,
+        };
+      }
       // The validated private identity continuation uses the same durable
       // request proof even when visibility was cleared before startup. Fresh
       // admission must still obtain its epoch from an uncleared projection.

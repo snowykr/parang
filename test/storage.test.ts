@@ -30,6 +30,7 @@ import {
   descriptionIdentityIsCurrent,
   makeAutoSelfReviewEpoch,
   makeDescriptionSnapshotKey,
+  optionalCiFingerprint,
   type PublicationIntentV2Identity,
   publicationActionKeyV2,
   publicationBodyDigestV2,
@@ -14995,6 +14996,193 @@ test("exact regression: CI-off rotated no-snapshot job requires PR-only revalida
       headSha: head,
       reviewConfigId: rotatedConfig,
     });
+  } finally {
+    database.close();
+  }
+});
+
+test("final boundary: CI-off rotated auto-self placeholder requires fresh PR-only recheck with principal, priority and fingerprint evidence", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    markLocalReady(repositories);
+    const optionalSettings = {
+      ...autoSelfRepository,
+      externalId: `${autoSelfRepository.owner}/${autoSelfRepository.name}`,
+      requirePassedCi: false,
+    };
+    const optionalConfigId = policyReviewConfigId(optionalSettings, "github.com");
+    repositories.upsertRepository({
+      ...optionalSettings,
+      reviewConfigId: optionalConfigId,
+    });
+    const request = autoSelfRequest();
+    const identity = autoSelfIdentity();
+    repositories.upsertReviewRequest(request);
+    const head = request.headSha;
+    const baseSha = identity.baseSha;
+    const expectedFingerprint = optionalCiFingerprint(head, baseSha);
+    const description = createDescriptionObservationV1({ title: "Rotated auto-self head", body: "No CI row" });
+    const snapshotKey = makeDescriptionSnapshotKey({
+      repositoryId: repository.id,
+      pullRequestNumber: 7,
+      headSha: head,
+      baseSha,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+    });
+    const prOnlyObservation = (reviewConfigId: string) => ({
+      ...request,
+      ...identity,
+      status: "PENDING" as const,
+      running: false,
+      ciObservationKind: "pr-only" as const,
+      reviewConfigId,
+      policyDigest: identity.policyDigest,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+      intentProjection: description.projection,
+      snapshotKey,
+    });
+    const admitted = processCiObservation(repositories, prOnlyObservation(optionalConfigId));
+    if (!admitted.job) throw new Error("expected auto-self no-snapshot admission");
+    expect(admitted.job).toMatchObject({
+      state: "QUEUED",
+      reviewConfigId: optionalConfigId,
+      requestAuthority: "auto_self",
+      requestEpoch: request.requestEpoch,
+      ciFingerprint: expectedFingerprint,
+    });
+    expect(repositories.setReviewPriority(admitted.job.id, 17)).toBe("updated");
+    expect(
+      database.sqlite.query("SELECT ci_snapshot_id, ci_fingerprint FROM review_jobs WHERE id = ?").get(admitted.job.id),
+    ).toEqual({ ci_snapshot_id: null, ci_fingerprint: expectedFingerprint });
+    const principalProjection = database.sqlite
+      .query(
+        "SELECT head_sha, request_authority, request_epoch, auto_self_review_user_id, auto_self_review_host, cleared_at FROM review_requests WHERE repository_id = ? AND pull_request_number = ?",
+      )
+      .get(repository.id, 7);
+    expect(principalProjection).toEqual({
+      head_sha: head,
+      request_authority: "auto_self",
+      request_epoch: request.requestEpoch,
+      auto_self_review_user_id: autoSelfPrincipal.userId,
+      auto_self_review_host: autoSelfPrincipal.host,
+      cleared_at: null,
+    });
+    expect(
+      database.sqlite.query("SELECT COUNT(*) AS count FROM ci_snapshots WHERE repository_id = ?").get(repository.id),
+    ).toEqual({ count: 0 });
+
+    const rotatedPolicy = await repositoryPolicyApi(repositories).update!(repository.id, {
+      requiredCiChecks: ["lint"],
+    });
+    expect(rotatedPolicy.repository.requirePassedCi).toBe(false);
+    expect(rotatedPolicy.reviewsRequeued).toBe(true);
+    const rotatedConfig = rotatedPolicy.repository.reviewConfigId;
+    if (rotatedConfig === undefined) throw new Error("expected rotated repository config identity");
+    expect(rotatedConfig).not.toBe(optionalConfigId);
+    const rotated = database.sqlite
+      .query<
+        {
+          id: string;
+          state: string;
+          priority: number;
+          ci_snapshot_id: string | null;
+          ci_fingerprint: string | null;
+          review_config_id: string;
+          evidence_epoch: string | null;
+          request_authority: string;
+          request_epoch: string | null;
+          observed_description_digest: string | null;
+          projection_digest: string | null;
+        },
+        [string, string]
+      >(
+        "SELECT id, state, priority, ci_snapshot_id, ci_fingerprint, review_config_id, evidence_epoch, request_authority, request_epoch, observed_description_digest, projection_digest FROM review_jobs WHERE repository_id = ? AND review_config_id = ?",
+      )
+      .get(repository.id, rotatedConfig);
+    if (!rotated) throw new Error("expected rotated auto-self replacement job");
+    expect(rotated).toMatchObject({
+      state: "QUEUED",
+      priority: 17,
+      ci_snapshot_id: null,
+      ci_fingerprint: null,
+      review_config_id: rotatedConfig,
+      request_authority: "auto_self",
+      request_epoch: request.requestEpoch,
+      observed_description_digest: description.observedDescriptionDigest,
+      projection_digest: description.projection.projectionDigest,
+    });
+    expect(typeof rotated.evidence_epoch).toBe("string");
+    expect(
+      database.sqlite
+        .query("SELECT state, completion_code, review_config_id FROM review_jobs WHERE id = ?")
+        .get(admitted.job.id),
+    ).toEqual({ state: "CANCELLED", completion_code: "superseded_evidence_epoch", review_config_id: optionalConfigId });
+    expect(repositories.claimNextReviewJob()).toBeNull();
+
+    const revalidated = processCiObservation(repositories, prOnlyObservation(rotatedConfig));
+    if (!revalidated.job) throw new Error("expected PR-only auto-self revalidation");
+    expect(revalidated.job).toMatchObject({
+      id: rotated.id,
+      state: "QUEUED",
+      reviewConfigId: rotatedConfig,
+      requestAuthority: "auto_self",
+      requestEpoch: request.requestEpoch,
+      priority: 17,
+      ciFingerprint: expectedFingerprint,
+    });
+    const refreshed = database.sqlite
+      .query<
+        {
+          id: string;
+          state: string;
+          priority: number;
+          ci_snapshot_id: string | null;
+          ci_fingerprint: string | null;
+          evidence_epoch: string | null;
+          request_authority: string;
+          request_epoch: string | null;
+        },
+        [string]
+      >(
+        "SELECT id, state, priority, ci_snapshot_id, ci_fingerprint, evidence_epoch, request_authority, request_epoch FROM review_jobs WHERE id = ?",
+      )
+      .get(rotated.id);
+    expect(refreshed).toMatchObject({
+      id: rotated.id,
+      state: "QUEUED",
+      priority: 17,
+      ci_snapshot_id: null,
+      ci_fingerprint: expectedFingerprint,
+      request_authority: "auto_self",
+      request_epoch: request.requestEpoch,
+    });
+    expect(refreshed?.evidence_epoch).toEqual(expect.any(String));
+    expect(refreshed?.evidence_epoch).not.toBe(rotated.evidence_epoch);
+    expect(
+      database.sqlite
+        .query(
+          "SELECT head_sha, request_authority, request_epoch, auto_self_review_user_id, auto_self_review_host, cleared_at FROM review_requests WHERE repository_id = ? AND pull_request_number = ?",
+        )
+        .get(repository.id, 7),
+    ).toEqual(principalProjection);
+    expect(
+      database.sqlite.query("SELECT COUNT(*) AS count FROM ci_snapshots WHERE repository_id = ?").get(repository.id),
+    ).toEqual({ count: 0 });
+    expect(repositories.claimNextReviewJob()).toMatchObject({
+      id: rotated.id,
+      state: "RUNNING",
+      headSha: head,
+      reviewConfigId: rotatedConfig,
+      requestAuthority: "auto_self",
+      requestEpoch: request.requestEpoch,
+      priority: 17,
+      ciFingerprint: expectedFingerprint,
+    });
+    expect(
+      database.sqlite.query("SELECT COUNT(*) AS count FROM ci_snapshots WHERE repository_id = ?").get(repository.id),
+    ).toEqual({ count: 0 });
   } finally {
     database.close();
   }
