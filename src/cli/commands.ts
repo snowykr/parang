@@ -320,6 +320,7 @@ const controlCommands: readonly OperationalCommand[] = [
       "Current job is the newest request for the observed head, independent of history pagination; completed does not guarantee publication.",
       "History defaults to 20 jobs (1..500), newest requests first; offset defaults to 0. Old-head jobs remain evidence, not current status.",
       "Publication fields describe the job's current evidence epoch; older retained publication records are not projected.",
+      "Job publication fields include publication {id, state, target, verdict} and, for a native review pre-POST pair, publication.prePostDisposition: LIVE, SUPERSEDED_PRE_POST or UNKNOWN. A proven SUPERSEDED_PRE_POST pair omits top-level publicationState while publication.state stays raw; the label is read-only evidence, not action authority.",
     ],
     operation: "review.status",
     positionals: [positional("url", "HTTPS GitHub pull-request URL", urlValue)],
@@ -371,6 +372,7 @@ const controlCommands: readonly OperationalCommand[] = [
     details: [
       "States: QUEUED, RUNNING, COMPLETED, FAILED, CANCELLED, BLOCKED. Newest requests first; filters apply before pagination.",
       "Default limit is 200 (1..500); offset defaults to 0. review show looks up a known id regardless of page boundaries.",
+      "Job publication fields include publication {id, state, target, verdict} and, for a native review pre-POST pair, publication.prePostDisposition: LIVE, SUPERSEDED_PRE_POST or UNKNOWN. A proven SUPERSEDED_PRE_POST pair omits top-level publicationState while publication.state stays raw; UNKNOWN includes missing, conflicting or returned-head (A->B->A) evidence. The label is read-only evidence, not permission to publish, retry, recover or mutate.",
     ],
     operation: "review.list",
     positionals: noPositionals,
@@ -401,6 +403,7 @@ const controlCommands: readonly OperationalCommand[] = [
       "Example: parang review show <job-id>",
       "The result includes cancellation: {kind: execution, attempt} or {kind: queued, queuedAt, afterAttempt}.",
       "Use that identity with review cancel; refresh this view after a stale-identity conflict.",
+      "publication.prePostDisposition (LIVE, SUPERSEDED_PRE_POST or UNKNOWN) classifies a native review pre-POST pair; proven SUPERSEDED_PRE_POST omits top-level publicationState while publication.state stays raw. The label is read-only evidence, not permission to publish, retry, recover or mutate; UNKNOWN includes missing, conflicting or returned-head (A->B->A) evidence.",
     ],
     operation: "review.show",
     positionals: [positional("job-id", "Review job id")],
