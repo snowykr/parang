@@ -15,7 +15,11 @@ import { policyReviewConfigId } from "../src/cli/policy-identity.js";
 import { createProductionRepositoryCliApi, policyRepository } from "../src/cli/repository-api.js";
 import { canonicalizeJson, type JsonValue, sha256Hex } from "../src/contracts/canonical.js";
 import { createGhGateway, type GhGateway, type PullRequestReview } from "../src/github-user/gh-gateway.js";
-import { CoherentPullRequestObservationError, createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
+import {
+  CoherentPullRequestObservationError,
+  coherentPullRequestDiagnosticOf,
+  createDescriptionObservationV1,
+} from "../src/github-user/pr-intent.js";
 import { GhRateLimitedError, RateLimitGate } from "../src/github-user/rate-limit.js";
 import type { CommandRunner } from "../src/github-user/types.js";
 import { ControlPlaneMetrics, PrometheusMetrics } from "../src/observability/metrics.js";
@@ -16139,5 +16143,72 @@ test("non-bracket REST and GraphQL observation callbacks stay single and a rollu
     } finally {
       database.close();
     }
+  }
+});
+
+test("#399 standalone refreshCi reports an opening head mismatch without changing its result, display, or reads", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const fixture = await ciRefreshBracketFixture(database);
+    const { calls, configured, remote, repositories, runtime } = fixture;
+    const observedHead = "c".repeat(40);
+    const display = () =>
+      database.sqlite
+        .query(
+          "SELECT mergeability FROM pull_request_mergeability_display_v1 WHERE repository_id = ? AND pull_request_number = 7",
+        )
+        .get(configured.id);
+    const authority = repositories.captureWaitingMergeabilityAuthority(configured.id, 7, headSha);
+    if (!authority) throw new Error("expected waiting display authority");
+    expect(
+      repositories.commitWaitingMergeabilityIfCurrent(authority, {
+        headSha,
+        baseSha,
+        mergeability: "CONFLICTING",
+        observedAt: new Date().toISOString(),
+      }),
+    ).toBe("applied");
+    expect(display()).toMatchObject({ mergeability: "CONFLICTING" });
+    remote.before = { headRefOid: observedHead };
+    calls.length = 0;
+    const reported: { repositoryId: string; error: unknown }[] = [];
+    const observation = await runtime.refreshCi(configured, 7, headSha, false, {
+      reportCoherentDiagnostic: (repositoryId, error) => reported.push({ repositoryId, error }),
+    });
+    expect(observation).toBeUndefined();
+    expect(calls).toEqual(["pr view"]);
+    expect(display()).toMatchObject({ mergeability: null });
+    expect(reported).toHaveLength(1);
+    expect(reported[0]).toMatchObject({ repositoryId: configured.id });
+    expect(reported[0]!.error).toBeInstanceOf(Error);
+    expect(coherentPullRequestDiagnosticOf(reported[0]!.error)).toMatchObject({
+      pullRequestNumber: 7,
+      phase: "initial_head",
+      reason: "expected_head_mismatch",
+      expectedHeadPrefix: headSha.slice(0, 12),
+      observedHeadPrefix: observedHead.slice(0, 12),
+    });
+    expect(calls).toEqual(["pr view"]);
+
+    // A newer open request for the same pull request supersedes this pending head.
+    repositories.upsertReviewRequest({
+      repositoryId: configured.id,
+      pullRequestNumber: 7,
+      headSha: "d".repeat(40),
+      source: "poll",
+      requestAuthority: "assignment",
+      requestedAt: "2026-12-02T00:00:00.000Z",
+      requestEpoch: "2026-12-02T00:00:00.000Z",
+    });
+    calls.length = 0;
+    await expect(
+      runtime.refreshCi(configured, 7, headSha, false, {
+        reportCoherentDiagnostic: (repositoryId, error) => reported.push({ repositoryId, error }),
+      }),
+    ).resolves.toBeUndefined();
+    expect(calls).toEqual(["pr view"]);
+    expect(reported).toHaveLength(1);
+  } finally {
+    database.close();
   }
 });

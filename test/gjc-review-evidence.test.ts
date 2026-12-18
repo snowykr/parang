@@ -632,6 +632,87 @@ test("a replacement the SDK refuses without scheduling is not consumed", () => {
   expect(retried.gate.summary().criticFailures.replacements).toBe(1);
 });
 
+const blockedReplacementControl = (f: ReturnType<typeof fixture>, callId: string) => {
+  const event = {
+    type: "tool_execution_start",
+    toolName: "subagent",
+    toolCallId: callId,
+    args: { action: "steer", id: "0-A4", message: secret },
+  };
+  markNonDispatchedToolEvent(event);
+  return f.event(event);
+};
+
+test("#397: a blocked control reports only the scheduled replacement axes when A5 fails to start", () => {
+  const f = fixture();
+  cohort(f, ["A4", "A5"]);
+  expect(() => blockedReplacementControl(f, "blocked-mixed")).not.toThrow();
+  replace(f, ["A4", "A5"]);
+  replaceEnd(f, ["A4", "A5"], {
+    ...scheduledResult,
+    details: {
+      ...scheduledResult.details,
+      results: [{ index: 0, id: "A5", status: "failed", exitCode: 1 }],
+    },
+  });
+  expect(f.gate.pendingAxes()).toEqual(["A5"]);
+  const summary = f.gate.summary();
+  expect(summary.criticFailures).toEqual(failures({ no_yield: 2, not_scheduled: 1 }, 1));
+  expect(summary.controlRecovery.attempts).toEqual([
+    {
+      order: 1,
+      phase: "replacement",
+      action: "steer",
+      proof: "blocked_before_dispatch",
+      missingAxes: ["A4", "A5"],
+      watchdog: null,
+    },
+  ]);
+  expect(summary.controlRecovery.replacement).toEqual({ scheduled: 1, axes: ["A4"] });
+  expect(summary.controlRecovery.outcome).toBe("pending");
+});
+
+test("#397: a two-success replacement batch counts each scheduled critic and reports both axes", () => {
+  const f = fixture();
+  cohort(f, ["A4", "A5"]);
+  expect(() => blockedReplacementControl(f, "blocked-two")).not.toThrow();
+  replace(f, ["A4", "A5"]);
+  replaceEnd(f, ["A4", "A5"]);
+  expect(f.gate.pendingAxes()).toEqual([]);
+  for (const axis of ["A4", "A5"]) {
+    const id = `0-Session123.${20 + axes.indexOf(axis)}-${axis}`;
+    f.lifecycle(axis, "started", id);
+    f.progress(axis, "completed", undefined, id);
+    f.lifecycle(axis, "completed", id);
+  }
+  f.statuses(["completed", "failed"]);
+  f.candidate();
+  expect(f.gate.state()).toEqual({ kind: "accepted" });
+  const summary = f.gate.summary();
+  expect(summary.criticFailures).toEqual(failures({ no_yield: 2 }, 2));
+  expect(summary.controlRecovery.replacement).toEqual({ scheduled: 2, axes: ["A4", "A5"] });
+  expect(summary.controlRecovery.outcome).toBe("recovered");
+});
+
+test("#397: a no-async replacement result reports only children independently observed before it", () => {
+  for (const [observed, expectedAxes, expectedPending] of [
+    [["A4"], ["A4"], ["A5"]],
+    [["A4", "A5"], ["A4", "A5"], []],
+  ] as const) {
+    const f = fixture();
+    cohort(f, ["A4", "A5"]);
+    expect(() => blockedReplacementControl(f, `blocked-no-async-${observed.join("")}`)).not.toThrow();
+    replace(f, ["A4", "A5"]);
+    for (const axis of observed) f.lifecycle(axis, "started", `0-Session123.${20 + axes.indexOf(axis)}-${axis}`);
+    replaceEnd(f, ["A4", "A5"], refusedResult);
+    expect(f.gate.pendingAxes()).toEqual([...expectedPending]);
+    const summary = f.gate.summary();
+    expect(summary.criticFailures.replacements).toBe(observed.length);
+    expect(summary.controlRecovery.replacement).toEqual({ scheduled: observed.length, axes: [...expectedAxes] });
+    expect(summary.controlRecovery.outcome).toBe("pending");
+  }
+});
+
 test("before the initial cohort is scheduled every axis is pending", () => {
   const f = fixture();
   expect(f.gate.pendingAxes() as string[]).toEqual(axes);

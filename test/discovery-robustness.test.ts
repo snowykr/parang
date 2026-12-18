@@ -17,7 +17,11 @@ import { createProductionRepositoryCliApi, policyRepository } from "../src/cli/r
 import { createControlService } from "../src/control/service.js";
 import type { GhGateway } from "../src/github-user/gh-gateway.js";
 import { GhApiError, isGhNotFound } from "../src/github-user/gh-gateway-repository.js";
-import { CoherentPullRequestObservationError, createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
+import {
+  attachCoherentPullRequestDiagnostic,
+  CoherentPullRequestObservationError,
+  createDescriptionObservationV1,
+} from "../src/github-user/pr-intent.js";
 import { createDashboardHandler } from "../src/http/dashboard.js";
 import { manualGitHubReviewIntent } from "../src/ingress/github.js";
 import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
@@ -3435,18 +3439,22 @@ test(
         },
       );
       const events: Record<string, unknown>[] = [];
+      const runtime: Parameters<typeof startDaemonLifecycle>[1] = {
+        ...w.control,
+        reconciliationIntervalMs: 600_000,
+        diagnose: (diagnostic) => events.push(diagnostic as unknown as Record<string, unknown>),
+      };
       const stop = startDaemonLifecycle(
         w.repositories,
-        {
-          ...w.control,
-          reconciliationIntervalMs: 600_000,
-          diagnose: (diagnostic) => events.push(diagnostic as unknown as Record<string, unknown>),
-        },
+        runtime,
         createProductionPassedReviewDispatcher(w.repositories, gjcReviewPolicyDigest()),
       );
       try {
         await stop.startupReady;
         expect(w.repositories.listOpenReviewRequests("repo-0")).toHaveLength(2);
+        // Isolate refresh diagnostics from the periodic full discovery pass.
+        // Discovery failures are repository-scoped, unlike isolated batch drift.
+        Reflect.deleteProperty(runtime, "discoverOpenPullRequests");
         events.length = 0;
         attempts.set(7, 0);
         attempts.set(8, 0);
@@ -3804,6 +3812,91 @@ test(
         { number: 8, head: HEAD },
         { number: 9, head: newerHead },
       ]);
+    } finally {
+      w.close();
+    }
+  },
+  T,
+);
+
+test.each(["bootstrap", "discovered"] as const)(
+  "#399 a discovery pass that lists successfully then fails its rollup head read retains CI failure health and retries the unchanged listing (%s)",
+  async (mode) => {
+    const w = await makeWorld(["widget"]);
+    try {
+      const observedHead = "c".repeat(40);
+      if (mode === "discovered") {
+        const configured = policyRepository(w.repositories.getRepository("repo-0")!);
+        w.repositories.upsertReviewRequest({
+          repositoryId: "repo-0",
+          pullRequestNumber: 7,
+          headSha: HEAD,
+          source: "poll",
+          requestAuthority: "assignment",
+          requestedAt: "2026-09-03T00:00:00.000Z",
+          requestEpoch: "2026-09-03T00:00:00.000Z",
+        });
+        w.repositories.recordCiSnapshot("repo-0", 7, HEAD, "PENDING", undefined, false, undefined, {
+          ...configured,
+          displayCiObservedAt: new Date().toISOString(),
+        });
+      }
+      spyOn(w.gateway, "getCoherentPullRequestObservation").mockImplementation(
+        async (_pr, expectedHeadSha, _observeChecks, onBaseRead, onHeadRead) => {
+          onHeadRead?.(expectedHeadSha);
+          onBaseRead?.(BASE);
+          onHeadRead?.(observedHead);
+          onBaseRead?.(BASE);
+          throw attachCoherentPullRequestDiagnostic(
+            new Error("Pull request head does not match the requested exact SHA"),
+            {
+              reason: "head_drift",
+              phase: "reread",
+              pullRequestNumber: 7,
+              expectedHeadSha,
+              observedHeadSha: observedHead,
+            },
+          );
+        },
+      );
+      const pullRequestReads = spyOn(w.gateway, "getPullRequest");
+      const events: Record<string, unknown>[] = [];
+      const stop = startDaemonLifecycle(
+        w.repositories,
+        {
+          ...w.control,
+          reconciliationIntervalMs: 600_000,
+          diagnose: (diagnostic) => events.push(diagnostic as unknown as Record<string, unknown>),
+        },
+        createProductionPassedReviewDispatcher(w.repositories, gjcReviewPolicyDigest()),
+      );
+      try {
+        await stop.startupReady;
+        const discoveryErrors = async () =>
+          (
+            (await w.http("/dashboard/api/repositories/status")) as {
+              repositories: { id: string; discoveryErrors?: unknown[] }[];
+            }
+          ).repositories.find((row) => row.id === "repo-0")?.discoveryErrors;
+        expect(await discoveryErrors()).toEqual([expect.objectContaining({ component: "ci", kind: "error" })]);
+        const readsAfterFailure = pullRequestReads.mock.calls.length;
+        expect(readsAfterFailure).toBeGreaterThan(0);
+        await stop.refresh();
+        expect(pullRequestReads.mock.calls.length).toBeGreaterThan(readsAfterFailure);
+        expect(await discoveryErrors()).toEqual([expect.objectContaining({ component: "ci", kind: "error" })]);
+        expect(events).toContainEqual(
+          expect.objectContaining({
+            component: "reconciliation",
+            repositoryId: "repo-0",
+            pullRequestNumber: 7,
+            reason: "head_drift",
+            expectedHeadPrefix: HEAD.slice(0, DIAGNOSTIC_PREFIX_LENGTH),
+            observedHeadPrefix: observedHead.slice(0, DIAGNOSTIC_PREFIX_LENGTH),
+          }),
+        );
+      } finally {
+        await stop();
+      }
     } finally {
       w.close();
     }

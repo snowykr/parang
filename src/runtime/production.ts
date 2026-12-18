@@ -2078,6 +2078,7 @@ async function createProductionRoleRuntime(
     allowDraft = false,
     {
       readGateway = gateway,
+      reportCoherentDiagnostic,
       reuseNegativeCheckDiagnostics = false,
       waitingMergeabilityLifetimeMs: lifetimeMs,
       readOnly = false,
@@ -2141,6 +2142,22 @@ async function createProductionRoleRuntime(
           writeWhileManagementCurrent(repository.id, managementCurrent, () =>
             clearWaitingDisplay(displayAuthority, lifetimeMs),
           );
+        const superseded = options.repositories
+          .listOpenReviewRequests(repository.id)
+          .some(
+            (request) =>
+              request.pullRequestNumber === pullRequestNumber &&
+              request.headSha.toLowerCase() !== headSha.toLowerCase(),
+          );
+        if (!superseded && managementCurrent()) {
+          const mismatch = new CoherentPullRequestObservationError("expected_head_mismatch");
+          attachCoherentDiagnostic(mismatch, {
+            pullRequestNumber,
+            expectedHeadSha: headSha,
+            observedHeadSha: pr.headRefOid,
+          });
+          reportCoherentDiagnostic?.(repository.id, mismatch);
+        }
         return undefined;
       }
       if (pr.state === "CLOSED" || pr.state === "MERGED") {

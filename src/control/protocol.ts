@@ -106,6 +106,8 @@ export type ControlObservedHead =
 /** Inspection-only proof that the local review request stayed visible and unchanged during a read. */
 export interface ControlReviewRequestVisibility {
   readonly active: boolean;
+  /** The exact head of the local request, even when a newer CI observation supplies the observed head. */
+  readonly headSha: string;
   readonly generation: string;
 }
 export interface ControlReviewReader {
