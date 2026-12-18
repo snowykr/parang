@@ -45,6 +45,10 @@ import type {
   CheckoutPolicyNoticeIdentity,
   CheckoutPolicyNoticePublisher,
   CheckoutPolicyNoticeState,
+  CiActivity,
+  CiPolicyResult,
+  CiProofFields,
+  CiRollupState,
   CiStatus,
   CompletedReviewObservation,
   CompletedReviewSnapshot,
@@ -583,15 +587,22 @@ type DashboardPublicationRow = {
   current_require_passed_ci: number;
 };
 
+function ciProofAllowsPass(
+  proof: Partial<Pick<CiProofFields, "ciEvaluatorVersion" | "rollupState" | "ciPolicyResult">>,
+): boolean {
+  return proof.ciEvaluatorVersion === 1 && proof.rollupState === "SUCCESS" && proof.ciPolicyResult === "SATISFIED";
+}
+
 function ciAllowsReview(
   requirePassedCi: boolean,
   status: CiStatus,
   running: boolean,
   authority: "assignment" | "auto_self" | "manual",
+  proofValid = false,
 ): boolean {
   if (authority === "manual") return true;
   if (running) return false;
-  return !requirePassedCi || status === "PASSED";
+  return !requirePassedCi || (status === "PASSED" && proofValid);
 }
 type DashboardRequestRow = {
   repository_id: string;
@@ -618,7 +629,91 @@ type DashboardDescriptionSnapshotRow = {
   observed_description_digest: string;
   projection_digest: string;
 };
-type DashboardCurrentCiRow = {
+type CiProofColumns = {
+  ci_evaluator_version: number | null;
+  rollup_state: CiRollupState;
+  ci_policy_result: CiPolicyResult | null;
+  ci_activity: CiActivity | null;
+};
+
+function ciProofFromColumns(row: CiProofColumns): Partial<CiProofFields> {
+  if (row.ci_evaluator_version !== 1) return {};
+  const activity =
+    row.rollup_state === "PENDING"
+      ? (row.ci_activity ?? "pending")
+      : row.rollup_state === "EXPECTED"
+        ? "pending"
+        : null;
+  return {
+    ciEvaluatorVersion: 1,
+    rollupState: row.rollup_state,
+    ...(row.ci_policy_result === null ? {} : { ciPolicyResult: row.ci_policy_result }),
+    ...(activity === null ? {} : { ciActivity: activity }),
+  };
+}
+
+function extractCiProofInput(source: Partial<CiProofFields> | undefined): Partial<CiProofFields> {
+  const proof: {
+    ciEvaluatorVersion?: 1;
+    rollupState?: CiRollupState;
+    ciPolicyResult?: CiPolicyResult;
+    ciActivity?: CiActivity;
+  } = {};
+  if (source === undefined) return proof;
+  if (source.ciEvaluatorVersion !== undefined) proof.ciEvaluatorVersion = source.ciEvaluatorVersion;
+  if (source.rollupState !== undefined) proof.rollupState = source.rollupState;
+  if (source.ciPolicyResult !== undefined) proof.ciPolicyResult = source.ciPolicyResult;
+  if (source.ciActivity !== undefined) proof.ciActivity = source.ciActivity;
+  return proof;
+}
+
+function mergeCiProofInputs(...sources: (Partial<CiProofFields> | undefined)[]): Partial<CiProofFields> {
+  const merged: {
+    ciEvaluatorVersion?: 1;
+    rollupState?: CiRollupState;
+    ciPolicyResult?: CiPolicyResult;
+    ciActivity?: CiActivity;
+  } = {};
+  for (const source of sources) Object.assign(merged, extractCiProofInput(source));
+  return merged;
+}
+
+function normalizeCiProof(proof: Partial<CiProofFields>): {
+  readonly ciEvaluatorVersion: 1 | null;
+  readonly rollupState: CiRollupState;
+  readonly ciPolicyResult: CiPolicyResult | null;
+  readonly ciActivity: CiActivity | null;
+} {
+  const supplied =
+    proof.ciEvaluatorVersion !== undefined ||
+    proof.rollupState !== undefined ||
+    proof.ciPolicyResult !== undefined ||
+    proof.ciActivity !== undefined;
+  if (!supplied) return { ciEvaluatorVersion: null, rollupState: null, ciPolicyResult: null, ciActivity: null };
+  if (proof.ciEvaluatorVersion !== 1) throw new TypeError("CI proof requires ciEvaluatorVersion 1");
+  if (proof.rollupState === undefined)
+    throw new TypeError("CI proof requires an explicit rollupState, including null for observed absence");
+  if (proof.rollupState !== null && !["SUCCESS", "FAILURE", "ERROR", "PENDING", "EXPECTED"].includes(proof.rollupState))
+    throw new TypeError("invalid CI rollupState");
+  if (
+    proof.ciPolicyResult === undefined ||
+    !["SATISFIED", "NO_EVIDENCE", "MISSING", "DUPLICATE", "UNSATISFIED"].includes(proof.ciPolicyResult)
+  )
+    throw new TypeError("CI proof requires a valid ciPolicyResult");
+  if (proof.ciActivity !== undefined) {
+    if (!["queued", "pending", "in_progress"].includes(proof.ciActivity)) throw new TypeError("invalid CI activity");
+    if (proof.rollupState !== "PENDING" && proof.rollupState !== "EXPECTED")
+      throw new TypeError("CI activity requires a PENDING or EXPECTED rollup");
+  }
+  return {
+    ciEvaluatorVersion: 1,
+    rollupState: proof.rollupState,
+    ciPolicyResult: proof.ciPolicyResult,
+    ciActivity: proof.ciActivity ?? null,
+  };
+}
+
+type DashboardCurrentCiRow = CiProofColumns & {
   repository_id: string;
   pull_request_number: number;
   head_sha: string;
@@ -750,6 +845,10 @@ type ActiveOperatorStop = {
 
 /** Authenticated exact-head observation used only by the edited lifecycle admission. */
 export interface AutomaticDescriptionEditAdmission {
+  readonly ciEvaluatorVersion?: 1;
+  readonly rollupState?: CiRollupState;
+  readonly ciPolicyResult?: CiPolicyResult;
+  readonly ciActivity?: CiActivity;
   readonly displayCiObservedAt?: string;
   readonly displayCiLifetimeMs?: number;
   /** Latest PR-wide CI row captured before refresh; null explicitly means no row. */
@@ -787,6 +886,10 @@ export type AutomaticDescriptionEditAdmissionOutcome =
   | { readonly outcome: "stale" };
 
 export interface CiObservationAdmissionInput {
+  readonly ciEvaluatorVersion?: 1;
+  readonly rollupState?: CiRollupState;
+  readonly ciPolicyResult?: CiPolicyResult;
+  readonly ciActivity?: CiActivity;
   /** Undefined is direct-event input; null explicitly captures an empty CI history. */
   readonly ciSnapshotCursor?: string | null;
   readonly repositoryId: string;
@@ -810,7 +913,7 @@ export interface CiObservationAdmissionInput {
     readonly policyDigest?: string;
     readonly displayCiObservedAt?: string;
     readonly displayCiLifetimeMs?: number;
-  };
+  } & Partial<CiProofFields>;
   readonly descriptionSnapshot?: ReviewDescriptionSnapshotInput;
   /** With status CANCELLED: what completed-review discovery records for the closed or merged pull request. */
   readonly endedPullRequest?: CompletedReviewObservation;
@@ -877,9 +980,32 @@ function normalizedDescriptionIdentity(
   return normalized;
 }
 
-function ciFingerprint(headSha: string, status: CiStatus, running: boolean, supplied?: string): string {
+function ciFingerprint(
+  headSha: string,
+  status: CiStatus,
+  running: boolean,
+  supplied?: string,
+  proof?: {
+    readonly ciEvaluatorVersion?: 1 | null;
+    readonly rollupState?: CiRollupState;
+    readonly ciPolicyResult?: CiPolicyResult | null;
+  },
+): string {
   if (supplied !== undefined && /^[0-9a-f]{64}$/i.test(supplied)) return supplied.toLowerCase();
-  return sha256Hex(canonicalizeJson({ headSha: headSha.toLowerCase(), status, running }));
+  return sha256Hex(
+    canonicalizeJson({
+      headSha: headSha.toLowerCase(),
+      status,
+      running,
+      ...(proof?.ciEvaluatorVersion === 1
+        ? {
+            ciEvaluatorVersion: 1,
+            rollupState: proof.rollupState ?? null,
+            ciPolicyResult: proof.ciPolicyResult ?? null,
+          }
+        : {}),
+    }),
+  );
 }
 
 function boundedOutcomeDetail(detail: JsonValue): JsonValue {
@@ -1534,7 +1660,12 @@ const CLAIM_AUTHORITY_SQL = `(review_jobs.request_authority = 'manual' OR NOT ${
           AND latest_ci.policy_digest = repositories.policy_digest
         ))
         AND (review_jobs.request_authority = 'manual' OR latest_ci.running = 0)
-        AND (review_jobs.request_authority = 'manual' OR repositories.require_passed_ci = 0 OR latest_ci.status = 'PASSED')
+        AND (review_jobs.request_authority = 'manual' OR repositories.require_passed_ci = 0 OR (
+          latest_ci.status = 'PASSED'
+          AND latest_ci.ci_evaluator_version = 1
+          AND latest_ci.rollup_state = 'SUCCESS'
+          AND latest_ci.ci_policy_result = 'SATISFIED'
+        ))
         AND (review_jobs.request_authority = 'auto_self' OR NOT EXISTS (
           SELECT 1 FROM completed_review_snapshots AS completed
           WHERE completed.repository_id = review_jobs.repository_id
@@ -1806,6 +1937,10 @@ export function readQueuedJobWaitReasons(
         status: CiStatus;
         running: number;
         ci_approval_waiting: number;
+        ci_evaluator_version: number | null;
+        rollup_state: CiRollupState;
+        ci_policy_result: CiPolicyResult | null;
+        ci_activity: CiActivity | null;
         review_config_id: string | null;
         policy_digest: string | null;
         display_ci_observed_at: string | null;
@@ -1821,6 +1956,7 @@ export function readQueuedJobWaitReasons(
         repositories.review_config_id AS current_review_config_id,
         repositories.policy_digest AS current_policy_digest,
         ci.head_sha AS ci_head_sha, ci.status, ci.running, ci.ci_approval_waiting,
+        ci.ci_evaluator_version, ci.rollup_state, ci.ci_policy_result, ci.ci_activity,
         ci.review_config_id, ci.policy_digest, ci.display_ci_observed_at, ci.display_ci_lifetime_ms,
         heads.head_sha AS confirmed_head_sha, heads.confirmed_at, heads.confirmation_id, heads.fence_nonce
       FROM review_jobs AS jobs
@@ -1838,7 +1974,8 @@ export function readQueuedJobWaitReasons(
         AND repositories.managed = 1 AND (jobs.retry_not_before IS NULL OR jobs.retry_not_before <= ?)
         AND NOT EXISTS (SELECT 1 FROM action_reservations AS owned
           WHERE owned.owner_job_id = jobs.id AND owned.owner_job_epoch IS jobs.evidence_epoch)
-        AND repositories.require_passed_ci = 1 AND ci.status = 'FAILED' AND ci.running = 0`,
+        AND repositories.require_passed_ci = 1 AND ci.status = 'FAILED'
+        AND (ci.running = 0 OR (ci.ci_evaluator_version = 1 AND ci.rollup_state IN ('FAILURE','ERROR')))`,
     )
     .all(JSON.stringify(unconflicted.map((subject) => subject.id)), new Date(at).toISOString());
   for (const row of failed) {
@@ -1860,6 +1997,7 @@ export function readQueuedJobWaitReasons(
         row.review_config_id === row.current_review_config_id &&
         row.policy_digest === row.current_policy_digest,
       ciApprovalWaiting: row.ci_approval_waiting === 1,
+      ...ciProofFromColumns(row),
     });
     if (hold === "FAILED") reasons.set(row.id, QUEUED_WAIT_REASONS.CI_FAILED);
   }
@@ -5646,6 +5784,10 @@ export class RepositoryWork extends RepositoryLifecycle {
               AND (lower(previous.head_sha) <> lower(current.head_sha)
                 OR previous.status <> current.status OR previous.running <> current.running
                 OR previous.ci_approval_waiting <> current.ci_approval_waiting
+                OR previous.ci_evaluator_version IS NOT current.ci_evaluator_version
+                OR previous.rollup_state IS NOT current.rollup_state
+                OR previous.ci_policy_result IS NOT current.ci_policy_result
+                OR previous.ci_activity IS NOT current.ci_activity
                 OR previous.review_config_id IS NOT current.review_config_id
                 OR previous.policy_digest IS NOT current.policy_digest)
           ), 0) AS boundary_rowid
@@ -5654,6 +5796,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       )
       SELECT current.id, current.snapshot_rowid AS rowid, current.repository_id,
       current.pull_request_number, current.head_sha, current.status, current.running, current.ci_approval_waiting,
+      current.ci_evaluator_version, current.rollup_state, current.ci_policy_result, current.ci_activity,
       current.observed_at, current.display_ci_observed_at,
       current.display_ci_lifetime_ms, current.authorization_fingerprint, current.review_config_id, current.policy_digest,
       (SELECT first.observed_at FROM ci_snapshots AS first
@@ -5714,14 +5857,15 @@ export class RepositoryWork extends RepositoryLifecycle {
       if (ci === undefined) return undefined;
       const head = confirmedHeadFor(repositoryId, pullRequestNumber);
       if (head !== undefined && !sameHead(head.sha, ci.head_sha)) return undefined;
+      const freshnessMissing =
+        !head?.freshForCi ||
+        ci.display_ci_observed_at === null ||
+        !displayEvidenceFresh(ci.display_ci_observed_at, displayNow, ci.display_ci_lifetime_ms ?? undefined);
       if (
         includeMergeability &&
         requirePassedCi &&
-        ci.running === 0 &&
-        (ci.status === "FAILED" || ci.status === "CANCELLED") &&
-        (!head?.freshForCi ||
-          ci.display_ci_observed_at === null ||
-          !displayEvidenceFresh(ci.display_ci_observed_at, displayNow, ci.display_ci_lifetime_ms ?? undefined))
+        ((ci.ci_evaluator_version === 1 && freshnessMissing) ||
+          (ci.running === 0 && (ci.status === "FAILED" || ci.status === "CANCELLED") && freshnessMissing))
       )
         return undefined;
       return ci;
@@ -5918,6 +6062,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         policyCurrent:
           job?.request_authority === "manual" ? manualBypass : ciPolicyMatchesCurrent(ci, reviewConfigId, policyDigest),
         ...(ci.ci_approval_waiting === 1 ? { ciApprovalWaiting: true as const } : {}),
+        ...ciProofFromColumns(ci),
       };
     };
     // The card's Retry button and the retry itself share one definition.
@@ -5986,6 +6131,11 @@ export class RepositoryWork extends RepositoryLifecycle {
       requestedAt?: string,
     ): DashboardCard => {
       ci = displayCi(job.repository_id, job.pull_request_number, ci, job.require_passed_ci === 1);
+      const ciProof =
+        ci !== undefined && sameHead(ci.head_sha, job.head_sha) && ci.ci_evaluator_version === 1
+          ? ciProofFromColumns(ci)
+          : {};
+      const hasCiProof = Object.keys(ciProof).length > 0;
       const gate: DashboardQueuedCard["gate"] =
         job.request_authority !== "manual" &&
         ci !== undefined &&
@@ -5995,6 +6145,7 @@ export class RepositoryWork extends RepositoryLifecycle {
               kind: "CI_RUNNING",
               tag: "CI RUNNING",
               copy: "Waiting for CI checks to finish.",
+              ...(ciProof.ciActivity === undefined ? {} : { ciActivity: ciProof.ciActivity }),
               ...(job.retry_not_before === null ? {} : { retryNotBefore: job.retry_not_before }),
             }
           : job.retry_not_before === null
@@ -6019,6 +6170,9 @@ export class RepositoryWork extends RepositoryLifecycle {
         gate,
         ...(manualPolicyIsCurrent(job) ? { ciBypass: true } : {}),
         ...(ciObservation === undefined ? {} : { ciObservation }),
+        ...(hasCiProof && ciObservation !== undefined
+          ? { ...ciProof, ciStatus: ciObservation.status, ciRunning: ciObservation.running }
+          : {}),
         tag: gate.tag,
         copy: gate.copy,
         ...(gate.retryNotBefore === undefined ? {} : { retryNotBefore: gate.retryNotBefore }),
@@ -6323,6 +6477,24 @@ export class RepositoryWork extends RepositoryLifecycle {
         ci !== undefined &&
         sameHead(ci.head_sha, request.head_sha) &&
         ciPolicyMatchesCurrent(ci, request.review_config_id, request.policy_digest);
+      const ciProof =
+        currentPolicyCi && ci !== undefined && ci.ci_evaluator_version === 1 ? ciProofFromColumns(ci) : {};
+      const hasCiProof = Object.keys(ciProof).length > 0;
+      const proofPolicyHold =
+        currentPolicyCi &&
+        ci !== undefined &&
+        ci.ci_evaluator_version === 1 &&
+        ci.rollup_state === "SUCCESS" &&
+        ci.ci_policy_result !== "SATISFIED";
+      const proofObservation =
+        hasCiProof && ci !== undefined
+          ? currentCiObservationForJob(undefined, ci, {
+              headSha: request.head_sha,
+              requirePassedCi: request.require_passed_ci === 1,
+              reviewConfigId: request.review_config_id,
+              policyDigest: request.policy_digest,
+            })
+          : undefined;
       const base = {
         repositoryId: request.repository_id,
         pullRequestNumber: request.pull_request_number,
@@ -6345,7 +6517,8 @@ export class RepositoryWork extends RepositoryLifecycle {
         ci !== undefined &&
         ci.status !== "PASSED" &&
         ci.status !== "PENDING" &&
-        ci.running === 0
+        (ci.running === 0 ||
+          (ci.ci_evaluator_version === 1 && (ci.rollup_state === "FAILURE" || ci.rollup_state === "ERROR")))
       )
         return {
           ...base,
@@ -6354,8 +6527,10 @@ export class RepositoryWork extends RepositoryLifecycle {
           tag: "CI BLOCKED",
           copy: "CI checks are not authorized for review.",
           ciStatus: ci.status,
+          ...(hasCiProof ? { ...ciProof, ciRunning: ci.running === 1 } : {}),
+          ...(proofObservation === undefined ? {} : { ciObservation: proofObservation }),
         };
-      if (currentPolicyCi && ci !== undefined && ci.status === "PENDING")
+      if (currentPolicyCi && ci !== undefined && (ci.status === "PENDING" || proofPolicyHold))
         return {
           ...base,
           kind: "REQUESTED_AWAITING_CI",
@@ -6364,6 +6539,8 @@ export class RepositoryWork extends RepositoryLifecycle {
           copy: "Review requested · awaiting CI observation.",
           ciRunning: ci.running === 1,
           ciStatus: ci.status,
+          ...(hasCiProof ? ciProof : {}),
+          ...(proofObservation === undefined ? {} : { ciObservation: proofObservation }),
         };
       if (currentPolicyCi && ci !== undefined)
         return {
@@ -6374,6 +6551,8 @@ export class RepositoryWork extends RepositoryLifecycle {
           copy: "CI observed · awaiting admission.",
           ciRunning: ci.running === 1,
           ciStatus: ci.status,
+          ...(hasCiProof ? ciProof : {}),
+          ...(proofObservation === undefined ? {} : { ciObservation: proofObservation }),
         };
       return {
         ...base,
@@ -6648,7 +6827,11 @@ export class RepositoryWork extends RepositoryLifecycle {
         else cards.set(key, inactiveCard(currentJob, requestedAt));
         continue;
       }
-      if (visibleCi?.running === 1 && sameHead(visibleCi.head_sha, request.head_sha))
+      if (
+        visibleCi?.running === 1 &&
+        visibleCi.ci_evaluator_version !== 1 &&
+        sameHead(visibleCi.head_sha, request.head_sha)
+      )
         cards.set(key, {
           kind: "QUEUED",
           lane: "Queued",
@@ -6788,7 +6971,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       }
     for (const ci of currentCi) {
       const key = keyOf(ci.repository_id, ci.pull_request_number);
-      if (cards.has(key) || ci.running !== 1 || !requestByKey.has(key)) continue;
+      if (cards.has(key) || ci.running !== 1 || ci.ci_evaluator_version === 1 || !requestByKey.has(key)) continue;
       cards.set(key, {
         kind: "QUEUED",
         lane: "Queued",
@@ -6903,6 +7086,10 @@ export class RepositoryWork extends RepositoryLifecycle {
             requirePassedCi: requestByKey.get(key)?.require_passed_ci === 1,
             policyCurrent: true,
             ciApprovalWaiting: true,
+            ...(shown.ciEvaluatorVersion === undefined ? {} : { ciEvaluatorVersion: shown.ciEvaluatorVersion }),
+            ...(shown.rollupState === undefined ? {} : { rollupState: shown.rollupState }),
+            ...(shown.ciPolicyResult === undefined ? {} : { ciPolicyResult: shown.ciPolicyResult }),
+            ...(shown.ciActivity === undefined ? {} : { ciActivity: shown.ciActivity }),
           }) === "APPROVAL_WAITING";
         return held ? { ...shown, lane: "Inactive" as const } : shown;
       }
@@ -6912,6 +7099,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         ciApprovalWaiting: shown.ciObservation.ciApprovalWaiting === true,
       });
       if (hold === undefined) return shown;
+      const replaceRunningGate = hold === "FAILED" && shown.gate.kind === "CI_RUNNING";
       // Only a job whose sole obstacle is CI gets the CI FAILED gate. A retry or rate-limit
       // deferral keeps its own gate and history, and publication-owned or ownerless
       // publication cards keep their publication authority; they only move to Inactive.
@@ -6919,6 +7107,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         hold !== "FAILED" ||
         repositoryById.get(shown.repositoryId)?.managed !== 1 ||
         (shown.gate.kind !== "NONE" &&
+          !replaceRunningGate &&
           !(
             (shown.gate.kind === "RETRYING" || shown.gate.kind === "RATE_LIMITED") &&
             shown.gate.retryNotBefore <= new Date(displayNow).toISOString()
@@ -8425,6 +8614,10 @@ export class RepositoryWork extends RepositoryLifecycle {
       | "authorizationFingerprint"
       | "observationPolicy"
       | "ciSnapshotCursor"
+      | "ciEvaluatorVersion"
+      | "rollupState"
+      | "ciPolicyResult"
+      | "ciActivity"
     >,
   ): string | undefined {
     return this.database.transaction(() => {
@@ -8444,6 +8637,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         input.observationPolicy,
         input.ciApprovalWaiting === true,
         input.failedCheckNames,
+        extractCiProofInput(input),
       );
     });
   }
@@ -8471,6 +8665,9 @@ export class RepositoryWork extends RepositoryLifecycle {
           AND latest_ci.review_config_id = repositories.review_config_id
           AND latest_ci.policy_digest = repositories.policy_digest
           AND latest_ci.status = 'PASSED' AND latest_ci.running = 0
+          AND latest_ci.ci_evaluator_version = 1
+          AND latest_ci.rollup_state = 'SUCCESS'
+          AND latest_ci.ci_policy_result = 'SATISFIED'
           AND EXISTS (
             SELECT 1 FROM review_jobs
             WHERE review_jobs.repository_id = repositories.id
@@ -8526,14 +8723,16 @@ export class RepositoryWork extends RepositoryLifecycle {
       readonly policyDigest?: string;
       readonly displayCiObservedAt?: string;
       readonly displayCiLifetimeMs?: number;
-    },
+    } & Partial<CiProofFields>,
     ciApprovalWaiting = false,
     failedCheckNames?: readonly string[],
+    ciProof?: Partial<CiProofFields>,
   ): string {
+    const proof = normalizeCiProof(mergeCiProofInputs(observationPolicy, ciProof));
     const id = randomUUID();
     this.database.sqlite
       .query(
-        "INSERT INTO ci_snapshots (id, repository_id, pull_request_number, head_sha, status, observed_at, source_url, running, authorization_fingerprint, review_config_id, policy_digest, ci_approval_waiting, failed_checks_json, display_ci_observed_at, display_ci_lifetime_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO ci_snapshots (id, repository_id, pull_request_number, head_sha, status, observed_at, source_url, running, authorization_fingerprint, review_config_id, policy_digest, ci_approval_waiting, failed_checks_json, display_ci_observed_at, display_ci_lifetime_ms, ci_evaluator_version, rollup_state, ci_policy_result, ci_activity) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       )
       .run(
         id,
@@ -8544,13 +8743,17 @@ export class RepositoryWork extends RepositoryLifecycle {
         now(),
         sourceUrl ?? null,
         running ? 1 : 0,
-        ciFingerprint(headSha, status, running, authorizationFingerprint),
+        ciFingerprint(headSha, status, running, authorizationFingerprint, proof),
         observationPolicy?.reviewConfigId ?? null,
         observationPolicy?.policyDigest ?? null,
         ciApprovalWaiting ? 1 : 0,
         failedChecksJson(failedCheckNames),
         observationPolicy?.displayCiObservedAt ?? null,
         observationPolicy?.displayCiLifetimeMs ?? null,
+        proof.ciEvaluatorVersion,
+        proof.rollupState,
+        proof.ciPolicyResult,
+        proof.ciActivity,
       );
     return id;
   }
@@ -9360,7 +9563,11 @@ export class RepositoryWork extends RepositoryLifecycle {
           "SELECT id FROM review_jobs WHERE repository_id = ? AND pull_request_number = ? AND request_authority = 'manual' AND state IN ('QUEUED', 'RUNNING') LIMIT 1",
         )
         .get(input.repositoryId, input.pullRequestNumber);
-      if (manualLive || input.running === true || (requiresPassedCi(repository) && input.status !== "PASSED"))
+      if (
+        manualLive ||
+        input.running === true ||
+        (requiresPassedCi(repository) && !(input.status === "PASSED" && ciProofAllowsPass(input)))
+      )
         return { outcome: "not_admitted" };
       // Retiring superseded queued work is not a fresh scheduling admission.
       if (
@@ -9580,6 +9787,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           input.observationPolicy ?? identity,
           input.ciApprovalWaiting === true,
           input.failedCheckNames,
+          extractCiProofInput(input),
         );
         return { job: null };
       }
@@ -9606,6 +9814,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           input.observationPolicy ?? identity,
           input.ciApprovalWaiting === true,
           input.failedCheckNames,
+          extractCiProofInput(input),
         );
         return { job: null };
       }
@@ -9635,6 +9844,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         input.requestAuthority,
         input.ciApprovalWaiting === true,
         input.failedCheckNames,
+        extractCiProofInput(input),
       );
       // A review the closure or merge ended records it at once, as discovery
       // would: its card leaves the dashboard while Retry would be refused as
@@ -9669,10 +9879,11 @@ export class RepositoryWork extends RepositoryLifecycle {
       readonly policyDigest?: string;
       readonly displayCiObservedAt?: string;
       readonly displayCiLifetimeMs?: number;
-    },
+    } & Partial<CiProofFields>,
     requestAuthority?: "assignment" | "auto_self" | "manual",
     ciApprovalWaiting = false,
     failedCheckNames?: readonly string[],
+    ciProof?: Partial<CiProofFields>,
   ): ReviewJob | null {
     // A supplied identity must be complete. Legacy fixture/recovery callers
     // may still create readable unsealed rows; production ingress rejects
@@ -9690,6 +9901,11 @@ export class RepositoryWork extends RepositoryLifecycle {
     }
     return this.database.transaction(() => {
       if (this.getRepository(repositoryId)?.managed === false) throw new RepositoryPausedError(repositoryId);
+      const proof = mergeCiProofInputs(
+        identity as unknown as Partial<CiProofFields> | undefined,
+        observationPolicy,
+        ciProof,
+      );
       const snapshotId = this.recordCiSnapshot(
         repositoryId,
         pullRequestNumber,
@@ -9701,6 +9917,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         observationPolicy ?? identity,
         ciApprovalWaiting,
         failedCheckNames,
+        proof,
       );
       const repository =
         this.getEnabledRepository(repositoryId) ??
@@ -9789,7 +10006,8 @@ export class RepositoryWork extends RepositoryLifecycle {
       // CANCELLED is the closed or draft pull request, which stops its reviews.
       if (
         status === "CANCELLED" &&
-        (!activeRequest || !ciAllowsReview(requiresPassedCi(repository), status, running, existingAuthority))
+        (!activeRequest ||
+          !ciAllowsReview(requiresPassedCi(repository), status, running, existingAuthority, ciProofAllowsPass(proof)))
       ) {
         this.cancelLiveReviewJobsForHead(repositoryId, pullRequestNumber, headSha, "request_not_active");
         return null;
@@ -9797,11 +10015,18 @@ export class RepositoryWork extends RepositoryLifecycle {
       // Running, pending or failed CI cancels nothing. A queued review waits for
       // the claim, which takes it only once CI allows it; a claimed review keeps
       // the analysis of the head it claimed.
-      if (!ciAllowsReview(requiresPassedCi(repository), status, running, existingAuthority)) return null;
+      if (!ciAllowsReview(requiresPassedCi(repository), status, running, existingAuthority, ciProofAllowsPass(proof)))
+        return null;
       if (!identity) {
         throw new TypeError("current base SHA and review policy identity are required");
       }
-      const fingerprint = ciFingerprint(headSha, status, running, authorizationFingerprint ?? identity.ciFingerprint);
+      const fingerprint = ciFingerprint(
+        headSha,
+        status,
+        running,
+        authorizationFingerprint ?? identity.ciFingerprint,
+        proof,
+      );
       return this.enqueueReviewForPassedHead(
         repositoryId,
         pullRequestNumber,
@@ -10058,15 +10283,26 @@ export class RepositoryWork extends RepositoryLifecycle {
       snapshotId === undefined
         ? this.database.sqlite
             .query<
-              { authorization_fingerprint: string | null; status: CiStatus; running: number },
+              {
+                authorization_fingerprint: string | null;
+                status: CiStatus;
+                running: number;
+              } & CiProofColumns,
               [string, number, string]
             >(
-              "SELECT authorization_fingerprint, status, running FROM ci_snapshots WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? ORDER BY rowid DESC LIMIT 1",
+              "SELECT authorization_fingerprint, status, running, ci_evaluator_version, rollup_state, ci_policy_result, ci_activity FROM ci_snapshots WHERE repository_id = ? AND pull_request_number = ? AND head_sha = ? ORDER BY rowid DESC LIMIT 1",
             )
             .get(repositoryId, pullRequestNumber, headSha)
         : this.database.sqlite
-            .query<{ authorization_fingerprint: string | null; status: CiStatus; running: number }, [string]>(
-              "SELECT authorization_fingerprint, status, running FROM ci_snapshots WHERE id = ?",
+            .query<
+              {
+                authorization_fingerprint: string | null;
+                status: CiStatus;
+                running: number;
+              } & CiProofColumns,
+              [string]
+            >(
+              "SELECT authorization_fingerprint, status, running, ci_evaluator_version, rollup_state, ci_policy_result, ci_activity FROM ci_snapshots WHERE id = ?",
             )
             .get(snapshotId);
     const requestEpoch =
@@ -10074,7 +10310,9 @@ export class RepositoryWork extends RepositoryLifecycle {
     const fingerprint =
       identity.ciFingerprint ??
       snapshot?.authorization_fingerprint ??
-      (snapshot == null ? undefined : ciFingerprint(headSha, snapshot.status, snapshot.running === 1));
+      (snapshot == null
+        ? undefined
+        : ciFingerprint(headSha, snapshot.status, snapshot.running === 1, undefined, ciProofFromColumns(snapshot)));
     const descriptionIdentity = normalizedDescriptionIdentity(identity);
     return evidenceEpoch({
       repositoryId,
@@ -10099,16 +10337,30 @@ export class RepositoryWork extends RepositoryLifecycle {
     repositoryId: string,
     pullRequestNumber: number,
     headSha: string,
-  ): { authorization_fingerprint: string | null; status: CiStatus; running: number; rowid: number } | null {
+  ):
+    | ({ authorization_fingerprint: string | null; status: CiStatus; running: number; rowid: number } & CiProofColumns)
+    | null {
     if (!requiresPassedCi(repository)) return null;
     return this.database.sqlite
       .query<
-        { authorization_fingerprint: string | null; status: CiStatus; running: number; rowid: number },
+        { authorization_fingerprint: string | null; status: CiStatus; running: number; rowid: number } & CiProofColumns,
         [string, number, string]
-      >(`SELECT snapshot.authorization_fingerprint, snapshot.status, snapshot.running, snapshot.rowid
+      >(`SELECT snapshot.authorization_fingerprint, snapshot.status, snapshot.running, snapshot.rowid,
+          snapshot.ci_evaluator_version, snapshot.rollup_state, snapshot.ci_policy_result, snapshot.ci_activity
       FROM ci_snapshots snapshot JOIN repositories ON repositories.id = snapshot.repository_id
       WHERE snapshot.repository_id = ? AND snapshot.pull_request_number = ?
-        AND snapshot.head_sha = ? AND snapshot.status <> 'PASSED'
+        AND snapshot.head_sha = ?
+        AND (
+          snapshot.status <> 'PASSED'
+          OR (
+            snapshot.ci_evaluator_version IS NOT NULL
+            AND NOT (
+              snapshot.ci_evaluator_version = 1
+              AND snapshot.rollup_state = 'SUCCESS'
+              AND snapshot.ci_policy_result = 'SATISFIED'
+            )
+          )
+        )
         AND (repositories.review_config_id IS NULL OR snapshot.review_config_id IS NULL OR snapshot.review_config_id = repositories.review_config_id)
         AND (repositories.policy_digest IS NULL OR snapshot.policy_digest IS NULL OR snapshot.policy_digest = repositories.policy_digest)
         AND NOT EXISTS (SELECT 1 FROM ci_snapshots prior WHERE prior.repository_id = snapshot.repository_id
@@ -10121,7 +10373,10 @@ export class RepositoryWork extends RepositoryLifecycle {
               AND (repositories.review_config_id IS NULL OR previous.review_config_id IS NULL OR previous.review_config_id = repositories.review_config_id)
               AND (repositories.policy_digest IS NULL OR previous.policy_digest IS NULL OR previous.policy_digest = repositories.policy_digest))
           AND prior.status = snapshot.status AND prior.running = snapshot.running
-          AND prior.authorization_fingerprint IS snapshot.authorization_fingerprint)
+          AND prior.authorization_fingerprint IS snapshot.authorization_fingerprint
+          AND prior.ci_evaluator_version IS snapshot.ci_evaluator_version
+          AND prior.rollup_state IS snapshot.rollup_state
+          AND prior.ci_policy_result IS snapshot.ci_policy_result)
       ORDER BY snapshot.rowid DESC LIMIT 1`)
       .get(repositoryId, pullRequestNumber, headSha);
   }
@@ -10178,7 +10433,13 @@ export class RepositoryWork extends RepositoryLifecycle {
             current: baseFingerprint,
             lastRevocation:
               lastRevocationTransition.authorization_fingerprint ??
-              ciFingerprint(headSha, lastRevocationTransition.status, lastRevocationTransition.running === 1),
+              ciFingerprint(
+                headSha,
+                lastRevocationTransition.status,
+                lastRevocationTransition.running === 1,
+                undefined,
+                ciProofFromColumns(lastRevocationTransition),
+              ),
             transition: lastRevocationTransition.rowid,
           }),
         );
@@ -10349,16 +10610,28 @@ export class RepositoryWork extends RepositoryLifecycle {
         return null;
       const current = this.database.sqlite
         .query<
-          { id: string; head_sha: string; status: CiStatus; running: number; authorization_fingerprint: string | null },
+          {
+            id: string;
+            head_sha: string;
+            status: CiStatus;
+            running: number;
+            authorization_fingerprint: string | null;
+          } & CiProofColumns,
           [string, number]
         >(
-          "SELECT id, head_sha, status, running, authorization_fingerprint FROM ci_snapshots WHERE repository_id = ? AND pull_request_number = ? ORDER BY rowid DESC LIMIT 1",
+          "SELECT id, head_sha, status, running, authorization_fingerprint, ci_evaluator_version, rollup_state, ci_policy_result, ci_activity FROM ci_snapshots WHERE repository_id = ? AND pull_request_number = ? ORDER BY rowid DESC LIMIT 1",
         )
         .get(repositoryId, pullRequestNumber);
       if (
         !current ||
         current.head_sha.toLowerCase() !== headSha.toLowerCase() ||
-        !ciAllowsReview(requiresPassedCi(repository), current.status, current.running === 1, effectiveAuthority)
+        !ciAllowsReview(
+          requiresPassedCi(repository),
+          current.status,
+          current.running === 1,
+          effectiveAuthority,
+          ciProofAllowsPass(ciProofFromColumns(current)),
+        )
       )
         return null;
       // An admitted auto-self incarnation drains independently of all scheduling
@@ -10368,7 +10641,7 @@ export class RepositoryWork extends RepositoryLifecycle {
       const baseFingerprint =
         identity.ciFingerprint ??
         current.authorization_fingerprint ??
-        ciFingerprint(headSha, current.status, current.running === 1);
+        ciFingerprint(headSha, current.status, current.running === 1, undefined, ciProofFromColumns(current));
       const fingerprint = this.revocationBoundCiFingerprint(
         repository,
         repositoryId,
@@ -11162,7 +11435,9 @@ export class RepositoryWork extends RepositoryLifecycle {
         WHERE j.id=? AND r.started_at IS NULL AND j.lease_expires_at>?
           AND lower(ci.head_sha)=lower(j.head_sha) AND ci.authorization_fingerprint IS NOT NULL
           AND ci.authorization_fingerprint IS j.ci_fingerprint
-          AND (j.request_authority='manual' OR (ci.running=0 AND (repo.require_passed_ci=0 OR ci.status='PASSED')))
+          AND (j.request_authority='manual' OR (ci.running=0 AND (repo.require_passed_ci=0 OR (
+            ci.status='PASSED' AND ci.ci_evaluator_version=1 AND ci.rollup_state='SUCCESS' AND ci.ci_policy_result='SATISFIED'
+          ))))
           AND (j.request_authority='manual' OR repo.require_passed_ci=0 OR
             (ci.review_config_id IS repo.review_config_id AND ci.policy_digest IS repo.policy_digest))
           AND NOT EXISTS (SELECT 1 FROM remote_worktree_custody custody WHERE custody.claim_token=r.claim_token

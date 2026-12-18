@@ -21,6 +21,7 @@ import { type DiscoveryHealthComponent, REVIEW_REQUEST_RECONCILIATION_LIMIT } fr
 import {
   type CiObservation,
   captureWaitingMergeability,
+  ciProofMetadata,
   failedCheckNames,
   persistCiObservationSnapshot,
   persistWaitingMergeability,
@@ -1924,6 +1925,7 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                         ...(refreshed.sourceUrl === undefined ? {} : { sourceUrl: refreshed.sourceUrl }),
                         ...(refreshed.ciApprovalWaiting === true ? { ciApprovalWaiting: true } : {}),
                         ...failedCheckNames(refreshed),
+                        ...ciProofMetadata(refreshed),
                         observedDescriptionDigest: refreshed.observedDescriptionDigest ?? "",
                         projectionDigest: refreshed.projectionDigest ?? "",
                         ...(refreshed.intentProjection === undefined ? {} : { projection: refreshed.intentProjection }),
@@ -2329,6 +2331,7 @@ export async function dispatchDaemonWebhook<Runtime extends ControlPlaneRuntime>
                   running: observation.running === true,
                   ciApprovalWaiting: observation.ciApprovalWaiting === true,
                   ...failedCheckNames(observation),
+                  ...ciProofMetadata(observation),
                   ...(observation.sourceUrl === undefined ? {} : { sourceUrl: observation.sourceUrl }),
                   identity: {
                     baseSha: observation.baseSha!,

@@ -4,6 +4,7 @@ import type { PullRequestHeadObservation } from "./gh-gateway-pr.js";
 import {
   type CiRefreshReadOptions,
   type CoherentPullRequestObservation,
+  copyPullRequestChecksObservation,
   getCoherentPullRequestObservation,
   getPullRequest,
   getPullRequestCiRefreshObservation,
@@ -173,7 +174,7 @@ export interface GhGateway {
   getExactHeadObservations?(
     pr: PullRequestRef,
     headSha: string,
-  ): Promise<Readonly<{ pullRequest: PullRequestData; checks: readonly PullRequestCheck[] }>>;
+  ): Promise<Readonly<{ pullRequest: PullRequestData; checks: PullRequestChecksObservation }>>;
   preflightFormalReview?(pr: PullRequestRef): Promise<void>;
   /** POSTs an issue comment on the pull request; returns its id. */
   createIssueComment?(pr: PullRequestRef, body: string): Promise<number>;
@@ -422,7 +423,7 @@ export function createGhGateway(
     const after = await gateway.getPullRequest(pr);
     if (after.headRefOid.toLowerCase() !== headSha.toLowerCase())
       throw new Error("Pull request head changed while observing CI");
-    return Object.freeze({ pullRequest: after, checks: Object.freeze([...checks]) });
+    return Object.freeze({ pullRequest: after, checks: copyPullRequestChecksObservation(checks) });
   };
   return gateway;
 }

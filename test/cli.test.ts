@@ -49,6 +49,7 @@ import {
   publicationBodyDigestV2,
   publicationMarkerV2,
 } from "../src/storage/repository-types.js";
+import { ciRollupChecks } from "./fixtures/ci-rollup.js";
 import { markLocalReady, setLocalLaneLimit } from "./fixtures/compute-environment.js";
 import { recordCurrentCiSnapshot, seedRepositories } from "./fixtures/repositories.js";
 import { testTls } from "./fixtures/tls.js";
@@ -2581,9 +2582,9 @@ test("repository policy patches merge with the authoritative row after interleav
 });
 
 test("operator retry admits manual work when assignment generation and identical current-bound PASS advance", async () => {
-  const checks: readonly PullRequestCheck[] = [
+  const checks = ciRollupChecks("SUCCESS", [
     { name: "Unit tests", state: "SUCCESS", bucket: "pass", link: null, workflow: null, running: false },
-  ];
+  ]);
   let release!: () => void;
   let reached!: () => void;
   const held = new Promise<void>((resolve) => {
@@ -2683,9 +2684,9 @@ test("operator retry admits manual work when assignment generation and identical
 });
 
 test("operator retry cannot overwrite newer CI or description evidence while its coherent PASS is buffered", async () => {
-  const checks: readonly PullRequestCheck[] = [
+  const checks = ciRollupChecks("SUCCESS", [
     { name: "Unit tests", state: "SUCCESS", bucket: "pass", link: null, workflow: null, running: false },
-  ];
+  ]);
   let release!: () => void;
   let reached!: () => void;
   const held = new Promise<void>((resolve) => {
@@ -2800,10 +2801,10 @@ test("operator retry cannot overwrite newer CI or description evidence while its
 });
 
 test("operator retry persists running CI independently of manual admission and publication authority", async () => {
-  const checks: readonly PullRequestCheck[] = [
+  const checks = ciRollupChecks("FAILURE", [
     { name: "Unit tests", state: "FAILURE", bucket: "fail", link: null, workflow: null, running: false },
     { name: "Integration tests", state: "IN_PROGRESS", bucket: "pending", link: null, workflow: null, running: true },
-  ];
+  ]);
   const fixture = productionCliRequestFixture(checks);
   try {
     const description = createDescriptionObservationV1({
@@ -2905,10 +2906,12 @@ test("operator retry retains needs-human check evidence without treating the mar
     readonly check: PullRequestCheck;
     readonly status: "PENDING" | "FAILED";
     readonly running: number;
+    readonly rollupState: "PENDING" | "FAILURE";
   }[] = [
     {
       status: "PENDING",
       running: 1,
+      rollupState: "PENDING",
       check: {
         name: "External approval",
         state: "IN_PROGRESS",
@@ -2922,6 +2925,7 @@ test("operator retry retains needs-human check evidence without treating the mar
     {
       status: "FAILED",
       running: 0,
+      rollupState: "FAILURE",
       check: {
         name: "External approval",
         state: "FAILURE",
@@ -2934,7 +2938,8 @@ test("operator retry retains needs-human check evidence without treating the mar
     },
   ];
   for (const scenario of scenarios) {
-    const fixture = productionCliRequestFixture([scenario.check]);
+    const checks = ciRollupChecks(scenario.rollupState, [scenario.check]);
+    const fixture = productionCliRequestFixture(checks);
     try {
       expect(await retryFailedManualReview(fixture)).toBe("requeued");
       const snapshot = fixture.database.sqlite
@@ -2945,9 +2950,12 @@ test("operator retry retains needs-human check evidence without treating the mar
       expect(snapshot).toEqual({
         status: scenario.status,
         running: scenario.running,
-        authorization_fingerprint: ciAuthorizationFingerprint(fixture.repository, fixture.headSha, fixture.baseSha, [
-          scenario.check,
-        ]),
+        authorization_fingerprint: ciAuthorizationFingerprint(
+          fixture.repository,
+          fixture.headSha,
+          fixture.baseSha,
+          checks,
+        ),
       });
     } finally {
       fixture.database.close();
@@ -2973,7 +2981,7 @@ test("manual admission is not held for required CI, and needs-human names or fla
       workflow: null,
       running: false,
     };
-    const fixture = productionCliRequestFixture([passed, failed], true);
+    const fixture = productionCliRequestFixture(ciRollupChecks("FAILURE", [passed, failed]), true);
     try {
       // The operator's explicit request is admitted under manual authority; the observed CI stays FAILED.
       expect(await retryFailedManualReview(fixture)).toBe("requeued");
@@ -2987,7 +2995,7 @@ test("manual admission is not held for required CI, and needs-human names or fla
       fixture.database.close();
     }
   }
-  const fixture = productionCliRequestFixture([passed], true);
+  const fixture = productionCliRequestFixture(ciRollupChecks("SUCCESS", [passed]), true);
   try {
     expect(await retryFailedManualReview(fixture)).toBe("requeued");
   } finally {
@@ -3031,6 +3039,7 @@ test("REST needs-human annotation does not turn a failed GitHub Actions check in
                         id: "commit-node",
                         oid: headSha,
                         statusCheckRollup: {
+                          state: "FAILURE",
                           contexts: {
                             pageInfo: { hasNextPage: false, endCursor: null },
                             nodes: ["Tests", "Lint"].map((name, index) => ({

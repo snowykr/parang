@@ -54,6 +54,7 @@ import {
 import {
   type CiObservation,
   captureWaitingMergeability,
+  ciProofMetadata,
   persistWaitingMergeability,
   processCiObservation,
 } from "../workers/ci-gate.js";
@@ -85,8 +86,7 @@ import { CommandNotStartedError, UndrainedCommandError } from "./native-child-pr
 import {
   bunCommandRunner,
   CommandExecutionError,
-  ciAuthorizationFingerprint,
-  ciStatus,
+  evaluateCi,
   isNeedsHuman,
   isReviewGeneratedCheck,
   isSupervisedCommandRunner,
@@ -1932,7 +1932,8 @@ async function createProductionRoleRuntime(
           output.set(key, undefined);
           continue;
         }
-        const checks = coherent.checks.filter((check) => !isNeedsHuman(check));
+        const checks = coherent.checks;
+        const ci = evaluateCi(repository, entry.headSha, observed.baseRefOid, checks);
         const authority = await observationAuthority(
           gateway,
           repository,
@@ -1948,14 +1949,15 @@ async function createProductionRoleRuntime(
           repositoryId: repository.id,
           pullRequestNumber: entry.pullRequestNumber,
           headSha: entry.headSha,
-          status: ciStatus(repository, checks),
+          status: ci.status,
           displayCiObservedAt,
           // Two four-poll cycles cover five backoff cadences plus the next read and jitter.
           ...(lifetimeMs === undefined ? {} : { displayCiLifetimeMs: lifetimeMs * 2 }),
           ciSnapshotCursor: entry.ciSnapshotCursor,
           ...(coherent.ciApprovalWaiting === true ? { ciApprovalWaiting: true as const } : {}),
-          running: checks.some((check) => check.running === true),
-          ciFingerprint: ciAuthorizationFingerprint(repository, entry.headSha, observed.baseRefOid, checks),
+          running: ci.running,
+          ciFingerprint: ci.ciFingerprint,
+          ...ciProofMetadata(ci),
           baseSha: observed.baseRefOid,
           reviewConfigId: storedReviewConfigId(repository),
           policyDigest,
@@ -1970,7 +1972,12 @@ async function createProductionRoleRuntime(
           projectionDigest: coherent.description.projection.projectionDigest,
           intentProjection: coherent.description.projection,
           failedChecks: checks
-            .filter((check) => !isReviewGeneratedCheck(check) && (check.bucket === "fail" || check.bucket === "FAIL"))
+            .filter(
+              (check) =>
+                !isNeedsHuman(check) &&
+                !isReviewGeneratedCheck(check) &&
+                (check.bucket === "fail" || check.bucket === "FAIL"),
+            )
             .map((check) => ({
               name: check.name,
               state: check.state,
@@ -2143,7 +2150,7 @@ async function createProductionRoleRuntime(
           deferHeadEffect,
         ));
       if (!managementCurrent()) return undefined;
-      const checks = coherent.checks.filter((check) => !isNeedsHuman(check));
+      const checks = coherent.checks;
       const observed = coherent.pullRequest;
       readBase = observed.baseRefOid;
       // Counted before any check is left out of the CI state.
@@ -2181,6 +2188,7 @@ async function createProductionRoleRuntime(
           endedPullRequest: await endedPullRequestObservation(readGateway, repository, pullRequestNumber, observed),
         };
       if (observed.state !== "OPEN" || (observed.isDraft && !allowDraft)) return undefined;
+      const ci = evaluateCi(repository, headSha, observed.baseRefOid, checks);
       options.metrics?.api("refresh_ci", "success");
       const description = coherent.description;
       const admittedManual = allowDraft
@@ -2213,13 +2221,14 @@ async function createProductionRoleRuntime(
         repositoryId: repository.id,
         pullRequestNumber,
         headSha,
-        status: ciStatus(repository, checks),
+        status: ci.status,
         displayCiObservedAt,
         ...(lifetimeMs === undefined ? {} : { displayCiLifetimeMs: lifetimeMs * 2 }),
         ciSnapshotCursor,
         ...(coherent.ciApprovalWaiting === true ? { ciApprovalWaiting: true as const } : {}),
-        running: checks.some((check) => check.running === true),
-        ciFingerprint: ciAuthorizationFingerprint(repository, headSha, observed.baseRefOid, checks),
+        running: ci.running,
+        ciFingerprint: ci.ciFingerprint,
+        ...ciProofMetadata(ci),
         baseSha: observed.baseRefOid,
         reviewConfigId: storedReviewConfigId(repository),
         policyDigest,
@@ -2234,7 +2243,12 @@ async function createProductionRoleRuntime(
         projectionDigest: description.projection.projectionDigest,
         intentProjection: description.projection,
         failedChecks: checks
-          .filter((check) => !isReviewGeneratedCheck(check) && (check.bucket === "fail" || check.bucket === "FAIL"))
+          .filter(
+            (check) =>
+              !isNeedsHuman(check) &&
+              !isReviewGeneratedCheck(check) &&
+              (check.bucket === "fail" || check.bucket === "FAIL"),
+          )
           .map((check) => ({
             name: check.name,
             state: check.state,

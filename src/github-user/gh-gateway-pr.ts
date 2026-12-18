@@ -1,3 +1,4 @@
+import type { CiRollupState } from "../storage/repository-types.js";
 import type {
   OpenPullRequest,
   PullRequestCheck,
@@ -29,14 +30,40 @@ export type ObservePullRequestChecks = (
 ) => Promise<PullRequestChecksObservation>;
 
 /**
- * Observed checks. `ciApprovalWaiting` is display-only: a head suite is held for
- * maintainer approval and the selected contexts are absent or all pending.
+ * Observed checks. Metadata stays non-enumerable so the array contract is
+ * preserved. `rollupState` is GitHub's PR aggregate verdict; `ciApprovalWaiting`
+ * is display-only: a head suite is held for maintainer approval and the selected
+ * contexts are absent or all pending.
  */
-export type PullRequestChecksObservation = readonly PullRequestCheck[] & { readonly ciApprovalWaiting?: true };
+export type PullRequestChecksObservation = readonly PullRequestCheck[] & {
+  readonly rollupState?: CiRollupState;
+  readonly ciApprovalWaiting?: true;
+};
+
+function defineObservationMetadata(
+  checks: PullRequestCheck[],
+  key: "rollupState" | "ciApprovalWaiting",
+  value: CiRollupState | true,
+): void {
+  Object.defineProperty(checks, key, {
+    value,
+    enumerable: false,
+    configurable: false,
+    writable: false,
+  });
+}
+
+/** Copies an observation while retaining its non-enumerable metadata. */
+export function copyPullRequestChecksObservation(checks: PullRequestChecksObservation): PullRequestChecksObservation {
+  const copy: PullRequestCheck[] = [...checks];
+  if (checks.rollupState !== undefined) defineObservationMetadata(copy, "rollupState", checks.rollupState);
+  if (checks.ciApprovalWaiting === true) defineObservationMetadata(copy, "ciApprovalWaiting", true);
+  return Object.freeze(copy);
+}
 
 export type CoherentPullRequestObservation = Readonly<{
   readonly pullRequest: PullRequestData;
-  readonly checks: readonly PullRequestCheck[];
+  readonly checks: PullRequestChecksObservation;
   readonly description: DescriptionObservationV1;
   /** Code-owned final authenticated PR read time for mergeability display only; not CI authority. */
   readonly mergeabilityObservedAt?: string;
@@ -308,6 +335,15 @@ function rollupPage(value: unknown): {
     throw new Error("gh GraphQL status-check rollup pageInfo.hasNextPage must be a boolean");
   const endCursor = nullableString(pageInfo.endCursor, "status-check rollup pageInfo.endCursor");
   return { nodes, hasNextPage, endCursor };
+}
+
+const ROLLUP_STATES: ReadonlySet<string> = new Set(["SUCCESS", "FAILURE", "ERROR", "PENDING", "EXPECTED"]);
+
+function parseRollupState(value: unknown): Exclude<CiRollupState, null> {
+  if (value === undefined) throw new Error("gh GraphQL status-check rollup state is missing");
+  if (typeof value !== "string") throw new Error("gh GraphQL status-check rollup state must be a string");
+  if (!ROLLUP_STATES.has(value)) throw new Error(`Unsupported gh GraphQL status-check rollup state ${value}`);
+  return value as Exclude<CiRollupState, null>;
 }
 
 function workflowName(checkSuite: unknown): string | null {
@@ -683,7 +719,7 @@ async function completeCoherentPullRequestObservation(
 
   return Object.freeze({
     pullRequest: after,
-    checks: Object.freeze([...checks]),
+    checks: copyPullRequestChecksObservation(checks),
     description,
     mergeabilityObservedAt,
     ...(checks.ciApprovalWaiting === true ? { ciApprovalWaiting: true as const } : {}),
@@ -910,7 +946,13 @@ async function collectPullRequestRollup(
   expectedBaseSha?: string,
   onHeadRead?: (headSha: string) => void,
 ): Promise<
-  Readonly<{ head: string; base: string; contexts: readonly MappedRollupContext[]; ciApprovalWaiting: boolean }>
+  Readonly<{
+    head: string;
+    base: string;
+    contexts: readonly MappedRollupContext[];
+    rollupState: CiRollupState;
+    ciApprovalWaiting: boolean;
+  }>
 > {
   assertPullRequestRef(pr);
   if (expectedHeadSha !== undefined) assertHeadSha(expectedHeadSha);
@@ -960,7 +1002,17 @@ async function collectPullRequestRollup(
     throw new Error("Pull request head or base changed while observing CI");
   }
   const rollup = commit.statusCheckRollup;
-  let page = rollup === null ? null : rollupPage(object(rollup).contexts);
+  let rollupState: CiRollupState;
+  let page: ReturnType<typeof rollupPage> | null;
+  if (rollup === null) {
+    rollupState = null;
+    page = null;
+  } else {
+    if (rollup === undefined) throw new Error("gh GraphQL status-check rollup is missing");
+    const rollupObject = object(rollup);
+    rollupState = parseRollupState(rollupObject.state);
+    page = rollupPage(rollupObject.contexts);
+  }
   const contexts = [...(page?.nodes ?? [])];
   let pages = 1;
   const cursors = new Set<string>();
@@ -990,8 +1042,13 @@ async function collectPullRequestRollup(
     const nextOid = string(nextCommit.oid, "commit.oid").toLowerCase();
     if (nextOid !== commitOid) throw new Error("gh GraphQL status-check rollup commit changed during pagination");
     const nextRollup = nextCommit.statusCheckRollup;
-    if (nextRollup === null) throw new Error("gh GraphQL status-check rollup disappeared during pagination");
-    page = rollupPage(object(nextRollup).contexts);
+    if (nextRollup === null || nextRollup === undefined)
+      throw new Error("gh GraphQL status-check rollup disappeared during pagination");
+    const nextRollupObject = object(nextRollup);
+    const nextRollupState = parseRollupState(nextRollupObject.state);
+    if (nextRollupState !== rollupState)
+      throw new Error("gh GraphQL status-check rollup state changed during pagination");
+    page = rollupPage(nextRollupObject.contexts);
     contexts.push(...page.nodes);
     pages += 1;
   }
@@ -1000,6 +1057,7 @@ async function collectPullRequestRollup(
     head: headRefOid,
     base: baseRefOid,
     contexts: mapped,
+    rollupState,
     // The hint applies only when GitHub selected no contexts, or only pending ones.
     ciApprovalWaiting:
       mapped.every(({ check }) => check.bucket === "pending") &&
@@ -1061,7 +1119,9 @@ async function observePullRequestChecks(
       throw new Error("Pull request head or base changed while observing CI");
     }
   }
-  return rollup.ciApprovalWaiting ? Object.assign(checks, { ciApprovalWaiting: true as const }) : checks;
+  defineObservationMetadata(checks, "rollupState", rollup.rollupState);
+  if (rollup.ciApprovalWaiting) defineObservationMetadata(checks, "ciApprovalWaiting", true);
+  return checks;
 }
 
 /** Routine CI uses PR-selected contexts with REST failure diagnostics. */

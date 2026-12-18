@@ -24,7 +24,7 @@ import { ReviewIngressDispatcher, ReviewIngressQueueRefused } from "../ingress/d
 import { manualGitHubReviewIntent, parseGitHubRepositorySlug } from "../ingress/github.js";
 import { gjcReviewPolicyDigest } from "../runtime/gjc-review-session.js";
 import { bunCommandRunner } from "../runtime/production.js";
-import { ciAuthorizationFingerprint, ciStatus } from "../runtime/production-command.js";
+import { evaluateCi } from "../runtime/production-command.js";
 import type { Repositories, RepositoryInput } from "../storage/repositories.js";
 import type {
   LegacyPublicationPublisherAttestationCandidateV2,
@@ -35,7 +35,7 @@ import type {
   RetryReviewOutcome,
 } from "../storage/repository-types.js";
 import { RepositoryPausedError } from "../storage/repository-types.js";
-import { persistCiObservationSnapshot } from "../workers/ci-gate.js";
+import { ciProofMetadata, persistCiObservationSnapshot } from "../workers/ci-gate.js";
 import { policyReviewConfigId } from "./policy-identity.js";
 
 export interface RepositoryHostBindingCliApi {
@@ -342,15 +342,10 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
             closed = true;
             return undefined;
           }
-          // Required CI is not consulted: this is the operator's explicit,
-          // manual-authority request, which the claim does not hold for CI.
-          const status = ciStatus(repository, checks);
-          resolvedCiFingerprint = ciAuthorizationFingerprint(
-            repository,
-            pullRequest.headRefOid,
-            pullRequest.baseRefOid,
-            checks,
-          );
+          // Required CI does not gate this explicit manual-authority request,
+          // whose claim does not hold for CI; the proof still records its policy result.
+          const ci = evaluateCi(repository, pullRequest.headRefOid, pullRequest.baseRefOid, checks);
+          resolvedCiFingerprint = ci.ciFingerprint;
           const observation = {
             repositoryId: repository.id,
             pullRequestNumber: request.pullRequestNumber,
@@ -358,12 +353,13 @@ export function createProductionRepositoryCliApi(options: ProductionRepositoryCl
             baseSha: pullRequest.baseRefOid,
             reviewConfigId: repository.reviewConfigId,
             policyDigest,
-            status,
+            status: ci.status,
             ciSnapshotCursor,
             displayCiObservedAt,
-            running: checks.some((check) => check.running === true),
+            running: ci.running,
             ...(coherent.ciApprovalWaiting === true ? { ciApprovalWaiting: true as const } : {}),
             ciFingerprint: resolvedCiFingerprint,
+            ...ciProofMetadata(ci),
             observedDescriptionDigest: coherent.description.observedDescriptionDigest,
             projectionDigest: coherent.description.projection.projectionDigest,
             intentProjection: coherent.description.projection,

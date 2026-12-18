@@ -12,6 +12,12 @@ import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import { setLocalLaneLimit } from "./fixtures/compute-environment.js";
 
+const passingCiProof = {
+  ciEvaluatorVersion: 1 as const,
+  rollupState: "SUCCESS" as const,
+  ciPolicyResult: "SATISFIED" as const,
+};
+
 const controlEntry = new URL("../src/cli/daemon/run.ts", import.meta.url).href;
 
 let directory: string;
@@ -154,13 +160,29 @@ test("writing the same GitHub host differently keeps every review identity and t
   expect(reviewConfigId).toMatch(/^[0-9a-f]{64}$/);
   const queued = withRepositories((repositories) => {
     const description = createDescriptionObservationV1({ title: "Fixture", body: "Same host" });
-    const job = repositories.recordCiAndEnqueue("widget", 7, "a".repeat(40), "PASSED", undefined, {
-      baseSha: "b".repeat(40),
-      reviewConfigId: reviewConfigId!,
-      policyDigest: gjcReviewPolicyDigest(),
-      observedDescriptionDigest: description.observedDescriptionDigest,
-      projectionDigest: description.projection.projectionDigest,
-    });
+    const job = repositories.recordCiAndEnqueue(
+      "widget",
+      7,
+      "a".repeat(40),
+      "PASSED",
+      undefined,
+      {
+        baseSha: "b".repeat(40),
+        reviewConfigId: reviewConfigId!,
+        policyDigest: gjcReviewPolicyDigest(),
+        observedDescriptionDigest: description.observedDescriptionDigest,
+        projectionDigest: description.projection.projectionDigest,
+      },
+      false,
+      false,
+      0,
+      undefined,
+      {
+        reviewConfigId: reviewConfigId!,
+        policyDigest: gjcReviewPolicyDigest(),
+        ...passingCiProof,
+      },
+    );
     if (!job) throw new Error("expected a queued review");
     return job;
   });
@@ -420,6 +442,15 @@ test("settings that change the review identity queue reviews again under it; sch
           policyDigest: gjcReviewPolicyDigest(),
           observedDescriptionDigest: description.observedDescriptionDigest,
           projectionDigest: description.projection.projectionDigest,
+        },
+        false,
+        false,
+        0,
+        undefined,
+        {
+          reviewConfigId: repositories.getRepository(id)!.reviewConfigId!,
+          policyDigest: gjcReviewPolicyDigest(),
+          ...passingCiProof,
         },
       );
       if (!job) throw new Error("expected a queued review");

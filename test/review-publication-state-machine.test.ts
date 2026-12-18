@@ -48,6 +48,12 @@ const repository = {
 const description = createDescriptionObservationV1({ title: "Publication state", body: "Exact publication authority" });
 const ciFingerprint = sha256Hex(canonicalizeJson({ headSha: headSha.toLowerCase(), status: "PASSED", running: false }));
 const changedCiFingerprint = sha256Hex("changed CI authorization");
+const passingCiProof = {
+  ciEvaluatorVersion: 1 as const,
+  rollupState: "SUCCESS" as const,
+  ciPolicyResult: "SATISFIED" as const,
+};
+const passingCiPolicy = { reviewConfigId, policyDigest, ...passingCiProof };
 
 function nativePublicationFor(
   job: NonNullable<ReturnType<Repositories["claimNextReviewJob"]>>,
@@ -119,16 +125,28 @@ function advanceNativeEpoch(
     requestedAt: nextRequest,
     requestEpoch: nextRequest,
   });
-  repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, {
-    baseSha,
-    reviewConfigId,
-    policyDigest,
-    requestEpoch: nextRequest,
-    // A newer request and different CI authority, same head and description.
-    ciFingerprint: changedCiFingerprint,
-    observedDescriptionDigest: description.observedDescriptionDigest,
-    projectionDigest: description.projection.projectionDigest,
-  });
+  repositories.recordCiAndEnqueue(
+    repository.id,
+    7,
+    headSha,
+    "PASSED",
+    undefined,
+    {
+      baseSha,
+      reviewConfigId,
+      policyDigest,
+      requestEpoch: nextRequest,
+      // A newer request and different CI authority, same head and description.
+      ciFingerprint: changedCiFingerprint,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+    },
+    false,
+    false,
+    0,
+    undefined,
+    passingCiPolicy,
+  );
   markLocalReady(repositories);
   const next = repositories.claimNextReviewJob();
   if (!next?.claimToken || !next.evidenceEpoch) throw new Error("expected new epoch claim");
@@ -136,17 +154,29 @@ function advanceNativeEpoch(
 }
 
 function rediscoverChangedCi(repositories: Repositories, epoch = requestEpoch) {
-  return repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, {
-    baseSha,
-    reviewConfigId,
-    policyDigest,
-    requestEpoch: epoch,
-    // Changed CI authority alone must not conceal a predecessor owned by the
-    // same request epoch.
-    ciFingerprint: changedCiFingerprint,
-    observedDescriptionDigest: description.observedDescriptionDigest,
-    projectionDigest: description.projection.projectionDigest,
-  });
+  return repositories.recordCiAndEnqueue(
+    repository.id,
+    7,
+    headSha,
+    "PASSED",
+    undefined,
+    {
+      baseSha,
+      reviewConfigId,
+      policyDigest,
+      requestEpoch: epoch,
+      // Changed CI authority alone must not conceal a predecessor owned by the
+      // same request epoch.
+      ciFingerprint: changedCiFingerprint,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+    },
+    false,
+    false,
+    0,
+    undefined,
+    passingCiPolicy,
+  );
 }
 
 /**
@@ -280,15 +310,27 @@ test("a native post fence wins before epoch invalidation and remains reconciliat
         target: "formal_review",
       }),
     ).toBeTrue();
-    repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, {
-      baseSha,
-      reviewConfigId,
-      policyDigest,
-      requestEpoch: "2026-08-30T00:00:00.000Z",
-      ciFingerprint,
-      observedDescriptionDigest: description.observedDescriptionDigest,
-      projectionDigest: description.projection.projectionDigest,
-    });
+    repositories.recordCiAndEnqueue(
+      repository.id,
+      7,
+      headSha,
+      "PASSED",
+      undefined,
+      {
+        baseSha,
+        reviewConfigId,
+        policyDigest,
+        requestEpoch: "2026-08-30T00:00:00.000Z",
+        ciFingerprint,
+        observedDescriptionDigest: description.observedDescriptionDigest,
+        projectionDigest: description.projection.projectionDigest,
+      },
+      false,
+      false,
+      0,
+      undefined,
+      passingCiPolicy,
+    );
     expect(repositories.retireSupersededNativePublicationsV2(owner)).toBe(0);
     expect(database.sqlite.query("SELECT evidence_epoch FROM review_jobs WHERE id = ?").get(owner.jobId)).toEqual({
       evidence_epoch: owner.jobEpoch,
@@ -486,15 +528,27 @@ for (const reconcile of [false, true]) {
       expect(repositories.listOpenCompletedReviewSnapshots()).toMatchObject([{ submittedAt: review.submittedAt }]);
       expect(repositories.listOpenCompletedReviewSnapshots()).toMatchObject([{ requestEpoch: requestEpoch }]);
       expect(repositories.listOpenReviewRequests(repository.id)).toMatchObject([{ requestEpoch: newerRequest }]);
-      repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, {
-        baseSha,
-        reviewConfigId,
-        policyDigest,
-        requestEpoch: newerRequest,
-        ciFingerprint,
-        observedDescriptionDigest: description.observedDescriptionDigest,
-        projectionDigest: description.projection.projectionDigest,
-      });
+      repositories.recordCiAndEnqueue(
+        repository.id,
+        7,
+        headSha,
+        "PASSED",
+        undefined,
+        {
+          baseSha,
+          reviewConfigId,
+          policyDigest,
+          requestEpoch: newerRequest,
+          ciFingerprint,
+          observedDescriptionDigest: description.observedDescriptionDigest,
+          projectionDigest: description.projection.projectionDigest,
+        },
+        false,
+        false,
+        0,
+        undefined,
+        passingCiPolicy,
+      );
       const successor = repositories.claimNextReviewJob();
       expect(successor?.requestEpoch).toBe(newerRequest);
     } finally {
@@ -568,15 +622,27 @@ for (const reconcile of [false, true]) {
         projection: edited.projection,
       });
       expect(
-        repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, {
-          baseSha,
-          reviewConfigId,
-          policyDigest,
-          requestEpoch: newerRequest,
-          ciFingerprint,
-          observedDescriptionDigest: edited.observedDescriptionDigest,
-          projectionDigest: edited.projection.projectionDigest,
-        }),
+        repositories.recordCiAndEnqueue(
+          repository.id,
+          7,
+          headSha,
+          "PASSED",
+          undefined,
+          {
+            baseSha,
+            reviewConfigId,
+            policyDigest,
+            requestEpoch: newerRequest,
+            ciFingerprint,
+            observedDescriptionDigest: edited.observedDescriptionDigest,
+            projectionDigest: edited.projection.projectionDigest,
+          },
+          false,
+          false,
+          0,
+          undefined,
+          passingCiPolicy,
+        ),
       ).toBeNull();
       expect(repositories.claimNextReviewJob()).toBeNull();
     } finally {
@@ -606,15 +672,27 @@ for (const priorCi of ["PENDING", "FAILED"] as const) {
         requestedAt: newerRequest,
       });
       const rediscover = (fingerprint: string) =>
-        repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, {
-          baseSha,
-          reviewConfigId,
-          policyDigest,
-          requestEpoch: newerRequest,
-          ciFingerprint: fingerprint,
-          observedDescriptionDigest: description.observedDescriptionDigest,
-          projectionDigest: description.projection.projectionDigest,
-        });
+        repositories.recordCiAndEnqueue(
+          repository.id,
+          7,
+          headSha,
+          "PASSED",
+          undefined,
+          {
+            baseSha,
+            reviewConfigId,
+            policyDigest,
+            requestEpoch: newerRequest,
+            ciFingerprint: fingerprint,
+            observedDescriptionDigest: description.observedDescriptionDigest,
+            projectionDigest: description.projection.projectionDigest,
+          },
+          false,
+          false,
+          0,
+          undefined,
+          passingCiPolicy,
+        );
       // A genuinely different CI authorization keeps the claimed attempt too:
       // it is the analysis of this head, and its row stays as claimed.
       for (const fingerprint of [ciFingerprint, ciFingerprint, changedCiFingerprint]) {
@@ -658,15 +736,27 @@ for (const priorCi of ["PENDING", "FAILED"] as const)
         // naming that identity, or the exact-owner checks refuse to publish.
         for (let attempt = 0; attempt < 2; attempt += 1)
           expect(
-            repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, {
-              baseSha,
-              reviewConfigId,
-              policyDigest,
-              requestEpoch: liveRequest,
-              ciFingerprint,
-              observedDescriptionDigest: description.observedDescriptionDigest,
-              projectionDigest: description.projection.projectionDigest,
-            }),
+            repositories.recordCiAndEnqueue(
+              repository.id,
+              7,
+              headSha,
+              "PASSED",
+              undefined,
+              {
+                baseSha,
+                reviewConfigId,
+                policyDigest,
+                requestEpoch: liveRequest,
+                ciFingerprint,
+                observedDescriptionDigest: description.observedDescriptionDigest,
+                projectionDigest: description.projection.projectionDigest,
+              },
+              false,
+              false,
+              0,
+              undefined,
+              passingCiPolicy,
+            ),
           ).toMatchObject({
             id: job.id,
             state: "RUNNING",
@@ -771,7 +861,19 @@ test("same-head pre-fence request waits for ambiguous publication settlement bef
     // Repeated automatic CI rediscovery of the newer request must leave the
     // unresolved publication's owner row and epoch untouched.
     for (let attempt = 0; attempt < 2; attempt += 1) {
-      const replay = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, replayIdentity);
+      const replay = repositories.recordCiAndEnqueue(
+        repository.id,
+        7,
+        headSha,
+        "PASSED",
+        undefined,
+        replayIdentity,
+        false,
+        false,
+        0,
+        undefined,
+        passingCiPolicy,
+      );
       expect(replay).toMatchObject({
         id: owner.jobId,
         state: "CANCELLED",
@@ -805,7 +907,19 @@ test("same-head pre-fence request waits for ambiguous publication settlement bef
     expect(database.sqlite.query("SELECT state FROM action_reservations WHERE id = ?").get(action.actionId)).toEqual({
       state: "ABSENT",
     });
-    const admitted = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, replayIdentity);
+    const admitted = repositories.recordCiAndEnqueue(
+      repository.id,
+      7,
+      headSha,
+      "PASSED",
+      undefined,
+      replayIdentity,
+      false,
+      false,
+      0,
+      undefined,
+      passingCiPolicy,
+    );
     expect(admitted).toMatchObject({ id: owner.jobId, state: "QUEUED", requestEpoch: newerRequest });
     expect(admitted?.evidenceEpoch).not.toBe(owner.jobEpoch);
     markLocalReady(repositories);
@@ -880,7 +994,19 @@ test("confirmed COMMENT cannot be replayed by a stale pre-fence same-head reques
     // Repeated automatic CI rediscovery of the stale pre-fence request must
     // not requeue the confirmed COMMENT or manufacture a successor run.
     for (let attempt = 0; attempt < 2; attempt += 1) {
-      const replay = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, replayIdentity);
+      const replay = repositories.recordCiAndEnqueue(
+        repository.id,
+        7,
+        headSha,
+        "PASSED",
+        undefined,
+        replayIdentity,
+        false,
+        false,
+        0,
+        undefined,
+        passingCiPolicy,
+      );
       expect(replay).toBeNull();
       expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(owner.jobId)).toEqual(original);
       expect(repositories.claimNextReviewJob()).toBeNull();
@@ -903,10 +1029,22 @@ test("confirmed COMMENT cannot be replayed by a stale pre-fence same-head reques
       requestedAt: laterRequest,
       requestEpoch: laterRequest,
     });
-    const admitted = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, {
-      ...replayIdentity,
-      requestEpoch: laterRequest,
-    });
+    const admitted = repositories.recordCiAndEnqueue(
+      repository.id,
+      7,
+      headSha,
+      "PASSED",
+      undefined,
+      {
+        ...replayIdentity,
+        requestEpoch: laterRequest,
+      },
+      false,
+      false,
+      0,
+      undefined,
+      passingCiPolicy,
+    );
     expect(admitted).toMatchObject({ id: owner.jobId, state: "QUEUED", requestEpoch: laterRequest });
     expect(admitted?.evidenceEpoch).not.toBe(owner.jobEpoch);
     markLocalReady(repositories);
@@ -1238,15 +1376,27 @@ test("confirmed native publication answers a pre-fence same-head request despite
     // Changed CI authority alone must not admit a replacement for a request the
     // confirmed native publication already answered.
     for (let attempt = 0; attempt < 2; attempt += 1) {
-      const replay = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, {
-        baseSha,
-        reviewConfigId,
-        policyDigest,
-        requestEpoch: newerRequest,
-        ciFingerprint: changedCiFingerprint,
-        observedDescriptionDigest: description.observedDescriptionDigest,
-        projectionDigest: description.projection.projectionDigest,
-      });
+      const replay = repositories.recordCiAndEnqueue(
+        repository.id,
+        7,
+        headSha,
+        "PASSED",
+        undefined,
+        {
+          baseSha,
+          reviewConfigId,
+          policyDigest,
+          requestEpoch: newerRequest,
+          ciFingerprint: changedCiFingerprint,
+          observedDescriptionDigest: description.observedDescriptionDigest,
+          projectionDigest: description.projection.projectionDigest,
+        },
+        false,
+        false,
+        0,
+        undefined,
+        passingCiPolicy,
+      );
       expect(replay).toBeNull();
       expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(owner.jobId)).toEqual(completedJob);
       expect(repositories.claimNextReviewJob()).toBeNull();
@@ -1297,15 +1447,27 @@ test("confirmed native publication answers a pre-fence same-head request despite
     // The restored request still names the exact identity the confirmed POST
     // answered, so changed CI on that identity stays covered.
     expect(
-      repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, {
-        baseSha,
-        reviewConfigId,
-        policyDigest,
-        requestEpoch: newerRequest,
-        ciFingerprint: changedCiFingerprint,
-        observedDescriptionDigest: description.observedDescriptionDigest,
-        projectionDigest: description.projection.projectionDigest,
-      }),
+      repositories.recordCiAndEnqueue(
+        repository.id,
+        7,
+        headSha,
+        "PASSED",
+        undefined,
+        {
+          baseSha,
+          reviewConfigId,
+          policyDigest,
+          requestEpoch: newerRequest,
+          ciFingerprint: changedCiFingerprint,
+          observedDescriptionDigest: description.observedDescriptionDigest,
+          projectionDigest: description.projection.projectionDigest,
+        },
+        false,
+        false,
+        0,
+        undefined,
+        passingCiPolicy,
+      ),
     ).toMatchObject({ id: owner.jobId, state: "COMPLETED", evidenceEpoch: owner.jobEpoch, requestEpoch });
     expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(owner.jobId)).toEqual(completedJob);
     expect(repositories.claimNextReviewJob()).toBeNull();
@@ -1324,15 +1486,27 @@ test("confirmed native publication answers a pre-fence same-head request despite
       projection: description.projection,
     });
     setSystemTime(clock + 8_000);
-    const changedBaseJob = repositories.recordCiAndEnqueue(repository.id, 7, headSha, "PASSED", undefined, {
-      baseSha: changedBaseSha,
-      reviewConfigId,
-      policyDigest,
-      requestEpoch: newerRequest,
-      ciFingerprint: changedBaseCiFingerprint,
-      observedDescriptionDigest: description.observedDescriptionDigest,
-      projectionDigest: description.projection.projectionDigest,
-    });
+    const changedBaseJob = repositories.recordCiAndEnqueue(
+      repository.id,
+      7,
+      headSha,
+      "PASSED",
+      undefined,
+      {
+        baseSha: changedBaseSha,
+        reviewConfigId,
+        policyDigest,
+        requestEpoch: newerRequest,
+        ciFingerprint: changedBaseCiFingerprint,
+        observedDescriptionDigest: description.observedDescriptionDigest,
+        projectionDigest: description.projection.projectionDigest,
+      },
+      false,
+      false,
+      0,
+      undefined,
+      passingCiPolicy,
+    );
     expect(changedBaseJob).toMatchObject({
       baseSha: changedBaseSha,
       reviewConfigId,
@@ -1735,6 +1909,7 @@ for (const observation of ["MATCH", "NOT_OBSERVED"] as const) {
           requestEpoch: nextRequest,
           ciFingerprint: changedCiFingerprint,
           status: "PASSED",
+          ...passingCiProof,
           observedDescriptionDigest: edited.observedDescriptionDigest,
           projectionDigest: edited.projection.projectionDigest,
           projection: edited.projection,
@@ -2705,7 +2880,7 @@ function setupPublicationAuthority(
     false,
     0,
     ciFingerprint,
-    undefined,
+    passingCiPolicy,
     authority,
   );
   if (!queued) throw new Error("expected publication job to be queued");
@@ -2781,6 +2956,7 @@ for (const authority of ["auto_self", "manual"] as const) {
           autoSelfReviewUserId: "12345",
           autoSelfReviewHost: "github.com",
           status: "PASSED",
+          ...passingCiProof,
           observedDescriptionDigest: edited.observedDescriptionDigest,
           projectionDigest: edited.projection.projectionDigest,
           projection: edited.projection,
@@ -2920,6 +3096,7 @@ for (const visibility of ["visible", "scheduling-hidden"] as const) {
           autoSelfReviewUserId: input.publisherUserId,
           autoSelfReviewHost: input.publisherHost,
           status: "PASSED",
+          ...passingCiProof,
           ciFingerprint,
           observedDescriptionDigest: edited.observedDescriptionDigest,
           projectionDigest: edited.projection.projectionDigest,
@@ -2995,7 +3172,7 @@ for (const visibility of ["visible", "scheduling-hidden"] as const) {
         title: "Publication state",
         body: "D1 observed by direct enqueue",
       });
-      const observation = autoSelfDescriptionObservation(job, edited);
+      const observation = { ...autoSelfDescriptionObservation(job, edited), ...passingCiProof };
       repositories.insertOrGetReviewDescriptionSnapshot({
         ...observation,
         projection: edited.projection,
@@ -3044,7 +3221,7 @@ for (const visibility of ["visible", "scheduling-hidden"] as const) {
         title: "Publication state",
         body: "D1 processed before restart",
       });
-      const observation = autoSelfDescriptionObservation(job, edited);
+      const observation = { ...autoSelfDescriptionObservation(job, edited), ...passingCiProof };
       const deliveryId = "processed-description-edit";
       const payloadHash = sha256Hex(
         canonicalizeJson({
@@ -3165,7 +3342,7 @@ for (const ingress of ["generic CI", "direct enqueue"] as const) {
       const { job, input, owner, action } = setupDeferredAutoSelfPublication(repositories, "visible");
       repositories.upsertRepository({ ...repository, autoSelfReview: true });
       const edited = createDescriptionObservationV1({ title: "Publication state", body: "Fresh admitted D1" });
-      const observation = autoSelfDescriptionObservation(job, edited);
+      const observation = { ...autoSelfDescriptionObservation(job, edited), ...passingCiProof };
       repositories.insertOrGetReviewDescriptionSnapshot({ ...observation, projection: edited.projection });
       const result =
         ingress === "generic CI"
@@ -3250,7 +3427,7 @@ for (const [enabled, visibility] of [
             : mismatch === "host"
               ? { autoSelfReviewHost: "ghe.example.com" }
               : { requestEpoch: new Date(Date.parse(job.requestEpoch!) + 1_000).toISOString() };
-        const observation = { ...autoSelfDescriptionObservation(job, edited), ...wrongAuthority };
+        const observation = { ...autoSelfDescriptionObservation(job, edited), ...passingCiProof, ...wrongAuthority };
         if (ingress === "generic CI") {
           expect(processCiObservation(repositories, observation)).toEqual({ job: null });
         } else {
@@ -3456,6 +3633,7 @@ for (const state of ["POST_FENCED", "AMBIGUOUS", "RECONCILING"] as const) {
           autoSelfReviewUserId: "12345",
           autoSelfReviewHost: "github.com",
           status: "PASSED",
+          ...passingCiProof,
           observedDescriptionDigest: edited.observedDescriptionDigest,
           projectionDigest: edited.projection.projectionDigest,
           projection: edited.projection,
@@ -3484,7 +3662,7 @@ for (const state of ["POST_FENCED", "AMBIGUOUS", "RECONCILING"] as const) {
           true,
           0,
           undefined,
-          undefined,
+          passingCiPolicy,
           "auto_self",
         );
         expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id = ?").get(job.id)).toEqual(original);
@@ -3694,6 +3872,7 @@ test("a current digest change blocks an older reserved job and intent despite co
     repositories.recordCiSnapshot(repository.id, 7, headSha, "PASSED", undefined, false, job.ciFingerprint, {
       reviewConfigId,
       policyDigest: "f".repeat(64),
+      ...passingCiProof,
     });
 
     expect(repositories.reservePublicationIntentV2(unreservedAction.intentId, unreservedAction.actionId)).toBeNull();

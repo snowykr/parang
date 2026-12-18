@@ -48,6 +48,7 @@ import { RepositoryPausedError, waitingMergeabilityLifetimeMs } from "../../stor
 import { parangRevision, parangVersion } from "../../version.js";
 import {
   type CiObservation,
+  ciProofMetadata,
   persistCiObservationSnapshot,
   persistWaitingMergeability,
   processCiObservation,
@@ -405,6 +406,7 @@ export function createProductionPassedReviewDispatcher(
         ...(observation.ciSnapshotCursor === undefined ? {} : { ciSnapshotCursor: observation.ciSnapshotCursor }),
         ...(observation.requestAuthority === undefined ? {} : { requestAuthority: observation.requestAuthority }),
         running: observation.running === true,
+        ...ciProofMetadata(observation),
         ...(observation.sourceUrl === undefined ? {} : { sourceUrl: observation.sourceUrl }),
         identity: {
           baseSha: observation.baseSha,

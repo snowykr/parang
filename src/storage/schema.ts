@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 121;
+export const SCHEMA_VERSION = 122;
 
 /** `inventory`, `bundle` and `source_ack` remain readable for attempts made before 0.5.5. */
 export const REMOTE_FAILURE_STAGES = [
@@ -4633,6 +4633,17 @@ CREATE TRIGGER local_execution_admission_unknown_v1_no_insert BEFORE INSERT ON l
 BEGIN SELECT RAISE(ABORT, 'unknown local execution admission is migration-only'); END;
 CREATE TRIGGER local_execution_admission_unknown_v1_no_update BEFORE UPDATE ON local_execution_admission_unknown_v1
 BEGIN SELECT RAISE(ABORT, 'unknown local execution admission is immutable'); END;
+`,
+  },
+  {
+    // Persisted evaluator proof. Legacy rows stay readable with NULL proof and
+    // cannot authorize new strict work until a fresh evaluator row exists.
+    version: 122,
+    sql: `
+ALTER TABLE ci_snapshots ADD COLUMN ci_evaluator_version INTEGER CHECK (ci_evaluator_version IS NULL OR ci_evaluator_version = 1);
+ALTER TABLE ci_snapshots ADD COLUMN rollup_state TEXT CHECK (rollup_state IS NULL OR rollup_state IN ('SUCCESS','FAILURE','ERROR','PENDING','EXPECTED'));
+ALTER TABLE ci_snapshots ADD COLUMN ci_policy_result TEXT CHECK (ci_policy_result IS NULL OR ci_policy_result IN ('SATISFIED','NO_EVIDENCE','MISSING','DUPLICATE','UNSATISFIED'));
+ALTER TABLE ci_snapshots ADD COLUMN ci_activity TEXT CHECK (ci_activity IS NULL OR ci_activity IN ('queued','pending','in_progress'));
 `,
   },
 ];

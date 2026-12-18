@@ -71,6 +71,7 @@ import {
 import { type CiObservation, processCiObservation } from "../src/workers/ci-gate.js";
 import { releaseHeldControllerWorktree } from "../src/workers/cleanup.js";
 import { runOneReview } from "../src/workers/scheduler.js";
+import { type CiRollupChecks, ciRollupChecks } from "./fixtures/ci-rollup.js";
 import { markLocalReady, setLocalLaneLimit } from "./fixtures/compute-environment.js";
 import { activeReviewJobs, deferClaimedReview } from "./fixtures/repositories.js";
 import { isPullRequestSourceRead, pullRequestSourceResponse } from "./fixtures/review-source.js";
@@ -401,7 +402,11 @@ test.each([
         gateway: nativeGateway({
           verifyUser: async () => ({ id: "101", login: "reviewer" }),
           getPullRequest: async () => exactPullRequest,
-          getCoherentPullRequestObservation: async () => ({ pullRequest: exactPullRequest, description, checks: [] }),
+          getCoherentPullRequestObservation: async () => ({
+            pullRequest: exactPullRequest,
+            description,
+            checks: ciRollupChecks(null, []),
+          }),
           getPullRequestReviews: async () => [],
           run: async (args: readonly string[]) => {
             if (args.includes("POST")) posts += 1;
@@ -844,7 +849,11 @@ test.each([
             prReads += 1;
             return scenario === "closed" && launches > 0 ? { ...pullRequest, state: "CLOSED" } : pullRequest;
           },
-          getCoherentPullRequestObservation: async () => ({ pullRequest, description, checks: [] }),
+          getCoherentPullRequestObservation: async () => ({
+            pullRequest,
+            description,
+            checks: ciRollupChecks(null, []),
+          }),
           getPullRequestReviews: async () => [],
           run: async (args: readonly string[]) => {
             if (args.includes("POST")) posts += 1;
@@ -1105,7 +1114,11 @@ test("#376 production SSH review is Preparing until authenticated start, In prog
         gateway: nativeGateway({
           verifyUser: async () => ({ id: "101", login: "reviewer" }),
           getPullRequest: async () => pullRequest,
-          getCoherentPullRequestObservation: async () => ({ pullRequest, description, checks: [] }),
+          getCoherentPullRequestObservation: async () => ({
+            pullRequest,
+            description,
+            checks: ciRollupChecks(null, []),
+          }),
           getPullRequestReviews: async () => [],
           run: async (args: readonly string[]) => {
             if (args.includes("POST")) observe("publication");
@@ -1169,7 +1182,7 @@ test("#376 production Local review is Preparing through checkout, In progress at
     const gateway = nativeGateway({
       verifyUser: async () => ({ login: "reviewer" }),
       getPullRequest: async () => pullRequest,
-      getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+      getCoherentPullRequestObservation: async () => ({ pullRequest, checks: ciRollupChecks(null, []), description }),
       listOpenPullRequests: async () => [{ number: 7, headSha, baseSha, requestedReviewers: ["reviewer"] }],
       getPullRequestReviewRequests: async () => [{ login: "reviewer", requestedAt }],
       getPullRequestReviews: async () => [],
@@ -1268,7 +1281,7 @@ test("#057reg #376 a production Local runner handoff whose admission writes are 
     const gateway = nativeGateway({
       verifyUser: async () => ({ login: "reviewer" }),
       getPullRequest: async () => pullRequest,
-      getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+      getCoherentPullRequestObservation: async () => ({ pullRequest, checks: ciRollupChecks(null, []), description }),
       listOpenPullRequests: async () => [{ number: 7, headSha, baseSha, requestedReviewers: ["reviewer"] }],
       getPullRequestReviewRequests: async () => [{ login: "reviewer", requestedAt }],
       getPullRequestReviews: async () => [],
@@ -1415,7 +1428,7 @@ test("#057reg #376 an unrelated ci_failure action owned by the live Local job is
     const gateway = nativeGateway({
       verifyUser: async () => ({ login: "reviewer" }),
       getPullRequest: async () => pullRequest,
-      getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+      getCoherentPullRequestObservation: async () => ({ pullRequest, checks: ciRollupChecks(null, []), description }),
       listOpenPullRequests: async () => [{ number: 7, headSha, baseSha, requestedReviewers: ["reviewer"] }],
       getPullRequestReviewRequests: async () => [{ login: "reviewer", requestedAt }],
       getPullRequestReviews: async () => [],
@@ -1645,11 +1658,11 @@ async function checkoutRefusalFixture(
       gateway: {
         ...nativeGateway({
           getPullRequest: async () => ({ ...pullRequest, state: remoteClosed ? "CLOSED" : "OPEN" }),
-          getPullRequestChecks: async () => [],
+          getPullRequestChecks: async () => ciRollupChecks(null, []),
           getPullRequestReviews: async () => [],
           getCoherentPullRequestObservation: async () => ({
             pullRequest,
-            checks: [],
+            checks: ciRollupChecks(null, []),
             description: createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body }),
           }),
           run: async () => {
@@ -2034,10 +2047,10 @@ test.each([
         { number: 7, headSha, baseSha, authorLogin: pr.authorLogin, draft: pr.isDraft, requestedReviewers: [] },
       ],
       getPullRequest: async () => pr,
-      getPullRequestChecks: async () => [],
+      getPullRequestChecks: async () => ciRollupChecks(null, []),
       getCoherentPullRequestObservation: async () => ({
         pullRequest: pr,
-        checks: [],
+        checks: ciRollupChecks(null, []),
         description: createDescriptionObservationV1(pr),
       }),
       run: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
@@ -2086,10 +2099,14 @@ test("auto-self light discovery invalidates flags and author without reading unr
       getPullRequest: async () => current(),
       getPullRequestReviews: async () => [],
       getPullRequestReviewRequests: async () => [{ login: "reviewer", requestedAt: "2026-11-01T00:00:00Z" }],
-      getPullRequestChecks: async () => [],
+      getPullRequestChecks: async () => ciRollupChecks(null, []),
       getCoherentPullRequestObservation: async () => {
         reads += 1;
-        return { pullRequest: current(), checks: [], description: createDescriptionObservationV1(current()) };
+        return {
+          pullRequest: current(),
+          checks: ciRollupChecks(null, []),
+          description: createDescriptionObservationV1(current()),
+        };
       },
       run: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
     });
@@ -2161,7 +2178,9 @@ test.each([
     let author = "reviewer";
     let userId = "101";
     let currentHead = headSha;
-    let checks = [{ name: "CI", state: "in_progress", bucket: "pending", running: true, link: null, workflow: null }];
+    let checks = ciRollupChecks("PENDING", [
+      { name: "CI", state: "in_progress", bucket: "pending", running: true as boolean, link: null, workflow: null },
+    ]);
     let posts = 0;
     let launches = 0;
     let remoteCompletionArrived = false;
@@ -2253,7 +2272,9 @@ test.each([
     const waiting = await control.refreshCi(configured, 7, headSha);
     expect(waiting).toMatchObject({ requestAuthority: "auto_self", status: "PENDING", running: true });
     expect(processCiObservation(repositories, waiting!).job).toBeNull();
-    checks = [{ name: "CI", state: "success", bucket: "pass", running: false, link: null, workflow: null }];
+    checks = ciRollupChecks("SUCCESS", [
+      { name: "CI", state: "success", bucket: "pass", running: false, link: null, workflow: null },
+    ]);
     const ready = await control.refreshCiBatch!(configured, [{ pullRequestNumber: 7, headSha }]);
     const readyObservation = ready.get(`7:${headSha}`)!;
     const readyFingerprint = readyObservation.ciFingerprint;
@@ -2476,7 +2497,9 @@ async function autoSelfDescriptionEditHarness(database: ParangDatabase, reposito
   let launches = 0;
   let pauseNextListing: { paused: () => void; release: Promise<void> } | undefined;
   const current = () => ({ ...pullRequest, body: live.body, authorLogin: "reviewer", requestedReviewers: [] });
-  const checks = [{ name: "CI", state: "success", bucket: "pass", running: false, link: null, workflow: null }];
+  const checks = ciRollupChecks("SUCCESS", [
+    { name: "CI", state: "success", bucket: "pass", running: false, link: null, workflow: null },
+  ]);
   const reserved = () =>
     database.sqlite
       .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM action_reservations WHERE state = 'RESERVED'")
@@ -2819,7 +2842,11 @@ for (const body of ["x".repeat(600 * 1_024), '"'.repeat(1_048_576)]) {
       const gateway = nativeGateway({
         verifyUser: async () => ({ login: "reviewer" }),
         getPullRequest: async () => metadata,
-        getCoherentPullRequestObservation: async () => ({ pullRequest: metadata, checks, description }),
+        getCoherentPullRequestObservation: async () => ({
+          pullRequest: metadata,
+          checks: ciRollupChecks("SUCCESS", checks),
+          description,
+        }),
         getPullRequestReviewRequests: async () => [{ login: "reviewer", requestedAt }],
         getPullRequestReviews: async () => [],
       } as unknown as GhGateway);
@@ -2924,7 +2951,7 @@ test("a delayed POST response preserves a newer same-head request for discovery 
     const gateway = nativeGateway({
       verifyUser: async () => ({ login: "reviewer" }),
       getPullRequest: async () => pullRequest,
-      getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+      getCoherentPullRequestObservation: async () => ({ pullRequest, checks: ciRollupChecks(null, []), description }),
       listOpenPullRequests: async () => [{ number: 7, headSha, baseSha, requestedReviewers: ["reviewer"] }],
       getPullRequestReviewRequests: async () => [{ login: "reviewer", requestedAt: requestAt }],
       getPullRequestReviews: async () => [],
@@ -3332,7 +3359,7 @@ test("rate-limited startup refreshes stable publisher identity before publishing
           getPullRequest: async () => pullRequest,
           getCoherentPullRequestObservation: async () => ({
             pullRequest,
-            checks: [],
+            checks: ciRollupChecks(null, []),
             description: createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body }),
           }),
           run: async (args: readonly string[]) => {
@@ -3591,8 +3618,10 @@ test.each([
           getCoherentPullRequestObservation: async () => ({
             pullRequest,
             checks: changedContext
-              ? [{ name: "needs-human", state: "failure", bucket: "fail", link: null, running: false }]
-              : [],
+              ? ciRollupChecks("FAILURE", [
+                  { name: "needs-human", state: "failure", bucket: "fail", link: null, running: false },
+                ])
+              : ciRollupChecks(null, []),
             description: createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body }),
           }),
           run: async (_args: readonly string[], stdin?: string | Uint8Array) => {
@@ -3758,7 +3787,7 @@ test("scheduler retires superseded prefence native work without bypassing custod
           getPullRequest: async () => pullRequest,
           getCoherentPullRequestObservation: async () => ({
             pullRequest,
-            checks: [],
+            checks: ciRollupChecks(null, []),
             description: createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body }),
           }),
           run: async (_args: readonly string[], stdin?: string | Uint8Array) => {
@@ -4018,7 +4047,7 @@ for (const scenario of [
           const pr = current();
           return {
             pullRequest: pr,
-            checks: [],
+            checks: ciRollupChecks(null, []),
             description: createDescriptionObservationV1({ title: pr.title, body: pr.body }),
           };
         },
@@ -4283,7 +4312,7 @@ for (const scenario of [
               getPullRequest: async () => current,
               getCoherentPullRequestObservation: async () => ({
                 pullRequest: current,
-                checks: [],
+                checks: ciRollupChecks(null, []),
                 description: createDescriptionObservationV1({ title: current.title, body: current.body }),
               }),
               getPullRequestReviews: async () => {
@@ -4392,7 +4421,7 @@ for (const scenario of [
           if (recovering) throw new Error("reconciliation must use the sealed body");
           return {
             pullRequest,
-            checks: [],
+            checks: ciRollupChecks(null, []),
             description: createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body }),
           };
         },
@@ -4608,7 +4637,7 @@ for (const scenario of ["closed", "deadline", "cancel"] as const) {
             }),
             getCoherentPullRequestObservation: async () => ({
               pullRequest,
-              checks: [],
+              checks: ciRollupChecks(null, []),
               description: createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body }),
             }),
             getPullRequestReviews: async () => [submittedReview(91)],
@@ -4710,7 +4739,11 @@ for (const scenario of ["deadline", "shutdown"] as const) {
               }
               return pullRequest;
             },
-            getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+            getCoherentPullRequestObservation: async () => ({
+              pullRequest,
+              checks: ciRollupChecks(null, []),
+              description,
+            }),
             getPullRequestReviews: async () => [],
             run: async () => {
               posts += 1;
@@ -4908,7 +4941,11 @@ test("an abort between the two preflights skips the sealed-target reads and stil
               preflightPullRequestReads += 1;
             return pullRequest;
           },
-          getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+          getCoherentPullRequestObservation: async () => ({
+            pullRequest,
+            checks: ciRollupChecks(null, []),
+            description,
+          }),
           getPullRequestReviews: async () => [],
           run: async () => {
             posts += 1;
@@ -4992,7 +5029,11 @@ test("a deadline that lands inside the sealed-target preflight releases the rese
             }
             return pullRequest;
           },
-          getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+          getCoherentPullRequestObservation: async () => ({
+            pullRequest,
+            checks: ciRollupChecks(null, []),
+            description,
+          }),
           getPullRequestReviews: async () => [],
           run: async () => {
             posts += 1;
@@ -6351,7 +6392,7 @@ test.each([
     const gateway = nativeGateway({
       verifyUser: async () => ({ login: "reviewer" }),
       getPullRequest: async () => pullRequest,
-      getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+      getCoherentPullRequestObservation: async () => ({ pullRequest, checks: ciRollupChecks(null, []), description }),
       getPullRequestReviews: async () => [],
     } as unknown as GhGateway);
     const runtime = await createProductionReviewWorkerRuntime({
@@ -6395,7 +6436,7 @@ test.each([
     const gateway = nativeGateway({
       verifyUser: async () => ({ login: "reviewer" }),
       getPullRequest: async () => pullRequest,
-      getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+      getCoherentPullRequestObservation: async () => ({ pullRequest, checks: ciRollupChecks(null, []), description }),
       getPullRequestReviews: async () => [],
     } as unknown as GhGateway);
     const generic: CommandRunner = async () => {
@@ -6465,7 +6506,7 @@ async function productionRetriesWithTrackedMarker(trackedMarkerKind: "regular" |
       getPullRequest: async () => exactPullRequest,
       getCoherentPullRequestObservation: async () => ({
         pullRequest: exactPullRequest,
-        checks: [],
+        checks: ciRollupChecks(null, []),
         description,
       }),
       getPullRequestReviews: async () => (reviewPublished ? [recordedReview] : []),
@@ -6704,7 +6745,7 @@ test.each([
       getPullRequest: async () => exactPullRequest,
       getCoherentPullRequestObservation: async () => ({
         pullRequest: exactPullRequest,
-        checks: [],
+        checks: ciRollupChecks(null, []),
         description,
       }),
       getPullRequestReviews: async () => [],
@@ -6885,7 +6926,11 @@ test("worker protects preparation and pending cleanup from the workspace janitor
         gateway: nativeGateway({
           verifyUser: async () => ({ login: "reviewer" }),
           getPullRequest: async () => pullRequest,
-          getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+          getCoherentPullRequestObservation: async () => ({
+            pullRequest,
+            checks: ciRollupChecks(null, []),
+            description,
+          }),
           getPullRequestReviews: async () => (launched ? [submittedReview(99)] : []),
         } as unknown as GhGateway),
         createWorktree: async () => {
@@ -6939,7 +6984,11 @@ test.each([
         gateway: nativeGateway({
           verifyUser: async () => ({ login: "reviewer" }),
           getPullRequest: async () => pullRequest,
-          getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+          getCoherentPullRequestObservation: async () => ({
+            pullRequest,
+            checks: ciRollupChecks(null, []),
+            description,
+          }),
           getPullRequestReviews: async () => [],
         } as unknown as GhGateway),
         createWorktree: async () => {
@@ -7002,7 +7051,11 @@ test("each native review receives a fresh 60-minute deadline and drains after ex
         gateway: nativeGateway({
           verifyUser: async () => ({ login: "reviewer" }),
           getPullRequest: async () => pullRequest,
-          getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+          getCoherentPullRequestObservation: async () => ({
+            pullRequest,
+            checks: ciRollupChecks(null, []),
+            description,
+          }),
           getPullRequestReviews: async () => [],
         } as unknown as GhGateway),
         createWorktree: async () => ({
@@ -7102,7 +7155,11 @@ test("a configured review deadline sets the session timer and names its minutes"
         gateway: nativeGateway({
           verifyUser: async () => ({ login: "reviewer" }),
           getPullRequest: async () => pullRequest,
-          getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+          getCoherentPullRequestObservation: async () => ({
+            pullRequest,
+            checks: ciRollupChecks(null, []),
+            description,
+          }),
           getPullRequestReviews: async () => [],
         } as unknown as GhGateway),
         createWorktree: async () => ({ path: "/reviews/pr7", cleanup: async () => {} }),
@@ -7178,7 +7235,11 @@ test.each([
                     : "OPEN",
             };
           },
-          getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+          getCoherentPullRequestObservation: async () => ({
+            pullRequest,
+            checks: ciRollupChecks(null, []),
+            description,
+          }),
           getPullRequestReviews: async () =>
             aborted && scenario === "submitted_at_timeout" ? [submittedReview(101)] : [],
           run: async () => {
@@ -7251,7 +7312,7 @@ test("production rejects malformed analysis without reflecting model stdout into
           getPullRequest: async () => pullRequest,
           getCoherentPullRequestObservation: async () => ({
             pullRequest,
-            checks: [],
+            checks: ciRollupChecks(null, []),
             description: createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body }),
           }),
           run: async () => {
@@ -7291,8 +7352,8 @@ test("production reloads the execution preset for each review", async () => {
     const gateway = nativeGateway({
       verifyUser: async () => ({ login: "reviewer" }),
       getPullRequest: async () => pullRequest,
-      getPullRequestChecks: async () => [],
-      getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+      getPullRequestChecks: async () => ciRollupChecks(null, []),
+      getCoherentPullRequestObservation: async () => ({ pullRequest, checks: ciRollupChecks(null, []), description }),
       getPullRequestReviews: async () => reviews,
     } as unknown as GhGateway);
     const registry = new PrometheusMetrics();
@@ -7360,8 +7421,8 @@ test("production pins a loaded preset while its GJC turn is pending", async () =
     const gateway = nativeGateway({
       verifyUser: async () => ({ login: "reviewer" }),
       getPullRequest: async () => pullRequest,
-      getPullRequestChecks: async () => [],
-      getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+      getPullRequestChecks: async () => ciRollupChecks(null, []),
+      getCoherentPullRequestObservation: async () => ({ pullRequest, checks: ciRollupChecks(null, []), description }),
       getPullRequestReviews: async () => reviews,
     } as unknown as GhGateway);
     const runtime = await createProductionReviewWorkerRuntime({
@@ -7431,8 +7492,8 @@ test("production rejects malformed or unreadable execution config without stale 
         pullRequestReads += 1;
         return pullRequest;
       },
-      getPullRequestChecks: async () => [],
-      getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+      getPullRequestChecks: async () => ciRollupChecks(null, []),
+      getCoherentPullRequestObservation: async () => ({ pullRequest, checks: ciRollupChecks(null, []), description }),
       getPullRequestReviews: async () => [],
     } as unknown as GhGateway);
     const runtime = await createProductionReviewWorkerRuntime({
@@ -7488,7 +7549,9 @@ test("production keeps queued admission identity stable across a preset-only edi
       requestedAt,
     });
     const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
-    const checks = [{ name: "CI", state: "success", bucket: "pass", link: null, running: false }];
+    const checks = ciRollupChecks("SUCCESS", [
+      { name: "CI", state: "success", bucket: "pass", link: null, running: false },
+    ]);
     let reviews: PullRequestReview[] = [];
     let launches = 0;
     const gateway = nativeGateway({
@@ -7567,7 +7630,9 @@ test("production publishes a review when the file names the same GitHub host dif
       requestedAt,
     });
     const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
-    const checks = [{ name: "CI", state: "success", bucket: "pass", link: null, running: false }];
+    const checks = ciRollupChecks("SUCCESS", [
+      { name: "CI", state: "success", bucket: "pass", link: null, running: false },
+    ]);
     const gateway = nativeGateway({
       verifyUser: async () => ({ login: "reviewer" }),
       getPullRequest: async () => pullRequest,
@@ -7627,8 +7692,8 @@ test("production rejects exact-head drift after long-running analysis", async ()
         pullRequestReads += 1;
         return pullRequestReads === 1 ? pullRequest : { ...pullRequest, headRefOid: "f".repeat(40) };
       },
-      getPullRequestChecks: async () => [],
-      getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+      getPullRequestChecks: async () => ciRollupChecks(null, []),
+      getCoherentPullRequestObservation: async () => ({ pullRequest, checks: ciRollupChecks(null, []), description }),
       getPullRequestReviews: async () => {
         reviewReads += 1;
         return reviewReads === 1
@@ -7695,7 +7760,7 @@ for (const reviewState of ["APPROVED", "CHANGES_REQUESTED", "COMMENTED"] as cons
             getPullRequest: async () => ({ ...pullRequest, headRefOid: launched ? advancedHead : headSha }),
             getCoherentPullRequestObservation: async () => ({
               pullRequest,
-              checks: [],
+              checks: ciRollupChecks(null, []),
               description: createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body }),
             }),
             getPullRequestReviews: async () => [{ ...submittedReview(91), commitId: advancedHead, state: reviewState }],
@@ -8031,7 +8096,7 @@ for (const scenario of [
             getPullRequest: async () => pullRequest,
             getCoherentPullRequestObservation: async () => ({
               pullRequest,
-              checks: [],
+              checks: ciRollupChecks(null, []),
               description: createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body }),
             }),
             run: async (args: readonly string[], stdin?: string | Uint8Array) => {
@@ -8111,7 +8176,7 @@ test("review worker rejects durable host drift before reading pull requests or c
         coherentReads += 1;
         return {
           pullRequest,
-          checks: [],
+          checks: ciRollupChecks(null, []),
           description: createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body }),
         };
       },
@@ -8174,7 +8239,7 @@ test("review worker rejects a reloaded provider-host change before GitHub reads"
         coherentReads += 1;
         return {
           pullRequest,
-          checks: [],
+          checks: ciRollupChecks(null, []),
           description: createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body }),
         };
       },
@@ -8297,7 +8362,7 @@ async function waitingDisplayFixture(mode: "request-only" | "manual" | "optional
       if (failure) throw failure;
       return {
         pullRequest: { ...pullRequest, mergeable, headRefOid: remoteHeadSha, baseRefOid: remoteBaseSha },
-        checks: [
+        checks: ciRollupChecks(passed ? "SUCCESS" : "PENDING", [
           {
             name: "CI",
             state: passed ? "SUCCESS" : "PENDING",
@@ -8305,7 +8370,7 @@ async function waitingDisplayFixture(mode: "request-only" | "manual" | "optional
             running: false,
             link: null,
           },
-        ],
+        ]),
         description: createDescriptionObservationV1(pullRequest),
         ...(observedAt === undefined ? {} : { mergeabilityObservedAt: observedAt }),
       };
@@ -8918,7 +8983,7 @@ test.each(
       calls.push(mode);
       if (outcome !== "success")
         throw new Error(outcome === "rate_limited" ? "API rate limit exceeded" : "check observation failed");
-      return [{ name: "CI", state: "success", bucket: "pass", running: false, link: null }];
+      return ciRollupChecks("SUCCESS", [{ name: "CI", state: "success", bucket: "pass", running: false, link: null }]);
     };
     const coherent: NonNullable<GhGateway["getCoherentPullRequestObservation"]> = async (pr, sha, observe) => ({
       pullRequest,
@@ -9035,6 +9100,7 @@ async function ciRefreshBracketFixture(
             nodes: [{ status: "COMPLETED", conclusion: "ACTION_REQUIRED", checkRuns: { totalCount: 0 } }],
           },
           statusCheckRollup: {
+            state: remote.awaitingApproval ? "EXPECTED" : remote.failed ? "FAILURE" : "SUCCESS",
             contexts: {
               pageInfo: { hasNextPage: remote.hasNextPage, endCursor: null },
               nodes: remote.awaitingApproval ? [] : remote.failed ? [build, failedTest] : [build],
@@ -9122,7 +9188,7 @@ test.each([
     remote.diagnosticSummary = "requires needs-human";
     const rest = ciSource === "rest_check_runs";
     await expect(refresh()).resolves.toMatchObject({
-      status: rest ? "PASSED" : "FAILED",
+      status: "FAILED",
       failedChecks: rest ? [] : [{ name: "test" }],
     });
     expect(calls).toEqual(
@@ -9358,6 +9424,7 @@ test.each([
                           id: `commit-node-${number}`,
                           oid: headSha,
                           statusCheckRollup: {
+                            state: failed ? "FAILURE" : "SUCCESS",
                             contexts: {
                               pageInfo: { hasNextPage: false, endCursor: null },
                               nodes: [
@@ -9712,6 +9779,7 @@ test.each([
                           id: `commit-node-${number}`,
                           oid: headSha,
                           statusCheckRollup: {
+                            state: failed && number === 7 ? "FAILURE" : "SUCCESS",
                             contexts: {
                               pageInfo: { hasNextPage: false, endCursor: null },
                               nodes: [
@@ -10040,7 +10108,9 @@ async function pendingCiListFixture(database: ParangDatabase) {
     getPullRequestChecks: async ({ number }, expectedHeadSha) => {
       expect(expectedHeadSha?.toLowerCase()).toBe(views.get(number)!.headRefOid.toLowerCase());
       reads.ci.push(number);
-      return [{ name: "CI", state: "in_progress", bucket: "pending", running: true, link: null, workflow: null }];
+      return ciRollupChecks("PENDING", [
+        { name: "CI", state: "in_progress", bucket: "pending", running: true, link: null, workflow: null },
+      ]);
     },
     getPullRequestReviewRequests: async ({ number }) => {
       reads.timeline.push(number);
@@ -10321,7 +10391,7 @@ test("production isolates a drifting PR from the remaining CI refresh batch", as
       verifyUser: async () => ({ login: "reviewer" }),
       getCoherentPullRequestObservation: async (input: { number: number }) => {
         if (input.number === 7) throw new CoherentPullRequestObservationError("expected_head_mismatch");
-        return { pullRequest: { ...pullRequest, number: 8 }, checks: [], description };
+        return { pullRequest: { ...pullRequest, number: 8 }, checks: ciRollupChecks(null, []), description };
       },
     } as unknown as GhGateway);
     const runtime = await createProductionControlRuntime({
@@ -10368,7 +10438,6 @@ for (const running of [false, true]) {
         }
         const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
         const passed = { name: "CI", state: "success", bucket: "pass", link: null, running: false };
-        const ignored = scenario === "needs-human" || scenario === "marked" || scenario === "removed_request";
         const adverse = {
           name: scenario === "needs-human" || scenario === "removed_request" ? "needs-human" : "contract",
           state: running ? "in_progress" : "failure",
@@ -10377,7 +10446,7 @@ for (const running of [false, true]) {
           running,
           ...(scenario === "marked" ? { needsHuman: true } : {}),
         };
-        let checks = scenario === "ordinary" ? [passed] : [passed, adverse];
+        let checks = ciRollupChecks("SUCCESS", [passed]);
         let assigned = scenario !== "manual";
         let worktrees = 0;
         let launches = 0;
@@ -10446,16 +10515,17 @@ for (const running of [false, true]) {
           });
         }
 
-        // Ordinary CI may regress after admission. The claim, not the claimed
-        // analysis, is gated on it: once observed, the queued review is held.
-        checks = [passed, adverse];
+        // CI may regress after admission. The claim, not the claimed analysis,
+        // is gated on GitHub's raw rollup; #402 keeps needs-human failures
+        // blocking instead of filtering them into a pass.
+        checks = ciRollupChecks(running ? "PENDING" : "FAILURE", [passed, adverse]);
         const expectedCi = {
-          status: ignored ? "PASSED" : running ? "PENDING" : "FAILED",
-          running: !ignored && running,
+          status: running ? "PENDING" : "FAILED",
+          running,
         };
         const regressed = await control.refreshCi(configured, 7, headSha);
         expect(regressed).toMatchObject(expectedCi);
-        if (scenario === "ordinary") expect(processCiObservation(repositories, regressed!).job).toBeNull();
+        if (scenario !== "manual") expect(processCiObservation(repositories, regressed!).job).toBeNull();
         const batch = await control.refreshCiBatch!(configured, [{ pullRequestNumber: 7, headSha }]);
         expect(batch.get(`7:${headSha}`)).toMatchObject(expectedCi);
         if (scenario === "removed_request") assigned = false;
@@ -10469,9 +10539,9 @@ for (const running of [false, true]) {
               execution = await runtime.executeReview(job);
               return execution;
             }),
-          ).toBe(scenario !== "ordinary");
+          ).toBeFalse();
         }
-        const shouldLaunch = scenario !== "ordinary";
+        const shouldLaunch = scenario === "manual";
         expect(worktrees).toBe(shouldLaunch ? 1 : 0);
         expect(launches).toBe(shouldLaunch ? 1 : 0);
         if (shouldLaunch)
@@ -10484,12 +10554,10 @@ for (const running of [false, true]) {
             expect.objectContaining({ headSha, state: "QUEUED" }),
           ]);
         }
-        // A withdrawn same-head assignment still publishes the completed
-        // analysis as a comment; an ordinary CI failure never launches.
+        // Manual authority still publishes the completed analysis as a
+        // comment; an automatic CI failure or pending rollup never launches.
         expect(posts).toBe(shouldLaunch ? 1 : 0);
-        expect(postEvents).toEqual(
-          shouldLaunch ? [scenario === "manual" || scenario === "removed_request" ? "COMMENT" : "APPROVE"] : [],
-        );
+        expect(postEvents).toEqual(shouldLaunch ? ["COMMENT"] : []);
       } finally {
         database.close();
       }
@@ -10515,7 +10583,9 @@ for (const bucket of ["pending", "fail", "pass"] as const) {
         requestedAt,
       });
       const description = createDescriptionObservationV1({ title: pullRequest.title, body: pullRequest.body });
-      const checks = [{ name: "CI", state: bucket, bucket, link: null, running: false }];
+      const checks = ciRollupChecks(bucket === "pending" ? "PENDING" : bucket === "fail" ? "FAILURE" : "SUCCESS", [
+        { name: "CI", state: bucket, bucket, link: null, running: false },
+      ]);
       let launched = 0;
       const gateway = nativeGateway({
         verifyUser: async () => ({ login: "reviewer" }),
@@ -11071,7 +11141,11 @@ for (const outcome of [
             return { login: "reviewer", id: "101" };
           },
           getPullRequest: async () => live(),
-          getCoherentPullRequestObservation: async () => ({ pullRequest: live(), checks: [], description }),
+          getCoherentPullRequestObservation: async () => ({
+            pullRequest: live(),
+            checks: ciRollupChecks(null, []),
+            description,
+          }),
           getPullRequestReviews: async () => [],
           run: async (args: readonly string[], stdin?: string | Uint8Array) => {
             if (args.includes("POST")) {
@@ -12820,7 +12894,11 @@ await new Promise(() => {});
         const gateway = nativeGateway({
           verifyUser: async () => ({ login: "reviewer", id: "101" }),
           getPullRequest: async () => live,
-          getCoherentPullRequestObservation: async () => ({ pullRequest: live, checks: [], description }),
+          getCoherentPullRequestObservation: async () => ({
+            pullRequest: live,
+            checks: ciRollupChecks(null, []),
+            description,
+          }),
           getPullRequestReviews: async () => [],
           run: async (args: readonly string[], stdin?: string | Uint8Array) => {
             if (args.includes("POST")) {
@@ -13124,7 +13202,7 @@ interface HeadFirstAuthority {
   /** Live pull request state; open unless a test closes it. */
   state?: "OPEN" | "CLOSED";
   /** Exact-head checks GitHub reports; none leaves CI unproven (PENDING). */
-  checks?: readonly { name: string; state: string; bucket: string; link: null; running: boolean }[];
+  checks?: CiRollupChecks<{ name: string; state: string; bucket: string; link: null; running: boolean }>;
 }
 
 interface HeadFirstPost {
@@ -13175,7 +13253,7 @@ async function headFirstReviewHarness(
     getCoherentPullRequestObservation: async () => {
       const live = livePullRequest();
       const description = createDescriptionObservationV1({ title: live.title, body: live.body });
-      const observation = { pullRequest: live, checks: [...(authority.checks ?? [])], description };
+      const observation = { pullRequest: live, checks: authority.checks ?? ciRollupChecks(null, []), description };
       authority.afterCoherentRead?.();
       return observation;
     },
@@ -13457,7 +13535,12 @@ test.each([
     const configured = { ...repository, requirePassedCi: true };
     const sealedEpoch = "2026-09-03T00:00:00.000Z";
     const liveEpoch = rediscovered === "the admitted request" ? sealedEpoch : "2026-09-03T00:05:00.000Z";
-    const authority: HeadFirstAuthority = { headSha, requested: true, requestedAt: sealedEpoch, checks: [] };
+    const authority: HeadFirstAuthority = {
+      headSha,
+      requested: true,
+      requestedAt: sealedEpoch,
+      checks: ciRollupChecks(null, []),
+    };
     const harness = await headFirstReviewHarness(repositories, authority, async ({ control }) => {
       // The control loop observes the same passed head again mid-run, with
       // or without a `/re-review` having re-added the request meanwhile.
@@ -13489,7 +13572,9 @@ test.each([
     const unproven = await harness.control.refreshCi(configured, 7, headSha);
     expect(unproven).toMatchObject({ headSha, status: "PENDING" });
     expect(processCiObservation(repositories, unproven!).job).toBeNull();
-    authority.checks = [{ name: "CI", state: "success", bucket: "pass", link: null, running: false }];
+    authority.checks = ciRollupChecks("SUCCESS", [
+      { name: "CI", state: "success", bucket: "pass", link: null, running: false },
+    ]);
     const job = await admitHeadFirstAssignedJob(repositories, harness.control, sealedEpoch, configured);
 
     expect(await runOneReview(repositories, harness.runtime.executeReview)).toBeTrue();
@@ -13819,6 +13904,7 @@ test("inner CI confirmation drift remains a worker read failure without admittin
                         id: "commit",
                         oid: headSha,
                         statusCheckRollup: {
+                          state: "EXPECTED",
                           contexts: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
                         },
                       },
@@ -14032,7 +14118,7 @@ test.each([
       headSha,
       requested: true,
       requestedAt: epoch,
-      checks: [{ name: "CI", state: "success", bucket: "pass", link: null, running: false }],
+      checks: ciRollupChecks("SUCCESS", [{ name: "CI", state: "success", bucket: "pass", link: null, running: false }]),
     };
     let replacementReadFailed = false;
     const advancedJobs = () =>
@@ -14230,7 +14316,7 @@ test.each([
       headSha,
       requested: false,
       requestedAt: manualEpoch,
-      checks: [{ name: "CI", state: "success", bucket: "pass", link: null, running: false }],
+      checks: ciRollupChecks("SUCCESS", [{ name: "CI", state: "success", bucket: "pass", link: null, running: false }]),
     };
     const harness = await headFirstReviewHarness(repositories, authority);
     let manual: ReviewJob | undefined;
@@ -14349,7 +14435,7 @@ test.each([
       headSha,
       requested: true,
       requestedAt: sealedEpoch,
-      checks: [{ name: "CI", state: "success", bucket: "pass", link: null, running: false }],
+      checks: ciRollupChecks("SUCCESS", [{ name: "CI", state: "success", bucket: "pass", link: null, running: false }]),
     };
     let stopWorker: (() => Promise<void>) | undefined;
     const harness = await headFirstReviewHarness(repositories, authority, async () => {
@@ -14448,12 +14534,14 @@ test.each([
     markLocalReady(repositories);
     const configured = { ...repository, requirePassedCi: true };
     const sealedEpoch = "2026-09-03T00:00:00.000Z";
-    const passed = [{ name: "CI", state: "success", bucket: "pass", link: null, running: false }];
+    const passed = ciRollupChecks("SUCCESS", [
+      { name: "CI", state: "success", bucket: "pass", link: null, running: false },
+    ]);
     const authority: HeadFirstAuthority = {
       headSha,
       requested: true,
       requestedAt: sealedEpoch,
-      checks: history === "passed only" ? passed : [],
+      checks: history === "passed only" ? passed : ciRollupChecks(null, []),
     };
     let stopWorker: (() => Promise<void>) | undefined;
     const harness = await headFirstReviewHarness(repositories, authority, async () => {
@@ -14514,7 +14602,7 @@ test.each([
 });
 
 interface UnresolvedPostLive {
-  checks: { name: string; state: string; bucket: string; link: null; running: boolean }[];
+  checks: CiRollupChecks<{ name: string; state: string; bucket: string; link: null; running: boolean }>;
   title: string;
   failPost: boolean;
   remoteReviews: unknown[];
@@ -14522,7 +14610,12 @@ interface UnresolvedPostLive {
 
 /** Real control and worker runtimes over one gateway whose review POST outcome can be lost. */
 async function unresolvedPostHarness(repositories: Repositories, requestedAt: string) {
-  const live: UnresolvedPostLive = { checks: [], title: pullRequest.title, failPost: true, remoteReviews: [] };
+  const live: UnresolvedPostLive = {
+    checks: ciRollupChecks(null, []),
+    title: pullRequest.title,
+    failPost: true,
+    remoteReviews: [],
+  };
   const counts = { launches: 0, posts: 0, workerReads: 0, reconciliationReads: 0 };
   const postedBodies: string[] = [];
   let workerActive = false;
@@ -14694,7 +14787,9 @@ test.each([
 
     // A check changes state, so the CI authorization fingerprint changes while
     // the prior POST is still unresolved. Repeated control passes observe it.
-    harness.live.checks = [{ name: "lint", state: "SUCCESS", bucket: "pass", link: null, running: false }];
+    harness.live.checks = ciRollupChecks("SUCCESS", [
+      { name: "lint", state: "SUCCESS", bucket: "pass", link: null, running: false },
+    ]);
     await harness.controlPass();
     await harness.controlPass();
     expect(harness.counts.reconciliationReads).toBe(1);
@@ -14876,7 +14971,11 @@ test("a worker shutdown during the checkout's git fetch stops the fetch and requ
         gateway: nativeGateway({
           verifyUser: async () => ({ login: "reviewer" }),
           getPullRequest: async () => pullRequest,
-          getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+          getCoherentPullRequestObservation: async () => ({
+            pullRequest,
+            checks: ciRollupChecks(null, []),
+            description,
+          }),
           getPullRequestReviews: async () => [],
         } as unknown as GhGateway),
         runReviewSession: async () => {
@@ -14968,7 +15067,11 @@ for (const failure of ["fetch", "exit"] as const)
           gateway: nativeGateway({
             verifyUser: async () => ({ login: "reviewer" }),
             getPullRequest: async () => pullRequest,
-            getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+            getCoherentPullRequestObservation: async () => ({
+              pullRequest,
+              checks: ciRollupChecks(null, []),
+              description,
+            }),
             getPullRequestReviews: async () => [],
           } as unknown as GhGateway),
           runReviewSession: async ({ cwd }) => {
@@ -15086,7 +15189,11 @@ for (const failure of ["init", "marker"] as const)
           gateway: nativeGateway({
             verifyUser: async () => ({ login: "reviewer" }),
             getPullRequest: async () => pullRequest,
-            getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+            getCoherentPullRequestObservation: async () => ({
+              pullRequest,
+              checks: ciRollupChecks(null, []),
+              description,
+            }),
             getPullRequestReviews: async () => [],
           } as unknown as GhGateway),
           runReviewSession: async () => {
@@ -15216,7 +15323,11 @@ test("a review process that refuses its configuration fails at once instead of r
         gateway: nativeGateway({
           verifyUser: async () => ({ login: "reviewer" }),
           getPullRequest: async () => pullRequest,
-          getCoherentPullRequestObservation: async () => ({ pullRequest, checks: [], description }),
+          getCoherentPullRequestObservation: async () => ({
+            pullRequest,
+            checks: ciRollupChecks(null, []),
+            description,
+          }),
           getPullRequestReviews: async () => [],
         } as unknown as GhGateway),
         runReviewSession: async ({ cwd }) => {
@@ -15603,7 +15714,7 @@ test("edited assignment revalidation revokes a confirmed head after authenticate
       }),
       getCoherentPullRequestObservation: async () => ({
         pullRequest,
-        checks: [],
+        checks: ciRollupChecks(null, []),
         description: createDescriptionObservationV1(pullRequest),
       }),
     } as unknown as GhGateway);
@@ -15650,7 +15761,7 @@ test("one accepted deferred read batch settles only its latest observed head", a
       getPullRequest: async () => ({ ...pullRequest, headRefOid: currentHead }),
       getCoherentPullRequestObservation: async () => ({
         pullRequest: { ...pullRequest, headRefOid: currentHead },
-        checks: [],
+        checks: ciRollupChecks(null, []),
         description: createDescriptionObservationV1(pullRequest),
       }),
     } as unknown as GhGateway);
@@ -15679,6 +15790,258 @@ test("one accepted deferred read batch settles only its latest observed head", a
         .query("SELECT confirmed_at FROM dashboard_current_heads WHERE repository_id = ? AND pull_request_number = 7")
         .get(repository.id),
     ).toEqual({ confirmed_at: null });
+  } finally {
+    database.close();
+  }
+});
+
+function productionCheckRun(id: number, name: string, overrides: Readonly<Record<string, unknown>> = {}) {
+  return {
+    __typename: "CheckRun",
+    databaseId: id,
+    name,
+    completedAt: "2026-12-17T05:36:49Z",
+    status: "COMPLETED",
+    conclusion: "SUCCESS",
+    detailsUrl: null,
+    checkSuite: { workflowRun: null },
+    ...overrides,
+  };
+}
+
+function productionRollup(
+  state: unknown,
+  contexts: readonly unknown[],
+  hasNextPage = false,
+  endCursor: string | null = null,
+) {
+  return {
+    data: {
+      repository: {
+        pullRequest: {
+          headRefOid: headSha,
+          baseRefOid: baseSha,
+          commits: {
+            nodes: [
+              {
+                commit: {
+                  id: "commit-node",
+                  oid: headSha,
+                  statusCheckRollup: {
+                    state,
+                    contexts: { pageInfo: { hasNextPage, endCursor }, nodes: contexts },
+                  },
+                },
+              },
+            ],
+          },
+        },
+      },
+    },
+  };
+}
+
+function productionRollupPage(
+  state: unknown,
+  contexts: readonly unknown[],
+  hasNextPage = false,
+  endCursor: string | null = null,
+) {
+  return {
+    data: {
+      node: {
+        oid: headSha,
+        statusCheckRollup: {
+          state,
+          contexts: { pageInfo: { hasNextPage, endCursor }, nodes: contexts },
+        },
+      },
+    },
+  };
+}
+
+function productionPullRequestView() {
+  return {
+    number: pullRequest.number,
+    author: { login: pullRequest.authorLogin },
+    reviewRequests: [{ __typename: "User", login: "reviewer" }],
+    headRefOid: pullRequest.headRefOid,
+    baseRefOid: pullRequest.baseRefOid,
+    baseRefName: pullRequest.baseRefName,
+    title: pullRequest.title,
+    body: pullRequest.body,
+    state: pullRequest.state,
+    isDraft: pullRequest.isDraft,
+    mergeable: pullRequest.mergeable,
+  };
+}
+
+async function productionCiControl(repositories: Repositories, respondGraphQl: (args: readonly string[]) => unknown) {
+  const calls: string[][] = [];
+  const gateway = createGhGateway({ kind: "github_user", token: "github-token" }, async ({ args }) => {
+    calls.push([...args]);
+    if (args[0] === "api" && args[1] === "user") {
+      return { exitCode: 0, stdout: JSON.stringify({ login: "reviewer", id: 101 }), stderr: "" };
+    }
+    if (args[0] === "pr" && args[1] === "view") {
+      return { exitCode: 0, stdout: JSON.stringify(productionPullRequestView()), stderr: "" };
+    }
+    if (args[0] === "api" && args[1] === "graphql") {
+      return { exitCode: 0, stdout: JSON.stringify(respondGraphQl(args)), stderr: "" };
+    }
+    if (args[0] === "api") {
+      const detail = args[1]?.match(/^repos\/acme\/widget\/check-runs\/(\d+)$/);
+      if (detail) {
+        const id = Number(detail[1]);
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            id,
+            head_sha: headSha,
+            output: { title: null, summary: null, text: null, annotations_count: 0 },
+          }),
+          stderr: "",
+        };
+      }
+      if (args[1]?.includes("/annotations?")) return { exitCode: 0, stdout: "[]", stderr: "" };
+    }
+    throw new Error(`unexpected gh invocation: ${args.join(" ")}`);
+  });
+  const control = await createProductionControlRuntime({
+    config: { providers: { github: {} } },
+    repositories,
+    environment: { PARANG_GITHUB_USER_TOKEN: "github-token" },
+    seams: { gateway },
+  });
+  return { control, calls };
+}
+
+function seedProductionCiRequest(repositories: Repositories, configured: typeof repository) {
+  repositories.upsertRepository(configured);
+  markLocalReady(repositories);
+  const requestedAt = new Date().toISOString();
+  repositories.upsertReviewRequest({
+    repositoryId: repository.id,
+    pullRequestNumber: 7,
+    headSha,
+    source: "poll",
+    requestAuthority: "assignment",
+    requestedAt,
+    requestEpoch: requestedAt,
+  });
+}
+
+test.each([
+  "rest_check_runs",
+  "graphql_status_check_rollup",
+] as const)("#402 actual gateway #729 FAILURE rollup renders one Inactive CI failed card and admits nothing (%s)", async (ciSource) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = { ...repository, requirePassedCi: true, ciSource, githubHost: "github.com" };
+    seedProductionCiRequest(repositories, configured);
+    const contexts = [
+      productionCheckRun(101, "darwin-arm64", {
+        conclusion: "CANCELLED",
+        completedAt: "2026-12-17T05:10:08Z",
+      }),
+      productionCheckRun(102, "darwin-arm64", {
+        conclusion: "SUCCESS",
+        completedAt: "2026-12-17T05:36:49Z",
+      }),
+      ...Array.from({ length: 6 }, (_, index) => productionCheckRun(103 + index, `check-${index + 1}`)),
+    ];
+    const { control, calls } = await productionCiControl(repositories, () => productionRollup("FAILURE", contexts));
+    const observation = await control.refreshCi(configured, 7, headSha);
+    expect(observation).toMatchObject({ headSha, status: "FAILED", running: false });
+    expect(observation?.failedChecks).toEqual([]);
+    expect(processCiObservation(repositories, observation!).job).toBeNull();
+    expect(database.sqlite.query("SELECT COUNT(*) AS count FROM review_jobs").get()).toEqual({ count: 0 });
+    expect(database.sqlite.query("SELECT COUNT(*) AS count FROM pull_request_notices_v1").get()).toEqual({
+      count: 0,
+    });
+    const cards = repositories.dashboardStatus().cards.filter((card) => card.pullRequestNumber === 7);
+    expect(cards).toHaveLength(1);
+    expect(cards[0]).toMatchObject({ kind: "CI_BLOCKED", lane: "Inactive", ciStatus: "FAILED", headSha });
+    expect(calls.filter((args) => args[0] === "api" && args[1] === "graphql")).toHaveLength(1);
+  } finally {
+    database.close();
+  }
+});
+
+test.each([
+  "rest_check_runs",
+  "graphql_status_check_rollup",
+] as const)("#402 actual gateway FAILURE with unfinished paginated contexts renders one Inactive CI failed card (%s)", async (ciSource) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = { ...repository, requirePassedCi: true, ciSource, githubHost: "github.com" };
+    seedProductionCiRequest(repositories, configured);
+    const firstPage = [
+      ...Array.from({ length: 98 }, (_, index) => productionCheckRun(index + 1, `ok-${index + 1}`)),
+      productionCheckRun(201, "gate-a", { conclusion: "FAILURE" }),
+      productionCheckRun(202, "gate-b", { conclusion: "FAILURE" }),
+    ];
+    const secondPage = [
+      ...Array.from({ length: 28 }, (_, index) => productionCheckRun(300 + index, `later-${index + 1}`)),
+      productionCheckRun(401, "queued-gate", { status: "QUEUED", conclusion: null, completedAt: null }),
+      productionCheckRun(402, "waiting-gate", { status: "WAITING", conclusion: null, completedAt: null }),
+      productionCheckRun(403, "running-gate", { status: "IN_PROGRESS", conclusion: null, completedAt: null }),
+    ];
+    const { control, calls } = await productionCiControl(repositories, (args) => {
+      if (!args.some((arg) => arg.startsWith("after="))) {
+        return productionRollup("FAILURE", firstPage, true, "cursor-1");
+      }
+      expect(args).toContain("after=cursor-1");
+      return productionRollupPage("FAILURE", secondPage);
+    });
+    const observation = await control.refreshCi(configured, 7, headSha);
+    expect(observation).toMatchObject({ headSha, status: "FAILED", running: true });
+    expect(observation?.failedChecks?.map((check) => check.name)).toEqual(["gate-a", "gate-b"]);
+    expect(processCiObservation(repositories, observation!).job).toBeNull();
+    expect(database.sqlite.query("SELECT COUNT(*) AS count FROM review_jobs").get()).toEqual({ count: 0 });
+    const cards = repositories.dashboardStatus().cards.filter((card) => card.pullRequestNumber === 7);
+    expect(cards).toHaveLength(1);
+    expect(cards[0]).toMatchObject({ kind: "CI_BLOCKED", lane: "Inactive", ciStatus: "FAILED", headSha });
+    expect(calls.filter((args) => args[0] === "api" && args[1] === "graphql")).toHaveLength(2);
+  } finally {
+    database.close();
+  }
+});
+
+test.each([
+  "rest_check_runs",
+  "graphql_status_check_rollup",
+] as const)("#402 actual gateway rejects rollup state drift during pagination without creating CI authority (%s)", async (ciSource) => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    const configured = { ...repository, requirePassedCi: true, ciSource, githubHost: "github.com" };
+    seedProductionCiRequest(repositories, configured);
+    const { control, calls } = await productionCiControl(repositories, (args) => {
+      if (!args.some((arg) => arg.startsWith("after="))) {
+        return productionRollup(
+          "FAILURE",
+          [productionCheckRun(1, "gate", { conclusion: "FAILURE" })],
+          true,
+          "cursor-1",
+        );
+      }
+      expect(args).toContain("after=cursor-1");
+      return productionRollupPage("SUCCESS", [productionCheckRun(2, "later")]);
+    });
+    await expect(control.refreshCi(configured, 7, headSha)).rejects.toThrow();
+    expect(database.sqlite.query("SELECT * FROM ci_snapshots").all()).toEqual([]);
+    expect(database.sqlite.query("SELECT COUNT(*) AS count FROM review_jobs").get()).toEqual({ count: 0 });
+    expect(database.sqlite.query("SELECT COUNT(*) AS count FROM pull_request_notices_v1").get()).toEqual({
+      count: 0,
+    });
+    const cards = repositories.dashboardStatus().cards.filter((card) => card.pullRequestNumber === 7);
+    expect(cards).toHaveLength(1);
+    expect(cards[0]).toMatchObject({ kind: "REQUESTED_AWAITING_CI", lane: "Queued", tag: "REVIEW REQUESTED" });
+    expect(cards[0]?.kind).not.toBe("CI_BLOCKED");
+    expect(calls.filter((args) => args[0] === "api" && args[1] === "graphql")).toHaveLength(2);
   } finally {
     database.close();
   }
