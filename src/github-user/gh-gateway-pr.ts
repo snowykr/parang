@@ -44,6 +44,15 @@ export type CoherentPullRequestObservation = Readonly<{
   readonly ciApprovalWaiting?: true;
 }>;
 
+export interface CiRefreshReadOptions {
+  readonly enrichWithRestDiagnostics: boolean;
+  readonly reuseNegativeDiagnostics: boolean;
+  readonly shouldObserveChecks: (initial: PullRequestData) => boolean;
+  readonly onHeadRead: (headSha: string) => void;
+  readonly onBaseRead: (baseSha: string) => void;
+  readonly onCheckOutcome: (outcome: "success" | "failure" | "rate_limited") => void;
+}
+
 const ROLLUP_PAGE_SIZE = 100;
 const ROLLUP_PAGE_LIMIT = 10;
 const OPEN_PULL_REQUEST_PAGE_SIZE = 100;
@@ -572,23 +581,90 @@ export async function getCoherentPullRequestObservation(
   const before = await getPullRequest(run, pr);
   onHeadRead?.(before.headRefOid);
   onBaseRead?.(before.baseRefOid);
+  return completeCoherentPullRequestObservation(
+    run,
+    pr,
+    expectedHeadSha,
+    before,
+    observeChecks,
+    onBaseRead,
+    onHeadRead,
+  );
+}
+
+/** The only bracket that uses its own initial eligibility read as the coherent before. */
+export async function getPullRequestCiRefreshObservation(
+  run: Run,
+  pr: PullRequestRef,
+  expectedHeadSha: string,
+  options: CiRefreshReadOptions,
+  negatives: NegativeCheckDiagnostics,
+): Promise<Readonly<{ initial: PullRequestData; coherent?: CoherentPullRequestObservation }>> {
+  const initial = Object.freeze(await getPullRequest(run, pr));
+  options.onHeadRead(initial.headRefOid);
+  options.onBaseRead(initial.baseRefOid);
+  if (!options.shouldObserveChecks(initial)) return { initial };
+  assertHeadSha(expectedHeadSha);
+  const coherent = await completeCoherentPullRequestObservation(
+    run,
+    pr,
+    expectedHeadSha,
+    initial,
+    (target, head) =>
+      observePullRequestChecks(
+        run,
+        target,
+        head,
+        options.enrichWithRestDiagnostics,
+        negatives,
+        options.reuseNegativeDiagnostics,
+        options.onHeadRead,
+        initial.baseRefOid,
+      ),
+    options.onBaseRead,
+    options.onHeadRead,
+    options.onCheckOutcome,
+  );
+  return { initial, coherent };
+}
+
+async function completeCoherentPullRequestObservation(
+  run: Run,
+  pr: PullRequestRef,
+  expectedHeadSha: string,
+  before: PullRequestData,
+  observeChecks: ObservePullRequestChecks,
+  onBaseRead?: (baseSha: string) => void,
+  onHeadRead?: (headSha: string) => void,
+  onCheckOutcome?: CiRefreshReadOptions["onCheckOutcome"],
+): Promise<CoherentPullRequestObservation> {
   const expectedHead = expectedHeadSha.toLowerCase();
   if (before.headRefOid.toLowerCase() !== expectedHead) {
     throw new CoherentPullRequestObservationError("expected_head_mismatch");
   }
   const description = descriptionObservation(before);
-  const checks = await observeChecks(pr, expectedHeadSha);
-  const after = await getPullRequest(run, pr);
+  let checks: PullRequestChecksObservation;
+  let after: PullRequestData;
+  try {
+    checks = await observeChecks(pr, expectedHeadSha);
+    after = await getPullRequest(run, pr);
+  } catch (error) {
+    onCheckOutcome?.(classifyGhError(error) ? "rate_limited" : "failure");
+    throw error;
+  }
   onHeadRead?.(after.headRefOid);
   onBaseRead?.(after.baseRefOid);
   const mergeabilityObservedAt = new Date(Date.now()).toISOString();
 
   if (after.headRefOid.toLowerCase() !== before.headRefOid.toLowerCase()) {
+    onCheckOutcome?.("failure");
     throw new CoherentPullRequestObservationError("head_drift");
   }
   if (after.baseRefOid.toLowerCase() !== before.baseRefOid.toLowerCase()) {
+    onCheckOutcome?.("failure");
     throw new CoherentPullRequestObservationError("base_drift");
   }
+  onCheckOutcome?.("success");
   if (after.state !== before.state || after.authorLogin.toLowerCase() !== before.authorLogin.toLowerCase()) {
     throw new CoherentPullRequestObservationError("state_drift");
   }
@@ -831,6 +907,8 @@ async function collectPullRequestRollup(
   run: Run,
   pr: PullRequestRef,
   expectedHeadSha?: string,
+  expectedBaseSha?: string,
+  onHeadRead?: (headSha: string) => void,
 ): Promise<
   Readonly<{ head: string; base: string; contexts: readonly MappedRollupContext[]; ciApprovalWaiting: boolean }>
 > {
@@ -854,10 +932,12 @@ async function collectPullRequestRollup(
   );
   const repository = object(first.repository);
   const pullRequest = object(repository.pullRequest);
-  const headRefOid = string(pullRequest.headRefOid, "pullRequest.headRefOid").toLowerCase();
-  assertHeadSha(headRefOid);
+  const observedHead = string(pullRequest.headRefOid, "pullRequest.headRefOid");
+  assertHeadSha(observedHead);
+  const headRefOid = observedHead.toLowerCase();
   const baseRefOid = string(pullRequest.baseRefOid, "pullRequest.baseRefOid").toLowerCase();
   assertHeadSha(baseRefOid);
+  onHeadRead?.(observedHead);
   if (expectedHeadSha !== undefined && headRefOid !== expectedHeadSha.toLowerCase())
     throw new Error("Pull request head does not match the requested exact SHA");
   const commits = object(pullRequest.commits);
@@ -869,6 +949,16 @@ async function collectPullRequestRollup(
   const commitOid = string(commit.oid, "commit.oid").toLowerCase();
   assertHeadSha(commitOid);
   if (commitOid !== headRefOid) throw new Error("gh GraphQL pull request head commit does not match headRefOid");
+  if (expectedBaseSha !== undefined && baseRefOid !== expectedBaseSha.toLowerCase()) {
+    // Reject this rollup either way. Only a fresh PR view establishes drift
+    // for display settlement; an A→B→A rollup must not clear the A display.
+    const confirmed = await getPullRequest(run, pr);
+    onHeadRead?.(confirmed.headRefOid);
+    if (confirmed.headRefOid.toLowerCase() !== headRefOid) throw new CoherentPullRequestObservationError("head_drift");
+    if (confirmed.baseRefOid.toLowerCase() !== expectedBaseSha.toLowerCase())
+      throw new CoherentPullRequestObservationError("base_drift");
+    throw new Error("Pull request head or base changed while observing CI");
+  }
   const rollup = commit.statusCheckRollup;
   let page = rollup === null ? null : rollupPage(object(rollup).contexts);
   const contexts = [...(page?.nodes ?? [])];
@@ -925,8 +1015,10 @@ async function observePullRequestChecks(
   negatives?: NegativeCheckDiagnostics,
   reuse = false,
   onHeadRead?: (headSha: string) => void,
+  /** Only the code-owned refresh bracket supplies a base and confirms it in its own after read. */
+  bracketBaseSha?: string,
 ): Promise<PullRequestChecksObservation> {
-  const rollup = await collectPullRequestRollup(run, pr, expectedHeadSha);
+  const rollup = await collectPullRequestRollup(run, pr, expectedHeadSha, bracketBaseSha, onHeadRead);
   const checks: PullRequestCheck[] = [];
   // Share the cap across detail and annotation requests, not separately per check.
   const diagnosticBudget = { remaining: 10 };
@@ -960,12 +1052,14 @@ async function observePullRequestChecks(
     }
     checks.push(observed);
   }
-  const confirmed = await getPullRequest(run, pr);
-  onHeadRead?.(confirmed.headRefOid);
-  const headChanged = confirmed.headRefOid.toLowerCase() !== rollup.head;
-  const baseChanged = confirmed.baseRefOid.toLowerCase() !== rollup.base;
-  if (headChanged || baseChanged) {
-    throw new Error("Pull request head or base changed while observing CI");
+  if (bracketBaseSha === undefined) {
+    const confirmed = await getPullRequest(run, pr);
+    onHeadRead?.(confirmed.headRefOid);
+    const headChanged = confirmed.headRefOid.toLowerCase() !== rollup.head;
+    const baseChanged = confirmed.baseRefOid.toLowerCase() !== rollup.base;
+    if (headChanged || baseChanged) {
+      throw new Error("Pull request head or base changed while observing CI");
+    }
   }
   return rollup.ciApprovalWaiting ? Object.assign(checks, { ciApprovalWaiting: true as const }) : checks;
 }
