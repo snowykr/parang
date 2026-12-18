@@ -62,6 +62,7 @@ interface CheckpointPatch {
   readonly sessionId?: string | null;
   readonly outcome?: ReviewExecutionDiagnostics["outcome"];
   readonly phase?: ReviewProgressPhase;
+  readonly phaseStartedAtMs?: number;
   readonly milestoneSeq?: number;
   readonly requiredAxesCompleted?: number;
   readonly lastMilestoneAtMs?: number;
@@ -84,7 +85,7 @@ function checkpoint(patch: CheckpointPatch): ReviewExecutionDiagnostics {
   progress.requiredAxesCompleted = patch.requiredAxesCompleted ?? Math.min(milestoneSeq, 5);
   progress.lastMilestoneAtMs = milestoneSeq === 0 ? null : (patch.lastMilestoneAtMs ?? 0);
   progress.phase = patch.phase ?? (value.outcome === "running" ? "model_wait_or_stream" : "terminal");
-  progress.phaseStartedAtMs = 0;
+  progress.phaseStartedAtMs = patch.phaseStartedAtMs ?? 0;
   return value;
 }
 
@@ -294,7 +295,7 @@ test("a fresh producer with an old milestone is stale once the 10 minute window 
   expect(observedStale).toBeTrue();
 });
 
-test("no milestone is allowed only for the initial 10 minute window", () => {
+test("exact regression: fresh heartbeats without a milestone are observable but never qualify", () => {
   const { host, check, advance } = startHost();
   let elapsed = advance(1_000);
   publish({ seq: 1, elapsedMs: elapsed });
@@ -302,34 +303,140 @@ test("no milestone is allowed only for the initial 10 minute window", () => {
   elapsed = advance(1_000);
   publish({ seq: 2, elapsedMs: elapsed });
   host.poll();
-  expect(check()).toMatchObject({
-    verdict: "running",
-    reason: "qualifying_progress",
+  const observed = check();
+  expect(observed).toEqual({
+    verdict: "stale",
+    producerSeq: 2,
     milestoneSeq: 0,
     milestoneAgeMs: null,
+    reason: "no_qualifying_progress",
+    phase: "model_wait_or_stream",
   });
   let seq = 2;
-  let observedStale = false;
+  let observedPastInitialWindow = false;
   for (let step = 0; step < 200; step += 1) {
     elapsed = advance(4_000);
     seq += 1;
     publish({ seq, elapsedMs: elapsed });
     host.poll();
     const status = check();
-    if (status.verdict === "stale") {
-      expect(status).toMatchObject({
-        verdict: "stale",
-        reason: "no_qualifying_progress",
-        milestoneSeq: 0,
-        milestoneAgeMs: null,
-      });
-      observedStale = true;
-      break;
-    }
-    expect(status.verdict).toBe("running");
-    expect(status.milestoneAgeMs).toBeNull();
+    expect(status).toEqual({
+      verdict: "stale",
+      producerSeq: seq,
+      milestoneSeq: 0,
+      milestoneAgeMs: null,
+      reason: "no_qualifying_progress",
+      phase: "model_wait_or_stream",
+    });
+    if (elapsed >= REVIEW_PROGRESS_HOST_MILESTONE_WINDOW_MS) observedPastInitialWindow = true;
   }
-  expect(observedStale).toBeTrue();
+  expect(observedPastInitialWindow).toBeTrue();
+});
+
+test("exact regression: a five minute milestone budget never lets heartbeats qualify", () => {
+  const shortBudgetMs = 5 * 60_000;
+  const { host, check, advance } = startHost({ milestoneWindowMs: shortBudgetMs });
+  let elapsed = advance(1_000);
+  publish({ seq: 1, elapsedMs: elapsed });
+  host.poll();
+  elapsed = advance(1_000);
+  publish({ seq: 2, elapsedMs: elapsed });
+  host.poll();
+  expect(check()).toEqual({
+    verdict: "stale",
+    producerSeq: 2,
+    milestoneSeq: 0,
+    milestoneAgeMs: null,
+    reason: "no_qualifying_progress",
+    phase: "model_wait_or_stream",
+  });
+  let seq = 2;
+  let observedPastBudget = false;
+  for (let step = 0; step < 100; step += 1) {
+    elapsed = advance(4_000);
+    seq += 1;
+    publish({ seq, elapsedMs: elapsed });
+    host.poll();
+    const status = check();
+    expect(status.verdict).not.toBe("running");
+    expect(status.reason).not.toBe("qualifying_progress");
+    expect(status).toEqual({
+      verdict: "stale",
+      producerSeq: seq,
+      milestoneSeq: 0,
+      milestoneAgeMs: null,
+      reason: "no_qualifying_progress",
+      phase: "model_wait_or_stream",
+    });
+    if (elapsed >= shortBudgetMs) observedPastBudget = true;
+  }
+  expect(observedPastBudget).toBeTrue();
+  elapsed = advance(1_000);
+  seq += 1;
+  publish({ seq, elapsedMs: elapsed, milestoneSeq: 1, lastMilestoneAtMs: elapsed, phase: "tool_running" });
+  host.poll();
+  const qualified = check();
+  expect(qualified).toMatchObject({
+    verdict: "running",
+    producerSeq: seq,
+    milestoneSeq: 1,
+    reason: "qualifying_progress",
+    phase: "tool_running",
+  });
+  expect(qualified.milestoneAgeMs).not.toBeNull();
+  expect(qualified.milestoneAgeMs!).toBeLessThan(shortBudgetMs);
+});
+
+test("exact regression: fast model-tool-model phase return and later required-axis milestone qualify", () => {
+  const { host, check, advance } = startHost();
+  let elapsed = advance(1_000);
+  const milestoneAt = elapsed;
+  publish({
+    seq: 1,
+    elapsedMs: elapsed,
+    milestoneSeq: 1,
+    lastMilestoneAtMs: milestoneAt,
+    phase: "model_wait_or_stream",
+    phaseStartedAtMs: 0,
+  });
+  host.poll();
+  elapsed = advance(1_000);
+  publish({
+    seq: 2,
+    elapsedMs: elapsed,
+    milestoneSeq: 1,
+    lastMilestoneAtMs: milestoneAt,
+    phase: "model_wait_or_stream",
+    phaseStartedAtMs: 1_500,
+  });
+  host.poll();
+  expect(check()).toMatchObject({
+    verdict: "running",
+    producerSeq: 2,
+    milestoneSeq: 1,
+    reason: "qualifying_progress",
+    phase: "model_wait_or_stream",
+  });
+  elapsed = advance(1_000);
+  publish({
+    seq: 3,
+    elapsedMs: elapsed,
+    milestoneSeq: 2,
+    requiredAxesCompleted: 2,
+    lastMilestoneAtMs: elapsed,
+    phase: "model_wait_or_stream",
+    phaseStartedAtMs: 1_500,
+  });
+  host.poll();
+  const status = check();
+  expect(status).toMatchObject({
+    verdict: "running",
+    producerSeq: 3,
+    milestoneSeq: 2,
+    reason: "qualifying_progress",
+    phase: "model_wait_or_stream",
+  });
+  expect(status.milestoneAgeMs).not.toBeNull();
 });
 
 test("missing session correlation does not bind progress; the first valid session id binds it", () => {
@@ -439,6 +546,21 @@ const tamperCases: Array<[string, Mutation]> = [
           elapsedMs: context.elapsed,
           milestoneSeq: 1,
           lastMilestoneAtMs: context.milestoneAt + 1,
+        }),
+      );
+    },
+  ],
+  [
+    "same-phase restart before the previous checkpoint",
+    (context) => {
+      writeReviewExecutionDiagnostics(
+        store.executionPath,
+        checkpoint({
+          seq: 3,
+          elapsedMs: context.elapsed,
+          milestoneSeq: 1,
+          lastMilestoneAtMs: context.milestoneAt,
+          phaseStartedAtMs: context.elapsed - 1_000,
         }),
       );
     },
@@ -597,11 +719,14 @@ test("a lagging producer clock cannot keep an old milestone fresh", () => {
   advance(1_000);
   publish({ seq: 2, elapsedMs: 0, milestoneSeq: 1, lastMilestoneAtMs: 0 });
   host.poll();
-  expect(check()).toMatchObject({
+  const observed = check();
+  expect(observed).toMatchObject({
     verdict: "running",
+    reason: "qualifying_progress",
     producerSeq: 2,
     milestoneSeq: 1,
   });
+  expect(observed.milestoneAgeMs).not.toBeNull();
   let seq = 2;
   let observedStale = false;
   for (let step = 0; step < 200; step += 1) {

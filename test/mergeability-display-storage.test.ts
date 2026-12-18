@@ -1630,9 +1630,17 @@ describe("canonical waiting selection and stronger states", () => {
     f.repositories.recordCiSnapshot(f.repositoryId, 7, headSha, "PENDING", undefined, true, sha256Hex("running"), {
       reviewConfigId: configId,
       policyDigest,
+      displayCiObservedAt: new Date().toISOString(),
+      ...ciProof("PENDING", "SATISFIED"),
+      ciActivity: "in_progress",
     });
     const ordinary = f.card();
-    expect(ordinary).toMatchObject({ kind: "QUEUED", gate: { kind: "CI_RUNNING" } });
+    expect(ordinary).toMatchObject({
+      kind: "REQUESTED_AWAITING_CI",
+      ciRunning: true,
+      ciStatus: "PENDING",
+      ciObservation: { status: "PENDING", running: true, requirePassedCi: true },
+    });
     const before = f.domain();
     expect(f.observe(f.capture())).toBe("applied");
     expect(f.conflicting().ciObservation).toMatchObject({ status: "PENDING", running: true, requirePassedCi: true });
@@ -1857,6 +1865,8 @@ describe("canonical waiting selection and stronger states", () => {
     f.repositories.recordCiSnapshot(f.repositoryId, 7, headSha, "PASSED", undefined, false, sha256Hex("passed"), {
       reviewConfigId: configId,
       policyDigest,
+      displayCiObservedAt: new Date().toISOString(),
+      ...ciProof("SUCCESS", "SATISFIED"),
     });
     expect(f.card()?.kind).toBe("REQUESTED_AWAITING_ADMISSION");
     const before = f.domain();
@@ -2266,7 +2276,12 @@ test("CONFLICTING keeps precedence over a CI APPROVAL WAITING request", () => {
     undefined,
     false,
     undefined,
-    { reviewConfigId: configId, policyDigest },
+    {
+      reviewConfigId: configId,
+      policyDigest,
+      displayCiObservedAt: new Date().toISOString(),
+      ...ciProof("PENDING", "SATISFIED"),
+    },
     true,
   );
   expect(f.card()).toMatchObject({ kind: "REQUESTED_AWAITING_CI", tag: "CI APPROVAL WAITING" });

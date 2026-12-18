@@ -101,7 +101,16 @@ function recordCurrentCiSnapshot(
 ): string {
   const [repositoryId, pullRequestNumber, headSha, status, sourceUrl, running, authorizationFingerprint] = args;
   const current = repositories.getRepository(repositoryId);
-  const proof: Partial<CiProofFields> = current?.requirePassedCi === true && status === "PASSED" ? ciProof.passed : {};
+  const proof: Partial<CiProofFields> =
+    current?.requirePassedCi === true
+      ? status === "PASSED"
+        ? ciProof.passed
+        : status === "FAILED"
+          ? ciProof.failed
+          : status === "PENDING"
+            ? ciProof.pending
+            : {}
+      : {};
   const policy = args[7] ?? {
     ...(current?.reviewConfigId === undefined ? {} : { reviewConfigId: current.reviewConfigId }),
     ...(current?.policyDigest === undefined ? {} : { policyDigest: current.policyDigest }),
@@ -114,7 +123,7 @@ function recordCurrentCiSnapshot(
     sourceUrl,
     running,
     authorizationFingerprint,
-    { ...policy, ...proof },
+    { displayCiObservedAt: new Date().toISOString(), ...policy, ...proof },
     args[8],
     args[9],
     args[10],
@@ -758,13 +767,20 @@ for (const mode of [
     try {
       const repositories = new Repositories(database);
       setLocalLaneLimit(repositories, mode === "seal-competing-owner" ? 2 : 1);
-      repositories.upsertRepository({ ...repository, enabled: true, githubHost: "github.com", requirePassedCi: false });
+      const strictCi = mode === "seal-ci" || mode === "seal-defer-ci" || mode === "seal-shutdown-ci";
+      repositories.upsertRepository({
+        ...repository,
+        enabled: true,
+        githubHost: "github.com",
+        requirePassedCi: strictCi,
+      });
       const description = createDescriptionObservationV1({ title: "Startup seal", body: "Exact evidence" });
       const identity = {
         ...reviewIdentity,
         observedDescriptionDigest: description.observedDescriptionDigest,
         projectionDigest: description.projection.projectionDigest,
       };
+      const ciAuthority = strictCi ? ciObservationPolicy(identity, ciProof.passed) : undefined;
       const snapshot = {
         repositoryId: repository.id,
         pullRequestNumber: 7,
@@ -775,7 +791,19 @@ for (const mode of [
         projection: description.projection,
       };
       repositories.insertOrGetReviewDescriptionSnapshot(snapshot);
-      repositories.recordCiAndEnqueue(repository.id, 7, snapshot.headSha, "PASSED", undefined, identity);
+      repositories.recordCiAndEnqueue(
+        repository.id,
+        7,
+        snapshot.headSha,
+        "PASSED",
+        undefined,
+        identity,
+        false,
+        false,
+        0,
+        undefined,
+        ciAuthority,
+      );
       const job = repositories.claimNextReviewJob();
       if (!job?.claimToken || !job.evidenceEpoch) throw new Error("expected claim");
       expect(
@@ -973,9 +1001,22 @@ for (const mode of [
               false,
               0,
               mode !== "seal-epoch" ? "f".repeat(64) : undefined,
+              ciAuthority,
             );
             expect(database.sqlite.query("SELECT * FROM review_jobs WHERE id=?").get(job.id)).toEqual(original);
-            repositories.recordCiAndEnqueue(repository.id, 8, "c".repeat(40), "PASSED", undefined, identity);
+            repositories.recordCiAndEnqueue(
+              repository.id,
+              8,
+              "c".repeat(40),
+              "PASSED",
+              undefined,
+              identity,
+              false,
+              false,
+              0,
+              undefined,
+              ciAuthority,
+            );
             database.sqlite
               .query("UPDATE compute_environments SET enabled=1,revision=revision+1 WHERE id='local'")
               .run();
@@ -1010,6 +1051,7 @@ for (const mode of [
                 false,
                 0,
                 "f".repeat(64),
+                ciAuthority,
               );
               expect(successor?.state).toBe("QUEUED");
               expect(successor?.evidenceEpoch).not.toBe(job.evidenceEpoch);
@@ -12069,6 +12111,7 @@ test("current review request projection keeps one exact-head dashboard card acro
     repositories.upsertRepository({
       ...repository,
       id: "projection-repo",
+      requirePassedCi: true,
       reviewConfigId: reviewIdentity.reviewConfigId,
     });
     const oldHead = "1".repeat(40);
@@ -12107,9 +12150,21 @@ test("current review request projection keeps one exact-head dashboard card acro
     const transitionedCards = transitioned.cards.filter((card) => card.pullRequestNumber === 7);
     expect(transitionedCards).toHaveLength(1);
     expect(transitioned.requested).toMatchObject([{ pullRequestNumber: 7, headSha: currentHead }]);
-    recordCurrentCiSnapshot(repositories, "projection-repo", 7, currentHead, "PENDING", undefined, true);
-    expect(repositories.dashboardStatus().waitingForCi).toMatchObject([{ pullRequestNumber: 7, headSha: currentHead }]);
-    expect(repositories.dashboardStatus().requested).toEqual([]);
+    expect(repositories.claimNextReviewJob()).toBeNull();
+    const generation = repositories.captureDashboardHeadRead("projection-repo", 7);
+    expect(repositories.commitDashboardHeadRead("projection-repo", 7, generation, currentHead)).toBeTrue();
+    recordCurrentCiSnapshot(repositories, "projection-repo", 7, currentHead, "PENDING", undefined, true, undefined, {
+      ...ciObservationPolicy(reviewIdentity, ciProof.pending),
+      ciActivity: "in_progress",
+    });
+    const waiting = repositories.dashboardStatus();
+    expect(waiting.waitingForCi).toMatchObject([{ pullRequestNumber: 7, headSha: currentHead }]);
+    expect(waiting.cards).toMatchObject([
+      { kind: "REQUESTED_AWAITING_CI", lane: "Queued", headSha: currentHead, ciActivity: "in_progress" },
+    ]);
+    expect(waiting.requested).toMatchObject([
+      { pullRequestNumber: 7, headSha: currentHead, ciDisposition: "awaiting_ci" },
+    ]);
     repositories.clearReviewRequest("projection-repo", 7, "old head removal", oldHead);
     expect(repositories.listOpenReviewRequests("projection-repo")).toHaveLength(1);
     repositories.clearReviewRequest("projection-repo", 7, "verified removal", currentHead);
@@ -14695,6 +14750,752 @@ test("reversing a require passed CI relaxation requires fresh exact-head proof b
       state: "RUNNING",
       reviewConfigId: currentConfigId,
     });
+  } finally {
+    database.close();
+  }
+});
+
+test("exact regression: CI-off A to B claim ignores a stale A snapshot", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    markLocalReady(repositories);
+    repositories.upsertRepository({
+      ...policyRepository,
+      enabled: true,
+      githubHost: "github.com",
+      requirePassedCi: true,
+    });
+    const headA = "a".repeat(40);
+    const headB = "c".repeat(40);
+    const baseSha = reviewIdentity.baseSha;
+    const requestEpochA = "2026-08-21T00:00:00.000Z";
+    const requestEpochB = "2026-08-21T00:05:00.000Z";
+    const fingerprintA = "1".repeat(64);
+    const descriptionA = createDescriptionObservationV1({ title: "Head A", body: "Strict observation" });
+    repositories.upsertReviewRequest({
+      repositoryId: policyRepository.id,
+      pullRequestNumber: 7,
+      headSha: headA,
+      requestAuthority: "assignment",
+      requestEpoch: requestEpochA,
+      requestedAt: requestEpochA,
+      source: "poll",
+    });
+    const strict = repositories.getRepository(policyRepository.id)!;
+    expect(strict).toMatchObject({
+      requirePassedCi: true,
+      reviewConfigId: policyRepository.reviewConfigId,
+      policyDigest: policyReviewIdentity.policyDigest,
+    });
+    const observedA = processCiObservation(repositories, {
+      repositoryId: policyRepository.id,
+      pullRequestNumber: 7,
+      headSha: headA,
+      status: "PASSED",
+      ...ciProof.passed,
+      baseSha,
+      reviewConfigId: strict.reviewConfigId!,
+      policyDigest: policyReviewIdentity.policyDigest,
+      requestAuthority: "assignment",
+      requestEpoch: requestEpochA,
+      ciFingerprint: fingerprintA,
+      observedDescriptionDigest: descriptionA.observedDescriptionDigest,
+      projectionDigest: descriptionA.projection.projectionDigest,
+      intentProjection: descriptionA.projection,
+      snapshotKey: makeDescriptionSnapshotKey({
+        repositoryId: policyRepository.id,
+        pullRequestNumber: 7,
+        headSha: headA,
+        baseSha,
+        observedDescriptionDigest: descriptionA.observedDescriptionDigest,
+      }),
+    });
+    if (!observedA.job) throw new Error("expected strict head A admission");
+    expect(observedA.job).toMatchObject({ state: "QUEUED", headSha: headA });
+    const snapshotA = database.sqlite
+      .query<{ id: string }, [string]>("SELECT id FROM ci_snapshots WHERE repository_id = ?")
+      .get(policyRepository.id)!.id;
+
+    const relaxed = await repositoryPolicyApi(repositories).update!(policyRepository.id, { requirePassedCi: false });
+    expect(relaxed.reviewsRequeued).toBe(false);
+    const optional = repositories.getRepository(policyRepository.id)!;
+    expect(optional).toMatchObject({
+      requirePassedCi: false,
+      reviewConfigId: strict.reviewConfigId,
+      policyDigest: strict.policyDigest,
+    });
+
+    const descriptionB = createDescriptionObservationV1({ title: "Head B", body: "PR-only revalidation" });
+    repositories.upsertReviewRequest({
+      repositoryId: policyRepository.id,
+      pullRequestNumber: 7,
+      headSha: headB,
+      requestAuthority: "assignment",
+      requestEpoch: requestEpochB,
+      requestedAt: requestEpochB,
+      source: "poll",
+    });
+    const observedB = processCiObservation(repositories, {
+      repositoryId: policyRepository.id,
+      pullRequestNumber: 7,
+      headSha: headB,
+      status: "PENDING",
+      running: false,
+      ciObservationKind: "pr-only",
+      baseSha,
+      reviewConfigId: optional.reviewConfigId!,
+      policyDigest: policyReviewIdentity.policyDigest,
+      requestAuthority: "assignment",
+      requestEpoch: requestEpochB,
+      observedDescriptionDigest: descriptionB.observedDescriptionDigest,
+      projectionDigest: descriptionB.projection.projectionDigest,
+      intentProjection: descriptionB.projection,
+      snapshotKey: makeDescriptionSnapshotKey({
+        repositoryId: policyRepository.id,
+        pullRequestNumber: 7,
+        headSha: headB,
+        baseSha,
+        observedDescriptionDigest: descriptionB.observedDescriptionDigest,
+      }),
+    });
+    if (!observedB.job) throw new Error("expected PR-only head B admission");
+    expect(observedB.job).toMatchObject({ state: "QUEUED", headSha: headB });
+    expect(
+      database.sqlite.query("SELECT state, completion_code FROM review_jobs WHERE id = ?").get(observedA.job.id),
+    ).toEqual({ state: "CANCELLED", completion_code: "head_changed" });
+    expect(database.sqlite.query("SELECT id, head_sha FROM ci_snapshots ORDER BY rowid").all()).toEqual([
+      { id: snapshotA, head_sha: headA },
+    ]);
+    expect(database.sqlite.query("SELECT ci_snapshot_id FROM review_jobs WHERE id = ?").get(observedB.job.id)).toEqual({
+      ci_snapshot_id: null,
+    });
+    expect(repositories.claimNextReviewJob()).toMatchObject({
+      id: observedB.job.id,
+      state: "RUNNING",
+      headSha: headB,
+    });
+    expect(database.sqlite.query("SELECT ci_snapshot_id FROM review_jobs WHERE id = ?").get(observedB.job.id)).toEqual({
+      ci_snapshot_id: null,
+    });
+    expect(
+      database.sqlite.query("SELECT COUNT(*) AS count FROM review_runs WHERE job_id = ?").get(observedA.job.id),
+    ).toEqual({ count: 0 });
+  } finally {
+    database.close();
+  }
+});
+
+test("exact regression: CI-off rotated no-snapshot job requires PR-only revalidation", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    markLocalReady(repositories);
+    const optionalSettings = { ...policyRepositorySettings, requirePassedCi: false };
+    const optionalConfigId = policyReviewConfigId(optionalSettings, "github.com");
+    repositories.upsertRepository({
+      ...policyRepository,
+      ...optionalSettings,
+      enabled: true,
+      githubHost: "github.com",
+      requirePassedCi: false,
+      reviewConfigId: optionalConfigId,
+    });
+    const head = "c".repeat(40);
+    const baseSha = reviewIdentity.baseSha;
+    const requestEpoch = "2026-08-21T00:10:00.000Z";
+    repositories.upsertReviewRequest({
+      repositoryId: policyRepository.id,
+      pullRequestNumber: 7,
+      headSha: head,
+      requestAuthority: "assignment",
+      requestEpoch,
+      requestedAt: requestEpoch,
+      source: "poll",
+    });
+    const description = createDescriptionObservationV1({ title: "Rotated head", body: "No CI row" });
+    const snapshotKey = makeDescriptionSnapshotKey({
+      repositoryId: policyRepository.id,
+      pullRequestNumber: 7,
+      headSha: head,
+      baseSha,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+    });
+    const prOnlyObservation = (reviewConfigId: string) => ({
+      repositoryId: policyRepository.id,
+      pullRequestNumber: 7,
+      headSha: head,
+      status: "PENDING" as const,
+      running: false,
+      ciObservationKind: "pr-only" as const,
+      baseSha,
+      reviewConfigId,
+      policyDigest: policyReviewIdentity.policyDigest,
+      requestAuthority: "assignment" as const,
+      requestEpoch,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+      intentProjection: description.projection,
+      snapshotKey,
+    });
+    const admitted = processCiObservation(repositories, prOnlyObservation(optionalConfigId));
+    if (!admitted.job) throw new Error("expected no-snapshot admission");
+    expect(admitted.job).toMatchObject({ state: "QUEUED", reviewConfigId: optionalConfigId });
+    expect(database.sqlite.query("SELECT ci_snapshot_id FROM review_jobs WHERE id = ?").get(admitted.job.id)).toEqual({
+      ci_snapshot_id: null,
+    });
+    expect(
+      database.sqlite
+        .query("SELECT COUNT(*) AS count FROM ci_snapshots WHERE repository_id = ?")
+        .get(policyRepository.id),
+    ).toEqual({ count: 0 });
+
+    const rotatedPolicy = await repositoryPolicyApi(repositories).update!(policyRepository.id, {
+      requiredCiChecks: ["lint"],
+    });
+    expect(rotatedPolicy.repository.requirePassedCi).toBe(false);
+    expect(rotatedPolicy.reviewsRequeued).toBe(true);
+    const rotatedConfig = rotatedPolicy.repository.reviewConfigId;
+    if (rotatedConfig === undefined) throw new Error("expected rotated repository config identity");
+    expect(rotatedConfig).not.toBe(optionalConfigId);
+    const rotated = database.sqlite
+      .query<
+        {
+          id: string;
+          state: string;
+          ci_snapshot_id: string | null;
+          review_config_id: string;
+          evidence_epoch: string | null;
+        },
+        [string, string]
+      >(
+        "SELECT id, state, ci_snapshot_id, review_config_id, evidence_epoch FROM review_jobs WHERE repository_id = ? AND review_config_id = ?",
+      )
+      .get(policyRepository.id, rotatedConfig);
+    if (!rotated) throw new Error("expected rotated replacement job");
+    expect(rotated).toMatchObject({ state: "QUEUED", ci_snapshot_id: null, review_config_id: rotatedConfig });
+    expect(typeof rotated.evidence_epoch).toBe("string");
+    expect(
+      database.sqlite
+        .query("SELECT state, completion_code, review_config_id FROM review_jobs WHERE id = ?")
+        .get(admitted.job.id),
+    ).toEqual({ state: "CANCELLED", completion_code: "superseded_evidence_epoch", review_config_id: optionalConfigId });
+    expect(repositories.claimNextReviewJob()).toBeNull();
+
+    const revalidated = processCiObservation(repositories, prOnlyObservation(rotatedConfig));
+    expect(revalidated.job?.id).toBe(rotated.id);
+    expect(
+      database.sqlite
+        .query("SELECT COUNT(*) AS count FROM ci_snapshots WHERE repository_id = ?")
+        .get(policyRepository.id),
+    ).toEqual({ count: 0 });
+    expect(repositories.claimNextReviewJob()).toMatchObject({
+      id: rotated.id,
+      state: "RUNNING",
+      headSha: head,
+      reviewConfigId: rotatedConfig,
+    });
+  } finally {
+    database.close();
+  }
+});
+
+test("exact regression: CI-off sealed publication recovery keeps its F1 owner and epoch after F2", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database);
+    setLocalLaneLimit(repositories, 1);
+    repositories.upsertRepository({
+      ...policyRepository,
+      enabled: true,
+      githubHost: "github.com",
+      requirePassedCi: true,
+    });
+    const head = "a".repeat(40);
+    const baseSha = reviewIdentity.baseSha;
+    const requestEpoch = "2026-08-21T00:20:00.000Z";
+    const fingerprintF1 = "1".repeat(64);
+    const fingerprintF2 = "2".repeat(64);
+    const description = createDescriptionObservationV1({ title: "Sealed F1", body: "Recovery evidence" });
+    const snapshot = {
+      repositoryId: policyRepository.id,
+      pullRequestNumber: 7,
+      headSha: head,
+      baseSha,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+      projection: description.projection,
+    };
+    repositories.upsertReviewRequest({
+      repositoryId: policyRepository.id,
+      pullRequestNumber: 7,
+      headSha: head,
+      requestAuthority: "assignment",
+      requestEpoch,
+      requestedAt: requestEpoch,
+      source: "poll",
+    });
+    const observationFor = (fingerprint: string, status: "PASSED" | "FAILED") => ({
+      repositoryId: policyRepository.id,
+      pullRequestNumber: 7,
+      headSha: head,
+      status,
+      ...(status === "PASSED" ? ciProof.passed : ciProof.failed),
+      baseSha,
+      reviewConfigId: policyReviewIdentity.reviewConfigId,
+      policyDigest: policyReviewIdentity.policyDigest,
+      requestAuthority: "assignment" as const,
+      requestEpoch,
+      ciFingerprint: fingerprint,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+      intentProjection: description.projection,
+      snapshotKey: makeDescriptionSnapshotKey(snapshot),
+    });
+    const admitted = processCiObservation(repositories, observationFor(fingerprintF1, "PASSED"));
+    if (!admitted.job) throw new Error("expected strict F1 admission");
+    expect(admitted.job).toMatchObject({ state: "QUEUED", ciFingerprint: fingerprintF1 });
+    const snapshotF1 = database.sqlite
+      .query<{ id: string }, [string]>("SELECT id FROM ci_snapshots WHERE repository_id = ? ORDER BY rowid LIMIT 1")
+      .get(policyRepository.id)!.id;
+    const claimed = repositories.claimNextReviewJob();
+    if (!claimed?.claimToken || !claimed.evidenceEpoch) throw new Error("expected strict F1 claim");
+    expect(claimed).toMatchObject({
+      id: admitted.job.id,
+      state: "RUNNING",
+      environmentId: "local",
+      ciFingerprint: fingerprintF1,
+    });
+    const originalEpoch = claimed.evidenceEpoch;
+    expect(
+      repositories.computeEnvironments.transitionReservation(claimed.claimToken, "RESERVED", "DISPATCHING", {
+        descriptorDigest: "a".repeat(64),
+      }),
+    ).toBeTrue();
+    expect(repositories.registerLocalCommandCustody(claimed.id, claimed.claimToken)).toBeTrue();
+    expect(repositories.openLocalResultHandoff(claimed.id, claimed.claimToken)).toBeTrue();
+    const command = repositories.beginLocalCommandCustody(claimed.id, claimed.claimToken);
+    database.sqlite.query("UPDATE local_command_executions_v1 SET state = 'DRAINED' WHERE id = ?").run(command);
+    const custody = {
+      workspaceRoot: "/tmp/exact-policy-seal",
+      checkoutName: "checkout",
+      jobId: claimed.id,
+      repositoryId: policyRepository.id,
+      pullRequestNumber: 7,
+      headSha: claimed.headSha,
+      baseSha: claimed.baseSha,
+      markerDigest: "a".repeat(64),
+      claimToken: claimed.claimToken,
+      evidenceEpoch: originalEpoch,
+    };
+    repositories.controllerWorktrees.reserve(custody);
+    const execution = repositories.controllerWorktrees.beginExecution(custody);
+    database.sqlite.query("UPDATE controller_worktree_executions_v1 SET state = 'DRAINED' WHERE id = ?").run(execution);
+    database.sqlite
+      .query("UPDATE compute_environments SET enabled = 0, revision = revision + 1 WHERE id = 'local'")
+      .run();
+    repositories.beginEnvironmentRequeue(
+      "exact-policy-sealed",
+      "local",
+      repositories.computeEnvironments.get("local")!.revision,
+      [{ jobId: claimed.id, attempt: 1, pullRequestNumber: 7 }],
+    );
+    const publication: PublicationIntentV2Identity = {
+      baseSha,
+      reviewConfigId: policyReviewIdentity.reviewConfigId,
+      policyDigest: policyReviewIdentity.policyDigest,
+      requestEpoch,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+      channel: "review",
+      repositoryId: policyRepository.id,
+      pullRequestNumber: 7,
+      headSha: head,
+      verdict: "APPROVED",
+      evidenceEpoch: originalEpoch,
+      ciFingerprint: fingerprintF1,
+      descriptionSnapshotKey: makeDescriptionSnapshotKey(snapshot),
+    };
+    const body = `Sealed F1 result\n${publicationMarkerV2(publication)}`;
+    const action = repositories.materializePublicationIntentV2({
+      ...publication,
+      ...publisherIdentity,
+      body,
+      nativeAuthority: {
+        jobId: claimed.id,
+        jobClaimToken: claimed.claimToken,
+        sourceSnapshotDigest: "2".repeat(64),
+        acceptedSynthesisDigest: "3".repeat(64),
+        bodyDigest: publicationBodyDigestV2(body),
+      },
+    });
+    expect(
+      repositories.reservePublicationIntentV2(action.intentId, action.actionId, {
+        jobId: claimed.id,
+        jobEpoch: originalEpoch,
+        jobClaimToken: claimed.claimToken,
+      }),
+    ).not.toBeNull();
+    expect(repositories.recordLocalResult(claimed.id, claimed.claimToken)).toBeTrue();
+    expect(repositories.recoverLocalPublicationRequeues()).toBe(1);
+    expect(repositories.recoverLocalPublicationRequeues()).toBe(0);
+    expect(
+      database.sqlite
+        .query(
+          "SELECT state, completion_code, evidence_epoch, ci_fingerprint, ci_snapshot_id FROM review_jobs WHERE id = ?",
+        )
+        .get(claimed.id),
+    ).toEqual({
+      state: "QUEUED",
+      completion_code: "sealed_result_recovery",
+      evidence_epoch: originalEpoch,
+      ci_fingerprint: fingerprintF1,
+      ci_snapshot_id: snapshotF1,
+    });
+    const beforeIntent = database.sqlite
+      .query("SELECT * FROM review_publication_intents WHERE id = ?")
+      .get(action.intentId);
+    const beforeAction = database.sqlite.query("SELECT * FROM action_reservations WHERE id = ?").get(action.actionId);
+    expect(beforeIntent).toMatchObject({ evidence_epoch: originalEpoch, ci_fingerprint: fingerprintF1 });
+    expect(beforeAction).toMatchObject({ owner_job_id: claimed.id, owner_job_epoch: originalEpoch });
+
+    const observedF2 = processCiObservation(repositories, observationFor(fingerprintF2, "FAILED"));
+    expect(observedF2.job).toBeNull();
+    const snapshotsAfterF2 = database.sqlite
+      .query<{ authorization_fingerprint: string; status: string }, []>(
+        "SELECT authorization_fingerprint, status FROM ci_snapshots ORDER BY rowid",
+      )
+      .all();
+    expect(snapshotsAfterF2).toHaveLength(2);
+    expect(snapshotsAfterF2[1]).toEqual({ authorization_fingerprint: fingerprintF2, status: "FAILED" });
+    expect(
+      database.sqlite
+        .query(
+          "SELECT state, completion_code, evidence_epoch, ci_fingerprint, ci_snapshot_id FROM review_jobs WHERE id = ?",
+        )
+        .get(claimed.id),
+    ).toEqual({
+      state: "QUEUED",
+      completion_code: "sealed_result_recovery",
+      evidence_epoch: originalEpoch,
+      ci_fingerprint: fingerprintF1,
+      ci_snapshot_id: snapshotF1,
+    });
+
+    const relaxed = await repositoryPolicyApi(repositories).update!(policyRepository.id, { requirePassedCi: false });
+    expect(relaxed.reviewsRequeued).toBe(false);
+    expect(repositories.getRepository(policyRepository.id)).toMatchObject({
+      requirePassedCi: false,
+      reviewConfigId: policyReviewIdentity.reviewConfigId,
+    });
+    const recovery = repositories.claimNextReviewJob();
+    if (!recovery?.claimToken) throw new Error("expected sealed publication recovery claim");
+    expect(recovery).toMatchObject({
+      id: claimed.id,
+      state: "RUNNING",
+      publicationOnly: true,
+      evidenceEpoch: originalEpoch,
+      ciFingerprint: fingerprintF1,
+    });
+    expect(
+      database.sqlite
+        .query(
+          "SELECT state, evidence_epoch, ci_fingerprint, ci_snapshot_id, completion_code FROM review_jobs WHERE id = ?",
+        )
+        .get(claimed.id),
+    ).toEqual({
+      state: "RUNNING",
+      evidence_epoch: originalEpoch,
+      ci_fingerprint: fingerprintF1,
+      ci_snapshot_id: snapshotF1,
+      completion_code: null,
+    });
+    expect(
+      database.sqlite
+        .query("SELECT COUNT(*) AS count FROM review_jobs WHERE repository_id = ?")
+        .get(policyRepository.id),
+    ).toEqual({ count: 1 });
+    const runs = database.sqlite
+      .query<
+        {
+          attempt: number;
+          state: string;
+          phase: string;
+          outcome_code: string | null;
+          evidence_epoch: string | null;
+          ci_fingerprint: string | null;
+        },
+        [string]
+      >(
+        "SELECT attempt, state, phase, outcome_code, evidence_epoch, ci_fingerprint FROM review_runs WHERE job_id = ? ORDER BY attempt",
+      )
+      .all(claimed.id);
+    expect(runs).toHaveLength(2);
+    expect(runs[0]).toMatchObject({
+      attempt: 1,
+      state: "CANCELLED",
+      outcome_code: "sealed_result_recovery",
+      evidence_epoch: originalEpoch,
+      ci_fingerprint: fingerprintF1,
+    });
+    expect(runs[1]).toMatchObject({
+      attempt: 2,
+      state: "RUNNING",
+      phase: "publication_recovery",
+      evidence_epoch: originalEpoch,
+      ci_fingerprint: fingerprintF1,
+    });
+    expect(database.sqlite.query("SELECT * FROM review_publication_intents WHERE id = ?").get(action.intentId)).toEqual(
+      beforeIntent,
+    );
+    expect(database.sqlite.query("SELECT * FROM action_reservations WHERE id = ?").get(action.actionId)).toEqual(
+      beforeAction,
+    );
+    expect(
+      database.sqlite
+        .query("SELECT COUNT(*) AS count FROM review_runs WHERE job_id = ? AND ci_fingerprint = ?")
+        .get(claimed.id, fingerprintF2),
+    ).toEqual({ count: 0 });
+  } finally {
+    database.close();
+  }
+});
+
+test("exact regression: CI-off remote no-start retry keeps its F1 epoch and cooldown after F2", async () => {
+  const database = new ParangDatabase(":memory:");
+  try {
+    const repositories = new Repositories(database, { notifyReviewFailures: true });
+    repositories.upsertRepository({
+      ...policyRepository,
+      enabled: true,
+      githubHost: "github.com",
+      requirePassedCi: true,
+    });
+    const store = repositories.computeEnvironments;
+    const remote = store.add({ label: "Exact policy remote", connection: { host: "review-worker" } });
+    const encoded = Buffer.concat([Buffer.from("0000000b7373682d6564323535313900000020", "hex"), Buffer.alloc(32, 1)]);
+    const key = {
+      publicKey: `ssh-ed25519 ${encoded.toString("base64")}`,
+      fingerprint: `SHA256:${createHash("sha256").update(encoded).digest("base64").replace(/=+$/, "")}`,
+    };
+    expect(store.recordHostKeyCandidate(remote.id, remote.revision, key)).toBeTrue();
+    const ready = store.approveHostKey(remote.id, remote.revision, key.fingerprint);
+    const agentId = "fixture-agent";
+    const agentIncarnation = "fixture-boot";
+    expect(
+      store.recordObservation(ready.id, {
+        configurationRevision: ready.revision,
+        agentId,
+        agentIncarnation,
+        status: "ready",
+        ready: true,
+        compatible: true,
+        reconciled: true,
+        heartbeatAt: new Date().toISOString(),
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      }),
+    ).toBeTrue();
+    const head = "a".repeat(40);
+    const baseSha = reviewIdentity.baseSha;
+    const requestEpoch = "2026-08-21T00:30:00.000Z";
+    const fingerprintF1 = "3".repeat(64);
+    const fingerprintF2 = "4".repeat(64);
+    const description = createDescriptionObservationV1({ title: "Remote F1", body: "No-start retry evidence" });
+    const snapshot = {
+      repositoryId: policyRepository.id,
+      pullRequestNumber: 7,
+      headSha: head,
+      baseSha,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+      projection: description.projection,
+    };
+    repositories.upsertReviewRequest({
+      repositoryId: policyRepository.id,
+      pullRequestNumber: 7,
+      headSha: head,
+      requestAuthority: "assignment",
+      requestEpoch,
+      requestedAt: requestEpoch,
+      source: "poll",
+    });
+    const observationFor = (fingerprint: string, status: "PASSED" | "FAILED") => ({
+      repositoryId: policyRepository.id,
+      pullRequestNumber: 7,
+      headSha: head,
+      status,
+      ...(status === "PASSED" ? ciProof.passed : ciProof.failed),
+      baseSha,
+      reviewConfigId: policyReviewIdentity.reviewConfigId,
+      policyDigest: policyReviewIdentity.policyDigest,
+      requestAuthority: "assignment" as const,
+      requestEpoch,
+      ciFingerprint: fingerprint,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+      intentProjection: description.projection,
+      snapshotKey: makeDescriptionSnapshotKey(snapshot),
+    });
+    const admitted = processCiObservation(repositories, observationFor(fingerprintF1, "PASSED"));
+    if (!admitted.job) throw new Error("expected strict F1 admission");
+    expect(admitted.job).toMatchObject({ state: "QUEUED", ciFingerprint: fingerprintF1 });
+    const snapshotF1 = database.sqlite
+      .query<{ id: string }, [string]>("SELECT id FROM ci_snapshots WHERE repository_id = ? ORDER BY rowid LIMIT 1")
+      .get(policyRepository.id)!.id;
+    const claimed = repositories.claimNextReviewJob();
+    if (!claimed?.claimToken || !claimed.evidenceEpoch) throw new Error("expected strict F1 remote claim");
+    expect(claimed).toMatchObject({
+      id: admitted.job.id,
+      state: "RUNNING",
+      environmentId: ready.id,
+      ciFingerprint: fingerprintF1,
+    });
+    const originalEpoch = claimed.evidenceEpoch;
+    const descriptorDigest = "d".repeat(64);
+    expect(store.transitionReservation(claimed.claimToken, "RESERVED", "DISPATCHING", { descriptorDigest })).toBeTrue();
+    const proof = {
+      claimToken: claimed.claimToken,
+      attemptId: claimed.claimToken,
+      jobId: claimed.id,
+      environmentId: ready.id,
+      agentId,
+      agentIncarnation,
+      descriptorDigest,
+      evidence: "supervisor_drained" as const,
+      noResult: true,
+    };
+    const admissionReceipt = {
+      attemptId: proof.attemptId,
+      descriptorDigest: proof.descriptorDigest,
+      environmentId: proof.environmentId,
+      agentId: proof.agentId,
+      agentIncarnation: proof.agentIncarnation,
+      decision: "never_admit" as const,
+      closedNoResult: true,
+    };
+    expect(repositories.convergeRemoteReviewDrain({ ...proof, evidence: "not_started", admissionReceipt })).toBeTrue();
+    const retryRow = database.sqlite
+      .query<
+        {
+          state: string;
+          completion_code: string | null;
+          evidence_epoch: string | null;
+          ci_fingerprint: string | null;
+          ci_snapshot_id: string | null;
+          retry_not_before: string | null;
+          request_epoch: string | null;
+        },
+        [string]
+      >(
+        "SELECT state, completion_code, evidence_epoch, ci_fingerprint, ci_snapshot_id, retry_not_before, request_epoch FROM review_jobs WHERE id = ?",
+      )
+      .get(claimed.id)!;
+    expect(retryRow).toMatchObject({
+      state: "QUEUED",
+      completion_code: "remote_not_started",
+      evidence_epoch: originalEpoch,
+      ci_fingerprint: fingerprintF1,
+      ci_snapshot_id: snapshotF1,
+      request_epoch: requestEpoch,
+    });
+    expect(typeof retryRow.retry_not_before).toBe("string");
+    const receiptBefore = database.sqlite.query("SELECT * FROM remote_prestart_admission_receipts").all();
+    expect(receiptBefore).toHaveLength(1);
+
+    const observedF2 = processCiObservation(repositories, observationFor(fingerprintF2, "FAILED"));
+    expect(observedF2.job).toBeNull();
+    const snapshotsAfterF2 = database.sqlite
+      .query<{ authorization_fingerprint: string; status: string }, []>(
+        "SELECT authorization_fingerprint, status FROM ci_snapshots ORDER BY rowid",
+      )
+      .all();
+    expect(snapshotsAfterF2).toHaveLength(2);
+    expect(snapshotsAfterF2[1]).toEqual({ authorization_fingerprint: fingerprintF2, status: "FAILED" });
+    expect(
+      database.sqlite
+        .query(
+          "SELECT state, completion_code, evidence_epoch, ci_fingerprint, ci_snapshot_id, retry_not_before FROM review_jobs WHERE id = ?",
+        )
+        .get(claimed.id),
+    ).toEqual({
+      state: "QUEUED",
+      completion_code: "remote_not_started",
+      evidence_epoch: originalEpoch,
+      ci_fingerprint: fingerprintF1,
+      ci_snapshot_id: snapshotF1,
+      retry_not_before: retryRow.retry_not_before,
+    });
+
+    const relaxed = await repositoryPolicyApi(repositories).update!(policyRepository.id, { requirePassedCi: false });
+    expect(relaxed.reviewsRequeued).toBe(false);
+    database.sqlite
+      .query("UPDATE review_jobs SET retry_not_before = ? WHERE id = ?")
+      .run("2000-01-01T00:00:00.000Z", claimed.id);
+    const retry = repositories.claimNextReviewJob();
+    if (!retry?.claimToken) throw new Error("expected no-start cooldown retry claim");
+    expect(retry).toMatchObject({
+      id: claimed.id,
+      state: "RUNNING",
+      environmentId: ready.id,
+      evidenceEpoch: originalEpoch,
+      ciFingerprint: fingerprintF1,
+    });
+    expect(retry.claimToken).not.toBe(claimed.claimToken);
+    expect(
+      database.sqlite
+        .query(
+          "SELECT state, completion_code, retry_not_before, evidence_epoch, ci_fingerprint, ci_snapshot_id FROM review_jobs WHERE id = ?",
+        )
+        .get(claimed.id),
+    ).toEqual({
+      state: "RUNNING",
+      completion_code: null,
+      retry_not_before: null,
+      evidence_epoch: originalEpoch,
+      ci_fingerprint: fingerprintF1,
+      ci_snapshot_id: snapshotF1,
+    });
+    expect(
+      database.sqlite
+        .query("SELECT COUNT(*) AS count FROM review_jobs WHERE repository_id = ?")
+        .get(policyRepository.id),
+    ).toEqual({ count: 1 });
+    expect(database.sqlite.query("SELECT * FROM remote_prestart_admission_receipts").all()).toEqual(receiptBefore);
+    const runs = database.sqlite
+      .query<
+        {
+          attempt: number;
+          state: string;
+          phase: string;
+          outcome_code: string | null;
+          evidence_epoch: string | null;
+          ci_fingerprint: string | null;
+        },
+        [string]
+      >(
+        "SELECT attempt, state, phase, outcome_code, evidence_epoch, ci_fingerprint FROM review_runs WHERE job_id = ? ORDER BY attempt",
+      )
+      .all(claimed.id);
+    expect(runs).toHaveLength(2);
+    expect(runs[0]).toMatchObject({
+      attempt: 1,
+      state: "CANCELLED",
+      outcome_code: "remote_not_started",
+      evidence_epoch: originalEpoch,
+      ci_fingerprint: fingerprintF1,
+    });
+    expect(runs[1]).toMatchObject({
+      attempt: 2,
+      state: "RUNNING",
+      phase: "controller",
+      evidence_epoch: originalEpoch,
+      ci_fingerprint: fingerprintF1,
+    });
+    expect(
+      database.sqlite
+        .query("SELECT COUNT(*) AS count FROM review_runs WHERE job_id = ? AND ci_fingerprint = ?")
+        .get(claimed.id, fingerprintF2),
+    ).toEqual({ count: 0 });
   } finally {
     database.close();
   }

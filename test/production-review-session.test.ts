@@ -7216,6 +7216,15 @@ type SoftDeadlineTimerEntry = {
   readonly args: unknown[];
 };
 
+function softDeadlineAuthorizationGate() {
+  return {
+    reached: Promise.withResolvers<void>(),
+    release: Promise.withResolvers<void>(),
+    completed: Promise.withResolvers<void>(),
+  };
+}
+type SoftDeadlineAuthorizationGate = ReturnType<typeof softDeadlineAuthorizationGate>;
+
 function softDeadlineClock() {
   const base = performance.now();
   let current = base;
@@ -7313,6 +7322,8 @@ async function softDeadlineProductionFixture(input: {
     let aborted = false;
     let posts = 0;
     let cleaned = false;
+    let armAuthorizationRead: SoftDeadlineAuthorizationGate | undefined;
+    let pendingAuthorizationRead: SoftDeadlineAuthorizationGate | undefined;
     const runtime = await createProductionReviewWorkerRuntime({
       config: { providers: { github: {} } },
       repositories,
@@ -7325,8 +7336,23 @@ async function softDeadlineProductionFixture(input: {
         reviewSessionTimeoutMs: softDeadlineMs,
         remoteObservationIntervalMs: 1_000,
         gateway: nativeGateway({
-          verifyUser: async () => ({ login: "reviewer" }),
-          getPullRequest: async () => pullRequest,
+          verifyUser: async () => {
+            if (armAuthorizationRead !== undefined) {
+              pendingAuthorizationRead = armAuthorizationRead;
+              armAuthorizationRead = undefined;
+            }
+            return { login: "reviewer" };
+          },
+          getPullRequest: async () => {
+            const gate = pendingAuthorizationRead;
+            if (gate !== undefined) {
+              pendingAuthorizationRead = undefined;
+              gate.reached.resolve();
+              await gate.release.promise;
+              gate.completed.resolve();
+            }
+            return pullRequest;
+          },
           getCoherentPullRequestObservation: async () => ({
             pullRequest,
             checks: ciRollupChecks(null, []),
@@ -7398,6 +7424,15 @@ async function softDeadlineProductionFixture(input: {
       checks,
       pending,
       resolveSession,
+      armAuthorizationRead() {
+        const gate = softDeadlineAuthorizationGate();
+        armAuthorizationRead = gate;
+        return {
+          reached: gate.reached.promise,
+          completed: gate.completed.promise,
+          release: () => gate.release.resolve(),
+        };
+      },
       get signal(): AbortSignal | undefined {
         return signal;
       },
@@ -7550,6 +7585,126 @@ test("#268 operator Stop during a Local soft-deadline decision wins over a late 
     await fixture.clock.advanceTo(softDeadlineAt + 30 * 60_000);
     expect(fixture.checks).toHaveLength(1);
     expect(fixture.posts).toBe(0);
+  } finally {
+    decision.resolve("running");
+    await fixture.dispose();
+  }
+});
+
+test("#268 exact regression: Local fractional decision delay persists an integer grant", async () => {
+  const decision = Promise.withResolvers<SoftDeadlineVerdict>();
+  const fixture = await softDeadlineProductionFixture({ progressCheck: () => decision.promise });
+  try {
+    const claimToken = fixture.job.claimToken!;
+    const softDeadlineAt = fixture.clock.base + 60 * 60_000;
+    const hardDeadlineAt = softDeadlineAt + 30 * 60_000;
+    const clock = fixture.repositories.readReviewExecutionClock(fixture.job.id, claimToken);
+    if (clock === null) throw new Error("Expected the Local execution clock");
+    await fixture.clock.advanceTo(softDeadlineAt);
+    expect(await softDeadlineWaitUntil(() => fixture.checks.length === 1)).toBeTrue();
+    await fixture.clock.advanceTo(softDeadlineAt + 250.5);
+    expect(fixture.signal?.aborted).toBeFalse();
+    decision.resolve("running");
+    expect(
+      await softDeadlineWaitUntil(
+        () => fixture.repositories.getReviewExtensionGrant(fixture.job.id, claimToken) !== null,
+      ),
+    ).toBeTrue();
+    const grant = fixture.repositories.getReviewExtensionGrant(fixture.job.id, claimToken);
+    expect(grant).not.toBeNull();
+    expect(Number.isSafeInteger(grant!.grantedAtMs)).toBeTrue();
+    expect(grant!.softDeadlineMs).toBe(clock.deadlineMs);
+    expect(grant!.extensionDeadlineMs).toBe(clock.deadlineMs + 30 * 60_000);
+    expect(grant!.grantedAtMs).toBeGreaterThanOrEqual(clock.deadlineMs + 250);
+    expect(grant!.grantedAtMs).toBeLessThanOrEqual(clock.deadlineMs + 251);
+    expect(fixture.signal?.aborted).toBeFalse();
+    expect(fixture.clock.active().some((entry) => Math.abs(entry.due - hardDeadlineAt) < 0.001)).toBeTrue();
+  } finally {
+    decision.resolve("running");
+    await fixture.dispose();
+  }
+});
+
+test("#268 exact regression: Local fractional decision delay persists an integer rejection", async () => {
+  const decision = Promise.withResolvers<SoftDeadlineVerdict>();
+  const fixture = await softDeadlineProductionFixture({
+    progressCheck: () => decision.promise,
+    rejectOnAbort: false,
+  });
+  try {
+    const claimToken = fixture.job.claimToken!;
+    const softDeadlineAt = fixture.clock.base + 60 * 60_000;
+    const clock = fixture.repositories.readReviewExecutionClock(fixture.job.id, claimToken);
+    if (clock === null) throw new Error("Expected the Local execution clock");
+    await fixture.clock.advanceTo(softDeadlineAt);
+    expect(await softDeadlineWaitUntil(() => fixture.checks.length === 1)).toBeTrue();
+    await fixture.clock.advanceTo(softDeadlineAt + 125.5);
+    decision.resolve("stale");
+    expect(
+      await softDeadlineWaitUntil(
+        () => fixture.repositories.getReviewExtensionDecision(fixture.job.id, claimToken) !== null,
+      ),
+    ).toBeTrue();
+    expect(fixture.repositories.getReviewExtensionDecision(fixture.job.id, claimToken)).toEqual({
+      status: "rejected",
+      reason: "stale",
+    });
+    const row = fixture.database.sqlite
+      .query<{ decided_at_ms: number }, [string]>(
+        "SELECT decided_at_ms FROM review_execution_extension_decisions_v1 WHERE claim_token = ?",
+      )
+      .get(claimToken);
+    expect(row).toBeDefined();
+    expect(Number.isSafeInteger(row!.decided_at_ms)).toBeTrue();
+    expect(row!.decided_at_ms).toBeGreaterThanOrEqual(clock.deadlineMs + 125);
+    expect(row!.decided_at_ms).toBeLessThanOrEqual(clock.deadlineMs + 126);
+    expect(fixture.repositories.getReviewExtensionGrant(fixture.job.id, claimToken)).toBeNull();
+    expect(await softDeadlineWaitUntil(() => fixture.aborted)).toBeTrue();
+    expect(fixture.clock.active().some((entry) => entry.due >= softDeadlineAt + 30 * 60_000)).toBeFalse();
+    fixture.resolveSession();
+    const execution = await fixture.pending;
+    expect(execution.completion).toMatchObject({ code: "review_session_stale", retry: "defer", phase: "controller" });
+    expect(fixture.posts).toBe(0);
+    expect(fixture.cleaned).toBeTrue();
+  } finally {
+    decision.resolve("stale");
+    await fixture.dispose();
+  }
+});
+
+test("#268 exact regression: Local terminal handoff during authorization completes after delayed session drain", async () => {
+  const decision = Promise.withResolvers<SoftDeadlineVerdict>();
+  const fixture = await softDeadlineProductionFixture({
+    progressCheck: () => decision.promise,
+  });
+  const claimToken = fixture.job.claimToken!;
+  try {
+    expect(fixture.repositories.openLocalResultHandoff(fixture.job.id, claimToken)).toBeTrue();
+    const softDeadlineAt = fixture.clock.base + 60 * 60_000;
+    await fixture.clock.advanceTo(softDeadlineAt);
+    expect(await softDeadlineWaitUntil(() => fixture.checks.length === 1)).toBeTrue();
+    const authorization = fixture.armAuthorizationRead();
+    decision.resolve("running");
+    expect(await Promise.race([authorization.reached.then(() => true), Bun.sleep(1_000).then(() => false)])).toBeTrue();
+    expect(fixture.signal?.aborted).toBeFalse();
+    expect(fixture.repositories.recordLocalResult(fixture.job.id, claimToken)).toBeTrue();
+    authorization.release();
+    expect(
+      await Promise.race([authorization.completed.then(() => true), Bun.sleep(1_000).then(() => false)]),
+    ).toBeTrue();
+    await fixture.clock.flush();
+    await Bun.sleep(10);
+    expect(fixture.repositories.getReviewExtensionGrant(fixture.job.id, claimToken)).toBeNull();
+    expect(fixture.signal?.aborted).toBeFalse();
+    expect(fixture.aborted).toBeFalse();
+    expect(fixture.clock.active().some((entry) => entry.due >= softDeadlineAt + 30 * 60_000)).toBeFalse();
+    fixture.resolveSession(analysisOutput());
+    const execution = await fixture.pending;
+    expect(execution.completion?.kind).toBe("completed_publication");
+    expect(fixture.posts).toBe(1);
+    expect(fixture.signal?.aborted).toBeFalse();
+    expect(fixture.cleaned).toBeTrue();
+    expect(fixture.checks).toHaveLength(1);
   } finally {
     decision.resolve("running");
     await fixture.dispose();

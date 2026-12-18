@@ -100,6 +100,7 @@ export class LocalReviewExecutionBudget {
   private softDeadlinePerfNow = 0;
   private softDeadlineMs = 0;
   private terminalObserved = false;
+  private terminalRejectionRecorded = false;
   private active = true;
   private readonly abortListener = (): void => this.cancel();
 
@@ -139,7 +140,7 @@ export class LocalReviewExecutionBudget {
 
   private decisionNowMs(): number {
     const elapsed = Math.max(0, this.now() - this.startPerfNow);
-    return Math.max(this.softDeadlineMs, this.options.startedAtMs + elapsed);
+    return Math.floor(Math.max(this.softDeadlineMs, this.options.startedAtMs + elapsed));
   }
 
   private clearTimers(): void {
@@ -273,6 +274,14 @@ export class LocalReviewExecutionBudget {
           this.grant(progress);
           return;
         }
+        if (decision === "terminal") {
+          // A real terminal handoff wins over the deadline decision. Persist
+          // the rejection without extending, then wait at most the remaining
+          // bounded decision window for the session to settle normally.
+          this.terminalObserved = true;
+          this.recordTerminalRejection(progress);
+          return;
+        }
         this.reject(decision, progress, progress.reason ?? decision);
       },
       () => {
@@ -285,8 +294,37 @@ export class LocalReviewExecutionBudget {
   private handleDecisionTimeout(): void {
     if (this.state !== "deciding") return;
     this.decisionTimer = undefined;
-    if (this.terminalObserved) this.reject("terminal", undefined, "terminal_result");
-    else this.reject("no_response", undefined, "no_response");
+    if (this.terminalObserved) {
+      if (this.terminalRejectionRecorded) this.expireTerminalGrace();
+      else this.reject("terminal", undefined, "terminal_result");
+    } else {
+      this.reject("no_response", undefined, "no_response");
+    }
+  }
+
+  private recordTerminalRejection(progress: ReviewExecutionProgress | undefined): void {
+    if (this.terminalRejectionRecorded) return;
+    this.terminalRejectionRecorded = true;
+    this.options.onReject?.({
+      reason: "terminal",
+      decisionNowMs: this.decisionNowMs(),
+      softDeadlineMs: this.softDeadlineMs,
+      ...(progress === undefined ? {} : { progress }),
+    });
+  }
+
+  private expireTerminalGrace(): void {
+    if (this.state !== "deciding") return;
+    if (this.decisionTimer !== undefined) {
+      this.clearTimer(this.decisionTimer);
+      this.decisionTimer = undefined;
+    }
+    this.state = "expired";
+    if (this.decisionAbort !== undefined && !this.decisionAbort.signal.aborted) this.decisionAbort.abort();
+    this.options.onExpire("terminal_result", {
+      decisionNowMs: this.decisionNowMs(),
+      softDeadlineMs: this.softDeadlineMs,
+    });
   }
 
   private reject(

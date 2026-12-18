@@ -1820,10 +1820,33 @@ const CLAIM_AUTHORITY_SQL = `(review_jobs.request_authority = 'manual' OR NOT ${
         AND (review_jobs.retry_not_before IS NULL OR review_jobs.retry_not_before <= ?)
         AND (repositories.review_config_id IS NULL OR review_jobs.review_config_id = repositories.review_config_id)
         AND (repositories.policy_digest IS NULL OR review_jobs.policy_digest IS NULL OR review_jobs.policy_digest = repositories.policy_digest)
-        -- CI Off uses the job's sealed authority and never requires a CI row,
-        -- but a known newer head still fences a stale claim. Required CI keeps
-        -- the strict compatible exact-head passing observation.
-        AND (latest_ci.id IS NULL OR lower(latest_ci.head_sha) = lower(review_jobs.head_sha))
+        -- Stale heads are fenced by the authenticated current PR request when
+        -- one is open, independently of optional CI snapshots. Without an open
+        -- projection, retain the compatible snapshot head fence. Required CI
+        -- still requires an exact-head passing observation below.
+        AND (
+          (repositories.require_passed_ci = 1
+            AND (latest_ci.id IS NULL OR lower(latest_ci.head_sha) = lower(review_jobs.head_sha)))
+          OR (repositories.require_passed_ci = 0
+            AND (
+              EXISTS (
+                SELECT 1 FROM review_requests AS current_request
+                WHERE current_request.repository_id = review_jobs.repository_id
+                  AND current_request.pull_request_number = review_jobs.pull_request_number
+                  AND current_request.cleared_at IS NULL
+                  AND lower(current_request.head_sha) = lower(review_jobs.head_sha)
+              )
+              OR (
+                NOT EXISTS (
+                  SELECT 1 FROM review_requests AS current_request
+                  WHERE current_request.repository_id = review_jobs.repository_id
+                    AND current_request.pull_request_number = review_jobs.pull_request_number
+                    AND current_request.cleared_at IS NULL
+                )
+                AND (latest_ci.id IS NULL OR lower(latest_ci.head_sha) = lower(review_jobs.head_sha))
+              )
+            ))
+        )
         AND (repositories.require_passed_ci = 0 OR (
           latest_ci.id IS NOT NULL
           -- Select the latest compatible observation before checking its authority:
@@ -1841,28 +1864,14 @@ const CLAIM_AUTHORITY_SQL = `(review_jobs.request_authority = 'manual' OR NOT ${
             )
           )
         ))
-        -- CI Off normally needs no current snapshot, but a DB-only identity
-        -- rotation must re-verify the pull request before a replacement job is
-        -- claimable. Such a continuation can still point at the old identity's
-        -- snapshot, or have no snapshot at all, with a superseded predecessor.
+        -- CI Off keeps its own sealed fingerprint and never adopts an optional
+        -- CI row. A DB-only identity rotation revives the destination row
+        -- without a current PR observation fingerprint, so the replacement
+        -- stays unclaimable until a fresh observation revalidates it.
         AND (
           repositories.require_passed_ci = 1
           OR review_jobs.request_authority = 'manual'
-          OR latest_ci.id IS NOT NULL
-          OR (
-            review_jobs.ci_snapshot_id IS NULL
-            AND NOT EXISTS (
-              SELECT 1 FROM review_jobs AS superseded
-              WHERE superseded.repository_id = review_jobs.repository_id
-                AND superseded.pull_request_number = review_jobs.pull_request_number
-                AND lower(superseded.head_sha) = lower(review_jobs.head_sha)
-                AND lower(superseded.base_sha) = lower(review_jobs.base_sha)
-                AND superseded.id <> review_jobs.id
-                AND superseded.review_config_id IS NOT review_jobs.review_config_id
-                AND superseded.state = 'CANCELLED'
-                AND superseded.completion_code = 'superseded_evidence_epoch'
-            )
-          )
+          OR review_jobs.ci_fingerprint IS NOT NULL
         )
         AND (review_jobs.request_authority = 'auto_self' OR NOT EXISTS (
           SELECT 1 FROM completed_review_snapshots AS completed
@@ -6746,7 +6755,9 @@ export class RepositoryWork extends RepositoryLifecycle {
         includeMergeability &&
         requirePassedCi &&
         ((ci.ci_evaluator_version === 1 && freshnessMissing) ||
-          (ci.running === 0 && (ci.status === "FAILED" || ci.status === "CANCELLED") && freshnessMissing))
+          (ci.ci_evaluator_version !== 1 &&
+            freshnessMissing &&
+            (ci.running === 1 || (ci.running === 0 && (ci.status === "FAILED" || ci.status === "CANCELLED")))))
       )
         return undefined;
       return ci;
@@ -6938,6 +6949,8 @@ export class RepositoryWork extends RepositoryLifecycle {
       const manualBypass = manualPolicyIsCurrent(job);
       const reviewConfigId = job === undefined ? (fallback?.reviewConfigId ?? null) : job.current_review_config_id;
       const policyDigest = job === undefined ? (fallback?.policyDigest ?? null) : job.current_policy_digest;
+      const policyCurrent =
+        job?.request_authority === "manual" ? manualBypass : ciPolicyMatchesCurrent(ci, reviewConfigId, policyDigest);
       return {
         status: ci.status,
         running: ci.running === 1,
@@ -6946,10 +6959,9 @@ export class RepositoryWork extends RepositoryLifecycle {
           : job === undefined
             ? fallback?.requirePassedCi === true
             : job.require_passed_ci === 1,
-        policyCurrent:
-          job?.request_authority === "manual" ? manualBypass : ciPolicyMatchesCurrent(ci, reviewConfigId, policyDigest),
+        policyCurrent,
         ...(ci.ci_approval_waiting === 1 ? { ciApprovalWaiting: true as const } : {}),
-        ...ciProofFromColumns(ci),
+        ...(policyCurrent ? ciProofFromColumns(ci) : {}),
       };
     };
     // The card's Retry button and the retry itself share one definition.
@@ -7018,15 +7030,22 @@ export class RepositoryWork extends RepositoryLifecycle {
       requestedAt?: string,
     ): DashboardCard => {
       ci = displayCi(job.repository_id, job.pull_request_number, ci, job.require_passed_ci === 1);
+      const requiredAutomatic = job.request_authority !== "manual" && job.require_passed_ci === 1;
+      const currentPolicyCi =
+        ci !== undefined && ciPolicyMatchesCurrent(ci, job.current_review_config_id, job.current_policy_digest);
       const ciProof =
-        ci !== undefined && sameHead(ci.head_sha, job.head_sha) && ci.ci_evaluator_version === 1
+        ci !== undefined &&
+        sameHead(ci.head_sha, job.head_sha) &&
+        ci.ci_evaluator_version === 1 &&
+        (!requiredAutomatic || currentPolicyCi)
           ? ciProofFromColumns(ci)
           : {};
       const hasCiProof = Object.keys(ciProof).length > 0;
       const gate: DashboardQueuedCard["gate"] =
-        job.request_authority !== "manual" &&
-        job.require_passed_ci === 1 &&
+        requiredAutomatic &&
+        currentPolicyCi &&
         ci !== undefined &&
+        ci.ci_evaluator_version === 1 &&
         sameHead(ci.head_sha, job.head_sha) &&
         ci.running === 1
           ? {
@@ -7051,7 +7070,19 @@ export class RepositoryWork extends RepositoryLifecycle {
                   copy: "Runs again after its retry time.",
                   retryNotBefore: job.retry_not_before,
                 };
-      const ciObservation = job.request_authority === "manual" ? undefined : currentCiObservationForJob(job, ci);
+      const ciObservation =
+        job.request_authority === "manual"
+          ? undefined
+          : !requiredAutomatic
+            ? currentCiObservationForJob(job, ci)
+            : ci === undefined || !sameHead(ci.head_sha, job.head_sha)
+              ? undefined
+              : currentPolicyCi
+                ? ci.ci_evaluator_version === 1 ||
+                  (ci.running === 0 && (ci.status === "FAILED" || ci.status === "CANCELLED"))
+                  ? currentCiObservationForJob(job, ci)
+                  : undefined
+                : currentCiObservationForJob(job, ci);
       return {
         kind: "QUEUED",
         lane: "Queued",
@@ -7368,6 +7399,8 @@ export class RepositoryWork extends RepositoryLifecycle {
         ci !== undefined &&
         sameHead(ci.head_sha, request.head_sha) &&
         ciPolicyMatchesCurrent(ci, request.review_config_id, request.policy_digest);
+      const currentEvidenceCi =
+        currentPolicyCi && ci !== undefined && (request.require_passed_ci === 0 || ci.ci_evaluator_version === 1);
       const optionalConfirmed =
         request.require_passed_ci === 0 &&
         optionalCiHeadConfirmed(request.repository_id, request.pull_request_number, request.head_sha);
@@ -7424,7 +7457,17 @@ export class RepositoryWork extends RepositoryLifecycle {
           ...(hasCiProof ? { ...ciProof, ciRunning: ci.running === 1 } : {}),
           ...(proofObservation === undefined ? {} : { ciObservation: proofObservation }),
         };
-      if (!optionalConfirmed && currentPolicyCi && ci !== undefined && (ci.status === "PENDING" || proofPolicyHold))
+      const legacyPendingObservation =
+        currentPolicyCi &&
+        ci !== undefined &&
+        ci.ci_evaluator_version !== 1 &&
+        ci.status === "PENDING" &&
+        ci.running === 0;
+      if (
+        !optionalConfirmed &&
+        ci !== undefined &&
+        ((currentEvidenceCi && (ci.status === "PENDING" || proofPolicyHold)) || legacyPendingObservation)
+      )
         return {
           ...base,
           kind: "REQUESTED_AWAITING_CI",
@@ -7436,7 +7479,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           ...(hasCiProof ? ciProof : {}),
           ...(proofObservation === undefined ? {} : { ciObservation: proofObservation }),
         };
-      if (!optionalConfirmed && currentPolicyCi && ci !== undefined)
+      if (!optionalConfirmed && currentEvidenceCi && ci !== undefined)
         return {
           ...base,
           kind: "REQUESTED_AWAITING_ADMISSION",
@@ -7725,46 +7768,18 @@ export class RepositoryWork extends RepositoryLifecycle {
         continue;
       }
       if (currentJob !== undefined && (currentJob.state === "FAILED" || currentJob.state === "CANCELLED")) {
-        if (!optionalConfirmed && visibleCi?.running === 1 && sameHead(visibleCi.head_sha, request.head_sha))
-          cards.set(key, queuedCard(currentJob, ci, requestedAt));
+        const strictRunningCi =
+          !optionalConfirmed &&
+          visibleCi?.running === 1 &&
+          sameHead(visibleCi.head_sha, request.head_sha) &&
+          (request.require_passed_ci === 0 ||
+            (visibleCi.ci_evaluator_version === 1 &&
+              ciPolicyMatchesCurrent(visibleCi, request.review_config_id, request.policy_digest)));
+        if (strictRunningCi) cards.set(key, queuedCard(currentJob, ci, requestedAt));
         else cards.set(key, inactiveCard(currentJob, requestedAt));
         continue;
       }
-      if (
-        !optionalConfirmed &&
-        visibleCi?.running === 1 &&
-        visibleCi.ci_evaluator_version !== 1 &&
-        sameHead(visibleCi.head_sha, request.head_sha)
-      )
-        cards.set(key, {
-          kind: "QUEUED",
-          lane: "Queued",
-          gate: { kind: "CI_RUNNING", tag: "CI RUNNING", copy: "Waiting for CI checks to finish." },
-          ciObservation: {
-            status: visibleCi.status,
-            running: true,
-            requirePassedCi: request.require_passed_ci === 1,
-            policyCurrent: ciPolicyMatchesCurrent(visibleCi, request.review_config_id, request.policy_digest),
-            ...(visibleCi.ci_approval_waiting === 1 ? { ciApprovalWaiting: true as const } : {}),
-          },
-          tag: "CI RUNNING",
-          copy: "Waiting for CI checks to finish.",
-          repositoryId: request.repository_id,
-          pullRequestNumber: request.pull_request_number,
-          pullRequestUrl: urlOf(
-            request.repository_id,
-            request.pull_request_number,
-            request.owner,
-            request.name,
-            request.github_host,
-          ),
-          headSha: request.head_sha,
-          ...(requestedAt === undefined ? {} : { requestedAt }),
-          ...requestChangedAt(request, visibleCi),
-          ...(request.request_epoch === null ? {} : { requestEpoch: request.request_epoch }),
-          cancellable: false,
-        });
-      else cards.set(key, requestedCard(request, visibleCi));
+      cards.set(key, requestedCard(request, visibleCi));
     }
 
     // Publication intents/actions and locally completed jobs remain card
@@ -7873,29 +7888,6 @@ export class RepositoryWork extends RepositoryLifecycle {
         cards.set(key, card);
         supersededCardKeys.add(key);
       }
-    for (const ci of currentCi) {
-      const key = keyOf(ci.repository_id, ci.pull_request_number);
-      const request = requestByKey.get(key);
-      if (cards.has(key) || ci.running !== 1 || ci.ci_evaluator_version === 1 || request === undefined) continue;
-      if (
-        request.require_passed_ci === 0 &&
-        optionalCiHeadConfirmed(request.repository_id, request.pull_request_number, request.head_sha)
-      )
-        continue;
-      cards.set(key, {
-        kind: "QUEUED",
-        lane: "Queued",
-        gate: { kind: "CI_RUNNING", tag: "CI RUNNING", copy: "Waiting for CI checks to finish." },
-        tag: "CI RUNNING",
-        copy: "Waiting for CI checks to finish.",
-        repositoryId: ci.repository_id,
-        pullRequestNumber: ci.pull_request_number,
-        pullRequestUrl: urlOf(ci.repository_id, ci.pull_request_number),
-        headSha: ci.head_sha,
-        ...changedAt(ci.changed_at),
-        cancellable: false,
-      });
-    }
     // Local completion is the continuity authority until remote evidence is
     // available. A current remote completion replaces historical local verdicts
     // even on another head; a PR-keyed local card must not mask the new head.
@@ -11621,24 +11613,26 @@ export class RepositoryWork extends RepositoryLifecycle {
               ciProofFromColumns(explicitSnapshot),
             ))
           : undefined;
+      // CI Off identity rotation revives the destination row without a
+      // current PR observation: it drops the superseded identity's snapshot
+      // and fingerprint until a fresh observation revalidates the head.
+      const unrevalidatedIdentityRotation = !requireCi && continuingJob !== undefined;
       const resolvedSnapshotId: string | null = requireCi
         ? (snapshotId ?? current!.id)
-        : (snapshotId ?? continuingJob?.ci_snapshot_id ?? null);
-      const baseFingerprint = requireCi
+        : unrevalidatedIdentityRotation
+          ? null
+          : (snapshotId ?? continuingJob?.ci_snapshot_id ?? null);
+      const baseFingerprint: string | undefined = requireCi
         ? (identity.ciFingerprint ??
           current!.authorization_fingerprint ??
           ciFingerprint(headSha, current!.status, current!.running === 1, undefined, ciProofFromColumns(current!)))
-        : (identity.ciFingerprint ??
-          explicitSnapshotFingerprint ??
-          continuingJob?.ci_fingerprint ??
-          optionalCiFingerprint(headSha, identity.baseSha));
-      const fingerprint = this.revocationBoundCiFingerprint(
-        repository,
-        repositoryId,
-        pullRequestNumber,
-        headSha,
-        baseFingerprint,
-      );
+        : unrevalidatedIdentityRotation
+          ? identity.ciFingerprint
+          : (identity.ciFingerprint ?? explicitSnapshotFingerprint ?? optionalCiFingerprint(headSha, identity.baseSha));
+      const fingerprint =
+        baseFingerprint === undefined
+          ? undefined
+          : this.revocationBoundCiFingerprint(repository, repositoryId, pullRequestNumber, headSha, baseFingerprint);
       // An unresolved same-head review POST keeps its original job and epoch.
       // Automatic rediscovery must not mint a new evidence epoch or overwrite
       // the terminal owner row, whether or not CI authority changed meanwhile:
@@ -11730,7 +11724,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         reviewConfigId: identity.reviewConfigId,
         policyDigest,
         ...(requestEpoch === undefined ? {} : { requestEpoch }),
-        ciFingerprint: fingerprint,
+        ...(fingerprint === undefined ? {} : { ciFingerprint: fingerprint }),
         ...descriptionIdentity,
       });
       if (
@@ -11850,6 +11844,8 @@ export class RepositoryWork extends RepositoryLifecycle {
         existing !== undefined &&
         existing.evidence_epoch !== null &&
         existing.evidence_epoch !== undefined &&
+        existing.ci_fingerprint !== null &&
+        existing.ci_fingerprint !== undefined &&
         (existing.policy_digest ?? null) === policyDigest &&
         descriptionIdentityMatches &&
         !(
@@ -11879,7 +11875,8 @@ export class RepositoryWork extends RepositoryLifecycle {
         ].some(
           (candidate) =>
             existing.evidence_epoch === evidenceEpoch(candidate).digest ||
-            (fingerprint !== baseFingerprint &&
+            (baseFingerprint !== undefined &&
+              fingerprint !== baseFingerprint &&
               existing.evidence_epoch === evidenceEpoch({ ...candidate, ciFingerprint: baseFingerprint }).digest &&
               this.reviewJobRanAfterLatestCiRevocation(repository, existing)),
         );
@@ -11897,7 +11894,7 @@ export class RepositoryWork extends RepositoryLifecycle {
                     AND run.request_epoch IS review_jobs.request_epoch
                 ) THEN retry_not_before ELSE NULL END WHERE id = ? AND state = 'QUEUED'`,
             )
-            .run(resolvedSnapshotId, fingerprint, existing.id);
+            .run(resolvedSnapshotId, fingerprint ?? null, existing.id);
         }
         return mapJob(existing);
       }
@@ -11923,7 +11920,7 @@ export class RepositoryWork extends RepositoryLifecycle {
             resolvedSnapshotId,
             epoch.digest,
             requestEpoch ?? null,
-            fingerprint,
+            fingerprint ?? null,
             policyDigest,
             descriptionIdentity.observedDescriptionDigest ?? null,
             descriptionIdentity.projectionDigest ?? null,
@@ -11937,7 +11934,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           requestedAt,
           evidenceEpoch: epoch.digest,
           ...(requestEpoch === undefined ? {} : { requestEpoch }),
-          ciFingerprint: fingerprint,
+          ...(fingerprint === undefined ? {} : { ciFingerprint: fingerprint }),
           policyDigest,
           ...(descriptionIdentity.observedDescriptionDigest === undefined
             ? {}
@@ -11975,7 +11972,7 @@ export class RepositoryWork extends RepositoryLifecycle {
         requestedAt: now(),
         evidenceEpoch: epoch.digest,
         ...(requestEpoch === undefined ? {} : { requestEpoch }),
-        ciFingerprint: fingerprint,
+        ...(fingerprint === undefined ? {} : { ciFingerprint: fingerprint }),
         policyDigest,
         ...(descriptionIdentity.observedDescriptionDigest === undefined
           ? {}
@@ -12002,7 +11999,7 @@ export class RepositoryWork extends RepositoryLifecycle {
           job.requestedAt,
           epoch.digest,
           requestEpoch ?? null,
-          fingerprint,
+          fingerprint ?? null,
           policyDigest,
           descriptionIdentity.observedDescriptionDigest ?? null,
           descriptionIdentity.projectionDigest ?? null,
@@ -12089,8 +12086,8 @@ export class RepositoryWork extends RepositoryLifecycle {
         review_jobs.ci_snapshot_id,
         repositories.managed AS managed,
         repositories.require_passed_ci AS require_passed_ci,
-        CASE WHEN repositories.require_passed_ci = 1 OR latest_ci.id IS NOT NULL THEN latest_ci.id ELSE review_jobs.ci_snapshot_id END AS authorization_id,
-        CASE WHEN repositories.require_passed_ci = 1 OR latest_ci.id IS NOT NULL THEN latest_ci.authorization_fingerprint ELSE review_jobs.ci_fingerprint END AS authorization_fingerprint,
+        CASE WHEN repositories.require_passed_ci = 1 THEN latest_ci.id ELSE review_jobs.ci_snapshot_id END AS authorization_id,
+        CASE WHEN repositories.require_passed_ci = 1 THEN latest_ci.authorization_fingerprint ELSE review_jobs.ci_fingerprint END AS authorization_fingerprint,
         latest_ci.rowid AS authorization_rowid
       FROM ${
         eligible.length > 0

@@ -2790,7 +2790,15 @@ test(
   T,
 );
 
-type Card = { repositoryId?: string; pullRequestNumber?: number; kind?: string; tag?: string };
+type Card = {
+  repositoryId?: string;
+  pullRequestNumber?: number;
+  kind?: string;
+  tag?: string;
+  lane?: string;
+  ciActivity?: string;
+  ciObservation?: unknown;
+};
 const requestCard = async (w: Awaited<ReturnType<typeof makeWorld>>): Promise<Card | undefined> =>
   ((await w.http("/dashboard/api/status")) as { cards: Card[] }).cards.find((card) => card.pullRequestNumber === 7);
 
@@ -2815,9 +2823,16 @@ test(
           policyCurrent: true,
         },
       });
-      // A pre-upgrade observation remains readable but has no v1 activity evidence.
+      // A pre-upgrade observation has no v1 activity proof and leaves the request awaiting CI.
       w.repositories.recordCiSnapshot("repo-0", 7, HEAD, "PENDING", undefined, true);
-      expect(await requestCard(w)).toMatchObject({ repositoryId: "repo-0", kind: "QUEUED", tag: "CI RUNNING" });
+      expect(await requestCard(w)).toMatchObject({
+        repositoryId: "repo-0",
+        kind: "REQUESTED_AWAITING_CI",
+        tag: "REVIEW REQUESTED",
+        lane: "Queued",
+      });
+      expect((await requestCard(w))?.ciActivity).toBeUndefined();
+      expect((await requestCard(w))?.ciObservation).toBeUndefined();
 
       expect((await w.cli(["repo", "update", "repo-0", "--enabled", "false"])).exit).toBe(0);
       await w.controlPass();
@@ -2839,9 +2854,16 @@ test(
           policyCurrent: true,
         },
       });
-      // A pre-upgrade observation remains readable but has no v1 activity evidence.
+      // A pre-upgrade observation has no v1 activity proof and leaves the request awaiting CI.
       w.repositories.recordCiSnapshot("repo-0", 7, HEAD, "PENDING", undefined, true);
-      expect(await requestCard(w)).toMatchObject({ repositoryId: "repo-0", kind: "QUEUED", tag: "CI RUNNING" });
+      expect(await requestCard(w)).toMatchObject({
+        repositoryId: "repo-0",
+        kind: "REQUESTED_AWAITING_CI",
+        tag: "REVIEW REQUESTED",
+        lane: "Queued",
+      });
+      expect((await requestCard(w))?.ciActivity).toBeUndefined();
+      expect((await requestCard(w))?.ciObservation).toBeUndefined();
 
       expect((await w.cli(["repo", "remove", "repo-0"])).exit).toBe(0);
       await w.controlPass();

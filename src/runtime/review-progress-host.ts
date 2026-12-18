@@ -118,11 +118,17 @@ function readProducerSnapshot(path: string): SnapshotRead {
 }
 
 /** Cross-snapshot monotonicity; an isolated producer directory is writable by the child. */
-function monotonicSnapshot(previous: ReviewExecutionDiagnostics, progress: ReviewProgress): boolean {
+function monotonicSnapshot(previous: ReviewExecutionDiagnostics, progress: ReviewProgress, elapsedMs: number): boolean {
   const prior = previous.progress;
   if (!prior) return false;
   if (progress.phase === prior.phase) {
-    if (progress.phaseStartedAtMs !== prior.phaseStartedAtMs) return false;
+    // A fast model -> tool -> model cycle can return to the same sampled phase with a later start;
+    // any such restart must land between the previous and current producer checkpoints.
+    if (
+      progress.phaseStartedAtMs !== prior.phaseStartedAtMs &&
+      (progress.phaseStartedAtMs < previous.elapsedMs || progress.phaseStartedAtMs > elapsedMs)
+    )
+      return false;
   } else if (progress.phaseStartedAtMs < prior.phaseStartedAtMs) {
     return false;
   }
@@ -259,7 +265,7 @@ export function createReviewProgressHost(options: ReviewProgressHostOptions): Re
         snapshot.elapsedMs < lastAccepted.elapsedMs ||
         progress.milestoneSeq < lastProgress.milestoneSeq ||
         progress.requiredAxesCompleted < lastProgress.requiredAxesCompleted ||
-        !monotonicSnapshot(lastAccepted, progress)
+        !monotonicSnapshot(lastAccepted, progress, snapshot.elapsedMs)
       ) {
         tampered = true;
         return;
@@ -290,13 +296,6 @@ export function createReviewProgressHost(options: ReviewProgressHostOptions): Re
     const drift = Math.max(0, at - (latestReceivedAt ?? at));
     const producerAge = Math.max(0, snapshot.elapsedMs - progress.lastMilestoneAtMs) + drift + receiptWindowMs;
     const hostAge = milestoneObservedAt === null ? Math.max(0, at - createdAt) : Math.max(0, at - milestoneObservedAt);
-    return Math.min(Number.MAX_SAFE_INTEGER, Math.max(0, Math.ceil(Math.max(producerAge, hostAge))));
-  };
-
-  const computeInitialAge = (snapshot: ReviewExecutionDiagnostics, at: number): number => {
-    const drift = Math.max(0, at - (latestReceivedAt ?? at));
-    const producerAge = snapshot.elapsedMs + drift + receiptWindowMs;
-    const hostAge = Math.max(0, at - createdAt);
     return Math.min(Number.MAX_SAFE_INTEGER, Math.max(0, Math.ceil(Math.max(producerAge, hostAge))));
   };
 
@@ -379,8 +378,7 @@ export function createReviewProgressHost(options: ReviewProgressHostOptions): Re
       };
     }
     const milestoneAgeMs = computeAge(lastAccepted, progress, at);
-    const progressAgeMs = milestoneAgeMs ?? computeInitialAge(lastAccepted, at);
-    if (progressAgeMs < milestoneWindowMs) {
+    if (milestoneAgeMs !== null && milestoneAgeMs < milestoneWindowMs) {
       return {
         verdict: "running",
         producerSeq,

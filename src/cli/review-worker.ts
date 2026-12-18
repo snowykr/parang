@@ -311,6 +311,7 @@ export async function runReviewWorker(configPath: string, runtime?: ReviewWorker
         startExecutionClock: (input) => repositories.startReviewExecutionClock(input),
         recordExecutionExtension: (input) => repositories.recordReviewExtensionGrant(input),
         readExecutionExtension: (jobId, claimToken) => repositories.getReviewExtensionGrant(jobId, claimToken),
+        readExecutionDecision: (jobId, claimToken) => repositories.getReviewExtensionDecision(jobId, claimToken),
         recordExecutionExtensionRejection: (input) => repositories.recordReviewExtensionRejection(input),
       });
       computeSessions.start();

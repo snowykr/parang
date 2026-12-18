@@ -165,6 +165,115 @@ function normalizeLocalExtensionRejection(reason: string): LocalExtensionRejecti
     : "unknown";
 }
 
+export interface AuthenticatedExtensionPullRequestInput {
+  readonly gateway: Pick<GhGateway, "verifyUser" | "getPullRequest">;
+  readonly login: string;
+  readonly expectedViewerId: string | undefined;
+  readonly reviewRef: { readonly owner: string; readonly repo: string; readonly number: number };
+  readonly repositoryId: string;
+  readonly pullRequestNumber: number;
+  readonly headSha: string;
+  readonly baseSha: string;
+  readonly requestEpoch: string | undefined;
+  readonly requestAuthority: "assignment" | "auto_self" | "manual" | undefined;
+  readonly observedDescriptionDigest: string;
+  readonly matchesAutoPrincipal: (
+    pullRequest: PullRequestData,
+    authenticated: { readonly id?: string; readonly login: string },
+  ) => boolean;
+  readonly hasEffectiveFormalReview: (
+    repositoryId: string,
+    pullRequestNumber: number,
+    headSha: string,
+    requestEpoch?: string,
+  ) => boolean;
+  readonly hasLiveClaim: () => boolean;
+  readonly stoppedOrBounded: () => LocalExtensionDecision | undefined;
+}
+
+export type AuthenticatedExtensionPullRequestResult =
+  | {
+      readonly ok: true;
+      readonly authenticated: { readonly id: string; readonly login: string };
+      readonly pullRequest: PullRequestData;
+    }
+  | { readonly ok: false; readonly reason: LocalExtensionDecision };
+
+/**
+ * Shared extension-time recheck for Local and SSH: re-authenticate the
+ * publishing account, read the exact upstream pull request, and prove the
+ * admitted head/base/description/authority still matches while re-fencing the
+ * live claim and Stop or decision-window aborts after every await.
+ */
+export async function verifyAuthenticatedExtensionPullRequest(
+  input: AuthenticatedExtensionPullRequestInput,
+): Promise<AuthenticatedExtensionPullRequestResult> {
+  const initialStopped = input.stoppedOrBounded();
+  if (initialStopped !== undefined) return { ok: false, reason: initialStopped };
+  if (!input.hasLiveClaim()) return { ok: false, reason: "lease_expired" };
+  let authenticated: Awaited<ReturnType<GhGateway["verifyUser"]>>;
+  let authenticatedId = "";
+  let current: PullRequestData;
+  try {
+    authenticated = await input.gateway.verifyUser(input.login);
+    const aborted = input.stoppedOrBounded();
+    if (aborted !== undefined) return { ok: false, reason: aborted };
+    const maybeAuthenticatedId = authenticated.id;
+    if (
+      maybeAuthenticatedId === undefined ||
+      !/^[1-9][0-9]*$/.test(maybeAuthenticatedId) ||
+      (input.expectedViewerId !== undefined && maybeAuthenticatedId !== input.expectedViewerId)
+    )
+      return { ok: false, reason: "identity_conflict" };
+    authenticatedId = maybeAuthenticatedId;
+    if (!input.hasLiveClaim()) return { ok: false, reason: "lease_expired" };
+    current = await input.gateway.getPullRequest(input.reviewRef);
+    const abortedAfter = input.stoppedOrBounded();
+    if (abortedAfter !== undefined) return { ok: false, reason: abortedAfter };
+  } catch {
+    return { ok: false, reason: input.stoppedOrBounded() ?? "unknown" };
+  }
+  if (!input.hasLiveClaim()) return { ok: false, reason: "lease_expired" };
+  if (
+    current.state !== "OPEN" ||
+    current.headRefOid.toLowerCase() !== input.headSha.toLowerCase() ||
+    current.baseRefOid.toLowerCase() !== input.baseSha.toLowerCase()
+  )
+    return { ok: false, reason: "superseded" };
+  if (current.isDraft && input.requestAuthority !== "manual") return { ok: false, reason: "superseded" };
+  if (
+    typeof current.title !== "string" ||
+    typeof current.body !== "string" ||
+    createDescriptionObservationV1({ title: current.title, body: current.body }).observedDescriptionDigest !==
+      input.observedDescriptionDigest
+  )
+    return { ok: false, reason: "superseded" };
+  if (
+    input.requestAuthority === "auto_self" &&
+    !input.matchesAutoPrincipal(current, { id: authenticated.id, login: authenticated.login })
+  )
+    return { ok: false, reason: "superseded" };
+  if (
+    input.requestAuthority !== "manual" &&
+    input.requestAuthority !== "auto_self" &&
+    input.hasEffectiveFormalReview(input.repositoryId, input.pullRequestNumber, input.headSha, input.requestEpoch)
+  )
+    return { ok: false, reason: "superseded" };
+  if (
+    input.requestAuthority === "assignment" &&
+    !current.requestedReviewers.some((login) => login.toLowerCase() === authenticated.login.toLowerCase())
+  )
+    return { ok: false, reason: "superseded" };
+  const stopped = input.stoppedOrBounded();
+  if (stopped !== undefined) return { ok: false, reason: stopped };
+  if (!input.hasLiveClaim()) return { ok: false, reason: "lease_expired" };
+  return {
+    ok: true,
+    authenticated: { id: authenticatedId, login: authenticated.login },
+    pullRequest: current,
+  };
+}
+
 /** Wall-clock deadline of one review session (`PARANG_REVIEW_DEADLINE_MINUTES`). */
 export const DEFAULT_REVIEW_DEADLINE_MINUTES = 60;
 /** The largest whole-minute delay a 32-bit setTimeout accepts; a longer one fires at once. */
@@ -3408,65 +3517,27 @@ async function createProductionRoleRuntime(
             return undefined;
           };
           if (!localExecutionClockRecorded || job.environmentIncarnation === undefined) return "identity_conflict";
-          if (!options.repositories.hasLiveReviewClaim(job.id, attemptId)) return "lease_expired";
-          let authenticated: Awaited<ReturnType<GhGateway["verifyUser"]>>;
-          let current: Awaited<ReturnType<GhGateway["getPullRequest"]>>;
-          try {
-            authenticated = await gateway.verifyUser(credential.login);
-            const aborted = stoppedOrBounded();
-            if (aborted !== undefined) return aborted;
-            if (
-              authenticated.id === undefined ||
-              !/^[1-9][0-9]*$/.test(authenticated.id) ||
-              (viewer.id !== undefined && authenticated.id !== viewer.id)
-            )
-              return "identity_conflict";
-            current = await gateway.getPullRequest(reviewRef);
-            const abortedAfter = stoppedOrBounded();
-            if (abortedAfter !== undefined) return abortedAfter;
-          } catch {
-            return stoppedOrBounded() ?? "unknown";
-          }
-          if (
-            current.state !== "OPEN" ||
-            current.headRefOid.toLowerCase() !== job.headSha.toLowerCase() ||
-            current.baseRefOid.toLowerCase() !== job.baseSha.toLowerCase()
-          )
-            return "superseded";
-          if (current.isDraft && job.requestAuthority !== "manual") return "superseded";
-          if (
-            typeof current.title !== "string" ||
-            typeof current.body !== "string" ||
-            createDescriptionObservationV1({ title: current.title, body: current.body }).observedDescriptionDigest !==
-              coherent.description.observedDescriptionDigest
-          )
-            return "superseded";
-          if (
-            job.requestAuthority === "auto_self" &&
-            !matchesAutoPrincipal(current, { id: authenticated.id, login: authenticated.login })
-          )
-            return "superseded";
-          if (
-            job.requestAuthority !== "manual" &&
-            job.requestAuthority !== "auto_self" &&
-            options.repositories.hasEffectiveFormalReview(
-              repository.id,
-              job.pullRequestNumber,
-              job.headSha,
-              job.requestEpoch,
-            )
-          )
-            return "superseded";
-          if (
-            job.requestAuthority === "assignment" &&
-            !current.requestedReviewers.some((login) => login.toLowerCase() === authenticated.login.toLowerCase())
-          )
-            return "superseded";
-          const stopped = stoppedOrBounded();
-          if (stopped !== undefined) return stopped;
-          const decisionNowMs = Math.max(
-            input.softDeadlineMs,
-            localExecutionBudget?.currentDecisionNowMs() ?? input.decisionNowMs,
+          const checked = await verifyAuthenticatedExtensionPullRequest({
+            gateway: boundGateway(AbortSignal.any([reviewAborter.signal, input.signal]), onUndrained, gatewayRunner),
+            login: viewer.login,
+            expectedViewerId: viewer.id,
+            reviewRef,
+            repositoryId: repository.id,
+            pullRequestNumber: job.pullRequestNumber,
+            headSha: job.headSha,
+            baseSha: job.baseSha,
+            requestEpoch: job.requestEpoch,
+            requestAuthority: job.requestAuthority,
+            observedDescriptionDigest: coherent.description.observedDescriptionDigest,
+            matchesAutoPrincipal,
+            hasEffectiveFormalReview: (repositoryId, pullRequestNumber, headSha, requestEpoch) =>
+              options.repositories.hasEffectiveFormalReview(repositoryId, pullRequestNumber, headSha, requestEpoch),
+            hasLiveClaim: () => options.repositories.hasLiveReviewClaim(job.id, attemptId),
+            stoppedOrBounded,
+          });
+          if (!checked.ok) return checked.reason;
+          const decisionNowMs = Math.floor(
+            Math.max(input.softDeadlineMs, localExecutionBudget?.currentDecisionNowMs() ?? input.decisionNowMs),
           );
           if (decisionNowMs > input.softDeadlineMs + REVIEW_EXECUTION_DECISION_WINDOW_MS)
             return "expired_decision_window";
@@ -3763,6 +3834,50 @@ async function createProductionRoleRuntime(
                       return;
                     }
                     startExecutionClock(remainingMs);
+                  },
+                  authorizeExtension: async (extension) => {
+                    if (extension.attemptId !== attemptId) return "identity_conflict";
+                    if (
+                      job.environmentIncarnation === undefined ||
+                      extension.agentIncarnation !== job.environmentIncarnation
+                    )
+                      return "identity_conflict";
+                    const stoppedOrBounded = (): LocalExtensionDecision | undefined => {
+                      if (reviewAborter.signal.aborted) return "stopped";
+                      if (extension.signal.aborted) return "expired_decision_window";
+                      return undefined;
+                    };
+                    const checked = await verifyAuthenticatedExtensionPullRequest({
+                      gateway: boundGateway(
+                        AbortSignal.any([reviewAborter.signal, extension.signal]),
+                        onUndrained,
+                        gatewayRunner,
+                      ),
+                      login: viewer.login,
+                      expectedViewerId: viewer.id,
+                      reviewRef,
+                      repositoryId: repository.id,
+                      pullRequestNumber: job.pullRequestNumber,
+                      headSha: job.headSha,
+                      baseSha: job.baseSha,
+                      requestEpoch: job.requestEpoch,
+                      requestAuthority: job.requestAuthority,
+                      observedDescriptionDigest: coherent.description.observedDescriptionDigest,
+                      matchesAutoPrincipal,
+                      hasEffectiveFormalReview: (repositoryId, pullRequestNumber, headSha, requestEpoch) =>
+                        options.repositories.hasEffectiveFormalReview(
+                          repositoryId,
+                          pullRequestNumber,
+                          headSha,
+                          requestEpoch,
+                        ),
+                      hasLiveClaim: () => options.repositories.hasLiveReviewClaim(job.id, attemptId),
+                      stoppedOrBounded,
+                    });
+                    if (!checked.ok) return checked.reason;
+                    const stopped = stoppedOrBounded();
+                    if (stopped !== undefined) return stopped;
+                    return "granted";
                   },
                   signal: reviewAborter.signal,
                 });

@@ -50,14 +50,17 @@ const passingCiProof = {
   rollupState: "SUCCESS" as const,
   ciPolicyResult: "SATISFIED" as const,
 };
-const passingCiPolicy = {
-  reviewConfigId,
-  policyDigest: repository.policyDigest,
-  get displayCiObservedAt() {
-    return new Date().toISOString();
-  },
-  ...passingCiProof,
-};
+function freshCiPolicy(config = reviewConfigId, digest = repository.policyDigest) {
+  return {
+    reviewConfigId: config,
+    policyDigest: digest,
+    get displayCiObservedAt() {
+      return new Date().toISOString();
+    },
+    ...passingCiProof,
+  };
+}
+const passingCiPolicy = freshCiPolicy();
 
 function fixture(requirePassedCi = true): { database: ParangDatabase; repositories: Repositories } {
   const database = new ParangDatabase(":memory:");
@@ -1102,7 +1105,23 @@ test("same-head CI readiness requires the policy that evaluated the observation"
       source: "poll",
     });
     const originalIdentity = { ...identity, reviewConfigId: originalConfig, policyDigest: originalPolicy.policyDigest };
-    repositories.recordCiAndEnqueue(repository.id, 620, sha, "PASSED", undefined, originalIdentity);
+    const recordPassed = (observationIdentity: typeof originalIdentity) => {
+      repositories.recordCiAndEnqueue(
+        repository.id,
+        620,
+        sha,
+        "PASSED",
+        undefined,
+        observationIdentity,
+        false,
+        false,
+        0,
+        undefined,
+        freshCiPolicy(observationIdentity.reviewConfigId, observationIdentity.policyDigest),
+      );
+      confirmDashboardHead(repositories, 620, sha);
+    };
+    recordPassed(originalIdentity);
     expect(cards(repositories).find((card) => card.pullRequestNumber === 620)).toMatchObject({
       kind: "REQUESTED_AWAITING_ADMISSION",
       ciStatus: "PASSED",
@@ -1116,16 +1135,13 @@ test("same-head CI readiness requires the policy that evaluated the observation"
       headSha: sha,
     });
     // An old-policy observation arriving after the update is still old-policy evidence.
-    repositories.recordCiAndEnqueue(repository.id, 620, sha, "PASSED", undefined, originalIdentity);
+    recordPassed(originalIdentity);
     expect(cards(repositories).find((card) => card.pullRequestNumber === 620)).toMatchObject({
       kind: "REQUESTED_AWAITING_CI",
       ciRunning: false,
     });
 
-    repositories.recordCiAndEnqueue(repository.id, 620, sha, "PASSED", undefined, {
-      ...originalIdentity,
-      reviewConfigId: nextConfig,
-    });
+    recordPassed({ ...originalIdentity, reviewConfigId: nextConfig });
     expect(cards(repositories).find((card) => card.pullRequestNumber === 620)).toMatchObject({
       kind: "REQUESTED_AWAITING_ADMISSION",
       ciStatus: "PASSED",
@@ -1146,7 +1162,18 @@ test("unknown latest CI provenance cannot reuse older authorized evidence", () =
       headSha: sha,
       source: "poll",
     });
-    recordCurrentCiSnapshot(repositories, repository.id, 621, sha, "PASSED");
+    recordCurrentCiSnapshot(
+      repositories,
+      repository.id,
+      621,
+      sha,
+      "PASSED",
+      undefined,
+      false,
+      undefined,
+      freshCiPolicy(),
+    );
+    confirmDashboardHead(repositories, 621, sha);
     expect(cards(repositories).find((card) => card.pullRequestNumber === 621)).toMatchObject({
       kind: "REQUESTED_AWAITING_ADMISSION",
       ciRunning: false,
@@ -1177,10 +1204,18 @@ test("controller policy changes require both observation policy identities to ma
       headSha: sha,
       source: "poll",
     });
-    recordCurrentCiSnapshot(repositories, repository.id, 622, sha, "PASSED", undefined, false, undefined, {
-      reviewConfigId,
-      policyDigest: oldDigest,
-    });
+    recordCurrentCiSnapshot(
+      repositories,
+      repository.id,
+      622,
+      sha,
+      "PASSED",
+      undefined,
+      false,
+      undefined,
+      freshCiPolicy(reviewConfigId, oldDigest),
+    );
+    confirmDashboardHead(repositories, 622, sha);
     expect(cards(repositories).find((card) => card.pullRequestNumber === 622)?.kind).toBe(
       "REQUESTED_AWAITING_ADMISSION",
     );
@@ -1191,10 +1226,17 @@ test("controller policy changes require both observation policy identities to ma
     });
     repositories.recordCiSnapshot(repository.id, 622, sha, "PASSED", undefined, false, undefined, { reviewConfigId });
     expect(cards(repositories).find((card) => card.pullRequestNumber === 622)?.kind).toBe("REQUESTED_AWAITING_CI");
-    recordCurrentCiSnapshot(repositories, repository.id, 622, sha, "PASSED", undefined, false, undefined, {
-      reviewConfigId,
-      policyDigest: currentDigest,
-    });
+    recordCurrentCiSnapshot(
+      repositories,
+      repository.id,
+      622,
+      sha,
+      "PASSED",
+      undefined,
+      false,
+      undefined,
+      freshCiPolicy(reviewConfigId, currentDigest),
+    );
     expect(cards(repositories).find((card) => card.pullRequestNumber === 622)).toMatchObject({
       kind: "REQUESTED_AWAITING_ADMISSION",
       ciStatus: "PASSED",
@@ -1222,14 +1264,35 @@ test("a fresh policy-bound observation updates readiness and the CI change times
       source: "poll",
     });
     database.sqlite.query("UPDATE review_requests SET observed_at = ?").run(requestedAt);
-    const first = recordCurrentCiSnapshot(repositories, repository.id, 624, sha, "PASSED");
+    const first = recordCurrentCiSnapshot(
+      repositories,
+      repository.id,
+      624,
+      sha,
+      "PASSED",
+      undefined,
+      false,
+      undefined,
+      freshCiPolicy(),
+    );
+    confirmDashboardHead(repositories, 624, sha);
     database.sqlite.query("UPDATE ci_snapshots SET observed_at = ? WHERE id = ?").run(firstObservedAt, first);
     expect(cards(repositories).find((card) => card.pullRequestNumber === 624)).toMatchObject({
       kind: "REQUESTED_AWAITING_ADMISSION",
       updatedAt: firstObservedAt,
     });
     repositories.upsertRepository({ ...repository, reviewConfigId: nextConfig });
-    const next = recordCurrentCiSnapshot(repositories, repository.id, 624, sha, "PASSED");
+    const next = recordCurrentCiSnapshot(
+      repositories,
+      repository.id,
+      624,
+      sha,
+      "PASSED",
+      undefined,
+      false,
+      undefined,
+      freshCiPolicy(nextConfig),
+    );
     database.sqlite.query("UPDATE ci_snapshots SET observed_at = ? WHERE id = ?").run(nextObservedAt, next);
     expect(cards(repositories).find((card) => card.pullRequestNumber === 624)).toMatchObject({
       kind: "REQUESTED_AWAITING_ADMISSION",
@@ -1250,10 +1313,18 @@ test("late old-policy CI keeps queued controls and deferral history without clai
     expect(
       repositories.deferReviewJob(queued.id, claimed.claimToken!, completion("review_session_stale"), retryNotBefore),
     ).toBeTrue();
-    recordCurrentCiSnapshot(repositories, repository.id, 623, sha, "PASSED", undefined, false, undefined, {
-      reviewConfigId: "1".repeat(64),
-      policyDigest: gjcReviewPolicyDigest(),
-    });
+    recordCurrentCiSnapshot(
+      repositories,
+      repository.id,
+      623,
+      sha,
+      "PASSED",
+      undefined,
+      false,
+      undefined,
+      freshCiPolicy("1".repeat(64), gjcReviewPolicyDigest()),
+    );
+    confirmDashboardHead(repositories, 623, sha);
     expect(cards(repositories).find((card) => card.pullRequestNumber === 623)).toMatchObject({
       kind: "QUEUED",
       jobId: queued.id,
@@ -1262,10 +1333,17 @@ test("late old-policy CI keeps queued controls and deferral history without clai
       gate: { kind: "RETRYING", tag: "RETRYING", copy: "Runs again after its retry time.", retryNotBefore },
       ciObservation: { status: "PASSED", running: false, requirePassedCi: true, policyCurrent: false },
     });
-    recordCurrentCiSnapshot(repositories, repository.id, 623, sha, "PASSED", undefined, false, undefined, {
-      reviewConfigId,
-      policyDigest: gjcReviewPolicyDigest(),
-    });
+    recordCurrentCiSnapshot(
+      repositories,
+      repository.id,
+      623,
+      sha,
+      "PASSED",
+      undefined,
+      false,
+      undefined,
+      freshCiPolicy(reviewConfigId, gjcReviewPolicyDigest()),
+    );
     expect(cards(repositories).find((card) => card.pullRequestNumber === 623)).toMatchObject({
       kind: "QUEUED",
       jobId: queued.id,
@@ -2508,6 +2586,21 @@ test("ownerless pending automatic publications retain only fresh exact-head CI a
           );
           if (!nearbyManual) throw new Error("expected a nearby manual queue");
         }
+        const proof =
+          scenario.status === "PASSED"
+            ? passingCiProof
+            : scenario.status === "PENDING"
+              ? {
+                  ciEvaluatorVersion: 1 as const,
+                  rollupState: "PENDING" as const,
+                  ciPolicyResult: "SATISFIED" as const,
+                  ...(scenario.running ? { ciActivity: "in_progress" as const } : {}),
+                }
+              : {
+                  ciEvaluatorVersion: 1 as const,
+                  rollupState: "FAILURE" as const,
+                  ciPolicyResult: "SATISFIED" as const,
+                };
         recordCurrentCiSnapshot(
           repositories,
           repository.id,
@@ -2521,14 +2614,13 @@ test("ownerless pending automatic publications retain only fresh exact-head CI a
             reviewConfigId: scenario.reviewConfigId ?? reviewConfigId,
             policyDigest: scenario.policyDigest ?? gjcReviewPolicyDigest(),
             displayCiObservedAt: new Date().toISOString(),
+            ...proof,
           },
         );
       }
 
-      if (scenario.lane === "Inactive") {
-        const confirmed = repositories.captureDashboardHeadRead(repository.id, pullRequestNumber);
-        expect(repositories.commitDashboardHeadRead(repository.id, pullRequestNumber, confirmed, sha)).toBe(true);
-      }
+      const confirmed = repositories.captureDashboardHeadRead(repository.id, pullRequestNumber);
+      expect(repositories.commitDashboardHeadRead(repository.id, pullRequestNumber, confirmed, sha)).toBe(true);
       const projected = cards(repositories).filter((candidate) => candidate.pullRequestNumber === pullRequestNumber);
       expect(projected).toHaveLength(1);
       const card = projected[0];
@@ -6082,10 +6174,11 @@ test("long unchanged CI histories resolve the current change boundary without qu
       .run(requestedAt);
     database.sqlite
       .query(`WITH RECURSIVE sequence(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM sequence WHERE n<12000)
-      INSERT INTO ci_snapshots(id,repository_id,pull_request_number,head_sha,status,running,observed_at,review_config_id,policy_digest)
-      SELECT 'long-ci-'||n,?,412,?,'PENDING',1,CASE WHEN n=1 THEN ? ELSE '2026-08-22T00:03:00.000Z' END,?,? FROM sequence`)
-      .run(repository.id, sha, changedAt, reviewConfigId, repository.policyDigest);
-    expect(cards(repositories)).toMatchObject([{ kind: "QUEUED", updatedAt: changedAt }]);
+      INSERT INTO ci_snapshots(id,repository_id,pull_request_number,head_sha,status,running,observed_at,review_config_id,policy_digest,display_ci_observed_at,ci_evaluator_version,rollup_state,ci_policy_result,ci_activity)
+      SELECT 'long-ci-'||n,?,412,?,'PENDING',1,CASE WHEN n=1 THEN ? ELSE '2026-08-22T00:03:00.000Z' END,?,?,?,1,'PENDING','SATISFIED','in_progress' FROM sequence`)
+      .run(repository.id, sha, changedAt, reviewConfigId, repository.policyDigest, new Date().toISOString());
+    confirmDashboardHead(repositories, 412, sha);
+    expect(cards(repositories)).toMatchObject([{ kind: "REQUESTED_AWAITING_CI", updatedAt: changedAt }]);
   } finally {
     database.close();
   }
@@ -6104,12 +6197,18 @@ test("current CI moves request and queued cards between lanes without changing t
       source: "poll",
       requestAuthority: "assignment",
     });
+    confirmDashboardHead(repositories, 623, sha);
+    confirmDashboardHead(repositories, 624, sha);
     const record = (status: "PASSED" | "FAILED" | "PENDING", running = false, current = true) => {
       for (const number of [623, 624])
         repositories.recordCiSnapshot(repository.id, number, sha, status, undefined, running, undefined, {
           ...identity,
           ...(current ? {} : { reviewConfigId: "1".repeat(64) }),
           displayCiObservedAt: new Date().toISOString(),
+          ciEvaluatorVersion: 1,
+          rollupState: status === "PASSED" ? "SUCCESS" : status === "FAILED" ? "FAILURE" : "PENDING",
+          ciPolicyResult: "SATISFIED",
+          ...(status === "PENDING" && running ? { ciActivity: "in_progress" as const } : {}),
         });
     };
     const check = (lane: string, queuedKind: string, requestedKind: string, badge: string) => {
@@ -6158,7 +6257,7 @@ test("current CI moves request and queued cards between lanes without changing t
     }
     check("Inactive", "QUEUED", "CI_BLOCKED", "CI failed");
     record("PENDING", true);
-    check("Queued", "QUEUED", "QUEUED", "CI in progress");
+    check("Queued", "QUEUED", "REQUESTED_AWAITING_CI", "CI in progress");
     record("PASSED");
     check("Queued", "QUEUED", "REQUESTED_AWAITING_ADMISSION", "Ready");
     record("FAILED", false, false);
@@ -6438,7 +6537,26 @@ test.each([false, true])("Overview renders queued CI badges from stored running=
     expect(rendered().querySelector(".card-state .badge.tone-ok")?.textContent).toBe("Ready");
     expect(rendered().querySelector(".card-reason")).toBeNull();
 
-    repositories.recordCiSnapshot(repository.id, 623, sha, "PENDING", undefined, running, undefined, identity);
+    const recordPending = (approvalWaiting: boolean) =>
+      repositories.recordCiSnapshot(
+        repository.id,
+        623,
+        sha,
+        "PENDING",
+        undefined,
+        running,
+        undefined,
+        {
+          ...identity,
+          displayCiObservedAt: new Date().toISOString(),
+          ciEvaluatorVersion: 1,
+          rollupState: "PENDING",
+          ciPolicyResult: "SATISFIED",
+          ...(running ? { ciActivity: "in_progress" as const } : {}),
+        },
+        approvalWaiting,
+      );
+    recordPending(false);
     expect(drawCard()).toMatchObject({
       kind: "QUEUED",
       jobId: queued.id,
@@ -6447,15 +6565,14 @@ test.each([false, true])("Overview renders queued CI badges from stored running=
         : { kind: "NONE", tag: "QUEUED", copy: "Queued for review." },
       ciObservation: { status: "PENDING", running, requirePassedCi: true, policyCurrent: true },
     });
-    const tone = running ? "warn" : "neutral";
-    expect(rendered().querySelector(`.card-state .badge.tone-${tone}`)?.textContent).toBe(
-      running ? "CI in progress" : "Review requested",
+    expect(rendered().querySelector(".card-state .badge.tone-warn")?.textContent).toBe(
+      running ? "CI in progress" : "CI pending",
     );
     expect(rendered().textContent).not.toContain(running ? "Waiting for CI checks to finish." : "Queued for review.");
     expect(rendered().querySelector(".card-reason")).toBeNull();
     expect(repositories.claimNextReviewJob()).toBeNull();
 
-    repositories.recordCiSnapshot(repository.id, 623, sha, "PENDING", undefined, running, undefined, identity, true);
+    recordPending(true);
     expect(drawCard()).toMatchObject({
       kind: "QUEUED",
       jobId: queued.id,
@@ -6479,11 +6596,24 @@ test.each([false, true])("requested PENDING CI distinguishes unavailable observa
       headSha: sha,
       source: "poll",
     });
-    repositories.recordCiSnapshot(repository.id, 624, sha, "PENDING", undefined, running, undefined, identity);
+    repositories.recordCiSnapshot(repository.id, 624, sha, "PENDING", undefined, running, undefined, {
+      ...identity,
+      displayCiObservedAt: new Date().toISOString(),
+      ciEvaluatorVersion: 1,
+      rollupState: "PENDING",
+      ciPolicyResult: "SATISFIED",
+      ...(running ? { ciActivity: "in_progress" as const } : {}),
+    });
+    confirmDashboardHead(repositories, 624, sha);
     const card = cards(repositories).find((candidate) => candidate.pullRequestNumber === 624);
     expect(card).toMatchObject(
       running
-        ? { kind: "QUEUED", gate: { kind: "CI_RUNNING" }, ciObservation: { status: "PENDING", running: true } }
+        ? {
+            kind: "REQUESTED_AWAITING_CI",
+            ciRunning: true,
+            ciStatus: "PENDING",
+            ciObservation: { status: "PENDING", running: true },
+          }
         : { kind: "REQUESTED_AWAITING_CI", ciStatus: "PENDING", ciRunning: false },
     );
     expect(card).not.toHaveProperty("jobId");
@@ -6504,6 +6634,7 @@ test("requested CI awaiting workflow approval is tagged CI APPROVAL WAITING unti
       source: "poll",
     });
     const card = () => cards(repositories).find((candidate) => candidate.pullRequestNumber === 625);
+    confirmDashboardHead(repositories, 625, sha);
     const record = (status: "PENDING" | "PASSED" | "FAILED", approvalWaiting = false, running = false) =>
       repositories.recordCiSnapshot(
         repository.id,
@@ -6513,7 +6644,14 @@ test("requested CI awaiting workflow approval is tagged CI APPROVAL WAITING unti
         undefined,
         running,
         undefined,
-        { ...identity, displayCiObservedAt: new Date().toISOString() },
+        {
+          ...identity,
+          displayCiObservedAt: new Date().toISOString(),
+          ciEvaluatorVersion: 1,
+          rollupState: status === "PASSED" ? "SUCCESS" : status === "FAILED" ? "FAILURE" : "PENDING",
+          ciPolicyResult: "SATISFIED",
+          ...(status === "PENDING" && running ? { ciActivity: "in_progress" as const } : {}),
+        },
         approvalWaiting,
       );
 
@@ -6531,27 +6669,49 @@ test("requested CI awaiting workflow approval is tagged CI APPROVAL WAITING unti
       updatedAt: expect.any(String),
       cancellable: false,
       kind: "REQUESTED_AWAITING_CI",
-      lane: "Queued",
+      lane: "Inactive",
       tag: "CI APPROVAL WAITING",
       copy: "Review requested · awaiting CI observation.",
       ciRunning: false,
       ciStatus: "PENDING",
+      ciEvaluatorVersion: 1,
+      rollupState: "PENDING",
+      ciPolicyResult: "SATISFIED",
+      ciActivity: "pending",
+      ciObservation: {
+        status: "PENDING",
+        running: false,
+        requirePassedCi: true,
+        policyCurrent: true,
+        ciApprovalWaiting: true,
+        ciEvaluatorVersion: 1,
+        rollupState: "PENDING",
+        ciPolicyResult: "SATISFIED",
+        ciActivity: "pending",
+      },
     });
     expect(repositories.claimNextReviewJob()).toBeNull();
 
-    // A pending check beside the held workflows keeps the card and its gate; only the
-    // approval flag is projected so the dashboard can show the tag instead of CI in progress.
+    // A pending check beside the held workflows keeps the approval tag even while checks run.
     record("PENDING", true, true);
     expect(card()).toMatchObject({
-      kind: "QUEUED",
-      lane: "Queued",
-      gate: { kind: "CI_RUNNING" },
+      kind: "REQUESTED_AWAITING_CI",
+      lane: "Inactive",
+      tag: "CI APPROVAL WAITING",
+      ciRunning: true,
+      ciStatus: "PENDING",
       ciObservation: { status: "PENDING", running: true, policyCurrent: true, ciApprovalWaiting: true },
     });
     expect(repositories.claimNextReviewJob()).toBeNull();
-    // Once checks run or finish without held workflows, the card follows the existing CI states.
+    // Once checks run without held workflows, the card follows the existing CI states.
     record("PENDING", false, true);
-    expect(card()).toMatchObject({ kind: "QUEUED", gate: { kind: "CI_RUNNING" } });
+    expect(card()).toMatchObject({
+      kind: "REQUESTED_AWAITING_CI",
+      lane: "Queued",
+      tag: "REVIEW REQUESTED",
+      ciRunning: true,
+      ciStatus: "PENDING",
+    });
     expect((card() as { ciObservation?: object }).ciObservation).not.toHaveProperty("ciApprovalWaiting");
     record("PENDING");
     expect(card()).toMatchObject({ kind: "REQUESTED_AWAITING_CI", tag: "REVIEW REQUESTED" });
@@ -6585,9 +6745,18 @@ test("an admitted job's CI observation carries the approval flag without changin
         undefined,
         true,
         undefined,
-        { reviewConfigId, policyDigest: gjcReviewPolicyDigest() },
+        {
+          reviewConfigId,
+          policyDigest: gjcReviewPolicyDigest(),
+          displayCiObservedAt: new Date().toISOString(),
+          ciEvaluatorVersion: 1,
+          rollupState: "PENDING",
+          ciPolicyResult: "SATISFIED",
+          ciActivity: "in_progress",
+        },
         approvalWaiting,
       );
+    confirmDashboardHead(repositories, 627, sha);
     record(true);
     expect(cards(repositories).find((card) => card.pullRequestNumber === 627)).toMatchObject({
       kind: "QUEUED",
@@ -6619,6 +6788,7 @@ test("the CI APPROVAL WAITING tag flip moves the card's updated time, repeats ke
       .query("UPDATE review_requests SET observed_at = ? WHERE pull_request_number = 626")
       .run("2026-08-22T00:00:00.000Z");
     const card = () => cards(repositories).find((candidate) => candidate.pullRequestNumber === 626);
+    confirmDashboardHead(repositories, 626, sha);
     const record = (approvalWaiting: boolean, observedAt: string) => {
       const id = repositories.recordCiSnapshot(
         repository.id,
@@ -6628,7 +6798,13 @@ test("the CI APPROVAL WAITING tag flip moves the card's updated time, repeats ke
         undefined,
         false,
         undefined,
-        identity,
+        {
+          ...identity,
+          displayCiObservedAt: new Date().toISOString(),
+          ciEvaluatorVersion: 1,
+          rollupState: "PENDING",
+          ciPolicyResult: "SATISFIED",
+        },
         approvalWaiting,
       );
       database.sqlite.query("UPDATE ci_snapshots SET observed_at = ? WHERE id = ?").run(observedAt, id);
@@ -6646,7 +6822,7 @@ test("the CI APPROVAL WAITING tag flip moves the card's updated time, repeats ke
   }
 });
 
-test("same-head failed CI that is still running keeps the CI-running gate when CI is optional", () => {
+test("optional CI does not project a CI-running gate from legacy failed running checks", () => {
   const { database, repositories } = fixture(false);
   try {
     const sha = head("b");
@@ -6658,13 +6834,45 @@ test("same-head failed CI that is still running keeps the CI-running gate when C
       source: "poll",
     });
     recordCurrentCiSnapshot(repositories, repository.id, 413, sha, "FAILED", undefined, true);
+    confirmDashboardHead(repositories, 413, sha);
 
-    expect(cards(repositories)).toMatchObject([
-      {
-        kind: "QUEUED",
-        gate: { kind: "CI_RUNNING" },
+    const card = cards(repositories).find((candidate) => candidate.pullRequestNumber === 413);
+    expect(card).toMatchObject({ kind: "REQUESTED_AWAITING_CI", lane: "Queued" });
+    expect(card).not.toHaveProperty("gate");
+  } finally {
+    database.close();
+  }
+});
+
+test("required CI running keeps the CI-running gate with confirmed current v1 activity proof", () => {
+  const { database, repositories } = fixture();
+  try {
+    const sha = head("b");
+    const queued = queueAutomaticJob(database, repositories, 417, sha);
+    repositories.recordCiSnapshot(repository.id, 417, sha, "PENDING", undefined, true, undefined, {
+      ...identity,
+      displayCiObservedAt: new Date().toISOString(),
+      ciEvaluatorVersion: 1,
+      rollupState: "PENDING",
+      ciPolicyResult: "SATISFIED",
+      ciActivity: "in_progress",
+    });
+    confirmDashboardHead(repositories, 417, sha);
+    expect(cards(repositories).find((candidate) => candidate.pullRequestNumber === 417)).toMatchObject({
+      kind: "QUEUED",
+      jobId: queued.id,
+      gate: { kind: "CI_RUNNING" },
+      ciObservation: {
+        status: "PENDING",
+        running: true,
+        requirePassedCi: true,
+        policyCurrent: true,
+        ciEvaluatorVersion: 1,
+        rollupState: "PENDING",
+        ciPolicyResult: "SATISFIED",
+        ciActivity: "in_progress",
       },
-    ]);
+    });
   } finally {
     database.close();
   }
@@ -6762,12 +6970,33 @@ test("request and displayed CI changes have stable first-observed times across u
     const observations = [
       { status: "PENDING", running: false, kind: "REQUESTED_AWAITING_CI" },
       { status: "FAILED", running: false, kind: "CI_BLOCKED" },
-      { status: "FAILED", running: true, kind: "QUEUED" },
+      { status: "FAILED", running: true, kind: "REQUESTED_AWAITING_ADMISSION" },
       { status: "PASSED", running: false, kind: "REQUESTED_AWAITING_ADMISSION" },
       { status: "FAILED", running: false, kind: "CI_BLOCKED" },
     ] as const;
     for (const [index, observation] of observations.entries()) {
       const changedAt = new Date(start + (index + 1) * 10_000).toISOString();
+      const proof =
+        observation.status === "PASSED"
+          ? passingCiProof
+          : observation.status === "FAILED"
+            ? observation.running
+              ? {
+                  ciEvaluatorVersion: 1 as const,
+                  rollupState: "PENDING" as const,
+                  ciPolicyResult: "SATISFIED" as const,
+                  ciActivity: "in_progress" as const,
+                }
+              : {
+                  ciEvaluatorVersion: 1 as const,
+                  rollupState: "FAILURE" as const,
+                  ciPolicyResult: "SATISFIED" as const,
+                }
+            : {
+                ciEvaluatorVersion: 1 as const,
+                rollupState: "PENDING" as const,
+                ciPolicyResult: "SATISFIED" as const,
+              };
       const snapshot = recordCurrentCiSnapshot(
         repositories,
         repository.id,
@@ -6777,7 +7006,12 @@ test("request and displayed CI changes have stable first-observed times across u
         undefined,
         observation.running,
         undefined,
-        { reviewConfigId, policyDigest: repository.policyDigest, displayCiObservedAt: new Date().toISOString() },
+        {
+          reviewConfigId,
+          policyDigest: repository.policyDigest,
+          displayCiObservedAt: new Date().toISOString(),
+          ...proof,
+        },
       );
       database.sqlite.query("UPDATE ci_snapshots SET observed_at = ? WHERE id = ?").run(changedAt, snapshot);
       expect(cards(repositories)).toMatchObject([{ kind: observation.kind, updatedAt: changedAt }]);
@@ -6790,7 +7024,12 @@ test("request and displayed CI changes have stable first-observed times across u
         "https://example.com/check",
         observation.running,
         "f".repeat(64),
-        { reviewConfigId, policyDigest: repository.policyDigest, displayCiObservedAt: new Date().toISOString() },
+        {
+          reviewConfigId,
+          policyDigest: repository.policyDigest,
+          displayCiObservedAt: new Date().toISOString(),
+          ...proof,
+        },
       );
       repositories.upsertReviewRequest(request);
       expect(cards(repositories)).toMatchObject([{ kind: observation.kind, updatedAt: changedAt }]);
@@ -7106,6 +7345,10 @@ test("#370 a queued job held by settled failed required CI shows the CI FAILED g
         ...identity,
         ...(current ? {} : { reviewConfigId: "1".repeat(64) }),
         displayCiObservedAt: new Date().toISOString(),
+        ciEvaluatorVersion: 1 as const,
+        rollupState: status === "PASSED" ? ("SUCCESS" as const) : running ? ("PENDING" as const) : ("FAILURE" as const),
+        ciPolicyResult: "SATISFIED" as const,
+        ...(status === "FAILED" && running ? { ciActivity: "in_progress" as const } : {}),
       });
     const expectCiFailed = () => {
       const view = drawOnly(app, repositories, number);
@@ -7229,6 +7472,15 @@ test.each([
           ...identity,
           ...(current ? {} : { reviewConfigId: "1".repeat(64) }),
           displayCiObservedAt: new Date().toISOString(),
+          ciEvaluatorVersion: 1 as const,
+          rollupState:
+            status === "PASSED"
+              ? ("SUCCESS" as const)
+              : status === "FAILED"
+                ? ("FAILURE" as const)
+                : ("PENDING" as const),
+          ciPolicyResult: "SATISFIED" as const,
+          ...(status === "PENDING" && checksRunning ? { ciActivity: "in_progress" as const } : {}),
         },
         approvalWaiting,
       );
@@ -7328,7 +7580,14 @@ test("#324 a requested review held for CI approval moves to Inactive and back as
         undefined,
         running,
         undefined,
-        { ...identity, displayCiObservedAt: new Date().toISOString() },
+        {
+          ...identity,
+          displayCiObservedAt: new Date().toISOString(),
+          ciEvaluatorVersion: 1 as const,
+          rollupState: "PENDING" as const,
+          ciPolicyResult: "SATISFIED" as const,
+          ...(running ? { ciActivity: "in_progress" as const } : {}),
+        },
         approvalWaiting,
       );
     const expectHeld = () => {
@@ -7347,12 +7606,13 @@ test("#324 a requested review held for CI approval moves to Inactive and back as
     };
 
     record(a, false, true);
-    // Unconfirmed head evidence keeps the tag but cannot manufacture the Inactive hold.
+    // Unconfirmed head evidence cannot manufacture an approval hold or its tag.
     expect(drawOnly(app, repositories, number).card).toMatchObject({
       kind: "REQUESTED_AWAITING_CI",
       lane: "Queued",
-      tag: "CI APPROVAL WAITING",
+      tag: "REVIEW REQUESTED",
     });
+    expect(drawOnly(app, repositories, number).card).not.toHaveProperty("ciObservation");
     confirmDashboardHead(repositories, number, a);
     expect(expectHeld()).toMatchObject({
       kind: "REQUESTED_AWAITING_CI",
@@ -7362,13 +7622,21 @@ test("#324 a requested review held for CI approval moves to Inactive and back as
     // Approval beats ordinary running checks.
     record(a, true, true);
     expect(expectHeld()).toMatchObject({
-      kind: "QUEUED",
-      gate: { kind: "CI_RUNNING" },
+      kind: "REQUESTED_AWAITING_CI",
+      tag: "CI APPROVAL WAITING",
+      ciRunning: true,
+      ciStatus: "PENDING",
       ciObservation: { status: "PENDING", running: true, policyCurrent: true, ciApprovalWaiting: true },
     });
     record(a, true, false);
     const running = drawOnly(app, repositories, number);
-    expect(running.card).toMatchObject({ kind: "QUEUED", lane: "Queued", gate: { kind: "CI_RUNNING" } });
+    expect(running.card).toMatchObject({
+      kind: "REQUESTED_AWAITING_CI",
+      lane: "Queued",
+      tag: "REVIEW REQUESTED",
+      ciRunning: true,
+      ciStatus: "PENDING",
+    });
     expect(running.badge?.textContent).toBe("CI in progress");
     record(a, false, false);
     expect(drawOnly(app, repositories, number).card).toMatchObject({
@@ -7721,6 +7989,261 @@ test.each([
   }
 });
 
+type NonAuthoritativeCiScenario = {
+  readonly label: string;
+  readonly status: "PENDING" | "PASSED";
+  readonly running: boolean;
+  readonly versioned: boolean;
+  readonly fresh: boolean;
+  readonly policyCurrent: boolean;
+};
+const nonAuthoritativeCiScenarios: readonly NonAuthoritativeCiScenario[] = [
+  { label: "legacy running", status: "PENDING", running: true, versioned: false, fresh: true, policyCurrent: true },
+  { label: "legacy PASSED", status: "PASSED", running: false, versioned: false, fresh: true, policyCurrent: true },
+  {
+    label: "stale legacy running",
+    status: "PENDING",
+    running: true,
+    versioned: false,
+    fresh: false,
+    policyCurrent: true,
+  },
+  {
+    label: "stale legacy PASSED",
+    status: "PASSED",
+    running: false,
+    versioned: false,
+    fresh: false,
+    policyCurrent: true,
+  },
+  {
+    label: "stale versioned running",
+    status: "PENDING",
+    running: true,
+    versioned: true,
+    fresh: false,
+    policyCurrent: true,
+  },
+  {
+    label: "stale versioned PASSED",
+    status: "PASSED",
+    running: false,
+    versioned: true,
+    fresh: false,
+    policyCurrent: true,
+  },
+  {
+    label: "mismatched legacy running",
+    status: "PENDING",
+    running: true,
+    versioned: false,
+    fresh: true,
+    policyCurrent: false,
+  },
+  {
+    label: "mismatched legacy PASSED",
+    status: "PASSED",
+    running: false,
+    versioned: false,
+    fresh: true,
+    policyCurrent: false,
+  },
+  {
+    label: "mismatched versioned running",
+    status: "PENDING",
+    running: true,
+    versioned: true,
+    fresh: true,
+    policyCurrent: false,
+  },
+  {
+    label: "mismatched versioned PASSED",
+    status: "PASSED",
+    running: false,
+    versioned: true,
+    fresh: true,
+    policyCurrent: false,
+  },
+];
+function recordNonAuthoritativeCi(
+  repositories: Repositories,
+  number: number,
+  sha: string,
+  scenario: NonAuthoritativeCiScenario,
+): void {
+  const observedAt = scenario.fresh
+    ? new Date().toISOString()
+    : new Date(Date.now() - WAITING_MERGEABILITY_MAX_AGE_MS - 1000).toISOString();
+  repositories.recordCiSnapshot(repository.id, number, sha, scenario.status, undefined, scenario.running, undefined, {
+    ...identity,
+    ...(scenario.policyCurrent ? {} : { reviewConfigId: "1".repeat(64), policyDigest: "2".repeat(64) }),
+    displayCiObservedAt: observedAt,
+    ...(scenario.versioned
+      ? {
+          ciEvaluatorVersion: 1 as const,
+          rollupState: scenario.status === "PASSED" ? ("SUCCESS" as const) : ("PENDING" as const),
+          ciPolicyResult: "SATISFIED" as const,
+          ...(scenario.running ? { ciActivity: "in_progress" as const } : {}),
+        }
+      : {}),
+  });
+}
+
+// #403/#523: only current versioned rollup evidence may imply progress or readiness.
+test.each(
+  nonAuthoritativeCiScenarios.map((scenario) => [scenario.label, scenario] as const),
+)("exact regression: strict waiting and queued cards never infer progress or readiness from %s CI", async (_label, scenario) => {
+  const app = await createDashboardApp();
+  const { database, repositories } = fixture();
+  try {
+    const sha = head("b");
+    const requestNumber = 730;
+    const queuedNumber = 731;
+    repositories.upsertReviewRequest({
+      requestAuthority: "assignment",
+      repositoryId: repository.id,
+      pullRequestNumber: requestNumber,
+      headSha: sha,
+      source: "poll",
+    });
+    recordNonAuthoritativeCi(repositories, requestNumber, sha, scenario);
+    confirmDashboardHead(repositories, requestNumber, sha);
+    const requestedView = drawOnly(app, repositories, requestNumber);
+    expect(requestedView.card).toMatchObject({
+      kind: "REQUESTED_AWAITING_CI",
+      lane: "Queued",
+      tag: "REVIEW REQUESTED",
+      ciRunning: false,
+    });
+    expect(requestedView.card).not.toHaveProperty("ciObservation");
+    expect(requestedView.card).not.toHaveProperty("ciStatus");
+    expect(requestedView.card).not.toHaveProperty("ciActivity");
+    expect(requestedView.lane).toBe("Queued");
+    expect(requestedView.badge?.textContent).toBe("Review requested");
+    expect(requestedView.badge?.classList.contains("tone-neutral")).toBeTrue();
+    expect(requestedView.reasons).toEqual([]);
+
+    const queued = queueAutomaticJob(database, repositories, queuedNumber, sha);
+    recordNonAuthoritativeCi(repositories, queuedNumber, sha, scenario);
+    confirmDashboardHead(repositories, queuedNumber, sha);
+    const queuedView = drawOnly(app, repositories, queuedNumber);
+    expect(queuedView.card).toMatchObject({
+      kind: "QUEUED",
+      lane: "Queued",
+      jobId: queued.id,
+      gate: { kind: "NONE" },
+    });
+    expect(queuedView.card).not.toHaveProperty("ciBypass");
+    expect((queuedView.card as { ciRunning?: boolean }).ciRunning).not.toBe(true);
+    expect((queuedView.card as { ciActivity?: unknown }).ciActivity).toBeUndefined();
+    expect(
+      (queuedView.card as { ciObservation?: { ciActivity?: unknown; running?: boolean } }).ciObservation?.ciActivity,
+    ).toBeUndefined();
+    expect(queuedView.lane).toBe("Queued");
+    expect(queuedView.badge?.textContent).toBe("Review requested");
+    expect(queuedView.badge?.classList.contains("tone-neutral")).toBeTrue();
+    expect(queuedView.reasons).toEqual([]);
+  } finally {
+    database.close();
+  }
+});
+
+function queueManualJob(repositories: Repositories, number: number, sha: string) {
+  const snapshotId = recordCurrentCiSnapshot(
+    repositories,
+    repository.id,
+    number,
+    sha,
+    "PASSED",
+    undefined,
+    false,
+    undefined,
+    { ...identity, displayCiObservedAt: new Date().toISOString(), ...passingCiProof },
+  );
+  const queued = repositories.enqueueReviewForPassedHead(
+    repository.id,
+    number,
+    sha,
+    identity,
+    snapshotId,
+    true,
+    0,
+    "manual",
+  );
+  if (!queued) throw new Error("expected a manual queued review");
+  return queued;
+}
+
+test("exact regression: current manual bypass keeps readiness independent of legacy running and PASSED CI", async () => {
+  const app = await createDashboardApp();
+  const { database, repositories } = fixture();
+  try {
+    const sha = head("c");
+    const number = 732;
+    const queued = queueManualJob(repositories, number, sha);
+    for (const scenario of nonAuthoritativeCiScenarios.filter(
+      (candidate) => candidate.label === "legacy running" || candidate.label === "legacy PASSED",
+    )) {
+      recordNonAuthoritativeCi(repositories, number, sha, scenario);
+      confirmDashboardHead(repositories, number, sha);
+      const view = drawOnly(app, repositories, number);
+      expect(view.card).toMatchObject({
+        kind: "QUEUED",
+        lane: "Queued",
+        jobId: queued.id,
+        gate: { kind: "NONE" },
+        ciBypass: true,
+      });
+      expect(view.card).not.toHaveProperty("ciObservation");
+      expect(view.card).not.toHaveProperty("ciRunning");
+      expect(view.card).not.toHaveProperty("ciActivity");
+      expect(view.lane).toBe("Queued");
+      expect(view.badge?.textContent).toBe("Ready");
+      expect(view.badge?.classList.contains("tone-ok")).toBeTrue();
+      expect(view.reasons).toEqual([]);
+    }
+  } finally {
+    database.close();
+  }
+});
+
+test.each([
+  ["running", "PENDING", true],
+  ["PASSED", "PASSED", false],
+] as const)("exact regression: stale manual bypass never infers progress or readiness from legacy %s CI", async (_label, status, running) => {
+  const app = await createDashboardApp();
+  const { database, repositories } = fixture();
+  try {
+    const sha = head("d");
+    const number = 733;
+    const queued = queueManualJob(repositories, number, sha);
+    const updatedDigest = "3".repeat(64);
+    repositories.upsertRepository({ ...repository, policyDigest: updatedDigest });
+    repositories.recordCiSnapshot(repository.id, number, sha, status, undefined, running, undefined, {
+      ...identity,
+      policyDigest: updatedDigest,
+      displayCiObservedAt: new Date().toISOString(),
+    });
+    confirmDashboardHead(repositories, number, sha);
+    const view = drawOnly(app, repositories, number);
+    expect(view.card).toMatchObject({
+      kind: "QUEUED",
+      lane: "Queued",
+      jobId: queued.id,
+      gate: { kind: "NONE" },
+    });
+    expect(view.card).not.toHaveProperty("ciBypass");
+    expect(view.card).not.toHaveProperty("ciObservation");
+    expect(view.card).not.toHaveProperty("ciActivity");
+    expect(view.lane).toBe("Queued");
+    expect(view.badge?.textContent).toBe("Review requested");
+    expect(view.badge?.classList.contains("tone-neutral")).toBeTrue();
+    expect(view.reasons).toEqual([]);
+  } finally {
+    database.close();
+  }
+});
+
 // #377: status badges read in sentence case at the display boundary; CI/SSH stay acronyms and
 // the canonical uppercase tags stay on the wire.
 function sentenceCaseCard(number: number, fields: Record<string, unknown>): DashboardCard {
@@ -7758,6 +8281,10 @@ const sentenceCaseBadges: ReadonlyArray<readonly [string, DashboardCard, string,
       lane: "Inactive",
       tag: "CI APPROVAL WAITING",
       copy: approvalCopy,
+      ciEvaluatorVersion: 1,
+      rollupState: "PENDING",
+      ciPolicyResult: "SATISFIED",
+      ciActivity: "pending",
       ciRunning: false,
       ciStatus: "PENDING",
     }),
@@ -7777,6 +8304,10 @@ const sentenceCaseBadges: ReadonlyArray<readonly [string, DashboardCard, string,
         requirePassedCi: true,
         policyCurrent: true,
         ciApprovalWaiting: true,
+        ciEvaluatorVersion: 1,
+        rollupState: "PENDING",
+        ciPolicyResult: "SATISFIED",
+        ciActivity: "pending",
       },
       tag: "QUEUED",
       copy: "Queued for review.",
@@ -7878,6 +8409,9 @@ const sentenceCaseBadges: ReadonlyArray<readonly [string, DashboardCard, string,
       lane: "Queued",
       tag: "REVIEW REQUESTED",
       copy: approvalCopy,
+      ciEvaluatorVersion: 1,
+      rollupState: "PENDING",
+      ciPolicyResult: "SATISFIED",
       ciRunning: true,
       ciStatus: "PENDING",
       ciActivity: "in_progress",
@@ -7904,6 +8438,9 @@ const sentenceCaseBadges: ReadonlyArray<readonly [string, DashboardCard, string,
       lane: "Queued",
       tag: "CI OBSERVED",
       copy: "CI observed · awaiting admission.",
+      ciEvaluatorVersion: 1,
+      rollupState: "SUCCESS",
+      ciPolicyResult: "SATISFIED",
       ciRunning: false,
       ciStatus: "PASSED",
     }),
@@ -7952,6 +8489,32 @@ const sentenceCaseBadges: ReadonlyArray<readonly [string, DashboardCard, string,
         tone,
       ] as const,
   ),
+  [
+    "unversioned queued running",
+    sentenceCaseCard(3795, {
+      kind: "QUEUED",
+      lane: "Queued",
+      gate: { kind: "CI_RUNNING", tag: "CI RUNNING", copy: "Waiting for CI checks to finish." },
+      tag: "CI RUNNING",
+      copy: "Waiting for CI checks to finish.",
+      ciObservation: { status: "PENDING", running: true, requirePassedCi: true, policyCurrent: true },
+    }),
+    "Review requested",
+    "neutral",
+  ],
+  [
+    "unversioned requested admission",
+    sentenceCaseCard(3796, {
+      kind: "REQUESTED_AWAITING_ADMISSION",
+      lane: "Queued",
+      tag: "CI OBSERVED",
+      copy: "CI observed · awaiting admission.",
+      ciRunning: false,
+      ciStatus: "PASSED",
+    }),
+    "Review requested",
+    "neutral",
+  ],
 ];
 
 test.each([

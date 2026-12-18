@@ -1,10 +1,12 @@
 import { Database } from "bun:sqlite";
 import { afterEach, expect, setSystemTime, spyOn, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { canonicalizeJson, sha256Hex } from "../src/contracts/canonical.js";
+import type { GhGateway } from "../src/github-user/gh-gateway.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import {
   nativeAnalysisDigest,
@@ -26,6 +28,8 @@ import {
   discoverComputeSshEntrypoint,
 } from "../src/runtime/compute-ssh.js";
 import type { ComputeLanding } from "../src/runtime/compute-wsl.js";
+import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
+import { createProductionReviewWorkerRuntime } from "../src/runtime/production.js";
 import {
   type RemoteReviewComputeInput,
   type RemoteReviewDelivery,
@@ -62,9 +66,10 @@ import {
   publicationBodyDigestV2,
   publicationMarkerV2,
 } from "../src/storage/repository-types.js";
-import { ciProof } from "./fixtures/ci-rollup.js";
+import { ciProof, ciRollupChecks } from "./fixtures/ci-rollup.js";
 import { setLocalLaneLimit } from "./fixtures/compute-environment.js";
 import { startPreparedAttempt } from "./fixtures/review-agent-attempt.js";
+import { isPullRequestSourceRead, pullRequestSourceResponse } from "./fixtures/review-source.js";
 
 const policyDigest = "a".repeat(64);
 const descriptorDigest = "b".repeat(64);
@@ -482,6 +487,7 @@ function controllerCallbacks(repositories: Repositories): Partial<ComputeSession
     startExecutionClock: (input) => repositories.startReviewExecutionClock(input),
     recordExecutionExtension: (input) => repositories.recordReviewExtensionGrant(input),
     readExecutionExtension: (jobId, claimToken) => repositories.getReviewExtensionGrant(jobId, claimToken),
+    readExecutionDecision: (jobId, claimToken) => repositories.getReviewExtensionDecision(jobId, claimToken),
     recordExecutionExtensionRejection: (input) => repositories.recordReviewExtensionRejection(input),
   };
 }
@@ -10201,6 +10207,344 @@ test("#268 a terminal SSH result during the soft-deadline decision completes nor
     await run.dispose();
   }
 });
+
+test("#268 exact regression: SSH extension rejects upstream head drift with unchanged storage and no rerun", async () => {
+  const database = new ParangDatabase(":memory:");
+  let manager: ComputeSessionManager | undefined;
+  let runtime: Awaited<ReturnType<typeof createProductionReviewWorkerRuntime>> | undefined;
+  let pending: Promise<unknown> | undefined;
+  let claimToken: string | undefined;
+  try {
+    const repositories = new Repositories(database);
+    const source = await evidence();
+    const sourceHead = source.graph.headSha;
+    const sourceBase = source.graph.baseSha;
+    const workspaceRoot = await mkdtemp(join(tmpdir(), "parang-ssh-extension-regression-"));
+    roots.push(workspaceRoot);
+    const description = createDescriptionObservationV1({ title: "Review fixture", body: "Review body" });
+    const pullRequest = {
+      number: 1,
+      headRefOid: sourceHead,
+      baseRefOid: sourceBase,
+      baseRefName: "main",
+      title: "Review fixture",
+      body: "Review body",
+      authorLogin: "contributor",
+      requestedReviewers: ["reviewer"],
+      state: "OPEN" as const,
+      isDraft: false,
+      mergeable: "MERGEABLE" as const,
+    };
+    const configured = {
+      id: "repo-exact",
+      provider: "github" as const,
+      externalId: "owner/repo",
+      owner: "owner",
+      name: "repo",
+      defaultBranch: "main",
+      githubHost: "github.com",
+      enabled: true,
+      reviewConfigId: "c".repeat(64),
+      policyDigest: gjcReviewPolicyDigest(),
+      requirePassedCi: false,
+    };
+    repositories.upsertRepository(configured);
+    setLocalLaneLimit(repositories, 0);
+    let environment = repositories.computeEnvironments.add({
+      label: "Exact remote",
+      laneLimit: 1,
+      connection: { host: "worker.example", entrypoint: "/opt/parang/bin/parang" },
+    });
+    const encoded = Buffer.concat([
+      Buffer.from([0, 0, 0, 11]),
+      Buffer.from("ssh-ed25519"),
+      Buffer.from([0, 0, 0, 32]),
+      Buffer.alloc(32, 7),
+    ]);
+    const key = {
+      publicKey: `ssh-ed25519 ${encoded.toString("base64")}`,
+      fingerprint: `SHA256:${createHash("sha256").update(encoded).digest("base64").replace(/=+$/, "")}`,
+    };
+    expect(
+      repositories.computeEnvironments.recordHostKeyCandidate(environment.id, environment.revision, key),
+    ).toBeTrue();
+    environment = repositories.computeEnvironments.approveHostKey(
+      environment.id,
+      environment.revision,
+      key.fingerprint,
+    );
+    expect(
+      repositories.computeEnvironments.recordObservation(environment.id, {
+        configurationRevision: environment.revision,
+        agentIncarnation: "incarnation",
+        status: "ready",
+        ready: true,
+        compatible: true,
+        reconciled: true,
+        heartbeatAt: new Date().toISOString(),
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      }),
+    ).toBeTrue();
+    repositories.insertOrGetReviewDescriptionSnapshot({
+      repositoryId: configured.id,
+      pullRequestNumber: 1,
+      headSha: sourceHead,
+      baseSha: sourceBase,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+      projection: description.projection,
+    });
+    repositories.recordCiSnapshot(configured.id, 1, sourceHead, "PASSED");
+    const requestEpoch = new Date().toISOString();
+    const identity = {
+      id: "job-exact",
+      repositoryId: configured.id,
+      pullRequestNumber: 1,
+      headSha: sourceHead,
+      baseSha: sourceBase,
+      reviewConfigId: configured.reviewConfigId,
+      state: "RUNNING" as const,
+      priority: 0,
+      requestedAt: "2026-09-03T00:00:00.000Z",
+      evidenceEpoch: "e".repeat(64),
+      requestEpoch,
+      policyDigest: configured.policyDigest,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+      requestAuthority: "manual" as const,
+      claimToken: "claim-exact",
+    };
+    const queued = repositories.enqueueReviewForPassedHead(
+      configured.id,
+      1,
+      sourceHead,
+      identity,
+      undefined,
+      true,
+      0,
+      "manual",
+    );
+    if (queued === null) throw new Error("Expected the remote regression job to be admitted");
+    const job = repositories.claimNextReviewJob();
+    if (
+      job === null ||
+      job.claimToken === undefined ||
+      job.environmentId !== environment.id ||
+      job.environmentIncarnation !== "incarnation" ||
+      job.policyDigest === undefined
+    )
+      throw new Error("Expected a claimed remote regression job");
+    claimToken = job.claimToken;
+    const transports: TransportFixture[] = [];
+    const statusRequests: Extract<ReviewAgentMessage, { type: "status_request" }>[] = [];
+    const extensionGrants: Extract<ReviewAgentMessage, { type: "extension_grant" }>[] = [];
+    let directStarts = 0;
+    const helloForJob = {
+      ...hello,
+      environmentId: environment.id,
+      agentIncarnation: job.environmentIncarnation,
+      policyDigest: job.policyDigest,
+    };
+    const sessionManager = new ComputeSessionManager({
+      ...controllerCallbacks(repositories),
+      store: repositories.computeEnvironments,
+      policyDigest: job.policyDigest,
+      runtimeVersion: "test-runtime",
+      readPreset: async () => "review-luna",
+      hasLiveClaim: (jobId, token) => repositories.hasLiveReviewClaim(jobId, token),
+      hasCurrentClaim: (jobId, token) => repositories.hasCurrentReviewClaim(jobId, token),
+      heartbeat: (jobId, token, evidence) => repositories.heartbeatRemoteReviewJob(jobId, token, evidence),
+      readAcceptedResult: (token) => repositories.readAcceptedComputeResult(token),
+      readNegativeResult: (token) => repositories.readNegativeComputeResult(token),
+      recordNegativeResult: (receipt) => repositories.recordNegativeComputeResult(receipt),
+      cancelUnrestoredAttempt: (jobId, token) => repositories.cancelUnrestoredComputeAttempt(jobId, token),
+      convergeRemoteReviewDrain: (proof, phase) => repositories.convergeRemoteReviewDrain(proof, phase),
+      readOrphanResult: (token) => repositories.readOrphanComputeResult(token),
+      recordOrphanResult: (receipt) => repositories.recordOrphanComputeResult(receipt),
+      custody: new RemoteWorktreeCustody(database),
+      monotonicNow: () => Date.now(),
+      resolveEndpoint: async (endpoint) => endpoint,
+      probeLanding: async () => ({ landing: native, unavailableDistributions: [] }),
+      connect: async () => {
+        const transport = new TransportFixture((message, transport) => {
+          if (message.type === "reconcile")
+            transport.emit({
+              version: 1,
+              type: "reconcile_ack",
+              attempts: message.attempts.map((attempt) => ({
+                ...attempt,
+                state: "preparing" as const,
+                resultDigest: null,
+              })),
+            });
+          if (message.type === "direct_prepare")
+            transport.emit({
+              version: 1,
+              type: "direct_ready",
+              attemptId: message.descriptor.attemptId,
+              descriptorDigest: message.descriptorDigest,
+            });
+          if (message.type === "direct_start") {
+            directStarts += 1;
+            const durationMs = message.descriptor.limits.timeoutMs;
+            const startedAtMs = Date.now();
+            transport.emit({
+              version: 1,
+              type: "start_ack",
+              attemptId: message.descriptor.attemptId,
+              descriptorDigest: message.descriptorDigest,
+              state: "running",
+              executionClock: { startedAtMs, durationMs, deadlineMs: startedAtMs + durationMs },
+            });
+          }
+          if (message.type === "status_request") statusRequests.push(message);
+          if (message.type === "extension_grant") {
+            extensionGrants.push(message);
+            transport.emit({
+              version: 1,
+              type: "extension_ack",
+              attemptId: message.attemptId,
+              descriptorDigest: message.descriptorDigest,
+              agentIncarnation: message.agentIncarnation,
+              nonce: message.nonce,
+              producerSeq: message.producerSeq,
+              milestoneSeq: message.milestoneSeq,
+              grantId: message.grantId,
+              extensionMs: message.extensionMs,
+            });
+          }
+        });
+        transports.push(transport);
+        queueMicrotask(() => transport.emit({ clockSampleMs: Date.now(), ...helloForJob }));
+        return transport;
+      },
+      responseTimeoutMs: 500,
+      livenessTimeoutMs: 5_000,
+      reconnectBaseMs: 1,
+      reconnectMaxMs: 2,
+      random: () => 0.5,
+    });
+    manager = sessionManager;
+    await sessionManager.poll();
+    expect(
+      await softDeadlineWait(() => {
+        const sessions = (sessionManager as unknown as { sessions: Map<string, { ready: boolean }> }).sessions;
+        return [...sessions.values()].some((session) => session.ready);
+      }, 5_000),
+    ).toBeTrue();
+    let upstreamHead = sourceHead;
+    let upstreamReads = 0;
+    let posts = 0;
+    const gateway = {
+      verifyUser: async () => {
+        upstreamReads += 1;
+        return { login: "reviewer", id: "101" };
+      },
+      getPullRequest: async () => {
+        upstreamReads += 1;
+        return { ...pullRequest, headRefOid: upstreamHead };
+      },
+      getCoherentPullRequestObservation: async () => {
+        upstreamReads += 1;
+        return {
+          pullRequest: { ...pullRequest, headRefOid: upstreamHead },
+          checks: ciRollupChecks(null, []),
+          description,
+        };
+      },
+      getPullRequestReviews: async () => [],
+      run: async (args: readonly string[]) => {
+        if (isPullRequestSourceRead(args)) {
+          upstreamReads += 1;
+          return pullRequestSourceResponse(args, { headRefOid: upstreamHead, baseRefOid: sourceBase });
+        }
+        if (args.includes("POST")) posts += 1;
+        return { exitCode: 0, stdout: JSON.stringify({ submitted_at: new Date().toISOString() }), stderr: "" };
+      },
+    } as unknown as GhGateway;
+    const workerRuntime = await createProductionReviewWorkerRuntime({
+      config: { providers: { github: {} } },
+      repositories,
+      remoteReviewCompute: sessionManager,
+      runner: async () => {
+        throw new Error("remote regression must not run local commands");
+      },
+      environment: {
+        PARANG_GITHUB_USER_TOKEN: "token",
+        PARANG_WORKSPACE_ROOT: workspaceRoot,
+      },
+      seams: {
+        gateway,
+        prepareRemoteEvidence: async (input) => ({ ...source, attemptId: input.attemptId }),
+        createWorktree: async () => {
+          throw new Error("remote regression must not create a local checkout");
+        },
+        runReviewSession: async () => {
+          throw new Error("remote regression must not start local GJC");
+        },
+        reviewSessionTimeoutMs: 250,
+        remoteObservationIntervalMs: 60_000,
+      },
+    });
+    runtime = workerRuntime;
+    pending = workerRuntime.executeReview(job);
+    void pending.catch(() => {});
+    expect(await softDeadlineWait(() => statusRequests.length === 1, 5_000)).toBeTrue();
+    const request = statusRequests[0]!;
+    const snapshot = () => ({
+      request: database.sqlite
+        .query("SELECT * FROM review_requests WHERE repository_id=? AND pull_request_number=1")
+        .get(configured.id),
+      description: database.sqlite
+        .query(
+          "SELECT head_sha, base_sha, observed_description_digest FROM review_description_snapshots WHERE repository_id=? AND pull_request_number=1 ORDER BY observed_at DESC, rowid DESC LIMIT 1",
+        )
+        .get(configured.id),
+      job: database.sqlite.query("SELECT head_sha, base_sha, state FROM review_jobs WHERE id=?").get(job.id),
+    });
+    const before = snapshot();
+    upstreamHead = "d".repeat(40);
+    expect(snapshot()).toEqual(before);
+    const readsBefore = upstreamReads;
+    transports[0]!.emit({
+      version: 1,
+      type: "status_response",
+      attemptId: request.attemptId,
+      descriptorDigest: request.descriptorDigest,
+      agentIncarnation: request.agentIncarnation,
+      nonce: request.nonce,
+      verdict: "running",
+      producerSeq: 7,
+      milestoneSeq: 3,
+      milestoneAgeMs: 1_000,
+      reason: "qualifying_progress",
+      phase: "awaiting_children",
+    });
+    expect(
+      await softDeadlineWait(() => repositories.getReviewExtensionDecision(job.id, claimToken!) !== null, 3_000),
+    ).toBeTrue();
+    expect(repositories.getReviewExtensionDecision(job.id, claimToken!)).toEqual({
+      status: "rejected",
+      reason: "superseded",
+    });
+    expect(repositories.getReviewExtensionGrant(job.id, claimToken!)).toBeNull();
+    expect(extensionGrants).toHaveLength(0);
+    expect(transports[0]!.messages.some((message) => message.type === "extension_grant")).toBeFalse();
+    expect(upstreamReads).toBeGreaterThan(readsBefore);
+    expect(directStarts).toBe(1);
+    expect(snapshot()).toEqual(before);
+    expect(database.sqlite.query("SELECT count(*) AS count FROM review_jobs").get()).toEqual({ count: 1 });
+    expect(database.sqlite.query("SELECT count(*) AS count FROM review_runs").get()).toEqual({ count: 1 });
+    expect(repositories.claimNextReviewJob()).toBeNull();
+    expect(posts).toBe(0);
+  } finally {
+    if (claimToken !== undefined) runtime?.abortReviewJob?.(claimToken, "exact regression complete");
+    await manager?.stop().catch(() => {});
+    await runtime?.stopReviewRuntime?.().catch(() => {});
+    await pending?.catch(() => {});
+    database.close();
+  }
+}, 30_000);
 
 test("scheduling revision edits reuse the approved attachment and reconcile old attempts", async () => {
   const f = await runningAttempt();

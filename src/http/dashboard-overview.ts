@@ -270,27 +270,46 @@ function overviewCardBadge(item) {
       if (item.phase === 'Finalizing') return ['Finalizing', 'ok'];
       return [item.kind === 'PUBLICATION_RETRYING' ? 'Publication retry' : 'Publication reconciliation', 'neutral'];
     case 'REQUESTED_AWAITING_CI':
-      if (item.tag === 'CI APPROVAL WAITING') return ['CI approval waiting', 'neutral'];
-      return ciActivityBadge(item.ciActivity) ?? ['Review requested', 'neutral'];
+      if (item.tag === 'CI APPROVAL WAITING' && item.ciEvaluatorVersion === 1) return ['CI approval waiting', 'neutral'];
+      if (item.ciEvaluatorVersion === 1 && item.ciActivity) {
+        return ciActivityBadge(item.ciActivity) ?? ['Review requested', 'neutral'];
+      }
+      return ['Review requested', 'neutral'];
     case 'REQUESTED_AWAITING_ADMISSION':
-      if (item.ciActivity) return ciActivityBadge(item.ciActivity);
-      return item.ciRunning === false && item.ciStatus ? ['Ready', 'ok'] : ['Review requested', 'neutral'];
+      if (item.ciEvaluatorVersion === 1 && item.ciActivity) return ciActivityBadge(item.ciActivity);
+      return item.ciEvaluatorVersion === 1 &&
+        item.ciPolicyResult === 'SATISFIED' &&
+        item.ciRunning === false &&
+        item.ciStatus === 'PASSED'
+        ? ['Ready', 'ok']
+        : ['Review requested', 'neutral'];
     case 'QUEUED': {
       const ci = item.ciObservation;
       const optionalCi = ci?.requirePassedCi === false;
-      if (!optionalCi && ci?.ciApprovalWaiting === true && ci.policyCurrent === true && ci.status === 'PENDING') {
+      if (
+        !optionalCi &&
+        ci?.ciApprovalWaiting === true &&
+        ci.ciEvaluatorVersion === 1 &&
+        ci.policyCurrent === true &&
+        ci.status === 'PENDING'
+      ) {
         return ['CI approval waiting', 'neutral'];
       }
       if (optionalCi) return ['Ready', 'ok'];
       if (item.gate.kind === 'CI_FAILED') return ['CI failed', 'danger'];
-      if (ci?.policyCurrent === true && ci.status === 'PENDING' && ci.ciActivity) return ciActivityBadge(ci.ciActivity);
-      if (ci?.ciEvaluatorVersion === undefined && (item.gate.kind === 'CI_RUNNING' || (ci?.policyCurrent === true && ci.running))) return ['CI in progress', 'warn'];
+      if (ci?.ciEvaluatorVersion === 1 && ci.policyCurrent === true && ci.ciActivity) {
+        return ciActivityBadge(ci.ciActivity) ?? ['Review requested', 'neutral'];
+      }
       if (!ci) return item.ciBypass === true ? ['Ready', 'ok'] : ['Review requested', 'neutral'];
       if (ci.policyCurrent !== true) return ['Review requested', 'neutral'];
       if (ci.requirePassedCi && ci.status !== 'PASSED') {
         return ci.status === 'PENDING' ? ['Review requested', 'neutral'] : ['CI failed', 'danger'];
       }
-      return ['Ready', 'ok'];
+      return ci.ciEvaluatorVersion === 1 &&
+        ci.ciPolicyResult === 'SATISFIED' &&
+        ci.status === 'PASSED'
+        ? ['Ready', 'ok']
+        : ['Review requested', 'neutral'];
     }
     case 'COMPLETED':
       if (item.mergedWithoutFix || item.tag === 'MERGED WITHOUT FIX') return ['Merged without a fix', 'merged'];

@@ -1603,6 +1603,7 @@ test("a start projects current CI and repairs a missing digest without relabelin
         displayCiObservedAt: new Date().toISOString(),
         reviewConfigId: seeded.reviewConfigId,
         policyDigest: digest,
+        ...ciProof(status === "PASSED" ? "SUCCESS" : "FAILURE", "SATISFIED"),
       });
       expect(repositories.dashboardStatus().cards).toMatchObject([{ kind }]);
     }
@@ -1642,9 +1643,20 @@ test("a start projects current CI and repairs a missing digest without relabelin
     database.sqlite.query("UPDATE repositories SET policy_digest = ? WHERE id = ?").run(oldDigest, configured.id);
     reconcileRepositoryPolicies(config, repositories);
     expect(repositories.getEnabledRepository(configured.id)).toMatchObject({ policyDigest: digest });
+    repositories.insertOrGetReviewDescriptionSnapshot({
+      repositoryId: configured.id,
+      pullRequestNumber: 7,
+      headSha,
+      baseSha,
+      observedDescriptionDigest: description.observedDescriptionDigest,
+      projectionDigest: description.projection.projectionDigest,
+      projection: description.projection,
+    });
     repositories.recordCiSnapshot(configured.id, 7, headSha, "FAILED", undefined, true, undefined, {
       reviewConfigId: seeded.reviewConfigId,
       policyDigest: oldDigest,
+      displayCiObservedAt: new Date().toISOString(),
+      ...ciProof("FAILURE", "SATISFIED"),
     });
     expect(repositories.dashboardStatus().cards).toMatchObject([
       { kind: "QUEUED", ciObservation: { running: true, policyCurrent: false } },
