@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 
 import { dispatchDaemonWebhook } from "../src/cli/main.js";
 import { policyReviewConfigId } from "../src/cli/policy-identity.js";
+import { requiresPassedCi } from "../src/config/types.js";
 import { canonicalizeJson, sha256Hex } from "../src/contracts/canonical.js";
 import { createDescriptionObservationV1 } from "../src/github-user/pr-intent.js";
 import { renderFormalReview } from "../src/review/renderer.js";
@@ -10,6 +11,7 @@ import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
 import {
+  type CiProofFields,
   type FinalFindingV1,
   makeDescriptionSnapshotKey,
   publicationMarkerV2,
@@ -18,6 +20,7 @@ import {
 import type { CiObservation } from "../src/workers/ci-gate.js";
 import { persistCiObservationSnapshot, processCiObservation } from "../src/workers/ci-gate.js";
 import { runOneReview } from "../src/workers/scheduler.js";
+import { ciProof } from "./fixtures/ci-rollup.js";
 import { markLocalReady, setLocalLaneLimit } from "./fixtures/compute-environment.js";
 import { activeReviewJobs, seedRepositories } from "./fixtures/repositories.js";
 
@@ -167,6 +170,13 @@ function sealedDescriptionIdentity(
   };
 }
 
+function ciProofFor(status: CiObservation["status"]): Partial<CiProofFields> {
+  if (status === "PASSED") return ciProof("SUCCESS", "SATISFIED");
+  if (status === "FAILED") return ciProof("FAILURE", "NO_EVIDENCE");
+  if (status === "PENDING") return ciProof("PENDING", "NO_EVIDENCE");
+  return {};
+}
+
 function sealedCiObservation(
   repositories: Repositories,
   status: CiObservation["status"],
@@ -183,6 +193,8 @@ function sealedCiObservation(
   const pullRequestNumber = input.pullRequestNumber ?? 7;
   const exactHeadSha = input.headSha ?? headSha;
   const running = input.running === true;
+  const currentRepository = repositories.getRepository(repositoryId);
+  const strict = currentRepository === undefined || requiresPassedCi(currentRepository);
   const identity = sealedDescriptionIdentity(repositories, {
     repositoryId,
     pullRequestNumber,
@@ -196,6 +208,7 @@ function sealedCiObservation(
     status,
     running,
     ...identity,
+    ...(status === "PASSED" && !strict ? {} : ciProofFor(status)),
     ciFingerprint: sha256Hex(canonicalizeJson({ headSha: exactHeadSha.toLowerCase(), status, running })),
     ...(input.reviewRequestAt === undefined ? {} : { reviewRequestAt: input.reviewRequestAt }),
   };
@@ -220,6 +233,7 @@ function recordSealedCi(
       ciFingerprint: observation.ciFingerprint!,
       observedDescriptionDigest: observation.observedDescriptionDigest!,
       projectionDigest: observation.projectionDigest!,
+      ...ciProofFor(status),
     },
     observation.running === true,
   );
@@ -267,6 +281,7 @@ test("stale CI policy observations remain evidence without mutating current-poli
         ciFingerprint: currentPassed.ciFingerprint!,
         observedDescriptionDigest: currentPassed.observedDescriptionDigest!,
         projectionDigest: currentPassed.projectionDigest!,
+        ...ciProofFor("PASSED"),
       },
       false,
       false,
@@ -364,6 +379,7 @@ test("stale CI policy observations remain evidence without mutating current-poli
           ciFingerprint: independentlyStaleSource.ciFingerprint!,
           observedDescriptionDigest: independentlyStaleSource.observedDescriptionDigest!,
           projectionDigest: independentlyStaleSource.projectionDigest!,
+          ...ciProofFor("PASSED"),
         },
         false,
         false,
@@ -492,6 +508,7 @@ test("claim selection does not fall back past a compatible wrong-head or unknown
           ciFingerprint: current.ciFingerprint!,
           observedDescriptionDigest: current.observedDescriptionDigest!,
           projectionDigest: current.projectionDigest!,
+          ...ciProofFor("PASSED"),
         },
         false,
         false,
@@ -516,6 +533,9 @@ test("claim selection does not fall back past a compatible wrong-head or unknown
         scenario.running,
         latestFingerprint,
         scenario.policy,
+        false,
+        undefined,
+        ciProofFor(scenario.status),
       );
 
       expect(repositories.claimNextReviewJob()).toBeNull();
@@ -525,7 +545,19 @@ test("claim selection does not fall back past a compatible wrong-head or unknown
       const missingIdentity = !scenario.policy?.reviewConfigId || !scenario.policy.policyDigest;
       expect(repositories.listQueuedHeadsAwaitingCurrentIdentityCi()).toHaveLength(missingIdentity ? 1 : 0);
       if (missingIdentity) {
-        repositories.recordCiSnapshot(repository.id, 7, headSha, "PASSED", undefined, false, undefined, policy);
+        repositories.recordCiSnapshot(
+          repository.id,
+          7,
+          headSha,
+          "PASSED",
+          undefined,
+          false,
+          undefined,
+          policy,
+          false,
+          undefined,
+          ciProofFor("PASSED"),
+        );
         expect(repositories.listQueuedHeadsAwaitingCurrentIdentityCi()).toEqual([]);
         expect(repositories.claimNextReviewJob()).toMatchObject({ id: queued.id });
       }
@@ -568,6 +600,7 @@ test("compatible current-policy CI cannot authorize an older-digest queued job",
         ciFingerprint: oldPassed.ciFingerprint!,
         observedDescriptionDigest: oldPassed.observedDescriptionDigest!,
         projectionDigest: oldPassed.projectionDigest!,
+        ...ciProofFor("PASSED"),
       },
       false,
       false,
@@ -578,10 +611,22 @@ test("compatible current-policy CI cannot authorize an older-digest queued job",
     if (!oldJob) throw new Error("expected old-policy job");
 
     repositories.upsertRepository({ ...repository, ...currentPolicy, requirePassedCi: true });
-    repositories.recordCiSnapshot(repository.id, 7, headSha, "PASSED", undefined, false, oldPassed.ciFingerprint, {
-      reviewConfigId: currentPolicy.reviewConfigId,
-      policyDigest: currentPolicy.policyDigest,
-    });
+    repositories.recordCiSnapshot(
+      repository.id,
+      7,
+      headSha,
+      "PASSED",
+      undefined,
+      false,
+      oldPassed.ciFingerprint,
+      {
+        reviewConfigId: currentPolicy.reviewConfigId,
+        policyDigest: currentPolicy.policyDigest,
+      },
+      false,
+      undefined,
+      ciProofFor("PASSED"),
+    );
 
     expect(repositories.claimNextReviewJob()).toBeNull();
     expect(database.sqlite.query("SELECT state, policy_digest FROM review_jobs WHERE id = ?").get(oldJob.id)).toEqual({
@@ -632,6 +677,7 @@ test("foreign-policy revocations neither alter fresh-pass authority nor hide run
           ciFingerprint: fingerprint,
           observedDescriptionDigest: observation.observedDescriptionDigest!,
           projectionDigest: observation.projectionDigest!,
+          ...ciProofFor("PASSED"),
         },
         false,
         false,
@@ -652,14 +698,38 @@ test("foreign-policy revocations neither alter fresh-pass authority nor hide run
       requestedAt: "2026-09-04T00:00:00.000Z",
       requestEpoch: "2026-09-04T00:00:00.000Z",
     });
-    repositories.recordCiSnapshot(repository.id, 7, headSha, "PENDING", undefined, true, undefined, policyA);
+    repositories.recordCiSnapshot(
+      repository.id,
+      7,
+      headSha,
+      "PENDING",
+      undefined,
+      true,
+      undefined,
+      policyA,
+      false,
+      undefined,
+      ciProofFor("PENDING"),
+    );
     const first = queuePassedJob(7, "2026-09-04T00:00:00.000Z", false);
     expect(first.queued.ciFingerprint).toBe(first.fingerprint);
     const running = repositories.claimNextReviewJob();
     if (!running?.claimToken) throw new Error("expected first current-policy job to claim");
     expect(running.id).toBe(first.queued.id);
 
-    repositories.recordCiSnapshot(repository.id, 7, headSha, "PENDING", undefined, true, undefined, policyA);
+    repositories.recordCiSnapshot(
+      repository.id,
+      7,
+      headSha,
+      "PENDING",
+      undefined,
+      true,
+      undefined,
+      policyA,
+      false,
+      undefined,
+      ciProofFor("PENDING"),
+    );
     const second = queuePassedJob(8, "2026-09-05T00:00:00.000Z");
     expect(second.queued.ciFingerprint).toBe(second.fingerprint);
     const refreshed = queuePassedJob(7, "2026-09-04T00:00:00.000Z", false);
@@ -722,6 +792,9 @@ for (const authority of ["assignment", "manual"] as const) {
             false,
             observation.ciFingerprint,
             policy,
+            false,
+            undefined,
+            ciProofFor("PASSED"),
           );
           const queued = repositories.enqueueReviewForPassedHead(
             repository.id,
@@ -776,6 +849,9 @@ for (const authority of ["assignment", "manual"] as const) {
             false,
             running.ciFingerprint,
             policyD2,
+            false,
+            undefined,
+            ciProofFor("PASSED"),
           );
         const second = queuePassedJob(8, policyD2, "assignment");
         expect(second.policyDigest).toBe(policyD2.policyDigest);
@@ -859,6 +935,7 @@ test("same-config stale digest edits cannot replace current job or publication a
         ciFingerprint: current.ciFingerprint!,
         observedDescriptionDigest: current.observedDescriptionDigest!,
         projectionDigest: current.projectionDigest!,
+        ...ciProofFor("PASSED"),
       },
       false,
       false,
@@ -975,6 +1052,7 @@ const dispatchPassedReview =
         ciFingerprint: observation.ciFingerprint!,
         observedDescriptionDigest: observation.observedDescriptionDigest,
         projectionDigest: observation.projectionDigest,
+        ...ciProofFor("PASSED"),
       },
     );
   };
@@ -984,7 +1062,7 @@ test("a repeated same-head CI failure updates status without publishing a review
   try {
     const repositories = new Repositories(database);
     markLocalReady(repositories);
-    repositories.upsertRepository({ ...repository, useWebhook: true });
+    repositories.upsertRepository({ ...repository, useWebhook: true, requirePassedCi: true });
     repositories.upsertReviewRequest({
       requestAuthority: "assignment",
       repositoryId: repository.id,
@@ -1006,6 +1084,7 @@ test("a repeated same-head CI failure updates status without publishing a review
           status,
           ...identity,
           reviewRequestAt: "2026-08-20T00:00:00Z",
+          ...ciProofFor(status),
           ciFingerprint: sha256Hex(canonicalizeJson({ headSha: headSha.toLowerCase(), status, running: false })),
           failedChecks: [
             { name: "unit <failure>", state: "FAILURE", bucket: "fail", link: "https://ci.example.test/run/1" },
@@ -1070,7 +1149,7 @@ test("FAILED and a later PASSED leave a claimed same-head review running without
   try {
     const repositories = new Repositories(database);
     markLocalReady(repositories);
-    repositories.upsertRepository(repository);
+    repositories.upsertRepository({ ...repository, requirePassedCi: true });
     recordSealedCi(repositories, "PASSED");
     const running = repositories.claimNextReviewJob();
     if (!running?.claimToken) throw new Error("review job was not claimed");
@@ -1119,6 +1198,7 @@ test("an operator stop blocks CI rediscovery of the stopped head; a later head i
       ciFingerprint: original.ciFingerprint!,
       observedDescriptionDigest: original.observedDescriptionDigest!,
       projectionDigest: original.projectionDigest!,
+      ...ciProofFor("PASSED"),
     });
     const claimed = repositories.claimNextReviewJob();
     if (!claimed) throw new Error("expected a claimed review");
@@ -1239,7 +1319,7 @@ test("PENDING and stale observations never publish a CI verdict", async () => {
   try {
     const repositories = new Repositories(database);
     markLocalReady(repositories);
-    repositories.upsertRepository({ ...repository, useWebhook: true });
+    repositories.upsertRepository({ ...repository, useWebhook: true, requirePassedCi: true });
     let publications = 0;
     const observations: Array<CiObservation | undefined> = [
       sealedCiObservation(repositories, "PENDING", { reviewRequestAt: "2026-08-20T00:00:00Z" }),
@@ -1285,7 +1365,7 @@ test("cancelled CI observations are recorded without attempting to queue a revie
   try {
     const repositories = new Repositories(database);
     markLocalReady(repositories);
-    repositories.upsertRepository({ ...repository, useWebhook: true });
+    repositories.upsertRepository({ ...repository, useWebhook: true, requirePassedCi: true });
     const runtime = {
       automaticReviewEligibility: async () => ({
         requested: true,
@@ -1327,7 +1407,7 @@ test("an in-progress check defers review until the exact head has no running che
   try {
     const repositories = new Repositories(database);
     markLocalReady(repositories);
-    seedRepositories(repositories, [{ ...repositoryConfig, requirePassedCi: false }]);
+    seedRepositories(repositories, [{ ...repositoryConfig, requirePassedCi: true }]);
     repositories.upsertReviewRequest({
       requestAuthority: "assignment",
       repositoryId: repository.id,
@@ -1348,7 +1428,7 @@ test("an in-progress check defers review until the exact head has no running che
     expect(
       processCiObservation(
         repositories,
-        sealedCiObservation(repositories, "FAILED", { reviewRequestAt: "2026-08-20T00:00:00Z" }),
+        sealedCiObservation(repositories, "PASSED", { reviewRequestAt: "2026-08-20T00:00:00Z" }),
       ).job,
     ).toMatchObject({ repositoryId: repository.id, headSha });
   } finally {

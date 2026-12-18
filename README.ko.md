@@ -61,17 +61,17 @@ flowchart LR
 
 ### 자동 자체 리뷰
 
-등록한 저장소에서 인증된 GitHub 계정이 작성한 OPEN·비초안 PR은 리뷰 할당 없이도 자동 후보가 됩니다. **Auto self-review** (`autoSelfReview`)는 DB가 관리하는 Settings의 스케줄링 스위치이며 `parang repo update <id> --auto-self-review true|false`로도 바꿉니다. 신규 등록의 기본값은 ON입니다. 이 설정을 처음 도입한 마이그레이션은 모든 기존 행을 ON으로 초기화했지만, 이후 업그레이드는 OFF를 포함한 저장값을 유지합니다. 설정이 ON이면 기존에 요청이 없던 적격 PR도 첫 성공적인 탐색에서 대기열에 들어갈 수 있지만, 마이그레이션 자체는 작업을 접수하지 않습니다. 기존 CI·필수 체크·동시 실행·운영자 Stop 규칙은 그대로 적용됩니다.
+등록한 저장소에서 인증된 GitHub 계정이 작성한 OPEN·비초안 PR은 리뷰 할당 없이도 자동 후보가 됩니다. **Auto self-review** (`autoSelfReview`)는 DB가 관리하는 Settings의 스케줄링 스위치이며 `parang repo update <id> --auto-self-review true|false`로도 바꿉니다. 신규 등록의 기본값은 ON입니다. 이 설정을 처음 도입한 마이그레이션은 모든 기존 행을 ON으로 초기화했지만, 이후 업그레이드는 OFF를 포함한 저장값을 유지합니다. 설정이 ON이면 기존에 요청이 없던 적격 PR도 첫 성공적인 탐색에서 대기열에 들어갈 수 있지만, 마이그레이션 자체는 작업을 접수하지 않습니다. 기존에 설정한 CI·필수 체크 정책, 동시 실행·운영자 Stop 규칙은 그대로 적용됩니다.
 
-OFF는 새 자동 자체 리뷰 접수만 막으며 이미 접수된 대기·실행 중 작업과 그 재시도는 리뷰 식별자 조정 과정에서도 계속됩니다. 실제 계정·호스트 식별, 리뷰 요청, head·base·설명 및 CI 안전 검사는 그대로 적용됩니다. 재등록은 나중에 저장한 OFF를 포함한 정책을 유지합니다. 자체 리뷰는 항상 네이티브 `COMMENT`를 사용하며, 자동 자체 리뷰가 OFF여도 내 PR을 명시적으로 수동 요청할 수 있습니다. 실제 GitHub 리뷰 요청도 이 스케줄링 스위치와 독립적입니다. 확실히 검증된 COMMENT 완료가 있으면 재시작·토글·메타데이터 변경 후에도 같은 계정·호스트·정확한 head를 자동으로 다시 리뷰하지 않으며 새 커밋은 후보가 됩니다. 저장소 설정은 TOML에 넣지 않습니다.
+OFF는 새 자동 자체 리뷰 접수만 막으며 이미 접수된 대기·실행 중 작업과 그 재시도는 리뷰 식별자 조정 과정에서도 계속됩니다. 실제 계정·호스트 식별, 리뷰 요청, head·base·설명 및 설정된 CI 정책은 그대로 적용됩니다. 재등록은 나중에 저장한 OFF를 포함한 정책을 유지합니다. 자체 리뷰는 항상 네이티브 `COMMENT`를 사용하며, 자동 자체 리뷰가 OFF여도 내 PR을 명시적으로 수동 요청할 수 있습니다. 실제 GitHub 리뷰 요청도 이 스케줄링 스위치와 독립적입니다. 확실히 검증된 COMMENT 완료가 있으면 재시작·토글·메타데이터 변경 후에도 같은 계정·호스트·정확한 head를 자동으로 다시 리뷰하지 않으며 새 커밋은 후보가 됩니다. 저장소 설정은 TOML에 넣지 않습니다.
 
 ### PR 알림
 
-요청받은 리뷰가 PR의 CI 실패로 기다리고 있으면 Parang은 이미 쓰고 있는 계정으로 그 PR에 알립니다. head, 확인 시각, 실패한 체크를 담은 이슈 댓글 하나입니다. 새 head도 실패하거나 실패한 체크가 바뀌면 그 댓글을 고치고, CI가 통과해 그 head의 리뷰가 생기면 **Fixed**를 덧붙입니다. 그 밖의 이유로 끝나면 댓글을 고치지 않고 추적만 멈춥니다.
+**Require passed CI**가 켜진 상태에서 요청받은 리뷰가 현재 head의 GitHub PR status-check rollup 실패로 기다리고 있으면 Parang은 이미 쓰고 있는 계정으로 그 PR에 알립니다: head, 확인 시각, 실제 실패한 체크를 담은 이슈 댓글 하나입니다. needs-human으로 표시된 체크와 리뷰 자체가 만든 체크는 이름을 적지 않으며, 댓글은 실행 중인 체크가 없고 실제 실패한 체크 이름이 있는 관측에만 답니다. 취소된 체크만으로 실패한 rollup에는 댓글을 달지 않습니다. 새 head도 실패하거나 실패한 체크가 바뀌면 그 댓글을 고치고, CI가 통과해 그 head의 리뷰가 생기면 **Fixed**를 덧붙입니다. 그 밖의 이유로 끝나면 댓글을 고치지 않고 추적만 멈춥니다.
 
-병합 충돌이 있는 PR에는 GitHub가 `pull_request` workflow를 실행하지 않으므로, CI 통과를 요구하는 요청 리뷰는 시작할 수 없는 CI를 기다리게 됩니다. Parang은 이것도 별도의 댓글로 알립니다. head, base, 확인 시각을 담으며, 대시보드의 **CONFLICTING** 태그가 성립하고, 같은 데몬 주기의 조회 하나가 충돌과 함께 head에 체크가 하나도 없음을 확인했을 때 답니다. 상태가 무엇이든 체크가 하나라도 있는 head에는 달지 않습니다. 그래서 push로 실행되는 workflow처럼 head마다 체크가 항상 붙는 저장소에는 충돌 댓글을 달지 않습니다. 실패한 head에는 CI 실패 댓글만 답니다. 충돌하는 새 head나 base가 생기면 그 댓글을 고치고, GitHub가 그 head를 병합 가능하다고 답하거나 통과한 head의 리뷰가 생기면 **Fixed**를 덧붙입니다. 태그가 사라진 것만으로는 해결됐다고 보지 않습니다.
+병합 충돌이 있는 PR에는 GitHub가 `pull_request` workflow를 실행하지 않으므로, CI 통과를 요구하는 요청 리뷰는 시작할 수 없는 CI를 기다리게 됩니다. Parang은 이것도 별도의 댓글로 알립니다. head, base, 확인 시각을 담으며, 대시보드의 **CONFLICTING** 태그가 성립하고, 같은 데몬 주기의 조회 하나가 충돌과 함께 head에 체크가 하나도 없음을 확인했을 때 답니다. 상태가 무엇이든 체크가 하나라도 있는 head에는 달지 않습니다. 그래서 push로 실행되는 workflow처럼 head마다 체크가 항상 붙는 저장소에는 충돌 댓글을 달지 않습니다. 확정된 실패 rollup에 실제 실패한 체크가 있는 head에는 CI 실패 댓글만 답니다. 충돌하는 새 head나 base가 생기면 그 댓글을 고치고, GitHub가 그 head를 병합 가능하다고 답하거나 통과한 head의 리뷰가 생기면 **Fixed**를 덧붙입니다. 태그가 사라진 것만으로는 해결됐다고 보지 않습니다.
 
-**PR notices** (`prNotices`)는 Settings의 저장소별 스위치로 기본값은 ON이며, `parang repo update <id> --pr-notices true|false`로도 바꿉니다. 리뷰에는 영향을 주지 않습니다. 업그레이드 후에는 그때 CI 실패로 기다리거나 head에 체크가 없는 채 충돌로 기다리는 PR마다 다음에 체크를 읽을 때 댓글을 답니다. 보통 데몬이 시작한 뒤 첫 주기이며, 한 주기에 세 개까지입니다. 자세한 내용은 [PR 알림](docs/architecture.ko.md#pr-알림)을 보세요.
+**PR notices** (`prNotices`)는 Settings의 저장소별 스위치로 기본값은 ON이며, `parang repo update <id> --pr-notices true|false`로도 바꿉니다. 리뷰에는 영향을 주지 않습니다. 업그레이드 후 **Require passed CI**가 켜져 있으면, 그때 실제 실패한 체크가 있는 확정된 실패 rollup으로 기다리거나 head에 체크가 없는 채 충돌로 기다리는 PR마다 다음에 체크를 읽을 때 댓글을 답니다. 보통 데몬이 시작한 뒤 첫 주기이며, 한 주기에 세 개까지입니다. 자세한 내용은 [PR 알림](docs/architecture.ko.md#pr-알림)을 보세요.
 
 ### 검토 범위
 
@@ -146,7 +146,7 @@ parang config validate "$HOME/.config/parang/config.toml"
 
 저장소와 저장소 설정, compute environment는 DB에 저장되며 대시보드나 `parang repo ...`, `parang env ...`로만 관리합니다. `config.toml`에는 프로세스 연결 설정(`providers.github.apiUrl`, `gjc.preset`, chat ingress 허용 목록)만 둡니다. 예전 파일에 남은 `[[repositories]]`나 `maxConcurrentReviews`는 경고를 남기고 무시합니다. 알림 대상은 `[notifications]` 테이블이 아니라 `parang.env`(`PARANG_DISCORD_WEBHOOK_URL`, `PARANG_SLACK_WEBHOOK_URL`, `PARANG_TELEGRAM_BOT_TOKEN`과 `PARANG_TELEGRAM_CHAT_ID`)에 둡니다. 리뷰가 실패로 끝나면 설정된 대상마다 메시지가 한 번 갑니다: `Review failed: <PR URL> (job <id>, <code>)`. 예외는 POST 결과가 아직 확정되지 않은 리뷰(`publication_reconciliation`)입니다. 나중에 게시된 것으로 밝혀질 수 있기 때문이며, reconciliation이 POST가 없었다고 확인하면 그때의 `publication_absent` 실패를 알립니다. 취소된 리뷰는 알리지 않습니다.
 
-**GitHub Enterprise:** 두 CI 모드 모두 PR status-check rollup에 대한 GraphQL 접근이 필요합니다. `providers.github.apiUrl` 설정만으로 서버 호환성을 보장하지 않으며, 지원하지 않는 쿼리는 REST 대체 경로나 통과 근거 없이 CI 관측을 실패시킵니다. `config validate`는 로컬 설정만 검사하며 원격 스키마를 검증하지 않습니다.
+**GitHub Enterprise:** 두 **CI source** 모드 모두 PR status-check rollup에 대한 GraphQL 접근을 사용합니다. 기본값 `rest_check_runs`는 실패한 체크의 REST check-run 진단도 읽고, `graphql_status_check_rollup`은 이를 생략합니다. `providers.github.apiUrl` 설정만으로 서버 호환성을 보장하지 않으며, 지원하지 않는 쿼리는 REST 대체 경로나 통과 근거 없이 CI 관측을 실패시킵니다. `config validate`는 로컬 설정만 검사하며 원격 스키마를 검증하지 않습니다.
 
 ### 3. 인증과 실행 환경
 
@@ -209,7 +209,7 @@ parang review-worker
 
 1. **Settings → Add repository**를 열고 설정된 호스트의 정식 저장소 URL 하나를 입력합니다. 예: `https://github.com/Yeachan-Heo/gajae-code`. 계정이 읽을 수 있는 저장소면 비공개 저장소도 됩니다. 대시보드는 GitHub를 읽지 않고 URL에서 로컬 ID, External ID, Owner, 저장소 이름을 도출하므로, **Default branch**에는 저장소의 실제 기본 브랜치를 입력하세요(입력란은 `main`으로 시작합니다). 나중에 webhook을 켜면 GitHub와 대조합니다. `parang repo add`는 기본 브랜치를 GitHub에서 읽습니다.
 
-   **Automatic reviews**는 체크해 둡니다. **Require passed CI**는 기본으로 켜져 있으므로 원하는 정책을 확인한 뒤 **Add repository**를 누릅니다.
+   **Automatic reviews**는 체크해 둡니다. **Require passed CI**는 기본으로 켜져 있으므로 자동 리뷰가 CI를 기다릴지 선택한 뒤 **Add repository**를 누릅니다.
 
 2. 직접 리뷰를 요청하려면 **Reviews → Manual review request**에서 전체 PR URL을 붙여 넣고 **Queue review**를 누릅니다. 설정된 GitHub 계정이 읽을 수 있는 설정 호스트의 PR이면 저장소가 목록에 있든 없든, 자동 리뷰가 켜져 있든 꺼져 있든 리뷰합니다. 그 head의 리뷰가 이미 있을 때 요청이 어떻게 처리되는지는 [대시보드](docs/dashboard.ko.md#수동-리뷰-요청)에 있습니다.
 3. **Overview**에서 **Queued**, **In progress**, **Completed**, **Inactive** 카드를 확인합니다. 카드 상태에 따라 중단·재시도, 대기 작업 우선순위 조정(CLI에서는 `parang review priority`), 완료·중단 카드 숨기기를 사용할 수 있습니다. 용량 요약의 **Manage workers**를 누르면 Settings의 **Review compute environments**로 이동합니다. 기본 **Local**과 등록한 SSH 환경을 여기서 관리합니다.

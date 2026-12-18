@@ -11,7 +11,7 @@ import { gjcReviewPolicyDigest } from "../src/runtime/gjc-review-session.js";
 import { createProductionControlRuntime } from "../src/runtime/production.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
-import { WAITING_MERGEABILITY_MAX_AGE_MS } from "../src/storage/repository-types.js";
+import { type CiRollupState, WAITING_MERGEABILITY_MAX_AGE_MS } from "../src/storage/repository-types.js";
 
 const BASE = "b".repeat(40);
 const START = "2026-12-06T05:46:30.000Z";
@@ -41,6 +41,11 @@ const statusContext = (context: string, state: string): Context => ({
   targetUrl: null,
 });
 
+type Rollup = Readonly<{
+  state: Exclude<CiRollupState, null>;
+  contexts: Context[];
+}>;
+
 interface Remote {
   head: string;
   /** The base commit; the fixture's first one unless given. */
@@ -56,7 +61,7 @@ interface Remote {
   draft?: boolean;
   mergeable: "CONFLICTING" | "MERGEABLE" | "UNKNOWN";
   /** null: GitHub has no status-check rollup for the head, as no check or status exists. */
-  rollup: Context[] | null;
+  rollup: Rollup | null;
   /** When the reviewer was last asked. */
   requestedAt?: string;
   /** The read that asks for the head's checks fails; the pull request alone stays readable. */
@@ -178,7 +183,13 @@ async function world(
                       statusCheckRollup:
                         pull.rollup === null
                           ? null
-                          : { contexts: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: pull.rollup } },
+                          : {
+                              state: pull.rollup.state,
+                              contexts: {
+                                pageInfo: { hasNextPage: false, endCursor: null },
+                                nodes: pull.rollup.contexts,
+                              },
+                            },
                     },
                   },
                 ],
@@ -192,7 +203,7 @@ async function world(
     if (args[0] === "api" && checkRunRead) {
       const id = Number(checkRunRead[1]);
       const pull = Object.values(pulls).find(({ rollup }) =>
-        (rollup ?? []).some((context) => context.databaseId === id),
+        (rollup?.contexts ?? []).some((context) => context.databaseId === id),
       );
       if (pull === undefined) {
         unexpected.push(args.join(" ").slice(0, 200));
@@ -414,31 +425,59 @@ test("a conflicting head GitHub reports no check at all for gets the comment", a
 });
 
 test("a conflicting head that carries a check gets no conflict comment, although its CI state reads as for no checks", async () => {
-  const cases: readonly [string, readonly string[] | undefined, Context[], readonly number[]][] = [
-    ["its only run was cancelled", undefined, [checkRun("build", "COMPLETED", "CANCELLED", 11)], []],
+  const cases: readonly [string, readonly string[] | undefined, Rollup, readonly number[], readonly string[]][] = [
+    [
+      "its only run was cancelled",
+      undefined,
+      { state: "FAILURE", contexts: [checkRun("build", "COMPLETED", "CANCELLED", 11)] },
+      [],
+      ["FAILED/0", "FAILED/0"],
+    ],
     // A commit status is a check of the head as much as a check run is.
     [
       "an external status passed and a required check is not among the head's",
       ["build"],
-      [statusContext("ci/external", "SUCCESS")],
+      { state: "SUCCESS", contexts: [statusContext("ci/external", "SUCCESS")] },
       [],
+      ["PENDING/0", "PENDING/0"],
     ],
     [
       "every run passed and a required check is not among them",
       ["build"],
-      [checkRun("lint", "COMPLETED", "SUCCESS", 21), checkRun("unit", "COMPLETED", "SUCCESS", 22)],
+      {
+        state: "SUCCESS",
+        contexts: [checkRun("lint", "COMPLETED", "SUCCESS", 21), checkRun("unit", "COMPLETED", "SUCCESS", 22)],
+      },
       [],
+      ["PENDING/0", "PENDING/0"],
     ],
     [
       "the required check ran twice",
       ["build"],
-      [checkRun("build", "COMPLETED", "SUCCESS", 31), checkRun("build", "COMPLETED", "SUCCESS", 32)],
+      {
+        state: "SUCCESS",
+        contexts: [checkRun("build", "COMPLETED", "SUCCESS", 31), checkRun("build", "COMPLETED", "SUCCESS", 32)],
+      },
       [],
+      ["PENDING/0", "PENDING/0"],
     ],
-    // A failed check that needs a human is left out of the CI state, not out of the head's checks.
-    ["its only run failed and needs a human", undefined, [checkRun("build", "COMPLETED", "FAILURE", 41)], [41]],
+    // A failed check that needs a human blocks instead of filtering into a pass.
+    [
+      "its only run failed and needs a human",
+      undefined,
+      { state: "FAILURE", contexts: [checkRun("build", "COMPLETED", "FAILURE", 41)] },
+      [41],
+      ["FAILED/0", "FAILED/0"],
+    ],
+    [
+      "a completed non-gating check on a pending rollup",
+      undefined,
+      { state: "PENDING", contexts: [checkRun("build", "COMPLETED", "SKIPPED", 51)] },
+      [],
+      ["PENDING/0", "PENDING/0"],
+    ],
   ];
-  for (const [label, required, rollup, needsHuman] of cases) {
+  for (const [label, required, rollup, needsHuman, expectedCiStates] of cases) {
     const w = await world({ 7: { head: head("a"), mergeable: "CONFLICTING", rollup, needsHuman } }, required);
     try {
       await w.pass("05:48:30");
@@ -453,7 +492,7 @@ test("a conflicting head that carries a check gets no conflict comment, although
         diagnostics: w.diagnostics,
       }).toEqual({
         label,
-        ciStates: ["PENDING/0", "PENDING/0"],
+        ciStates: [...expectedCiStates],
         display: { mergeability: "CONFLICTING", no_checks: 0 },
         card: "CONFLICTING",
         writes: [],
@@ -469,7 +508,11 @@ test("a conflicting head that carries a check gets no conflict comment, although
 
 test("a conflicting head with a status that is expected and not reported yet gets no conflict comment", async () => {
   const w = await world({
-    7: { head: head("a"), mergeable: "CONFLICTING", rollup: [statusContext("build", "EXPECTED")] },
+    7: {
+      head: head("a"),
+      mergeable: "CONFLICTING",
+      rollup: { state: "EXPECTED", contexts: [statusContext("build", "EXPECTED")] },
+    },
   });
   try {
     await w.pass("05:48:30");
@@ -496,7 +539,7 @@ test("a conflict found by a read of the pull request alone is not paired with an
     expect(w.ciStates(6)).toEqual(["PENDING/0"]);
 
     // The workflows of #6 run and fail, and a push to the base makes it conflict.
-    pulls[6]!.rollup = [checkRun("CI", "COMPLETED", "FAILURE", 62)];
+    pulls[6]!.rollup = { state: "FAILURE", contexts: [checkRun("CI", "COMPLETED", "FAILURE", 62)] };
     pulls[6]!.mergeable = "CONFLICTING";
     // This pass reads the checks of four other heads, and the pull request of #6 alone.
     await w.pass("05:48:30");
@@ -520,7 +563,11 @@ test("a conflict found by a read of the pull request alone is not paired with an
 
 test("a queued review whose reviewer is asked again while every read of the checks fails gets no conflict comment", async () => {
   const pulls: Record<number, Remote> = {
-    7: { head: head("a"), mergeable: "MERGEABLE", rollup: [checkRun("CI", "COMPLETED", "SUCCESS", 71)] },
+    7: {
+      head: head("a"),
+      mergeable: "MERGEABLE",
+      rollup: { state: "SUCCESS", contexts: [checkRun("CI", "COMPLETED", "SUCCESS", 71)] },
+    },
   };
   const w = await world(pulls);
   try {
@@ -592,7 +639,7 @@ test("with more waiting heads than a pass reads, three comments a pass are writt
 
     // While their comments wait, the conflict of #23 is resolved and a check starts on #24.
     pulls[23]!.mergeable = "MERGEABLE";
-    pulls[24]!.rollup = [checkRun("CI", "IN_PROGRESS", null, 241)];
+    pulls[24]!.rollup = { state: "PENDING", contexts: [checkRun("CI", "IN_PROGRESS", null, 241)] };
 
     const reads: number[] = [];
     const written: number[] = [];
@@ -717,8 +764,8 @@ test("comments the write budget kept back are read again and written by the next
 });
 
 const NEXT_BASE = "c".repeat(40);
-const failed = (id: number) => [checkRun("CI", "COMPLETED", "FAILURE", id)];
-const passed = (id: number) => [checkRun("CI", "COMPLETED", "SUCCESS", id)];
+const failed = (id: number): Rollup => ({ state: "FAILURE", contexts: [checkRun("CI", "COMPLETED", "FAILURE", id)] });
+const passed = (id: number): Rollup => ({ state: "SUCCESS", contexts: [checkRun("CI", "COMPLETED", "SUCCESS", id)] });
 /** The time of the nth pass after startup. Every fourth one reads every listed pull request. */
 const passAt = (n: number) => new Date(Date.parse(START) + n * 120_000).toISOString().slice(11, 19);
 
@@ -791,7 +838,11 @@ test("a base that changes between a pass's listing and its reads takes no reques
     2: { head: head("2"), mergeable: "CONFLICTING", rollup: null },
     3: { head: head("3"), mergeable: "MERGEABLE", rollup: failed(31) },
     4: { head: head("4"), mergeable: "MERGEABLE", rollup: failed(41) },
-    5: { head: head("5"), mergeable: "MERGEABLE", rollup: [checkRun("CI", "IN_PROGRESS", null, 51)] },
+    5: {
+      head: head("5"),
+      mergeable: "MERGEABLE",
+      rollup: { state: "PENDING", contexts: [checkRun("CI", "IN_PROGRESS", null, 51)] },
+    },
   };
   const w = await world(pulls);
   try {
@@ -847,7 +898,11 @@ test("a push between a pass's listing and its reads keeps the request for that p
     1: { head: head("1"), mergeable: "MERGEABLE", rollup: failed(11) },
     2: { head: head("2"), mergeable: "CONFLICTING", rollup: null },
     3: { head: head("3"), mergeable: "MERGEABLE", rollup: failed(31) },
-    4: { head: head("4"), mergeable: "MERGEABLE", rollup: [checkRun("CI", "IN_PROGRESS", null, 41)] },
+    4: {
+      head: head("4"),
+      mergeable: "MERGEABLE",
+      rollup: { state: "PENDING", contexts: [checkRun("CI", "IN_PROGRESS", null, 41)] },
+    },
   };
   const w = await world(pulls);
   try {
@@ -1001,7 +1056,11 @@ test("while the listing lags a new base for several passes, the request stays, n
 
 test("a reviewer withdrawn in the same gap as a change of base loses the request in that pass, and no review is queued", async () => {
   const pulls: Record<number, Remote> = {
-    1: { head: head("1"), mergeable: "MERGEABLE", rollup: [checkRun("CI", "IN_PROGRESS", null, 11)] },
+    1: {
+      head: head("1"),
+      mergeable: "MERGEABLE",
+      rollup: { state: "PENDING", contexts: [checkRun("CI", "IN_PROGRESS", null, 11)] },
+    },
     2: { head: head("2"), mergeable: "MERGEABLE", rollup: failed(21) },
   };
   const w = await world(pulls);
@@ -1038,7 +1097,7 @@ test("a CI-failed comment the write budget kept back is not posted about a head 
     pulls[number] = {
       head: head(String(number)),
       mergeable: "MERGEABLE",
-      rollup: [checkRun("CI", "IN_PROGRESS", null, number * 10 + 1)],
+      rollup: { state: "PENDING", contexts: [checkRun("CI", "IN_PROGRESS", null, number * 10 + 1)] },
     };
   const w = await world(pulls);
   try {
@@ -1049,7 +1108,11 @@ test("a CI-failed comment the write budget kept back is not posted about a head 
     expect(w.writes).toEqual(["post #1", "post #2", "post #3"]);
     expect(w.notices()).toContain("#4 ci_failed PENDING");
     w.afterListing(() => {
-      pulls[4] = { head: head("e"), mergeable: "MERGEABLE", rollup: [checkRun("CI", "IN_PROGRESS", null, 42)] };
+      pulls[4] = {
+        head: head("e"),
+        mergeable: "MERGEABLE",
+        rollup: { state: "PENDING", contexts: [checkRun("CI", "IN_PROGRESS", null, 42)] },
+      };
     });
     await w.pass(passAt(4));
     expect(w.requests()).toEqual(["#1 11", "#2 22", "#3 33", "#4 44"]);
@@ -1075,7 +1138,11 @@ test("a CI-failed comment the write budget kept back is not posted about a head 
 // stored about them is of an earlier pass. Here that is a request of a head since replaced.
 type World = Awaited<ReturnType<typeof world>>;
 const push = (pulls: Record<number, Remote>, number: number, digit: string, checkRunId: number) => () => {
-  pulls[number] = { ...pulls[number]!, head: head(digit), rollup: [checkRun("CI", "IN_PROGRESS", null, checkRunId)] };
+  pulls[number] = {
+    ...pulls[number]!,
+    head: head(digit),
+    rollup: { state: "PENDING", contexts: [checkRun("CI", "IN_PROGRESS", null, checkRunId)] },
+  };
 };
 /** The account opens a pull request of its own, which the repository reviews unasked. */
 const openOwn = (pulls: Record<number, Remote>) => {
@@ -1159,7 +1226,7 @@ for (const [how, unreadable] of [
       pulls[number] = {
         head: head(String(number)),
         mergeable: "MERGEABLE",
-        rollup: [checkRun("CI", "IN_PROGRESS", null, number * 10 + 1)],
+        rollup: { state: "PENDING", contexts: [checkRun("CI", "IN_PROGRESS", null, number * 10 + 1)] },
       };
     const w = await world(pulls, undefined, 0, true);
     try {

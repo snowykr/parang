@@ -27,6 +27,7 @@ import {
 } from "../src/storage/repository-types.js";
 import { migrations, SCHEMA_VERSION } from "../src/storage/schema.js";
 import { persistCiObservationSnapshot, processCiObservation } from "../src/workers/ci-gate.js";
+import { ciProof } from "./fixtures/ci-rollup.js";
 import { markLocalReady } from "./fixtures/compute-environment.js";
 import { createDashboardApp } from "./fixtures/dashboard-app.js";
 import { recordCurrentCiSnapshot as recordCiFixture } from "./fixtures/repositories.js";
@@ -77,6 +78,7 @@ function fixture(
     databasePath?: string;
   } = {},
 ) {
+  const requirePassedCi = options.requirePassedCi ?? true;
   const database = new ParangDatabase(options.databasePath ?? ":memory:");
   databases.push(database);
   const repositories = new Repositories(database);
@@ -92,7 +94,7 @@ function fixture(
     githubHost: "github.com",
     reviewConfigId: configId,
     policyDigest,
-    requirePassedCi: options.requirePassedCi ?? true,
+    requirePassedCi,
   });
   if (options.githubHost === null)
     database.sqlite.query("UPDATE repositories SET github_host = NULL WHERE id = ?").run(repositoryId);
@@ -149,6 +151,7 @@ function fixture(
       ciFingerprint: sha256Hex(`ci-${pr}`),
       observedDescriptionDigest: description.observedDescriptionDigest,
       projectionDigest: description.projection.projectionDigest,
+      ...(requirePassedCi ? ciProof("SUCCESS", "SATISFIED") : {}),
     };
     const job = repositories.recordCiAndEnqueue(
       repositoryId,
@@ -323,9 +326,10 @@ function nativePublication(f: ReturnType<typeof fixture>, job: ReviewJob) {
 
 describe("waiting mergeability immutable migration and read-only capture", () => {
   test("retains immutable migrations 98 through 100 alongside later migrations", () => {
-    expect(SCHEMA_VERSION).toBe(121);
+    expect(SCHEMA_VERSION).toBe(124);
     expect(migrations.filter(({ version }) => version > 99).map(({ version }) => version)).toEqual([
-      100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121,
+      100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122,
+      123, 124,
     ]);
     expect(sha256Hex(migrations.find(({ version }) => version === 98)!.sql)).toBe(
       "8230a429915e52c34c48c5255c233e1fed94c0e5dfb90d0a7ef815b7927b715a",

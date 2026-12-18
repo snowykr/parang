@@ -249,6 +249,13 @@ function renderTypedCard(item, openNotices) {
 }
 
 const inactiveBadgeLabels = { FAILED: 'Failed', STOPPED: 'Stopped', CANCELLED: 'Cancelled', BLOCKED: 'Blocked' };
+function ciActivityBadge(activity) {
+  switch (activity) {
+    case 'queued': return ['CI queued', 'warn'];
+    case 'in_progress': return ['CI in progress', 'warn'];
+    case 'pending': return ['CI pending', 'warn'];
+  }
+}
 function overviewCardBadge(item) {
   switch (item.kind) {
     case 'CONFLICTING': return ['Conflicting', 'danger'];
@@ -264,17 +271,20 @@ function overviewCardBadge(item) {
       return [item.kind === 'PUBLICATION_RETRYING' ? 'Publication retry' : 'Publication reconciliation', 'neutral'];
     case 'REQUESTED_AWAITING_CI':
       if (item.tag === 'CI APPROVAL WAITING') return ['CI approval waiting', 'neutral'];
-      return item.ciRunning === true ? ['CI in progress', 'warn'] : ['Review requested', 'neutral'];
+      return ciActivityBadge(item.ciActivity) ?? ['Review requested', 'neutral'];
     case 'REQUESTED_AWAITING_ADMISSION':
-      if (item.ciRunning === true) return ['CI in progress', 'warn'];
+      if (item.ciActivity) return ciActivityBadge(item.ciActivity);
       return item.ciRunning === false && item.ciStatus ? ['Ready', 'ok'] : ['Review requested', 'neutral'];
     case 'QUEUED': {
       const ci = item.ciObservation;
-      if (ci?.ciApprovalWaiting === true && ci.policyCurrent === true && ci.status === 'PENDING') {
+      const optionalCi = ci?.requirePassedCi === false;
+      if (!optionalCi && ci?.ciApprovalWaiting === true && ci.policyCurrent === true && ci.status === 'PENDING') {
         return ['CI approval waiting', 'neutral'];
       }
+      if (optionalCi) return ['Ready', 'ok'];
       if (item.gate.kind === 'CI_FAILED') return ['CI failed', 'danger'];
-      if (item.gate.kind === 'CI_RUNNING' || (ci?.policyCurrent === true && ci.running === true)) return ['CI in progress', 'warn'];
+      if (ci?.policyCurrent === true && ci.status === 'PENDING' && ci.ciActivity) return ciActivityBadge(ci.ciActivity);
+      if (ci?.ciEvaluatorVersion === undefined && (item.gate.kind === 'CI_RUNNING' || (ci?.policyCurrent === true && ci.running))) return ['CI in progress', 'warn'];
       if (!ci) return item.ciBypass === true ? ['Ready', 'ok'] : ['Review requested', 'neutral'];
       if (ci.policyCurrent !== true) return ['Review requested', 'neutral'];
       if (ci.requirePassedCi && ci.status !== 'PASSED') {

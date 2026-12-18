@@ -1,6 +1,7 @@
 import type { RepositoryConfig } from "../config/types.js";
 import { canonicalizeJson, sha256Hex } from "../contracts/canonical.js";
 import type { CommandRequest, CommandResult, CommandRunner } from "../github-user/types.js";
+import type { CiProofFields, CiRollupState } from "../storage/repository-types.js";
 import {
   CommandNotStartedError,
   type NativeCommandProcess,
@@ -397,26 +398,75 @@ type CiCheck = Readonly<{
   readonly state: string;
   readonly bucket: string;
   readonly needsHuman?: boolean;
+  readonly running?: boolean;
 }>;
+type ObservedChecks = readonly CiCheck[] & { readonly rollupState?: CiRollupState };
 type CiPolicy = Readonly<{ readonly requirePassedCi?: boolean; readonly requiredCiChecks?: readonly string[] }>;
 export function ciAuthorizationFingerprint(
   repository: Pick<CiPolicy, "requiredCiChecks">,
   headSha: string,
   baseSha: string,
-  checks: readonly (CiCheck & { readonly running?: boolean })[],
+  checks: ObservedChecks,
 ): string {
+  return evaluateCi(repository, headSha, baseSha, checks).ciFingerprint;
+}
+
+function requiredCheckResult(required: readonly string[], checks: readonly CiCheck[]): CiProofFields["ciPolicyResult"] {
+  if (!checks.some((check) => !isNeedsHuman(check))) return "NO_EVIDENCE";
+  for (const name of required) {
+    const matches = checks.filter((check) => check.name === name);
+    if (!matches.length) return "MISSING";
+    if (matches.length > 1) return "DUPLICATE";
+    if (isNeedsHuman(matches[0]!) || !isPassed(matches[0]!)) return "UNSATISFIED";
+  }
+  return "SATISFIED";
+}
+
+/** GitHub supplies the verdict. Only explicitly named checks impose additional policy. */
+export function evaluateCi(
+  repository: CiPolicy,
+  headSha: string,
+  baseSha: string,
+  checks: ObservedChecks,
+): CiProofFields & {
+  readonly status: "PASSED" | "FAILED" | "PENDING";
+  readonly running: boolean;
+  readonly ciFingerprint: string;
+} {
   const required = [...(repository.requiredCiChecks ?? [])].sort();
+  const ciPolicyResult = requiredCheckResult(required, checks);
+  const { rollupState } = checks;
+  if (rollupState === undefined) throw new Error("Missing GitHub status check rollup state");
+  const status =
+    rollupState === "ERROR" || rollupState === "FAILURE"
+      ? "FAILED"
+      : rollupState === "SUCCESS" && ciPolicyResult === "SATISFIED"
+        ? "PASSED"
+        : "PENDING";
+  const unfinished = checks.filter((check) => check.running);
+  const running = unfinished.length > 0;
+  const proof: CiProofFields = { ciEvaluatorVersion: 1, rollupState, ciPolicyResult };
+  let ciActivity: CiProofFields["ciActivity"];
+  if (rollupState === "EXPECTED" || rollupState === "PENDING") {
+    ciActivity = "pending";
+    if (rollupState === "PENDING" && running) {
+      if (unfinished.some((check) => check.state === "IN_PROGRESS")) ciActivity = "in_progress";
+      else if (unfinished.every((check) => check.state === "QUEUED")) ciActivity = "queued";
+    }
+  }
   const evidence = checks
     .map((check) => ({ name: check.name, state: check.state, bucket: check.bucket, running: check.running === true }))
     .sort((left, right) => canonicalizeJson(left).localeCompare(canonicalizeJson(right)));
-  return sha256Hex(
+  const ciFingerprint = sha256Hex(
     canonicalizeJson({
+      ...proof,
       headSha: headSha.toLowerCase(),
       baseSha: baseSha.toLowerCase(),
       requiredChecks: required,
       evidence,
     }),
   );
+  return { ...proof, status, running, ciFingerprint, ...(ciActivity === undefined ? {} : { ciActivity }) };
 }
 export function isNeedsHuman(check: CiCheck): boolean {
   return (
@@ -426,24 +476,6 @@ export function isNeedsHuman(check: CiCheck): boolean {
 /** Checks whose failure is expected to be resolved by the review being produced. */
 export function isReviewGeneratedCheck(check: Pick<CiCheck, "name">): boolean {
   return /^(validate exact-head pr contract|pr contract bootstrap)$/i.test(check.name.trim());
-}
-/** Proves the exact current CI policy; the gateway supplies only checks for the current PR head. */
-export function ciProofPassed(repository: CiPolicy, checks: readonly CiCheck[]): boolean {
-  const required = repository.requiredCiChecks ?? [];
-  const gating = checks;
-  if (required.length === 0) return gating.length > 0 && gating.every(isPassed);
-  return (
-    required.every((name) => {
-      const matches = gating.filter((check) => check.name === name);
-      return matches.length === 1 && isPassed(matches[0]!);
-    }) && gating.every(isPassed)
-  );
-}
-export function ciStatus(repository: CiPolicy, checks: readonly CiCheck[]): "PASSED" | "FAILED" | "PENDING" {
-  if (ciProofPassed(repository, checks)) return "PASSED";
-  const required = new Set(repository.requiredCiChecks ?? []);
-  const failed = (check: CiCheck): boolean => check.bucket === "fail" || check.bucket === "FAIL";
-  return checks.some((check) => failed(check) || (required.has(check.name) && failed(check))) ? "FAILED" : "PENDING";
 }
 export function storedReviewConfigId(repository: RepositoryConfig): string {
   if (repository.reviewConfigId === undefined || repository.reviewConfigId.length === 0)

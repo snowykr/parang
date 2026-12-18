@@ -1678,6 +1678,112 @@ test(
   RUN_TIMEOUT,
 );
 
+const subagentControls = (calls: Array<Record<string, unknown>>): Turn => ({
+  tools: calls.map((arguments_) => ({ name: "subagent", arguments: arguments_ })),
+});
+
+/** A blocked control action must not enter the subagent tool, which would format a snapshot result. */
+function expectBlockedControlResults(toolResults: string[]): void {
+  expect(toolResults.length).toBeGreaterThan(0);
+  for (const toolResult of toolResults) {
+    expect(toolResult).not.toContain("not_found");
+    expect(toolResult).not.toMatch(/^## Subagent (?:steer|resume|pause|cancellation) \(/m);
+  }
+}
+
+test.concurrent(
+  "forbidden control calls before the initial cohort are blocked before dispatch and leave launch possible",
+  async () => {
+    const controls = subagentControls([
+      { action: "steer", id: "0-A1", message: "Early steer." },
+      { action: "resume", id: "0-A1", message: "Early resume." },
+      { action: "pause", ids: ["0-A1"] },
+      { action: "cancel", ids: ["0-A1"] },
+    ]);
+    const result = await runRealReview(
+      [
+        controls,
+        // Four blocked control results advance the scripted coordinator by four tool results.
+        final,
+        final,
+        final,
+        initialTask,
+        awaitCritics,
+        final,
+      ],
+      yieldingCritic,
+    );
+    expectAdmitted(result, 0);
+    const afterControls = result.requests.filter((request) => !request.critic)[1];
+    expect(afterControls?.toolResults).toHaveLength(4);
+    expectBlockedControlResults(afterControls?.toolResults ?? []);
+    expect(result.requests.filter((request) => request.critic)).toHaveLength(5);
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "four completions and one aborted axis survive blocked controls, then only the aborted axis is relaunched",
+  async () => {
+    const critic: Critic = async (axis, toolResults, call, user) => {
+      const replacement = user?.includes("Relaunched.") === true;
+      if (axis === "A5" && !replacement) return toolResults.length === 0 ? yieldError : submitted;
+      if (!replacement && (axis === "A1" || axis === "A2") && toolResults.length === 0) await Bun.sleep(2_000);
+      return yieldingCritic(axis, toolResults, call, user);
+    };
+    const result = await runRealReview(
+      [
+        initialTask,
+        subagentControls([
+          { action: "pause", ids: ["0-A1"] },
+          { action: "cancel", ids: ["0-A2"] },
+        ]),
+        final,
+        awaitCritics,
+        {
+          tools: [
+            { name: "subagent", arguments: { action: "resume", id: "0-A5", message: "Resume axis A5." } },
+            { name: "subagent", arguments: { action: "steer", id: "0-A5", message: "Steer axis A5." } },
+            {
+              name: "task",
+              arguments: {
+                agent: "critic",
+                tasks: [
+                  {
+                    id: "A5",
+                    description: "A5",
+                    assignment: "Review axis A5. Relaunched.",
+                    inheritContext: "none",
+                  },
+                ],
+              },
+            },
+          ],
+        },
+        final,
+        final,
+        awaitCritics,
+        final,
+      ],
+      critic,
+    );
+    expectAdmitted(result, 0, null, failures({ yield_aborted: 1 }, 1), steered());
+    expect(criticStats(result).lifecycle).toMatchObject({
+      started: 6,
+      completed: 5,
+      aborted: 1,
+      failed: 0,
+      paused: 0,
+    });
+    // A resume or steer that had executed on the terminal A5 would request another critic run.
+    expect(result.requests.filter((request) => request.critic && request.axis === "A5")).toHaveLength(2);
+    const coordinator = result.requests.filter((request) => !request.critic);
+    expectBlockedControlResults(coordinator[2]?.toolResults.slice(1, 3) ?? []);
+    expectBlockedControlResults(coordinator[4]?.toolResults.slice(4, 6) ?? []);
+  },
+  RUN_TIMEOUT,
+);
+
 test(
   "required-axis completion advances the milestone once while tool work and an unfinished critic do not",
   async () => {
@@ -1970,6 +2076,17 @@ test(
       clearTimeout(safety);
       release();
     }
+  },
+  RUN_TIMEOUT,
+);
+
+test.concurrent(
+  "a malformed pre-cohort control action is accepted by the SDK as an argument error but still rejects terminally",
+  async () => {
+    const malformed: Turn = { tools: [{ name: "subagent", arguments: { action: "stop", ids: ["0-A1"] } }] };
+    const result = await runRealReview([malformed, initialTask, awaitCritics, final]);
+    expectRejected(result, "subagent_action", 0);
+    expect(result.requests.filter((request) => request.critic)).toHaveLength(0);
   },
   RUN_TIMEOUT,
 );

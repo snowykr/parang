@@ -62,6 +62,7 @@ import {
   publicationBodyDigestV2,
   publicationMarkerV2,
 } from "../src/storage/repository-types.js";
+import { ciProof } from "./fixtures/ci-rollup.js";
 import { setLocalLaneLimit } from "./fixtures/compute-environment.js";
 import { startPreparedAttempt } from "./fixtures/review-agent-attempt.js";
 
@@ -2791,6 +2792,7 @@ test.skipIf(process.platform !== "linux").each([
     const ciId = repositories.recordCiSnapshot("repo", 1, "1".repeat(40), "PASSED", undefined, false, undefined, {
       reviewConfigId,
       policyDigest,
+      ...ciProof("SUCCESS", "SATISFIED"),
     });
     const ci = database.sqlite
       .query<{ authorization_fingerprint: string }, [string]>(
@@ -2974,6 +2976,7 @@ test.skipIf(process.platform !== "linux")(
     const ciId = repositories.recordCiSnapshot("repo", 1, "1".repeat(40), "PASSED", undefined, false, undefined, {
       reviewConfigId,
       policyDigest,
+      ...ciProof("SUCCESS", "SATISFIED"),
     });
     const { fingerprint } = database.sqlite
       .query<{ fingerprint: string }, [string]>(

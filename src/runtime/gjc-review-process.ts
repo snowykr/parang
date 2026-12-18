@@ -216,6 +216,25 @@ export async function runReviewProcess(
     () => session.getSubagentLifecycleStatuses(),
     (axes) => diagnostics?.observeAcceptedAxes(axes),
   );
+  // Before the initial five-axis cohort qualifies, steer/resume/pause/cancel are
+  // forbidden. A coordinator-only veto blocks them before the subagent tool executes,
+  // so the SDK emits pairing-only non-dispatched events and the gate can record
+  // recovery instead of latching a rejection for a side effect that never happened.
+  const priorBeforeToolCall = session.agent.beforeToolCall;
+  const vetoPreCohortControl: NonNullable<typeof session.agent.beforeToolCall> = async (context, signal) => {
+    // Compose the SDK's existing guard (lineage binding and TTSR) instead of replacing it.
+    const guarded = priorBeforeToolCall ? await priorBeforeToolCall(context, signal) : undefined;
+    if (guarded?.block) return guarded;
+    if (context.toolCall.name !== "subagent" || !criticEvidence.initialCohortPending()) return guarded;
+    const action = context.args.action;
+    if (action !== "steer" && action !== "resume" && action !== "pause" && action !== "cancel") return guarded;
+    return {
+      block: true,
+      reason:
+        "Subagent steer, resume, pause and cancel are blocked before dispatch until all five initial review axes have completed. Use list, inspect or await, or relaunch a failed axis with a fresh critic task.",
+    };
+  };
+  session.agent.beforeToolCall = vetoPreCohortControl;
   let aborted = false;
   let abortTask: Promise<void> | undefined;
   let abortRejected = false;
@@ -490,6 +509,10 @@ export async function runReviewProcess(
     if (checkpointTimer) clearInterval(checkpointTimer);
     if (watchdogTimer) clearInterval(watchdogTimer);
     for (const unsubscribe of unsubscribers) unsubscribe();
+    if (session.agent.beforeToolCall === vetoPreCohortControl) {
+      if (priorBeforeToolCall) session.agent.beforeToolCall = priorBeforeToolCall;
+      else delete session.agent.beforeToolCall;
+    }
     process.removeListener("SIGTERM", abort);
     process.removeListener("SIGINT", abort);
     await abortTask;

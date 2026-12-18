@@ -2394,6 +2394,46 @@ Transient target-observation failures keep unfenced publication retryable; a
 transport error is not evidence that head or authorization changed. Any failure
 after the POST fence remains ambiguous and reconciliation-only.
 
+### Retained pre-POST publication classification
+
+A retained native review intent/action pair stopped before its POST fence can be
+inspected read-only with `parang review list --json`, `parang review show
+<job-id> --json` and `parang review status <url> --json`; the same fields appear
+in default human output. `publication.prePostDisposition` is added only when
+the pair validates as a native review intent/action pair before any POST
+boundary. `LIVE` means the validated pair still matches its running owner job
+and run with an active lease. `SUPERSEDED_PRE_POST` means the pair validates, its
+exact owner job ended `CANCELLED`/`head_changed` with the run ended `CANCELLED`
+(`claim_cancelled`/`head_changed`), and current evidence shows another head on
+the same pull request with no active request or live work on the pair's head;
+the other-head evidence is an uncleared review request, or, when that request
+has been cleared, a live `QUEUED`/`RUNNING` job on another head. If the
+other-head request was cleared and no newer job is live, the validated pair is
+`UNKNOWN`, not `SUPERSEDED_PRE_POST`. `UNKNOWN` is reserved for validated pairs
+whose liveness or supersession cannot otherwise be established (for example a
+returned head A→B→A), not for pairs that fail validation. When identity,
+provenance or ownership evidence is missing or conflicting (for example missing
+synthesis or source digests, provenance rows, a mismatched identity or a
+missing owner job/run), the pair is unclassifiable and `prePostDisposition` is
+omitted (label absent) rather than set to `UNKNOWN`; `publication.state` and the
+top-level `publicationState` may still show raw `PENDING`, and absent
+classification is not evidence of actionable publication work.
+`publication.state` remains the raw native state; a proven `SUPERSEDED_PRE_POST`
+pair omits top-level `publicationState`, while `LIVE`, `UNKNOWN`, unclassified
+and post-boundary states keep the existing top-level projection.
+
+This classification is evidence only: it does not authorize publication, retry,
+recovery or mutation. The pair is not retired, released, deleted or migrated,
+and no schema migration or backfill runs. Conflicting or missing identity,
+provenance or ownership leaves the pair unclassified (label absent) or falls
+back to existing post-boundary behavior, never to `SUPERSEDED_PRE_POST`.
+A→B→A (returning
+to an earlier head) can classify an old retained pair as `UNKNOWN` because
+current request and head evidence points back to the old head; prior
+supersession is not permanently reconstructible from current rows alone.
+Inspect with the CLI and do not run SQL cleanup, deletion, replay or manual
+state edits.
+
 The supervised analysis subprocess uses the supported GJC embedding API with an
 in-memory session and a critic-only spawn allowlist. Its parent shell accepts only
 approved git inspection prefixes. Supervised exit observation waits for an explicit

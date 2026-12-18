@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 122;
+export const SCHEMA_VERSION = 124;
 
 /** `inventory`, `bundle` and `source_ack` remain readable for attempts made before 0.5.5. */
 export const REMOTE_FAILURE_STAGES = [
@@ -4661,10 +4661,56 @@ BEGIN SELECT RAISE(ABORT, 'unknown local execution admission is immutable'); END
 `,
   },
   {
+    // Persisted evaluator proof. Legacy rows stay readable with NULL proof and
+    // cannot authorize new strict work until a fresh evaluator row exists.
+    version: 122,
+    sql: `
+ALTER TABLE ci_snapshots ADD COLUMN ci_evaluator_version INTEGER CHECK (ci_evaluator_version IS NULL OR ci_evaluator_version = 1);
+ALTER TABLE ci_snapshots ADD COLUMN rollup_state TEXT CHECK (rollup_state IS NULL OR rollup_state IN ('SUCCESS','FAILURE','ERROR','PENDING','EXPECTED'));
+ALTER TABLE ci_snapshots ADD COLUMN ci_policy_result TEXT CHECK (ci_policy_result IS NULL OR ci_policy_result IN ('SATISFIED','NO_EVIDENCE','MISSING','DUPLICATE','UNSATISFIED'));
+ALTER TABLE ci_snapshots ADD COLUMN ci_activity TEXT CHECK (ci_activity IS NULL OR ci_activity IN ('queued','pending','in_progress'));
+`,
+  },
+  {
+    // Durable CI admission generation and revision separate a pure true -> false
+    // relaxation from identity rotation, and let a coalesced wakeup promptly
+    // re-evaluate waiting requests without an out-of-transaction network read.
+    version: 123,
+    sql: `
+ALTER TABLE repositories ADD COLUMN ci_policy_revision INTEGER NOT NULL DEFAULT 0 CHECK (ci_policy_revision >= 0);
+ALTER TABLE repositories ADD COLUMN ci_enforcement_generation INTEGER NOT NULL DEFAULT 0 CHECK (ci_enforcement_generation >= 0);
+CREATE TABLE repository_policy_wakeups_v1 (
+  repository_id TEXT PRIMARY KEY REFERENCES repositories(id) ON DELETE CASCADE,
+  ci_policy_revision INTEGER NOT NULL CHECK (ci_policy_revision > 0),
+  saved_at TEXT NOT NULL CHECK (julianday(saved_at) IS NOT NULL),
+  after_pr INTEGER NOT NULL DEFAULT 0 CHECK (after_pr >= 0),
+  high_water_pr INTEGER NOT NULL DEFAULT 0 CHECK (high_water_pr >= 0),
+  next_due_at TEXT NOT NULL CHECK (julianday(next_due_at) IS NOT NULL),
+  last_served_at TEXT CHECK (last_served_at IS NULL OR julianday(last_served_at) IS NOT NULL),
+  CHECK (after_pr <= high_water_pr)
+);
+CREATE INDEX repository_policy_wakeups_v1_due
+  ON repository_policy_wakeups_v1(next_due_at, last_served_at, repository_id);
+CREATE TABLE repository_policy_wakeup_retries_v1 (
+  repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
+  ci_policy_revision INTEGER NOT NULL CHECK (ci_policy_revision > 0),
+  pull_request_number INTEGER NOT NULL CHECK (pull_request_number > 0),
+  head_sha TEXT NOT NULL,
+  request_epoch TEXT,
+  next_due_at TEXT NOT NULL CHECK (julianday(next_due_at) IS NOT NULL),
+  attempts INTEGER NOT NULL DEFAULT 1 CHECK (attempts > 0),
+  last_error_code TEXT,
+  PRIMARY KEY (repository_id, ci_policy_revision, pull_request_number)
+);
+CREATE INDEX repository_policy_wakeup_retries_v1_due
+  ON repository_policy_wakeup_retries_v1(repository_id, ci_policy_revision, next_due_at, pull_request_number);
+`,
+  },
+  {
     // A controller extension is a one-time decision for one exact admitted
     // execution. The soft deadline is fixed once per claim, and the grant is
     // always the original soft deadline plus 30 minutes, never response time.
-    version: 122,
+    version: 124,
     sql: `
 CREATE TABLE review_execution_clocks_v1 (
   claim_token TEXT PRIMARY KEY REFERENCES review_runs(id) ON DELETE RESTRICT,

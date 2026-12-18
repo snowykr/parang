@@ -8,6 +8,7 @@ import { createProductionControlRuntime } from "../src/runtime/production.js";
 import { createControlReviewReader } from "../src/storage/control-reviews.js";
 import { ParangDatabase } from "../src/storage/database.js";
 import { Repositories } from "../src/storage/repositories.js";
+import { ciRollupChecks } from "./fixtures/ci-rollup.js";
 
 // The daemon's default poll interval, which is also the cadence of its reconciliation passes.
 const POLL_INTERVAL_MS = 120_000;
@@ -77,7 +78,9 @@ async function passedConflictingFixture() {
       reads += 1;
       return {
         pullRequest: { ...pullRequest, mergeable },
-        checks: [{ name: "CI", state: "SUCCESS", bucket: "pass", running: false, link: null }],
+        checks: ciRollupChecks("SUCCESS", [
+          { name: "CI", state: "SUCCESS", bucket: "pass", running: false, link: null },
+        ]),
         description: createDescriptionObservationV1(pullRequest),
         mergeabilityObservedAt: new Date().toISOString(),
       };

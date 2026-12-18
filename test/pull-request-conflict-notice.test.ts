@@ -29,6 +29,7 @@ import {
   processPullRequestNotices,
   renderPullRequestNotice,
 } from "../src/workers/pull-request-notice.js";
+import { ciProof, ciRollupChecks } from "./fixtures/ci-rollup.js";
 
 const head = (digit: string): string => digit.repeat(40);
 const baseSha = head("b");
@@ -143,7 +144,11 @@ function world() {
       false,
       0,
       undefined,
-      { ...identity, displayCiObservedAt: new Date().toISOString() },
+      {
+        ...identity,
+        displayCiObservedAt: new Date().toISOString(),
+        ...(status === "PASSED" ? ciProof("SUCCESS", "SATISFIED") : {}),
+      },
       undefined,
       false,
       names,
@@ -1709,9 +1714,21 @@ async function runtimeWorld() {
     getCoherentPullRequestObservation: async () => {
       if (github.failChecks) throw new Error("fixture checks read unavailable");
       const observed = pullRequest();
+      const observedChecks = github.checks.map((check) => ({ name: "CI", link: null, ...check }));
+      const checks =
+        observedChecks.length === 0
+          ? ciRollupChecks(null, observedChecks)
+          : ciRollupChecks(
+              observedChecks.some((check) => check.bucket === "fail" || check.state === "CANCELLED")
+                ? "FAILURE"
+                : observedChecks.some((check) => check.bucket === "pending" || check.running)
+                  ? "PENDING"
+                  : "SUCCESS",
+              observedChecks,
+            );
       return {
         pullRequest: observed,
-        checks: github.checks.map((check) => ({ name: "CI", link: null, ...check })),
+        checks,
         description: createDescriptionObservationV1(observed),
         mergeabilityObservedAt: new Date().toISOString(),
       };

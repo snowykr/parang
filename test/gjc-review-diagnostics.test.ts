@@ -634,6 +634,7 @@ mock.module(${JSON.stringify(import.meta.resolve("@gajae-code/coding-agent/sdk")
   let statuses = [];
   const handlers = new Map();
   const session = {
+    agent: {},
     sessionId: ${JSON.stringify(sessionId)}, state: { messages: [] },
     subscribe: (fn) => { listener = fn; return () => { listener = undefined; }; },
     getSubagentLifecycleStatuses: () => statuses,
