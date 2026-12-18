@@ -2036,55 +2036,18 @@ async function createProductionRoleRuntime(
         role === "control" &&
         options.seams?.gateway === undefined &&
         readGateway.getPullRequestCiRefreshObservation !== undefined;
-      let observedHead: string | undefined;
-      let displayCiObservedAt: string | undefined;
-      const read = async (): Promise<{ initial: PullRequestData; coherent?: CoherentPullRequestObservation }> => {
-        if (!useBracket) return { initial: await readGateway.getPullRequest(ref) };
-        return readGateway.getPullRequestCiRefreshObservation!(ref, headSha, {
-          enrichWithRestDiagnostics: repository.ciSource !== "graphql_status_check_rollup",
-          reuseNegativeDiagnostics: reuseNegativeCheckDiagnostics,
-          onHeadRead: (sha) => {
-            if (!managementCurrent()) throw new RepositoryPausedError(repository.id);
-            observedHead = sha;
-          },
-          onBaseRead: (sha) => {
-            if (!managementCurrent()) throw new RepositoryPausedError(repository.id);
-            readBase = sha;
-          },
-          shouldObserveChecks: (initial) => {
-            recordAuthor(initial);
-            if (
-              initial.headRefOid.toLowerCase() !== headSha.toLowerCase() ||
-              initial.state !== "OPEN" ||
-              (initial.isDraft && !allowDraft)
-            )
-              return false;
-            // Jobs can be admitted during the initial GET. Fence them on a failed closing observation too.
-            bracketAuthority = captureQueuedCiRefreshAuthority(repository, pullRequestNumber, headSha);
-            displayCiObservedAt = new Date().toISOString();
-            return true;
-          },
-          onCheckOutcome: (outcome) => options.metrics?.api("pr_check_observation", outcome),
-        });
-      };
-      const { initial: pr, coherent: bracket } = await dashboardHeadRead(
+      // Revoke a conflicting carried head before starting CI. The closing observation
+      // gets a separate generation, even when it reuses this authenticated opening view.
+      const pr = await dashboardHeadRead(
         "ci_refresh",
         repository.id,
         pullRequestNumber,
-        read,
-        // A mismatch ends this webhook read; even with no carried confirmation it
-        // must fence older pending reads. Matching heads still need coherent CI.
-        ({ initial, coherent }) =>
-          coherent?.pullRequest.headRefOid ??
-          (deferHeadEffect && initial.headRefOid.toLowerCase() !== headSha.toLowerCase()
+        () => readGateway.getPullRequest(ref),
+        (initial) =>
+          deferHeadEffect && initial.headRefOid.toLowerCase() !== headSha.toLowerCase()
             ? initial.headRefOid
-            : { provisional: initial.headRefOid }),
-        () =>
-          observedHead === undefined
-            ? undefined
-            : observedHead.toLowerCase() !== headSha.toLowerCase()
-              ? observedHead
-              : { provisional: observedHead },
+            : { provisional: initial.headRefOid },
+        undefined,
         managementCurrent,
         readOnly || deferEffect !== undefined,
         false,
@@ -2093,7 +2056,7 @@ async function createProductionRoleRuntime(
       );
       if (!managementCurrent()) return undefined;
       readBase = pr.baseRefOid;
-      if (!useBracket) recordAuthor(pr);
+      recordAuthor(pr);
       if (pr.headRefOid.toLowerCase() !== headSha.toLowerCase()) {
         if (!readOnly)
           writeWhileManagementCurrent(repository.id, managementCurrent, () =>
@@ -2122,26 +2085,56 @@ async function createProductionRoleRuntime(
           );
         return undefined;
       }
-      displayCiObservedAt ??= new Date().toISOString();
-      if (useBracket && !bracket) throw new Error("Missing coherent CI observation for eligible pull request");
-      const coherent =
-        bracket ??
-        (await observeCoherentPullRequest(
-          "ci_refresh",
-          readGateway,
-          repository,
-          pullRequestNumber,
-          headSha,
-          reuseNegativeCheckDiagnostics ? "reuse_negative" : "fresh",
-          (baseSha) => {
-            readBase = baseSha;
-          },
-          managementCurrent,
-          deferFailureEffect ?? deferEffect,
-          readOnly || deferEffect !== undefined,
-          deferEffect,
-          deferHeadEffect,
-        ));
+      const displayCiObservedAt = new Date().toISOString();
+      let observedHead: string | undefined;
+      if (useBracket) bracketAuthority = captureQueuedCiRefreshAuthority(repository, pullRequestNumber, headSha);
+      const coherent = useBracket
+        ? await dashboardHeadRead(
+            "ci_refresh",
+            repository.id,
+            pullRequestNumber,
+            () =>
+              readGateway.getPullRequestCiRefreshObservation!(ref, headSha, {
+                initial: Object.freeze(pr),
+                enrichWithRestDiagnostics: repository.ciSource !== "graphql_status_check_rollup",
+                reuseNegativeDiagnostics: reuseNegativeCheckDiagnostics,
+                onHeadRead: (sha) => {
+                  if (!managementCurrent()) throw new RepositoryPausedError(repository.id);
+                  observedHead = sha;
+                },
+                onBaseRead: (sha) => {
+                  if (!managementCurrent()) throw new RepositoryPausedError(repository.id);
+                  readBase = sha;
+                },
+                onCheckOutcome: (outcome) => options.metrics?.api("pr_check_observation", outcome),
+              }),
+            (value) => value.pullRequest.headRefOid,
+            () =>
+              observedHead === undefined || observedHead.toLowerCase() !== headSha.toLowerCase()
+                ? observedHead
+                : { provisional: observedHead },
+            managementCurrent,
+            readOnly || deferEffect !== undefined,
+            false,
+            deferHeadEffect ?? deferEffect,
+            deferHeadEffect ?? deferFailureEffect ?? deferEffect,
+          )
+        : await observeCoherentPullRequest(
+            "ci_refresh",
+            readGateway,
+            repository,
+            pullRequestNumber,
+            headSha,
+            reuseNegativeCheckDiagnostics ? "reuse_negative" : "fresh",
+            (baseSha) => {
+              readBase = baseSha;
+            },
+            managementCurrent,
+            deferFailureEffect ?? deferEffect,
+            readOnly || deferEffect !== undefined,
+            deferEffect,
+            deferHeadEffect,
+          );
       if (!managementCurrent()) return undefined;
       const checks = coherent.checks.filter((check) => !isNeedsHuman(check));
       const observed = coherent.pullRequest;
